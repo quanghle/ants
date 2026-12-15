@@ -116,7 +116,6 @@ pub(super) fn human(
         return Ok(Signed { jwt, expires_at: record.expires_at.context("hosted credential has no expiry")? });
     }
 
-    let expires_at = auth::now()? + if request.web { 7 } else { 30 } * DAY;
     let mut permissions = Permissions::for_human_device(&request.name, request.web);
     if request.admin {
         auth::merge_permissions(&mut permissions, Permissions::for_enrollment(&request.name));
@@ -125,12 +124,16 @@ pub(super) fn human(
     tags.extend(request.admin.then(|| ADMIN_TAG.to_owned()));
     tags.extend(request.web.then(|| WEB_TAG.to_owned()));
     tags.extend(request.xkey.as_ref().map(DeviceKey::tag));
-    let jwt = auth::user_jwt(
-        &colony.key(kek, Kind::Bus)?,
+    let account = colony.key(kek, Kind::Bus)?;
+    let issued_at = auth::now()?;
+    let expires_at = issued_at + if request.web { 7 } else { 30 } * DAY;
+    let jwt = auth::user_jwt_at(
+        &account,
         &request.public_key,
         request.name.as_str(),
         permissions,
         json!({ "tags": tags }),
+        issued_at,
         Some(expires_at),
     )?;
     let signed = Signed { jwt, expires_at };
@@ -144,6 +147,16 @@ pub(super) fn human(
 }
 
 pub(super) fn service(conn: &Connection, kek: &Kek, id: &str, request: &Service) -> Result<Signed> {
+    service_with_clock(conn, kek, id, request, auth::now)
+}
+
+pub(super) fn service_with_clock(
+    conn: &Connection,
+    kek: &Kek,
+    id: &str,
+    request: &Service,
+    now: impl FnOnce() -> Result<u64>,
+) -> Result<Signed> {
     auth::check_user_key(&request.public_key)?;
     let colony = db::colony(conn, id)?;
     colony.require_live()?;
@@ -178,19 +191,15 @@ pub(super) fn service(conn: &Connection, kek: &Kek, id: &str, request: &Service)
     };
     let ttl = request.ttl_seconds.unwrap_or(30 * DAY);
     ensure!((1..=30 * DAY).contains(&ttl), "service credential TTL must be between 1 second and 30 days");
-    let expires_at = auth::now()? + ttl;
     let prior = previous(conn, id, &request.public_key)?;
     if let Some((record, _, _)) = &prior {
         ensure!(record.kind == kind && record.name == name, "credential key is registered for a different role");
     }
-    let jwt = auth::user_jwt(
-        &colony.key(kek, Kind::Bus)?,
-        &request.public_key,
-        &name,
-        permissions,
-        json!({}),
-        Some(expires_at),
-    )?;
+    let account = colony.key(kek, Kind::Bus)?;
+    let issued_at = now()?;
+    let expires_at = issued_at + ttl;
+    let jwt =
+        auth::user_jwt_at(&account, &request.public_key, &name, permissions, json!({}), issued_at, Some(expires_at))?;
     let signed = Signed { jwt, expires_at };
     let last_expiry = prior.and_then(|(record, _, _)| record.expires_at).unwrap_or(0).max(expires_at);
     let record = Issued::new(&request.public_key, &name, kind, Some(last_expiry))?;

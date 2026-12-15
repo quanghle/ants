@@ -132,6 +132,51 @@ fn signed_renewal(renewal: issuing::Renewal) -> issuing::Signed {
 }
 
 #[tokio::test]
+async fn service_credential_lifetime_uses_one_issuance_second() {
+    let dir = Scratch::new();
+    let db = dir.db().await;
+    db.run(|conn, kek| {
+        let id = "a";
+        db::create(conn, kek, id)?;
+        db::activate(conn, id)?;
+        let mut request = issuing::Service {
+            role: issuing::ServiceRole::Forge,
+            public_key: KeyPair::new_user().public_key(),
+            ttl_seconds: None,
+            machine: None,
+            request_id: Uuid::now_v7(),
+        };
+        let mut seconds = 1_800_000_000..;
+        let issued_at = seconds.start;
+        let first = issuing::service_with_clock(conn, kek, id, &request, || Ok(seconds.next().unwrap()))?;
+        let (claims, _) = ants_proto::verified_jwt(&first.jwt)?;
+        assert_eq!(claims.iat, Some(issued_at));
+        assert_eq!(claims.exp, Some(issued_at + 30 * 86_400));
+        assert_eq!(claims.exp, Some(first.expires_at));
+        let (record, stored_jwt, _) = issuing::previous(conn, id, &request.public_key)?.unwrap();
+        assert_eq!(record.expires_at, claims.exp);
+        assert_eq!(stored_jwt, first.jwt);
+        let replay = issuing::service_with_clock(conn, kek, id, &request, || panic!("replay read the clock"))?;
+        assert_eq!(replay.jwt, first.jwt);
+        assert_eq!(replay.expires_at, first.expires_at);
+
+        request.ttl_seconds = Some(1);
+        request.request_id = Uuid::now_v7();
+        let second = issuing::service_with_clock(conn, kek, id, &request, || Ok(seconds.next().unwrap()))?;
+        let (claims, _) = ants_proto::verified_jwt(&second.jwt)?;
+        assert_eq!(claims.iat, Some(issued_at + 1));
+        assert_eq!(claims.exp, Some(issued_at + 2));
+        assert_eq!(claims.exp, Some(second.expires_at));
+        let (record, stored_jwt, _) = issuing::previous(conn, id, &request.public_key)?.unwrap();
+        assert_eq!(record.expires_at, Some(first.expires_at));
+        assert_eq!(stored_jwt, second.jwt);
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn revoking_either_key_of_a_renewed_device_revokes_both_keys() {
     let dir = Scratch::new();
     let db = dir.db().await;
@@ -347,6 +392,7 @@ async fn lifecycle_retries_over_a_private_socket_and_bootstraps_the_shared_hub()
     let forge = auth::verified_body(issuances["services"][2]["jwt"].as_str().unwrap()).unwrap();
     assert_eq!(forge.0.iss, a);
     assert_eq!(forge.0.exp.unwrap() - forge.1["iat"].as_u64().unwrap(), 30 * 86_400);
+    assert_eq!(issuances["services"][2]["expires_at"].as_u64(), forge.0.exp);
     let admin_key = KeyPair::new_user();
     let mut terminal = human(&admin_key, false);
     terminal.person_id = browser.person_id;

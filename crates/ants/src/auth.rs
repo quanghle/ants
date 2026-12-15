@@ -32,10 +32,10 @@ use crate::credentials::issued::{self, Issued, Kind};
 use crate::credentials::revoke;
 
 pub(crate) use self::claims::now;
-#[cfg(all(unix, feature = "host"))]
-pub(crate) use self::claims::signed;
 pub(crate) use self::claims::verified_body;
 pub use self::claims::{Claims, allows_all, check_signature, check_user_key, sign, verified};
+#[cfg(all(unix, feature = "host"))]
+pub(crate) use self::claims::{signed, user_jwt_at};
 pub use self::files::{creds_jwt, read_creds, read_seed, replace_creds, write_creds, write_seed};
 pub(crate) use self::files::{replace_secret, seed, write_secret, xseed};
 pub(crate) use self::issuing::device_key;

@@ -78,6 +78,19 @@ pub(crate) fn user_jwt(
     extra: Value,
     exp: Option<u64>,
 ) -> Result<String> {
+    user_jwt_at(account, user, name, permissions, extra, now()?, exp)
+}
+
+/// A user JWT with an explicit issue time, for credentials whose expiry is relative to issuance.
+pub(crate) fn user_jwt_at(
+    account: &KeyPair,
+    user: &str,
+    name: &str,
+    permissions: Permissions,
+    extra: Value,
+    iat: u64,
+    exp: Option<u64>,
+) -> Result<String> {
     let Permissions { publish, subscribe } = permissions;
     let mut nats = json!({
         "pub": { "allow": publish },
@@ -92,7 +105,7 @@ pub(crate) fn user_jwt(
     let mut tags = nats["tags"].as_array().cloned().unwrap_or_default();
     tags.push(PERMISSIONS_VERSION.tag().into());
     nats["tags"] = tags.into();
-    jwt(account, user, name, nats, exp)
+    signed(account, user, name, nats, Some(iat), exp)
 }
 
 /// The activation JWT, signed by the store account `store`, that lets the account `bus` import the export `subject` of

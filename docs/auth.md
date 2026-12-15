@@ -328,6 +328,9 @@ letters, digits, hyphens and underscores, up to 128 characters.
 | `export` | A drained colony takes `recipient_xkey`. Returns `sender_xkey`, `sealed_bundle` (base64url without padding of an NKey sealed box) and `confirm_challenge`. The decrypted JSON contains `account.nk`, `store.nk`, `issued.jsonl`, `revoked.json` and the challenge. The accounts service verifies possession before tearing down the colony. |
 | `delete` | Removes the drained colony's local rows, and succeeds if already missing. The accounts service coordinates deletion of the hub accounts and stored content. |
 
+For `sign-human` and `sign-service`, the returned `expires_at` equals the JWT's `exp` claim. The lifetime in seconds
+is measured from the JWT's `iat` claim. Explicit service lifetimes range from 1 second to 30 days.
+
 The per-colony NATS connection serves direct enrollments, manager requests and renewals. A live admin terminal may
 authorize a distinct terminal key for the same person using a signed `EnrollRequest` with `order` absent and its admin
 JWT as `enrollment`. Ordered ant adds, clones, moves and retirements use the machine's registered host credentials.
