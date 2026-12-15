@@ -90,6 +90,7 @@ impl Inbox<'_> {
         dead: &DeadLetter,
         letter: Letter,
     ) -> Result<()> {
+        self.abandon_blocker_batch(incoming).await?;
         let post = incoming.post.as_ref().map(|posted| &posted.post);
         // Never answered: an attempt on its thread holds no prompt any more.
         self.attempts.send(crate::tasks::attempts::Event::Gone { thread: incoming.envelope.thread_id.clone() });

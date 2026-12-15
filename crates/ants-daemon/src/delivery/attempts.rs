@@ -410,6 +410,11 @@ impl Answered {
         self.stored.add(request, reply).await.context("noting the stored reply")
     }
 
+    /// Note a completed turn with no reply while its blocker receipt still needs to settle.
+    pub async fn add_quiet(&self, request: &Envelope) -> Result<()> {
+        self.stored.add(request, &true).await.context("noting the completed digest turn")
+    }
+
     /// Forget `request` once it is acked. A failure only leaves the note until [`prune`](Self::prune).
     pub async fn forget(&self, request: &Envelope) {
         self.stored.forget(request).await;

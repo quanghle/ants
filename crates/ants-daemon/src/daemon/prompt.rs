@@ -548,6 +548,7 @@ impl Inbox<'_> {
         if e.is::<ContextOverflow>() {
             self.attempts.send(Event::Gone { thread: envelope.thread_id.clone() });
             self.escalate(incoming, &e.to_string(), EscalationReason::ContextWindow, seq, None).await?;
+            self.abandon_blocker_batch(incoming).await?;
             bus::double_ack(self.client, msg).await?;
             self.marks.attempts.forget(seq).await;
             status::state(self.client, self.ant, &envelope.thread_id, State::Failed);
@@ -586,6 +587,7 @@ impl Inbox<'_> {
             }
             // Out of turns: escalate the thread instead of spending another prompt.
             self.escalate(incoming, "Turn budget spent", EscalationReason::TurnBudget, seq, None).await?;
+            self.abandon_blocker_batch(incoming).await?;
             bus::double_ack(self.client, msg).await?;
             self.marks.attempts.forget(seq).await;
             return Ok(true);
@@ -598,6 +600,7 @@ impl Inbox<'_> {
             Ok(Some(cap)) => {
                 // Out of allowance: the same, until a human or the escalation's leader answers, or a daily cap's day ends.
                 self.escalate_cap(incoming, &cap, seq).await?;
+                self.abandon_blocker_batch(incoming).await?;
                 bus::double_ack(self.client, msg).await?;
                 self.marks.attempts.forget(seq).await;
                 Ok(true)

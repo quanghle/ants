@@ -423,6 +423,7 @@ impl Bus {
             trails: self.trails.clone(),
             teams: crate::teams::open(&self.js, None).await.ok(),
             tasks: crate::tasks::Stores::served(&self.js, None, &self.dev).await,
+            keeping: Some(crate::tasks::keeper::Keeping::local(self.client.clone(), self.js.clone(), None)),
             attempts: self.attempts.clone(),
             takeover: self.takeover.clone(),
         };

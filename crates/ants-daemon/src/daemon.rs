@@ -42,6 +42,7 @@ use crate::worktrees::sweep::{self, Sweeper};
 use crate::{bus, colony};
 
 mod admission;
+mod blocker_delivery;
 mod burial;
 mod control;
 mod delivery;
@@ -435,15 +436,12 @@ async fn serve(
         humans: &humans,
         behalf: Records::new(js.clone(), config.connection.js_domain.clone(), account()),
         pacing: Pacing::default(),
-        holds: holds::Holds {
-            mcp_sign_ins: services.mcp_sign_ins.clone(),
-            own_turns: services.own_turns.clone(),
-            ..holds::Holds::default()
-        },
+        holds: services.inbox_holds(),
         provider,
         trails: boxed(|| trails(shared, &services)).await,
         teams: crate::teams::open(&js, config.connection.js_domain.as_ref()).await.ok(),
         tasks: services.tasks.as_ref().map(|tasks| tasks.stores.clone()),
+        keeping: services.tasks.as_ref().map(|tasks| tasks.keeping.clone()),
         attempts: services.tasks.as_ref().map_or_else(Default::default, |tasks| tasks.events.clone()),
         takeover: services.tasks.as_ref().map_or_else(Default::default, |_| before.settled()),
     };
@@ -976,6 +974,8 @@ struct Inbox<'a> {
     teams: Option<crate::records::direct_kv::DirectKv>,
     /// The stores of the tasks, whose queue the work note of the first prompt of each session is made of.
     tasks: Option<crate::tasks::Stores>,
+    /// Where internal task wakes ask for durable keeper operations.
+    keeping: Option<crate::tasks::keeper::Keeping>,
     /// Where the ends of the ant's turns and sessions are told, for the attempts at tasks they hold.
     attempts: crate::tasks::attempts::Events,
     /// Whether the attempts held as the daemon started are settled, before which ants' own wakes of attempts wait.

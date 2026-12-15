@@ -294,6 +294,14 @@ pub(super) struct Services {
 }
 
 impl Services {
+    pub(super) fn inbox_holds(&self) -> super::holds::Holds {
+        super::holds::Holds {
+            mcp_sign_ins: self.mcp_sign_ins.clone(),
+            own_turns: self.own_turns.clone(),
+            ..super::holds::Holds::default()
+        }
+    }
+
     /// What the inbox takes of the ant's identity record and of its provider, `sense` when that is its provider.
     pub(super) fn provider<'a>(&'a self, sense: Option<&'a crate::sense::Sense>) -> super::Provider<'a> {
         super::Provider { identity: self.identity.as_ref(), lifecycle: self.lifecycle.as_ref(), sense }

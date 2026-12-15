@@ -150,6 +150,8 @@ pub(super) enum Stalled {
     StoreFull,
     /// JetStream did not answer ([`bus::OutOfReach`]).
     OutOfReach,
+    /// Blocker delivery must wait for the keeper to finish a batch operation.
+    BlockerKeeper,
 }
 
 impl std::fmt::Display for Stalled {
@@ -157,6 +159,7 @@ impl std::fmt::Display for Stalled {
         f.write_str(match self {
             Self::StoreFull => "the hub's JetStream store is full",
             Self::OutOfReach => "the hub is out of reach",
+            Self::BlockerKeeper => "the task keeper could not complete blocker digest delivery",
         })
     }
 }
@@ -224,6 +227,9 @@ impl Inbox<'_> {
     /// missing though JetStream answers is an ordinary failure, unless it follows within a moment a handling that found
     /// the hub out of reach, as the first publish after a leaf node's uplink is back may ([`Stall::of`]).
     pub(super) async fn stalled_by(&self, e: &anyhow::Error) -> Option<Stalled> {
+        if e.is::<super::blocker_delivery::BlockerKeeperUnavailable>() {
+            return Some(Stalled::BlockerKeeper);
+        }
         let settles = self.pacing.store_every + UPLINK_SETTLES;
         self.holds.stall.of(e, settles, async || bus::in_reach(self.js).await).await
     }

@@ -113,9 +113,10 @@ Clients connect to `wss://hub.example.com/nats` (`/nats`); leaves configured wit
 - A task change, an ant's or a human's, asks the keeper in `ants signer` on `ants.taskadm.<ant>` or `ants.taskadm.<human>.person` (core NATS, repeated every 2 s for up to 10 s, with the same request id) and hears the answer on `_INBOX.<user>.taskadm`; the signers answer in queue group `taskadm`, and a daemon without credentials keeps the log itself (see [architecture.md](architecture/tasks.md#tasks)). A request naming the stream sequence of the task's last record as read is answered `changed` once the task changed meanwhile. A repeated request gets the first answer, from whichever signer. `ants doctor` asks as each ant of its config file with credentials to note on a task of a board no bus has, which changes nothing, and reports `ant NAME task changes`, warning when nothing answers (start `ants signer`) or the bus keeps no `ants_tasks` (`ants init`); it asks as the CLI's human too (`task changes`). Credentials that lack the right to publish on that subject are told apart before anything is asked: the server drops what is asked with them whether a signer runs or not, so renewing the credentials is the fix.
 - The [keeper's blocker ledger](design/colony-blockers.md#keeper-rpc-implementation) uses the ant task-admin subject
   and reply inbox. These operations carry neither a task revision nor an attempt fence. They bypass the task-log reply
-  cache, so Take rechecks current lead authority on replay. Daemon integration is pending. The daemon will pass
-  the inbox envelope ID to Take, call Abandon for terminal non-delivery, and call Settle after successful handling
-  and before JetStream ack.
+  cache, so Take rechecks current lead authority on replay. A receiver passes the inbox envelope ID to Take and
+  prompts with the keeper's text. It calls Abandon for terminal non-delivery. After a successful turn, it calls
+  Settle before acknowledging JetStream, including when the daemon recovers a stored answer marker. The sender
+  integration is planned.
 
 ## Leaf nodes
 

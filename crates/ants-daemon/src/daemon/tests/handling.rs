@@ -5,6 +5,122 @@
 
 use super::*;
 
+fn prepare_blocker(recipient: &UserId, generation: u64, line: &str) -> ants_proto::TaskOp {
+    use ants_proto::{BlockerBatchDraft, BlockerBatchItem, BlockerReceiptKey, TaskOp};
+
+    let key = BlockerReceiptKey {
+        board: "sq".parse().unwrap(),
+        recipient: recipient.clone(),
+        tier: 0,
+        incident_id: format!("wait_cycle:fixture-{generation}"),
+        episode_id: "episode".to_owned(),
+    };
+    let batch = BlockerBatchDraft { items: vec![BlockerBatchItem { key, line: line.to_owned() }], overflow_count: 0 };
+    TaskOp::PrepareBlockerBatch { expected_generation: generation, expected_active: None, batch }
+}
+
+#[tokio::test]
+async fn blocker_digest_uses_keeper_text_and_recovers_settlement_before_ack() {
+    use ants_proto::{Requester, TaskOp, TaskOutcome, TaskRequest};
+
+    use crate::hub::{Finding, Object, Problem, apply};
+    use crate::tasks::keeper::{Keeping, tests::with_board};
+
+    let Some((bus, mut replies)) = Bus::start().await else { return };
+    with_board(&bus.js).await;
+    apply(&bus.js, &Finding { object: Object::ForgeCursors, problem: Problem::Missing }).await.unwrap();
+    let keeper = Keeping::local(bus.client.clone(), bus.js.clone(), None);
+    let board = "sq".parse::<ants_proto::BoardPrefix>().unwrap();
+    let requester = Requester::Ant(bus.dev.clone());
+    let ask = async |op| keeper.ask(&TaskRequest::new(&requester, op)).await.unwrap().unwrap();
+    let prepare = async |generation: u64, line: &str| {
+        let TaskOutcome::BatchPrepared { batch } = ask(prepare_blocker(&bus.dev, generation, line)).await else {
+            panic!("expected a prepared blocker digest");
+        };
+        Envelope::on_thread(
+            crate::tasks::leads::digest_thread(&bus.dev),
+            bus.dev.clone(),
+            bus.dev.clone(),
+            "untrusted wake body",
+        )
+        .woken_by(crate::provider::ANTS)
+        .waking(batch.batch_id)
+    };
+    let publish =
+        async |envelope: &Envelope| bus::publish_json(&bus.js, envelope.subject(), envelope, None).await.unwrap();
+    let read = async || {
+        let TaskOutcome::BlockerLedger { ledger } =
+            ask(TaskOp::ReadBlockerLedger { boards: vec![board.clone()] }).await
+        else {
+            panic!("expected the blocker ledger");
+        };
+        ledger
+    };
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        let evidence = "The keeper's blocker evidence";
+        let first = prepare(0, evidence).await;
+        let malformed = Envelope { id: ants_proto::Uuid::nil(), ..first.clone() };
+        bus.until_acked(publish(&malformed).await).await;
+        assert!(read().await.receipts.is_empty());
+        bus.until_acked(publish(&first).await).await;
+        let ledger = read().await;
+        assert_eq!(ledger.receipts.len(), 1);
+        assert!(ledger.active_batch.is_none());
+
+        let recovered = prepare(1, evidence).await;
+        assert!(matches!(
+            ask(TaskOp::TakeBlockerBatch {
+                batch_id: recovered.wake_id().unwrap().to_owned(),
+                message_id: recovered.id,
+            })
+            .await,
+            TaskOutcome::BatchAccepted { .. }
+        ));
+        bus.marks.answered.add_quiet(&recovered).await.unwrap();
+        bus.until_acked(publish(&recovered).await).await;
+        assert_eq!(read().await.receipts.len(), 2);
+
+        let duplicate = Envelope { id: ants_proto::Uuid::now_v7(), ..first };
+        bus.until_acked(publish(&duplicate).await).await;
+        let withdrawn = prepare(2, evidence).await;
+        assert!(withdraw(&bus, &withdrawn).await.is_none());
+        bus.until_acked(publish(&withdrawn).await).await;
+        let notice = next_envelope(&mut replies).await;
+        assert_eq!(notice.in_reply_to, Some(withdrawn.id));
+        assert_eq!(notice.notice, Some(ants_proto::NoticeKind::Withdrawn));
+
+        let replaced = prepare(3, evidence).await;
+        assert!(
+            crate::delivery::attempts::withdraw(&bus.markers, &bus.dev, &replaced.id, &bus.dev, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        bus.until_acked(publish(&replaced).await).await;
+        let ledger = read().await;
+        assert_eq!(ledger.receipts.len(), 2);
+        assert!(ledger.active_batch.is_none());
+
+        {
+            let log = log.locked();
+            assert_eq!(log.prompts.len(), 1, "{:?}", log.prompts);
+            assert!(log.prompts[0].contains(evidence), "{:?}", log.prompts);
+            assert!(!log.prompts[0].contains("untrusted wake body"), "{:?}", log.prompts);
+        }
+
+        let overflow = prepare(4, "overflows").await.with_owner(Some(ants_test_support::human()));
+        bus.until_acked(publish(&overflow).await).await;
+        let ledger = read().await;
+        assert_eq!(ledger.receipts.len(), 2);
+        assert!(ledger.active_batch.is_none(), "the context overflow must abandon the batch");
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+}
+
 #[tokio::test]
 async fn a_failed_message_is_retried_before_the_rest_of_its_thread() {
     let Some((bus, _)) = Bus::start().await else { return };

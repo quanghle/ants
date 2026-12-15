@@ -94,7 +94,7 @@ impl Inbox<'_> {
         {
             tracing::warn!(%thread, error = format!("{e:#}"), "noting the posts shown");
         }
-        self.done(msg, seq).await?;
+        self.acknowledge_answer(Handling { incoming, msg, seq }).await?;
         status::state(self.client, self.ant, thread, State::Idle);
         Ok(())
     }
@@ -151,7 +151,7 @@ impl Inbox<'_> {
     /// the reply made again after a later step failed carries the same ones.
     pub(super) async fn reply_for(
         &self,
-        h @ Handling { incoming, msg, seq }: Handling<'_>,
+        h @ Handling { incoming, seq, .. }: Handling<'_>,
         read: Option<Context>,
         (text, title): (String, Option<String>),
         files: &mut Option<GivenFiles>,
@@ -196,7 +196,7 @@ impl Inbox<'_> {
                         self.escalate_cap(incoming, limit, seq).await?;
                     }
                     tracing::info!(%thread, from = %envelope.from, answer = text, "answered a notice with no owner");
-                    self.done(msg, seq).await?;
+                    self.acknowledge_answer(h).await?;
                     return Ok(None);
                 };
                 let mut reply = envelope.reply(self.ant.clone(), text, Role::Human)?;
@@ -363,7 +363,7 @@ impl Inbox<'_> {
         if posted.is_none() {
             let why = "Thread notes out of turns before the answer was posted";
             self.escalate(incoming, why, EscalationReason::Notes, seq, Some(&text)).await?;
-            self.done(msg, seq).await?;
+            self.acknowledge_answer(Handling { incoming, msg, seq }).await?;
         }
         Ok(posted)
     }
@@ -460,6 +460,7 @@ impl Inbox<'_> {
             .await
             .inspect_err(|e| tracing::warn!(error = format!("{e:#}"), "noting the stored reply"));
         self.marks.answered.forget_unsent(request).await;
+        self.settle_blocker_batch(incoming).await?;
         match bus::double_ack(self.client, msg).await {
             Ok(()) => {
                 self.marks.attempts.forget(seq).await;
@@ -471,6 +472,19 @@ impl Inbox<'_> {
             Err(e) => return Err(e),
         }
         status::state(self.client, self.ant, reply.thread_id(), State::Idle);
+        Ok(())
+    }
+
+    /// Ack a completed turn that sends no reply. Digest turns leave a marker until settlement and ack succeed.
+    async fn acknowledge_answer(&self, Handling { incoming, msg, seq }: Handling<'_>) -> Result<()> {
+        if incoming.blocker_batch().is_none() {
+            return self.done(msg, seq).await;
+        }
+        let envelope = &incoming.envelope;
+        self.marks.answered.add_quiet(envelope).await?;
+        self.settle_blocker_batch(incoming).await?;
+        self.done(msg, seq).await?;
+        self.marks.answered.forget(envelope).await;
         Ok(())
     }
 }

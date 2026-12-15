@@ -171,7 +171,7 @@ impl Inbox<'_> {
         // On the overdue delivery a message is a dead letter all the same: out of the hub's reach it goes to the
         // machine's outbox.
         let stalled = self.stalled_by(&e).await;
-        if let Some(why) = stalled.filter(|why| *why == Stalled::StoreFull || attempt != Attempt::Overdue) {
+        if let Some(why) = stalled.filter(|why| *why != Stalled::OutOfReach || attempt != Attempt::Overdue) {
             self.wait_for_hub(&arrived, why, &e);
             return (thread, Handled::Stalled(Box::new((arrived, msg))));
         }
@@ -239,6 +239,7 @@ impl Inbox<'_> {
         if self.marks.answered.has(envelope).await {
             // Its ack failed, as while a leaf node's uplink is down; its reply is in the stream or on its way there.
             tracing::info!(%thread, "acking a message whose reply is stored already");
+            self.settle_blocker_batch(incoming).await?;
             match bus::double_ack(self.client, msg).await {
                 Ok(()) => {
                     self.marks.attempts.forget(seq).await;
@@ -356,6 +357,11 @@ impl Inbox<'_> {
             }
             return Ok(());
         }
+        if !self.take_blocker_batch(incoming).await? {
+            self.done(msg, seq).await?;
+            self.marks.attempts.finish(&incoming.envelope).await;
+            return Ok(());
+        }
         let arrival = crate::sync::boxed(|| self.arrived(incoming)).await?;
         let h = Handling { incoming, msg, seq };
         match arrival {
@@ -363,7 +369,10 @@ impl Inbox<'_> {
                 self.thread_started(incoming).await;
                 crate::sync::boxed(|| self.answer(h, marker)).await?;
             }
-            Arrival::Quiet => self.done(msg, seq).await?,
+            Arrival::Quiet => {
+                self.abandon_blocker_batch(incoming).await?;
+                self.done(msg, seq).await?;
+            }
             Arrival::DeclineReview => match marker {
                 Some(Marker::Replied(reply)) => self.deliver(h, &reply).await?,
                 _ => crate::sync::boxed(|| self.decline_review(h, None, "a sage is reviewed by no one")).await?,
@@ -446,20 +455,28 @@ impl Inbox<'_> {
             notice.in_reply_to = Some(envelope.id);
             notice
         };
-        let notice = if incoming.post.is_some() {
-            to_human(by.clone())
+        let blocker = incoming.blocker_batch().is_some();
+        let notice = if blocker && by == ant {
+            // The sender replaced its own digest. A notice to itself would start a turn for the withdrawn wake.
+            None
+        } else if blocker || incoming.post.is_some() {
+            Some(to_human(by.clone()))
         } else if envelope.webhook {
-            to_human(self.humans.human_owner(envelope.owner.as_ref()).unwrap_or_else(|| by.clone()))
+            Some(to_human(self.humans.human_owner(envelope.owner.as_ref()).unwrap_or_else(|| by.clone())))
         } else {
-            match envelope.reply(self.ant.clone(), text.clone(), self.humans.sender_role(envelope)) {
+            Some(match envelope.reply(self.ant.clone(), text.clone(), self.humans.sender_role(envelope)) {
                 Ok(reply) => reply
                     .with_escalation(envelope.escalation.as_deref().cloned())
                     .as_notice(ants_proto::NoticeKind::Withdrawn),
                 Err(_) => to_human(by.clone()),
-            }
+            })
         };
-        bus::store(self.js, notice.subject(), &notice, &reply_id(self.ant, envelope)).await?;
-        if let Some(human) = on_behalf_of.filter(|human| withdrawal.recorded && **human != notice.to) {
+        if let Some(notice) = &notice {
+            bus::store(self.js, notice.subject(), notice, &reply_id(self.ant, envelope)).await?;
+        }
+        if let Some(human) =
+            on_behalf_of.filter(|human| withdrawal.recorded && notice.as_ref().is_none_or(|sent| **human != sent.to))
+        {
             let (assistant, message) = (&withdrawal.by, envelope.id);
             let text = format!(
                 "[ants] {assistant}, as the assistant of {human}, withdrew message {message} from the queue of {ant} \
@@ -470,6 +487,7 @@ impl Inbox<'_> {
                 .as_notice(ants_proto::NoticeKind::Assistant);
             bus::store(self.js, told.subject(), &told, &format!("on-behalf-withdrawn-{message}")).await?;
         }
+        self.abandon_blocker_batch(incoming).await?;
         self.done(msg, seq).await?;
         self.marks.answered.forget_kept(envelope).await;
         // A message joining a prompt leaves the thread to it; any other was the thread's turn, which ends here.
