@@ -611,13 +611,21 @@ an actual stored delivery receipt (`None` until delivery is committed).
     resolved entries prune oldest first past `MAX_RESOLVED_RECEIPTS = 256` per recipient key or to fit a new batch
     and its reserved space within the serialized limit. Ledgers never touch `TASKS_BUCKET`
     or `TASK_QUEUE_BUCKET`.
-  - **Keeper RPC over existing `subject::taskadm` (`permissions/user.rs:66`, `permissions/services.rs:270,284`).**
+  - **Keeper RPC over existing `subject::taskadm` / `subject::taskadm_human` (`permissions/user.rs:66`, `permissions/human.rs:112`, `permissions/services.rs:270,284-285`).**
     Extend `TaskOp` / `TaskOutcome` (`crates/ants-proto/src/tasks/request.rs`) with additive ops (`fence: None`,
-    `last: None`, `!webhook`; `TaskRequest::board()` remains webhook-only):
-    1. `TaskOp::ReadBlockerLedger { boards: Vec<BoardPrefix> }` → `TaskOutcome::BlockerLedger { ledger }`:
-       keeper checks `request.check_subject`, verifies `leads::chain(&directory, &board.team).contains(&request.by)` for
-       each requested board (refusing unauthorized boards with `TaskRefusal::NotAllowed`), and returns
-       the part of `blocker_ledger.<request.by>` visible on the requested boards. Owner ledgers are planned.
+    `last: None`, `!webhook`; `TaskRequest::board()` remains `Create`/`Change`-only):
+    1. `TaskOp::ReadBlockerLedger { boards: Vec<BoardPrefix> }` → `TaskOutcome::BlockerLedger { ledger, owner_ledgers }`:
+       keeper checks `request.check_subject` (`subject::taskadm(ant)` for ants, `subject::taskadm_human(human)` for
+       humans; webhooks refused) and `1 <= boards.len() <= 256`:
+       - **Ant (lead) caller:** verifies `leads::chain(&directory, &board.team).contains(&request.by)` for each
+         requested board (refusing missing or unauthorized boards with `TaskRefusal::NotAllowed`), returns the part of
+         `blocker_ledger.<request.by>` visible on `boards`, and populates `owner_ledgers` with each distinct
+         `board.owner`'s `OwnerTell` receipts and in-flight `pending_tells` filtered strictly to those requested boards.
+       - **Human (board owner) caller:** verifies `board.owner == request.by` for each requested board (refusing missing
+         or unowned boards with `TaskRefusal::NotAllowed`), reads `blocker_ledger.<request.by>` alone, filters
+         `ledger.receipts` strictly to `channel == OwnerTell && key.recipient == request.by && boards.contains(&key.board)`,
+         clears `active_batch = None` and `pending_tells = []`, and returns `owner_ledgers = []` (see
+         [Owner-tier escalation and human-scoped read](#owner-tier-escalation-and-human-scoped-read-ants-h0p)).
     2. `TaskOp::PrepareBlockerBatch { expected_generation, expected_active, batch: BlockerBatchDraft }` →
        `TaskOutcome::BatchPrepared { batch }` | `TaskOutcome::LedgerChanged`: keeper verifies `request.check_subject`,
        checks `1 <= batch.items.len() <= MAX_LISTED` (`20`), verifies every item's route is authorized for `request.by`
@@ -661,11 +669,21 @@ an actual stored delivery receipt (`None` until delivery is committed).
        batch ID. The authenticated receiver may abandon a Prepared batch before the dispatch mark. A Dispatched or
        Accepted batch requires its matching envelope ID. Abandonment writes no receipts, so still-active routes replan
        on the next pass.
-    7. `TaskOp::ResolveBlockerReceipt { key: BlockerReceiptKey }`: marks an existing receipt `resolved_at =
-       Some(server_now)` via CAS (authorized to any lead in `leads::chain(&directory, &board.team)`).
-    8. `TaskOp::PrepareOwnerTell { key, tell_id }` / `TaskOp::CommitOwnerTell { key, tell_id }`: single-route
-       `OwnerTell` intent and receipt commit on `blocker_ledger.<board.owner>` (planned, `key.tier == chain.len()`, authorized to
-       leads on `board`'s chain).
+    7. `TaskOp::ResolveBlockerReceipt { key: BlockerReceiptKey }`: ant-only; authorized to any lead in
+       `leads::chain(&directory, &board.team)` (non-empty chain). Dispatches by recipient ownership and receipt channel
+       (never by whether `key.recipient` is still on `chain`):
+       - If `key.recipient == board.owner`: sweeps stale `OwnerTell` receipts/`pending_tells` for boards that human no
+         longer owns, matches any unresolved `OwnerTell` receipt on `blocker_ledger.<board.owner>` by
+         `(board, recipient, incident_id, episode_id)` (invariant to `chain.len()` changes), stamps `resolved_at =
+         Some(server_now)`, clears `line = None`, and removes any matching uncommitted `PendingOwnerTell`.
+       - For any other recipient (`key.recipient != board.owner`): resolves any unresolved `LeadDigest` receipt matching
+         exact `key` (`resolved_at = Some(server_now)`, even if that lead has since left `chain`), and drops any stale
+         `OwnerTell` receipts/`pending_tells` for `key.board` on `blocker_ledger.<key.recipient>`.
+       Prunes resolved receipts oldest-first past `MAX_RESOLVED_RECEIPTS = 256`.
+    8. `TaskOp::PrepareOwnerTell { key, tell_id, line, task }` / `TaskOp::CommitOwnerTell { key, tell_id }`: ant-only
+       single-route `OwnerTell` intent and receipt commit on `blocker_ledger.<board.owner>` (`key.tier == chain.len()`,
+       `!chain.is_empty()`, authorized to leads on `board`'s chain; see
+       [Owner-tier escalation and human-scoped read](#owner-tier-escalation-and-human-scoped-read-ants-h0p)).
   - **Fail-closed on ledger read errors.** If `ReadBlockerLedger` fails on startup or any pass, treat delivery state for
     affected boards as `Unknown { SourceReadFailed }` (emit zero digest wakes and zero `Tell`s; retry on the next pass).
 
@@ -706,7 +724,7 @@ replacement ID, state and membership). The ledger generation advances on every p
 generation and active ID, so a stale prepare cannot recreate a batch after settlement or withdrawal. The keeper
 generates the batch ID and remembers the prepare request for reply recovery. Read scopes receipts and visible items to
 the requested currently led boards. It includes the active batch's metadata even when none of its items appear in the
-view. Owner Tell operations and owner ledgers are future work.
+view. Owner-tier escalation and human-scoped reads build directly on this same single-key CAS ledger below.
 
 The keeper takes up to 256 boards per read, 20 distinct routes per batch, 256 visible ASCII bytes per incident or episode
 ID, and 1,024 UTF-8 bytes per single-line item. It redacts common credential patterns and rejects control characters.
@@ -726,9 +744,315 @@ at the server time of settlement. The accepted timestamp records intake time.
 
 Delivery integration must pass the real `Envelope.id` after normal delivery admission, use the keeper's prompt, and
 report terminal withdrawal or failure through Abandon. The daemon must recover both stored-reply and no-reply
-completion, retry settlement on failure, and wait for settlement before acknowledging JetStream. Until that integration,
-the RPC has no alert sender or inbox consumer. CLI, chat, MCP, admin orders, doctor and agent skills gain no new
-surface in this slice.
+completion, retry settlement on failure, and wait for settlement before acknowledging JetStream. At `origin/main`
+`62f5b5e3`, the inbox consumer (`#230`) has landed while the lead-digest alert sender integration in `leads/follow.rs`
+is still planned, so nothing on `main` writes `blocker_ledger.*` records yet.
+
+### Owner-tier escalation and human-scoped read (`ants-h0p`)
+
+Baseline `origin/main` at `62f5b5e3` (`#220`, `#230`). `ants chat`'s Home (`ants-ik7.2`) must list only blockers
+escalated to the human on boards they own and drop a resolved one, without mixing in lead-only blockers. This section
+specifies the keeper's owner-tier receipt lifecycle, the human-scoped read, the NATS permissions ruling, and the
+client/surface contract.
+
+#### Permissions ruling: zero new NATS permissions, zero `PERMISSIONS_VERSION` bump
+
+Audited against `crates/ants-proto/src/permissions/` at `62f5b5e3` (`PERMISSIONS_VERSION = 4`):
+
+| Role / credential | Existing rights at `62f5b5e3` | Change needed for `ants-h0p` |
+|---|---|---|
+| Human (`Permissions::for_user(human, Role::Human)`) | Already publishes `subject::taskadm_human(human)` (`ants.taskadm.<human>.person`, `permissions/human.rs:112`) and subscribes to `_INBOX.<human>.>` (`permissions/user.rs:176`, covering `subject::taskadm_reply(human)`). Holds **no** `DIRECT.GET` or write on `FORGE_CURSORS_BUCKET` (`permissions/human.rs:301-302` grants `STREAM.CREATE`/`STREAM.INFO` only). | **None.** Human owner-ledger reads travel over existing `subject::taskadm_human(human)` → `subject::taskadm_reply(human)`. |
+| Ant / lead daemon (`Permissions::for_user(ant, Role::Ant)`) | Already publishes `subject::taskadm(ant)` (`permissions/user.rs:66`) and `subject::inbox_from(ant)` (for `Tell`), and subscribes to `_INBOX.<ant>.>`. Cannot publish `ants.taskadm.*.person`; zero `FORGE_CURSORS_BUCKET` access. | **None.** `PrepareOwnerTell`, `CommitOwnerTell`, `ResolveBlockerReceipt`, and lead `ReadBlockerLedger` travel over existing `subject::taskadm(ant)`. |
+| Assistant (`Permissions::for_assistant(pa, human)`) | Issued for `pa`'s own `UserId`, so it never holds `subject::taskadm_human(human)`, and `permissions/assistant.rs:101-102` withholds `subject::taskadm_human(pa)` (its own human-style subject), leaving only `subject::taskadm(pa)`. | **None.** Assistants ask as ants only and cannot impersonate their human to read the human's owner ledger. |
+| Webhook (`Permissions::for_webhook`) | Only `ants.taskadm.<hook>.<board>.webhook`. | **None.** Refused for all blocker-ledger ops in `check_subject` and `check_op`. |
+| Web device (`Permissions::for_web(human)`) | Does not publish `subject::taskadm_human(human)` (`permissions/web.rs:235`). | **None in v1.** `ants-web` has no board/Home blocker view yet ([docs/spec/tasks.md](../spec/tasks.md#surfaces), `ants-rix`). If web parity later needs human owner-ledger reads, batch `subject::taskadm_human(human)` into a future `PERMISSIONS_VERSION` bump with Quang's sign-off. |
+| Task keeper (`Permissions::for_task_keeper()`) | Already subscribes to `ALL_TASKADM_REQUESTS`, `ALL_HUMAN_TASKADM_REQUESTS`, and `ALL_WEBHOOK_TASKADM_REQUESTS`, and publishes `ALL_TASKADM_REPLIES`, `DIRECT.GET.KV_ants_boards`, `DIRECT.GET.KV_ants_teams`, `DIRECT.GET.KV_ants_forge_cursors.>`, and `$KV.ants_forge_cursors.>` (`permissions/services.rs:255-292`). | **None.** |
+| Leaf uplink (`Permissions::for_leaf`) | Unions every listed member's `for_user` publish/subscribe rights (`permissions/leaf.rs:54-91`). | **None.** |
+
+**Ruling:** Zero new NATS permissions, zero human JWT size growth (preserving `max_control_line` headroom), zero
+`PERMISSIONS_VERSION` bump (`PERMISSIONS_VERSION` stays `4`), and no credential renewal cutover. All isolation between
+owners relies on NATS subject pinning (`ants.taskadm.<human>.person` is unique to `<human>`) plus keeper-side
+`TaskRequest::check_subject` and live `BOARDS_BUCKET` `board.owner == request.by` checks.
+
+#### Wire contract (`ants-proto`)
+
+Extend `crates/ants-proto/src/tasks/blocker.rs`, `crates/ants-proto/src/tasks/request.rs`, and
+`crates/ants-proto/src/envelope/notice.rs` (pre-1.0, no backward-compatibility shims; because the lead-digest alert
+sender is not yet wired on `main` at `62f5b5e3`, nothing writes `blocker_ledger.*` records in production yet, so
+renaming `BlockerReceipt::batch_id` to `delivery_id` is safe with zero stored-ledger migration risk):
+
+```rust
+/// How a blocker delivery receipt was delivered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockerDeliveryChannel {
+    #[default]
+    LeadDigest,
+    OwnerTell,
+}
+
+/// The receipt for a route delivered via a settled lead digest or committed owner escalation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockerReceipt {
+    pub key: BlockerReceiptKey,
+    pub first_alerted_at: DateTime<Utc>,
+    #[serde(default)]
+    pub channel: BlockerDeliveryChannel,
+    /// LeadDigest: immutable `batch_id` (`blocker-batch:<lead>:<uuid_v7>`).
+    /// OwnerTell: deterministic route-scoped Tell UUID string (`key.owner_tell_id()`).
+    pub delivery_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<DateTime<Utc>>,
+    /// Bounded, redacted one-line summary (`<= BlockerBatchItem::MAX_LINE_BYTES`) for unresolved `OwnerTell`
+    /// receipts; cleared to `None` when `resolved_at` is set (and always `None` on `LeadDigest` receipts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
+    /// Primary affected task on `key.board` for an `OwnerTell` receipt, when task-bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskId>,
+}
+
+/// Maximum in-flight uncommitted owner-escalation intents per owner ledger.
+pub const MAX_PENDING_OWNER_TELLS: usize = 64;
+
+/// An in-flight single-route owner escalation intent (`PrepareOwnerTell` -> publish -> `CommitOwnerTell`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingOwnerTell {
+    pub key: BlockerReceiptKey,
+    pub tell_id: Uuid,
+    pub prepared_at: DateTime<Utc>,
+    pub prepared_by: UserId,
+    pub line: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskId>,
+}
+
+/// Scoped owner-tier escalation state for one board owner across a lead's requested boards.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerBlockerLedger {
+    pub owner: UserId,
+    pub receipts: Vec<BlockerReceipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_tells: Vec<PendingOwnerTell>,
+}
+```
+
+- **Shared deterministic Tell ID (`BlockerReceiptKey::owner_tell_id`).** Add `BlockerReceiptKey::owner_tell_id(&self) -> Uuid`
+  in `ants-proto` (using `sha2::Sha256` over `["blocker", board.as_str(), recipient.as_str(), incident_id, episode_id]`
+  joined with `'\0'`, taking the first 16 bytes via `uuid::Builder::from_custom_bytes`, matching `leads::derived_id`).
+  Both the keeper and every lead compute the exact same `tell_id`, eliminating competing-lead drift and nil/random IDs.
+- **`BlockerLedger` extension.** Add `#[serde(default, skip_serializing_if = "Vec::is_empty")] pub pending_tells: Vec<PendingOwnerTell>`
+  to `BlockerLedger`.
+- **`TaskOp` additions (`crates/ants-proto/src/tasks/request.rs`):**
+  - `PrepareOwnerTell { key: BlockerReceiptKey, tell_id: Uuid, line: String, #[serde(default, skip_serializing_if = "Option::is_none")] task: Option<TaskId> }`
+  - `CommitOwnerTell { key: BlockerReceiptKey, tell_id: Uuid }`
+- **`TaskOutcome` additions (`crates/ants-proto/src/tasks/request.rs`):**
+  - `BlockerLedger { ledger: Box<BlockerLedger>, #[serde(default, skip_serializing_if = "Vec::is_empty")] owner_ledgers: Vec<OwnerBlockerLedger> }`
+  - `OwnerTellPrepared { tell: Box<PendingOwnerTell> }`
+  - `OwnerTellAlreadyCommitted { receipt: Box<BlockerReceipt> }`
+- **Subject and requester gating (`TaskRequest::check_subject` / `TaskRequest::check_op`):**
+  - Add `TaskOp::allows_human(&self) -> bool`, returning `true` for `Create`, `Change`, and `ReadBlockerLedger`, and
+    `false` for all blocker-ledger write ops (`PrepareBlockerBatch`, `MarkBatchDispatched`, `TakeBlockerBatch`,
+    `SettleBlockerBatch`, `AbandonBlockerBatch`, `PrepareOwnerTell`, `CommitOwnerTell`, `ResolveBlockerReceipt`).
+  - `check_subject` accepts `ReadBlockerLedger` with `human: true, webhook: false` **only** on
+    `subject::taskadm_human(&self.by)` (`ants.taskadm.<by>.person`), and with `human: false, webhook: false` **only** on
+    `subject::taskadm(&self.by)` (`ants.taskadm.<by>`). Every blocker-ledger op continues to reject `webhook: true`,
+    `fence.is_some()`, and `last.is_some()`.
+  - `check_op` refuses human callers on blocker-ledger write ops with `TaskRefusal::Invalid`.
+- **Notice kind (`crates/ants-proto/src/envelope/notice.rs`):**
+  - Add `NoticeKind::TaskBlocker` (`"task_blocker"`, `is_task() == true`, `needs_action() == true`) so non-stall blocker
+    escalations do not overload `NoticeKind::TaskStalled`.
+
+#### Keeper semantics, authorization, and edge cases (`crates/ants-daemon/src/tasks/keeper/blocker_ledger.rs`)
+
+All owner-tier state lives in `FORGE_CURSORS_BUCKET` under `blocker_ledger.<board.owner>` using the same `StoredLedger`
+record and single-key CAS loop (`MAX_LEDGER_BYTES = 256 KiB`, `MAX_RESOLVED_RECEIPTS = 256`).
+
+1. **Human-scoped `ReadBlockerLedger { boards }` (`request.human == true`):**
+   - Requires `1 <= boards.len() <= MAX_READ_BOARDS` (`256`).
+   - Reads live `BOARDS_BUCKET` for each distinct requested board prefix. If **any** requested board does not exist or
+     has `board.owner != request.by`, refuse the request with `TaskRefusal::NotAllowed` (never leaks whether another
+     owner's board exists or has blockers).
+   - Reads **only** `blocker_ledger.<request.by>` (if absent, returns an empty `BlockerLedger`). Never reads any other
+     human's or ant's ledger key.
+   - Filters `ledger.receipts` to `receipt.channel == BlockerDeliveryChannel::OwnerTell && receipt.key.recipient == request.by && requested.contains(&receipt.key.board)`.
+   - Sets `ledger.active_batch = None`, clears `ledger.pending_tells`, and returns `TaskOutcome::BlockerLedger { ledger, owner_ledgers: Vec::new() }`.
+   - **Board ownership transfer (`alice -> bob`):**
+     - `alice`'s read for `b` returns `TaskRefusal::NotAllowed`, and `alice`'s read for her remaining boards omits `b`'s
+       old receipts.
+     - **`bob` is told once:** on the next pass, leads read live `BOARDS_BUCKET`, see `board.owner == bob`, check
+       `blocker_ledger.bob` in `owner_ledgers`, find no `OwnerTell` receipt for `(b, bob, incident_id, episode_id)`,
+       and deliver and commit one `OwnerTell` to `bob` (under `bob`'s distinct `key.owner_tell_id()`) while the blocker
+       remains unresolved past the top lead.
+     - **Cleanup of `alice`'s stale transferred entries:** so `alice`'s old unresolved `OwnerTell` receipts and
+       `pending_tells` for `b` never linger permanently against her `256 KiB` limit, every write CAS on an owner ledger
+       (`PrepareOwnerTell`, `CommitOwnerTell`, or `ResolveBlockerReceipt` on an owner ledger) checks live
+       `BOARDS_BUCKET` for each distinct `key.board` present in `OwnerTell` receipts and `pending_tells` and **drops
+       every `OwnerTell` receipt (resolved or unresolved) and `PendingOwnerTell` whose board no longer exists or has
+       `board.owner != owner`** before enforcing `MAX_PENDING_OWNER_TELLS` and `reserve_owner_tell_space`. In addition,
+       a late `ResolveBlockerReceipt` naming a former owner (`key.recipient == alice`, `board.owner != alice`) drops
+       stale `OwnerTell` receipts and `pending_tells` for `key.board` on `blocker_ledger.alice` without falling into
+       the `LeadDigest` branch (see item 5 below).
+   - **Board losing its lead after escalation:** `alice` still owns `b`, so `alice` still reads her existing owner
+     receipts for `b`; no new owner receipts can be created while `chain.is_empty()`.
+   - **Team hierarchy drift while unresolved:** filtering does not require `receipt.key.tier == current_chain.len()`, so
+     adding or removing an ancestor team never hides an already-escalated blocker from its owner.
+
+2. **Lead-scoped `ReadBlockerLedger { boards }` (`request.human == false`):**
+   - Existing authorization: every requested board must exist and have `request.by` on `leads::chain(&directory, &board.team)`,
+     else `TaskRefusal::NotAllowed`.
+   - Reads `blocker_ledger.<request.by>` (same lead view as before) **plus**, for each distinct `board.owner` across
+     `boards` (in sorted `UserId` order), reads `blocker_ledger.<owner>` and constructs an `OwnerBlockerLedger`
+     containing **only** `OwnerTell` receipts and `pending_tells` whose `key.board` is in `boards` and owned by `owner`.
+     A lead of board `sq` never sees `quang`'s owner receipts for another board `ants` owned by `quang`.
+
+3. **`PrepareOwnerTell { key, tell_id, line, task }` (ant-only, target `blocker_ledger.<key.recipient>`):**
+   - **Validation:** `valid_key(&key)`, `tell_id == key.owner_tell_id()`, `line` non-blank and `<= MAX_LINE_BYTES`
+     (`1024`) with no control or Unicode bidi/line-separator characters (`\u{2028}..=\u{202e}` | `\u{2066}..=\u{2069}`),
+     scrubbed with `Redactor::default()` and re-checked `<= MAX_LINE_BYTES`; if `task` is `Some(id)`, require
+     `id.board() == key.board`.
+   - **Authorization:** live `board = stores.board(&key.board)` exists, `chain = leads::chain(&directory, &board.team)`
+     is **non-empty** (enforcing the leadless-board rule) and contains `&request.by`, `key.recipient == board.owner`, and
+     `key.tier == chain.len()`. Otherwise `TaskRefusal::NotAllowed`.
+   - **Deduplication (chain-drift safe):**
+     - If `ledger.receipts` already holds an `OwnerTell` receipt with the same `(board, recipient, incident_id, episode_id)`
+       (unresolved or resolved), return `TaskOutcome::OwnerTellAlreadyCommitted { receipt }` (`changed = false`) — zero
+       duplicate `Tell`s.
+     - If `ledger.pending_tells` already holds an entry with the same `(board, recipient, incident_id, episode_id)`
+       (e.g., competing lead in the same chain or retry after a crash before `CommitOwnerTell`), return
+       `TaskOutcome::OwnerTellPrepared { tell: existing }` (`changed = false`).
+   - **Bounds, stale-owner cleanup, and space reservation:** sweep transferred-out boards (dropping any `OwnerTell`
+     receipts and `pending_tells` on `blocker_ledger.<owner>` whose board no longer exists or has `board.owner != owner`),
+     drop any stale `pending_tells` older than `RETENTION` (`30d`), check `ledger.pending_tells.len() <
+     MAX_PENDING_OWNER_TELLS` (`64`), append the new `PendingOwnerTell`, and run `reserve_owner_tell_space` (verifying
+     that committing every pending tell into a `BlockerReceipt` plus future `resolved_at` timestamps fits within
+     `MAX_LEDGER_BYTES = 256 KiB`, evicting oldest resolved receipts first if needed; refusing with
+     `TaskRefusal::Invalid` if still over limit). Commit via CAS and return `TaskOutcome::OwnerTellPrepared { tell }`.
+
+4. **`CommitOwnerTell { key, tell_id }` (ant-only, target `blocker_ledger.<key.recipient>`):**
+   - **Validation & authorization:** `valid_key(&key)`, `tell_id == key.owner_tell_id()`, board exists, `chain` is
+     non-empty and contains `&request.by`, and `key.recipient == board.owner`. Does not reject if `chain.len()` shifted
+     after `PrepareOwnerTell` already froze the pending intent.
+   - **Transitions:**
+     - Sweep transferred-out boards on `blocker_ledger.<owner>` (dropping `OwnerTell` receipts/`pending_tells` for
+       boards where `current_board.owner != owner`).
+     - If `ledger.receipts` already contains an `OwnerTell` receipt for `(board, recipient, incident_id, episode_id)`
+       with `delivery_id == tell_id.to_string()`, return `TaskOutcome::LedgerUpdated` (`changed = false` unless cleanup
+       modified the ledger) — idempotent for lost RPC replies and competing leads.
+     - If a matching `PendingOwnerTell` exists for `(board, recipient, incident_id, episode_id)` with `tell_id`, remove
+       it and insert `BlockerReceipt { key: pending.key, first_alerted_at: server_now, channel: OwnerTell, delivery_id:
+       tell_id.to_string(), resolved_at: None, line: Some(pending.line), task: pending.task }` in one atomic CAS; return
+       `TaskOutcome::LedgerUpdated`.
+     - Otherwise (never prepared, or already cleared by `ResolveBlockerReceipt` before commit), return
+       `TaskOutcome::LedgerChanged` (`changed = false` unless cleanup modified the ledger).
+
+5. **`ResolveBlockerReceipt { key }` (ant-only, target `blocker_ledger.<key.recipient>`):**
+   - Authorized to any lead in non-empty `leads::chain(&directory, &board.team)`. Chooses behavior by ownership and
+     receipt channel (never by whether `key.recipient` is still on `chain`):
+   - **Current owner ledger (`key.recipient == board.owner`):**
+     - Sweeps transferred-out boards on `blocker_ledger.<board.owner>` (dropping any `OwnerTell` receipts and
+       `pending_tells` whose board no longer exists or has `current_board.owner != board.owner`).
+     - Finds any unresolved `OwnerTell` receipt matching `(board, recipient, incident_id, episode_id)` (robust to
+       `chain.len()` changes), sets `resolved_at = Some(server_now)`, and clears `line = None` (keeping `key`,
+       `first_alerted_at`, `channel`, `delivery_id`, `resolved_at`, and `task` compact for the 256-receipt cap).
+     - Removes any matching uncommitted `PendingOwnerTell` for `(board, recipient, incident_id, episode_id)` so a cleared
+       blocker never commits late.
+     - Prunes resolved receipts oldest-first past `MAX_RESOLVED_RECEIPTS = 256`.
+   - **Any other recipient (`key.recipient != board.owner`, whether still on `chain`, rotated off `chain`, or a former owner):**
+     - Resolves any unresolved `LeadDigest` receipt (`receipt.channel == BlockerDeliveryChannel::LeadDigest`) matching
+       exact `key` (`resolved_at = Some(server_now)`) and prunes resolved receipts oldest-first past `256` — preserving
+       exact-key resolution for a lead that rotated off the chain after receiving a digest.
+     - Drops any stale `OwnerTell` receipts and `pending_tells` for `key.board` on `blocker_ledger.<key.recipient>`
+       (since `key.recipient != board.owner`, they no longer own `key.board`), without touching `LeadDigest` receipts.
+   - Idempotent (`LedgerUpdated`, `changed = false`) if already resolved or absent and no cleanup was needed.
+
+#### Lead escalation and `ants chat` Home consumption (`leads/follow.rs`, `ants-ik7.2`)
+
+- **Lead escalation (`crates/ants-daemon/src/tasks/leads/`):**
+  - On each fresh, complete pass where `escalate_after.is_some()` and `!chain.is_empty()`, after checking `owner_ledgers`
+    from `ReadBlockerLedger`:
+    - If a blocker reaches `tier == chain.len()` (unacted past the top lead, obeying the `TELL_WITHIN` / cold-boot
+      lead-first rule in [Unified delivery protocol](#unified-delivery-protocol-deduplication-replacement-overflow-resolution-and-reopen))
+      and has no committed `OwnerTell` receipt for `(board, owner, incident_id, episode_id)`:
+      1. Call `PrepareOwnerTell { key, tell_id: key.owner_tell_id(), line, task }` (`line` redacted, untrusted task
+         titles omitted, naming task/cause/next action).
+      2. If `OwnerTellAlreadyCommitted { .. }`, stop (`0` duplicates).
+      3. If `OwnerTellPrepared { tell }`, publish the `Tell` envelope (`id: tell.tell_id`, `Nats-Msg-Id: tell.tell_id`,
+         `NoticeKind::TaskBlocker`, thread `task_thread(task)` or `board_thread(board)`) to `board.owner`'s inbox.
+      4. Call `CommitOwnerTell { key: tell.key, tell_id: tell.tell_id }`.
+    - When a blocker clears on fresh affirmative evidence, resolve both any unresolved lead receipt on
+      `blocker_ledger.<me>` and any unresolved owner receipt (or stale `PendingOwnerTell`) for that route seen in
+      `owner_ledgers` via `ResolveBlockerReceipt`.
+- **`ants chat` Home (`ants-ik7.2`):**
+  - Cached with `Read::Boards`: after reading `BOARDS_BUCKET`, collect `owned = boards.iter().filter(|b| b.owner == me)`.
+    When `owned` is non-empty, send one `TaskOp::ReadBlockerLedger { boards: owned }` using the human's credentials
+    (`Requester::Human(me)`, zero RPCs when `owned` is empty). If the keeper is unreachable, fail closed (do not promote
+    lead-only blockers to Home).
+  - Keep only receipts where `receipt.channel == OwnerTell && receipt.resolved_at.is_none()`.
+  - Correlate each unresolved owner receipt with live `Boards.blockers` (`ants_client::blockers::active`) by
+    `(receipt.key.board, receipt.key.incident_id)` (matching `BlockerReceiptKey::for_wait_cycle` for long wait cycles)
+    to render live task, owner, cause, elapsed duration, and next safe action; fall back to `receipt.line`, `receipt.task`,
+    and `receipt.first_alerted_at` when a blocker kind is not locally derived (e.g., `OverdueWake` before local telemetry
+    or v2 forge blockers).
+  - **Exact Home notice filter rule:** because the `Tell` envelope is published between `PrepareOwnerTell` and
+    `CommitOwnerTell`, an unread `NoticeKind::TaskBlocker` envelope can exist in the human's inbox without a committed
+    receipt (still pending, or cleared by `ResolveBlockerReceipt` before commit so `CommitOwnerTell` returned
+    `LedgerChanged`). Therefore, a `NoticeKind::TaskBlocker` inbox notice shows on Home **only** while the owner's
+    `ReadBlockerLedger` holds an unresolved `OwnerTell` receipt (`channel == OwnerTell && resolved_at.is_none()`) with
+    `delivery_id == envelope.id.to_string()` on a board the human currently owns. A `NoticeKind::TaskBlocker` notice
+    whose receipt is still pending, was cleared before commit, or carries `resolved_at.is_some()` **stays hidden on
+    Home**, and Home renders at most one row per unresolved `OwnerTell` receipt (never duplicating an active ledger item
+    with a separate unread inbox notice).
+
+#### Surface summary for `ants-h0p`
+
+| Surface | Impact in `ants-h0p` |
+|---|---|
+| CLI (`ants board` / `ants task`) | No new CLI subcommand in `ants-h0p`; `ants-proto` wire types and keeper RPCs are ready for CLI/chat callers. |
+| `ants chat` | Consumed by the Home half of `ants-ik7.2` (blocked on `ants-h0p`) via human `ReadBlockerLedger`, cached with `Read::Boards`. |
+| Web client | None (`Permissions::for_web` unchanged; no web board/Home blocker view yet per `ants-rix`). |
+| MCP tools | None (zero new MCP tools; leads use daemon loops, humans use `ants chat`/CLI). |
+| Admin orders | None. |
+| `ants doctor` | None (existing `task changes` human probe already exercises `subject::taskadm_human`). |
+| Docs | Update [docs/architecture/tasks.md](../architecture/tasks.md#blocker-digest-ledger), [docs/transport.md](../transport.md#client-connections), and [docs/tasks.md](../tasks.md#clocks-stalls-and-the-leads-digest). |
+| `contrib/skills/` | None in `ants-h0p` (lead digest skill updates stay with `ants-w62`). |
+
+#### Required verification fixtures (`ants-h0p`)
+
+1. **Escalation past top lead → owner-tier receipt:** Isolated fixture with a led board (`chain.len() >= 1`),
+   `escalate_after`, and a blocker unacted past the top lead → `PrepareOwnerTell` → `NoticeKind::TaskBlocker` published
+   with deterministic `tell_id` → `CommitOwnerTell` writes `BlockerReceipt { channel: OwnerTell, key.tier == chain.len(),
+   resolved_at: None }` on `blocker_ledger.<board.owner>`. Competing chain leads and retries emit `0` duplicate notices
+   and `1` receipt; a leadless board (`chain.is_empty()`) is refused with `NotAllowed`.
+2. **Credentialed human-scoped read & isolation (`crates/ants/src/auth/tests/tasks.rs`):** Under real NATS credentials
+   (`PERMISSIONS_VERSION = 4`, unchanged):
+   - Board owner `alice` reads `blocker_ledger.alice` via `subject::taskadm_human(alice)` (`TaskOp::ReadBlockerLedger`)
+     and sees only her owned boards' `OwnerTell` receipts (never lead-only receipts, never `pending_tells`).
+   - Non-owner human `bob` asking for `alice`'s board is refused with `TaskRefusal::NotAllowed` and cannot read
+     `blocker_ledger.alice`.
+   - Human `alice` cannot read/write `FORGE_CURSORS_BUCKET` directly and is refused on all blocker-ledger write ops
+     (`PrepareOwnerTell`, `CommitOwnerTell`, `ResolveBlockerReceipt`, `PrepareBlockerBatch`, etc.).
+   - Ant `dev-a` and assistant `pa` of `alice` cannot publish on `subject::taskadm_human(alice)` or forge `human: true`
+     on `subject::taskadm(dev-a)`.
+   - After board ownership transfers from `alice` to `bob`, `alice`'s read for that board returns `NotAllowed`; leads
+     tell `bob` once (distinct `tell_id`, committed on `blocker_ledger.bob`, readable by `bob`); and either a subsequent
+     write CAS on `blocker_ledger.alice` or a late `ResolveBlockerReceipt` naming `alice` for that board drops `alice`'s
+     stale `OwnerTell` receipts and `pending_tells` for the transferred board so they do not consume her `256 KiB` cap.
+3. **Resolution, cleared-before-commit race, and reopen:**
+   - Lead calls `ResolveBlockerReceipt` (including after `chain.len()` changed) → owner receipt carries
+     `resolved_at: Some(server_now)` and `line: None`, any stale `PendingOwnerTell` is cleared, and `alice`'s subsequent
+     `ReadBlockerLedger` returns that receipt with `resolved_at.is_some()`. A subsequent reopen with a new `episode_id`
+     escalates once with a new unresolved receipt.
+   - *Cleared-before-commit race:* `PrepareOwnerTell` → publish `NoticeKind::TaskBlocker` (`envelope.id = tell_id`) →
+     `ResolveBlockerReceipt` clears `PendingOwnerTell` before commit → `CommitOwnerTell` returns `LedgerChanged` (no
+     receipt written) → owner's `ReadBlockerLedger` returns no matching unresolved receipt with `delivery_id == tell_id`
+     → Home hides the `NoticeKind::TaskBlocker` notice (`0` Home items).
+   - *Lead rotated off chain:* lead A receives a `LeadDigest` receipt on `board`, A leaves `board`'s lead chain, another
+     lead still on `board`'s chain calls `ResolveBlockerReceipt` with A's key → A's `LeadDigest` receipt gets
+     `resolved_at: Some(server_now)`.
+4. **Bounds & space reservation:** `MAX_PENDING_OWNER_TELLS`, `MAX_LINE_BYTES`, `Redactor` scrubbing, control/bidi
+   rejection, `task.board() == key.board`, `tell_id == key.owner_tell_id()`, and `MAX_LEDGER_BYTES` resolved-receipt
+   eviction under `PrepareOwnerTell`.
 
 ### Unified delivery protocol: deduplication, replacement, overflow, resolution, and reopen
 
@@ -857,7 +1181,7 @@ surface in this slice.
    - If `ledger.receipts` already contains the route → never re-send (`0` duplicates across restarts, Day 40 outages,
      and competing chain leads).
    - Otherwise, in normal live operation (`server_now - owner_at <= TELL_WITHIN = 23h`, where `owner_at = event_at +
-     escalate_after * chain.len()`), call `PrepareOwnerTell { key, tell_id }`, publish the `Tell` with
+     escalate_after * chain.len()`), call `PrepareOwnerTell { key, tell_id, line, task }`, publish the `Tell` with
      `Envelope.id = tell_id` (`ANTS` `DUPLICATE_WINDOW = 24h` deduplicates competing leads and retries), and call
      `CommitOwnerTell { key, tell_id }` (persisting the permanent receipt with `first_alerted_at = server_now`). If the
      entire lead chain was offline past `TELL_WITHIN` with neither lead nor owner receipts yet, alert the returning lead
@@ -915,7 +1239,9 @@ Every surface consumes the same `ants-proto` types and `ants-client` pure deriva
   - Under **Work** (board view): show active board blockers (wait cycles, unserved workers, overdue wakes) derived via
     shared `ants-client` helpers.
   - Under **Home**: show escalated unresolved blockers on owned boards alongside stalled tasks and empty boards (routine
-    attempt progress stays off Home per [docs/spec/tasks.md](../spec/tasks.md#tasks-for-a-person)).
+    attempt progress stays off Home per [docs/spec/tasks.md](../spec/tasks.md#tasks-for-a-person)), backed by the board
+    owner's human-scoped `ReadBlockerLedger` read ([Owner-tier escalation and human-scoped read](#owner-tier-escalation-and-human-scoped-read-ants-h0p))
+    so lead-only blockers stay off Home and resolved blockers drop once `resolved_at` is recorded.
   - `/board` and `/task` inherit CLI output directly.
 - **Web client.**
   - Pure, I/O-free blocker derivation (`ants_client::blockers`) compiles for `wasm32-unknown-unknown` with zero runtime
@@ -1100,6 +1426,10 @@ All verification runs against isolated test fixtures (no live colony or producti
      here, and `NoticeKind::TaskBlocker` (`"task_blocker"`, `is_task() == true`, `needs_action() == true`) is confirmed
      for owner-level escalation of non-stall blockers so `NoticeKind::TaskStalled` keeps its exact `TaskState::Stalled`
      meaning.
+   - `ants-h0p` spec check confirmed by `riju` against `docs/spec/tasks.md` at `62f5b5e3`: owner-tier escalation,
+     non-empty lead chain requirement, human-only owner read (ending on ownership transfer, no assistant impersonation),
+     dropping resolved receipts on Home, and zero new permissions all align with no spec changes needed; `ants-w62`
+     planned marks remain until code lands.
 2. **Scope tracking with `ganondorf` (`ants-w62` / `ants-ik7`).** `ants-w62`'s acceptance names all five cases while v1
    alerts on Cases 1–3 and keeps Cases 4–5 `NotApplicable` (no forge) or `Unknown(UnsupportedContract)` (with forge).
    Before `ants-w62` closes, `ganondorf` should either split Cases 4–5 into a follow-up task blocked by
