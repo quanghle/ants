@@ -427,7 +427,7 @@ impl Dreaming for Daemon {
                 commits.push(Commit { repo: repo.clone(), commit, thread: None });
             }
             for thread in threads {
-                let branch = format!("refs/heads/{}", crate::worktrees::branch_name(&self.ant, thread));
+                let branch = format!("refs/heads/{}", ants_proto::worker_branch(&self.ant, thread));
                 if let Some(commit) = at(&branch).await {
                     commits.push(Commit { repo: repo.clone(), commit, thread: Some(thread.clone()) });
                 }

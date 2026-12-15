@@ -311,6 +311,17 @@ impl TipId {
     }
 }
 
+/// Short Git branch name for an ant's thread worktree.
+pub fn worker_branch(ant: &UserId, thread: &ThreadId) -> String {
+    format!("ants/{ant}/{thread}")
+}
+
+/// Parse a short `ants/<ant>/<thread>` branch name as produced by [`worker_branch`].
+pub fn parse_worker_branch(branch: &str) -> Option<(UserId, ThreadId)> {
+    let (ant, thread) = branch.strip_prefix("ants/")?.split_once('/')?;
+    Some((ant.parse().ok()?, thread.parse().ok()?))
+}
+
 impl ThreadId {
     /// A new, time-ordered thread id.
     pub fn generate() -> Self {
@@ -373,6 +384,32 @@ const ACTIVITY_PREFIX: &str = "acts-";
 mod tests {
     use super::*;
     use crate::p;
+
+    #[test]
+    fn worker_branch_round_trip() {
+        let ant = "dev-a".parse().unwrap();
+        let thread = ThreadId::generate();
+        let branch = worker_branch(&ant, &thread);
+        assert_eq!(branch, format!("ants/dev-a/{thread}"));
+        assert_eq!(parse_worker_branch(&branch), Some((ant, thread)));
+    }
+
+    #[test]
+    fn worker_branch_requires_two_valid_ids_and_exact_prefix() {
+        for name in [
+            "main",
+            "refs/heads/ants/a/t",
+            "ant/a/t",
+            "ants/a",
+            "ants//t",
+            "ants/a/",
+            "ants/A/t",
+            "ants/a/b.c",
+            "ants/a/t/more",
+        ] {
+            assert_eq!(parse_worker_branch(name), None, "{name}");
+        }
+    }
 
     #[test]
     fn ids_reject_subject_metacharacters() {

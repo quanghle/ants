@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use ants_proto::{ThreadId, UserId};
+use ants_proto::ThreadId;
 use anyhow::{Context as _, Result, bail};
 
 use super::{Base, FETCH_TIMEOUT, Worktrees};
@@ -234,9 +234,4 @@ impl Worktrees {
 /// `ref_name` without its `refs/remotes/` or `refs/heads/` prefix, as git shows it.
 pub(super) fn shorten(ref_name: &str) -> &str {
     ref_name.strip_prefix("refs/remotes/").or_else(|| ref_name.strip_prefix("refs/heads/")).unwrap_or(ref_name)
-}
-
-/// The branch of `ant`'s worktree of `thread`.
-pub(crate) fn branch_name(ant: &UserId, thread: &ThreadId) -> String {
-    format!("ants/{ant}/{thread}")
 }

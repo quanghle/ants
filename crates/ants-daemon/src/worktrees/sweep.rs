@@ -42,7 +42,7 @@ pub use self::link::{Answers, Link as ThreadsLink, SessionState, Threads, channe
 use super::disk;
 use super::state::{DiskFloor, Kind, Worktree};
 use super::verify::{Evidence, PrChecks};
-use super::{Fetched, Outcome, Verdict, Worktrees, branch_name};
+use super::{Fetched, Outcome, Verdict, Worktrees};
 use crate::sync::MutexExt as _;
 
 /// How long after start the first sweep waits, so the ants of a daemon register, connect and settle the attempts they
@@ -548,7 +548,7 @@ impl<'a> Sweep<'a> {
                 file.disk_floor = floor.clone();
                 for row in &rows {
                     let entry: &mut Worktree = file.worktrees.entry(row.thread.clone()).or_default();
-                    entry.branch = Some(branch_name(&ant.ant, &row.thread));
+                    entry.branch = Some(ants_proto::worker_branch(&ant.ant, &row.thread));
                     entry.last_active_at.get_or_insert(row.last_active);
                     (entry.size_bytes, entry.size_at) = (Some(row.size), row.size_at);
                     entry.task = row.task.as_ref().map(|task| task.id.clone()).or(entry.task.take());

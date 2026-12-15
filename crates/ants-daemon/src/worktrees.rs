@@ -60,7 +60,6 @@ pub mod sweep;
 mod verify;
 
 pub use self::branches::Branch;
-pub(crate) use self::branches::branch_name;
 pub use self::policy::{per_thread, shares_git_workdir};
 pub use self::recreate::{Checkout, Recreated};
 pub(crate) use self::verify::PrChecks;
@@ -385,7 +384,7 @@ impl Worktrees {
     }
 
     fn branch(&self, thread: &ThreadId) -> String {
-        branch_name(&self.ant, thread)
+        ants_proto::worker_branch(&self.ant, thread)
     }
 
     /// Create the thread's worktree at `path`, on its branch, made when missing. Tried again once failed, alone, after

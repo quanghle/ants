@@ -286,7 +286,7 @@ impl ForgeEvent {
         }
         if let Some(thread) = &self.thread
             && let Some((branch, author)) = self.pull_author()
-            && branch != format!("ants/{}/{thread}", author.member())
+            && branch != crate::worker_branch(author.member(), thread)
         {
             return misfit("the thread does not match the pull branch");
         }

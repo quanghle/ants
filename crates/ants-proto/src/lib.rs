@@ -105,7 +105,10 @@ pub use identity::{
     AntIdentity, Arrived, Avatar, Cell, ClonedFrom, FACE_WIDTH, Frame, Grid, HEAD_COLUMNS, HEAD_ROWS, HUE_NAMES, Heard,
     MAX_ARRIVALS, Mood, Motion, MovedMark, Moving, Palette, Pixel, Rgb, SeedSource, Side, Stage, Theme, hue_named,
 };
-pub use ids::{BuiltinAnt, ChannelId, JsDomain, Machine, Reaction, Role, RunId, ThreadId, TipId, TrailName, UserId};
+pub use ids::{
+    BuiltinAnt, ChannelId, JsDomain, Machine, Reaction, Role, RunId, ThreadId, TipId, TrailName, UserId,
+    parse_worker_branch, worker_branch,
+};
 pub use inbox::{ChannelNotify, ChannelReadMarkers, HeldNotices, NotifyPrefs, ReadMarker};
 pub(crate) use keys::STORAGE_WARNING_PREFIX;
 pub use keys::{

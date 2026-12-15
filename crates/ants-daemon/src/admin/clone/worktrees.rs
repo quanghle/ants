@@ -68,7 +68,7 @@ impl Tree {
             Err(_) => self.common.clone(),
         };
         let to = new_home.join("worktrees").join(self.thread.as_str());
-        let branch = format!("ants/{new}/{}", self.thread);
+        let branch = ants_proto::worker_branch(new, &self.thread);
         let path = to.to_str().context("the worktree path is not UTF-8")?;
         git(&done.git_env, &repo, &["worktree", "add", "--quiet", "--no-track", "-b", &branch, path, &self.head])
             .await?;
