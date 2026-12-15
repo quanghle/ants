@@ -131,13 +131,13 @@ ants-e6n5e).
   creating no consumer, from permissions version 5 (web-c8k; quang, 2026-12-15, ants-iun). It also reads its own human's thread states, read-only, so that it counts what waits on the human as home
   does: the human's reminders, snoozes, pinned and archived threads, the snoozes, pins and archives its assistant keeps
   for it included, and which threads are done; never another human's, and never a write (quang, 2026-12-09,
-  hub-p95.7; planned, ants-vlz). It takes the assistant's only from an ant both the human's standing grant designates
+  hub-p95.7, ants-vlz). It takes the assistant's only from an ant both the human's standing grant designates
   and a current record verifies, issued as that human's assistant with a key not revoked; neither alone is enough
   ([colony.md](colony.md#personal-assistants); quang, 2026-11-15, ants-y6zhm). It makes that check itself, as every
   reader of signed claims does ([colony.md](colony.md#revocation)), from the two reads every ant already has: an ant's
   record as an assistant and whether a key is revoked, each read by name; never a listing of them, a human device's
   keys, or a write. With no verified assistant it leaves the assistant's marks out and its count stands; while it cannot
-  verify, it shows the count as unavailable, never one that may differ from home's (planned, ants-vlz). A milestone's
+  verify, it shows the count as unavailable, never one that may differ from home's (ants-vlz). A milestone's
   status view, read-only, agrees with `ants chat`'s, counting tasks the device cannot read without their detail
   (planned; quang, 2026-12-14, ants-nu3; [tasks.md](tasks.md#milestones)).
 - **Its own repo.** The page is built in the repo ants-web (quang, 2026-11-23, ants-a7pr0: "we should separate web app
@@ -155,7 +155,7 @@ ants-e6n5e).
   queue and sources beside the boards, threads and ants, read from anthub directly, and says so when anthub is out of
   reach (planned; quang, 2026-12-09, hub-p95.7). Its progress view puts on one page what waits on the human, the merge
   queue, the runners, main's red checks and spend by task (quang, 2026-12-09, hub-p95.7; what waits on the human
-  planned, ants-vlz).
+  planned, web-c2n).
 
 ## MCP tools of an ant
 

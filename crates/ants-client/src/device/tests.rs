@@ -162,6 +162,9 @@ fn what_current_credentials_let_a_page_do_is_what_their_rights_allow() {
         publish: web.publish.iter().filter(|s| !dropped.iter().any(|d| s.contains(d))).cloned().collect(),
         subscribe: web.subscribe.clone(),
     };
+    let old = read(tagged(rights(&without(&["KV_ants_threads"])), PermissionsVersion(3)));
+    assert!(!old.home_read && old.teams_read);
+    assert!(!read(tagged(rights(&Permissions::for_web(&p("bob"))), PERMISSIONS_VERSION)).home_read);
     let reads_only = read(tagged(rights(&without(&["$KV.ants_teams"])), PERMISSIONS_VERSION));
     assert_eq!((reads_only.teams_read, reads_only.teams_write), (true, false));
     let no_teams = read(tagged(rights(&without(&["ants_teams"])), PERMISSIONS_VERSION));
@@ -227,7 +230,7 @@ fn forge_read_requires_the_broad_forge_grant() {
         ("ants.forge.*.>", false),
     ] {
         let rights = Permissions { subscribe: vec![grant.to_owned()], publish: Vec::new() };
-        assert_eq!(Capabilities::of(&rights, None, None).forge_read, expected, "{grant}");
+        assert_eq!(Capabilities::of(&p("alice"), &rights, None, None).forge_read, expected, "{grant}");
     }
 }
 

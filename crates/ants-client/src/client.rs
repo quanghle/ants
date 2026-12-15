@@ -11,12 +11,13 @@
 //! Unlike the CLI behind a leaf node, a client here speaks to the server holding the stream: a send the stream does
 //! not ack fails, with no outbox to keep it.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
 use ants_proto::forge::{ForgeEvent, ForgeSubject};
 use ants_proto::{
-    ACCOUNT_HOLDER_KEY, AccountHolder, AssistantGrant, ColonyEntry, DeviceId, Envelope, Following, JsDomain,
+    ACCOUNT_HOLDER_KEY, AccountHolder, AssistantGrant, ColonyEntry, DeviceId, Envelope, Following, Grants, JsDomain,
     MACHINES_BUCKET, MemoriesOutcome, MemoriesRequest, Presence, ReadMarker, StatusEvent, ThreadId, UserId, Uuid,
     subject,
 };
@@ -149,11 +150,12 @@ pub struct Sent {
 pub struct Client {
     transport: Rc<dyn Transport>,
     session: Rc<Session>,
+    home_grants: Rc<RefCell<Grants>>,
 }
 
 impl Client {
     pub fn new(transport: Rc<dyn Transport>, session: Session) -> Self {
-        Self { transport, session: Rc::new(session) }
+        Self { transport, session: Rc::new(session), home_grants: Rc::default() }
     }
 
     pub fn session(&self) -> &Session {
@@ -582,6 +584,7 @@ impl ForgePullFeed {
     }
 }
 
+mod home;
 pub mod tasks;
 pub mod teams;
 pub mod threads;
