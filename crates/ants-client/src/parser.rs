@@ -103,6 +103,7 @@ impl Parser {
         let (question, answer) = self.question_and_answer(&e, forged || sealed == Some(sealed::State::Forged), &acting);
         let provider = e.wake_provider().filter(|_| !forged).map(str::to_owned);
         let watcher = e.wake_watcher().filter(|_| !forged).cloned().map(Box::new);
+        let notice = crate::inbox::message_notice(&e).filter(|_| !forged);
         let (kind, note, text) = if let Some(d) = &e.approval {
             let text = format!("{} on {}/{}", spelling(d.verdict), d.ant, d.request_id);
             (Kind::Decision, None, text)
@@ -117,7 +118,6 @@ impl Parser {
         } else {
             (Kind::Message, None, e.text)
         };
-        let notice = e.notice.filter(|_| kind == Kind::Message && !forged);
         let (channel, post) = e.mention.map(|m| (m.channel, m.post)).unzip();
         Entry {
             id: Some(e.id),

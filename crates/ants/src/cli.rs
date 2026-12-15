@@ -90,8 +90,7 @@ pub(crate) enum Command {
     /// answered. Fails, sending nothing, when TASK has no live attempt waiting on the CLI's human as a person. Needs
     /// a human's credentials.
     Reply(send::ReplyArgs),
-    /// Print the replies to the CLI's human not read yet, including those that arrived while no CLI was running, and
-    /// mark them read.
+    /// Print unread messages to the CLI's human, including actionable daemon notices, and mark them read.
     Inbox(inbox::InboxArgs),
     /// List the ants being served: harness, machine, capabilities, escalation chain, last heartbeat, whether it is
     /// recent, and the start of the profile each ant wrote of itself; first, the colony's settings, which hold for

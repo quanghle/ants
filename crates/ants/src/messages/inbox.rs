@@ -4,7 +4,8 @@
 //!
 //! Showing a message marks it read, unless peeking, for every device at once: the marker is updated with
 //! compare-and-set, so devices reading at the same time each keep the other's marks. Nothing is consumed, so a reply
-//! one device reads still reaches the others following the inbox.
+//! one device reads still reaches the others following the inbox. Informational daemon notices stay in thread history
+//! and are skipped by the inbox.
 
 use ants_daemon::bus::relayed::GuardedKv as _;
 use std::collections::BTreeMap;
@@ -13,7 +14,9 @@ use std::ops::ControlFlow;
 use std::time::Duration;
 
 use ants_client::attachments::{Listed, listed};
-use ants_client::inbox::{CONFLICTS, ParseError, mark_read as mark_in, mark_unread, marker_of, parse};
+use ants_client::inbox::{
+    CONFLICTS, ParseError, envelope_is_inboxed, mark_read as mark_in, mark_unread, marker_of, parse,
+};
 use ants_client::sealed::State;
 use ants_daemon::bus;
 use ants_daemon::delivery::unserved;
@@ -166,12 +169,14 @@ impl Inbox {
         bail!("{doing}: the read marker kept moving")
     }
 
-    /// The sequences, in order, of the human's inbox messages on `thread` stored from `start` on, but summaries'.
+    /// The sequences eligible to be marked unread on `thread`, in order, from `start` on.
     pub async fn on_thread(&self, thread: &ThreadId, start: DeliverPolicy) -> Result<Vec<u64>> {
         let mut found = Vec::new();
         let filter = subject::inbox_of(&self.human);
         reading::read_back(&self.js, self.human.as_str(), Reading::Gets, &filter, start, |seq, _, subject, payload| {
-            if parse(subject, payload).is_ok_and(|e| e.thread_id == *thread && e.summary.is_none()) {
+            if parse(subject, payload)
+                .is_ok_and(|e| e.thread_id == *thread && e.summary.is_none() && envelope_is_inboxed(&e))
+            {
                 found.push(seq);
             }
             ControlFlow::Continue(())
@@ -220,6 +225,11 @@ impl Inbox {
                 continue;
             }
             match envelope {
+                Ok(e) if !envelope_is_inboxed(&e) => {
+                    if !select.peek {
+                        marks.push(seq);
+                    }
+                }
                 Ok(e) if select.wants(&e) && wanted(&e) && self.left(select) > found.len() => found.push((seq, e)),
                 Ok(e) if select.skips_summary(&e) => marks.push(seq),
                 Ok(e) if select.leaves_out_report(&e) => {
@@ -274,6 +284,7 @@ impl Inbox {
             let mut marks = Vec::new();
             for (seq, envelope) in self.read(self.cursor + 1).await? {
                 match envelope {
+                    Ok(e) if !envelope_is_inboxed(&e) => marks.push(seq),
                     Ok(e) if select.wants(&e) && self.left(select) > 0 => {
                         self.taken += 1;
                         if let Some(keyring) = keyring {
@@ -495,6 +506,70 @@ mod tests {
 
     async fn read_as(js: &jetstream::Context, human: &UserId, select: Select) -> Vec<Envelope> {
         Inbox::open(js, human).await.unwrap().unread(&select).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_actionable_daemon_notices_are_unread_in_the_inbox() {
+        use ants_proto::NoticeKind::{McpSignIn, ModelUnavailable, Spend};
+        use ants_proto::{Escalation, EscalationReason};
+
+        let Some(server) = Server::start() else { return };
+        let human = ants_test_support::human();
+        let ant: UserId = "dev-a".parse().unwrap();
+        let (_, js) = server.connect(&human).await;
+        let mut inbox = Inbox::open(&js, &human).await.unwrap();
+        let (_, ant_js) = server.connect(&ant).await;
+        let thread = Envelope::new(human.clone(), ant.clone(), "request").thread_id;
+        let notice = |kind, text| {
+            let mut envelope = Envelope::on_thread(thread.clone(), ant.clone(), human.clone(), text);
+            envelope.notice = Some(kind);
+            envelope
+        };
+        let action = notice(McpSignIn, "sign in");
+        let info = notice(Spend, "spend warning");
+        // An escalation is read as one whatever notice it names, as the daemon's model hold past its limit sends.
+        let mut escalated = notice(ModelUnavailable, "model still unavailable");
+        escalated.escalation = Some(Box::new(Escalation::new(ant.clone(), thread.clone(), EscalationReason::Harness)));
+        for envelope in [&action, &info, &escalated] {
+            bus::publish(&ant_js, envelope).await.unwrap();
+        }
+
+        let select = Select::default();
+        let peek = Select { peek: true, ..select.clone() };
+        let listed = inbox.unread(&peek).await.unwrap();
+        assert_eq!(texts(&listed), ["sign in", "model still unavailable"]);
+        assert_eq!(inbox.marker().await.unwrap().0, ReadMarker::default());
+        let json = serde_json::to_value(Shown::new(&listed[0], &[])).unwrap();
+        assert_eq!(json["notice"], "mcp_sign_in");
+        assert_eq!(texts(&inbox.unread(&select).await.unwrap()), ["sign in", "model still unavailable"]);
+        assert!(inbox.unread(&peek).await.unwrap().is_empty());
+        assert!(inbox.marker().await.unwrap().0.is_read(inbox.cursor), "the skipped notice cannot pin the marker");
+
+        let seqs = inbox.on_thread(&thread, DeliverPolicy::All).await.unwrap();
+        assert_eq!(seqs.len(), 2, "the actionable notice and the escalation are eligible for --unread");
+        let after_escalation = DeliverPolicy::ByStartSequence { start_sequence: seqs[1] + 1 };
+        assert!(inbox.on_thread(&thread, after_escalation).await.unwrap().is_empty());
+        inbox.unmark(&seqs).await.unwrap();
+        assert_eq!(texts(&inbox.unread(&select).await.unwrap()), ["sign in", "model still unavailable"]);
+
+        for envelope in [notice(Spend, "more spending"), notice(McpSignIn, "sign in again")] {
+            bus::publish(&ant_js, &envelope).await.unwrap();
+        }
+        let follow = Select { limit: Some(inbox.taken + 1), ..select };
+        let mut shown = Vec::new();
+        let follow = inbox.follow(
+            &follow,
+            None,
+            None,
+            |e| {
+                shown.push(e.text.clone());
+                Ok(())
+            },
+            |_| Ok(()),
+            std::future::pending(),
+        );
+        timeout(Duration::from_secs(10), follow).await.expect("no notice followed").unwrap();
+        assert_eq!(shown, ["sign in again"]);
     }
 
     /// A connection of a new device of `human`, with credentials of its own.

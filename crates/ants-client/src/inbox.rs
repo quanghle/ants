@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use ants_proto::{Envelope, ReadMarker, ThreadId, UserId};
+use ants_proto::{Envelope, NoticeKind, ReadMarker, ThreadId, UserId};
 
 use crate::entry::{Entry, Kind};
 
@@ -62,13 +62,29 @@ pub fn holds(entry: &Entry, me: &UserId) -> bool {
     matches!(entry.kind, Kind::Message | Kind::Escalation | Kind::Mention) && entry.to.as_ref() == Some(me)
 }
 
+/// Whether a message is eligible for the unread inbox based on its notice kind.
+pub fn notice_is_inboxed(notice: Option<NoticeKind>) -> bool {
+    notice.is_none_or(NoticeKind::needs_action)
+}
+
+/// The notice `envelope` is read as: none for a decision, an escalation or a mention, which carry their own kind
+/// ([`Kind`]) whatever notice they name.
+pub fn message_notice(envelope: &Envelope) -> Option<NoticeKind> {
+    envelope
+        .notice
+        .filter(|_| envelope.approval.is_none() && envelope.escalation.is_none() && envelope.mention.is_none())
+}
+
+/// Whether `envelope` is eligible for the unread inbox based on the notice it is read as ([`message_notice`]), as
+/// [`inboxed`] tells of its entry.
+pub fn envelope_is_inboxed(envelope: &Envelope) -> bool {
+    notice_is_inboxed(message_notice(envelope))
+}
+
 /// Whether `entry` is a message for `me` to read: in its inbox ([`holds`]), its sender not forged, and, for a daemon's
 /// notice, one a human has to act on.
 pub fn inboxed(entry: &Entry, me: &UserId) -> bool {
-    holds(entry, me)
-        && !entry.forged
-        && entry.from.is_some()
-        && entry.notice.is_none_or(ants_proto::NoticeKind::needs_action)
+    holds(entry, me) && !entry.forged && entry.from.is_some() && notice_is_inboxed(entry.notice)
 }
 
 /// The sequences of the messages among `entries` for `me` to read ([`inboxed`]) that `marker` tells unread, by thread;

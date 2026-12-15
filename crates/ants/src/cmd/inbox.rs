@@ -47,9 +47,9 @@ pub(crate) struct InboxArgs {
     /// thread, none with --json.
     #[arg(long)]
     pub(crate) activity: bool,
-    /// Mark unread again, on all the human's devices, a message to the human and the later ones on its thread
-    /// (a message id or a unique start of one), or the latest message to the human on a thread (its id, a unique
-    /// start of one, or `last`); prints nothing else.
+    /// Mark unread again, across devices, the inbox messages from a message on its thread (id or unique
+    /// start), or the latest inbox message on a thread (id, unique start, or `last`). Informational daemon
+    /// notices are skipped.
     #[arg(long, value_name = "MESSAGE|THREAD", conflicts_with_all = ["peek", "thread", "limit", "follow", "json", "activity"])]
     #[arg(add = ArgValueCompleter::new(completions::messages))]
     pub(crate) unread: Option<String>,
