@@ -79,6 +79,10 @@ fn main() {
     let tests: [(&str, fn()); _] = [
         ("ask_gets_the_reply_of_a_daemon_harness", ask_gets_the_reply_of_a_daemon_harness),
         ("a_daemon_exits_once_its_executable_was_replaced", a_daemon_exits_once_its_executable_was_replaced),
+        (
+            "a_daemon_gives_up_draining_for_an_upgrade_after_the_drain_limit",
+            a_daemon_gives_up_draining_for_an_upgrade_after_the_drain_limit,
+        ),
         ("custom_whoami_and_tools_reach_the_harness", custom_whoami_and_tools_reach_the_harness),
         ("channels_are_managed_posted_to_and_read", channels_are_managed_posted_to_and_read),
         ("files_are_attached_listed_and_saved", files_are_attached_listed_and_saved),
@@ -666,6 +670,73 @@ fn a_daemon_exits_once_its_executable_was_replaced() {
     assert_eq!(status.code(), Some(75), "daemon log:\n{}", daemon.log());
     let log = daemon.log();
     assert!(log.contains("the executable was replaced") && log.contains("stopped"), "{log}");
+    drop(server);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A prompt that never finishes does not keep a daemon whose executable was replaced off the bus: once
+/// `--upgrade-drain` passed it stops mid-prompt and exits with status 75.
+fn a_daemon_gives_up_draining_for_an_upgrade_after_the_drain_limit() {
+    let Some(server) = NatsServer::start() else { return };
+    let fixture = Fixture::new("upgrade-drain", &server, "copilot");
+    let (dir, bin) = (&fixture.dir, &fixture.bin);
+    let installed = bin.join("ants");
+    std::fs::copy(ANTS, &installed).unwrap();
+    assert!(run(fixture.ants(&["init"])).status.success());
+    let gate = dir.join("gate");
+    let mut daemon = ants_command(&installed);
+    daemon
+        .args(["--nats", &server.url, "daemon", "--ant", "dev-a", "--harness", "copilot", "--human", "human"])
+        .args(["--upgrade-check", "1s", "--upgrade-drain", "2s"])
+        .arg("--workdir")
+        .arg(dir)
+        .arg("--home")
+        .arg(dir.join("home"))
+        .env("ANTS_TEST_PROMPT_GATE", &gate)
+        .env("PATH", bin)
+        .env("RUST_LOG", "info");
+    let mut command = daemon;
+    let daemon = fixture.spawn_daemon(&mut command, "daemon.log");
+    daemon.wait_log("serving inbox", 1);
+    let ask = fixture.ants(&["ask", "--wait", "@dev-a", "never", "finishes"]);
+    // JetStream can take a full 60s after the last progress ack to redeliver. Allow time for the reply too.
+    let reply = std::thread::spawn(move || run_with_timeout(ask, Duration::from_secs(120)));
+    let pid = wait_until(WAIT, POLL, || {
+        std::fs::read_to_string(&gate)
+            .ok()
+            .and_then(|pid| pid.parse::<u32>().ok())
+            .ok_or_else(|| format!("no prompt in flight\ndaemon log:\n{}", daemon.log()))
+    });
+
+    let staged = bin.join(".ants-new");
+    std::fs::copy(ANTS, &staged).unwrap();
+    std::fs::rename(&staged, &installed).unwrap();
+    let replaced = Instant::now();
+    let status = daemon.wait_exit();
+    assert_eq!(status.code(), Some(75), "daemon log:\n{}", daemon.log());
+    let log = daemon.log();
+    assert!(log.contains("finishing prompts in flight"), "{log}");
+    assert!(log.contains("outlasted the upgrade drain"), "{log}");
+    assert!(replaced.elapsed() < Duration::from_secs(30), "{log}");
+    #[cfg(unix)]
+    assert!(
+        !Command::new("kill").args(["-0", &pid.to_string()]).output().unwrap().status.success(),
+        "harness {pid} survived exit"
+    );
+    #[cfg(not(unix))]
+    let _ = pid;
+    command.env_remove("ANTS_TEST_PROMPT_GATE");
+    let replacement = fixture.spawn_daemon(&mut command, "replacement.log");
+    let reply = reply.join().unwrap();
+    let stdout = String::from_utf8_lossy(&reply.stdout);
+    assert!(
+        reply.status.success() && stdout.contains("never finishes"),
+        "ask exited with {}\nstdout:\n{stdout}\nstderr:\n{}\nreplacement log:\n{}",
+        reply.status,
+        String::from_utf8_lossy(&reply.stderr),
+        replacement.log()
+    );
+    drop(replacement);
     drop(server);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1281,9 +1352,13 @@ fn unbriefed(text: &str) -> String {
 }
 
 /// Run `command` to completion, killing it after [`WAIT`].
-fn run(mut command: Command) -> Output {
+fn run(command: Command) -> Output {
+    run_with_timeout(command, WAIT)
+}
+
+fn run_with_timeout(mut command: Command, timeout: Duration) -> Output {
     let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    if !ants_test_support::holds_within(WAIT, || child.try_wait().unwrap().is_some()) {
+    if !ants_test_support::holds_within(timeout, || child.try_wait().unwrap().is_some()) {
         let _ = child.kill();
     }
     child.wait_with_output().unwrap()
@@ -1376,7 +1451,7 @@ fn stub_harness() {
                 async move |prompt: PromptRequest, responder, cx| {
                     if let Some(gate) = std::env::var_os("ANTS_TEST_PROMPT_GATE") {
                         let gate = Path::new(&gate);
-                        std::fs::write(gate, "").unwrap();
+                        std::fs::write(gate, std::process::id().to_string()).unwrap();
                         let release = gate.with_extension("release");
                         let start = Instant::now();
                         let mut pause = Duration::from_millis(2);

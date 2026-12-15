@@ -105,6 +105,8 @@ pub(crate) struct Process {
     name: String,
     pid: Option<u32>,
     child: Option<Child>,
+    // A detached router may own the last reference after the connection task ends.
+    cleanup: Option<tokio::sync::mpsc::Sender<()>>,
     stderr: Option<Stderr>,
     _metrics: Option<TrackedProcess>,
     /// None once released.
@@ -121,8 +123,10 @@ impl Process {
         metrics: Option<Arc<Processes>>,
     ) -> Result<(Self, ChildStdin, ChildStdout), Error> {
         let (name, program) = (name.to_owned(), program.to_owned());
-        let started =
-            tokio::task::spawn_blocking(move || Self::start_here(&name, &program, command, metrics.as_ref())).await;
+        let started = tokio::task::spawn_blocking(crate::harness::session::with_cleanup(move || {
+            Self::start_here(&name, &program, command, metrics.as_ref())
+        }))
+        .await;
         started.unwrap_or_else(|e| Err(super::failed(format!("starting a harness: {e}"))))
     }
 
@@ -148,8 +152,15 @@ impl Process {
         };
         let pid = child.id();
         let _metrics = pid.and_then(|pid| metrics?.track(pid));
-        let process =
-            Self { name: name.to_owned(), pid, child: Some(child), stderr, _metrics, leftovers: Some(leftovers) };
+        let process = Self {
+            name: name.to_owned(),
+            pid,
+            child: Some(child),
+            cleanup: crate::harness::session::cleanup_guard(),
+            stderr,
+            _metrics,
+            leftovers: Some(leftovers),
+        };
         Ok((process, stdin, stdout))
     }
 
@@ -270,9 +281,9 @@ impl Drop for Process {
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
                 // Dropped unpolled, as on the runtime's shutdown, the leftovers go first, walked while the CLI runs.
-                let held = (leftovers, child);
+                let held = (leftovers, child, self.cleanup.take());
                 runtime.spawn(async move {
-                    let (mut leftovers, mut child) = held;
+                    let (mut leftovers, mut child, _cleanup) = held;
                     if !exited {
                         if let Some(leftovers) = leftovers.as_mut() {
                             leftovers.walk().await;

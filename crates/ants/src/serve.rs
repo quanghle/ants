@@ -178,12 +178,14 @@ pub enum Idle {
 /// unless `idle` is [`Idle::Wait`] or an ant moved to another machine, and a list it cannot read is reported and what
 /// runs stays as it is. Health and metrics are served on `served.metrics`, if given, until the daemon stops; a reload
 /// does not move them. Once `replaced` the ants stop as on SIGTERM, finishing their prompts in flight, and the schedules
-/// at once.
+/// at once; ants still finishing them after `drain` (none: no limit) stop mid-prompt as on a second SIGTERM, their
+/// messages redelivered.
 pub async fn run(
     served: Served,
     reload: impl Fn() -> Result<Served>,
     mut triggers: Triggers,
     replaced: impl Future<Output = ()>,
+    drain: Option<Duration>,
     shutdown: impl Future<Output = ()>,
     idle: Idle,
 ) -> Result<Ended> {
@@ -208,6 +210,7 @@ pub async fn run(
     let mut schedules = Schedules::default();
     schedules.reconcile(served.schedules, run_schedule);
     tokio::pin!(shutdown, replaced);
+    let mut deadline = None;
     let (mut stopping, mut served, mut errors, mut ended) = (false, 0, Vec::new(), Ended::Stopped);
     let mut idle_told = false;
     while !tasks.is_empty() || ((idle == Idle::Wait || restarts.any_left()) && !stopping) {
@@ -252,6 +255,11 @@ pub async fn run(
                     r.next = None;
                     r.ask_to_stop();
                 }
+                deadline = drain_deadline(drain);
+            }
+            () = drain_expired(deadline) => {
+                deadline = None;
+                stop_now(&mut running);
             }
             trigger = triggers.next(), if !stopping => match reload() {
                 Ok(served) => {
@@ -275,6 +283,28 @@ pub async fn run(
         }
     }
     outcome(ended, served, errors)
+}
+
+fn drain_deadline(limit: Option<Duration>) -> Option<tokio::time::Instant> {
+    tokio::time::Instant::now().checked_add(limit?)
+}
+
+async fn drain_expired(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Stop the ants of `running` that are stopping, mid-prompt: their prompts in flight outlasted the upgrade drain.
+fn stop_now(running: &mut HashMap<UserId, Running>) {
+    tracing::warn!(
+        ants = running.len(),
+        "prompts in flight outlasted the upgrade drain; stopping them, their messages are redelivered"
+    );
+    for r in running.values_mut() {
+        r.stop_now();
+    }
 }
 
 /// Serve the sense data of every ant of `configs` using sense among `providers` before any of them starts, so an event

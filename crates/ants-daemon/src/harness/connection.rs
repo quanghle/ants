@@ -475,7 +475,7 @@ async fn bounded(
     };
     let stopped = async {
         let reason = match stop.as_mut() {
-            Some(rx) => rx.await.ok(),
+            Some(rx) => Some(rx.await.unwrap_or_else(|_| "prompt abandoned".to_owned())),
             None => None,
         };
         // Spent: a prompt retried in a new session must not wait on it again.

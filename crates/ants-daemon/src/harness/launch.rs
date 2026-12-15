@@ -334,7 +334,11 @@ impl Launch {
     /// hold the runtime's one thread.
     pub(super) async fn transport(&self) -> Started {
         let connect = self.connect.clone();
-        match tokio::task::spawn_blocking(move || ConnectTo::<Client>::into_channel_and_future(connect())).await {
+        match tokio::task::spawn_blocking(super::session::with_cleanup(move || {
+            ConnectTo::<Client>::into_channel_and_future(connect())
+        }))
+        .await
+        {
             Ok((channel, driver)) => Started(channel, driver),
             Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
             Err(e) => {

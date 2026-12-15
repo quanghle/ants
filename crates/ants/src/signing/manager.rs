@@ -381,7 +381,8 @@ mod tests {
             Ok(serve::Served { configs, schedules: Vec::new(), metrics: None, host, sense, shared, machine })
         };
         let triggers = crate::reload::Triggers::new(config.clone(), None, Duration::from_millis(200)).unwrap();
-        let daemon = Box::pin(serve::run(served().unwrap(), served, triggers, pending(), pending(), serve::Idle::Exit));
+        let daemon =
+            Box::pin(serve::run(served().unwrap(), served, triggers, pending(), None, pending(), serve::Idle::Exit));
         let options = signer::Options {
             config: &signer_config,
             approval_timeout: WAIT,

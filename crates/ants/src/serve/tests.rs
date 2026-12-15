@@ -21,6 +21,33 @@ fn args(line: &str) -> DaemonArgs {
     Cmd::try_parse_from(std::iter::once("daemon").chain(line.split_whitespace())).unwrap().args
 }
 
+#[test]
+fn upgrade_drain_limits() {
+    assert_eq!(args("").upgrade_drain, Duration::from_secs(600));
+    assert_eq!(args("--upgrade-drain 0").upgrade_drain, Duration::ZERO);
+    assert_eq!(args("--upgrade-drain 2s").upgrade_drain, Duration::from_secs(2));
+    assert!(Cmd::try_parse_from(["daemon", "--upgrade-drain", "3fortnights"]).is_err());
+    assert!(drain_deadline(None).is_none());
+    assert!(drain_deadline(Some(Duration::MAX)).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn upgrade_drain_allows_completion_and_only_cuts_overdue_prompts() {
+    let limit = Some(Duration::from_secs(10));
+    for (drain, seconds, cut) in [(limit, 9, false), (limit, 11, true), (None, 3600, false)] {
+        let deadline = drain_deadline(drain);
+        let prompt = tokio::time::sleep(Duration::from_secs(seconds));
+        tokio::pin!(prompt);
+        // An unrelated event in the serve loop must not restart the timer.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let expired = tokio::select! {
+            () = &mut prompt => false,
+            () = drain_expired(deadline) => true,
+        };
+        assert_eq!(expired, cut, "{drain:?}, {seconds}s");
+    }
+}
+
 fn here() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -530,14 +557,15 @@ async fn a_daemon_managing_the_nats_server_goes_on_with_no_ants() {
         anyhow::Ok(Served { configs: Vec::new(), schedules: Vec::new(), metrics: None, host, sense, shared, machine })
     };
     let triggers = || crate::reload::Triggers::new(config.clone(), None, Duration::from_mins(1)).unwrap();
-    let ended = run(empty().unwrap(), empty, triggers(), std::future::pending(), std::future::ready(()), Idle::Exit);
+    let ended =
+        run(empty().unwrap(), empty, triggers(), std::future::pending(), None, std::future::ready(()), Idle::Exit);
     assert_eq!(tokio::time::timeout(Duration::from_secs(5), ended).await.unwrap().unwrap(), Ended::Stopped);
 
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let shutdown = async move {
         let _ = stopped.await;
     };
-    let serving = run(empty().unwrap(), empty, triggers(), std::future::pending(), shutdown, Idle::Wait);
+    let serving = run(empty().unwrap(), empty, triggers(), std::future::pending(), None, shutdown, Idle::Wait);
     tokio::pin!(serving);
     // On paused time the wait costs none: the clock moves on once `serving` has nothing left to do.
     tokio::time::pause();

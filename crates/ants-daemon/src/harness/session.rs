@@ -26,6 +26,9 @@ pub const DEFAULT_PROMPT_TIMEOUT: Duration = Duration::from_mins(30);
 /// Tool calls a prompt may start by default.
 pub const DEFAULT_MAX_TOOL_CALLS: usize = 300;
 
+/// How long [`Session::close`] waits for the harness to finish a prompt still running and exit before killing it.
+const CLOSE_GRACE: Duration = Duration::from_secs(10);
+
 /// Limits every prompt runs under, whatever the harness. A prompt that reaches one is cancelled with `session/cancel`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PromptLimits {
@@ -165,9 +168,37 @@ pub struct Session {
     id: Arc<Mutex<SessionId>>,
     turns: mpsc::Sender<Turn>,
     task: tokio::task::JoinHandle<()>,
+    cleanup: mpsc::Receiver<()>,
     agent: Option<HarnessAgent>,
     /// What runs in the background.
     background: Work,
+}
+
+tokio::task_local! {
+    static CLEANUP: mpsc::Sender<()>;
+}
+
+pub(super) fn cleanup_guard() -> Option<mpsc::Sender<()>> {
+    CLEANUP.try_with(Clone::clone).ok()
+}
+
+/// Carry the session through the blocking pool where the process starts.
+pub(super) fn with_cleanup<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let guard = cleanup_guard();
+    move || match guard {
+        Some(guard) => CLEANUP.sync_scope(guard, work),
+        None => work(),
+    }
+}
+
+/// A process dropped as the connection ends still needs the runtime to reap it and release its descendants.
+/// Keep the session's channel open until the cleanup (including any nested cleanup) finishes.
+pub(super) fn reap(runtime: &tokio::runtime::Handle, work: impl Future<Output = ()> + Send + 'static) {
+    if let Some(guard) = cleanup_guard() {
+        runtime.spawn(CLEANUP.scope(guard, work));
+    } else {
+        runtime.spawn(work);
+    }
 }
 
 impl Session {
@@ -191,7 +222,9 @@ impl Session {
         }
         let background = Work::of(launch.runs.clone());
         let shared = (id.clone(), background.clone());
-        let task = tokio::spawn(serve(launch.clone(), resume, rebuild, shared, opened_tx, turns_rx));
+        let (guard, cleanup) = mpsc::channel(1);
+        let connection = serve(launch.clone(), resume, rebuild, shared, opened_tx, turns_rx);
+        let task = tokio::spawn(CLEANUP.scope(guard, connection));
         // Given up on before the session opens (a timed-out probe), the harness stops.
         let mut abort = AbortOnDrop(Some(task.abort_handle()));
         let opened =
@@ -203,7 +236,7 @@ impl Session {
             }
             StartFailed { harness: launch.harness.name.clone(), detail: format!("{e:#}") }.into()
         })?;
-        Ok(Self { id, turns, task, agent, background })
+        Ok(Self { id, turns, task, cleanup, agent, background })
     }
 
     /// The agent the harness runs, as it named itself in `initialize`; None when it did not.
@@ -248,11 +281,22 @@ impl Session {
         self.task.abort();
     }
 
-    /// Stop the harness and wait for it to exit.
-    pub async fn close(self) {
+    /// Stop the harness and wait for it to exit, killing it after `CLOSE_GRACE`: a prompt abandoned mid-way, as on
+    /// a second stop, does not keep the daemon running.
+    pub async fn close(mut self) {
         drop(self.turns);
-        if let Err(e) = self.task.await {
-            tracing::warn!(error = %e, "harness task");
+        match tokio::time::timeout(CLOSE_GRACE, &mut self.task).await {
+            Ok(Err(e)) => tracing::warn!(error = %e, "harness task"),
+            Ok(Ok(())) => {}
+            Err(_) => {
+                tracing::warn!("the harness did not exit; killing it");
+                self.task.abort();
+                let _ = self.task.await;
+            }
+        }
+        // Allow Claude's transcript flush and the subsequent descendant cleanup, even after an abort.
+        if tokio::time::timeout(Duration::from_secs(15), self.cleanup.recv()).await.is_err() {
+            tracing::warn!("timed out waiting for harness process cleanup");
         }
     }
 }
