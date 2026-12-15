@@ -241,7 +241,12 @@ fn floor(volume: &Volume<'_>, named: bool) -> Check {
     let taken: u64 = volume.ants.iter().map(|homed| homed.used().0).fold(0, u64::saturating_add);
     let ants: Vec<&str> = volume.ants.iter().map(|homed| homed.name.as_str()).collect();
     // The daemon holds the strictest floor of the ants on the file system.
-    let settings = volume.ants.iter().map(|homed| homed.sweep).reduce(|a, b| a.strictest(b)).unwrap_or_default();
+    let settings = volume
+        .ants
+        .iter()
+        .map(|homed| homed.sweep)
+        .reduce(ants_daemon::worktrees::sweep::Settings::strictest)
+        .unwrap_or_default();
     floor_status(check, &volume.space, settings.floor(), &ants, taken)
 }
 
