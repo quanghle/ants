@@ -11,7 +11,7 @@ use nkeys::KeyPair;
 use crate::auth;
 use crate::connection::Connection;
 use crate::credentials::keys;
-use crate::credentials::renew::{Renewal, device_xkey, reload, renewable, request, same_file};
+use crate::credentials::renew::{Renewal, device_xkey, may_carry, reload, renewable, request, same_file};
 use crate::node::leaf::uplink;
 
 #[derive(clap::Args, Debug)]
@@ -52,6 +52,7 @@ pub(crate) async fn run(conn: &Connection<'_>, args: RenewArgs) -> Result<()> {
         }
         _ => path.clone(),
     };
+    may_carry(&path, &finding, &carrier, &auth::read_creds(&carrier)?.0)?;
     let approver = if finding.registered {
         "`ants signer` on the machine holding the account key answers for a device registered with `ants login`"
             .to_owned()

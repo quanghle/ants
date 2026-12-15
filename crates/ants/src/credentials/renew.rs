@@ -22,7 +22,7 @@ use ants_daemon::config::Summary;
 use ants_daemon::secrets::creds::{self, Finding, Kind};
 use ants_daemon::secrets::keystore::Store;
 use ants_daemon::{bus, colony};
-use ants_proto::{DeviceKey, RenewReply, RenewRequest, UserId, subject};
+use ants_proto::{DeviceKey, Permissions, RenewReply, RenewRequest, UserId, subject};
 use anyhow::{Context as _, Result, bail};
 use futures::StreamExt as _;
 use nkeys::{KeyPair, XKey};
@@ -69,6 +69,39 @@ pub(crate) fn renewable(path: &Path, jwt: &str) -> Result<(auth::Claims, Finding
     )
 }
 
+/// Whether the credentials at `carrier`, of user JWT `carrier_jwt`, may carry the renewal request of the credentials
+/// at `creds` (`finding`): publish on [`subject::renew`] of their name and hear its reply. Else an error naming how
+/// to renew them instead, as no approver would ever hear the request: on the machine holding the account keys when
+/// they carry their own request (the forge's, whose role asks for no renewal), else with a human's credentials.
+pub(crate) fn may_carry(creds: &Path, finding: &Finding, carrier: &Path, carrier_jwt: &str) -> Result<()> {
+    let (_, body) = auth::verified_body(carrier_jwt).with_context(|| carrier.display().to_string())?;
+    let list = |value: &serde_json::Value| -> Vec<String> {
+        value.as_array().into_iter().flatten().filter_map(|s| s.as_str().map(str::to_owned)).collect()
+    };
+    let nats = &body["nats"];
+    let rights = Permissions { publish: list(&nats["pub"]["allow"]), subscribe: list(&nats["sub"]["allow"]) };
+    let (ask, answer) = (subject::renew(&finding.name), subject::renew_reply(&finding.name));
+    if rights.publishes(&ask) && rights.hears(&answer) {
+        return Ok(());
+    }
+    if same_file(creds, carrier) {
+        bail!(
+            "{} ({}) cannot ask for their renewal over NATS, as their permissions publish no {ask}: reissue them on \
+             the machine holding the account keys, `{}`",
+            finding.holder(),
+            creds.display(),
+            finding.renew().join("`, then `")
+        );
+    }
+    bail!(
+        "{} cannot carry the renewal of {}, as their permissions publish no {ask}: carry it with a human's \
+         credentials, `ants renew {} --creds HUMAN.creds`",
+        carrier.display(),
+        finding.holder(),
+        creds.display()
+    )
+}
+
 /// Credentials to renew: those at `creds`, for the public key of `user`, asking for a human's credentials without an
 /// encryption key to bind `xkey`, if given.
 pub struct Renewal<'a> {
@@ -95,6 +128,7 @@ pub async fn request(
     let (current, finding) = renewable(creds, &current_jwt)?;
     bus::check_url(url)?;
     let (carrier_jwt, _) = creds::load(carrier, store)?;
+    may_carry(creds, &finding, carrier, &carrier_jwt)?;
     let carrier_name = auth::verified(&carrier_jwt).with_context(|| carrier.display().to_string())?.name;
     let carrier_user: UserId =
         carrier_name.parse().with_context(|| format!("{} connect as no client", carrier.display()))?;

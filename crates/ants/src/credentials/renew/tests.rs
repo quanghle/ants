@@ -357,6 +357,37 @@ fn expired_and_enrollment_credentials_name_their_renewal_on_the_team_key_machine
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[tokio::test]
+async fn credentials_that_cannot_publish_their_renewal_fail_at_once_naming_how_to_renew_them() {
+    let dir = ants_test_support::scratch_dir("may-carry");
+    let team = dir.join("auth");
+    auth::init(&team).unwrap();
+    let domain: ants_proto::JsDomain = "hub".parse().unwrap();
+    let forge = dir.join("forge.creds");
+    let rights = Permissions::for_forge().with_js_domain(Some(&domain));
+    crate::test_support::issue_with(&team, &p("anthub"), issued::Kind::Forge, rights, &forge).unwrap();
+    let (jwt, _) = auth::read_creds(&forge).unwrap();
+    let (_, finding) = renewable(&forge, &jwt).unwrap();
+    let err = may_carry(&forge, &finding, &forge, &jwt).unwrap_err().to_string();
+    assert!(err.contains("forge anthub") && err.contains("`ants auth user anthub --forge --js-domain hub`"), "{err}");
+    // `ants renew` and every caller of `request` fail before connecting: no server listens at this URL.
+    let renewal = Renewal { creds: &forge, user: &KeyPair::new_user(), xkey: None };
+    let asked = timeout(WAIT, request("nats://127.0.0.1:1", &forge, renewal, keystore::os(), REPEAT, pending()));
+    let err = format!("{:#}", asked.await.expect("fails at once").unwrap_err());
+    assert!(err.contains("`ants auth user anthub --forge --js-domain hub`"), "{err}");
+
+    let (ant, other) = (dir.join("dev-a.creds"), dir.join("dev-b.creds"));
+    crate::test_support::issue(&team, &p("dev-a"), Role::Ant, None, &ant).unwrap();
+    crate::test_support::issue(&team, &p("dev-b"), Role::Ant, None, &other).unwrap();
+    let (jwt, _) = auth::read_creds(&ant).unwrap();
+    let (_, finding) = renewable(&ant, &jwt).unwrap();
+    may_carry(&ant, &finding, &ant, &jwt).unwrap();
+    let (carrier_jwt, _) = auth::read_creds(&other).unwrap();
+    let err = may_carry(&ant, &finding, &other, &carrier_jwt).unwrap_err().to_string();
+    assert!(err.contains("cannot carry the renewal of ant dev-a") && err.contains("--creds HUMAN.creds"), "{err}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn renewed_credentials_reload_the_daemon_of_the_colony() {
