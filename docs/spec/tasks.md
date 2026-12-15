@@ -441,6 +441,15 @@ docs/tasks.md#clocks-stalls-and-the-leads-digest). A stall reaches the board's l
 past the top lead reaches the board's owner. A lead hears of stalls in one digest, replaced while unread, naming stalled
 tasks, tasks whose assignee is held, and pool tasks no idle member pulled (ants-r0ilb.21).
 
+The digest also names work blocked without stalling, across boards (planned; quang, 2026-12-14, ants-w62): waits that
+close a cycle across tasks, pull requests and reviews; workers that report health but take no work; wakes that never
+started their turn; and, where a forge reports them, eligible pull requests idle over ten minutes and CI failing again
+outside a change. Each names the task, pull request, owner, cause, elapsed time, evidence and next safe action. A
+blocker reaches the board's lead first and climbs as a stall does; it never stalls a running attempt, and recovery stays
+within existing authority. Checks follow events with a bounded periodic pass, alert once per blocker even across
+restarts, and report data stale or missing as unknown, never as a blocker. A colony without a forge loses only the
+forge's cases (quang, 2026-12-10, ants-lxj).
+
 ## Tasks for a person
 
 A task assigned to a human enters no ant's queue: the human gets a notice, sees it on Home and in `ants status`, and
@@ -476,20 +485,24 @@ ants-ck040, C4); it is the one attempt that may give a reason in place of a run 
   ants-gt0; docs/cli.md). For the board's owner or an admin, `ants reply` and `ants task supply-input` answer a wait on
   anyone of the board (planned; quang, 2026-12-10, ants-gt0, ants-niz). `ants task close` as done of a task whose
   result pull request has not landed is an override, its reason marked so (quang, 2026-12-10, ants-tcs; ants #74).
+  Board and task views name blocked work ([above](#stalls-and-the-leads-digest); planned, ants-w62).
 - **`ants chat`.** Boards under Work, `/task`, `/board`, `/colony`, and Home (docs/tasks.md#where-it-shows). Under
   Work, the board's owner and an admin get **Reply on task** and **Supply input** on any person or input wait of the
   board, as on their own, and a message they post on the attempt's thread answers its person wait (planned; quang,
-  2026-12-10, ants-gt0, ants-niz).
+  2026-12-10, ants-gt0, ants-niz). Work names a board's blocked work, and Home a blocker escalated to the human
+  (planned, ants-w62).
 - **Web client.** No board yet; a board view with the trail gate, references and supplied input comes with parity with
   `ants chat` (planned, ants-rix).
-- **MCP tools of an ant.** `task`, `task_wait`, `task_done` and `task_release` (docs/tasks.md#where-it-shows);
+- **MCP tools of an ant.** `task`, `task_wait`, `task_done` and `task_release` (docs/tasks.md#where-it-shows); a
+  lead's digest and `task` show name blocked work, with no new tool (planned, ants-w62);
   `task_done` done on a task whose result pull request has not landed turns into a wait on it ([above](#waits);
   quang, 2026-12-10, ants-tcs; ants #74). An answer for another gives ants no new tool: the board's owner and
   an admin are humans, and an ant's `supply_input` stays the named ant's and a lead's; the wake names who answered.
 - **Admin orders.** None: task rights cover the board (ants-r0ilb.48), and an admin answers a wait with the admin
   device's own credentials, not by an order to a machine.
 - **`ants doctor`.** Warns of boards without a lead or channel, unserved ants' tasks, stalls, harnesses unable to
-  enforce the trail gate, and the trail rule off or often skipped (docs/tasks.md#where-it-shows). Nothing new for an
+  enforce the trail gate, and the trail rule off or often skipped (docs/tasks.md#where-it-shows), and of blocked work
+  ([above](#stalls-and-the-leads-digest); planned, ants-w62). Nothing new for an
   answer for another: it is a person's choice, recorded in the task's log, not a fault of the colony.
 - **Docs and skills.** docs/tasks.md and `contrib/skills/ants-tasks`, which say who may answer each wait: the skill
   tells an ant that the board's owner or an admin may answer for the person it waits on, named in the wake (planned;
