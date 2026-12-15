@@ -9,7 +9,7 @@
 # waiter that finds a holder dead after its lock changed hands leaves the new holder's lock alone, the lock of a dead or
 # reused PID is broken, a taker whose link of its owner file fails removes its lock directory at once, dead processes'
 # owner files are removed and live ones kept, --status marks a dead waiter, and an incomplete queue entry is reclaimed.
-# Runs in about three minutes, in a throwaway slot directory.
+# Runs in three to six minutes, depending on the machine's load, in a throwaway slot directory.
 set -euo pipefail
 
 gate=$(cd "$(dirname "$0")" && pwd)/check-slot.sh
@@ -387,10 +387,14 @@ grep -q "pid $dead, 0 min: gone (dead)" <<<"$status_out" || fail "--status does 
 grep -q 'queue: 0 waiting' <<<"$status_out" || fail "--status counts a dead waiter: $status_out"
 "$gate" true >"$work/dead-waiter.log" 2>&1 || fail "a run beside a dead waiter failed"
 queued 0 || fail "a dead waiter's queue entry was not reclaimed"
+grep -q "reclaiming queue entry 999999999999 of dead pid $dead\$" "$work/dead-waiter.log" ||
+    fail "the reclaim of a dead waiter's entry does not name its pid once"
 # An entry left incomplete by a writer that died under the lock is reclaimed rather than block the queue's head.
 : >"$ANTS_CHECK_SLOT_DIR/queue/000000000000"
 wait_tenths=50 until_true "$gate" true 2>"$work/incomplete.log" || fail "an incomplete queue entry blocked the queue"
 queued 0 || fail "an incomplete queue entry was not reclaimed"
+grep -q 'reclaiming queue entry [0-9]* left incomplete$' "$work/incomplete.log" ||
+    fail "the reclaim of an incomplete entry is not reported as such"
 shell_errors "$work"/*.log && fail "a run printed a shell error"
 
 echo "test-check-slot: all passed"
