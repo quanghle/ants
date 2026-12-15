@@ -239,7 +239,7 @@ fn an_ant_its_daemon_cannot_serve_is_told_with_why_and_when_it_is_tried_again() 
     let retry_at = "2026-01-01T00:01:00Z".parse().unwrap();
     let mut entry = listed("dev-q", &["rust"]);
     entry.paused = Some(ants_proto::Paused { since, by: None });
-    entry.unserved = Some(ants_proto::Unserved { since, error: "a server error".to_owned(), retry_at });
+    entry.unserved = Some(ants_proto::Unserved { since, error: "a server error".to_owned(), retry_at, reload: None });
     let why = why_unserved(&user("dev-q"), Some(&entry), now, Duration::from_mins(30)).expect("not served");
     assert_eq!(
         why,

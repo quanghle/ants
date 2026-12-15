@@ -50,6 +50,7 @@ expression: value
     "error": "the ANTS stream holds its 10000 consumers",
     "retry_at": "2025-01-01T12:07:00Z"
   },
+  "accepting": false,
   "fallback": {
     "name": "claude:sonnet",
     "since": "2025-01-01T12:05:00Z"

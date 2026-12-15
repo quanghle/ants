@@ -345,16 +345,32 @@ async fn stalled_reload_reports_unserved_until_restart_then_answers_queue_and_pr
         .await;
         stop.reload(None);
         eventually_every(Duration::from_millis(20), WAIT, "removal draining", async || {
-            colony_entry(&js, &ant).await.and_then(|e| e.unserved).is_some_and(|s| s.retry_at == s.since)
+            colony_entry(&js, &ant).await.is_some_and(|entry| {
+                entry.accepting == Some(false)
+                    && entry
+                        .unserved
+                        .is_some_and(|s| s.retry_at == s.since && s.reload.is_some_and(|r| r.requested.is_none()))
+            })
         })
         .await;
         assert!(queue().await.messages.iter().any(|m| m.running));
         send(&peer, "still serving").await;
         assert!(next_envelope(&mut replies).await.text.ends_with("echo: still serving"));
-        stop.reload(Some(Duration::from_secs(2)));
-        stop.reload(Some(Duration::from_secs(300)));
+        let removal_since = stop.reload.borrow().as_ref().unwrap().since;
+        let grace = chrono::Duration::seconds(2);
+        let before = chrono::Utc::now();
+        stop.reload(Some((Duration::from_secs(2), requested("initial"))));
+        let replaced = chrono::Utc::now();
+        stop.reload(Some((Duration::from_secs(300), requested("latest"))));
         eventually_every(Duration::from_millis(20), WAIT, "replacement draining", async || {
-            colony_entry(&js, &ant).await.and_then(|e| e.unserved).is_some_and(|s| s.retry_at > s.since)
+            colony_entry(&js, &ant).await.is_some_and(|entry| {
+                entry.accepting == Some(false)
+                    && entry.unserved.is_some_and(|s| {
+                        s.since == removal_since
+                            && (before + grace..=replaced + grace).contains(&s.retry_at)
+                            && s.reload.and_then(|r| r.requested) == Some(requested("latest"))
+                    })
+            })
         })
         .await;
         assert!(restarts.is_listening(&ant));
@@ -363,7 +379,10 @@ async fn stalled_reload_reports_unserved_until_restart_then_answers_queue_and_pr
         let after = queue().await;
         assert!(after.messages.is_empty());
         assert_eq!(after.inbox.unwrap().ack_pending, 1, "the abandoned message remains unacked");
-        assert!(colony_entry(&js, &ant).await.unwrap().unserved.is_none());
+        eventually_every(Duration::from_millis(20), WAIT, "replacement accepting work", async || {
+            colony_entry(&js, &ant).await.is_some_and(|e| e.unserved.is_none() && e.accepting == Some(true))
+        })
+        .await;
         send(&ant, "after reload").await;
         assert!(next_envelope(&mut replies).await.text.ends_with("echo: after reload"));
         next_stop.request();
@@ -384,18 +403,31 @@ async fn stalled_reload_reports_unserved_until_restart_then_answers_queue_and_pr
     .unwrap();
 }
 
+fn requested(model: &str) -> ants_proto::RequestedWorker {
+    ants_proto::RequestedWorker {
+        harness: "reload-echo".to_owned(),
+        model: Some(model.to_owned()),
+        reasoning_effort: Some("high".to_owned()),
+    }
+}
+
 #[tokio::test]
 async fn removing_a_replacement_clears_the_reload_deadline_without_a_second_stop() {
     let stop = Stop::default();
-    stop.reload(Some(Duration::from_secs(300)));
+    stop.reload(Some((Duration::from_secs(300), requested("initial"))));
     stop.requested.notified().await;
-    let deadline = || stop.reload.borrow().unwrap().deadline;
+    let deadline = || stop.reload.borrow().as_ref().and_then(|d| d.replacement.as_ref().map(|r| r.deadline));
     let first = deadline().unwrap();
-    stop.reload(Some(Duration::ZERO));
+    let since = || stop.reload.borrow().as_ref().unwrap().since;
+    let started = since();
+    stop.reload(Some((Duration::ZERO, requested("updated"))));
     assert_eq!(deadline(), Some(first));
+    assert_eq!(stop.reload.borrow().as_ref().unwrap().replacement.as_ref().unwrap().requested, requested("updated"));
     stop.reload(None);
     assert_eq!(deadline(), None);
-    stop.reload(Some(Duration::ZERO));
+    assert_eq!(since(), started, "the drain under way keeps its start");
+    stop.reload(Some((Duration::ZERO, requested("initial"))));
     assert!(deadline().unwrap() < first);
+    assert_eq!(since(), started);
     assert!(timeout(Duration::from_millis(10), stop.requested.notified()).await.is_err());
 }

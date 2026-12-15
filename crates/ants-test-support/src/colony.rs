@@ -43,6 +43,7 @@ pub fn colony_entry(ant: &str, machine: &str) -> ColonyEntry {
         limited: None,
         failing: None,
         unserved: None,
+        accepting: None,
         fallback: None,
         memory_low: None,
         max_held: None,

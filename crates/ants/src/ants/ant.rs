@@ -39,6 +39,7 @@ pub fn about(e: &ColonyEntry, now: DateTime<Utc>) -> Vec<(&'static str, String)>
     let or_none = |list: Vec<String>| if list.is_empty() { "-".to_owned() } else { list.join(", ") };
     vec![
         ("machine", e.machine.clone()),
+        ("worker", colony::worker(e, now)),
         ("harness", e.agent.as_ref().map_or_else(|| e.harness.clone(), |a| format!("{} ({a})", e.harness))),
         ("model", e.model.as_ref().map_or_else(|| "harness default".to_owned(), ToString::to_string)),
         ("workdir", e.workdir.clone().unwrap_or_else(|| "-".to_owned())),
@@ -342,6 +343,7 @@ mod tests {
             since: now() - chrono::Duration::seconds(30),
             error: "a server error".to_owned(),
             retry_at: now() + chrono::Duration::seconds(8),
+            reload: None,
         });
         assert_eq!(state(Some(&e), None, now()), "live, unserved");
         assert_eq!(

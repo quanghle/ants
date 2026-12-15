@@ -131,10 +131,17 @@ pub struct Stop {
     reload: tokio::sync::watch::Sender<Option<Drain>>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Drain {
     since: chrono::DateTime<chrono::Utc>,
-    deadline: Option<tokio::time::Instant>,
+    replacement: Option<DrainReplacement>,
+}
+
+#[derive(Debug, Clone)]
+struct DrainReplacement {
+    deadline: tokio::time::Instant,
+    retry_at: chrono::DateTime<chrono::Utc>,
+    requested: ants_proto::RequestedWorker,
 }
 
 impl Stop {
@@ -143,19 +150,35 @@ impl Stop {
         self.requested.notify_one();
     }
 
-    /// Drain for a replacement within `grace`, or to completion for a removal. Only a change
-    /// between removal and replacement changes the deadline. Never send a second stop on another edit.
-    pub fn reload(&self, grace: Option<Duration>) {
+    /// Drain for a replacement within its grace period, or to completion for a removal.
+    /// Updating an existing replacement keeps its original deadline, and switching between replacement and removal
+    /// keeps the start of the drain under way.
+    pub fn reload(&self, next: Option<(Duration, ants_proto::RequestedWorker)>) {
         self.reload.send_if_modified(|current| {
-            if current.is_some_and(|d| d.deadline.is_some() == grace.is_some()) {
-                return false;
-            }
-            if current.is_none() {
+            let now = chrono::Utc::now();
+            let since = current.as_ref().map_or(now, |drain| drain.since);
+            if let Some(drain) = current.as_mut() {
+                match (&mut drain.replacement, &next) {
+                    (Some(replacement), Some((_, requested))) => {
+                        if replacement.requested == *requested {
+                            return false;
+                        }
+                        replacement.requested = requested.clone();
+                        return true;
+                    }
+                    (None, None) => return false,
+                    _ => {}
+                }
+            } else {
                 self.request();
             }
             *current = Some(Drain {
-                since: chrono::Utc::now(),
-                deadline: grace.map(|wait| tokio::time::Instant::now() + wait),
+                since,
+                replacement: next.map(|(grace, requested)| DrainReplacement {
+                    deadline: tokio::time::Instant::now() + grace,
+                    retry_at: now + chrono::Duration::from_std(grace).unwrap_or_default(),
+                    requested,
+                }),
             });
             true
         });
@@ -164,23 +187,20 @@ impl Stop {
     async fn reload_expired(&self, workload: &colony::Workload) {
         let mut changes = self.reload.subscribe();
         loop {
-            let drain = *changes.borrow_and_update();
-            let deadline = drain.and_then(|d| d.deadline);
-            if let Some(Drain { since, .. }) = drain {
-                let retry_at = deadline.map_or(since, |at| {
-                    chrono::Utc::now()
-                        + chrono::Duration::from_std(at.saturating_duration_since(tokio::time::Instant::now()))
-                            .unwrap_or_default()
-                });
+            let drain = changes.borrow_and_update().clone();
+            let mut deadline = None;
+            if let Some(Drain { since, replacement }) = drain {
+                let (retry_at, requested, error) = if let Some(replacement) = replacement {
+                    deadline = Some(replacement.deadline);
+                    (replacement.retry_at, Some(replacement.requested), "config reload draining the inbox")
+                } else {
+                    (since, None, "removed from config, finishing prompts")
+                };
                 workload.drain(ants_proto::Unserved {
                     since,
                     retry_at,
-                    error: if deadline.is_some() {
-                        "config reload draining the inbox"
-                    } else {
-                        "removed from config, finishing prompts"
-                    }
-                    .to_owned(),
+                    error: error.to_owned(),
+                    reload: Some(ants_proto::ReloadDrain { requested }),
                 });
             }
             tokio::select! {
@@ -283,7 +303,7 @@ async fn wait_unserved(config: &Config, js: Option<&jetstream::Context>, unserve
     let Unserved { since, error, retry_in } = unserved;
     let mut entry = colony::entry(config).await;
     let retry_at = chrono::Duration::from_std(retry_in).map_or(entry.started_at, |wait| entry.started_at + wait);
-    entry.unserved = Some(ants_proto::Unserved { since, error, retry_at });
+    entry.unserved = Some(ants_proto::Unserved { since, error, retry_at, reload: None });
     let standing = async {
         match js {
             Some(js) => {

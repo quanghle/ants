@@ -96,6 +96,9 @@ pub struct ColonyEntry {
     /// the replacement deadline (equal to `since` for removal). Missing while accepting messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unserved: Option<Unserved>,
+    /// Whether the inbox can take new work. Absent on daemons without readiness reporting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepting: Option<bool>,
     /// Set while a fallback of the ant answers its messages, its own harness signed out, out of quota or failing to
     /// start. Missing otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -143,6 +146,14 @@ pub struct Paused {
     /// restarted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<UserId>,
+}
+
+/// Public harness and model settings of a worker waiting to replace a draining inbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestedWorker {
+    pub harness: String,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
 }
 
 /// The model settings of an ant's config, as its colony entry reports them ([`ColonyEntry::model`]). A missing
@@ -216,6 +227,16 @@ pub struct Unserved {
     pub error: String,
     /// When serving is tried again.
     pub retry_at: DateTime<Utc>,
+    /// Set during a config drain. Missing for serving errors or older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reload: Option<ReloadDrain>,
+}
+
+/// What the daemon is draining for. The start and deadline are in the enclosing status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReloadDrain {
+    /// Missing when the ant was removed from config.
+    pub requested: Option<RequestedWorker>,
 }
 
 /// A provider limit an ant's harness ran into, as its colony entry reports it ([`ColonyEntry::limited`]).
@@ -358,6 +379,7 @@ mod tests {
             limited: None,
             failing: None,
             unserved: None,
+            accepting: None,
             fallback: None,
             memory_low: None,
             max_held: None,
@@ -440,7 +462,7 @@ mod tests {
         };
         round_trips(&failing, r#""failing":{"since":"2026-01-01T00:00:00Z","error":"copilot: not found"}"#);
         let unserved = ColonyEntry {
-            unserved: Some(Unserved { since, error: "consumer limit".to_owned(), retry_at: until }),
+            unserved: Some(Unserved { since, error: "consumer limit".to_owned(), retry_at: until, reload: None }),
             ..entry.clone()
         };
         round_trips(

@@ -33,6 +33,7 @@ pub struct Workload {
 #[derive(Debug, Default, Clone)]
 struct Shown {
     draining: Option<ants_proto::Unserved>,
+    accepting: bool,
     agent: Option<HarnessAgent>,
     signed_out: Option<SignInNeeded>,
     limited: Option<HarnessLimit>,
@@ -50,6 +51,7 @@ impl Shown {
     fn stamp(self, entry: &mut ColonyEntry) {
         let Self {
             draining,
+            accepting,
             agent,
             signed_out,
             limited,
@@ -61,6 +63,7 @@ impl Shown {
             profile,
             sense_unkept,
         } = self;
+        entry.accepting = Some(accepting && draining.is_none());
         if draining.is_some() {
             entry.unserved = draining;
         }
@@ -80,6 +83,10 @@ impl Shown {
 impl Workload {
     pub(crate) fn drain(&self, status: ants_proto::Unserved) {
         self.set(|s| &mut s.draining, Some(status));
+    }
+
+    pub(crate) fn set_accepting(&self, accepting: bool) {
+        self.set(|s| &mut s.accepting, accepting);
     }
 
     pub(crate) fn draining(&self) -> bool {

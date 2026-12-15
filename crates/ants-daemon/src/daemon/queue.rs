@@ -195,6 +195,7 @@ impl Inbox<'_> {
         let mut paused = self.settings.pause.subscribe();
         let mut drift = self.settings.drift.subscribe();
         let mut widening: Waiting<'_> = Fuse::terminated();
+        self.workload.set_accepting(!self.holds_messages(paused.borrow().is_some()));
         loop {
             let junk_waits = !self.holds.junk.is_empty() && waits.stalling.is_terminated();
             let retry_deadline = threads.values().filter_map(|t| t.retry.as_ref().map(|r| r.until)).min();
@@ -270,6 +271,7 @@ impl Inbox<'_> {
             }
         }
 
+        self.workload.set_accepting(false);
         drop(messages);
         self.finish(running, stop, threads, asks, answering).await;
     }
@@ -340,6 +342,7 @@ impl Inbox<'_> {
         let pause = paused.borrow_and_update().clone();
         let held = self.holds_messages(pause.is_some());
         self.workload.set_paused(pause);
+        self.workload.set_accepting(!held);
         if matches!(ready, Ready::All) {
             threads.values_mut().for_each(|t| t.gated = false);
         }

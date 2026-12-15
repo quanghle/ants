@@ -51,6 +51,7 @@ pub async fn entry(config: &Config) -> ColonyEntry {
         limited: None,
         failing: None,
         unserved: None,
+        accepting: Some(false),
         fallback: None,
         memory_low: None,
         paused: config.pause.get(),

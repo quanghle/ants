@@ -5,6 +5,7 @@ pub(crate) mod settings;
 use ants_daemon::bus::relayed::GuardedKv as _;
 use std::time::Duration;
 
+use ants_client::readiness::{Readiness, Settings};
 use ants_daemon::records::chains;
 use ants_daemon::{bus, colony};
 use ants_proto::{CHAINS_BUCKET, COLONY_BUCKET, COLONY_TTL, ColonyEntry, LimitKind, UserId, subject};
@@ -69,6 +70,9 @@ pub fn held(entries: &[ColonyEntry], now: DateTime<Utc>) -> Vec<String> {
 
 fn unserved_line(e: &ColonyEntry, now: DateTime<Utc>) -> Option<String> {
     let unserved = e.unserved.as_ref()?;
+    if unserved.reload.is_some() {
+        return Some(format!("{}: inbox draining on {}, messages wait queued.", e.ant, e.machine));
+    }
     let retry = match (unserved.retry_at - now).to_std() {
         Ok(wait) if !wait.is_zero() => format!("tried again in {}", short(wait)),
         _ => "tried again now".to_owned(),
@@ -373,12 +377,51 @@ pub fn table(entries: &[ColonyEntry], now: DateTime<Utc>) -> String {
     crate::text::columns(&rows)
 }
 
+/// The same worker report in the colony and ant details.
+pub(super) fn worker(e: &ColonyEntry, now: DateTime<Utc>) -> String {
+    let report = Readiness::of(e, now);
+    let settings = |s: Settings<'_>| {
+        let model = s.model.unwrap_or("default");
+        let effort = s.reasoning_effort.unwrap_or("default");
+        ants_proto::one_line(&format!("{} {model} (effort {effort})", s.harness), 240)
+    };
+    let requested = report.requested.map_or_else(|| "unavailable".to_owned(), settings);
+    let accepting = match report.accepting {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    };
+    let drain = match (report.drain_started_at, report.drain_seconds, report.drain_deadline) {
+        (Some(start), Some(seconds), Some(deadline)) => {
+            format!(", draining since {start} ({seconds}s), deadline {deadline}")
+        }
+        (Some(start), Some(seconds), None) => format!(", draining since {start} ({seconds}s)"),
+        _ => String::new(),
+    };
+    format!(
+        "effective {}, requested {requested}{drain}, handling {}, accepting {accepting}. {}",
+        settings(report.effective),
+        e.handling,
+        report.next_action
+    )
+}
+
+/// The worker notes of the colony's text view: only for the ants whose readiness needs attention.
+fn workers(entries: &[ColonyEntry], now: DateTime<Utc>) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|e| Readiness::of(e, now).needs_attention())
+        .map(|e| format!("{}: {}", e.ant, worker(e, now)))
+        .collect()
+}
+
 /// An entry as one JSON object, with its `state` added, and from the ant's identity record in `faces` when it has one,
 /// its `born`, `prompts` and `sense` (its sense id), and its `avatar` (the face), `color` and `seed`: where the face's
 /// seed comes from, `avatar` (set by a human), `sense`, `id` (the record's) or `name` (no record).
 pub fn json(entry: &ColonyEntry, now: DateTime<Utc>, faces: &Faces) -> Result<String> {
     let mut value = serde_json::to_value(entry)?;
     if let Some(object) = value.as_object_mut() {
+        object.insert("readiness".to_owned(), serde_json::to_value(Readiness::of(entry, now))?);
         object.insert("state".to_owned(), State::of(entry, now).as_str().into());
         let identity = faces.identity(&entry.ant);
         let avatar = faces.avatar(&entry.ant);
@@ -495,6 +538,7 @@ pub async fn show(nats: &crate::connection::Nats<'_>, json: bool, team: Option<U
         let collisions = faces.collisions(entries.iter().map(|e| &e.ant));
         let notes = [
             moved,
+            workers(&entries, now),
             held(&entries, now),
             memory_low(&entries, now),
             sense_unkept(&entries),
@@ -836,12 +880,116 @@ mod tests {
     }
 
     #[test]
+    fn readiness_tracks_the_worker_across_reload_and_recovery() {
+        use ants_proto::{AntModel, ReloadDrain, RequestedWorker, Unserved};
+        let now = Utc::now();
+        let mut e = entry("dev-a", 600, 0, now);
+        let report = |e: &ColonyEntry| {
+            let row: serde_json::Value = serde_json::from_str(&json(e, now, &Faces::plain()).unwrap()).unwrap();
+            row["readiness"].clone()
+        };
+        let old = serde_json::to_value(&e).unwrap();
+        assert!(old.get("accepting").is_none());
+        assert!(report(&serde_json::from_value(old).unwrap())["accepting"].is_null());
+        e.accepting = Some(true);
+        e.model = AntModel::of(Some("old".into()), Some("low".into()), Some("private-context".into()));
+        e.drift = vec!["model".into()];
+        assert_eq!(report(&e)["accepting"], true);
+        e.activity = Activity::Working;
+        e.handling = 2;
+        assert_eq!(report(&e)["accepting"], true);
+        assert!(report(&e)["drain_started_at"].is_null());
+        let since = now - chrono::Duration::seconds(400);
+        let drain = |deadline| Unserved {
+            since,
+            retry_at: deadline,
+            error: "config reload draining the inbox".to_owned(),
+            reload: Some(ReloadDrain {
+                requested: Some(RequestedWorker {
+                    harness: "codex".into(),
+                    model: Some("new".into()),
+                    reasoning_effort: Some("high".into()),
+                }),
+            }),
+        };
+        e.unserved = Some(drain(now + chrono::Duration::seconds(1)));
+        let r = report(&e);
+        #[derive(serde::Deserialize)]
+        struct LegacyUnserved {
+            since: DateTime<Utc>,
+            retry_at: DateTime<Utc>,
+        }
+        let legacy: LegacyUnserved = serde_json::from_value(serde_json::to_value(&e.unserved).unwrap()).unwrap();
+        assert_eq!(legacy.since, since);
+        assert!(legacy.retry_at > now);
+        assert_eq!(r["effective"]["model"], "old");
+        assert_eq!(r["requested"]["reasoning_effort"], "high");
+        assert_eq!(r["drain_seconds"], 400);
+        assert_eq!(r["accepting"], false);
+        assert!(!r.to_string().contains("private-context"));
+        let line = worker(&e, now);
+        assert!(
+            line.contains("requested codex new (effort high)") && line.contains("handling 2, accepting no"),
+            "{line}"
+        );
+        e.unserved = Some(drain(now));
+        assert!(worker(&e, now).contains("overdue"));
+        e.heartbeat_at = now - chrono::Duration::seconds(300);
+        assert!(report(&e)["accepting"].is_null());
+        assert_eq!(report(&e)["drain_seconds"], 100);
+        e.heartbeat_at = now;
+        e.unserved = None;
+        e.accepting = Some(true);
+        e.harness = "codex".into();
+        e.model = AntModel::of(Some("new".into()), Some("high".into()), None);
+        let r = report(&e);
+        assert_eq!(r["effective"], r["requested"]);
+        assert_eq!(r["accepting"], true);
+        assert!(r["drain_seconds"].is_null());
+        assert!(!worker(&e, now).contains("draining"));
+    }
+
+    #[test]
+    fn the_colony_notes_only_workers_needing_attention() {
+        use ants_proto::{AntModel, ReloadDrain, RequestedWorker, Unserved};
+        let now = Utc::now();
+        let mut healthy = entry("dev-a", 600, 0, now);
+        healthy.accepting = Some(true);
+        healthy.model = AntModel::of(Some("m".into()), Some("high".into()), None);
+        let mut busy = entry("dev-b", 600, 0, now);
+        busy.accepting = Some(true);
+        busy.activity = Activity::Working;
+        busy.handling = 3;
+        assert!(workers(&[healthy.clone(), busy], now).is_empty(), "a healthy worker gets no note");
+        let mut unknown = entry("dev-c", 600, 0, now);
+        unknown.accepting = None;
+        let mut draining = entry("dev-d", 600, 0, now);
+        draining.accepting = Some(true);
+        draining.unserved = Some(Unserved {
+            since: now,
+            retry_at: now + chrono::Duration::seconds(60),
+            error: "config reload draining the inbox".to_owned(),
+            reload: Some(ReloadDrain {
+                requested: Some(RequestedWorker {
+                    harness: draining.harness.clone(),
+                    model: None,
+                    reasoning_effort: None,
+                }),
+            }),
+        });
+        let notes = workers(&[healthy, unknown, draining], now);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].starts_with("dev-c: ") && notes[1].starts_with("dev-d: "), "{notes:?}");
+    }
+
+    #[test]
     fn an_ant_its_daemon_cannot_serve_says_why_and_when_it_is_tried_again() {
         let now = Utc::now();
         let dev_a: UserId = "dev-a".parse().unwrap();
         let mut e = entry("dev-a", 600, 2, now);
         e.paused = Some(ants_proto::Paused { since: now, by: None });
         e.unserved = Some(ants_proto::Unserved {
+            reload: None,
             since: now - chrono::Duration::minutes(3),
             error: "the ANTS stream holds its 10000 consumers".to_owned(),
             retry_at: now + chrono::Duration::seconds(40),

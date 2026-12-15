@@ -137,6 +137,23 @@ A team, kept in `ants_teams` ([architecture.md](architecture.md)), has a lead, a
 - A retired ant (`ants retire`, `ants ant retire`, a manager's retirement) or a revoked one (`ants auth revoke NAME`) leaves its team, and its channels ([architecture.md](architecture/messaging.md#channels)); a lead leaving leaves the team without a lead of its own, so that it takes the lead of the nearest team above it with one. A team with no lead, nor any above it, refuses messages, and `ants doctor` warns of it, until a human names one (`ants team set TEAM --lead ANT`). When the directory cannot be changed, the command says so and names `ants team remove TEAM ANT`.
 - A directory breaking the rules (written by hand or by an older writer) cannot be read or changed by `ants team`, `ants chat` or the daemons, and `ants doctor` fails naming `ants team repair`. `ants team repair` prints each rule it breaks, a line each; `--apply` writes it repaired by compare-and-set, read and repaired again while another writer changes it meanwhile, and tells each team it changed on the human's status. The repair goes in directory order, the order teams were created and members added: a team listed again loses its later entry, whose members are then on no team; a member listed twice in a team, or on several teams, stays where it came first, in the team that comes first, and leaves the others; a team holding itself, directly or through its member teams, has the team of the cycle that comes first leave the team holding it, so that it is a top-level team; a lead no longer a direct ant member of its team is cleared; a description over 1000 characters is cut. A directory that is no JSON a team directory reads is not repaired: deleting key `directory` of `ants_teams` starts it over.
 
+### Worker readiness
+
+`ants ant show ANT` and the ant details in `ants chat` report the effective and requested harness, model and effort, messages in
+hand, ability to accept work and a next action. A busy worker can still accept work. The text view of `ants colony`
+notes the same report only for an ant needing attention: one not known to accept work, draining for a reload or
+removal, or requested settings that differ from the effective ones. A healthy ant gets no note; its JSON still holds
+the report. Stale heartbeats
+leave current readiness unknown. For older daemons, a reported hold can rule out work and otherwise
+readiness is unknown. During a reload, the report shows the drain start, elapsed time and replacement
+deadline. A stale report stops counting at the last heartbeat.
+Config drift describes differences from local settings and does not indicate a pending reload.
+
+In JSON, the colony entry includes `handling` and a `readiness` object with `effective`, `requested`,
+`drain_started_at`, `drain_seconds`, `drain_deadline`, `accepting` and `next_action`. Each settings object contains only
+`harness`, `model` and `reasoning_effort`. Unknown readiness and unavailable requested settings are `null`.
+After replacement, drain fields return to `null`. In `ants ant show --json` the entry is under `colony`.
+
 ### Colony settings
 
 The colony's settings hold for every ant: one record, `colony` in the bucket `ants_colony_settings`, which humans

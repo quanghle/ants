@@ -291,7 +291,16 @@ impl Running {
     }
 
     fn reload(&mut self) {
-        self.stop.reload(self.next.as_ref().map(|_| std::time::Duration::from_secs(300)));
+        let next = self.next.as_ref().map(|config| {
+            let harness = &config.harness;
+            let requested = ants_proto::RequestedWorker {
+                harness: harness.harness.to_string(),
+                model: harness.model_settings.model.clone(),
+                reasoning_effort: harness.model_settings.reasoning_effort.clone(),
+            };
+            (std::time::Duration::from_secs(300), requested)
+        });
+        self.stop.reload(next);
         self.stopping = true;
     }
 

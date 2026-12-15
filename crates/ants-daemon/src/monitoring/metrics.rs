@@ -832,7 +832,7 @@ mod tests {
         let workload = Arc::new(Workload::default());
         let connected = a.connected(client.clone(), workload.clone());
         let now = chrono::Utc::now();
-        workload.drain(ants_proto::Unserved { since: now, error: "reload".to_owned(), retry_at: now });
+        workload.drain(ants_proto::Unserved { since: now, error: "reload".to_owned(), retry_at: now, reload: None });
         assert!(!a.reload_expired.load(Ordering::Relaxed));
         a.reload_expired();
         assert!(!Daemon.healthy());

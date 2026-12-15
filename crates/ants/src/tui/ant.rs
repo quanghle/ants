@@ -472,7 +472,7 @@ impl Page {
 }
 
 /// Where and how the ant runs, its labels lined up, in lines of at most `width` characters: the whoami and profile
-/// wrapped, under their labels, the other values cut.
+/// and worker readiness wrapped under their labels. Other values are cut.
 fn about(entry: Option<&ColonyEntry>, now: DateTime<Utc>, width: usize, awaiting: bool) -> Vec<Line<'static>> {
     let Some(entry) = entry else {
         let text = if awaiting { super::nav::AWAITING } else { "not in the colony: no daemon serves it now" };
@@ -483,7 +483,7 @@ fn about(entry: Option<&ColonyEntry>, now: DateTime<Utc>, width: usize, awaiting
     let room = width.saturating_sub(label + 1);
     let mut lines = Vec::new();
     for (name, value) in rows {
-        let parts = if name == "whoami" || name == "profile" {
+        let parts = if matches!(name, "whoami" | "profile" | "worker") {
             value.lines().flat_map(|line| markdown::wrap(&[Span::raw(line.to_owned())], room.max(1))).collect()
         } else {
             vec![vec![Span::raw(crate::text::excerpt(&value, room))]]
@@ -769,20 +769,20 @@ mod tests {
         m.focus = crate::tui::model::Focus::View;
         let tabs = |shown: &str| shown.lines().position(|l| l.contains("threads (0)")).unwrap();
         let shown = screen(&m, 160, 36, at(3));
-        assert_eq!(tabs(&shown), 16, "the box keeps the 13 rows of the about column: {shown}");
-        assert!(shown.contains("whoami       word01") && !shown.contains("word40"), "{shown}");
-        assert!(shown.contains("[ ] 5 more lines") && shown.contains("[ ] 4 more lines"), "{shown}");
+        assert_eq!(tabs(&shown), 16, "wrapped details keep the height of the box: {shown}");
+        assert!(shown.contains("worker       effective copilot") && !shown.contains("word40"), "{shown}");
+        assert!(shown.contains("[ ] 8 more lines") && shown.contains("[ ] 4 more lines"), "{shown}");
 
         m.key(Key::Char(']'), at(3));
         let shown = screen(&m, 160, 36, at(3));
-        assert!(!shown.contains("machine      m1") && shown.contains("[ ] 4 more lines"), "{shown}");
-        assert!(
-            shown.contains("nothing holds dev-a back") && shown.matches("[ ] 4 more lines").count() == 2,
-            "{shown}"
-        );
+        assert!(!shown.contains("machine      m1") && shown.contains("[ ] 7 more lines"), "{shown}");
+        assert!(shown.contains("nothing holds dev-a back") && shown.contains("[ ] 4 more lines"), "{shown}");
         (0..10).for_each(|_| _ = m.key(Key::Char(']'), at(3)));
         let shown = screen(&m, 160, 36, at(3));
-        assert!(shown.contains("word40") && shown.contains("[ ] 5 lines above"), "kept within: {shown}");
+        assert!(
+            shown.contains("whoami       word01") && shown.contains("word40") && shown.contains("[ ] 8 lines above"),
+            "kept within: {shown}"
+        );
         m.key(Key::Char('['), at(3));
         assert!(screen(&m, 160, 36, at(3)).contains("[ ] 1 more line "), "{}", screen(&m, 160, 36, at(3)));
 
@@ -796,7 +796,7 @@ mod tests {
         m.select(nav::Item::Ant(user("dev-b")));
         m.select(nav::Item::Ant(user("dev-a")));
         let shown = screen(&m, 160, 36, at(3));
-        assert!(shown.contains("[ ] 5 more lines") && shown.contains("[ ] 4 more lines"), "scrolled back: {shown}");
+        assert!(shown.contains("[ ] 8 more lines") && shown.contains("[ ] 4 more lines"), "scrolled back: {shown}");
     }
 
     fn restart(now: bool) -> Job {

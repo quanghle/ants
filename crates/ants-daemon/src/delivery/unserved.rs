@@ -493,7 +493,12 @@ mod tests {
             entry("dev-f", &["go"], now),
             ColonyEntry { paused: Some(ants_proto::Paused { since: now, by: None }), ..entry("dev-g", &["rust"], now) },
             ColonyEntry {
-                unserved: Some(ants_proto::Unserved { since: now, error: "full".to_owned(), retry_at: now }),
+                unserved: Some(ants_proto::Unserved {
+                    since: now,
+                    error: "full".to_owned(),
+                    retry_at: now,
+                    reload: None,
+                }),
                 ..entry("dev-h", &["rust", "docs"], now)
             },
         ];
@@ -624,7 +629,7 @@ mod tests {
         *paused.locked() = None;
         assert_eq!(watch.check(&is_human, later(27)).await.unwrap(), [], "served again");
         let error = "a server error".to_owned();
-        *unserved.locked() = Some(ants_proto::Unserved { since: later(20), error, retry_at: later(37) });
+        *unserved.locked() = Some(ants_proto::Unserved { since: later(20), error, retry_at: later(37), reload: None });
         let found = watch.check(&is_human, later(36)).await.unwrap();
         assert_eq!(
             found.iter().map(|f| (&f.ant, f.paused, f.absent_since)).collect::<Vec<_>>(),

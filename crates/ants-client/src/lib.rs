@@ -35,6 +35,7 @@ pub mod markdown;
 pub mod parser;
 pub mod pulls;
 pub mod questions;
+pub mod readiness;
 pub mod relayed;
 pub mod requests;
 pub mod sealed;
