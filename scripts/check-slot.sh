@@ -21,6 +21,8 @@ slot_dir=${ANTS_CHECK_SLOT_DIR:-/tmp/ants-check-slots}
 slot_poll=${ANTS_CHECK_SLOT_POLL:-2}
 # Seconds a lock directory may stay without an owner file before a waiter breaks it.
 slot_grace=3
+# Seconds a waiter waits on the lock of the same live holder before saying who holds it.
+slot_stuck=${ANTS_CHECK_SLOT_STUCK:-10}
 # A waiter sweeps the slots and the queue for dead processes' entries every this many polls.
 slot_sweep_every=5
 slot_ticket=
@@ -86,11 +88,17 @@ slot_key() {
     echo "${k//:/-}"
 }
 
-# Writes this shell's owner file, lock-owner.PID, unless it exists. It is written whole before it is linked anywhere,
-# and never rewritten while it is, so that no one reads a half-written owner.
+# Writes this shell's owner file, lock-owner.PID, unless it already names this shell. It is written whole under another
+# name and renamed into place, so that no one reads a half-written owner. A file left by a dead process given the same
+# PID is replaced rather than reused, as it would make a live holder's lock look dead; renaming over it leaves any
+# link to it, such as the dead process's lock/owner, as it was.
 slot_owner() {
+    local f="$slot_dir/lock-owner.$$" pid= lstart=
     [ -n "$slot_me_lstart" ] || slot_me_lstart=$(slot_lstart $$) || true
-    [ -f "$slot_dir/lock-owner.$$" ] || printf '%s\n%s\n' "$$" "$slot_me_lstart" >"$slot_dir/lock-owner.$$"
+    { read -r pid && read -r lstart; } 2>/dev/null <"$f" || true
+    [ "$pid" != "$$" ] || [ "$lstart" != "$slot_me_lstart" ] || return 0
+    printf '%s\n%s\n' "$$" "$slot_me_lstart" >"$slot_dir/lock-owner.new.$$" &&
+        mv -f "$slot_dir/lock-owner.new.$$" "$f"
 }
 
 # Removes owner file $1 if it still names the dead process $2 (PID and start time on two lines); fails where it does not,
@@ -120,7 +128,7 @@ slot_unlink_dead() {
 # slot_unlink_dead), never because it is missing, as that is the lock changing hands; a directory left without an owner
 # file past slot_grace is removed with rmdir, which fails once an owner file is linked into it.
 slot_lock() {
-    local owner="$slot_dir/lock-owner.$$" checked= checked_at=0 idle_ino= idle_since=0 ino
+    local owner="$slot_dir/lock-owner.$$" checked= checked_at=0 idle_ino= idle_since=0 ino held_by= held_since=0 told=
     while :; do
         slot_owner
         # A signal is deferred between the mkdir and the link, as an exit there would leave a lock owned by no one,
@@ -141,7 +149,7 @@ slot_lock() {
         [ -z "$slot_pending" ] || { rm -f "$owner"; exit "$slot_pending"; }
         if slot_read "$slot_dir/lock/owner"; then
             idle_ino=
-            [ "$slot_rpid" != "$$" ] || { rm -f "$owner"; return 0; }
+            [ "$slot_rpid" != "$$" ] || [ "$slot_rlstart" != "$slot_me_lstart" ] || { rm -f "$owner"; return 0; }
             # The same owner is checked at most once a second, as each check runs ps.
             if [ "$slot_rpid"$'\n'"$slot_rlstart" != "$checked" ] || [ $SECONDS -gt $checked_at ]; then
                 checked="$slot_rpid"$'\n'"$slot_rlstart" checked_at=$SECONDS
@@ -154,6 +162,13 @@ slot_lock() {
                     slot_locking=
                     [ -z "$slot_pending" ] || { rm -f "$owner"; exit "$slot_pending"; }
                 fi
+            fi
+            # A live holder stuck with the lock (stopped, or its ps hanging) is named once, for a hung run to be told.
+            if [ "$slot_rpid"$'\n'"$slot_rlstart" != "$held_by" ]; then
+                held_by="$slot_rpid"$'\n'"$slot_rlstart" held_since=$SECONDS told=
+            elif [ -z "$told" ] && [ $((SECONDS - held_since)) -ge "$slot_stuck" ]; then
+                slot_say "waiting on the slot directory's lock, held for ${slot_stuck}s and more by pid $slot_rpid"
+                told=1
             fi
         elif ino=$(ls -di "$slot_dir/lock" 2>/dev/null) && read -r ino _ <<<"$ino" && [ -n "$ino" ]; then
             # Without an owner: the same directory, by its inode, past slot_grace is removed.
@@ -173,7 +188,7 @@ slot_lock() {
 # Releases the lock if this shell holds it. A signal is deferred between the removal of the owner file and of the
 # directory, as an exit there would leave a lock owned by no one.
 slot_unlock() {
-    slot_read "$slot_dir/lock/owner" && [ "$slot_rpid" = "$$" ] || return 0
+    slot_read "$slot_dir/lock/owner" && [ "$slot_rpid" = "$$" ] && [ "$slot_rlstart" = "$slot_me_lstart" ] || return 0
     slot_locking=1
     rm -f "$slot_dir/lock/owner"
     rmdir "$slot_dir/lock" 2>/dev/null || true
@@ -282,7 +297,7 @@ slot_release() {
     slot_pending=
     [ -z "$slot_ticket" ] || rm -f "$slot_dir/slots/$slot_ticket" "$slot_dir/queue/$slot_ticket"
     slot_unlock
-    rm -f "$slot_dir/lock-owner.$$"
+    rm -f "$slot_dir/lock-owner.$$" "$slot_dir/lock-owner.new.$$"
     slot_ticket=
 }
 
