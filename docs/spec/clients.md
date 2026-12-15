@@ -72,9 +72,10 @@ terminal's mouse, notifications and clipboard (quang, 2026-11-18, ants-yyiru).
   or a slash command, with a palette of every place and command. A message to a busy thread steers it unless marked to
   wait (quang, 2026-11-18, ants-yyiru; docs/cli.md#ants-chat-command-bar).
 - **Work and channels.** Work shows what each ant is doing, its delegations and its tasks, with task boards beneath
-  (tasks.md), and each board's milestones with their progress, blockers and readiness by board and overall (planned;
-  quang, 2026-12-14, ants-nu3; [tasks.md](tasks.md#milestones)). A channel's view shows its description, members and
-  threads by state, and lets those allowed edit its members (quang, 2026-11-17, ants-h06gr).
+  (tasks.md), and each board's milestones with their progress, blockers and readiness by board and overall, and what a
+  removal leaves to do or watch on a forge (planned; quang, 2026-12-14, ants-nu3, ants-nu3.3.2;
+  [tasks.md](tasks.md#milestones)). A channel's view shows its description, members and threads by state, and lets those
+  allowed edit its members (quang, 2026-11-17, ants-h06gr).
 - **Trails.** A side panel lists the trail runs reporting on a thread, and a step's thread names its run (quang,
   2026-12-05, ants-1e69f).
 - **Ants across machines.** An ant's view shows its settings, memories and schedules and sends admin orders to the

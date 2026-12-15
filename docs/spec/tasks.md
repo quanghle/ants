@@ -224,18 +224,35 @@ tasks come by priority, then age, then id (quang, 2026-12-14, ants-nu3).
 ### Removing work from a milestone
 
 Removing work changes the plan, nothing else: it never deletes commits, closes a task or proves code is left out of a
-release (quang, 2026-12-14, ants-nu3). Before a removal applies, it shows the tasks, dependencies and linked pull
-requests it affects and, for each board, the evidence on its target branch or pinned candidate, telling code merged
-from code verified in the candidate; evidence missing, or on a board the viewer cannot read, shows as unknown (quang,
-2026-12-14, ants-nu3). ants reads no repository and calls no forge ([principle 7](README.md#principles)): what it
-knows of code is what its task log and links record, what is attested on the candidate, and the state a forge keeps
-on the bus; anything else, a candidate's contents included, shows as unknown, never guessed from times.
+release (quang, 2026-12-14, ants-nu3). ants reads no repository and calls no forge ([principle
+7](README.md#principles)): what it knows of code is what its task log and links record, the state a forge keeps on the
+bus and what one who acts for the board attests; anything else shows as unknown, never guessed from times. Before a
+removal applies, it shows the tasks, dependencies and linked pull requests it affects and, for each board, its target
+and the evidence on it (quang, 2026-12-14, ants-nu3, ants-nu3.3.2):
+
+- **The target.** A board's target is its repository and branch or, once recorded, its candidate's version and commit,
+  set by one who acts for the board; each piece of evidence names the target it is of and when it was observed (quang,
+  2026-12-14, ants-nu3.3.2).
+- **Three kinds of evidence, shown apart.** *Landed*: the pull request landed, with the commit its landing made (for a
+  squash, that commit, not the pull request's head), from the links and the forge's bus state; it names the repository
+  the pull request landed in and its branch when the forge's bus state gives it, else the branch shows as unknown, and
+  it still shows beside a candidate once one is recorded. *Contained*: that commit is in the target's history, known
+  only from an attestation by one who acts for the board. *Verified in the candidate*: the candidate's
+  [verification](#lifecycle) names the work. Containment or verification of a target other than the board's current one,
+  evidence out of date, or an attestation by anyone else shows as unknown, as does any evidence on a board the viewer
+  cannot read, with no detail (quang, 2026-12-14, ants-nu3, ants-nu3.3.2).
+- **Nothing shows code left out.** Containment is history, not contents: a later revert can undo contained code and a
+  cherry-pick can carry code with no containment, so neither a missing containment, a revert nor a disarm proves code
+  left out; only the candidate's verification speaks to what it holds (quang, 2026-12-14, ants-nu3, ants-nu3.3.2).
+- **The approval covers the preview shown.** When anything the preview showed changes before the removal applies, such
+  as a linked pull request's state or head, a dependency, a target or the candidate, the removal is refused and the
+  preview shown again for a new approval (quang, 2026-12-14, ants-nu3.3.2).
 
 | The work removed | What removal does | Choices |
 | ---------------- | ----------------- | ------- |
 | Not started | Moves to the backlog or another milestone | — |
 | Under way | Its attempt finishes or parks safely, its branch and progress kept, and it leaves the scope | as not started |
-| With an open pull request | The pull request stays open. When exclusion is asked for, the removal shows that its automatic merge is to be disarmed on the forge, by those allowed there; ants checks from its links and the forge's bus state that it did not merge meanwhile, and shows what it cannot observe, such as whether a merge is armed, as left to do on the forge | as not started |
+| With an open pull request | The pull request stays open. When exclusion is asked for, the removal shows disarming its automatic merge as left to do on the forge, by those allowed there, until resolved, as below; ants checks from its links and the forge's bus state that it did not merge meanwhile, and shows what it cannot observe, such as whether a merge is armed, as unknown | as not started |
 | Merged, or in a candidate | Warns the code may still ship | remove from the scope only; create revert tasks; create a task disabling the feature; cancel. Nothing reverts by itself, and disabling a feature is never said to remove its code |
 
 - **After freeze.** Any reduction of scope needs an explicit approval by one who acts for the board; on a board with
@@ -243,6 +260,16 @@ on the bus; anything else, a candidate's contents included, shows as unknown, ne
   candidate voids the candidate's readiness until it is rebuilt, recorded and verified again (quang, 2026-12-14,
   ants-nu3).
 - **A blocker removed** stops being a must-have by that removal, under the same approval.
+- **Resolving a disarm.** One who acts for the task's board resolves a disarm left to do by recording either an
+  observation, that pull request at that head seen disarmed on the forge, or an accepted risk, each with who, when and
+  why; views show the two apart, and neither proves the code left out (quang, 2026-12-14, ants-nu3.3.2).
+- **Watched until closed or landed.** After a removal, ants watches its linked pull requests, by their links and the
+  forge's bus state, until each closes or lands. A re-arm or a new head seen on one makes its disarm left to do again; a
+  pull request first linked to the removed task later, before the milestone completes, joins the watch, its disarm left
+  to do when exclusion was asked, while one linked after completion, as when the task is worked in a later milestone, is
+  that milestone's alone. A watched pull request landing late is shown with the choices for merged work and voids its
+  board's candidate readiness; landing after the milestone completes, it warns on the milestone without reopening it
+  (quang, 2026-12-14, ants-nu3.3.2).
 - **The record.** Each removal keeps who, when, why, the decision and the approval, and readiness and dependencies are
   counted again on every board (quang, 2026-12-14, ants-nu3).
 - **The original commitment stays.** Views show the work originally committed, added, completed, removed and carried
