@@ -438,8 +438,11 @@ each append to the task log, at its start and every minute. The ant's own daemon
   `https://HOST/REPO#N`; `ACCOUNT` or `REPO` not of lowercase letters, digits, `-` and `_`; a number of 0; another kind
   of page) is refused with the form to name. Only the syntax is checked: the forge is not asked at arming, so a
   repository the forge lacks is stored as named and its wait ends as `cannot_fire` once the forge's announcement covers
-  the wait. Until the keeper has read an announcement, and on a colony with no forge, every URL stays as named, a
-  `/pulls/N` one a Forgejo page. After the announcement, a result wait on the same forge matches an earlier
+  the wait. A `pull_request` wait naming a pull request in the form `https://HOST/ACCOUNT/REPO#N`, or a `ci_run` wait
+  naming a run as `https://HOST/ACCOUNT/REPO/runs/ID`, on another origin than the forge's (another host, port or
+  scheme) is refused with the forge's form, as it could never fire; one armed before the announcement ends as
+  `cannot_fire` once, and arming it again is refused. Until the keeper has read an announcement, and on a colony with
+  no forge, every URL stays as named, a `/pulls/N` one a Forgejo page. After the announcement, a result wait on the same forge matches an earlier
   `/pulls/N` link and records a merge on the original link. Linking a non-GitHub `/pull/N` page as a result or for review requires an
   announcement naming that origin. URLs of another host, and GitHub's, are never rewritten.
 

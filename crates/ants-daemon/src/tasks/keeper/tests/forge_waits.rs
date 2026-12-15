@@ -122,6 +122,17 @@ impl Colony {
         applied(Some(self.keeper.answer(&ask).await.unwrap()));
     }
 
+    /// Why the keeper refuses to park the task on a wait of `kind` on `on`.
+    async fn refused_wait(&self, task: &TaskId, fence: u64, kind: WaitKind, on: &str) -> String {
+        let wait = WaitSpec { kind, on: Some(on.to_owned()), deadline: Utc::now() + chrono::TimeDelta::hours(1) };
+        let mut ask = change(&ant("dev-b"), task, TaskChange::WaitSet { wait });
+        ask.fence = Some(fence);
+        match self.keeper.answer(&ask).await.unwrap() {
+            TaskOutcome::Refused { refusal: TaskRefusal::Invalid { why } } => why,
+            other => panic!("a wait on {on} was not refused: {other:?}"),
+        }
+    }
+
     async fn link(&self, task: &TaskId, fence: u64, url: &str) {
         let link = Link::PullRequest { url: url.to_owned(), number: None, merged: None };
         let mut ask = change(&ant("dev-b"), task, TaskChange::Linked { link });
@@ -305,10 +316,38 @@ async fn a_check_run_still_in_the_forges_outbox_pends_until_it_is_put_and_ends()
     announce(&js, "s1", colony.covered_after(&task).await).await;
     assert_eq!(colony.fired(&task).await.0, WaitOutcome::CannotFire);
     let (task, fence) = colony.task("Wait for a run elsewhere").await;
-    colony.park(&task, fence, WaitKind::CiRun, Some("https://elsewhere.example/quang/ants/runs/R1-1")).await;
+    let why =
+        colony.refused_wait(&task, fence, WaitKind::CiRun, "https://elsewhere.example/quang/ants/runs/R1-1").await;
+    assert!(why.contains("is not on this colony's forge (https://hub.example)"), "{why}");
+}
+
+#[tokio::test]
+async fn a_wait_on_another_origin_fires_once_and_arming_it_again_is_refused() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    let js = colony.js.clone();
+    // Armed before the forge announced its origin, a wait of another origin is stored as named.
+    let (task, fence) = colony.task("Wait for a pull request elsewhere").await;
+    let elsewhere = "https://forge.elsewhere.example/quang/ants#1";
+    colony.park(&task, fence, WaitKind::PullRequest, Some(elsewhere)).await;
+    announce(&js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
     let (outcome, output) = colony.fired(&task).await;
     assert_eq!(outcome, WaitOutcome::CannotFire);
     assert!(output.contains("is not on this colony's forge (https://hub.example)"), "{output}");
+
+    // Arming it again, as the 0.14.0 rehearsal's ant did on each wake, is refused: the wait fired once, and stays as
+    // it fired. So is the forge's own pull request under another scheme.
+    let fired = colony.task_now(&task).await;
+    for other in [elsewhere, "http://hub.example/quang/ants#1"] {
+        let why = colony.refused_wait(&task, fence, WaitKind::PullRequest, other).await;
+        assert!(why.contains("is not on this colony's forge (https://hub.example)"), "{other}: {why}");
+        assert!(why.contains("https://hub.example/ACCOUNT/REPO#N"), "{other}: {why}");
+    }
+    assert_eq!(colony.task_now(&task).await, fired);
+
+    // The forge's own pull request is armed as before.
+    colony.park(&task, fence, WaitKind::PullRequest, Some(&pull_url(1))).await;
+    colony.stays_waiting(&task).await;
 }
 
 #[tokio::test]
