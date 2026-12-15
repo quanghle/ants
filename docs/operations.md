@@ -149,13 +149,15 @@ Before the other machine takes the ant, a failed move leaves it where it was. Af
 
 ### Worktrees on disk
 
-An ant's thread worktrees, with their build outputs, are what fills a machine's disk fastest. The daemon's sweep removes them once nothing would be lost, keeps each ant's under `worktree_cap` (default `100GB`) and holds the machine's disk at 15% free ([config.md](config/worktrees.md#when-a-worktree-goes)); what it must keep, it reports in `ants doctor`, which reads the sweep's `<home>/worktrees.json`, lists each home's `worktrees` directory once and asks the disk for its free space, walking no worktree and running no git:
+An ant's thread worktrees, with their build outputs, are what fills a machine's disk fastest. The daemon's sweep removes them once nothing would be lost, keeps each ant's under `worktree_cap` (default `100GB`) and holds the machine's disk above the floor of `[worktree_sweep]` (15% free by default, or a size with `disk_floor`), deleting the idle `target/` of worktrees with nothing live before it removes any worktree ([config.md](config/worktrees.md#when-a-worktree-goes)); what it must keep, it reports in `ants doctor`, which reads the sweep's `<home>/worktrees.json`, lists each home's `worktrees` directory once and asks the disk for its free space, walking no worktree and running no git:
 
 | Check | Reports |
 | --- | --- |
 | `ant NAME worktrees` | The disk the ant's worktrees take against its `worktree_cap`, and when the sweep last ran. Warns for each worktree kept because removing it would lose work, naming the thread, its task (or `no task`), what would be lost (uncommitted or untracked files, commits on no remote or in no merged pull request), the disk it takes and the path to inspect; and when worktrees that are live or hold unsaved work alone take more than the cap. |
 | `retired ant NAME worktrees` | The same, for a home under `homes` (default `~/.ants/agents`) that no `[[ant]]` lives in, which a retirement left holding worktrees with unsaved work. Preserve unsaved work, then run `git worktree remove <path>` manually. |
-| `worktree disk floor` | The free space of the file system holding the worktrees, warning under 15%, with what the ants' worktrees take there. |
+| `worktree disk floor` | The free space of the file system holding the worktrees against the floor in effect (`[worktree_sweep]`: 15% by default, or a size), naming it and warning below it, with what the ants' worktrees take there. |
+
+`scripts/check.sh` refuses to start a build on a disk below a floor of its own (`ANTS_CHECK_DISK_FLOOR_PERCENT`, default 15, and `ANTS_CHECK_DISK_FLOOR_GB`, default 50, whichever asks more), listing the `target/` directories of `~/.ants/agents/*/worktrees/*` and the checkout with nothing written in the last hour, with their sizes, as candidates to delete by hand; it deletes nothing. `--no-disk-guard` skips the guard.
 
 For an active ant, the next sweep removes a warned worktree once eligible and all work has been pushed, merged or discarded. For a retired ant, preserve unsaved work and remove the worktree manually. A thread whose worktree was removed and has a message later gets one again on its earlier branch ([config.md](config/worktrees.md#when-a-worktree-goes)).
 

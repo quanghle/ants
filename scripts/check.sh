@@ -11,6 +11,11 @@
 # cargo-deny (`cargo install --locked cargo-deny`), the dependency check is skipped. With --footprint, the footprint
 # check is skipped where scripts/footprint.sh cannot measure: off Linux and macOS, without nats-server, or on macOS
 # without `footprint`. The summary lists what was skipped.
+#
+# Before building, a read-only disk guard refuses to start when the file system of the cargo target dir has less free
+# than ANTS_CHECK_DISK_FLOOR_PERCENT percent (default 15) or ANTS_CHECK_DISK_FLOOR_GB GiB (default 50), whichever asks
+# more, listing with their sizes the target/ dirs of ~/.ants/agents/*/worktrees/* and of this checkout with nothing
+# written in the last hour: candidates to delete by hand. It deletes nothing. `--no-disk-guard` skips it.
 set -euo pipefail
 
 die() {
@@ -30,10 +35,12 @@ run() {
 }
 
 footprint=0
+disk_guard=1
 while [ $# -gt 0 ]; do
     case "$1" in
     --footprint) footprint=1; shift ;;
-    -h | --help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --no-disk-guard) disk_guard=0; shift ;;
+    -h | --help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown argument: $1" ;;
     esac
 done
@@ -41,6 +48,44 @@ done
 cd "$(dirname "$0")/.."
 
 export CARGO_BUILD_WARNINGS=deny
+
+# The target/ dirs of the ants' worktrees and of this checkout with nothing written in the last hour, with their sizes.
+idle_targets() {
+    local dir
+    for dir in "$HOME"/.ants/agents/*/worktrees/*/target "$PWD/target"; do
+        [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+        [ -z "$(find "$dir" -mmin -60 -print -quit 2>/dev/null)" ] || continue
+        du -sh "$dir" 2>/dev/null || true
+    done
+}
+
+# Refuse to build below the floor of the disk the build writes to. Reads only.
+disk_guard() {
+    local percent="${ANTS_CHECK_DISK_FLOOR_PERCENT:-15}" gib="${ANTS_CHECK_DISK_FLOOR_GB:-50}" at total free listed
+    case "$percent$gib" in *[!0-9]*) die "ANTS_CHECK_DISK_FLOOR_PERCENT and ANTS_CHECK_DISK_FLOOR_GB take whole numbers" ;; esac
+    at="${CARGO_TARGET_DIR:-target}"
+    while [ ! -d "$at" ]; do at="$(dirname "$at")"; done
+    read -r total free < <(df -Pk "$at" | awk 'NR == 2 { print $2, $4 }')
+    [ -n "${free:-}" ] || { skip "the disk guard (df could not read $at)"; return; }
+    if [ $((free * 100)) -ge $((total * percent)) ] && [ "$free" -ge $((gib * 1024 * 1024)) ]; then
+        return
+    fi
+    printf 'check: %s has %s GiB free of %s GiB, below the floor of %s%% or %s GiB\n' \
+        "$at" $((free / 1024 / 1024)) $((total / 1024 / 1024)) "$percent" "$gib" >&2
+    listed="$(idle_targets)"
+    if [ -n "$listed" ]; then
+        printf 'check: target dirs with nothing written in the last hour, to delete by hand once unused:\n%s\n' "$listed" >&2
+    else
+        printf 'check: no target dir is idle for an hour\n' >&2
+    fi
+    die "not enough free disk to build (--no-disk-guard skips this check)"
+}
+
+if [ "$disk_guard" = 1 ]; then
+    disk_guard
+else
+    skip "the disk guard (--no-disk-guard)"
+fi
 
 # The tests take any value but 1 as unset.
 require_tools=1

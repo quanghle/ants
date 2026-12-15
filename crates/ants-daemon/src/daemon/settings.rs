@@ -146,6 +146,8 @@ pub struct WorktreeSettings {
     pub base: crate::worktrees::Base,
     /// Bytes the ant's worktrees may take on disk: the ant's `worktree_cap`.
     pub cap: u64,
+    /// The file's `[worktree_sweep]` table: the floor of the worktrees' disk and when build outputs go for room.
+    pub sweep: crate::worktrees::sweep::Settings,
     /// What becomes of a thread's worktree branch holding new commits ([`crate::publish`]).
     pub(crate) publish: Publish,
 }

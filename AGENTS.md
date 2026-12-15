@@ -76,6 +76,9 @@ with its ant's sense data open under 10 MB of private memory) run only with `scr
 release build is slow: pass it for changes that may grow the daemon's memory or binary. The summary lists the
 skipped checks.
 
+- A read-only disk guard runs first: below `ANTS_CHECK_DISK_FLOOR_PERCENT` (default 15) or `ANTS_CHECK_DISK_FLOOR_GB`
+  (default 50) free it refuses to start and lists the ants' `target/` dirs idle for an hour, deleting nothing;
+  `--no-disk-guard` skips it.
 - `cargo fmt --all --check`, `cargo clippy --all-targets`, `cargo test`, all with `CARGO_BUILD_WARNINGS=deny` as in
   CI, so any lint warning fails.
 - The `ants` crate's `host` feature (`ants host`, off by default: the host services of a shared host) builds and tests

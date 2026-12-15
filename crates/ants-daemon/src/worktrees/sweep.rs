@@ -5,7 +5,7 @@
 //! and then every `SWEEP_EVERY`. No sweep overlaps another, and none holds a lock of the worktrees while it measures,
 //! fetches or reads the board: only a removal does, checking the worktree again (`Worktrees::remove_verified`).
 //!
-//! A sweep goes through four steps:
+//! A sweep goes through five steps:
 //!
 //! 1. **Classify** each worktree on disk. Work in flight on its thread (a message in hand, a harness starting, a prompt
 //!    running, background work watched), a live attempt of the thread or of a task another live wait waits on, and a
@@ -15,10 +15,16 @@
 //!    `NO_TASK_IDLE_AFTER` and a thread whose session expired are removed when nothing would be lost
 //!    (`Worktrees::verify`); another thread with no task stays while it is young.
 //! 2. **Remove** those, then delete the branches left without a worktree.
-//! 3. **Cap**: while an ant's worktrees take more than its `worktree_cap`, remove those of young threads with nothing to
+//! 3. **Targets**: while a file system has less free than its floor ([`Settings`]), delete the cargo `target/` directory
+//!    of the worktrees of threads with no work in flight, no live attempt and no task staying with the ant (young, idle
+//!    or kept for what they hold), the idlest first across the ants on it, the free space read again after each. Only a
+//!    real directory the repository ignores and tracks nothing in, in which nothing was written for `target_idle`: a
+//!    recent write is the only sign of a build taken, no process listing counts as one. None of an ant whose board
+//!    could not be read. The source, the `.git` file and the branch stay.
+//! 4. **Cap**: while an ant's worktrees take more than its `worktree_cap`, remove those of young threads with nothing to
 //!    lose, the idlest first.
-//! 4. **Floor**: while a file system has less than `MACHINE_DISK_FLOOR_PERCENT` free, the same across every ant of the
-//!    daemon whose worktrees are on it, the free space read again after each removal.
+//! 5. **Floor**: while a file system is still below its floor, the same across every ant of the daemon whose worktrees
+//!    are on it, the free space read again after each removal.
 //!
 //! What a sweep found is kept for `ants doctor` in each ant's `worktrees.json` ([`super::state`]).
 
@@ -35,7 +41,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use ants_proto::{Link, Task, TaskId, ThreadId, UserId};
+use anyhow::bail;
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Deserializer};
 
 pub use self::board::{Board, Queue};
 pub use self::link::{Answers, Link as ThreadsLink, SessionState, Threads, channel};
@@ -55,8 +63,64 @@ pub const SWEEP_EVERY: Duration = Duration::from_mins(15);
 /// How long a thread with no task is left idle before its worktree goes, its session kept.
 pub const NO_TASK_IDLE_AFTER: Duration = Duration::from_hours(7 * 24);
 
-/// The share of a file system that must stay free, in whole percent: worktrees go, idlest first, while less is.
-pub const MACHINE_DISK_FLOOR_PERCENT: u8 = 15;
+/// The default share of a file system that must stay free, in whole percent: build outputs and then worktrees go,
+/// idlest first, while less is.
+pub const DEFAULT_DISK_FLOOR_PERCENT: u8 = 15;
+
+/// The default of how long nothing must be written in a worktree's `target/` before the sweep deletes it for room.
+pub const DEFAULT_TARGET_IDLE: Duration = Duration::from_hours(1);
+
+/// The `[worktree_sweep]` table of the config file: the floor the free space of the worktrees' disk is held at, and how
+/// long a build output stays unwritten before it may go for room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    /// The share of the file system kept free, in whole percent.
+    pub disk_floor_percent: u8,
+    /// Bytes kept free besides the share, when set: the floor is whichever asks more.
+    #[serde(deserialize_with = "size")]
+    pub disk_floor: Option<u64>,
+    /// How long nothing must be written in a worktree's `target/` before it is deleted for room.
+    #[serde(deserialize_with = "ants_proto::duration::deserialize")]
+    pub target_idle: Duration,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { disk_floor_percent: DEFAULT_DISK_FLOOR_PERCENT, disk_floor: None, target_idle: DEFAULT_TARGET_IDLE }
+    }
+}
+
+impl Settings {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.disk_floor_percent > 100 {
+            bail!("[worktree_sweep] disk_floor_percent is {}; it takes 0 to 100", self.disk_floor_percent);
+        }
+        if self.target_idle.is_zero() {
+            bail!("[worktree_sweep] target_idle is 0; a build output must be left unwritten for some time");
+        }
+        Ok(())
+    }
+
+    /// The floor the free space is held at.
+    pub fn floor(&self) -> disk::Floor {
+        disk::Floor { percent: self.disk_floor_percent, bytes: self.disk_floor }
+    }
+
+    /// The strictest of `self` and `other`: the higher floor of each kind and the longer idle time.
+    #[must_use]
+    pub fn strictest(self, other: Self) -> Self {
+        Self {
+            disk_floor_percent: self.disk_floor_percent.max(other.disk_floor_percent),
+            disk_floor: self.disk_floor.max(other.disk_floor),
+            target_idle: self.target_idle.max(other.target_idle),
+        }
+    }
+}
+
+fn size<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    crate::monitoring::storage::deserialize_size(deserializer).map(Some)
+}
 
 /// How long a size measured stands, for a thread with no work since.
 const SIZE_STANDS: chrono::Duration = chrono::Duration::hours(1);
@@ -74,6 +138,8 @@ pub(crate) struct Ant {
     pub checks: Option<PrChecks>,
     /// The ant's `worktree_cap`, in bytes.
     pub cap: u64,
+    /// The file's `[worktree_sweep]` table.
+    pub sweep: Settings,
 }
 
 /// The sweeper of the daemon's worktrees; clones share it.
@@ -111,6 +177,8 @@ impl Drop for Registration {
 pub struct Report {
     /// The worktrees removed, by ant and thread.
     pub removed: Vec<(UserId, ThreadId)>,
+    /// The worktrees whose `target/` was deleted for room, by ant and thread.
+    pub targets: Vec<(UserId, ThreadId)>,
 }
 
 impl Sweeper {
@@ -136,8 +204,9 @@ impl Sweeper {
         loop {
             tick.tick().await;
             let report = self.sweep_once().await;
-            if !report.removed.is_empty() {
-                tracing::info!(removed = report.removed.len(), "swept the worktrees of threads");
+            if !report.removed.is_empty() || !report.targets.is_empty() {
+                let (removed, targets) = (report.removed.len(), report.targets.len());
+                tracing::info!(removed, targets, "swept the worktrees of threads");
             }
         }
     }
@@ -162,10 +231,11 @@ impl Sweeper {
         sweep.classify().await;
         sweep.measure().await;
         sweep.reclaim().await;
+        sweep.reclaim_targets().await;
         sweep.enforce_caps().await;
         sweep.enforce_floor().await;
         sweep.persist().await;
-        Report { removed: sweep.removed }
+        Report { removed: sweep.removed, targets: sweep.targets }
     }
 }
 
@@ -212,7 +282,14 @@ struct Sweep<'a> {
     linked: Vec<Option<HashSet<String>>>,
     floors: Vec<Option<DiskFloor>>,
     removed: Vec<(UserId, ThreadId)>,
+    targets: Vec<(UserId, ThreadId)>,
     space: Option<SpaceOf>,
+}
+
+/// The ants whose worktrees are on one file system, and the settings held there: the strictest of theirs.
+struct Volume {
+    ants: Vec<usize>,
+    settings: Settings,
 }
 
 impl<'a> Sweep<'a> {
@@ -228,6 +305,7 @@ impl<'a> Sweep<'a> {
             linked: vec![Some(HashSet::new()); ants.len()],
             floors: vec![None; ants.len()],
             removed: Vec::new(),
+            targets: Vec::new(),
         }
     }
 
@@ -266,7 +344,10 @@ impl<'a> Sweep<'a> {
                     }
                 }
                 row.class = match (checked, &backfill) {
-                    (false, Err(why)) if ant.board.is_some() => Class::Unsure(why.clone()),
+                    (false, Err(why)) if ant.board.is_some() => {
+                        self.note_unread(index);
+                        Class::Unsure(why.clone())
+                    }
                     _ => self.classify_thread(&ant, &mut row, task_id.as_ref()).await,
                 };
                 if row.class == Class::Live {
@@ -358,7 +439,8 @@ impl<'a> Sweep<'a> {
         }
     }
 
-    /// Note that a task of `ant` could not be read, so the pull requests the tasks link are not all known.
+    /// Note that a task of `ant` could not be read, so the pull requests the tasks link are not all known, nor is any
+    /// worktree of the ant's known to be free of a live attempt: none loses its `target/`.
     fn note_unread(&mut self, ant: usize) {
         self.linked[ant] = None;
     }
@@ -478,27 +560,124 @@ impl<'a> Sweep<'a> {
         }
     }
 
-    /// Remove the worktrees of young threads, the idlest first across the ants on a file system with less than
-    /// `MACHINE_DISK_FLOOR_PERCENT` free, until it has that, reading its free space again after each.
-    async fn enforce_floor(&mut self) {
-        let mut volumes: HashMap<String, Vec<usize>> = HashMap::new();
+    /// The file systems the ants' worktrees are on; an ant whose disk cannot be read is left out, with a warning.
+    fn volumes(&self) -> Vec<Volume> {
+        let mut volumes: HashMap<String, Volume> = HashMap::new();
         for (index, ant) in self.ants.iter().enumerate() {
             match space_at(self.space.as_ref(), ant.worktrees.dir()) {
-                Ok(space) => volumes.entry(space.volume).or_default().push(index),
+                Ok(space) => {
+                    let volume =
+                        volumes.entry(space.volume).or_insert_with(|| Volume { ants: Vec::new(), settings: ant.sweep });
+                    volume.ants.push(index);
+                    volume.settings = volume.settings.strictest(ant.sweep);
+                }
                 Err(e) => tracing::warn!(ant = %ant.ant, error = %e, "reading the free space of the worktrees' disk"),
             }
         }
-        for on in volumes.into_values() {
-            let (probe, source) = (self.ants[on[0]].clone(), self.space.clone());
-            let read = move || space_at(source.as_ref(), probe.worktrees.dir());
+        volumes.into_values().collect()
+    }
+
+    /// What reads the space of `volume` again.
+    fn reader(&self, volume: &Volume) -> impl Fn() -> std::io::Result<disk::Space> + use<> {
+        let (probe, source) = (self.ants[volume.ants[0]].clone(), self.space.clone());
+        move || space_at(source.as_ref(), probe.worktrees.dir())
+    }
+
+    /// Delete the `target/` of the worktrees of threads with nothing live, the idlest first across the ants on a file
+    /// system below its floor, until it is not, reading its free space again after each.
+    async fn reclaim_targets(&mut self) {
+        for volume in self.volumes() {
+            let read = self.reader(&volume);
+            let floor = volume.settings.floor();
             let Ok(mut space) = read() else { continue };
-            if space.below(MACHINE_DISK_FLOOR_PERCENT) {
+            if !floor.breached(&space) {
+                continue;
+            }
+            let mut rows: Vec<usize> = (0..self.rows.len())
+                .filter(|&i| volume.ants.contains(&self.rows[i].ant) && self.target_may_go(i))
+                .collect();
+            rows.sort_by_key(|&i| {
+                (self.rows[i].last_active, self.ants[self.rows[i].ant].ant.clone(), self.rows[i].thread.clone())
+            });
+            for i in rows {
+                if !floor.breached(&space) {
+                    break;
+                }
+                if !self.reclaim_target(i, volume.settings.target_idle).await {
+                    continue;
+                }
+                match read() {
+                    Ok(again) => space = again,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "reading the free space of the worktrees' disk again");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether the worktree of row `i` may lose its `target/`: no work in flight, no live attempt and no task staying
+    /// with the ant, as the board told for an ant whose board was read in full.
+    fn target_may_go(&self, i: usize) -> bool {
+        let row = &self.rows[i];
+        let class = matches!(row.class, Class::Young | Class::Idle(_) | Class::Kept(_));
+        !row.gone && class && (self.ants[row.ant].board.is_none() || self.linked[row.ant].is_some())
+    }
+
+    /// Delete the `target/` of the worktree of row `i` when nothing in it was written for `idle` and its thread has no
+    /// work in flight now. True when deleted.
+    async fn reclaim_target(&mut self, i: usize, idle: Duration) -> bool {
+        let ant = self.ants[self.rows[i].ant].clone();
+        let (thread, path) = (self.rows[i].thread.clone(), self.rows[i].path.clone());
+        let Some(target) = build_output(&path).await else { return false };
+        let probe = target.clone();
+        let newest = tokio::task::spawn_blocking(move || disk::newest_write(&probe)).await;
+        if !matches!(newest, Ok(Ok(at)) if at.elapsed().is_ok_and(|since| since >= idle)) {
+            tracing::debug!(ant = %ant.ant, %thread, "keeping the worktree's target/: written to lately");
+            return false;
+        }
+        // Asked again just before, as work may have started since the worktree was classified.
+        if ant.threads.working(&thread).await != Some(false) {
+            return false;
+        }
+        let gone = target.clone();
+        let deleted = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&gone)).await;
+        if let Err(e) = deleted.map_err(std::io::Error::other).and_then(|deleted| deleted) {
+            tracing::warn!(ant = %ant.ant, %thread, error = %e, "deleting the worktree's target/");
+            return false;
+        }
+        let before = self.rows[i].size;
+        match disk::measure(path).await {
+            Ok(usage) => (self.rows[i].size, self.rows[i].size_at) = (usage.bytes, Some(self.now)),
+            Err(_) => (self.rows[i].size, self.rows[i].size_at) = (0, None),
+        }
+        let freed = before.saturating_sub(self.rows[i].size);
+        tracing::info!(ant = %ant.ant, %thread, target = %target.display(), freed, "deleted the worktree's target/ for room");
+        let now = self.now;
+        ant.worktrees.state().change(|file| {
+            file.worktrees.entry(thread.clone()).or_default().target_reclaimed_at = Some(now);
+            ((), true)
+        });
+        self.targets.push((ant.ant.clone(), thread));
+        true
+    }
+
+    /// Remove the worktrees of young threads, the idlest first across the ants on a file system below its floor, until
+    /// it is not, reading its free space again after each.
+    async fn enforce_floor(&mut self) {
+        for volume in self.volumes() {
+            let read = self.reader(&volume);
+            let floor = volume.settings.floor();
+            let Ok(mut space) = read() else { continue };
+            if floor.breached(&space) {
                 tracing::warn!(
                     free_percent = space.free_percent(),
+                    free_bytes = space.free,
                     "the disk of the worktrees is below its floor; removing the idlest worktrees with nothing to lose"
                 );
-                for i in self.evictable(|ant| on.contains(&ant)) {
-                    if !space.below(MACHINE_DISK_FLOOR_PERCENT) {
+                for i in self.evictable(|ant| volume.ants.contains(&ant)) {
+                    if !floor.breached(&space) {
                         break;
                     }
                     if !self.remove(i).await {
@@ -521,9 +700,11 @@ impl<'a> Sweep<'a> {
                 free_bytes: space.free,
                 total_bytes: space.total,
                 free_percent: space.free_percent(),
-                below_floor: space.below(MACHINE_DISK_FLOOR_PERCENT),
+                below_floor: floor.breached(&space),
+                floor_percent: Some(floor.percent),
+                floor_bytes: floor.bytes,
             };
-            for &ant in &on {
+            for &ant in &volume.ants {
                 self.floors[ant] = Some(floor.clone());
             }
         }
@@ -588,6 +769,23 @@ fn task_class(ant: &Ant, thread: &ThreadId, task: &Task, queue: Option<&Queue>) 
             Class::Owned
         }
     }
+}
+
+/// The cargo `target/` of the worktree at `worktree`, when it may be deleted: a real directory, not a link, inside the
+/// worktree, that the repository ignores and tracks no file in. None otherwise, or when git cannot tell.
+async fn build_output(worktree: &Path) -> Option<PathBuf> {
+    let target = worktree.join("target");
+    let meta = std::fs::symlink_metadata(&target).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    let (inside, top) = (target.canonicalize().ok()?, worktree.canonicalize().ok()?);
+    if inside.parent() != Some(top.as_path()) {
+        return None;
+    }
+    crate::process::git(worktree, ["check-ignore", "--quiet", "--no-index", "target/"]).await.ok()?;
+    let tracked = crate::process::git(worktree, ["ls-files", "--", "target"]).await.ok()?;
+    tracked.trim().is_empty().then_some(target)
 }
 
 /// The space of the file system `path` is on, as `source` reads it, else the system.

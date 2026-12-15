@@ -6,10 +6,13 @@
 //! several hard links once (as a cargo `target/` has many), takes what a file allocates rather than its length (a sparse
 //! file takes what it has written; Windows, which tells no more, counts lengths), and skips what vanishes under it, as
 //! the temporary files of a build do.
+//!
+//! The newest write in a tree ([`newest_write`]) walks it the same way, telling whether a build output is in use.
 
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// What a size walk counted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -42,6 +45,22 @@ impl Space {
     pub fn free_percent(&self) -> u8 {
         let percent = (u128::from(self.free) * 100).checked_div(u128::from(self.total)).unwrap_or(0);
         u8::try_from(percent.min(100)).unwrap_or(100)
+    }
+}
+
+/// The floor a file system's free space is held at: a share of it, and a size when one is set, whichever asks more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Floor {
+    /// Whole percent of the file system.
+    pub percent: u8,
+    /// Bytes, when set.
+    pub bytes: Option<u64>,
+}
+
+impl Floor {
+    /// Whether `space` has less free than the share or the size asks; a file system with no size has no floor.
+    pub fn breached(&self, space: &Space) -> bool {
+        space.total > 0 && (space.below(self.percent) || self.bytes.is_some_and(|bytes| space.free < bytes))
     }
 }
 
@@ -93,6 +112,37 @@ pub fn usage(path: &Path) -> io::Result<Usage> {
         }
     }
     Ok(usage)
+}
+
+/// When anything in the tree at `path` was last modified, the root included: the newest modification time among its
+/// entries, links counted as themselves and never followed. Entries that cannot be read or vanish are skipped. Fails
+/// when `path` itself cannot be read.
+pub fn newest_write(path: &Path) -> io::Result<SystemTime> {
+    let root = std::fs::symlink_metadata(path)?;
+    let mut newest = root.modified()?;
+    if !root.is_dir() {
+        return Ok(newest);
+    }
+    let mut pending = vec![path.to_owned()];
+    let mut first = true;
+    while let Some(dir) = pending.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if first => return Err(e),
+            Err(_) => continue,
+        };
+        first = false;
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if let Ok(modified) = meta.modified() {
+                newest = newest.max(modified);
+            }
+            if meta.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    Ok(newest)
 }
 
 fn unread(e: &io::Error, usage: &mut Usage) {
@@ -258,6 +308,36 @@ mod tests {
         assert!(here.free_percent() <= 100);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn newest_write_in_a_tree() {
+        use std::fs::{File, FileTimes};
+        use std::time::Duration;
+        let old = SystemTime::now() - Duration::from_secs(7200);
+        let set = |path: &Path, at: SystemTime| {
+            File::open(path).unwrap().set_times(FileTimes::new().set_modified(at)).unwrap();
+        };
+        let root = dir("disk-newest");
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/b/deep"), b"x").unwrap();
+        std::fs::write(root.join("top"), b"x").unwrap();
+        let outside = dir("disk-newest-outside");
+        std::fs::write(outside.join("fresh"), b"x").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        // The link itself made old: `touch -h` sets a link's own time, which std cannot.
+        let mut touch = std::process::Command::new("touch");
+        assert!(touch.args(["-h", "-t", "202001010000"]).arg(root.join("link")).status().unwrap().success());
+        for path in [root.join("top"), root.join("a/b/deep"), root.join("a/b"), root.join("a"), root.clone()] {
+            set(&path, old);
+        }
+        let newest = newest_write(&root).unwrap();
+        assert!(newest <= old + Duration::from_secs(1), "the link's target is not followed: {newest:?}");
+        let now = SystemTime::now() - Duration::from_secs(1);
+        set(&root.join("a/b/deep"), SystemTime::now());
+        assert!(newest_write(&root).unwrap() >= now, "a deep write counts");
+        assert!(newest_write(&root.join("missing")).is_err());
+    }
+
     #[test]
     fn the_floor_is_exact() {
         let space = |free, total| Space { volume: String::new(), total, free };
@@ -266,6 +346,16 @@ mod tests {
         let edge = total / 100 * 15;
         assert!(!space(edge, total).below(15) && space(edge - 1, total).below(15), "products past u64 compare exactly");
         assert!(!space(0, 0).below(15), "no size, no floor");
+        let gib = 1u64 << 30;
+        let (share, size) = (Floor { percent: 15, bytes: None }, Floor { percent: 15, bytes: Some(50 * gib) });
+        let roomy_share = space(40 * gib, 200 * gib);
+        assert!(!share.breached(&roomy_share) && size.breached(&roomy_share), "20% free, but less than 50 GiB");
+        let roomy_size = space(60 * gib, 1000 * gib);
+        assert!(share.breached(&roomy_size) && size.breached(&roomy_size), "60 GiB free, but 6%");
+        assert!(!size.breached(&space(50 * gib, 300 * gib)), "both held, the size exactly");
+        assert!(size.breached(&space(50 * gib - 1, 300 * gib)));
+        assert!(!size.breached(&space(0, 0)), "no size, no floor");
+        assert!(!Floor { percent: 0, bytes: None }.breached(&space(1, 100)));
         assert_eq!(
             (space(62, 500).free_percent(), space(0, 0).free_percent(), space(9, 3).free_percent()),
             (12, 0, 100)

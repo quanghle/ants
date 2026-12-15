@@ -85,8 +85,12 @@ Each sweep executes four phases across all currently registered ants:
      reachability, and merged-PR verification when needed).
 3. **Reclaim, enforce caps, and enforce the machine floor (short lock per removal).**
    - Remove eligible clean worktrees (ended attempts, >= 7 days idle no-task threads, expired sessions).
+   - While a filesystem is below its floor, delete the cargo `target/` of non-protected worktrees (threads with no task,
+     ended attempts, worktrees kept for unsaved work; never live, owned or unsure ones, nor any of an ant whose board
+     was unread), idlest first across the ants on it, re-reading free space after each (ants-28a,
+     [Build outputs before worktrees](#build-outputs-before-worktrees)).
    - Enforce each ant's per-ant `worktree_cap` (idlest clean non-protected worktrees first).
-   - Enforce the 15% machine disk floor per filesystem/mount across all registered ants on that mount (idlest clean
+   - Enforce the machine disk floor (15% by default) per filesystem/mount across all registered ants on that mount (idlest clean
      non-protected worktrees first).
    - Clean up orphaned branches `refs/heads/ants/<ant>/<thread>` that have no worktree directory on disk and hold no
      unpushed commits once their attempt ended or session expired.
@@ -347,7 +351,10 @@ Once a worktree `W` passes all checks:
 
 ### Machine disk floor (15% free)
 
-- Constant: `MACHINE_DISK_FLOOR_PERCENT = 15` (fixed; not a config knob).
+- Default `DEFAULT_DISK_FLOOR_PERCENT = 15`. Since ants-28a the floor is the top-level `[worktree_sweep]` table:
+  `disk_floor_percent` (default 15) and an optional absolute `disk_floor` (such as `"50GB"`); the filesystem is below
+  its floor when free space is under either. A filesystem shared by ants of different settings keeps the strictest.
+  The examples below use the default share.
 - **Measurement:** Cross-platform helper in `crates/ants-daemon/src/worktrees/disk.rs`:
   - Unix: `libc::statvfs` on `<home>/worktrees` (or `<home>` if missing), using `f_bavail * f_frsize` (available to
     unprivileged users) and `f_blocks * f_frsize`, grouped by filesystem device id (`MetadataExt::dev()`).
@@ -363,6 +370,18 @@ Once a worktree `W` passes all checks:
       avoiding any loop if APFS snapshots or external files hold disk space).
   - If still `< 15%` free with no clean evictable worktrees left, stop and record the snapshot in `worktrees.json` so
     `ants doctor` warns.
+
+### Build outputs before worktrees
+
+Added by ants-28a. Before any worktree is evicted for the floor, the sweep deletes only the cargo `target/` at the top
+of worktrees whose thread has no work in flight, no live attempt and no task still the ant's (`Young`, `Idle`, `Kept`),
+idlest first across the ants on the filesystem, re-reading free space after each and stopping once the floor holds.
+A `target/` goes only when it is a real directory (not a symbolic link, never followed) inside the worktree that the
+repository ignores and tracks nothing in, and nothing under it was written within `target_idle` (default `1h`): a
+recent write is the only lock signal; no `lsof` or process listing is taken as proof of idleness. The pool is asked
+again for work in flight right before the deletion. Nothing goes for an ant whose board, queue or a task could not be
+read. The source, `.git` file and branch stay; the size is measured again and `target_reclaimed_at` noted per
+worktree in `worktrees.json`.
 
 ---
 
@@ -384,7 +403,9 @@ and `Worktrees::checkout`:
     "free_bytes": 62000000000,
     "total_bytes": 500000000000,
     "free_percent": 12,
-    "below_floor": true
+    "below_floor": true,
+    "floor_percent": 15,
+    "floor_bytes": 53687091200
   },
   "worktrees": {
     "01a25e3c-1c42-77dc-abdb-a3255a0891ce": {
@@ -446,8 +467,9 @@ Fast, read-only, zero recursive disk walks, zero git/network calls:
      with the same fields so kept worktrees from retired ants remain visible until resolved.
 3. **`worktree disk floor`** (once per unique filesystem hosting configured ants' worktrees):
    - Calls `statvfs` / `GetDiskFreeSpaceExW` live (one syscall).
-   - **`Warn`** when `< 15%` free, showing free/total bytes, percent free, and aggregate cached worktree bytes across
-     ants on that mount. **`Ok`** when `>= 15%` free.
+   - **`Warn`** when below the floor of the ants' `[worktree_sweep]` (`< 15%` free by default, or under `disk_floor`),
+     showing free/total bytes, percent free, the floor in effect, and aggregate cached worktree bytes across ants on
+     that mount. **`Ok`** when at or above it, naming the floor.
 
 ---
 

@@ -1,5 +1,5 @@
-//! The tables reaching every ant: storage, memory pressure, trails and the clocks of the boards' tasks, and the
-//! schedules.
+//! The tables reaching every ant: storage, memory pressure, trails, the clocks of the boards' tasks and the worktree
+//! sweep, and the schedules.
 
 use super::*;
 
@@ -62,6 +62,28 @@ fn the_clocks_table_reaches_every_ant() {
     let err = |text: &str| format!("{:#}", parse_here(text).unwrap_err());
     assert!(err("[clocks]\nassigned = \"0s\"").contains("[clocks] assigned is 0"));
     assert!(err("[clocks]\nparked = \"1h\"").contains("unknown field `parked`"));
+}
+
+#[test]
+fn the_worktree_sweep_table_reaches_every_ant_with_its_defaults() {
+    use crate::worktrees::sweep::Settings;
+    let ant = "[[ant]]\nname = \"dev-a\"\nworkdir = \".\"";
+    let defaults = Settings { disk_floor_percent: 15, disk_floor: None, target_idle: std::time::Duration::from_hours(1) };
+    assert_eq!(Settings::default(), defaults);
+    assert!(parse_all(ant).unwrap().ants.iter().all(|ant| ant.worktree_sweep == defaults));
+    let loaded = parse_all(&format!(
+        "[worktree_sweep]\ndisk_floor = \"50GB\"\ndisk_floor_percent = 10\ntarget_idle = \"2h\"\n{ant}"
+    ))
+    .unwrap();
+    let set = Settings { disk_floor_percent: 10, disk_floor: Some(50 << 30), target_idle: std::time::Duration::from_hours(2) };
+    assert!(loaded.ants.iter().all(|ant| ant.worktree_sweep == set));
+    assert_eq!(config(loaded.ants[0].clone()).unwrap().worktrees.sweep, set);
+    let err = |text: &str| format!("{:#}", parse_here(text).unwrap_err());
+    assert!(err("[worktree_sweep]\ndisk_floor_percent = 101").contains("disk_floor_percent is 101"));
+    assert!(err("[worktree_sweep]\ntarget_idle = \"0s\"").contains("target_idle is 0"));
+    assert!(err("[worktree_sweep]\ntarget_idle = \"60\"").contains("without a unit"));
+    assert!(err("[worktree_sweep]\ndisk_floor = \"50 parsecs\"").contains("invalid size"));
+    assert!(err("[worktree_sweep]\nfloor = 15").contains("unknown field `floor`"));
 }
 
 #[test]

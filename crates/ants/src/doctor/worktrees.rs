@@ -10,9 +10,8 @@ use std::path::{Path, PathBuf};
 
 use ants_daemon::config::Ant;
 use ants_daemon::monitoring::storage::{format_size, show_size};
-use ants_daemon::worktrees::disk::{self, Space};
+use ants_daemon::worktrees::disk::{self, Floor, Space};
 use ants_daemon::worktrees::state::{FILE, Kind, State};
-use ants_daemon::worktrees::sweep::MACHINE_DISK_FLOOR_PERCENT;
 use chrono::{DateTime, Utc};
 
 use super::Check;
@@ -34,6 +33,8 @@ struct Homed {
     name: String,
     home: PathBuf,
     cap: u64,
+    /// The ant's file's `[worktree_sweep]` table.
+    sweep: ants_daemon::worktrees::sweep::Settings,
     /// What the sweep wrote, else why it cannot be read.
     state: Result<Option<State>, String>,
     /// The threads with a directory in `<home>/worktrees`.
@@ -49,7 +50,7 @@ impl Homed {
         if on_disk.is_empty() && matches!(state, Ok(None)) {
             return None;
         }
-        Some(Self { name: ant.name.to_string(), home, cap: ant.worktree_cap, state, on_disk })
+        Some(Self { name: ant.name.to_string(), home, cap: ant.worktree_cap, sweep: ant.worktree_sweep, state, on_disk })
     }
 
     fn worktrees(&self) -> PathBuf {
@@ -232,11 +233,21 @@ fn floor(volume: &Volume<'_>, named: bool) -> Check {
         if named { format!("worktree disk floor ({})", volume.at.display()) } else { "worktree disk floor".to_owned() };
     let taken: u64 = volume.ants.iter().map(|homed| homed.used().0).fold(0, u64::saturating_add);
     let ants: Vec<&str> = volume.ants.iter().map(|homed| homed.name.as_str()).collect();
-    floor_status(check, &volume.space, &ants, taken)
+    // The daemon holds the strictest floor of the ants on the file system.
+    let settings = volume.ants.iter().map(|homed| homed.sweep).reduce(|a, b| a.strictest(b)).unwrap_or_default();
+    floor_status(check, &volume.space, settings.floor(), &ants, taken)
 }
 
-/// The check of one file system's `space`, which the worktrees of `ants` take `taken` bytes of.
-pub(super) fn floor_status(check: String, space: &Space, ants: &[&str], taken: u64) -> Check {
+/// The floor in words: its share, and its size when set.
+fn floor_text(floor: Floor) -> String {
+    match floor.bytes {
+        Some(bytes) => format!("{}% or {}, whichever is more,", floor.percent, show_size(bytes)),
+        None => format!("{}%", floor.percent),
+    }
+}
+
+/// The check of one file system's `space` against `floor`, which the worktrees of `ants` take `taken` bytes of.
+pub(super) fn floor_status(check: String, space: &Space, floor: Floor, ants: &[&str], taken: u64) -> Check {
     let share = format!(
         "{}% free ({} of {}); the worktrees of {} take {} by the last sweeps",
         space.free_percent(),
@@ -245,13 +256,16 @@ pub(super) fn floor_status(check: String, space: &Space, ants: &[&str], taken: u
         ants.join(", "),
         show_size(taken),
     );
-    if !space.below(MACHINE_DISK_FLOOR_PERCENT) {
-        return Check::ok(check, share);
+    if !floor.breached(space) {
+        return Check::ok(check, format!("{share}; floor {}", floor_text(floor).trim_end_matches(',')));
     }
     let detail = format!(
-        "{share}, under the {MACHINE_DISK_FLOOR_PERCENT}% the daemon keeps by removing worktrees with nothing to lose"
+        "{share}, under the {} the daemon keeps by deleting idle build outputs and removing worktrees with nothing to \
+         lose",
+        floor_text(floor)
     );
-    let fix = "free disk space: the sweep removes what loses nothing, idlest first, and stops at worktrees that are live \
-               or hold unsaved work, which the `worktrees` checks of the ants name";
+    let fix = "free disk space: the sweep deletes the idle target/ of worktrees and removes what loses nothing, idlest \
+               first, and stops at worktrees that are live or hold unsaved work, which the `worktrees` checks of the ants \
+               name; [worktree_sweep] disk_floor_percent and disk_floor set the floor";
     Check::warn(check, detail, vec![fix.to_owned()])
 }

@@ -169,15 +169,22 @@ impl Rig {
         let home = repo.parent().unwrap().join(format!("home-{name}"));
         let worktrees = Arc::new(Worktrees::find(&ant, repo, &home).await.unwrap());
         let pool = Arc::new(Pool::default());
-        let registration = sweeper.register(Ant {
-            ant: ant.clone(),
-            worktrees: worktrees.clone(),
-            threads: pool.clone(),
+        let mut rig = Self { ant, home, worktrees, pool, registration: None };
+        rig.register(sweeper, board, cap, Settings::default());
+        rig
+    }
+
+    /// Register the ant with `sweeper` again, with `settings`: the newest registration counts.
+    fn register(&mut self, sweeper: &Sweeper, board: Option<Arc<FakeBoard>>, cap: u64, settings: Settings) {
+        self.registration = Some(sweeper.register(Ant {
+            ant: self.ant.clone(),
+            worktrees: self.worktrees.clone(),
+            threads: self.pool.clone(),
             board: board.map(|board| ("bus".to_owned(), board as Arc<dyn Board>)),
             checks: None,
             cap,
-        });
-        Self { ant, home, worktrees, pool, registration: Some(registration) }
+            sweep: settings,
+        }));
     }
 
     /// A worktree of `thread`, last worked in `days` ago, as `ants-vd4` would have it.
@@ -567,6 +574,7 @@ async fn ants_of_one_connection_share_the_queue_read_and_a_dropped_registration_
         board: Some(("bus".to_owned(), board.clone() as Arc<dyn Board>)),
         checks: None,
         cap: DEFAULT_CAP,
+        sweep: Settings::default(),
     }));
     let reads = board.queue_reads.load(Ordering::Relaxed);
     assert_eq!(removed(&fx.sweeper.sweep_once().await), ["dev-b/b1"]);
@@ -641,6 +649,7 @@ async fn the_sweeper_asks_a_real_pool_through_its_channel_and_stops_idle_harness
         board: Some(("bus".to_owned(), board.clone() as Arc<dyn Board>)),
         checks: None,
         cap: DEFAULT_CAP,
+        sweep: Settings::default(),
     });
     let done = task("ants-1", TaskState::Done, Some("dev-a"));
     board.put(&done);
@@ -683,6 +692,7 @@ async fn shared_repository_fetches_with_each_owners_environment() {
         board: None,
         checks: Some(PrChecks { env, ..Default::default() }),
         cap: 0,
+        sweep: Settings::default(),
     }));
     assert_eq!(removed(&fx.sweeper.sweep_once().await), ["dev-a/first"]);
     assert!(b.exists("second"));
@@ -734,5 +744,115 @@ async fn a_failed_remote_does_not_block_sweeping_pushed_worktrees() {
     assert!(a.exists("first") && b.exists("second"));
     assert_eq!(warnings(), 3, "one new warning for each failed remote");
     drop(guard);
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+/// Make what `path` holds look last written two hours ago, `path` itself included.
+fn cool(path: &Path) {
+    let old = std::time::SystemTime::now() - Duration::from_hours(2);
+    let mut pending = vec![path.to_owned()];
+    while let Some(at) = pending.pop() {
+        if at.is_dir() {
+            pending.extend(std::fs::read_dir(&at).unwrap().map(|entry| entry.unwrap().path()));
+        }
+        let file = std::fs::File::open(&at).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(old)).unwrap();
+    }
+}
+
+/// A disk 10 % free, 3 % more for each of `watched` whose `target/` is gone.
+fn freed_by_targets(watched: &Arc<Mutex<Vec<PathBuf>>>) -> Sweeper {
+    let watched = watched.clone();
+    Sweeper::reading_space(move |_| {
+        let gone = watched.locked().iter().filter(|w| std::fs::symlink_metadata(w.join("target")).is_err()).count();
+        Ok(disk::Space { volume: "disk".to_owned(), total: 100, free: 10 + 3 * gone as u64 })
+    })
+}
+
+#[tokio::test]
+async fn reclaims_the_target_dir_of_ended_worktrees_oldest_first_and_only_when_cold() {
+    let Some(mut fx) = fixture("sweep-targets") else { return };
+    let watched: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+    fx.sweeper = freed_by_targets(&watched);
+    let board = Arc::new(FakeBoard::default());
+    let rig = Rig::new(&fx.sweeper, &fx.repo, "dev-a", Some(board.clone()), DEFAULT_CAP).await;
+    let (done, open) = (task("ants-1", TaskState::Done, Some("dev-a")), task("ants-2", TaskState::Open, Some("dev-a")));
+    board.put(&done);
+    board.put(&open);
+    // The idlest are the ones that must keep their target/: live, a task staying with the ant, a link, a warm build.
+    let live = rig.worktree("live", 9).await;
+    rig.pool.work_on("live");
+    let owned = rig.task_worktree("owned", &open).await;
+    rig.worktrees.state().touch(&thread("owned"), ago(8));
+    let linked = rig.worktree("linked", 7).await;
+    let warm = rig.worktree("warm", 6).await;
+    // An ended attempt holding unsaved work, kept, then two young threads.
+    let kept = rig.task_worktree("kept", &done).await;
+    std::fs::write(kept.join("notes"), "unsaved").unwrap();
+    rig.worktrees.state().touch(&thread("kept"), ago(5));
+    let young1 = rig.worktree("young1", 4).await;
+    let young2 = rig.worktree("young2", 3).await;
+    for worktree in [&live, &owned, &warm, &kept, &young1, &young2] {
+        weigh(worktree);
+    }
+    let outside = fx.repo.parent().unwrap().join("outside");
+    weigh(&outside);
+    std::os::unix::fs::symlink(outside.join("target"), linked.join("target")).unwrap();
+    for worktree in [&live, &owned, &kept, &young1, &young2, &outside] {
+        cool(&worktree.join("target"));
+    }
+    watched.locked().extend([&live, &owned, &linked, &warm, &kept, &young1, &young2].map(|w| w.to_path_buf()));
+
+    let report = fx.sweeper.sweep_once().await;
+    let targets: Vec<String> = report.targets.iter().map(|(ant, thread)| format!("{ant}/{thread}")).collect();
+    assert_eq!(targets, ["dev-a/kept", "dev-a/young1"], "the idlest cold ones, until the floor holds at 16 %");
+    assert_eq!(removed(&report), Vec::<String>::new(), "a disk freed by build outputs evicts no worktree");
+    for worktree in [&live, &owned, &warm, &young2] {
+        assert!(worktree.join("target/big").exists(), "{}", worktree.display());
+    }
+    assert!(outside.join("target/big").exists() && linked.join("target").is_symlink(), "a link is not followed");
+    assert!(!kept.join("target").exists() && !young1.join("target").exists());
+    assert!(kept.join("notes").exists() && kept.join(".git").is_file(), "the source stays");
+    run(&fx.repo, &["rev-parse", "--verify", "--quiet", "refs/heads/ants/dev-a/kept"]);
+    let state = rig.state();
+    let kept_state = &state.worktrees[&thread("kept")];
+    assert!(kept_state.target_reclaimed_at.is_some() && kept_state.size_bytes.unwrap() < 1 << 20);
+    assert_eq!(kept_state.state, Some(Kind::KeptUnsaved));
+    assert!(state.worktrees[&thread("young2")].target_reclaimed_at.is_none());
+
+    // Nothing at all goes while the board cannot be read.
+    weigh(&young1);
+    cool(&young1.join("target"));
+    board.down.store(true, Ordering::Relaxed);
+    let report = fx.sweeper.sweep_once().await;
+    assert_eq!((report.targets.len(), report.removed.len()), (0, 0), "no build output goes on an unread board");
+    assert!(young1.join("target/big").exists() && young2.join("target/big").exists());
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn the_floor_holds_on_a_size_or_a_share_whichever_is_more() {
+    let Some(mut fx) = fixture("sweep-floor-size") else { return };
+    let home: Arc<Mutex<Option<PathBuf>>> = Arc::default();
+    let watched = home.clone();
+    // 200 GiB, 40 GiB of it free (20 %), and 20 GiB more for each worktree gone of the two.
+    fx.sweeper = Sweeper::reading_space(move |_| {
+        let left = watched.locked().as_ref().map_or(2, |home| std::fs::read_dir(home.join("worktrees")).unwrap().count());
+        let gone = 2 - left as u64;
+        Ok(disk::Space { volume: "disk".to_owned(), total: 200 << 30, free: (40 + 20 * gone) << 30 })
+    });
+    let mut rig = Rig::new(&fx.sweeper, &fx.repo, "dev-a", None, DEFAULT_CAP).await;
+    *home.locked() = Some(rig.home.clone());
+    rig.worktree("idlest", 2).await;
+    rig.worktree("newest", 1).await;
+    assert_eq!(removed(&fx.sweeper.sweep_once().await), Vec::<String>::new(), "20 % free holds the share alone");
+    let floor = rig.state().disk_floor.unwrap();
+    assert_eq!((floor.below_floor, floor.floor_percent, floor.floor_bytes), (false, Some(15), None));
+
+    let settings = Settings { disk_floor: Some(50 << 30), ..Settings::default() };
+    rig.register(&fx.sweeper, None, DEFAULT_CAP, settings);
+    assert_eq!(removed(&fx.sweeper.sweep_once().await), ["dev-a/idlest"], "40 GiB is under 50 GiB");
+    let floor = rig.state().disk_floor.unwrap();
+    assert_eq!((floor.below_floor, floor.free_bytes, floor.floor_bytes), (false, 60 << 30, Some(50 << 30)));
     std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
 }

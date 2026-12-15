@@ -82,6 +82,12 @@ pub struct DiskFloor {
     pub total_bytes: u64,
     pub free_percent: u8,
     pub below_floor: bool,
+    /// The floor held, as a share in whole percent: none from a sweep before it was told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_percent: Option<u8>,
+    /// The floor held as a size, when one is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_bytes: Option<u64>,
 }
 
 /// What is known of one thread's worktree.
@@ -108,6 +114,9 @@ pub struct Worktree {
     /// What would be lost, for a worktree kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// When the sweep last deleted its cargo `target/` for room.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_reclaimed_at: Option<DateTime<Utc>>,
 }
 
 /// How a worktree stood at the last sweep.
@@ -415,6 +424,8 @@ mod tests {
                 total_bytes: 500_000_000_000,
                 free_percent: 12,
                 below_floor: true,
+                floor_percent: Some(15),
+                floor_bytes: Some(50 << 30),
             });
             state.worktrees.insert(
                 two.clone(),
@@ -426,6 +437,7 @@ mod tests {
                     last_active_at: Some(at("2026-12-09T18:00:00Z")),
                     state: Some(Kind::KeptUnsaved),
                     why: Some("2 modified files".to_owned()),
+                    target_reclaimed_at: Some(at("2026-12-10T04:46:00Z")),
                     ..Worktree::default()
                 },
             );
