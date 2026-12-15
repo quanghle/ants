@@ -289,6 +289,7 @@ impl Launch {
             sign_in: None,
             entra_client_id: None,
             mcp_sign_in: Vec::new(),
+            mcp_servers: Vec::new(),
             rate_limited: Vec::new(),
             quota_exhausted: Vec::new(),
             model_unavailable: Vec::new(),

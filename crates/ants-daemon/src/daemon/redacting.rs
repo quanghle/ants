@@ -15,9 +15,13 @@ pub(super) fn redactor(redact: bool, harness: &HarnessSettings) -> Redactor {
     if !redact {
         return Redactor::off();
     }
-    let redactor = Redactor::default().with_env(&harness.env).with_env(&harness.harness.env);
-    let fallbacks = harness.fallbacks.iter().map(|fallback| &fallback.harness.env);
-    fallbacks.fold(redactor, Redactor::with_env).with_process_env()
+    let redactor = Redactor::default().with_env(&harness.env);
+    let harnesses = std::iter::once(&harness.harness).chain(harness.fallbacks.iter().map(|fallback| &fallback.harness));
+    harnesses
+        .fold(redactor, |redactor, harness| {
+            redactor.with_env(harness.redaction_env()).with_http_headers(harness.redaction_headers())
+        })
+        .with_process_env()
 }
 
 /// Redact what the ant wrote of `envelope`: its text, its title, the text, header and options of its questions and the
@@ -117,5 +121,45 @@ impl<N: NotesStore> NotesStore for RedactingNotes<N> {
                 Box::pin(async move { self.notes.post(&post, last_seq).await })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Runtime redaction includes optional servers from the main harness and its fallbacks.
+
+    use std::path::Path;
+
+    use super::*;
+
+    #[test]
+    fn redacts_optional_mcp_environment_and_headers() {
+        let text = r#"
+harness = "custom"
+human = "alice"
+messenger = false
+[harnesses.custom]
+command = "acp"
+mcp_servers = [
+    { type = "stdio", name = "local", command = "mcp", env = { CUSTOM = "opaque41029" } },
+    { type = "http", name = "primary", url = "https://example.org/mcp", headers = { Authorization = "Bearer primarycredential" } },
+]
+[harnesses.backup]
+command = "acp"
+mcp_servers = [{ type = "http", name = "remote", url = "https://example.org/mcp", headers = { "X-Api-Key" = "secret words", "pRoXy-aUtHoRiZaTiOn" = "Bearer backupcredential", Accept = "application/json" } }]
+[[ant]]
+name = "dev-a"
+workdir = "."
+fallback = ["backup"]
+"#;
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let loaded = crate::config::parse(text, &dir.join("config.toml"), dir).unwrap();
+        let ant = loaded.ants.into_iter().find(|ant| ant.name.as_str() == "dev-a").unwrap();
+        let config = ant.into_config("nats://localhost:4222", &loaded.harnesses).unwrap();
+        let redact = redactor(true, &config.harness);
+        assert_eq!(redact.redact("opaque41029 and secret words"), "[redacted] and [redacted]");
+        assert_eq!(redact.redact("Bearer primarycredential and Bearer backupcredential"), "[redacted] and [redacted]");
+        assert_eq!(redact.redact("primarycredential and backupcredential"), "[redacted] and [redacted]");
+        assert_eq!(redact.redact("application/json"), "application/json");
     }
 }

@@ -127,6 +127,41 @@ large = { args = ["--context-window", "1m"], window = 1000000 }
 huge = { model_suffix = "-1m", history_budget = 262144 }
 ```
 
+### Optional MCP servers for ACP sessions
+
+To have ants supply third-party MCP servers when it opens or loads a session, add `mcp_servers` to the ACP harness
+definition. This key is available only for `protocol = "acp"`. Use unique, nonempty names made of ASCII letters,
+digits, hyphens or underscores. `ants`, `ants_` and names beginning with `ants__` are reserved regardless of case because ACP tool
+titles can identify them as the built-in server. This character set also avoids replacements some adapters make
+when constructing tool titles.
+
+```toml
+[harnesses.custom-acp]
+command = "custom-acp"
+mcp_servers = [
+    { type = "stdio", name = "local", command = "/usr/local/bin/local-mcp" },
+    { type = "http", name = "remote", url = "https://example.org/mcp", headers = { Accept = "application/json" } },
+]
+```
+
+Stdio servers take optional `args` and an optional `env` table. HTTP and legacy SSE (`type = "sse"`) take an
+absolute HTTP or HTTPS URL and an optional `headers` table. The adapter must advertise the corresponding
+capability for each HTTP or SSE server. The daemon applies its usual secret redaction to these environment and
+header values and always redacts configured `Authorization` and `Proxy-Authorization` values. Harness readiness
+probes run with no MCP servers.
+
+If ACP session setup returns an internal error or rejects its parameters, ants retries that request once without the
+optional servers. The retry keeps the required `ants` server, so its refusal still fails startup. A successful retry
+logs a warning with the omitted servers and the ACP error code. The first prompt also names the omitted servers.
+The next session tries its full list again. Unsupported HTTP or SSE servers are likewise logged and named in the
+first prompt.
+
+ACP v1 supplies a session-level result with no standard per-server status. A retry omits all optional servers sent
+in the failed request, including any healthy ones. An adapter that reports success while a server fails, defers
+connecting until the first prompt, or stalls until the handshake times out offers no setup error for this retry.
+Servers loaded independently by the adapter, such as from its own user or workspace configuration, stay under its
+control. Move a server into the harness's `mcp_servers` list to make it eligible for this retry.
+
 ## Harness protocols
 
 `protocol` names what a definition's command speaks on stdio. The built-ins speak ACP.

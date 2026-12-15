@@ -27,6 +27,7 @@ use crate::sync::MutexExt as _;
 use ants_proto::LimitKind;
 
 mod definitions;
+mod mcp_startup;
 mod modes;
 mod permissions;
 mod replies;

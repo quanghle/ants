@@ -64,6 +64,60 @@ fn a_custom_adapter_launches_with_its_arguments_and_environment() {
 }
 
 #[test]
+fn acp_mcp_server_names_cannot_collide_with_ants_tool_titles() {
+    let define = |name: &str| {
+        parse_definitions(&format!(
+            r#"
+[harnesses.custom]
+command = "adapter"
+mcp_servers = [{{ type = "stdio", name = "{name}", command = "server" }}]
+"#
+        ))
+        .and_then(|definitions| Harnesses::builtin().define(definitions))
+    };
+    for name in ["ants", "ants_", "ants__lab", "ANTS__lab"] {
+        let error = format!("{:#}", define(name).unwrap_err());
+        assert!(error.contains(&format!("reserved mcp_servers name {name:?}")), "{error}");
+    }
+    let error = format!("{:#}", define("ants.").unwrap_err());
+    assert!(error.contains("must use ASCII letters"), "{error}");
+    assert!(define("ants_lab").is_ok());
+}
+
+#[test]
+fn acp_mcp_server_config_validates_transport_fields() {
+    let validate = |server: &str| {
+        let text = format!("[harnesses.custom]\ncommand = \"adapter\"\nmcp_servers = [{server}]");
+        parse_definitions(&text).and_then(|definitions| Harnesses::builtin().define(definitions))
+    };
+    for (server, expected) in [
+        (r#"{ type = "stdio", name = "local", command = "mcp", _meta = {} }"#, "unknown field"),
+        (r#"{ type = "stdio", name = "local", command = "" }"#, "command must be nonempty"),
+        (r#"{ type = "stdio", name = "local", command = "mcp", args = ["\u0000"] }"#, "free of NUL"),
+        (
+            r#"{ type = "stdio", name = "local", command = "mcp", env = { "A=B" = "value" } }"#,
+            "invalid harness environment variable",
+        ),
+        (
+            r#"{ type = "http", name = "remote", url = "ftp://example.org/mcp" }"#,
+            "expected an absolute HTTP or HTTPS URL",
+        ),
+        (
+            r#"{ type = "sse", name = "remote", url = "https://example.org/mcp", headers = { "Bad Name" = "value" } }"#,
+            "invalid HTTP header",
+        ),
+        (
+            r#"{ type = "http", name = "remote", url = "https://example.org/mcp", headers = { "X-Key" = "bad\r\nvalue" } }"#,
+            "invalid HTTP header",
+        ),
+    ] {
+        let error = format!("{:#}", validate(server).unwrap_err());
+        assert!(error.contains(expected), "{error}");
+    }
+    assert!(validate(r#"{ type = "http", name = "remote", url = "https://example.org/mcp" }"#).is_ok());
+}
+
+#[test]
 fn the_history_budget_follows_the_ant_then_its_context_then_the_harness() {
     let context = |value: &str| ModelSettings { context: Some(value.to_owned()), ..Default::default() };
     let own = |budget| ModelSettings { history_budget: Some(budget), ..context("1m") };

@@ -24,7 +24,7 @@ use futures::stream::{FuturesUnordered, StreamExt as _};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use super::background::{self, Work};
-use super::configure::{new_session, open};
+use super::configure::{Opened, new_session, open, session_mcp};
 use super::observe::{Current, Observed};
 use super::session::Turn;
 use super::sign_in::harness_error;
@@ -92,8 +92,8 @@ pub(super) async fn serve(
             let init = cx.send_request(InitializeRequest::new(ProtocolVersion::V1)).block_task().await?;
             methods.locked().clone_from(&init.auth_methods);
             let caps = &init.agent_capabilities;
-            let mcp = launch.mcp_servers(caps.mcp_capabilities.http);
-            let mut id = open(&cx, &launch, resume.clone(), caps.load_session, mcp.clone()).await?;
+            let (mcp, unsupported_mcp) = session_mcp(&launch, &caps.mcp_capabilities);
+            let Opened { mut id, mut mcp_notice } = open(&cx, &launch, resume.clone(), caps.load_session, &mcp).await?;
             *current.locked() = id.clone();
             let resumed = resume.is_some();
             if let Some(tx) = opened.take() {
@@ -125,12 +125,14 @@ pub(super) async fn serve(
                 current: &current,
                 background: &background,
                 mcp: &mcp,
+                unsupported_mcp: &unsupported_mcp,
                 images: caps.prompt_capabilities.image,
                 close: caps.session_capabilities.close.is_some(),
                 steers: steer::advertised(caps),
             };
             while let Some(turn) = turns.recv().await {
-                if connected.run(turn, &mut id, lost.take(), briefing.take()).await?.is_break() {
+                let notice = std::mem::take(&mut mcp_notice);
+                if connected.run(turn, &mut id, lost.take(), briefing.take(), notice).await?.is_break() {
                     return Ok(());
                 }
             }
@@ -185,7 +187,8 @@ struct Connected<'a> {
     current: &'a Mutex<SessionId>,
     /// What runs in the background, as the session's owner reads it.
     background: &'a Work,
-    mcp: &'a Vec<McpServer>,
+    mcp: &'a [McpServer],
+    unsupported_mcp: &'a str,
     /// Whether the agent takes image content in prompts.
     images: bool,
     /// Whether the agent closes sessions (`session/close`), which a native protocol's translator does.
@@ -213,6 +216,7 @@ impl Connected<'_> {
         id: &mut SessionId,
         mut rebuild: Option<Rebuild>,
         opened: Option<BriefReason>,
+        mut mcp_notice: String,
     ) -> Result<ControlFlow<()>, agent_client_protocol::Error> {
         let Turn { prompt, reply } = turn;
         let Prompt {
@@ -245,9 +249,18 @@ impl Connected<'_> {
         });
         // Once in a new session when the prompt outgrows the context window, unless it ran in one already.
         let mut retry = rebuild.is_none();
+        let mut unsupported_mcp = if opened.is_some() { self.unsupported_mcp } else { "" };
         let ended = loop {
             let too_many = self.observe(id, limits, spend.as_ref(), progress.as_ref(), first_output.clone());
-            let text = self.compose(rebuild.as_ref(), &briefed, &mut history, (from.as_deref(), &text), &lines).await;
+            let text = self
+                .compose(
+                    rebuild.as_ref(),
+                    (&briefed, unsupported_mcp, &mcp_notice),
+                    &mut history,
+                    (from.as_deref(), &text),
+                    &lines,
+                )
+                .await;
             let content = std::iter::once(ContentBlock::Text(TextContent::new(text))).chain(images.iter().cloned());
             let request =
                 PromptRequest::new(id.clone(), content.collect()).meta(own_turn.as_deref().map(super::own_turn::meta));
@@ -269,11 +282,15 @@ impl Connected<'_> {
             match &ended.done {
                 Some(Err(e)) if ended.cut.is_none() && retry && overflowed(e) => {
                     tracing::warn!(session = %id, error = %e, "the prompt outgrew the context window");
-                    if let Err(e) = self.renew(id).await {
-                        let methods = self.methods.locked();
-                        let _ = reply.send(Err(harness_error(self.launch, "session", &e, &methods)));
-                        return Err(e);
-                    }
+                    mcp_notice = match self.renew(id).await {
+                        Ok(notice) => notice,
+                        Err(e) => {
+                            let methods = self.methods.locked();
+                            let _ = reply.send(Err(harness_error(self.launch, "session", &e, &methods)));
+                            return Err(e);
+                        }
+                    };
+                    unsupported_mcp = self.unsupported_mcp;
                     (rebuild, retry) = (Some(Rebuild::Overflow), false);
                     briefed = self.brief(brief.as_ref(), &notes, Some(BriefReason::Rebuilt)).await;
                 }
@@ -357,7 +374,7 @@ impl Connected<'_> {
     async fn compose(
         &self,
         rebuild: Option<&Rebuild>,
-        briefed: &str,
+        (briefed, unsupported_mcp, mcp_notice): (&str, &str, &str),
         history: &mut Option<History>,
         (from, text): (Option<&str>, &str),
         lines: &str,
@@ -369,7 +386,7 @@ impl Connected<'_> {
             }
             None => String::new(),
         };
-        let opening = [self.launch.instructions.as_str(), briefed, &seed];
+        let opening = [self.launch.instructions.as_str(), briefed, &seed, unsupported_mcp, mcp_notice];
         let message = if opening.iter().all(|part| part.is_empty()) {
             text.to_owned()
         } else {
@@ -394,17 +411,18 @@ impl Connected<'_> {
     }
 
     /// Move from session `id`, whose context window the prompt outgrew, to a new one.
-    async fn renew(&self, id: &mut SessionId) -> Result<(), agent_client_protocol::Error> {
+    async fn renew(&self, id: &mut SessionId) -> Result<String, agent_client_protocol::Error> {
         // The thread leaves the session for good: what the agent runs for it can stop.
         if self.close
             && let Err(e) = self.cx.send_request(CloseSessionRequest::new(id.clone())).block_task().await
         {
             tracing::warn!(session = %id, error = %e, "session/close");
         }
-        *id = new_session(self.cx, self.launch, self.mcp.clone()).await?;
+        let opened = new_session(self.cx, self.launch, self.mcp).await?;
+        *id = opened.id;
         *self.current.locked() = id.clone();
         self.observed.locked().cost = None;
-        Ok(())
+        Ok(opened.mcp_notice)
     }
 
     /// Send the reply to the prompt that `ended` in session `id`. Breaks when the harness is to stop; fails with the

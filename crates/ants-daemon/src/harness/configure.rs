@@ -1,33 +1,90 @@
 //! Opening a session, through session/load or as a new one, and putting it in the harness's mode and the ant's model
 //! settings.
 
-use agent_client_protocol::Agent;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    LoadSessionRequest, McpServer, NewSessionRequest, SessionConfigKind, SessionConfigOption,
-    SessionConfigOptionCategory, SessionConfigSelectOptions, SessionId, SessionModeState,
-    SetSessionConfigOptionRequest, SetSessionModeRequest,
+    EnvVariable, HttpHeader, LoadSessionRequest, McpCapabilities, McpServer, McpServerHttp, McpServerSse,
+    McpServerStdio, NewSessionRequest, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigSelectOptions, SessionId, SessionModeState, SetSessionConfigOptionRequest, SetSessionModeRequest,
 };
+use agent_client_protocol::{Agent, Error, ErrorCode, SentRequest, V1};
 
-use super::{Launch, skills};
+use super::definition::McpServerConfig;
+use super::{Launch, Protocol, skills};
+use crate::mcp::SERVER_NAME;
+
+pub(super) struct Opened {
+    pub(super) id: SessionId,
+    pub(super) mcp_notice: String,
+}
+
+fn mcp_name(server: &McpServer) -> Option<&str> {
+    match server {
+        McpServer::Stdio(server) => Some(&server.name),
+        McpServer::Http(server) => Some(&server.name),
+        McpServer::Sse(server) => Some(&server.name),
+        _ => None,
+    }
+}
+
+pub(super) fn session_mcp(launch: &Launch, caps: &McpCapabilities) -> (Vec<McpServer>, String) {
+    if launch.thread.is_none() {
+        return (Vec::new(), String::new());
+    }
+    let mut servers = launch.mcp_servers(caps.http);
+    let mut omitted = Vec::new();
+    for server in &launch.harness.mcp_servers {
+        match server {
+            McpServerConfig::Stdio { name, command, args, env } => servers.push(McpServer::Stdio(
+                McpServerStdio::new(name, command)
+                    .args(args.clone())
+                    .env(env.iter().map(|(name, value)| EnvVariable::new(name, value)).collect()),
+            )),
+            McpServerConfig::Http { name, url, headers } if caps.http => servers.push(McpServer::Http(
+                McpServerHttp::new(name, url)
+                    .headers(headers.iter().map(|(name, value)| HttpHeader::new(name, value)).collect()),
+            )),
+            McpServerConfig::Sse { name, url, headers } if caps.sse => servers.push(McpServer::Sse(
+                McpServerSse::new(name, url)
+                    .headers(headers.iter().map(|(name, value)| HttpHeader::new(name, value)).collect()),
+            )),
+            _ => omitted.push(format!("{:?}", server.name())),
+        }
+    }
+    if omitted.is_empty() {
+        return (servers, String::new());
+    }
+    let omitted = omitted.join(", ");
+    tracing::warn!(harness = %launch.harness, servers = %omitted, "ACP adapter does not support the optional MCP servers' transports");
+    (servers, mcp_notice(&omitted))
+}
+
+fn mcp_notice(omitted: &str) -> String {
+    format!("[ants] Optional MCP servers unavailable for this session: {omitted}.")
+}
 
 pub(super) async fn open(
     cx: &ConnectionTo<Agent>,
     launch: &Launch,
     resume: Option<SessionId>,
     can_load: bool,
-    mcp: Vec<McpServer>,
-) -> Result<SessionId, agent_client_protocol::Error> {
+    mcp: &[McpServer],
+) -> Result<Opened, Error> {
     if let Some(id) = resume {
         if !can_load {
             tracing::warn!(session = %id, "{} cannot load sessions; starting a new one", launch.harness);
         } else {
-            let load = LoadSessionRequest::new(id.clone(), launch.cwd.clone()).mcp_servers(mcp.clone());
-            let load = load.meta(launch.skills().map(skills::meta));
-            match cx.send_request(load).block_task().await {
-                Ok(loaded) => {
+            let load = with_mcp(launch, mcp, |servers| {
+                let request = LoadSessionRequest::new(id.clone(), launch.cwd.clone())
+                    .mcp_servers(servers)
+                    .meta(launch.skills().map(skills::meta));
+                cx.send_request(request)
+            })
+            .await;
+            match load {
+                Ok((loaded, mcp_notice)) => {
                     configure(cx, launch, &id, loaded.modes, loaded.config_options.unwrap_or_default()).await?;
-                    return Ok(id);
+                    return Ok(Opened { id, mcp_notice });
                 }
                 Err(e) => tracing::warn!(session = %id, error = %e, "session/load failed; starting a new session"),
             }
@@ -36,15 +93,54 @@ pub(super) async fn open(
     new_session(cx, launch, mcp).await
 }
 
-pub(super) async fn new_session(
-    cx: &ConnectionTo<Agent>,
-    launch: &Launch,
-    mcp: Vec<McpServer>,
-) -> Result<SessionId, agent_client_protocol::Error> {
-    let new = NewSessionRequest::new(launch.cwd.clone()).mcp_servers(mcp).meta(launch.skills().map(skills::meta));
-    let new = cx.send_request(new).block_task().await?;
+pub(super) async fn new_session(cx: &ConnectionTo<Agent>, launch: &Launch, mcp: &[McpServer]) -> Result<Opened, Error> {
+    let (new, mcp_notice) = with_mcp(launch, mcp, |servers| {
+        let request =
+            NewSessionRequest::new(launch.cwd.clone()).mcp_servers(servers).meta(launch.skills().map(skills::meta));
+        cx.send_request(request)
+    })
+    .await?;
     configure(cx, launch, &new.session_id, new.modes, new.config_options.unwrap_or_default()).await?;
-    Ok(new.session_id)
+    Ok(Opened { id: new.session_id, mcp_notice })
+}
+
+/// ACP v1 gives a request-level error with no standard way to identify the failed server.
+async fn with_mcp<T>(
+    launch: &Launch,
+    servers: &[McpServer],
+    mut request: impl FnMut(Vec<McpServer>) -> SentRequest<T, V1> + Send,
+) -> Result<(T, String), Error> {
+    let error = match request(servers.to_vec()).block_task().await {
+        Ok(response) => return Ok((response, String::new())),
+        Err(error) => error,
+    };
+    if launch.harness.protocol != Protocol::Acp
+        || !matches!(error.code, ErrorCode::INTERNAL_ERROR | ErrorCode::INVALID_PARAMS)
+    {
+        return Err(error);
+    }
+
+    let mut omitted = Vec::new();
+    let mut required = Vec::new();
+    for server in servers {
+        match mcp_name(server) {
+            Some(name) if name != SERVER_NAME => omitted.push(format!("{name:?}")),
+            _ => required.push(server.clone()),
+        }
+    }
+    if omitted.is_empty() {
+        return Err(error);
+    }
+
+    let response = request(required).block_task().await?;
+    let omitted = omitted.join(", ");
+    tracing::warn!(
+        harness = %launch.harness,
+        servers = %omitted,
+        code = i32::from(error.code),
+        "ACP session opened without optional MCP servers after a setup error"
+    );
+    Ok((response, mcp_notice(&omitted)))
 }
 
 async fn configure(

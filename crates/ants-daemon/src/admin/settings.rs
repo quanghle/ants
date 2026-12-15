@@ -48,18 +48,23 @@ fn settings(file: &Edit, ant: &UserId) -> Result<Settings> {
     Ok(Settings { fields, hidden })
 }
 
-/// The daemon's redaction, knowing the values of the ant's `env` and of every harness's.
+/// The daemon's redaction, knowing the values of the ant's and harnesses' environment and the optional MCP servers' env and headers.
 fn redactor(read: &Settings) -> Redactor {
-    let env = |value: Option<&Value>| -> Vec<(String, String)> {
+    let pairs = |value: Option<&Value>| -> Vec<(String, String)> {
         let vars = value.and_then(Value::as_object).into_iter().flatten();
         vars.filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_owned()))).collect()
     };
-    let mut vars = env(read.fields.get("env"));
+    let mut vars = pairs(read.fields.get("env"));
+    let mut headers = Vec::new();
     let harnesses = read.fields.get(HARNESSES_FIELD).and_then(Value::as_object).into_iter().flatten();
     for (_, harness) in harnesses {
-        vars.extend(env(harness.get("env")));
+        vars.extend(pairs(harness.get("env")));
+        for server in harness.get("mcp_servers").and_then(Value::as_array).into_iter().flatten() {
+            vars.extend(pairs(server.get("env")));
+            headers.extend(pairs(server.get("headers")));
+        }
     }
-    Redactor::default().with_env(vars)
+    Redactor::default().with_env(vars).with_http_headers(headers)
 }
 
 /// Redact the secrets `value`, the field at `path`, holds, adding to `secrets` the fields that held one: those of
@@ -82,6 +87,8 @@ fn hide(redactor: &Redactor, path: &mut Vec<String>, value: &mut Value, secrets:
 
 #[cfg(test)]
 mod tests {
+    //! Settings reads redact secrets and retain digests for edits.
+
     use serde_json::json;
 
     use super::*;
@@ -101,6 +108,35 @@ env = { RUST_LOG = "info", API_TOKEN = "s3cr3t-value-42", BD_DB = "/srv/dev-a/bd
 
     fn f(path: &str) -> Vec<String> {
         path.split('.').map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn a_read_hides_optional_mcp_values_and_preserves_the_servers_digest() {
+        let text = FILE.replace(
+            "command = \"custom-acp\"",
+            r#"command = "custom-acp"
+mcp_servers = [
+    { type = "stdio", name = "local", command = "mcp", env = { CUSTOM = "opaque41029" } },
+    { type = "http", name = "remote", url = "https://example.org/mcp", headers = { "X-Api-Key" = "secret words", "aUtHoRiZaTiOn" = "Bearer examplecredential", "Proxy-Authorization" = "Bearer proxycredential", Accept = "application/json" } },
+]"#,
+        );
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let file = Edit::of(&text, &dir.join("config.toml"), dir.parent().unwrap()).unwrap();
+        let ant = "dev-a".parse().unwrap();
+        let read = settings(&file, &ant).unwrap();
+        let path = f("harnesses.custom.mcp_servers");
+        let servers = read.get(&path).unwrap();
+        assert_eq!(servers[0]["env"]["CUSTOM"], "[redacted]");
+        assert_eq!(servers[1]["headers"]["X-Api-Key"], "[redacted]");
+        assert_eq!(servers[1]["headers"]["aUtHoRiZaTiOn"], "[redacted]");
+        assert_eq!(servers[1]["headers"]["Proxy-Authorization"], "[redacted]");
+        assert_eq!(servers[1]["headers"]["Accept"], "application/json");
+        let original = file.get(&ant, &path).unwrap().unwrap();
+        assert!(read.hidden.iter().any(|hidden| hidden.field == path && hidden.digest == digest(&original)));
+        let serialized = serde_json::to_string(&read).unwrap();
+        for credential in ["secret words", "examplecredential", "proxycredential"] {
+            assert!(!serialized.contains(credential));
+        }
     }
 
     #[test]

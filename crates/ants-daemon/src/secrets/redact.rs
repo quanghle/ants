@@ -50,14 +50,44 @@ impl Redactor {
     /// token ([`token_like`]), short ones and paths aside ([`MIN_VALUE`]).
     #[must_use]
     pub(crate) fn with_env<K: AsRef<str>, V: AsRef<str>>(self, vars: impl IntoIterator<Item = (K, V)>) -> Self {
-        self.with_values(vars, |name, value| secret_name(name) || token_like(value))
+        self.with_values(vars, |name, value| worth(value) && (secret_name(name) || token_like(value)))
+    }
+
+    /// Redact configured authorization values and their Bearer or Basic credentials even when streamed separately.
+    /// Other headers use the same criteria as environment variables.
+    #[must_use]
+    pub(crate) fn with_http_headers<K: AsRef<str>, V: AsRef<str>>(
+        mut self,
+        headers: impl IntoIterator<Item = (K, V)>,
+    ) -> Self {
+        for (name, value) in headers {
+            let name = name.as_ref();
+            let value = value.as_ref().trim();
+            if name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("proxy-authorization") {
+                if value.is_empty() {
+                    continue;
+                }
+                let mut parts = value.split_ascii_whitespace();
+                if let Some(scheme) = parts.next()
+                    && (scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("basic"))
+                    && let Some(credential) = parts.next()
+                {
+                    self.values.push(credential.to_owned());
+                }
+                self.values.push(value.to_owned());
+            } else if worth(value) && (secret_name(name) || token_like(value)) {
+                self.values.push(value.to_owned());
+            }
+        }
+        self.sort();
+        self
     }
 
     /// The same, also redacting the values of `vars` whose name looks secret ([`secret_name`]), short ones and paths
     /// aside.
     #[must_use]
     pub fn with_secret_env<K: AsRef<str>, V: AsRef<str>>(self, vars: impl IntoIterator<Item = (K, V)>) -> Self {
-        self.with_values(vars, |name, _| secret_name(name))
+        self.with_values(vars, |name, value| worth(value) && secret_name(name))
     }
 
     fn with_values<K: AsRef<str>, V: AsRef<str>>(
@@ -66,7 +96,7 @@ impl Redactor {
         secret: impl Fn(&str, &str) -> bool,
     ) -> Self {
         let values = vars.into_iter().map(|(k, v)| (k, v.as_ref().trim().to_owned()));
-        let values = values.filter(|(k, v)| worth(v) && secret(k.as_ref(), v)).map(|(_, v)| v);
+        let values = values.filter(|(k, v)| secret(k.as_ref(), v)).map(|(_, v)| v);
         self.values.extend(values);
         self.sort();
         self

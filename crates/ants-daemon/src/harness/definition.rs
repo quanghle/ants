@@ -5,6 +5,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
+use hyper::http::{HeaderName, HeaderValue, Uri};
 use serde::Deserialize;
 
 use super::ModelSettings;
@@ -65,6 +66,9 @@ pub struct Harness {
     /// it, by the names the session gives them.
     #[serde(default)]
     pub(crate) mcp_sign_in: Vec<String>,
+    /// Optional MCP servers supplied with ACP session setup requests.
+    #[serde(default)]
+    pub(super) mcp_servers: Vec<McpServerConfig>,
     /// Phrases of its errors that mean a provider rate limit or overload, besides the common ones
     /// ([`crate::limits::ratelimit`]).
     #[serde(default)]
@@ -92,6 +96,70 @@ pub struct Harness {
     /// known of it, and no cap is warned of; a table of a native protocol takes its protocol's, and one replacing a
     /// built-in harness keeps the built-in's.
     pub(crate) reports: Option<Vec<Reported>>,
+}
+
+/// An optional MCP server in a harness definition.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+pub(super) enum McpServerConfig {
+    Stdio {
+        name: String,
+        command: PathBuf,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+    },
+    Http {
+        name: String,
+        url: String,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+    },
+    Sse {
+        name: String,
+        url: String,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+    },
+}
+
+impl McpServerConfig {
+    pub(super) fn name(&self) -> &str {
+        match self {
+            Self::Stdio { name, .. } | Self::Http { name, .. } | Self::Sse { name, .. } => name,
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        match self {
+            Self::Stdio { command, args, env, .. } => {
+                if command.as_os_str().is_empty()
+                    || command.as_os_str().as_encoded_bytes().contains(&0)
+                    || args.iter().any(|arg| arg.contains('\0'))
+                {
+                    bail!("command must be nonempty and command and arguments must be free of NUL");
+                }
+                validate_env(env)?;
+            }
+            Self::Http { url, headers, .. } | Self::Sse { url, headers, .. } => {
+                if url.chars().any(char::is_control)
+                    || !url.parse::<Uri>().is_ok_and(|uri| {
+                        matches!(uri.scheme_str(), Some("http" | "https"))
+                            && uri.host().is_some_and(|host| !host.is_empty())
+                    })
+                {
+                    bail!("expected an absolute HTTP or HTTPS URL");
+                }
+                for (name, value) in headers {
+                    if HeaderName::from_bytes(name.as_bytes()).is_err() || HeaderValue::from_str(value).is_err() {
+                        bail!("invalid HTTP header in MCP server configuration");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// `caps` as a list in a sentence, with the verb saying they never trip; None for no caps.
@@ -436,6 +504,30 @@ impl Harness {
         self.command.components().count() > 1
     }
 
+    /// Configured environment values from the harness and its stdio MCP servers.
+    pub(crate) fn redaction_env(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.env.iter().chain(
+            self.mcp_servers
+                .iter()
+                .filter_map(|server| match server {
+                    McpServerConfig::Stdio { env, .. } => Some(env),
+                    _ => None,
+                })
+                .flatten(),
+        )
+    }
+
+    /// Configured headers from the harness's remote MCP servers.
+    pub(crate) fn redaction_headers(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.mcp_servers
+            .iter()
+            .filter_map(|server| match server {
+                McpServerConfig::Http { headers, .. } | McpServerConfig::Sse { headers, .. } => Some(headers),
+                _ => None,
+            })
+            .flatten()
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
         let name = &self.name;
         if name.is_empty()
@@ -479,6 +571,28 @@ impl Harness {
             if self.mcp_sign_in[..i].contains(server) {
                 bail!("harness {name}: mcp_sign_in names {server} twice");
             }
+        }
+        if !self.mcp_servers.is_empty() && self.protocol != Protocol::Acp {
+            bail!("harness {name}: mcp_servers applies only to protocol acp");
+        }
+        let mut servers = std::collections::HashSet::new();
+        for config in &self.mcp_servers {
+            let server = config.name();
+            if server.is_empty() || !server.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+                bail!("harness {name}: mcp_servers name {server:?} must use ASCII letters, digits, '-' or '_'");
+            }
+            // In mcp__<server>__<tool>, the first '__' can start inside the server name.
+            if server
+                .to_ascii_lowercase()
+                .strip_prefix(crate::mcp::SERVER_NAME)
+                .is_some_and(|suffix| matches!(suffix, "" | "_") || suffix.starts_with("__"))
+            {
+                bail!("harness {name}: reserved mcp_servers name {server:?}");
+            }
+            if !servers.insert(server) {
+                bail!("harness {name}: duplicate mcp_servers name {server:?}");
+            }
+            config.validate().with_context(|| format!("harness {name}: mcp_servers entry {server:?}"))?;
         }
         let limits = self.rate_limited.iter().chain(&self.quota_exhausted).chain(&self.model_unavailable);
         if limits.into_iter().any(|phrase| phrase.trim().is_empty()) {

@@ -125,6 +125,8 @@ impl<'a> Status<'a> {
 
 #[cfg(test)]
 mod tests {
+    //! Published status updates preserve order and redact secrets across text flushes.
+
     use ants_test_support::NatsServer as Server;
     use futures::StreamExt as _;
 
@@ -174,24 +176,40 @@ mod tests {
             status: None,
             paths: Some(vec![format!("/work/{title}")]),
         };
-        let redactor = Redactor::default().with_env([("API_TOKEN", "tok-12345678")]);
+        let redactor = Redactor::default().with_env([("API_TOKEN", "tok-12345678")]).with_http_headers([
+            ("Authorization", "Bearer primarycredential"),
+            ("Proxy-Authorization", "Basic Zm9vOmJhcg=="),
+        ]);
         let mut status = Status::new(&client, &ant, &thread, &redactor);
         status.push(says("pushing with ghp_0123"));
         status.flush_settled();
         status.push(says("456789abcdefghijABCDEFGHIJ now"));
         status.flush_settled();
         status.push(tool("curl -H 'X-Token: tok-12345678'"));
-        status.flush();
+        for header in ["Bearer primarycredential", "Basic Zm9vOmJhcg=="] {
+            status.push(says(header));
+            status.flush_settled();
+            status.flush();
+        }
         client.flush().await.unwrap();
 
         let mut got = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..8 {
             let msg = tokio::time::timeout(Duration::from_secs(5), sub.next()).await.unwrap().unwrap();
             got.push(serde_json::from_slice::<StatusEvent>(&msg.payload).unwrap().update);
         }
         assert_eq!(
             got,
-            [says("pushing with "), says("[redacted] "), says("now"), tool("curl -H 'X-Token: [redacted]'")]
+            [
+                says("pushing with "),
+                says("[redacted] "),
+                says("now"),
+                tool("curl -H 'X-Token: [redacted]'"),
+                says("Bearer "),
+                says("[redacted]"),
+                says("Basic "),
+                says("[redacted]"),
+            ]
         );
     }
 }
