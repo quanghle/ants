@@ -332,9 +332,13 @@ async fn decided(js: &jetstream::Context, ant: &UserId, id: Uuid, wait: Duration
         let orders = orders::orders_of(js, ant).await?;
         let pending = orders
             .iter()
-            .any(|o| o.id == id && matches!(o.state, OrderState::Pending | OrderState::Held | OrderState::Underway));
-        if !pending || started.elapsed() >= wait {
+            .find(|o| o.id == id && matches!(o.state, OrderState::Pending | OrderState::Held | OrderState::Underway));
+        if pending.is_none() || started.elapsed() >= wait {
             return Ok(orders);
+        }
+        #[cfg(test)]
+        if let Some(order) = pending {
+            tests::observe_wait(order);
         }
         tokio::time::sleep(orders::POLL).await;
     }

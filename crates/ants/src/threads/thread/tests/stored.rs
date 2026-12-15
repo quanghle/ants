@@ -269,6 +269,7 @@ async fn a_sealed_message_from_a_device_enrolled_mid_follow_opens_everywhere_it_
     let mut inbox = crate::messages::inbox::Inbox::open(&bob_js, &bob).await.unwrap();
     let select = crate::messages::inbox::Select { limit: Some(1), ..Default::default() };
     let mut followed = Vec::new();
+    let (ready, follow_ready) = tokio::sync::oneshot::channel();
     let follow = inbox.follow(
         &select,
         keyring.as_deref(),
@@ -278,11 +279,14 @@ async fn a_sealed_message_from_a_device_enrolled_mid_follow_opens_everywhere_it_
             Ok(())
         },
         |_| Ok(()),
-        tokio::time::sleep(Duration::from_secs(20)),
+        async {
+            // The stop future is first polled after subscribing and reading from the initial marker.
+            ready.send(()).unwrap();
+            std::future::pending::<()>().await;
+        },
     );
     let asked = async {
-        // A real wait: nothing shows the follow subscribed and took its marker, and alice asks after it did.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        follow_ready.await.expect("the inbox follower finished its setup");
         let laptop = enrolled("laptop");
         let alice_nats = crate::connection::Nats::new(&server.url, Some(&laptop), None, None).unwrap();
         alice_nats.connect("test").await.unwrap();
@@ -290,7 +294,9 @@ async fn a_sealed_message_from_a_device_enrolled_mid_follow_opens_everywhere_it_
         let args = crate::cmd::send::AskArgs { words, ..Default::default() };
         Box::pin(crate::cmd::send::ask(&alice_nats, args)).await.unwrap();
     };
-    let (follow, ()) = tokio::join!(follow, asked);
+    let (follow, ()) = Box::pin(tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(follow, asked) }))
+        .await
+        .expect("the ask to appear in the live inbox");
     follow.unwrap();
     let [(e, state)] = followed.as_slice() else { panic!("not one message: {followed:?}") };
     assert_eq!((e.text.as_str(), *state), ("lunch at noon?", Some(ants_client::sealed::State::Opened)));

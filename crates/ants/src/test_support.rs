@@ -13,7 +13,6 @@ pub(crate) mod webhook;
 pub(crate) mod worktrees;
 
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -315,12 +314,10 @@ pub(crate) async fn undecided_request(stream: &jetstream::stream::Stream) -> App
     asked.unwrap()
 }
 
-#[cfg(unix)]
 /// What is logged while the guard of [`Logged::capture`] lives on this thread, as fmt writes it.
 #[derive(Clone, Default)]
 pub(crate) struct Logged(Arc<Mutex<Vec<u8>>>);
 
-#[cfg(unix)]
 impl std::io::Write for Logged {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.0.lock().unwrap().extend_from_slice(buf);
@@ -331,7 +328,6 @@ impl std::io::Write for Logged {
     }
 }
 
-#[cfg(unix)]
 impl Logged {
     /// Log from now on, up to INFO, into the returned record; until the guard is dropped.
     pub(crate) fn capture() -> (Self, tracing::subscriber::DefaultGuard) {

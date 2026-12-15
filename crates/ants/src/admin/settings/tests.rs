@@ -1,9 +1,12 @@
 //! Tests of an ant's settings by order: assignments, orders expecting what was read, reading and changing settings, a
 //! read held for consent, and shared settings created, served and verified.
 
+use std::cell::Cell;
+
 use ants_daemon::admin::ConfigFile;
 use ants_proto::{FieldChange, Hidden, Permissions, Role};
 use serde_json::json;
+use tokio::sync::oneshot;
 
 use super::*;
 use crate::test_support::Server;
@@ -12,6 +15,18 @@ use ants_daemon::Harnesses;
 use crate::auth::{Issue, Registered, issue_host};
 use crate::credentials::issued::Kind;
 use crate::test_support::orders::{WAIT, await_outcome, host_of_m1};
+
+tokio::task_local! {
+    static WAITING_FOR_READ: Cell<Option<oneshot::Sender<(Uuid, OrderState)>>>;
+}
+
+pub(super) fn observe_wait(order: &Listed) {
+    let _ = WAITING_FOR_READ.try_with(|waiting| {
+        if let Some(waiting) = waiting.take() {
+            let _ = waiting.send((order.id, order.state));
+        }
+    });
+}
 
 fn a(text: &str) -> Assignment {
     text.parse().unwrap()
@@ -213,15 +228,20 @@ async fn sets_at_once_on_an_ant_never_read_wait_for_the_pending_read() {
     let config = Some(ConfigFile::new(path.clone(), triggers.edits()));
 
     let m1: Machine = "m1".parse().unwrap();
-    let (_, none) =
+    let (pending, none) =
         orders::tests::send(&admin, &js, Some(m1), &dev_a, AdminOp::ReadSettings, Duration::ZERO).await.unwrap();
     assert_eq!(none, None, "no daemon of m1 yet");
     let (o3, debug) = ([a("model=o3")], [a("env.RUST_LOG=debug")]);
-    let model = set(&admin, &dev_a, &o3, WAIT);
-    let log = set(&admin, &dev_a, &debug, WAIT);
+    let (model_waiting, model_wait) = oneshot::channel();
+    let (log_waiting, log_wait) = oneshot::channel();
+    let model = WAITING_FOR_READ.scope(Cell::new(Some(model_waiting)), set(&admin, &dev_a, &o3, WAIT));
+    let log = WAITING_FOR_READ.scope(Cell::new(Some(log_waiting)), set(&admin, &dev_a, &debug, WAIT));
     let host = async {
-        // A real wait: nothing shows the two sets waiting for the read, and the daemon must come after they began to.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (model, log) = tokio::time::timeout(WAIT, async { tokio::join!(model_wait, log_wait) })
+            .await
+            .expect("both sets to wait for the read");
+        assert_eq!(model.expect("the model set reached the wait"), (pending.id, OrderState::Pending));
+        assert_eq!(log.expect("the log set reached the wait"), (pending.id, OrderState::Pending));
         host_of_m1(&server, &js, true, config).await
     };
     let (model, log, (ants, task)) = tokio::join!(model, log, host);
@@ -272,12 +292,14 @@ async fn a_read_held_for_consent_is_waited_for_and_told_as_waiting() {
     assert_eq!(held.map(|o| o.state), Some(OrderState::Held), "as it stands once the wait ran out");
     assert_eq!(waited(held, &m1).as_deref(), Some("the read waits for the consent of bob, held by the daemon of m1"));
 
+    let (waiting, observed) = oneshot::channel();
+    let read = WAITING_FOR_READ.scope(Cell::new(Some(waiting)), decided(&js, &dev_a, order.id, WAIT));
     let applied = async {
-        // Recorded while `decided` waits, not before it looks.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let seen = tokio::time::timeout(WAIT, observed).await.expect("the read to wait for consent");
+        assert_eq!(seen.expect("the read reached the wait"), (order.id, OrderState::Held));
         record(OrderState::Applied).await;
     };
-    let (listed, ()) = tokio::join!(decided(&js, &dev_a, order.id, WAIT), applied);
+    let (listed, ()) = tokio::join!(read, applied);
     let listed = listed.unwrap();
     let applied = listed.iter().find(|o| o.id == order.id);
     assert_eq!(applied.map(|o| o.state), Some(OrderState::Applied), "waited for while held");

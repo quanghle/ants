@@ -11,6 +11,7 @@ use ants_test_support::user as p;
 use chrono::Timelike as _;
 
 use super::*;
+use crate::test_support::Logged;
 use crate::test_support::webhook::{creds, hub, stored};
 
 fn schedule(name: &str, creds: Option<std::path::PathBuf>, destination: Destination) -> Schedule {
@@ -82,15 +83,16 @@ async fn a_missed_firing_is_caught_up_once_across_daemons() {
     schedule.nats = Some(server.url.clone());
     schedule.catch_up = true;
 
+    let (logged, _logging) = Logged::capture();
     let daemons = [tokio::spawn(run(schedule.clone())), tokio::spawn(run(schedule.clone()))];
-    let inbox = subject::webhook_inbox(&p("dev-a"), &nightly);
-    ants_test_support::eventually_within(Duration::from_secs(10), "the missed firing sent", async || {
-        !stored::<Envelope>(&js, &inbox).await.is_empty()
-    })
+    ants_test_support::eventually_within(
+        Duration::from_secs(10),
+        "one scheduler to fire and the other to report the duplicate",
+        async || logged.lines("INFO", "schedule fired").len() == 1 && logged.lines("INFO", "already fired").len() == 1,
+    )
     .await;
-    // A real wait: nothing shows the other daemon tried too, whose duplicate would come as it connected.
-    tokio::time::sleep(Duration::from_millis(300)).await;
     daemons.iter().for_each(tokio::task::JoinHandle::abort);
+    let inbox = subject::webhook_inbox(&p("dev-a"), &nightly);
     let messages: Vec<Envelope> = stored(&js, &inbox).await;
     let [message] = &messages[..] else { panic!("one message: {messages:?}") };
     let late = format!("check the nightly build\n\n(Sent late: due {}.)", due.format("%Y-%m-%d %H:%M UTC"));
