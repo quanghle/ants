@@ -12,7 +12,7 @@ pub mod renewal;
 use ants_proto::{
     BOARDS_BUCKET, DeviceId, FORGE_EVENTS, HUMANS_BUCKET, IDENTITIES_BUCKET, JsDomain, JwtError, MACHINES_BUCKET,
     Permissions, PermissionsVersion, TASK_QUEUE_BUCKET, TASKS_BUCKET, TEAM_DIRECTORY_KEY, TEAMS_BUCKET,
-    TRAIL_RUNS_BUCKET, UserId, is_web, js_domain_of, subject, verified_jwt, verify_user_jwt,
+    THREADS_BUCKET, TRAIL_RUNS_BUCKET, UserId, is_web, js_domain_of, subject, verified_jwt, verify_user_jwt,
 };
 use chrono::{DateTime, Utc};
 use data_encoding::{BASE32_NOPAD, BASE64URL_NOPAD};
@@ -96,6 +96,9 @@ pub struct Capabilities {
     /// Hear live forge events ([`crate::client::Client::forge_account`] and [`crate::client::Client::forge_pull`]).
     /// Requires subscription rights covering `ants.forge.>`.
     pub forge_read: bool,
+    /// Read thread state and verify the human's assistant for home counts.
+    #[serde(default)]
+    pub home_read: bool,
     /// The permissions version the credentials carry, none on a server without authentication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions_version: Option<PermissionsVersion>,
@@ -111,6 +114,7 @@ impl Capabilities {
             hub_version_read: true,
             tasks_read: true,
             trails_read: true,
+            home_read: true,
             forge_read: true,
             permissions_version: None,
         }
@@ -118,7 +122,12 @@ impl Capabilities {
 
     /// What `rights`, of credentials for the hub's JetStream domain `domain` carrying the permissions version
     /// `version`, let a client do: each view's requests allowed.
-    pub fn of(rights: &Permissions, domain: Option<&JsDomain>, version: Option<PermissionsVersion>) -> Self {
+    pub fn of(
+        human: &UserId,
+        rights: &Permissions,
+        domain: Option<&JsDomain>,
+        version: Option<PermissionsVersion>,
+    ) -> Self {
         let api = crate::requests::api(domain);
         let whole = |bucket: &str| rights.publishes(&format!("{api}DIRECT.GET.{}", subject::kv_stream(bucket)));
         let put = match domain {
@@ -142,6 +151,14 @@ impl Capabilities {
                 && watched(BOARDS_BUCKET)
                 && watched(TASK_QUEUE_BUCKET),
             trails_read: watched(TRAIL_RUNS_BUCKET) && info(TRAIL_RUNS_BUCKET),
+            home_read: Permissions::web_home_keys(human)
+                .iter()
+                .all(|key| rights.publishes(&crate::requests::kv_get(domain, THREADS_BUCKET, key).subject))
+                && rights.publishes(&crate::requests::grant_get(domain, human).subject)
+                && [subject::assistant_records(), subject::revoked_devices()].iter().all(|key| {
+                    rights
+                        .publishes(&format!("{api}DIRECT.GET.{}.{key}", subject::kv_stream(ants_proto::DEVICES_BUCKET)))
+                }),
             forge_read: rights.hears(FORGE_EVENTS),
             permissions_version: version,
         }
@@ -213,7 +230,7 @@ impl Credentials {
         let time = |secs: Option<u64>| secs.and_then(|s| DateTime::from_timestamp(i64::try_from(s).ok()?, 0));
         Ok(Self {
             device,
-            capabilities: Capabilities::of(&rights, domain.as_ref(), version),
+            capabilities: Capabilities::of(&user.id, &rights, domain.as_ref(), version),
             domain,
             human: user.id,
             public_key: user.public_key,

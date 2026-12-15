@@ -67,7 +67,7 @@ async fn a_web_device_does_what_the_page_s_views_do_and_nothing_else() {
     let team = server.dir().join("auth");
     let (alice, bob, dev_a) = (p("alice"), p("bob"), p("dev-a"));
     let laptop = server.creds_as(&alice, Role::Human);
-    let (_, h_js) = bus::connect(&server.url, Some(&laptop), None, &alice, "test").await.unwrap();
+    let (human, h_js) = bus::connect(&server.url, Some(&laptop), None, &alice, "test").await.unwrap();
     let rights = crate::people::humans::Rights::from_creds(Some(&laptop)).unwrap();
     ants_daemon::hub::init(&h_js, |s| rights.may_publish(s)).await.unwrap();
     let (d_client, d_js) = server.connect(&dev_a).await;
@@ -75,6 +75,23 @@ async fn a_web_device_does_what_the_page_s_views_do_and_nothing_else() {
     let out = server.dir().join("alice-web.creds");
     let device = issue_web(&team, &alice, &out);
     let (client, mut errors) = server.watched_with(&alice, &out).await;
+
+    let reminders = subject::kv(ants_proto::THREADS_BUCKET, ants_proto::reminders_key(&alice));
+    let done = subject::kv(ants_proto::THREADS_BUCKET, "done.t1");
+    let marks = subject::kv(ants_proto::THREADS_BUCKET, "marks.alice");
+    let assisted_marks = subject::kv(ants_proto::THREADS_BUCKET, "marks.alice.pa");
+    let assisted_reminders = subject::kv(ants_proto::THREADS_BUCKET, "reminders.alice.pa");
+    for key in [&reminders, &marks, &assisted_marks, &assisted_reminders, &done] {
+        let ack = stored(&human, key.clone(), HeaderMap::new(), b"{}").await;
+        assert_eq!(ack["stream"], "KV_ants_threads", "{ack}");
+        assert_eq!(last(&client, "KV_ants_threads", key).await.unwrap().0, b"{}");
+    }
+
+    let record = subject::kv(ants_proto::DEVICES_BUCKET, "pa.assistant");
+    let revocation = subject::kv(ants_proto::DEVICES_BUCKET, "revoked.UKEY");
+    for key in [&record, &revocation] {
+        assert_eq!(last(&client, "KV_ants_devices", key).await, None);
+    }
 
     // It hears the messages to it, those sent under its name, every ant's status and the answers to its renewal.
     let mut inbox = client.subscribe(subject::inbox_of(&alice)).await.unwrap();
@@ -162,6 +179,26 @@ async fn a_web_device_does_what_the_page_s_views_do_and_nothing_else() {
     let ops: ChannelId = "ops".parse().unwrap();
     let api = |request: &str| format!("$JS.API.{request}");
     let refused = [
+        reminders,
+        marks,
+        assisted_marks,
+        assisted_reminders,
+        done,
+        record,
+        revocation,
+        api("DIRECT.GET.KV_ants_devices"),
+        api("STREAM.INFO.KV_ants_devices"),
+        subject::kv_get(ants_proto::DEVICES_BUCKET, "alice.device"),
+        subject::kv_get(ants_proto::DEVICES_BUCKET, "revoked.UKEY.extra"),
+        subject::kv_get(ants_proto::DEVICES_BUCKET, "pa.assistant.extra"),
+        api("DIRECT.GET.KV_ants_threads"),
+        subject::kv_get(ants_proto::THREADS_BUCKET, "reminders.bob"),
+        subject::kv_get(ants_proto::THREADS_BUCKET, "reminders.bob.pa"),
+        subject::kv_get(ants_proto::THREADS_BUCKET, "marks.bob.pa"),
+        subject::kv_get(ants_proto::THREADS_BUCKET, "marks.alice.pa.extra"),
+        subject::kv_get(ants_proto::THREADS_BUCKET, "title.t1"),
+        subject::kv_get(ants_proto::THREADS_BUCKET, "marks.bob"),
+        subject::kv_get(ants_proto::THREADS_BUCKET, "done.t1.mark"),
         // No stream or bucket created, updated, purged, deleted from or looked up, and no consumer.
         api("STREAM.CREATE.ANTS"),
         api("STREAM.UPDATE.ANTS"),
@@ -378,6 +415,9 @@ async fn the_ant_s_memories_are_read(
 async fn the_client_s_reads_and_writes_pass(server: &Server, domain: Option<&JsDomain>) {
     let (alice, bob, dev_a) = (p("alice"), p("bob"), p("dev-a"));
     let (client, transport, device, h_js) = page(server, domain).await;
+    assert_eq!(client.thread_marks().await.unwrap(), ants_proto::ThreadMarks::default());
+    assert_eq!(client.reminders(chrono::Utc::now()).await.unwrap(), ants_proto::Reminders::default());
+    assert_eq!(client.thread_done(&"t1".parse().unwrap()).await.unwrap(), None);
     let ant = server.creds_in(&dev_a, domain);
     let (d_client, d_js) = bus::connect(&server.url, Some(&ant), domain, &dev_a, "test").await.unwrap();
 

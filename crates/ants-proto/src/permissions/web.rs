@@ -5,9 +5,9 @@ use super::{Permissions, kv_stream};
 #[cfg(doc)]
 use crate::{ACCOUNT_HOLDER_KEY, PRESENCE_BUCKET, ReadMarker};
 use crate::{
-    BOARDS_BUCKET, COLONY_BUCKET, FORGE_EVENTS, HUMANS_BUCKET, IDENTITIES_BUCKET, MACHINES_BUCKET, OWNERS_BUCKET,
+    BOARDS_BUCKET, COLONY_BUCKET, DEVICES_BUCKET, FORGE_EVENTS, HUMANS_BUCKET, IDENTITIES_BUCKET, MACHINES_BUCKET, OWNERS_BUCKET,
     READ_BUCKET, REPUBLISHED_BUCKETS, Role, STREAM, TASK_QUEUE_BUCKET, TASKS_BUCKET, TEAM_DIRECTORY_KEY, TEAMS_BUCKET,
-    TRAIL_RUNS_BUCKET, UserId, inbox_prefix, subject,
+    THREADS_BUCKET, TRAIL_RUNS_BUCKET, UserId, inbox_prefix, marks_key, reminders_key, subject,
 };
 
 /// The user JWT tag of web credentials: a human's device that is a page of the web client, with the rights of
@@ -20,6 +20,13 @@ pub fn is_web<'a>(tags: impl IntoIterator<Item = &'a str>) -> bool {
 }
 
 impl Permissions {
+    /// Keys read for home counts, including the entries written by an assistant.
+    pub fn web_home_keys(human: &UserId) -> [String; 5] {
+        let reminders = reminders_key(human);
+        let marks = marks_key(human);
+        [format!("{reminders}.*"), reminders, format!("{marks}.*"), marks, "done.*".into()]
+    }
+
     /// What the web credentials of `human` allow, the same for every human: what the views of the web client send
     /// and read, each by a request of core NATS, and nothing else of a human's rights ([`Permissions::for_user`] in
     /// [`Role::Human`]).
@@ -33,8 +40,11 @@ impl Permissions {
     /// reads the colony's entries ([`COLONY_BUCKET`]) by batched direct gets of the last of each, as no consumer lists
     /// them; reads the team directory ([`TEAMS_BUCKET`]) by direct gets naming no subject and puts it by
     /// compare-and-set under its one key, [`TEAM_DIRECTORY_KEY`], reading the ants' identity records
-    /// ([`IDENTITIES_BUCKET`]) by direct gets naming no subject to check a team's members and name; asks for its
-    /// own renewal; reads the boards ([`BOARDS_BUCKET`]), the task log ([`TASKS_BUCKET`]), the task queue
+    /// ([`IDENTITIES_BUCKET`]) by direct gets naming no subject to check a team's members and name; reads its own
+    /// marks, reminders and snoozes, including assistant entries, and each thread's current done state by keyed
+    /// direct gets ([`THREADS_BUCKET`]); verifies assistant records and key revocations by name ([`DEVICES_BUCKET`])
+    /// without listing devices or reading device encryption keys; asks for its own renewal; reads the boards
+    /// ([`BOARDS_BUCKET`]), the task log ([`TASKS_BUCKET`]), the task queue
     /// ([`TASK_QUEUE_BUCKET`]) and the trail runs ([`TRAIL_RUNS_BUCKET`]) by direct gets naming no subject, as every
     /// human reads them, a pull request's linked threads resolved from the log, and gets the stream info of the log
     /// and of the runs, which a read of the last message of each key needs past the keys one direct get may name; and
@@ -55,7 +65,7 @@ impl Permissions {
         let (read, humans) = (kv_stream(READ_BUCKET), kv_stream(HUMANS_BUCKET));
         let marker = subject::read_marker(human);
         let entry = subject::human_entry(human);
-        let publish = vec![
+        let mut publish = vec![
             subject::inbox_from(human),
             subject::kv(OWNERS_BUCKET, "*.*"),
             format!("$JS.API.DIRECT.GET.{STREAM}"),
@@ -78,6 +88,12 @@ impl Permissions {
             subject::renew(human.as_str()),
             subject::ALL_MEMORIES_REQUESTS.to_owned(),
         ];
+        publish.extend(Self::web_home_keys(human).map(|key| subject::kv_get(THREADS_BUCKET, key)));
+        let devices = kv_stream(DEVICES_BUCKET);
+        publish.extend(
+            [subject::assistant_records(), subject::revoked_devices()]
+                .map(|key| format!("$JS.API.DIRECT.GET.{devices}.{key}")),
+        );
         let mut subscribe = vec![
             format!("{}.>", inbox_prefix(human)),
             subject::inbox_of(human),
@@ -151,6 +167,13 @@ mod tests {
                 "$JS.API.DIRECT.GET.KV_ants_machines.$KV.ants_machines._account",
                 "ants.renew.alice",
                 "ants.memories.*",
+                "$JS.API.DIRECT.GET.KV_ants_threads.$KV.ants_threads.reminders.alice.*",
+                "$JS.API.DIRECT.GET.KV_ants_threads.$KV.ants_threads.reminders.alice",
+                "$JS.API.DIRECT.GET.KV_ants_threads.$KV.ants_threads.marks.alice.*",
+                "$JS.API.DIRECT.GET.KV_ants_threads.$KV.ants_threads.marks.alice",
+                "$JS.API.DIRECT.GET.KV_ants_threads.$KV.ants_threads.done.*",
+                "$JS.API.DIRECT.GET.KV_ants_devices.$KV.ants_devices.*.assistant",
+                "$JS.API.DIRECT.GET.KV_ants_devices.$KV.ants_devices.revoked.*",
             ]
         );
         assert_eq!(
@@ -331,6 +354,13 @@ mod tests {
                 "$JS.hub.API.STREAM.INFO.KV_ants_tasks",
                 "$JS.hub.API.STREAM.INFO.KV_ants_trail_runs",
                 "$JS.hub.API.DIRECT.GET.KV_ants_machines.$KV.ants_machines._account",
+                "$JS.hub.API.DIRECT.GET.KV_ants_threads.$KV.ants_threads.reminders.alice.*",
+                "$JS.hub.API.DIRECT.GET.KV_ants_threads.$KV.ants_threads.reminders.alice",
+                "$JS.hub.API.DIRECT.GET.KV_ants_threads.$KV.ants_threads.marks.alice.*",
+                "$JS.hub.API.DIRECT.GET.KV_ants_threads.$KV.ants_threads.marks.alice",
+                "$JS.hub.API.DIRECT.GET.KV_ants_threads.$KV.ants_threads.done.*",
+                "$JS.hub.API.DIRECT.GET.KV_ants_devices.$KV.ants_devices.*.assistant",
+                "$JS.hub.API.DIRECT.GET.KV_ants_devices.$KV.ants_devices.revoked.*",
             ]
         );
     }

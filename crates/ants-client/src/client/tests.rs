@@ -38,6 +38,7 @@ struct Inner {
     subscribed: Vec<(String, Rc<RefCell<VecDeque<Message>>>)>,
     /// The subjects of every direct get and publish asked for, in order.
     asked: Vec<String>,
+    unavailable: Option<String>,
     /// What another device does to the read marker of `alice` right after it is next read.
     racing: VecDeque<ReadMarker>,
     /// The time the next message stored is stored at, once.
@@ -240,6 +241,9 @@ impl Transport for Server {
         let answer = match message.subject.strip_prefix(API).and_then(|rest| rest.strip_prefix("DIRECT.GET.KV_")) {
             Some(get) => {
                 let subject = get.split_once('.').map_or("", |(_, subject)| subject);
+                if inner.unavailable.as_deref() == Some(subject) {
+                    return Box::pin(std::future::ready(Ok(Message { status: Some(503), ..Message::default() })));
+                }
                 let found = inner.kept.iter().rfind(|k| k.subject == subject).map(|kept| Inner::got(kept, "reply"));
                 if let (true, Some(marker)) = (subject == "$KV.ants_read.alice", inner.racing.pop_front()) {
                     let moved = Message::new(subject, serde_json::to_vec(&marker).unwrap());
@@ -389,7 +393,22 @@ impl Team {
         Self { account: KeyPair::new_account(), device: KeyPair::new_user() }
     }
 
+    fn record(&self, key: &KeyPair, human: &str, expires: u64) -> Vec<u8> {
+        let header = BASE64URL_NOPAD.encode(br#"{"typ":"JWT","alg":"ed25519-nkey"}"#);
+        let claims = serde_json::json!({
+            "sub": key.public_key(), "iss": self.account.public_key(), "name": "pa", "exp": expires,
+            "nats": { "type": "user", "tags": [ants_proto::AssistantOf::tag(&p(human))] },
+        });
+        let body = BASE64URL_NOPAD.encode(claims.to_string().as_bytes());
+        let signature = BASE64URL_NOPAD.encode(&self.account.sign(format!("{header}.{body}").as_bytes()).unwrap());
+        serde_json::to_vec(&ants_proto::AssistantRecord { jwt: format!("{header}.{body}.{signature}") }).unwrap()
+    }
+
     fn grant(&self, assistant: Option<&str>) -> AssistantGrant {
+        self.grant_at(assistant, Utc::now())
+    }
+
+    fn grant_at(&self, assistant: Option<&str>, issued_at: chrono::DateTime<Utc>) -> AssistantGrant {
         let header = BASE64URL_NOPAD.encode(br#"{"typ":"JWT","alg":"ed25519-nkey"}"#);
         let device = ants_proto::DeviceId::generate();
         let claims = serde_json::json!({
@@ -399,7 +418,7 @@ impl Team {
         let body = BASE64URL_NOPAD.encode(claims.to_string().as_bytes());
         let signature = BASE64URL_NOPAD.encode(&self.account.sign(format!("{header}.{body}").as_bytes()).unwrap());
         let jwt = format!("{header}.{body}.{signature}");
-        let mut grant = AssistantGrant::new(p("alice"), assistant.map(p), Utc::now(), jwt);
+        let mut grant = AssistantGrant::new(p("alice"), assistant.map(p), issued_at, jwt);
         grant.signature = BASE64URL_NOPAD.encode(&self.device.sign(&grant.signed()).unwrap());
         grant
     }
@@ -674,3 +693,125 @@ fn forge_feeds_reject_unsupported_credentials_and_invalid_accounts_without_subsc
 }
 
 mod threads;
+
+#[test]
+fn home_reads_the_humans_entries_and_only_the_current_assistants_marks_and_snoozes() {
+    use ants_proto::{Reminder, Reminders, ThreadDone, ThreadMarks};
+
+    let (server, team) = (Server::default(), Team::new());
+    let client = alice_on(&server, Some(team.account.public_key()));
+    let thread: ThreadId = "t1".parse().unwrap();
+    let now = Utc::now();
+    assert_eq!(block_on(client.thread_done(&thread)).unwrap(), None);
+    let done = ThreadDone::new(thread.clone(), p("alice"), 7);
+    server.put("$KV.ants_threads.done.t1", serde_json::to_vec(&done).unwrap());
+    let state = block_on(client.thread_done(&thread)).unwrap().unwrap();
+    assert!(state.holds(7) && !state.holds(8));
+
+    let mut marks = ThreadMarks::default();
+    marks.pin(&thread);
+    server.put("$KV.ants_threads.marks.alice.pa", serde_json::to_vec(&marks).unwrap());
+    let mut reminders = Reminders::default();
+    reminders.remind(&thread, Reminder { at: now, due: now, message: None, note: "call".into(), pushed: false });
+    server.put("$KV.ants_threads.reminders.alice", serde_json::to_vec(&reminders).unwrap());
+    let mut assisted = Reminders::default();
+    assisted.snoozed.snooze(&thread, now, now + chrono::TimeDelta::hours(1));
+    server.put("$KV.ants_threads.reminders.alice.pa", serde_json::to_vec(&assisted).unwrap());
+    assert_eq!(block_on(client.reminders(now)).unwrap(), reminders);
+    assert!(!block_on(client.thread_marks()).unwrap().marked(&thread));
+    let grant = "$KV.ants_humans.alice.assistant";
+    let designation = |at| serde_json::to_vec(&team.grant_at(Some("pa"), at)).unwrap();
+    let older = designation(now - chrono::TimeDelta::seconds(2));
+    server.put(grant, older.clone());
+    let key = KeyPair::new_user();
+    let record = "$KV.ants_devices.pa.assistant";
+    let ignored = || {
+        assert!(!block_on(client.thread_marks()).unwrap().marked(&thread));
+        assert_eq!(block_on(client.reminders(now)).unwrap(), reminders);
+    };
+    ignored();
+    let future = u64::try_from(now.timestamp()).unwrap() + 3600;
+    server.put(record, team.record(&key, "bob", future));
+    ignored();
+    server.put(record, team.record(&key, "alice", 1));
+    ignored();
+    server.put(record, Team::new().record(&key, "alice", future));
+    ignored();
+    server.put(record, team.record(&key, "alice", future));
+    assert!(block_on(client.thread_marks()).unwrap().marked(&thread));
+    let combined = block_on(client.reminders(now)).unwrap();
+    assert_eq!(combined.remind, reminders.remind);
+    assert_eq!(combined.snoozed, assisted.snoozed);
+    let revoked = format!("$KV.ants_devices.revoked.{}", key.public_key());
+    for unavailable in [grant, record, &revoked] {
+        server.0.borrow_mut().unavailable = Some(unavailable.to_owned());
+        assert!(block_on(client.thread_marks()).is_err());
+        assert!(block_on(client.reminders(now)).is_err());
+    }
+    server.0.borrow_mut().unavailable = None;
+    server.put(&revoked, "{}");
+    ignored();
+    server.put(record, team.record(&KeyPair::new_user(), "alice", future));
+    let withdrawal = team.grant_at(None, now - chrono::TimeDelta::seconds(1));
+    server.put(grant, serde_json::to_vec(&withdrawal).unwrap());
+    assert_eq!(block_on(client.clone().reminders(now)).unwrap(), reminders);
+    server.put(grant, older);
+    assert!(!block_on(client.thread_marks()).unwrap().marked(&thread));
+    assert_eq!(block_on(client.reminders(now)).unwrap(), reminders);
+    server.put(grant, designation(now));
+    assert!(block_on(client.thread_marks()).unwrap().marked(&thread));
+    assert_eq!(block_on(client.reminders(now)).unwrap().snoozed, assisted.snoozed);
+    server.put("$KV.ants_threads.marks.alice", "bad json");
+    assert!(block_on(client.thread_marks()).is_err());
+}
+
+#[test]
+fn missing_home_rights_send_no_requests() {
+    let human = p("alice");
+    let hub: JsDomain = "hub".parse().unwrap();
+    for domain in [None, Some(&hub)] {
+        let full = ants_proto::Permissions::for_web(&human).with_js_domain(domain);
+        let api = crate::requests::api(domain);
+        let required: Vec<_> = full
+            .publish
+            .iter()
+            .filter(|s| {
+                s.starts_with(&api)
+                    && ["KV_ants_threads.", "KV_ants_devices.", "KV_ants_humans."]
+                        .iter()
+                        .any(|bucket| s.contains(bucket))
+            })
+            .collect();
+        assert_eq!(required.len(), 8);
+        for missing in required {
+            let mut partial = full.clone();
+            partial.publish.retain(|s| s != missing);
+            let capabilities = Capabilities::of(&human, &partial, domain, None);
+            assert!(!capabilities.home_read, "{missing}");
+            let server = Server::default();
+            let session = Session {
+                human: human.clone(),
+                domain: domain.cloned(),
+                account: None,
+                name: "ants-web".into(),
+                capabilities,
+            };
+            let client = Client::new(Rc::new(server.clone()), session);
+            assert!(block_on(client.thread_marks()).is_err());
+            assert!(block_on(client.reminders(Utc::now())).is_err());
+            assert!(block_on(client.thread_done(&"t1".parse().unwrap())).is_err());
+            assert!(server.0.borrow().asked.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_grant_without_an_account_cannot_be_verified_for_home() {
+    let (server, client) = alice();
+    let grant = "$KV.ants_humans.alice.assistant";
+    assert!(block_on(client.thread_marks()).is_ok());
+    server.put(grant, serde_json::to_vec(&Team::new().grant(Some("pa"))).unwrap());
+    assert!(block_on(client.thread_marks()).is_err());
+    assert!(block_on(client.reminders(Utc::now())).is_err());
+    assert_eq!(server.asked("ants_devices"), 0);
+}

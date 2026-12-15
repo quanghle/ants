@@ -52,6 +52,7 @@ described under [Credentials across upgrades](#credentials-across-upgrades).
 For a keeper behind a leaf node, `ants auth leaf MACHINE --keeper` adds the same rights, without the buckets held in memory, to the uplink; later runs keep them until `--no-keeper`. Until `ants keeper` serves them apart from `ants signer`, the signer still runs the four services with its own credentials, which carry the same rights beside the signer's.
 
 Permissions version 5 lets [web devices](#web-devices) read the boards, the task log, the task queue and the trail runs, with the stream info of the log and the runs, and hear their changes on `ants.kv.<bucket>.>`, where the streams of those four buckets now republish what they store; it lets humans update the streams of `ants_tasks`, `ants_boards` and `ants_task_queue`, so that `ants init` sets that republish on a hub an earlier version made. The store account exports `ants.kv.>` to the bus account as a stream. Run `ants auth push --nats URL` first, for the new export and import (on a [shared cluster](#shared-cluster), give the host the new `ants auth host-spec`, which carries them, for it to sign both account JWTs again: `PUT /internal/v1/accounts/{bus}`), then renew or reissue every credential into staged files installed together with the new release's clients (a web device's page renews its own), and once they run, run `ants init` with a human's current credentials, which sets the republish of the four streams ([Credentials across upgrades](#credentials-across-upgrades)).
+It also lets web devices read, by keyed direct gets, the human's own thread state, assistant records and key revocations for [home counts](#web-devices); older web credentials keep their existing views, and renewed ones enable home counts.
 
 Permissions version 4 adds these credentials, moves the replies of the four services' JetStream requests from `_INBOX._enroll` to `_INBOX.keeper`, makes `keeper` a reserved name, and makes the task keeper's wake notices come from `keeper`: renew or reissue every credential with `ants renew` or `ants auth`, the signer's and any `--enroll-approver` leaf uplink included, into staged files installed together with the new release's clients ([Credentials across upgrades](#credentials-across-upgrades)).
 
@@ -384,6 +385,11 @@ ants auth user alice --human --web --public-key U... [--label "phone browser"] [
 | `$JS.API.DIRECT.GET.KV_ants_identities` | checking that a team's new members and name are, or are not, ants of the bus, as `ants team` does |
 | `$JS.API.DIRECT.GET.KV_ants_tasks`, `…KV_ants_boards`, `…KV_ants_task_queue`, `…KV_ants_trail_runs` | reading the task log, the boards, the task queue and the trail runs by direct gets naming no subject, as every human reads them; the log resolves the threads a pull request's task is linked to ([a pull request's threads](architecture/clients.md#client-logic)); no task, board or run is changed |
 | `$JS.API.STREAM.INFO.KV_ants_tasks`, `$JS.API.STREAM.INFO.KV_ants_trail_runs` | the stream info of the log and of the runs, which reading the last message of each key needs past the 1,024 keys one batched direct get may name |
+| `$JS.API.DIRECT.GET.KV_ants_threads.$KV.ants_threads.reminders.<human>` and the same with `.*` appended | reading the human's reminders and snoozes and the designated assistant's snoozes for home counts |
+| `$JS.API.DIRECT.GET.KV_ants_threads.$KV.ants_threads.marks.<human>` and the same with `.*` appended | reading the human's and designated assistant's pins and archives |
+| `$JS.API.DIRECT.GET.KV_ants_threads.$KV.ants_threads.done.*` | reading the current done state of a thread for home counts |
+| `$JS.API.DIRECT.GET.KV_ants_devices.$KV.ants_devices.*.assistant` | looking up an assistant credential record by ant name |
+| `$JS.API.DIRECT.GET.KV_ants_devices.$KV.ants_devices.revoked.*` | checking revocation by public key |
 | `$JS.API.DIRECT.GET.KV_ants_machines.$KV.ants_machines._account` | reading the hub's ants version: the `version` of the `_account` record `ants signer` puts, by a direct get naming that one key, never the other records of `ants_machines` |
 | `ants.renew.<human>` | asking for the renewal of its own credentials |
 | `ants.memories.*` | reading an ant's core and provider memories ([a human's memories read](#a-humans-memories-read)) |
@@ -401,12 +407,23 @@ the selected account. A wire-valid event can yield a hint regardless of change k
 
 Everything else is refused, among it all else a human's credentials allow: other stream info, creating, updating or purging a stream or bucket (`ants_teams` among them), any consumer of the tasks or the trail runs, subscribing to their `$KV.` subjects or to `ants.kv.>` as a whole, writing a board, a task or a run, or asking for a change of the tasks (`ants.taskadm.>`), reading or writing the colony's settings (`ants_colony_settings`), deleting a message, any consumer, setting up a leaf outbox or publishing in one (`ants.out.>`), writing a channel's, another human's or a machine's record or the assistant grant, sending an admin order, deciding a tool request, posting to a channel or to notes, sending under another sender, another human's read marker or presence, the channel read markers, and subscribing to `ants.>`.
 
+- Home counts require all five thread reads, both device reads and the human's assistant grant read, even without a
+  designated assistant. Missing any read sets `home_read = false` in `ants-client` and suppresses all home requests.
+  Renew web credentials to enable the view.
+- Assistant suffixes match one token. Only a standing signed grant and current, unexpired assistant credentials for
+  the same human, verified against the colony account and checked for revocation, admit assistant pins, archives
+  and snoozes. Once the client verifies a withdrawal, an older grant cannot restore the designation on a later
+  home read. Confirmed absence leaves only the human's entries. A failed verification lookup or a missing account
+  for a grant makes the count unavailable. Done states use the last reopening message, excluding later tool requests
+  and decisions.
+- The two device reads permit lookups by ant name or public key across the colony. No bucket listing, human device
+  encryption keys, writes to either bucket, other humans' marks or reminders, or individual done events are granted.
 - `--web` is refused with `--admin`: web credentials never carry the admin role, and a reader takes no user JWT tagged `ants-web` for an admin's whatever else it carries.
 - `--web` is refused with `--xkey` and with `--store-key`: a web device binds no [encryption key](#device-encryption-keys), so a sealed message is not readable there. Without `--public-key` the command writes a `.creds` file holding no encryption key seed.
 - Credentials issued by `ants auth user --web` do not expire, as others it issues; those `ants signer` signs for a registration last the `web_ttl` of `[registration]` (see [Lifetime and renewal](#lifetime-and-renewal)).
 - Renewal (`ants renew`, `ants enroll renew`, the signer's) keeps the device, the tag, the rights of this ants version and the lifetime, and refuses an encryption key.
 - `ants auth devices` marks them `web` (`"web": true` with `--json`), `ants auth issued` shows the kind as `human (web)`, and `issued.jsonl` records `web`.
-- The page requires a device ID, and refuses neither web nor bootstrap credentials for another permissions version. With those credentials, ants-client derives available views (`teams_read`, `teams_write`, `memories_read`, `hub_version_read`, `tasks_read`, `trails_read`, `forge_read`) from the user JWT's actual rights alone; the version they carry is reported, gating nothing. On a server without authentication the page may do everything.
+- The page requires a device ID, and refuses neither web nor bootstrap credentials for another permissions version. With those credentials, ants-client derives available views (`teams_read`, `teams_write`, `memories_read`, `hub_version_read`, `tasks_read`, `trails_read`, `forge_read`, `home_read`) from the user JWT's actual rights alone; the version they carry is reported, gating nothing. On a server without authentication the page may do everything.
 - A team change made on the page is written as `ants team` writes it, checked against the humans and ants it names, but is told to no observer on the human's status: web credentials publish no status.
 - They are the page's, not the CLI's: a command connecting with them (`--creds`, `ANTS_CREDS` or `[cli]` `creds`), whose stream infos, consumers and bucket bindings they do not allow, exits `1` naming them as web credentials and the human's credentials to give instead (`ants login --hub URL`, or `ants auth user NAME --human`). `ants doctor` and `ants renew` take them: `ants doctor` reports them as a web device's (`credentials`, `warn`) and skips the checks needing more. A web device a registration granted is renewed by its page while open, `ants signer` answering, and registered anew by signing in on the page once its credentials expired.
 
@@ -892,7 +909,7 @@ Credentials a registration granted (a device registered with `ants login`, whose
 
 ## Credentials across upgrades
 
-Each user JWT carries `ants-perms:<n>` (current: `4`), and live daemons, webhooks, schedules and `ants channel serve` publish their running `ants` and `perms` versions. Normal CLI and daemon connections require the current permissions version; the web page does not ([Web devices](#web-devices)). Use `ants doctor` to diagnose incompatible files, and explicitly run `ants renew` for eligible older credentials or reissue them with `ants auth`. Leaf uplinks whose members' rights changed also need `ants leaf outbox`. A newer permissions version requires the corresponding Ants release. Credentials expiring within 7 days still log a renewal warning.
+Each user JWT carries `ants-perms:<n>` (current: `5`), and live daemons, webhooks, schedules and `ants channel serve` publish their running `ants` and `perms` versions. Normal CLI and daemon connections require the current permissions version; the web page does not ([Web devices](#web-devices)). Use `ants doctor` to diagnose incompatible files, and explicitly run `ants renew` for eligible older credentials or reissue them with `ants auth`. Leaf uplinks whose members' rights changed also need `ants leaf outbox`. A newer permissions version requires the corresponding Ants release. Credentials expiring within 7 days still log a renewal warning.
 
 A release and the credentials of the other permissions version refuse each other: the old release refuses renewed credentials, the new one the old credentials. Credentials renewed in place under a running old daemon are refused when it reloads them (`ants renew FILE` reloads the daemon using `FILE`), and a new daemon started on the old credentials serves nothing until renewed ones are installed: it tries each ant again after 1 second, doubling up to 60 seconds, and its host connection after 1 second, doubling up to 5 minutes, logging the file to renew each time. A reload (`SIGHUP`, or the one `ants renew FILE` makes) restarts at once an ant whose credentials changed and tries the host connection again at once. So each daemon's or service's binary and credentials change together, in this order:
 
@@ -901,6 +918,13 @@ A release and the credentials of the other permissions version refuse each other
 3. **Leaf uplinks:** reissue each leaf node's uplinks with `ants auth leaf MACHINE` (its `--enroll-approver` and `--keeper` uplinks included), run `ants leaf outbox`, and restart that leaf's nats-server: a reload (`SIGHUP`) keeps the uplinks connected with the old keys. Old daemons and the old signer keep working through the new uplinks.
 4. **Signer:** stop the old `ants signer` and start the new release's, with the signer's and keeper's staged credentials installed, and upgrade the bus forge with it ([forge cutover](operations.md#platforms-and-upgrades)).
 5. **Daemons and services:** for each `ants daemon`, `ants webhook serve` and `ants channel serve`, replace the `ants` executable and install its staged credentials in one step, then let it restart: the [upgrade check](operations.md#platforms-and-upgrades) drains it and exits with status `75` for its unit to start the new release, or restart it by hand. Install a human's staged credentials with the new `ants` on that human's machine.
+
+For the v4 to v5 upgrade, renew eligible credentials against a v5 issuer. Renew registered devices through the signer
+once step 4 has started the new release's signer, while their registration holds. Reissue machine host credentials
+with `ants auth host` and leaf store and system credentials with `ants auth leaf` where applicable. Reissue leaf
+uplinks as step 3 says. Web devices can keep their existing views across the upgrade. Renew, or sign in again after
+expiry, and reconnect with the refreshed JWT to gain `home_read`.
+The client checks the actual read rights in the active JetStream domain.
 
 ## Private keys in the OS credential store
 
