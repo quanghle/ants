@@ -364,9 +364,14 @@ async fn recovery_leaves_a_local_wait_publish_in_progress() {
         started.notified().await;
         assert!(wakes.wake(id, thread.clone(), "fired").await.is_err());
         let recovered = wakes
-            .recover_wait(id, thread.clone(), "fired", None, &setup.js, async || {
-                panic!("an in-flight local publish must not claim the retry")
-            })
+            .recover_wait(
+                id,
+                thread.clone(),
+                "fired",
+                None,
+                (&setup.js, crate::stream::reading::Reading::daemon(false)),
+                async || panic!("an in-flight local publish must not claim the retry"),
+            )
             .await
             .unwrap();
         assert!(!recovered);
@@ -395,7 +400,17 @@ async fn recovering_a_task_wait_keeps_its_message_and_position_after_a_lost_publ
     let progress = restarted.progress();
     let now = chrono::Utc::now();
     assert!(progress.record(id, Stage::Reconciled, now).await.unwrap());
-    restarted.recover_wait(id, thread.clone(), "fired", None, &setup.js, async || Ok(true)).await.unwrap();
+    restarted
+        .recover_wait(
+            id,
+            thread.clone(),
+            "fired",
+            None,
+            (&setup.js, crate::stream::reading::Reading::daemon(false)),
+            async || Ok(true),
+        )
+        .await
+        .unwrap();
     assert_eq!(setup.stored().await, 1, "the stream kept the original envelope");
     let sent = setup.sent();
     assert_eq!(sent.len(), 1, "an envelope already in the stream is not republished");
@@ -429,9 +444,31 @@ async fn a_recovery_stores_a_wake_when_the_original_publish_never_reached_jetstr
     let restarted = OwnWakes(Arc::new(setup.waker(&ant).await));
     let progress = restarted.progress();
     assert!(progress.record(id, Stage::Reconciled, chrono::Utc::now()).await.unwrap());
-    assert!(restarted.recover_wait(id, thread.clone(), "fired", None, &unknown, async || Ok(true)).await.is_err());
+    assert!(
+        restarted
+            .recover_wait(
+                id,
+                thread.clone(),
+                "fired",
+                None,
+                (&unknown, crate::stream::reading::Reading::daemon(false)),
+                async || Ok(true)
+            )
+            .await
+            .is_err()
+    );
     assert_eq!(setup.stored().await, 0, "an uncertain probe cannot authorize publishing");
-    restarted.recover_wait(id, thread.clone(), "fired", None, &setup.js, async || Ok(true)).await.unwrap();
+    restarted
+        .recover_wait(
+            id,
+            thread.clone(),
+            "fired",
+            None,
+            (&setup.js, crate::stream::reading::Reading::daemon(false)),
+            async || Ok(true),
+        )
+        .await
+        .unwrap();
     assert_eq!(setup.stored().await, 1);
     assert_eq!(Some(setup.sent()[0].id), *original.locked());
 }

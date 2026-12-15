@@ -659,6 +659,7 @@ async fn the_dispatcher_of_an_ant_starts_its_tasks_under_its_own_credentials() {
     let dispatcher = Dispatcher {
         ant: &dev_a,
         js: &a_js,
+        reading: ants_daemon::stream::reading::Reading::daemon(false),
         stores: stores.clone(),
         keeping: keeper::Keeping::signer(a_client.clone()),
         machine: "m1".parse().unwrap(),

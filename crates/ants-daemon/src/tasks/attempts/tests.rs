@@ -335,6 +335,7 @@ async fn an_attempt_whose_daemon_is_gone_ends_lost_and_starts_again_on_its_threa
     let dispatcher = crate::tasks::dispatch::follow::Dispatcher {
         ant: dev_b(),
         js: &fx.js,
+        reading: crate::stream::reading::Reading::daemon(false),
         stores: fx.stores.clone(),
         keeping: fx.keeping.clone(),
         machine: "m1".parse().unwrap(),

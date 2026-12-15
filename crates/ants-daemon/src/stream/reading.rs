@@ -146,7 +146,7 @@ async fn read_back_with(
 ) -> Result<()> {
     let config = reader_config(filter, start);
     let (name, consumer) = match reading {
-        Reading::Gets => return read_by_gets(js, filter, start, take).await,
+        Reading::Gets => return read_by_gets(js, filter, start, take, false).await,
         Reading::Consumer => (reader.to_owned(), create_reader(js, STREAM, reader, config).await?),
         Reading::Spare => take_spare(js, reader, config).await?,
     };
@@ -244,20 +244,17 @@ async fn take_spare(
     }
 }
 
-/// Find an exact self-wake through the worker's existing sent reader, bounded to one batch. Only a complete
+/// Find an exact self-wake with the daemon's own permissions, bounded to one batch. Only a complete
 /// read can prove absence. The wait declaration predates every publish of its wake.
 pub(crate) async fn task_wake_stored(
     js: &jetstream::Context,
+    reading: Reading,
     ant: &UserId,
     since: SystemTime,
     message: Uuid,
 ) -> Result<Option<SystemTime>> {
-    let _turn = super::history::sent_turn(Reading::Consumer).await;
-    let reader = sent_reader(ant);
-    let filter = subject::inbox_from(ant);
     let expected_subject = subject::inbox(ant, ant);
     let start = consumer::DeliverPolicy::ByStartTime { start_time: since.into() };
-    let consumer = create_reader(js, STREAM, &reader, reader_config(&filter, start)).await?;
     let mut found = None;
     let take = Now(|_, stored, msg: async_nats::Message| {
         if msg.subject.as_str() == expected_subject
@@ -269,6 +266,14 @@ pub(crate) async fn task_wake_stored(
             ControlFlow::Continue(())
         }
     });
+    if reading == Reading::Gets {
+        read_by_gets(js, &expected_subject, start, take, true).await?;
+        return Ok(found);
+    }
+    let _turn = super::history::sent_turn(reading).await;
+    let reader = sent_reader(ant);
+    let filter = subject::inbox_from(ant);
+    let consumer = create_reader(js, STREAM, &reader, reader_config(&filter, start)).await?;
     let result = if consumer.cached_info().num_pending > BATCH {
         Err(anyhow::anyhow!("too many sent messages to verify the wake"))
     } else {
@@ -319,6 +324,7 @@ async fn read_by_gets(
     filter: &str,
     start: consumer::DeliverPolicy,
     take: impl Take,
+    one_batch: bool,
 ) -> Result<()> {
     let at = match start {
         consumer::DeliverPolicy::All => Position::all(),
@@ -328,7 +334,7 @@ async fn read_by_gets(
     };
     let stream = js.get_stream(STREAM).await.context("opening the ANTS stream")?;
     let last = stream.cached_info().state.last_sequence;
-    read_by_batches(js, filter, at, last, take).await
+    read_by_batches(js, filter, at, last, take, one_batch).await
 }
 
 /// Read up to `last` by batched direct gets ([`Gets`]), each the request a human's client of any kind sends.
@@ -338,6 +344,7 @@ async fn read_by_batches(
     at: Position,
     last: u64,
     mut take: impl Take,
+    one_batch: bool,
 ) -> Result<()> {
     let mut gets = Gets::open(js, STREAM, filter, at).await?;
     while gets.at().seq <= last {
@@ -352,6 +359,7 @@ async fn read_by_batches(
         })?;
         let stored = match got {
             Got::End => return Ok(()),
+            Got::More if one_batch => anyhow::bail!("too many messages to verify the wake"),
             Got::More => continue,
             Got::Relayed { seq, .. } if seq > last => return Ok(()),
             Got::Relayed { seq, subject } => {
@@ -405,6 +413,60 @@ mod tests {
         .await
         .unwrap();
         got
+    }
+
+    /// Both the assistant and its uplink must be able to check a wake without creating a sent reader.
+    #[tokio::test]
+    async fn assistant_wake_recovery_uses_one_direct_batch() {
+        use ants_proto::{LeafRole, Permissions};
+        let ant: UserId = "pa".parse().unwrap();
+        let human = "alice".parse().unwrap();
+        let machine = "m1".parse().unwrap();
+        let assistant = Permissions::for_assistant(&ant, &human);
+        let leaf = Permissions::for_leaf(&machine, [(&ant, LeafRole::AssistantOf(&human))]);
+        let user = |name: &str, rights: Permissions| {
+            serde_json::json!({
+                "user": name, "password": "test",
+                "permissions": {"publish": rights.publish, "subscribe": rights.subscribe}
+            })
+        };
+        let Some(server) = NatsServer::start_with(|_| {
+            format!(
+                "authorization {{ users: [{{user: writer, password: test}}, {}, {}] }}",
+                user("assistant", assistant),
+                user("leaf", leaf)
+            )
+        }) else {
+            return;
+        };
+        let connect_as = async |name: &str| {
+            jetstream::new(
+                async_nats::ConnectOptions::with_user_and_password(name.to_owned(), "test".to_owned())
+                    .custom_inbox_prefix(ants_proto::inbox_prefix(&ant))
+                    .connect(&server.url)
+                    .await
+                    .unwrap(),
+            )
+        };
+        let writer = connect_as("writer").await;
+        writer.create_stream(crate::hub::stream_config()).await.unwrap();
+        let wake = Envelope::new(ant.clone(), ant.clone(), "fired");
+        let since = SystemTime::now() - Duration::from_secs(1);
+        crate::bus::publish(&writer, &wake).await.unwrap();
+        let missing = Envelope::new(ant.clone(), ant.clone(), "missing").id;
+        let readers = [connect_as("assistant").await, connect_as("leaf").await];
+        let reading = Reading::daemon(true);
+        for js in &readers {
+            assert!(task_wake_stored(js, reading, &ant, since, wake.id).await.unwrap().is_some());
+            assert!(task_wake_stored(js, reading, &ant, since, missing).await.unwrap().is_none());
+        }
+        for _ in 0..ants_client::requests::DIRECT_BATCH {
+            crate::bus::publish(&writer, &Envelope::new(ant.clone(), ant.clone(), "later")).await.unwrap();
+        }
+        for js in &readers {
+            let error = task_wake_stored(js, reading, &ant, since, missing).await.unwrap_err();
+            assert!(error.to_string().contains("too many messages"), "{error}");
+        }
     }
 
     /// How many batched direct gets reach the stream.

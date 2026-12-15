@@ -207,7 +207,7 @@ impl Dispatcher<'_> {
                 progress.record(id, Stage::Retry, Utc::now()).await
             };
             match crate::sync::boxed(|| {
-                self.wakes.recover_wait(id, thread, &text, replaces.as_deref(), self.js, claim_retry)
+                self.wakes.recover_wait(id, thread, &text, replaces.as_deref(), (self.js, self.reading), claim_retry)
             })
             .await
             {

@@ -188,7 +188,7 @@ impl OwnWakes {
         thread: ThreadId,
         text: &str,
         replaces: Option<&str>,
-        js: &jetstream::Context,
+        (js, reading): (&jetstream::Context, crate::stream::reading::Reading),
         claim_retry: impl AsyncFnOnce() -> anyhow::Result<bool>,
     ) -> Result<bool, RpcError> {
         let Some(_publishing) = self.0.begin_wait_publish(id) else { return Ok(false) };
@@ -230,7 +230,7 @@ impl OwnWakes {
         let since = if mark.sent { stored_at - Duration::from_mins(1) } else { stored_at };
         let stored = tokio::time::timeout(
             Duration::from_secs(10),
-            crate::stream::reading::task_wake_stored(js, &self.0.ant, since, mark.message),
+            crate::stream::reading::task_wake_stored(js, reading, &self.0.ant, since, mark.message),
         )
         .await
         .map_err(|_| unavailable("timed out verifying the original wake"))?

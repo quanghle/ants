@@ -525,6 +525,7 @@ fn dispatcher<'a>(
     crate::tasks::dispatch::follow::Dispatcher {
         ant: &config.ant,
         js: inbox.js,
+        reading: inbox.reading,
         stores: tasks.stores.clone(),
         keeping: tasks.keeping.clone(),
         machine: inbox.machine.parse().unwrap_or_else(|_| ants_proto::Machine::from_hostname(inbox.machine)),

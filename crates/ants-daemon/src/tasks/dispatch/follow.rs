@@ -42,6 +42,8 @@ pub struct Dispatcher<'a> {
     pub ant: &'a UserId,
     /// The connection the queue is watched on.
     pub js: &'a jetstream::Context,
+    /// How this daemon can verify a wake in the stream.
+    pub reading: crate::stream::reading::Reading,
     /// The task stores, of a bus that keeps the task queue ([`Stores::served`]).
     pub stores: Stores,
     /// How attempts are asked of the keeper, shared with the task tools.

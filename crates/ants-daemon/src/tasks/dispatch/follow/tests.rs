@@ -93,6 +93,7 @@ impl Daemon {
         Dispatcher {
             ant: &self.ant,
             js: &self.js,
+            reading: crate::stream::reading::Reading::daemon(false),
             stores: self.stores.clone(),
             keeping: self.keeping.clone(),
             machine: "m1".parse().unwrap(),
