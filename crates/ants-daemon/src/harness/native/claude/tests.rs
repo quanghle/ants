@@ -984,3 +984,51 @@ async fn a_prompt_coming_while_claude_code_runs_a_turn_of_its_own_waits_for_its_
     assert!(reported.try_recv().is_err(), "the prompts' turns are none of the CLI's own");
     session.close().await;
 }
+
+#[tokio::test]
+async fn a_claude_session_starts_without_an_mcp_server_that_fails_to_connect_but_not_without_ants() {
+    let native = Fixture::new(
+        "claude-mcp-failing",
+        r#"args = ["--mcp-config", '{"mcpServers":{"iconly":{"command":"/bin/iconly"}}}']"#,
+    );
+    let servers = vec![McpServer::Stdio(McpServerStdio::new("ants", "/bin/ants"))];
+    let thread: ThreadId = "t1".parse().unwrap();
+    let launch = native
+        .launch(ModelSettings::default())
+        .with_mcp(Arc::new(move |_: &crate::harness::McpSession<'_>| servers.clone()))
+        .for_thread(&thread);
+
+    let down = json!({ "added": ["ants"], "removed": [], "errors": { "iconly": "HTTP 500" } });
+    native.script(None, &[vec![signed_in()], vec![ok(2, down)], vec![init(), text("Fine"), result(0.1, json!({}))]]);
+    let log = native.dir.join("warning.log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(std::fs::File::create(&log).unwrap())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let session = Session::start(&launch, None).await.expect("one failing server leaves the session open");
+    assert_eq!(session.prompt("go").await.unwrap(), "Fine");
+    session.close().await;
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(log.contains("WARN") && log.contains("iconly") && log.contains("HTTP 500"), "{log}");
+    let blocks = &native.received(2)[2]["message"]["content"];
+    assert_eq!(blocks[0]["text"], "[ants] MCP servers unavailable this session: iconly");
+    assert_eq!(blocks[1]["text"], "go");
+
+    let recovered = json!({ "added": ["ants", "iconly"], "removed": [], "errors": {} });
+    native
+        .script(None, &[vec![signed_in()], vec![ok(2, recovered)], vec![init(), text("Back"), result(0.1, json!({}))]]);
+    let session = Session::start(&launch, None).await.unwrap();
+    assert_eq!(session.prompt("retry").await.unwrap(), "Back");
+    session.close().await;
+    let retry = native.received(4);
+    assert_eq!(retry[1]["request"]["servers"]["iconly"]["command"], "/bin/iconly");
+    assert_eq!(retry[2]["message"]["content"], json!([{ "type": "text", "text": "retry" }]));
+
+    let own = json!({ "added": ["iconly"], "removed": [], "errors": { "ants": "connection refused" } });
+    native.script(None, &[vec![signed_in()], vec![ok(2, own)]]);
+    let err = Session::start(&launch, None).await.err().expect("a session without the ants server");
+    let failed = err.downcast_ref::<StartFailed>().expect("a startup failure");
+    assert!(failed.detail.contains("MCP servers refused: ants: \"connection refused\""), "{}", failed.detail);
+}

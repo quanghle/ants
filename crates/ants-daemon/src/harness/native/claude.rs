@@ -301,7 +301,7 @@ impl Claude {
             own_turns: open.own_turns.clone(),
         });
         let reader = tokio::spawn(read(JsonLines::new(stdout), shared.clone(), events));
-        let session = ClaudeSession {
+        let mut session = ClaudeSession {
             id: how.id().to_owned(),
             cwd: open.cwd,
             shared,
@@ -313,6 +313,7 @@ impl Claude {
             spent: Mutex::new(Spent::from(base)),
             steers: Mutex::default(),
             cancel_queued: self.cancel_queued.clone(),
+            mcp_notice: Mutex::default(),
             stash: Mutex::default(),
         };
         let hooks = self.cli.trail_gate().map(|_| control::trail_gate_hooks());
@@ -328,8 +329,14 @@ impl Claude {
             let servers = all;
             let set = session.shared.control(json!({ "subtype": "mcp_set_servers", "servers": servers })).await?;
             if let Some(errors) = set["errors"].as_object().filter(|errors| !errors.is_empty()) {
-                let errors: Vec<String> = errors.iter().map(|(name, error)| format!("{name}: {error}")).collect();
-                return Err(failed(format!("{}: MCP servers refused: {}", self.cli.name(), errors.join("; "))));
+                if let Some(error) = errors.get(crate::mcp::SERVER_NAME) {
+                    return Err(failed(format!("{}: MCP servers refused: ants: {error}", self.cli.name())));
+                }
+                for (server, error) in errors {
+                    tracing::warn!(harness = self.cli.name(), %server, %error, "Claude Code refused an MCP server");
+                }
+                let names = errors.keys().cloned().collect::<Vec<_>>().join(", ");
+                session.mcp_notice = Mutex::new(Some(format!("[ants] MCP servers unavailable this session: {names}")));
             }
         }
         Ok(session)
@@ -411,6 +418,7 @@ fn no_credentials(account: &Value) -> bool {
 }
 
 pub(crate) struct ClaudeSession {
+    mcp_notice: Mutex<Option<String>>,
     id: String,
     cwd: PathBuf,
     shared: Arc<Shared>,
@@ -519,9 +527,13 @@ impl ClaudeSession {
 
     /// The user message of `prompt`, as `uuid`.
     fn message(&self, prompt: &[ContentBlock], uuid: &str) -> Value {
+        let mut blocks = content(prompt);
+        if let Some(text) = self.mcp_notice.locked().take() {
+            blocks.insert(0, json!({"type": "text", "text": text}));
+        }
         json!({
             "type": "user",
-            "message": { "role": "user", "content": content(prompt) },
+            "message": { "role": "user", "content": blocks },
             "parent_tool_use_id": null,
             "session_id": self.id,
             "uuid": uuid,

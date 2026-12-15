@@ -225,7 +225,9 @@ version.
   or `=VALUE`, each value inline JSON `{"mcpServers": {...}}` or a file of it, read at each start) and sets its servers
   on every session, new, resumed or forked, in the one `mcp_set_servers` with the ants servers, a later value's server
   overriding an earlier one of the same name and the ants servers overriding both; `ants ant mcp ANT` lists them.
-  Invalid JSON, or a file that does not read, fails the start.
+  Invalid JSON, an unreadable file or refusal of the ants MCP server fails startup. For other servers refused by
+  Claude Code, the daemon logs each name and error and lists the unavailable servers in the first prompt. The
+  session continues without those servers. The next session tries all configured servers again.
 - **Cancel:** Claude Code's `interrupt` ends the turn, the session going on; a turn not over 10 s later has its process
   killed, and the session resumes on the next message. Where Claude Code advertises `interrupt_cancel_queued_v1` in its
   `system/init` (as 2.1.331 does), the interrupt carries `cancel_queued`, dropping the steering messages written
