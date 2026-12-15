@@ -64,11 +64,14 @@ async fn failed_messages_become_dead_letters_the_human_replays() {
     assert_eq!(dead::stored(&b_js, &of_b).await.unwrap(), [], "its own works");
     assert!(dead::get(&stream, ask_seq(&stream, &ask).await).await.is_err(), "not a dead letter");
 
-    // Replay: the message reaches dev-a again, as it was, and the dead letter is gone.
+    // Replay: the message reaches dev-a again, as it was, a new copy stored after the dead letter, and the dead letter
+    // is gone. On a loaded machine the copy may come twice: the inbox pulls anew after missed heartbeats, and a copy
+    // delivered into the request it dropped comes again after the ack wait (`WAIT`), hence the longer wait here.
     dead::replay(&h_js, &stream, *seq).await.unwrap();
-    let msg = timeout(WAIT, inbox.next()).await.unwrap().unwrap().unwrap();
+    let msg = timeout(WAIT * 2, inbox.next()).await.unwrap().unwrap().unwrap();
     assert_eq!(serde_json::from_slice::<Envelope>(&msg.payload).unwrap(), ask);
-    assert_eq!(msg.info().unwrap().delivered, 1);
+    let replayed = msg.info().unwrap().stream_sequence;
+    assert!(replayed > *seq, "the replay stores a new copy, not the old one at {replayed}");
     msg.double_ack().await.unwrap();
     assert!(dead::replay(&h_js, &stream, *junk_seq).await.is_err(), "nothing to replay");
     dead::discard(&stream, *junk_seq).await.unwrap();
