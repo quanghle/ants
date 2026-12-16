@@ -132,8 +132,11 @@ slot_lock() {
         slot_owner || true
         # The lock directory of a gate older than this one is held by that gate: ln would link the file inside it.
         if [ ! -d "$lock" ] && ln "$owner" "$lock" 2>/dev/null; then
-            [ -d "$lock" ] || { rm -f "$owner"; return 0; }
-            rm -f "$lock/${owner##*/}"
+            # The lock is this shell's only if it is the owner file itself: a directory linked into may have been
+            # broken and replaced by another waiter's lock file since, and the link removed from it then fails with
+            # "Not a directory", which must not end the check under errexit.
+            [ ! "$lock" -ef "$owner" ] || { rm -f "$owner"; return 0; }
+            rm -f "$lock/${owner##*/}" 2>/dev/null || true
         fi
         if [ -d "$lock" ]; then
             # An older gate's lock directory: its dead owner's file is removed as a lock is, and a directory left

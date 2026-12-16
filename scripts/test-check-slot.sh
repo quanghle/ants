@@ -6,12 +6,13 @@
 # run, a nested run takes no second slot, and ANTS_CHECK_SLOTS=0 skips the gate. The slot directory's lock: an older
 # gate's owner-less lock directory is broken within seconds, a waiter that finds a holder dead after its lock changed
 # hands leaves the new holder's lock alone, the lock of a dead or reused PID is broken, a waiter on a live holder stuck
-# with the lock names it once, a taker whose link of the lock fails leaves none, a stale owner file of a taker's PID is
-# replaced, dead processes' owner files are removed and live ones kept, --status marks a dead waiter, and an incomplete
-# queue entry is reclaimed. With ANTS_STRESS set, also the contention cases: 20 waiters with a slow ps and a planted
-# owner-less lock break it within seconds, none gives up and each takes a ticket; 15 waiters polling while the lock
-# changes hands neither give up nor print a shell error; lockers taking and releasing it in a tight loop never hold it
-# together, also while they are killed holding it and the others race to break it. Runs in under two minutes, and in
+# with the lock names it once, a taker whose link of the lock fails leaves none, a taker whose link went into an older
+# gate's lock directory replaced by a live lock file meanwhile neither takes that lock nor ends, a stale owner file of a
+# taker's PID is replaced, dead processes' owner files are removed and live ones kept, --status marks a dead waiter, and
+# an incomplete queue entry is reclaimed. With ANTS_STRESS set, also the contention cases: 20 waiters with a slow ps and
+# a planted owner-less lock break it within seconds, none gives up and each takes a ticket; 15 waiters polling while the
+# lock changes hands neither give up nor print a shell error; lockers taking and releasing it in a tight loop never hold
+# it together, also while they are killed holding it and the others race to break it. Runs in under two minutes, and in
 # three to six more with ANTS_STRESS, in a throwaway slot directory.
 set -euo pipefail
 
@@ -442,6 +443,55 @@ until_true held 0 || fail "the taker whose link failed left its slot"
 until_true nolock || fail "the taker whose link failed left the lock"
 leftover=$(ls -A "$ANTS_CHECK_SLOT_DIR" | grep '^lock' || true)
 [ -z "$leftover" ] || fail "the taker whose link failed left: $leftover"
+
+# A taker whose link went into an older gate's lock directory, which is then broken and replaced by a live waiter's
+# lock file, takes no lock it does not hold and does not end: whether the swap comes before it tells the directory
+# from the owner file (fake ln) or before it removes its link from the directory (fake rm, which then fails).
+sleep 600 &
+swapper=$!
+pids+=($swapper)
+printf '%s\n%s\n' "$swapper" "$(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$swapper" | xargs)" >"$work/lock-of-swapper"
+for race in ln rm; do
+    mkdir "$work/swap$race"
+    cat >"$work/swap$race/swap" <<EOF
+#!/bin/sh
+[ ! -f "$work/swap$race.done" ] || exit 0
+touch "$work/swap$race.done"
+/bin/rm -rf "$ANTS_CHECK_SLOT_DIR/lock"
+/bin/cp "$work/lock-of-swapper" "$ANTS_CHECK_SLOT_DIR/lock.swap"
+/bin/mv "$ANTS_CHECK_SLOT_DIR/lock.swap" "$ANTS_CHECK_SLOT_DIR/lock"
+EOF
+    cat >"$work/swap$race/ln" <<EOF
+#!/bin/sh
+case "\$2" in
+*/lock)
+    [ -f "$work/swap$race.done" ] && exec /bin/ln "\$@"
+    mkdir "\$2" && /bin/ln "\$@"
+    [ $race = rm ] || "$work/swap$race/swap"
+    exit 0
+    ;;
+esac
+exec /bin/ln "\$@"
+EOF
+    cat >"$work/swap$race/rm" <<EOF
+#!/bin/sh
+case "\$*" in */lock/lock-owner.*) [ $race = ln ] || "$work/swap$race/swap" ;; esac
+exec /bin/rm "\$@"
+EOF
+    chmod +x "$work/swap$race/swap" "$work/swap$race/ln" "$work/swap$race/rm"
+    (PATH="$work/swap$race:$PATH" exec "$gate" touch "$work/swap$race.ran" >"$work/swap$race.log" 2>&1) &
+    pids+=($!)
+    until_true test -f "$work/swap$race.done" || fail "the fake $race never swapped the lock"
+    sleep 1
+    queued 0 || fail "a taker queued while the swapped-in lock was held (race at $race)"
+    [ "$(head -n 1 "$ANTS_CHECK_SLOT_DIR/lock" 2>/dev/null)" = "$swapper" ] ||
+        fail "the swapped-in lock was taken from its live holder (race at $race)"
+    /bin/rm -f "$ANTS_CHECK_SLOT_DIR/lock"
+    until_true test -f "$work/swap$race.ran" || fail "the taker did not run once the swapped-in lock freed ($race)"
+    ! grep -q 'Not a directory' "$work/swap$race.log" || fail "the race at $race printed a shell error"
+    until_true held 0 || fail "the taker of the swapped lock left its slot (race at $race)"
+done
+kill -9 "$swapper"
 
 # A live waiter's owner file, empty while it is being written, is kept; once its process is gone, it is removed.
 sleep 600 &
