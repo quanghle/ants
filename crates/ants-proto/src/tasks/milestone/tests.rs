@@ -173,6 +173,8 @@ fn operations_within_bounds_pass() {
             tasks: vec![task("web-w5")],
             to: Some(id("ms-k4q")),
             reason: "sign-up, part two".to_owned(),
+            approvals: BTreeMap::new(),
+            candidate_decisions: BTreeMap::new(),
         },
     ];
     for op in ops {
@@ -353,6 +355,8 @@ fn malformed_operations_are_refused() {
                 tasks: vec![task("web-w5")],
                 to: Some(ms.clone()),
                 reason: "x".to_owned(),
+                approvals: BTreeMap::new(),
+                candidate_decisions: BTreeMap::new(),
             },
             "itself",
         ),

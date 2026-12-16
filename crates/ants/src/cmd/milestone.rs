@@ -243,6 +243,15 @@ pub(crate) enum MilestoneCommand {
         /// Why, up to 2000 characters.
         #[arg(long)]
         reason: String,
+        /// Approve the carryover for a board after the freeze, as one who acts for it; once per board.
+        #[arg(long = "approve", value_name = "BOARD")]
+        approvals: Vec<BoardPrefix>,
+        /// Void a board's pinned candidate, naming it: BOARD=VERSION@COMMIT; once per board.
+        #[arg(long = "void-candidate", value_name = "BOARD=VERSION@COMMIT", value_parser = parse_board_candidate)]
+        void_candidates: Vec<(BoardPrefix, String, String)>,
+        /// Why the candidates are voided, up to 2000 characters; the carryover's reason when not given.
+        #[arg(long, value_name = "WHY", requires = "void_candidates")]
+        void_reason: Option<String>,
     },
     /// Complete a milestone: the boards focused on it focus on none.
     Complete {
@@ -600,8 +609,11 @@ impl MilestoneCommand {
             Self::Candidate(CandidateCommand::SignOff { milestone, board, version, commit, reason }) => {
                 MilestoneOp::SignOffCandidate { milestone, board, version, commit, reason }
             }
-            Self::Carryover { milestone, tasks, to, reason, .. } => {
-                MilestoneOp::CarryOver { milestone, tasks, to, reason }
+            Self::Carryover { milestone, tasks, to, reason, approvals, void_candidates, void_reason, .. } => {
+                let terms = RemovalArgs { approvals, void_candidates, void_reason, ..RemovalArgs::default() }
+                    .into_terms(reason.clone(), by, now);
+                let (approvals, candidate_decisions) = (terms.approvals, terms.candidate_decisions);
+                MilestoneOp::CarryOver { milestone, tasks, to, reason, approvals, candidate_decisions }
             }
             Self::Complete { milestone, reason } => MilestoneOp::Complete { milestone, reason },
         };

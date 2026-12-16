@@ -382,3 +382,30 @@ fn malformed_and_conflicting_arguments_are_refused_before_asking() {
         assert!(error.contains(expected), "{argv:?}: {error:?} lacks {expected:?}");
     }
 }
+
+#[test]
+fn a_carryover_after_the_freeze_carries_its_approvals_and_candidate_decisions() {
+    let now = at("2026-12-15T18:00:00Z");
+    let argv = [
+        "carryover",
+        "ms-k4p",
+        "ants-a2",
+        "--to",
+        "ms-k4q",
+        "--reason",
+        "later",
+        "--approve",
+        "ants",
+        "--void-candidate",
+        "ants=0.9.0-rc.1@8318695e49b19c6230e6db515f89415061cab135",
+    ];
+    let TaskOp::Milestone(MilestoneOp::CarryOver { approvals, candidate_decisions, .. }) =
+        change(&argv, "ganondorf", now)
+    else {
+        panic!("not a carryover")
+    };
+    let board = "ants".parse().unwrap();
+    assert_eq!((approvals[&board].by.as_str(), approvals[&board].at), ("ganondorf", now));
+    let decision = &candidate_decisions[&board];
+    assert_eq!((decision.version.as_str(), decision.reason.as_str()), ("0.9.0-rc.1", "later"));
+}

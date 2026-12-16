@@ -5,7 +5,8 @@
 //! This module holds the wire contract only: the identity, what a lead or a human asks the keeper ([`MilestoneOp`],
 //! [`FocusOp`], carried by [`TaskOp`]), what the keeper records of it ([`MilestoneEvent`], [`FocusEvent`]), the
 //! scheduling vocabulary every reader shares ([`DispatchRank`], [`FocusHold`]) and the removal evidence, disarm and
-//! watch records ([`evidence`], [`removal`]). The keeper's state, its fold and its decisions are its own.
+//! watch records ([`evidence`], [`removal`]), the state a milestone's and the focus key's records fold to ([`state`])
+//! and the pure rules deciding each operation ([`decide`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -23,8 +24,10 @@ use super::{
 use crate::text::shown_in_line;
 use crate::{Error, UserId};
 
+pub(super) mod decide;
 pub(super) mod evidence;
 pub(super) mod removal;
+pub(super) mod state;
 
 use evidence::{EvidenceTarget, ObservableArmState, ResolvedBranchTip};
 use removal::{
@@ -453,12 +456,18 @@ pub enum MilestoneOp {
         reason: Option<String>,
     },
     /// Carry `tasks` over to the planned milestone `to`, or to the backlog when `to` is none: none is marked done.
+    /// After the freeze, a reduction of scope as any other, it carries each board's approval, and on a board with a
+    /// pinned candidate a decision naming it.
     CarryOver {
         milestone: MilestoneId,
         tasks: Vec<TaskId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<MilestoneId>,
         reason: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        approvals: BTreeMap<BoardPrefix, ScopeApproval>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        candidate_decisions: BTreeMap<BoardPrefix, CandidateDecision>,
     },
     /// Complete the milestone.
     Complete {
@@ -655,12 +664,16 @@ impl MilestoneOp {
                 check_full_commit("candidate commit", commit)?;
                 optional(reason, check_reason)
             }
-            Self::CarryOver { milestone, tasks, to, reason } => {
+            Self::CarryOver { milestone, tasks, to, reason, candidate_decisions, .. } => {
                 if to.as_ref() == Some(milestone) {
                     return Err(format!("milestone {milestone} carries nothing over to itself"));
                 }
                 check_batch("carryover", tasks)?;
-                check_reason(reason)
+                check_reason(reason)?;
+                for (board, decision) in candidate_decisions {
+                    decision.check().map_err(|why| format!("the candidate decision for board {board}: {why}"))?;
+                }
+                Ok(())
             }
         }
     }
@@ -879,12 +892,17 @@ pub enum MilestoneChange {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
-    /// `tasks` left for milestone `to`, or the backlog.
+    /// `tasks` left for milestone `to`, or the backlog, with the approvals and candidate decisions a frozen
+    /// milestone's carryover carries.
     CarriedOver {
         tasks: Vec<TaskId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<MilestoneId>,
         reason: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        approvals: BTreeMap<BoardPrefix, ScopeApproval>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        candidate_decisions: BTreeMap<BoardPrefix, CandidateDecision>,
     },
     /// `tasks` arrived from milestone `from`, carried over by its record at `origin_seq`.
     CarriedOverIn {

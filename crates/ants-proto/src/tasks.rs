@@ -41,6 +41,9 @@ pub use blocker::{
 pub use event::{
     AnsweredFor, CloseDuplicate, Resolution, TaskChange, TaskDraft, TaskEvent, TaskRecord, UNTRUSTED_CREATE,
 };
+pub use milestone::decide::{
+    Decision, Effect, MilestoneWorld, RemovalEvidenceAtApply, WorldTask, decide as decide_milestone, decide_focus,
+};
 pub use milestone::evidence::{
     BoardTarget, ContainedEvidence, EvidenceSlot, EvidenceTarget, EvidenceUnknownReason, LandedEvidence, LandedSource,
     ObservableArmState, ObservedPrState, PrRemovalEvidence, PreviewInvalidationReason, ResolvedBranchTip,
@@ -52,6 +55,10 @@ pub use milestone::removal::{
     LateMergeResolution, LateMergeWarning, OutstandingDisarm, PendingRemovalWatch, RemovalAction, RemovalChoice,
     RemovalExposure, RemovalKind, RemovalRecord, RemovalWorkState, ScopeApproval, WatchOrigin, WatchedPr,
     WatchedPrState,
+};
+pub use milestone::state::{
+    BoardFocus, BoardParticipation, CandidateRecord, CandidateVerification, CarriedOut, ChangeMark, FocusTable,
+    FoldError, Milestone, ScopeEntry, TaskFacts,
 };
 pub use milestone::{
     BoardParticipationState, BranchTip, DisarmDraft, DispatchRank, FOCUS_KEY, FocusChange, FocusEvent, FocusHold,

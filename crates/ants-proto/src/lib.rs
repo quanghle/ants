@@ -224,6 +224,11 @@ pub use tasks::{
     TaskWhySnapshot, VerifiedCandidateEvidence, Viewer, WatchOrigin, WatchedPr, WatchedPrState, is_full_commit,
     parse_task_cursor, task_cursor,
 };
+pub use tasks::{
+    BoardFocus, BoardParticipation, CandidateRecord, CandidateVerification, CarriedOut, ChangeMark, Decision, Effect,
+    FocusTable, FoldError, Milestone, MilestoneWorld, RemovalEvidenceAtApply, ScopeEntry, TaskFacts, WorldTask,
+    decide_focus, decide_milestone,
+};
 pub use teams::{
     TEAM_DIRECTORY_KEY, Team, TeamAdminOutcome, TeamAdminReply, TeamAdminRequest, TeamDirectory, TeamOp, TeamRefusal,
 };
