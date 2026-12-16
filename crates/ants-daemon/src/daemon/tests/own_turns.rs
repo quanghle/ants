@@ -95,6 +95,26 @@ pub(super) fn backgrounding_as(dir: &Path, told: Option<i32>, gate: Option<&Path
     vec![vec!["2.1.332 (Claude Code)".to_owned()], vec![signed_in.to_string()], turn]
 }
 
+/// The lines of a turn Claude Code runs of its own to tell that background command `id`, named `name`, ended with exit
+/// code `code`, answering `answer`, once the process whose pid file `pid` names is gone.
+pub(super) fn command_completion(pid: &Path, id: &str, name: &str, code: i32, answer: &str) -> Vec<String> {
+    let notice = json!({ "type": "system", "subtype": "task_notification", "task_id": id, "tool_use_id": "toolu_1",
+        "status": "completed", "output_file": format!("/tmp/{id}.output"),
+        "summary": format!("Background command \"{name}\" completed (exit code {code})") });
+    let pid = pid.display();
+    vec![
+        format!(
+            "!sh while ps -o stat= -p \"$(cat '{pid}')\" | grep -Eq '^[[:space:]]*[^Z[:space:]]'; do sleep 0.02; done"
+        ),
+        event(notice),
+        state("running"),
+        init(),
+        say(id, answer),
+        result(0.2),
+        state("idle"),
+    ]
+}
+
 /// A timeout notice for a launcher that exits with its child still running beside a sibling command.
 pub(super) fn backgrounding_with_timeout(dir: &Path, gate: &Path) -> Vec<Vec<String>> {
     let at = dir.display();

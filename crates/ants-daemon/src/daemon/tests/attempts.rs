@@ -16,7 +16,9 @@ use ants_proto::{
 };
 use ants_test_support::StubCli;
 
-use super::own_turns::{answering, backgrounding, backgrounding_as, backgrounding_with_timeout, pool, pool_with_cap};
+use super::own_turns::{
+    answering, backgrounding, backgrounding_as, backgrounding_with_timeout, command_completion, pool, pool_with_cap,
+};
 use super::*;
 use crate::tasks::attempts::{self, Attempts, Event, Events};
 use crate::tasks::keeper::Keeping;
@@ -469,7 +471,7 @@ async fn a_harness_stopped_while_a_declared_wait_s_check_runs_fails_the_wait_and
 }
 
 #[tokio::test]
-async fn a_wait_on_a_script_started_with_an_ampersand_fires_as_the_script_ends_not_before() {
+async fn a_wait_on_a_script_started_with_an_ampersand_fires_as_the_script_ends_not_before_the_other_s_own_turn() {
     let Some((mut bus, mut replies)) = Bus::start().await else { return };
     let (attempted, events) = Attempted::on(&mut bus).await;
     let dir = ants_test_support::scratch_dir("attempt-ampersand").canonicalize().unwrap();
@@ -487,6 +489,8 @@ async fn a_wait_on_a_script_started_with_an_ampersand_fires_as_the_script_ends_n
     );
     std::fs::write(dir.join("scripts/sibling.sh"), sibling).unwrap();
     let mut blocks = backgrounding_as(&dir, None, Some(&gate));
+    // The other command's end is told by a turn of Claude Code's own, while the script waited on still runs.
+    blocks[2].extend(command_completion(&dir.join("sibling.pid"), "b2", "Sibling command", 0, "Sibling finished."));
     let started = blocks[2].iter_mut().find(|line| line.starts_with("!bg ")).unwrap();
     // As an agent does it in a command of its own process group, whose shell exits at once, beside another command
     // that ends first.
@@ -514,14 +518,18 @@ async fn a_wait_on_a_script_started_with_an_ampersand_fires_as_the_script_ends_n
         assert_eq!(attempted.task().await.state, TaskState::Waiting, "the script runs");
         assert!(attempted.sent.locked().is_empty(), "{:?}", attempted.sent.locked());
 
-        // The other command ends first, which must not fire the wait on the script.
+        // The other command ends first, told by a turn of Claude Code's own, which must not fire the wait on the
+        // script nor stop protecting the harness running it.
         std::fs::write(dir.join("sibling-done"), "").unwrap();
         until_made(&dir.join("sibling-ended")).await;
+        assert_eq!(next_envelope(&mut replies).await.text, "Sibling finished.");
+        attempted.until_handled(&bus).await;
         // A real wait: nothing marks the eviction tick having seen the other command gone, so it ticks over a while.
         for _ in 0..3 {
             pool.evict_idle(std::time::Instant::now());
             tokio::time::sleep(QUIET).await;
         }
+        assert_eq!(pool.evict_idle(std::time::Instant::now() + IDLE * 2), 0, "the script still protects the harness");
         assert_eq!(attempted.task().await.state, TaskState::Waiting, "the other command ended, not the script");
         assert!(attempted.sent.locked().is_empty(), "{:?}", attempted.sent.locked());
 
