@@ -121,7 +121,7 @@ operations span multiple keys, and EVERY one declares an explicit durable `Pendi
 | **Activate shared milestone** | `_m.id.<M>`: `phase = Active`, `original_commitment` frozen, `pending: Some(PendingOp::AutoFocus { boards })` | Appends `_m.focus` setting `active_focus = Some(M)` ONLY for boards in `boards` whose current `active_focus.is_none()` (never displacing another focus!), then appends `_m.id.<M>` clearing `pending`. | Crash after primary append finishes `_m.focus` on restart before any next request or queue sync. |
 | **Board `Leave` or Milestone `Complete` focus clearing** | `_m.id.<M>`: sets board `Left` (or milestone `Complete`), removes board's scoped tasks if `Leave`, sets `pending: Some(PendingOp::ClearFocus { boards })` (`[board]` for `Leave`, all `Accepted` boards for `Complete`) | Appends `_m.focus` clearing `active_focus -> None` ONLY for boards in `boards` whose `active_focus == Some(M)`, then clears `pending` on `_m.id.<M>`. | A departed board or completed milestone can never remain stranded as `active_focus` after a crash. |
 | **Carry over (`M1 -> M2`)** | `_m.id.<M1>`: moves `tasks` from `scope` to `carried_over` (`to = Some(M2)`), sets `pending: Some(PendingOp::CarryOverIn { to: M2, tasks, origin_seq })` | Appends `MilestoneEvent::CarriedOverIn { from: M1, origin_seq, tasks }` to `_m.id.<M2>` (idempotent by `(M1, origin_seq)` recorded in `M2.applied_origins`), then clears `pending` on `_m.id.<M1>`. | No task can appear in both `M1` and `M2`, nor disappear between them. |
-| **Remove with `CreateRevert` / `CreateDisable`** | `_m.id.<M>`: pre-allots every follow-up `TaskId` against `view` **before commit** (`!view.holds(&id)`, distinct in batch), embeds `FollowUpSpec { reserved_id, origin_token, draft }` in `pending: Some(PendingOp::CreateFollowUpTasks { specs, origin_seq, created: [] })` | For each `spec`: checks if `view.set.get(&spec.reserved_id)` already exists AND carries `Link::External { system: "ants-milestone-followup", id: spec.origin_token }`. If not, appends `TaskChange::Created` under `spec.reserved_id` (with `origin_token` link). Because `reconcile_pending` runs before any other `TaskOp::Create`, no unrelated task can claim `reserved_id`. Records `created_tasks` on `_m.id.<M>` and clears `pending`. | Zero ID collision with unrelated work; replay or crash mid-batch creates each follow-up task exactly once. |
+| **Remove with `CreateRevert` / `CreateDisable`** | `_m.id.<M>`: pre-allots every follow-up `TaskId` against `view` **before commit** (`!view.holds(&id)`, distinct in batch), embeds `FollowUpSpec { reserved_id, origin_token, draft }` (a `draft` may name any board, `§7.1` G4) in `pending: Some(PendingOp::CreateFollowUpTasks { specs, origin_seq, created: [] })` | For each `spec`: checks if `view.set.get(&spec.reserved_id)` already exists AND carries `Link::External { system: "ants-milestone-followup", id: spec.origin_token }`. If not, appends `TaskChange::Created` under `spec.reserved_id` (with `origin_token` link). Because `reconcile_pending` runs before any other `TaskOp::Create`, no unrelated task can claim `reserved_id`. Records `created_tasks` on `_m.id.<M>` and clears `pending`. | Zero ID collision with unrelated work; replay or crash mid-batch creates each follow-up task exactly once. |
 | **Close task `D` as duplicate of `O`** (`ants-nu3.8.2` + `.8`) | `<D.key()>`: `TaskChange::Closed { resolution: Done, duplicate_of: Some(O), .. }` **only after a two-stage in-memory preflight dry-run**: **(1) Intended wait-graph cycle check BEFORE coalescing:** every explicit `Blocks(D)` dependent `X` requires `X waits_for O` and every open parent `P ∈ D.parents()` (both dotted `D.id.parent()` AND explicit `DepKind::ParentChild`, matching `tasks.rs:1004-1012`) requires `P waits_for O` (unless `P == O` or `P ∈ O.parents()`). Because `ParentChild` points opposite to `Blocks` (`tasks.rs:369-373`), if `X` already has `ParentChild(O)` or `O` is an ancestor of `X`, `O` waits for `X` while `X` must wait for `O` → **refuse immediately as `TaskRefusal::Cycle`** (never coalesce `Blocks(O)` into `ParentChild(O)`!). **(2) Coalescing & schema dry-run:** coalesce only same-direction `Blocks(O)`, upgrade existing `Related`/`DiscoveredFrom(O)` in place to `Blocks(O)` (`tasks.rs:1283-1296`), verify `deps.len() <= MAX_TASK_DEPS (64)` via `Task::check()` on every target `X` and `P`, and validate milestone transfer/freeze/approval/preview. Unrepresentable transfers are refused **before** appending `Closed`. Stores durable `Task::pending_duplicate: Option<PendingDuplicate { original: O, close_seq, explicit_dependents, parent_blocks_targets, milestone_transfer }>` | 1. For each `X` in `explicit_dependents`: applies `TaskChange::DuplicateDepReplaced { from: D, to: O }` which removes `Blocks(D)` and coalesces same-direction `Blocks(O)` (skips if `X == O` or `X` already has `DepKind::Blocks` on `O`; upgrades existing `Related`/`DiscoveredFrom(O)` in place to `Blocks(O)`; else inserts `Blocks(O)` — never skips for `ParentChild(O)`, which preflight already refused as a cycle!). 2. For each `P` in `parent_blocks_targets` (`D.parents()`, covering both dotted and explicit `ParentChild` parents): skips if `P == O`, `P ∈ O.parents()`, or `P` already has `Blocks(O)`; upgrades existing `Related`/`DiscoveredFrom(O)` in place to `Blocks(O)`; else appends `Blocks(O)`. 3. Applies `milestone_transfer` on `_m.id.<M>` (idempotent by `(D, close_seq)` in `M.applied_origins`). 4. Clears `pending_duplicate` on `<D.key()>`. | Preflight prevents any cycle or unrepresentable follow-up from ever entering `reconcile_pending`; crash after the 1st write resumes deterministically before any next request. As defense-in-depth against corrupted records, an unexpected single-item failure quarantines that `PendingOp` and logs for repair rather than blocking unrelated keeper operations. |
 | **PR linked to a previously removed task (`TaskChange::Linked { link: Link::PullRequest }`)** (`ants-nu3.8` + `.8.1`) | `<T.key()>`: appends `TaskChange::Linked` at stream seq `link_seq`. Consulting in-memory reverse index `removed_exposures[&T]`, for every milestone `M` with `M.phase != Complete` holding a `RemovalExposure` for `T` where canonical `pr_url` is not yet watched, embeds durable `Task::pending_removal_watches: Vec<PendingRemovalWatch { milestone, removal_seq, pr_url, link_seq, merged }>` on `<T.key()>`. Milestones already `Complete` (`completed_seq.is_some()`) receive **no** entry (`docs/spec/tasks.md:269-270`). | For each `PendingRemovalWatch`: appends idempotent `MilestoneEvent::RemovalPrWatchAdded { removal_seq, task: T, pr_url, origin: LinkedBeforeComplete, link_seq, merged, at }` to `_m.id.<M>` (opening `DisarmStatus::Pending { trigger: LateLinkedPr }` if `exposure.request_exclusion && merged.is_none()`, or immediately recording `RemovalLateMergeObserved` if `merged.is_some()`), then clears `pending_removal_watches` on `<T.key()>`. | Because `reconcile_pending()` runs before `MilestoneOp::Complete`, `decide()`, and `answer_read()`, every PR linked before `Complete` joins `M`'s watch even across a keeper crash mid-link, and any PR linked at `seq >= M.completed_seq` never joins `M`. |
 
@@ -1589,6 +1589,11 @@ stay external.
          `include_completed: true` includes `Complete`. Every `MilestoneListItem.overall` ALWAYS aggregates across ALL
          `Accepted` boards of that milestone, and `board_focuses` reports the current `active_focus`, `spillover`, and
          `backlog` per board in the filter scope (or all boards when `board: None`).
+       - **List board summary target (G5):** each `MilestoneListItem.boards[]` entry carries the board's active
+         target as `target: EvidenceTarget` (`candidate`, `branch` or `unset`, by `§6.1` precedence), the same value
+         as that board's `MilestoneBoardSnapshot.target` in `ShowMilestone`; there is no separate `target_branch`
+         field. At the same `log_seq`, a board's list entry and its detail entry carry equal `target`, `candidate`,
+         `ready`, `not_ready_reasons` and `counts`, and the list's `overall` equals the detail's.
      - `TaskReadOp::ShowMilestone(ShowMilestoneQuery { milestone: MilestoneId, board: Option<BoardPrefix>, task_scope: MilestoneTaskScope, cursor: Option<String>, limit: Option<u32> })` → `MilestoneSnapshot`
        - **Detail filter & aggregate semantics (G3, G5):** `task_scope` defaults to `MilestoneTaskScope::Open` (all
          non-closed tasks: `open | active | waiting | stalled | deferred`), or `MilestoneTaskScope::All` (all scoped
@@ -1648,6 +1653,14 @@ stay external.
                pub created_tasks: Vec<TaskId>,
            }
            ```
+           Three fields of removal history name tasks that may be on other boards: a Case 3 `duplicate_of` (the
+           original stays on another milestone's board or a non-participating board); `RemovalRecord.created_tasks`;
+           and `LateMergeResolution.created_tasks`, reached through `RemovalExposure.late_merge_decision` and
+           `LateMergeWarning.resolution`. Both `created_tasks` hold the follow-ups of `CreateRevertTasks` /
+           `CreateFeatureDisableTask`, which may be created on any board: the spec's removal table offers revert and
+           disable tasks with no board limit (`docs/spec/tasks.md:270`). In v1 every reader reads every board (`§5.2`), so all
+           three serialize as stored `TaskId`s. Projecting them by the referenced task's own board is left to the
+           visibility design that follows `§5.4`'s Option B (Web G4, `ants-rp8`).
            `TaskRemovalEvidence` (`§6.1`) is the preview item's `evidence` type (Fixture 2) and `RemovalWorkState` names its
            `work_state` type, so CLI, `ants chat`, MCP and Web
            render history and preview with one helper. `affected_dependents` is not persisted: dependents on any
@@ -2544,15 +2557,19 @@ the keeper, and resolves identically inside a batch. `None` fields are left out,
 ### 8.5 Fixture 5: `MilestoneListSnapshot` (`TaskReadOp::ListMilestones` — G5)
 
 Queried with `ListMilestonesQuery { board: None, phase: None, include_completed: false, cursor: None, limit: None }`
-for restricted web viewer `alice` (`hub` is `WebRestricted`):
+by web viewer `alice`, at Fixture 1's `log_seq: 412`. This is the v1 shape (`§5.2`): every board is readable, and
+there is no `boards_seq` or `viewer.restricted_boards`. Each `ms-k4p` board entry carries the same `target`,
+`candidate`, `ready`, `not_ready_reasons` and `counts` as that board's detail entry, and `overall` equals Fixture 1's
+(`§7.1` G5). For `ants` and `web` that is Fixture 1 as written. §8.1 still prints `hub` restricted, so `hub`'s
+`target` here (branch `main` of `https://anthub.quangle.net/quang/anthub`, no tip) is the value `.4` gives `hub` in
+v1's Fixture 1 in `crates/ants-proto/tests/fixtures/milestones/`, where list and detail are checked equal. `web` has no target on `ms-msg`:
 
 ```json
 {
   "schema_version": 1,
   "log_seq": 412,
-  "boards_seq": 18,
-  "as_of": "2026-12-14T18:00:00Z",
-  "viewer": { "by": "alice", "web": true, "restricted_boards": ["hub"] },
+  "as_of": "2026-12-15T18:00:00Z",
+  "viewer": { "by": "alice", "web": true },
   "filter": { "board": null, "phase": null, "include_completed": false },
   "board_focuses": [
     {
@@ -2565,7 +2582,7 @@ for restricted web viewer `alice` (`hub` is `WebRestricted`):
     },
     {
       "board": "hub",
-      "readable": false,
+      "readable": true,
       "active_focus": "ms-k4p",
       "active_focus_name": "Sign-up on the host",
       "spillover": false,
@@ -2593,6 +2610,8 @@ for restricted web viewer `alice` (`hub` is `WebRestricted`):
       "overall": {
         "ready": false,
         "not_ready_boards": ["ants", "hub"],
+        "pending_disarms": 0,
+        "late_merge_warnings": 0,
         "counts": {
           "original_committed": 20,
           "added_after_activation": 2,
@@ -2618,7 +2637,11 @@ for restricted web viewer `alice` (`hub` is `WebRestricted`):
           "participation": "accepted",
           "local_owner": "ganondorf",
           "release_version": "0.9.0",
-          "target_branch": "main",
+          "target": {
+            "kind": "candidate",
+            "version": "0.9.0-rc.1",
+            "commit": "8318695e49b19c6230e6db515f89415061cab135"
+          },
           "focus": { "status": "focused", "spillover": false, "backlog": false },
           "candidate": {
             "version": "0.9.0-rc.1",
@@ -2643,11 +2666,15 @@ for restricted web viewer `alice` (`hub` is `WebRestricted`):
         },
         {
           "board": "hub",
-          "readable": false,
+          "readable": true,
           "participation": "accepted",
           "local_owner": "daruk",
           "release_version": "1.4.0",
-          "target_branch": "main",
+          "target": {
+            "kind": "branch",
+            "repo": "https://anthub.quangle.net/quang/anthub",
+            "branch": "main"
+          },
           "focus": { "status": "focused", "spillover": false, "backlog": false },
           "candidate": null,
           "ready": false,
@@ -2670,7 +2697,13 @@ for restricted web viewer `alice` (`hub` is `WebRestricted`):
           "participation": "accepted",
           "local_owner": "mipha",
           "release_version": null,
-          "target_branch": null,
+          "target": {
+            "kind": "branch",
+            "repo": "https://anthub.quangle.net/quang/ants-web",
+            "branch": "main",
+            "tip_sha": "74e7ebab74e7ebab74e7ebab74e7ebab74e7ebab",
+            "tip_as_of": "2026-12-15T17:55:00Z"
+          },
           "focus": { "status": "pending", "active_focus": "ms-msg", "spillover": false, "backlog": false },
           "candidate": null,
           "ready": true,
@@ -2698,6 +2731,8 @@ for restricted web viewer `alice` (`hub` is `WebRestricted`):
       "overall": {
         "ready": false,
         "not_ready_boards": ["web"],
+        "pending_disarms": 0,
+        "late_merge_warnings": 0,
         "counts": {
           "original_committed": 4,
           "added_after_activation": 0,
@@ -2723,7 +2758,7 @@ for restricted web viewer `alice` (`hub` is `WebRestricted`):
           "participation": "accepted",
           "local_owner": "mipha",
           "release_version": null,
-          "target_branch": null,
+          "target": { "kind": "unset" },
           "focus": { "status": "focused", "spillover": false, "backlog": false },
           "candidate": null,
           "ready": false,
