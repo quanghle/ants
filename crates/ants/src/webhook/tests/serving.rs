@@ -386,7 +386,7 @@ async fn a_board_s_webhook_has_the_signer_s_keeper_create_one_untrusted_task_per
             .await
             .unwrap();
     let keeping =
-        tokio::spawn(async move { keeper::serve(approver.client.clone(), approver.hub().clone(), None).await });
+        tokio::spawn(async move { keeper::serve(approver.client.clone(), approver.hub().clone(), None, None).await });
 
     let ci = p("ci");
     let creds = creds(&server, &ci, Destination::Board("sq".parse().unwrap()));

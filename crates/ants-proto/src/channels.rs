@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    Attachment, ChannelId, ChannelOp, DEFAULT_TURN_BUDGET, Envelope, Error, Humans, MAX_CHANNEL_DESCRIPTION, Mention,
-    Quote, Refusal, TaskId, TeamDirectory, TeamRefusal, ThreadId, UserId, parse_mentions, subject,
+    AdminProof, Attachment, ChannelId, ChannelOp, DEFAULT_TURN_BUDGET, Envelope, Error, Humans,
+    MAX_CHANNEL_DESCRIPTION, Mention, Quote, Refusal, TaskId, TeamDirectory, TeamRefusal, ThreadId, UserId,
+    parse_mentions, subject,
 };
 #[cfg(doc)]
 use crate::{CHANNELS_BUCKET, HUMANS_BUCKET, WEBHOOK_ALLOW};
@@ -333,6 +334,10 @@ pub struct ChannelPost {
     /// ([`ThreadOrigin::task`]). Never copied by [`ChannelPost::reply`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<TaskId>,
+    /// Proof that `from` posted from a device carrying the admin role ([`AdminProof`]), signed over
+    /// [`ChannelPost::admin_signed`], as [`Envelope::admin_proof`]. Never copied by [`ChannelPost::reply`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_proof: Option<Box<AdminProof>>,
     pub sent_at: DateTime<Utc>,
 }
 
@@ -377,6 +382,7 @@ impl ChannelPost {
             attachments: Vec::new(),
             on_behalf_of: None,
             task: None,
+            admin_proof: None,
             sent_at: Utc::now(),
         }
     }

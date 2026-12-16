@@ -17,5 +17,9 @@ expression: value
   "last": 40,
   "thread_id": "019a7d2c-0000-7000-8000-000000000001",
   "requested_at": "2025-01-01T12:01:00Z",
-  "expires_at": "2025-01-01T12:02:00Z"
+  "expires_at": "2025-01-01T12:02:00Z",
+  "admin_proof": {
+    "credentials": "eyJ0eXAiOiJKV1QifQ.e30.c2ln",
+    "signature": "c2lnbmF0dXJl"
+  }
 }

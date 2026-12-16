@@ -244,6 +244,7 @@ fn channels() {
             attachments: vec![attachment()],
             on_behalf_of: Some(user("alice")),
             task: Some("sq-1".parse().unwrap()),
+            admin_proof: Some(Box::new(admin_proof())),
             sent_at: at(0),
         },
     );

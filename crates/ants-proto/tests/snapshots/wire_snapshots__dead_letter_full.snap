@@ -252,6 +252,10 @@ expression: value
       ]
     },
     "team": "backend",
+    "admin_proof": {
+      "credentials": "eyJ0eXAiOiJKV1QifQ.e30.c2ln",
+      "signature": "c2lnbmF0dXJl"
+    },
     "sent_at": "2025-01-01T12:00:00Z"
   },
   "payload": "{\"id\":"

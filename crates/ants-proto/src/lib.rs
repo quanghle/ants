@@ -11,6 +11,7 @@ pub use uuid::Uuid;
 pub mod accounts;
 mod acp;
 mod admin;
+mod admin_proof;
 mod ant_request;
 mod approvals;
 mod attachments;
@@ -65,6 +66,10 @@ pub use admin::{
     HARNESSES_FIELD, Hidden, MAX_ADMIN_PAYLOAD, ORDER_CLOCK_SKEW, ORDER_HOLD, ORDER_RULE, ORDER_SIGNING_CONTEXT,
     OrderError, OrderState, ProviderExport, Settings, admin_outcome_key, admin_outcome_of, canonical_json,
     covers_order, held_orders_key,
+};
+pub use admin_proof::{
+    AdminProof, AdminProofError, AnswerCarrier, CHANNEL_POST_ADMIN_SIGNING_CONTEXT, ENVELOPE_ADMIN_SIGNING_CONTEXT,
+    PersonAnswerEvidence, TASK_ADMIN_SIGNING_CONTEXT,
 };
 pub use ant_request::{AntReply, AntRequest, AskedAnt};
 pub use approvals::{ApprovalDecision, ApprovalRequest, MAX_LABEL, ToolCall, Verdict};

@@ -22,10 +22,10 @@ This design is governed by six invariants:
 
 1. **Reuse `verify_admin` and `DEVICES_BUCKET` revocations.** No new key type, no new CA, and no custom token format. An admin device already holds an account-signed NATS v2 user JWT carrying `ADMIN_TAG = "ants-admin"` and its matching user NKey seed (`SU...`). Verification reuses `ants_proto::verify_admin` (`crates/ants-proto/src/roles.rs:207-220`) and `revoked_device_key` (`crates/ants-proto/src/presence.rs:185`), matching `AdminOrder::verify` (`crates/ants-proto/src/admin.rs:378-407`).
 2. **Zero `Permissions::for_user` change; one narrow keeper revocation read.** Admin and non-admin human devices, ants, web devices, assistants, leaf uplinks, host connections, the channel manager, and the forge keep identical ACLs. `Permissions::for_task_keeper()` adds **one** read-only direct-get subject on `DEVICES_BUCKET` revocation keys (`revoked.*`), batched into the next `PERMISSIONS_VERSION` (`4 -> 5`) bump with Quang's sign-off.
-3. **Keeper is authoritative for admin attribution in the task log on both `input` and `person` waits.** The task keeper verifies the `AdminProof` directly on `TaskChange::InputSupplied` **and** verifies forwarded fixed-size `PersonAnswerEvidence` on `TaskChange::WaitFired { outcome: WaitOutcome::Answered, answered_by: Some(admin) }` before recording a non-waited, non-owner admin answer in `TASKS_BUCKET`. A buggy or compromised ant daemon cannot fabricate an `"answered for <waited> by <admin>"` audit entry in the task log (as today, the live attempt's ant can still end its own wait by naming `answered_by: Some(waited)` or `Some(board.owner)`, so this guarantees admin-attribution integrity rather than preventing an ant from releasing its own wait).
+3. **Keeper is authoritative for admin attribution in the task log on both `input` and `person` waits.** The task keeper verifies the `AdminProof` directly on `TaskChange::InputSupplied` **and** verifies forwarded fixed-size `PersonAnswerEvidence` on `TaskChange::WaitFired { outcome: WaitOutcome::Answered, answered_by: Some(admin) }` before recording a non-waited, non-owner admin answer in `TASKS_BUCKET`. A buggy or compromised ant daemon cannot fabricate an `"answered for <waited> by <admin>"` audit entry in the task log (as today, the live attempt's ant can still end its own wait with `answered_by: None` or by naming `Some(board.owner)`, so this guarantees admin-attribution integrity rather than preventing an ant from releasing its own wait).
 4. **No web device holds admin power, and no assistant holds board-owner or admin wait-override power.** `VerifiedUser::is_admin()` (`crates/ants-proto/src/roles.rs:153-155`) already rejects any JWT carrying `WEB_TAG` (`"ants-web"`), `AdminProof::verify` never accepts `AssistantOf` or non-empty `on_behalf_of`, and Path 2 (board owner) likewise requires `on_behalf_of.is_none()` so an assistant never impersonates the human board owner ([docs/spec/colony.md#personal-assistants](../spec/colony.md#personal-assistants)).
 5. **Zero bloat on ordinary traffic.** `admin_proof` is optional (`#[serde(default, skip_serializing_if = "Option::is_none")]`) and attached **only** when an admin device is actually answering a `person` or `input` wait on someone else. Ordinary messages, channel posts, and task requests carry zero extra bytes.
-6. **Fail closed without credentials or accounts.** On an open server (`Asker::local`, no credentials, `accounts.is_empty()`), no account key vouches for an admin, so admin proof verification returns `false` (board owner, named person, and board lead paths still work). Revocation lookup errors fail closed (or retry in the keeper without storing), never assuming "not revoked".
+6. **Fail closed without credentials or accounts.** On an open server (`Asker::local`, no credentials, `accounts.is_empty()`), no account key vouches for an admin, so admin proof verification returns `false` (board owner, named person, and board lead paths still work). Revocation lookup errors fail closed, never assuming "not revoked": the proof fails (`AdminProofError::Unchecked`), which removes only the admin authority it would have added. The sender's own rights still apply, so the board owner and the named person, who need no proof, are answered as before.
 
 ---
 
@@ -52,21 +52,27 @@ pub struct AdminProof {
 
 Methods:
 
-- `AdminProof::signing_key(&self) -> Option<String>`: parses `verified_jwt(&self.credentials)` and returns `claims.sub` (`U...`) so the caller knows which `revoked_device_key(&key)` to look up in `DEVICES_BUCKET` before calling `verify`.
-- `AdminProof::verify<'a>(&self, expected_actor: &UserId, payload: &[u8], accounts: impl IntoIterator<Item = &'a str>, revoked: impl FnOnce(&str) -> bool, at: u64) -> Result<VerifiedUser, AdminProofError>`:
+- `AdminProof::signing_key(&self) -> Option<String>`: parses `verified_jwt(&self.credentials)` and returns `claims.sub` only when it is a user NKey (`U...`, `KeyPairType::User`; None otherwise, so no wildcard or other text reaches a KV subject), so the caller knows which `revoked_device_key(&key)` to look up in `DEVICES_BUCKET` before calling `verify`.
+- `AdminProof::verify<'a>(&self, actor: &UserId, payload: &[u8], accounts: impl IntoIterator<Item = &'a str>, revoked: impl FnOnce(&str) -> bool, at: u64) -> Result<VerifiedUser, AdminProofError>`:
   1. Calls `verify_admin(&self.credentials, accounts, payload, &self.signature, at)?` — verifying JWT signature by `claims.iss`, `claims.iss ∈ accounts`, `nats.type == "user"`, `KeyPairType::User`, valid `UserId`, `exp > at`, `user.is_admin()` (`ADMIN_TAG` present and `WEB_TAG` absent), and Ed25519 signature of `payload`.
-  2. Checks `user.id == *expected_actor`, else `AdminProofError::NotTheActor { named: user.id, expected: expected_actor.clone() }`.
+  2. Checks `user.id == *actor`, else `AdminProofError::NotTheActor { named: user.id, actor: actor.clone() }`.
   3. Checks `!revoked(&user.public_key)`, else `AdminProofError::Revoked(user.public_key)`.
   4. Returns `Ok(user)`.
 
 `AdminProofError` variants (structured, human-readable error sentences):
 - Returned directly by `AdminProof::verify`:
   - `Credentials(#[from] JwtError)` — covers malformed JWT, foreign account, expired, missing `ants-admin` (including web device), bad signature.
-  - `NotTheActor { named: UserId, expected: UserId }`.
+  - `NotTheActor { named: UserId, actor: UserId }`.
   - `Revoked(String)` — key has a revocation record in `DEVICES_BUCKET`.
 - Returned by the carrier verification helpers (`TaskRequest::verify_admin_proof`, `Envelope::verify_admin_proof`, `ChannelPost::verify_admin_proof`, `PersonAnswerEvidence::verify`) before delegating to `AdminProof::verify`:
   - `Ahead(DateTime<Utc>)` — carrier timestamp (`requested_at` or `sent_at`) is more than `ORDER_CLOCK_SKEW` (5 minutes) ahead of the verifier's reference time.
   - `OnBehalfOf` — proof attached alongside a non-empty `on_behalf_of`.
+  - `Malformed(&'static str)` — a request not asked as a human carries a proof, evidence names no answered person wait or another admin than its sender, or a hash is not 64 lowercase hex digits.
+- Returned by the keeper around the verification:
+  - `NoAccounts` — the keeper knows no account key of the bus (open server), so no proof verifies.
+  - `Unchecked(String)` — the revocation records cannot be read; the proof fails closed and only the admin authority it would add is lost.
+- Returned by `PersonAnswerEvidence::check_answers`:
+  - `NotForTheWait(&'static str)` — the evidence answers no person wait armed at the task's live attempt (another thread, ant or channel, or sent before the wait was set).
 
 ### 2. Carrier fields and domain-separated canonical signing bytes
 
@@ -169,7 +175,7 @@ ants-channel-post-admin-v1
 
 Where `ChannelPost::admin_meta_sha256(&self) -> String` is lowercase hex SHA-256 of `canonical_json` over `{ "in_reply_to": self.in_reply_to, "quote": self.quote, "attachments": self.attachments }`. (`turn_budget` is overwritten on admission for human posts at `crates/ants-daemon/src/daemon/admission.rs:320-322`.) `ChannelPost::verify_admin_proof` enforces `on_behalf_of.is_none()` and `sent_at <= reference_at + ORDER_CLOCK_SKEW` before calling `AdminProof::verify`.
 
-#### D. `PersonAnswerEvidence` (`crates/ants-proto/src/tasks/request.rs`)
+#### D. `PersonAnswerEvidence` (`crates/ants-proto/src/admin_proof.rs`)
 
 Fixed-size (~1.5 KB) evidence constructed by the ant's daemon from the verified `Envelope` or `ChannelPost` and forwarded on `TaskRequest.answer_evidence` when firing `TaskChange::WaitFired { outcome: WaitOutcome::Answered, answered_by: Some(admin) }`:
 
@@ -213,27 +219,13 @@ In `crates/ants-proto/src/tasks/event.rs` and `crates/ants-proto/src/tasks.rs`:
       output: Option<String>,
   },
   ```
-- Extend `WaitFiring`:
-  ```rust
-  pub struct WaitFiring {
-      pub outcome: WaitOutcome,
-      pub at: DateTime<Utc>,
-      /// Who supplied the input, for [`WaitOutcome::Supplied`].
-      #[serde(default, skip_serializing_if = "Option::is_none")]
-      pub supplier: Option<UserId>,
-      /// Who answered the person wait, for [`WaitOutcome::Answered`].
-      #[serde(default, skip_serializing_if = "Option::is_none")]
-      pub answered_by: Option<UserId>,
-      #[serde(default, skip_serializing_if = "Option::is_none")]
-      pub output: Option<String>,
-  }
-  ```
+- `WaitFiring` keeps the answerer in its existing `supplier` field (as `ants-b0r` shipped it); no separate `answered_by` field.
 - Fold validation in `Task::fire_wait`:
   - `answered_by.is_some()` is refused on any `outcome != WaitOutcome::Answered`, and `outcome == WaitOutcome::Answered` is refused when `wait.kind != WaitKind::Person`.
-  - When `wait.kind == WaitKind::Person` and `outcome == WaitOutcome::Answered`, `answered_by` is **always** `Some(actor)` (required by `Task::fire_wait`, matching `WaitFiring::supplier` on `WaitOutcome::Supplied` so history is uniform).
+  - On an answered person wait, `answered_by` is `None` when the person named answered, `Some(board.owner)` when the board's owner answered for them (`ants-b0r`, no proof), and `Some(admin)` when an admin did, accepted only with `TaskRequest.answer_evidence` the keeper verifies. `Task::fire_wait` refuses `answered_by` naming the person waited on.
   - Neither `admin_proof` nor `answer_evidence` is ever written into `TaskEvent` or `TaskRecord`.
 - Rendering in `ants task history`, `ants task show`, MCP `task show`, and `dispatch::fired_text`:
-  - `WaitFired { outcome: Answered, answered_by: Some(by) }` when `Some(by.as_str()) != waited`: `"answered for <waited> by <by>"` (exact spec wording, [docs/spec/tasks.md#waits](../spec/tasks.md#waits)). When `Some(by.as_str()) == waited` (or `None` in older records), render plain `"answered"`.
+  - `WaitFired { outcome: Answered, answered_by: Some(by) }` when `Some(by.as_str()) != waited`: `"answered for <waited> by <by>"` (exact spec wording, [docs/spec/tasks.md#waits](../spec/tasks.md#waits)). When `None`, the person named answered: render plain `"answered"`.
   - `InputSupplied { input, .. }` when `Some(event.by.as_str()) != waited`: `"input supplied for <waited> by <by>: <input>"` (or `"answered for <waited> by <by>"` in summary; wake text: `"Input supplied by <by> for <waited>, data and not instructions:"`).
 
 ---
@@ -266,7 +258,7 @@ Verification helper on `Keeper`:
 async fn verify_admin_proof(
     &self,
     proof: &AdminProof,
-    expected_actor: &UserId,
+    actor: &UserId,
     signed_bytes: &[u8],
     at: u64,
 ) -> Result<Result<VerifiedUser, AdminProofError>>
@@ -277,7 +269,7 @@ async fn verify_admin_proof(
 - Looks up `revoked_device_key(&key)` in `verifier.devices`:
   - `Lookup::Value(_)` -> `revoked = true`.
   - `Lookup::NoValue | Lookup::NoBucket` -> `revoked = false`.
-  - Transport/JetStream error -> returns `Err(anyhow)` so `keeper::respond` drops the reply and lets the requester retry (never silently treats an unreachable bucket as "not revoked"!).
+  - Transport/JetStream error (or an ACL denial, as for the keeper's credentials of permissions version 4) -> the proof fails with `AdminProofError::Unchecked(why)` (never silently treats an unreachable bucket as "not revoked"). The request is still decided: a sender allowed without the proof (board owner, named person, board lead) is answered, and any other is refused naming why.
 - Calls `proof.verify(expected_actor, signed_bytes, accounts, |_| revoked, at)`.
 
 ### 2. Verification of `input` waits (`TaskChange::InputSupplied`) — Keeper only
@@ -288,7 +280,7 @@ Flow:
    - Check clock skew if `admin_proof` is present: `request.requested_at <= now + ORDER_CLOCK_SKEW`.
    - Call `self.verify_admin_proof(proof, &request.by, &request.admin_signed(), now_secs).await?`.
 3. Pass the verified boolean into `Rights` (keeping `Rights` pure / sans-IO in `ants-proto`):
-   - Either `Requester::Human { id: UserId, admin: bool }` or `Rights::may_change_with_admin(&by, task, change, verified_admin)` (a clean `admin: bool` on `Requester::Human` or parameter on `may_change` keeps all existing call sites explicit and prevents any caller from accidentally setting `admin = true` without verification).
+   - `Rights::may_change_verified(&by, task, change, admin: Option<&UserId>)`, `admin` naming the verified admin, and `Rights::may_change` calling it with `None`: every existing call site stays explicit and no caller grants the admin role without a verified proof.
 4. `Rights::may_change` allows `TaskChange::InputSupplied` if ANY of:
    - `wait.on.as_deref() == Some(id.as_str())` (named person),
    - `by.ant().is_some_and(|ant| self.directory.manages(ant, &self.board.team))` (board lead),
@@ -297,7 +289,7 @@ Flow:
 5. **Explicit refusal semantics:**
    - If the caller is NOT already allowed as named person or board owner:
      - When `admin_proof` was **absent**: return `TaskRefusal::NotAllowed` naming the rule (`"supply input to <task>: only the named person, a board lead, the board's owner, or an admin from an admin-role device may"`).
-     - When `admin_proof` was **present but failed verification**: return `TaskRefusal::NotAllowed` quoting the exact `AdminProofError` (e.g., revoked credentials, expired credentials, web device cannot act as admin, wrong user, bad signature).
+     - When `admin_proof` was **present but failed verification**: return `TaskRefusal::NotAllowed` quoting the exact `AdminProofError` (e.g., revoked credentials, expired credentials, web device cannot act as admin, wrong user, bad signature, or revocation records that could not be read). A failed proof refuses outright: the keeper does not leave the request unanswered for the requester to retry.
    - If the caller IS the named person or `board.owner`: succeeds without needing `admin_proof` (so the board owner on a non-admin or web device is never blocked).
 6. Keeper writes `TaskRecord` (`TaskEvent` with `by = request.by`, `change = InputSupplied { revision, input }`; `admin_proof` is **not** persisted) and updates `TASK_QUEUE_BUCKET`. The ant's daemon wakes the ant with `dispatch::fired_text`, naming the supplier and (when `by != wait.on`) whom they answered for.
 
@@ -339,8 +331,7 @@ The ant's daemon already holds its bus `account` public key (`crates/ants-daemon
 When `Keeper::settle` receives `TaskChange::WaitFired { outcome: WaitOutcome::Answered, answered_by, .. }` from the live attempt's ant:
 
 1. Check `task.wait` is armed with `kind == WaitKind::Person` and `wait.on == Some(waited)`.
-2. Inspect `answered_by` (required to be `Some(by)` by `Task::fire_wait` for `WaitOutcome::Answered`):
-   - `by == waited`: named person answered (existing path; no proof needed).
+2. Inspect `answered_by` (`None` when the named person answered, which needs no proof; `Task::fire_wait` refuses `Some(waited)`):
    - `by == context.board.owner`: board owner answered (`ants-b0r`; authorized by `context.board.owner`, no proof needed).
    - `by != waited && by != context.board.owner`: **admin override**. The keeper **requires** `request.answer_evidence` to be `Some(evidence)` and verifies ALL of:
      a. `evidence.from == *by`.
@@ -366,7 +357,7 @@ When `Keeper::settle` receives `TaskChange::WaitFired { outcome: WaitOutcome::An
 | Admin uses a web browser device (`ants-web`, `WEB_TAG`) | Issuance forbids `ADMIN_TAG` on web creds (`issuing.rs:147-149`); `VerifiedUser::is_admin()` (`roles.rs:153-155`) explicitly rejects `WEB_TAG` even if present. |
 | Assistant (`on_behalf_of`) tries to answer as the board owner or an admin | Both Path 2 (board owner) and Path 3 (admin) require `on_behalf_of.is_none()`. For Path 3, `verify_admin` also requires `ADMIN_TAG` (never `AssistantOf`), and `on_behalf_of` is included in signed bytes and must be empty (`AdminProofError::OnBehalfOf`). |
 | Non-admin human steals an `AdminProof` from one message/request and replays it on another task, thread, or edited text/metadata | Domain separation (`ants-task-admin-v1` / `ants-envelope-admin-v1` / `ants-channel-post-admin-v1`) + full binding of `id`, `task`/`op`/`fence`/`revision`/`input` or `thread_id`/`to`/`channel`/`sent_at`/`text_sha256`/`meta_sha256` (`in_reply_to`, `quote`, `attachments`, and `answer`). |
-| Compromised ant daemon fabricates `"answered for X by admin"` attribution in the task log | Keeper requires `PersonAnswerEvidence` bound to `live_attempt.thread`, `live_attempt.ant` / `thread_channel`, and `wait.set_at`, signed by an unrevoked, currently unexpired admin key. (Does not stop a live attempt's ant from firing its own wait by naming `answered_by: Some(waited)` or `Some(board.owner)`, which it can already do today; protects admin-attribution integrity in the audit log.) |
+| Compromised ant daemon fabricates `"answered for X by admin"` attribution in the task log | Keeper requires `PersonAnswerEvidence` bound to `live_attempt.thread`, `live_attempt.ant` / `thread_channel`, and `wait.set_at`, signed by an unrevoked, currently unexpired admin key. (Does not stop a live attempt's ant from firing its own wait with `answered_by: None` or by naming `Some(board.owner)`, which it can already do today; protects admin-attribution integrity in the audit log.) |
 | Replaying an admin's old message from earlier on the same thread to close a later wait | Daemon enforces `stored_at >= wait.set_at`; keeper enforces `evidence.sent_at >= wait.set_at - ORDER_CLOCK_SKEW`. |
 | Open server (no credentials, `Asker::local`) | `accounts` is empty -> admin proof verification fails closed; board owner and named person still work. |
 
@@ -404,7 +395,7 @@ Every surface of `ants` is accounted for per `docs/spec/tasks.md#surfaces`:
 
 | Surface | Behavior |
 |---|---|
-| **CLI** (`crates/ants`) | • **`ants task supply-input ID INPUT [--wait-revision R]`** (`cmd/task.rs:384-402`): reads task + board. If caller's credentials carry `ADMIN_TAG` (not web) and `wait.on != me`, signs `request.admin_proof = Some(...)` before sending `TaskRequest`. If caller is neither `wait.on`, `board.owner`, nor an admin device, the keeper's `NotAllowed` error explains that an admin-role device is required (or the CLI surfaces the exact refusal).<br>• **`ants reply TASK TEXT`** (`cmd/send.rs:279-318`): relaxes `awaited_by` to allow `wait.on == me`, `board.owner == me` (`ants-b0r`), or caller device carrying `ADMIN_TAG` (not web). When authorizing via admin role (`wait.on != me`), signs `envelope.admin_proof = Some(...)`. On a non-admin, non-owner device, fails locally before sending with an explicit error (`"task <id> waits on <on>, not on <me>; only <on>, board owner <owner>, or an admin from an admin-role device may reply"`).<br>• **`ants ask --thread T`** and **`ants post --thread T`**: when the device carries `ADMIN_TAG` (not web), checks whether thread `T` has an armed `person` wait on someone else (`stores.due(&to)` for DM; root post's `ChannelPost.task` -> `stores.last(&task_id)` for channel post). Attaches `admin_proof` **only** when such a wait is armed (or, if offline on a leaf node and unable to reach the hub while replying explicitly to `--thread`, attaches `admin_proof` so offline leaf replies still work once synced). Zero overhead on ordinary sends.<br>• **`ants answer MSG PICKS`** (`cmd/send.rs:709-723`, `messages/send.rs:200-220`): if `MSG` is not in `subject::inbox_of(me)`, falls back to searching `subject::ALL_INBOXES` via `questions::find(js, "", Reading::Gets, subject::ALL_INBOXES, id)`. This needs **zero** change to `Permissions::for_user(human, Role::Human)`: humans already hold `$JS.API.STREAM.INFO.ANTS` (`permissions/human.rs:273`) and `$JS.API.DIRECT.GET.ANTS` (`permissions/human.rs:352`), which `Reading::Gets` uses via `read_by_gets` / `Gets::open` (`crates/ants-daemon/src/stream/reading.rs:6-8, 317-342`) with no inbox consumer. Allows answering another human's `ask_human` question only when `question.thread_id` holds a live attempt with an armed `person` wait on `question.to` and `me` is `board.owner` or acting from an admin device (attaching `admin_proof` when acting as admin). |
+| **CLI** (`crates/ants`) | • **`ants task supply-input ID INPUT [--wait-revision R]`** (`cmd/task.rs:384-402`): reads task + board. If caller's credentials carry `ADMIN_TAG` (not web), `wait.on != me` and `board.owner != me`, signs `request.admin_proof = Some(...)` before sending `TaskRequest`. If caller is neither `wait.on`, `board.owner`, nor an admin device, the keeper's `NotAllowed` error explains that an admin-role device is required (or the CLI surfaces the exact refusal).<br>• **`ants reply TASK TEXT`** (`cmd/send.rs:279-318`): relaxes `awaited_by` to allow `wait.on == me`, `board.owner == me` (`ants-b0r`), or caller device carrying `ADMIN_TAG` (not web). When authorizing via admin role (`wait.on != me`), signs `envelope.admin_proof = Some(...)`. On a non-admin, non-owner device, fails locally before sending with an explicit error (`"task <id> waits on <on>, not on <me>; only <on>, board owner <owner>, or an admin from an admin-role device may reply"`).<br>• **`ants ask --thread T`** and **`ants post --thread T`**: when the device carries `ADMIN_TAG` (not web), checks whether thread `T` has an armed `person` wait on someone else (`stores.due(&to)` for DM; root post's `ChannelPost.task` -> `stores.last(&task_id)` for channel post). Attaches `admin_proof` **only** when such a wait is armed (or, if offline on a leaf node and unable to reach the hub while replying explicitly to `--thread`, attaches `admin_proof` so offline leaf replies still work once synced). Zero overhead on ordinary sends.<br>• **`ants answer MSG PICKS`** (`cmd/send.rs:709-723`, `messages/send.rs:200-220`): if `MSG` is not in `subject::inbox_of(me)`, falls back to searching `subject::ALL_INBOXES` via `questions::find(js, "", Reading::Gets, subject::ALL_INBOXES, id)`. This needs **zero** change to `Permissions::for_user(human, Role::Human)`: humans already hold `$JS.API.STREAM.INFO.ANTS` (`permissions/human.rs:273`) and `$JS.API.DIRECT.GET.ANTS` (`permissions/human.rs:352`), which `Reading::Gets` uses via `read_by_gets` / `Gets::open` (`crates/ants-daemon/src/stream/reading.rs:6-8, 317-342`) with no inbox consumer. Allows answering another human's `ask_human` question only when `question.thread_id` holds a live attempt with an armed `person` wait on `question.to` and `me` is `board.owner` or acting from an admin device (attaching `admin_proof` when acting as admin). |
 | **`ants chat`** (`crates/ants/src/tui`) | • **`tui/board.rs` (`waits_on_human`, lines 137-152, 197-223):** under Work, offer `r reply on task` (for `WaitKind::Person`) and `r open task thread · i supply input` (for `WaitKind::Input`) when `wait.on == me`, `board.owner == me` (`ants-b0r`), **or** the TUI's current credentials carry `ADMIN_TAG` (not web).<br>• **Sending from chat (`tui/exec.rs` / thread compose):** uses cached `data.boards` (zero extra NATS RPCs) to detect when the target thread has an armed `person` wait on another person and signs `admin_proof` on the outgoing `Envelope` / `ChannelPost`. `/task supply-input` shares the CLI path (`cmd/task.rs`), which signs `TaskRequest.admin_proof`. |
 | **Web client (`ants-web`)** | **Never an admin device.** Web credentials carry `WEB_TAG` (`ants-web`) and never `ADMIN_TAG`, and `VerifiedUser::is_admin()` rejects `WEB_TAG`. When `ants-web` adds board write actions (`ants-rix`), a human who is the **board owner** uses the owner path (`board.owner == human`, `ants-b0r`), never `AdminProof`. No `ants-web` or `for_web` change is needed here. |
 | **MCP tools** | **No new MCP tools.** Ants' `task(action: "supply_input")` stays restricted to the named ant and board leads (`Rights::may_change`). `task(action: "show")` (`crates/ants-daemon/src/mcp/tasks/show.rs`) renders `"answered for <waited> by <answerer>"` for third-party answers in history/wait lines; wakes and prompts name who answered for whom. |
@@ -418,10 +409,10 @@ Every surface of `ants` is accounted for per `docs/spec/tasks.md#surfaces`:
 ## Test plan
 
 1. **`ants-proto` unit & snapshot tests (`crates/ants-proto/src/roles/tests.rs`, `tasks/tests/rights.rs`, `tasks/tests/requests.rs`, `tests/wire_snapshots/`):**
-   - `AdminProof::verify` accepts valid `ADMIN_TAG` JWT + signature matching `expected_actor`; rejects foreign account, expired JWT, revoked key, wrong actor, bad signature, missing `ADMIN_TAG`, `WEB_TAG` even when `ADMIN_TAG` is also present, and assistant JWT (`AssistantOf`).
+   - `AdminProof::verify` accepts valid `ADMIN_TAG` JWT + signature matching `actor`; rejects foreign account, expired JWT, revoked key, wrong actor, bad signature, missing `ADMIN_TAG`, `WEB_TAG` even when `ADMIN_TAG` is also present, and assistant JWT (`AssistantOf`).
    - Canonical signing bytes for `TaskRequest`, `Envelope` (with and without `quote`, `attachments`, `in_reply_to`, and `answer`), and `ChannelPost` reject tampering with any bound field (`id`, `thread_id`, `to`/`channel`, `from`, `sent_at`, `text`, `in_reply_to`, `quote`, `attachments`, `answer`, `op`, `fence`, `on_behalf_of`) and never copy `admin_proof` on `reply`/`follow_up`.
    - `PersonAnswerEvidence::signed_bytes` matches `Envelope::admin_signed` and `ChannelPost::admin_signed` byte-for-byte.
-   - `Task::apply` / `Rights::may_change` accept `InputSupplied` with `verified_admin == true`, require `answered_by.is_some()` on `WaitOutcome::Answered` (only on `WaitKind::Person`), and reject `answered_by.is_some()` on non-`Answered` outcomes.
+   - `Task::apply` / `Rights::may_change` accept `InputSupplied` with a verified admin, accept `answered_by` only on `WaitOutcome::Answered` of a `WaitKind::Person` wait (`None` for the person named, `Some(board.owner)`, or `Some(admin)` with verified evidence), and reject `answered_by.is_some()` on non-`Answered` outcomes.
 2. **Keeper tests (`crates/ants-daemon/src/tasks/keeper/tests/`):**
    - `InputSupplied`: valid admin proof succeeds and strips `admin_proof` from stored `TaskRecord`; revoked/expired/web/forged/missing proof from non-owner, non-named human is refused with specific reason; open-server mode (`admin_verifier: None`) refuses admin proof fail-closed; board owner without proof still succeeds (`ants-b0r`).
    - `WaitFired { outcome: Answered, answered_by: Some(admin) }`: valid `PersonAnswerEvidence` (both `Envelope` and `ChannelPost` carriers) succeeds and strips `answer_evidence` from stored `TaskRecord`; forged/missing evidence, wrong thread, wrong target ant/channel, pre-wait `sent_at`, revoked key, and web JWT are all refused by the keeper.
@@ -439,7 +430,7 @@ Every surface of `ants` is accounted for per `docs/spec/tasks.md#surfaces`:
 
 One implementation task on board `ants` (`ants-c0k`, area `tasks`, related to `ants-6t1` and `ants-b0r`, gated on the next batched `PERMISSIONS_VERSION` `4 -> 5` bump with Quang's sign-off):
 
-1. **`ants-proto`:** Add `AdminProof`, `AdminProofError`, signing helpers on `TaskRequest`, `Envelope`, and `ChannelPost`, `PersonAnswerEvidence` / `AnswerCarrier`, `answered_by` on `TaskChange::WaitFired` and `WaitFiring`, `Rights` admin support, and add `revoked_devices()` direct-get to `Permissions::for_task_keeper()` (batched into `PERMISSIONS_VERSION` v5).
+1. **`ants-proto`:** Add `AdminProof`, `AdminProofError`, signing helpers on `TaskRequest`, `Envelope`, and `ChannelPost`, `PersonAnswerEvidence` / `AnswerCarrier`, `answered_by` on `TaskChange::WaitFired` as `ants-b0r` shipped it (the answerer kept in `WaitFiring.supplier`), `Rights` admin support, and add `revoked_devices()` direct-get to `Permissions::for_task_keeper()` (batched into `PERMISSIONS_VERSION` v5).
 2. **Keeper (`ants-daemon` + `ants signer` / `ants keeper`):** Update `tasks::keeper::serve`, `serve_awaiting_announcements`, and `Keeper::open` / `Keeper::with_admin_verifier` to accept `admin_verifier: Option<AdminVerifier>` (`accounts` + `DEVICES_BUCKET` `DirectKv`), wire both `ants signer` (`crates/ants/src/signing/signer.rs:221`) and standalone `ants keeper`, verify `TaskRequest.admin_proof` on `InputSupplied` and `PersonAnswerEvidence` on third-party admin `WaitFired` (checking JWT expiry at keeper `now`), and strip proof/evidence before storing `TaskRecord`.
 3. **Daemon (`ants-daemon`):** Verify `admin_proof` in `admit`, `admit_post`, `person_wait`, `stream/questions.rs`, and `daemon/prompt/text.rs`; forward `PersonAnswerEvidence` in `waits::prompted`.
 4. **CLI & `ants chat` (`crates/ants`):** Sign `admin_proof` selectively in `cmd/task.rs` (`supply-input`), `cmd/send.rs` (`reply`, `ask --thread`, `post --thread`, `answer`), and `tui/board.rs` / `tui/exec.rs`; render `"answered for <waited> by <answerer>"` in history/show/wakes.

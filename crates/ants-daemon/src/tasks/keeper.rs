@@ -39,8 +39,10 @@ use crate::bus::relayed;
 use crate::records::direct_kv::DirectKv;
 use crate::records::direct_kv::Lookup;
 
+mod admins;
 mod blocker_ledger;
 mod forge;
+pub use admins::AdminVerifier;
 pub(crate) use forge::canonical::forge_page;
 pub use forge::{Announcement, announcement, parked_on_forge};
 
@@ -70,6 +72,8 @@ pub struct Keeper {
     forge_judged: Notify,
     /// The origin the colony's forge announced, once the keeper read it.
     forge_origin: std::sync::Mutex<Option<String>>,
+    /// What admins' proofs are checked against; none takes no one for an admin.
+    admins: Option<AdminVerifier>,
 }
 
 #[derive(Default)]
@@ -112,7 +116,14 @@ impl Keeper {
             #[cfg(test)]
             forge_judged: Notify::new(),
             forge_origin: std::sync::Mutex::default(),
+            admins: None,
         }
+    }
+
+    /// The keeper, taking for an admin who `admins` verifies ([`AdminVerifier`]).
+    #[must_use]
+    pub fn with_admins(self, admins: Option<AdminVerifier>) -> Self {
+        Self { admins, ..self }
     }
 
     /// The keeper of the stores of `js` ([`Stores::open`]).
@@ -353,10 +364,11 @@ impl Keeper {
             Ok(context) => context,
             Err(refusal) => return refused(refusal),
         };
+        let admin = admins::check(self.admins.as_ref(), request, Utc::now()).await;
         view.set.set_forge(context.forge.as_deref());
         let mut busy = request.task().cloned();
         for _ in 0..TRIES {
-            let write = match decide(view, &context, request, Utc::now()) {
+            let write = match decide(view, &context, request, &admin, Utc::now()) {
                 Ok(write) => write,
                 Err(outcome) => return Ok(outcome),
             };
@@ -627,8 +639,15 @@ impl Keeper {
     }
 }
 
-/// The record `request` appends to the log as `view` holds it at `now`, or the answer it gets without one.
-fn decide(view: &View, context: &Context, request: &TaskRequest, now: DateTime<Utc>) -> Result<Write, TaskOutcome> {
+/// The record `request` appends to the log as `view` holds it at `now`, or the answer it gets without one, with
+/// `admin` the admin its proof showed. The proof itself is never stored.
+fn decide(
+    view: &View,
+    context: &Context,
+    request: &TaskRequest,
+    admin: &admins::Admin,
+    now: DateTime<Utc>,
+) -> Result<Write, TaskOutcome> {
     let refused = |refusal: TaskRefusal| TaskOutcome::Refused { refusal };
     let by = request.requester();
     let rights = Rights { board: &context.board, directory: &context.directory };
@@ -672,7 +691,7 @@ fn decide(view: &View, context: &Context, request: &TaskRequest, now: DateTime<U
             if request.last.is_some_and(|asked| asked != last) {
                 return Err(TaskOutcome::Changed { task: id.clone() });
             }
-            rights.may_change(&by, task, change).map_err(refused)?;
+            admins::may_change(&rights, request, task, admin).map_err(refused)?;
             let stored = forge::canonical::change(change, context.forge.as_deref())
                 .map_err(|why| refused(TaskRefusal::Invalid { why }))?;
             if request.fence.is_some()
@@ -793,8 +812,13 @@ fn allot(view: &View, board: &BoardPrefix, request: &Uuid) -> Result<TaskId, Tas
 /// [`subject::taskadm_reply`] only, and a request on another's subject goes unanswered.
 ///
 /// [`Permissions::for_task_keeper`]: ants_proto::Permissions::for_task_keeper
-pub async fn serve(client: async_nats::Client, js: jetstream::Context, js_domain: Option<JsDomain>) -> Result<()> {
-    serve_awaiting_announcements(client, js, js_domain, forge::ANNOUNCEMENT_GRACE).await
+pub async fn serve(
+    client: async_nats::Client,
+    js: jetstream::Context,
+    js_domain: Option<JsDomain>,
+    admins: Option<AdminVerifier>,
+) -> Result<()> {
+    serve_awaiting_announcements(client, js, js_domain, admins, forge::ANNOUNCEMENT_GRACE).await
 }
 
 /// [`serve`], with the forge events of a source that announced no account of its bus read after `grace` rather than the
@@ -803,9 +827,10 @@ pub async fn serve_awaiting_announcements(
     client: async_nats::Client,
     js: jetstream::Context,
     js_domain: Option<JsDomain>,
+    admins: Option<AdminVerifier>,
     grace: std::time::Duration,
 ) -> Result<()> {
-    let keeper = Keeper::open(&js, js_domain.as_ref()).await?;
+    let keeper = Keeper::open(&js, js_domain.as_ref()).await?.with_admins(admins);
     tokio::select! {
         result = serve_requests(&client, &keeper) => result,
         () = Box::pin(forge::serve(&keeper, &js, js_domain.as_ref(), grace)) => {

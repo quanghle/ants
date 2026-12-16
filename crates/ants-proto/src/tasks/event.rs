@@ -265,7 +265,8 @@ pub enum TaskChange {
     },
     /// The wait fired: the task is active again under the same attempt. `output` is what the check that fired it
     /// saw, for the ant ([`WaitFiring::output`]). `answered_by` is who answered a person wait for the person it names,
-    /// the board's owner ([`super::Rights::answers_for_anyone`]), as the ant's daemon saw the message's sender.
+    /// the board's owner ([`super::Rights::answers_for_anyone`]), as the ant's daemon saw the message's sender, or an
+    /// admin, whose proof the daemon forwards to the keeper ([`crate::TaskRequest::answer_evidence`]).
     WaitFired {
         outcome: WaitOutcome,
         #[serde(default, skip_serializing_if = "Option::is_none")]

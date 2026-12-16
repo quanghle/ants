@@ -15,8 +15,8 @@ use std::time::{Duration, SystemTime};
 use ants_daemon::bus;
 use ants_daemon::stream::reading::{self, Reading};
 use ants_proto::{
-    ADMIN_TAG, AdminOp, AdminOrder, AdminOutcome, MACHINES_BUCKET, Machine, OrderState, UserId, Uuid, admin_outcome_of,
-    subject,
+    ADMIN_TAG, AdminOp, AdminOrder, AdminOutcome, AdminProof, MACHINES_BUCKET, Machine, OrderState, UserId, Uuid,
+    admin_outcome_of, subject,
 };
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream::context::PublishErrorKind;
@@ -161,6 +161,19 @@ impl Admin {
             None => serving(js, ant).await?,
         };
         sent(js, self.order(machine, ant, op)?, wait).await
+    }
+
+    /// The admin of `nats`, when its credentials are a human device's carrying the admin role ([`is_admin`]): the one
+    /// to prove the role when answering a wait on another ([`Admin::prove`]).
+    pub fn proving(nats: &Nats<'_>) -> Option<Self> {
+        is_admin(nats).then(|| Self::of(nats).ok()).flatten()
+    }
+
+    /// The proof that these credentials, an admin device's, signed `payload`: a carrier's signed bytes, such as
+    /// [`ants_proto::TaskRequest::admin_signed`].
+    pub fn prove(&self, payload: &[u8]) -> Result<AdminProof> {
+        let (credentials, key) = auth::read_creds(&self.creds)?;
+        Ok(AdminProof { signature: auth::sign(&key, payload)?, credentials })
     }
 
     /// The order of `op` about `ant` to the daemon of `machine`, signed with these credentials.

@@ -9,9 +9,9 @@ use uuid::Uuid;
 
 use super::{
     Assignee, BlockerBatchDraft, BlockerBatchItem, BlockerLedger, BlockerReceiptKey, BoardPrefix, PendingBlockerBatch,
-    Requester, TaskChange, TaskDraft, TaskId, TaskKind, TaskRefusal, WaitSpec,
+    Requester, TaskChange, TaskDraft, TaskId, TaskKind, TaskRefusal, WaitOutcome, WaitSpec,
 };
-use crate::{Error, TASKADM_TTL, ThreadId, UserId, subject};
+use crate::{AdminProof, Error, PersonAnswerEvidence, TASKADM_TTL, ThreadId, UserId, subject};
 #[cfg(doc)]
 use crate::{TASK_QUEUE_BUCKET, TASKADM_REPEAT, TASKS_BUCKET};
 
@@ -104,6 +104,16 @@ pub struct TaskRequest {
     pub thread_id: Option<ThreadId>,
     pub requested_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
+    /// Proof that `by`, a human, asks from a device carrying the admin role ([`AdminProof`]), signed over
+    /// [`TaskRequest::admin_signed`]: on input supplied to a wait on someone else. The keeper checks it and never
+    /// stores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_proof: Option<AdminProof>,
+    /// An admin's answer to a person wait on someone else ([`PersonAnswerEvidence`]), as the waiting ant's daemon
+    /// forwards it with the [`TaskChange::WaitFired`] naming the admin: the keeper checks the admin's signature and
+    /// never stores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_evidence: Option<Box<PersonAnswerEvidence>>,
 }
 
 impl TaskRequest {
@@ -122,6 +132,8 @@ impl TaskRequest {
             thread_id: None,
             requested_at,
             expires_at,
+            admin_proof: None,
+            answer_evidence: None,
         }
     }
 
@@ -211,6 +223,14 @@ impl TaskRequest {
             TaskOp::Change { change: TaskChange::Created { .. }, .. } => invalid("a task is created by a creation"),
             TaskOp::Change { change, .. } if change.needs_fence() && self.fence.is_none() => {
                 invalid("a change of the live attempt names its fence")
+            }
+            _ if self.admin_proof.is_some() && !self.human => invalid("only a human proves the admin role"),
+            TaskOp::Change {
+                change: TaskChange::WaitFired { outcome: WaitOutcome::Answered, answered_by: Some(_), .. },
+                ..
+            } if self.answer_evidence.is_some() && !self.human && !self.webhook => Ok(()),
+            _ if self.answer_evidence.is_some() => {
+                invalid("an ant forwards an admin's answer only with the person wait it ends, naming the admin")
             }
             _ => Ok(()),
         }

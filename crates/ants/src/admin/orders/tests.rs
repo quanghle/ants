@@ -522,3 +522,36 @@ fn the_table_lists_each_order_with_where_it_stands() {
     assert_eq!(lines[1], "5m ago  alice  box      restart now  pending", "{table}");
     assert_eq!(lines[2], "5m ago  alice  box      restart now  refused: not supported yet", "{table}");
 }
+
+/// A human device carrying the admin role proves it on a request it signs ([`Admin::prove`]), which the bus's account
+/// vouches for; a device without the role proves nothing.
+#[test]
+fn an_admin_device_proves_its_role_on_what_it_signs_and_another_device_does_not() {
+    let Some(server) = Server::start() else { return };
+    let carol = p("carol");
+    let issue = |name: &str, admin: bool| {
+        let creds = server.dir().join(format!("{name}.creds"));
+        let registered = Registered { label: Some("laptop"), admin, ..Registered::default() };
+        let rights = Permissions::for_user(&carol, Role::Human);
+        Issue::new(&server.dir().join("auth"), &carol, Kind::Human, rights)
+            .with(&registered)
+            .into_file(&creds)
+            .unwrap();
+        creds
+    };
+    let (admin_creds, plain_creds) = (issue("carol-admin", true), issue("carol", false));
+    let plain = Nats::new(&server.url, Some(&plain_creds), None, None).unwrap();
+    assert_eq!(Admin::proving(&plain), None, "no admin role, no proof");
+
+    let nats = Nats::new(&server.url, Some(&admin_creds), None, None).unwrap();
+    let admin = Admin::proving(&nats).expect("an admin device");
+    let op = ants_proto::TaskOp::Change {
+        task: "sq-a".parse().unwrap(),
+        change: ants_proto::TaskChange::InputSupplied { revision: 3, input: "icon.svg".to_owned() },
+    };
+    let mut request = ants_proto::TaskRequest::new(&ants_proto::Requester::Human(carol.clone()), op);
+    request.admin_proof = Some(admin.prove(&request.admin_signed()).unwrap());
+    let accounts = nats.account.iter().map(String::as_str);
+    let verified = request.verify_admin_proof(accounts, |_| false, chrono::Utc::now()).unwrap().unwrap();
+    assert_eq!(verified.id, carol);
+}

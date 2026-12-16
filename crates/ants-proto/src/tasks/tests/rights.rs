@@ -175,3 +175,42 @@ fn the_board_s_owner_supplies_input_waited_on_anyone_and_another_human_does_not(
     assert!(!allowed(rights.may_change(&by("dev-c"), &parked, &answered("carol"))), "carol owns nothing");
     assert!(!allowed(rights.may_change(&human(), &parked, &answered("alice"))), "a firing stays the attempt's ant's");
 }
+
+#[test]
+fn a_verified_admin_answers_for_anyone_and_an_unverified_human_does_not() {
+    let (board, directory) = (board(), forest());
+    let rights = Rights { board: &board, directory: &directory };
+    let mine = task("sq-m", "alice", 1, 1, Some(ant("dev-c")));
+    let start = TaskChange::AttemptStarted {
+        ant: p("dev-c"),
+        thread: thread(),
+        machine: machine(),
+        trails: Default::default(),
+        channel: None,
+    };
+    let mut active = Task::apply(Some(&mine), &event("sq-m", "dev-c", 2, start)).unwrap();
+    active.attempt.as_mut().unwrap().fence = 9;
+    let wait = WaitSpec { kind: WaitKind::Input, on: Some("bob".to_owned()), deadline: at(40) };
+    let mut set = event("sq-m", "dev-c", 3, TaskChange::WaitSet { wait });
+    set.fence = Some(9);
+    let parked = Task::apply(Some(&active), &set).unwrap();
+    let supply = TaskChange::InputSupplied { revision: 12, input: "icon.svg".to_owned() };
+    let carol = Requester::Human(p("carol"));
+
+    assert!(allowed(rights.may_change_verified(&carol, &parked, &supply, Some(&p("carol")))), "carol is an admin");
+    assert!(!allowed(rights.may_change_verified(&carol, &parked, &supply, Some(&p("dave")))), "dave's proof");
+    assert!(!allowed(rights.may_change_verified(&carol, &parked, &supply, None)), "carol proved nothing");
+    let dev_b = by("dev-b");
+    assert!(!allowed(rights.may_change_verified(&dev_b, &parked, &supply, Some(&p("dev-b")))), "an ant is no admin");
+
+    let answered =
+        |by: &str| TaskChange::WaitFired { outcome: WaitOutcome::Answered, output: None, answered_by: Some(p(by)) };
+    let fired = |admin: Option<&str>| {
+        allowed(rights.may_change_verified(&by("dev-c"), &parked, &answered("carol"), admin.map(p).as_ref()))
+    };
+    assert!(fired(Some("carol")), "the keeper verified carol's answer");
+    assert!(!fired(Some("dave")), "a proof of another admin");
+    assert!(!fired(None), "carol's answer unproven");
+    let human_fires = rights.may_change_verified(&carol, &parked, &answered("carol"), Some(&p("carol")));
+    assert!(!allowed(human_fires), "a firing stays the attempt's ant's");
+}

@@ -150,6 +150,10 @@ fn mention() -> Mention {
     Mention { channel: channel(), post: id(3), author: Some(user("github")) }
 }
 
+fn admin_proof() -> AdminProof {
+    AdminProof { credentials: "eyJ0eXAiOiJKV1QifQ.e30.c2ln".to_owned(), signature: "c2lnbmF0dXJl".to_owned() }
+}
+
 fn quote() -> Quote {
     Quote::new(user("dev-b"), "the build fails on main")
 }
@@ -252,6 +256,7 @@ fn envelope() -> Envelope {
             earlier_findings: vec!["5.1".to_owned(), "5.2".to_owned()],
         }),
         team: Some(user("backend")),
+        admin_proof: Some(Box::new(admin_proof())),
         sent_at: at(0),
     }
 }
@@ -292,6 +297,7 @@ fn plain_envelope() -> Envelope {
         trail_end: None,
         review_outcomes: None,
         team: None,
+        admin_proof: None,
         ..envelope()
     }
 }

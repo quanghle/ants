@@ -189,7 +189,7 @@ async fn the_task_changes_check_tells_whether_the_keeper_answers() {
         crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, wait)
             .await
             .unwrap();
-    let keeping = ants_daemon::tasks::keeper::serve(approver.client.clone(), approver.hub().clone(), None);
+    let keeping = ants_daemon::tasks::keeper::serve(approver.client.clone(), approver.hub().clone(), None, None);
     let signer = tokio::spawn(keeping);
     let checks = check_task_changes(&loaded.ants, &setup, wait).await;
     let unlogged = named(&checks, "ant dev-a task changes")[0];

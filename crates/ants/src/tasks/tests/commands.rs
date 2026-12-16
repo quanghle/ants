@@ -105,7 +105,8 @@ async fn a_human_runs_a_board_and_its_tasks_through_the_keeper_of_the_signer() {
         crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, wait)
             .await
             .unwrap();
-    let signer = tokio::spawn(ants_daemon::tasks::keeper::serve(approver.client.clone(), approver.hub().clone(), None));
+    let signer =
+        tokio::spawn(ants_daemon::tasks::keeper::serve(approver.client.clone(), approver.hub().clone(), None, None));
 
     // A board first: the keeper refuses a task of none, saying how to make it.
     let refused = run_task(&nats, "create 'Port the button' --board sq").await.unwrap_err();
@@ -407,7 +408,7 @@ async fn a_human_pauses_a_board_and_the_lead_accepts_what_an_untrusted_thread_cr
         crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, wait)
             .await
             .unwrap();
-    let signer = tokio::spawn(keeper::serve(approver.client.clone(), approver.hub().clone(), None));
+    let signer = tokio::spawn(keeper::serve(approver.client.clone(), approver.hub().clone(), None, None));
     run_board(&nats, "create sq --title 'Solid squid' --team squid").await.unwrap();
     let button = created(&run_task(&nats, "create 'Port the button' --board sq --assign dev-a").await.unwrap());
     let (a_client, _) = server.connect(&p("dev-a")).await;
@@ -557,7 +558,7 @@ async fn blocked_work_is_named_on_boards_tasks_and_the_colony_s_blockers() {
         crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, wait)
             .await
             .unwrap();
-    let signer = tokio::spawn(keeper::serve(approver.client.clone(), approver.hub().clone(), None));
+    let signer = tokio::spawn(keeper::serve(approver.client.clone(), approver.hub().clone(), None, None));
     run_board(&nats, "create sq --title 'Solid squid' --team squid").await.unwrap();
     run_board(&nats, "create ot --title 'Odd tasks' --team loose").await.unwrap();
 

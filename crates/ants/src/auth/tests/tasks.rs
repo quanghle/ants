@@ -89,7 +89,7 @@ pub(super) async fn signer_keeper(server: &Server) -> tokio::task::JoinHandle<an
         crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, WAIT)
             .await
             .unwrap();
-    tokio::spawn(async move { keeper::serve(approver.client.clone(), approver.hub().clone(), None).await })
+    tokio::spawn(async move { keeper::serve(approver.client.clone(), approver.hub().clone(), None, None).await })
 }
 
 /// [`signer_keeper`], reading the forge events of a source that announced no account after `grace`.
@@ -99,7 +99,7 @@ async fn signer_keeper_graced(server: &Server, grace: Duration) -> tokio::task::
             .await
             .unwrap();
     tokio::spawn(async move {
-        keeper::serve_awaiting_announcements(approver.client.clone(), approver.hub().clone(), None, grace).await
+        keeper::serve_awaiting_announcements(approver.client.clone(), approver.hub().clone(), None, None, grace).await
     })
 }
 

@@ -44,8 +44,8 @@ use ants_daemon::teams;
 use ants_daemon::trail::keeper;
 use ants_proto::{
     ACCOUNT_HOLDER_KEY, ANTS_VERSION, AccountHolder, AntReply, AntRequest, ApprovalDecision, ApprovalRequest,
-    ENROLL_REPEAT, EnrollLeaf, JsDomain, MACHINES_BUCKET, Permissions, STREAM, ThreadId, ToolCall, UserId, Verdict,
-    subject,
+    DEVICES_BUCKET, ENROLL_REPEAT, EnrollLeaf, JsDomain, MACHINES_BUCKET, Permissions, STREAM, ThreadId, ToolCall,
+    UserId, Verdict, subject,
 };
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream::stream::DirectGetErrorKind;
@@ -217,8 +217,16 @@ pub async fn serve(
                 tracing::warn!("answering team changes until the next reconnect: {e:#}");
             }
         }));
-        let tasks =
-            ants_daemon::tasks::keeper::serve(approver.client.clone(), approver.hub().clone(), js_domain.cloned());
+        let admins = ants_daemon::tasks::keeper::AdminVerifier {
+            accounts: vec![approver.account.clone()],
+            devices: DirectKv::new(approver.hub(), js_domain, DEVICES_BUCKET).await?,
+        };
+        let tasks = ants_daemon::tasks::keeper::serve(
+            approver.client.clone(),
+            approver.hub().clone(),
+            js_domain.cloned(),
+            Some(admins),
+        );
         let _tasks = AbortOnDrop(tokio::spawn(async move {
             if let Err(e) = tasks.await {
                 tracing::warn!("answering task changes until the next reconnect: {e:#}");

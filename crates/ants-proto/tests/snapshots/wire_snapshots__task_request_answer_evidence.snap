@@ -1,0 +1,38 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "id": "019a7d2e-0000-7000-8000-000000000001",
+  "by": "dev-a",
+  "op": {
+    "kind": "change",
+    "task": "sq-a",
+    "change": {
+      "op": "wait_fired",
+      "outcome": "answered",
+      "answered_by": "carol"
+    }
+  },
+  "fence": 12,
+  "last": 40,
+  "thread_id": "019a7d2c-0000-7000-8000-000000000001",
+  "requested_at": "2025-01-01T12:01:00Z",
+  "expires_at": "2025-01-01T12:02:00Z",
+  "answer_evidence": {
+    "carrier": {
+      "kind": "envelope",
+      "to": "dev-a"
+    },
+    "message_id": "019a7d2e-0000-7000-8000-000000000003",
+    "thread_id": "019a7d2c-0000-7000-8000-000000000001",
+    "from": "carol",
+    "sent_at": "2025-01-01T12:01:00Z",
+    "text_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "meta_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "proof": {
+      "credentials": "eyJ0eXAiOiJKV1QifQ.e30.c2ln",
+      "signature": "c2lnbmF0dXJl"
+    }
+  }
+}

@@ -81,8 +81,9 @@ the ants of a team), `wait_fired` (due again to the attempt's ant), `running` or
   request to another ant, and children only under a task of its own; it assigns to no team or human. The ant a request
   is assigned to may release it, with a reason, to the requester's lead (for a human's request, back to the pool).
 - **Attempts** are the daemon's: only the attempt's ant starts and changes it (its branch, its waits); a lead may also
-  end it as lost. Only the named person, a lead of the board or the board's owner can supply missing input to an
-  `input` wait.
+  end it as lost. Only the named person, a lead of the board, the board's owner or an admin from a device carrying
+  the admin role can supply missing input to an `input` wait; an admin's proof is refused until the keeper's
+  permissions grant the revocation reads ([admin proofs](auth.md#admin-proofs-on-task-waits)).
 - **The board's owner** answers a `person` or `input` wait at any task of the board, whoever it names
   ([what ends a person wait](#what-ends-a-person-wait), [supplying missing input](#supplying-missing-input)). The
   task's log records who answered for whom, and the person named still answers their own wait.
@@ -288,7 +289,8 @@ checker, the one sense's reminders use, in one loop per ant with no model. Each 
 - `answered`: the person waited on, or the board's owner for them, wrote on the attempt's thread (see
   [what ends a person wait](#what-ends-a-person-wait)). That message is the ant's next prompt, naming its sender, with
   no wake.
-- `supplied`: the named person, a board lead or the board's owner explicitly supplied the missing input. The wake names
+- `supplied`: the named person, a board lead, the board's owner or an admin
+  ([admin proofs](auth.md#admin-proofs-on-task-waits)) explicitly supplied the missing input. The wake names
   the supplier, and the person supplied for when another, and carries the input as data.
 
 The serving daemon records when a task wake is queued, delivered to its inbox, admitted to a harness slot, and first
@@ -485,6 +487,10 @@ notice on the attempt's thread. Open it for context or, for a `person` wait, rep
 - **Named human:** `ants task supply-input sq-1rm 'assets/menu icon.svg'` or `/task supply-input` in chat. Under Work,
   select the task on its board: `r` opens its thread, and `i` prepares **Supply input** with the displayed revision.
 - **The board's owner:** `ants task supply-input` as the named human does, whoever the wait names.
+- **An admin:** `ants task supply-input` from a device carrying the admin role ([auth.md](auth.md#admins)), whoever
+  the wait names. For a wait naming another, the CLI signs the request with the device's credentials; the keeper
+  checks that proof ([auth.md](auth.md#admin-proofs-on-task-waits)) and refuses, naming why, one from a revoked, web or
+  other device without the role.
 - **Board lead or named ant:** call MCP `task` with `{"action": "supply_input", "task": "sq-1rm", "input":
   "assets/menu icon.svg"}` from a trusted thread. No reply from the named person is needed when a lead supplies it.
 

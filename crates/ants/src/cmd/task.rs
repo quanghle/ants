@@ -338,7 +338,8 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: TaskCommand) -> Result<Vec<St
         TaskCommand::History { id, json } => return history(&stores, id, json).await,
         TaskCommand::SupplyInput { id, input, wait_revision } => {
             let asker = tasks::asker(nats, &client, &js).await?;
-            return supply_input(&stores, &asker, &nats.me.id, id, wait_revision, input).await;
+            let admin = crate::admin::orders::Admin::proving(nats);
+            return supply_input(&stores, &asker, &nats.me.id, admin.as_ref(), id, wait_revision, input).await;
         }
         TaskCommand::Create(args) => create_op(nats, &js, &stores, *args).await?,
         TaskCommand::Update(args) => TaskOp::Change { task: args.id.clone(), change: args.change() },
@@ -384,14 +385,23 @@ async fn supply_input(
     stores: &Stores,
     asker: &Asker,
     human: &UserId,
+    admin: Option<&crate::admin::orders::Admin>,
     id: TaskId,
     wait_revision: Option<u64>,
     input: String,
 ) -> Result<Vec<String>> {
     let Some(task) = stores.last(&id).await? else { bail!(tasks::refusal(&TaskRefusal::NoSuchTask { task: id })) };
     let by = Requester::Human(human.clone());
-    let request = TaskRequest::supply_input(&by, &task, wait_revision, input)
+    let mut request = TaskRequest::supply_input(&by, &task, wait_revision, input)
         .map_err(|why| anyhow::anyhow!(tasks::refusal(&why)))?;
+    // An admin device proves its role when the wait names another and the board is not its human's, for the keeper
+    // to take its input.
+    if let Some(admin) = admin
+        && task.input_wait().is_some_and(|wait| wait.on.as_deref() != Some(human.as_str()))
+        && stores.board(&id.board()).await?.is_none_or(|board| board.owner != *human)
+    {
+        request.admin_proof = Some(admin.prove(&request.admin_signed())?);
+    }
     let answer = asker.ask(&request).await?;
     if let Some(TaskOutcome::Refused { refusal: why @ TaskRefusal::NotAllowed { .. } }) = &answer {
         bail!("{why}");

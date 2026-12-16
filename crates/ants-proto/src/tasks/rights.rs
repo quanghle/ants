@@ -55,16 +55,27 @@ impl Rights<'_> {
     }
 
     /// Whether `by` may make `change` of the live attempt at `task`: only its ant, recording no one but the board's
-    /// owner as answering a person wait for another.
-    fn may_change_attempt(&self, by: &Requester, task: &Task, change: &TaskChange) -> Result<(), TaskRefusal> {
+    /// owner, or `admin`, an admin whose proof the caller verified, as answering a person wait for another.
+    fn may_change_attempt(
+        &self,
+        by: &Requester,
+        task: &Task,
+        change: &TaskChange,
+        admin: Option<&UserId>,
+    ) -> Result<(), TaskRefusal> {
         let id = by.id();
         let Some(live) = task.live_attempt().map(|a| &a.ant) else {
             return Err(TaskRefusal::NoLiveAttempt { task: task.id.clone() });
         };
         if let TaskChange::WaitFired { answered_by: Some(answerer), .. } = change
             && *answerer != self.board.owner
+            && admin != Some(answerer)
         {
-            let what = format!("record {answerer} answering for another at {}: only the board's owner does", task.id);
+            let what = format!(
+                "record {answerer} answering for another at {}: only the board's owner or an admin from an \
+                 admin-role device does",
+                task.id
+            );
             return Err(not_allowed(id, &what));
         }
         if by.ant() == Some(live) {
@@ -150,6 +161,19 @@ impl Rights<'_> {
     /// Only one who manages the board takes a task out of triage (accepting or assigning it) or out of a stall
     /// (reopening or assigning it); of a task in triage, others only note. A webhook changes no task.
     pub fn may_change(&self, by: &Requester, task: &Task, change: &TaskChange) -> Result<(), TaskRefusal> {
+        self.may_change_verified(by, task, change, None)
+    }
+
+    /// [`Rights::may_change`], with `admin` the human whose admin proof the caller verified ([`crate::AdminProof`]):
+    /// supplying input as `by`, or answering the person wait `change` fires for another. Such an admin answers a person
+    /// or input wait at any task of the board, as its owner does; no one else is taken for an admin.
+    pub fn may_change_verified(
+        &self,
+        by: &Requester,
+        task: &Task,
+        change: &TaskChange,
+        admin: Option<&UserId>,
+    ) -> Result<(), TaskRefusal> {
         let id = by.id();
         let live_ant = task.live_attempt().map(|a| &a.ant);
         if matches!(by, Requester::Webhook(_)) {
@@ -167,20 +191,22 @@ impl Rights<'_> {
             | TaskChange::AttemptTrailRun { .. }
             | TaskChange::AttemptNoTrail { .. }
             | TaskChange::WaitSet { .. }
-            | TaskChange::WaitFired { .. } => return self.may_change_attempt(by, task, change),
+            | TaskChange::WaitFired { .. } => return self.may_change_attempt(by, task, change, admin),
             TaskChange::AttemptLost if by.ant().is_some() && by.ant() == live_ant => return Ok(()),
             TaskChange::InputSupplied { .. } => {
                 let wait = task.input_wait().ok_or_else(|| task.wrong_state("no delegable input wait is armed"))?;
                 if wait.on.as_deref() == Some(id.as_str())
                     || by.ant().is_some_and(|ant| self.directory.manages(ant, &self.board.team))
                     || self.answers_for_anyone(by)
+                    || (by.is_human() && admin == Some(id))
                 {
                     return Ok(());
                 }
                 return Err(not_allowed(
                     id,
                     &format!(
-                        "supply input to {}: only the named person, a lead of its board or its owner may",
+                        "supply input to {}: only the named person, a lead of its board, its owner or an admin from an \
+                         admin-role device may",
                         task.id
                     ),
                 ));

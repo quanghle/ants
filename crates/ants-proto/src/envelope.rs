@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    Answer, ApprovalDecision, ApprovalRequest, Attachment, DEFAULT_TURN_BUDGET, Error, Escalation, Humans, Navigate,
-    NavigatorWake, Questions, Role, RouteChange, RunId, Sealed, ThreadId, TrailEnd, TrailSpent, TrailStart, TrailStep,
-    UserId, subject,
+    AdminProof, Answer, ApprovalDecision, ApprovalRequest, Attachment, DEFAULT_TURN_BUDGET, Error, Escalation, Humans,
+    Navigate, NavigatorWake, Questions, Role, RouteChange, RunId, Sealed, ThreadId, TrailEnd, TrailSpent, TrailStart,
+    TrailStep, UserId, subject,
 };
 #[cfg(doc)]
 use crate::{
@@ -235,6 +235,11 @@ pub struct Envelope {
     /// the sender's only. Never copied by [`Envelope::reply`] or [`Envelope::follow_up`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team: Option<UserId>,
+    /// Proof that `from` sent the message from a device carrying the admin role ([`AdminProof`]), signed over
+    /// [`Envelope::admin_signed`]: on a human admin's answer to a person wait on someone else, and nowhere else. Never
+    /// copied by [`Envelope::reply`] or [`Envelope::follow_up`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_proof: Option<Box<AdminProof>>,
     pub sent_at: DateTime<Utc>,
 }
 
@@ -330,6 +335,7 @@ impl Envelope {
             trail_end: None,
             review_outcomes: None,
             team: None,
+            admin_proof: None,
             sent_at: Utc::now(),
         }
     }
@@ -564,6 +570,7 @@ impl Envelope {
             trail_end: None,
             review_outcomes: None,
             team: None,
+            admin_proof: None,
             sent_at: Utc::now(),
         })
     }

@@ -161,7 +161,7 @@ fn thread() -> ants_proto::ThreadId {
 async fn the_keeper_checks_each_change_and_answers_through_the_signer() {
     let Some(server) = NatsServer::start() else { return };
     let (client, js) = bus_with_board(&server).await;
-    let serving = tokio::spawn(serve(client, js.clone(), None));
+    let serving = tokio::spawn(serve(client, js.clone(), None, None));
     let stores = Stores::open(&js, None).await.unwrap();
     let (a, _) = bus::connect(&server.url, None, None, &p("dev-b"), "test").await.unwrap();
     let (h, _) = bus::connect(&server.url, None, None, &ants_test_support::human(), "test").await.unwrap();
@@ -538,6 +538,7 @@ async fn a_keeper_started_on_a_log_answers_repeats_from_it_and_decides_on_every_
     let Ok(TaskOutcome::Applied { .. }) = first.answer(&lower).await else { panic!() };
 }
 
+mod admins;
 mod blocker_ledger;
 mod forge_waits;
 pub(crate) mod guards;

@@ -241,13 +241,50 @@ fn task_requests_and_answers() {
         thread_id: Some(thread()),
         requested_at: at(1),
         expires_at: at(2),
+        admin_proof: Some(admin_proof()),
+        answer_evidence: None,
     };
     snap("task_request", &request);
+    let answered =
+        TaskChange::WaitFired { outcome: WaitOutcome::Answered, output: None, answered_by: Some(user("carol")) };
+    let evidence = PersonAnswerEvidence {
+        carrier: AnswerCarrier::Envelope { to: user("dev-a") },
+        message_id: id(3),
+        thread_id: thread(),
+        from: user("carol"),
+        sent_at: at(1),
+        text_sha256: "a".repeat(64),
+        meta_sha256: "b".repeat(64),
+        proof: admin_proof(),
+    };
+    let posted =
+        PersonAnswerEvidence { carrier: AnswerCarrier::ChannelPost { channel: channel() }, ..evidence.clone() };
+    snap("answer_carrier_post", &posted.carrier);
+    snap(
+        "task_request_answer_evidence",
+        &TaskRequest {
+            by: user("dev-a"),
+            human: false,
+            op: TaskOp::Change { task: tid("sq-a"), change: answered },
+            admin_proof: None,
+            answer_evidence: Some(Box::new(evidence)),
+            ..request.clone()
+        },
+    );
     let untrusted = TaskDraft { untrusted: true, assignee: None, ..draft() };
     let create = TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft: untrusted };
     snap(
         "task_request_webhook",
-        &TaskRequest { human: false, webhook: true, by: user("ci"), op: create, fence: None, last: None, ..request },
+        &TaskRequest {
+            human: false,
+            webhook: true,
+            by: user("ci"),
+            op: create,
+            fence: None,
+            last: None,
+            admin_proof: None,
+            ..request
+        },
     );
     let create = TaskOp::Create { board: "sq".parse().unwrap(), parent: Some(tid("sq-1rm")), draft: draft() };
     snap("task_op_create", &create);

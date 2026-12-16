@@ -114,6 +114,8 @@ pub fn as_envelope(post: &ChannelPost, ant: &UserId) -> Envelope {
         trail_end: None,
         review_outcomes: None,
         team: None,
+        // A post's proof signs the post: the daemon checks it on the post, not on this message.
+        admin_proof: None,
         sent_at: post.sent_at,
     }
 }

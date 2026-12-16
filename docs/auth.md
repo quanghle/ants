@@ -494,7 +494,29 @@ Use the durable pull consumer `dir-<service_id>` on `ANTS_ACCOUNTS` for colony, 
 
 - **Granting:** issue a new device with `--admin`; the human's other devices stay as they are.
 - **Listing:** `ants auth admin list [--json]` prints the keys carrying the role, neither revoked nor expired: human, device, label, key, issue time and expiry.
+- **Supplying input:** an admin's device supplies the input an `input` wait on any task of a board asks for, whoever
+  it names ([admin proofs](#admin-proofs-on-task-waits)).
 - **Dropping:** `ants auth admin drop NAME` revokes every such key of the human, earlier keys of renewed credentials among them, and pushes the account (`--no-push` records the revocation only); the human's other devices keep working. `ants auth revoke NAME` withdraws the role with every other key of the name.
+
+### Admin proofs on task waits
+
+An admin answering a wait on another person proves the role on what the admin's device sends (`AdminProof`
+`{credentials, signature}`): `credentials` is the device's user JWT, `signature` the NKey signature by its key over the
+carrier's signed bytes, each field on a line of its own, opened by a context of the carrier's own:
+
+- **A task request** (`TaskRequest.admin_proof`, for `ants task supply-input`): `ants-task-admin-v1`, the id, the
+  requester, `human`, the op as canonical JSON, the fence, the last record, the thread (each empty when absent),
+  `requested_at` and `expires_at` (RFC 3339, nanoseconds, `Z`).
+
+The keeper (`ants signer`) takes the requester for an admin only when the credentials verify with the bus's account,
+name the requester, carry `ants-admin` and not `ants-web`, are unexpired at the keeper's time, and their key has no
+revocation record in `ants_devices`, and the request was sent no further ahead of that time than 5 minutes. The board's
+owner and the person named need no proof. A refusal names why the proof failed. A keeper without the bus's account
+(the daemon keeping the log of a server without authentication) takes no one for an admin. Neither the proof nor
+anything of it is stored in the task log. The keeper reads the revocation records with direct gets of
+`$KV.ants_devices.revoked.*`, and a proof whose record it cannot read fails, naming why: the keeper's credentials of
+permissions version 4 do not grant those reads, so until the permissions that do ship, an admin's proof is refused
+while the board's owner and the person named, who need none, are answered as before.
 
 ### Admin orders
 
