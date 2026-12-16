@@ -605,8 +605,7 @@ We define three strictly separated request/reply channels served by the keeper:
 - `Permissions::for_task_keeper()` adds `subscribe` on `ants.taskread.*`, `ants.taskread.*.person`,
   `ants.taskread.*.web`, `publish` on `_INBOX.*.taskread` (3 tokens, ant only), `_INBOX.*.taskread.web` (4 tokens,
   web only — never `_INBOX.*.taskread.*` or `>` so ant and web reply namespaces never overlap), `_PERSON.*.taskread`
-  (3 tokens, human CLI only), and read-only `$JS.API.DIRECT.GET.KV_ants_colony_settings` (to verify the durable v5 web
-  cutover stamp).
+  (3 tokens, human CLI only).
 - In the test `web_credentials_hold_only_rights_of_a_human_s` (`crates/ants-proto/src/permissions/web.rs:126`), explicitly
   except `subject::taskread_web(human)` alongside `hub_version` because `Permissions::for_user(human, Role::Human)`
   grants `ants.taskread.<human>.person` rather than `.web` specifically to enforce credential-class isolation.
@@ -634,8 +633,8 @@ We define three strictly separated request/reply channels served by the keeper:
   `_PERSON.<human>.taskread`; web devices can neither publish to `.person` nor subscribe to `_PERSON.>`.
 
 **Grant-Derived Web Capability (`Capabilities::taskread`) and Renewal Without Version Gates (G2):**
-- In `crates/ants-client/src/device.rs`, **`Capabilities::taskread: bool`** replaces raw `Capabilities::tasks_read`
-  (which tested `$JS.API.DIRECT.GET.KV_ants_tasks`, retired from `Permissions::for_web` in `PERMISSIONS_VERSION = 5`).
+- In `crates/ants-client/src/device.rs`, **`Capabilities::taskread: bool`** joins `Capabilities::tasks_read`, which
+  stays: v5 `Permissions::for_web` keeps its raw task reads (§5.3, `ants-7mc`).
 - `Capabilities::of(human, rights, domain, version)` (main's signature, plus a `web: bool` from `Session.web`) derives `taskread` **purely from JWT allow lists** (never from
   `permissions_version`, per `docs/spec/clients.md:126-128`):
   - For web credentials (`web == true`):
@@ -646,66 +645,36 @@ We define three strictly separated request/reply channels served by the keeper:
 - `Session` (`crates/ants-client/src/client.rs:37`) adds `pub web: bool` (`true` from `Credentials::session()`, `false`
   from CLI / `unauthenticated` unless explicitly configured), so `Client` deterministically selects
   `TaskReadRoute::Web` vs `TaskReadRoute::Person`.
-- **v4 credentials and zero raw fallback:** A v4 web JWT lists `$JS.API.DIRECT.GET.KV_ants_tasks` and omits
-  `ants.taskread.<human>.web`, so `capabilities.taskread` evaluates to **`false`** automatically with no version gate
-  and no raw-bucket fallback. When `capabilities.taskread == false`, the page hides milestone views and task-backed
-  PR-thread lookups and offers credential renewal (`docs/spec/clients.md:127-128`). Branch-only and no-link PR lookups
-  (`PullLink { task: None, .. }`) still resolve locally without `taskread`. Calling a `taskread`-backed `Client` method
-  when `!capabilities.taskread` fails immediately locally with `ErrorKind::CapabilityMissing { capability: "taskread" }`
-  without publishing on NATS.
+- **Older credentials:** a web JWT without `ants.taskread.<human>.web` evaluates `capabilities.taskread` to **`false`**
+  with no version gate. The page then hides the milestone views and offers credential renewal
+  (`docs/spec/clients.md:127-128`); its boards, tasks and PR threads read as before. Calling a `taskread`-backed
+  `Client` method when `!capabilities.taskread` fails immediately locally with `ErrorKind::CapabilityMissing {
+  capability: "taskread" }` without publishing on NATS.
 
-### 5.2 Board Visibility Policy (v1 Scoped to Enforceable Web Restriction) and `RedactingProjector`
+### 5.2 Board Visibility: None in v1 (`ants-7mc`)
 
-Add an optional visibility field to `Board` (`crates/ants-proto/src/tasks.rs:1070`), scoped strictly in v1 to what raw
-NATS ACLs cryptographically enforce:
+v1 ships **no `BoardVisibility`** (§5.4; quang, 2026-12-16, ants-7mc): every member of a colony reads every
+board (`docs/spec/tasks.md:170`), and every reader, a web device included, reads every board's milestone projections
+through the keeper unredacted. `ReadScope` survives only as what the keeper derives from the authenticated subject to
+route the reply (`Ant | Person | Web`, §5.1); it filters nothing.
 
-```rust
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BoardVisibility {
-    /// Default (`docs/spec/tasks.md:156`): readable by every colony member and web device.
-    #[default]
-    Colony,
-    /// Readable by colony ants and CLI humans; restricted from web devices (projected counts &
-    /// redacted stubs only over `ants.taskread.<human>.web`, and zero raw bucket reads in NATS).
-    /// Per-team / per-human exclusions are explicitly deferred until scoped non-web credentials
-    /// drop stream-wide `$JS.API.DIRECT.GET.KV_ants_tasks`.
-    WebRestricted,
-}
-```
+The spec's rule for a viewer whose credentials cannot read a board (`docs/spec/tasks.md:170-173`) stands for when
+visibility comes; that design starts from §5.4's Option B, since a board hidden only in its task records is not hidden.
+Until then the following are **out of v1**, and every later section, fixture and task flag that names them describes
+that future work, not v1: `BoardVisibility` and `Board::visibility`; the `RedactingProjector`; `BlockerRef::Restricted`,
+`MissingBlocker(Restricted)`, `CycleNode::RestrictedBoard`, `EvidenceTarget::Restricted`,
+`RemovalPreviewItem::Redacted`, `PreviewInvalidationReason::RestrictedBoardChanged`, `Unlinked::Restricted`,
+`TaskReadDenial::{Restricted, CutoverIncomplete}`; `TaskReadOp::PullThreads`, `PullThreadsSnapshot`,
+`Client::pull_threads_batch`, the move of `pulls` into `ants-proto` and `resolve_pull_threads_scoped` (§5.3); the
+`redacted_counts` and `redacted_*` fields of `MilestoneBoardSnapshot`; `viewer.restricted_boards`; and `boards_seq`,
+which served only to reproject a board whose visibility flipped (`log_seq` and `as_of` remain). The canonical fixtures
+in `crates/ants-proto/tests/fixtures/milestones/` are built with every board readable: where §8's fixtures show board
+`hub` restricted, v1's fixture shows it as a readable board.
 
-On every `TaskReadRequest` and `TaskRefusal::Cycle`, the keeper derives `ReadScope` strictly from the authenticated NATS
-subject (`ant` vs `person` vs `web`) + `BOARDS_BUCKET` — never trusting any client-supplied scope. Every colony ant and
-CLI human reads all boards (`docs/spec/tasks.md:156`); a web credential (`subject` ending in `.web`) cannot read any
-`BoardVisibility::WebRestricted` board either via raw NATS buckets or via `taskread`.
-
-**Redaction enforced BEFORE JSON serialization across EVERY response type:**
-
-| Surface / Field | Readable board | Unreadable board (`!scope.can_read(board)`) |
-|---|---|---|
-| Per-board & aggregate counts | Exact counts | Exact counts (readiness adds up across all boards) |
-| Task rows in `MilestoneSnapshot` | Full `MilestoneTaskView` | **Omitted**; only `redacted_counts: BTreeMap<TaskState, u32>` |
-| Cross-board blockers (`MilestoneTaskView.waiting_on_prereqs`) | `BlockerRef::Visible { task, board, state, title }` | `BlockerRef::Restricted { board, state }` — zero ID, title, body, assignee, or link |
-| `TaskWhySnapshot.ready_reasons` (`ProjectedNotReady`) | `BlockedBy(BlockerRef::Visible)`, `MissingBlocker(Visible { task })`, `OpenChild(BlockerRef::Visible)` | `BlockedBy(BlockerRef::Restricted { board, state })`, `MissingBlocker(Restricted { board })`, `OpenChild(BlockerRef::Restricted { board, state })` — **never raw `NotReady` with `TaskId`** |
-| Dependency cycle refusal (`TaskRefusal::Cycle`) | `CycleNode::Task { task }` | `CycleNode::RestrictedBoard { board }` (`docs/spec/tasks.md:154-155`) |
-| Board target (`BoardParticipation.target` / `EvidenceTarget`) and candidate | Full `EvidenceTarget::{Branch, Candidate, Unset}` and `candidate` record | `EvidenceTarget::Restricted` and `candidate: null` — zero `repo`, `branch`, `tip_sha`, `tip_as_of`, `version`, or `commit`; readiness and `not_ready_reasons` codes stay exact |
-| Removal preview items & evidence | Full task ID, board target, 3-part evidence (`landed`, `contained`, `verified_in_candidate`), `observable_arm`, disarm requirement | `RemovalPreviewItem::Redacted { board, work_state: Unknown, evidence: EvidenceSlot::Unknown { reason: None } }` — zero task ID, PR URL, repo, branch, SHA, target, actor, timestamp, or unknown reason (`docs/spec/tasks.md:242-243`) |
-| Preview invalidation refusal (`TaskRefusal::RemovalPreviewInvalidated`) | Exact `PreviewInvalidationReason` variants for readable boards/tasks/PRs | `PreviewInvalidationReason::RestrictedBoardChanged { board }` — zero task ID, PR URL, target, or evidence detail |
-| Persisted removal history, exposures, disarms, & late-merge warnings (`MilestoneSnapshot`) | Full `RemovalRecord` (evidence at apply), `RemovalExposure`, `WatchedPr`, `OutstandingDisarm` (`ObservedDisarmed` vs `AcceptedRisk` apart), `LateMergeWarning` | `removal_records: []`, `removal_exposures: []`, the board's warnings left out of `post_completion_warnings`; only redacted counts (`redacted_removals`, `redacted_watched_prs`, `redacted_pending_disarms`, `redacted_late_merge_warnings`) exposed |
-| `TaskReadOp::PullThreads` | Positional `PullThreads` via `ants_proto::resolve_pull_threads` (`Tie::Task`, ordered `threads`, `assignee`, `channel`, or `Unlinked::{NoSuchTask, NotTaskThread, TaskHasNoThread}`) | Positional `PullThreads { threads: [], unlinked: Some(Unlinked::Restricted) }` for **any** `task` ID on an unreadable board (checked before task lookup so existence is never leaked, and **never** falling back to `link.thread`) |
-| `TaskWhy` for a task on an unreadable board | `TaskReadOutcome::TaskWhy(TaskWhySnapshot)` | `TaskReadOutcome::Denied(TaskReadDenial::Restricted { board })` (checked before task lookup; never confirms task existence) |
-
-**Definitive Denial vs Transient Failure & Board-Visibility Reprojection (`boards_seq`, G2):**
-- Because `Board::visibility` is stored in `BOARDS_BUCKET` (outside `TASKS_BUCKET`), flipping a board from `Colony` to
-  `WebRestricted` leaves `TASKS_BUCKET` `log_seq` unchanged!
-- Every projected read response therefore carries **both** `log_seq: u64` (`TASKS_BUCKET` `view.upto`) **and**
-  `boards_seq: u64` (latest `BOARDS_BUCKET` stream sequence observed by the keeper when deriving `ReadScope`), plus
-  `as_of: DateTime<Utc>`.
-- **Exhaustive typed `wasm32` read-only outcomes (`Result<ReadOutcome<T>, Error>`):**
-  - `Err(Error)` = **transient failure or local preflight error** (`ErrorKind::Transport(TimedOut | Closed | NoResponders)`, `Malformed`, `CapabilityMissing`). On transient transport errors, Web MAY preserve previously displayed rows/messages with a stale/retry indicator. `ErrorKind::Transport(NotPermitted)` is not transient: a credential that lacks the right will not gain it on retry, so Web treats it like `CapabilityMissing` (clears the dependent views and offers renewal).
-  - `Ok(ReadOutcome::Denied(denial))` = **definitive keeper denial** (`TaskReadDenial::{Restricted { board }, NotFound { what }, CutoverIncomplete { message }, Invalid { why }}`). Web **MUST immediately clear** previously cached task rows or thread messages for the denied resource, even when `log_seq` is unchanged.
-  - `Ok(ReadOutcome::Ok(PullThreads { threads: [], unlinked: Some(Unlinked::Restricted) }))` = **definitive board restriction** on a PR link. Web **MUST immediately clear** previously cached thread messages for that PR, even at unchanged `log_seq`.
-  - `Ok(ReadOutcome::Ok(snapshot))` on refresh or reconnect = **authoritative reprojection**. Even at unchanged `log_seq`, Web MUST replace cached rows from the fresh snapshot (including when `boards_seq` advances or on reconnect), dropping any newly-restricted board's rows immediately. Under identical rights at the same `(log_seq, boards_seq)`, reprojected reads before and after a keeper restart are identical.
+The typed read outcomes of §5.1 keep their split: `Err(Error)` is a transient failure or a local preflight error
+(`ErrorKind::Transport(NotPermitted)` is not transient: Web clears the dependent views and offers renewal), and
+`Ok(ReadOutcome::Denied(TaskReadDenial::{NotFound { what }, Invalid { why }}))` is the keeper's definitive answer, on
+which Web clears what it cached of that resource. A fresh `Ok` snapshot on refresh or reconnect replaces cached rows.
 
 ### 5.3 Non-Circular Cutover, Single `PERMISSIONS_VERSION` Owner, and Raw-Read Alignment
 
@@ -722,72 +691,82 @@ dependency graph is strictly acyclic:
 
 1. **`ants-nu3.4` (`ganondorf-wire`):** Single PR adds milestone permissions to unreleased `PERMISSIONS_VERSION = 5` (bumping to `6` only if a tag carrying `5` ships first):
    - Adds `ants.taskread.*` / reply subjects to `for_user`, `for_assistant`, `for_web`, and `for_task_keeper`.
-   - **Removes `$JS.API.DIRECT.GET.KV_ants_tasks` from `Permissions::for_web`** immediately in `PERMISSIONS_VERSION = 5`.
-   - Moves shared `PullLink`, `Tie`, `LinkedThread`, `Unlinked` (adding `Unlinked::Restricted`), `PullThreads`, and
-     `pulls::resolve` into `ants-proto::pulls` (zero crate cycle) and defines
-     `TaskReadOp::PullThreads { links: Vec<PullLink> } -> PullThreadsSnapshot` so `ants-web` preserves
-     `Client::pull_threads(&PullLink)` semantics strictly through the keeper without raw `TASKS_BUCKET` access.
-2. **`ants-nu3.6` (`ganondorf-auth`):** Proves BOTH `RedactingProjector` (allowed/denied fixtures, `ProjectedNotReady`,
-   `CycleNode::RestrictedBoard`, `EvidenceTarget::Restricted`, `EvidenceSlot::Unknown { reason: None }`,
-   `PreviewInvalidationReason::RestrictedBoardChanged`, `PullThreads` filtering, `_PERSON` vs `_INBOX`
-   reply isolation) AND the `PERMISSIONS_VERSION = 5` NATS ACL tests (proving a v5 web credential cannot direct-get raw
-   `TASKS_BUCKET`, `_m.*`, `BOARDS_BUCKET`, `TASK_QUEUE_BUCKET`, or `FORGE_STATE_BUCKET`; see `§12` item 1 on joining
-   unreleased v5 under quang's 2026-12-15 batching rule, bumping to 6 only if a tag carrying 5 ships before `.4` lands).
+   - **Keeps every raw read `ants-iun` gave `Permissions::for_web`** (direct gets of `BOARDS_BUCKET`, `TASKS_BUCKET`,
+     `TASK_QUEUE_BUCKET` and `TRAIL_RUNS_BUCKET`, `STREAM.INFO` of the tasks bucket, and their `ants.kv.<bucket>.>`
+     republish; `docs/spec/clients.md:130-132`). They were to be retired only to keep a restricted board off the bus,
+     and v1 restricts none (§5.2, `ants-7mc`); the web's board, task and queue views keep reading them. The web
+     reaches the keeper only for what the keeper computes: milestones, removal previews and `why`.
+   - **No `TaskReadOp::PullThreads` in v1.** With the raw task reads kept, `ants-client`'s `Client::pull_threads`
+     keeps resolving PR threads locally, unchanged; `PullLink`, `Tie`, `LinkedThread`, `Unlinked`, `PullThreads` and
+     `pulls::resolve` stay in `ants-client`. §7's `PullThreads` op, `Client::pull_threads_batch` and Fixture 4
+     describe the keeper-side resolution a future visibility design would need.
+2. **`ants-nu3.6` (`ganondorf-auth`):** Proves `_PERSON` vs `_INBOX` reply isolation and the `PERMISSIONS_VERSION = 5`
+   NATS ACL tests: a web credential publishes only `ants.taskread.<human>.web` and hears only
+   `_INBOX.<human>.taskread.web` of the taskread subjects, writes no task bucket, and reads no `FORGE_STATE_BUCKET`
+   (see `§12` item 1 on joining unreleased v5, bumping to 6 only if a tag carrying 5 ships before `.4` lands).
 3. **`ants-nu3.8` (`ganondorf-tasks`):** Implements keeper `answer_read()` serving `ListMilestones`, `ShowMilestone`,
-   `RemovalPreview`, `TaskWhy`, and `PullThreads` over `ants.taskread.*`.
-4. **`ants-nu3.10` (`ganondorf-wire`):** Implements wasm32-clean `Client::pull_threads` and `Client::milestone*` in
+   `RemovalPreview` and `TaskWhy` over `ants.taskread.*`.
+4. **`ants-nu3.10` (`ganondorf-wire`):** Implements wasm32-clean `Client::milestone*` in
    `ants-client`, verified with real keeper round trips.
-5. **Release boundary & `web-3g7`:** Before deploying the `ants` release carrying `PERMISSIONS_VERSION = 5` to hubs,
-   `ants-web` (`web-3g7`, or a small pre-cutover PR in `ants-web`) updates to that `ants-client` tag and switches
-   PR-thread resolution to `Client::pull_threads`.
+5. **Release boundary & `web-3g7`:** nothing the web reads today is taken away in v5, so no pre-cutover PR in
+   `ants-web` is needed; `web-3g7` adds the milestone views on the `ants-client` tag carrying `.10`.
 
-**Verifiable, authority-backed, restart-durable cutover preventing `WebRestricted` while pre-v5 Web JWTs remain valid:**
-`DEVICES_BUCKET` is ONLY the human encryption-key directory (`ants-proto/src/lib.rs:398-407`,
-`ants/src/people/devices.rs:50-54`): web credentials never bind an xkey (`docs/auth.md:338`), CLI-issued `--web`
-credentials have no expiry (`expires_at: None`, `docs/auth.md:339`), prior renewed keys remain valid until expiry or
-revocation (`credentials/issued.rs:85-88`), and recording a revocation in `revoked.json`/`ants_devices` does NOT prove
-the cluster applied it (`docs/auth.md:170-193`). Therefore an empty `DEVICES_BUCKET` scan certifies nothing! We enforce
-an authority-backed, restart-durable gate:
+**No web read cutover in v1 (`ants-7mc`).** The cutover certificate (`ColonySettings::web_read_cutover`), `ants auth
+retire-web-perms` and the keeper's fail-closed gate existed only so no pre-v5 web key could read a `WebRestricted` board
+raw; with nothing restricted in v1 (§5.2) there is nothing to keep a pre-v5 web key from, and none of them is built.
+Pre-v5 web keys lack `ants.taskread.<human>.web`, so their page hides the milestone views and offers renewal (§5.1). The
+keeper reads no `COLONY_SETTINGS_BUCKET` for milestones.
 
-1. **Durable cutover certificate in `COLONY_SETTINGS_BUCKET`:** Add `#[serde(default, skip_serializing_if = "Option::is_none")]
-   pub web_read_cutover: Option<WebReadCutover>` (`{ min_permissions_version: u32, certified_at: DateTime<Utc>,
-   certified_by: UserId, authority_account_key: String, enforcement: CutoverEnforcement, retired_keys_count: u32 }`) to
-   `ColonySettings` (human-written CAS, persists across restarts).
-2. **Authority-backed certification (`ants auth retire-web-perms --before 5`):** Runs **only on the issuing authority**
-   with complete access to `issued.jsonl` (`crates/ants/src/credentials/issued.rs:61-116`), `revoked.json`, and the
-   auth directory's hub/host push configuration:
-   - Scans **every** record in `issued.jsonl` where `record.web == true && record.perms.0 < 5` — explicitly including
-     **all prior `renewed_from` keys** AND **non-expiring (`expires_at == None`) CLI-issued web keys**.
-   - Treats a pre-v5 web key as retired **only** when EITHER:
-     (a) `expires_at == Some(exp)` and `exp <= server_now` (strictly expired by NATS server clock), OR
-     (b) the key is present in `revoked.json` **AND** cluster enforcement of that revocation snapshot is **affirmatively
-         confirmed**: on a self-hosted colony, `ants auth push` succeeded against the hub's system account; on a shared
-         cluster, `POST <revocation_url>` returned HTTP `200` with `{"applied": true, ...}` (`docs/auth.md:193`). A
-         missing `revocation_url` or failed/503 push is **never** accepted as confirmed enforcement!
-   - With `--revoke`, revokes any still-active pre-v5 web keys (including `expires_at == None` keys) and requires
-     confirmed cluster push before stamping; without confirmation (or if any unretired key remains), exits non-zero
-     listing every unretired key and writes **no** certificate.
-   - Only when **zero** unretired pre-v5 web keys remain does it write `ColonySettings::web_read_cutover`
-     (`min_permissions_version: 5`) to `COLONY_SETTINGS_BUCKET` (and `ants signer` at v5 never issues web JWTs below
-     v5).
-3. **Hard write & read verification (including on restart — NO incomplete `DEVICES_BUCKET` scan!):**
-   - `ants board create/set --visibility web-restricted` verifies ONLY the durable `ColonySettings::web_read_cutover`
-     certificate (`min_permissions_version >= 5`) and **HARD-REFUSES** when absent or `< 5` (never repeating an
-     incomplete `DEVICES_BUCKET` scan!).
-   - Inside the keeper (on startup, after restart, and on every `TaskReadRequest` / `TaskRequest`), if a board carries
-     `BoardVisibility::WebRestricted` while `ColonySettings::web_read_cutover` is absent or `< 5`, the keeper **fails
-     closed** for web reads (refusing `TaskReadOp` for web with `NotYetEnabled` and logging an operator error).
-4. **Required `.6` test matrix (raw storage + projected views + restart):**
-   - Raw NATS ACL denial for v5 web credentials on `TASKS_BUCKET` (`_m.*` and task keys), `BOARDS_BUCKET`,
-     `TASK_QUEUE_BUCKET`, and `FORGE_STATE_BUCKET`.
-   - Certification refusal across restart for: (a) an unexpired v4 web key present in `issued.jsonl` and unlisted in
-     `DEVICES_BUCKET`, (b) a non-expiring (`expires_at: None`) CLI-issued v4 web key, (c) a prior renewed v4 web key
-     (`renewed_from`), and (d) a revoked v4 web key whose cluster push failed or had no `revocation_url`.
-   - Certification success only after expiry or confirmed cluster enforcement (`200 {"applied": true}` / self-hosted
-     push), persisting `web_read_cutover` across restart and unlocking `BoardVisibility::WebRestricted` +
-     `RedactingProjector` across all four read types and `Cycle` refusals.
-   - Per-team / per-human exclusions remain explicitly deferred out of v1 (`Permissions::for_user` grants stream-wide
-     `$JS.API.DIRECT.GET.KV_ants_{tasks,boards,task_queue}`, `docs/spec/tasks.md:156`).
+### 5.4 What Web Credentials Still Read of a Restricted Board's Work (`ants-7mc`)
+
+**Finding (rauru-wire for `ants-j9t`, verified at `af21572d`).** §5.2 and §5.3 retire the raw task reads from
+`Permissions::for_web`, but a v5 web credential keeps rights that carry the *work* of a `WebRestricted` board, not
+only its records. Retiring `DIRECT.GET.KV_ants_tasks` hides the task's body from the board view while the start prompt
+that quotes it stays readable. None of these rights can be narrowed by board in NATS ACLs: no subject they read names
+a board.
+
+| Right in `for_web` (`crates/ants-proto/src/permissions/web.rs`) | Carries restricted text? | Why ACLs cannot scope it by board |
+|---|---|---|
+| `$JS.API.DIRECT.GET.ANTS`, batched (`:71`) | Yes: the attempt's start prompt and every reply, `ask_ant` sub-threads, thread notes, approval requests, the tool timeline (`ants.timeline.<thread>.<ant>`), dead letters, `#ants-tasks` channel posts | The filter (`next_by_subj`) rides in the request body (`ants-client/src/requests.rs:105-133`); a subject form returns only the last message of one subject. Message subjects name sender and recipient (`subject::inbox`), never a board. Only human-to-human text is sealed (`envelope.rs:163-167`). |
+| `ants.status.*.*` (`:101`) | Yes, live: `StatusUpdate::{Message, Thought, Tool, Plan, Step}` text, tool titles and paths (`status.rs:186-300`) | `ants.status.<ant>.<thread>` names a thread; which board a thread works for, through spin-offs, is known to no ACL. |
+| `ants.memories.*` / `ants.memoried.*` (`:89`, `:103`) | Yes: memories quote the work they were learned on | The reply goes to every subscriber of `ants.memoried.<ant>`, not to the asker, and the asker `by` is a payload field the daemon checks only for being a human (`ants-daemon/src/daemon/memories.rs:76-81`): harmless while every human may read every ant's memories, a hole once any may not. |
+| `DIRECT.GET.KV_ants_trail_runs` and `ants.kv.ants_trail_runs.>` (`:84`, `:106`; kept by §5.3) | Yes: a run linked to a restricted attempt holds its args, step labels, logs and result | Run keys name the run, not the board. |
+| `ants.forge.>` (`FORGE_EVENTS`, `:104`) | Partly: pull request titles and branches, which often name the task | Forge events are the repository's, published before any board is known. |
+| Own inboxes, `HUMANS`, `COLONY`, `TEAMS`, `IDENTITIES`, own `THREADS` keys, `OWNERS` put, `MACHINES._account` | No task text | — |
+
+**What enforcing it would take (Option B).** One rule, applied on every surface: a thread belongs to the board of the
+attempt it descends from. That needs (1) lineage on the wire, `Envelope::root: Option<ThreadId>` set by the daemon on
+every spin-off (`ask_ant`, `handoff`, trail steps and child runs, channel posts of a task thread); (2) a keeper index
+root thread → attempt → board; (3) `TaskReadOp::ThreadMessages { thread, after, batch }` over
+`ants.taskread.<human>.web` replacing `DIRECT.GET.ANTS` in `for_web`, with the human's own threads through
+`_INBOX.<human>.stored.>`; (4) status of restricted-rooted threads on a separate `ants.rstatus.<ant>.<thread>` that web
+credentials do not hear; (5) memories answered to the asker's inbox, leaving out those learned on restricted threads for
+a web asker; (6) trail runs read through the keeper like tasks; (7) forge events accepted as the repository's. Cost: L,
+across ants-proto, the daemon, the keeper, ants-client and ants-web, plus a lineage gap for every thread started before
+it lands.
+
+**Decision for v5: Option A (quang, 2026-12-16, ants-7mc).** On `ants-g2m` (2026-12-15) quang chose to keep
+web-restricted boards in v1, over dropping `--visibility web-restricted`. After this finding quang reversed that,
+choosing to drop board visibility over shipping it as an exception or enforcing it (Option B): a restriction that does
+not hold is worse than none, as a lead would set it believing the board private. `docs/spec/tasks.md:170` reads that
+every member reads every board today, its web devices included; the rule for a viewer whose credentials cannot read a
+board stands for when visibility comes. So v5 ships **no `BoardVisibility`**:
+
+- §5.2's `BoardVisibility`, `ReadScope::web` redaction, `RedactingProjector` and the `Restricted` variants
+  (`BlockerRef`, `CycleNode`, `EvidenceTarget`, `Unlinked`, `TaskReadDenial`, `PreviewInvalidationReason`) leave v1;
+  every reader, web included, reads every board through the keeper's projections unredacted.
+- §5.3's cutover certificate (`ColonySettings::web_read_cutover`, `ants auth retire-web-perms`, the keeper's
+  fail-closed gate) leaves v1, and so does the retirement of the web's raw task reads it guarded: with nothing
+  restricted, they expose nothing a member may not read.
+- `ants-nu3.4` adds `ants.taskread.*` for the milestone views, keeps the web's raw task reads and the rights above,
+  adds no `TaskReadOp::PullThreads` and no `--visibility` flag (§5.3); `ants-nu3.6` keeps the reply-isolation tests
+  (`_PERSON` vs `_INBOX`) and drops the restriction and cutover matrix.
+- The spec's "tasks a viewer cannot read" holds for a future reader with scoped credentials; whoever specifies one
+  specifies Option B with it, and its own design names this table.
+
+**Rejected: `WebRestricted` as an accepted exception.** Shipping the flag while it hides the board's records but not its
+conversations, live status, memories and trail runs contradicts the rule's own "so ... nothing private shows"
+(`docs/spec/tasks.md:173`); quang chose against it (2026-12-16, ants-7mc).
 
 ---
 
@@ -1757,6 +1736,11 @@ pub enum ReadOutcome<T> {
 
 Canonical versioned fixtures live in `crates/ants-proto/tests/fixtures/milestones/` (reused by `.4`, `.6`, `.8.1`,
 `.10`, `.11`, `.14`, and `web-3g7`).
+
+> **v1 has no board visibility (§5.2, `ants-7mc`).** The fixtures below were written with board `hub` restricted from
+> web viewer `alice`. v1's fixtures show `hub` as a readable board: its rows, targets, evidence, removal history and
+> PR threads in full, no `kind: "restricted"` values, `redacted_*` counts, `restricted_boards` or `boards_seq`, and
+> Fixture 6's denial as `not_found`. The restricted shapes stay here as the reference for when visibility comes.
 
 ### 8.1 Fixture 1: Three-Board Shared `MilestoneSnapshot` (`ants`, `hub`, `web` + Restricted Redaction, `task_scope: "open"`)
 
@@ -3123,26 +3107,25 @@ armed PR (`1`); `ants-a4`'s pending disarm on `#208` stays on its landed watch f
   3. Confirm `§6.5` consumes shipped `ForgePull::readiness()` (`ae459d1c`, `forge.rs:436-568`) directly from fresh KV state (never inferring from `ANTS_FORGE` events; obsolete `auto_merge`/`ForgeChange::Disarmed` proposals removed), and review the sole remaining optional post-v1 bus extension (`ForgePull.base_branch: Option<String>`).
   4. Confirm `§6.2`–`§6.4` preview binding vs advisory boundary, Anthub cancel semantics (no expected-head/arm-revision/durable-hold; `Unarmed(Cancelled)` never auto-resolves `Pending`), `ObservedDisarmed` vs `AcceptedRisk` shown apart, reopen on re-arm or new head, pre-PR task tracking + pre-`Complete` late PR links (ignoring post-`Complete` links), and post-`Complete` `LateMergeWarning` without reopening `Complete`.
 - **For `web-l2j` / `ants-6lu` / `web-3g7` (Ants Web lead & architect):**
-  1. Confirm Fixtures 1–7 (`MilestoneSnapshot` with complete open rows, pending reviews, dependencies and snake_case
+  1. Confirm Fixtures 1–3, 5–7 (`MilestoneSnapshot` with complete open rows, pending reviews, dependencies and snake_case
      `dispatch_rank`; `RemovalPreview`; `RemovalPreviewInvalidated`; persisted `RemovalExposure`; `TaskWhySnapshot`;
-     `PullThreadsSnapshot` preserving `PullLink` / `pulls::resolve` + `Unlinked::Restricted`; `MilestoneListSnapshot`;
+     `MilestoneListSnapshot`;
      `TaskReadRequest` / `TaskReadReply` denial and correlation; and the G4 detail of Fixture 7) cover G1–G6 for `web-3g7`.
-  2. Confirm G4: `MilestoneBoardSnapshot.{target, removal_records, removal_exposures, redacted_removals,
-     redacted_watched_prs, redacted_pending_disarms, redacted_late_merge_warnings}` and
+  2. Confirm G4: `MilestoneBoardSnapshot.{target, removal_records, removal_exposures}` and
      `MilestoneSnapshot.{post_completion_exposure, post_completion_warnings}` (`§7.1`), with `evidence_at_apply` frozen at
      apply and the live exposure shown beside it, returned whole on every page.
-  3. Confirm `RestrictedBoard` redaction across all new fields: `EvidenceTarget::Restricted`,
-     `RemovalPreviewItem::Redacted { evidence: { "status": "unknown" } }` (zero `reason`, task ID, PR URL, repo, branch,
-     SHA, actor, or timestamp), `PreviewInvalidationReason::RestrictedBoardChanged { board }`, empty removal history and
-     exposure with redacted counts, `TaskReadDenial::Restricted`, and `Unlinked::Restricted`.
-  4. Confirm `Capabilities::taskread` replaces raw `tasks_read` (hiding dependent reads and offering renewal on v4
-     credentials with zero version gate or raw fallback) and typed `ReadOutcome<T>` + `boards_seq` cleanly separate
+  3. Confirm no field depends on board visibility: v1 restricts no board (§5.2), so `Unlinked::Restricted`,
+     `EvidenceTarget::Restricted`, `RemovalPreviewItem::Redacted`, `RestrictedBoardChanged`, `TaskReadDenial::Restricted`
+     and the `redacted_*` counts wait for a future visibility design, and Fixture 4 (`PullThreads`) is not consumed:
+     `Client::pull_threads` stays local (§5.3).
+  4. Confirm `Capabilities::taskread` beside `tasks_read`, which stays (hiding the milestone views and offering renewal
+     on v4 credentials with zero version gate), and typed `ReadOutcome<T>` cleanly separates
      definitive denial/restriction from transient transport errors.
   5. Confirm read-only web parity (`docs/spec/clients.md:74-77, 141-143`) via `ants-client` `wasm32` over
-     `ants.taskread.<human>.web` (`_INBOX.<human>.taskread.web`, correlated by `request_id`) and unreleased
-     `PERMISSIONS_VERSION = 5` / `ants-iun` raw-bucket + republish cutover coordination in `ants-nu3.3` / `ants-6lu` /
-     `web-3g7` (`§12` item 1; bumps to 6 only if a tag carrying 5 ships before `.4` lands). The pinned `ants-client`
-     release migration check stays on `web-3g7` before hub deployment (`§5.3`).
+     `ants.taskread.<human>.web` (`_INBOX.<human>.taskread.web`, correlated by `request_id`) joining unreleased
+     `PERMISSIONS_VERSION = 5` (`§12` item 1; bumps to 6 only if a tag carrying 5 ships before `.4` lands). v5 keeps
+     every raw read `ants-iun` gave the web, so there is no web cutover or migration (`§5.3`); `web-3g7` verifies the
+     v5 grants live before hub deployment.
 
 ---
 
@@ -3159,8 +3142,7 @@ armed PR (`1`); `ants-a4`'s pending disarm on `#208` stays on its landed watch f
 | **External Anthub cancel races landing, fails/denies, or PR re-arms / pushes new head after `ResolveDisarm` (including across restart)** | If landing wins before apply/resolve: refused (`RemovalPreviewInvalidated` / `PullAlreadyLanded`), surfacing merged-work choices. Denied or indeterminate external cancel leaves disarm `Pending` (and live KV `Unarmed(Cancelled)` alone never auto-resolves `Pending`). On external/stale forges with no fresh bus head, `ObservedDisarmed` accepts the actor's newer 40-hex `head` and updates `last_head`. On any later fresh `Open` observation with a new `head` (`HeadChanged` wins if both new head and `Armed`/`Queued` arrive together) or an observed `Unarmed -> Armed|Queued` re-arm edge tracked via `arm_since_resolution` (`Unknown`/stale gaps neither make nor break the edge; `Armed -> Queued` is not a re-arm; `Armed -> Unarmed -> Armed` reopens `AcceptedRisk`), `waits.rs` / `Keeper::repair()` appends idempotent `RemovalDisarmReopened`, preserves prior resolution in `disarm_history`, and sends one deduped lead notice. |
 | **Watched PR merges AFTER keeper's last `FORGE_STATE_BUCKET` read (or bus publication arrives after `Complete`)** | `RemovalExposure.watched_prs` persists on `_m.id.<M>` and is reconciled by `keeper/forge/waits.rs` and `Keeper::repair()` across **all phases (`Complete` included)** until each PR is `ClosedWithoutLanding` or `Landed`. Late landing appends idempotent `RemovalLateMergeObserved`: before `Complete`, invalidates `B.candidate` (`ready: false`) and surfaces `ResolveLateMerge`; after `Complete`, keeps `phase == Complete` (never reopens or re-focuses), leaves `B`'s finished candidate record intact (never setting `candidate.invalidated`), sets `post_completion_exposure: true` + `post_completion_warnings` shown alongside it, emits one deduped lead notice, and permits `ResolveLateMerge` by `manages_board(by, B)`. |
 | **`FORGE_STATE_BUCKET` missing (no forge), announcement stale (`>= 5m`), external host, malformed readiness, or `ForgeArm::Unknown`** | Removal preview reports `observable_arm: Unknown` (never `"left to do"`), `landed` still reports from `MergedPull` with `branch: None` (unknown), `contained` and `verified_in_candidate` evaluate independently from authorized `_m.id.<M>` records (mutable branch-tip containment expires at `BRANCH_TIP_FRESH = 15m`), and `ForgeArm::Unknown` / stale state neither clears `Pending` nor falsely reopens resolved disarms (`ae459d1c`). Never crashes, never blocks planning/dispatch. |
-| **Full colony / keeper / client restart** | `View::start` loads all tasks, `_m.id.*`, and `_m.focus` from `TASKS_BUCKET` in one `lasts(">")` pass and rebuilds `task_milestone` + `removed_exposures` indexes; `reconcile_pending()` finishes any interrupted multi-key op (including `PendingRemovalWatch`); `queue::rebuild` restores `TASK_QUEUE_BUCKET`; `Keeper::repair()` converges all active PR watches idempotently; CLI, `ants chat`, MCP, and Web all read the exact same `(log_seq, boards_seq)` reprojected snapshot under identical rights, including removal history (`removal_records`), exposures, and post-completion warnings folded from `_m.id.<M>`. |
-| **Board flipped to `WebRestricted` while `TASKS_BUCKET` `log_seq` is unchanged** | `BOARDS_BUCKET` advances `boards_seq` while `log_seq` stays flat. On reconnect or refresh, keeper reprojects with the updated `ReadScope`; Web replaces cached rows on fresh `ReadOutcome::Ok` snapshots (even at unchanged `log_seq`) and clears cached rows/messages immediately on `ReadOutcome::Denied(Restricted { board })` or `PullThreads { unlinked: Some(Unlinked::Restricted) }`. |
+| **Full colony / keeper / client restart** | `View::start` loads all tasks, `_m.id.*`, and `_m.focus` from `TASKS_BUCKET` in one `lasts(">")` pass and rebuilds `task_milestone` + `removed_exposures` indexes; `reconcile_pending()` finishes any interrupted multi-key op (including `PendingRemovalWatch`); `queue::rebuild` restores `TASK_QUEUE_BUCKET`; `Keeper::repair()` converges all active PR watches idempotently; CLI, `ants chat`, MCP, and Web all read the exact same `log_seq` reprojected snapshot under identical rights, including removal history (`removal_records`), exposures, and post-completion warnings folded from `_m.id.<M>`. |
 | **Concurrent tabs/devices of the same human calling `taskread` simultaneously** | Each `ants-client` call subscribes to `_INBOX.<human>.taskread.web` before publishing, carries a unique UUIDv7 `request_id`, ignores non-matching/relayed replies within its remaining `TASKREAD_WAIT` budget, and resolves its exact `TaskReadReply`. Human CLI traffic stays isolated on `_PERSON.<human>.taskread`. |
 
 ---
@@ -3174,9 +3156,9 @@ exposure summaries uses shared `wasm32`-clean helpers in `crates/ants-client/src
 | Surface | Offering | Parity & Verification |
 |---|---|---|
 | **`ants chat` Work views (`.11`) & `/milestone` (`.12`) (`crates/ants/src/tui/`)** | `.11` adds the Milestones Work view: board-local and combined progress, original commitment vs added/completed/failed/removed/carried over, focus & owner, independent release versions and per-board targets (`repo@branch` + tip `as_of`, or pinned candidate `version@commit`), blockers, pending reviews, dependencies, readiness, hold reasons, dedicated **Removal Watch & Forge Actions** panel showing what removal leaves to do or watch on a forge (`docs/spec/clients.md:75-76`: pending & reopened disarms with trigger/history, `ObservedDisarmed` vs `AcceptedRisk` strictly apart, `observable_arm` separate from `left to do`, pre-PR tracked tasks, and late/post-`Complete` warnings without reopening `Complete`), removal preview modal rendering `Landed`, `Contained` (history-only), and `VerifiedInCandidate` apart with explicit non-exclusion notice (auto-reloading fresh preview and clearing confirmation on `RemovalPreviewInvalidated`), and explicit target/containment/disarm/candidate actions. `.12` wires `/milestone` slash commands (`/milestone target set\|tip`, `/milestone attest-containment`, `/milestone resolve-disarm`, `/milestone candidate record\|verify\|sign-off`, etc.) and updates `tui/parity.rs`. Untrusted text scrubbed via `ants_proto::text`. | Mapped in `crates/ants/src/tui/parity.rs` (`CLI` in `.12`, `MCP` in `.13`); parity test green with 0 `Missing` rows; keymaps in `tui/keymap.rs`. |
-| **CLI (`.12`) (`crates/ants/src/cmd/milestone.rs`, `task.rs`, `auth.rs`, `board.rs`)** | `ants milestone` subcommands (`create`, `list`, `show`, `invite`, `accept`, `decline`, `leave`, `target set`, `target tip`, `scope-add`, `blocker`, `attest-containment`, `remove [--preview] [--preview-digest <D>] [--request-exclusion]`, `resolve-disarm --task <T> --pr <URL> (--observed-head <SHA> \| --accept-risk) --reason <WHY>`, `resolve-late-merge`, `activate`, `focus`, `policy`, `freeze`, `exception`, `candidate record`, `candidate verify`, `candidate sign-off`, `carryover`, `complete`) with `--release-version` per board (`ants --version` unchanged at `cli.rs:38`). `ants milestone show` & `remove --preview` render board targets, 3-part evidence apart, non-exclusion note, observed arm vs disarm status (`pending`/`reopened`/`observed disarmed`/`accepted risk`), pre-PR tracked tasks, and late/post-`Complete` exposure. On `RemovalPreviewInvalidated`, interactive `remove` shows changed categories, re-fetches preview, and re-prompts; `--json`/non-interactive exits non-zero with structured delta. `ants task create/update --milestone`, `ants task close --duplicate-of`, `ants task why` showing `ProjectedNotReady` + `FocusHold`. `ants auth retire-web-perms --before 5` (see `§12` item 1; `--before 6` only if a tag carrying 5 ships before `.4`) and `ants board set --visibility web-restricted` (hard-gated on cutover). All support `--json`. | Every long flag documented in `README.md` / `docs/` (`crates/ants/src/cli.rs:573` test); every subcommand mapped in `tui/parity.rs` in `.12`. |
+| **CLI (`.12`) (`crates/ants/src/cmd/milestone.rs`, `task.rs`)** | `ants milestone` subcommands (`create`, `list`, `show`, `invite`, `accept`, `decline`, `leave`, `target set`, `target tip`, `scope-add`, `blocker`, `attest-containment`, `remove [--preview] [--preview-digest <D>] [--request-exclusion]`, `resolve-disarm --task <T> --pr <URL> (--observed-head <SHA> \| --accept-risk) --reason <WHY>`, `resolve-late-merge`, `activate`, `focus`, `policy`, `freeze`, `exception`, `candidate record`, `candidate verify`, `candidate sign-off`, `carryover`, `complete`) with `--release-version` per board (`ants --version` unchanged at `cli.rs:38`). `ants milestone show` & `remove --preview` render board targets, 3-part evidence apart, non-exclusion note, observed arm vs disarm status (`pending`/`reopened`/`observed disarmed`/`accepted risk`), pre-PR tracked tasks, and late/post-`Complete` exposure. On `RemovalPreviewInvalidated`, interactive `remove` shows changed categories, re-fetches preview, and re-prompts; `--json`/non-interactive exits non-zero with structured delta. `ants task create/update --milestone`, `ants task close --duplicate-of`, `ants task why` showing `ProjectedNotReady` + `FocusHold`. All support `--json`. | Every long flag documented in `README.md` / `docs/` (`crates/ants/src/cli.rs:573` test); every subcommand mapped in `tui/parity.rs` in `.12`. |
 | **MCP tools (`.13`) (`crates/ants-daemon/src/mcp/`)** | New `milestone` tool (read actions: `list`, `show`, `removal_preview`; authorized lead write actions matching `§3.2`, explicitly including `set_target`, `record_branch_tip`, `attest_containment`, `resolve_disarm` with `kind: "observed_disarmed" \| "accepted_risk"`, `candidate_record`, `candidate_verify`, `candidate_sign_off`, and `resolve_late_merge`) + `task` tool additions (`why` includes `FocusHold`, `close` adds `duplicate_of` + `removal_preview_digest` + `request_exclusion`, `create`/`update` add `milestone`). `show` and `removal_preview` return full targets, 3-part evidence, disarm states, pre-PR watches, and late/post-`Complete` exposure; `remove` returns structured `RemovalPreviewInvalidated` prompting re-preview. Preserves `WriterTrust` untrusted-thread refusal (`crates/ants-daemon/src/mcp/tasks.rs:41`) and trail-gate rules. | Mapped to `/milestone` in `tui/parity.rs` `MCP` table in `.13`; documented in `docs/architecture/mcp-tools.md`. |
-| **Web client (`ants-web`, `web-3g7`, `ants-6lu`)** | Read-only parity with `ants chat` (`docs/spec/clients.md:74-77, 141-143`) via `ants-client` wasm32 bindings (`ReadOutcome<T>`) over `ants.taskread.<human>.web` (`_INBOX.<human>.taskread.web`, correlated by `request_id`): milestone list (`MilestoneListSnapshot`), detail (`MilestoneSnapshot`, complete or paged rows), per-board/aggregate readiness, original commitment breakdown, holds, blockers, pending reviews, dependencies, board targets, removal history (`removal_records` with evidence at apply) beside live exposure, 3-part evidence apart with non-exclusion note, observed arm vs disarm resolution (`pending`/`reopened`/`observed disarmed`/`accepted risk`), pre-PR tracked tasks, late/post-`Complete` exposure, and redacted counts/stubs (`EvidenceTarget::Restricted`, `EvidenceSlot::Unknown { reason: None }`, `redacted_*` counts) with zero restricted detail leakage. Replaces `Capabilities::tasks_read` with grant-derived `Capabilities::taskread` (hiding dependent views + offering renewal when absent, including v4) and preserves `Client::pull_threads(&PullLink)` via `TaskReadOp::PullThreads { links }`. No write actions. | Verified against shared `crates/ants-proto/tests/fixtures/milestones/` Fixtures 1–7 + 2b/2c (`web-l2j`, `ants-6lu`, `web-3g7`, `ants-nu3.16`). |
+| **Web client (`ants-web`, `web-3g7`, `ants-6lu`)** | Read-only parity with `ants chat` (`docs/spec/clients.md:74-77, 141-143`) via `ants-client` wasm32 bindings (`ReadOutcome<T>`) over `ants.taskread.<human>.web` (`_INBOX.<human>.taskread.web`, correlated by `request_id`): milestone list (`MilestoneListSnapshot`), detail (`MilestoneSnapshot`, complete or paged rows), per-board/aggregate readiness, original commitment breakdown, holds, blockers, pending reviews, dependencies, board targets, removal history (`removal_records` with evidence at apply) beside live exposure, 3-part evidence apart with non-exclusion note, observed arm vs disarm resolution (`pending`/`reopened`/`observed disarmed`/`accepted risk`), pre-PR tracked tasks, late/post-`Complete` exposure, no redaction (no board is restricted in v1, §5.2). Adds grant-derived `Capabilities::taskread` beside `Capabilities::tasks_read`, which stays (hiding the milestone views + offering renewal when `taskread` is absent, including v4). Board, task and queue views keep their raw reads, and `Client::pull_threads(&PullLink)` keeps resolving PR threads locally, unchanged (§5.3). No write actions. | Verified against shared `crates/ants-proto/tests/fixtures/milestones/` Fixtures 1–3, 5–7 + 2b/2c (`web-l2j`, `ants-6lu`, `web-3g7`, `ants-nu3.16`). |
 | **Admin orders** | None: milestones, board targets, containment attestations, and disarm resolutions belong to boards and tasks under board/team/human rights via the keeper and act on no machine (`docs/spec/tasks.md:557`). | — |
 | **`ants doctor`** | Nothing new for planning choices or release-watch state (`docs/spec/tasks.md:558-559`): pending/reopened disarms, pre-PR watches, and late-merge warnings appear in milestone views, not as machine faults; existing task-log/keeper/forge health checks cover `TASKS_BUCKET` and `FORGE_STATE_BUCKET`. | — |
 | **Docs & `contrib/skills/` (`.12`, `.13`, `.15`)** | Update `docs/tasks.md`, `docs/cli.md`, `README.md`, `docs/architecture/mcp-tools.md` (rules, board targets, 3-part evidence & non-exclusion semantics, preview invalidation & refresh, disarm observation vs accepted risk & reopen, pre-PR/late-link/post-`Complete` watches, dispatch decision table, rollout, three-board example, all new CLI flags). Update `contrib/skills/ants-tasks/SKILL.md` so lead ants know how to set targets, attest containment, re-preview on invalidation, resolve disarms without claiming exclusion, and act on late/post-`Complete` warnings. | `readme_or_docs_name_every_long_flag` (`cli.rs:573`) green; verified in `.12`, `.13`, `.15`. |
@@ -3187,8 +3169,8 @@ exposure summaries uses shared `wasm32`-clean helpers in `crates/ants-client/src
 
 | Crate | Modules added / changed | Key test seams |
 |---|---|---|
-| `ants-proto` | `tasks/pulls.rs` (moved zero-I/O `PullLink`/`PullThreads`/`Tie`/`Unlinked::Restricted`/`resolve`/`resolve_scoped`), `tasks/milestone.rs` (`BoardTarget`, `ResolvedBranchTip`, `EvidenceTarget`, `EvidenceSlot<T>`, `LandedEvidence`, `ContainedEvidence`, `VerifiedCandidateEvidence`, `ObservableArmState`, `PreviewInvalidationReason`, `DisarmTrigger`, `DisarmObservation`, `DisarmAcceptedRisk`, `KnownArmBaseline`, `DisarmResolution`, `DisarmStatus`, `OutstandingDisarm`, `WatchOrigin`, `WatchedPrState`, `WatchedPr`, `PendingRemovalWatch`, `LateMergeObserved`, `LateMergeAction`, `LateMergeResolution`, `RemovalKind`, `RemovalRecord`, `RemovalExposure`, `LateMergeWarning`), `tasks/read.rs` (`TaskReadRequest`/`Reply`/`Route`/`Outcome`/`Denial`, `ListMilestonesQuery`, `ShowMilestoneQuery`, `MilestoneListSnapshot`, `ReadScope`, `RedactingProjector`, `ProjectedNotReady`, `PullThreadsSnapshot`), `tasks/event.rs` (`duplicate_of`, `request_exclusion`, `DuplicateDepReplaced`, `focus_seq`), `tasks/request.rs` (`dispatch_rank`, `focus_seq`, `due_order`, `MilestoneApplied { outstanding_disarms }`/`FocusApplied`), `tasks.rs` (`BoardVisibility`, `Task.pending_removal_watches`), `subject.rs` (`taskread*`, `_PERSON.*.taskread`), `permissions/{mod,user,human,web,services,assistant}.rs` (joins unreleased `PERMISSIONS_VERSION = 5`, see `§12` item 1; `web.rs` test excepts `taskread_web` beside `hub_version`) | Round-trip serialization, `DispatchRank` snake_case JSON, `pulls::resolve_scoped` (`Unlinked::Restricted` zero-fallback), canonical JSON Fixtures 1–7, 2b, 2c in `tests/fixtures/milestones/` (`.4`); pure state-machine & rights tables including `SetBoardTarget`/`RecordBranchTip`/`AttestContainment`/`ResolveDisarm` (`.5`); duplicate-close graph/scope/authority/cycle/Case-3 tests (`.8.2`); visibility redaction (`EvidenceTarget::Restricted`, `EvidenceSlot::Unknown { reason: None }`, `RestrictedBoardChanged`, empty removal history with `redacted_*` counts) & NATS ACL isolation tests (`.6`); policy, review-freeze, & tie-order tables (`.7`). |
-| `ants-client` | `pulls.rs` (re-export from the `ants_proto` root), `device.rs` (`Capabilities::taskread` replacing raw `tasks_read`, `Session.web`), `error.rs` (`ErrorKind::CapabilityMissing`), `client/milestones.rs` (`ReadOutcome<T>`, `taskread` RPC methods with subscribe-before-publish `request_id` correlation), `client/threads.rs` (`Client::pull_threads(&PullLink)` via `taskread` + local branch/no-link), `milestones.rs` (shared progress/readiness/target/3-part-evidence/disarm/exposure helpers, `wasm32`-clean) | Fixture parity tests, `wasm32-unknown-unknown` build, v4 vs v5 capability derivation (no version gate / no raw fallback), concurrent same-user web correlation, definitive denial vs transient error clearing, real keeper round trips + restart reprojection checks (`.10`). |
+| `ants-proto` | `tasks/milestone.rs` (`BoardTarget`, `ResolvedBranchTip`, `EvidenceTarget`, `EvidenceSlot<T>`, `LandedEvidence`, `ContainedEvidence`, `VerifiedCandidateEvidence`, `ObservableArmState`, `PreviewInvalidationReason`, `DisarmTrigger`, `DisarmObservation`, `DisarmAcceptedRisk`, `KnownArmBaseline`, `DisarmResolution`, `DisarmStatus`, `OutstandingDisarm`, `WatchOrigin`, `WatchedPrState`, `WatchedPr`, `PendingRemovalWatch`, `LateMergeObserved`, `LateMergeAction`, `LateMergeResolution`, `RemovalKind`, `RemovalRecord`, `RemovalExposure`, `LateMergeWarning`), `tasks/read.rs` (`TaskReadRequest`/`Reply`/`Route`/`Outcome`/`Denial`, `ListMilestonesQuery`, `ShowMilestoneQuery`, `MilestoneListSnapshot`, `ReadScope`, `ProjectedNotReady`), `tasks/event.rs` (`duplicate_of`, `request_exclusion`, `DuplicateDepReplaced`, `focus_seq`), `tasks/request.rs` (`dispatch_rank`, `focus_seq`, `due_order`, `MilestoneApplied { outstanding_disarms }`/`FocusApplied`), `tasks.rs` (`Task.pending_removal_watches`), `subject.rs` (`taskread*`, `_PERSON.*.taskread`), `permissions/{mod,user,human,web,services,assistant}.rs` (joins unreleased `PERMISSIONS_VERSION = 5`, see `§12` item 1; `web.rs` test excepts `taskread_web` beside `hub_version`) | Round-trip serialization, `DispatchRank` snake_case JSON, canonical JSON Fixtures 1–3, 5–7, 2b, 2c in `tests/fixtures/milestones/` (`.4`); pure state-machine & rights tables including `SetBoardTarget`/`RecordBranchTip`/`AttestContainment`/`ResolveDisarm` (`.5`); duplicate-close graph/scope/authority/cycle/Case-3 tests (`.8.2`); NATS ACL isolation tests (`.6`); policy, review-freeze, & tie-order tables (`.7`). |
+| `ants-client` | `device.rs` (`Capabilities::taskread` beside `tasks_read`, `Session.web`), `error.rs` (`ErrorKind::CapabilityMissing`), `client/milestones.rs` (`ReadOutcome<T>`, `taskread` RPC methods with subscribe-before-publish `request_id` correlation), `milestones.rs` (shared progress/readiness/target/3-part-evidence/disarm/exposure helpers, `wasm32`-clean) | Fixture parity tests, `wasm32-unknown-unknown` build, v4 vs v5 capability derivation (no version gate / no raw fallback), concurrent same-user web correlation, definitive denial vs transient error clearing, real keeper round trips + restart reprojection checks (`.10`). |
 | `ants-daemon` | `tasks/view.rs` (`_m.id.*`, `_m.focus`, `board_policy_seq`, `last_unheld`, `removed_exposures`, symmetric-diff + board-wide `touched_with_milestones`, `StoredOutcome`), `tasks/keeper.rs` (`reconcile_pending` incl. `PendingRemovalWatch`, `answer_read`, `AttemptStarted` + `Stalled` policy validation, `MILESTONE_DISPATCH_ENABLED` gate), `tasks/keeper/forge/evidence.rs` (`RemovalEvidenceProvider`, `ForgePull::readiness()`, canonical `preview_digest`) & watch reconciler in `forge/waits.rs` (`.8.1`), `tasks/queue.rs` (`.9.1`), `tasks/dispatch.rs` & `dispatch/follow.rs` (`.9`), `mcp/tasks.rs` & `mcp/milestones.rs` (`.13`) | Real JetStream storage tests: concurrent activation/leave/focus CAS, crash-before-reconcile & retry-after-partial-reconciliation recovery (`.8`); `RemovalRecord` frozen at apply and folded identically after restart (`.8`); 9-scenario `.8.1` isolation matrix (`§6.4`: same ref across repos, moved tip vs pinned SHA, squash/revert/cherry-pick, `WebRestricted` redaction, preview invalidation vs advisory ticks, Anthub cancel racing landing + re-arm/head-change reopen + non-spinning `AcceptedRisk`, authority denial & uncertain `ForgePull::readiness()` state, crash/restart replay, pre-PR task + pre/post-`Complete` links + closed PR + post-`Complete` `LateMergeWarning`); incremental vs `queue::rebuild` equivalence (including freeze with backlog + reviews, diamond edge removal, missed-delete unhold `since` reset, held-task zero-stall tests) (`.9.1`); stale-queue race vs `AttemptStarted` and `Stalled` + `scripts/check.sh --footprint` (`.9`); MCP schema/auth/untrusted tests (`.13`). |
 | `ants` (CLI & TUI) | `cmd/milestone.rs`, `cmd/task.rs`, `cli.rs`, `tui/work.rs`, `tui/milestone.rs`, `tui/command/slash.rs`, `tui/parity.rs` | TUI navigation/reconnect/redaction/removal-watch/terminal-safe rendering (`.11`), CLI flag parsing (`--release-version` vs `--version`, `target set/tip`, `attest-containment`, `resolve-disarm`), interactive preview-invalidation refresh UX, `readme_or_docs_name_every_long_flag` (`cli.rs:573`), `tui/parity.rs` (`.12`), throwaway-colony E2E topology (`.14`). |
 
@@ -3197,8 +3179,8 @@ exposure summaries uses shared `wasm32`-clean helpers in `crates/ants-client/src
 ## 12. Downstream Task Boundary Flags (for `ants-nu3.3` Reconciliation)
 
 1. **`ants-nu3.4` (`ganondorf-wire`) — single owner of milestone `PERMISSIONS_VERSION` changes (joining unreleased v5):**
-   - **Batching rule & `ants-iun` cutover flag for `ants-nu3.3` / `ants-6lu` / Riju before `.4` begins:** On `origin/main` `8095ec97`, `PERMISSIONS_VERSION` is `5` (`crates/ants-proto/src/permissions.rs:110`, bumped in `ants-iun` `e9eb66d7`), while the latest released tag `v0.16.0` still carries `4`. Because `5` is unreleased, per quang's 2026-12-15 batching rule (one permissions cutover per unreleased batch), `.4` joins unreleased **`PERMISSIONS_VERSION = 5`** (`--before 5`, `min_permissions_version: 5`) with **no further bump** — bumping to `6` ONLY if a release tag carrying `5` ships before `.4` lands. Because `ants-iun` added read-only direct gets on `TASKS_BUCKET`, `BOARDS_BUCKET`, `TASK_QUEUE_BUCKET`, `TRAIL_RUNS_BUCKET`, `STREAM.INFO.KV_ants_tasks`, and `ants.kv.<bucket>.>` republish to `Permissions::for_web` (`crates/ants-proto/src/permissions/web.rs:81-86, 106`; `docs/spec/clients.md:130-132`), `ants-nu3.3` must confirm retiring `DIRECT.GET.KV_ants_{boards,tasks,task_queue}`, `STREAM.INFO.KV_ants_tasks`, and `ants.kv.{ants_boards,ants_tasks,ants_task_queue}.>` republish from `for_web` in v5 (preserving `TRAIL_RUNS_BUCKET`) with a matching `docs/spec/clients.md:130-132` spec update so `BoardVisibility::WebRestricted` is cryptographically enforced at the release boundary (`web-3g7`).
-   - `.4` owns all reconciled `§6`–`§7` wire types (`BoardTarget`, `ResolvedBranchTip`, `EvidenceTarget`, `EvidenceSlot<T>`, `LandedEvidence`, `ContainedEvidence`, `VerifiedCandidateEvidence`, `ObservableArmState`, `PreviewInvalidationReason`, `DisarmTrigger`, `DisarmObservation`, `DisarmAcceptedRisk`, `KnownArmBaseline`, `DisarmResolution`, `DisarmStatus`, `OutstandingDisarm`, `WatchOrigin`, `WatchedPrState`, `WatchedPr`, `PendingRemovalWatch`, `LateMergeObserved`, `LateMergeAction`, `LateMergeResolution`, `RemovalKind`, `RemovalRecord`, `RemovalExposure`, `LateMergeWarning`), `ants-proto::pulls` (`PullLink`, `Tie`, `LinkedThread`, `Unlinked::Restricted`, `PullThreads`, `resolve` / `resolve_scoped`), `DispatchRank` (snake_case JSON + `as_u8()`), `TaskOutcome::{MilestoneApplied { outstanding_disarms }, FocusApplied}`, `TaskRefusal::{RemovalPreviewInvalidated, DisarmHeadMismatch, DisarmContradictsForge, PullAlreadyClosed, PullAlreadyLanded}`, `TaskChange::Closed.{duplicate_of, removal_preview_digest, request_exclusion, ...}`, `TaskChange::DuplicateDepReplaced`, `TaskDue.{dispatch_rank, focus_seq}`, `TaskChange::{AttemptStarted, Stalled}.focus_seq`, `Task.{graph_seq, pending_removal_watches}`, `BoardVisibility`, `ColonySettings::web_read_cutover`, `TaskReadRequest`/`TaskReadReply`/`TaskReadRoute`/`TaskReadOutcome`/`TaskReadDenial` (with echoed `request_id`, `boards_seq`, `ListMilestonesQuery`, `MilestoneListSnapshot`, `ShowMilestoneQuery` paging/pending reviews/dependencies/removal history, `ProjectedNotReady`, and `PullThreads { links }`), credential-isolated reply subjects (`_PERSON.<human>.taskread` vs `_INBOX.<human>.taskread.web` vs `_INBOX.<ant>.taskread`), keeper read-only `COLONY_SETTINGS_BUCKET`, and canonical JSON Fixtures 1–7, 2b, 2c in `crates/ants-proto/tests/fixtures/milestones/`.
+   - **Batching rule & `ants-iun` cutover flag for `ants-nu3.3` / `ants-6lu` / Riju before `.4` begins:** On `origin/main` `8095ec97`, `PERMISSIONS_VERSION` is `5` (`crates/ants-proto/src/permissions.rs:110`, bumped in `ants-iun` `e9eb66d7`), while the latest released tag `v0.16.0` still carries `4`. Because `5` is unreleased, per quang's 2026-12-15 batching rule (one permissions cutover per unreleased batch), `.4` joins unreleased **`PERMISSIONS_VERSION = 5`** (`--before 5`, `min_permissions_version: 5`) with **no further bump** — bumping to `6` ONLY if a release tag carrying `5` ships before `.4` lands. Because `ants-iun` added read-only direct gets on `TASKS_BUCKET`, `BOARDS_BUCKET`, `TASK_QUEUE_BUCKET`, `TRAIL_RUNS_BUCKET`, `STREAM.INFO.KV_ants_tasks`, and `ants.kv.<bucket>.>` republish to `Permissions::for_web` (`crates/ants-proto/src/permissions/web.rs:81-86, 106`; `docs/spec/clients.md:130-132`), and their retirement was planned only to keep a restricted board off the bus, v5 `for_web` keeps all of them (`ants-7mc`, quang 2026-12-16: no board visibility in v1); `docs/spec/clients.md:130-132` stands, and the keeper serves the web only milestones, removal previews and `why`.
+   - `.4` owns all reconciled `§6`–`§7` wire types (`BoardTarget`, `ResolvedBranchTip`, `EvidenceTarget`, `EvidenceSlot<T>`, `LandedEvidence`, `ContainedEvidence`, `VerifiedCandidateEvidence`, `ObservableArmState`, `PreviewInvalidationReason`, `DisarmTrigger`, `DisarmObservation`, `DisarmAcceptedRisk`, `KnownArmBaseline`, `DisarmResolution`, `DisarmStatus`, `OutstandingDisarm`, `WatchOrigin`, `WatchedPrState`, `WatchedPr`, `PendingRemovalWatch`, `LateMergeObserved`, `LateMergeAction`, `LateMergeResolution`, `RemovalKind`, `RemovalRecord`, `RemovalExposure`, `LateMergeWarning`), `DispatchRank` (snake_case JSON + `as_u8()`), `TaskOutcome::{MilestoneApplied { outstanding_disarms }, FocusApplied}`, `TaskRefusal::{RemovalPreviewInvalidated, DisarmHeadMismatch, DisarmContradictsForge, PullAlreadyClosed, PullAlreadyLanded}`, `TaskChange::Closed.{duplicate_of, removal_preview_digest, request_exclusion, ...}`, `TaskChange::DuplicateDepReplaced`, `TaskDue.{dispatch_rank, focus_seq}`, `TaskChange::{AttemptStarted, Stalled}.focus_seq`, `Task.{graph_seq, pending_removal_watches}`, `TaskReadRequest`/`TaskReadReply`/`TaskReadRoute`/`TaskReadOutcome`/`TaskReadDenial` (with echoed `request_id`, `ListMilestonesQuery`, `MilestoneListSnapshot`, `ShowMilestoneQuery` paging/pending reviews/dependencies/removal history, and `ProjectedNotReady`), credential-isolated reply subjects (`_PERSON.<human>.taskread` vs `_INBOX.<human>.taskread.web` vs `_INBOX.<ant>.taskread`), and canonical JSON Fixtures 1–3, 5–7, 2b, 2c in `crates/ants-proto/tests/fixtures/milestones/`.
 2. **`ants-nu3.5` (`ganondorf-tasks`) & `ants-nu3.8.2` (`ganondorf-tasks`):** `.5` owns core milestone participation,
    focus, lifecycle, board targets (`SetBoardTarget`, `RecordBranchTip`), containment attestations (`AttestContainment`),
    candidate verification (`VerifyCandidate` separated from containment), disarm resolution (`ResolveDisarm`), and
@@ -3206,12 +3188,11 @@ exposure summaries uses shared `wasm32`-clean helpers in `crates/ants-client/src
    (consuming `.4` types and `.5` scope transitions, including intended wait-graph cycle preflight BEFORE coalescing,
    `D.parents()` coverage, `MAX_TASK_DEPS = 64`, blocker-mark transfer, and Case-3 removal preview/exclusion/exposure
    integration for `.8`).
-3. **`ants-nu3.6` (`ganondorf-auth`):** Proves `RedactingProjector` across all read shapes (`EvidenceTarget::Restricted`,
-   `EvidenceSlot::Unknown { reason: None }`, `PreviewInvalidationReason::RestrictedBoardChanged`, redacted exposure
-   counts, `ProjectedNotReady`, `CycleNode::RestrictedBoard`, `PullThreads`), NATS ACL tests verifying reply isolation
-   (`_PERSON` vs `_INBOX`) and locked-down v5 `for_web` (v6 only if a tag carrying 5 ships before `.4`), and
-   authority-backed `web_read_cutover` certification (`min_permissions_version: 5`, `issued.jsonl` + confirmed hub/host
-   enforcement across restart).
+3. **`ants-nu3.6` (`ganondorf-auth`):** NATS ACL tests verifying reply isolation (`_PERSON` vs `_INBOX`) and v5
+   `for_web`: it keeps the raw task reads `ants-iun` gave it and adds `ants.taskread.<human>.web` (v6 only if a tag
+   carrying 5 ships before `.4`). No redaction, visibility or cutover tests: none of them is in v1 (§5.2, §5.3,
+   `ants-7mc`). `ants-nu3`'s criterion 3, testing restricted tasks, waits until board visibility exists; v1 gets no
+   stand-in viewer (quang, 2026-12-16, ants-7mc).
 4. **`ants-nu3.8` (`ganondorf-tasks`) & `ants-nu3.8.1` (`ganondorf-daemon`):** `.8` owns single-stream `TASKS_BUCKET`
    persistence, `completed_seq`, `reconcile_pending()` barrier (covering `AutoFocus`, `ClearFocus`, `CarryOverIn`,
    pre-allotted `CreateFollowUpTasks`, preflighted `DuplicateResolve`, and `PendingRemovalWatch`), `StoredOutcome`
@@ -3231,8 +3212,7 @@ exposure summaries uses shared `wasm32`-clean helpers in `crates/ants-client/src
 6. **Surface sequencing (`.11` → `.12` → `.13`):** `.11` lands `ants chat` Work views (including board targets, Removal
    Watch & Forge Actions panel, 3-part removal preview + invalidation refresh, and candidate record/verify/sign-off);
    `.12` lands CLI + `/milestone` slash commands (`target set|tip`, `attest-containment`, `resolve-disarm`, etc.) +
-   `tui/parity.rs` CLI parity + `ants auth retire-web-perms --before 5` (`--before 6` only if a tag carrying 5 ships
-   before `.4`); `.13` lands MCP `milestone` + `task` additions + `tui/parity.rs` MCP parity.
+   `tui/parity.rs` CLI parity; `.13` lands MCP `milestone` + `task` additions + `tui/parity.rs` MCP parity.
 7. **Spec confirmation requested from Riju during PR review (carried from `#197`):** `docs/spec/tasks.md:109, 205` states
    a board with no active milestone keeps today's order unchanged, while `150-152, 173-174` states a frozen milestone's
    freeze binds its scoped tasks on every board, focused on it or not. This design enforces a frozen milestone's freeze
@@ -3244,9 +3224,10 @@ exposure summaries uses shared `wasm32`-clean helpers in `crates/ants-client/src
      and `ForgePull::readiness()`. Only optional additive `ForgePull.base_branch: Option<String>` (and external post-v1
      conditional cancel) remain — strictly out of v1 prerequisites (`§6.5`).
    - **`web-l2j` / `ants-6lu` / `web-3g7` (Ants Web):** `ants-6lu` resolves Web gaps G1–G6 against `f5f4a411`,
-     `8318695e`, `ants-web 74e7ebab`, and `ants-nu3.3.3` (`39385bde`): preserving `Client::pull_threads(&PullLink)` +
-     `Unlinked::Restricted`, grant-derived `Capabilities::taskread`, typed `ReadOutcome<T>` + `boards_seq`, complete/paged
+     `8318695e`, `ants-web 74e7ebab`, and `ants-nu3.3.3` (`39385bde`): keeping `Client::pull_threads(&PullLink)` local
+     and unchanged, grant-derived `Capabilities::taskread` beside `tasks_read`, typed `ReadOutcome<T>`, complete/paged
      `MilestoneSnapshot` rows/pending reviews/dependencies/rank eligibility, persisted removal history + exposure +
      post-completion detail (`RemovalRecord`, Fixture 7), `MilestoneListSnapshot`, and echoed `request_id` correlation.
-     Web re-reviews Fixtures 1–7, 2b, 2c before `.4`, and aligns the unreleased v5 (`ants-iun`) cutover for `web-3g7`; the
-     pinned `ants-client` release migration check stays on `web-3g7` before hub deployment (`§5.3`).
+     Web re-reviews Fixtures 1–3, 5–7, 2b, 2c before `.4`. v5 takes no raw read from the web (§5.3), so there is no web
+     cutover or migration: no pre-cutover `ants-web` PR, and `web-3g7` adds the milestone views on the `ants-client`
+     tag carrying `.10`, verifying the v5 grants live before hub deployment.
