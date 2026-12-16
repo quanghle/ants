@@ -359,6 +359,10 @@ pub struct Given {
     /// Why the turn sends no reply, if it sends none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unanswered: Option<(NoReplyWhy, Option<String>)>,
+    /// What cut the prompt short before it ended, a limit or a cancel, if anything did: on a trail step, the answer
+    /// as cut answers no step, its conductor told so with an [`ants_proto::NoticeKind::Unanswered`] notice instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<String>,
     /// The tokens the prompt spent, for a summary the reply carries.
     pub tokens: u64,
     /// The title the turn suggested for the thread, for the reply to carry.

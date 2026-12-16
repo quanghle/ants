@@ -372,10 +372,17 @@ impl Inbox<'_> {
         let [branch_notice, publish_notice] =
             crate::sync::boxed(|| self.branch_notices(envelope, msg, cancelled_by.is_some())).await;
         let cancel_notice = cancelled_by.map(|cancel| cancel.notice(self.ant));
+        let cut_short = match (&limit, &cancel_notice) {
+            (Some(limit), _) if cut => Some(limit.why.clone()),
+            (_, Some(cancelled)) if cut_by_cancel => {
+                Some(cancelled.trim_start_matches("[ants] ").trim_end_matches('.').to_owned())
+            }
+            _ => None,
+        };
         let notice = [fallback_notice, limit_notice, cancel_notice, branch_notice, publish_notice, mentions_notice];
         let notice = notice.into_iter().flatten().collect::<Vec<_>>().join("\n");
         let text = [reply.text, notice].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
-        let given = self.given(thread, &text, limit, unanswered, measured.tokens);
+        let given = Given { cut: cut_short, ..self.given(thread, &text, limit, unanswered, measured.tokens) };
         crate::sync::boxed(|| self.send_given(h, read, given, false)).await
     }
 
@@ -392,7 +399,7 @@ impl Inbox<'_> {
         let title = self.mcp.and_then(|mcp| mcp.take_title(thread)).map(|t| self.redactor.redact(&t).into_owned());
         let files = self.mcp.and_then(|mcp| mcp.take_reply_files(thread));
         let files = files.map(|(dir, paths)| GivenFiles { dir, paths, stored: None });
-        Given { text, limit, unanswered, tokens, title, files }
+        Given { text, limit, unanswered, cut: None, tokens, title, files }
     }
 
     async fn failed_answer(
@@ -413,6 +420,7 @@ impl Inbox<'_> {
                 text: format!("[ants] {reason}"),
                 limit: None,
                 unanswered: unanswered(None, None, false, self.unowned_wake(incoming)),
+                cut: None,
                 tokens: 0,
                 title: None,
                 files: None,
@@ -481,13 +489,28 @@ impl Inbox<'_> {
         given: &mut Given,
     ) -> Result<Option<Reply>> {
         let envelope = &incoming.envelope;
-        let Given { text, limit, unanswered, tokens, title, files: _ } = given.clone();
+        let Given { text, limit, unanswered, cut, tokens, title, files: _ } = given.clone();
         if let Some(unanswered) = unanswered {
             if unanswered.0 == NoReplyWhy::Asked {
                 self.step_asked(incoming, unanswered.1.as_deref()).await?;
             }
             self.end_unanswered(h, unanswered, text, limit.as_ref()).await?;
             return Ok(None);
+        }
+        if let Some(why) = cut
+            && envelope.trail_step.is_some()
+            && incoming.post.is_none()
+        {
+            // An answer cut short answers no step, whatever it says: the step's call raises in the script at once, as
+            // for a step turned away, rather than the script reading a verdict the prompt never finished.
+            let (thread, conductor) = (&envelope.thread_id, &envelope.from);
+            tracing::info!(%thread, %conductor, why, "a trail step's prompt was cut short");
+            let text =
+                format!("[ants] {why}; {} does not answer the step: its prompt was cut short.\n\n{text}", self.ant);
+            let text = fit_to(text, reply_room(self.client));
+            let notice = envelope.step_notice(self.ant.clone(), NoticeKind::Unanswered, text);
+            self.close_terminal_report(&envelope.thread_id, limit.as_ref()).await;
+            return Ok(Some(Reply::Message(Box::new(notice))));
         }
         let reply =
             crate::sync::boxed(|| self.reply_for(h, read, (text, title), &mut given.files, limit.as_ref())).await?;

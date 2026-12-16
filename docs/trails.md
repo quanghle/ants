@@ -890,7 +890,11 @@ one per re-ask, count against the run's turns, and a run that cannot reserve one
 also counts against the spending caps of the ant answering it. A step reaching an ant at one of its spending caps, or
 whose thread has no turns left, is not escalated: the ant's daemon acks it unprompted and tells the conductor with an
 `unanswered` notice on the step's thread, and the call raises `RuntimeError: <ant> never answered: <cap>; <ant> does
-not answer the step.` in the script, which may catch it and ask another ant; the run's thread notes the notice. A goto
+not answer the step.` in the script, which may catch it and ask another ant; the run's thread notes the notice. A step
+whose prompt a limit cuts short (its time limit, its tool call limit, no progress) or a human cancels answers no step
+either, whatever the answer it had streamed by then, a verdict included: its daemon sends the conductor an `unanswered`
+notice carrying the answer as cut, and the call raises `RuntimeError: <ant> never answered: <limit>; <ant> does not
+answer the step: its prompt was cut short.` in the script, which may ask again or stop. A goto
 spends nothing and changes no limit: the run's legs share its limits, spending and wall time. A child run's steps and
 turns count against its root run's limits too, and its wall time ends with what its parent has left. Keep the
 script's own work small: only the compute between steps counts against the compute limit, and every variable counts

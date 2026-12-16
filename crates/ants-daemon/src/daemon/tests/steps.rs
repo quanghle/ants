@@ -72,6 +72,41 @@ async fn a_step_to_a_capped_ant_or_out_of_turns_is_turned_away_with_a_notice_to_
     assert!(timeout(quiet, to_lead.next()).await.is_err(), "one notice each");
 }
 
+/// A step's prompt cut at its time limit answers no step, however much of an answer it streamed: its conductor gets an
+/// unanswered notice, so the step's call raises in the script rather than taking a verdict the prompt never finished.
+#[tokio::test]
+async fn a_step_whose_prompt_reached_its_time_limit_ends_with_an_unanswered_notice_to_its_conductor() {
+    let Some((mut bus, mut to_human)) = Bus::start().await else { return };
+    bus.limits = PromptLimits {
+        timeout: Some(Duration::from_millis(300)),
+        stall_report: None,
+        stall_cancel: None,
+        ..PromptLimits::default()
+    };
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let [lead] = ants(["lead"]);
+    let [mut to_lead] = inboxes(&bus, std::slice::from_ref(&lead).try_into().unwrap()).await;
+    let step = step_of(&bus, &lead, "stall");
+    bus::publish_json(&bus.js, step.subject(), &step, None).await.unwrap();
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        let notice = next_envelope(&mut to_lead).await;
+        assert_step_notice(&bus, &notice, &step, ants_proto::NoticeKind::Unanswered);
+        let limit = "Prompt time limit reached (300ms)";
+        let cut = format!("[ants] {limit}; dev-a does not answer the step: its prompt was cut short.\n\npartial\n\n");
+        assert_eq!(notice.text, format!("{cut}[ants] {limit}; the prompt was cancelled."));
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert_eq!(log.locked().cancelled, 1);
+    let quiet = Duration::from_millis(200);
+    assert!(timeout(quiet, to_lead.next()).await.is_err(), "the notice alone, no reply");
+    assert!(timeout(quiet, to_human.next()).await.is_err(), "nothing escalated: the step's call fails instead");
+    assert_eq!(bus.unacked().await, 0);
+}
+
 #[tokio::test]
 async fn a_re_ask_replying_to_the_ant_s_answer_is_prompted_and_answered() {
     let Some((bus, _to_human)) = Bus::start().await else { return };
