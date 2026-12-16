@@ -392,12 +392,13 @@ ANTS_CHECK_SLOTS=0 scripts/check.sh            # no wait
 ```
 
 A slot is a file under `ANTS_CHECK_SLOT_DIR` (default `/tmp/ants-check-slots`) naming its process; every run using the
-same directory shares the slots. It is released when its run exits, on a signal too, and a waiting run reclaims the
-slot of a process that died without releasing it (`SIGKILL`), telling a dead holder by its PID and start time as `ps`
-reads them in UTC. Where `ps` cannot run (a sandbox refusing it), the gate stops with an error rather than reclaim
-slots it cannot check; `ANTS_CHECK_SLOTS=0` runs without it. A command run holding a slot (`ANTS_CHECK_SLOT_HELD`
-set), such as `scripts/check-slot.sh scripts/check.sh`, takes no second one. Waiters check the slots every
-`ANTS_CHECK_SLOT_POLL` seconds (default `2`). `scripts/test-check-slot.sh` tests the gate in a throwaway directory.
+same directory shares the slots. It is released when its run exits, on a signal too (a second signal cuts the release
+short), and a waiting run reclaims the slot of a process that died without releasing it (`SIGKILL`), telling a dead
+holder by its PID and start time as `ps` reads them in UTC. Where `ps` cannot run (a sandbox refusing it), the gate
+stops with an error rather than reclaim slots it cannot check; `ANTS_CHECK_SLOTS=0` runs without it. A command run
+holding a slot (`ANTS_CHECK_SLOT_HELD` set), such as `scripts/check-slot.sh scripts/check.sh`, takes no second one.
+Waiters check the slots every `ANTS_CHECK_SLOT_POLL` seconds (default `2`). `scripts/test-check-slot.sh` tests the gate
+in a throwaway directory.
 
 ### Running a gated check in the background
 
