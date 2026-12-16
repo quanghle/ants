@@ -129,7 +129,7 @@ slot_lock() {
     local owner="$slot_dir/lock-owner.$$" lock="$slot_dir/lock" checked= checked_at=0 held_by= held_since=0 told=
     local idle_ino= idle_since=0 ino
     while :; do
-        slot_owner
+        slot_owner || true
         # The lock directory of a gate older than this one is held by that gate: ln would link the file inside it.
         if [ ! -d "$lock" ] && ln "$owner" "$lock" 2>/dev/null; then
             [ -d "$lock" ] || { rm -f "$owner"; return 0; }
