@@ -4,9 +4,10 @@ Design for [docs/spec/tasks.md](../spec/tasks.md#milestones) (`ants-nu3.1` lande
 evidence, disarm, and watch rulings `ants-nu3.3.2` landed in PR #213 at `8095ec97e060661180e4799d6bc3bf1c5ab6b3d9`) and
 [docs/spec/clients.md](../spec/clients.md#a-feature-lands-with-its-surfaces) (`ants-nu3`, `ants-nu3.2`, reconciled in
 `ants-nu3.3.3`; baseline `origin/main` at `8095ec97e060661180e4799d6bc3bf1c5ab6b3d9`, including `ants-du1` / PR #193
-`ae459d1c`). Serves consumer reviews `hub-m77` (Anthub board use) and `web-l2j` / `ants-6lu` (Ants Web use),
-reconciliation `ants-nu3.3`, and implementation tasks `ants-nu3.4` through `ants-nu3.16` (including `ants-nu3.8.1`,
-`ants-nu3.8.2`, `ants-nu3.9.1`) and `web-3g7`.
+`ae459d1c`). Web consumer reconciliation `ants-6lu` addresses `web-l2j` / `web-l2j.1` G1–G6 against `f5f4a411`,
+`8318695e`, `ants-web 74e7ebab`, and the `ants-nu3.3.3` removal design (PR #295, `39385bde`). Serves consumer reviews
+`hub-m77` (Anthub board use) and `web-l2j` / `ants-6lu` (Ants Web use), reconciliation `ants-nu3.3`, and implementation
+tasks `ants-nu3.4` through `ants-nu3.16` (including `ants-nu3.8.1`, `ants-nu3.8.2`, `ants-nu3.9.1`) and `web-3g7`.
 
 ---
 
@@ -34,7 +35,9 @@ This design enforces nine invariants:
 2. **Credential-isolated keeper read boundary (`ants.taskread.*`).** Every client (CLI, `ants chat`, MCP tools, Ants
    Web) reads milestones, readiness, focus-aware `why`, removal previews, and web PR-thread lookups through a read-only
    keeper RPC whose reply subjects isolate human CLI (`_PERSON.<human>.taskread`), web (`_INBOX.<human>.taskread.web`),
-   and ant (`_INBOX.<ant>.taskread`) traffic. All redaction happens *before* serialization.
+   and ant (`_INBOX.<ant>.taskread`) traffic, correlating concurrent same-user requests by echoed `request_id: Uuid`
+   under subscribe-before-publish. All redaction happens *before* serialization, and typed outcomes distinguish
+   definitive keeper denials from transient transport errors.
 3. **No silent displacement, no cross-board compulsion.** Board participation requires explicit acceptance by a lead or
    human of that board. Activating a shared milestone while a participating board focuses on another leaves that board on
    its own focus (`Pending` for the new milestone); switching focus affects only that board.
@@ -270,7 +273,10 @@ rendering) — call the exact same pure I/O-free function in `ants-proto`:
 
 ```rust
 /// Dispatch rank for ready non-live tasks (lower sorts earlier in `due_order`).
+/// Serializes on JSON read surfaces as snake_case strings (`"p0"`, `"blocker_or_prereq"`, ...);
+/// `TaskDue.dispatch_rank` in `TASK_QUEUE_BUCKET` stores the compact `u8` discriminant via `as_u8()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[repr(u8)]
 pub enum DispatchRank {
     /// Priority 0 work (any milestone or none, active or frozen/candidate).
@@ -285,6 +291,13 @@ pub enum DispatchRank {
     Spillover = 4,
     /// Eligible task in no milestone while backlog is on (active focus only).
     Backlog = 5,
+}
+
+impl DispatchRank {
+    /// Compact numeric order key written into `TaskDue.dispatch_rank`.
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,6 +316,17 @@ pub enum ScheduleDecision {
     Held(FocusHold),
 }
 ```
+
+**Projection invariant for `dispatch_rank` and `focus_hold` on read snapshots (`MilestoneTaskView`, `TaskWhySnapshot`):**
+- `dispatch_rank` is `Some(DispatchRank)` **only** when `T.state == TaskState::Open`, `TaskSet::why(T)` is empty
+  (dependency-ready, non-live), **and** `MilestonePolicy::evaluate` returns `ScheduleDecision::Eligible { rank }`.
+- Every task that is `Active`, `Waiting` (live attempt parked on a wait), `Stalled`, `Deferred`, `Done`, `Failed`,
+  dependency-blocked (`!TaskSet::why(T).is_empty()`), or `Held(_)` projects **`dispatch_rank: None` (`null` in JSON)**.
+- A live/parked attempt (`Active` or `Waiting`) is never held by focus or freeze (`focus_hold: None`, `dispatch_rank: None`;
+  its fired wait starts first unconditionally without a dispatch rank).
+- A dependency-blocked `Open` task (for example, `web-w4` blocked on an open prerequisite while its milestone is frozen)
+  projects `dispatch_rank: None` alongside its computed `focus_hold` (if any), so `why` and milestone detail show both
+  what blocks readiness and what freeze/focus would hold.
 
 **Evaluation rules for a dependency-ready task `T` on board `B` (with active focus `F = focus.active_focus(B)` and
 `M_t = task_milestone(T)`):**
@@ -579,8 +603,56 @@ We define three strictly separated request/reply channels served by the keeper:
   `_PERSON.<assistant>.taskread` in `permissions/assistant.rs` (just as line 102 strips `taskadm_human`), so an
   assistant always queries as the ant it is on `ants.taskread.<assistant>` → `_INBOX.<assistant>.taskread`.
 - `Permissions::for_task_keeper()` adds `subscribe` on `ants.taskread.*`, `ants.taskread.*.person`,
-  `ants.taskread.*.web`, `publish` on `_INBOX.*.taskread`, `_INBOX.*.taskread.web`, `_PERSON.*.taskread`, and
-  read-only `$JS.API.DIRECT.GET.KV_ants_colony_settings` (to verify the durable v5 web cutover stamp).
+  `ants.taskread.*.web`, `publish` on `_INBOX.*.taskread` (3 tokens, ant only), `_INBOX.*.taskread.web` (4 tokens,
+  web only — never `_INBOX.*.taskread.*` or `>` so ant and web reply namespaces never overlap), `_PERSON.*.taskread`
+  (3 tokens, human CLI only), and read-only `$JS.API.DIRECT.GET.KV_ants_colony_settings` (to verify the durable v5 web
+  cutover stamp).
+- In the test `web_credentials_hold_only_rights_of_a_human_s` (`crates/ants-proto/src/permissions/web.rs:126`), explicitly
+  except `subject::taskread_web(human)` alongside `hub_version` because `Permissions::for_user(human, Role::Human)`
+  grants `ants.taskread.<human>.person` rather than `.web` specifically to enforce credential-class isolation.
+
+**Concurrent Same-User Request Correlation (`request_id`, Subscribe-Before-Publish, Zero Transport Changes — G6):**
+- Multiple open browser tabs, web devices, or parallel widget fetches of the same human share
+  `_INBOX.<human>.taskread.web` (all carrying identical web `ReadScope`; CLI replies remain cryptographically isolated
+  on `_PERSON.<human>.taskread`, which `Permissions::for_web` cannot subscribe to).
+- Every `TaskReadRequest` carries `id: Uuid` (UUIDv7), `by: UserId`, and `route: TaskReadRoute` (`Ant | Person | Web`).
+  The keeper verifies `request.check_subject(&msg.subject)` against the exact authenticated NATS subject, **ignores any
+  NATS `msg.reply` header**, computes the reply subject strictly from `(by, route)`, and publishes a `TaskReadReply`
+  echoing `request_id: request.id`, `by`, and `route`.
+- `ants-client` executes **subscribe-before-publish** over the existing `Transport::{subscribe, publish}` calls
+  (identical to `Client::ask_task` at `crates/ants-client/src/client/tasks.rs:30-49` and `Client::memories` at
+  `crates/ants-client/src/client.rs:376-385`, requiring zero changes to `Transport` or `ants-web`'s `page/src/nats.ts`):
+  1. Subscribe to `request.reply_subject()` before publishing.
+  2. Publish serialized `TaskReadRequest` to `request.subject()`.
+  3. Drain incoming messages until a non-relayed (`!relayed::heard_relayed`) `TaskReadReply` arrives whose
+     `reply.request_id == request.id` AND `reply.check_subject(&msg.subject).is_ok()`, bounded by an **overall
+     per-request deadline** (`TASKREAD_WAIT = 10s`, decrementing remaining budget on each foreign same-human reply so
+     traffic from sibling tabs can never extend or starve the timeout).
+  4. Drop the subscription once matched (`ants-nu3.10` may alternatively multiplex over one shared subscriber per
+     `Client` instance on the exact same wire contract).
+- CLI isolation is unchanged: CLI/TUI clients publish to `ants.taskread.<human>.person` and subscribe ONLY to
+  `_PERSON.<human>.taskread`; web devices can neither publish to `.person` nor subscribe to `_PERSON.>`.
+
+**Grant-Derived Web Capability (`Capabilities::taskread`) and Renewal Without Version Gates (G2):**
+- In `crates/ants-client/src/device.rs`, **`Capabilities::taskread: bool`** replaces raw `Capabilities::tasks_read`
+  (which tested `$JS.API.DIRECT.GET.KV_ants_tasks`, retired from `Permissions::for_web` in `PERMISSIONS_VERSION = 5`).
+- `Capabilities::of(human, rights, domain, version)` (main's signature, plus a `web: bool` from `Session.web`) derives `taskread` **purely from JWT allow lists** (never from
+  `permissions_version`, per `docs/spec/clients.md:126-128`):
+  - For web credentials (`web == true`):
+    `rights.publishes(&subject::taskread_web(human)) && rights.hears(&subject::taskread_web_reply(human))`
+  - For human CLI credentials (`web == false`):
+    `rights.publishes(&subject::taskread_human(human)) && rights.hears(&subject::taskread_human_reply(human))`
+  - On an unauthenticated server (`Capabilities::all()`): `taskread: true`.
+- `Session` (`crates/ants-client/src/client.rs:37`) adds `pub web: bool` (`true` from `Credentials::session()`, `false`
+  from CLI / `unauthenticated` unless explicitly configured), so `Client` deterministically selects
+  `TaskReadRoute::Web` vs `TaskReadRoute::Person`.
+- **v4 credentials and zero raw fallback:** A v4 web JWT lists `$JS.API.DIRECT.GET.KV_ants_tasks` and omits
+  `ants.taskread.<human>.web`, so `capabilities.taskread` evaluates to **`false`** automatically with no version gate
+  and no raw-bucket fallback. When `capabilities.taskread == false`, the page hides milestone views and task-backed
+  PR-thread lookups and offers credential renewal (`docs/spec/clients.md:127-128`). Branch-only and no-link PR lookups
+  (`PullLink { task: None, .. }`) still resolve locally without `taskread`. Calling a `taskread`-backed `Client` method
+  when `!capabilities.taskread` fails immediately locally with `ErrorKind::CapabilityMissing { capability: "taskread" }`
+  without publishing on NATS.
 
 ### 5.2 Board Visibility Policy (v1 Scoped to Enforceable Web Restriction) and `RedactingProjector`
 
@@ -616,12 +688,24 @@ CLI human reads all boards (`docs/spec/tasks.md:156`); a web credential (`subjec
 | Cross-board blockers (`MilestoneTaskView.waiting_on_prereqs`) | `BlockerRef::Visible { task, board, state, title }` | `BlockerRef::Restricted { board, state }` — zero ID, title, body, assignee, or link |
 | `TaskWhySnapshot.ready_reasons` (`ProjectedNotReady`) | `BlockedBy(BlockerRef::Visible)`, `MissingBlocker(Visible { task })`, `OpenChild(BlockerRef::Visible)` | `BlockedBy(BlockerRef::Restricted { board, state })`, `MissingBlocker(Restricted { board })`, `OpenChild(BlockerRef::Restricted { board, state })` — **never raw `NotReady` with `TaskId`** |
 | Dependency cycle refusal (`TaskRefusal::Cycle`) | `CycleNode::Task { task }` | `CycleNode::RestrictedBoard { board }` (`docs/spec/tasks.md:154-155`) |
-| Board target (`BoardParticipation.target` / `EvidenceTarget`) | Full `EvidenceTarget::{Branch, Candidate, Unset}` | `EvidenceTarget::Restricted` — zero `repo`, `branch`, `tip_sha`, `tip_as_of`, `version`, or `commit` |
+| Board target (`BoardParticipation.target` / `EvidenceTarget`) and candidate | Full `EvidenceTarget::{Branch, Candidate, Unset}` and `candidate` record | `EvidenceTarget::Restricted` and `candidate: null` — zero `repo`, `branch`, `tip_sha`, `tip_as_of`, `version`, or `commit`; readiness and `not_ready_reasons` codes stay exact |
 | Removal preview items & evidence | Full task ID, board target, 3-part evidence (`landed`, `contained`, `verified_in_candidate`), `observable_arm`, disarm requirement | `RemovalPreviewItem::Redacted { board, work_state: Unknown, evidence: EvidenceSlot::Unknown { reason: None } }` — zero task ID, PR URL, repo, branch, SHA, target, actor, timestamp, or unknown reason (`docs/spec/tasks.md:242-243`) |
 | Preview invalidation refusal (`TaskRefusal::RemovalPreviewInvalidated`) | Exact `PreviewInvalidationReason` variants for readable boards/tasks/PRs | `PreviewInvalidationReason::RestrictedBoardChanged { board }` — zero task ID, PR URL, target, or evidence detail |
-| Persisted removal exposures, disarms, & late-merge warnings (`MilestoneSnapshot`) | Full `RemovalExposure`, `WatchedPr`, `OutstandingDisarm` (`ObservedDisarmed` vs `AcceptedRisk` apart), `LateMergeWarning` | Omitted from readable lists; only redacted counts (`redacted_watched_prs`, `redacted_pending_disarms`, `redacted_late_merge_warnings`) exposed |
-| `TaskReadOp::PullThreads` | `(pr_url -> Vec<{ task, board, thread }>)` for readable boards | Tasks on unreadable boards are omitted completely (returns `[]` for that PR URL) |
-| `TaskWhy` for a task on an unreadable board | Full `TaskWhySnapshot` | `TaskReadOutcome::Refused(TaskRefusal::NotAllowed { .. })` (does not confirm task existence) |
+| Persisted removal history, exposures, disarms, & late-merge warnings (`MilestoneSnapshot`) | Full `RemovalRecord` (evidence at apply), `RemovalExposure`, `WatchedPr`, `OutstandingDisarm` (`ObservedDisarmed` vs `AcceptedRisk` apart), `LateMergeWarning` | `removal_records: []`, `removal_exposures: []`, the board's warnings left out of `post_completion_warnings`; only redacted counts (`redacted_removals`, `redacted_watched_prs`, `redacted_pending_disarms`, `redacted_late_merge_warnings`) exposed |
+| `TaskReadOp::PullThreads` | Positional `PullThreads` via `ants_proto::resolve_pull_threads` (`Tie::Task`, ordered `threads`, `assignee`, `channel`, or `Unlinked::{NoSuchTask, NotTaskThread, TaskHasNoThread}`) | Positional `PullThreads { threads: [], unlinked: Some(Unlinked::Restricted) }` for **any** `task` ID on an unreadable board (checked before task lookup so existence is never leaked, and **never** falling back to `link.thread`) |
+| `TaskWhy` for a task on an unreadable board | `TaskReadOutcome::TaskWhy(TaskWhySnapshot)` | `TaskReadOutcome::Denied(TaskReadDenial::Restricted { board })` (checked before task lookup; never confirms task existence) |
+
+**Definitive Denial vs Transient Failure & Board-Visibility Reprojection (`boards_seq`, G2):**
+- Because `Board::visibility` is stored in `BOARDS_BUCKET` (outside `TASKS_BUCKET`), flipping a board from `Colony` to
+  `WebRestricted` leaves `TASKS_BUCKET` `log_seq` unchanged!
+- Every projected read response therefore carries **both** `log_seq: u64` (`TASKS_BUCKET` `view.upto`) **and**
+  `boards_seq: u64` (latest `BOARDS_BUCKET` stream sequence observed by the keeper when deriving `ReadScope`), plus
+  `as_of: DateTime<Utc>`.
+- **Exhaustive typed `wasm32` read-only outcomes (`Result<ReadOutcome<T>, Error>`):**
+  - `Err(Error)` = **transient failure or local preflight error** (`ErrorKind::Transport(TimedOut | Closed | NoResponders)`, `Malformed`, `CapabilityMissing`). On transient transport errors, Web MAY preserve previously displayed rows/messages with a stale/retry indicator. `ErrorKind::Transport(NotPermitted)` is not transient: a credential that lacks the right will not gain it on retry, so Web treats it like `CapabilityMissing` (clears the dependent views and offers renewal).
+  - `Ok(ReadOutcome::Denied(denial))` = **definitive keeper denial** (`TaskReadDenial::{Restricted { board }, NotFound { what }, CutoverIncomplete { message }, Invalid { why }}`). Web **MUST immediately clear** previously cached task rows or thread messages for the denied resource, even when `log_seq` is unchanged.
+  - `Ok(ReadOutcome::Ok(PullThreads { threads: [], unlinked: Some(Unlinked::Restricted) }))` = **definitive board restriction** on a PR link. Web **MUST immediately clear** previously cached thread messages for that PR, even at unchanged `log_seq`.
+  - `Ok(ReadOutcome::Ok(snapshot))` on refresh or reconnect = **authoritative reprojection**. Even at unchanged `log_seq`, Web MUST replace cached rows from the fresh snapshot (including when `boards_seq` advances or on reconnect), dropping any newly-restricted board's rows immediately. Under identical rights at the same `(log_seq, boards_seq)`, reprojected reads before and after a keeper restart are identical.
 
 ### 5.3 Non-Circular Cutover, Single `PERMISSIONS_VERSION` Owner, and Raw-Read Alignment
 
@@ -639,8 +723,10 @@ dependency graph is strictly acyclic:
 1. **`ants-nu3.4` (`ganondorf-wire`):** Single PR adds milestone permissions to unreleased `PERMISSIONS_VERSION = 5` (bumping to `6` only if a tag carrying `5` ships first):
    - Adds `ants.taskread.*` / reply subjects to `for_user`, `for_assistant`, `for_web`, and `for_task_keeper`.
    - **Removes `$JS.API.DIRECT.GET.KV_ants_tasks` from `Permissions::for_web`** immediately in `PERMISSIONS_VERSION = 5`.
-   - Defines `TaskReadOp::PullThreads { pr_urls: Vec<String> } -> PullThreadsSnapshot` so `ants-web` resolves PR-linked
-     threads strictly through the keeper without raw `TASKS_BUCKET` access.
+   - Moves shared `PullLink`, `Tie`, `LinkedThread`, `Unlinked` (adding `Unlinked::Restricted`), `PullThreads`, and
+     `pulls::resolve` into `ants-proto::pulls` (zero crate cycle) and defines
+     `TaskReadOp::PullThreads { links: Vec<PullLink> } -> PullThreadsSnapshot` so `ants-web` preserves
+     `Client::pull_threads(&PullLink)` semantics strictly through the keeper without raw `TASKS_BUCKET` access.
 2. **`ants-nu3.6` (`ganondorf-auth`):** Proves BOTH `RedactingProjector` (allowed/denied fixtures, `ProjectedNotReady`,
    `CycleNode::RestrictedBoard`, `EvidenceTarget::Restricted`, `EvidenceSlot::Unknown { reason: None }`,
    `PreviewInvalidationReason::RestrictedBoardChanged`, `PullThreads` filtering, `_PERSON` vs `_INBOX`
@@ -1104,7 +1190,7 @@ pub struct OutstandingDisarm {
 **Honest concurrency boundary:** `DirectKv::append` fences **only `TASKS_BUCKET`**, NOT `FORGE_STATE_BUCKET`. Therefore `preview_digest` rejects every change already observable at apply time, while durable `RemovalExposure` records handle every race arriving after apply — before AND after `Complete`.
 
 **Always persist `RemovalExposure` — even before any PR exists:**
-Whenever a removal (`RemoveTasks`, `Leave`, or duplicate-close Case 3) commits while `M.phase != Complete`, `_m.id.<M>` appends an immutable `RemovalRecord` AND creates a `RemovalExposure` for **every removed task**, including tasks with **zero** linked PRs (`NotStarted` / `UnderWay`):
+Whenever a removal (`RemoveTasks`, `Leave`, or duplicate-close Case 3) commits while `M.phase != Complete`, `_m.id.<M>` appends an immutable `RemovalRecord` (`§7.1` G4: the evidence evaluated for the bound `preview_digest`, frozen at apply) AND creates a `RemovalExposure` for **every removed task**, including tasks with **zero** linked PRs (`NotStarted` / `UnderWay`):
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1401,7 +1487,7 @@ stay external.
          RestrictedBoardChanged { board: BoardPrefix },
      }
      ```
-   - `LateMergeWarning` (projected in `MilestoneSnapshot` for both pre-`Complete` and post-`Complete` late landings; hook point for `ants-6lu` G4 web detail projection):
+   - `LateMergeWarning` (projected in `MilestoneSnapshot` for both pre-`Complete` and post-`Complete` late landings; projected for Web per `§7.1` G4 and Fixture 7):
      ```rust
      #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
      pub struct LateMergeWarning {
@@ -1423,29 +1509,247 @@ stay external.
          pub allowed_actions: Vec<LateMergeAction>,
      }
      ```
-2. **Authorized Reads (`TaskReadRequest` / `TaskReadReply` over `ants.taskread.*`):**
-   - `TaskReadOp::ListMilestones { board, phase }` -> `MilestoneListSnapshot`
-   - `TaskReadOp::ShowMilestone { milestone, board }` -> `MilestoneSnapshot` (per-board `target: EvidenceTarget`, `removal_exposures: Vec<RemovalExposure>` on readable boards, `redacted_watched_prs` / `redacted_pending_disarms` / `redacted_late_merge_warnings` counts on restricted boards, and top-level `post_completion_exposure: bool` + `post_completion_warnings: Vec<LateMergeWarning>` — serving CLI, `ants chat`, MCP, and `ants-6lu` G4 Web detail projection from one schema)
-   - `TaskReadOp::RemovalPreview { milestone, tasks, request_exclusion }` -> `RemovalPreview`
-   - `TaskReadOp::TaskWhy { task }` -> `TaskWhySnapshot { log_seq, ready_reasons: Vec<ProjectedNotReady>, focus_hold: Option<FocusHold>, dispatch_rank: Option<DispatchRank>, waiting_on_prereqs: Vec<BlockerRef> }`
-   - `TaskReadOp::PullThreads { pr_urls: Vec<String> }` -> `PullThreadsSnapshot` (replaces direct `KV_ants_tasks` reads in `ants-web`; see `ants-6lu` for G1 `PullLink` contract reconciliation)
-   - Every read response carries `log_seq: u64` (`view.upto`) and `as_of: DateTime<Utc>` (NATS server clock).
+2. **Shared Pull-Link Resolution Types (`crates/ants-proto/src/tasks/pulls.rs`, Zero Crate Cycle — G1):**
+   - Move `PullLink`, `Tie`, `LinkedThread`, `Unlinked`, `PullThreads`, and pure `pulls::resolve(link, task)` from
+     `crates/ants-client/src/pulls.rs` into **`crates/ants-proto/src/tasks/pulls.rs`** (matching `ants-proto`'s
+     `tasks.rs` + `tasks/` convention, zero I/O, `wasm32`-clean). `mod tasks` is private (`ants-proto/src/lib.rs:53`), so
+     the one public path is the `ants_proto` root: `ants_proto::{PullLink, Tie, LinkedThread, Unlinked, PullThreads,
+     resolve_pull_threads, resolve_pull_threads_scoped}` (no `ants_proto::pulls` or `ants_proto::tasks::pulls`). Keep
+     `crates/ants-client/src/pulls.rs` as a thin re-export
+     (`pub use ants_proto::{LinkedThread, PullLink, PullThreads, Tie, Unlinked, resolve_pull_threads as resolve, resolve_pull_threads_scoped as resolve_scoped};`,
+     preserving `ants-client/src/lib.rs:22`). Neither `ants-proto` nor `ants-daemon` depends on `ants-client`.
+   - Extend `Unlinked` with `Restricted`:
+     ```rust
+     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+     #[serde(rename_all = "snake_case")]
+     pub enum Unlinked {
+         NoLink,
+         NoSuchTask,
+         NotTaskThread,
+         TaskHasNoThread,
+         /// The named task's board is unreadable under the viewer's `ReadScope`.
+         /// Returned for ANY task ID on a restricted board regardless of existence,
+         /// and NEVER falls back to `link.thread`.
+         Restricted,
+     }
+     ```
+   - Keeper resolution `ants_proto::resolve_pull_threads_scoped(link: &PullLink, scope: &ReadScope, set: &TaskSet) -> PullThreads`:
+     1. `link.task == None` → `pulls::resolve(link, None)` (`Tie::Branch` when `link.thread.is_some()`, else
+        `Unlinked::NoLink`).
+     2. `link.task == Some(id)` and `!scope.can_read(&id.board())` → `PullThreads { threads: vec![], unlinked: Some(Unlinked::Restricted) }`
+        checked **before** `set.get(id)` so existence is never leaked and `link.thread` is never used as a fallback.
+     3. `link.task == Some(id)` and `scope.can_read(&id.board())` → `pulls::resolve(link, set.get(id))`, preserving
+        exact `Tie::Task`, ordered task threads (oldest first), `assignee`, `channel`, and `Unlinked::{NoSuchTask,
+        NotTaskThread, TaskHasNoThread}` with zero fallback to branch.
 
-### 7.2 `ants-client` Shared API (`crates/ants-client/src/client/milestones.rs`)
+3. **Authorized Reads (`TaskReadRequest` / `TaskReadReply` / `TaskReadOutcome` over `ants.taskread.*` — G1–G6):**
+   ```rust
+   pub const MAX_PULL_THREAD_LINKS: usize = 64;
+   pub const DEFAULT_MILESTONE_TASK_LIMIT: u32 = 200;
+   pub const MAX_MILESTONE_TASK_LIMIT: u32 = 500;
+   pub const DEFAULT_MILESTONE_LIST_LIMIT: u32 = 100;
+   pub const MAX_MILESTONE_LIST_LIMIT: u32 = 200;
 
-All methods compile cleanly on `wasm32-unknown-unknown` and automatically route to the session's credential class
-(`ants.taskread.<human>.person` → `_PERSON.<human>.taskread` for CLI/`ants chat`; `ants.taskread.<human>.web` →
-`_INBOX.<human>.taskread.web` for web sessions):
-- `Client::milestones(&self, board, phase) -> Result<MilestoneListSnapshot, Error>`
-- `Client::milestone(&self, id, board) -> Result<MilestoneSnapshot, Error>`
-- `Client::removal_preview(&self, id, tasks, request_exclusion) -> Result<RemovalPreview, Error>`
-- `Client::task_why(&self, task) -> Result<TaskWhySnapshot, Error>`
-- `Client::pull_threads(&self, pr_urls) -> Result<PullThreadsSnapshot, Error>`
-- Pure shared derivation & formatting helpers in `crates/ants-client/src/milestones.rs` (ensuring identical rendering across CLI, `ants chat`, and `ants-web`, with untrusted text scrubbed via `ants_proto::text` on terminal surfaces):
+   #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+   #[serde(rename_all = "snake_case")]
+   pub enum TaskReadRoute {
+       Ant,
+       Person,
+       Web,
+   }
+
+   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+   pub struct TaskReadRequest {
+       pub id: Uuid,
+       pub by: UserId,
+       pub route: TaskReadRoute,
+       pub op: TaskReadOp,
+       pub requested_at: DateTime<Utc>,
+       pub expires_at: DateTime<Utc>,
+   }
+
+   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+   pub struct TaskReadReply {
+       pub request_id: Uuid,
+       pub by: UserId,
+       pub route: TaskReadRoute,
+       #[serde(flatten)]
+       pub outcome: TaskReadOutcome,
+   }
+
+   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+   #[serde(tag = "outcome", rename_all = "snake_case")]
+   pub enum TaskReadOutcome {
+       Milestones(MilestoneListSnapshot),
+       Milestone(MilestoneSnapshot),
+       RemovalPreview(RemovalPreview),
+       TaskWhy(TaskWhySnapshot),
+       PullThreads(PullThreadsSnapshot),
+       /// Definitive keeper-level denial (never a transient transport error).
+       Denied(TaskReadDenial),
+   }
+
+   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+   #[serde(tag = "denial", rename_all = "snake_case")]
+   pub enum TaskReadDenial {
+       /// Returned for any task/resource on an unreadable board regardless of existence.
+       Restricted { board: BoardPrefix },
+       /// Named milestone, task (on a readable board), or board filter not found.
+       NotFound { what: String },
+       /// Fail-closed cutover gate: `WebRestricted` board present while `web_read_cutover < 5`.
+       CutoverIncomplete { message: String },
+       /// Malformed request (e.g. batch > `MAX_PULL_THREAD_LINKS`, invalid cursor, `limit == 0`).
+       Invalid { why: String },
+   }
+   ```
+   - **Operations (`TaskReadOp`):**
+     - `TaskReadOp::ListMilestones(ListMilestonesQuery { board: Option<BoardPrefix>, phase: Option<MilestonePhase>, include_completed: bool, cursor: Option<MilestoneId>, limit: Option<u32> })` → `MilestoneListSnapshot`
+       - **List filter & aggregate semantics (G5):** `board: Some(B)` selects milestones where `B` is in `Accepted` or
+         `Invited` participation (regardless of whether `B` is readable or `WebRestricted`; `Declined`/`Left` excluded).
+         `phase: None` with `include_completed: false` (default) excludes `Complete`; `phase: Some(Complete)` or
+         `include_completed: true` includes `Complete`. Every `MilestoneListItem.overall` ALWAYS aggregates across ALL
+         `Accepted` boards of that milestone, and `board_focuses` reports the current `active_focus`, `spillover`, and
+         `backlog` per board in the filter scope (or all boards when `board: None`).
+     - `TaskReadOp::ShowMilestone(ShowMilestoneQuery { milestone: MilestoneId, board: Option<BoardPrefix>, task_scope: MilestoneTaskScope, cursor: Option<String>, limit: Option<u32> })` → `MilestoneSnapshot`
+       - **Detail filter & aggregate semantics (G3, G5):** `task_scope` defaults to `MilestoneTaskScope::Open` (all
+         non-closed tasks: `open | active | waiting | stalled | deferred`), or `MilestoneTaskScope::All` (all scoped
+         tasks including `done | failed`). Ordering per readable board is deterministic: blockers first, then
+         non-closed before closed, then `(priority, created_at, id)`. Each `MilestoneBoardSnapshot` includes
+         `tasks_scope`, `tasks_total`, `tasks_truncated`, and `next_cursor` (opaque `<board>:<task_id>` keyset cursor;
+         default `limit = 200`, max `500`), so typical milestones return the **complete** matching task set in one RPC
+         and large milestones page deterministically. Every `MilestoneTaskView` includes `assignee`, `dispatch_rank`
+         (snake_case `Option<DispatchRank>`, `Some` **only** for dependency-ready non-live `Open` eligible tasks per
+         `§4.1`), `focus_hold`, `unlanded_result_pr: Option<String>`, `pending_reviews: Vec<PendingReviewRef>`,
+         `waiting_on_prereqs: Vec<BlockerRef>`, and `dependencies: Vec<TaskDepView>` (direct `Blocks`/`ParentChild`
+         edges, redacted via `BlockerRef::Restricted` for unreadable boards).
+       - **Aggregate scope when `board: Some(B)`:** If `B` does not participate in `milestone`, the keeper returns
+         `TaskReadOutcome::Denied(TaskReadDenial::NotFound { .. })`. If `B` participates, `boards` contains ONLY `[B]`
+         (full task rows if `readable`, or `tasks: []` + `redacted_counts` if `!readable`), while `overall` **ALWAYS**
+         reports the whole-milestone aggregate across ALL `Accepted` boards (never substituting `B`'s local counts for
+         the milestone total) and echoes `filter: { board: Some(B), task_scope }`.
+       - **Persisted removal history, exposure, and post-completion projection (G4, over `§6.1`–`§6.4` of
+         `ants-nu3.3.3`):** A prospective `RemovalPreview` cannot supply history, so `MilestoneSnapshot` detail
+         projects what `_m.id.<M>` persisted at and after each apply, never re-evaluating it:
+         - **`MilestoneBoardSnapshot.removal_records: Vec<RemovalRecord>`** (readable boards): one immutable record per
+           applied removal of a task homed on the board (`RemoveTasks`, `Leave`, or duplicate-close Case 3), appended at
+           `T1` with the evidence the keeper evaluated for the bound `preview_digest` at apply, frozen:
+           ```rust
+           #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+           #[serde(tag = "kind", rename_all = "snake_case")]
+           pub enum RemovalKind {
+               RemoveTasks,
+               Leave,
+               DuplicateClose { duplicate_of: TaskId },
+           }
+
+           #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+           pub struct RemovalRecord {
+               pub removal_seq: u64,
+               pub task: TaskId,
+               pub board: BoardPrefix,
+               pub kind: RemovalKind,
+               pub by: UserId,
+               pub at: DateTime<Utc>,
+               pub reason: String,
+               pub request_exclusion: bool,
+               pub preview_digest: String,
+               pub was_blocker: bool,
+               pub work_state_at_apply: RemovalWorkState,
+               /// Exactly the `evidence` of the bound preview item at apply (`board_target`, per-PR
+               /// `landed` / `contained` / `observable_arm`, `verified_in_candidate`), each slot `Known` or
+               /// `Unknown { reason }`. Later forge or attestation changes never rewrite it; they appear in the
+               /// matching `RemovalExposure` instead.
+               pub evidence_at_apply: TaskRemovalEvidence,
+               /// The approval recorded with the removal, `{ by, at }` (`ScopeApproval`, as on `TaskChange::Closed`).
+               #[serde(default, skip_serializing_if = "Option::is_none")]
+               pub approval: Option<ScopeApproval>,
+               #[serde(default, skip_serializing_if = "Option::is_none")]
+               pub candidate_decision: Option<CandidateDecision>,
+               #[serde(default, skip_serializing_if = "Vec::is_empty")]
+               pub created_tasks: Vec<TaskId>,
+           }
+           ```
+           `TaskRemovalEvidence` (`§6.1`) is the preview item's `evidence` type (Fixture 2) and `RemovalWorkState` names its
+           `work_state` type, so CLI, `ants chat`, MCP and Web
+           render history and preview with one helper. `affected_dependents` is not persisted: dependents on any
+           board are a live read (`dependencies` on task rows).
+         - **`MilestoneBoardSnapshot.removal_exposures: Vec<RemovalExposure>`** (readable boards): the live
+           `§6.4` exposure per removed task, joined to its record by `(removal_seq, task)` — `watched_prs` (empty for
+           a task removed before any PR, still shown as tracked), per-PR `watch_state`, `last_head`, `last_arm`
+           (`ObservableArmState`, `unknown` when no fresh bus state), `disarm` (`pending { trigger }` or
+           `resolved { observed_disarmed | accepted_risk }`, never merged into one "done" state) with
+           `disarm_history`, `late_merges`, and `late_merge_decision`.
+         - **`MilestoneSnapshot.post_completion_exposure: bool` and `post_completion_warnings: Vec<LateMergeWarning>`**:
+           warnings of readable boards only; `post_completion_exposure` stays the milestone-wide flag (like the
+           aggregate counts, it names no board, task or PR).
+         - **Restricted boards** (`!scope.can_read(B)`): `removal_records: []`, `removal_exposures: []`, B's
+           post-completion warnings omitted from `post_completion_warnings`, and only the counts
+           `redacted_removals`, `redacted_watched_prs`, `redacted_pending_disarms`, `redacted_late_merge_warnings`
+           (pending + post-completion, unresolved) — zero task ID, PR URL, repo, branch, SHA, actor, time, reason,
+           or unknown reason.
+         - **Unknown variants on readable boards:** `EvidenceSlot::Unknown { reason: Some(_) }` and
+           `ObservableArmState::Unknown` render as unknown, never as absent, landed, contained or disarmed.
+         - **Paging and reprojection:** removal history and exposures are returned whole on every page of
+           `ShowMilestone`, independent of `task_scope`, `cursor` and `limit` (removed tasks are not task rows); they
+           are folded from `_m.id.<M>` only, so reads at the same `(log_seq, boards_seq)` under the same rights are
+           identical before and after a keeper restart, and a board turning `WebRestricted` empties them on the next
+           reprojection (Web replaces its cached history, `§5.2`). Fixture 7 (`§8.7`) is the canonical shape.
+     - `TaskReadOp::RemovalPreview { milestone, tasks, request_exclusion }` → `RemovalPreview`
+     - `TaskReadOp::TaskWhy { task }` → `TaskWhySnapshot { schema_version, log_seq, boards_seq, as_of, task, board, ready_reasons: Vec<ProjectedNotReady>, focus_hold: Option<FocusHold>, dispatch_rank: Option<DispatchRank>, waiting_on_prereqs: Vec<BlockerRef> }`
+       (or `TaskReadOutcome::Denied(TaskReadDenial::Restricted { board })` for any task ID on an unreadable board,
+       without confirming existence)
+     - `TaskReadOp::PullThreads { links: Vec<PullLink> }` → `PullThreadsSnapshot { schema_version, log_seq, boards_seq, as_of, results: Vec<PullThreads> }`
+       (positional 1:1 with `links`: `results.len() == links.len()`)
+   - Every read response carries `schema_version: u32` (`1`), `log_seq: u64` (`TASKS_BUCKET` `view.upto`),
+     `boards_seq: u64` (`BOARDS_BUCKET` latest sequence), and `as_of: DateTime<Utc>` (NATS server clock).
+
+### 7.2 `ants-client` Shared API (`crates/ants-client/src/client/milestones.rs`, `threads.rs`, `device.rs`)
+
+All methods compile cleanly on `wasm32-unknown-unknown`, enforce `Capabilities::taskread` locally (returning
+`Err(ErrorKind::CapabilityMissing { capability: "taskread" })` when absent — zero version gate, zero raw fallback),
+route deterministically from `Session.web` (`ants.taskread.<human>.web` → `_INBOX.<human>.taskread.web` for web;
+`ants.taskread.<human>.person` → `_PERSON.<human>.taskread` for CLI/`ants chat`), and correlate concurrent same-user
+calls by echoed `request_id: Uuid` under subscribe-before-publish (`TASKREAD_WAIT = 10s` overall deadline):
+
+```rust
+/// Exhaustive wasm32-serializable outcome for keeper-projected read-only calls.
+/// Transient transport/protocol errors and missing local capabilities stay `Err(crate::error::Error)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ReadOutcome<T> {
+    Ok(T),
+    /// Definitive keeper denial: web views MUST clear previously cached rows/messages for this resource
+    /// even when `log_seq` has not changed.
+    Denied(TaskReadDenial),
+}
+```
+
+- `Client::milestones(&self, query: &ListMilestonesQuery) -> Result<ReadOutcome<MilestoneListSnapshot>, Error>`
+- `Client::milestone(&self, query: &ShowMilestoneQuery) -> Result<ReadOutcome<MilestoneSnapshot>, Error>`
+- `Client::removal_preview(&self, id: &MilestoneId, tasks: &[TaskId], request_exclusion: bool) -> Result<ReadOutcome<RemovalPreview>, Error>`
+- `Client::task_why(&self, task: &TaskId) -> Result<ReadOutcome<TaskWhySnapshot>, Error>`
+- `Client::pull_threads(&self, link: &PullLink) -> Result<ReadOutcome<PullThreads>, Error>`
+  - Keeps the `&PullLink` argument and `pulls::resolve` semantics (`crates/ants-client/src/client/threads.rs:60`); the return
+    type changes from `Result<PullThreads, Error>` to `Result<ReadOutcome<PullThreads>, Error>`, so ants-web's callers
+    match the `Denied` arm.
+  - When `link.task.is_none()`: resolves **locally** via `ants_proto::resolve_pull_threads(link, None)` with **zero** keeper
+    RPC and without requiring `Capabilities::taskread` (`Tie::Branch` or `Unlinked::NoLink`).
+  - When `link.task.is_some()`: checks `Capabilities::taskread`, sends `TaskReadOp::PullThreads { links: vec![link.clone()] }`,
+    and returns `ReadOutcome::Ok(PullThreads)` (including `Unlinked::Restricted` on unreadable boards) or
+    `ReadOutcome::Denied(denial)` (e.g. `CutoverIncomplete`).
+- `Client::pull_threads_batch(&self, links: &[PullLink]) -> Result<ReadOutcome<PullThreadsSnapshot>, Error>`
+  - Batch variant preserving exact positional order; resolves locally if every link has `task: None`, otherwise sends
+    `TaskReadOp::PullThreads { links: links.to_vec() }`.
+- Re-exports `pub use ants_proto::{LinkedThread, PullLink, PullThreads, Tie, Unlinked, resolve_pull_threads as resolve, resolve_pull_threads_scoped as resolve_scoped};` in
+  `crates/ants-client/src/pulls.rs`.
+- Pure shared derivation & formatting helpers in `crates/ants-client/src/milestones.rs` (ensuring identical rendering
+  across CLI, `ants chat`, and `ants-web`, with untrusted text scrubbed via `ants_proto::text` on terminal surfaces):
   `original_commitment_progress(counts)`, `board_readiness_summary(board)`, `aggregate_readiness_summary(snapshot)`,
   `format_evidence_target(target)`, `summarize_removal_evidence(evidence)` (rendering `Landed`, `Contained`, and
-  `VerifiedInCandidate` strictly apart with the non-exclusion notice), `summarize_disarm(disarm)` (rendering
-  `observable_arm` apart from `Pending` / `ObservedDisarmed` / `AcceptedRisk`), and `exposure_summary(snapshot)`.
+  `VerifiedInCandidate` strictly apart with the non-exclusion notice, for both `RemovalPreview` items and
+  `RemovalRecord.evidence_at_apply`), `summarize_disarm(disarm)` (rendering `observable_arm` apart from `Pending` /
+  `ObservedDisarmed` / `AcceptedRisk`), and `exposure_summary(snapshot)` (counting readable exposures and the
+  `redacted_*` counts of restricted boards).
 
 ---
 
@@ -1454,20 +1758,24 @@ All methods compile cleanly on `wasm32-unknown-unknown` and automatically route 
 Canonical versioned fixtures live in `crates/ants-proto/tests/fixtures/milestones/` (reused by `.4`, `.6`, `.8.1`,
 `.10`, `.11`, `.14`, and `web-3g7`).
 
-### 8.1 Fixture 1: Three-Board Shared `MilestoneSnapshot` (`ants`, `hub`, `web` + Restricted Redaction)
+### 8.1 Fixture 1: Three-Board Shared `MilestoneSnapshot` (`ants`, `hub`, `web` + Restricted Redaction, `task_scope: "open"`)
 
 One shared milestone `"Sign-up on the host"` (`ms-k4p`) in `release_candidate` (entered when `ants` recorded `0.9.0-rc.1`;
 `hub` has not yet recorded its candidate; `web` is unversioned and `pending` on `ms-msg`). Projected for a restricted
-web viewer (`alice`, `web: true`) where board `hub` has `BoardVisibility::WebRestricted` (notice `hub`'s `target` is
-`{ "kind": "restricted" }` with zero repo/branch/commit leakage, and exposure details on `hub` degrade to redacted
-counts only):
+web viewer (`alice`, `web: true`) where board `hub` has `BoardVisibility::WebRestricted`, queried with
+`ShowMilestoneQuery { milestone: "ms-k4p", board: None, task_scope: Open, cursor: None, limit: None }`. Every open task
+of every readable board appears (`ants`: all 3 open tasks; `web`: 1 open task; `hub`: redacted, `tasks: []`); `hub`'s
+`target` is `{ "kind": "restricted" }` with zero repo/branch/commit leakage, and removal history and exposure on `hub`
+degrade to redacted counts only:
 
 ```json
 {
   "schema_version": 1,
   "log_seq": 412,
+  "boards_seq": 18,
   "as_of": "2026-12-15T18:00:00Z",
   "viewer": { "by": "alice", "web": true, "restricted_boards": ["hub"] },
+  "filter": { "board": null, "task_scope": "open" },
   "milestone": {
     "id": "ms-k4p",
     "name": "Sign-up on the host",
@@ -1480,7 +1788,7 @@ counts only):
   "overall": {
     "ready": false,
     "not_ready_boards": ["ants", "hub"],
-    "pending_disarms": 1,
+    "pending_disarms": 0,
     "late_merge_warnings": 0,
     "counts": {
       "original_committed": 20,
@@ -1534,6 +1842,10 @@ counts only):
         "blockers_total": 3, "blockers_done": 2, "blockers_failed": 0,
         "blockers_unlanded_or_review": 1, "pending_reviews": 1
       },
+      "tasks_scope": "open",
+      "tasks_total": 3,
+      "tasks_truncated": false,
+      "next_cursor": null,
       "tasks": [
         {
           "id": "ants-a1",
@@ -1541,16 +1853,68 @@ counts only):
           "state": "waiting",
           "kind": "task",
           "priority": 1,
+          "assignee": { "kind": "ant", "ant": "ganondorf-wire" },
           "is_blocker": true,
           "in_original_commitment": true,
           "freeze_exception": null,
-          "dispatch_rank": 1,
+          "dispatch_rank": null,
           "focus_hold": null,
-          "waiting_on_prereqs": []
+          "unlanded_result_pr": "https://anthub.quangle.net/quang/ants#201",
+          "pending_reviews": [
+            {
+              "id": "ants-a1.1",
+              "title": "Review accounts directory records",
+              "state": "open",
+              "assignee": { "kind": "ant", "ant": "rauru" }
+            }
+          ],
+          "waiting_on_prereqs": [],
+          "dependencies": []
+        },
+        {
+          "id": "ants-a2",
+          "title": "Fix hosted login pairing redirect on empty state",
+          "state": "open",
+          "kind": "bug",
+          "priority": 1,
+          "assignee": { "kind": "ant", "ant": "ganondorf-cli" },
+          "is_blocker": false,
+          "in_original_commitment": false,
+          "freeze_exception": null,
+          "dispatch_rank": "focused_scope",
+          "focus_hold": null,
+          "unlanded_result_pr": null,
+          "pending_reviews": [],
+          "waiting_on_prereqs": [],
+          "dependencies": []
+        },
+        {
+          "id": "ants-a5",
+          "title": "Polish colony export diagnostic wording",
+          "state": "open",
+          "kind": "task",
+          "priority": 2,
+          "assignee": null,
+          "is_blocker": false,
+          "in_original_commitment": true,
+          "freeze_exception": null,
+          "dispatch_rank": null,
+          "focus_hold": {
+            "hold": "frozen",
+            "milestone": "ms-k4p",
+            "milestone_name": "Sign-up on the host",
+            "phase": "release_candidate"
+          },
+          "unlanded_result_pr": null,
+          "pending_reviews": [],
+          "waiting_on_prereqs": [],
+          "dependencies": []
         }
       ],
+      "removal_records": [],
       "removal_exposures": [],
       "redacted_counts": {},
+      "redacted_removals": 0,
       "redacted_watched_prs": 0,
       "redacted_pending_disarms": 0,
       "redacted_late_merge_warnings": 0
@@ -1577,11 +1941,17 @@ counts only):
         "blockers_total": 2, "blockers_done": 1, "blockers_failed": 0,
         "blockers_unlanded_or_review": 1, "pending_reviews": 1
       },
+      "tasks_scope": "open",
+      "tasks_total": 0,
+      "tasks_truncated": false,
+      "next_cursor": null,
       "tasks": [],
+      "removal_records": [],
       "removal_exposures": [],
       "redacted_counts": { "done": 4, "open": 1, "waiting": 1 },
-      "redacted_watched_prs": 1,
-      "redacted_pending_disarms": 1,
+      "redacted_removals": 0,
+      "redacted_watched_prs": 0,
+      "redacted_pending_disarms": 0,
       "redacted_late_merge_warnings": 0
     },
     {
@@ -1609,6 +1979,10 @@ counts only):
         "blockers_total": 1, "blockers_done": 1, "blockers_failed": 0,
         "blockers_unlanded_or_review": 0, "pending_reviews": 0
       },
+      "tasks_scope": "open",
+      "tasks_total": 1,
+      "tasks_truncated": false,
+      "next_cursor": null,
       "tasks": [
         {
           "id": "web-w4",
@@ -1616,6 +1990,7 @@ counts only):
           "state": "open",
           "kind": "task",
           "priority": 2,
+          "assignee": { "kind": "ant", "ant": "mipha-host" },
           "is_blocker": false,
           "in_original_commitment": true,
           "freeze_exception": null,
@@ -1626,11 +2001,46 @@ counts only):
             "milestone_name": "Sign-up on the host",
             "phase": "release_candidate"
           },
-          "waiting_on_prereqs": [{ "kind": "restricted", "board": "hub", "state": "open" }]
+          "unlanded_result_pr": null,
+          "pending_reviews": [],
+          "waiting_on_prereqs": [{ "kind": "restricted", "board": "hub", "state": "open" }],
+          "dependencies": [
+            { "kind": "blocks", "target": { "kind": "restricted", "board": "hub", "state": "open" } }
+          ]
         }
       ],
-      "removal_exposures": [],
+      "removal_records": [
+        {
+          "removal_seq": 405,
+          "task": "web-w2",
+          "board": "web",
+          "kind": { "kind": "remove_tasks" },
+          "by": "mipha",
+          "at": "2026-12-14T15:00:00Z",
+          "reason": "message search moved to ms-msg",
+          "request_exclusion": false,
+          "preview_digest": "sha256:5e0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8",
+          "was_blocker": false,
+          "work_state_at_apply": "active",
+          "evidence_at_apply": {
+            "board_target": { "kind": "unset" },
+            "prs": [],
+            "verified_in_candidate": { "status": "unknown", "reason": "target_unset" }
+          }
+        }
+      ],
+      "removal_exposures": [
+        {
+          "removal_seq": 405,
+          "task": "web-w2",
+          "board": "web",
+          "request_exclusion": false,
+          "removed_at_seq": 405,
+          "watched_prs": {}
+        }
+      ],
       "redacted_counts": {},
+      "redacted_removals": 0,
       "redacted_watched_prs": 0,
       "redacted_pending_disarms": 0,
       "redacted_late_merge_warnings": 0
@@ -1645,6 +2055,7 @@ counts only):
 {
   "schema_version": 1,
   "log_seq": 415,
+  "boards_seq": 18,
   "milestone_seq": 398,
   "as_of": "2026-12-15T18:05:00Z",
   "milestone": "ms-k4p",
@@ -2023,6 +2434,7 @@ and zero reason, task ID, PR URL, repo, branch, SHA, or timestamp detail.)*
 {
   "schema_version": 1,
   "log_seq": 412,
+  "boards_seq": 18,
   "as_of": "2026-12-14T18:00:00Z",
   "task": "web-w4",
   "board": "web",
@@ -2045,36 +2457,665 @@ and zero reason, task ID, PR URL, repo, branch, SHA, or timestamp detail.)*
 }
 ```
 
-### 8.4 Fixture 4: `PullThreadsSnapshot` (`TaskReadOp::PullThreads`, Web Replacement for Raw `KV_ants_tasks`)
+### 8.4 Fixture 4: `PullThreadsSnapshot` (`TaskReadOp::PullThreads`, Preserving `PullLink` / `pulls::resolve` + `Unlinked::Restricted` — G1)
+
+Request input (`TaskReadOp::PullThreads`):
+
+```json
+{
+  "links": [
+    {
+      "task": "ants-a1",
+      "thread": "01a27594-4bcd-769d-ace1-3bba79a4f0a9"
+    },
+    {
+      "task": "ants-a2"
+    },
+    {
+      "task": "ants-a1",
+      "thread": "01a27500-0000-7000-8000-000000000099"
+    },
+    {
+      "task": "hub-999",
+      "thread": "01a27511-0000-7000-8000-000000000088"
+    },
+    {
+      "thread": "01a27522-0000-7000-8000-000000000077"
+    }
+  ]
+}
+```
+
+Response (`PullThreadsSnapshot`, positional 1:1 with `links` for restricted web viewer `alice` where `hub` is
+`WebRestricted`):
 
 ```json
 {
   "schema_version": 1,
   "log_seq": 412,
+  "boards_seq": 18,
   "as_of": "2026-12-14T18:00:00Z",
-  "pulls": [
+  "results": [
     {
-      "pr_url": "https://anthub.quangle.net/quang/ants#199",
       "threads": [
         {
-          "task": "ants-a3",
-          "board": "ants",
           "thread": "01a27594-4bcd-769d-ace1-3bba79a4f0a9",
-          "assignee": { "kind": "ant", "ant": "ganondorf-wire" }
+          "tie": "task",
+          "assignee": {
+            "kind": "ant",
+            "ant": "ganondorf-wire"
+          },
+          "channel": "ants-tasks"
         }
       ]
     },
     {
-      "pr_url": "https://anthub.quangle.net/quang/anthub#151",
-      "threads": []
+      "threads": [
+        {
+          "thread": "01a27580-1111-7000-8000-000000000001",
+          "tie": "task",
+          "assignee": {
+            "kind": "ant",
+            "ant": "ganondorf-cli"
+          },
+          "channel": "ants-tasks"
+        },
+        {
+          "thread": "01a27590-2222-7000-8000-000000000002",
+          "tie": "task",
+          "assignee": {
+            "kind": "ant",
+            "ant": "ganondorf-cli"
+          },
+          "channel": "ants-tasks"
+        }
+      ]
+    },
+    {
+      "threads": [],
+      "unlinked": "not_task_thread"
+    },
+    {
+      "threads": [],
+      "unlinked": "restricted"
+    },
+    {
+      "threads": [
+        {
+          "thread": "01a27522-0000-7000-8000-000000000077",
+          "tie": "branch"
+        }
+      ]
     }
   ]
 }
 ```
-*(In Fixture 4, `anthub#151` belongs to restricted board `hub`, so `threads` is empty for the restricted web viewer — zero
-task ID or thread ID leakage!)*
 
-### 8.5 Consumer Review Reference Checklists (Reconciled for `ants-nu3.3`)
+*(Index `[2]` proves a task + non-matching branch thread returns `not_task_thread` and NEVER falls back to `branch`.
+Index `[3]` proves ANY task ID on restricted board `hub` returns `restricted` regardless of whether `hub-999` exists,
+and NEVER falls back to `branch`. Index `[4]` resolves locally in single-link `Client::pull_threads` without hitting
+the keeper, and resolves identically inside a batch. `None` fields are left out, as the existing
+`skip_serializing_if = "Option::is_none"` attributes on `PullLink`, `LinkedThread` and `PullThreads` write them.)*
+
+### 8.5 Fixture 5: `MilestoneListSnapshot` (`TaskReadOp::ListMilestones` — G5)
+
+Queried with `ListMilestonesQuery { board: None, phase: None, include_completed: false, cursor: None, limit: None }`
+for restricted web viewer `alice` (`hub` is `WebRestricted`):
+
+```json
+{
+  "schema_version": 1,
+  "log_seq": 412,
+  "boards_seq": 18,
+  "as_of": "2026-12-14T18:00:00Z",
+  "viewer": { "by": "alice", "web": true, "restricted_boards": ["hub"] },
+  "filter": { "board": null, "phase": null, "include_completed": false },
+  "board_focuses": [
+    {
+      "board": "ants",
+      "readable": true,
+      "active_focus": "ms-k4p",
+      "active_focus_name": "Sign-up on the host",
+      "spillover": false,
+      "backlog": false
+    },
+    {
+      "board": "hub",
+      "readable": false,
+      "active_focus": "ms-k4p",
+      "active_focus_name": "Sign-up on the host",
+      "spillover": false,
+      "backlog": false
+    },
+    {
+      "board": "web",
+      "readable": true,
+      "active_focus": "ms-msg",
+      "active_focus_name": "Messages first",
+      "spillover": false,
+      "backlog": false
+    }
+  ],
+  "milestones": [
+    {
+      "milestone": {
+        "id": "ms-k4p",
+        "name": "Sign-up on the host",
+        "owner_board": "ants",
+        "phase": "release_candidate",
+        "release_path": true,
+        "frozen_at": "2026-12-14T16:00:00Z"
+      },
+      "overall": {
+        "ready": false,
+        "not_ready_boards": ["ants", "hub"],
+        "counts": {
+          "original_committed": 20,
+          "added_after_activation": 2,
+          "completed_from_original": 12,
+          "completed_total": 13,
+          "failed_not_delivered": 1,
+          "removed_from_original": 1,
+          "removed_added": 0,
+          "carried_over_from_original": 1,
+          "carried_over_added": 0,
+          "remaining_open": 6,
+          "blockers_total": 6,
+          "blockers_done": 4,
+          "blockers_failed": 0,
+          "blockers_unlanded_or_review": 2,
+          "pending_reviews": 2
+        }
+      },
+      "boards": [
+        {
+          "board": "ants",
+          "readable": true,
+          "participation": "accepted",
+          "local_owner": "ganondorf",
+          "release_version": "0.9.0",
+          "target_branch": "main",
+          "focus": { "status": "focused", "spillover": false, "backlog": false },
+          "candidate": {
+            "version": "0.9.0-rc.1",
+            "commit": "8318695e49b19c6230e6db515f89415061cab135",
+            "verified": true,
+            "signed_off": false,
+            "invalidated": null
+          },
+          "ready": false,
+          "not_ready_reasons": [
+            { "code": "blocker_open", "count": 1 },
+            { "code": "candidate_not_signed_off", "version": "0.9.0-rc.1" }
+          ],
+          "counts": {
+            "original_committed": 9, "added_after_activation": 1,
+            "completed_from_original": 7, "completed_total": 7,
+            "failed_not_delivered": 0, "removed_from_original": 0, "removed_added": 0,
+            "carried_over_from_original": 0, "carried_over_added": 0, "remaining_open": 3,
+            "blockers_total": 3, "blockers_done": 2, "blockers_failed": 0,
+            "blockers_unlanded_or_review": 1, "pending_reviews": 1
+          }
+        },
+        {
+          "board": "hub",
+          "readable": false,
+          "participation": "accepted",
+          "local_owner": "daruk",
+          "release_version": "1.4.0",
+          "target_branch": "main",
+          "focus": { "status": "focused", "spillover": false, "backlog": false },
+          "candidate": null,
+          "ready": false,
+          "not_ready_reasons": [
+            { "code": "blocker_open", "count": 1 },
+            { "code": "candidate_missing" }
+          ],
+          "counts": {
+            "original_committed": 6, "added_after_activation": 0,
+            "completed_from_original": 4, "completed_total": 4,
+            "failed_not_delivered": 0, "removed_from_original": 0, "removed_added": 0,
+            "carried_over_from_original": 0, "carried_over_added": 0, "remaining_open": 2,
+            "blockers_total": 2, "blockers_done": 1, "blockers_failed": 0,
+            "blockers_unlanded_or_review": 1, "pending_reviews": 1
+          }
+        },
+        {
+          "board": "web",
+          "readable": true,
+          "participation": "accepted",
+          "local_owner": "mipha",
+          "release_version": null,
+          "target_branch": null,
+          "focus": { "status": "pending", "active_focus": "ms-msg", "spillover": false, "backlog": false },
+          "candidate": null,
+          "ready": true,
+          "not_ready_reasons": [],
+          "counts": {
+            "original_committed": 5, "added_after_activation": 1,
+            "completed_from_original": 1, "completed_total": 2,
+            "failed_not_delivered": 1, "removed_from_original": 1, "removed_added": 0,
+            "carried_over_from_original": 1, "carried_over_added": 0, "remaining_open": 1,
+            "blockers_total": 1, "blockers_done": 1, "blockers_failed": 0,
+            "blockers_unlanded_or_review": 0, "pending_reviews": 0
+          }
+        }
+      ]
+    },
+    {
+      "milestone": {
+        "id": "ms-msg",
+        "name": "Messages first",
+        "owner_board": "web",
+        "phase": "active",
+        "release_path": false,
+        "frozen_at": null
+      },
+      "overall": {
+        "ready": false,
+        "not_ready_boards": ["web"],
+        "counts": {
+          "original_committed": 4,
+          "added_after_activation": 0,
+          "completed_from_original": 3,
+          "completed_total": 3,
+          "failed_not_delivered": 0,
+          "removed_from_original": 0,
+          "removed_added": 0,
+          "carried_over_from_original": 0,
+          "carried_over_added": 0,
+          "remaining_open": 1,
+          "blockers_total": 2,
+          "blockers_done": 1,
+          "blockers_failed": 0,
+          "blockers_unlanded_or_review": 1,
+          "pending_reviews": 0
+        }
+      },
+      "boards": [
+        {
+          "board": "web",
+          "readable": true,
+          "participation": "accepted",
+          "local_owner": "mipha",
+          "release_version": null,
+          "target_branch": null,
+          "focus": { "status": "focused", "spillover": false, "backlog": false },
+          "candidate": null,
+          "ready": false,
+          "not_ready_reasons": [{ "code": "blocker_open", "count": 1 }],
+          "counts": {
+            "original_committed": 4, "added_after_activation": 0,
+            "completed_from_original": 3, "completed_total": 3,
+            "failed_not_delivered": 0, "removed_from_original": 0, "removed_added": 0,
+            "carried_over_from_original": 0, "carried_over_added": 0, "remaining_open": 1,
+            "blockers_total": 2, "blockers_done": 1, "blockers_failed": 0,
+            "blockers_unlanded_or_review": 1, "pending_reviews": 0
+          }
+        }
+      ]
+    }
+  ],
+  "total": 2,
+  "truncated": false,
+  "next_cursor": null
+}
+```
+
+### 8.6 Fixture 6: Wire Envelope Correlation (`TaskReadRequest` / `TaskReadReply`) & Definitive Denial (`TaskReadDenial` — G2, G6)
+
+Same-human web request (published to `ants.taskread.alice.web` after subscribing to `_INBOX.alice.taskread.web`) and
+definitive restriction reply (published by keeper to `_INBOX.alice.taskread.web`, echoing `request_id`):
+
+```json
+{
+  "request": {
+    "id": "01a275e1-1111-7000-8000-000000000001",
+    "by": "alice",
+    "route": "web",
+    "op": { "kind": "task_why", "task": "hub-42" },
+    "requested_at": "2026-12-14T18:00:00Z",
+    "expires_at": "2026-12-14T18:00:30Z"
+  },
+  "reply": {
+    "request_id": "01a275e1-1111-7000-8000-000000000001",
+    "by": "alice",
+    "route": "web",
+    "outcome": "denied",
+    "denial": "restricted",
+    "board": "hub"
+  }
+}
+```
+
+*(A concurrent tab of `alice` waiting on `request_id: "01a275e1-2222-..."` on `_INBOX.alice.taskread.web` ignores this
+reply and continues waiting within its remaining deadline budget. Upon receiving `"outcome": "denied", "denial":
+"restricted"`, `ants-client` returns `Ok(ReadOutcome::Denied(TaskReadDenial::Restricted { board: "hub" }))`,
+instructing Web to drop any previously cached view of `hub-42` even if `log_seq` did not change.)*
+
+### 8.7 Fixture 7: Authorized `MilestoneSnapshot` Removal History, Exposure, and Post-`Complete` State (Web Detail — G4)
+
+A complete `MilestoneSnapshot` (the deserialization fixture `.4` places beside Fixture 1) for
+`ShowMilestoneQuery { milestone: "ms-r7q", board: None, task_scope: Open, cursor: None, limit: None }`, read by
+restricted web viewer `alice` after the two-board milestone `ms-r7q` completed (`completed_seq: 460`); both boards now
+wait on `ms-k4p`. Board `ants` removed `ants-a4` (with an open PR, later landed) and `ants-a6` (no PR yet, still tracked)
+with `request_exclusion: true` at `removal_seq: 420`; `hub` removed two tasks, one whose PR is still armed and one whose
+PR landed after `Complete`. Task rows are empty because no scoped task is open; removal history and exposure are
+returned whole regardless of `task_scope`. The `ants` exposure of `ants-a4` holds only PR `#208`; Fixture 2c shows every
+watch and disarm state of one exposure.
+
+```json
+{
+  "schema_version": 1,
+  "log_seq": 470,
+  "boards_seq": 18,
+  "as_of": "2026-12-15T19:05:00Z",
+  "viewer": {
+    "by": "alice",
+    "web": true,
+    "restricted_boards": [
+      "hub"
+    ]
+  },
+  "filter": {
+    "board": null,
+    "task_scope": "open"
+  },
+  "milestone": {
+    "id": "ms-r7q",
+    "name": "Sign-in hardening",
+    "owner_board": "ants",
+    "phase": "complete",
+    "release_path": true,
+    "frozen_at": "2026-12-13T12:00:00Z",
+    "completed_seq": 460,
+    "post_completion_exposure": true
+  },
+  "overall": {
+    "ready": true,
+    "not_ready_boards": [],
+    "pending_disarms": 1,
+    "late_merge_warnings": 2,
+    "counts": {
+      "original_committed": 15,
+      "added_after_activation": 1,
+      "completed_from_original": 11,
+      "completed_total": 12,
+      "failed_not_delivered": 0,
+      "removed_from_original": 4,
+      "removed_added": 0,
+      "carried_over_from_original": 0,
+      "carried_over_added": 0,
+      "remaining_open": 0,
+      "blockers_total": 5,
+      "blockers_done": 5,
+      "blockers_failed": 0,
+      "blockers_unlanded_or_review": 0,
+      "pending_reviews": 0
+    }
+  },
+  "boards": [
+    {
+      "board": "ants",
+      "readable": true,
+      "participation": "accepted",
+      "local_owner": "ganondorf",
+      "release_version": "0.8.2",
+      "target": {
+        "kind": "candidate",
+        "version": "0.8.2",
+        "commit": "8318695e49b19c6230e6db515f89415061cab135"
+      },
+      "focus": {
+        "status": "pending",
+        "active_focus": "ms-k4p",
+        "spillover": false,
+        "backlog": false
+      },
+      "candidate": {
+        "version": "0.8.2",
+        "commit": "8318695e49b19c6230e6db515f89415061cab135",
+        "verified": true,
+        "signed_off": true,
+        "invalidated": null
+      },
+      "ready": true,
+      "not_ready_reasons": [],
+      "counts": {
+        "original_committed": 9,
+        "added_after_activation": 1,
+        "completed_from_original": 7,
+        "completed_total": 8,
+        "failed_not_delivered": 0,
+        "removed_from_original": 2,
+        "removed_added": 0,
+        "carried_over_from_original": 0,
+        "carried_over_added": 0,
+        "remaining_open": 0,
+        "blockers_total": 3,
+        "blockers_done": 3,
+        "blockers_failed": 0,
+        "blockers_unlanded_or_review": 0,
+        "pending_reviews": 0
+      },
+      "tasks_scope": "open",
+      "tasks_total": 0,
+      "tasks_truncated": false,
+      "next_cursor": null,
+      "tasks": [],
+      "redacted_counts": {},
+      "removal_records": [
+        {
+          "removal_seq": 420,
+          "task": "ants-a4",
+          "board": "ants",
+          "kind": {
+            "kind": "remove_tasks"
+          },
+          "by": "ganondorf",
+          "at": "2026-12-15T18:00:00Z",
+          "reason": "deferred to 0.10: sign-up throttling not ready",
+          "request_exclusion": true,
+          "preview_digest": "sha256:1c4f0e9d8b7a6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d",
+          "was_blocker": false,
+          "work_state_at_apply": "open_pr",
+          "evidence_at_apply": {
+            "board_target": {
+              "kind": "candidate",
+              "version": "0.8.2-rc.1",
+              "commit": "8318695e49b19c6230e6db515f89415061cab135"
+            },
+            "prs": [
+              {
+                "pr_url": "https://anthub.quangle.net/quang/ants#208",
+                "pr_state": "open",
+                "head": "8888999988889999888899998888999988889999",
+                "observable_arm": {
+                  "state": "unknown"
+                },
+                "contained": {
+                  "status": "unknown",
+                  "reason": "landing_commit_unknown"
+                }
+              }
+            ],
+            "verified_in_candidate": {
+              "status": "unknown",
+              "reason": "attestation_missing"
+            }
+          },
+          "approval": {
+            "by": "quang",
+            "at": "2026-12-15T17:58:00Z"
+          }
+        },
+        {
+          "removal_seq": 420,
+          "task": "ants-a6",
+          "board": "ants",
+          "kind": {
+            "kind": "remove_tasks"
+          },
+          "by": "ganondorf",
+          "at": "2026-12-15T18:00:00Z",
+          "reason": "deferred to 0.10: sign-up throttling not ready",
+          "request_exclusion": true,
+          "preview_digest": "sha256:1c4f0e9d8b7a6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d",
+          "was_blocker": false,
+          "work_state_at_apply": "active",
+          "evidence_at_apply": {
+            "board_target": {
+              "kind": "candidate",
+              "version": "0.8.2-rc.1",
+              "commit": "8318695e49b19c6230e6db515f89415061cab135"
+            },
+            "prs": [],
+            "verified_in_candidate": {
+              "status": "unknown",
+              "reason": "attestation_missing"
+            }
+          },
+          "approval": {
+            "by": "quang",
+            "at": "2026-12-15T17:58:00Z"
+          }
+        }
+      ],
+      "removal_exposures": [
+        {
+          "removal_seq": 420,
+          "task": "ants-a4",
+          "board": "ants",
+          "request_exclusion": true,
+          "removed_at_seq": 420,
+          "watched_prs": {
+            "https://anthub.quangle.net/quang/ants#208": {
+              "pr_url": "https://anthub.quangle.net/quang/ants#208",
+              "origin": "at_removal",
+              "joined_seq": 420,
+              "watch_state": {
+                "state": "landed",
+                "at": "2026-12-15T19:00:00Z",
+                "head": "8888999988889999888899998888999988889999",
+                "merge_sha": "9999000099990000999900009999000099990000"
+              },
+              "last_head": "8888999988889999888899998888999988889999",
+              "last_arm": {
+                "state": "unknown"
+              },
+              "disarm": {
+                "status": "pending",
+                "since": "2026-12-15T18:00:00Z",
+                "trigger": {
+                  "kind": "removal_requested_exclusion"
+                }
+              }
+            }
+          },
+          "late_merges": [
+            {
+              "pr_url": "https://anthub.quangle.net/quang/ants#208",
+              "repo": "https://anthub.quangle.net/quang/ants",
+              "head": "8888999988889999888899998888999988889999",
+              "merge_sha": "9999000099990000999900009999000099990000",
+              "observed_at": "2026-12-15T19:00:00Z",
+              "post_completion": true
+            }
+          ]
+        },
+        {
+          "removal_seq": 420,
+          "task": "ants-a6",
+          "board": "ants",
+          "request_exclusion": true,
+          "removed_at_seq": 420,
+          "watched_prs": {}
+        }
+      ],
+      "redacted_removals": 0,
+      "redacted_watched_prs": 0,
+      "redacted_pending_disarms": 0,
+      "redacted_late_merge_warnings": 0
+    },
+    {
+      "board": "hub",
+      "readable": false,
+      "participation": "accepted",
+      "local_owner": "daruk",
+      "release_version": "1.3.0",
+      "target": {
+        "kind": "restricted"
+      },
+      "focus": {
+        "status": "pending",
+        "active_focus": "ms-k4p",
+        "spillover": false,
+        "backlog": false
+      },
+      "candidate": null,
+      "ready": true,
+      "not_ready_reasons": [],
+      "counts": {
+        "original_committed": 6,
+        "added_after_activation": 0,
+        "completed_from_original": 4,
+        "completed_total": 4,
+        "failed_not_delivered": 0,
+        "removed_from_original": 2,
+        "removed_added": 0,
+        "carried_over_from_original": 0,
+        "carried_over_added": 0,
+        "remaining_open": 0,
+        "blockers_total": 2,
+        "blockers_done": 2,
+        "blockers_failed": 0,
+        "blockers_unlanded_or_review": 0,
+        "pending_reviews": 0
+      },
+      "tasks_scope": "open",
+      "tasks_total": 0,
+      "tasks_truncated": false,
+      "next_cursor": null,
+      "tasks": [],
+      "redacted_counts": {},
+      "removal_records": [],
+      "removal_exposures": [],
+      "redacted_removals": 2,
+      "redacted_watched_prs": 2,
+      "redacted_pending_disarms": 1,
+      "redacted_late_merge_warnings": 1
+    }
+  ],
+  "post_completion_warnings": [
+    {
+      "board": "ants",
+      "removal_seq": 420,
+      "task": "ants-a4",
+      "pr_url": "https://anthub.quangle.net/quang/ants#208",
+      "repo": "https://anthub.quangle.net/quang/ants",
+      "head": "8888999988889999888899998888999988889999",
+      "merge_sha": "9999000099990000999900009999000099990000",
+      "observed_at": "2026-12-15T19:00:00Z",
+      "post_completion": true,
+      "allowed_actions": [
+        "scope_only_ack",
+        "create_revert_tasks",
+        "create_feature_disable_task"
+      ]
+    }
+  ]
+}
+```
+
+*(`ants-a4`'s record keeps the evidence of apply — PR `#208` open, containment unknown — while its exposure shows the
+later landing; neither proves exclusion. `ants-a6` is tracked with no PR: a PR linked before `Complete` would join its
+exposure, one linked after `Complete` belongs to the later milestone. `hub`'s post-completion landing is counted in
+`redacted_late_merge_warnings` and drives `post_completion_exposure`, but its warning is not listed; its target and
+candidate are withheld (`§5.2`). `overall.pending_disarms` counts outstanding disarms on active watches only: `hub`'s
+armed PR (`1`); `ants-a4`'s pending disarm on `#208` stays on its landed watch for audit but no longer counts.
+`overall.late_merge_warnings` is `2` (`ants` and `hub`).)*
+
+### 8.8 Consumer Review Reference Checklists (Reconciled for `ants-nu3.3` and `ants-6lu`)
 
 - **For `hub-m77` (Anthub lead & spec owner — re-review against `ants-nu3.3.2` `8095ec97` + `ants-du1` `ae459d1c`):**
   1. Confirm **zero Anthub changes block `ants-nu3` v1** (`ants` makes zero forge HTTP/RPC or git calls; missing optional fields degrade to `Unknown`; all forge actions stay external).
@@ -2082,9 +3123,26 @@ task ID or thread ID leakage!)*
   3. Confirm `§6.5` consumes shipped `ForgePull::readiness()` (`ae459d1c`, `forge.rs:436-568`) directly from fresh KV state (never inferring from `ANTS_FORGE` events; obsolete `auto_merge`/`ForgeChange::Disarmed` proposals removed), and review the sole remaining optional post-v1 bus extension (`ForgePull.base_branch: Option<String>`).
   4. Confirm `§6.2`–`§6.4` preview binding vs advisory boundary, Anthub cancel semantics (no expected-head/arm-revision/durable-hold; `Unarmed(Cancelled)` never auto-resolves `Pending`), `ObservedDisarmed` vs `AcceptedRisk` shown apart, reopen on re-arm or new head, pre-PR task tracking + pre-`Complete` late PR links (ignoring post-`Complete` links), and post-`Complete` `LateMergeWarning` without reopening `Complete`.
 - **For `web-l2j` / `ants-6lu` / `web-3g7` (Ants Web lead & architect):**
-  1. Re-review updated Fixtures 1, 2, 2b, 2c (`MilestoneSnapshot`, `RemovalPreview`, `RemovalPreviewInvalidated`, `RemovalExposure` / disarm / post-`Complete` `LateMergeWarning`) — confirming `ants-6lu` G4 detail projection hooks cleanly onto `MilestoneBoardSnapshot.{target, removal_exposures, redacted_watched_prs, redacted_pending_disarms, redacted_late_merge_warnings}` and `MilestoneSnapshot.{post_completion_exposure, post_completion_warnings}`.
-  2. Confirm `RestrictedBoard` redaction across all new fields: `EvidenceTarget::Restricted`, `RemovalPreviewItem::Redacted { evidence: { "status": "unknown" } }` (zero `reason`, task ID, PR URL, repo, branch, SHA, actor, or timestamp), `PreviewInvalidationReason::RestrictedBoardChanged { board }`, and redacted exposure counts.
-  3. Confirm read-only web parity (`docs/spec/clients.md:74-77, 141-143`) via `ants-client` `wasm32` over `ants.taskread.<human>.web` (`_INBOX.<human>.taskread.web`) and unreleased `PERMISSIONS_VERSION = 5` / `ants-iun` raw-bucket + republish cutover coordination in `ants-nu3.3` / `ants-6lu` / `web-3g7` (`§12` item 1; bumps to 6 only if a tag carrying 5 ships before `.4` lands).
+  1. Confirm Fixtures 1–7 (`MilestoneSnapshot` with complete open rows, pending reviews, dependencies and snake_case
+     `dispatch_rank`; `RemovalPreview`; `RemovalPreviewInvalidated`; persisted `RemovalExposure`; `TaskWhySnapshot`;
+     `PullThreadsSnapshot` preserving `PullLink` / `pulls::resolve` + `Unlinked::Restricted`; `MilestoneListSnapshot`;
+     `TaskReadRequest` / `TaskReadReply` denial and correlation; and the G4 detail of Fixture 7) cover G1–G6 for `web-3g7`.
+  2. Confirm G4: `MilestoneBoardSnapshot.{target, removal_records, removal_exposures, redacted_removals,
+     redacted_watched_prs, redacted_pending_disarms, redacted_late_merge_warnings}` and
+     `MilestoneSnapshot.{post_completion_exposure, post_completion_warnings}` (`§7.1`), with `evidence_at_apply` frozen at
+     apply and the live exposure shown beside it, returned whole on every page.
+  3. Confirm `RestrictedBoard` redaction across all new fields: `EvidenceTarget::Restricted`,
+     `RemovalPreviewItem::Redacted { evidence: { "status": "unknown" } }` (zero `reason`, task ID, PR URL, repo, branch,
+     SHA, actor, or timestamp), `PreviewInvalidationReason::RestrictedBoardChanged { board }`, empty removal history and
+     exposure with redacted counts, `TaskReadDenial::Restricted`, and `Unlinked::Restricted`.
+  4. Confirm `Capabilities::taskread` replaces raw `tasks_read` (hiding dependent reads and offering renewal on v4
+     credentials with zero version gate or raw fallback) and typed `ReadOutcome<T>` + `boards_seq` cleanly separate
+     definitive denial/restriction from transient transport errors.
+  5. Confirm read-only web parity (`docs/spec/clients.md:74-77, 141-143`) via `ants-client` `wasm32` over
+     `ants.taskread.<human>.web` (`_INBOX.<human>.taskread.web`, correlated by `request_id`) and unreleased
+     `PERMISSIONS_VERSION = 5` / `ants-iun` raw-bucket + republish cutover coordination in `ants-nu3.3` / `ants-6lu` /
+     `web-3g7` (`§12` item 1; bumps to 6 only if a tag carrying 5 ships before `.4` lands). The pinned `ants-client`
+     release migration check stays on `web-3g7` before hub deployment (`§5.3`).
 
 ---
 
@@ -2101,7 +3159,9 @@ task ID or thread ID leakage!)*
 | **External Anthub cancel races landing, fails/denies, or PR re-arms / pushes new head after `ResolveDisarm` (including across restart)** | If landing wins before apply/resolve: refused (`RemovalPreviewInvalidated` / `PullAlreadyLanded`), surfacing merged-work choices. Denied or indeterminate external cancel leaves disarm `Pending` (and live KV `Unarmed(Cancelled)` alone never auto-resolves `Pending`). On external/stale forges with no fresh bus head, `ObservedDisarmed` accepts the actor's newer 40-hex `head` and updates `last_head`. On any later fresh `Open` observation with a new `head` (`HeadChanged` wins if both new head and `Armed`/`Queued` arrive together) or an observed `Unarmed -> Armed|Queued` re-arm edge tracked via `arm_since_resolution` (`Unknown`/stale gaps neither make nor break the edge; `Armed -> Queued` is not a re-arm; `Armed -> Unarmed -> Armed` reopens `AcceptedRisk`), `waits.rs` / `Keeper::repair()` appends idempotent `RemovalDisarmReopened`, preserves prior resolution in `disarm_history`, and sends one deduped lead notice. |
 | **Watched PR merges AFTER keeper's last `FORGE_STATE_BUCKET` read (or bus publication arrives after `Complete`)** | `RemovalExposure.watched_prs` persists on `_m.id.<M>` and is reconciled by `keeper/forge/waits.rs` and `Keeper::repair()` across **all phases (`Complete` included)** until each PR is `ClosedWithoutLanding` or `Landed`. Late landing appends idempotent `RemovalLateMergeObserved`: before `Complete`, invalidates `B.candidate` (`ready: false`) and surfaces `ResolveLateMerge`; after `Complete`, keeps `phase == Complete` (never reopens or re-focuses), leaves `B`'s finished candidate record intact (never setting `candidate.invalidated`), sets `post_completion_exposure: true` + `post_completion_warnings` shown alongside it, emits one deduped lead notice, and permits `ResolveLateMerge` by `manages_board(by, B)`. |
 | **`FORGE_STATE_BUCKET` missing (no forge), announcement stale (`>= 5m`), external host, malformed readiness, or `ForgeArm::Unknown`** | Removal preview reports `observable_arm: Unknown` (never `"left to do"`), `landed` still reports from `MergedPull` with `branch: None` (unknown), `contained` and `verified_in_candidate` evaluate independently from authorized `_m.id.<M>` records (mutable branch-tip containment expires at `BRANCH_TIP_FRESH = 15m`), and `ForgeArm::Unknown` / stale state neither clears `Pending` nor falsely reopens resolved disarms (`ae459d1c`). Never crashes, never blocks planning/dispatch. |
-| **Full colony / keeper / client restart** | `View::start` loads all tasks, `_m.id.*`, and `_m.focus` from `TASKS_BUCKET` in one `lasts(">")` pass and rebuilds `task_milestone` + `removed_exposures` indexes; `reconcile_pending()` finishes any interrupted multi-key op (including `PendingRemovalWatch`); `queue::rebuild` restores `TASK_QUEUE_BUCKET`; `Keeper::repair()` converges all active PR watches idempotently; CLI, `ants chat`, MCP, and Web all read the exact same `log_seq` snapshot. |
+| **Full colony / keeper / client restart** | `View::start` loads all tasks, `_m.id.*`, and `_m.focus` from `TASKS_BUCKET` in one `lasts(">")` pass and rebuilds `task_milestone` + `removed_exposures` indexes; `reconcile_pending()` finishes any interrupted multi-key op (including `PendingRemovalWatch`); `queue::rebuild` restores `TASK_QUEUE_BUCKET`; `Keeper::repair()` converges all active PR watches idempotently; CLI, `ants chat`, MCP, and Web all read the exact same `(log_seq, boards_seq)` reprojected snapshot under identical rights, including removal history (`removal_records`), exposures, and post-completion warnings folded from `_m.id.<M>`. |
+| **Board flipped to `WebRestricted` while `TASKS_BUCKET` `log_seq` is unchanged** | `BOARDS_BUCKET` advances `boards_seq` while `log_seq` stays flat. On reconnect or refresh, keeper reprojects with the updated `ReadScope`; Web replaces cached rows on fresh `ReadOutcome::Ok` snapshots (even at unchanged `log_seq`) and clears cached rows/messages immediately on `ReadOutcome::Denied(Restricted { board })` or `PullThreads { unlinked: Some(Unlinked::Restricted) }`. |
+| **Concurrent tabs/devices of the same human calling `taskread` simultaneously** | Each `ants-client` call subscribes to `_INBOX.<human>.taskread.web` before publishing, carries a unique UUIDv7 `request_id`, ignores non-matching/relayed replies within its remaining `TASKREAD_WAIT` budget, and resolves its exact `TaskReadReply`. Human CLI traffic stays isolated on `_PERSON.<human>.taskread`. |
 
 ---
 
@@ -2116,7 +3176,7 @@ exposure summaries uses shared `wasm32`-clean helpers in `crates/ants-client/src
 | **`ants chat` Work views (`.11`) & `/milestone` (`.12`) (`crates/ants/src/tui/`)** | `.11` adds the Milestones Work view: board-local and combined progress, original commitment vs added/completed/failed/removed/carried over, focus & owner, independent release versions and per-board targets (`repo@branch` + tip `as_of`, or pinned candidate `version@commit`), blockers, pending reviews, dependencies, readiness, hold reasons, dedicated **Removal Watch & Forge Actions** panel showing what removal leaves to do or watch on a forge (`docs/spec/clients.md:75-76`: pending & reopened disarms with trigger/history, `ObservedDisarmed` vs `AcceptedRisk` strictly apart, `observable_arm` separate from `left to do`, pre-PR tracked tasks, and late/post-`Complete` warnings without reopening `Complete`), removal preview modal rendering `Landed`, `Contained` (history-only), and `VerifiedInCandidate` apart with explicit non-exclusion notice (auto-reloading fresh preview and clearing confirmation on `RemovalPreviewInvalidated`), and explicit target/containment/disarm/candidate actions. `.12` wires `/milestone` slash commands (`/milestone target set\|tip`, `/milestone attest-containment`, `/milestone resolve-disarm`, `/milestone candidate record\|verify\|sign-off`, etc.) and updates `tui/parity.rs`. Untrusted text scrubbed via `ants_proto::text`. | Mapped in `crates/ants/src/tui/parity.rs` (`CLI` in `.12`, `MCP` in `.13`); parity test green with 0 `Missing` rows; keymaps in `tui/keymap.rs`. |
 | **CLI (`.12`) (`crates/ants/src/cmd/milestone.rs`, `task.rs`, `auth.rs`, `board.rs`)** | `ants milestone` subcommands (`create`, `list`, `show`, `invite`, `accept`, `decline`, `leave`, `target set`, `target tip`, `scope-add`, `blocker`, `attest-containment`, `remove [--preview] [--preview-digest <D>] [--request-exclusion]`, `resolve-disarm --task <T> --pr <URL> (--observed-head <SHA> \| --accept-risk) --reason <WHY>`, `resolve-late-merge`, `activate`, `focus`, `policy`, `freeze`, `exception`, `candidate record`, `candidate verify`, `candidate sign-off`, `carryover`, `complete`) with `--release-version` per board (`ants --version` unchanged at `cli.rs:38`). `ants milestone show` & `remove --preview` render board targets, 3-part evidence apart, non-exclusion note, observed arm vs disarm status (`pending`/`reopened`/`observed disarmed`/`accepted risk`), pre-PR tracked tasks, and late/post-`Complete` exposure. On `RemovalPreviewInvalidated`, interactive `remove` shows changed categories, re-fetches preview, and re-prompts; `--json`/non-interactive exits non-zero with structured delta. `ants task create/update --milestone`, `ants task close --duplicate-of`, `ants task why` showing `ProjectedNotReady` + `FocusHold`. `ants auth retire-web-perms --before 5` (see `§12` item 1; `--before 6` only if a tag carrying 5 ships before `.4`) and `ants board set --visibility web-restricted` (hard-gated on cutover). All support `--json`. | Every long flag documented in `README.md` / `docs/` (`crates/ants/src/cli.rs:573` test); every subcommand mapped in `tui/parity.rs` in `.12`. |
 | **MCP tools (`.13`) (`crates/ants-daemon/src/mcp/`)** | New `milestone` tool (read actions: `list`, `show`, `removal_preview`; authorized lead write actions matching `§3.2`, explicitly including `set_target`, `record_branch_tip`, `attest_containment`, `resolve_disarm` with `kind: "observed_disarmed" \| "accepted_risk"`, `candidate_record`, `candidate_verify`, `candidate_sign_off`, and `resolve_late_merge`) + `task` tool additions (`why` includes `FocusHold`, `close` adds `duplicate_of` + `removal_preview_digest` + `request_exclusion`, `create`/`update` add `milestone`). `show` and `removal_preview` return full targets, 3-part evidence, disarm states, pre-PR watches, and late/post-`Complete` exposure; `remove` returns structured `RemovalPreviewInvalidated` prompting re-preview. Preserves `WriterTrust` untrusted-thread refusal (`crates/ants-daemon/src/mcp/tasks.rs:41`) and trail-gate rules. | Mapped to `/milestone` in `tui/parity.rs` `MCP` table in `.13`; documented in `docs/architecture/mcp-tools.md`. |
-| **Web client (`ants-web`, `web-3g7`, `ants-6lu`)** | Read-only parity with `ants chat` (`docs/spec/clients.md:74-77, 141-143`) via `ants-client` wasm32 bindings over `ants.taskread.<human>.web` (`_INBOX.<human>.taskread.web`): milestone list, detail, per-board/aggregate readiness, original commitment breakdown, holds, blockers, board targets, 3-part evidence apart with non-exclusion note, observed arm vs disarm resolution (`pending`/`reopened`/`observed disarmed`/`accepted risk`), pre-PR tracked tasks, late/post-`Complete` exposure, and redacted counts/stubs (`EvidenceTarget::Restricted`, `EvidenceSlot::Unknown { reason: None }`) with zero restricted detail leakage. No write actions. | Verified against shared `crates/ants-proto/tests/fixtures/milestones/` Fixtures 1–4 + 2b/2c (`web-l2j`, `ants-6lu`, `web-3g7`, `ants-nu3.16`). |
+| **Web client (`ants-web`, `web-3g7`, `ants-6lu`)** | Read-only parity with `ants chat` (`docs/spec/clients.md:74-77, 141-143`) via `ants-client` wasm32 bindings (`ReadOutcome<T>`) over `ants.taskread.<human>.web` (`_INBOX.<human>.taskread.web`, correlated by `request_id`): milestone list (`MilestoneListSnapshot`), detail (`MilestoneSnapshot`, complete or paged rows), per-board/aggregate readiness, original commitment breakdown, holds, blockers, pending reviews, dependencies, board targets, removal history (`removal_records` with evidence at apply) beside live exposure, 3-part evidence apart with non-exclusion note, observed arm vs disarm resolution (`pending`/`reopened`/`observed disarmed`/`accepted risk`), pre-PR tracked tasks, late/post-`Complete` exposure, and redacted counts/stubs (`EvidenceTarget::Restricted`, `EvidenceSlot::Unknown { reason: None }`, `redacted_*` counts) with zero restricted detail leakage. Replaces `Capabilities::tasks_read` with grant-derived `Capabilities::taskread` (hiding dependent views + offering renewal when absent, including v4) and preserves `Client::pull_threads(&PullLink)` via `TaskReadOp::PullThreads { links }`. No write actions. | Verified against shared `crates/ants-proto/tests/fixtures/milestones/` Fixtures 1–7 + 2b/2c (`web-l2j`, `ants-6lu`, `web-3g7`, `ants-nu3.16`). |
 | **Admin orders** | None: milestones, board targets, containment attestations, and disarm resolutions belong to boards and tasks under board/team/human rights via the keeper and act on no machine (`docs/spec/tasks.md:557`). | — |
 | **`ants doctor`** | Nothing new for planning choices or release-watch state (`docs/spec/tasks.md:558-559`): pending/reopened disarms, pre-PR watches, and late-merge warnings appear in milestone views, not as machine faults; existing task-log/keeper/forge health checks cover `TASKS_BUCKET` and `FORGE_STATE_BUCKET`. | — |
 | **Docs & `contrib/skills/` (`.12`, `.13`, `.15`)** | Update `docs/tasks.md`, `docs/cli.md`, `README.md`, `docs/architecture/mcp-tools.md` (rules, board targets, 3-part evidence & non-exclusion semantics, preview invalidation & refresh, disarm observation vs accepted risk & reopen, pre-PR/late-link/post-`Complete` watches, dispatch decision table, rollout, three-board example, all new CLI flags). Update `contrib/skills/ants-tasks/SKILL.md` so lead ants know how to set targets, attest containment, re-preview on invalidation, resolve disarms without claiming exclusion, and act on late/post-`Complete` warnings. | `readme_or_docs_name_every_long_flag` (`cli.rs:573`) green; verified in `.12`, `.13`, `.15`. |
@@ -2127,9 +3187,9 @@ exposure summaries uses shared `wasm32`-clean helpers in `crates/ants-client/src
 
 | Crate | Modules added / changed | Key test seams |
 |---|---|---|
-| `ants-proto` | `tasks/milestone.rs` (`BoardTarget`, `ResolvedBranchTip`, `EvidenceTarget`, `EvidenceSlot<T>`, `LandedEvidence`, `ContainedEvidence`, `VerifiedCandidateEvidence`, `ObservableArmState`, `PreviewInvalidationReason`, `DisarmTrigger`, `DisarmObservation`, `DisarmAcceptedRisk`, `KnownArmBaseline`, `DisarmResolution`, `DisarmStatus`, `OutstandingDisarm`, `WatchOrigin`, `WatchedPrState`, `WatchedPr`, `PendingRemovalWatch`, `LateMergeObserved`, `LateMergeAction`, `LateMergeResolution`, `RemovalExposure`, `LateMergeWarning`), `tasks/read.rs` (`TaskReadRequest`/`Reply`, `ReadScope`, `RedactingProjector`, `ProjectedNotReady`, `PullThreadsSnapshot`), `tasks/event.rs` (`duplicate_of`, `request_exclusion`, `DuplicateDepReplaced`, `focus_seq`), `tasks/request.rs` (`dispatch_rank`, `focus_seq`, `due_order`, `MilestoneApplied { outstanding_disarms }`/`FocusApplied`), `tasks.rs` (`BoardVisibility`, `Task.pending_removal_watches`), `subject.rs` (`taskread*`, `_PERSON.*.taskread`), `permissions/{mod,user,human,web,services,assistant}.rs` (joins unreleased `PERMISSIONS_VERSION = 5`, see `§12` item 1) | Round-trip serialization, canonical JSON Fixtures 1, 2, 2b, 2c, 3, 4 in `tests/fixtures/milestones/` (`.4`); pure state-machine & rights tables including `SetBoardTarget`/`RecordBranchTip`/`AttestContainment`/`ResolveDisarm` (`.5`); duplicate-close graph/scope/authority/cycle/Case-3 tests (`.8.2`); visibility redaction (`EvidenceTarget::Restricted`, `EvidenceSlot::Unknown { reason: None }`, `RestrictedBoardChanged`) & NATS ACL isolation tests (`.6`); policy, review-freeze, & tie-order tables (`.7`). |
-| `ants-client` | `client/milestones.rs` (`taskread` RPC methods including `pull_threads`), `milestones.rs` (shared progress/readiness/target/3-part-evidence/disarm/exposure helpers, `wasm32`-clean) | Fixture parity tests, `wasm32-unknown-unknown` build, real keeper round trips + restart checks (`.10`). |
-| `ants-daemon` | `tasks/view.rs` (`_m.id.*`, `_m.focus`, `board_policy_seq`, `last_unheld`, `removed_exposures`, symmetric-diff + board-wide `touched_with_milestones`, `StoredOutcome`), `tasks/keeper.rs` (`reconcile_pending` incl. `PendingRemovalWatch`, `answer_read`, `AttemptStarted` + `Stalled` policy validation, `MILESTONE_DISPATCH_ENABLED` gate), `tasks/keeper/forge/evidence.rs` (`RemovalEvidenceProvider`, `ForgePull::readiness()`, canonical `preview_digest`) & watch reconciler in `forge/waits.rs` (`.8.1`), `tasks/queue.rs` (`.9.1`), `tasks/dispatch.rs` & `dispatch/follow.rs` (`.9`), `mcp/tasks.rs` & `mcp/milestones.rs` (`.13`) | Real JetStream storage tests: concurrent activation/leave/focus CAS, crash-before-reconcile & retry-after-partial-reconciliation recovery (`.8`); 9-scenario `.8.1` isolation matrix (`§6.4`: same ref across repos, moved tip vs pinned SHA, squash/revert/cherry-pick, `WebRestricted` redaction, preview invalidation vs advisory ticks, Anthub cancel racing landing + re-arm/head-change reopen + non-spinning `AcceptedRisk`, authority denial & uncertain `ForgePull::readiness()` state, crash/restart replay, pre-PR task + pre/post-`Complete` links + closed PR + post-`Complete` `LateMergeWarning`); incremental vs `queue::rebuild` equivalence (`.9.1`); stale-queue race vs `AttemptStarted` and `Stalled` + `scripts/check.sh --footprint` (`.9`); MCP schema/auth/untrusted tests (`.13`). |
+| `ants-proto` | `tasks/pulls.rs` (moved zero-I/O `PullLink`/`PullThreads`/`Tie`/`Unlinked::Restricted`/`resolve`/`resolve_scoped`), `tasks/milestone.rs` (`BoardTarget`, `ResolvedBranchTip`, `EvidenceTarget`, `EvidenceSlot<T>`, `LandedEvidence`, `ContainedEvidence`, `VerifiedCandidateEvidence`, `ObservableArmState`, `PreviewInvalidationReason`, `DisarmTrigger`, `DisarmObservation`, `DisarmAcceptedRisk`, `KnownArmBaseline`, `DisarmResolution`, `DisarmStatus`, `OutstandingDisarm`, `WatchOrigin`, `WatchedPrState`, `WatchedPr`, `PendingRemovalWatch`, `LateMergeObserved`, `LateMergeAction`, `LateMergeResolution`, `RemovalKind`, `RemovalRecord`, `RemovalExposure`, `LateMergeWarning`), `tasks/read.rs` (`TaskReadRequest`/`Reply`/`Route`/`Outcome`/`Denial`, `ListMilestonesQuery`, `ShowMilestoneQuery`, `MilestoneListSnapshot`, `ReadScope`, `RedactingProjector`, `ProjectedNotReady`, `PullThreadsSnapshot`), `tasks/event.rs` (`duplicate_of`, `request_exclusion`, `DuplicateDepReplaced`, `focus_seq`), `tasks/request.rs` (`dispatch_rank`, `focus_seq`, `due_order`, `MilestoneApplied { outstanding_disarms }`/`FocusApplied`), `tasks.rs` (`BoardVisibility`, `Task.pending_removal_watches`), `subject.rs` (`taskread*`, `_PERSON.*.taskread`), `permissions/{mod,user,human,web,services,assistant}.rs` (joins unreleased `PERMISSIONS_VERSION = 5`, see `§12` item 1; `web.rs` test excepts `taskread_web` beside `hub_version`) | Round-trip serialization, `DispatchRank` snake_case JSON, `pulls::resolve_scoped` (`Unlinked::Restricted` zero-fallback), canonical JSON Fixtures 1–7, 2b, 2c in `tests/fixtures/milestones/` (`.4`); pure state-machine & rights tables including `SetBoardTarget`/`RecordBranchTip`/`AttestContainment`/`ResolveDisarm` (`.5`); duplicate-close graph/scope/authority/cycle/Case-3 tests (`.8.2`); visibility redaction (`EvidenceTarget::Restricted`, `EvidenceSlot::Unknown { reason: None }`, `RestrictedBoardChanged`, empty removal history with `redacted_*` counts) & NATS ACL isolation tests (`.6`); policy, review-freeze, & tie-order tables (`.7`). |
+| `ants-client` | `pulls.rs` (re-export from the `ants_proto` root), `device.rs` (`Capabilities::taskread` replacing raw `tasks_read`, `Session.web`), `error.rs` (`ErrorKind::CapabilityMissing`), `client/milestones.rs` (`ReadOutcome<T>`, `taskread` RPC methods with subscribe-before-publish `request_id` correlation), `client/threads.rs` (`Client::pull_threads(&PullLink)` via `taskread` + local branch/no-link), `milestones.rs` (shared progress/readiness/target/3-part-evidence/disarm/exposure helpers, `wasm32`-clean) | Fixture parity tests, `wasm32-unknown-unknown` build, v4 vs v5 capability derivation (no version gate / no raw fallback), concurrent same-user web correlation, definitive denial vs transient error clearing, real keeper round trips + restart reprojection checks (`.10`). |
+| `ants-daemon` | `tasks/view.rs` (`_m.id.*`, `_m.focus`, `board_policy_seq`, `last_unheld`, `removed_exposures`, symmetric-diff + board-wide `touched_with_milestones`, `StoredOutcome`), `tasks/keeper.rs` (`reconcile_pending` incl. `PendingRemovalWatch`, `answer_read`, `AttemptStarted` + `Stalled` policy validation, `MILESTONE_DISPATCH_ENABLED` gate), `tasks/keeper/forge/evidence.rs` (`RemovalEvidenceProvider`, `ForgePull::readiness()`, canonical `preview_digest`) & watch reconciler in `forge/waits.rs` (`.8.1`), `tasks/queue.rs` (`.9.1`), `tasks/dispatch.rs` & `dispatch/follow.rs` (`.9`), `mcp/tasks.rs` & `mcp/milestones.rs` (`.13`) | Real JetStream storage tests: concurrent activation/leave/focus CAS, crash-before-reconcile & retry-after-partial-reconciliation recovery (`.8`); `RemovalRecord` frozen at apply and folded identically after restart (`.8`); 9-scenario `.8.1` isolation matrix (`§6.4`: same ref across repos, moved tip vs pinned SHA, squash/revert/cherry-pick, `WebRestricted` redaction, preview invalidation vs advisory ticks, Anthub cancel racing landing + re-arm/head-change reopen + non-spinning `AcceptedRisk`, authority denial & uncertain `ForgePull::readiness()` state, crash/restart replay, pre-PR task + pre/post-`Complete` links + closed PR + post-`Complete` `LateMergeWarning`); incremental vs `queue::rebuild` equivalence (including freeze with backlog + reviews, diamond edge removal, missed-delete unhold `since` reset, held-task zero-stall tests) (`.9.1`); stale-queue race vs `AttemptStarted` and `Stalled` + `scripts/check.sh --footprint` (`.9`); MCP schema/auth/untrusted tests (`.13`). |
 | `ants` (CLI & TUI) | `cmd/milestone.rs`, `cmd/task.rs`, `cli.rs`, `tui/work.rs`, `tui/milestone.rs`, `tui/command/slash.rs`, `tui/parity.rs` | TUI navigation/reconnect/redaction/removal-watch/terminal-safe rendering (`.11`), CLI flag parsing (`--release-version` vs `--version`, `target set/tip`, `attest-containment`, `resolve-disarm`), interactive preview-invalidation refresh UX, `readme_or_docs_name_every_long_flag` (`cli.rs:573`), `tui/parity.rs` (`.12`), throwaway-colony E2E topology (`.14`). |
 
 ---
@@ -2138,7 +3198,7 @@ exposure summaries uses shared `wasm32`-clean helpers in `crates/ants-client/src
 
 1. **`ants-nu3.4` (`ganondorf-wire`) — single owner of milestone `PERMISSIONS_VERSION` changes (joining unreleased v5):**
    - **Batching rule & `ants-iun` cutover flag for `ants-nu3.3` / `ants-6lu` / Riju before `.4` begins:** On `origin/main` `8095ec97`, `PERMISSIONS_VERSION` is `5` (`crates/ants-proto/src/permissions.rs:110`, bumped in `ants-iun` `e9eb66d7`), while the latest released tag `v0.16.0` still carries `4`. Because `5` is unreleased, per quang's 2026-12-15 batching rule (one permissions cutover per unreleased batch), `.4` joins unreleased **`PERMISSIONS_VERSION = 5`** (`--before 5`, `min_permissions_version: 5`) with **no further bump** — bumping to `6` ONLY if a release tag carrying `5` ships before `.4` lands. Because `ants-iun` added read-only direct gets on `TASKS_BUCKET`, `BOARDS_BUCKET`, `TASK_QUEUE_BUCKET`, `TRAIL_RUNS_BUCKET`, `STREAM.INFO.KV_ants_tasks`, and `ants.kv.<bucket>.>` republish to `Permissions::for_web` (`crates/ants-proto/src/permissions/web.rs:81-86, 106`; `docs/spec/clients.md:130-132`), `ants-nu3.3` must confirm retiring `DIRECT.GET.KV_ants_{boards,tasks,task_queue}`, `STREAM.INFO.KV_ants_tasks`, and `ants.kv.{ants_boards,ants_tasks,ants_task_queue}.>` republish from `for_web` in v5 (preserving `TRAIL_RUNS_BUCKET`) with a matching `docs/spec/clients.md:130-132` spec update so `BoardVisibility::WebRestricted` is cryptographically enforced at the release boundary (`web-3g7`).
-   - `.4` owns all reconciled `§6`–`§7` wire types (`BoardTarget`, `ResolvedBranchTip`, `EvidenceTarget`, `EvidenceSlot<T>`, `LandedEvidence`, `ContainedEvidence`, `VerifiedCandidateEvidence`, `ObservableArmState`, `PreviewInvalidationReason`, `DisarmTrigger`, `DisarmObservation`, `DisarmAcceptedRisk`, `KnownArmBaseline`, `DisarmResolution`, `DisarmStatus`, `OutstandingDisarm`, `WatchOrigin`, `WatchedPrState`, `WatchedPr`, `PendingRemovalWatch`, `LateMergeObserved`, `LateMergeAction`, `LateMergeResolution`, `RemovalExposure`, `LateMergeWarning`), `TaskOutcome::{MilestoneApplied { outstanding_disarms }, FocusApplied}`, `TaskRefusal::{RemovalPreviewInvalidated, DisarmHeadMismatch, DisarmContradictsForge, PullAlreadyClosed, PullAlreadyLanded}`, `TaskChange::Closed.{duplicate_of, removal_preview_digest, request_exclusion, ...}`, `TaskChange::DuplicateDepReplaced`, `TaskDue.{dispatch_rank, focus_seq}`, `TaskChange::{AttemptStarted, Stalled}.focus_seq`, `Task.{graph_seq, pending_removal_watches}`, `BoardVisibility`, `ColonySettings::web_read_cutover`, `TaskReadRequest`/`TaskReadReply`, credential-isolated reply subjects, keeper read-only `COLONY_SETTINGS_BUCKET`, and canonical JSON Fixtures 1, 2, 2b, 2c, 3, 4 in `crates/ants-proto/tests/fixtures/milestones/`.
+   - `.4` owns all reconciled `§6`–`§7` wire types (`BoardTarget`, `ResolvedBranchTip`, `EvidenceTarget`, `EvidenceSlot<T>`, `LandedEvidence`, `ContainedEvidence`, `VerifiedCandidateEvidence`, `ObservableArmState`, `PreviewInvalidationReason`, `DisarmTrigger`, `DisarmObservation`, `DisarmAcceptedRisk`, `KnownArmBaseline`, `DisarmResolution`, `DisarmStatus`, `OutstandingDisarm`, `WatchOrigin`, `WatchedPrState`, `WatchedPr`, `PendingRemovalWatch`, `LateMergeObserved`, `LateMergeAction`, `LateMergeResolution`, `RemovalKind`, `RemovalRecord`, `RemovalExposure`, `LateMergeWarning`), `ants-proto::pulls` (`PullLink`, `Tie`, `LinkedThread`, `Unlinked::Restricted`, `PullThreads`, `resolve` / `resolve_scoped`), `DispatchRank` (snake_case JSON + `as_u8()`), `TaskOutcome::{MilestoneApplied { outstanding_disarms }, FocusApplied}`, `TaskRefusal::{RemovalPreviewInvalidated, DisarmHeadMismatch, DisarmContradictsForge, PullAlreadyClosed, PullAlreadyLanded}`, `TaskChange::Closed.{duplicate_of, removal_preview_digest, request_exclusion, ...}`, `TaskChange::DuplicateDepReplaced`, `TaskDue.{dispatch_rank, focus_seq}`, `TaskChange::{AttemptStarted, Stalled}.focus_seq`, `Task.{graph_seq, pending_removal_watches}`, `BoardVisibility`, `ColonySettings::web_read_cutover`, `TaskReadRequest`/`TaskReadReply`/`TaskReadRoute`/`TaskReadOutcome`/`TaskReadDenial` (with echoed `request_id`, `boards_seq`, `ListMilestonesQuery`, `MilestoneListSnapshot`, `ShowMilestoneQuery` paging/pending reviews/dependencies/removal history, `ProjectedNotReady`, and `PullThreads { links }`), credential-isolated reply subjects (`_PERSON.<human>.taskread` vs `_INBOX.<human>.taskread.web` vs `_INBOX.<ant>.taskread`), keeper read-only `COLONY_SETTINGS_BUCKET`, and canonical JSON Fixtures 1–7, 2b, 2c in `crates/ants-proto/tests/fixtures/milestones/`.
 2. **`ants-nu3.5` (`ganondorf-tasks`) & `ants-nu3.8.2` (`ganondorf-tasks`):** `.5` owns core milestone participation,
    focus, lifecycle, board targets (`SetBoardTarget`, `RecordBranchTip`), containment attestations (`AttestContainment`),
    candidate verification (`VerifyCandidate` separated from containment), disarm resolution (`ResolveDisarm`), and
@@ -2163,9 +3223,11 @@ exposure summaries uses shared `wasm32`-clean helpers in `crates/ants-client/src
    isolation test matrix (`§6.4`).
 5. **`ants-nu3.9.1` (`ganondorf-tasks`) & `ants-nu3.9` (`ganondorf-daemon`):** `.9.1` implements board-wide invalidation
    on phase/focus/policy changes, strictly monotonic batch-independent/restart-identical `board_policy_seq(B)` using
-   `Milestone::board_last_seq`, missed-delete unhold `since` reset, and held-task zero-stall tests. `.9` implements
-   `dispatch::next`, `leads/follow.rs` populating `Stalled.focus_seq` on non-live stalls, `QueueStale` / `MilestoneHeld`
-   validation for BOTH `AttemptStarted` and `Stalled`, and flips `MILESTONE_DISPATCH_ENABLED = true`.
+   `Milestone::board_last_seq` (tested across 1-batch vs 2-batch catch-up, departed-membership `80 -> 90 -> 100`
+   round-trip with old stall rejected and two repairs preserving the fresh `since`, and cold restart), missed-delete
+   unhold `since` reset, and held-task zero-stall tests. `.9` implements `dispatch::next`, `leads/follow.rs` populating
+   `Stalled.focus_seq` on non-live stalls, `QueueStale` / `MilestoneHeld` validation for BOTH `AttemptStarted` and
+   `Stalled`, and flips `MILESTONE_DISPATCH_ENABLED = true`.
 6. **Surface sequencing (`.11` → `.12` → `.13`):** `.11` lands `ants chat` Work views (including board targets, Removal
    Watch & Forge Actions panel, 3-part removal preview + invalidation refresh, and candidate record/verify/sign-off);
    `.12` lands CLI + `/milestone` slash commands (`target set|tip`, `attest-containment`, `resolve-disarm`, etc.) +
@@ -2181,6 +3243,10 @@ exposure summaries uses shared `wasm32`-clean helpers in `crates/ants-client/src
      `ForgeChange::Disarmed` proposals are removed because `ants-du1` (`ae459d1c`) already shipped `ForgePull.merge_readiness`
      and `ForgePull::readiness()`. Only optional additive `ForgePull.base_branch: Option<String>` (and external post-v1
      conditional cancel) remain — strictly out of v1 prerequisites (`§6.5`).
-   - **`web-l2j` / `ants-6lu` / `web-3g7` (Ants Web):** Re-review reconciled Fixtures 1, 2, 2b, 2c before `.4`. Once
-     `ants-nu3.3.3` lands, `ants-6lu` (draft PR #203) adds G4 detail projection directly over the §6–§8 types defined
-     here and aligns the unreleased v5 (`ants-iun`) cutover for `web-3g7`.
+   - **`web-l2j` / `ants-6lu` / `web-3g7` (Ants Web):** `ants-6lu` resolves Web gaps G1–G6 against `f5f4a411`,
+     `8318695e`, `ants-web 74e7ebab`, and `ants-nu3.3.3` (`39385bde`): preserving `Client::pull_threads(&PullLink)` +
+     `Unlinked::Restricted`, grant-derived `Capabilities::taskread`, typed `ReadOutcome<T>` + `boards_seq`, complete/paged
+     `MilestoneSnapshot` rows/pending reviews/dependencies/rank eligibility, persisted removal history + exposure +
+     post-completion detail (`RemovalRecord`, Fixture 7), `MilestoneListSnapshot`, and echoed `request_id` correlation.
+     Web re-reviews Fixtures 1–7, 2b, 2c before `.4`, and aligns the unreleased v5 (`ants-iun`) cutover for `web-3g7`; the
+     pinned `ants-client` release migration check stays on `web-3g7` before hub deployment (`§5.3`).
