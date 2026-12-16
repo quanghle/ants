@@ -1085,11 +1085,14 @@ pub struct OutstandingDisarm {
    - If the keeper holds a **fresh active bus-forge** `ForgePull.head` and `head != live_head`: refused with `TaskRefusal::DisarmHeadMismatch { expected: live_head, got: head }`. When no fresh bus-forge head exists (external host, stale meta, missing pull, or no forge), the actor's observed 40-hex `head` is accepted, `WatchedPr.last_head` updates to `Some(head)`, and the head update is recorded in the audit event rather than refusing a valid observation of a newer head.
    - If fresh active `FORGE_STATE_BUCKET` affirmatively reports `ForgeArm::Armed | Queued` for `(pr_url, head)`: refused with `TaskRefusal::DisarmContradictsForge { arm }` (the actor must disarm on the forge first or record `AcceptedRisk`). Permitted when bus reports `Unarmed` or `Unknown` (external/stale/no forge).
    - Initializes `WatchedPr.arm_since_resolution = Some(KnownArmBaseline::Unarmed)` (the observation itself establishes unarmed).
+   - Sets `WatchedPr.last_head = Some(head)`, the head it resolved at, whether or not a fresh bus head exists (`RemovalDisarmResolved` carries it), so the next fresh observation at that head reopens nothing.
 4. **`AcceptedRisk` guards:**
    - `reason` MUST be non-empty (`<= MAX_TASK_REASON`). Allowed regardless of live `observable_arm`, recording `head_at_decision` (current known head if any) and `arm_at_decision` (current `observable_arm`).
    - Initializes `WatchedPr.arm_since_resolution`: `Some(KnownArmBaseline::Unarmed)` if fresh `Unarmed`, `Some(KnownArmBaseline::ArmedOrQueued)` if fresh `Armed | Queued`, or `None` if `Unknown` / stale.
+   - `head_at_decision` is the fresh bus-forge `ForgePull.head` when one exists, else `WatchedPr.last_head`; when it is `Some`, `WatchedPr.last_head` is set to it (the head it resolved at).
 5. **Reopen semantics (`docs/spec/tasks.md:267`) — exact observed-edge rule & trigger precedence:**
-   - **Head change (highest precedence):** Any **new head** (`pull.head != last_known_head`) observed on an `Active` watched PR while `disarm` is `Resolved` (`ObservedDisarmed` **or** `AcceptedRisk`) ALWAYS reopens `disarm` to `Pending { trigger: HeadChanged { old_head, new_head } }` (moving the superseded resolution into `disarm_history`, updating `last_head`, `last_arm`, and clearing `arm_since_resolution = None`). If a single fresh observation sees BOTH a new `head` AND `Armed | Queued`, **`HeadChanged` wins** as `DisarmTrigger` (and `last_arm` still reflects the live arm state).
+   - **Observation baseline (every disarm state):** `last_head` and `last_arm` follow every fresh `Open` observation of an `Active` watched PR whatever its `disarm` (`Pending`, `Resolved`, or `None` for a scope-only removal): `last_head = Some(pull.head)`, `last_arm = pull.readiness()`. A change of either appends `MilestoneEvent::RemovalPrObserved { removal_seq, pr_url, head, arm, at }`; an observation equal to the stored pair appends nothing, so heartbeats write nothing. While `Pending`, an observation only moves the baseline (it opens nothing and leaves `arm_since_resolution = None`). A head pushed while `Pending` is therefore the baseline before any resolution, and the resolution (#3, #4) sets it again to the head it resolved at: the next fresh tick at that head does not reopen.
+   - **Head change (highest precedence):** Any **new head** (`pull.head != last_head`) observed on an `Active` watched PR while `disarm` is `Resolved` (`ObservedDisarmed` **or** `AcceptedRisk`) ALWAYS reopens `disarm` to `Pending { trigger: HeadChanged { old_head, new_head } }` (moving the superseded resolution into `disarm_history`, updating `last_head`, `last_arm`, and clearing `arm_since_resolution = None`). If a single fresh observation sees BOTH a new `head` AND `Armed | Queued`, **`HeadChanged` wins** as `DisarmTrigger` (and `last_arm` still reflects the live arm state).
    - **Re-arm (observed edge using `arm_since_resolution`):** `Armed` and `Queued` form one armed class (`ArmedOrQueued`; transitioning `Armed -> Queued` at the same head is NOT a re-arm). On a fresh `Open` observation at the unchanged head while `disarm` is `Resolved` (`ObservedDisarmed` **or** `AcceptedRisk`):
      - Fresh `Unarmed` sets `arm_since_resolution = Some(KnownArmBaseline::Unarmed)` (and updates `last_arm`).
      - Fresh `Armed | Queued`: if `arm_since_resolution == Some(KnownArmBaseline::Unarmed)`, **reopens** `disarm` to `Pending { trigger: ReArmedOnForge { arm } }` (moving the prior resolution into `disarm_history` and clearing `arm_since_resolution = None`). Otherwise (e.g. `AcceptedRisk` taken while `Armed | Queued` or `Unknown` with no intervening fresh `Unarmed`), sets `arm_since_resolution = Some(KnownArmBaseline::ArmedOrQueued)` without reopening — so an `AcceptedRisk` on an already-armed PR does not spin-reopen, **yet** `Armed -> Unarmed -> Armed` at the same head DOES reopen!
@@ -1220,10 +1223,11 @@ pub struct RemovalExposure {
 4. **Continuous reconciliation (`T4`, `keeper/forge/waits.rs` + `Keeper::repair()` across ALL phases, `Complete` included):**
    For every `WatchedPr` with `watch_state == Active` under fresh active `FORGE_STATE_BUCKET` (valid origin, `now - meta.put_at` in `[0, 5m)`, applicable `covered`/`boards_covered`):
    - `ForgePullState::Closed` (not landed) → append idempotent `MilestoneEvent::RemovalPrClosed` (`watch_state = ClosedWithoutLanding`; watch ends, audit history retained).
-   - `ForgePullState::Open` → evaluate `pull.head` and `pull.readiness()` (`ObservableArmState`). If `request_exclusion` and disarm reopen condition holds (`§6.3` #5: new `head` or new `Armed`/`Queued`), append idempotent `MilestoneEvent::RemovalDisarmReopened`, returning `disarm` to `Pending`, preserving prior resolution in `disarm_history`, and emitting one deduped notice to board `B`'s lead (keyed in `FORGE_CURSORS_BUCKET`).
+   - `ForgePullState::Open` → evaluate `pull.head` and `pull.readiness()` (`ObservableArmState`), moving `last_head` / `last_arm` in every disarm state (`RemovalPrObserved`, `§6.3` #5). If `request_exclusion` and disarm reopen condition holds (`§6.3` #5: new `head` or new `Armed`/`Queued`), append idempotent `MilestoneEvent::RemovalDisarmReopened`, returning `disarm` to `Pending`, preserving prior resolution in `disarm_history`, and emitting one deduped notice to board `B`'s lead (keyed in `FORGE_CURSORS_BUCKET`).
    - `ForgePullState::Landed` → `T5`.
    - Missing / stale (`>= 5m`) / external host / `ForgeArm::Unknown` → stays `Active`, `last_arm = Unknown`, NEVER clears `Pending`, NEVER falsely reopens, NEVER closes the watch.
-5. **Late landing (`T5`, `RemovalLateMergeObserved`):** Idempotent by `(removal_seq, pr_url, merge_sha)` on `_m.id.<M>`, permitted in **every** phase (also triggered if `TaskChange::Linked { merged: Some(_) }` arrives on a watched PR):
+5. **Late landing (`T5`, `RemovalLateMergeObserved`):** Idempotent by `(removal_seq, pr_url)` on `_m.id.<M>` (a pull request lands once), permitted in **every** phase (also triggered if `TaskChange::Linked { merged: Some(_) }` arrives on a watched PR):
+   - **Landing commit learned later:** The first observation may lack the merge commit (`MergedPull.merge` and `ForgePull.merge_sha` are both optional). A later observation of the same landing, by either trigger, carrying `merge_sha` while the stored one is `None` appends `MilestoneEvent::RemovalLandingCommitLearned { removal_seq, pr_url, merge_sha, at }`, which fills `WatchedPrState::Landed.merge_sha` and `LateMergeObserved.merge_sha` (so `LateMergeWarning.merge_sha` and `LandedEvidence.landing_commit` follow) and does nothing else: no second candidate invalidation, warning, or lead notice. A `merge_sha` differing from a stored `Some` is not recorded; the keeper logs it.
    - **Before `Complete`:** Sets `watch_state = Landed`, automatically invalidates `B.candidate` (`candidate.invalidated = Some(...)`, making `B` and `M` `ready: false`), surfaces merged-work choices (`ResolveLateMerge`: `ScopeOnlyAck | CreateRevertTasks | CreateFeatureDisableTask`), and emits one deduped notice to `B`'s lead.
    - **After `Complete` (`docs/spec/tasks.md:271-272`):** Sets `watch_state = Landed`, keeps `M.phase == Complete` (**never** reopens `M`, **never** alters focus, **never** mutates `B`'s finished candidate record or sets `candidate.invalidated`, and **never** conflates with pre-completion readiness gates), sets `post_completion_exposure: true` and appends `LateMergeWarning { post_completion: true, .. }` to `MilestoneSnapshot.post_completion_warnings` shown alongside the finished milestone record, emits one deduped notice to `B`'s lead, and permits `ResolveLateMerge` by `manages_board(by, B)` in `Complete` (never erasing audit history).
 
@@ -1231,16 +1235,82 @@ pub struct RemovalExposure {
 - **`ants-nu3.8` (`ganondorf-tasks`) owns:** `_m.id.<M>` schema & `Milestone::fold` (`BoardTarget`, `ContainmentAttestation`, `RemovalRecord`, `RemovalExposure`, `WatchedPr`, `DisarmStatus`, `completed_seq`), `Task::pending_removal_watches` + `reconcile_pending()`, `MilestoneOp` CAS + rights (`SetBoardTarget`, `RecordBranchTip`, `AttestContainment`, `RemoveTasks`, `ResolveDisarm`, `ResolveLateMerge`), board readiness & candidate invalidation, `StoredOutcome` replay, and `answer_read()` redaction (`ReadScope`). Consumes a pure `RemovalEvidenceProvider` trait.
 - **`ants-nu3.8.1` (`ganondorf-daemon`) owns:** `keeper/forge/evidence.rs` (implementing `RemovalEvidenceProvider`: evaluates 3-part evidence + `ObservableArmState` from `View` + `FORGE_STATE_BUCKET` + `BoardTarget` + `ContainmentAttestation`, and computes canonical `PreviewDigestInput` / `preview_digest`) plus the watcher/reconciler in `keeper/forge/waits.rs` and `Keeper::repair()` (driving `T4`/`T5` idempotent appends through `.8`'s keeper write seam and deduped `FORGE_CURSORS_BUCKET` lead notices).
 
+**The two seams (`ants-daemon`, crate-private):** `.8` declares both in `tasks/keeper/milestone.rs`, `.8.1` implements the provider in `tasks/keeper/forge/evidence.rs` and calls the write seam from `keeper/forge/waits.rs` and `Keeper::repair()`. Each side builds and tests against the other through these signatures alone (`.8` with a fixed-table provider, `.8.1` against a keeper whose `_m.id.<M>` it seeds through `MilestoneOp`s).
+
+```rust
+/// The bus forge as one decision or pass reads it. `.8.1` owns the `FORGE_STATE_BUCKET` snapshot: the forge
+/// follower (`keeper/forge/waits.rs`) refreshes its `forge::state::State` and publishes it to the keeper as an
+/// `Arc<State>` (`Keeper::set_forge_state`), as `Keeper::set_forge` publishes the origin today. `.8` takes it once per
+/// decision (`Keeper::forge_view(now)`) and passes the same view to every provider call of that decision.
+pub(crate) struct ForgeView<'a> {
+    pub state: Option<&'a forge::state::State>, // `None`: no forge announced
+    pub now: DateTime<Utc>,                     // NATS server clock; all freshness is judged against it
+}
+
+/// One watched pull as a fresh read of the bus forge shows it (`§6.1` rule 4: active meta `< 5m`, origin, key,
+/// coverage); anything else is `Unobservable`.
+pub(crate) enum PullObservation {
+    Open { head: String, arm: ObservableArmState, observed_at: DateTime<Utc> },
+    Closed { observed_at: DateTime<Utc> },
+    Landed { head: Option<String>, merge_sha: Option<String>, branch: Option<String>, observed_at: DateTime<Utc> },
+    /// `NoForgeOnBus | ForgeStale | ExternalForgeHost | PullMissingFromForgeState`.
+    Unobservable { reason: EvidenceUnknownReason },
+}
+
+/// Pure: no I/O, no clock but `forge.now`, no writes. `.8` calls it inside `decide()` (preview at apply) and
+/// `answer_read()` with the `View` it holds under the keeper's state lock, so evidence, digest and the CAS append
+/// all see the same `view.upto`. Results are unredacted; `.8`'s `RedactingProjector` redacts them per `ReadScope`.
+pub(crate) trait RemovalEvidenceProvider: Send + Sync {
+    /// `§6.1` rule 4 for one canonical pull URL.
+    fn observe(&self, forge: &ForgeView<'_>, pr_url: &str) -> PullObservation;
+    /// `§6.1` three-part evidence of `task` against `board`'s active target in `milestone`.
+    fn task_evidence(
+        &self, view: &View, forge: &ForgeView<'_>, milestone: &Milestone, board: &BoardPrefix, task: &Task,
+    ) -> TaskRemovalEvidence;
+    /// `§6.2` canonical input of removing `tasks` from `milestone`, and its `"sha256:<64-hex>"` digest.
+    fn preview_digest(
+        &self, view: &View, forge: &ForgeView<'_>, milestone: &Milestone, tasks: &[TaskId], request_exclusion: bool,
+    ) -> (PreviewDigestInput, String);
+}
+
+/// What `.8.1` saw of one watched pull. `.8` decides which `MilestoneEvent`s it makes.
+pub(crate) struct WatchObservation {
+    pub milestone: MilestoneId,
+    pub removal_seq: u64,
+    pub pr_url: String,              // canonical; a key of `RemovalExposure.watched_prs`
+    pub seen: PullObservation,       // `Unobservable` only moves `last_arm` to `Unknown` (`RemovalPrObserved { head: None, .. }` keeps `last_head`)
+}
+
+pub(crate) enum WatchSigned {
+    /// Appended to `_m.id.<M>` at `seq`.
+    Stored { seq: u64 },
+    /// Nothing to append: `_m.id.<M>` already holds this observation (replay after restart, heartbeat).
+    Unchanged,
+    /// Another write to `TASKS_BUCKET` came first; the view caught up. Observe again and call again.
+    Raced,
+    /// No such milestone, removal or watch, or the watch is no longer `Active`.
+    Refused,
+}
+
+impl Keeper {
+    /// `T4` and `T5` for one watched pull, appended like `Keeper::sign` under `view.upto` CAS.
+    pub(crate) async fn sign_watch(&self, view: &mut View, seen: WatchObservation) -> Result<WatchSigned>;
+}
+```
+
+- **The fenced phase is `.8`'s, never passed in:** `sign_watch` reads `M.phase` / `M.completed_seq` from the `view` it appends against and derives every event from it (`RemovalPrObserved`, `RemovalDisarmReopened`, `RemovalPrClosed`, `RemovalLateMergeObserved { post_completion }`, `RemovalLandingCommitLearned`). A `Complete` committed after `.8.1`'s read moves `view.upto`, so the append fails with `Raced`; after catch-up the retried call classifies the landing as post-`Complete`. `.8`'s own `T5` trigger (`TaskChange::Linked { merged: Some(_) }` through `reconcile_pending()`) builds a `PullObservation::Landed` and goes through the same decision.
+- **Lead notices are derived from state, not from the return value:** `.8.1` keys each notice in `FORGE_CURSORS_BUCKET` by `(milestone, removal_seq, pr_url, n)`, `n` the reopen's index in `disarm_history` or `landed` for a late merge, and `Keeper::repair()` sends those whose key is missing. A crash between `Stored` and the notice therefore sends it once on restart, and a replay that returns `Unchanged` sends nothing twice.
+
 **Required `ants-nu3.8.1` isolation test matrix:**
 1. **Same ref across repos & account renames:** `quang/ants#12` vs `other/ants#12`, `quang/ants:main` vs `quang/anthub:main`, and active-source `State::resolve_account` rename — zero cross-repo leakage.
 2. **Moved branch tip vs pinned candidate SHA:** Containment attested for `(repo, main, tip1)` degrades to `Unknown { TargetMismatch }` when tip moves to `tip2`, `Unknown { EvidenceStale }` at `>= 15m`, and `Unknown { TargetMismatch }` when candidate `(version, sha_c)` is recorded (while `landed` remains visible beside the candidate); new authorized attestation for `(version, sha_c)` restores `Contained` without time expiry.
 3. **Squash, revert, and cherry-pick:** Squash (`head != merge_sha`) binds `landing_commit == merge_sha` and rejects `head`-only containment attestation; revert retains `landed`/`contained` history and requires rebuilt candidate verification (never claims exclusion); cherry-pick with no ancestry shows `contained: Unknown` (never `Excluded`).
 4. **Denied reads (`WebRestricted`):** Restricted web viewer sees `EvidenceTarget::Restricted`, `RemovalPreviewItem::Redacted { evidence: Unknown { reason: None } }`, `PreviewInvalidationReason::RestrictedBoardChanged`, and redacted exposure counts with zero task/PR/repo/SHA/actor/reason leakage.
 5. **Preview-to-apply invalidation vs advisory ticks:** Mutating any bound field (`request_exclusion`, `BoardTarget`/tip, candidate, `Task`, incoming `Blocks`/`ParentChild` dep, PR `state`/`head`/`merge_sha`/`arm`, containment attestation, or candidate verification) refuses with `RemovalPreviewInvalidated`; advancing `ForgeMeta.{put_at, covered}` within `< 5m` or editing an unrelated board/task succeeds with the original `preview_digest`.
-6. **Anthub cancel racing landing, re-arm, and head change:** Landing wins before apply/resolve → `RemovalPreviewInvalidated` / `PullAlreadyLanded`; KV `Unarmed(Cancelled)` alone leaves disarm `Pending`; `ObservedDisarmed` followed by `Armed`/`Queued` or new `head` appends `RemovalDisarmReopened` with preserved `disarm_history` and one deduped notice (`HeadChanged` winning when both a new head and `Armed`/`Queued` arrive in one read); on an external/stale forge with no fresh bus head, `ObservedDisarmed` accepts the actor's newer 40-hex `head` and updates `last_head`; `AcceptedRisk` taken while `Armed` does not spin-reopen on `Armed -> Armed`, `Armed -> Queued`, or `Armed -> Unknown(stale) -> Armed`, **but DOES reopen** on `Armed -> Unarmed -> Armed`, `Armed -> Unarmed -> Unknown(stale) -> Armed`, or any new `head`.
+6. **Anthub cancel racing landing, re-arm, and head change:** Landing wins before apply/resolve → `RemovalPreviewInvalidated` / `PullAlreadyLanded`; KV `Unarmed(Cancelled)` alone leaves disarm `Pending`; `ObservedDisarmed` followed by `Armed`/`Queued` or new `head` appends `RemovalDisarmReopened` with preserved `disarm_history` and one deduped notice (`HeadChanged` winning when both a new head and `Armed`/`Queued` arrive in one read); on an external/stale forge with no fresh bus head, `ObservedDisarmed` accepts the actor's newer 40-hex `head` and updates `last_head`; `AcceptedRisk` taken while `Armed` does not spin-reopen on `Armed -> Armed`, `Armed -> Queued`, or `Armed -> Unknown(stale) -> Armed`, **but DOES reopen** on `Armed -> Unarmed -> Armed`, `Armed -> Unarmed -> Unknown(stale) -> Armed`, or any new `head`; a new head pushed while disarm is `Pending` appends `RemovalPrObserved` (no reopen), then `ResolveDisarm` (`ObservedDisarmed` at that head, and `AcceptedRisk` under both fresh and stale bus state) sets `last_head` to it, and the next fresh tick at that head appends no `RemovalDisarmReopened`.
 7. **Authority denial & uncertain bus state:** Non-lead ant, other-board lead, web device, and webhook refused (`NotAllowed`) on `SetBoardTarget`, `RecordBranchTip`, `AttestContainment`, `ResolveDisarm`, `ResolveLateMerge`; missing bucket, stale meta (`>= 5m`), external host, missing pull key, malformed readiness, or `ForgePull` with `eligibility: Unknown` + `arm: Armed` / `arm: Unknown` preserve field-local `Unknown` (`ae459d1c`) and never clear or falsely reopen disarms.
 8. **Retry after interruption / restart:** Crash mid `CreateFollowUpTasks` + retry same `request.id` replays identical `MilestoneApplied` with zero duplicate tasks; crash after `TaskChange::Linked` before `RemovalPrWatchAdded` (and before `Complete`) recovers deterministically via `reconcile_pending()`; restart during `waits.rs` late-merge/reopen pass produces zero duplicate `_m.id.<M>` events or lead notices.
-9. **Pre-PR task tracking, late links, closed PRs, and post-`Complete` landing:** Removed task with 0 PRs (`request_exclusion: true`) attaches PR #1 linked before `Complete` (`Pending { trigger: LateLinkedPr }`) and ignores PR #2 linked at `link_seq >= completed_seq`; PR #3 closing without landing transitions to `ClosedWithoutLanding` and leaves active watch; PR #1 landing after `Complete` records `RemovalLateMergeObserved` and `post_completion_warnings` without reopening `Complete` or mutating `B`'s finished candidate record (`candidate.invalidated` remains `None`), notifies board lead once, and allows `ResolveLateMerge` by `manages_board(by, B)`.
+9. **Pre-PR task tracking, late links, closed PRs, and post-`Complete` landing:** Removed task with 0 PRs (`request_exclusion: true`) attaches PR #1 linked before `Complete` (`Pending { trigger: LateLinkedPr }`) and ignores PR #2 linked at `link_seq >= completed_seq`; PR #3 closing without landing transitions to `ClosedWithoutLanding` and leaves active watch; PR #1 landing after `Complete` records `RemovalLateMergeObserved` and `post_completion_warnings` without reopening `Complete` or mutating `B`'s finished candidate record (`candidate.invalidated` remains `None`), notifies board lead once, and allows `ResolveLateMerge` by `manages_board(by, B)`; a landing first seen without a merge commit (`TaskChange::Linked { merged }` with `merge: None`) and then with one through fresh forge state records one `RemovalLateMergeObserved`, one `RemovalLandingCommitLearned`, one warning, and one lead notice.
 
 ### 6.5 Reconciled Anthub Bus-Contract Analysis (`hub-m77`, `ants-ww8`, & `ants-du1` PR #193 `ae459d1c`)
 
@@ -1272,8 +1342,9 @@ stay external.
      `CarryOver`, `Complete`.
    - `MilestoneEvent` additions for removal/target/disarm audit: `BoardTargetSet`, `BranchTipRecorded`,
      `ContainmentAttested`, `RemovalPrWatchAdded`, `RemovalDisarmResolved`, `RemovalDisarmReopened`,
-     `RemovalPrClosed`, `RemovalLateMergeObserved { removal_seq, task, pr_url, repo, branch, head, merge_sha, at, post_completion }`,
-     `LateMergeResolved`.
+     `RemovalPrClosed`, `RemovalPrObserved { removal_seq, pr_url, head, arm, at }`,
+     `RemovalLateMergeObserved { removal_seq, task, pr_url, repo, branch, head, merge_sha, at, post_completion }`,
+     `RemovalLandingCommitLearned { removal_seq, pr_url, merge_sha, at }`, `LateMergeResolved`.
    - `TaskOp::BoardFocus(FocusOp)`: `SetFocus { board, milestone, reason }`, `SetPolicy { board, spillover, backlog }`.
    - `TaskChange::Closed`: add `duplicate_of: Option<TaskId>`, `removal_preview_digest: Option<String>`,
      `request_exclusion: bool`, `approval: Option<ScopeApproval>`, `candidate_decision: Option<CandidateDecision>`,
@@ -2088,7 +2159,7 @@ exposure summaries uses shared `wasm32`-clean helpers in `crates/ants-client/src
    owns `keeper/forge/evidence.rs` (`RemovalEvidenceProvider`, consuming shipped `ForgePull::readiness()` from `ae459d1c`,
    3-part evidence evaluation, canonical `preview_digest` binding all material fields vs advisory ticks) + phase-independent
    `WatchedPr` reconciliation (closed, re-arm/head-change reopen, late merge before & after `Complete`) in
-   `keeper/forge/waits.rs` and `Keeper::repair()` behind the clean trait seam consumed by `.8`, proven by the 9-scenario
+   `keeper/forge/waits.rs` and `Keeper::repair()` behind the two seams of `§6.4` (`RemovalEvidenceProvider`, `Keeper::sign_watch`), proven by the 9-scenario
    isolation test matrix (`§6.4`).
 5. **`ants-nu3.9.1` (`ganondorf-tasks`) & `ants-nu3.9` (`ganondorf-daemon`):** `.9.1` implements board-wide invalidation
    on phase/focus/policy changes, strictly monotonic batch-independent/restart-identical `board_policy_seq(B)` using
