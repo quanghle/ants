@@ -440,6 +440,26 @@ await parallel(ask("count"), ask("guess"))
     assert!(error.contains("did not match the schema, asked 3 times") && error.contains(r#"has no "n""#), "{error}");
 }
 
+/// The plan step of code-change, answered by a claude-code ant, failed three times as "the reply is no JSON": the
+/// harness's reply is all the text of its turn, a remark made before a tool call run together with the JSON after it.
+#[tokio::test]
+async fn a_reply_ending_with_its_json_after_the_turns_remarks_answers_the_step_at_once() {
+    let Some(server) = NatsServer::start() else { return };
+    init(&server).await;
+    let mut lead = conductor(&server, &ants_binary(), Vec::new()).await;
+    let script = r#"
+schema = {"type": "object", "properties": {"files": {"type": "array"}, "plan": {"type": "string"}}, "required": ["files", "plan"]}
+await agent("plan", ant="dev", schema=schema)
+"#;
+    let run = lead.start(script, TrailLimits::default()).await;
+    let step = lead.step().await;
+    let reply =
+        "The worktree is on an old commit; I'll read main instead.{\"files\":[\"a.rs\"],\"plan\":\"edit a.rs\"}";
+    assert!(lead.reply(&step, reply).await);
+    assert_eq!(lead.ended(&run).await, RunState::Done { result: json!({"files": ["a.rs"], "plan": "edit a.rs"}) });
+    assert!(lead.sends_no_step().await, "not asked again");
+}
+
 #[tokio::test]
 async fn a_human_step_asks_the_runs_owner_and_its_answer_comes_later() {
     let Some(server) = NatsServer::start() else { return };

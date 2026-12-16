@@ -2,33 +2,88 @@
 //! subset of JSON Schema (`type`, `properties`, `required`, `items`, `enum` and `additionalProperties: false`), enough
 //! to tell an ant what shape to reply in and to name what its reply got wrong.
 
+use std::cell::Cell;
+use std::io::Read;
+
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
-/// The JSON of `text`: all of it, else its first fenced block (```` ```json ````, or a bare ```` ``` ````); refused
-/// when nested deeper than a run takes ([`ants_trail::MAX_DEPTH`]).
-pub(super) fn reply_json(text: &str) -> Result<Value, String> {
-    let value = parsed(text)?;
-    ants_trail::check_depth(&value).map_err(|e| format!("the reply's JSON is refused: {e}"))?;
-    Ok(value)
-}
-
-fn parsed(text: &str) -> Result<Value, String> {
-    match serde_json::from_str(text.trim()) {
-        Ok(value) => Ok(value),
-        Err(e) => match fenced(text) {
-            Some(block) => serde_json::from_str(block.trim())
-                .map_err(|e| format!("the fenced block of the reply is no JSON ({e})")),
-            None => Err(format!("the reply is no JSON ({e})")),
-        },
+/// The JSON of `text` matching `schema`: all of it when it is JSON, else the last of the JSON objects and arrays found
+/// in it ([`values`]) that matches. A harness's reply is all the text of its turn run together, so its answer may come
+/// with remarks before it, after it or both, and those remarks may quote JSON (fenced or not). A value nested deeper
+/// than a run takes ([`ants_trail::MAX_DEPTH`]) matches nothing. Else why the last value found does not match.
+pub(super) fn reply_json(text: &str, schema: &Value) -> Result<Value, String> {
+    let candidates = match serde_json::from_str::<Value>(text.trim()) {
+        Ok(value) => vec![value],
+        Err(e) => {
+            let found = values(text);
+            if found.is_empty() {
+                return Err(format!("the reply is no JSON ({e})"));
+            }
+            found
+        }
+    };
+    let several = candidates.len() > 1;
+    let mut last_why = None;
+    for value in candidates.into_iter().rev() {
+        let checked = ants_trail::check_depth(&value)
+            .map_err(|e| format!("the reply's JSON is refused: {e}"))
+            .and_then(|()| check(schema, &value));
+        match checked {
+            Ok(()) => return Ok(value),
+            Err(why) => {
+                last_why.get_or_insert(why);
+            }
+        }
     }
+    let why = last_why.unwrap_or_default();
+    Err(if several { format!("no JSON value of the reply matches; the last: {why}") } else { why })
 }
 
-/// The text inside the first fenced block of `text`, after its opening line.
-fn fenced(text: &str) -> Option<&str> {
-    let start = text.find("```")?;
-    let after = &text[start + 3..];
-    let body = &after[after.find('\n')? + 1..];
-    Some(&body[..body.find("```")?])
+/// How many bytes, as a multiple of a reply's length, [`values`] parses in all at most, past [`SCAN_FLOOR`]: a reply
+/// full of brackets that open no value it can read costs a few passes over it, not one per bracket.
+const SCAN_FACTOR: usize = 4;
+const SCAN_FLOOR: usize = 64 * 1024;
+
+/// The JSON objects and arrays of `text`, in order, none nested in another: from each `{` or `[` not inside a value
+/// found before it, the value that starts there, if any. Stops once it has parsed its budget of bytes
+/// ([`SCAN_FACTOR`]), so a reply whose brackets mostly open nothing it can read may lose its last values.
+fn values(text: &str) -> Vec<Value> {
+    let budget = text.len().saturating_mul(SCAN_FACTOR).max(SCAN_FLOOR);
+    let read = Cell::new(0);
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(offset) = text[from..].find(['{', '[']) {
+        if read.get() >= budget {
+            break;
+        }
+        let start = from + offset;
+        let before = read.get();
+        let mut de = serde_json::Deserializer::from_reader(Counted { rest: &text.as_bytes()[start..], read: &read });
+        match Value::deserialize(&mut de) {
+            // A value read whole ends with its closing bracket, the last byte read.
+            Ok(value) => {
+                from = start + (read.get() - before);
+                found.push(value);
+            }
+            Err(_) => from = start + 1,
+        }
+    }
+    found
+}
+
+/// Bytes of a reply read one call at a time, counting them in `read`.
+struct Counted<'a> {
+    rest: &'a [u8],
+    read: &'a Cell<usize>,
+}
+
+impl Read for Counted<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.rest.read(buf)?;
+        self.read.set(self.read.get() + n);
+        Ok(n)
+    }
 }
 
 /// Whether `value` matches `schema`; else the first mismatch, naming where it is (`$` for the whole value).
@@ -115,20 +170,58 @@ mod tests {
     use super::{check, reply_json};
 
     #[test]
-    fn reply_json_takes_the_whole_text_or_its_first_fenced_block() {
-        assert_eq!(reply_json(" {\"a\": 1} ").unwrap(), json!({"a": 1}));
-        let fenced = "Here it is:\n```json\n{\"a\": [1, 2]}\n```\nand more ```{}```";
-        assert_eq!(reply_json(fenced).unwrap(), json!({"a": [1, 2]}));
-        assert!(reply_json("no JSON here").is_err());
-        assert!(reply_json("```json\nnot json\n```").unwrap_err().contains("fenced block"));
+    fn reply_json_takes_the_whole_text_or_a_value_in_it() {
+        let any = json!({});
+        assert_eq!(reply_json(" {\"a\": 1} ", &any).unwrap(), json!({"a": 1}));
+        let fenced = "Here it is:\n```json\n{\"a\": [1, 2]}\n```\nand more.";
+        assert_eq!(reply_json(fenced, &any).unwrap(), json!({"a": [1, 2]}));
+        assert!(reply_json("no JSON here", &any).unwrap_err().contains("the reply is no JSON"));
+        assert!(reply_json("```json\nnot json\n```", &any).unwrap_err().contains("the reply is no JSON"));
     }
 
     #[test]
     fn reply_json_refuses_json_nested_deeper_than_a_run_takes() {
         let nested = |depth: usize| format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
-        assert!(reply_json(&nested(ants_trail::MAX_DEPTH)).is_ok());
-        let deeper = reply_json(&nested(ants_trail::MAX_DEPTH + 1)).unwrap_err();
+        assert!(reply_json(&nested(ants_trail::MAX_DEPTH), &json!({})).is_ok());
+        let deeper = reply_json(&nested(ants_trail::MAX_DEPTH + 1), &json!({})).unwrap_err();
         assert!(deeper.contains("more than 100 deep"), "{deeper}");
+    }
+
+    /// A claude-code ant's reply is every text of its turn run together: remarks made around tool calls, before and
+    /// after the JSON answer, quoting JSON or fencing it. Read as a whole, it was "no JSON (expected value at line 1
+    /// column 1)" on every try.
+    #[test]
+    fn reply_json_takes_the_last_value_matching_among_the_turns_remarks() {
+        let plan = json!({"type": "object", "required": ["plan"]});
+        let any = json!({});
+        let one = json!({"plan": "x {y}"});
+        let before = "The worktree is on an old commit; I'll fetch main first.{\"plan\":\"x {y}\"}\n";
+        assert_eq!(reply_json(before, &plan).unwrap(), one);
+        let after = "{\"plan\":\"x {y}\"}Posted it. Now the task: [ants] done.";
+        assert_eq!(reply_json(after, &plan).unwrap(), one);
+        let both = "Reading [ants] notes {first}.{\"plan\":\"x {y}\"}Done, with ```sh\nls\n``` run.";
+        assert_eq!(reply_json(both, &plan).unwrap(), one);
+        let fenced_after_a_fenced_remark = "I'll run:\n```sh\nls\n```\nDone.\n```json\n{\"a\": 1}\n```";
+        assert_eq!(reply_json(fenced_after_a_fenced_remark, &any).unwrap(), json!({"a": 1}));
+        let bare_after_a_fenced_remark = "Earlier output:\n```json\n{\"old\": true}\n```\nNow {\"a\": 1}";
+        assert_eq!(reply_json(bare_after_a_fenced_remark, &any).unwrap(), json!({"a": 1}));
+        let schema_quoted_after = "{\"plan\": \"p\"}\nThe schema was ```json\n{\"type\": \"object\"}\n```";
+        assert_eq!(reply_json(schema_quoted_after, &plan).unwrap(), json!({"plan": "p"}));
+        let fence_in_json = "Done.{\"plan\": \"run ```sh\\nls\\n``` first\"}";
+        assert_eq!(reply_json(fence_in_json, &plan).unwrap(), json!({"plan": "run ```sh\nls\n``` first"}));
+        let pasted_code = format!("Read {}.{{\"plan\": \"p\"}}", "fn f() { [0][0] } {x ".repeat(400));
+        assert_eq!(reply_json(&pasted_code, &plan).unwrap(), json!({"plan": "p"}));
+        let wrong = reply_json("Counted {\"n\": 1} then {\"m\": 2}.", &plan).unwrap_err();
+        assert!(wrong.starts_with("no JSON value of the reply matches; the last: $ has no \"plan\""), "{wrong}");
+    }
+
+    /// Brackets that open nothing readable, each running deep before failing, cost a few passes over the reply in all.
+    #[test]
+    fn values_parse_a_bounded_number_of_bytes() {
+        let hostile = format!("{}x]", format!("[{}", " ".repeat(1000)).repeat(1000));
+        let started = std::time::Instant::now();
+        assert!(reply_json(&hostile, &json!({})).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
     }
 
     #[test]

@@ -244,7 +244,7 @@ pub(super) fn taken(pending: &PendingCall, reply: &Envelope) -> Taken {
     let Some(schema) = AgentArgs::of(&pending.args).ok().and_then(|args| args.schema) else {
         return Taken::Answer(CallAnswer::Ok(Value::String(reply.text.clone())));
     };
-    match schema::reply_json(&reply.text).and_then(|value| schema::check(&schema, &value).map(|()| value)) {
+    match schema::reply_json(&reply.text, &schema) {
         Ok(value) => Taken::Answer(CallAnswer::Ok(value)),
         Err(why) if pending.retries < MAX_RETRIES => Taken::Again(why),
         Err(why) => {
