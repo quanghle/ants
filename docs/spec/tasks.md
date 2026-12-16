@@ -180,10 +180,10 @@ build toward one goal without a human ordering each task (quang, 2026-12-14, ant
 - **No cycles.** A dependency that would close a cycle across boards is refused, naming the path, as within one board
   ([Who may change what](#who-may-change-what); quang, 2026-12-14, ants-nu3); a task of the path the asker cannot read
   is shown by its board alone, as below.
-- **Tasks a viewer cannot read.** Every member of a colony reads every board today; a viewer whose credentials cannot
-  read a task's board, such as a web device, sees that task counted by its board and state, and as blocking the tasks it
-  can read, never its id, title, body or assignee, so readiness still adds up and nothing private shows (quang,
-  2026-12-14, ants-nu3, ants-nu3.1).
+- **Tasks a viewer cannot read.** Every member of a colony reads every board today, its web devices included: no board
+  is hidden from some members (quang, 2026-12-16, ants-7mc). A viewer whose credentials cannot read a task's board sees
+  that task counted by its board and state, and as blocking the tasks it can read, never its id, title, body or
+  assignee, so readiness still adds up and nothing private shows (quang, 2026-12-14, ants-nu3, ants-nu3.1).
 
 ### Lifecycle
 
@@ -598,8 +598,8 @@ ants-nu3):
   board and overall, the work originally committed, added, completed, removed and carried over apart, each hold's
   reason and each removal's evidence, and the acts of the CLI under `/milestone` (quang, 2026-12-14, ants-nu3;
   [clients.md](clients.md#ants-chat)).
-- **Web client.** The same status view, read-only, as the web device reads tasks read-only, with tasks it cannot read
-  counted without detail (quang, 2026-12-14, ants-nu3; [clients.md](clients.md#the-web-client)).
+- **Web client.** The same status view, read-only, as the web device reads tasks read-only (quang, 2026-12-14,
+  ants-nu3; [clients.md](clients.md#the-web-client)).
 - **Admin orders.** None: a milestone is the boards' and their tasks', under their rights, and acts on no machine.
 - **`ants doctor`.** Nothing new: a pending board, a frozen task or an idle ant under a strict focus is a planning
   choice, which `why` and the views explain, not a fault of the machine.

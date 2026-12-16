@@ -139,8 +139,8 @@ ants-e6n5e).
   record as an assistant and whether a key is revoked, each read by name; never a listing of them, a human device's
   keys, or a write. With no verified assistant it leaves the assistant's marks out and its count stands; while it cannot
   verify, it shows the count as unavailable, never one that may differ from home's (ants-vlz). A milestone's
-  status view, read-only, agrees with `ants chat`'s, counting tasks the device cannot read without their detail
-  (planned; quang, 2026-12-14, ants-nu3; [tasks.md](tasks.md#milestones)).
+  status view, read-only, agrees with `ants chat`'s (planned; quang, 2026-12-14, ants-nu3;
+  [tasks.md](tasks.md#milestones)).
 - **Its own repo.** The page is built in the repo ants-web (quang, 2026-11-23, ants-a7pr0: "we should separate web app
   into another repo"), against ants-client at an ants release tag, never a checkout of ants beside it; its checks run
   the page against the downloaded, verified ants release of that tag (ants-9tty7.27, .29; web-c8k). ants-web is the web
