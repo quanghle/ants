@@ -47,6 +47,7 @@ pub(crate) mod init;
 pub(crate) mod keys;
 pub(crate) mod leaf;
 pub(crate) mod login;
+pub(crate) mod milestone;
 pub(crate) mod notify;
 pub(crate) mod questions;
 pub(crate) mod remind;

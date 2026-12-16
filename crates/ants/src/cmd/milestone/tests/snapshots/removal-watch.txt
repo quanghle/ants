@@ -1,0 +1,18 @@
+    ants-a4 (board ants, removal 420, exclusion asked)
+      pull request https://anthub.quangle.net/quang/ants#204 (linked at the removal): watched, head cccc3333cccc3333cccc3333cccc3333cccc3333, auto-merge unarmed (cancelled)
+        disarm: observed disarmed at head cccc3333cccc3333cccc3333cccc3333cccc3333 by ganondorf at 2026-12-15 18:10:00Z: verified merge queue cancelled after anthub pr merge 204 --cancel
+      pull request https://anthub.quangle.net/quang/ants#205 (linked at the removal): watched, head eeee5555eeee5555eeee5555eeee5555eeee5555, auto-merge unknown
+        disarm: risk accepted, not observed, by quang at 2026-12-15 18:12:00Z (head eeee5555eeee5555eeee5555eeee5555eeee5555, auto-merge unknown): external maintainer unavailable; keeping PR watched until close
+      pull request https://anthub.quangle.net/quang/ants#206 (linked at the removal): watched, head 1111000011110000111100001111000011110000, auto-merge armed
+        disarm: reopened since 2026-12-15 18:20:00Z (armed again on the forge: armed)
+        superseded: observed disarmed at head 1111000011110000111100001111000011110000 by ganondorf at 2026-12-15 18:05:00Z: seen unarmed before subsequent re-arm at same head
+      pull request https://anthub.quangle.net/quang/ants#207 (linked after the removal): watched, head 7777888877778888777788887777888877778888, auto-merge unknown
+        disarm: left to do since 2026-12-15 18:25:00Z (linked after the removal)
+      pull request https://anthub.quangle.net/quang/ants#208 (linked at the removal): landed as 9999000099990000999900009999000099990000 at 2026-12-15 19:00:00Z, head 8888999988889999888899998888999988889999, auto-merge unknown
+        disarm: left to do since 2026-12-15 18:00:00Z (the removal asked for exclusion)
+      pull request https://anthub.quangle.net/quang/ants#209 (linked at the removal): closed without landing at 2026-12-15 18:30:00Z, head 2222333322223333222233332222333322223333, auto-merge unknown
+        disarm: observed disarmed at head 2222333322223333222233332222333322223333 by ganondorf at 2026-12-15 18:15:00Z: verified unarmed prior to closing PR without landing
+      late merge after completion: https://anthub.quangle.net/quang/ants#208 landed in https://anthub.quangle.net/quang/ants branch unknown as 9999000099990000999900009999000099990000 at 2026-12-15 19:00:00Z
+  late merges after completion:
+    ants-a4 board ants (removal 420): https://anthub.quangle.net/quang/ants#208 landed in https://anthub.quangle.net/quang/ants branch unknown as 9999000099990000999900009999000099990000 at 2026-12-15 19:00:00Z
+      not decided: resolve-late-merge --action ack|revert|disable-feature

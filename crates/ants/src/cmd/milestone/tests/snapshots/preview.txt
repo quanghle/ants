@@ -1,0 +1,45 @@
+removal from ms-k4p [release_candidate], asking for exclusion, as of 2026-12-15 18:05:00Z
+  digest: sha256:9f4c2a1b8e7d6c5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3ee12a
+  needs an approval (--approve BOARD) by one who acts for each board: the milestone is frozen
+  the pinned candidate of board ants needs a decision (--void-candidate ants=VERSION@COMMIT)
+  voids the candidate of board ants until one is recorded and verified again
+  board ants target: candidate 0.9.0-rc.1 at 8318695e49b19c6230e6db515f89415061cab135
+  board hub target: https://anthub.quangle.net/quang/anthub branch main, tip not resolved
+  board web target: https://anthub.quangle.net/quang/ants-web branch main, tip 74e7ebab74e7ebab74e7ebab74e7ebab74e7ebab as of 2026-12-15 17:58:00Z
+  ants-a3 (board ants): work in the board's candidate, a blocker
+    dependents counted again: web-w7 [open]
+    against target: candidate 0.9.0-rc.1 at 8318695e49b19c6230e6db515f89415061cab135
+    pull request https://anthub.quangle.net/quang/ants#199: landed, head aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111, auto-merge unknown
+      landed: in https://anthub.quangle.net/quang/ants branch unknown, landing commit bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222, head aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111, seen by the forge at 2026-12-15 17:10:00Z
+      contained (history only): bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222 in the history of candidate 0.9.0-rc.1 at 8318695e49b19c6230e6db515f89415061cab135, attested by ganondorf as observed at 2026-12-15 17:30:00Z: git merge-base --is-ancestor on squash merge_sha; history only (revert/cherry-pick not proven)
+    verified in candidate: candidate 0.9.0-rc.1 at 8318695e49b19c6230e6db515f89415061cab135, verified by quang as observed at 2026-12-15 17:45:00Z
+    its code may still ship: merged, or in a candidate
+    choices: scope-only, revert, disable-feature, cancel
+  ants-a4 (board ants): work in an open pull request
+    against target: candidate 0.9.0-rc.1 at 8318695e49b19c6230e6db515f89415061cab135
+    pull request https://anthub.quangle.net/quang/ants#204: open, head cccc3333cccc3333cccc3333cccc3333cccc3333, auto-merge armed
+      landed: no
+      contained (history only): unknown: its landing commit is unknown
+    verified in candidate: unknown: the candidate's verification does not name it
+    left to disarm on the forge: https://anthub.quangle.net/quang/ants#204
+    choices: scope-only, cancel
+  web-w2 (board web): work merged
+    against target: https://anthub.quangle.net/quang/ants-web branch main, tip 74e7ebab74e7ebab74e7ebab74e7ebab74e7ebab as of 2026-12-15 17:58:00Z
+    pull request https://github.com/quanghle/ants-web/pull/41: landed, auto-merge unknown
+      landed: in https://github.com/quanghle/ants-web branch unknown, landing commit dddd4444dddd4444dddd4444dddd4444dddd4444, seen by the task's link at 2026-12-15 16:00:00Z
+      contained (history only): unknown: no attestation
+    verified in candidate: unknown: no candidate recorded
+    its code may still ship: merged, or in a candidate
+    choices: scope-only, revert, disable-feature, cancel
+  web-w5 (board web): work under way
+    against target: https://anthub.quangle.net/quang/ants-web branch main, tip 74e7ebab74e7ebab74e7ebab74e7ebab74e7ebab as of 2026-12-15 17:58:00Z
+    no pull request linked yet: tracked all the same
+    verified in candidate: unknown: no candidate recorded
+    choices: scope-only, cancel
+  hub-h3 (board hub): work not started
+    against target: https://anthub.quangle.net/quang/anthub branch main, tip not resolved
+    no pull request linked yet: tracked all the same
+    verified in candidate: unknown: no candidate recorded
+    choices: scope-only, cancel
+  none of this evidence shows work left out of a release: a removal leaves the scope only
+  to apply: ants milestone remove ms-k4p TASK… --preview-digest sha256:9f4c2a1b8e7d6c5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3ee12a --reason WHY

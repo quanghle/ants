@@ -1,0 +1,17 @@
+no milestone ms-zzz: `ants milestone list --all` lists the milestones
+board web takes no part in milestone ms-k4p: `ants milestone show ms-k4p` shows its boards
+milestone ms-k4p is complete: it completed[2J
+task web-w4 on board web is held: frozen: milestone ms-k4p (Sign-up) is in feature_freeze: `ants task why web-w4` tells the hold
+removing work from milestone ms-k4p needs the digest of an approved removal preview: `ants milestone remove ms-k4p TASK… --preview` shows it, and its digest
+the forge shows the pull request's head at aaaa, not bbbb: observe it disarmed at that head
+the forge shows the pull request armed: disarm it there first, or accept the risk
+pull request https://anthub.quangle.net/quang/ants#204 landed already: resolve its late merge (`resolve-late-merge`) instead
+reducing the scope of milestone ms-k4p on board ants after its freeze needs an approval by one who acts for the board: --approve ants
+reducing the scope of milestone ms-k4p on board ants needs a decision naming its pinned candidate: --void-candidate ants=VERSION@COMMIT
+board ants is not ready:
+  1 blocker(s) open
+  no candidate recorded
+milestones is not enabled yet: milestones are not enabled on this colony yet
+mipha may not freeze milestone ms-k4p: a human, or the lead of the board's team or of a team above it, makes that change
+milestone ms-zzz not found
+invalid read: a list shows 1-200 milestones

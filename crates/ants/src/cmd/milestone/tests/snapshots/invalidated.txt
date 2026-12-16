@@ -1,0 +1,6 @@
+the removal preview of milestone ms-k4p changed since it was approved:
+  the target of board web changed
+  pull request https://anthub.quangle.net/quang/ants#204 of task ants-a4 changed
+  the containment evidence of task ants-a3's pull request https://anthub.quangle.net/quang/ants#199 changed
+  task hub-h3 changed
+preview it again (`ants milestone remove ms-k4p TASK… --preview`) and approve the new digest

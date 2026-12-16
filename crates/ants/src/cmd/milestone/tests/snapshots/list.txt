@@ -1,0 +1,13 @@
+focus:
+  ants: ms-k4p (Sign-up on the host), spillover off, backlog off
+  hub: ms-k4p (Sign-up on the host), spillover off, backlog off
+  web: ms-msg (Messages first), spillover off, backlog off
+ms-k4p [release_candidate] Sign-up on the host (owner board ants, release path, frozen 2026-12-14 16:00:00Z)
+  overall: not ready (boards ants, hub); 13 of 22 done, 6 open
+  ants: accepted, release 0.9.0, focused; 7 of 10 done, 3 open; not ready: 1 blocker(s) open; candidate 0.9.0-rc.1 not signed off
+  hub: accepted, release 1.4.0, focused; 4 of 6 done, 2 open; not ready: 1 blocker(s) open; no candidate recorded
+  web: accepted, pending (focused on ms-msg); 2 of 6 done, 1 open; ready
+ms-msg [active] Messages first (owner board web)
+  overall: not ready (boards web); 3 of 4 done, 1 open
+  web: accepted, focused; 3 of 4 done, 1 open; not ready: 1 blocker(s) open
+2 of 2 milestones, as of 2026-12-15 18:00:00Z

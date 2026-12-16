@@ -1,0 +1,67 @@
+ms-k4p [release_candidate] Sign-up on the host (owner board ants, release path, frozen 2026-12-14 16:00:00Z)
+  as of 2026-12-15 18:00:00Z (record 412), tasks not closed
+  overall: not ready (boards ants, hub); 13 of 22 done, 6 open
+  scope: 20 committed at activation, 2 added after; 13 done (12 of the original), 1 failed, 6 open
+  left the scope: 1 removed and 1 carried over of the original, 0 removed and 0 carried over of those added
+  blockers: 4 of 6 done, 0 failed, 2 waiting on reviews or a result not landed; 2 review(s) pending
+
+board ants: accepted
+  owner: ganondorf
+  release version: 0.9.0
+  target: candidate 0.9.0-rc.1 at 8318695e49b19c6230e6db515f89415061cab135
+  focus: focused, spillover off, backlog off
+  candidate: 0.9.0-rc.1 at 8318695e49b19c6230e6db515f89415061cab135: verified, not signed off
+  readiness: not ready: 1 blocker(s) open; candidate 0.9.0-rc.1 not signed off
+  scope: 9 committed at activation, 1 added after; 7 done (7 of the original), 0 failed, 3 open
+  left the scope: 0 removed and 0 carried over of the original, 0 removed and 0 carried over of those added
+  blockers: 2 of 3 done, 0 failed, 1 waiting on reviews or a result not landed; 1 review(s) pending
+  tasks not closed: 3 of 3
+    ants-a1 [waiting] P1 ganondorf-wire (blocker): Publish accounts directory records in ants-proto
+      result not landed: https://anthub.quangle.net/quang/ants#201
+      review ants-a1.1 [open] rauru: Review accounts directory records
+    bug ants-a2 [open] P1 ganondorf-cli (added): Fix hosted login pairing redirect on empty state
+      due: in the focus's scope
+    ants-a5 [open] P2 unassigned: Polish colony export diagnostic wording
+      held: frozen: milestone ms-k4p (Sign-up on the host) is in release_candidate
+
+board hub: accepted
+  owner: daruk
+  release version: 1.4.0
+  target: https://anthub.quangle.net/quang/anthub branch main, tip not resolved
+  focus: focused, spillover off, backlog off
+  candidate: none
+  readiness: not ready: 1 blocker(s) open; no candidate recorded
+  scope: 6 committed at activation, 0 added after; 4 done (4 of the original), 0 failed, 2 open
+  left the scope: 0 removed and 0 carried over of the original, 0 removed and 0 carried over of those added
+  blockers: 1 of 2 done, 0 failed, 1 waiting on reviews or a result not landed; 1 review(s) pending
+  tasks not closed: 2 of 2
+    hub-h1 [waiting] P1 daruk (blocker): Pair a terminal over HTTPS
+      result not landed: https://anthub.quangle.net/quang/anthub#88
+      review hub-h1.1 [open] rauru: Review terminal pairing over HTTPS
+    hub-h2 [open] P2 unassigned: Report pairing state to the web page
+      held: frozen: milestone ms-k4p (Sign-up on the host) is in release_candidate
+
+board web: accepted
+  owner: mipha
+  release version: none
+  target: https://anthub.quangle.net/quang/ants-web branch main, tip 74e7ebab74e7ebab74e7ebab74e7ebab74e7ebab as of 2026-12-15 17:55:00Z
+  focus: pending (focused on ms-msg), spillover off, backlog off
+  candidate: none
+  readiness: ready
+  scope: 5 committed at activation, 1 added after; 2 done (1 of the original), 1 failed, 1 open
+  left the scope: 1 removed and 1 carried over of the original, 0 removed and 0 carried over of those added
+  blockers: 1 of 1 done, 0 failed, 0 waiting on reviews or a result not landed; 0 review(s) pending
+  tasks not closed: 1 of 1
+    web-w4 [open] P2 mipha-host: Show sign-up pairing state
+      held: frozen: milestone ms-k4p (Sign-up on the host) is in release_candidate
+      waits on hub-h2 [open]
+      blocked by hub-h2 [open]
+  removals:
+    web-w2 removed by mipha at 2026-12-14 15:00:00Z (record 405): message search moved to ms-msg
+      work under way; preview sha256:5e0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8
+      evidence at the removal:
+        against target: unset
+        no pull request linked yet: tracked all the same
+        verified in candidate: unknown: the board's target is unset
+      watch: no pull request yet; one linked before completion joins it
+    none of this evidence shows work left out of a release: a removal leaves the scope only
