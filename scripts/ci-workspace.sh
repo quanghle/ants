@@ -9,7 +9,8 @@
 # named NAME-1, NAME-2, …, the first one no other job holds: a job takes it with flock, moves it to the commit of the
 # checkout that runs it, which rewrites only the files that differ from the slot's last commit, and so rebuilds only the
 # crates that changed or depend on one that did, besides what the toolchain or Cargo.lock changed. Its target directory
-# above $ANTS_CI_TARGET_MAX_MB (default 6144) is removed first, bounding the disk a slot takes.
+# above $ANTS_CI_TARGET_MAX_MB (default 6144) is removed first, bounding the disk a slot takes; the log reports its size
+# before and after the command, and the space left on the cache's file system.
 #
 # Where this cannot be done (no flock or git, an unwritable cache, no free slot) the command runs in the checkout as it
 # is, as it would without this script.
@@ -70,14 +71,22 @@ if ! {
         git -C "$dir" checkout -q -f --detach FETCH_HEAD || fall_back "cannot fill the workspace $dir" "$@"
     prev=none
 fi
+target_mb() {
+    if [ -d "$dir/target" ]; then echo $(($(du -sk "$dir/target" | cut -f 1) / 1024)); else echo 0; fi
+}
+free_mb() {
+    df -Pk "$cache" | awk 'NR == 2 { print int($4 / 1024) }'
+}
 rm -rf "$dir/target/tmp"
-if [ -d "$dir/target" ]; then
-    used_mb=$(($(du -sk "$dir/target" | cut -f 1) / 1024))
-    if [ "$used_mb" -gt "$max_mb" ]; then
-        echo "ci-workspace: target is $used_mb MB, over $max_mb MB: removed" >&2
-        rm -rf "$dir/target"
-        prev=none
-    fi
+used_mb=$(target_mb)
+if [ "$used_mb" -gt "$max_mb" ]; then
+    echo "ci-workspace: target is $used_mb MB, over $max_mb MB: removed" >&2
+    rm -rf "$dir/target"
+    prev=none
 fi
-echo "ci-workspace: $(hostname) $name-$slot at $(git -C "$dir" rev-parse --short HEAD), last at $prev, ready in $(($(date +%s) - start)) s" >&2
-cd "$dir" && "$@" 9>&-
+echo "ci-workspace: $(hostname) $name-$slot at $(git -C "$dir" rev-parse --short HEAD), last at $prev, ready in $(($(date +%s) - start)) s, target $used_mb MB of $max_mb MB, $(free_mb) MB free" >&2
+cd "$dir" || exit 1
+"$@" 9>&-
+status=$?
+echo "ci-workspace: $name-$slot target $(target_mb) MB after the command, $(free_mb) MB free" >&2
+exit "$status"

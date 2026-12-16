@@ -32,7 +32,9 @@ A shard builds in a persistent workspace of its runner rather than in its fresh 
 job at a time with `flock`, moves it to the commit under test, and so recompiles only the crates that changed or
 depend on one that did. A checkout cannot share its build: tests compile their package directory into their binaries
 (`env!("CARGO_MANIFEST_DIR")`), and a checkout lives at a new path for each job. A `target` above 6 GiB
-(`ANTS_CI_TARGET_MAX_MB`) is removed first. With no `flock`, no git or no free slot the shard builds in the checkout, as it does with
+(`ANTS_CI_TARGET_MAX_MB`) is removed first; the log reports its size before and after the shard and the disk left
+free. Three slots of 6 GiB fit the smallest runners, some of which keep under 5 GiB free: raise the bound only on a
+runner whose logs show the room for three larger slots. With no `flock`, no git or no free slot the shard builds in the checkout, as it does with
 `anthub ci run test` on a machine without `flock`. The log's `ci-workspace:` line names the host, the slot and the
 commit of its last run.
 GitHub Actions still runs the macOS and Windows test checks, Linux release build and footprint check, weekly advisory
