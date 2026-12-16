@@ -352,6 +352,10 @@ A turn that declares nothing while background commands run parks the task on the
 prompts the ant once more, and a second silent turn stalls the task and tells the lead (quang, 2026-12-01, ants-h38qy,
 C3). A turn cut by a turn, token or spend cap stalls the task at once (ants-r0ilb.24).
 
+A `command` wait stays armed when a harness reports a timeout. The notice reaches the thread, and the wait fires once
+the watched processes and the descendants the daemon can attribute to them have exited. If the harness stops first
+while that work runs, the wait fails (`cannot_fire`). The wait's deadline still applies (ants-4sn).
+
 ## Attempts
 
 All attempts of one assignee at a task share one thread, session and worktree (docs/tasks.md#attempts).

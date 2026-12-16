@@ -269,6 +269,50 @@ impl Runs {
     }
 }
 
+/// The processes selected by a command wait and those attributable to them.
+pub(crate) struct ProcessWatch {
+    left: Vec<Background>,
+    #[cfg(unix)]
+    groups: std::collections::HashMap<i32, u64>,
+}
+
+impl ProcessWatch {
+    pub(crate) fn new(selected: &[Background], snapshot: &[Background]) -> Self {
+        #[cfg(not(unix))]
+        let _ = snapshot;
+        let watch = Self {
+            left: selected.to_vec(),
+            #[cfg(unix)]
+            groups: std::collections::HashMap::new(),
+        };
+        #[cfg(unix)]
+        let watch = {
+            let mut watch = watch;
+            unix::seed_watch(&mut watch, snapshot);
+            watch
+        };
+        watch
+    }
+
+    pub(crate) fn refresh(&mut self) {
+        if self.left.is_empty() {
+            return;
+        }
+        #[cfg(unix)]
+        unix::refresh_watch(self);
+        #[cfg(not(unix))]
+        self.left.retain(Background::runs);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.left.is_empty()
+    }
+
+    pub(crate) fn running(&self) -> impl Iterator<Item = &Background> {
+        self.left.iter().filter(|process| process.runs())
+    }
+}
+
 /// Whether process `pid`, started at `start` in the platform's unit, still runs; false where the process table is not
 /// read.
 pub(crate) fn runs(pid: i32, start: u64) -> bool {
@@ -520,6 +564,63 @@ mod unix {
         found
     }
 
+    /// Start with the selected commands and their descendants in the turn's process listing. The snapshot can still
+    /// establish ancestry when a launcher has already exited by the time the wait is armed.
+    pub(super) fn seed_watch(watch: &mut super::ProcessWatch, snapshot: &[Background]) {
+        extend_watch(
+            watch,
+            snapshot
+                .iter()
+                .map(|process| {
+                    let (ppid, pgid) = process.lineage.unwrap_or_default();
+                    Proc { pid: process.pid, ppid, pgid, uid: 0, start: process.start }
+                })
+                .collect(),
+            |pid| snapshot.iter().find(|process| process.pid == pid).unwrap().command.clone(),
+        );
+    }
+
+    pub(super) fn refresh_watch(watch: &mut super::ProcessWatch) {
+        let uid = rustix::process::getuid().as_raw();
+        let table = os::table().into_iter().filter(|p| p.uid == uid).collect();
+        let mut buffer = Vec::new();
+        extend_watch(watch, table, |pid| command(pid, &mut buffer));
+    }
+
+    fn extend_watch(watch: &mut super::ProcessWatch, table: Vec<Proc>, mut command: impl FnMut(i32) -> String) {
+        let by_pid: HashMap<i32, Proc> = table.into_iter().map(|p| (p.pid, p)).collect();
+        // A reused leader PID no longer identifies the old group.
+        watch.groups.retain(|pid, start| by_pid.get(pid).is_none_or(|p| p.start == *start));
+        watch.left.retain(|p| by_pid.get(&p.pid).is_some_and(|current| current.start == p.start));
+        let mut seen: HashSet<i32> = watch.left.iter().map(|p| p.pid).collect();
+        let mut next: Vec<Proc> = seen.iter().filter_map(|pid| by_pid.get(pid).copied()).collect();
+        let mut children: HashMap<i32, Vec<Proc>> = HashMap::new();
+        let mut groups: HashMap<i32, Vec<Proc>> = HashMap::new();
+        for &process in by_pid.values() {
+            children.entry(process.ppid).or_default().push(process);
+            groups.entry(process.pgid).or_default().push(process);
+        }
+        // A group can still have members after its leader exits. Only follow a group from a tracked leader.
+        for (&pid, &start) in &watch.groups {
+            next.extend(groups.remove(&pid).into_iter().flatten().filter(|p| p.start >= start));
+        }
+        while let Some(process) = next.pop() {
+            if seen.insert(process.pid) {
+                watch.left.push(background(process, command(process.pid)));
+            }
+            next.extend(children.remove(&process.pid).into_iter().flatten().filter(|p| p.start >= process.start));
+            if process.pgid == process.pid {
+                watch.groups.insert(process.pid, process.start);
+                next.extend(groups.remove(&process.pid).into_iter().flatten().filter(|p| p.start >= process.start));
+            }
+        }
+        watch.groups.retain(|pid, _| watch.left.iter().any(|p| by_pid.get(&p.pid).is_some_and(|p| p.pgid == *pid)));
+    }
+
+    fn background(process: Proc, command: String) -> Background {
+        Background { pid: process.pid, start: process.start, command, lineage: Some((process.ppid, process.pgid)) }
+    }
+
     /// What the turns of a session started detached and shows no tag, as found at their ends.
     #[derive(Debug, Default)]
     pub(super) struct Detached {
@@ -621,7 +722,7 @@ mod unix {
                     && line(process.pid).any(|pid| roots.contains(&pid))
                 {
                     let command = command(process.pid, buffer);
-                    background.push(Background { pid: process.pid, start: process.start, command });
+                    background.push(self::background(**process, command));
                 }
             }
         }
@@ -734,6 +835,35 @@ mod unix {
 
         pub(super) fn hidden_dir(_: i32, _: &mut Vec<u8>) -> Option<std::path::PathBuf> {
             None
+        }
+    }
+
+    #[cfg(test)]
+    mod watch_tests {
+        use super::*;
+
+        fn process(pid: i32, ppid: i32, pgid: i32, start: u64) -> Proc {
+            Proc { pid, ppid, pgid, start, uid: 0 }
+        }
+
+        #[test]
+        fn the_watch_follows_a_reparented_group_and_ignores_a_reused_leader() {
+            let leader = process(10, 9, 10, 100);
+            let child = process(11, 10, 10, 101);
+            let sibling = process(20, 9, 20, 102);
+            let listing = [leader, child, sibling].map(|p| background(p, p.pid.to_string()));
+            let mut watch = super::super::ProcessWatch::new(&listing[..1], &listing);
+            assert_eq!(watch.left.len(), 2);
+
+            let child = Proc { ppid: 1, ..child };
+            let grandchild = process(12, 11, 10, 103);
+            extend_watch(&mut watch, vec![child, grandchild, sibling], |pid| pid.to_string());
+            assert_eq!(watch.left.iter().map(|p| p.pid).collect::<HashSet<_>>(), HashSet::from([11, 12]));
+
+            let reused_leader = process(10, 1, 10, 200);
+            let reused_child = process(11, 10, 10, 201);
+            extend_watch(&mut watch, vec![reused_leader, reused_child, sibling], |pid| pid.to_string());
+            assert!(watch.is_empty());
         }
     }
 }

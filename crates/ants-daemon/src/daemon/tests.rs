@@ -297,7 +297,7 @@ impl Bus {
     fn own_turns_sink(&self) -> crate::harness::OwnTurns {
         let owners = crate::records::owners::Owners::new(self.js.clone());
         let outbox = crate::mcp::jetstream_outbox(self.js.clone());
-        self.own_turns.sink(self.dev.clone(), outbox, owners, self.attempts.clone())
+        self.own_turns.sink(self.dev.clone(), outbox, owners)
     }
 
     /// Send `text` from the human, returning the envelope and its stream sequence.

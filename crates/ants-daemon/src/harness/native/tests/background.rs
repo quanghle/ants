@@ -362,6 +362,31 @@ async fn a_command_an_attempt_is_parked_on_is_not_stopped_for_another_thread_s_w
 }
 
 #[tokio::test]
+async fn replacing_a_wait_releases_its_watch_while_the_command_runs() {
+    if !ants_test_support::have("perl") {
+        return;
+    }
+    let native = Fixture::new("native-replaced-watch", "");
+    let file = native.dir.join("check.pid");
+    script(&native, Some(1), &[vec![], vec![hello()], vec![opened("n1")], in_the_background(&file, "sleep 60")]);
+    let pool = pool(&native, 1);
+    let thread = "t1".parse().unwrap();
+    let reply = pool.run(&thread, Prompt::new("check")).await.unwrap();
+    let check = Killed(written_pid(&native.dir, "check.pid").await);
+    let tell = Arc::new(|_| panic!("a replaced watch should stop without firing its callback"));
+    assert!(
+        !pool
+            .watch_background_from(&thread, reply.harness, Some((&reply.background, Some(7))), |left| left, tell)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(pool.keep_background_watch(&thread, reply.harness, Some(7)));
+    assert!(!pool.keep_background_watch(&thread, reply.harness, None));
+    assert!(!pool.keep_background_watch(&thread, reply.harness, Some(7)));
+    assert!(rustix::process::test_kill_process(check.0).is_ok());
+}
+
+#[tokio::test]
 async fn a_wake_waits_for_a_parked_attempt_s_command_no_longer_than_its_idle_harness_is_kept_for_it() {
     if !ants_test_support::have("perl") {
         return;

@@ -219,10 +219,12 @@ A `command` wait must be set on the attempt's thread. A turn ending otherwise is
 
 A turn on a task whose wait is armed needs no declaration: the task stays parked, unless the turn declares otherwise
 (`task_wait` then replaces the wait, [Waits](#waits)). A wait of kind `command`, declared or
-set by the daemon, is watched from the end of the turn that left the commands running: it fires as they end, and a
-harness stopped while they run (a restart, an eviction, memory pressure) fails it (`cannot_fire`), the wake saying they
-were killed. A harness stopped before the daemon handled the turn's end counts the same, even once a new harness runs
-on the thread: the commands the turn left running were killed with the harness that ran it.
+set by the daemon, is watched from the end of the turn that left the commands running. The wait fires when the watched
+processes exit. On Unix the watch follows descendants it can attribute to the selected commands, even after a launcher
+exits. A Claude Code timeout notice can arrive while those processes still run. The notice reaches the thread and the
+wait stays armed. If the harness stops first (a restart, an eviction, or memory pressure), the wait fails
+(`cannot_fire`). This also applies when the harness stops before the daemon handles the turn's end and a new harness
+has already started on the thread.
 
 ## Attempts
 
@@ -307,7 +309,7 @@ The daemon logs overdue reconciliation and exposes it in the colony snapshot so 
 | `task` | a task's id | 3 d | as the task closes, done or failed; `cannot_fire` for a task the log lacks or the waiting task itself |
 | `pull_request` | a GitHub (`…/pull/N`), Forgejo (`…/pulls/N`) or the colony forge's (`BASE/ACCOUNT/REPO#N`, `BASE` its base URL, `http://` for a forge served so, [below](#waits-on-the-forges-own-pull-requests-and-runs)) URL; none for the task's own | 3 d | as what blocks it changes, and as it merges or closes; at its first check when the pull request is ready to merge or blocked by something the ant acts on that no wake of the attempt told yet; through the saved trail `pr-blocked` ([ants-pr-watch](../contrib/skills/ants-pr-watch/SKILL.md)) every 5 min (30 min once unchanged ten times) |
 | `ci_run` | a CI run's URL: GitHub Actions (`https://github.com/OWNER/REPO/actions/runs/ID`) or Forgejo Actions (`https://HOST/OWNER/REPO/actions/runs/N`) with the shipped trail; the colony forge's (`BASE/ACCOUNT/REPO/runs/ID`, `BASE` its base URL, [below](#waits-on-the-forges-own-pull-requests-and-runs)) | 2 h | as the run ends, with its conclusion, through the saved trail `ci-run` ([below](#ci-runs-through-the-trail-ci-run)) every 5 min (30 min once found running ten times); `cannot_fire` for a reference the trail cannot read, or with no `ci-run` saved |
-| `command` | a command's name, part of its command line, to wait on those of the turn's background commands it names (all with no `on`, and on Windows, which tells no command lines, when none matches); set by the daemon at a turn's end, each command with its pid | `prompt_timeout`, else 24 h, at most a day | as the commands exit, with their exit status where the harness reports it (`claude`, `codex`); `cannot_fire` at once when none it names is seen running as the turn ends, the wake saying so rather than that they ended, and when their harness stops first |
+| `command` | a command's name, part of its command line, to wait on those of the turn's background commands it names (all with no `on`, and on Windows, which tells no command lines, when none matches); set by the daemon at a turn's end, each command with its pid | `prompt_timeout`, else 24 h, at most a day | as the watched processes exit. Harness notices, including exit status where available, arrive separately. `cannot_fire` when none of the named commands is seen at the end of the turn or when the harness stops first |
 | `person` | an ant's or human's name | 1 d | `answered` only as that person replies by one of [its keys](#what-ends-a-person-wait); to wait for a child to close, use `task` instead; to wait for an approval of an anthub pull request, wait on its `review`, never on a person |
 | `input` | the person expected to provide a file path or other missing input | 1 d (`person`'s) | `supplied` by the named person or a lead of the board, through the keeper; ordinary messages and notes do not satisfy it |
 | `time` | none | needs one | at its deadline |
@@ -765,16 +767,14 @@ one running.
   default (the trail `ci-run` can read more).
 - Request a new review round after a push. The colony forge supplies the current head when the request omits `on`.
   For review rounds without a forge head, omitting `on` asks every closed review again.
-- A background command's exit status is known only where the harness reports it (Claude Code, Codex); elsewhere the
-  wake says the commands ended and their output tells how.
-- A wait of kind `command` waits on what the turn that declared it left running in the background as it ended, and on
-  what each later turn on the thread leaves running: not on a command started on another thread or by another
-  process. An idle harness is kept for its background commands up to the ant's `prompt_timeout` after its last prompt,
-  when set: a wait on them given a later deadline fails (`cannot_fire`) once the harness stops then. Until then the
-  messages of the ant's other threads wait for a free harness rather than stop it, a human's excepted, so as many such
-  waits as `max_harnesses` hold up the ant's other work. A timer wait gives no such protection. When the cap stops
-  a harness with background work, the next prompt on that thread lists the PIDs and shortened commands seen at
-  shutdown. The daemon keeps this notice in memory until a prompt succeeds. Check for incomplete results.
+- A command wait follows the processes selected when it was armed, including attributable descendants on Unix. A
+  process that detaches before the daemon can attribute it may be missed. Harness exit reports and timeout notices
+  arrive separately. Inspect command output for the result.
+- An idle harness is kept for its background commands up to the ant's `prompt_timeout` after its last prompt, when set.
+  A command wait with a later deadline fails (`cannot_fire`) if the harness stops while watched work runs. Under
+  normal capacity pressure wakes on other threads wait for a slot. A human's message can take the slot as a last
+  resort. A timer wait gives no such protection. After a cap eviction, the next prompt on that thread lists the PIDs
+  and shortened commands observed at shutdown. The daemon keeps the notice in memory until a prompt succeeds.
 - A person's answer is heard only by the [keys](#what-ends-a-person-wait); whether the person waited on exists is not
   checked, so only the deadline ends a wait on a misspelt name.
 - What the daemon keeps of waits (baselines of pull requests, the next checks, the firings asked) and the lead's last

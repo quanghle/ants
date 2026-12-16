@@ -1,6 +1,6 @@
 //! Reconcile and report current task wakes without disturbing in-flight deliveries.
 
-use ants_proto::{DueReason, TaskDue, WaitKind, WaitOutcome, WakeRecord};
+use ants_proto::{DueReason, TaskDue, WakeRecord};
 use anyhow::Result;
 use chrono::{TimeDelta, Utc};
 
@@ -98,17 +98,12 @@ impl Dispatcher<'_> {
                 }
                 let now = Utc::now();
                 let existing = progress.for_recovery(&id).await?;
-                // A successful command exit may already have its own harness turn.
                 let can_recover = entry.reason == DueReason::WaitFired
                     && matches!(what, AttemptWake::Wait { .. } | AttemptWake::Input { .. })
                     && !waits::answered(&task);
-                let command_own_turn = wait.is_some_and(|wait| {
-                    wait.kind == WaitKind::Command
-                        && wait.fired.as_ref().is_some_and(|firing| firing.outcome == WaitOutcome::Fired)
-                });
                 let (mut record, publish_interrupted) = match existing {
                     Some(record) => record,
-                    None if can_recover && !command_own_turn && now - entry.since >= WAKE_START => {
+                    None if can_recover && now - entry.since >= WAKE_START => {
                         progress.discover(&id).await;
                         let Some(record) = progress.get(&id).await? else { continue };
                         (record, false)

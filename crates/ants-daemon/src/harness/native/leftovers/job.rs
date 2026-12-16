@@ -55,7 +55,7 @@ mod tests {
     use super::*;
 
     fn process(pid: i32, start: u64) -> Background {
-        Background { pid, start, command: format!("process {pid}") }
+        Background { pid, start, command: format!("process {pid}"), lineage: None }
     }
 
     fn listed(cli: i32, began: &[&Background], now: &[&Background]) -> Listed {
@@ -107,7 +107,8 @@ mod tests {
         );
         assert_eq!(turns.ended(Vec::new()), Vec::new());
 
-        let host = Background { pid: 40, start: 500, command: r"C:\Windows\System32\CONHOST.EXE".into() };
+        let host =
+            Background { pid: 40, start: 500, command: r"C:\Windows\System32\CONHOST.EXE".into(), lineage: None };
         let job = Listed { cli: 41, began: Vec::new(), now: vec![host, process(42, 510)] };
         assert_eq!(turns.ended(vec![job]), vec![process(42, 510)], "a console host is not left running by the turn");
     }

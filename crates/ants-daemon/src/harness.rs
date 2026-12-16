@@ -27,6 +27,7 @@ pub(crate) use launch::{Connector, fakes};
 pub use launch::{Launch, McpServers, McpSession};
 pub use mcp::{McpHost, open_mcp, unreported_mcp};
 pub use mcp_sign_in::{McpSignIn, McpSignIns};
+pub(crate) use native::ProcessWatch;
 pub use native::Protocol;
 pub use own_turn::{OwnTurn, OwnTurns};
 use process::one_of;

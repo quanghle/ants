@@ -373,11 +373,10 @@ pub(super) async fn services(
     }
     let mcp_sign_ins = mcp_sign_in::Untold::default();
     let own_turns = own_turn::OwnTurns::default();
-    let attempt_events = tasks.as_ref().map_or_else(Default::default, |tasks| tasks.events.clone());
     let owners = crate::records::owners::Owners::new(js.clone());
     let mut launch = launch(&config.harness, policy, &mcp)
         .with_mcp_sign_ins(mcp_sign_ins.sink())
-        .with_own_turns(own_turns.sink(config.ant.clone(), outbox.clone(), owners, attempt_events))
+        .with_own_turns(own_turns.sink(config.ant.clone(), outbox.clone(), owners))
         .measuring(metrics.processes());
     if let Some(sense) = sense {
         launch = launch.with_skills(sense.skills(&config.storage.home));

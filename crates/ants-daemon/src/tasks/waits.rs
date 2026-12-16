@@ -4,9 +4,8 @@
 //!
 //! The wait on background commands (kind `command`): with nothing declared at a turn's end and commands of the turn
 //! still running, the daemon parks the task on them itself, as the ant (requirement ants-r0ilb.11), and has the pool
-//! watch them ([`Pool::watch_background`]). The wait fires as they end: on the turn the harness then runs of its own,
-//! whose message carries their exit status where the harness reports one (Claude Code, Codex), with no wake of its
-//! own; else on the pool's eviction tick seeing them gone, waking the ant on the attempt's thread. A harness stopped
+//! watch them ([`Pool::watch_background`]). The pool wakes the ant on the attempt's thread once the watched
+//! processes have exited. Harness notices are delivered independently. A harness stopped
 //! while they run (a restart, an eviction, the daemon gone) fails the wait (`cannot_fire`) and wakes the ant, saying
 //! so. The pool watches the commands from the moment the daemon reads them at the turn's end (`watch`), before the
 //! wait is recorded: how they end, told before the wait's record exists, is held and fires the wait once it does
@@ -149,7 +148,7 @@ pub fn answered(task: &Task) -> bool {
     task.wait.as_ref().and_then(|w| w.fired.as_ref()).is_some_and(|f| f.outcome == WaitOutcome::Answered)
 }
 
-/// Whether the fired wait of `due` is woken by this module, or by the harness's own turn, not by the dispatcher.
+/// Whether this module wakes the fired wait of `due`.
 pub fn is_watched_here(due: &TaskDue) -> bool {
     due.reason == DueReason::WaitFired && due.wait.as_ref().is_some_and(|w| w.kind == WaitKind::Command)
 }
@@ -205,9 +204,10 @@ pub(super) fn watch(
     turn: &[Background],
     harness: u64,
     on: Option<&str>,
+    token: Option<u64>,
 ) -> Left {
-    let (watching, tell) = watching(&attempts.events, thread);
-    match attempts.pool.watch_background(thread, harness, |left| named(on, left), tell) {
+    let (watching, tell) = watching(&attempts.events, thread, token);
+    match attempts.pool.watch_background_from(thread, harness, Some((turn, token)), |left| named(on, left), tell) {
         Some(left) if left.is_empty() => Left::Nothing,
         Some(left) => Left::Running(left, watching),
         None => match named(on, turn.to_vec()) {
@@ -238,24 +238,15 @@ fn named(on: Option<&str>, background: Vec<Background>) -> Vec<Background> {
 
 /// The turn on the thread of `held`, parked, ended leaving `turn` running in the harness numbered `harness`: when the
 /// ant's wait is on background commands, have the pool watch those it names from now, firing it as they end or their
-/// harness stops; at once when the harness was stopped since the turn ended, killing them, or when none of them is seen
-/// running, which the wake says rather than that they ended, but for those the daemon named by process id.
-pub(super) async fn declared(attempts: &Attempts<'_>, held: &Held, turn: &[Background], harness: u64) {
-    let Some(token) = armed_on_commands(held) else { return };
-    let on = held.task().wait.as_ref().and_then(|w| w.on.clone());
+/// harness stops. The same wait keeps its original watch across turns. When no matching command was seen, the wait
+/// fails and its wake says so.
+pub(super) async fn declared(attempts: &Attempts<'_>, held: &Held, turn: &[Background], harness: u64, token: u64) {
+    let on = held.task().wait.as_ref().and_then(|w| w.on.as_deref());
     let task = &held.task().id;
-    match watch(attempts, &held.thread, turn, harness, on.as_deref()) {
-        Left::Running(background, watching) => {
-            // The wait is recorded already: from now on its ends are sent under its token.
-            if let Some(end) = watching.arm(token) {
-                background_ended(attempts, &held.thread, token, end).await;
-                return;
-            }
+    match watch(attempts, &held.thread, turn, harness, on, Some(token)) {
+        Left::Running(background, _) => {
             let watched = on_text(&background);
             tracing::info!(%task, thread = %held.thread, watched, "watching the background commands of a declared wait");
-        }
-        Left::Nothing if on.as_deref().is_some_and(|on| on.contains(PID)) => {
-            background_ended(attempts, &held.thread, token, BackgroundEnd::Ended).await;
         }
         Left::Nothing => end_wait(attempts, &held.thread, token, WaitOutcome::CannotFire, unseen_text).await,
         Left::Killed(_) => background_ended(attempts, &held.thread, token, BackgroundEnd::Stopped).await,
@@ -264,8 +255,8 @@ pub(super) async fn declared(attempts: &Attempts<'_>, held: &Held, turn: &[Backg
 
 /// A watch of the background commands of `thread` not yet armed, and what the pool tells of their end: held until
 /// armed, then sent to `events` under the wait's token.
-fn watching(events: &Events, thread: &ThreadId) -> (Watching, BackgroundTell) {
-    let arming = Arc::new(Mutex::new(Arming::Unarmed(None)));
+fn watching(events: &Events, thread: &ThreadId, token: Option<u64>) -> (Watching, BackgroundTell) {
+    let arming = Arc::new(Mutex::new(token.map_or(Arming::Unarmed(None), Arming::Armed)));
     let (kept, events, thread) = (arming.clone(), events.clone(), thread.clone());
     let tell: BackgroundTell = Arc::new(move |end| {
         let mut arming = kept.locked();
@@ -278,30 +269,24 @@ fn watching(events: &Events, thread: &ThreadId) -> (Watching, BackgroundTell) {
 }
 
 /// Park `held` on `background`, the commands its turn left running, which the pool watches as `watching`.
-pub(super) async fn park(attempts: &Attempts<'_>, held: &Held, background: &[Background], watching: Watching) {
+pub(super) async fn park(
+    attempts: &Attempts<'_>,
+    held: &Held,
+    background: &[Background],
+    harness: u64,
+    watching: Watching,
+) {
     let wait_for = TimeDelta::from_std(attempts.command_wait).unwrap_or(COMMAND_WAIT_MAX).min(COMMAND_WAIT_MAX);
     let wait = WaitSpec { kind: WaitKind::Command, on: Some(on_text(background)), deadline: Utc::now() + wait_for };
-    let Some(token) = attempts.ask_of_wait(held, TaskChange::WaitSet { wait }).await else { return };
+    let Some(token) = attempts.ask_of_wait(held, TaskChange::WaitSet { wait }).await else {
+        attempts.pool.keep_background_watch(&held.thread, harness, None);
+        return;
+    };
     tracing::info!(task = %held.task().id, thread = %held.thread, "nothing declared: parked on the turn's background commands");
+    attempts.pool.bind_background_watch(&held.thread, harness, token);
     // They ended, or the harness stopped, while the wait was being recorded.
     if let Some(end) = watching.arm(token) {
         background_ended(attempts, &held.thread, token, end).await;
-    }
-}
-
-/// The harness of `thread` started a turn of its own at `at`: fire the attempt's wait on background commands, if one
-/// was set before, with no wake, the turn being the ant's prompt.
-pub(super) async fn own_turn(attempts: &Attempts<'_>, thread: &ThreadId, at: SystemTime) {
-    let Some(held) = attempts.held_on(thread).await else { return };
-    if armed_on_commands(&held).is_none() || declared_since(&held, at) {
-        return;
-    }
-    if attempts
-        .ask_of_wait(&held, TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None, answered_by: None })
-        .await
-        .is_some()
-    {
-        tracing::info!(task = %held.task().id, %thread, "the background commands waited on ended: a turn of the harness's own");
     }
 }
 
@@ -323,10 +308,10 @@ async fn end_wait(
     outcome: WaitOutcome,
     text: fn(&Held) -> String,
 ) {
-    let Some(held) = attempts.held_on(thread).await else { return };
-    if armed_on_commands(&held) != Some(token) {
+    let Some(held) = attempts.held_on(thread).await.filter(|held| armed_on_commands(held) == Some(token)) else {
+        attempts.pool.forget_background_watch(thread, token);
         return;
-    }
+    };
     finish_command_wait(attempts, &held, token, outcome, text).await;
 }
 
@@ -349,7 +334,12 @@ async fn finish_command_wait(
     outcome: WaitOutcome,
     text: fn(&Held) -> String,
 ) {
-    if attempts.ask_of_wait(held, TaskChange::WaitFired { outcome, output: None, answered_by: None }).await.is_some() {
+    let fired =
+        attempts.ask_of_wait(held, TaskChange::WaitFired { outcome, output: None, answered_by: None }).await.is_some();
+    if fired || outcome != WaitOutcome::Deadline {
+        attempts.pool.forget_background_watch(&held.thread, token);
+    }
+    if fired {
         wake(attempts, held, token, &text(held)).await;
     }
 }
@@ -440,20 +430,12 @@ async fn wake(attempts: &Attempts<'_>, held: &Held, token: u64, text: &str) {
     }
 }
 
-/// Whether the ant set `held`'s wait at `at` or later, as in the turn a message or the harness started then, whose
-/// event is handled only now. The daemon's own wait is of a turn that ended before, whatever its time: the ends of turns
-/// are handled in the order of the other events.
-fn declared_since(held: &Held, at: SystemTime) -> bool {
-    let own = held.task().wait.as_ref().and_then(|w| w.on.as_deref()).is_some_and(|on| on.contains(PID));
-    !own && last_wait_set(held).is_some_and(|(_, event)| asked_since(event, at))
-}
-
 fn last_wait_set(held: &Held) -> Option<&(u64, ants_proto::TaskEvent)> {
     held.history.events.iter().rev().find(|(_, e)| matches!(e.change, TaskChange::WaitSet { .. }))
 }
 
 /// The stream sequence of the record of `held`'s wait on background commands, while it is armed.
-fn armed_on_commands(held: &Held) -> Option<u64> {
+pub(super) fn armed_on_commands(held: &Held) -> Option<u64> {
     let wait = held.task().wait.as_ref()?;
     if !wait.is_armed() || wait.kind != WaitKind::Command || wait.fence != held.fence {
         return None;
@@ -479,12 +461,12 @@ fn waited_on(held: &Held) -> String {
     held.task().wait.as_ref().and_then(|w| w.on.clone()).unwrap_or_else(|| "background commands".to_owned())
 }
 
-/// The wake of an attempt whose background commands ended with no turn of the harness's own telling how.
+/// The wake of an attempt whose watched processes exited.
 fn ended_text(held: &Held) -> String {
     let task = held.task();
     format!(
-        "[ants] The background commands task {} waited on ended: {}. The harness reported no exit status; their output \
-         tells how they ended. The attempt goes on.\n\n{TURN_END_RULE}",
+        "[ants] The background commands task {} waited on ended: {}. Check the command output and harness notices for \
+         exit status. The attempt goes on.\n\n{TURN_END_RULE}",
         task.id,
         waited_on(held)
     )
@@ -506,8 +488,8 @@ fn unseen_text(held: &Held) -> String {
 fn stopped_text(held: &Held) -> String {
     let task = held.task();
     format!(
-        "[ants] The harness running the background commands task {} waited on was stopped while they ran, killing \
-         them: {}. The wait failed, and their end will not be known; run them again if still needed. The attempt goes \
+        "[ants] The harness running the background commands task {} waited on was stopped while they ran: {}. \
+         The wait failed. Check the output and whether the commands are still running before retrying. The attempt goes \
          on.\n\n{TURN_END_RULE}",
         task.id,
         waited_on(held)

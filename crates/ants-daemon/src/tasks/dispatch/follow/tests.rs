@@ -129,6 +129,10 @@ fn assigned_to(ant: &str, title: &str) -> TaskRequest {
 }
 
 async fn fire_time_wait(keeper: &Asker, ant: &Daemon, task: &TaskId) -> String {
+    fire_wait(keeper, ant, task, WaitKind::Time).await
+}
+
+async fn fire_wait(keeper: &Asker, ant: &Daemon, task: &TaskId, kind: WaitKind) -> String {
     let fence = ant.stores.last(task).await.unwrap().unwrap().live_attempt().unwrap().fence;
     let change = |change| {
         let mut request =
@@ -137,7 +141,8 @@ async fn fire_time_wait(keeper: &Asker, ant: &Daemon, task: &TaskId) -> String {
         request
     };
     let deadline = chrono::Utc::now() + chrono::TimeDelta::minutes(1);
-    let wait = WaitSpec { kind: WaitKind::Time, on: None, deadline };
+    let on = (kind == WaitKind::Command).then(|| "scripts/check.sh".to_owned());
+    let wait = WaitSpec { kind, on, deadline };
     make(keeper, change(TaskChange::WaitSet { wait })).await;
     make(keeper, change(TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None, answered_by: None })).await;
     let record = ant.stores.last(task).await.unwrap().unwrap();
@@ -452,7 +457,7 @@ async fn a_fired_wait_is_reconciled_once_across_dispatchers_and_keeps_its_starte
 }
 
 #[tokio::test]
-async fn overdue_waits_recover_in_order_across_a_disconnect_and_board_pause() {
+async fn overdue_time_and_command_waits_recover_in_order_across_a_disconnect_and_board_pause() {
     let Some(server) = NatsServer::start() else { return };
     let (client, js) = bus_with_board(&server).await;
     add_board(&js, "zz").await;
@@ -471,7 +476,7 @@ async fn overdue_waits_recover_in_order_across_a_disconnect_and_board_pause() {
     .await;
     let starts = ant.running(&running(), ant.until_sent(2)).await;
     let paused_id = fire_time_wait(&keeper, &ant, &paused).await;
-    let id = fire_time_wait(&keeper, &ant, &task).await;
+    let id = fire_wait(&keeper, &ant, &task, WaitKind::Command).await;
     crate::tasks::keeper::tests::guards::set_paused(&ant.stores, true).await;
     let marks = bus::ensure_attempts(&js, None, &ant.ant).await.unwrap();
     let capture = Sent::default();

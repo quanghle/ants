@@ -1,17 +1,14 @@
 //! The watch of the work a thread's last turn left running in the background ([`Pool::watch_background`]), for an
 //! attempt parked on it (`crate::tasks::waits`): told once, when the work ends ([`BackgroundEnd::Ended`]), seen at the
-//! pool's eviction tick ([`Pool::check_background`]), or when the harness running it stops first, however it stops
-//! ([`BackgroundEnd::Stopped`]). No timer of its own: the tick and the harness's slot leaving the pool tell it. The work
-//! is read and its watch kept in one step, under the pool's lock, so no stop of the harness falls between them. While
-//! watched work runs, its harness is not stopped for another thread's wake, until the thread's next turn, whose end has
-//! the work watched anew if the attempt still waits on it.
+//! pool's eviction tick ([`Pool::check_background`]), or when the harness running it stops first
+//! ([`BackgroundEnd::Stopped`]). The watch follows selected processes across turns for the same wait and harness.
 
 use std::sync::Arc;
 
 use ants_proto::ThreadId;
 
 use super::{Pool, Slot};
-use crate::harness::Background;
+use crate::harness::{Background, ProcessWatch};
 
 /// How watched background work ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,28 +25,35 @@ pub type BackgroundTell = Arc<dyn Fn(BackgroundEnd) + Send + Sync>;
 /// The watch of one live harness's background work, kept beside it: dropped with it, it tells how the work ended
 /// unless it told already.
 pub(super) struct Watch {
-    left: Vec<Background>,
+    processes: Box<ProcessWatch>,
     tell: BackgroundTell,
     told: bool,
-    /// Whether a turn ran on the thread since.
-    past: bool,
+    binding: Binding,
+}
+
+#[derive(PartialEq, Eq)]
+enum Binding {
+    Callback,
+    Pending,
+    Wait(u64),
 }
 
 impl Watch {
-    /// The thread runs another turn.
-    pub(super) fn turn_started(&mut self) {
-        self.past = true;
+    pub(super) fn holds(&self) -> bool {
+        !self.processes.is_empty()
     }
 
-    /// Whether its harness is kept for the work: some of it runs, and no turn ran on the thread since.
-    pub(super) fn holds(&self) -> bool {
-        !self.past && self.left.iter().any(Background::runs)
+    pub(super) fn running(&self) -> impl Iterator<Item = &Background> {
+        self.processes.running()
     }
 
     /// Tell [`BackgroundEnd::Ended`] when none of the work runs any more: whether it did.
     fn ended(&mut self) -> bool {
-        self.left.retain(Background::runs);
-        if !self.left.is_empty() {
+        if self.told {
+            return false;
+        }
+        self.processes.refresh();
+        if !self.processes.is_empty() {
             return false;
         }
         self.told = true;
@@ -63,8 +67,8 @@ impl Drop for Watch {
         if self.told {
             return;
         }
-        self.left.retain(Background::runs);
-        let end = if self.left.is_empty() { BackgroundEnd::Ended } else { BackgroundEnd::Stopped };
+        self.processes.refresh();
+        let end = if self.processes.is_empty() { BackgroundEnd::Ended } else { BackgroundEnd::Stopped };
         (self.tell)(end);
     }
 }
@@ -72,13 +76,24 @@ impl Drop for Watch {
 impl Pool {
     /// Watch the work the last turn of the thread's live harness numbered `harness` ([`crate::harness::Reply::harness`])
     /// left running in the background that `pick` keeps of it, telling `tell` once that ends or the harness stops
-    /// first: the work watched, empty (and no watch kept) when none of it runs, None when that harness is no longer
-    /// live, stopped or replaced by a new one on the thread, so a harness gone is never taken for work that ended. A
-    /// watch of the thread already kept is replaced, untold.
+    /// first. Returns the selected commands, or `None` if the harness is gone or replaced. If the selected work
+    /// already exited, reports its end immediately. Replaces an earlier watch without reporting its outcome.
     pub fn watch_background(
         &self,
         thread: &ThreadId,
         harness: u64,
+        pick: impl FnOnce(Vec<Background>) -> Vec<Background>,
+        tell: BackgroundTell,
+    ) -> Option<Vec<Background>> {
+        self.watch_background_from(thread, harness, None, pick, tell)
+    }
+
+    /// Use the prompting turn's snapshot to select the commands and recover ancestry when a launcher exits early.
+    pub(crate) fn watch_background_from(
+        &self,
+        thread: &ThreadId,
+        harness: u64,
+        turn: Option<(&[Background], Option<u64>)>,
         pick: impl FnOnce(Vec<Background>) -> Vec<Background>,
         tell: BackgroundTell,
     ) -> Option<Vec<Background>> {
@@ -87,15 +102,77 @@ impl Pool {
         if live.number != harness {
             return None;
         }
-        let left = pick(live.session.background());
-        if left.is_empty() {
-            return Some(left);
-        }
-        if let Some(mut before) = live.watch.take() {
+        let mut before = live.watch.take();
+        if let Some(before) = &mut before {
             before.told = true;
         }
-        live.watch = Some(Watch { left: left.clone(), tell, told: false, past: false });
+        let (turn, binding) = match turn {
+            Some((turn, token)) => (turn.to_vec(), token.map_or(Binding::Pending, Binding::Wait)),
+            None => (live.session.background(), Binding::Callback),
+        };
+        let left = pick(turn.clone());
+        if !left.is_empty() {
+            let mut processes = ProcessWatch::new(&left, &turn);
+            processes.refresh();
+            if processes.is_empty() {
+                tell(BackgroundEnd::Ended);
+            } else {
+                live.watch = Some(Watch { processes: Box::new(processes), tell, told: false, binding });
+            }
+        }
+        if before.is_some() && live.watch.is_none() {
+            self.changed.notify_waiters();
+        }
         Some(left)
+    }
+
+    /// Keep the selected processes across prompts while their wait and harness generation are current.
+    pub(crate) fn keep_background_watch(&self, thread: &ThreadId, harness: u64, token: Option<u64>) -> bool {
+        let mut slots = self.slots();
+        let Some(Slot::Ready(live)) = slots.get_mut(thread) else { return false };
+        if live.number != harness {
+            return false;
+        }
+        let Some(watch) = &mut live.watch else { return false };
+        if token.is_some_and(|token| watch.binding == Binding::Wait(token)) {
+            return true;
+        }
+        watch.told = true;
+        live.watch = None;
+        self.changed.notify_waiters();
+        false
+    }
+
+    /// Bind the watch to the wait record after it is written.
+    pub(crate) fn bind_background_watch(&self, thread: &ThreadId, harness: u64, token: u64) {
+        if let Some(Slot::Ready(live)) = self.slots().get_mut(thread)
+            && live.number == harness
+            && let Some(watch) = &mut live.watch
+        {
+            watch.binding = Binding::Wait(token);
+        }
+    }
+
+    /// Stop watching a fired wait, including one that reached its deadline.
+    pub(crate) fn forget_background_watch(&self, thread: &ThreadId, token: u64) {
+        self.forget_background_watch_if(thread, |watched| watched == token);
+    }
+
+    /// Drop a command watch from before this attempt ended, leaving later attempts' watches alone.
+    pub(crate) fn forget_background_watch_before(&self, thread: &ThreadId, ended_at: u64) {
+        self.forget_background_watch_if(thread, |watched| watched < ended_at);
+    }
+
+    fn forget_background_watch_if(&self, thread: &ThreadId, matches: impl FnOnce(u64) -> bool) {
+        if let Some(Slot::Ready(live)) = self.slots().get_mut(thread)
+            && let Some(watch) = &mut live.watch
+            && let Binding::Wait(token) = watch.binding
+            && matches(token)
+        {
+            watch.told = true;
+            live.watch = None;
+            self.changed.notify_waiters();
+        }
     }
 
     /// Tell each watch whose background work ended, at the eviction tick: whether any did.
@@ -103,9 +180,13 @@ impl Pool {
         let mut ended = false;
         for slot in self.slots().values_mut() {
             if let Slot::Ready(live) = slot
-                && live.watch.as_mut().is_some_and(Watch::ended)
+                && let Some(watch) = &mut live.watch
+                && watch.ended()
             {
-                live.watch = None;
+                // Task waits retain the completed watch until their recorded outcome settles.
+                if watch.binding == Binding::Callback {
+                    live.watch = None;
+                }
                 ended = true;
             }
         }

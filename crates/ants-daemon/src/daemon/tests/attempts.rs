@@ -1,6 +1,6 @@
-//! The attempts at tasks as the ant's inbox ends their turns, with a stub Claude Code: a turn ending with nothing
-//! declared on a running check parks the task on it, and the check's end, told by the CLI's own turn, wakes the ant on
-//! the attempt's thread with its exit status; a harness stopped while the check runs fails the wait and wakes the ant,
+//! The attempts at tasks as the ant's inbox ends their turns, with a stub Claude Code. A running check parks the task.
+//! Claude delivers its status notice, and observed process exit fires the wait. A child that outlives a timeout keeps
+//! the wait armed and protects the harness; a harness stopped while the check runs fails the wait and wakes the ant,
 //! saying so. A wait on the check the ant declares during the turn is watched from the turn's end the same way: the
 //! check's end seen by the pool fires it, and a harness stopped meanwhile fails it. A harness stopped after the turn
 //! ended but before its end is handled is told as killing the check, never as nothing running, even once a new harness
@@ -16,7 +16,7 @@ use ants_proto::{
 };
 use ants_test_support::StubCli;
 
-use super::own_turns::{answering, backgrounding, backgrounding_as, pool};
+use super::own_turns::{answering, backgrounding, backgrounding_as, backgrounding_with_timeout, pool, pool_with_cap};
 use super::*;
 use crate::tasks::attempts::{self, Attempts, Event, Events};
 use crate::tasks::keeper::Keeping;
@@ -155,10 +155,10 @@ impl Attempted {
     /// Until the attempts' loop handled the turn end the daemon sent before: events are handled in turn, so a pull
     /// request linked as the task's result, told by an event queued behind it, shows it done.
     async fn until_handled(&self, bus: &Bus) {
-        let url = "https://anthub.example/ants/pulls/1";
-        bus.attempts.send(Event::Published { thread: self.thread.clone(), url: url.to_owned() });
+        let url = format!("https://anthub.example/ants/pulls/{}", Uuid::new_v4().as_u128());
+        bus.attempts.send(Event::Published { thread: self.thread.clone(), url: url.clone() });
         eventually_every(Duration::from_millis(20), WAIT, "the attempts' loop is not through its events", async || {
-            crate::tasks::waits::checker::pull_request::is_result(&self.task().await, url)
+            crate::tasks::waits::checker::pull_request::is_result(&self.task().await, &url)
         })
         .await;
     }
@@ -287,7 +287,7 @@ async fn the_wake_of_an_attempt_notes_the_task_its_thread_works_on_for_the_workt
 }
 
 #[tokio::test]
-async fn a_turn_ending_on_a_running_check_parks_the_task_and_the_check_s_end_wakes_the_ant_with_its_exit_status() {
+async fn a_claude_completion_notice_delivers_exit_status_and_process_exit_fires_the_wait() {
     let Some((mut bus, mut replies)) = Bus::start().await else { return };
     let (attempted, events) = Attempted::on(&mut bus).await;
     let dir = ants_test_support::scratch_dir("attempt-check").canonicalize().unwrap();
@@ -313,14 +313,18 @@ async fn a_turn_ending_on_a_running_check_parks_the_task_and_the_check_s_end_wak
         let woken = next_envelope(&mut to_itself).await;
         assert_eq!(woken.thread_id, t1);
         assert!(woken.text.contains("exit code 3"), "the check's exit status: {}", woken.text);
-        let fired = attempted.until(TaskState::Active).await;
-        assert_eq!(fired.wait.unwrap().fired.unwrap().outcome, WaitOutcome::Fired);
         let passed = next_envelope(&mut replies).await;
         assert_eq!(passed.text, "The checks passed.");
-        // That turn declared nothing either, with nothing running: the ant is prompted once more.
+        eventually_every(Duration::from_millis(20), WAIT, "no wake after the check exited", async || {
+            pool.evict_idle(std::time::Instant::now());
+            !attempted.sent.locked().is_empty()
+        })
+        .await;
+        let fired = attempted.until(TaskState::Active).await;
+        assert_eq!(fired.wait.unwrap().fired.unwrap().outcome, WaitOutcome::Fired);
         let sent = attempted.until_sent(1).await;
         assert_eq!(sent[0].thread_id, t1);
-        assert!(sent[0].text.contains("ended with nothing declared"), "{}", sent[0].text);
+        assert!(sent[0].text.contains("background commands"), "{}", sent[0].text);
         ctrl_c.add_permits(1);
     };
     let kept = attempted.attempts(&bus, &pool);
@@ -354,7 +358,7 @@ async fn a_harness_stopped_while_the_check_runs_fails_the_wait_and_wakes_the_ant
         assert_eq!(fired.wait.unwrap().fired.unwrap().outcome, WaitOutcome::CannotFire);
         let sent = attempted.until_sent(1).await;
         assert_eq!(sent[0].thread_id, t1);
-        assert!(sent[0].text.contains("was stopped while they ran, killing them"), "{}", sent[0].text);
+        assert!(sent[0].text.contains("was stopped while they ran"), "{}", sent[0].text);
         assert!(sent[0].text.contains("scripts/check.sh") || sent[0].text.contains("pid"), "{}", sent[0].text);
         std::fs::write(dir.join("done"), "").unwrap();
         ctrl_c.add_permits(1);
@@ -412,7 +416,7 @@ async fn a_wait_declared_on_a_running_check_fires_as_the_pool_sees_the_check_end
         let sent = attempted.until_sent(1).await;
         assert_eq!(sent.len(), 1, "one wake: {sent:?}");
         assert_eq!(sent[0].thread_id, t1);
-        assert!(sent[0].text.contains("reported no exit status"), "{}", sent[0].text);
+        assert!(sent[0].text.contains("for exit status"), "{}", sent[0].text);
         assert!(sent[0].text.contains("scripts/check.sh"), "{}", sent[0].text);
         ctrl_c.add_permits(1);
     };
@@ -451,7 +455,7 @@ async fn a_harness_stopped_while_a_declared_wait_s_check_runs_fails_the_wait_and
         assert_eq!(fired.wait.unwrap().fired.unwrap().outcome, WaitOutcome::CannotFire);
         let sent = attempted.until_sent(1).await;
         assert_eq!(sent[0].thread_id, t1);
-        assert!(sent[0].text.contains("was stopped while they ran, killing them"), "{}", sent[0].text);
+        assert!(sent[0].text.contains("was stopped while they ran"), "{}", sent[0].text);
         std::fs::write(dir.join("done"), "").unwrap();
         ctrl_c.add_permits(1);
     };
@@ -540,6 +544,95 @@ async fn a_wait_on_a_script_started_with_an_ampersand_fires_as_the_script_ends_n
 }
 
 #[tokio::test]
+async fn a_claude_timeout_notice_leaves_the_wait_armed_until_the_selected_child_exits() {
+    if !ants_test_support::have("perl") {
+        return;
+    }
+    let Some((mut bus, mut replies)) = Bus::start().await else { return };
+    let (attempted, events) = Attempted::on(&mut bus).await;
+    let dir = ants_test_support::scratch_dir("attempt-timeout-child").canonicalize().unwrap();
+    let cli = StubCli::new(&dir, "claude");
+    let gate = dir.join("declared");
+    cli.script(None, &backgrounding_with_timeout(&dir, &gate));
+    let pool = pool_with_cap(&bus, &cli, &dir, 1);
+    let mut to_itself = bus.client.subscribe(subject::inbox(&bus.dev, &bus.dev)).await.unwrap();
+    bus.client.flush().await.unwrap();
+    let thread = attempted.thread.clone();
+
+    let stop = Arc::new(Semaphore::new(0));
+    let check = async {
+        attempted.start_settled(&bus.dev).await;
+        bus.send(&thread, "Run the checks in the background.").await;
+        for name in ["check", "child", "sibling"] {
+            until_written(&dir.join(format!("{name}.pid"))).await;
+        }
+        attempted.declare_command_wait(&bus.dev, "selected.sh").await;
+        std::fs::write(&gate, "").unwrap();
+        assert_eq!(next_envelope(&mut replies).await.text, "Started the checks.");
+        attempted.until_handled(&bus).await;
+
+        let wait = attempted.task().await.wait.unwrap();
+        assert!(wait.is_armed());
+        let running = pool.background().await;
+        let observed = |name| {
+            let pid = std::fs::read_to_string(dir.join(name)).unwrap().trim().parse::<i32>().unwrap();
+            running.iter().find(|process| process.pid == pid).unwrap()
+        };
+        let launcher = observed("check.pid");
+        let child = observed("child.pid");
+        std::fs::write(dir.join("timeout"), "").unwrap();
+        let notice = next_envelope(&mut to_itself).await;
+        assert!(notice.text.contains("timed out"), "{}", notice.text);
+        assert_eq!(next_envelope(&mut replies).await.text, "The launcher timed out.");
+        attempted.until_handled(&bus).await;
+        eventually_every(Duration::from_millis(20), WAIT, "the launcher is still running", async || !launcher.runs())
+            .await;
+        assert!(child.runs(), "the child outlived the launcher");
+        let task = attempted.task().await;
+        assert_eq!(task.state, TaskState::Waiting, "the timeout left the child running");
+        assert_eq!(task.wait.as_ref(), Some(&wait), "the original wait stays armed");
+        assert_eq!(pool.evict_idle(std::time::Instant::now() + IDLE * 2), 0, "the child keeps the harness");
+
+        {
+            let (report, mut capacity) = tokio::sync::watch::channel(None);
+            let other = ThreadId::generate();
+            let wake = pool.run_for(&other, crate::harness::Prompt::new("resume other task"), None, None, Some(report));
+            tokio::pin!(wake);
+            // The notice turn can still hold the slot briefly after its reply, before the watch holds it alone.
+            let watched = capacity.wait_for(|hold| *hold == Some(ants_proto::WakeCapacityHold::WatchedBackground));
+            tokio::select! {
+                result = timeout(WAIT, watched) => {
+                    result.expect("the watch never held the slot on its own").unwrap();
+                }
+                _ = &mut wake => panic!("the other wake took the watched harness"),
+            }
+        }
+
+        std::fs::write(dir.join("child-done"), "").unwrap();
+        eventually_every(Duration::from_millis(20), WAIT, "no wake after the selected child exited", async || {
+            pool.evict_idle(std::time::Instant::now());
+            !attempted.sent.locked().is_empty()
+        })
+        .await;
+        let task = attempted.until(TaskState::Active).await;
+        assert_eq!(task.wait.unwrap().fired.unwrap().outcome, WaitOutcome::Fired);
+        attempted.until_sent(1).await;
+        pool.evict_idle(std::time::Instant::now());
+        attempted.until_handled(&bus).await;
+        assert_eq!(attempted.sent.locked().len(), 1);
+        assert!(pool.background().await.iter().any(|job| job.command.contains("sibling.sh")));
+        std::fs::write(dir.join("sibling-done"), "").unwrap();
+        stop.add_permits(1);
+    };
+    let kept = attempted.attempts(&bus, &pool);
+    tokio::select! {
+        ((), ()) = async { tokio::join!(bus.serve(&pool, &stop), check) } => {}
+        () = kept.run(events) => unreachable!("the attempts are kept until dropped"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn a_wait_naming_no_command_seen_running_says_so_and_watches_no_other() {
     let Some((mut bus, mut replies)) = Bus::start().await else { return };
     let (attempted, events) = Attempted::on(&mut bus).await;
@@ -617,7 +710,7 @@ async fn a_harness_stopped_before_the_turn_s_end_is_handled_wakes_the_ant_saying
         assert_eq!(wait.fired.unwrap().outcome, WaitOutcome::CannotFire);
         assert_eq!(sent.len(), 1, "one wake, no prompt for a declaration: {sent:?}");
         assert_eq!(sent[0].thread_id, t1);
-        assert!(sent[0].text.contains("was stopped while they ran, killing them"), "{}", sent[0].text);
+        assert!(sent[0].text.contains("was stopped while they ran"), "{}", sent[0].text);
         assert!(sent[0].text.contains("(pid "), "the killed commands named: {}", sent[0].text);
         std::fs::write(dir.join("done"), "").unwrap();
         ctrl_c.add_permits(1);
@@ -667,7 +760,7 @@ async fn a_harness_stopped_and_another_started_on_the_thread_before_the_turn_s_e
         assert_eq!(wait.kind, WaitKind::Command);
         assert_eq!(wait.fired.unwrap().outcome, WaitOutcome::CannotFire, "never read as ended");
         assert_eq!(sent.len(), 1, "one wake, no prompt for a declaration: {sent:?}");
-        assert!(sent[0].text.contains("was stopped while they ran, killing them"), "{}", sent[0].text);
+        assert!(sent[0].text.contains("was stopped while they ran"), "{}", sent[0].text);
         std::fs::write(dir.join("done"), "").unwrap();
         ctrl_c.add_permits(1);
     };

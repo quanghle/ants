@@ -257,7 +257,8 @@ impl Shared {
     }
 }
 
-/// What the notice of a background task's end (`system/task_notification`) says of it: its summary, such as
+/// Format Claude's background task notice, including timeout reports, and its output path. The pool tracks
+/// process exit independently. The summary may be
 /// `Background command "…" completed (exit code 0)`, and where its output is.
 fn notice(event: &Value) -> String {
     let summary = match event["summary"].as_str().filter(|summary| !summary.is_empty()) {

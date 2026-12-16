@@ -130,7 +130,7 @@ impl Job {
 /// Process `pid` if it runs: its start (its creation time, in 100 ns since 1601) and the path of its executable.
 pub(super) fn process(pid: i32) -> Option<Background> {
     let (process, start) = open(pid)?;
-    Some(Background { pid, start, command: super::head(image(&process)) })
+    Some(Background { pid, start, command: super::head(image(&process)), lineage: None })
 }
 
 /// Process `pid` opened, if it runs, and its start.

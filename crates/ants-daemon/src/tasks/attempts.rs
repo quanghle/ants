@@ -1,8 +1,8 @@
 //! The attempts of a daemon's ant as the daemon keeps them alive and ends them (requirements ants-r0ilb.9 to .12 and
 //! .23). An attempt lives while the daemon that started it holds its prompt, a background command of its session or
 //! an armed wait for it; the daemon learns of each end from what it already hears, with no timer per attempt: a turn
-//! ending ([`Event::TurnEnded`]), a message of the thread that can never be answered ([`Event::Gone`]), a turn the
-//! harness runs of its own ([`Event::OwnTurn`]), a message prompting the ant ([`Event::Prompted`]), the background
+//! ending ([`Event::TurnEnded`]), a message of the thread that can never be answered ([`Event::Gone`]),
+//! a message prompting the ant ([`Event::Prompted`]), the background
 //! work a wait is on ending or its harness stopping ([`Event::Background`], [`super::waits`]), and the pull request the
 //! daemon opens for the thread's branch ([`Event::Published`]), linked as the task's result.
 //!
@@ -70,8 +70,6 @@ pub enum Event {
     /// The thread's message can never be answered (a dead letter, a context window no session holds): its attempt,
     /// if any, is lost.
     Gone { thread: ThreadId },
-    /// The thread's harness started a turn of its own at `at`, as when a background command ended.
-    OwnTurn { thread: ThreadId, at: SystemTime },
     /// A message by `from`, stored at `published`, prompts the ant on the thread at `at`.
     Prompted { thread: ThreadId, from: UserId, at: SystemTime, published: SystemTime },
     /// The background work an attempt waits on, watched under `token` (the stream sequence of its wait's record),
@@ -83,11 +81,6 @@ pub enum Event {
 }
 
 impl Event {
-    /// The harness of `thread` starts a turn of its own now.
-    pub fn own_turn(thread: &ThreadId) -> Self {
-        Self::OwnTurn { thread: thread.clone(), at: SystemTime::now() }
-    }
-
     /// A message by the person `from` prompts the ant on `thread` now: the human an honoured assistant sent it for, else
     /// its sender.
     pub fn prompted(thread: &ThreadId, from: &UserId, published: SystemTime) -> Self {
@@ -98,6 +91,8 @@ impl Event {
 /// How a turn ended, for the attempt on its thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnEnd {
+    /// A turn delivering a harness notice ended.
+    HarnessNotice,
     /// It ran to its end, or a restart cut it.
     Ended,
     /// A message steering it cut it: the turn of that message goes on, and its end decides.
@@ -191,7 +186,6 @@ impl Attempts<'_> {
                     self.end_lost(&held).await;
                 }
             }
-            Event::OwnTurn { thread, at } => super::waits::own_turn(self, &thread, at).await,
             Event::Prompted { thread, from, at, published } => {
                 super::waits::prompted(self, &thread, &from, at, published).await;
             }
@@ -210,7 +204,12 @@ impl Attempts<'_> {
         background: &[Background],
         harness: u64,
     ) {
-        let Some(held) = self.held_on(thread).await else { return };
+        let Some(held) = self.held_on(thread).await else {
+            self.pool.keep_background_watch(thread, harness, None);
+            return;
+        };
+        let token = super::waits::armed_on_commands(&held);
+        let watch_kept = self.pool.keep_background_watch(thread, harness, token);
         // The turn was prompted before the attempt started: it was of an attempt before, which it ended (released,
         // closed, or one a human closed and reopened), and the new attempt's own turns decide.
         let since = |seq: u64, event: &TaskEvent| seq >= held.fence && asked_since(event, started);
@@ -220,14 +219,25 @@ impl Attempts<'_> {
         // The ant declared a wait during the turn, which fired before the turn's end got here: the wake of its firing
         // takes the attempt up again, and the turn declared.
         let waited = |(seq, e): &(u64, TaskEvent)| matches!(e.change, TaskChange::WaitSet { .. }) && since(*seq, e);
-        if held.due.reason == DueReason::WaitFired && held.history.events.iter().any(waited) {
+        let command_wake_owns_resume = held.task().wait.as_ref().is_some_and(|wait| {
+            wait.kind == ants_proto::WaitKind::Command
+                && wait
+                    .fired
+                    .as_ref()
+                    .is_some_and(|fired| end == TurnEnd::HarnessNotice || SystemTime::from(fired.at) >= started)
+        });
+        if held.due.reason == DueReason::WaitFired
+            && (command_wake_owns_resume || held.history.events.iter().any(waited))
+        {
             return;
         }
-        // Parked: the ant declared a wait during the turn, or the turn ran while the task waited. A wait on background
-        // commands is watched from the turn's end, which tells what runs; a steered turn's is told by the turn going on.
+        // A parked task can already have a watch from a previous turn. A steered turn leaves it to the turn going on.
         if held.due.reason == DueReason::Parked {
-            if end != TurnEnd::Steered {
-                super::waits::declared(self, &held, background, harness).await;
+            if end != TurnEnd::Steered
+                && !watch_kept
+                && let Some(token) = token
+            {
+                super::waits::declared(self, &held, background, harness, token).await;
             }
             return;
         }
@@ -239,17 +249,19 @@ impl Attempts<'_> {
                 self.ask(&held, TaskChange::Stalled { reason }).await;
                 return;
             }
-            TurnEnd::Ended => {}
+            TurnEnd::Ended | TurnEnd::HarnessNotice => {}
         }
         // Watched before anything else is awaited, so a stop of the harness from here on is seen as one.
-        let left = super::waits::watch(self, thread, background, harness, None);
+        let left = super::waits::watch(self, thread, background, harness, None, None);
         self.record_branch(&held).await;
         match left {
-            Left::Running(background, watching) => super::waits::park(self, &held, &background, watching).await,
+            Left::Running(background, watching) => {
+                super::waits::park(self, &held, &background, harness, watching).await;
+            }
             // The harness was stopped since the turn ended, killing what it left running: the wait on it fails.
             Left::Killed(background) => {
                 let watching = super::waits::Watching::told(BackgroundEnd::Stopped);
-                super::waits::park(self, &held, &background, watching).await;
+                super::waits::park(self, &held, &background, harness, watching).await;
             }
             Left::Nothing if reminded(&held) => {
                 tracing::info!(task = %held.task().id, %thread, "a second turn ended with nothing declared; stalled");
@@ -275,7 +287,8 @@ impl Attempts<'_> {
     /// End `held` as lost, its branch recorded first: the task is due again to the ant, on its thread.
     pub(super) async fn end_lost(&self, held: &Held) {
         self.record_branch(held).await;
-        if self.ask(held, TaskChange::AttemptLost).await.is_some() {
+        if let Some(sequence) = self.ask(held, TaskChange::AttemptLost).await {
+            self.pool.forget_background_watch_before(&held.thread, sequence);
             tracing::info!(task = %held.task().id, thread = %held.thread, fence = held.fence, "the attempt is lost");
         }
     }

@@ -95,6 +95,42 @@ pub(super) fn backgrounding_as(dir: &Path, told: Option<i32>, gate: Option<&Path
     vec![vec!["2.1.332 (Claude Code)".to_owned()], vec![signed_in.to_string()], turn]
 }
 
+/// A timeout notice for a launcher that exits with its child still running beside a sibling command.
+pub(super) fn backgrounding_with_timeout(dir: &Path, gate: &Path) -> Vec<Vec<String>> {
+    let at = dir.display();
+    std::fs::write(
+        dir.join("selected.sh"),
+        format!(
+            "sh child.sh &
+echo $$ > '{at}/check.pid'
+while [ ! -f '{at}/timeout' ]; do sleep 0.05; done
+: > '{at}/ended'
+"
+        ),
+    )
+    .unwrap();
+    for name in ["child", "sibling"] {
+        std::fs::write(
+            dir.join(format!("{name}.sh")),
+            format!(
+                "echo $$ > '{at}/{name}.pid'
+while [ ! -f '{at}/{name}-done' ]; do sleep 0.05; done
+"
+            ),
+        )
+        .unwrap();
+    }
+    let mut blocks = backgrounding_as(dir, Some(124), Some(gate));
+    let started = blocks[2].iter_mut().find(|line| line.starts_with("!bg ")).unwrap();
+    *started = format!("!bg cd '{at}' && perl -MPOSIX -e 'POSIX::setsid() or die; exec @ARGV' sh selected.sh");
+    blocks[2].insert(3, format!("!bg cd '{at}' && perl -MPOSIX -e 'POSIX::setsid() or die; exec @ARGV' sh sibling.sh"));
+    let notice = blocks[2].iter_mut().find(|line| line.contains("task_notification")).unwrap();
+    *notice = notice.replace("completed (exit code 124)", "timed out").replace("\"completed\"", "\"failed\"");
+    let answer = blocks[2].iter_mut().find(|line| line.contains("The checks passed.")).unwrap();
+    *answer = answer.replace("The checks passed.", "The launcher timed out.");
+    blocks
+}
+
 /// The lines of a stub Claude Code signed in, whose first prompt's turn answers `text`.
 pub(super) fn answering(text: &str) -> Vec<Vec<String>> {
     let signed_in = json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "ants-1",
@@ -123,6 +159,10 @@ fn looping(dir: &Path, turns: usize) -> Vec<Vec<String>> {
 /// A pool of dev-a's sessions run by `cli` as a claude harness in `dir`, the turns they run of their own going to
 /// `bus`.
 pub(super) fn pool(bus: &Bus, cli: &StubCli, dir: &Path) -> Pool {
+    pool_with_cap(bus, cli, dir, 2)
+}
+
+pub(super) fn pool_with_cap(bus: &Bus, cli: &StubCli, dir: &Path, cap: usize) -> Pool {
     let table = format!("[harnesses.claude-native]\nprotocol = \"claude\"\ncommand = {:?}", cli.path());
     let harness = Harnesses::builtin().define(parse_definitions(&table).unwrap()).unwrap().get("claude-native");
     let config = dir.display().to_string();
@@ -131,7 +171,7 @@ pub(super) fn pool(bus: &Bus, cli: &StubCli, dir: &Path) -> Pool {
     let launch =
         Launch::new(harness.unwrap(), dir.to_owned(), env, PermissionPolicy::allow_all(), ModelSettings::default())
             .with_own_turns(bus.own_turns_sink());
-    Pool::new(launch, SessionStore::memory(), 2, IDLE)
+    Pool::new(launch, SessionStore::memory(), cap, IDLE)
 }
 
 #[tokio::test]

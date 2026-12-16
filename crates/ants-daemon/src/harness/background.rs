@@ -23,6 +23,9 @@ pub struct Background {
     pub start: u64,
     /// Its command line, shortened.
     pub command: String,
+    /// Parent and process group in the snapshot that reported this Unix process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) lineage: Option<(i32, i32)>,
 }
 
 impl Background {
@@ -109,7 +112,12 @@ mod tests {
         let none = PromptResponse::new(StopReason::EndTurn);
         assert_eq!(with(none.clone(), &[]), none, "nothing listed leaves the response as it was");
         assert_eq!(of(&none), Vec::new());
-        let left = vec![Background { pid: 812, start: 1_764_000_000_123_456, command: "sh scripts/check.sh".into() }];
+        let left = vec![Background {
+            pid: 812,
+            start: 1_764_000_000_123_456,
+            command: "sh scripts/check.sh".into(),
+            lineage: None,
+        }];
         let listed = with(none, &left);
         assert_eq!(of(&listed), left);
         let mut odd = PromptResponse::new(StopReason::EndTurn);

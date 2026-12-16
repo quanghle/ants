@@ -975,15 +975,14 @@ async fn the_daemon_of_an_ant_keeps_and_ends_its_attempts_under_its_own_credenti
         events.send(ended(thread));
         until_task(&a_js, &stores, &stalled, "stalled", |t| t.state == TaskState::Stalled).await;
 
-        // A wait on background commands asked as the daemon asks it (wait_set), fired by the harness's own turn
-        // (wait_fired).
+        // A wait on background commands asked as the daemon asks it (wait_set), fired by process exit (wait_fired).
         let (checked, _) = applied(&h_client, &assigned("Run the checks")).await;
         let thread = ants_proto::ThreadId::generate();
         let (_, fence) = applied(&a_client, &start(&checked, &thread)).await;
         let deadline = chrono::Utc::now() + chrono::TimeDelta::hours(1);
         let wait = WaitSpec { kind: WaitKind::Command, on: Some("scripts/check.sh (pid 7)".to_owned()), deadline };
-        applied(&a_client, &change(&checked, TaskChange::WaitSet { wait }, Some(fence))).await;
-        events.send(Event::own_turn(&thread));
+        let (_, token) = applied(&a_client, &change(&checked, TaskChange::WaitSet { wait }, Some(fence))).await;
+        events.send(Event::Background { thread: thread.clone(), token, end: ants_daemon::pool::BackgroundEnd::Ended });
         until_task(&a_js, &stores, &checked, "fired", |t| t.wait.as_ref().is_some_and(|w| w.fired.is_some())).await;
 
         // A message never answered on its thread: the attempt ends lost.

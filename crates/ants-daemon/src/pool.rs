@@ -178,6 +178,20 @@ struct Live {
     kept: bool,
 }
 
+impl Live {
+    fn background(&self) -> Vec<Background> {
+        let mut left = self.session.background();
+        if let Some(watch) = &self.watch {
+            for process in watch.running() {
+                if !left.iter().any(|known| (known.pid, known.start) == (process.pid, process.start)) {
+                    left.push(process.clone());
+                }
+            }
+        }
+        left
+    }
+}
+
 enum Slot {
     /// The harness is starting; it already counts against the cap.
     Starting,
@@ -632,7 +646,7 @@ impl Pool {
             }
             return false;
         }
-        let left = live.session.background();
+        let left = live.background();
         if left.is_empty() {
             if live.kept {
                 tracing::info!(%thread, "the background work of the idle harness ended");
@@ -753,7 +767,7 @@ impl Pool {
             work.reread().await;
         }
         let background = |slot: &Slot| match slot {
-            Slot::Ready(live) => live.session.background(),
+            Slot::Ready(live) => live.background(),
             Slot::Starting => Vec::new(),
         };
         self.slots().values().flat_map(background).collect()
@@ -800,6 +814,9 @@ impl Pool {
                         work.reread().await;
                     }
                     *self.reread.locked() = Some(Instant::now());
+                    if self.check_background() {
+                        self.changed.notify_waiters();
+                    }
                 }
                 Claim::Wait(until, reason) => {
                     if let Some(waiting) = &waiting {
@@ -836,9 +853,6 @@ impl Pool {
                 live.busy += 1;
                 live.turns += 1;
                 live.kept = false;
-                if let Some(watch) = &mut live.watch {
-                    watch.turn_started();
-                }
                 return Claim::Live(live.session.clone(), live.cwd.clone(), live.number);
             }
             // A dead harness with a prompt in flight is about to fail it; take over once it has.
@@ -895,7 +909,8 @@ impl Pool {
                 kept_until = earliest(kept_until, until);
                 continue;
             }
-            let working = !live.session.background().is_empty();
+            let working =
+                live.watch.as_ref().is_some_and(background::Watch::holds) || !live.session.background().is_empty();
             let key = (working, live.last_used);
             let candidate = match self.holds(live, working).filter(|(until, _)| *until > now) {
                 Some((until, false)) => {
@@ -926,7 +941,7 @@ impl Pool {
             let mut notices = self.interrupted.locked();
             let notice = notices.entry(oldest.clone()).or_default();
             notice.push_str("[ants] The daemon stopped this thread's harness to stay within the cap. Background commands running at shutdown may have been killed. Verify results before relying on them.\n");
-            for job in live.session.background() {
+            for job in live.background() {
                 let _ = writeln!(notice, "PID {} {:?}", job.pid, job.command);
             }
             tracing::info!(thread = %oldest, "stopping harness to stay within the cap, with its background work");

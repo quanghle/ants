@@ -287,6 +287,7 @@ impl Inbox<'_> {
 
         // A message joining a running prompt takes over the turn of the message it started with.
         let started = std::time::SystemTime::now();
+        let harness_notice = self.holds.own_turns.contains(envelope, self.ant);
         self.warn_unnarrowed(incoming);
         let _narrowed = self.narrow_turn(envelope, joining);
         let _asking = self.approvals.filter(|_| !joining).map(|approvals| approvals.begin(envelope));
@@ -312,7 +313,7 @@ impl Inbox<'_> {
             }
             (ran, notice)
         };
-        crate::sync::boxed(|| self.answer_ran(h, read, run, started, cut_off, own)).await
+        crate::sync::boxed(|| self.answer_ran(h, read, run, (started, harness_notice), cut_off, own)).await
     }
 
     /// Finish the turn with the result of its prompt, while the caller still holds the turn's guards.
@@ -321,7 +322,7 @@ impl Inbox<'_> {
         h @ Handling { incoming, msg, .. }: Handling<'_>,
         read: Option<Context>,
         (ran, mentions_notice): (Ran, Option<String>),
-        started: std::time::SystemTime,
+        (started, harness_notice): (std::time::SystemTime, bool),
         cut_off: bool,
         own: bool,
     ) -> Result<()> {
@@ -363,8 +364,8 @@ impl Inbox<'_> {
         }
         let unanswered = unanswered(completed, asked, own, self.unowned_wake(incoming));
         self.note_end(thread, &measured, end_of(cancelled_by.as_ref(), &limit, &unanswered), reply.rebuilt).await;
-        let (end, background, harness) =
-            (turn_end(cancelled_by.as_ref(), limit.as_ref()), reply.background.clone(), reply.harness);
+        let end = turn_end(cancelled_by.as_ref(), limit.as_ref(), harness_notice);
+        let (background, harness) = (reply.background.clone(), reply.harness);
         self.attempts.send(Event::TurnEnded { thread: thread.clone(), started, end, background, harness });
         let limit_notice =
             limit.as_ref().map(|l| format!("[ants] {l}{}", if cut { "; the prompt was cancelled." } else { "." }));
@@ -1206,12 +1207,17 @@ fn attempt_outcome(cancelled: Option<&Cancel>, capped: bool, reply: &Result<crat
 
 /// How a turn that ran to its end ended, for the attempt on its thread: cancelled by a human, cut by a steering message,
 /// cut by a limit or cap, else ended (a restart's cut included, which the turn-end rule takes as any other end).
-fn turn_end(cancelled_by: Option<&Cancel>, limit: Option<&Limit>) -> crate::tasks::attempts::TurnEnd {
+fn turn_end(
+    cancelled_by: Option<&Cancel>,
+    limit: Option<&Limit>,
+    harness_notice: bool,
+) -> crate::tasks::attempts::TurnEnd {
     use crate::tasks::attempts::TurnEnd;
     match (cancelled_by.map(|cancel| &cancel.why), limit) {
         (Some(Why::Cancel | Why::CancelFor(_)), _) => TurnEnd::Cancelled,
         (Some(Why::Steer), _) => TurnEnd::Steered,
         (_, Some(limit)) => TurnEnd::Capped(limit.to_string()),
+        (_, None) if harness_notice => TurnEnd::HarnessNotice,
         (Some(Why::Restart) | None, None) => TurnEnd::Ended,
     }
 }
@@ -1337,7 +1343,7 @@ mod tests {
             assert!(send(second));
             rx.changed().await.unwrap();
             let state = rx.borrow_and_update().clone();
-            assert_eq!(turn_end(state.first.as_ref(), None), expected);
+            assert_eq!(turn_end(state.first.as_ref(), None, false), expected);
             let deadline = state.stop_deadline.expect("explicit stop armed the deadline");
             assert!(deadline <= tokio::time::Instant::now() + std::time::Duration::from_secs(2));
             assert!(deadline > before);
