@@ -40,6 +40,7 @@ mod listed;
 mod markdown;
 mod mcp;
 mod memories;
+mod milestones;
 mod model;
 mod mouse;
 mod nav;

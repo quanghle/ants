@@ -471,6 +471,21 @@ pub(super) const BOARD: &[Entry] = &[
     Entry::new(ENDS, "Home End", "first/last", "select the first or the last", 95, always),
 ];
 
+pub(super) const MILESTONES: &[Entry] = &[
+    Entry::new(UP_DOWN, "↑↓", "select", "select a milestone, a board or a task of the pane shown", 10, always),
+    Entry::new(
+        &[Key::Enter, Key::Right],
+        "Enter →",
+        "open",
+        "open the row selected: a milestone from the list, a board from a milestone, a task from a board",
+        5,
+        always,
+    ),
+    Entry::new(&[Key::Left], "←", "back", "back to the pane before; Esc does the same", 8, always),
+    Entry::new(PAGES, "PgUp PgDn", "page", "move the selection further", 92, always),
+    Entry::new(ENDS, "Home End", "first/last", "select the first or the last", 95, always),
+];
+
 pub(super) const DM: &[Entry] = &[
     Entry::new(UP_DOWN, "↑↓", "thread", "select a thread", 10, always),
     Entry::new(&[Key::Enter], "Enter", "open", "open the selected thread", 5, always),

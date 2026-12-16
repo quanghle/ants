@@ -21,6 +21,7 @@ impl Page {
             Self::Channel(page) => page.key(key, data, ui, now),
             Self::Team(page) => page.key(key, data, now),
             Self::Board(page) => page.key(key, data, now),
+            Self::Milestones(page) => page.key(key, data),
             Self::Thread(page) => page.key(key, data, now),
             Self::Dm(page) => page.key(key, data, now),
             Self::Search(page) => page.key(key, data, now),
@@ -38,6 +39,7 @@ impl Page {
             Self::Channel(page) => page.draw(frame, area, model, now, focused),
             Self::Team(page) => page.draw(frame, area, model, now, focused),
             Self::Board(page) => page.draw(frame, area, model, now, focused),
+            Self::Milestones(page) => page.draw(frame, area, model, focused),
             Self::Thread(page) => page.draw(frame, area, model, now, focused),
             Self::Dm(page) => page.draw(frame, area, model, now, focused),
             Self::Search(page) => page.draw(frame, area, model, now, focused),
@@ -127,7 +129,9 @@ impl Page {
             Self::Ant(page) => page.prompt().map(Cow::Borrowed),
             Self::Credentials(page) => page.prompt().map(Cow::Borrowed),
             Self::Held(page) => page.prompt().map(Cow::Borrowed),
-            Self::Work(_) | Self::Board(_) | Self::Thread(_) | Self::Dm(_) | Self::Search(_) => None,
+            Self::Work(_) | Self::Board(_) | Self::Milestones(_) | Self::Thread(_) | Self::Dm(_) | Self::Search(_) => {
+                None
+            }
         }
     }
 
@@ -149,13 +153,18 @@ impl Page {
             Self::Ant(page) => page.armed().is_some(),
             Self::Team(page) => page.armed(),
             Self::Home(_) | Self::Tree(_) | Self::Credentials(_) | Self::Held(_) => self.prompt().is_some(),
-            Self::Work(_) | Self::Board(_) | Self::Channel(_) | Self::Thread(_) | Self::Dm(_) | Self::Search(_) => {
-                false
-            }
+            Self::Work(_)
+            | Self::Board(_)
+            | Self::Milestones(_)
+            | Self::Channel(_)
+            | Self::Thread(_)
+            | Self::Dm(_)
+            | Self::Search(_) => false,
         }
     }
 
-    /// Drop the confirmation the view asked for, if any: whether there was one.
+    /// Drop the confirmation the view asked for, if any: whether there was one. The milestones' view goes back a pane
+    /// instead, the list staying.
     pub fn disarm(&mut self) -> bool {
         match self {
             Self::Home(page) => page.disarm(),
@@ -164,6 +173,7 @@ impl Page {
             Self::Credentials(page) => page.disarm(),
             Self::Held(page) => page.disarm(),
             Self::Team(page) => page.disarm(),
+            Self::Milestones(page) => page.back(),
             Self::Work(_) | Self::Board(_) | Self::Channel(_) | Self::Thread(_) | Self::Dm(_) | Self::Search(_) => {
                 false
             }

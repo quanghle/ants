@@ -19,8 +19,8 @@ mod when;
 
 pub use table::GLOBAL;
 use table::{
-    ANT, ANT_QUEUE, BAR, BOARD, CHANNEL, CREDENTIALS, DM, HELD, HOME, MCP, MEMORIES, NAV, PENDING, REQUEST, SEARCH,
-    SETTINGS, START, TEAM, THREAD, TREE, TYPING, WORK,
+    ANT, ANT_QUEUE, BAR, BOARD, CHANNEL, CREDENTIALS, DM, HELD, HOME, MCP, MEMORIES, MILESTONES, NAV, PENDING, REQUEST,
+    SEARCH, SETTINGS, START, TEAM, THREAD, TREE, TYPING, WORK,
 };
 use when::finding;
 
@@ -92,6 +92,7 @@ pub enum View {
     Channel,
     Team,
     Board,
+    Milestones,
     Thread,
     Dm,
     Search,
@@ -125,6 +126,7 @@ impl View {
             Self::Channel => "a channel",
             Self::Team => "a team",
             Self::Board => "a task board",
+            Self::Milestones => "milestones",
             Self::Thread => "a thread",
             Self::Dm => "a person",
             Self::Search => "a search",
@@ -165,6 +167,7 @@ pub fn views(model: &Model) -> Vec<View> {
         Page::Channel(_) => View::Channel,
         Page::Team(_) => View::Team,
         Page::Board(_) => View::Board,
+        Page::Milestones(_) => View::Milestones,
         Page::Thread(_) => View::Thread,
         Page::Dm(_) => View::Dm,
         Page::Search(_) => View::Search,
@@ -231,6 +234,7 @@ pub fn entries(view: View) -> &'static [Entry] {
         View::Channel => CHANNEL,
         View::Team => TEAM,
         View::Board => BOARD,
+        View::Milestones => MILESTONES,
         View::Thread => THREAD,
         View::Dm => DM,
         View::Search => SEARCH,

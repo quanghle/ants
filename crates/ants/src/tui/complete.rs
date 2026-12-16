@@ -136,6 +136,7 @@ impl Model {
             | Page::Ant(_)
             | Page::Team(_)
             | Page::Board(_)
+            | Page::Milestones(_)
             | Page::Credentials(_)
             | Page::Held(_) => None,
         };

@@ -1,8 +1,8 @@
 //! The nav: home, the assistant's activity once there is any, work with a count per state (shown while work or a state
-//! is selected), the task boards under it, the human's channels with their unread posts and @mentions, the teams as a forest (each indented
-//! under the team holding it, with how many ants it holds down through its member teams) and `+ new team`, which
-//! shows the form creating one, the ants with their state, and the team's other humans, online or not. Each entry
-//! selects a view.
+//! is selected), the milestones once handed to their view and the task boards under it, the human's channels with
+//! their unread posts and @mentions, the teams as a forest (each indented under the team holding it, with how many ants
+//! it holds down through its member teams) and `+ new team`, which shows the form creating one, the ants with their
+//! state, and the team's other humans, online or not. Each entry selects a view.
 
 use ants_client::entry::Kind;
 use ants_proto::{Activity, BoardPrefix, ChannelId, ColonyEntry, Humans, ThreadId, UserId};
@@ -29,6 +29,8 @@ pub enum Item {
     Work(Option<ThreadState>),
     /// A task board, under Work: its members on their tasks, its triage, its ready, stalled and idle.
     Board(BoardPrefix),
+    /// The milestones handed to the view, under Work: their phase, progress, boards and tasks.
+    Milestones,
     Channel(ChannelId),
     /// A team: its lead, owner and description, and its members as a tree.
     Team(UserId),
@@ -44,7 +46,7 @@ impl Item {
     /// The heading of the section the entry is in, if any.
     fn section(&self) -> Option<&'static str> {
         match self {
-            Self::Home | Self::Activity | Self::Work(_) | Self::Board(_) => None,
+            Self::Home | Self::Activity | Self::Work(_) | Self::Board(_) | Self::Milestones => None,
             Self::Channel(_) => Some("CHANNELS"),
             Self::Team(_) | Self::NewTeam => Some("TEAMS"),
             Self::Ant(_) => Some("ANTS"),
@@ -62,6 +64,9 @@ pub fn items(data: &Data, selected: &Item, _now: DateTime<Utc>) -> Vec<Item> {
     items.push(Item::Work(None));
     if matches!(selected, Item::Work(_)) {
         items.extend(ThreadState::ALL.map(|s| Item::Work(Some(s))));
+    }
+    if data.milestones.as_ref().is_some_and(super::milestones::Milestones::any) {
+        items.push(Item::Milestones);
     }
     items.extend(data.boards.iter().flat_map(|b| &b.boards).map(|b| Item::Board(b.prefix.clone())));
     items.extend(data.channels.iter().map(|c| Item::Channel(c.channel.clone())));
@@ -163,6 +168,7 @@ fn line(
             Line::styled(format!("  {}{}", state.label(), count(n)), style)
         }
         Item::Board(prefix) => super::board::nav_line(data, prefix, now),
+        Item::Milestones => super::milestones::nav_line(data),
         Item::Channel(channel) => {
             let unread = unread(data, channel);
             let style = if unread.posts > 0 { Style::new().add_modifier(Modifier::BOLD) } else { Style::new() };

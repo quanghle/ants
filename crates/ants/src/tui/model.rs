@@ -20,8 +20,8 @@ use super::notices;
 use super::reads::{Levels, Mark};
 use super::work::{Facts, Filter};
 use super::{
-    ant, board, cards, catchup, channel, credentials, dm, faces, fold, held, home, images, nav, people, search,
-    settings, team, thread, timeline, tree, work,
+    ant, board, cards, catchup, channel, credentials, dm, faces, fold, held, home, images, milestones, nav, people,
+    search, settings, team, thread, timeline, tree, work,
 };
 use crate::live::State;
 
@@ -181,6 +181,8 @@ pub struct Data {
     pub teams: Option<TeamDirectory>,
     /// The task boards and their tasks; none until read, or on a bus without them.
     pub boards: Option<board::Boards>,
+    /// The milestone reads handed to the milestones' view; none until one is.
+    pub milestones: Option<milestones::Milestones>,
     /// The reactions to the messages watched.
     pub reactions: Reactions,
     /// The tool calls of the threads, heard live or read from their timelines.
@@ -301,6 +303,7 @@ pub enum Page {
     Channel(channel::Page),
     Team(team::Page),
     Board(board::Page),
+    Milestones(milestones::Page),
     Thread(thread::Page),
     Dm(dm::Page),
     Search(search::Page),
@@ -321,6 +324,7 @@ impl Page {
             nav::Item::Team(team) => Self::Team(team::Page::new(team.clone())),
             nav::Item::NewTeam => Self::Team(team::Page::creating()),
             nav::Item::Board(prefix) => Self::Board(board::Page::new(prefix.clone())),
+            nav::Item::Milestones => Self::Milestones(milestones::Page::default()),
             nav::Item::Ant(user) => Self::Ant(ant::Page::new(user.clone())),
             nav::Item::Person(user) => Self::Dm(dm::Page::new(user.clone())),
         }
@@ -333,6 +337,7 @@ impl Page {
             Self::Channel(_) => "channel",
             Self::Team(_) => "team",
             Self::Board(_) => "board",
+            Self::Milestones(_) => "milestones",
             Self::Thread(_) => "thread",
             Self::Dm(_) => "dm",
             Self::Search(_) => "search",
@@ -444,6 +449,7 @@ impl Model {
             humans: None,
             teams: None,
             boards: None,
+            milestones: None,
             reactions: Reactions::new(),
             calls: timeline::Threads::default(),
             trails: ants_client::trails::Trails::default(),
@@ -562,6 +568,7 @@ impl Model {
             | Page::Ant(_)
             | Page::Team(_)
             | Page::Board(_)
+            | Page::Milestones(_)
             | Page::Credentials(_)
             | Page::Held(_) => None,
         }
