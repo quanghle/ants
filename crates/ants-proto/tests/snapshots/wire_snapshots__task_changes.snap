@@ -188,6 +188,23 @@ expression: value
     }
   },
   {
+    "op": "link_replaced",
+    "from": {
+      "kind": "pull_request",
+      "url": "https://hub.example/acme/nav/pulls/7",
+      "number": 7
+    },
+    "to": {
+      "kind": "pull_request",
+      "url": "https://hub.example/acme/nav#7",
+      "number": 7,
+      "merged": {
+        "head": "4f2a9c1",
+        "merge": "9a8b7c6"
+      }
+    }
+  },
+  {
     "op": "reference_removed",
     "url": "https://example.com/design"
   },

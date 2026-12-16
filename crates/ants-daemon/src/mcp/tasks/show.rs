@@ -369,6 +369,10 @@ fn event_line(event: &TaskEvent) -> String {
         TaskChange::InputSupplied { input, .. } => format!(": {input:?}"),
         TaskChange::Linked { link: Link::Reference { label, url } } => format!(" reference: {label}: {url}"),
         TaskChange::ReferenceRemoved { url } => format!(": {url}"),
+        TaskChange::LinkReplaced {
+            from: Link::PullRequest { url: from, .. },
+            to: Link::PullRequest { url: to, merged, .. },
+        } => format!(": {from} by {to}{}", if merged.is_some() { ", merged" } else { "" }),
         TaskChange::Noted { note } => format!(": {note}"),
         TaskChange::Closed { resolution, reason, verdict, .. } => {
             let verdict = verdict.map_or_default(|v| format!(" ({})", v.as_str()));
@@ -533,6 +537,28 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn a_replaced_link_shows_both_urls() {
+        let pull = |url: &str, merged| Link::PullRequest { url: url.to_owned(), number: Some(7), merged };
+        let change = TaskChange::LinkReplaced {
+            from: pull("https://hub.example/o/r/pulls/7", None),
+            to: pull("https://hub.example/o/r#7", Some(ants_proto::MergedPull::default())),
+        };
+        let event = TaskEvent {
+            task: id(),
+            by: ants_proto::UserId::keeper(),
+            at: Utc::now(),
+            fence: None,
+            request: None,
+            change,
+        };
+        let line = event_line(&event);
+        assert!(
+            line.ends_with(" link_replaced: https://hub.example/o/r/pulls/7 by https://hub.example/o/r#7, merged"),
+            "{line}"
+        );
     }
 
     fn id() -> TaskId {

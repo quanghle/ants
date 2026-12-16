@@ -205,6 +205,18 @@ fn task_events_and_every_change() {
         TaskChange::Reopened { reason: Some("it regressed".to_owned()) },
         TaskChange::Linked { link: Link::Branch { name: "nav/tab-bar".to_owned() } },
         TaskChange::Unlinked { link: Link::Branch { name: "nav/old".to_owned() } },
+        TaskChange::LinkReplaced {
+            from: Link::PullRequest {
+                url: "https://hub.example/acme/nav/pulls/7".to_owned(),
+                number: Some(7),
+                merged: None,
+            },
+            to: Link::PullRequest {
+                url: "https://hub.example/acme/nav#7".to_owned(),
+                number: Some(7),
+                merged: Some(MergedPull { head: Some("4f2a9c1".to_owned()), merge: Some("9a8b7c6".to_owned()) }),
+            },
+        },
         TaskChange::ReferenceRemoved { url: "https://example.com/design".to_owned() },
         TaskChange::Noted { note: "found the cause".to_owned() },
         TaskChange::Accepted,

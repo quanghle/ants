@@ -21,6 +21,11 @@
 //!   cover the boards it serves besides its own as well (`boards_covered`, when it says).
 //! - A **review** posted on a pull request closes the open review task of the reviewer for that head with its verdict,
 //!   the reviewer being a member of the announcement's own account.
+//! - Every task's **links** to pull requests of the forge, closed tasks' too, are brought to the form the keeper stores
+//!   ([`super::canonical`]): a page `BASE/ACCOUNT/REPO/pulls/N` linked before the forge announced itself is replaced
+//!   where it stands by `BASE/ACCOUNT/REPO#N`, and the merge of a landed one is recorded on its link, so the worktree
+//!   sweeper, which cannot read the forge's state, proves it from the task alone and never asks a trail. A pass
+//!   whose repair was raced judges no wait, as its view of the links is stale; a refused one is warned of.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -243,21 +248,24 @@ impl Engine {
         let view = &mut guard.view;
         keeper.catch_up(view).await?.map_err(anyhow::Error::from)?;
         let mut clock = Clock { js, now: None };
-        let mut again = false;
-        let mut armed = BTreeSet::new();
-        let ids: Vec<TaskId> = view
-            .set
-            .tasks()
-            .filter(|t| {
-                let on_forge = |w: &ants_proto::Wait| matches!(w.kind, WaitKind::PullRequest | WaitKind::CiRun);
-                t.state == TaskState::Waiting && t.wait.as_ref().is_some_and(|w| w.is_armed() && on_forge(w))
-            })
-            .map(|t| t.id.clone())
-            .collect();
-        for id in ids {
-            again |= self.judge(keeper, view, &id, &mut clock, &mut armed).await?;
+        let mut again = self.reconcile(keeper, view).await?;
+        // A raced repair left the view stale: the waits are judged at the next pass, what was seen of them kept.
+        if !again {
+            let mut armed = BTreeSet::new();
+            let ids: Vec<TaskId> = view
+                .set
+                .tasks()
+                .filter(|t| {
+                    let on_forge = |w: &ants_proto::Wait| matches!(w.kind, WaitKind::PullRequest | WaitKind::CiRun);
+                    t.state == TaskState::Waiting && t.wait.as_ref().is_some_and(|w| w.is_armed() && on_forge(w))
+                })
+                .map(|t| t.id.clone())
+                .collect();
+            for id in ids {
+                again |= self.judge(keeper, view, &id, &mut clock, &mut armed).await?;
+            }
+            self.seen.retain(|round, _| armed.contains(round));
         }
-        self.seen.retain(|round, _| armed.contains(round));
         again |= self.reviews(keeper, view).await?;
         // Evidence tracing is opt-in until the keeper can route it through durable receipts.
         let linked = if tracing::enabled!(target: "ants::blockers", tracing::Level::TRACE) {
@@ -274,6 +282,36 @@ impl Engine {
         #[cfg(test)]
         keeper.forge_judged.notify_waiters();
         Ok(again)
+    }
+
+    /// Bring the links of every task to pull requests of the announced forge to their stored form, with the merge of a
+    /// landed one recorded, one [`repair`] at a time: whether a change was lost to another keeper's, so the pass is to
+    /// be made again before any wait is judged on the view it left stale. A refused repair ends the task's for the
+    /// pass, warned of, the task left as whole as each change leaves it: one refused at every pass is a fault of
+    /// [`repair`], tried again at the next pass.
+    async fn reconcile(&self, keeper: &Keeper, view: &mut crate::tasks::view::View) -> Result<bool> {
+        let Some((_, meta)) = self.state.active() else { return Ok(false) };
+        let base = meta.base_url.clone();
+        let ids: Vec<TaskId> = view.set.tasks().map(|task| task.id.clone()).collect();
+        for id in ids {
+            // Each repair leaves a link fewer or one more in its stored form: a bound against a change that never takes.
+            let bound = view.set.get(&id).map_or(0, |task| 2 * task.links.len() + 1);
+            for _ in 0..bound {
+                let Some(task) = view.set.get(&id) else { break };
+                let Some(change) = repair(&self.state, &base, task) else { break };
+                let refusal = Task::apply(Some(task), &keeper_event(&id, change.clone())).err();
+                match keeper.sign(view, &id, None, change.clone()).await? {
+                    Signed::Stored => {}
+                    Signed::Raced => return Ok(true),
+                    Signed::Refused => {
+                        let why = refusal.map_or_else(|| "the task is gone".to_owned(), |r| r.to_string());
+                        tracing::warn!(task = %id, ?change, why, "a repair of a pull request link is refused");
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Judge the armed wait of task `id`: whether its change was lost to another keeper's.
@@ -575,6 +613,104 @@ fn landing(state: &State, task: &Task, target: &Target, pull: &ForgePull) -> Opt
         }
         _ => None,
     })
+}
+
+/// `change` of task `id` as the keeper signs it.
+fn keeper_event(id: &TaskId, change: TaskChange) -> ants_proto::TaskEvent {
+    ants_proto::TaskEvent {
+        task: id.clone(),
+        by: ants_proto::UserId::keeper(),
+        at: Utc::now(),
+        fence: None,
+        request: None,
+        change,
+    }
+}
+
+/// The next change bringing the links of `task` to pull requests of the forge at `base` to their stored form
+/// `BASE/ACCOUNT/REPO#N`, each pull request linked once in that form with the merge of a landed one recorded; none once
+/// they are so. Each change keeps the place of a pull request's last link, so the order of the pull request links, whose
+/// last is the task's result ([`Task::unlanded_result`]), stays, and a pass stopped after any change ends, at the next,
+/// where an unstopped one would have:
+/// - a pull request linked more than once loses its first link, its merge recorded first on the last one when only the
+///   first tells it;
+/// - a pull request linked once in another form is replaced where it stands by its stored form
+///   ([`TaskChange::LinkReplaced`]), with its merge;
+/// - a pull request linked once in its stored form has its merge recorded in place, as known from `state`.
+///
+/// The merge is the landed one's in `state`, else the best one a link records, one telling the head over one that
+/// does not; one recorded is never dropped.
+pub(super) fn repair(state: &State, base: &str, task: &Task) -> Option<TaskChange> {
+    let on_forge = |link: &Link| match link {
+        Link::PullRequest { url, .. } => {
+            super::canonical::linked_pull(url, base).filter(|pull| pull.origin.eq_ignore_ascii_case(base))
+        }
+        _ => None,
+    };
+    let mut groups: Vec<(ForgePullUrl, Vec<&Link>)> = Vec::new();
+    for link in &task.links {
+        let Some(pull) = on_forge(link) else { continue };
+        match groups.iter_mut().find(|(p, _)| *p == pull) {
+            Some((_, links)) => links.push(link),
+            None => groups.push((pull, vec![link])),
+        }
+    }
+    let valid = |sha: &str| is_commit_sha(sha).then(|| sha.to_owned());
+    let best = |pull: &ForgePullUrl, links: &[&Link]| {
+        let recorded = links.iter().filter_map(|link| match link {
+            Link::PullRequest { merged: Some(merged), .. } if merged.is_known() => Some(merged.clone()),
+            _ => None,
+        });
+        let recorded = recorded.max_by_key(|merged| merged.head.is_some());
+        let landed = state
+            .pull(&pull.account, &pull.repo, pull.number)
+            .filter(|p| p.state == ForgePullState::Landed)
+            .map(|p| MergedPull { head: valid(&p.head), merge: p.merge_sha.as_deref().and_then(valid) })
+            .filter(MergedPull::is_known);
+        match (landed, recorded) {
+            (Some(landed), Some(recorded)) if landed.head.is_none() && recorded.head.is_some() => Some(recorded),
+            (Some(landed), _) => Some(landed),
+            (None, recorded) => recorded,
+        }
+    };
+    let merged_of = |link: &Link| match link {
+        Link::PullRequest { merged, .. } => merged.clone(),
+        _ => None,
+    };
+    let with_merged = |link: &Link, merged: MergedPull| match link {
+        Link::PullRequest { url, number, .. } => {
+            Link::PullRequest { url: url.clone(), number: *number, merged: Some(merged) }
+        }
+        other => other.clone(),
+    };
+    for (pull, links) in &groups {
+        let merged = best(pull, links);
+        let last = links[links.len() - 1];
+        if let [first, rest @ ..] = links.as_slice()
+            && !rest.is_empty()
+        {
+            if let Some(merged) = merged
+                && merged_of(last).as_ref() != Some(&merged)
+                && best(pull, rest).as_ref() != Some(&merged)
+            {
+                return Some(TaskChange::Linked { link: with_merged(last, merged) });
+            }
+            return Some(TaskChange::Unlinked { link: (*first).clone() });
+        }
+        let Link::PullRequest { url, number, merged: before } = last else { continue };
+        if *url != pull.to_string() {
+            // The number the URL names: a link whose number tells another is refused, as nothing here expects.
+            let number = number.map(|_| pull.number);
+            let to = Link::PullRequest { url: pull.to_string(), number, merged: merged.or(before.clone()) };
+            return Some(TaskChange::LinkReplaced { from: last.clone(), to });
+        }
+        if let Some(merged) = merged
+            && before.as_ref() != Some(&merged)
+        {
+            return Some(TaskChange::Linked { link: with_merged(last, merged) });
+        }
+    }
+    None
 }
 
 /// Whether `task` links the pull request `target` as its result, whatever the case of its scheme and host.

@@ -212,6 +212,7 @@ impl Rights<'_> {
                 ));
             }
             TaskChange::ReviewAsked { .. } => return Err(not_allowed(id, REVIEWS_KEPT)),
+            TaskChange::LinkReplaced { .. } => return Err(not_allowed(id, LINKS_KEPT)),
             TaskChange::Edited { no_trail: Some(_), .. } if !by.is_human() => {
                 return Err(not_allowed(id, NO_TRAIL_HUMANS));
             }
@@ -278,6 +279,8 @@ impl Rights<'_> {
 const NO_TRAIL_HUMANS: &str = "exempt a task from the trail rule (`no_trail`): only a human does";
 
 /// Why no requester creates a review task of a board's policy, or asks one again.
+const LINKS_KEPT: &str = "replace a pull request link where it stands: the keeper does, storing a page of the \
+                          colony's forge in the form the forge names it by";
 const REVIEWS_KEPT: &str = "create or ask again a review of the board's review policy: the keeper does, as the \
                             reviewed task waits on review";
 

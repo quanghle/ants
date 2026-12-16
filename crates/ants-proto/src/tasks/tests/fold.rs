@@ -114,6 +114,39 @@ fn a_merge_is_recorded_on_the_pull_request_s_link_not_beside_it() {
 }
 
 #[test]
+fn a_pull_request_link_is_replaced_where_it_stands_by_one_of_the_same_number() {
+    let pull = |url: &str, number| Link::PullRequest { url: url.into(), number, merged: None };
+    let page = pull("https://dev.example/o/r/pulls/7", Some(7));
+    let stored = Link::PullRequest {
+        url: "https://dev.example/o/r#7".into(),
+        number: Some(7),
+        merged: Some(MergedPull { head: Some("ba5eba11".into()), merge: None }),
+    };
+    let other = pull("https://dev.example/o/r#8", Some(8));
+    let open = Task::apply(None, &created("sq-a", "dev-a", None)).unwrap();
+    let mut linked = open;
+    for link in [page.clone(), other.clone(), Link::Branch { name: "nav/tabs".into() }] {
+        linked = Task::apply(Some(&linked), &event("sq-a", "dev-a", 2, TaskChange::Linked { link })).unwrap();
+    }
+    let replace = |task: &Task, from: &Link, to: &Link| {
+        let change = TaskChange::LinkReplaced { from: from.clone(), to: to.clone() };
+        Task::apply(Some(task), &event("sq-a", "keeper", 3, change))
+    };
+    let replaced = replace(&linked, &page, &stored).unwrap();
+    assert_eq!(replaced.links, [stored.clone(), other, Link::Branch { name: "nav/tabs".into() }], "in place");
+
+    let refused = |result: Result<Task, TaskRefusal>| matches!(result, Err(TaskRefusal::Invalid { .. }));
+    assert!(refused(replace(&replaced, &page, &stored)), "the task no longer has the link replaced");
+    assert!(refused(replace(&linked, &pull("https://dev.example/o/r/pulls/7", None), &stored)), "only the link equal");
+    let twin = Task::apply(Some(&linked), &event("sq-a", "dev-a", 2, TaskChange::Linked { link: stored.clone() }));
+    assert!(refused(replace(&twin.unwrap(), &page, &stored)), "another link holds it already");
+    assert!(refused(replace(&linked, &page, &pull("https://dev.example/o/r#8", Some(8)))), "of another number");
+    assert!(refused(replace(&linked, &page, &Link::Branch { name: "nav/7".into() })), "by a pull request only");
+    let branch = Link::Branch { name: "nav/tabs".into() };
+    assert!(refused(replace(&linked, &branch, &stored)), "a pull request only");
+}
+
+#[test]
 fn a_merged_pull_request_names_its_commits_in_hex() {
     let open = Task::apply(None, &created("sq-a", "dev-a", None)).unwrap();
     let with = |head: Option<&str>, merge: Option<&str>| {

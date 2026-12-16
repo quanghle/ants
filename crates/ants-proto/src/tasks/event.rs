@@ -331,6 +331,14 @@ pub enum TaskChange {
     Unlinked {
         link: Link,
     },
+    /// The pull request link `from` is replaced by `to` where it stands, in one change, keeping the order of the
+    /// links, whose last pull request is the task's result: a page of the colony's forge linked before the forge
+    /// announced itself, stored again in the form the forge names it by, with its merge. Both name a pull request of
+    /// the same number; no other link holds `to` already. Only the keeper makes it, from the forge's state.
+    LinkReplaced {
+        from: Link,
+        to: Link,
+    },
     /// Remove the named reference by exact URL, without removing any other kind of link.
     ReferenceRemoved {
         url: String,
@@ -421,6 +429,7 @@ impl TaskChange {
             Self::Reopened { .. } => "reopened",
             Self::Linked { .. } => "linked",
             Self::Unlinked { .. } => "unlinked",
+            Self::LinkReplaced { .. } => "link_replaced",
             Self::ReferenceRemoved { .. } => "reference_removed",
             Self::Noted { .. } => "noted",
             Self::Accepted => "accepted",
@@ -844,6 +853,7 @@ impl Task {
                     return Err(invalid("the task has no such link".to_owned()));
                 }
             }
+            TaskChange::LinkReplaced { from, to } => self.replace_link(from, to)?,
             TaskChange::ReferenceRemoved { url } => self.remove_reference(url)?,
             TaskChange::Noted { note } => check_reason(note).map_err(invalid)?,
             TaskChange::ReviewAsked { head, pull_request, reviewer, round } => {
@@ -872,6 +882,24 @@ impl Task {
             Some(dep) => dep.kind = DepKind::Blocks,
             None => self.deps.push(blocks(to)),
         }
+        Ok(())
+    }
+
+    fn replace_link(&mut self, from: &Link, to: &Link) -> Result<(), TaskRefusal> {
+        let invalid = |why: &str| Err(TaskRefusal::Invalid { why: why.to_owned() });
+        let (Link::PullRequest { number: was, .. }, Link::PullRequest { number, .. }) = (from, to) else {
+            return invalid("only a pull request link is replaced, by one");
+        };
+        if was != number {
+            return invalid("a pull request link is replaced by one of the same number");
+        }
+        let Some(at) = self.links.iter().position(|link| link == from) else {
+            return invalid("the task has no such link");
+        };
+        if self.links.iter().enumerate().any(|(i, link)| i != at && link.covers(to)) {
+            return invalid("the task has that link already");
+        }
+        self.links[at] = to.clone();
         Ok(())
     }
 

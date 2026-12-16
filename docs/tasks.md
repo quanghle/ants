@@ -447,8 +447,11 @@ each append to the task log, at its start and every minute. The ant's own daemon
   naming a run as `https://HOST/ACCOUNT/REPO/runs/ID`, on another origin than the forge's (another host, port or
   scheme) is refused with the forge's form, as it could never fire; one armed before the announcement ends as
   `cannot_fire` once, and arming it again is refused. Until the keeper has read an announcement, and on a colony with
-  no forge, every URL stays as named, a `/pulls/N` one a Forgejo page. After the announcement, a result wait on the same forge matches an earlier
-  `/pulls/N` link and records a merge on the original link. Linking a non-GitHub `/pull/N` page as a result or for review requires an
+  no forge, every URL stays as named, a `/pulls/N` one a Forgejo page. After the announcement, the keeper stores every
+  earlier page link of the forge's pull requests, closed tasks' too, in the forge's form where it stands
+  (`link_replaced`, which only the keeper makes), the merge of a landed one recorded on it; a pull request linked in
+  both forms keeps its last link, so the last pull request linked stays the result. A task then proves a landed pull
+  request of the forge from its links alone, as the worktree sweeper does. Linking a non-GitHub `/pull/N` page as a result or for review requires an
   announcement naming that origin. URLs of another host, and GitHub's, are never rewritten.
 
 The design, with the bucket's keys and its guarantees, is [design/forge-waits.md](design/forge-waits.md).

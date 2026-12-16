@@ -1,6 +1,6 @@
 //! Who may change a task: a human any; the lead of the board's team, or of a team above, any of the board's; an ant its
 //! own tasks, those it created and a request to another ant, which that ant releases only to the requester's lead;
-//! attempts only by their ant, a pool task by an ant under the pool's team.
+//! attempts only by their ant, a pool task by an ant under the pool's team; a link replaced by the keeper alone.
 
 use super::*;
 
@@ -216,4 +216,19 @@ fn a_verified_admin_answers_for_anyone_and_an_unverified_human_does_not() {
     assert!(!fired(None), "carol's answer unproven");
     let human_fires = rights.may_change_verified(&carol, &parked, &answered("carol"), Some(&p("carol")));
     assert!(!allowed(human_fires), "a firing stays the attempt's ant's");
+}
+
+#[test]
+fn a_link_is_replaced_by_the_keeper_alone() {
+    let (board, directory) = (board(), forest());
+    let rights = Rights { board: &board, directory: &directory };
+    let task = task("sq-a", "dev-c", 1, 1, Some(ant("dev-d")));
+    let pull = |url: &str| Link::PullRequest { url: url.into(), number: Some(7), merged: None };
+    let replace = TaskChange::LinkReplaced {
+        from: pull("https://dev.example/o/r/pulls/7"),
+        to: pull("https://dev.example/o/r#7"),
+    };
+    for who in [human(), by("dev-a"), by("boss"), by("dev-c"), by("dev-d")] {
+        assert!(!allowed(rights.may_change(&who, &task, &replace)), "{who:?} replaces no link");
+    }
 }

@@ -1,5 +1,5 @@
 //! Judgments of the waits on the forge: the URLs of its pull requests and check runs, what an open pull request renders
-//! as and when that changes.
+//! as and when that changes; and the repairs storing a task's links to its pull requests in its form, one at a time.
 
 use ants_proto::forge::{ForgeBlocker, ForgeReview};
 
@@ -191,4 +191,116 @@ fn queued_checks_ignore_progress_but_wake_on_a_new_blocker_or_readiness() {
     }
     assert_ne!(queued, hash(&[]));
     assert_ne!(hash(&[("queue position 1", false)]), hash(&[]));
+}
+
+/// A task linking `links`, pull request links named by URL, with their merge when given.
+fn linking(links: &[(&str, Option<MergedPull>)]) -> Task {
+    let links: Vec<serde_json::Value> = links
+        .iter()
+        .map(|(url, merged)| {
+            serde_json::to_value(Link::PullRequest { url: (*url).to_owned(), number: None, merged: merged.clone() })
+                .unwrap()
+        })
+        .collect();
+    serde_json::from_value(serde_json::json!({
+        "id": "sq-1", "title": "Fix checks", "kind": "task", "priority": 2, "state": "open", "attempts": 0, "misses": 0,
+        "created_by": "hudson", "created_at": "2026-12-10T08:00:00Z", "updated_at": "2026-12-10T09:30:00Z",
+        "links": links,
+    }))
+    .unwrap()
+}
+
+/// The task once `change` applies, as the keeper signs it.
+fn applied(task: &Task, change: TaskChange) -> Task {
+    let event = ants_proto::TaskEvent {
+        task: task.id.clone(),
+        by: ants_proto::UserId::keeper(),
+        at: Utc::now(),
+        fence: None,
+        request: None,
+        change,
+    };
+    Task::apply(Some(task), &event).unwrap_or_else(|refusal| panic!("{refusal}: {:?}", event.change))
+}
+
+#[test]
+fn a_pass_stopped_after_any_repair_ends_at_the_next_as_an_unstopped_one_with_the_order_kept() {
+    const BASE: &str = "https://hub.example";
+    let page = |n: u64| format!("{BASE}/quang/ants/pulls/{n}");
+    let stored = |n: u64| format!("{BASE}/quang/ants#{n}");
+    let github = "https://github.com/quang/ants/pull/3".to_owned();
+    let mut state = State::default();
+    let now = Utc::now();
+    let meta = serde_json::json!({"base_url": BASE, "account": "quang", "covered": now});
+    assert!(state.take("meta.s1", Some(&serde_json::to_vec(&meta).unwrap()), now));
+    for (n, landed) in [(5, true), (6, false), (7, false), (8, true)] {
+        let mut value = pull(&[]);
+        (value.pull, value.url, value.head) = (n, stored(n), "abc1234ffff".to_owned());
+        if landed {
+            (value.state, value.merge_sha) = (ForgePullState::Landed, Some("9a8b7c6d".to_owned()));
+        }
+        assert!(state.take(&format!("pull.quang.ants.{n}"), Some(&serde_json::to_vec(&value).unwrap()), now));
+    }
+    let landed = MergedPull { head: Some("abc1234ffff".to_owned()), merge: Some("9a8b7c6d".to_owned()) };
+    let only_recorded = MergedPull { head: Some("def5678aaaa".to_owned()), merge: None };
+    let layouts: Vec<Vec<(String, Option<MergedPull>)>> = vec![
+        vec![(page(5), None), (stored(6), None), (stored(5), None)],
+        vec![(page(5), None), (stored(6), None), (github, None)],
+        vec![(stored(6), None), (page(7), None)],
+        vec![(page(8), None), (stored(6), None), (stored(8), None)],
+        vec![(stored(8), None), (stored(6), None), (page(8), None), (page(7), None)],
+        vec![(page(7), Some(only_recorded.clone())), (stored(6), None), (stored(7), None)],
+        vec![(stored(7), Some(only_recorded.clone())), (page(7), None)],
+    ];
+    let pr = |link: &Link| match link {
+        Link::PullRequest { url, .. } => {
+            super::super::canonical::linked_pull(url, BASE).map_or_else(|| url.clone(), |pull| pull.to_string())
+        }
+        _ => unreachable!(),
+    };
+    let order = |task: &Task| {
+        let mut seen: Vec<String> = Vec::new();
+        for link in task.links.iter().rev() {
+            if !seen.contains(&pr(link)) {
+                seen.push(pr(link));
+            }
+        }
+        seen.reverse();
+        seen
+    };
+    let run = |mut task: Task| {
+        let mut steps = vec![task.clone()];
+        while let Some(change) = repair(&state, BASE, &task) {
+            task = applied(&task, change);
+            steps.push(task.clone());
+            assert!(steps.len() < 20, "repairs end");
+        }
+        steps
+    };
+    for layout in layouts {
+        let links: Vec<(&str, Option<MergedPull>)> =
+            layout.iter().map(|(url, merged)| (url.as_str(), merged.clone())).collect();
+        let steps = run(linking(&links));
+        let last = steps.last().unwrap();
+        for (k, step) in steps.iter().enumerate() {
+            assert_eq!(
+                order(step),
+                order(&steps[0]),
+                "{layout:?} after {k}: each pull request where its last link was"
+            );
+            assert_eq!(run(step.clone()).last().unwrap().links, last.links, "{layout:?} stopped after {k}");
+        }
+        for link in &last.links {
+            let Link::PullRequest { url, merged, .. } = link else { unreachable!() };
+            assert!(!url.contains("/pulls/"), "{layout:?}: stored as the forge names it");
+            let n: u64 = url.rsplit('#').next().unwrap().parse().unwrap_or(0);
+            if [5, 8].contains(&n) {
+                assert_eq!(merged.as_ref(), Some(&landed), "{layout:?}: the landing recorded");
+            }
+            if n == 7 && layout.iter().any(|(_, merged)| merged.is_some()) {
+                assert_eq!(merged.as_ref(), Some(&only_recorded), "{layout:?}: a recorded merge kept");
+            }
+        }
+        assert_eq!(last.links.len(), order(&steps[0]).len(), "{layout:?}: each pull request linked once");
+    }
 }

@@ -3,13 +3,14 @@
 //! pull request's state backwards and leaves keys of its lost source, a check run still in the forge's outbox, a pull
 //! request merged that closes the task linked to it, one that is the result of several tasks closing each as it lands
 //! and waking each as it closes unlanded, a review on the forge that closes its review task, and what the doctor
-//! reads of them: the newest announcement and how old it is, and the tasks parked on the forge.
+//! reads of them: the newest announcement and how old it is, and the tasks parked on the forge; and links to its pull
+//! requests made before it announced itself, stored again as it names them with their merges recorded.
 
 use std::time::Duration;
 
 use ants_client::tasks::StoredTask;
 use ants_proto::{
-    FORGE_STATE_BUCKET, Link, ReviewRule, ReviewVerdict, Task, TaskKind, WaitKind, WaitOutcome, WaitSpec,
+    FORGE_STATE_BUCKET, Link, MergedPull, ReviewRule, ReviewVerdict, Task, TaskKind, WaitKind, WaitOutcome, WaitSpec,
 };
 use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
@@ -764,13 +765,18 @@ async fn result_linked_before_announcement_records_a_landing_but_only_wakes_on_c
         if state == "landed" {
             let done = colony.until(&task, "the result to close the task", |t| t.state.is_closed()).await;
             assert_eq!(done.state, TaskState::Done);
-            assert!(matches!(done.links.as_slice(), [Link::PullRequest { url, merged: Some(m), .. }]
-                if url == &page && m.merge.as_deref() == Some("9a8b7c6d")));
+            // The page, linked before the announcement, is linked again as the forge names it.
+            assert!(
+                matches!(done.links.as_slice(), [Link::PullRequest { url, merged: Some(m), .. }]
+                if *url == pull_url(number) && m.merge.as_deref() == Some("9a8b7c6d")),
+                "{page}: {:?}",
+                done.links
+            );
         } else {
             assert_eq!(colony.fired(&task).await, (WaitOutcome::Fired, "quang/ants#8 is closed".to_owned()));
             let active = colony.task_now(&task).await;
             assert_eq!(active.state, TaskState::Active);
-            assert_eq!(active.unlanded_result(), Some(page.as_str()));
+            assert_eq!(active.unlanded_result(), Some(pull_url(number).as_str()), "{page}");
         }
     }
 }
@@ -1149,4 +1155,133 @@ async fn a_draft_blocker_naming_another_task_is_not_a_wait_edge() {
         let history = colony.stores.task(id).await.unwrap().unwrap();
         assert!(!history.events.iter().any(|(_, e)| matches!(e.change, TaskChange::Noted { .. })));
     }
+}
+
+#[tokio::test]
+async fn links_to_the_forge_s_pull_requests_made_before_its_announcement_are_stored_as_the_forge_names_them() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    let js = colony.js.clone();
+    let page = |account: &str, number: u64| format!("{BASE}/{account}/ants/pulls/{number}");
+    // Linked while no forge is announced, so stored as named.
+    let (landed, fence) = colony.task("Landed, then closed").await;
+    colony.link(&landed, fence, &page("quang", 7)).await;
+    let mut close = change(&human(), &landed, TaskChange::closed(Resolution::Failed, "given up", None));
+    close.fence = None;
+    applied(Some(colony.keeper.answer(&close).await.unwrap()));
+    let (open, fence) = colony.task("Open").await;
+    colony.link(&open, fence, &page("quang", 8)).await;
+    let (absent, fence) = colony.task("Pruned").await;
+    colony.link(&absent, fence, &page("quang", 9)).await;
+    let (both, fence) = colony.task("Both forms").await;
+    colony.link(&both, fence, &page("quang", 10)).await;
+    colony.link(&both, fence, &pull_url(10)).await;
+    let (renamed, fence) = colony.task("Renamed account").await;
+    colony.link(&renamed, fence, &page("old", 11)).await;
+    let (elsewhere, fence) = colony.task("Elsewhere").await;
+    let others = ["https://github.com/quang/ants/pull/7", "https://other.example/quang/ants/pulls/7"];
+    for url in others {
+        colony.link(&elsewhere, fence, url).await;
+    }
+    assert_eq!(colony.task_now(&landed).await.state, TaskState::Failed);
+
+    announce(&js, "s1", Utc::now()).await;
+    put(&js, "rename.old", &json!({"source":"s1","old":"old","new":"quang"})).await;
+    for (number, state) in [(7, "landed"), (8, "open"), (10, "landed"), (11, "landed")] {
+        put(&js, &format!("pull.quang.ants.{number}"), &pull_value("s1", number, state, &[], json!([]))).await;
+    }
+    colony.judged().await;
+
+    let merged = Some(MergedPull { head: Some("abc1234ffff".into()), merge: Some("9a8b7c6d".into()) });
+    let links = async |task: &TaskId| colony.task_now(task).await.links;
+    let pull = |url: String, number: Option<u64>, merged: Option<MergedPull>| Link::PullRequest { url, number, merged };
+    assert_eq!(links(&landed).await, [pull(pull_url(7), None, merged.clone())], "a closed task's too");
+    assert_eq!(links(&open).await, [pull(pull_url(8), None, None)]);
+    assert_eq!(links(&absent).await, [pull(pull_url(9), None, None)]);
+    assert_eq!(links(&both).await, [pull(pull_url(10), None, merged.clone())], "the bus form kept, its merge recorded");
+    let old = format!("{BASE}/old/ants#11");
+    assert_eq!(links(&renamed).await, [pull(old, None, merged.clone())], "the renamed account's pull request");
+    let untouched: Vec<Link> = others.iter().map(|url| pull((*url).to_owned(), None, None)).collect();
+    assert_eq!(links(&elsewhere).await, untouched, "another forge's are left as linked");
+
+    // Once so, nothing more is written.
+    let events = async || {
+        let mut n = 0;
+        for task in [&landed, &open, &absent, &both, &renamed, &elsewhere] {
+            n += colony.stores.task(task).await.unwrap().unwrap().events.len();
+        }
+        n
+    };
+    let before = events().await;
+    colony.judged().await;
+    assert_eq!(events().await, before);
+}
+
+#[tokio::test]
+async fn a_page_linked_before_the_announcement_is_stored_at_its_last_link_s_place_so_the_result_stays_the_last() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    let js = colony.js.clone();
+    // An older pull request linked as a page, then the newer result in the forge's form and another forge's after it.
+    let (task, fence) = colony.task("Carried on in a newer pull request").await;
+    colony.link(&task, fence, &format!("{BASE}/quang/ants/pulls/5")).await;
+    colony.link(&task, fence, &pull_url(6)).await;
+    let github = "https://github.com/quang/ants/pull/3";
+    colony.link(&task, fence, github).await;
+    let (other, fence) = colony.task("Result linked as a page, after an older one").await;
+    colony.link(&other, fence, &pull_url(6)).await;
+    colony.link(&other, fence, &format!("{BASE}/quang/ants/pulls/7")).await;
+    // The result linked as a page first, then again in the forge's form after another.
+    let (again, fence) = colony.task("Result linked twice, around another").await;
+    colony.link(&again, fence, &format!("{BASE}/quang/ants/pulls/8")).await;
+    colony.link(&again, fence, &pull_url(6)).await;
+    colony.link(&again, fence, &pull_url(8)).await;
+
+    announce(&js, "s1", Utc::now()).await;
+    for (number, state) in [(5, "landed"), (6, "open"), (7, "open"), (8, "open")] {
+        put(&js, &format!("pull.quang.ants.{number}"), &pull_value("s1", number, state, &[], json!([]))).await;
+    }
+    colony.judged().await;
+
+    let merged = Some(MergedPull { head: Some("abc1234ffff".into()), merge: Some("9a8b7c6d".into()) });
+    let pull = |url: String, number: Option<u64>, merged: Option<MergedPull>| Link::PullRequest { url, number, merged };
+    let now = colony.task_now(&task).await;
+    let expected =
+        [pull(pull_url(5), None, merged), pull(pull_url(6), None, None), pull(github.to_owned(), None, None)];
+    assert_eq!(now.links, expected, "the order of the pull requests is kept");
+    assert_eq!(now.unlanded_result(), Some(github), "the result is still the last linked");
+    let now = colony.task_now(&other).await;
+    assert_eq!(now.links, [pull(pull_url(6), None, None), pull(pull_url(7), None, None)]);
+    assert_eq!(now.unlanded_result(), Some(pull_url(7).as_str()), "the page's pull request is still the result");
+    let now = colony.task_now(&again).await;
+    assert_eq!(now.links, [pull(pull_url(6), None, None), pull(pull_url(8), None, None)], "placed at its last link");
+    assert_eq!(now.unlanded_result(), Some(pull_url(8).as_str()));
+}
+
+#[tokio::test]
+async fn a_refused_repair_of_a_link_stops_only_its_task_and_is_tried_again_at_the_next_pass() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    let js = colony.js.clone();
+    // A page whose number tells another than its URL: its stored form, of the URL's number, is refused.
+    let (odd, fence) = colony.task("Linked with another number").await;
+    let link = Link::PullRequest { url: format!("{BASE}/quang/ants/pulls/7"), number: Some(8), merged: None };
+    let mut ask = change(&ant("dev-b"), &odd, TaskChange::Linked { link: link.clone() });
+    ask.fence = Some(fence);
+    applied(Some(colony.keeper.answer(&ask).await.unwrap()));
+    assert_eq!(colony.task_now(&odd).await.links, std::slice::from_ref(&link));
+    let (waiter, fence) = colony.task("Wait on a blocked pull request").await;
+
+    announce(&js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
+    put(&js, "pull.quang.ants.7", &pull_value("s1", 7, "open", &[], json!([]))).await;
+    put(&js, "pull.quang.ants.12", &pull_value("s1", 12, "open", &[("CI check test failed", true)], json!([]))).await;
+    colony.judged().await;
+    colony.park(&waiter, fence, WaitKind::PullRequest, Some(&pull_url(12))).await;
+    assert_eq!(colony.fired(&waiter).await.1, "quang/ants#12 is blocked:\n- CI check test failed", "still judged");
+
+    let events = async || colony.stores.task(&odd).await.unwrap().unwrap().events.len();
+    let before = events().await;
+    colony.judged().await;
+    assert_eq!(colony.task_now(&odd).await.links, [link], "tried again and refused again");
+    assert_eq!(events().await, before, "with nothing written");
 }

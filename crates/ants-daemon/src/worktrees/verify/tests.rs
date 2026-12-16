@@ -536,6 +536,10 @@ async fn a_pull_request_of_the_colony_s_forge_is_proved_by_what_the_task_records
     let headless = task(vec![pull(url, Some(MergedPull { head: None, merge: Some(head(&fx.repo)) }))]);
     let Verdict::Kept(why) = fx.check("a", Some(&headless), Some(&checks)).await else { panic!("no head") };
     assert!(why.contains("the merge of PR #7 on the colony's forge told no head commit"), "{why}");
+    // As the keeper records it once the pull request lands, a page linked before the forge announced itself too.
+    let landed = task(vec![pull(url, Some(merged(&head(&w), &head(&fx.repo))))]);
+    assert!(matches!(fx.check("a", Some(&landed), Some(&checks)).await, Verdict::Safe(_)));
+    assert_eq!(pulls.asked.load(Ordering::SeqCst), 0, "no trail checks it");
 }
 
 #[tokio::test]
