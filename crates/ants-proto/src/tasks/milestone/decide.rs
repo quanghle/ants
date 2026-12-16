@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 
-use super::evidence::TaskRemovalEvidence;
+use super::evidence::{ObservableArmState, TaskRemovalEvidence};
 use super::removal::{
     CandidateDecision, ContainmentAttestation, DisarmAcceptedRisk, DisarmObservation, DisarmResolution, DisarmStatus,
     FollowUpDraft, LateMergeResolution, RemovalAction, RemovalKind, RemovalRecord, RemovalWorkState, ScopeApproval,
@@ -43,6 +43,17 @@ pub trait MilestoneWorld {
         tasks: &[TaskId],
         terms: &RemovalTerms,
     ) -> Result<BTreeMap<TaskId, RemovalEvidenceAtApply>, TaskRefusal>;
+    /// Pull request `pr_url` as a fresh read of the bus forge shows it open (`docs/design/milestones.md` §6.1 rule 4),
+    /// or `None` when no fresh read shows it open: no forge, stale meta, an external host or a pull missing from the
+    /// forge state.
+    fn fresh_pull(&self, pr_url: &str) -> Option<FreshPull>;
+}
+
+/// An open pull request as a fresh read of the bus forge shows it: what `ResolveDisarm` is checked against (§6.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FreshPull {
+    pub head: String,
+    pub arm: ObservableArmState,
 }
 
 /// A task as the rules see it.
@@ -624,15 +635,21 @@ impl<W: MilestoneWorld> Rules<'_, W> {
         if !matches!(watched.disarm, Some(DisarmStatus::Pending { .. })) {
             return Err(TaskRefusal::Invalid { why: format!("no disarm of {pr_url} is left to do") });
         }
+        // Checked against a fresh read of the forge only: the stored baseline may be stale, and an observation of a
+        // newer head on a forge the bus does not see is accepted (§6.3 #3, #4).
+        let fresh = self.world.fresh_pull(pr_url);
         let resolution = match draft {
             DisarmDraft::ObservedDisarmed { head, observed_at, reason } => {
-                if let Some(expected) = &watched.last_head
-                    && expected != head
-                {
-                    return Err(TaskRefusal::DisarmHeadMismatch { expected: expected.clone(), got: head.clone() });
-                }
-                if watched.last_arm.is_armed() {
-                    return Err(TaskRefusal::DisarmContradictsForge { arm: watched.last_arm.clone() });
+                if let Some(fresh) = &fresh {
+                    if fresh.head != *head {
+                        return Err(TaskRefusal::DisarmHeadMismatch {
+                            expected: fresh.head.clone(),
+                            got: head.clone(),
+                        });
+                    }
+                    if fresh.arm.is_armed() {
+                        return Err(TaskRefusal::DisarmContradictsForge { arm: fresh.arm.clone() });
+                    }
                 }
                 DisarmResolution::ObservedDisarmed(DisarmObservation {
                     pr_url: pr_url.to_owned(),
@@ -643,14 +660,20 @@ impl<W: MilestoneWorld> Rules<'_, W> {
                     reason: reason.clone(),
                 })
             }
-            DisarmDraft::AcceptedRisk { reason } => DisarmResolution::AcceptedRisk(DisarmAcceptedRisk {
-                pr_url: pr_url.to_owned(),
-                head_at_decision: watched.last_head.clone(),
-                arm_at_decision: watched.last_arm.clone(),
-                by: self.by.id().clone(),
-                decided_at: self.at,
-                reason: reason.clone(),
-            }),
+            DisarmDraft::AcceptedRisk { reason } => {
+                let (head_at_decision, arm_at_decision) = match fresh {
+                    Some(FreshPull { head, arm }) => (Some(head), arm),
+                    None => (watched.last_head.clone(), ObservableArmState::Unknown),
+                };
+                DisarmResolution::AcceptedRisk(DisarmAcceptedRisk {
+                    pr_url: pr_url.to_owned(),
+                    head_at_decision,
+                    arm_at_decision,
+                    by: self.by.id().clone(),
+                    decided_at: self.at,
+                    reason: reason.clone(),
+                })
+            }
         };
         Ok(Decision::only(MilestoneChange::RemovalDisarmResolved {
             removal_seq: exposure.removal_seq,

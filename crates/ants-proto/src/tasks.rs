@@ -42,8 +42,8 @@ pub use event::{
     AnsweredFor, CloseDuplicate, Resolution, TaskChange, TaskDraft, TaskEvent, TaskRecord, UNTRUSTED_CREATE,
 };
 pub use milestone::decide::{
-    Decision, DuplicatePlan, DuplicateWorld, Effect, MilestoneWorld, PlanReads, RemovalEvidenceAtApply, WorldTask,
-    decide as decide_milestone, decide_focus, plan_duplicate_close,
+    Decision, DuplicatePlan, DuplicateWorld, Effect, FreshPull, MilestoneWorld, PlanReads, RemovalEvidenceAtApply,
+    WorldTask, decide as decide_milestone, decide_focus, plan_duplicate_close,
 };
 pub use milestone::evidence::{
     BoardTarget, ContainedEvidence, EvidenceSlot, EvidenceTarget, EvidenceUnknownReason, LandedEvidence, LandedSource,

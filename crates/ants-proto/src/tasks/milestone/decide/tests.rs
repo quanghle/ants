@@ -57,6 +57,8 @@ pub(super) struct Colony {
     pub(super) graph: crate::TaskSet,
     /// The boards whose tasks no requester but a human reads.
     pub(super) hidden: BTreeSet<BoardPrefix>,
+    /// The open pulls a fresh read of the bus forge shows, by URL.
+    pub(super) pulls: BTreeMap<String, FreshPull>,
     pub(super) seq: u64,
     pub(super) next_id: u32,
 }
@@ -78,6 +80,7 @@ impl Colony {
             stale_preview: false,
             graph: crate::TaskSet::default(),
             hidden: BTreeSet::new(),
+            pulls: BTreeMap::new(),
             seq: 0,
             next_id: 0,
         }
@@ -307,6 +310,10 @@ impl MilestoneWorld for Colony {
                 (task.clone(), evidence)
             })
             .collect())
+    }
+
+    fn fresh_pull(&self, pr_url: &str) -> Option<FreshPull> {
+        self.pulls.get(pr_url).cloned()
     }
 }
 
@@ -843,6 +850,7 @@ fn follow_ups_follow_merged_work_only_and_disarms_resolve_apart() {
     };
     let observed =
         |head: &str| DisarmDraft::ObservedDisarmed { head: head.into(), observed_at: start(), reason: "seen".into() };
+    colony.pulls.insert(PR.into(), FreshPull { head: COMMIT.into(), arm: ObservableArmState::Armed });
     not_allowed(colony.ask(&ant("hubby"), resolve(observed(COMMIT))));
     assert!(matches!(colony.ask(&human(), resolve(observed(COMMIT2))), Err(TaskRefusal::DisarmHeadMismatch { .. })));
     // The forge shows it armed: an observed disarm contradicts it; an accepted risk does not.
@@ -855,6 +863,110 @@ fn follow_ups_follow_merged_work_only_and_disarms_resolve_apart() {
     assert_eq!((risk.by.as_str(), risk.arm_at_decision.is_armed()), ("quang", true));
     // Resolved, nothing is left to do until a re-arm reopens it.
     assert!(matches!(colony.ask(&human(), resolve(observed(COMMIT))), Err(TaskRefusal::Invalid { .. })));
+}
+
+/// A colony whose task `ants-a2` was removed while its pull `PR` stood open and armed at `COMMIT`, leaving its disarm
+/// pending with that stored baseline.
+fn pending_disarm() -> (Colony, MilestoneId) {
+    let mut colony = Colony::new().with_tasks(&[("ants-a2", TaskKind::Task)]);
+    let m = colony.create(&human(), "ants", None).unwrap();
+    colony.scope(&human(), &m, &["ants-a2"], false).unwrap();
+    colony.evidence.insert(
+        t("ants-a2"),
+        RemovalEvidenceAtApply {
+            work_state: RemovalWorkState::OpenPr,
+            evidence: TaskRemovalEvidence {
+                board_target: EvidenceTarget::Unset,
+                prs: vec![PrRemovalEvidence {
+                    pr_url: PR.into(),
+                    pr_state: ObservedPrState::Open,
+                    head: Some(COMMIT.into()),
+                    observable_arm: ObservableArmState::Armed,
+                    landed: None,
+                    contained: EvidenceSlot::Unknown { reason: None },
+                }],
+                verified_in_candidate: EvidenceSlot::Unknown { reason: None },
+            },
+        },
+    );
+    let mut exclude = terms();
+    exclude.request_exclusion = true;
+    colony.ask(&human(), remove(&m, &["ants-a2"], exclude)).unwrap();
+    (colony, m)
+}
+
+fn resolve_disarm(m: &MilestoneId, resolution: DisarmDraft) -> MilestoneOp {
+    MilestoneOp::ResolveDisarm {
+        milestone: m.clone(),
+        task: t("ants-a2"),
+        removal_seq: None,
+        pr_url: PR.into(),
+        resolution,
+    }
+}
+
+fn observed_disarmed(head: &str) -> DisarmDraft {
+    DisarmDraft::ObservedDisarmed { head: head.into(), observed_at: start(), reason: "seen".into() }
+}
+
+fn resolution(colony: &Colony, m: &MilestoneId) -> DisarmResolution {
+    let watched = &colony.get(m).exposure(&t("ants-a2"), None).unwrap().watched_prs[PR];
+    let Some(DisarmStatus::Resolved { resolution }) = &watched.disarm else { panic!("{:?}", watched.disarm) };
+    resolution.clone()
+}
+
+#[test]
+fn an_observed_disarm_is_checked_against_a_fresh_forge_read_only() {
+    // No fresh read (an external or stale forge): a newer head is accepted, whatever the stored baseline's arm.
+    let (mut colony, m) = pending_disarm();
+    colony.ask(&human(), resolve_disarm(&m, observed_disarmed(COMMIT2))).unwrap();
+    let DisarmResolution::ObservedDisarmed(seen) = resolution(&colony, &m) else { panic!() };
+    assert_eq!(seen.head, COMMIT2);
+
+    // A fresh read at another head refuses it, naming the fresh head.
+    let (mut colony, m) = pending_disarm();
+    colony
+        .pulls
+        .insert(PR.into(), FreshPull { head: COMMIT2.into(), arm: ObservableArmState::Unarmed { reason: None } });
+    let refused = colony.ask(&human(), resolve_disarm(&m, observed_disarmed(COMMIT)));
+    assert!(
+        matches!(&refused, Err(TaskRefusal::DisarmHeadMismatch { expected, got }) if expected == COMMIT2 && got == COMMIT),
+        "{refused:?}"
+    );
+
+    // Only a fresh armed or queued read contradicts it; fresh unarmed or unknown at its head does not.
+    for (arm, contradicts) in [
+        (ObservableArmState::Armed, true),
+        (ObservableArmState::Queued, true),
+        (ObservableArmState::Unarmed { reason: None }, false),
+        (ObservableArmState::Unknown, false),
+    ] {
+        let (mut colony, m) = pending_disarm();
+        colony.pulls.insert(PR.into(), FreshPull { head: COMMIT2.into(), arm: arm.clone() });
+        let asked = colony.ask(&human(), resolve_disarm(&m, observed_disarmed(COMMIT2)));
+        if contradicts {
+            assert!(matches!(&asked, Err(TaskRefusal::DisarmContradictsForge { arm: a }) if *a == arm), "{asked:?}");
+        } else {
+            asked.unwrap();
+            assert!(matches!(resolution(&colony, &m), DisarmResolution::ObservedDisarmed(_)));
+        }
+    }
+}
+
+#[test]
+fn an_accepted_risk_records_the_fresh_head_and_arm_else_the_stored_head() {
+    let accept = || DisarmDraft::AcceptedRisk { reason: "external".into() };
+    let (mut colony, m) = pending_disarm();
+    colony.pulls.insert(PR.into(), FreshPull { head: COMMIT2.into(), arm: ObservableArmState::Queued });
+    colony.ask(&human(), resolve_disarm(&m, accept())).unwrap();
+    let DisarmResolution::AcceptedRisk(risk) = resolution(&colony, &m) else { panic!() };
+    assert_eq!((risk.head_at_decision.as_deref(), risk.arm_at_decision), (Some(COMMIT2), ObservableArmState::Queued));
+
+    // Without a fresh read the stored head stands, and the arm is unknown: a stale baseline is no observation (§6.3 #4).
+    let (mut colony, m) = pending_disarm();
+    colony.ask(&human(), resolve_disarm(&m, accept())).unwrap();
+    let DisarmResolution::AcceptedRisk(risk) = resolution(&colony, &m) else { panic!() };
+    assert_eq!((risk.head_at_decision.as_deref(), risk.arm_at_decision), (Some(COMMIT), ObservableArmState::Unknown));
 }
 
 #[test]

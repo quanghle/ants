@@ -226,7 +226,7 @@ pub use tasks::{
 };
 pub use tasks::{
     BoardFocus, BoardParticipation, BoardPlan, CandidateRecord, CandidateVerification, CarriedOut, ChangeMark,
-    Decision, DuplicatePlan, DuplicateResolution, DuplicateWorld, Effect, FocusTable, FoldError, Milestone,
+    Decision, DuplicatePlan, DuplicateResolution, DuplicateWorld, Effect, FocusTable, FoldError, FreshPull, Milestone,
     MilestonePolicy, MilestoneWorld, PlanPick, PlanReads, PlanSlot, RemovalEvidenceAtApply, ScopeEntry, TaskFacts,
     TaskSchedule, WorldTask, decide_focus, decide_milestone, plan_duplicate_close, plan_order, prerequisites,
 };
