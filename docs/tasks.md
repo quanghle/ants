@@ -529,8 +529,10 @@ the current head and selects a replacement for any reviewer who became ineligibl
 head keeps its verdict if the assignee is still the same. A review wait with no eligible assignment is refused
 before parking. Ask the board lead to correct the review policy, then request review again. A named alternate can
 resolve an author conflict. A last-pusher conflict alone requires an eligible primary.
-On the colony forge, link the PR once its state includes both the author and last pusher. Use the current head for
-`on`, or omit `on` to review the published head. An armed wait on a superseded head wakes with a request to review again.
+On the colony forge, link the PR once its state includes both the author and last pusher. The forge publishes a
+last pusher only from a verified push of the current head: when the state has none, the wait is refused, and a new
+push of the head by a member (an empty commit will do) lets review be requested again on the new head. Use the
+current head for `on`, or omit `on` to review the published head. An armed wait on a superseded head wakes with a request to review again.
 Each review names the head and the pull request under
 review, the task's latest linked as its result: give it to the wait as `pull_request` (`{"kind": "review", "on":
 HEAD, "pull_request": URL}`), or link it with a `pull_request` wait's `result`. A pull request linked while a review is

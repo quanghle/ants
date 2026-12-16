@@ -499,6 +499,61 @@ async fn review_wait_reroutes_after_a_push_and_refuses_an_impossible_round() {
     }
 }
 
+/// A review wait on a head whose pull record lacks its author, or the last pusher the forge publishes only from a
+/// verified push, is refused naming what to do, and arms once the record carries both.
+#[tokio::test]
+async fn a_review_wait_on_a_head_with_no_verified_pusher_is_refused_naming_a_new_push() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    let js = &colony.js;
+    announce(js, "s1", Utc::now()).await;
+    let mut board = colony.stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
+    board.reviews =
+        vec![ReviewRule { aspect: "code".into(), by: Assignee::Team { team: p("backend") }, alternate: None }];
+    colony.stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
+    let (task, fence) = colony.task("Port the tabs").await;
+    colony.link(&task, fence, &pull_url(7)).await;
+    let mut pull = pull_value("s1", 7, "open", &[], json!([]));
+    pull["author_member"] = Value::Null;
+    put(js, "pull.quang.ants.7", &pull).await;
+    let before = colony.task_now(&task).await;
+    let ask = || {
+        let wait = WaitSpec {
+            kind: WaitKind::Review,
+            on: Some("abc1234ffff".to_owned()),
+            deadline: Utc::now() + chrono::TimeDelta::hours(1),
+        };
+        let mut request = change(&ant("dev-b"), &task, TaskChange::WaitSet { wait });
+        request.fence = Some(fence);
+        request
+    };
+    let outcome = colony.keeper.answer(&ask()).await.unwrap();
+    assert!(
+        matches!(&outcome, TaskOutcome::Refused { refusal: TaskRefusal::Invalid { why } }
+        if why.contains("publish the pull request author")),
+        "{outcome:?}"
+    );
+    assert_eq!(colony.task_now(&task).await, before);
+
+    pull["author_member"] = json!("quang/dev-b");
+    pull["last_pusher"] = Value::Null;
+    put(js, "pull.quang.ants.7", &pull).await;
+    let outcome = colony.keeper.answer(&ask()).await.unwrap();
+    assert!(
+        matches!(&outcome, TaskOutcome::Refused { refusal: TaskRefusal::Invalid { why } }
+        if why.contains("no verified push of this head") && why.contains("push the head again")),
+        "{outcome:?}"
+    );
+    assert_eq!(colony.task_now(&task).await, before);
+    assert!(colony.stores.descendants(&task).await.unwrap().is_empty());
+
+    pull["last_pusher"] = json!("quang/boss");
+    put(js, "pull.quang.ants.7", &pull).await;
+    let outcome = colony.keeper.answer(&ask()).await.unwrap();
+    assert!(!matches!(outcome, TaskOutcome::Refused { .. }), "{outcome:?}");
+    assert_eq!(colony.stores.descendants(&task).await.unwrap().len(), 1);
+}
+
 /// An open pull request at `head` with blockers of the kinds given, and the reviews of its reviewers.
 fn pull_at(number: u64, head: &str, blockers: &[(&str, bool, &str)], reviews: Value) -> Value {
     let mut value = pull_value("s1", number, "open", &[], reviews);
