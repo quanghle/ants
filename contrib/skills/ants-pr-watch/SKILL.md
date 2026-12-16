@@ -6,7 +6,7 @@ description: See a pull request through to its merge with a watcher, a saved tra
 # Watching a pull request
 
 **Not for anthub.** A task waiting on a pull request or check run of anthub, the colony's bus forge
-(`https://HOST/ACCOUNT/REPO#N`, `https://HOST/ACCOUNT/REPO/runs/ID`), uses `task_wait` with that URL and needs neither trail below:
+(`https://HOST/ACCOUNT/REPO#N`, `https://HOST/ACCOUNT/REPO/runs/ID`), uses `task_wait` with that URL on the forge's base URL (scheme, host and port as the forge serves them; another origin is refused) and needs neither trail below:
 the task keeper wakes it from the forge's state on the bus, with no polling and no trail saved
 ([tasks.md](../../../docs/tasks.md#waits-on-the-forges-own-pull-requests-and-runs)). The trails `pr-blocked` and `ci-run` serve GitHub and Forgejo
 only, and a watcher on an anthub pull request has nothing to read.
