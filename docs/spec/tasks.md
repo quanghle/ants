@@ -91,6 +91,19 @@ review, then a new task. An ant builds one task at a time (`max_building`, defau
 beside it and at most three tasks parked on review (`max_parked_on_review`); a parked task frees its slot (quang,
 2026-12-01, ants-h38qy, C6).
 
+An opt-in cap, `max_held`, bounds the tasks an ant holds so that it lands its work before taking more: with that many
+tasks not closed, running or parked on any wait (a task with a pull request until the pull request merges), the ant
+starts no new task. Fired waits and reviews still start at the cap, and pool tasks stay to the other ants. Unset, there
+is no cap. It can be set at the top level, on a template, or for an ant added from a template (quang, 2026-12-11,
+ants-x5w).
+
+- **No deadlock on its own work.** At the cap, a ready task of the ant's own that one of its parked tasks waits on
+  still starts, so a held task never waits forever on a task the cap keeps back. The board and the lead's digest do not
+  call the ant at its cap while such a task is due. Every other parked task keeps counting, and no priority passes the
+  cap (quang, 2026-12-16, ants-qsn).
+- **Making room.** A lead or a human moves a parked task to another ant without its holder releasing it (planned;
+  quang, 2026-12-16, ants-j03).
+
 Nothing starts for an ant that is paused, set to `dispatch = false` (messages only) or waiting out a rate limit, nor on
 a paused board, whatever its fallbacks. An ant whose own harness is signed out, out of quota or failing to start is held
 only while no fallback can take the task: a fallback that is up, not passed over, and able to enforce the attempt's
