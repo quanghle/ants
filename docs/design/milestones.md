@@ -1414,6 +1414,33 @@ stay external.
    - `TaskChange::Closed`: add `duplicate_of: Option<TaskId>`, `removal_preview_digest: Option<String>`,
      `request_exclusion: bool`, `approval: Option<ScopeApproval>`, `candidate_decision: Option<CandidateDecision>`,
      `removal_action: Option<RemovalAction>`.
+   - `ScopeApproval` and `CandidateDecision`, carried by every removal entry point (`RemoveTasks`, `Leave` with
+     scoped tasks, `Closed` Case 3) and kept on `RemovalRecord` (`docs/spec/tasks.md` "After freeze", "The record"):
+     ```rust
+     /// The explicit after-freeze approval of a scope reduction on a board, by one who acts for it.
+     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+     pub struct ScopeApproval {
+         pub by: UserId,
+         pub at: DateTime<Utc>,
+     }
+
+     /// The decision recorded for a scope reduction on a board with a pinned candidate. It names that
+     /// candidate, which the removal voids (`candidate.invalidated`) until one is recorded and verified again.
+     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+     pub struct CandidateDecision {
+         pub version: String,
+         pub commit: String,
+         pub by: UserId,
+         pub at: DateTime<Utc>,
+         pub reason: String, // non-empty, <= MAX_TASK_REASON
+     }
+     ```
+     The keeper requires `candidate_decision` exactly when the bound preview has `candidate_decision_required` for
+     the removed task's board (a candidate recorded and not invalidated, `RemovalPreview.candidate_decision_required_boards`).
+     Missing, or naming another `version`/`commit` than the pinned candidate, refuses with
+     `DecisionRequired { board, milestone }`; given where none is required, refuses with `Invalid`. `by` must act for
+     the board, as for `approval`. A removal with a pinned candidate thus records both `approval` and
+     `candidate_decision`, and its `evidence_at_apply.board_target` is that candidate (Fixture 7).
    - `TaskChange::DuplicateDepReplaced { from: TaskId, to: TaskId }` (keeper-only internal reconcile change).
    - `TaskChange::AttemptStarted` and `TaskChange::Stalled`: each adds `#[serde(default, skip_serializing_if = "Option::is_none")] pub focus_seq: Option<u64>` (`Stalled.focus_seq` is set by `leads/follow.rs` on non-live `Ready`/`Pool` stalls and `None` on parked wait-deadline stalls).
    - `Task`: adds `#[serde(default)] pub graph_seq: u64` (settled ONLY on `Created`, `Closed`, `Reopened`, `DependencyAdded`, `DependencyRemoved`, `DuplicateDepReplaced`, or `Edited { kind }`) for deterministic `board_policy_seq(B)`, and `#[serde(default, skip_serializing_if = "Vec::is_empty")] pub pending_removal_watches: Vec<PendingRemovalWatch>` (durable crash-safe pre-`Complete` link queue cleared by `reconcile_pending`).
@@ -1671,9 +1698,11 @@ stay external.
            (`ObservableArmState`, `unknown` when no fresh bus state), `disarm` (`pending { trigger }` or
            `resolved { observed_disarmed | accepted_risk }`, never merged into one "done" state) with
            `disarm_history`, `late_merges`, and `late_merge_decision`.
-         - **`MilestoneSnapshot.post_completion_exposure: bool` and `post_completion_warnings: Vec<LateMergeWarning>`**:
-           warnings of readable boards only; `post_completion_exposure` stays the milestone-wide flag (like the
-           aggregate counts, it names no board, task or PR).
+         - **`MilestoneSnapshot.milestone.post_completion_exposure: bool` and
+           `MilestoneSnapshot.post_completion_warnings: Vec<LateMergeWarning>`** (the flag in the `milestone`
+           summary, the warnings at the root, as in Fixtures 1 and 7): warnings of readable boards only;
+           `post_completion_exposure` stays the milestone-wide flag (like the aggregate counts, it names no board,
+           task or PR).
          - **Restricted boards** (`!scope.can_read(B)`): `removal_records: []`, `removal_exposures: []`, B's
            post-completion warnings omitted from `post_completion_warnings`, and only the counts
            `redacted_removals`, `redacted_watched_prs`, `redacted_pending_disarms`, `redacted_late_merge_warnings`
@@ -2818,9 +2847,10 @@ A complete `MilestoneSnapshot` (the deserialization fixture `.4` places beside F
 `ShowMilestoneQuery { milestone: "ms-r7q", board: None, task_scope: Open, cursor: None, limit: None }`, read by
 restricted web viewer `alice` after the two-board milestone `ms-r7q` completed (`completed_seq: 460`); both boards now
 wait on `ms-k4p`. Board `ants` removed `ants-a4` (with an open PR, later landed) and `ants-a6` (no PR yet, still tracked)
-with `request_exclusion: true` at `removal_seq: 420`; `hub` removed two tasks, one whose PR is still armed and one whose
-PR landed after `Complete`. Task rows are empty because no scoped task is open; removal history and exposure are
-returned whole regardless of `task_scope`. The `ants` exposure of `ants-a4` holds only PR `#208`; Fixture 2c shows every
+with `request_exclusion: true` at `removal_seq: 420`, under `quang`'s approval and decision on `ants`'s pinned
+candidate `0.8.2-rc.1` (which the removal voided; `0.8.2` was recorded and verified after it); `hub` removed two tasks,
+one whose PR is still armed and one whose PR landed after `Complete`. Task rows are empty because no scoped task is
+open; removal history and exposure are returned whole regardless of `task_scope`. The `ants` exposure of `ants-a4` holds only PR `#208`; Fixture 2c shows every
 watch and disarm state of one exposure.
 
 ```json
@@ -2966,6 +2996,13 @@ watch and disarm state of one exposure.
           "approval": {
             "by": "quang",
             "at": "2026-12-15T17:58:00Z"
+          },
+          "candidate_decision": {
+            "version": "0.8.2-rc.1",
+            "commit": "8318695e49b19c6230e6db515f89415061cab135",
+            "by": "quang",
+            "at": "2026-12-15T17:58:00Z",
+            "reason": "void rc.1; rebuild 0.8.2 without sign-up throttling"
           }
         },
         {
@@ -2997,6 +3034,13 @@ watch and disarm state of one exposure.
           "approval": {
             "by": "quang",
             "at": "2026-12-15T17:58:00Z"
+          },
+          "candidate_decision": {
+            "version": "0.8.2-rc.1",
+            "commit": "8318695e49b19c6230e6db515f89415061cab135",
+            "by": "quang",
+            "at": "2026-12-15T17:58:00Z",
+            "reason": "void rc.1; rebuild 0.8.2 without sign-up throttling"
           }
         }
       ],
@@ -3147,8 +3191,8 @@ armed PR (`1`); `ants-a4`'s pending disarm on `#208` stays on its landed watch f
      `MilestoneListSnapshot`;
      `TaskReadRequest` / `TaskReadReply` denial and correlation; and the G4 detail of Fixture 7) cover G1–G6 for `web-3g7`.
   2. Confirm G4: `MilestoneBoardSnapshot.{target, removal_records, removal_exposures}` and
-     `MilestoneSnapshot.{post_completion_exposure, post_completion_warnings}` (`§7.1`), with `evidence_at_apply` frozen at
-     apply and the live exposure shown beside it, returned whole on every page.
+     `MilestoneSnapshot.milestone.post_completion_exposure` and `MilestoneSnapshot.post_completion_warnings` (`§7.1`),
+     with `evidence_at_apply` frozen at apply and the live exposure shown beside it, returned whole on every page.
   3. Confirm no field depends on board visibility: v1 restricts no board (§5.2), so `Unlinked::Restricted`,
      `EvidenceTarget::Restricted`, `RemovalPreviewItem::Redacted`, `RestrictedBoardChanged`, `TaskReadDenial::Restricted`
      and the `redacted_*` counts wait for a future visibility design, and Fixture 4 (`PullThreads`) is not consumed:
@@ -3204,7 +3248,7 @@ exposure summaries uses shared `wasm32`-clean helpers in `crates/ants-client/src
 
 | Crate | Modules added / changed | Key test seams |
 |---|---|---|
-| `ants-proto` | `tasks/milestone.rs` (`BoardTarget`, `ResolvedBranchTip`, `EvidenceTarget`, `EvidenceSlot<T>`, `LandedEvidence`, `ContainedEvidence`, `VerifiedCandidateEvidence`, `ObservableArmState`, `PreviewInvalidationReason`, `DisarmTrigger`, `DisarmObservation`, `DisarmAcceptedRisk`, `KnownArmBaseline`, `DisarmResolution`, `DisarmStatus`, `OutstandingDisarm`, `WatchOrigin`, `WatchedPrState`, `WatchedPr`, `PendingRemovalWatch`, `LateMergeObserved`, `LateMergeAction`, `LateMergeResolution`, `RemovalKind`, `RemovalRecord`, `RemovalExposure`, `LateMergeWarning`), `tasks/read.rs` (`TaskReadRequest`/`Reply`/`Route`/`Outcome`/`Denial`, `ListMilestonesQuery`, `ShowMilestoneQuery`, `MilestoneListSnapshot`, `ReadScope`, `ProjectedNotReady`), `tasks/event.rs` (`duplicate_of`, `request_exclusion`, `DuplicateDepReplaced`, `focus_seq`), `tasks/request.rs` (`dispatch_rank`, `focus_seq`, `due_order`, `MilestoneApplied { outstanding_disarms }`/`FocusApplied`), `tasks.rs` (`Task.pending_removal_watches`), `subject.rs` (`taskread*`, `_PERSON.*.taskread`), `permissions/{mod,user,human,web,services,assistant}.rs` (joins unreleased `PERMISSIONS_VERSION = 5`, see `§12` item 1; `web.rs` test excepts `taskread_web` beside `hub_version`) | Round-trip serialization, `DispatchRank` snake_case JSON, canonical JSON Fixtures 1–3, 5–7, 2b, 2c in `tests/fixtures/milestones/` (`.4`); pure state-machine & rights tables including `SetBoardTarget`/`RecordBranchTip`/`AttestContainment`/`ResolveDisarm` (`.5`); duplicate-close graph/scope/authority/cycle/Case-3 tests (`.8.2`); NATS ACL isolation tests (`.6`); policy, review-freeze, & tie-order tables (`.7`). |
+| `ants-proto` | `tasks/milestone.rs` (`BoardTarget`, `ResolvedBranchTip`, `EvidenceTarget`, `EvidenceSlot<T>`, `LandedEvidence`, `ContainedEvidence`, `VerifiedCandidateEvidence`, `ObservableArmState`, `PreviewInvalidationReason`, `DisarmTrigger`, `DisarmObservation`, `DisarmAcceptedRisk`, `KnownArmBaseline`, `DisarmResolution`, `DisarmStatus`, `OutstandingDisarm`, `WatchOrigin`, `WatchedPrState`, `WatchedPr`, `PendingRemovalWatch`, `LateMergeObserved`, `LateMergeAction`, `LateMergeResolution`, `RemovalKind`, `ScopeApproval`, `CandidateDecision`, `RemovalRecord`, `RemovalExposure`, `LateMergeWarning`), `tasks/read.rs` (`TaskReadRequest`/`Reply`/`Route`/`Outcome`/`Denial`, `ListMilestonesQuery`, `ShowMilestoneQuery`, `MilestoneListSnapshot`, `ReadScope`, `ProjectedNotReady`), `tasks/event.rs` (`duplicate_of`, `request_exclusion`, `DuplicateDepReplaced`, `focus_seq`), `tasks/request.rs` (`dispatch_rank`, `focus_seq`, `due_order`, `MilestoneApplied { outstanding_disarms }`/`FocusApplied`), `tasks.rs` (`Task.pending_removal_watches`), `subject.rs` (`taskread*`, `_PERSON.*.taskread`), `permissions/{mod,user,human,web,services,assistant}.rs` (joins unreleased `PERMISSIONS_VERSION = 5`, see `§12` item 1; `web.rs` test excepts `taskread_web` beside `hub_version`) | Round-trip serialization, `DispatchRank` snake_case JSON, canonical JSON Fixtures 1–3, 5–7, 2b, 2c in `tests/fixtures/milestones/` (`.4`); pure state-machine & rights tables including `SetBoardTarget`/`RecordBranchTip`/`AttestContainment`/`ResolveDisarm` (`.5`); duplicate-close graph/scope/authority/cycle/Case-3 tests (`.8.2`); NATS ACL isolation tests (`.6`); policy, review-freeze, & tie-order tables (`.7`). |
 | `ants-client` | `device.rs` (`Capabilities::taskread` beside `tasks_read`, `Session.web`), `error.rs` (`ErrorKind::CapabilityMissing`), `client/milestones.rs` (`ReadOutcome<T>`, `taskread` RPC methods with subscribe-before-publish `request_id` correlation), `milestones.rs` (shared progress/readiness/target/3-part-evidence/disarm/exposure helpers, `wasm32`-clean) | Fixture parity tests, `wasm32-unknown-unknown` build, v4 vs v5 capability derivation (no version gate / no raw fallback), concurrent same-user web correlation, definitive denial vs transient error clearing, real keeper round trips + restart reprojection checks (`.10`). |
 | `ants-daemon` | `tasks/view.rs` (`_m.id.*`, `_m.focus`, `board_policy_seq`, `last_unheld`, `removed_exposures`, symmetric-diff + board-wide `touched_with_milestones`, `StoredOutcome`), `tasks/keeper.rs` (`reconcile_pending` incl. `PendingRemovalWatch`, `answer_read`, `AttemptStarted` + `Stalled` policy validation, `MILESTONE_DISPATCH_ENABLED` gate), `tasks/keeper/forge/evidence.rs` (`RemovalEvidenceProvider`, `ForgePull::readiness()`, canonical `preview_digest`) & watch reconciler in `forge/waits.rs` (`.8.1`), `tasks/queue.rs` (`.9.1`), `tasks/dispatch.rs` & `dispatch/follow.rs` (`.9`), `mcp/tasks.rs` & `mcp/milestones.rs` (`.13`) | Real JetStream storage tests: concurrent activation/leave/focus CAS, crash-before-reconcile & retry-after-partial-reconciliation recovery (`.8`); `RemovalRecord` frozen at apply and folded identically after restart (`.8`); 9-scenario `.8.1` isolation matrix (`§6.4`: same ref across repos, moved tip vs pinned SHA, squash/revert/cherry-pick, `WebRestricted` redaction, preview invalidation vs advisory ticks, Anthub cancel racing landing + re-arm/head-change reopen + non-spinning `AcceptedRisk`, authority denial & uncertain `ForgePull::readiness()` state, crash/restart replay, pre-PR task + pre/post-`Complete` links + closed PR + post-`Complete` `LateMergeWarning`); incremental vs `queue::rebuild` equivalence (including freeze with backlog + reviews, diamond edge removal, missed-delete unhold `since` reset, held-task zero-stall tests) (`.9.1`); stale-queue race vs `AttemptStarted` and `Stalled` + `scripts/check.sh --footprint` (`.9`); MCP schema/auth/untrusted tests (`.13`). |
 | `ants` (CLI & TUI) | `cmd/milestone.rs`, `cmd/task.rs`, `cli.rs`, `tui/work.rs`, `tui/milestone.rs`, `tui/command/slash.rs`, `tui/parity.rs` | TUI navigation/reconnect/redaction/removal-watch/terminal-safe rendering (`.11`), CLI flag parsing (`--release-version` vs `--version`, `target set/tip`, `attest-containment`, `resolve-disarm`), interactive preview-invalidation refresh UX, `readme_or_docs_name_every_long_flag` (`cli.rs:573`), `tui/parity.rs` (`.12`), throwaway-colony E2E topology (`.14`). |
@@ -3215,7 +3259,7 @@ exposure summaries uses shared `wasm32`-clean helpers in `crates/ants-client/src
 
 1. **`ants-nu3.4` (`ganondorf-wire`) — single owner of milestone `PERMISSIONS_VERSION` changes (joining unreleased v5):**
    - **Batching rule & `ants-iun` cutover flag for `ants-nu3.3` / `ants-6lu` / Riju before `.4` begins:** On `origin/main` `8095ec97`, `PERMISSIONS_VERSION` is `5` (`crates/ants-proto/src/permissions.rs:110`, bumped in `ants-iun` `e9eb66d7`), while the latest released tag `v0.16.0` still carries `4`. Because `5` is unreleased, per quang's 2026-12-15 batching rule (one permissions cutover per unreleased batch), `.4` joins unreleased **`PERMISSIONS_VERSION = 5`** (`--before 5`, `min_permissions_version: 5`) with **no further bump** — bumping to `6` ONLY if a release tag carrying `5` ships before `.4` lands. Because `ants-iun` added read-only direct gets on `TASKS_BUCKET`, `BOARDS_BUCKET`, `TASK_QUEUE_BUCKET`, `TRAIL_RUNS_BUCKET`, `STREAM.INFO.KV_ants_tasks`, and `ants.kv.<bucket>.>` republish to `Permissions::for_web` (`crates/ants-proto/src/permissions/web.rs:81-86, 106`; `docs/spec/clients.md:130-132`), and their retirement was planned only to keep a restricted board off the bus, v5 `for_web` keeps all of them (`ants-7mc`, quang 2026-12-16: no board visibility in v1); `docs/spec/clients.md:130-132` stands, and the keeper serves the web only milestones, removal previews and `why`.
-   - `.4` owns all reconciled `§6`–`§7` wire types (`BoardTarget`, `ResolvedBranchTip`, `EvidenceTarget`, `EvidenceSlot<T>`, `LandedEvidence`, `ContainedEvidence`, `VerifiedCandidateEvidence`, `ObservableArmState`, `PreviewInvalidationReason`, `DisarmTrigger`, `DisarmObservation`, `DisarmAcceptedRisk`, `KnownArmBaseline`, `DisarmResolution`, `DisarmStatus`, `OutstandingDisarm`, `WatchOrigin`, `WatchedPrState`, `WatchedPr`, `PendingRemovalWatch`, `LateMergeObserved`, `LateMergeAction`, `LateMergeResolution`, `RemovalKind`, `RemovalRecord`, `RemovalExposure`, `LateMergeWarning`), `DispatchRank` (snake_case JSON + `as_u8()`), `TaskOutcome::{MilestoneApplied { outstanding_disarms }, FocusApplied}`, `TaskRefusal::{RemovalPreviewInvalidated, DisarmHeadMismatch, DisarmContradictsForge, PullAlreadyClosed, PullAlreadyLanded}`, `TaskChange::Closed.{duplicate_of, removal_preview_digest, request_exclusion, ...}`, `TaskChange::DuplicateDepReplaced`, `TaskDue.{dispatch_rank, focus_seq}`, `TaskChange::{AttemptStarted, Stalled}.focus_seq`, `Task.{graph_seq, pending_removal_watches}`, `TaskReadRequest`/`TaskReadReply`/`TaskReadRoute`/`TaskReadOutcome`/`TaskReadDenial` (with echoed `request_id`, `ListMilestonesQuery`, `MilestoneListSnapshot`, `ShowMilestoneQuery` paging/pending reviews/dependencies/removal history, and `ProjectedNotReady`), credential-isolated reply subjects (`_PERSON.<human>.taskread` vs `_INBOX.<human>.taskread.web` vs `_INBOX.<ant>.taskread`), and canonical JSON Fixtures 1–3, 5–7, 2b, 2c in `crates/ants-proto/tests/fixtures/milestones/`.
+   - `.4` owns all reconciled `§6`–`§7` wire types (`BoardTarget`, `ResolvedBranchTip`, `EvidenceTarget`, `EvidenceSlot<T>`, `LandedEvidence`, `ContainedEvidence`, `VerifiedCandidateEvidence`, `ObservableArmState`, `PreviewInvalidationReason`, `DisarmTrigger`, `DisarmObservation`, `DisarmAcceptedRisk`, `KnownArmBaseline`, `DisarmResolution`, `DisarmStatus`, `OutstandingDisarm`, `WatchOrigin`, `WatchedPrState`, `WatchedPr`, `PendingRemovalWatch`, `LateMergeObserved`, `LateMergeAction`, `LateMergeResolution`, `RemovalKind`, `ScopeApproval`, `CandidateDecision`, `RemovalRecord`, `RemovalExposure`, `LateMergeWarning`), `DispatchRank` (snake_case JSON + `as_u8()`), `TaskOutcome::{MilestoneApplied { outstanding_disarms }, FocusApplied}`, `TaskRefusal::{RemovalPreviewInvalidated, DisarmHeadMismatch, DisarmContradictsForge, PullAlreadyClosed, PullAlreadyLanded}`, `TaskChange::Closed.{duplicate_of, removal_preview_digest, request_exclusion, ...}`, `TaskChange::DuplicateDepReplaced`, `TaskDue.{dispatch_rank, focus_seq}`, `TaskChange::{AttemptStarted, Stalled}.focus_seq`, `Task.{graph_seq, pending_removal_watches}`, `TaskReadRequest`/`TaskReadReply`/`TaskReadRoute`/`TaskReadOutcome`/`TaskReadDenial` (with echoed `request_id`, `ListMilestonesQuery`, `MilestoneListSnapshot`, `ShowMilestoneQuery` paging/pending reviews/dependencies/removal history, and `ProjectedNotReady`), credential-isolated reply subjects (`_PERSON.<human>.taskread` vs `_INBOX.<human>.taskread.web` vs `_INBOX.<ant>.taskread`), and canonical JSON Fixtures 1–3, 5–7, 2b, 2c in `crates/ants-proto/tests/fixtures/milestones/`.
 2. **`ants-nu3.5` (`ganondorf-tasks`) & `ants-nu3.8.2` (`ganondorf-tasks`):** `.5` owns core milestone participation,
    focus, lifecycle, board targets (`SetBoardTarget`, `RecordBranchTip`), containment attestations (`AttestContainment`),
    candidate verification (`VerifyCandidate` separated from containment), disarm resolution (`ResolveDisarm`), and
