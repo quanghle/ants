@@ -5,8 +5,9 @@
 //! This module holds the wire contract only: the identity, what a lead or a human asks the keeper ([`MilestoneOp`],
 //! [`FocusOp`], carried by [`TaskOp`]), what the keeper records of it ([`MilestoneEvent`], [`FocusEvent`]), the
 //! scheduling vocabulary every reader shares ([`DispatchRank`], [`FocusHold`]) and the removal evidence, disarm and
-//! watch records ([`evidence`], [`removal`]), the state a milestone's and the focus key's records fold to ([`state`])
-//! and the pure rules deciding each operation ([`decide`]).
+//! watch records ([`evidence`], [`removal`]), the scheduling policy a board's focus sets over ready work
+//! ([`policy`]), the state a milestone's and the focus key's records fold to ([`state`]) and the pure rules deciding
+//! each operation ([`decide`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -26,6 +27,7 @@ use crate::{Error, UserId};
 
 pub(super) mod decide;
 pub(super) mod evidence;
+pub(super) mod policy;
 pub(super) mod removal;
 pub(super) mod state;
 

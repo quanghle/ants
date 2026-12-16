@@ -50,6 +50,7 @@ pub use milestone::evidence::{
     ObservableArmState, ObservedPrState, PrRemovalEvidence, PreviewInvalidationReason, ResolvedBranchTip,
     TaskRemovalEvidence, VerifiedCandidateEvidence,
 };
+pub use milestone::policy::{BoardPlan, MilestonePolicy, PlanPick, PlanSlot, TaskSchedule, plan_order, prerequisites};
 pub use milestone::removal::{
     CandidateDecision, CandidateInvalidation, ContainmentAttestation, DisarmAcceptedRisk, DisarmObservation,
     DisarmResolution, DisarmStatus, DisarmTrigger, FollowUpDraft, KnownArmBaseline, LateMergeAction, LateMergeObserved,
