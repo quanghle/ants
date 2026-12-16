@@ -512,6 +512,7 @@ fn unknown(why: Option<EvidenceUnknownReason>) -> String {
         EvidenceUnknownReason::AttestationUnauthorized => "attested by one who does not act for the board",
         EvidenceUnknownReason::CandidateNotPinned => "no candidate recorded",
         EvidenceUnknownReason::CandidateUnverified => "the candidate is not verified",
+        EvidenceUnknownReason::VerificationUnauthorized => "verified by one who does not act for the board",
         EvidenceUnknownReason::CandidateInvalidated => "the candidate was voided",
         EvidenceUnknownReason::NotNamedInVerification => "the candidate's verification does not name it",
     });

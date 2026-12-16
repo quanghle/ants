@@ -467,10 +467,23 @@ impl Milestone {
                     });
                 }
             }
-            MilestoneChange::RemovalPrObserved { removal_seq, task, pr_url, head, arm, .. } => {
-                if let Some(watched) = self.watched_mut(task, *removal_seq, pr_url) {
+            MilestoneChange::RemovalPrObserved { removal_seq, task, pr_url, head, arm, at } => {
+                let Some(exposure) = self.exposure_mut(task, *removal_seq) else { return };
+                let request_exclusion = exposure.request_exclusion;
+                if let Some(watched) = exposure.watched_prs.get_mut(pr_url) {
                     if head.is_some() {
                         watched.last_head.clone_from(head);
+                        // Seen open again: a pull request closed without landing was reopened, and is watched again,
+                        // its disarm to do if the removal asked for exclusion and it had none, closed at the removal.
+                        if matches!(watched.watch_state, WatchedPrState::ClosedWithoutLanding { .. }) {
+                            watched.watch_state = WatchedPrState::Active;
+                            if request_exclusion && watched.disarm.is_none() {
+                                watched.disarm = Some(DisarmStatus::Pending {
+                                    since: *at,
+                                    trigger: DisarmTrigger::RemovalRequestedExclusion,
+                                });
+                            }
+                        }
                     }
                     watched.last_arm = arm.clone();
                     if matches!(watched.disarm, Some(DisarmStatus::Resolved { .. }))
@@ -482,10 +495,17 @@ impl Milestone {
             }
             MilestoneChange::RemovalDisarmResolved { removal_seq, task, pr_url, resolution } => {
                 if let Some(watched) = self.watched_mut(task, *removal_seq, pr_url) {
-                    watched.arm_since_resolution = match resolution {
-                        DisarmResolution::ObservedDisarmed(_) => Some(KnownArmBaseline::Unarmed),
-                        DisarmResolution::AcceptedRisk(risk) => known_arm(&risk.arm_at_decision),
+                    // The head it was resolved at is the baseline: the next observation at it reopens nothing.
+                    let (head, baseline) = match resolution {
+                        DisarmResolution::ObservedDisarmed(seen) => (Some(&seen.head), Some(KnownArmBaseline::Unarmed)),
+                        DisarmResolution::AcceptedRisk(risk) => {
+                            (risk.head_at_decision.as_ref(), known_arm(&risk.arm_at_decision))
+                        }
                     };
+                    if let Some(head) = head {
+                        watched.last_head = Some(head.clone());
+                    }
+                    watched.arm_since_resolution = baseline;
                     watched.disarm = Some(DisarmStatus::Resolved { resolution: resolution.clone() });
                 }
             }
@@ -501,6 +521,10 @@ impl Milestone {
             MilestoneChange::RemovalPrClosed { removal_seq, task, pr_url, at } => {
                 if let Some(watched) = self.watched_mut(task, *removal_seq, pr_url) {
                     watched.watch_state = WatchedPrState::ClosedWithoutLanding { at: *at };
+                    // A closed pull request cannot merge: armed again once reopened is a re-arm.
+                    if matches!(watched.disarm, Some(DisarmStatus::Resolved { .. })) {
+                        watched.arm_since_resolution = Some(KnownArmBaseline::Unarmed);
+                    }
                 }
             }
             MilestoneChange::RemovalLandingCommitLearned { removal_seq, task, pr_url, merge_sha, .. } => {

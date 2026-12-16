@@ -130,6 +130,8 @@ pub enum EvidenceUnknownReason {
     AttestationUnauthorized,
     CandidateNotPinned,
     CandidateUnverified,
+    /// The candidate's verification was recorded by one who does not act for the board.
+    VerificationUnauthorized,
     CandidateInvalidated,
     NotNamedInVerification,
 }
