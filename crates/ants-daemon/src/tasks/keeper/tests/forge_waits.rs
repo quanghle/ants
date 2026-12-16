@@ -856,6 +856,52 @@ async fn a_blocker_the_forge_passes_through_wakes_nothing_coming_or_going_and_th
 }
 
 #[tokio::test]
+async fn required_checks_queued_and_running_on_an_open_pull_request_keep_its_wait_armed() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    let js = colony.js.clone();
+    announce(&js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
+    let (task, fence) = colony.task("Wait for CI").await;
+    let url = pull_url(11);
+    let short = ("review", false, "0 of 1 approvals");
+    let check = |text| ("check", false, text);
+    let (lint_queued, lint_running) =
+        (check("required trial check lint is queued"), check("required trial check lint is running"));
+    let (test_queued, test_running) =
+        (check("required trial check test is queued"), check("required trial check test is running"));
+    let windows = check("required trial check windows is queued");
+    put(&js, "pull.quang.ants.11", &pull_at(11, "abc1234", &[short], json!([]))).await;
+    colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
+    colony.stays_waiting(&task).await;
+
+    // As just opened (ants-e4v): the forge adds the required checks queued, then runs them, one passing.
+    let states = [
+        vec![short, lint_queued],
+        vec![short, lint_queued, test_queued, windows],
+        vec![short, lint_running, test_queued, windows],
+        vec![short, test_running, windows],
+    ];
+    for blockers in states {
+        put(&js, "pull.quang.ants.11", &pull_at(11, "abc1234", &blockers, json!([]))).await;
+        colony.stays_waiting(&task).await;
+    }
+
+    // A check failing is the ant's to act on.
+    let failed = ("check", true, "required trial check test failed");
+    put(&js, "pull.quang.ants.11", &pull_at(11, "abc1234", &[short, failed, windows], json!([]))).await;
+    assert!(colony.fired(&task).await.1.contains("required trial check test failed"));
+
+    // After a push, a new wait's first look at the checks queued again is no news, their running neither; ready is.
+    put(&js, "pull.quang.ants.11", &pull_at(11, "def5678", &[short, test_queued], json!([]))).await;
+    colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
+    colony.stays_waiting(&task).await;
+    put(&js, "pull.quang.ants.11", &pull_at(11, "def5678", &[short, test_running], json!([]))).await;
+    colony.stays_waiting(&task).await;
+    put(&js, "pull.quang.ants.11", &pull_at(11, "def5678", &[], json!([]))).await;
+    assert_eq!(colony.fired(&task).await.1, "quang/ants#11 is ready to merge");
+}
+
+#[tokio::test]
 async fn two_accounts_pull_requests_of_one_repository_name_are_judged_apart() {
     let Some(server) = NatsServer::start() else { return };
     let colony = Colony::start(&server).await;

@@ -7,7 +7,8 @@
 //!
 //! - A **pull request** wakes the wait when it was closed or landed, and when what blocks it changed (a hash of its
 //!   state and rendering differing from the last one acted on in memory, so the forge putting its keys again at a start
-//!   changes nothing); the first judgment of a wait, or after a restart, wakes it only for news the ant was not told.
+//!   changes nothing, nor required checks the ant does not act on being added, queued or run); the first judgment of
+//!   a wait, or after a restart, wakes it only for news the ant was not told.
 //!   Landed, a pull request linked as the task's result closes the task as done with no turn, as the daemon's checker
 //!   does a GitHub one, unless its acceptance asks for work after the merge or its attempt lacks a trail.
 //!   While the forge shows the transient blocker `checking mergeability` the pull request is not judged, so it coming and
@@ -25,8 +26,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use ants_proto::forge::{
-    BLOCKER_CONFLICT, BLOCKER_REVIEW, ForgeBlocker, ForgePull, ForgePullState, ForgePullUrl, ForgeReview,
-    ForgeReviewVerdict, ForgeRun, ForgeRunState, ForgeRunUrl,
+    BLOCKER_CHECK, BLOCKER_CONFLICT, BLOCKER_REVIEW, ForgeBlocker, ForgePull, ForgePullState, ForgePullUrl,
+    ForgeReview, ForgeReviewVerdict, ForgeRun, ForgeRunState, ForgeRunUrl,
 };
 use ants_proto::{
     Assignee, FORGE_STATE_BUCKET, JsDomain, Link, MergedPull, Resolution, ReviewVerdict, Task, TaskChange, TaskId,
@@ -590,13 +591,15 @@ struct Rendered {
     hash: Vec<u8>,
 }
 
-/// Position and distance can change on every push to the base while the same checks are queued.
+/// Position and distance can change on every push to the base while the same checks are queued, and a required check
+/// the ant does not act on is queued or running: it appearing, starting or ending in success wakes nothing (ants-e4v),
+/// failing does, as a blocker the ant acts on, and the pull request becoming ready does.
 fn progress(blocker: &ForgeBlocker) -> bool {
     if blocker.act {
         return false;
     }
     let text = blocker.text.trim().to_ascii_lowercase();
-    matches!(blocker.kind.as_str(), "queue" | "trail" | "behind")
+    matches!(blocker.kind.as_str(), "queue" | "trail" | "behind" | BLOCKER_CHECK)
         || text.starts_with("queue position")
         || text.starts_with("trail position")
         || text.split_once(' ').is_some_and(|(count, rest)| {

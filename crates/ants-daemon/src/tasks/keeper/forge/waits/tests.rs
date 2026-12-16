@@ -183,6 +183,9 @@ fn queued_checks_ignore_progress_but_wake_on_a_new_blocker_or_readiness() {
     let queued = hash(&[specs, test]);
     assert_eq!(queued, hash(&[test, ("queue position 3", false), specs, ("1 commit behind main", false)]));
     assert_eq!(queued, hash(&[specs, ("trail position 2", false), ("7 commits behind main", false), test]));
+    // Required checks the ant does not act on, added queued, running, or passed and gone (ants-e4v).
+    assert_eq!(queued, hash(&[("specs running", false), test, ("windows queued", false)]));
+    assert_eq!(queued, hash(&[test]));
     for reason in ["test failed", "changes requested", "conflicts with main"] {
         assert_ne!(queued, hash(&[specs, test, (reason, true)]));
     }

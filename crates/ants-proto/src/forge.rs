@@ -383,6 +383,9 @@ impl ForgePullState {
 pub const BLOCKER_REVIEW: &str = "review";
 /// The `kind` of a blocker that the pull request conflicts with its base.
 pub const BLOCKER_CONFLICT: &str = "conflict";
+/// The `kind` of a blocker of a required check: one the ant acts on has failed or was cancelled, one it does not is
+/// queued or running.
+pub const BLOCKER_CHECK: &str = "check";
 
 /// The `text` of the blocker a forge shows while it works out whether a pull request merges: a state that ends by
 /// itself, whatever the pull request holds, so no one's change.
