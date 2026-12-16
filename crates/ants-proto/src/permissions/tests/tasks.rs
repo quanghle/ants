@@ -118,6 +118,8 @@ fn milestone_reads_are_answered_apart_for_ants_humans_and_web_devices() {
         assert!(!web.publishes(s), "a web device reads on its own subject, not on {s}");
     }
     assert!(!web.hears("_PERSON.alice.taskread"), "a web device hears none of its human's CLI replies");
+    // It hears its human's whole inbox, the ant route's reply form included: the keeper never answers a human there.
+    assert!(web.hears("_INBOX.alice.taskread"));
     for s in ["ants.taskread.dev-a", "ants.taskread.alice.person", "ants.taskread.alice.web"] {
         assert!(keeper.hears(s) && !keeper.publishes(s), "the keeper hears {s} and asks nothing");
     }

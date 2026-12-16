@@ -49,6 +49,7 @@ mod relayed;
 mod roles;
 mod server_conf;
 mod services;
+mod taskread;
 mod tasks;
 mod threads;
 mod uplink;

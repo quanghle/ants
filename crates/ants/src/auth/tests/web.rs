@@ -315,13 +315,21 @@ async fn a_web_device_hears_the_tasks_and_the_trail_runs_change_and_follows_them
         "$JS.API.STREAM.UPDATE.KV_ants_tasks",
         "$KV.ants_boards.sq",
         "$KV.ants_trail_runs.alice.r1",
+        "$KV.ants_tasks.sq.1rm",
+        "$KV.ants_task_queue.alice.sq.1rm",
+        "ants.taskadm.alice.person",
         "ants.kv.ants_boards.sq",
+        // The forge's state, which only the keeper reads and writes.
+        "$JS.API.DIRECT.GET.KV_ants_forge_state",
+        "$JS.API.DIRECT.GET.KV_ants_forge_state.$KV.ants_forge_state.pull.1",
+        "$JS.API.STREAM.INFO.KV_ants_forge_state",
+        "$KV.ants_forge_state.pull.1",
     ] {
         client.publish(denied, "{}".into()).await.unwrap();
         let v = next_violation(&client, &mut errors).await;
         assert!(v.contains(&format!("Publish to \"{denied}\"")), "{denied}: {v}");
     }
-    for denied in ["$KV.ants_tasks.>", "$KV.>", "ants.kv.>", "ants.kv.ants_trails.>"] {
+    for denied in ["$KV.ants_tasks.>", "$KV.ants_forge_state.>", "$KV.>", "ants.kv.>", "ants.kv.ants_trails.>"] {
         let _sub = client.subscribe(denied).await.unwrap();
         let v = next_violation(&client, &mut errors).await;
         assert!(v.contains(&format!("Subscription to \"{denied}\"")), "{denied}: {v}");
