@@ -366,7 +366,7 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: TaskCommand) -> Result<Vec<St
         TaskCommand::Undefer { id } => TaskOp::Change { task: id, change: TaskChange::Undeferred },
         TaskCommand::Close { id, reason, failed, verdict } => {
             let resolution = if failed { Resolution::Failed } else { Resolution::Done };
-            TaskOp::Change { task: id, change: TaskChange::Closed { resolution, reason, verdict } }
+            TaskOp::Change { task: id, change: TaskChange::closed(resolution, reason, verdict) }
         }
         TaskCommand::Reopen { id, reason } => TaskOp::Change { task: id, change: TaskChange::Reopened { reason } },
         TaskCommand::Accept { id } => TaskOp::Change { task: id, change: TaskChange::Accepted },

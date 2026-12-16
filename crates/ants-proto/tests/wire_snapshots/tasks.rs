@@ -108,6 +108,8 @@ fn a_task_as_folded_from_its_log() {
         created_by: user("lead"),
         created_at: at(1),
         updated_at: at(9),
+        graph_seq: 0,
+        pending_removal_watches: Vec::new(),
     };
     snap("task", &task);
     let assignees = [
@@ -185,6 +187,7 @@ fn task_events_and_every_change() {
             machine: machine(),
             trails: AttemptTrails::Exempt { by: TrailExemption::Ant },
             channel: Some(channel()),
+            focus_seq: None,
         },
         TaskChange::AttemptTrailRun { run: run() },
         TaskChange::AttemptNoTrail { reason: "read the diff".to_owned() },
@@ -195,14 +198,10 @@ fn task_events_and_every_change() {
         TaskChange::WaitFired { outcome: WaitOutcome::Answered, output: None, answered_by: Some(user("quang")) },
         TaskChange::InputSupplied { revision: 32, input: "assets/icon.svg".to_owned() },
         TaskChange::Released { reason: "not my area".to_owned(), to: Some(Assignee::Ant { ant: user("lead") }) },
-        TaskChange::Stalled { reason: "the build hangs".to_owned() },
-        TaskChange::Closed { resolution: Resolution::Done, reason: "merged as #7".to_owned(), verdict: None },
-        TaskChange::Closed { resolution: Resolution::Failed, reason: "cannot be done".to_owned(), verdict: None },
-        TaskChange::Closed {
-            resolution: Resolution::Done,
-            reason: "rename the module".to_owned(),
-            verdict: Some(ReviewVerdict::Changes),
-        },
+        TaskChange::Stalled { reason: "the build hangs".to_owned(), focus_seq: None },
+        TaskChange::closed(Resolution::Done, "merged as #7", None),
+        TaskChange::closed(Resolution::Failed, "cannot be done", None),
+        TaskChange::closed(Resolution::Done, "rename the module", Some(ReviewVerdict::Changes)),
         TaskChange::Reopened { reason: Some("it regressed".to_owned()) },
         TaskChange::Linked { link: Link::Branch { name: "nav/tab-bar".to_owned() } },
         TaskChange::Unlinked { link: Link::Branch { name: "nav/old".to_owned() } },
@@ -343,6 +342,8 @@ fn what_is_due() {
         since: at(6),
         fence: None,
         wait: None,
+        dispatch_rank: 0,
+        focus_seq: 0,
     };
     let held = |reason: DueReason, wait: Option<WaitSpec>| TaskDue {
         fence: Some(12),

@@ -49,6 +49,8 @@ pub(super) fn candidate(task: &Task, board: &OfBoard, now: DateTime<Utc>) -> Opt
         since: now,
         fence: None,
         wait: None,
+        dispatch_rank: 0,
+        focus_seq: 0,
     };
     if let Some(attempt) = task.live_attempt() {
         let wait = task.wait.as_ref().filter(|w| w.fence == attempt.fence);

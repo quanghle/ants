@@ -251,6 +251,7 @@ async fn a_closed_trail_gate_allows_inline_attachments_but_not_saving_them() {
         machine: "m1".parse().unwrap(),
         trails: Default::default(),
         channel: None,
+        focus_seq: None,
     };
     let start = TaskRequest::new(&Requester::Ant(ant), TaskOp::Change { task: task.clone(), change });
     let (_, fence) = applied(keeping.ask(&start).await.unwrap());

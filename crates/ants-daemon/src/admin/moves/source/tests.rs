@@ -268,6 +268,8 @@ async fn an_ant_with_a_parked_attempt_is_refused() {
             since: chrono::Utc::now(),
             fence: Some(7),
             wait: None,
+            dispatch_rank: 0,
+            focus_seq: 0,
         };
         let queue = crate::tasks::Stores::open(&colony.js, None).await.unwrap().queue;
         queue.put(due.key(), serde_json::to_vec(&due).unwrap()).await.unwrap();

@@ -96,10 +96,12 @@ pub(super) fn team_rights(human: &UserId) -> [String; 4] {
 
 /// What a human's credentials need of the tasks: creating [`TASKS_BUCKET`], [`BOARDS_BUCKET`] and
 /// [`TASK_QUEUE_BUCKET`] and looking them up; putting the boards, by compare-and-set on each key; and asking the keeper
-/// in `ants signer` for a change of the tasks as a human ([`subject::taskadm_human`]). Every user reads the three by
+/// in `ants signer` for a change of the tasks as a human ([`subject::taskadm_human`]), and for a read of the milestones
+/// ([`subject::taskread_human`]), answered under `_PERSON` ([`subject::taskread_human_reply`]), which a human's web
+/// devices do not hear. Every user reads the three by
 /// direct gets naming no subject, batched to list a board; no consumer, as a human's JWT has little room left. Only
 /// the keeper writes the task log and the queue.
-pub(super) fn task_rights(human: &UserId) -> [String; 8] {
+pub(super) fn task_rights(human: &UserId) -> [String; 9] {
     let (tasks, boards, queue) = (kv_stream(TASKS_BUCKET), kv_stream(BOARDS_BUCKET), kv_stream(TASK_QUEUE_BUCKET));
     [
         format!("$JS.API.STREAM.CREATE.{tasks}"),
@@ -110,6 +112,7 @@ pub(super) fn task_rights(human: &UserId) -> [String; 8] {
         format!("$JS.API.STREAM.INFO.{queue}"),
         subject::kv(BOARDS_BUCKET, "*"),
         subject::taskadm_human(human),
+        subject::taskread_human(human),
     ]
 }
 

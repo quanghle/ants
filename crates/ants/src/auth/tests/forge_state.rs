@@ -75,6 +75,7 @@ async fn the_signer_judges_waits_on_the_state_the_forge_puts_and_leaves_out_the_
         machine: "m1".parse().unwrap(),
         trails: Default::default(),
         channel: None,
+        focus_seq: None,
     };
     let (_, fence) = applied(&a_client, &change(start, None)).await;
     applied(&a_client, &change(TaskChange::AttemptTrailRun { run: "run-1".parse().unwrap() }, Some(fence))).await;

@@ -183,12 +183,7 @@ fn a_board_s_tasks_are_the_last_records_of_its_keys_by_id() {
     let a = record(None, "sq-a", 1, TaskChange::Created { draft: TaskDraft::new("A", 2) });
     let child = record(None, "sq-a.10", 2, TaskChange::Created { draft: TaskDraft::new("A10", 2) });
     let second = record(None, "sq-a.2", 3, TaskChange::Created { draft: TaskDraft::new("A2", 2) });
-    let done = record(
-        Some(&a.task),
-        "sq-a",
-        4,
-        TaskChange::Closed { resolution: ants_proto::Resolution::Done, reason: "done".to_owned(), verdict: None },
-    );
+    let done = record(Some(&a.task), "sq-a", 4, TaskChange::closed(ants_proto::Resolution::Done, "done", None));
     let messages =
         vec![stored(1, &a), stored(2, &child), stored(3, &second), stored(4, &done), message(5, "sq.z", None)];
     let read = board_tasks_of(messages);
@@ -227,6 +222,8 @@ fn boards_and_what_is_due_leave_out_entries_not_of_their_own_key() {
         since: at(2),
         fence: None,
         wait: None,
+        dispatch_rank: 0,
+        focus_seq: 0,
     };
     let entry = |d: &TaskDue| message(1, &d.key(), Some(serde_json::to_vec(d).unwrap()));
     let (ready, fired, gone) =

@@ -160,6 +160,7 @@ async fn the_signer_keeps_the_task_log_ants_and_humans_ask_it_to_change() {
         machine: "m1".parse().unwrap(),
         trails: Default::default(),
         channel: None,
+        focus_seq: None,
     };
     let (_, fence) = applied(&a_client, &change(start, None)).await;
     assert_eq!(reason(&a_stores, &dev_a, &task).await, Some(DueReason::Running));
@@ -178,7 +179,7 @@ async fn the_signer_keeps_the_task_log_ants_and_humans_ask_it_to_change() {
     assert_eq!(reason(&h_stores, &dev_a, &task).await, Some(DueReason::WaitFired));
     let run = TaskChange::AttemptTrailRun { run: "run-1".parse().unwrap() };
     applied(&a_client, &change(run, Some(fence))).await;
-    let close = TaskChange::Closed { resolution: Resolution::Done, reason: "merged".to_owned(), verdict: None };
+    let close = TaskChange::closed(Resolution::Done, "merged", None);
     applied(&a_client, &change(close, Some(fence))).await;
     assert_eq!(reason(&a_stores, &dev_a, &task).await, None, "a closed task is under none");
     for stores in [&a_stores, &h_stores] {
@@ -277,14 +278,8 @@ async fn forge_facts_wake_the_task_thread_once_after_the_keeper_restarts() {
     let serving = signer_keeper(&server).await;
     let mut draft = TaskDraft::new("Fix checks", 2);
     draft.assignee = Some(Assignee::Ant { ant: ant.clone() });
-    let (task, _) = applied(
-        &h_client,
-        &TaskRequest::new(
-            &Requester::Human(human),
-            TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft },
-        ),
-    )
-    .await;
+    let create = TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft };
+    let (task, _) = applied(&h_client, &TaskRequest::new(&Requester::Human(human), create)).await;
     let thread = ants_proto::ThreadId::generate();
     let start = TaskChange::AttemptStarted {
         ant: ant.clone(),
@@ -292,6 +287,7 @@ async fn forge_facts_wake_the_task_thread_once_after_the_keeper_restarts() {
         machine: "m1".parse().unwrap(),
         trails: Default::default(),
         channel: None,
+        focus_seq: None,
     };
     applied(
         &a_client,
@@ -397,6 +393,7 @@ async fn task_in_attempt(
         machine: "m1".parse().unwrap(),
         trails: Default::default(),
         channel: None,
+        focus_seq: None,
     };
     let request = TaskRequest::new(&Requester::Ant(ant.clone()), TaskOp::Change { task: task.clone(), change: start });
     applied(a_client, &request).await;
@@ -698,7 +695,7 @@ async fn the_dispatcher_of_an_ant_starts_its_tasks_under_its_own_credentials() {
         // dev-a closes it; a pool task of its team, of an area among its capabilities, is pulled the same way.
         let close = async |task: TaskId, thread: ants_proto::ThreadId| {
             let fence = stores.due(&dev_a).await.unwrap().into_iter().find(|d| d.task == task).unwrap().fence;
-            let close = TaskChange::Closed { resolution: Resolution::Done, reason: "merged".to_owned(), verdict: None };
+            let close = TaskChange::closed(Resolution::Done, "merged", None);
             let by_ant = Requester::Ant(dev_a.clone());
             let link = TaskChange::AttemptTrailRun { run: "run-1".parse().unwrap() };
             let link = TaskOp::Change { task: task.clone(), change: link };
@@ -905,8 +902,9 @@ async fn the_daemon_of_an_ant_keeps_and_ends_its_attempts_under_its_own_credenti
         ..TaskRequest::new(&by_ant, TaskOp::Change { task: task.clone(), change })
     };
     let start = |task: &TaskId, thread: &ants_proto::ThreadId| {
-        let (machine, thread, trails) = ("m1".parse().unwrap(), thread.clone(), Default::default());
-        change(task, TaskChange::AttemptStarted { ant: dev_a.clone(), thread, machine, trails, channel: None }, None)
+        let (ant, machine, thread, trails) = (dev_a.clone(), "m1".parse().unwrap(), thread.clone(), Default::default());
+        let started = TaskChange::AttemptStarted { ant, thread, machine, trails, channel: None, focus_seq: None };
+        change(task, started, None)
     };
 
     // An attempt dev-a's daemon on m1 started, with its branch, before the daemon was killed.
@@ -1063,6 +1061,7 @@ async fn waits_fire(
             machine: "m1".parse().unwrap(),
             trails: Default::default(),
             channel: None,
+            focus_seq: None,
         };
         applied(a_client, &TaskRequest::new(&by_ant, TaskOp::Change { task: task.clone(), change: start })).await.1
     };
@@ -1090,7 +1089,7 @@ async fn waits_fire(
     park(&using, fence, WaitSpec { kind: WaitKind::Task, on: Some(schema.to_string()), deadline }).await;
     until_task(&a_js, stores, &using, "parked", |t| t.state == TaskState::Waiting).await;
     task_watch.ready().await;
-    let closed = TaskChange::Closed { resolution: Resolution::Done, reason: "merged".to_owned(), verdict: None };
+    let closed = TaskChange::closed(Resolution::Done, "merged", None);
     applied(h_client, &TaskRequest::new(&by_human, TaskOp::Change { task: schema.clone(), change: closed })).await;
     task_watch.received().await;
     until_task(&a_js, stores, &using, "fired", |t| fired(t).is_some()).await;

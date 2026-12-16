@@ -602,6 +602,59 @@ pub const ALL_WEBHOOK_TASKADM_REQUESTS: &str = "ants.taskadm.*.*.webhook";
 /// Every answer to a task request.
 pub const ALL_TASKADM_REPLIES: &str = "_INBOX.*.taskadm";
 
+/// Last token of the subject a human's web device asks the keeper a read of the tasks on ([`taskread_web`]).
+pub const WEB: &str = "web";
+
+/// Where `ant`, or a human's assistant, asks the keeper to compute a read of the tasks
+/// ([`TaskReadRequest`](super::TaskReadRequest); core NATS, not stored): milestones, removal previews and why a task
+/// waits. Only the keeper answers.
+pub fn taskread(ant: &UserId) -> String {
+    format!("ants.taskread.{ant}")
+}
+
+/// Where `human` asks the keeper a read from its CLI or `ants chat`: one token longer than an ant's.
+pub fn taskread_human(human: &UserId) -> String {
+    format!("ants.taskread.{human}.{HUMAN}")
+}
+
+/// Where a web device of `human` asks the keeper a read: apart from [`taskread_human`], so a web device's credentials
+/// name neither the subject nor the replies of the human's CLI.
+pub fn taskread_web(human: &UserId) -> String {
+    format!("ants.taskread.{human}.{WEB}")
+}
+
+/// Where the answer to a read of `ant` goes: under its reply inboxes.
+pub fn taskread_reply(ant: &UserId) -> String {
+    format!("{}.taskread", super::inbox_prefix(ant))
+}
+
+/// Where the answer to a read of `human` from its CLI or `ants chat` goes: under `_PERSON.<human>`, which a human's
+/// credentials alone hear, never its web devices', its assistants' or an ant's.
+pub fn taskread_human_reply(human: &UserId) -> String {
+    format!("{PERSON_REPLIES}.{human}.taskread")
+}
+
+/// Where the answer to a read of a web device of `human` goes: under the human's reply inboxes, which its web devices
+/// hear, one token longer than an ant's answer.
+pub fn taskread_web_reply(human: &UserId) -> String {
+    format!("{}.taskread.{WEB}", super::inbox_prefix(human))
+}
+
+/// The first token of the replies only a human's own CLI credentials hear ([`taskread_human_reply`]).
+pub const PERSON_REPLIES: &str = "_PERSON";
+/// Every read of an ant ([`taskread`]).
+pub const ALL_TASKREAD_REQUESTS: &str = "ants.taskread.*";
+/// Every read of a human from its CLI ([`taskread_human`]).
+pub const ALL_HUMAN_TASKREAD_REQUESTS: &str = "ants.taskread.*.person";
+/// Every read of a human's web device ([`taskread_web`]).
+pub const ALL_WEB_TASKREAD_REQUESTS: &str = "ants.taskread.*.web";
+/// Every answer to an ant's read ([`taskread_reply`]).
+pub const ALL_TASKREAD_REPLIES: &str = "_INBOX.*.taskread";
+/// Every answer to a human's read from its CLI ([`taskread_human_reply`]).
+pub const ALL_HUMAN_TASKREAD_REPLIES: &str = "_PERSON.*.taskread";
+/// Every answer to a web device's read ([`taskread_web_reply`]).
+pub const ALL_WEB_TASKREAD_REPLIES: &str = "_INBOX.*.taskread.web";
+
 /// The record subject of task `task` in [`TASKS_BUCKET`](super::TASKS_BUCKET).
 pub fn task_record(task: &super::TaskId) -> String {
     kv(super::TASKS_BUCKET, task.key())

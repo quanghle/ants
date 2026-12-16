@@ -1,0 +1,290 @@
+[
+  {
+    "id": "01a275e0-0000-7000-8000-000000000001",
+    "by": "ganondorf",
+    "op": {
+      "kind": "milestone",
+      "op": "create",
+      "name": "Sign-up on the host",
+      "board": "ants",
+      "release_version": "0.9.0"
+    },
+    "requested_at": "2026-12-14T09:00:00Z",
+    "expires_at": "2026-12-14T09:00:30Z"
+  },
+  {
+    "id": "01a275e0-0000-7000-8000-000000000002",
+    "by": "ganondorf",
+    "op": {
+      "kind": "milestone",
+      "op": "invite",
+      "milestone": "ms-k4p",
+      "board": "hub"
+    },
+    "requested_at": "2026-12-14T09:01:00Z",
+    "expires_at": "2026-12-14T09:01:30Z"
+  },
+  {
+    "id": "01a275e0-0000-7000-8000-000000000003",
+    "by": "ganondorf",
+    "op": {
+      "kind": "milestone",
+      "op": "invite",
+      "milestone": "ms-k4p",
+      "board": "web"
+    },
+    "requested_at": "2026-12-14T09:02:00Z",
+    "expires_at": "2026-12-14T09:02:30Z"
+  },
+  {
+    "id": "01a275e0-0000-7000-8000-000000000004",
+    "by": "daruk",
+    "op": {
+      "kind": "milestone",
+      "op": "respond",
+      "milestone": "ms-k4p",
+      "board": "hub",
+      "response": "accept",
+      "release_version": "1.4.0",
+      "local_owner": "daruk"
+    },
+    "requested_at": "2026-12-14T09:10:00Z",
+    "expires_at": "2026-12-14T09:10:30Z"
+  },
+  {
+    "id": "01a275e0-0000-7000-8000-000000000005",
+    "by": "mipha",
+    "op": {
+      "kind": "milestone",
+      "op": "respond",
+      "milestone": "ms-k4p",
+      "board": "web",
+      "response": "accept",
+      "local_owner": "mipha"
+    },
+    "requested_at": "2026-12-14T09:12:00Z",
+    "expires_at": "2026-12-14T09:12:30Z"
+  },
+  {
+    "id": "01a275e0-0000-7000-8000-000000000006",
+    "by": "ganondorf",
+    "op": {
+      "kind": "milestone",
+      "op": "set_board_target",
+      "milestone": "ms-k4p",
+      "board": "ants",
+      "repo": "https://anthub.quangle.net/quang/ants",
+      "branch": "main"
+    },
+    "requested_at": "2026-12-14T09:20:00Z",
+    "expires_at": "2026-12-14T09:20:30Z"
+  },
+  {
+    "id": "01a275e0-0000-7000-8000-000000000007",
+    "by": "daruk",
+    "op": {
+      "kind": "milestone",
+      "op": "set_board_target",
+      "milestone": "ms-k4p",
+      "board": "hub",
+      "repo": "https://anthub.quangle.net/quang/anthub",
+      "branch": "main"
+    },
+    "requested_at": "2026-12-14T09:21:00Z",
+    "expires_at": "2026-12-14T09:21:30Z"
+  },
+  {
+    "id": "01a275e0-0000-7000-8000-000000000008",
+    "by": "mipha",
+    "op": {
+      "kind": "milestone",
+      "op": "set_board_target",
+      "milestone": "ms-k4p",
+      "board": "web",
+      "repo": "https://anthub.quangle.net/quang/ants-web",
+      "branch": "main",
+      "tip": {
+        "sha": "74e7ebab74e7ebab74e7ebab74e7ebab74e7ebab",
+        "as_of": "2026-12-14T09:21:30Z"
+      }
+    },
+    "requested_at": "2026-12-14T09:22:00Z",
+    "expires_at": "2026-12-14T09:22:30Z"
+  },
+  {
+    "id": "01a275e0-0000-7000-8000-000000000009",
+    "by": "ganondorf",
+    "op": {
+      "kind": "milestone",
+      "op": "scope_add",
+      "milestone": "ms-k4p",
+      "tasks": [
+        "ants-a1",
+        "ants-a3"
+      ],
+      "blocker": true
+    },
+    "requested_at": "2026-12-14T09:30:00Z",
+    "expires_at": "2026-12-14T09:30:30Z"
+  },
+  {
+    "id": "01a275e0-0000-7000-8000-000000000010",
+    "by": "mipha",
+    "op": {
+      "kind": "milestone",
+      "op": "scope_add",
+      "milestone": "ms-k4p",
+      "tasks": [
+        "web-w4",
+        "web-w5"
+      ]
+    },
+    "requested_at": "2026-12-14T09:31:00Z",
+    "expires_at": "2026-12-14T09:31:30Z"
+  },
+  {
+    "id": "01a275e0-0000-7000-8000-000000000011",
+    "by": "ganondorf",
+    "op": {
+      "kind": "milestone",
+      "op": "activate",
+      "milestone": "ms-k4p"
+    },
+    "requested_at": "2026-12-14T10:00:00Z",
+    "expires_at": "2026-12-14T10:00:30Z"
+  },
+  {
+    "id": "01a275e0-0000-7000-8000-000000000012",
+    "by": "mipha",
+    "op": {
+      "kind": "board_focus",
+      "op": "set_focus",
+      "board": "web",
+      "milestone": "ms-k4p",
+      "reason": "messages first shipped"
+    },
+    "requested_at": "2026-12-14T11:00:00Z",
+    "expires_at": "2026-12-14T11:00:30Z"
+  },
+  {
+    "id": "01a275e0-0000-7000-8000-000000000013",
+    "by": "mipha",
+    "op": {
+      "kind": "board_focus",
+      "op": "set_policy",
+      "board": "web",
+      "spillover": true,
+      "backlog": false
+    },
+    "requested_at": "2026-12-14T11:01:00Z",
+    "expires_at": "2026-12-14T11:01:30Z"
+  },
+  {
+    "id": "01a275e0-0000-7000-8000-000000000014",
+    "by": "quang",
+    "human": true,
+    "op": {
+      "kind": "milestone",
+      "op": "freeze",
+      "milestone": "ms-k4p",
+      "reason": "sign-up scope settled"
+    },
+    "requested_at": "2026-12-14T16:00:00Z",
+    "expires_at": "2026-12-14T16:00:30Z"
+  },
+  {
+    "id": "01a275e0-0000-7000-8000-000000000015",
+    "by": "ganondorf",
+    "op": {
+      "kind": "milestone",
+      "op": "record_candidate",
+      "milestone": "ms-k4p",
+      "board": "ants",
+      "version": "0.9.0-rc.1",
+      "commit": "8318695e49b19c6230e6db515f89415061cab135"
+    },
+    "requested_at": "2026-12-15T12:00:00Z",
+    "expires_at": "2026-12-15T12:00:30Z"
+  },
+  {
+    "id": "01a275e0-0000-7000-8000-000000000016",
+    "by": "ganondorf",
+    "op": {
+      "kind": "milestone",
+      "op": "remove_tasks",
+      "milestone": "ms-k4p",
+      "tasks": [
+        "ants-a4"
+      ],
+      "removal": {
+        "reason": "deferred to 0.10: sign-up throttling not ready",
+        "preview_digest": "sha256:9f4c2a1b8e7d6c5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3ee12a",
+        "request_exclusion": true,
+        "approvals": {
+          "ants": {
+            "by": "quang",
+            "at": "2026-12-15T17:58:00Z"
+          }
+        },
+        "candidate_decisions": {
+          "ants": {
+            "version": "0.9.0-rc.1",
+            "commit": "8318695e49b19c6230e6db515f89415061cab135",
+            "by": "quang",
+            "at": "2026-12-15T17:58:00Z",
+            "reason": "void rc.1; rebuild without throttling"
+          }
+        },
+        "action": "scope_only"
+      }
+    },
+    "requested_at": "2026-12-15T18:00:00Z",
+    "expires_at": "2026-12-15T18:00:30Z"
+  },
+  {
+    "id": "01a275e0-0000-7000-8000-000000000017",
+    "by": "ganondorf",
+    "op": {
+      "kind": "milestone",
+      "op": "resolve_disarm",
+      "milestone": "ms-k4p",
+      "task": "ants-a4",
+      "pr_url": "https://anthub.quangle.net/quang/ants#204",
+      "resolution": {
+        "kind": "observed_disarmed",
+        "head": "cccc3333cccc3333cccc3333cccc3333cccc3333",
+        "observed_at": "2026-12-15T18:10:00Z",
+        "reason": "verified merge queue cancelled"
+      }
+    },
+    "requested_at": "2026-12-15T18:10:05Z",
+    "expires_at": "2026-12-15T18:10:05Z"
+  },
+  {
+    "id": "01a275e0-0000-7000-8000-000000000018",
+    "by": "mipha",
+    "op": {
+      "kind": "milestone",
+      "op": "carry_over",
+      "milestone": "ms-k4p",
+      "tasks": [
+        "web-w5"
+      ],
+      "to": "ms-k4q",
+      "reason": "sign-up, part two"
+    },
+    "requested_at": "2026-12-15T18:40:00Z",
+    "expires_at": "2026-12-15T18:40:30Z"
+  },
+  {
+    "id": "01a275e0-0000-7000-8000-000000000019",
+    "by": "ganondorf",
+    "op": {
+      "kind": "milestone",
+      "op": "complete",
+      "milestone": "ms-k4p"
+    },
+    "requested_at": "2026-12-15T19:00:00Z",
+    "expires_at": "2026-12-15T19:00:30Z"
+  }
+]

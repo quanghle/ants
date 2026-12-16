@@ -71,6 +71,8 @@ fn due(id: &str, ant: &str, hours: i64) -> TaskDue {
         fence: None,
         wait: None,
         kind: Default::default(),
+        dispatch_rank: 0,
+        focus_seq: 0,
     }
 }
 

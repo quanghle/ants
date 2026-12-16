@@ -19,6 +19,7 @@ fn started(ant: &str, minute: u32) -> TaskEvent {
             machine: machine(),
             trails: Default::default(),
             channel: None,
+            focus_seq: None,
         },
     )
 }
@@ -179,15 +180,7 @@ fn an_attempt_waits_wakes_and_closes_the_task_its_fence_the_sequence_of_its_star
             12,
         ),
         fenced(event("sq-a", "dev-b", 4, TaskChange::AttemptTrailRun { run: run(1) }), 12),
-        fenced(
-            event(
-                "sq-a",
-                "dev-b",
-                5,
-                TaskChange::Closed { resolution: Resolution::Done, reason: "merged".into(), verdict: None },
-            ),
-            12,
-        ),
+        fenced(event("sq-a", "dev-b", 5, TaskChange::closed(Resolution::Done, "merged", None)), 12),
     ];
     let seqs = [10, 12, 13, 15, 17, 20];
     let after = |n: usize| Task::fold(seqs.into_iter().zip(&events).take(n)).unwrap().unwrap();
@@ -302,10 +295,10 @@ fn a_lost_attempt_reopens_the_task_with_its_assignee_and_counts_a_miss() {
     let mut again = Task::apply(Some(&lost), &started("dev-b", 4)).unwrap();
     assert_eq!((again.attempts, again.threads.len()), (2, 1), "the same thread, one entry");
     again.attempt.as_mut().unwrap().fence = 20;
-    let stalled = TaskChange::Stalled { reason: "no declaration twice".into() };
+    let stalled = TaskChange::Stalled { reason: "no declaration twice".into(), focus_seq: None };
     let stalled = Task::apply(Some(&again), &event("sq-a", "lead", 5, stalled)).unwrap();
     assert_eq!((stalled.state, stalled.misses), (TaskState::Stalled, 2));
-    let closed = TaskChange::Closed { resolution: Resolution::Failed, reason: "cannot be done".into(), verdict: None };
+    let closed = TaskChange::closed(Resolution::Failed, "cannot be done", None);
     let failed = Task::apply(Some(&stalled), &event("sq-a", "alice", 6, closed)).unwrap();
     let reopened =
         Task::apply(Some(&failed), &event("sq-a", "alice", 7, TaskChange::Reopened { reason: None })).unwrap();
@@ -322,6 +315,7 @@ fn a_new_thread_records_the_channel_it_starts_in_and_a_thread_kept_keeps_its_own
             machine: machine(),
             trails: Default::default(),
             channel: channel.cloned(),
+            focus_seq: None,
         };
         event("sq-a", ant, minute, change)
     };
@@ -380,6 +374,7 @@ fn each_change_takes_only_the_states_it_is_for() {
             machine: machine(),
             trails: Default::default(),
             channel: None,
+            focus_seq: None,
         }
     ));
     let early = event(
@@ -392,6 +387,7 @@ fn each_change_takes_only_the_states_it_is_for() {
             machine: machine(),
             trails: Default::default(),
             channel: None,
+            focus_seq: None,
         },
     );
     assert!(Task::apply(Some(&deferred), &early).is_ok(), "its time came");
@@ -415,12 +411,13 @@ fn each_change_takes_only_the_states_it_is_for() {
             machine: machine(),
             trails: Default::default(),
             channel: None,
+            focus_seq: None,
         }
     ));
-    let done = TaskChange::Closed { resolution: Resolution::Done, reason: "done".into(), verdict: None };
+    let done = TaskChange::closed(Resolution::Done, "done", None);
     let done = Task::apply(Some(&open), &event("sq-a", "alice", 2, done)).unwrap();
     assert!(wrong(&done, TaskChange::Assigned { recoverable: false, to: Some(ant("dev-b")) }));
-    assert!(wrong(&done, TaskChange::Stalled { reason: "x".into() }));
+    assert!(wrong(&done, TaskChange::Stalled { reason: "x".into(), focus_seq: None }));
     let no_reason = TaskChange::Released { reason: " ".into(), to: None };
     assert!(matches!(
         Task::apply(Some(&open), &event("sq-a", "alice", 2, no_reason)),
@@ -812,15 +809,7 @@ fn wait_cycle_evidence_keeps_its_identity_until_an_edge_is_restored() {
     histories.reverse();
     assert_eq!(read(9, &histories).remove(0).evidence.unwrap(), original);
 
-    histories[1].push((
-        3040,
-        event(
-            "ot-b",
-            "alice",
-            10,
-            TaskChange::Closed { resolution: Resolution::Done, reason: "resolved".into(), verdict: None },
-        ),
-    ));
+    histories[1].push((3040, event("ot-b", "alice", 10, TaskChange::closed(Resolution::Done, "resolved", None))));
     assert!(read(10, &histories).is_empty());
     histories[1].push((3050, event("ot-b", "alice", 11, TaskChange::Reopened { reason: None })));
     let reopened = read(12, &histories).remove(0).evidence.unwrap();

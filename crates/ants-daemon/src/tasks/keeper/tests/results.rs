@@ -15,7 +15,7 @@ fn pull(url: &str, merged: Option<&str>) -> TaskChange {
 }
 
 fn done(reason: &str) -> TaskChange {
-    TaskChange::Closed { resolution: Resolution::Done, reason: reason.to_owned(), verdict: None }
+    TaskChange::closed(Resolution::Done, reason.to_owned(), None)
 }
 
 /// `change` of `task` asked by dev-b under the attempt of fence `fence`, from its thread.
@@ -92,6 +92,6 @@ async fn done_closes_as_ever_when_the_latest_pull_request_landed_or_there_is_non
     applied(asker.ask(&under(&plain, done("done elsewhere"), fence)).await.unwrap());
 
     let (failed, fence) = linking(&asker, &stores, "Abandoned", &[(PR, None)]).await;
-    let failure = TaskChange::Closed { resolution: Resolution::Failed, reason: "closed".to_owned(), verdict: None };
+    let failure = TaskChange::closed(Resolution::Failed, "closed", None);
     applied(asker.ask(&under(&failed, failure, fence)).await.unwrap());
 }

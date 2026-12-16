@@ -30,7 +30,7 @@ fn fired(output: &str) -> TaskChange {
 }
 
 fn closed(resolution: Resolution) -> TaskChange {
-    TaskChange::Closed { resolution, reason: "merged as #7".to_owned(), verdict: None }
+    TaskChange::closed(resolution, "merged as #7", None)
 }
 
 #[test]

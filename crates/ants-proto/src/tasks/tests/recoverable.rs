@@ -64,11 +64,15 @@ fn the_ant_s_own_start_keeps_it() {
         machine: machine(),
         trails: Default::default(),
         channel: None,
+        focus_seq: None,
     };
     let active = Task::apply(Some(&marked()), &event("sq-a", "dev-b", 3, start)).unwrap();
     let refused = Task::apply(Some(&active), &event("sq-a", "dev-a", 4, recovered()));
     assert!(matches!(refused, Err(TaskRefusal::WrongState { .. })), "no live attempt is taken");
-    let stalled = Task::apply(Some(&marked()), &event("sq-a", "dev-a", 3, TaskChange::Stalled { reason: "x".into() }));
+    let stalled = Task::apply(
+        Some(&marked()),
+        &event("sq-a", "dev-a", 3, TaskChange::Stalled { reason: "x".into(), focus_seq: None }),
+    );
     let refused = Task::apply(Some(&stalled.unwrap()), &event("sq-a", "dev-a", 4, recovered()));
     assert!(matches!(refused, Err(TaskRefusal::WrongState { .. })), "a stall is the lead's");
 }

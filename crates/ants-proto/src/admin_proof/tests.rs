@@ -293,6 +293,7 @@ fn waiting(channel: Option<&str>, wait: Option<WaitKind>) -> Task {
         machine: "m1".parse().unwrap(),
         trails: Default::default(),
         channel: channel.map(|c| c.parse().unwrap()),
+        focus_seq: None,
     };
     let mut events =
         vec![event(TaskChange::Created { draft: crate::TaskDraft::new("Pick the icon", 2) }), event(started)];

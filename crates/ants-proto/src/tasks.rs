@@ -28,6 +28,8 @@ use crate::{ChannelId, Error, Machine, RunId, ThreadId, UserId};
 
 mod blocker;
 mod event;
+mod milestone;
+mod read;
 mod ready;
 mod request;
 mod rights;
@@ -36,7 +38,37 @@ pub use blocker::{
     BlockerBatchDraft, BlockerBatchItem, BlockerBatchState, BlockerLedger, BlockerReceipt, BlockerReceiptKey,
     MAX_BLOCKER_BATCH_ITEMS, PendingBlockerBatch,
 };
-pub use event::{AnsweredFor, Resolution, TaskChange, TaskDraft, TaskEvent, TaskRecord, UNTRUSTED_CREATE};
+pub use event::{
+    AnsweredFor, CloseDuplicate, Resolution, TaskChange, TaskDraft, TaskEvent, TaskRecord, UNTRUSTED_CREATE,
+};
+pub use milestone::evidence::{
+    BoardTarget, ContainedEvidence, EvidenceSlot, EvidenceTarget, EvidenceUnknownReason, LandedEvidence, LandedSource,
+    ObservableArmState, ObservedPrState, PrRemovalEvidence, PreviewInvalidationReason, ResolvedBranchTip,
+    TaskRemovalEvidence, VerifiedCandidateEvidence,
+};
+pub use milestone::removal::{
+    CandidateDecision, CandidateInvalidation, ContainmentAttestation, DisarmAcceptedRisk, DisarmObservation,
+    DisarmResolution, DisarmStatus, DisarmTrigger, FollowUpDraft, KnownArmBaseline, LateMergeAction, LateMergeObserved,
+    LateMergeResolution, LateMergeWarning, OutstandingDisarm, PendingRemovalWatch, RemovalAction, RemovalChoice,
+    RemovalExposure, RemovalKind, RemovalRecord, RemovalWorkState, ScopeApproval, WatchOrigin, WatchedPr,
+    WatchedPrState,
+};
+pub use milestone::{
+    BoardParticipationState, BranchTip, DisarmDraft, DispatchRank, FOCUS_KEY, FocusChange, FocusEvent, FocusHold,
+    FocusOp, InviteResponse, MAX_FOLLOW_UPS, MAX_MILESTONE_BATCH, MAX_RELEASE_VERSION, MILESTONE_KEYS, MilestoneChange,
+    MilestoneEvent, MilestoneId, MilestoneOp, MilestonePhase, NotReadyReason, RemovalTerms, ScheduleDecision,
+    is_full_commit,
+};
+pub use read::{
+    BlockerRef, BoardFocusEntry, BoardFocusView, CandidateView, DEFAULT_MILESTONE_LIST_LIMIT,
+    DEFAULT_MILESTONE_TASK_LIMIT, FocusStatus, FreezeException, ListMilestonesFilter, ListMilestonesQuery,
+    MAX_MILESTONE_LIST_LIMIT, MAX_MILESTONE_TASK_LIMIT, MilestoneBoardSnapshot, MilestoneBoardSummary, MilestoneCounts,
+    MilestoneHeader, MilestoneListItem, MilestoneListSnapshot, MilestoneOverall, MilestoneSnapshot, MilestoneSummary,
+    MilestoneTaskScope, MilestoneTaskView, PendingReviewRef, ProjectedNotReady, RemovalPreview, RemovalPreviewItem,
+    ShowMilestoneFilter, ShowMilestoneQuery, TASKREAD_SCHEMA_VERSION, TaskDepView, TaskReadDenial, TaskReadOp,
+    TaskReadOutcome, TaskReadReply, TaskReadRequest, TaskReadRoute, TaskWhySnapshot, Viewer, parse_task_cursor,
+    task_cursor,
+};
 pub use ready::{NotReady, TaskSet, WaitCycle, WaitCycleEvidence, WaitEdgeEvidence, WaitEdgeKind, ready_order};
 pub use request::{DueReason, TaskDue, TaskOp, TaskOutcome, TaskReply, TaskRequest, due_order, task_due_key};
 pub use rights::{Requester, Rights};
@@ -915,6 +947,18 @@ pub struct Task {
     pub created_by: UserId,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// The stream sequence of its last record that moved it in the dependency graph
+    /// ([`TaskChange::moves_graph`]): settled on read ([`TaskRecord::settle`]), 0 before any did.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub graph_seq: u64,
+    /// Pull requests linked to it after it was removed from a milestone not yet complete, waiting for the keeper to
+    /// add them to the removal's watch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_removal_watches: Vec<PendingRemovalWatch>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// What a review task reviews of its parent, the task waiting on review ([`WaitKind::Review`]): the aspect a rule of the
@@ -1224,6 +1268,43 @@ pub enum TaskRefusal {
          task(action: \"no_trail\", reason: …)"
     )]
     TrailNeeded { task: TaskId },
+    #[error("no milestone {milestone}")]
+    NoSuchMilestone { milestone: MilestoneId },
+    #[error("board {board} takes no part in milestone {milestone}")]
+    BoardNotParticipating { board: BoardPrefix, milestone: MilestoneId },
+    #[error("milestone {milestone} is {phase}: {why}")]
+    MilestoneWrongPhase { milestone: MilestoneId, phase: MilestonePhase, why: String },
+    #[error("task {task} on board {board} is held: {hold}")]
+    MilestoneHeld { task: TaskId, board: BoardPrefix, hold: Box<FocusHold> },
+    #[error("the queue entry of task {task} is stale: its board's focus changed since it was read")]
+    QueueStale { task: TaskId },
+    #[error("removing work from milestone {milestone} needs the digest of an approved removal preview")]
+    RemovalPreviewRequired { milestone: MilestoneId },
+    #[error(
+        "the removal preview of milestone {milestone} changed ({}): preview it again for a new approval",
+        reasons.len()
+    )]
+    RemovalPreviewInvalidated { milestone: MilestoneId, reasons: Vec<PreviewInvalidationReason> },
+    #[error("the forge shows the pull request's head at {expected}, not {got}")]
+    DisarmHeadMismatch { expected: String, got: String },
+    #[error("the forge shows the pull request {}: disarm it there first, or accept the risk", arm.as_str())]
+    DisarmContradictsForge { arm: ObservableArmState },
+    #[error("pull request {pr_url} closed already")]
+    PullAlreadyClosed { pr_url: String },
+    #[error("pull request {pr_url} landed already")]
+    PullAlreadyLanded { pr_url: String },
+    #[error(
+        "reducing the scope of milestone {milestone} on board {board} after its freeze needs an approval by one who acts for the board"
+    )]
+    ApprovalRequired { board: BoardPrefix, milestone: MilestoneId },
+    #[error(
+        "reducing the scope of milestone {milestone} on board {board} needs a decision naming its pinned candidate"
+    )]
+    DecisionRequired { board: BoardPrefix, milestone: MilestoneId },
+    #[error("board {board} is not ready: {}", reasons.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
+    BoardNotReady { board: BoardPrefix, reasons: Vec<NotReadyReason> },
+    #[error("{what} is not enabled yet")]
+    NotYetEnabled { what: String },
     #[error(
         "task {task} is not done: its result, pull request {url}, has not landed. Wait on it as the result (`task_wait` \
          on it with `result`) and the task closes as it lands; a lead of the board or a human may close it with a \

@@ -74,6 +74,7 @@ async fn start_attempt(asker: &Asker, ant: &str, task: &TaskId, thread: &ThreadI
         machine: "m1".parse().unwrap(),
         trails: Default::default(),
         channel: None,
+        focus_seq: None,
     };
     let request = TaskRequest::new(&Requester::Ant(user(ant)), TaskOp::Change { task: task.clone(), change: started });
     applied(asker.ask(&request).await.unwrap());
@@ -1211,6 +1212,8 @@ async fn a_thread_whose_attempt_cannot_be_read_is_untrusted_but_still_declares()
         since: now,
         fence: Some(1),
         wait: None,
+        dispatch_rank: 0,
+        focus_seq: 0,
     };
     // The keeper rebuilds the queue as it opens, at the first change asked, dropping the entry: put it back each time.
     let put = async || stores.queue.put(phantom.key(), serde_json::to_vec(&phantom).unwrap()).await.unwrap();

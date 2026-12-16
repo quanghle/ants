@@ -183,6 +183,7 @@ fn timeline_reads_one_thread_and_spend_counts_each_assigned_run() {
         machine: "m1".parse().unwrap(),
         trails: Default::default(),
         channel: None,
+        focus_seq: None,
     };
     history.events.extend([(2, start.clone()), (3, start)]);
     assert_eq!(task_spend(&history, &timeline), TaskSpend { prompts: 2, tokens: 24, cost: 0.5 });

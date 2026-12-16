@@ -246,7 +246,7 @@ impl Attempts<'_> {
             TurnEnd::Capped(why) => {
                 self.record_branch(&held).await;
                 let reason = fit(&format!("the turn was cut: {why}"));
-                self.ask(&held, TaskChange::Stalled { reason }).await;
+                self.ask(&held, TaskChange::Stalled { reason, focus_seq: None }).await;
                 return;
             }
             TurnEnd::Ended | TurnEnd::HarnessNotice => {}
@@ -265,7 +265,7 @@ impl Attempts<'_> {
             }
             Left::Nothing if reminded(&held) => {
                 tracing::info!(task = %held.task().id, %thread, "a second turn ended with nothing declared; stalled");
-                self.ask(&held, TaskChange::Stalled { reason: STALLED.to_owned() }).await;
+                self.ask(&held, TaskChange::Stalled { reason: STALLED.to_owned(), focus_seq: None }).await;
             }
             Left::Nothing => self.remind(&held).await,
         }

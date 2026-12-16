@@ -49,7 +49,9 @@ impl Permissions {
     /// human reads them, a pull request's linked threads resolved from the log, and gets the stream info of the log
     /// and of the runs, which a read of the last message of each key needs past the keys one direct get may name; and
     /// asks the daemon serving an ant for its core and provider memories ([`subject::memories`]), as
-    /// any human may, which is no admin order; and reads the hub's ants version, the one record
+    /// any human may, which is no admin order; asks the keeper's reads of the milestones, removal previews and why a
+    /// task waits on its own web subject ([`subject::taskread_web`]), answered on its inbox
+    /// ([`subject::taskread_web_reply`]) and never under `_PERSON`, where its human's CLI hears them; and reads the hub's ants version, the one record
     /// [`ACCOUNT_HOLDER_KEY`] of [`MACHINES_BUCKET`] by a direct get naming its subject, never the bucket's other
     /// records. It hears its reply inboxes, the messages to it and those sent under its
     /// name, every ant's status, the answers to its renewal, those to memories requests ([`subject::memoried`]), the
@@ -87,6 +89,7 @@ impl Permissions {
             format!("$JS.API.DIRECT.GET.{}.{}", kv_stream(MACHINES_BUCKET), subject::account_holder()),
             subject::renew(human.as_str()),
             subject::ALL_MEMORIES_REQUESTS.to_owned(),
+            subject::taskread_web(human),
         ];
         publish.extend(Self::web_home_keys(human).map(|key| subject::kv_get(THREADS_BUCKET, key)));
         let devices = kv_stream(DEVICES_BUCKET);
@@ -126,12 +129,15 @@ mod tests {
     fn web_credentials_hold_only_rights_of_a_human_s() {
         let alice = p("alice");
         let (web, human) = (Permissions::for_web(&alice), Permissions::for_user(&alice, Role::Human));
-        // The one exception: a human reads the machines by batched gets naming no subject, never one naming a key.
+        // The exceptions: a human reads the machines by batched gets naming no subject, never one naming a key, and
+        // asks the keeper's reads on its own `.person` subject, never its devices' `.web` one.
         let hub_version = "$JS.API.DIRECT.GET.KV_ants_machines.$KV.ants_machines._account";
-        for right in web.publish.iter().filter(|right| *right != hub_version) {
+        let web_reads = subject::taskread_web(&alice);
+        for right in web.publish.iter().filter(|right| *right != hub_version && **right != web_reads) {
             assert!(human.publish.iter().any(|have| covers(have, right)), "{right} is no right of a human's");
         }
         assert!(web.publish.iter().any(|right| right == hub_version));
+        assert!(web.publishes(&web_reads) && !human.publishes(&web_reads));
         for right in &web.subscribe {
             assert!(human.subscribe.iter().any(|have| covers(have, right)), "{right} is no right of a human's");
         }
@@ -167,6 +173,7 @@ mod tests {
                 "$JS.API.DIRECT.GET.KV_ants_machines.$KV.ants_machines._account",
                 "ants.renew.alice",
                 "ants.memories.*",
+                "ants.taskread.alice.web",
                 "$JS.API.DIRECT.GET.KV_ants_threads.$KV.ants_threads.reminders.alice.*",
                 "$JS.API.DIRECT.GET.KV_ants_threads.$KV.ants_threads.reminders.alice",
                 "$JS.API.DIRECT.GET.KV_ants_threads.$KV.ants_threads.marks.alice.*",

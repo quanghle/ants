@@ -360,6 +360,9 @@ impl Keeper {
         if let Err(refusal) = request.check_op() {
             return refused(refusal);
         }
+        if let Some(what) = not_yet_enabled(request) {
+            return refused(TaskRefusal::NotYetEnabled { what: what.to_owned() });
+        }
         let context = match self.context(request).await? {
             Ok(context) => context,
             Err(refusal) => return refused(refusal),
@@ -636,6 +639,19 @@ impl Keeper {
             return Ok(Err(TaskRefusal::Invalid { why }));
         }
         Ok(Ok(Context { board, directory, forge: self.forge() }))
+    }
+}
+
+/// What of `request` the keeper does not act on yet: milestones, board focus and closes as a duplicate land with the
+/// keeper's milestone work (`docs/design/milestones.md` §4.4).
+fn not_yet_enabled(request: &TaskRequest) -> Option<&'static str> {
+    match &request.op {
+        TaskOp::Milestone(_) => Some("acting on milestones"),
+        TaskOp::BoardFocus(_) => Some("setting a board's focus"),
+        TaskOp::Change { change: TaskChange::Closed { duplicate, .. }, .. } if !duplicate.is_none() => {
+            Some("closing a task as a duplicate")
+        }
+        _ => None,
     }
 }
 

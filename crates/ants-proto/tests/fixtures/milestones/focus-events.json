@@ -1,0 +1,51 @@
+[
+  {
+    "by": "keeper",
+    "at": "2026-12-14T10:00:02Z",
+    "request": "01a275e0-0000-7000-8000-000000000011",
+    "change": {
+      "kind": "auto_focused",
+      "milestone": "ms-k4p",
+      "boards": [
+        "ants",
+        "hub"
+      ]
+    }
+  },
+  {
+    "by": "mipha",
+    "at": "2026-12-14T11:00:01Z",
+    "request": "01a275e0-0000-7000-8000-000000000012",
+    "change": {
+      "kind": "focus_set",
+      "board": "web",
+      "milestone": "ms-k4p",
+      "reason": "messages first shipped"
+    }
+  },
+  {
+    "by": "mipha",
+    "at": "2026-12-14T11:01:01Z",
+    "request": "01a275e0-0000-7000-8000-000000000013",
+    "change": {
+      "kind": "policy_set",
+      "board": "web",
+      "spillover": true,
+      "backlog": false
+    }
+  },
+  {
+    "by": "keeper",
+    "at": "2026-12-15T19:00:02Z",
+    "request": "01a275e0-0000-7000-8000-000000000019",
+    "change": {
+      "kind": "focus_cleared",
+      "milestone": "ms-k4p",
+      "boards": [
+        "ants",
+        "hub",
+        "web"
+      ]
+    }
+  }
+]

@@ -244,7 +244,9 @@ impl Permissions {
     /// What the keeper, which `ants signer` runs, allows itself, to keep the task log for ants and
     /// humans ([`TaskRequest`]): hearing every such request, an ant's ([`subject::ALL_TASKADM_REQUESTS`]), a
     /// human's ([`subject::ALL_HUMAN_TASKADM_REQUESTS`]) and a webhook's creating a task
-    /// ([`subject::ALL_WEBHOOK_TASKADM_REQUESTS`]); reading the task log, the boards, the queue, the team
+    /// ([`subject::ALL_WEBHOOK_TASKADM_REQUESTS`]); hearing the reads of the milestones of an ant, a human and a web
+    /// device ([`subject::ALL_TASKREAD_REQUESTS`], [`subject::ALL_HUMAN_TASKREAD_REQUESTS`],
+    /// [`subject::ALL_WEB_TASKREAD_REQUESTS`]) and answering each on its own reply subjects, which never overlap; reading the task log, the boards, the queue, the team
     /// directory and the ants' identity records by direct gets naming no subject, as every user does, the log's
     /// stream info, which lists its keys, to start its view from the last record of each, and the humans' entries by
     /// direct gets naming their key, to check who may make a change and that an assignee is an ant, a team
@@ -268,6 +270,9 @@ impl Permissions {
                 subject::kv_all(TASKS_BUCKET),
                 subject::kv_all(TASK_QUEUE_BUCKET),
                 subject::ALL_TASKADM_REPLIES.to_owned(),
+                subject::ALL_TASKREAD_REPLIES.to_owned(),
+                subject::ALL_WEB_TASKREAD_REPLIES.to_owned(),
+                subject::ALL_HUMAN_TASKREAD_REPLIES.to_owned(),
                 format!("$JS.API.CONSUMER.INFO.{FORGE_STREAM}.{FORGE_CONSUMER}"),
                 format!("$JS.API.CONSUMER.CREATE.{FORGE_STREAM}.{FORGE_CONSUMER}.{FORGE_EVENTS}"),
                 format!("$JS.API.CONSUMER.MSG.NEXT.{FORGE_STREAM}.{FORGE_CONSUMER}"),
@@ -284,6 +289,9 @@ impl Permissions {
                 subject::ALL_TASKADM_REQUESTS.to_owned(),
                 subject::ALL_HUMAN_TASKADM_REQUESTS.to_owned(),
                 subject::ALL_WEBHOOK_TASKADM_REQUESTS.to_owned(),
+                subject::ALL_TASKREAD_REQUESTS.to_owned(),
+                subject::ALL_HUMAN_TASKREAD_REQUESTS.to_owned(),
+                subject::ALL_WEB_TASKREAD_REQUESTS.to_owned(),
                 format!("{KEEPER_INBOX}.>"),
             ],
         };

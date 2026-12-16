@@ -1,0 +1,21 @@
+{
+  "request": {
+    "id": "01a275e1-1111-7000-8000-000000000001",
+    "by": "alice",
+    "route": "web",
+    "op": {
+      "kind": "task_why",
+      "task": "hub-42"
+    },
+    "requested_at": "2026-12-14T18:00:00Z",
+    "expires_at": "2026-12-14T18:00:30Z"
+  },
+  "reply": {
+    "request_id": "01a275e1-1111-7000-8000-000000000001",
+    "by": "alice",
+    "route": "web",
+    "outcome": "denied",
+    "denial": "not_found",
+    "what": "task hub-42"
+  }
+}

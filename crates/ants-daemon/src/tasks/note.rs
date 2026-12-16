@@ -288,6 +288,8 @@ mod tests {
             since: at,
             fence: held_on.map(|n| u64::from(n) * 10),
             wait: None,
+            dispatch_rank: 0,
+            focus_seq: 0,
         }
     }
 

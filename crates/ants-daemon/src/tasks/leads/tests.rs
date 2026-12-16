@@ -79,6 +79,8 @@ fn due(base: &str, holder: Assignee, reason: DueReason, minutes: i64) -> TaskDue
         fence: None,
         wait: None,
         kind: Default::default(),
+        dispatch_rank: 0,
+        focus_seq: 0,
     }
 }
 

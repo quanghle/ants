@@ -58,7 +58,14 @@ fn waiting(head: Option<&str>, minute: i64) -> Task {
         "dev-b",
         1,
         None,
-        TaskChange::AttemptStarted { ant: p("dev-b"), thread, machine, trails: Default::default(), channel: None },
+        TaskChange::AttemptStarted {
+            ant: p("dev-b"),
+            thread,
+            machine,
+            trails: Default::default(),
+            channel: None,
+            focus_seq: None,
+        },
     );
     task.attempt.as_mut().unwrap().fence = 5;
     let wait = WaitSpec { kind: WaitKind::Review, on: head.map(str::to_owned), deadline: at(600) };
@@ -106,7 +113,7 @@ fn a_wait_on_review_gets_a_review_per_rule_assigned_by_the_policy() {
     let open: Vec<Task> = set.tasks().filter(|t| t.id.is_under(&a) && t.id != a).cloned().collect();
     assert_eq!(verdict(&a, &open, at(2), &board.reviews), None, "both open");
     let close = |task: &Task, by: &str, minute, resolution, reason: &str, verdict| {
-        let change = TaskChange::Closed { resolution, reason: reason.to_owned(), verdict };
+        let change = TaskChange::closed(resolution, reason.to_owned(), verdict);
         apply(Some(task), task.id.as_str(), by, minute, None, change)
     };
     let approved = close(&open[0], "dev-a", 40, Resolution::Done, "fine", Some(ReviewVerdict::Approve));
@@ -143,11 +150,7 @@ fn a_new_head_asks_each_review_again_and_reopens_those_closed() {
     let mut set = TaskSet::new([waiting(Some("aaa1111"), 2)]);
     settle(&mut set, &board, &a);
     let id: TaskId = "sq-a.1".parse().unwrap();
-    let changes = TaskChange::Closed {
-        resolution: Resolution::Done,
-        reason: "rename".to_owned(),
-        verdict: Some(ReviewVerdict::Changes),
-    };
+    let changes = TaskChange::closed(Resolution::Done, "rename", Some(ReviewVerdict::Changes));
     set.insert(apply(set.get(&id), "sq-a.1", "dev-a", 40, None, changes));
 
     let mut again = waiting(Some("bbb2222"), 50);
@@ -193,11 +196,7 @@ fn a_pull_request_linked_after_the_wait_reaches_the_open_reviews_in_their_round(
     settle(&mut set, &board, &a);
     let arch: TaskId = "sq-a.1".parse().unwrap();
     assert_eq!(set.get(&arch).unwrap().review.as_ref().unwrap().pull_request, None, "none linked yet");
-    let approve = TaskChange::Closed {
-        resolution: Resolution::Done,
-        reason: "fine".to_owned(),
-        verdict: Some(ReviewVerdict::Approve),
-    };
+    let approve = TaskChange::closed(Resolution::Done, "fine", Some(ReviewVerdict::Approve));
     set.insert(apply(set.get(&arch), "sq-a.1", "dev-a", 20, None, approve));
 
     let url = "https://dev.example/acme/nav/pulls/951";
@@ -237,7 +236,7 @@ fn a_closed_task_closes_its_open_reviews() {
 
     let link = TaskChange::AttemptTrailRun { run: "run-1".parse().unwrap() };
     let linked = apply(set.get(&a), "sq-a", "dev-b", 59, Some(5), link);
-    let close = TaskChange::Closed { resolution: Resolution::Done, reason: "merged".to_owned(), verdict: None };
+    let close = TaskChange::closed(Resolution::Done, "merged", None);
     set.insert(apply(Some(&linked), "sq-a", "dev-b", 60, Some(5), close));
     let made = settle(&mut set, &board, &a);
     assert_eq!(made.len(), 1);

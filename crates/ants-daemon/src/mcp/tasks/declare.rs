@@ -153,7 +153,7 @@ impl Hub {
         let held = self.in_hand(thread, args.task.as_deref()).await?;
         self.may_declare(thread, &held).await?;
         self.record_branch(&held).await;
-        let change = TaskChange::Closed { resolution, reason: args.reason.clone(), verdict };
+        let change = TaskChange::closed(resolution, args.reason.clone(), verdict);
         let mut request =
             TaskRequest::new(&Requester::Ant(self.ant.clone()), TaskOp::Change { task: held.task.clone(), change });
         request.fence = held.fence;

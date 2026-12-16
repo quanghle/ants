@@ -396,7 +396,7 @@ impl Engine {
                         Some(commit) => format!("pull request {url} merged as commit {commit}"),
                         None => format!("pull request {url} merged"),
                     };
-                    return Ok(Some(TaskChange::Closed { resolution: Resolution::Done, reason, verdict: None }));
+                    return Ok(Some(TaskChange::closed(Resolution::Done, reason, None)));
                 }
                 let how = commit.map_or_else(String::new, |commit| format!(" as commit {commit}"));
                 Ok(fired(format!("{repo}#{number} is landed{how}")))
@@ -499,7 +499,7 @@ impl Engine {
             if crate::tasks::reviews::check_result(&view.set, &task, reviewer, None).is_err() {
                 continue;
             }
-            let change = TaskChange::Closed { resolution: Resolution::Done, reason, verdict: Some(verdict) };
+            let change = TaskChange::closed(Resolution::Done, reason, Some(verdict));
             again |= keeper.sign(view, &task.id, None, change).await? == Signed::Raced;
         }
         Ok(again)

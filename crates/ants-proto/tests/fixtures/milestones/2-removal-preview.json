@@ -1,0 +1,251 @@
+{
+  "schema_version": 1,
+  "log_seq": 415,
+  "milestone_seq": 398,
+  "as_of": "2026-12-15T18:05:00Z",
+  "milestone": "ms-k4p",
+  "phase": "release_candidate",
+  "request_exclusion": true,
+  "preview_digest": "sha256:9f4c2a1b8e7d6c5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3ee12a",
+  "approval_required": true,
+  "candidate_decision_required_boards": [
+    "ants"
+  ],
+  "candidate_invalidation_boards": [
+    "ants"
+  ],
+  "board_targets": {
+    "ants": {
+      "kind": "candidate",
+      "version": "0.9.0-rc.1",
+      "commit": "8318695e49b19c6230e6db515f89415061cab135"
+    },
+    "web": {
+      "kind": "branch",
+      "repo": "https://anthub.quangle.net/quang/ants-web",
+      "branch": "main",
+      "tip_sha": "74e7ebab74e7ebab74e7ebab74e7ebab74e7ebab",
+      "tip_as_of": "2026-12-15T17:58:00Z"
+    },
+    "hub": {
+      "kind": "branch",
+      "repo": "https://anthub.quangle.net/quang/anthub",
+      "branch": "main"
+    }
+  },
+  "items": [
+    {
+      "task": "ants-a3",
+      "board": "ants",
+      "work_state": "candidate",
+      "was_blocker": true,
+      "affected_dependents": [
+        {
+          "kind": "visible",
+          "task": "web-w7",
+          "board": "web",
+          "state": "open"
+        }
+      ],
+      "evidence": {
+        "board_target": {
+          "kind": "candidate",
+          "version": "0.9.0-rc.1",
+          "commit": "8318695e49b19c6230e6db515f89415061cab135"
+        },
+        "prs": [
+          {
+            "pr_url": "https://anthub.quangle.net/quang/ants#199",
+            "pr_state": "landed",
+            "head": "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
+            "observable_arm": {
+              "state": "unknown"
+            },
+            "landed": {
+              "status": "known",
+              "pr_url": "https://anthub.quangle.net/quang/ants#199",
+              "repo": "https://anthub.quangle.net/quang/ants",
+              "landing_commit": "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222",
+              "head": "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
+              "observed_at": "2026-12-15T17:10:00Z",
+              "source": "forge_bus_state"
+            },
+            "contained": {
+              "status": "known",
+              "landing_commit": "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222",
+              "target": {
+                "kind": "candidate",
+                "version": "0.9.0-rc.1",
+                "commit": "8318695e49b19c6230e6db515f89415061cab135"
+              },
+              "attested_by": "ganondorf",
+              "observed_at": "2026-12-15T17:30:00Z",
+              "recorded_at": "2026-12-15T17:31:00Z",
+              "note": "git merge-base --is-ancestor on squash merge_sha; history only (revert/cherry-pick not proven)"
+            }
+          }
+        ],
+        "verified_in_candidate": {
+          "status": "known",
+          "target": {
+            "kind": "candidate",
+            "version": "0.9.0-rc.1",
+            "commit": "8318695e49b19c6230e6db515f89415061cab135"
+          },
+          "verified_by": "quang",
+          "observed_at": "2026-12-15T17:45:00Z",
+          "recorded_at": "2026-12-15T17:45:05Z"
+        }
+      },
+      "disarm_required_prs": [],
+      "may_still_ship_warning": true,
+      "allowed_actions": [
+        "scope_only",
+        "create_revert_tasks",
+        "create_feature_disable_task",
+        "cancel"
+      ]
+    },
+    {
+      "task": "ants-a4",
+      "board": "ants",
+      "work_state": "open_pr",
+      "was_blocker": false,
+      "affected_dependents": [],
+      "evidence": {
+        "board_target": {
+          "kind": "candidate",
+          "version": "0.9.0-rc.1",
+          "commit": "8318695e49b19c6230e6db515f89415061cab135"
+        },
+        "prs": [
+          {
+            "pr_url": "https://anthub.quangle.net/quang/ants#204",
+            "pr_state": "open",
+            "head": "cccc3333cccc3333cccc3333cccc3333cccc3333",
+            "observable_arm": {
+              "state": "armed"
+            },
+            "contained": {
+              "status": "unknown",
+              "reason": "landing_commit_unknown"
+            }
+          }
+        ],
+        "verified_in_candidate": {
+          "status": "unknown",
+          "reason": "not_named_in_verification"
+        }
+      },
+      "disarm_required_prs": [
+        "https://anthub.quangle.net/quang/ants#204"
+      ],
+      "may_still_ship_warning": false,
+      "allowed_actions": [
+        "scope_only",
+        "cancel"
+      ]
+    },
+    {
+      "task": "web-w2",
+      "board": "web",
+      "work_state": "merged",
+      "was_blocker": false,
+      "affected_dependents": [],
+      "evidence": {
+        "board_target": {
+          "kind": "branch",
+          "repo": "https://anthub.quangle.net/quang/ants-web",
+          "branch": "main",
+          "tip_sha": "74e7ebab74e7ebab74e7ebab74e7ebab74e7ebab",
+          "tip_as_of": "2026-12-15T17:58:00Z"
+        },
+        "prs": [
+          {
+            "pr_url": "https://github.com/quanghle/ants-web/pull/41",
+            "pr_state": "landed",
+            "observable_arm": {
+              "state": "unknown"
+            },
+            "landed": {
+              "status": "known",
+              "pr_url": "https://github.com/quanghle/ants-web/pull/41",
+              "repo": "https://github.com/quanghle/ants-web",
+              "landing_commit": "dddd4444dddd4444dddd4444dddd4444dddd4444",
+              "observed_at": "2026-12-15T16:00:00Z",
+              "source": "task_log_link"
+            },
+            "contained": {
+              "status": "unknown",
+              "reason": "attestation_missing"
+            }
+          }
+        ],
+        "verified_in_candidate": {
+          "status": "unknown",
+          "reason": "candidate_not_pinned"
+        }
+      },
+      "disarm_required_prs": [],
+      "may_still_ship_warning": true,
+      "allowed_actions": [
+        "scope_only",
+        "create_revert_tasks",
+        "create_feature_disable_task",
+        "cancel"
+      ]
+    },
+    {
+      "task": "web-w5",
+      "board": "web",
+      "work_state": "active",
+      "was_blocker": false,
+      "affected_dependents": [],
+      "evidence": {
+        "board_target": {
+          "kind": "branch",
+          "repo": "https://anthub.quangle.net/quang/ants-web",
+          "branch": "main",
+          "tip_sha": "74e7ebab74e7ebab74e7ebab74e7ebab74e7ebab",
+          "tip_as_of": "2026-12-15T17:58:00Z"
+        },
+        "prs": [],
+        "verified_in_candidate": {
+          "status": "unknown",
+          "reason": "candidate_not_pinned"
+        }
+      },
+      "disarm_required_prs": [],
+      "may_still_ship_warning": false,
+      "allowed_actions": [
+        "scope_only",
+        "cancel"
+      ]
+    },
+    {
+      "task": "hub-h3",
+      "board": "hub",
+      "work_state": "not_started",
+      "was_blocker": false,
+      "affected_dependents": [],
+      "evidence": {
+        "board_target": {
+          "kind": "branch",
+          "repo": "https://anthub.quangle.net/quang/anthub",
+          "branch": "main"
+        },
+        "prs": [],
+        "verified_in_candidate": {
+          "status": "unknown",
+          "reason": "candidate_not_pinned"
+        }
+      },
+      "disarm_required_prs": [],
+      "may_still_ship_warning": false,
+      "allowed_actions": [
+        "scope_only",
+        "cancel"
+      ]
+    }
+  ]
+}

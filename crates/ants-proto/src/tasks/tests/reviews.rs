@@ -18,7 +18,7 @@ fn review_task(head: Option<&str>) -> Task {
 
 fn closed(task: &Task, resolution: Resolution) -> Task {
     let verdict = (resolution == Resolution::Done).then_some(ReviewVerdict::Approve);
-    let change = TaskChange::Closed { resolution, reason: "looked".to_owned(), verdict };
+    let change = TaskChange::closed(resolution, "looked", verdict);
     Task::apply(Some(task), &event("sq-a.1", "dev-b", 3, change)).unwrap()
 }
 
@@ -58,7 +58,7 @@ fn a_review_asked_again_opens_unless_it_reviewed_the_same_named_head() {
 #[test]
 fn a_review_closed_as_done_carries_its_verdict_and_one_failed_was_not_made() {
     let close = |task: &Task, resolution, verdict| {
-        let change = TaskChange::Closed { resolution, reason: "rename the module".to_owned(), verdict };
+        let change = TaskChange::closed(resolution, "rename the module", verdict);
         Task::apply(Some(task), &event(task.id.as_str(), "dev-b", 3, change))
     };
     let review = review_task(Some("aaa1111"));
@@ -153,6 +153,7 @@ fn reassigning_a_review_releases_the_old_attempt_and_reopens_a_closed_verdict_on
         machine: machine(),
         trails: AttemptTrails::default(),
         channel: None,
+        focus_seq: None,
     };
     let mut active = Task::apply(Some(&review), &event("sq-a.1", "dev-b", 3, start)).unwrap();
     active.attempt.as_mut().unwrap().fence = 8;
@@ -208,7 +209,7 @@ fn only_the_keeper_creates_and_asks_reviews() {
 fn a_decision_is_closed_only_by_its_assignee_or_a_human() {
     let (board, directory) = (board(), forest());
     let rights = Rights { board: &board, directory: &directory };
-    let close = TaskChange::Closed { resolution: Resolution::Done, reason: "use the bus".to_owned(), verdict: None };
+    let close = TaskChange::closed(Resolution::Done, "use the bus", None);
     let draft = TaskDraft { kind: TaskKind::Decision, assignee: Some(ant("dev-c")), ..TaskDraft::new("Pick", 1) };
     let decision = draft.task(tid("sq-d"), &p("dev-b"), at(1)).unwrap();
     assert!(rights.may_change(&Requester::Ant(p("dev-c")), &decision, &close).is_ok(), "its assignee rules");

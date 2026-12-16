@@ -132,6 +132,8 @@ impl FakeBoard {
             since: Utc::now(),
             fence: Some(1),
             wait,
+            dispatch_rank: 0,
+            focus_seq: 0,
         });
     }
 }

@@ -1,0 +1,413 @@
+{
+  "schema_version": 1,
+  "log_seq": 412,
+  "as_of": "2026-12-15T18:00:00Z",
+  "viewer": {
+    "by": "alice",
+    "web": true
+  },
+  "filter": {
+    "board": null,
+    "task_scope": "open"
+  },
+  "milestone": {
+    "id": "ms-k4p",
+    "name": "Sign-up on the host",
+    "owner_board": "ants",
+    "phase": "release_candidate",
+    "release_path": true,
+    "frozen_at": "2026-12-14T16:00:00Z",
+    "post_completion_exposure": false
+  },
+  "overall": {
+    "ready": false,
+    "not_ready_boards": [
+      "ants",
+      "hub"
+    ],
+    "pending_disarms": 0,
+    "late_merge_warnings": 0,
+    "counts": {
+      "original_committed": 20,
+      "added_after_activation": 2,
+      "completed_from_original": 12,
+      "completed_total": 13,
+      "failed_not_delivered": 1,
+      "removed_from_original": 1,
+      "removed_added": 0,
+      "carried_over_from_original": 1,
+      "carried_over_added": 0,
+      "remaining_open": 6,
+      "blockers_total": 6,
+      "blockers_done": 4,
+      "blockers_failed": 0,
+      "blockers_unlanded_or_review": 2,
+      "pending_reviews": 2
+    }
+  },
+  "post_completion_warnings": [],
+  "boards": [
+    {
+      "board": "ants",
+      "readable": true,
+      "participation": "accepted",
+      "local_owner": "ganondorf",
+      "release_version": "0.9.0",
+      "target": {
+        "kind": "candidate",
+        "version": "0.9.0-rc.1",
+        "commit": "8318695e49b19c6230e6db515f89415061cab135"
+      },
+      "focus": {
+        "status": "focused",
+        "spillover": false,
+        "backlog": false
+      },
+      "candidate": {
+        "version": "0.9.0-rc.1",
+        "commit": "8318695e49b19c6230e6db515f89415061cab135",
+        "verified": true,
+        "signed_off": false,
+        "invalidated": null
+      },
+      "ready": false,
+      "not_ready_reasons": [
+        {
+          "code": "blocker_open",
+          "count": 1
+        },
+        {
+          "code": "candidate_not_signed_off",
+          "version": "0.9.0-rc.1"
+        }
+      ],
+      "counts": {
+        "original_committed": 9,
+        "added_after_activation": 1,
+        "completed_from_original": 7,
+        "completed_total": 7,
+        "failed_not_delivered": 0,
+        "removed_from_original": 0,
+        "removed_added": 0,
+        "carried_over_from_original": 0,
+        "carried_over_added": 0,
+        "remaining_open": 3,
+        "blockers_total": 3,
+        "blockers_done": 2,
+        "blockers_failed": 0,
+        "blockers_unlanded_or_review": 1,
+        "pending_reviews": 1
+      },
+      "tasks_scope": "open",
+      "tasks_total": 3,
+      "tasks_truncated": false,
+      "next_cursor": null,
+      "tasks": [
+        {
+          "id": "ants-a1",
+          "title": "Publish accounts directory records in ants-proto",
+          "state": "waiting",
+          "kind": "task",
+          "priority": 1,
+          "assignee": {
+            "kind": "ant",
+            "ant": "ganondorf-wire"
+          },
+          "is_blocker": true,
+          "in_original_commitment": true,
+          "freeze_exception": null,
+          "dispatch_rank": null,
+          "focus_hold": null,
+          "unlanded_result_pr": "https://anthub.quangle.net/quang/ants#201",
+          "pending_reviews": [
+            {
+              "id": "ants-a1.1",
+              "title": "Review accounts directory records",
+              "state": "open",
+              "assignee": {
+                "kind": "ant",
+                "ant": "rauru"
+              }
+            }
+          ],
+          "waiting_on_prereqs": [],
+          "dependencies": []
+        },
+        {
+          "id": "ants-a2",
+          "title": "Fix hosted login pairing redirect on empty state",
+          "state": "open",
+          "kind": "bug",
+          "priority": 1,
+          "assignee": {
+            "kind": "ant",
+            "ant": "ganondorf-cli"
+          },
+          "is_blocker": false,
+          "in_original_commitment": false,
+          "freeze_exception": null,
+          "dispatch_rank": "focused_scope",
+          "focus_hold": null,
+          "unlanded_result_pr": null,
+          "pending_reviews": [],
+          "waiting_on_prereqs": [],
+          "dependencies": []
+        },
+        {
+          "id": "ants-a5",
+          "title": "Polish colony export diagnostic wording",
+          "state": "open",
+          "kind": "task",
+          "priority": 2,
+          "assignee": null,
+          "is_blocker": false,
+          "in_original_commitment": true,
+          "freeze_exception": null,
+          "dispatch_rank": null,
+          "focus_hold": {
+            "hold": "frozen",
+            "milestone": "ms-k4p",
+            "milestone_name": "Sign-up on the host",
+            "phase": "release_candidate"
+          },
+          "unlanded_result_pr": null,
+          "pending_reviews": [],
+          "waiting_on_prereqs": [],
+          "dependencies": []
+        }
+      ],
+      "removal_records": [],
+      "removal_exposures": []
+    },
+    {
+      "board": "hub",
+      "readable": true,
+      "participation": "accepted",
+      "local_owner": "daruk",
+      "release_version": "1.4.0",
+      "target": {
+        "kind": "branch",
+        "repo": "https://anthub.quangle.net/quang/anthub",
+        "branch": "main"
+      },
+      "focus": {
+        "status": "focused",
+        "spillover": false,
+        "backlog": false
+      },
+      "candidate": null,
+      "ready": false,
+      "not_ready_reasons": [
+        {
+          "code": "blocker_open",
+          "count": 1
+        },
+        {
+          "code": "candidate_missing"
+        }
+      ],
+      "counts": {
+        "original_committed": 6,
+        "added_after_activation": 0,
+        "completed_from_original": 4,
+        "completed_total": 4,
+        "failed_not_delivered": 0,
+        "removed_from_original": 0,
+        "removed_added": 0,
+        "carried_over_from_original": 0,
+        "carried_over_added": 0,
+        "remaining_open": 2,
+        "blockers_total": 2,
+        "blockers_done": 1,
+        "blockers_failed": 0,
+        "blockers_unlanded_or_review": 1,
+        "pending_reviews": 1
+      },
+      "tasks_scope": "open",
+      "tasks_total": 2,
+      "tasks_truncated": false,
+      "next_cursor": null,
+      "tasks": [
+        {
+          "id": "hub-h1",
+          "title": "Pair a terminal over HTTPS",
+          "state": "waiting",
+          "kind": "task",
+          "priority": 1,
+          "assignee": {
+            "kind": "ant",
+            "ant": "daruk"
+          },
+          "is_blocker": true,
+          "in_original_commitment": true,
+          "freeze_exception": null,
+          "dispatch_rank": null,
+          "focus_hold": null,
+          "unlanded_result_pr": "https://anthub.quangle.net/quang/anthub#88",
+          "pending_reviews": [
+            {
+              "id": "hub-h1.1",
+              "title": "Review terminal pairing over HTTPS",
+              "state": "open",
+              "assignee": {
+                "kind": "ant",
+                "ant": "rauru"
+              }
+            }
+          ],
+          "waiting_on_prereqs": [],
+          "dependencies": []
+        },
+        {
+          "id": "hub-h2",
+          "title": "Report pairing state to the web page",
+          "state": "open",
+          "kind": "task",
+          "priority": 2,
+          "assignee": null,
+          "is_blocker": false,
+          "in_original_commitment": true,
+          "freeze_exception": null,
+          "dispatch_rank": null,
+          "focus_hold": {
+            "hold": "frozen",
+            "milestone": "ms-k4p",
+            "milestone_name": "Sign-up on the host",
+            "phase": "release_candidate"
+          },
+          "unlanded_result_pr": null,
+          "pending_reviews": [],
+          "waiting_on_prereqs": [],
+          "dependencies": []
+        }
+      ],
+      "removal_records": [],
+      "removal_exposures": []
+    },
+    {
+      "board": "web",
+      "readable": true,
+      "participation": "accepted",
+      "local_owner": "mipha",
+      "release_version": null,
+      "target": {
+        "kind": "branch",
+        "repo": "https://anthub.quangle.net/quang/ants-web",
+        "branch": "main",
+        "tip_sha": "74e7ebab74e7ebab74e7ebab74e7ebab74e7ebab",
+        "tip_as_of": "2026-12-15T17:55:00Z"
+      },
+      "focus": {
+        "status": "pending",
+        "active_focus": "ms-msg",
+        "spillover": false,
+        "backlog": false
+      },
+      "candidate": null,
+      "ready": true,
+      "not_ready_reasons": [],
+      "counts": {
+        "original_committed": 5,
+        "added_after_activation": 1,
+        "completed_from_original": 1,
+        "completed_total": 2,
+        "failed_not_delivered": 1,
+        "removed_from_original": 1,
+        "removed_added": 0,
+        "carried_over_from_original": 1,
+        "carried_over_added": 0,
+        "remaining_open": 1,
+        "blockers_total": 1,
+        "blockers_done": 1,
+        "blockers_failed": 0,
+        "blockers_unlanded_or_review": 0,
+        "pending_reviews": 0
+      },
+      "tasks_scope": "open",
+      "tasks_total": 1,
+      "tasks_truncated": false,
+      "next_cursor": null,
+      "tasks": [
+        {
+          "id": "web-w4",
+          "title": "Show sign-up pairing state",
+          "state": "open",
+          "kind": "task",
+          "priority": 2,
+          "assignee": {
+            "kind": "ant",
+            "ant": "mipha-host"
+          },
+          "is_blocker": false,
+          "in_original_commitment": true,
+          "freeze_exception": null,
+          "dispatch_rank": null,
+          "focus_hold": {
+            "hold": "frozen",
+            "milestone": "ms-k4p",
+            "milestone_name": "Sign-up on the host",
+            "phase": "release_candidate"
+          },
+          "unlanded_result_pr": null,
+          "pending_reviews": [],
+          "waiting_on_prereqs": [
+            {
+              "kind": "visible",
+              "task": "hub-h2",
+              "board": "hub",
+              "state": "open"
+            }
+          ],
+          "dependencies": [
+            {
+              "kind": "blocks",
+              "target": {
+                "kind": "visible",
+                "task": "hub-h2",
+                "board": "hub",
+                "state": "open"
+              }
+            }
+          ]
+        }
+      ],
+      "removal_records": [
+        {
+          "removal_seq": 405,
+          "task": "web-w2",
+          "board": "web",
+          "kind": {
+            "kind": "remove_tasks"
+          },
+          "by": "mipha",
+          "at": "2026-12-14T15:00:00Z",
+          "reason": "message search moved to ms-msg",
+          "request_exclusion": false,
+          "preview_digest": "sha256:5e0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8",
+          "was_blocker": false,
+          "work_state_at_apply": "active",
+          "evidence_at_apply": {
+            "board_target": {
+              "kind": "unset"
+            },
+            "prs": [],
+            "verified_in_candidate": {
+              "status": "unknown",
+              "reason": "target_unset"
+            }
+          }
+        }
+      ],
+      "removal_exposures": [
+        {
+          "removal_seq": 405,
+          "task": "web-w2",
+          "board": "web",
+          "request_exclusion": false,
+          "removed_at_seq": 405,
+          "watched_prs": {}
+        }
+      ]
+    }
+  ]
+}

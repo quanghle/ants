@@ -130,6 +130,8 @@ fn only_a_fired_wait_on_commands_is_left_to_this_module() {
         since: Utc::now(),
         fence: Some(3),
         wait: Some(WaitSpec { kind, on: None, deadline: Utc::now() }),
+        dispatch_rank: 0,
+        focus_seq: 0,
     };
     assert!(is_watched_here(&due(DueReason::WaitFired, WaitKind::Command)));
     assert!(!is_watched_here(&due(DueReason::WaitFired, WaitKind::Person)));

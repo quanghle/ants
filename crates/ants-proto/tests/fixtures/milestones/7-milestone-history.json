@@ -1,0 +1,487 @@
+{
+  "schema_version": 1,
+  "log_seq": 470,
+  "as_of": "2026-12-15T19:05:00Z",
+  "viewer": {
+    "by": "alice",
+    "web": true
+  },
+  "filter": {
+    "board": null,
+    "task_scope": "open"
+  },
+  "milestone": {
+    "id": "ms-r7q",
+    "name": "Sign-in hardening",
+    "owner_board": "ants",
+    "phase": "complete",
+    "release_path": true,
+    "frozen_at": "2026-12-13T12:00:00Z",
+    "completed_seq": 460,
+    "post_completion_exposure": true
+  },
+  "overall": {
+    "ready": true,
+    "not_ready_boards": [],
+    "pending_disarms": 1,
+    "late_merge_warnings": 2,
+    "counts": {
+      "original_committed": 15,
+      "added_after_activation": 1,
+      "completed_from_original": 11,
+      "completed_total": 12,
+      "failed_not_delivered": 0,
+      "removed_from_original": 4,
+      "removed_added": 0,
+      "carried_over_from_original": 0,
+      "carried_over_added": 0,
+      "remaining_open": 0,
+      "blockers_total": 5,
+      "blockers_done": 5,
+      "blockers_failed": 0,
+      "blockers_unlanded_or_review": 0,
+      "pending_reviews": 0
+    }
+  },
+  "boards": [
+    {
+      "board": "ants",
+      "readable": true,
+      "participation": "accepted",
+      "local_owner": "ganondorf",
+      "release_version": "0.8.2",
+      "target": {
+        "kind": "candidate",
+        "version": "0.8.2",
+        "commit": "8318695e49b19c6230e6db515f89415061cab135"
+      },
+      "focus": {
+        "status": "pending",
+        "active_focus": "ms-k4p",
+        "spillover": false,
+        "backlog": false
+      },
+      "candidate": {
+        "version": "0.8.2",
+        "commit": "8318695e49b19c6230e6db515f89415061cab135",
+        "verified": true,
+        "signed_off": true,
+        "invalidated": null
+      },
+      "ready": true,
+      "not_ready_reasons": [],
+      "counts": {
+        "original_committed": 9,
+        "added_after_activation": 1,
+        "completed_from_original": 7,
+        "completed_total": 8,
+        "failed_not_delivered": 0,
+        "removed_from_original": 2,
+        "removed_added": 0,
+        "carried_over_from_original": 0,
+        "carried_over_added": 0,
+        "remaining_open": 0,
+        "blockers_total": 3,
+        "blockers_done": 3,
+        "blockers_failed": 0,
+        "blockers_unlanded_or_review": 0,
+        "pending_reviews": 0
+      },
+      "tasks_scope": "open",
+      "tasks_total": 0,
+      "tasks_truncated": false,
+      "next_cursor": null,
+      "tasks": [],
+      "removal_records": [
+        {
+          "removal_seq": 420,
+          "task": "ants-a4",
+          "board": "ants",
+          "kind": {
+            "kind": "remove_tasks"
+          },
+          "by": "ganondorf",
+          "at": "2026-12-15T18:00:00Z",
+          "reason": "deferred to 0.10: sign-up throttling not ready",
+          "request_exclusion": true,
+          "preview_digest": "sha256:1c4f0e9d8b7a6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d",
+          "was_blocker": false,
+          "work_state_at_apply": "open_pr",
+          "evidence_at_apply": {
+            "board_target": {
+              "kind": "candidate",
+              "version": "0.8.2-rc.1",
+              "commit": "8318695e49b19c6230e6db515f89415061cab135"
+            },
+            "prs": [
+              {
+                "pr_url": "https://anthub.quangle.net/quang/ants#208",
+                "pr_state": "open",
+                "head": "8888999988889999888899998888999988889999",
+                "observable_arm": {
+                  "state": "unknown"
+                },
+                "contained": {
+                  "status": "unknown",
+                  "reason": "landing_commit_unknown"
+                }
+              }
+            ],
+            "verified_in_candidate": {
+              "status": "unknown",
+              "reason": "attestation_missing"
+            }
+          },
+          "approval": {
+            "by": "quang",
+            "at": "2026-12-15T17:58:00Z"
+          },
+          "candidate_decision": {
+            "version": "0.8.2-rc.1",
+            "commit": "8318695e49b19c6230e6db515f89415061cab135",
+            "by": "quang",
+            "at": "2026-12-15T17:58:00Z",
+            "reason": "void rc.1; rebuild 0.8.2 without sign-up throttling"
+          }
+        },
+        {
+          "removal_seq": 420,
+          "task": "ants-a6",
+          "board": "ants",
+          "kind": {
+            "kind": "remove_tasks"
+          },
+          "by": "ganondorf",
+          "at": "2026-12-15T18:00:00Z",
+          "reason": "deferred to 0.10: sign-up throttling not ready",
+          "request_exclusion": true,
+          "preview_digest": "sha256:1c4f0e9d8b7a6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d",
+          "was_blocker": false,
+          "work_state_at_apply": "active",
+          "evidence_at_apply": {
+            "board_target": {
+              "kind": "candidate",
+              "version": "0.8.2-rc.1",
+              "commit": "8318695e49b19c6230e6db515f89415061cab135"
+            },
+            "prs": [],
+            "verified_in_candidate": {
+              "status": "unknown",
+              "reason": "attestation_missing"
+            }
+          },
+          "approval": {
+            "by": "quang",
+            "at": "2026-12-15T17:58:00Z"
+          },
+          "candidate_decision": {
+            "version": "0.8.2-rc.1",
+            "commit": "8318695e49b19c6230e6db515f89415061cab135",
+            "by": "quang",
+            "at": "2026-12-15T17:58:00Z",
+            "reason": "void rc.1; rebuild 0.8.2 without sign-up throttling"
+          }
+        }
+      ],
+      "removal_exposures": [
+        {
+          "removal_seq": 420,
+          "task": "ants-a4",
+          "board": "ants",
+          "request_exclusion": true,
+          "removed_at_seq": 420,
+          "watched_prs": {
+            "https://anthub.quangle.net/quang/ants#208": {
+              "pr_url": "https://anthub.quangle.net/quang/ants#208",
+              "origin": "at_removal",
+              "joined_seq": 420,
+              "watch_state": {
+                "state": "landed",
+                "at": "2026-12-15T19:00:00Z",
+                "head": "8888999988889999888899998888999988889999",
+                "merge_sha": "9999000099990000999900009999000099990000"
+              },
+              "last_head": "8888999988889999888899998888999988889999",
+              "last_arm": {
+                "state": "unknown"
+              },
+              "disarm": {
+                "status": "pending",
+                "since": "2026-12-15T18:00:00Z",
+                "trigger": {
+                  "kind": "removal_requested_exclusion"
+                }
+              }
+            }
+          },
+          "late_merges": [
+            {
+              "pr_url": "https://anthub.quangle.net/quang/ants#208",
+              "repo": "https://anthub.quangle.net/quang/ants",
+              "head": "8888999988889999888899998888999988889999",
+              "merge_sha": "9999000099990000999900009999000099990000",
+              "observed_at": "2026-12-15T19:00:00Z",
+              "post_completion": true
+            }
+          ]
+        },
+        {
+          "removal_seq": 420,
+          "task": "ants-a6",
+          "board": "ants",
+          "request_exclusion": true,
+          "removed_at_seq": 420,
+          "watched_prs": {}
+        }
+      ]
+    },
+    {
+      "board": "hub",
+      "readable": true,
+      "participation": "accepted",
+      "local_owner": "daruk",
+      "release_version": "1.3.0",
+      "target": {
+        "kind": "candidate",
+        "version": "1.3.0",
+        "commit": "4f1e2d3c4b5a69788796a5b4c3d2e1f0a9b8c7d6"
+      },
+      "focus": {
+        "status": "pending",
+        "active_focus": "ms-k4p",
+        "spillover": false,
+        "backlog": false
+      },
+      "candidate": {
+        "version": "1.3.0",
+        "commit": "4f1e2d3c4b5a69788796a5b4c3d2e1f0a9b8c7d6",
+        "verified": true,
+        "signed_off": true,
+        "invalidated": null
+      },
+      "ready": true,
+      "not_ready_reasons": [],
+      "counts": {
+        "original_committed": 6,
+        "added_after_activation": 0,
+        "completed_from_original": 4,
+        "completed_total": 4,
+        "failed_not_delivered": 0,
+        "removed_from_original": 2,
+        "removed_added": 0,
+        "carried_over_from_original": 0,
+        "carried_over_added": 0,
+        "remaining_open": 0,
+        "blockers_total": 2,
+        "blockers_done": 2,
+        "blockers_failed": 0,
+        "blockers_unlanded_or_review": 0,
+        "pending_reviews": 0
+      },
+      "tasks_scope": "open",
+      "tasks_total": 0,
+      "tasks_truncated": false,
+      "next_cursor": null,
+      "tasks": [],
+      "removal_records": [
+        {
+          "removal_seq": 430,
+          "task": "hub-h7",
+          "board": "hub",
+          "kind": {
+            "kind": "remove_tasks"
+          },
+          "by": "daruk",
+          "at": "2026-12-15T18:30:00Z",
+          "reason": "terminal pairing moves to hub 1.4",
+          "request_exclusion": true,
+          "preview_digest": "sha256:7d2c4b6a8e0f1a3c5e7d9b1f3a5c7e9b0d2f4a6c8e0b2d4f6a8c0e2b4d6f8a0c",
+          "was_blocker": false,
+          "work_state_at_apply": "open_pr",
+          "evidence_at_apply": {
+            "board_target": {
+              "kind": "branch",
+              "repo": "https://anthub.quangle.net/quang/anthub",
+              "branch": "main",
+              "tip_sha": "5a5a6b6b5a5a6b6b5a5a6b6b5a5a6b6b5a5a6b6b",
+              "tip_as_of": "2026-12-15T18:20:00Z"
+            },
+            "prs": [
+              {
+                "pr_url": "https://anthub.quangle.net/quang/anthub#91",
+                "pr_state": "open",
+                "head": "6c6c7d7d6c6c7d7d6c6c7d7d6c6c7d7d6c6c7d7d",
+                "observable_arm": {
+                  "state": "armed"
+                },
+                "contained": {
+                  "status": "unknown",
+                  "reason": "landing_commit_unknown"
+                }
+              }
+            ],
+            "verified_in_candidate": {
+              "status": "unknown",
+              "reason": "candidate_not_pinned"
+            }
+          },
+          "approval": {
+            "by": "daruk",
+            "at": "2026-12-15T18:28:00Z"
+          }
+        },
+        {
+          "removal_seq": 430,
+          "task": "hub-h8",
+          "board": "hub",
+          "kind": {
+            "kind": "remove_tasks"
+          },
+          "by": "daruk",
+          "at": "2026-12-15T18:30:00Z",
+          "reason": "terminal pairing moves to hub 1.4",
+          "request_exclusion": true,
+          "preview_digest": "sha256:7d2c4b6a8e0f1a3c5e7d9b1f3a5c7e9b0d2f4a6c8e0b2d4f6a8c0e2b4d6f8a0c",
+          "was_blocker": false,
+          "work_state_at_apply": "open_pr",
+          "evidence_at_apply": {
+            "board_target": {
+              "kind": "branch",
+              "repo": "https://anthub.quangle.net/quang/anthub",
+              "branch": "main",
+              "tip_sha": "5a5a6b6b5a5a6b6b5a5a6b6b5a5a6b6b5a5a6b6b",
+              "tip_as_of": "2026-12-15T18:20:00Z"
+            },
+            "prs": [
+              {
+                "pr_url": "https://anthub.quangle.net/quang/anthub#92",
+                "pr_state": "open",
+                "head": "7e7e8f8f7e7e8f8f7e7e8f8f7e7e8f8f7e7e8f8f",
+                "observable_arm": {
+                  "state": "unknown"
+                },
+                "contained": {
+                  "status": "unknown",
+                  "reason": "landing_commit_unknown"
+                }
+              }
+            ],
+            "verified_in_candidate": {
+              "status": "unknown",
+              "reason": "candidate_not_pinned"
+            }
+          },
+          "approval": {
+            "by": "daruk",
+            "at": "2026-12-15T18:28:00Z"
+          }
+        }
+      ],
+      "removal_exposures": [
+        {
+          "removal_seq": 430,
+          "task": "hub-h7",
+          "board": "hub",
+          "request_exclusion": true,
+          "removed_at_seq": 430,
+          "watched_prs": {
+            "https://anthub.quangle.net/quang/anthub#91": {
+              "pr_url": "https://anthub.quangle.net/quang/anthub#91",
+              "origin": "at_removal",
+              "joined_seq": 430,
+              "watch_state": {
+                "state": "active"
+              },
+              "last_head": "6c6c7d7d6c6c7d7d6c6c7d7d6c6c7d7d6c6c7d7d",
+              "last_arm": {
+                "state": "armed"
+              },
+              "disarm": {
+                "status": "pending",
+                "since": "2026-12-15T18:30:00Z",
+                "trigger": {
+                  "kind": "removal_requested_exclusion"
+                }
+              }
+            }
+          }
+        },
+        {
+          "removal_seq": 430,
+          "task": "hub-h8",
+          "board": "hub",
+          "request_exclusion": true,
+          "removed_at_seq": 430,
+          "watched_prs": {
+            "https://anthub.quangle.net/quang/anthub#92": {
+              "pr_url": "https://anthub.quangle.net/quang/anthub#92",
+              "origin": "at_removal",
+              "joined_seq": 430,
+              "watch_state": {
+                "state": "landed",
+                "at": "2026-12-15T19:02:00Z",
+                "head": "7e7e8f8f7e7e8f8f7e7e8f8f7e7e8f8f7e7e8f8f",
+                "merge_sha": "8a8a9b9b8a8a9b9b8a8a9b9b8a8a9b9b8a8a9b9b"
+              },
+              "last_head": "7e7e8f8f7e7e8f8f7e7e8f8f7e7e8f8f7e7e8f8f",
+              "last_arm": {
+                "state": "unknown"
+              },
+              "disarm": {
+                "status": "pending",
+                "since": "2026-12-15T18:30:00Z",
+                "trigger": {
+                  "kind": "removal_requested_exclusion"
+                }
+              }
+            }
+          },
+          "late_merges": [
+            {
+              "pr_url": "https://anthub.quangle.net/quang/anthub#92",
+              "repo": "https://anthub.quangle.net/quang/anthub",
+              "head": "7e7e8f8f7e7e8f8f7e7e8f8f7e7e8f8f7e7e8f8f",
+              "merge_sha": "8a8a9b9b8a8a9b9b8a8a9b9b8a8a9b9b8a8a9b9b",
+              "observed_at": "2026-12-15T19:02:00Z",
+              "post_completion": true
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "post_completion_warnings": [
+    {
+      "board": "ants",
+      "removal_seq": 420,
+      "task": "ants-a4",
+      "pr_url": "https://anthub.quangle.net/quang/ants#208",
+      "repo": "https://anthub.quangle.net/quang/ants",
+      "head": "8888999988889999888899998888999988889999",
+      "merge_sha": "9999000099990000999900009999000099990000",
+      "observed_at": "2026-12-15T19:00:00Z",
+      "post_completion": true,
+      "allowed_actions": [
+        "scope_only_ack",
+        "create_revert_tasks",
+        "create_feature_disable_task"
+      ]
+    },
+    {
+      "board": "hub",
+      "removal_seq": 430,
+      "task": "hub-h8",
+      "pr_url": "https://anthub.quangle.net/quang/anthub#92",
+      "repo": "https://anthub.quangle.net/quang/anthub",
+      "head": "7e7e8f8f7e7e8f8f7e7e8f8f7e7e8f8f7e7e8f8f",
+      "merge_sha": "8a8a9b9b8a8a9b9b8a8a9b9b8a8a9b9b8a8a9b9b",
+      "observed_at": "2026-12-15T19:02:00Z",
+      "post_completion": true,
+      "allowed_actions": [
+        "scope_only_ack",
+        "create_revert_tasks",
+        "create_feature_disable_task"
+      ]
+    }
+  ]
+}

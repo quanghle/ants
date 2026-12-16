@@ -111,7 +111,7 @@ impl super::Mcp {
     /// Leave the refusal in the task log before the daemon settles the wake.
     pub(crate) async fn stall_unsupported(&self, thread: &ThreadId, reason: &str) -> Result<(), String> {
         let attempt = self.task_attempt(thread).ok_or("no task attempt was taken up by this turn")?;
-        let change = TaskChange::Stalled { reason: reason.to_owned() };
+        let change = TaskChange::Stalled { reason: reason.to_owned(), focus_seq: None };
         let op = TaskOp::Change { task: attempt.task.clone(), change };
         self.hub.ask_task(thread, op, Some(attempt.fence)).await.map(drop)
     }

@@ -92,6 +92,8 @@ pub enum Error {
          .1 to .9999"
     )]
     InvalidTaskId(String),
+    #[error("invalid milestone id {0:?}: use ms-<base>, the base 3-16 of a-z and 0-9")]
+    InvalidMilestoneId(String),
     #[error("invalid board: {0}")]
     InvalidBoard(String),
     /// A task record, a board or a task due found under another key than its own.

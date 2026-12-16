@@ -333,6 +333,7 @@ impl Dispatcher<'_> {
             machine: self.machine.clone(),
             trails,
             channel: root.as_ref().map(|root| root.channel.clone()),
+            focus_seq: None,
         };
         let request =
             TaskRequest::new(&Requester::Ant(self.ant.clone()), TaskOp::Change { task: due.task.clone(), change });

@@ -100,6 +100,7 @@ impl Permissions {
             subject::kv(COLONY_SETTINGS_BUCKET, COLONY_SETTINGS_KEY),
             // A human's task requests: it asks as the ant it is.
             subject::taskadm_human(assistant),
+            subject::taskread_human(assistant),
             format!("$JS.API.STREAM.INFO.{OUTBOX_STREAM}"),
             format!("$JS.API.STREAM.INFO.{INTAKE_STREAM}"),
             format!("$JS.API.STREAM.MSG.GET.{INTAKE_STREAM}"),

@@ -250,7 +250,7 @@ pub(super) fn follow_up(
     if task.state.is_closed() {
         let open = reviews_of(set, &task.id).find(|r| !r.state.is_closed())?;
         let reason = format!("not made, nothing left to review: {} is closed as {}", task.id, task.state.as_str());
-        let change = TaskChange::Closed { resolution: Resolution::Failed, reason, verdict: None };
+        let change = TaskChange::closed(Resolution::Failed, reason, None);
         return Some(FollowUp { task: open.id.clone(), by, change });
     }
     let pull_request = waited_on(task, None);

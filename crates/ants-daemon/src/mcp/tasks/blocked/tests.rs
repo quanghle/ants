@@ -53,6 +53,7 @@ fn parked(id: &str, ant: &str, on: &str) -> Task {
         machine: "m1".parse().unwrap(),
         trails: Default::default(),
         channel: None,
+        focus_seq: None,
     };
     let wait = WaitSpec { kind: WaitKind::Task, on: Some(on.to_owned()), deadline: at(600) };
     let mut set = event(1, TaskChange::WaitSet { wait });
@@ -110,6 +111,8 @@ fn due(id: &str) -> TaskDue {
         since: at(10),
         fence: None,
         wait: None,
+        dispatch_rank: 0,
+        focus_seq: 0,
     }
 }
 

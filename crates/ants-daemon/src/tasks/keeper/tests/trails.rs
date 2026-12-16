@@ -15,7 +15,7 @@ fn under(task: &TaskId, change: TaskChange, fence: u64) -> TaskRequest {
 }
 
 fn done() -> TaskChange {
-    TaskChange::Closed { resolution: Resolution::Done, reason: "done".to_owned(), verdict: None }
+    TaskChange::closed(Resolution::Done, "done", None)
 }
 
 fn refused(outcome: Option<TaskOutcome>) -> TaskRefusal {
@@ -64,8 +64,7 @@ async fn done_waits_for_a_trail_run_linked_under_the_attempt_and_a_trusted_one_r
     assert!(stores.task(&skipped).await.unwrap().unwrap().task.live_attempt().unwrap().no_trail.is_none());
 
     let (failed, fence) = started_on(&asker, &stores, "Cannot be done").await;
-    let failure =
-        TaskChange::Closed { resolution: Resolution::Failed, reason: "the API is gone".to_owned(), verdict: None };
+    let failure = TaskChange::closed(Resolution::Failed, "the API is gone", None);
     applied(asker.ask(&under(&failed, failure, fence)).await.unwrap());
 }
 

@@ -824,7 +824,7 @@ async fn started_and_done(daemon: &Daemon, keeper: &Asker, stores: &Stores, titl
         })
         .await;
     let attempt = stores.task(&task).await.unwrap().unwrap().task.attempt.expect("an attempt");
-    let done = TaskChange::Closed { resolution: Resolution::Done, reason: "done".to_owned(), verdict: None };
+    let done = TaskChange::closed(Resolution::Done, "done", None);
     let close = |change| {
         let mut close =
             TaskRequest::new(&Requester::Ant(daemon.ant.clone()), TaskOp::Change { task: task.clone(), change });
@@ -833,7 +833,7 @@ async fn started_and_done(daemon: &Daemon, keeper: &Asker, stores: &Stores, titl
     };
     let closed = matches!(keeper.ask(&close(done)).await.unwrap(), Some(ants_proto::TaskOutcome::Applied { .. }));
     if !closed {
-        let failed = TaskChange::Closed { resolution: Resolution::Failed, reason: "no".to_owned(), verdict: None };
+        let failed = TaskChange::closed(Resolution::Failed, "no", None);
         applied(keeper.ask(&close(failed)).await.unwrap());
     }
     (attempt.trails, closed)

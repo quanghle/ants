@@ -1,0 +1,27 @@
+{
+  "outcome": "refused",
+  "refusal": {
+    "refusal": "removal_preview_invalidated",
+    "milestone": "ms-k4p",
+    "reasons": [
+      {
+        "reason": "board_target_changed",
+        "board": "web"
+      },
+      {
+        "reason": "pull_request_changed",
+        "task": "ants-a4",
+        "pr_url": "https://anthub.quangle.net/quang/ants#204"
+      },
+      {
+        "reason": "containment_evidence_changed",
+        "task": "ants-a3",
+        "pr_url": "https://anthub.quangle.net/quang/ants#199"
+      },
+      {
+        "reason": "task_changed",
+        "task": "hub-h3"
+      }
+    ]
+  }
+}

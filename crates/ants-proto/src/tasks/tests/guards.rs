@@ -19,6 +19,7 @@ fn started(task: &Task, minute: u32, fence: u64) -> Task {
         machine: machine(),
         trails: Default::default(),
         channel: None,
+        focus_seq: None,
     };
     let mut active = Task::apply(Some(task), &event(task.id.as_str(), "dev-b", minute, start)).unwrap();
     active.attempt.as_mut().unwrap().fence = fence;
@@ -34,7 +35,7 @@ fn the_third_attempt_ending_lost_or_stalled_stalls_the_task_until_reopened_or_as
     let open = task("sq-a", "alice", 1, 1, Some(ant("dev-b")));
     let first = lost(&started(&open, 2, 10), 3, 10);
     assert_eq!((first.state, first.misses), (TaskState::Open, 1));
-    let stall = TaskChange::Stalled { reason: "no declaration twice".into() };
+    let stall = TaskChange::Stalled { reason: "no declaration twice".into(), focus_seq: None };
     let second = Task::apply(Some(&started(&first, 4, 20)), &event("sq-a", "dev-a", 5, stall)).unwrap();
     assert_eq!((second.state, second.misses), (TaskState::Stalled, 2));
     let reassigned = Task::apply(
@@ -77,6 +78,7 @@ fn every_reader_folding_the_log_counts_the_same_misses() {
             machine: machine(),
             trails: Default::default(),
             channel: None,
+            focus_seq: None,
         };
         events.push((seq, event("sq-a", "dev-b", 2 + 2 * n, start)));
         events.push((seq + 1, fenced(event("sq-a", "dev-b", 3 + 2 * n, TaskChange::AttemptLost), seq)));

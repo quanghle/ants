@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "log_seq": 412,
+  "as_of": "2026-12-14T18:00:00Z",
+  "task": "web-w4",
+  "board": "web",
+  "ready_reasons": [
+    {
+      "reason": "blocked_by",
+      "blocker": {
+        "kind": "visible",
+        "task": "hub-h2",
+        "board": "hub",
+        "state": "open"
+      }
+    }
+  ],
+  "focus_hold": {
+    "hold": "frozen",
+    "milestone": "ms-k4p",
+    "milestone_name": "Sign-up on the host",
+    "phase": "release_candidate"
+  },
+  "dispatch_rank": null,
+  "waiting_on_prereqs": [
+    {
+      "kind": "visible",
+      "task": "hub-h2",
+      "board": "hub",
+      "state": "open"
+    }
+  ]
+}

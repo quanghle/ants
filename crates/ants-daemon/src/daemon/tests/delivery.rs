@@ -658,6 +658,7 @@ async fn forge_notices_keep_an_active_task_thread_writable_and_do_not_reply_to_t
         machine: "m".parse().unwrap(),
         trails: Default::default(),
         channel: None,
+        focus_seq: None,
     };
     let request = TaskRequest::new(&Requester::Ant(bus.dev.clone()), TaskOp::Change { task, change });
     applied(keeping.ask(&request).await.unwrap());

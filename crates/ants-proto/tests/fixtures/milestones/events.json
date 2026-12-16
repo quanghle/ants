@@ -1,0 +1,295 @@
+[
+  {
+    "milestone": "ms-k4p",
+    "by": "ganondorf",
+    "at": "2026-12-14T09:00:01Z",
+    "request": "01a275e0-0000-7000-8000-000000000001",
+    "change": {
+      "kind": "created",
+      "name": "Sign-up on the host",
+      "owner_board": "ants",
+      "release_version": "0.9.0",
+      "local_owner": "ganondorf"
+    }
+  },
+  {
+    "milestone": "ms-k4p",
+    "by": "ganondorf",
+    "at": "2026-12-14T09:01:01Z",
+    "request": "01a275e0-0000-7000-8000-000000000002",
+    "change": {
+      "kind": "invited",
+      "board": "hub"
+    }
+  },
+  {
+    "milestone": "ms-k4p",
+    "by": "ganondorf",
+    "at": "2026-12-14T09:02:01Z",
+    "request": "01a275e0-0000-7000-8000-000000000003",
+    "change": {
+      "kind": "invited",
+      "board": "web"
+    }
+  },
+  {
+    "milestone": "ms-k4p",
+    "by": "daruk",
+    "at": "2026-12-14T09:10:01Z",
+    "request": "01a275e0-0000-7000-8000-000000000004",
+    "change": {
+      "kind": "accepted",
+      "board": "hub",
+      "local_owner": "daruk",
+      "release_version": "1.4.0"
+    }
+  },
+  {
+    "milestone": "ms-k4p",
+    "by": "mipha",
+    "at": "2026-12-14T09:12:01Z",
+    "request": "01a275e0-0000-7000-8000-000000000005",
+    "change": {
+      "kind": "accepted",
+      "board": "web",
+      "local_owner": "mipha"
+    }
+  },
+  {
+    "milestone": "ms-k4p",
+    "by": "ganondorf",
+    "at": "2026-12-14T09:20:01Z",
+    "request": "01a275e0-0000-7000-8000-000000000006",
+    "change": {
+      "kind": "board_target_set",
+      "board": "ants",
+      "repo": "https://anthub.quangle.net/quang/ants",
+      "branch": "main"
+    }
+  },
+  {
+    "milestone": "ms-k4p",
+    "by": "daruk",
+    "at": "2026-12-14T09:21:01Z",
+    "request": "01a275e0-0000-7000-8000-000000000007",
+    "change": {
+      "kind": "board_target_set",
+      "board": "hub",
+      "repo": "https://anthub.quangle.net/quang/anthub",
+      "branch": "main"
+    }
+  },
+  {
+    "milestone": "ms-k4p",
+    "by": "mipha",
+    "at": "2026-12-14T09:22:01Z",
+    "request": "01a275e0-0000-7000-8000-000000000008",
+    "change": {
+      "kind": "board_target_set",
+      "board": "web",
+      "repo": "https://anthub.quangle.net/quang/ants-web",
+      "branch": "main",
+      "tip": {
+        "sha": "74e7ebab74e7ebab74e7ebab74e7ebab74e7ebab",
+        "as_of": "2026-12-14T09:21:30Z",
+        "recorded_by": "mipha",
+        "recorded_at": "2026-12-14T09:22:01Z"
+      }
+    }
+  },
+  {
+    "milestone": "ms-k4p",
+    "by": "ganondorf",
+    "at": "2026-12-14T09:30:01Z",
+    "request": "01a275e0-0000-7000-8000-000000000009",
+    "change": {
+      "kind": "scope_added",
+      "tasks": [
+        "ants-a1",
+        "ants-a3"
+      ],
+      "blocker": true
+    }
+  },
+  {
+    "milestone": "ms-k4p",
+    "by": "mipha",
+    "at": "2026-12-14T09:31:01Z",
+    "request": "01a275e0-0000-7000-8000-000000000010",
+    "change": {
+      "kind": "scope_added",
+      "tasks": [
+        "web-w4",
+        "web-w5"
+      ]
+    }
+  },
+  {
+    "milestone": "ms-k4p",
+    "by": "ganondorf",
+    "at": "2026-12-14T10:00:01Z",
+    "request": "01a275e0-0000-7000-8000-000000000011",
+    "change": {
+      "kind": "activated"
+    }
+  },
+  {
+    "milestone": "ms-k4p",
+    "by": "quang",
+    "at": "2026-12-14T16:00:01Z",
+    "request": "01a275e0-0000-7000-8000-000000000014",
+    "change": {
+      "kind": "frozen",
+      "reason": "sign-up scope settled"
+    }
+  },
+  {
+    "milestone": "ms-k4p",
+    "by": "ganondorf",
+    "at": "2026-12-15T12:00:01Z",
+    "request": "01a275e0-0000-7000-8000-000000000015",
+    "change": {
+      "kind": "candidate_recorded",
+      "board": "ants",
+      "version": "0.9.0-rc.1",
+      "commit": "8318695e49b19c6230e6db515f89415061cab135"
+    }
+  },
+  {
+    "milestone": "ms-k4p",
+    "by": "ganondorf",
+    "at": "2026-12-15T18:00:01Z",
+    "request": "01a275e0-0000-7000-8000-000000000016",
+    "change": {
+      "kind": "tasks_removed",
+      "removals": [
+        {
+          "removal_seq": 0,
+          "task": "ants-a4",
+          "board": "ants",
+          "kind": {
+            "kind": "remove_tasks"
+          },
+          "by": "ganondorf",
+          "at": "2026-12-15T18:00:01Z",
+          "reason": "deferred to 0.10: sign-up throttling not ready",
+          "request_exclusion": true,
+          "preview_digest": "sha256:9f4c2a1b8e7d6c5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3ee12a",
+          "was_blocker": false,
+          "work_state_at_apply": "open_pr",
+          "evidence_at_apply": {
+            "board_target": {
+              "kind": "candidate",
+              "version": "0.9.0-rc.1",
+              "commit": "8318695e49b19c6230e6db515f89415061cab135"
+            },
+            "prs": [
+              {
+                "pr_url": "https://anthub.quangle.net/quang/ants#204",
+                "pr_state": "open",
+                "head": "cccc3333cccc3333cccc3333cccc3333cccc3333",
+                "observable_arm": {
+                  "state": "armed"
+                },
+                "contained": {
+                  "status": "unknown",
+                  "reason": "landing_commit_unknown"
+                }
+              }
+            ],
+            "verified_in_candidate": {
+              "status": "unknown",
+              "reason": "not_named_in_verification"
+            }
+          },
+          "approval": {
+            "by": "quang",
+            "at": "2026-12-15T17:58:00Z"
+          },
+          "candidate_decision": {
+            "version": "0.9.0-rc.1",
+            "commit": "8318695e49b19c6230e6db515f89415061cab135",
+            "by": "quang",
+            "at": "2026-12-15T17:58:00Z",
+            "reason": "void rc.1; rebuild without throttling"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "milestone": "ms-k4p",
+    "by": "keeper",
+    "at": "2026-12-15T18:05:00Z",
+    "change": {
+      "kind": "removal_pr_observed",
+      "removal_seq": 420,
+      "task": "ants-a4",
+      "pr_url": "https://anthub.quangle.net/quang/ants#204",
+      "head": "cccc3333cccc3333cccc3333cccc3333cccc3333",
+      "arm": {
+        "state": "unarmed",
+        "reason": "cancelled"
+      },
+      "at": "2026-12-15T18:05:00Z"
+    }
+  },
+  {
+    "milestone": "ms-k4p",
+    "by": "ganondorf",
+    "at": "2026-12-15T18:10:06Z",
+    "request": "01a275e0-0000-7000-8000-000000000017",
+    "change": {
+      "kind": "removal_disarm_resolved",
+      "removal_seq": 420,
+      "task": "ants-a4",
+      "pr_url": "https://anthub.quangle.net/quang/ants#204",
+      "resolution": {
+        "kind": "observed_disarmed",
+        "pr_url": "https://anthub.quangle.net/quang/ants#204",
+        "head": "cccc3333cccc3333cccc3333cccc3333cccc3333",
+        "by": "ganondorf",
+        "observed_at": "2026-12-15T18:10:00Z",
+        "recorded_at": "2026-12-15T18:10:06Z",
+        "reason": "verified merge queue cancelled"
+      }
+    }
+  },
+  {
+    "milestone": "ms-k4p",
+    "by": "mipha",
+    "at": "2026-12-15T18:40:01Z",
+    "request": "01a275e0-0000-7000-8000-000000000018",
+    "change": {
+      "kind": "carried_over",
+      "tasks": [
+        "web-w5"
+      ],
+      "to": "ms-k4q",
+      "reason": "sign-up, part two"
+    }
+  },
+  {
+    "milestone": "ms-k4q",
+    "by": "mipha",
+    "at": "2026-12-15T18:40:02Z",
+    "request": "01a275e0-0000-7000-8000-000000000018",
+    "change": {
+      "kind": "carried_over_in",
+      "from": "ms-k4p",
+      "origin_seq": 441,
+      "tasks": [
+        "web-w5"
+      ]
+    }
+  },
+  {
+    "milestone": "ms-k4p",
+    "by": "ganondorf",
+    "at": "2026-12-15T19:00:01Z",
+    "request": "01a275e0-0000-7000-8000-000000000019",
+    "change": {
+      "kind": "completed"
+    }
+  }
+]

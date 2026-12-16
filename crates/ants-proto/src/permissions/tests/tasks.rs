@@ -92,6 +92,47 @@ fn ants_and_humans_ask_the_keeper_each_on_its_own_subject() {
 }
 
 #[test]
+fn milestone_reads_are_answered_apart_for_ants_humans_and_web_devices() {
+    let human = Permissions::for_user(&p("alice"), Role::Human);
+    let web = Permissions::for_web(&p("alice"));
+    let ant = Permissions::for_user(&p("dev-a"), Role::Ant);
+    let assistant = Permissions::for_assistant(&p("pa"), &p("alice"));
+    let keeper = Permissions::for_task_keeper();
+    assert!(ant.publishes("ants.taskread.dev-a") && ant.hears("_INBOX.dev-a.taskread"));
+    for s in ["ants.taskread.dev-b", "ants.taskread.dev-a.person", "ants.taskread.dev-a.web"] {
+        assert!(!ant.publishes(s), "an ant reads as itself, not on {s}");
+    }
+    assert!(!ant.hears("_INBOX.dev-b.taskread") && !ant.hears("_PERSON.dev-a.taskread"));
+    assert!(assistant.publishes("ants.taskread.pa") && assistant.hears("_INBOX.pa.taskread"));
+    for s in ["ants.taskread.pa.person", "ants.taskread.alice.person", "ants.taskread.alice"] {
+        assert!(!assistant.publishes(s), "an assistant reads as the ant it is, not on {s}");
+    }
+    assert!(!assistant.hears("_PERSON.pa.taskread") && !assistant.hears("_PERSON.alice.taskread"));
+    assert!(human.publishes("ants.taskread.alice.person") && human.hears("_PERSON.alice.taskread"));
+    for s in ["ants.taskread.alice", "ants.taskread.alice.web", "ants.taskread.bob.person"] {
+        assert!(!human.publishes(s), "a human's CLI reads on its own subject, not on {s}");
+    }
+    assert!(!human.hears("_PERSON.bob.taskread"));
+    assert!(web.publishes("ants.taskread.alice.web") && web.hears("_INBOX.alice.taskread.web"));
+    for s in ["ants.taskread.alice.person", "ants.taskread.alice", "ants.taskread.bob.web"] {
+        assert!(!web.publishes(s), "a web device reads on its own subject, not on {s}");
+    }
+    assert!(!web.hears("_PERSON.alice.taskread"), "a web device hears none of its human's CLI replies");
+    for s in ["ants.taskread.dev-a", "ants.taskread.alice.person", "ants.taskread.alice.web"] {
+        assert!(keeper.hears(s) && !keeper.publishes(s), "the keeper hears {s} and asks nothing");
+    }
+    for s in ["_INBOX.dev-a.taskread", "_PERSON.alice.taskread", "_INBOX.alice.taskread.web"] {
+        assert!(keeper.publishes(s), "the keeper answers on {s}");
+    }
+    for s in ["_INBOX.alice.taskread.other", "_INBOX.alice.taskadm.web", "_PERSON.alice.other"] {
+        assert!(!keeper.publishes(s), "the keeper answers nothing on {s}");
+    }
+    for observer in [Permissions::for_observer(&p("watch")), Permissions::for_webhook(&p("hook"), &[])] {
+        assert!(!observer.publishes("ants.taskread.watch") && !observer.publishes("ants.taskread.hook"));
+    }
+}
+
+#[test]
 fn an_ant_follows_what_is_due_and_the_tasks_its_waits_are_on_by_ordered_consumers() {
     let ant = Permissions::for_user(&p("dev-a"), Role::Ant);
     let filter = subject::tasks_due(&p("backend"));

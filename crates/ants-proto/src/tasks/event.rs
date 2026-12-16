@@ -5,8 +5,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::milestone::removal::{CandidateDecision, RemovalAction, ScopeApproval};
 use super::{
-    Acceptance, Assignee, Attempt, AttemptEnd, AttemptTrails, Branch, Dependency, Ending, Link, MAX_MISSES,
+    Acceptance, Assignee, Attempt, AttemptEnd, AttemptTrails, Branch, DepKind, Dependency, Ending, Link, MAX_MISSES,
     MAX_TASK_ACCEPTANCE, MAX_TASK_BODY, MAX_TASK_REASON, MAX_TASK_THREADS, MAX_TRAIL_RUNS, NoTrail, ReviewOf,
     ReviewVerdict, Task, TaskId, TaskKind, TaskRefusal, TaskState, TaskThread, Wait, WaitFiring, WaitKind, WaitOutcome,
     WaitSpec, check_area, check_field, check_no_trail, check_priority, check_reason, check_reference_url, check_text,
@@ -166,6 +167,8 @@ impl TaskDraft {
             created_by: by.clone(),
             created_at: at,
             updated_at: at,
+            graph_seq: 0,
+            pending_removal_watches: Vec::new(),
         };
         task.check()?;
         Ok(task)
@@ -241,6 +244,10 @@ pub enum TaskChange {
         trails: AttemptTrails,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         channel: Option<ChannelId>,
+        /// The board's policy sequence the daemon read the task due at ([`crate::TaskDue::focus_seq`]), which the
+        /// keeper checks against its own once milestones order dispatch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus_seq: Option<u64>,
     },
     /// The live attempt's daemon or session went: the attempt ends lost, the task is open again with its assignee
     /// kept, and counts a miss.
@@ -288,6 +295,10 @@ pub enum TaskChange {
     /// Nothing moves the task: any live attempt ends stalled, counting a miss.
     Stalled {
         reason: String,
+        /// Of a ready or pool task stalled with no live attempt: the board's policy sequence the lead read it due at
+        /// ([`crate::TaskDue::focus_seq`]); none for a parked wait's deadline.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus_seq: Option<u64>,
     },
     /// The task is closed as done or failed, with a reason; any live attempt ends so. A review closed as done carries
     /// its verdict, the reason saying what to change for [`ReviewVerdict::Changes`]; one closed as failed was not made,
@@ -299,6 +310,15 @@ pub enum TaskChange {
         reason: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         verdict: Option<ReviewVerdict>,
+        /// Of a close as a duplicate: the original, and what leaving its milestone takes.
+        #[serde(flatten)]
+        duplicate: CloseDuplicate,
+    },
+    /// The keeper moved a dependent's `Blocks(from)` onto `to`, as `from` closed as a duplicate of `to`: it never
+    /// comes from a request.
+    DuplicateDepReplaced {
+        from: TaskId,
+        to: TaskId,
     },
     /// A closed or stalled task is open again; its misses start over.
     Reopened {
@@ -339,6 +359,26 @@ pub enum TaskChange {
 }
 
 impl TaskChange {
+    /// A close as `resolution` for `reason`, with a review's verdict, as no duplicate.
+    pub fn closed(resolution: Resolution, reason: impl Into<String>, verdict: Option<ReviewVerdict>) -> Self {
+        Self::Closed { resolution, reason: reason.into(), verdict, duplicate: CloseDuplicate::default() }
+    }
+
+    /// Whether the change moves the task in the dependency graph, settling [`Task::graph_seq`]: its creation, close
+    /// or reopening, a dependency added, removed or moved, or a change of its kind.
+    pub fn moves_graph(&self) -> bool {
+        matches!(
+            self,
+            Self::Created { .. }
+                | Self::Closed { .. }
+                | Self::Reopened { .. }
+                | Self::DependencyAdded { .. }
+                | Self::DependencyRemoved { .. }
+                | Self::DuplicateDepReplaced { .. }
+                | Self::Edited { kind: Some(_), .. }
+        )
+    }
+
     /// Whether the change is made only under the live attempt and so names its fence.
     pub fn needs_fence(&self) -> bool {
         matches!(
@@ -377,6 +417,7 @@ impl TaskChange {
             Self::Released { .. } => "released",
             Self::Stalled { .. } => "stalled",
             Self::Closed { .. } => "closed",
+            Self::DuplicateDepReplaced { .. } => "duplicate_dep_replaced",
             Self::Reopened { .. } => "reopened",
             Self::Linked { .. } => "linked",
             Self::Unlinked { .. } => "unlinked",
@@ -385,6 +426,54 @@ impl TaskChange {
             Self::Accepted => "accepted",
             Self::ReviewAsked { .. } => "review_asked",
         }
+    }
+}
+
+/// What a close as a duplicate carries ([`TaskChange::Closed`]): the original, and, when the duplicate leaves a
+/// milestone the original is not in, the removal's preview, approval and candidate decision. Nothing of it on a
+/// close of no duplicate.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseDuplicate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_of: Option<TaskId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal_preview_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub request_exclusion: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<ScopeApproval>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_decision: Option<CandidateDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal_action: Option<RemovalAction>,
+}
+
+impl CloseDuplicate {
+    /// Whether it closes no duplicate.
+    pub fn is_none(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Check it, of a close of task `task` as `resolution`: a duplicate closes done, of another task, and only a
+    /// duplicate carries removal terms.
+    fn check(&self, task: &TaskId, resolution: Resolution) -> Result<(), String> {
+        let Some(original) = &self.duplicate_of else {
+            return if self.is_none() {
+                Ok(())
+            } else {
+                Err("only a close as a duplicate carries removal terms".to_owned())
+            };
+        };
+        if original == task {
+            return Err(format!("task {task} is no duplicate of itself"));
+        }
+        if resolution != Resolution::Done {
+            return Err("a duplicate closes done".to_owned());
+        }
+        if let Some(digest) = &self.removal_preview_digest {
+            super::milestone::check_preview_digest(digest)?;
+        }
+        self.candidate_decision.as_ref().map_or(Ok(()), CandidateDecision::check)
     }
 }
 
@@ -458,13 +547,22 @@ impl TaskRecord {
         Ok(())
     }
 
-    /// Whether applying this stored event to the preceding state reproduces this settled record's task.
+    /// Whether applying this stored event to the preceding state reproduces this settled record's task. A record
+    /// stored before [`Task::graph_seq`] existed holds none, which its replay is not held to.
     pub fn matches_replay(&self, seq: u64, prev: Option<&Task>) -> bool {
-        Task::apply_stored(prev, seq, &self.event).is_ok_and(|task| task == self.task)
+        Task::apply_stored(prev, seq, &self.event).is_ok_and(|mut task| {
+            if self.task.graph_seq == 0 {
+                task.graph_seq = 0;
+            }
+            task == self.task
+        })
     }
 
     /// Settle the attempt fence or input wait revision from the record's stream sequence, which it cannot hold itself.
     pub fn settle(&mut self, seq: u64) {
+        if self.event.change.moves_graph() {
+            self.task.graph_seq = seq;
+        }
         match &self.event.change {
             TaskChange::AttemptStarted { .. } => {
                 if let Some(attempt) = self.task.attempt.as_mut().filter(|a| a.fence == 0) {
@@ -708,6 +806,7 @@ impl Task {
                     return Err(invalid(format!("task {} has no such dependency on {}", self.id, dep.on)));
                 }
             }
+            TaskChange::DuplicateDepReplaced { from, to } => self.replace_duplicate_dep(from, to)?,
             TaskChange::Deferred { until } => {
                 if !matches!(self.state, TaskState::Open | TaskState::Stalled | TaskState::Deferred) {
                     return Err(self.wrong_state("only an open, stalled or deferred task is deferred"));
@@ -750,6 +849,28 @@ impl Task {
             TaskChange::ReviewAsked { head, pull_request, reviewer, round } => {
                 self.ask_review(head.as_ref(), pull_request.as_ref(), reviewer.as_ref(), *round, at)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Move `Blocks(from)` onto `to`: dropped where the task is `to` or already blocked by it, a related or
+    /// discovered-from dependency on `to` becoming blocks, refused where `to` is the task's parent, a cycle.
+    fn replace_duplicate_dep(&mut self, from: &TaskId, to: &TaskId) -> Result<(), TaskRefusal> {
+        let invalid = |why: String| TaskRefusal::Invalid { why };
+        let blocks = |on: &TaskId| Dependency { kind: DepKind::Blocks, on: on.clone() };
+        let Some(at) = self.deps.iter().position(|d| *d == blocks(from)) else {
+            return Err(invalid(format!("task {} is not blocked by {from}", self.id)));
+        };
+        if self.deps.iter().any(|d| d.on == *to && d.kind == DepKind::ParentChild) {
+            return Err(invalid(format!("task {to} is the parent of {}: blocked by it is a cycle", self.id)));
+        }
+        self.deps.remove(at);
+        if self.id == *to {
+            return Ok(());
+        }
+        match self.deps.iter_mut().find(|d| d.on == *to) {
+            Some(dep) => dep.kind = DepKind::Blocks,
+            None => self.deps.push(blocks(to)),
         }
         Ok(())
     }
@@ -876,7 +997,7 @@ impl Task {
         let invalid = |why: String| TaskRefusal::Invalid { why };
         let at = event.at;
         match &event.change {
-            TaskChange::AttemptStarted { ant, thread, machine, trails, channel } => {
+            TaskChange::AttemptStarted { ant, thread, machine, trails, channel, .. } => {
                 self.start(ant, (thread, channel.as_ref()), machine, *trails, at)?;
             }
             TaskChange::AttemptLost => {
@@ -938,7 +1059,7 @@ impl Task {
                 self.defer_until = None;
                 self.reason = Some(reason.clone());
             }
-            TaskChange::Stalled { reason } => {
+            TaskChange::Stalled { reason, .. } => {
                 self.check_open("stalled")?;
                 check_reason(reason).map_err(invalid)?;
                 self.end_attempt(AttemptEnd::Stalled, at);
@@ -946,9 +1067,10 @@ impl Task {
                 self.defer_until = None;
                 self.reason = Some(reason.clone());
             }
-            TaskChange::Closed { resolution, reason, verdict } => {
+            TaskChange::Closed { resolution, reason, verdict, duplicate } => {
                 self.check_open("closed")?;
                 check_reason(reason).map_err(invalid)?;
+                duplicate.check(&self.id, *resolution).map_err(invalid)?;
                 self.check_verdict(*resolution, *verdict).map_err(invalid)?;
                 self.check_trail(event.fence, *resolution)?;
                 self.end_attempt(resolution.end(), at);

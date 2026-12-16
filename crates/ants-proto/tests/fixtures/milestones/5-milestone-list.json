@@ -1,0 +1,297 @@
+{
+  "schema_version": 1,
+  "log_seq": 412,
+  "as_of": "2026-12-15T18:00:00Z",
+  "viewer": {
+    "by": "alice",
+    "web": true
+  },
+  "filter": {
+    "board": null,
+    "phase": null,
+    "include_completed": false
+  },
+  "board_focuses": [
+    {
+      "board": "ants",
+      "readable": true,
+      "active_focus": "ms-k4p",
+      "active_focus_name": "Sign-up on the host",
+      "spillover": false,
+      "backlog": false
+    },
+    {
+      "board": "hub",
+      "readable": true,
+      "active_focus": "ms-k4p",
+      "active_focus_name": "Sign-up on the host",
+      "spillover": false,
+      "backlog": false
+    },
+    {
+      "board": "web",
+      "readable": true,
+      "active_focus": "ms-msg",
+      "active_focus_name": "Messages first",
+      "spillover": false,
+      "backlog": false
+    }
+  ],
+  "milestones": [
+    {
+      "milestone": {
+        "id": "ms-k4p",
+        "name": "Sign-up on the host",
+        "owner_board": "ants",
+        "phase": "release_candidate",
+        "release_path": true,
+        "frozen_at": "2026-12-14T16:00:00Z"
+      },
+      "overall": {
+        "ready": false,
+        "not_ready_boards": [
+          "ants",
+          "hub"
+        ],
+        "pending_disarms": 0,
+        "late_merge_warnings": 0,
+        "counts": {
+          "original_committed": 20,
+          "added_after_activation": 2,
+          "completed_from_original": 12,
+          "completed_total": 13,
+          "failed_not_delivered": 1,
+          "removed_from_original": 1,
+          "removed_added": 0,
+          "carried_over_from_original": 1,
+          "carried_over_added": 0,
+          "remaining_open": 6,
+          "blockers_total": 6,
+          "blockers_done": 4,
+          "blockers_failed": 0,
+          "blockers_unlanded_or_review": 2,
+          "pending_reviews": 2
+        }
+      },
+      "boards": [
+        {
+          "board": "ants",
+          "readable": true,
+          "participation": "accepted",
+          "local_owner": "ganondorf",
+          "release_version": "0.9.0",
+          "target": {
+            "kind": "candidate",
+            "version": "0.9.0-rc.1",
+            "commit": "8318695e49b19c6230e6db515f89415061cab135"
+          },
+          "focus": {
+            "status": "focused",
+            "spillover": false,
+            "backlog": false
+          },
+          "candidate": {
+            "version": "0.9.0-rc.1",
+            "commit": "8318695e49b19c6230e6db515f89415061cab135",
+            "verified": true,
+            "signed_off": false,
+            "invalidated": null
+          },
+          "ready": false,
+          "not_ready_reasons": [
+            {
+              "code": "blocker_open",
+              "count": 1
+            },
+            {
+              "code": "candidate_not_signed_off",
+              "version": "0.9.0-rc.1"
+            }
+          ],
+          "counts": {
+            "original_committed": 9,
+            "added_after_activation": 1,
+            "completed_from_original": 7,
+            "completed_total": 7,
+            "failed_not_delivered": 0,
+            "removed_from_original": 0,
+            "removed_added": 0,
+            "carried_over_from_original": 0,
+            "carried_over_added": 0,
+            "remaining_open": 3,
+            "blockers_total": 3,
+            "blockers_done": 2,
+            "blockers_failed": 0,
+            "blockers_unlanded_or_review": 1,
+            "pending_reviews": 1
+          }
+        },
+        {
+          "board": "hub",
+          "readable": true,
+          "participation": "accepted",
+          "local_owner": "daruk",
+          "release_version": "1.4.0",
+          "target": {
+            "kind": "branch",
+            "repo": "https://anthub.quangle.net/quang/anthub",
+            "branch": "main"
+          },
+          "focus": {
+            "status": "focused",
+            "spillover": false,
+            "backlog": false
+          },
+          "candidate": null,
+          "ready": false,
+          "not_ready_reasons": [
+            {
+              "code": "blocker_open",
+              "count": 1
+            },
+            {
+              "code": "candidate_missing"
+            }
+          ],
+          "counts": {
+            "original_committed": 6,
+            "added_after_activation": 0,
+            "completed_from_original": 4,
+            "completed_total": 4,
+            "failed_not_delivered": 0,
+            "removed_from_original": 0,
+            "removed_added": 0,
+            "carried_over_from_original": 0,
+            "carried_over_added": 0,
+            "remaining_open": 2,
+            "blockers_total": 2,
+            "blockers_done": 1,
+            "blockers_failed": 0,
+            "blockers_unlanded_or_review": 1,
+            "pending_reviews": 1
+          }
+        },
+        {
+          "board": "web",
+          "readable": true,
+          "participation": "accepted",
+          "local_owner": "mipha",
+          "release_version": null,
+          "target": {
+            "kind": "branch",
+            "repo": "https://anthub.quangle.net/quang/ants-web",
+            "branch": "main",
+            "tip_sha": "74e7ebab74e7ebab74e7ebab74e7ebab74e7ebab",
+            "tip_as_of": "2026-12-15T17:55:00Z"
+          },
+          "focus": {
+            "status": "pending",
+            "active_focus": "ms-msg",
+            "spillover": false,
+            "backlog": false
+          },
+          "candidate": null,
+          "ready": true,
+          "not_ready_reasons": [],
+          "counts": {
+            "original_committed": 5,
+            "added_after_activation": 1,
+            "completed_from_original": 1,
+            "completed_total": 2,
+            "failed_not_delivered": 1,
+            "removed_from_original": 1,
+            "removed_added": 0,
+            "carried_over_from_original": 1,
+            "carried_over_added": 0,
+            "remaining_open": 1,
+            "blockers_total": 1,
+            "blockers_done": 1,
+            "blockers_failed": 0,
+            "blockers_unlanded_or_review": 0,
+            "pending_reviews": 0
+          }
+        }
+      ]
+    },
+    {
+      "milestone": {
+        "id": "ms-msg",
+        "name": "Messages first",
+        "owner_board": "web",
+        "phase": "active",
+        "release_path": false,
+        "frozen_at": null
+      },
+      "overall": {
+        "ready": false,
+        "not_ready_boards": [
+          "web"
+        ],
+        "pending_disarms": 0,
+        "late_merge_warnings": 0,
+        "counts": {
+          "original_committed": 4,
+          "added_after_activation": 0,
+          "completed_from_original": 3,
+          "completed_total": 3,
+          "failed_not_delivered": 0,
+          "removed_from_original": 0,
+          "removed_added": 0,
+          "carried_over_from_original": 0,
+          "carried_over_added": 0,
+          "remaining_open": 1,
+          "blockers_total": 2,
+          "blockers_done": 1,
+          "blockers_failed": 0,
+          "blockers_unlanded_or_review": 1,
+          "pending_reviews": 0
+        }
+      },
+      "boards": [
+        {
+          "board": "web",
+          "readable": true,
+          "participation": "accepted",
+          "local_owner": "mipha",
+          "release_version": null,
+          "target": {
+            "kind": "unset"
+          },
+          "focus": {
+            "status": "focused",
+            "spillover": false,
+            "backlog": false
+          },
+          "candidate": null,
+          "ready": false,
+          "not_ready_reasons": [
+            {
+              "code": "blocker_open",
+              "count": 1
+            }
+          ],
+          "counts": {
+            "original_committed": 4,
+            "added_after_activation": 0,
+            "completed_from_original": 3,
+            "completed_total": 3,
+            "failed_not_delivered": 0,
+            "removed_from_original": 0,
+            "removed_added": 0,
+            "carried_over_from_original": 0,
+            "carried_over_added": 0,
+            "remaining_open": 1,
+            "blockers_total": 2,
+            "blockers_done": 1,
+            "blockers_failed": 0,
+            "blockers_unlanded_or_review": 1,
+            "pending_reviews": 0
+          }
+        }
+      ]
+    }
+  ],
+  "total": 2,
+  "truncated": false,
+  "next_cursor": null
+}

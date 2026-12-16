@@ -975,6 +975,7 @@ async fn the_wake_of_an_attempt_no_longer_live_is_acked_unprompted() {
         machine: "m".parse().unwrap(),
         trails: Default::default(),
         channel: None,
+        focus_seq: None,
     };
     let (_, lost) = applied(keeping.ask(&as_dev(started(), None)).await.unwrap());
     applied(keeping.ask(&as_dev(TaskChange::AttemptLost, Some(lost))).await.unwrap());
@@ -1031,6 +1032,7 @@ async fn the_wake_of_an_attempt_the_takeover_ends_waits_for_it_and_is_acked_unpr
         machine: "m".parse().unwrap(),
         trails: Default::default(),
         channel: None,
+        focus_seq: None,
     };
     let (_, held) = applied(keeping.ask(&as_dev(started, None)).await.unwrap());
     let before = crate::tasks::attempts::lost::Before::none("this-run");
@@ -1088,6 +1090,7 @@ async fn a_current_fired_wait_starts_once_after_a_saturated_harness_restart() {
         machine: "m".parse().unwrap(),
         trails: Default::default(),
         channel: None,
+        focus_seq: None,
     };
     let (_, fence) = applied(keeping.ask(&as_dev(started, None)).await.unwrap());
     let deadline = chrono::Utc::now() + chrono::TimeDelta::hours(1);
@@ -1197,6 +1200,7 @@ async fn only_success_or_observed_work_stamps_a_wait_wake_started() {
             machine: "m".parse().unwrap(),
             trails: Default::default(),
             channel: None,
+            focus_seq: None,
         };
         let (_, fence) = applied(keeping.ask(&request(start, None)).await.unwrap());
         let deadline = chrono::Utc::now() + chrono::TimeDelta::minutes(1);
@@ -1256,6 +1260,7 @@ async fn the_answer_to_the_wake_of_a_task_s_thread_started_in_a_channel_is_poste
         machine: "m".parse().unwrap(),
         trails: Default::default(),
         channel: Some(ops.clone()),
+        focus_seq: None,
     };
     let change = TaskOp::Change { task: task.clone(), change: started };
     let (_, fence) = applied(keeping.ask(&TaskRequest::new(&Requester::Ant(bus.dev.clone()), change)).await.unwrap());

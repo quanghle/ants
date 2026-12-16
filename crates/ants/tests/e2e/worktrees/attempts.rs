@@ -29,7 +29,7 @@ impl Attempts {
         });
         let proof = squash(repo, &home.join("worktrees").join(&merged));
 
-        let closed = TaskChange::Closed { resolution: Resolution::Done, reason: "landed".into(), verdict: None };
+        let closed = TaskChange::closed(Resolution::Done, "landed", None);
         record(js, "wt-aaa", &merged, [TaskChange::Linked { link: proof }, closed]).await;
         record(js, "wt-bbb", &running, []).await;
         let wait = WaitSpec { kind: WaitKind::Time, on: None, deadline: Utc::now() + chrono::TimeDelta::days(1) };
@@ -76,6 +76,7 @@ async fn record<const N: usize>(js: &Context, id: &str, thread: &str, changes: [
         machine: "other".parse().unwrap(),
         trails: AttemptTrails::Exempt { by: TrailExemption::Ant },
         channel: None,
+        focus_seq: None,
     };
     let mut previous: Option<Task> = None;
     for change in [TaskChange::Created { draft }, start].into_iter().chain(changes) {

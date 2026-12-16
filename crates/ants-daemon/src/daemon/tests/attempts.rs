@@ -101,6 +101,7 @@ impl Attempted {
             machine,
             trails,
             channel: None,
+            focus_seq: None,
         };
         let change = TaskOp::Change { task: self.task.clone(), change: start };
         applied(self.keeping.ask(&TaskRequest::new(&Requester::Ant(ant.clone()), change)).await.unwrap());
@@ -193,7 +194,7 @@ async fn an_unsupported_harness_stalls_a_required_attempt_and_acks_its_wake_with
         let (_, event) = history.events.last().unwrap();
         assert_eq!(event.fence, Some(fence));
         assert!(
-            matches!(&event.change, TaskChange::Stalled { reason } if reason.contains("cannot enforce the trail gate") && reason.contains("copilot-sdk")),
+            matches!(&event.change, TaskChange::Stalled { reason, .. } if reason.contains("cannot enforce the trail gate") && reason.contains("copilot-sdk")),
             "{event:?}"
         );
         ctrl_c.add_permits(1);
@@ -962,8 +963,7 @@ async fn a_person_reply_resumes_with_an_approval_recorded_from_another_thread() 
             assert!(prompt.contains(&format!("task show {}", attempted.task)), "{prompt}");
             assert!(!log.prompts[1].contains("Recent task notes"), "the approval thread has no task context");
         }
-        let change =
-            TaskChange::Closed { resolution: ants_proto::Resolution::Done, reason: approval.to_owned(), verdict: None };
+        let change = TaskChange::closed(ants_proto::Resolution::Done, approval.to_owned(), None);
         let mut request =
             TaskRequest::new(&Requester::Ant(bus.dev.clone()), TaskOp::Change { task: attempted.task.clone(), change });
         request.fence = Some(active.live_attempt().unwrap().fence);

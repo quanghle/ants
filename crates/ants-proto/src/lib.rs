@@ -204,6 +204,26 @@ pub use tasks::{
     WaitEdgeEvidence, WaitEdgeKind, WaitFiring, WaitKind, WaitOutcome, WaitSpec, check_area, check_reviews, due_order,
     is_commit_sha, override_reason, ready_order, task_due_key,
 };
+pub use tasks::{
+    BlockerRef, BoardFocusEntry, BoardFocusView, BoardParticipationState, BoardTarget, BranchTip, CandidateDecision,
+    CandidateInvalidation, CandidateView, CloseDuplicate, ContainedEvidence, ContainmentAttestation,
+    DEFAULT_MILESTONE_LIST_LIMIT, DEFAULT_MILESTONE_TASK_LIMIT, DisarmAcceptedRisk, DisarmDraft, DisarmObservation,
+    DisarmResolution, DisarmStatus, DisarmTrigger, DispatchRank, EvidenceSlot, EvidenceTarget, EvidenceUnknownReason,
+    FOCUS_KEY, FocusChange, FocusEvent, FocusHold, FocusOp, FocusStatus, FollowUpDraft, FreezeException,
+    InviteResponse, KnownArmBaseline, LandedEvidence, LandedSource, LateMergeAction, LateMergeObserved,
+    LateMergeResolution, LateMergeWarning, ListMilestonesFilter, ListMilestonesQuery, MAX_FOLLOW_UPS,
+    MAX_MILESTONE_BATCH, MAX_MILESTONE_LIST_LIMIT, MAX_MILESTONE_TASK_LIMIT, MAX_RELEASE_VERSION, MILESTONE_KEYS,
+    MilestoneBoardSnapshot, MilestoneBoardSummary, MilestoneChange, MilestoneCounts, MilestoneEvent, MilestoneHeader,
+    MilestoneId, MilestoneListItem, MilestoneListSnapshot, MilestoneOp, MilestoneOverall, MilestonePhase,
+    MilestoneSnapshot, MilestoneSummary, MilestoneTaskScope, MilestoneTaskView, NotReadyReason, ObservableArmState,
+    ObservedPrState, OutstandingDisarm, PendingRemovalWatch, PendingReviewRef, PrRemovalEvidence,
+    PreviewInvalidationReason, ProjectedNotReady, RemovalAction, RemovalChoice, RemovalExposure, RemovalKind,
+    RemovalPreview, RemovalPreviewItem, RemovalRecord, RemovalTerms, RemovalWorkState, ResolvedBranchTip,
+    ScheduleDecision, ScopeApproval, ShowMilestoneFilter, ShowMilestoneQuery, TASKREAD_SCHEMA_VERSION, TaskDepView,
+    TaskReadDenial, TaskReadOp, TaskReadOutcome, TaskReadReply, TaskReadRequest, TaskReadRoute, TaskRemovalEvidence,
+    TaskWhySnapshot, VerifiedCandidateEvidence, Viewer, WatchOrigin, WatchedPr, WatchedPrState, is_full_commit,
+    parse_task_cursor, task_cursor,
+};
 pub use teams::{
     TEAM_DIRECTORY_KEY, Team, TeamAdminOutcome, TeamAdminReply, TeamAdminRequest, TeamDirectory, TeamOp, TeamRefusal,
 };

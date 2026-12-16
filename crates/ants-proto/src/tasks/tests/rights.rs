@@ -92,6 +92,7 @@ fn attempts_are_their_ant_s_and_a_pool_task_is_pulled_by_an_ant_under_its_team()
         machine: machine(),
         trails: Default::default(),
         channel: None,
+        focus_seq: None,
     };
     let pool = task("sq-a", "alice", 1, 1, None);
     assert!(allowed(rights.may_change(&by("dev-b"), &pool, &start("dev-b"))), "on the board's team");
@@ -152,6 +153,7 @@ fn the_board_s_owner_supplies_input_waited_on_anyone_and_another_human_does_not(
         machine: machine(),
         trails: Default::default(),
         channel: None,
+        focus_seq: None,
     };
     let mut active = Task::apply(Some(&mine), &event("sq-m", "dev-c", 2, start)).unwrap();
     active.attempt.as_mut().unwrap().fence = 9;
@@ -187,6 +189,7 @@ fn a_verified_admin_answers_for_anyone_and_an_unverified_human_does_not() {
         machine: machine(),
         trails: Default::default(),
         channel: None,
+        focus_seq: None,
     };
     let mut active = Task::apply(Some(&mine), &event("sq-m", "dev-c", 2, start)).unwrap();
     active.attempt.as_mut().unwrap().fence = 9;

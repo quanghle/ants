@@ -302,6 +302,7 @@ async fn supply_input_with_human_credentials(nats: &Nats<'_>, as_ant: &Nats<'_>)
         machine: "mac".parse().unwrap(),
         trails: Default::default(),
         channel: None,
+        focus_seq: None,
     };
     let Some(TaskOutcome::Applied { last: fence, .. }) = ask.ask(&change(start, None)).await.unwrap() else {
         panic!("start the attempt")
@@ -419,6 +420,7 @@ async fn a_human_pauses_a_board_and_the_lead_accepts_what_an_untrusted_thread_cr
             machine: "m1".parse().unwrap(),
             trails: Default::default(),
             channel: None,
+            focus_seq: None,
         };
         TaskRequest::new(&Requester::Ant(p("dev-a")), TaskOp::Change { task: task.parse().unwrap(), change })
     };
@@ -585,6 +587,7 @@ async fn blocked_work_is_named_on_boards_tasks_and_the_colony_s_blockers() {
         machine: "m1".parse().unwrap(),
         trails: Default::default(),
         channel: None,
+        focus_seq: None,
     };
     let TaskOutcome::Applied { last: fence, .. } = asked(&a_client, &change(start, None)).await else { panic!() };
     let wait = ants_proto::WaitSpec {

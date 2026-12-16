@@ -7,6 +7,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::milestone::removal::OutstandingDisarm;
+use super::milestone::{FocusOp, MilestoneId, MilestoneOp};
 use super::{
     Assignee, BlockerBatchDraft, BlockerBatchItem, BlockerLedger, BlockerReceiptKey, BoardPrefix, PendingBlockerBatch,
     Requester, TaskChange, TaskDraft, TaskId, TaskKind, TaskRefusal, WaitOutcome, WaitSpec,
@@ -64,12 +66,30 @@ pub enum TaskOp {
     ResolveBlockerReceipt {
         key: BlockerReceiptKey,
     },
+    /// Act on a milestone ([`MilestoneOp`]).
+    Milestone(MilestoneOp),
+    /// Set a board's focus or its spillover and backlog ([`FocusOp`]).
+    BoardFocus(FocusOp),
 }
 
 impl TaskOp {
     /// Whether this is a blocker digest request, independent of the task log.
     pub fn is_blocker_ledger(&self) -> bool {
-        !matches!(self, Self::Create { .. } | Self::Change { .. })
+        matches!(
+            self,
+            Self::ReadBlockerLedger { .. }
+                | Self::PrepareBlockerBatch { .. }
+                | Self::MarkBatchDispatched { .. }
+                | Self::TakeBlockerBatch { .. }
+                | Self::SettleBlockerBatch { .. }
+                | Self::AbandonBlockerBatch { .. }
+                | Self::ResolveBlockerReceipt { .. }
+        )
+    }
+
+    /// Whether this acts on a milestone or a board's focus.
+    pub fn is_milestone(&self) -> bool {
+        matches!(self, Self::Milestone(_) | Self::BoardFocus(_))
     }
 }
 
@@ -165,6 +185,7 @@ impl TaskRequest {
         match &self.op {
             TaskOp::Create { board, .. } => Some(board.clone()),
             TaskOp::Change { task, .. } => Some(task.board()),
+            TaskOp::BoardFocus(op) => Some(op.board().clone()),
             _ => None,
         }
     }
@@ -220,6 +241,14 @@ impl TaskRequest {
             TaskOp::Create { .. } if self.fence.is_some() || self.last.is_some() => {
                 invalid("a creation names no attempt and no last record")
             }
+            op if op.is_milestone() && (self.webhook || self.fence.is_some() || self.last.is_some()) => {
+                invalid("a milestone or focus request is a lead's or a human's, naming no attempt and no task revision")
+            }
+            TaskOp::Milestone(op) => op.check().or_else(|why| invalid(&why)),
+            TaskOp::BoardFocus(op) => op.check().or_else(|why| invalid(&why)),
+            TaskOp::Change { change: TaskChange::DuplicateDepReplaced { .. }, .. } => {
+                invalid("only the keeper moves a duplicate's dependents")
+            }
             TaskOp::Change { change: TaskChange::Created { .. }, .. } => invalid("a task is created by a creation"),
             TaskOp::Change { change, .. } if change.needs_fence() && self.fence.is_none() => {
                 invalid("a change of the live attempt names its fence")
@@ -267,10 +296,33 @@ pub enum TaskOutcome {
         task: TaskId,
         last: u64,
     },
+    /// The milestone change is stored as milestone `milestone`'s record at stream sequence `last`, with the
+    /// follow-up tasks it created and the disarms a removal left to do; a repeat of the request answers the same.
+    MilestoneApplied {
+        milestone: MilestoneId,
+        last: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        created_tasks: Vec<TaskId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        outstanding_disarms: Vec<OutstandingDisarm>,
+    },
+    /// The focus change of board `board` is stored at stream sequence `last`.
+    FocusApplied {
+        board: BoardPrefix,
+        last: u64,
+    },
     /// The task's last record is no longer at the requester's `last`: nothing changed, and the requester reads the
     /// task again.
     Changed {
         task: TaskId,
+    },
+    /// Milestone `milestone` kept changing meanwhile: nothing changed, and the requester reads it again.
+    MilestoneChanged {
+        milestone: MilestoneId,
+    },
+    /// Board `board`'s focus kept changing meanwhile.
+    FocusChanged {
+        board: BoardPrefix,
     },
     Refused {
         refusal: TaskRefusal,
@@ -357,6 +409,23 @@ pub struct TaskDue {
     /// What the live attempt waits on, parked, or waited on, its wait fired.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<WaitSpec>,
+    /// Where it ranks on its board ([`crate::DispatchRank::as_u8`]): 0 for a live attempt, a fired wait or P0 work, and for
+    /// every task while no milestone orders dispatch.
+    #[serde(default, skip_serializing_if = "is_zero_rank")]
+    pub dispatch_rank: u8,
+    /// Its board's policy sequence when the entry was projected, which an attempt started or a stall from it names
+    /// ([`TaskChange::AttemptStarted`], [`TaskChange::Stalled`]): 0 for a live attempt, and while no milestone orders
+    /// dispatch.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub focus_seq: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+fn is_zero_rank(n: &u8) -> bool {
+    *n == 0
 }
 
 impl TaskDue {
@@ -389,11 +458,12 @@ pub fn task_due_key(holder: &UserId, task: &TaskId) -> String {
     format!("{holder}.{}", task.key())
 }
 
-/// The order a daemon takes up what is due: fired waits first, then priority, then age, then id; what is held, not
-/// due, after all of it, in the same order.
+/// The order a daemon takes up what is due: fired waits first, then the board's rank ([`TaskDue::dispatch_rank`]),
+/// then priority, then age, then id; what is held, not due, after all of it, in the same order. With no milestone
+/// ordering dispatch every rank is 0, and the order is priority, age and id.
 pub fn due_order(a: &TaskDue, b: &TaskDue) -> Ordering {
-    fn rank(d: &TaskDue) -> (bool, bool, u8, DateTime<Utc>, &TaskId) {
-        (!d.is_due(), d.reason != DueReason::WaitFired, d.priority, d.created_at, &d.task)
+    fn rank(d: &TaskDue) -> (bool, bool, u8, u8, DateTime<Utc>, &TaskId) {
+        (!d.is_due(), d.reason != DueReason::WaitFired, d.dispatch_rank, d.priority, d.created_at, &d.task)
     }
     rank(a).cmp(&rank(b))
 }

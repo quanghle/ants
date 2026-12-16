@@ -37,6 +37,8 @@ fn entry(base: &str, reason: DueReason, age: i64) -> TaskDue {
         since: at(100),
         fence: live.then_some(1),
         wait: None,
+        dispatch_rank: 0,
+        focus_seq: 0,
     }
 }
 
@@ -279,6 +281,8 @@ fn task(base: &str) -> Task {
         created_by: p("boss"),
         created_at: at(0),
         updated_at: at(0),
+        graph_seq: 0,
+        pending_removal_watches: Vec::new(),
     }
 }
 

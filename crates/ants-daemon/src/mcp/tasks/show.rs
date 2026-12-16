@@ -370,14 +370,14 @@ fn event_line(event: &TaskEvent) -> String {
         TaskChange::Linked { link: Link::Reference { label, url } } => format!(" reference: {label}: {url}"),
         TaskChange::ReferenceRemoved { url } => format!(": {url}"),
         TaskChange::Noted { note } => format!(": {note}"),
-        TaskChange::Closed { resolution, reason, verdict } => {
+        TaskChange::Closed { resolution, reason, verdict, .. } => {
             let verdict = verdict.map_or_default(|v| format!(" ({})", v.as_str()));
             format!(" {}{verdict}: {reason}", resolution.as_str())
         }
         TaskChange::AttemptTrailRun { run } => format!(" {run}"),
         TaskChange::AttemptNoTrail { reason } => format!(": {reason}"),
         TaskChange::Released { reason, to: Some(to) } => format!(" to {to}: {reason}"),
-        TaskChange::Stalled { reason } => format!(": {reason}"),
+        TaskChange::Stalled { reason, .. } => format!(": {reason}"),
         _ => String::new(),
     };
     format!("{at} {} {}{detail}", event.by, event.change.name())
@@ -466,6 +466,21 @@ pub(super) fn refused(refusal: &TaskRefusal, declared: bool) -> String {
         TaskRefusal::BoardPaused { board, .. } => {
             format!("{refusal}: a human resumes it with `ants board resume {board}`; tell the thread's owner")
         }
+        TaskRefusal::NotYetEnabled { .. } => format!("{refusal}: milestones are not enabled on this colony yet"),
+        TaskRefusal::NoSuchMilestone { .. }
+        | TaskRefusal::BoardNotParticipating { .. }
+        | TaskRefusal::MilestoneWrongPhase { .. }
+        | TaskRefusal::MilestoneHeld { .. }
+        | TaskRefusal::QueueStale { .. }
+        | TaskRefusal::RemovalPreviewRequired { .. }
+        | TaskRefusal::RemovalPreviewInvalidated { .. }
+        | TaskRefusal::DisarmHeadMismatch { .. }
+        | TaskRefusal::DisarmContradictsForge { .. }
+        | TaskRefusal::PullAlreadyClosed { .. }
+        | TaskRefusal::PullAlreadyLanded { .. }
+        | TaskRefusal::ApprovalRequired { .. }
+        | TaskRefusal::DecisionRequired { .. }
+        | TaskRefusal::BoardNotReady { .. } => refusal.to_string(),
     }
 }
 

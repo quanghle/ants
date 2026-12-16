@@ -1,0 +1,199 @@
+{
+  "milestone": {
+    "id": "ms-k4p",
+    "phase": "complete",
+    "completed_seq": 460,
+    "post_completion_exposure": true
+  },
+  "removal_exposures": [
+    {
+      "removal_seq": 420,
+      "task": "ants-a4",
+      "board": "ants",
+      "request_exclusion": true,
+      "removed_at_seq": 420,
+      "watched_prs": {
+        "https://anthub.quangle.net/quang/ants#204": {
+          "pr_url": "https://anthub.quangle.net/quang/ants#204",
+          "origin": "at_removal",
+          "joined_seq": 420,
+          "watch_state": {
+            "state": "active"
+          },
+          "last_head": "cccc3333cccc3333cccc3333cccc3333cccc3333",
+          "last_arm": {
+            "state": "unarmed",
+            "reason": "cancelled"
+          },
+          "arm_since_resolution": "unarmed",
+          "disarm": {
+            "status": "resolved",
+            "resolution": {
+              "kind": "observed_disarmed",
+              "pr_url": "https://anthub.quangle.net/quang/ants#204",
+              "head": "cccc3333cccc3333cccc3333cccc3333cccc3333",
+              "by": "ganondorf",
+              "observed_at": "2026-12-15T18:10:00Z",
+              "recorded_at": "2026-12-15T18:10:05Z",
+              "reason": "verified merge queue cancelled after anthub pr merge 204 --cancel"
+            }
+          }
+        },
+        "https://anthub.quangle.net/quang/ants#205": {
+          "pr_url": "https://anthub.quangle.net/quang/ants#205",
+          "origin": "at_removal",
+          "joined_seq": 420,
+          "watch_state": {
+            "state": "active"
+          },
+          "last_head": "eeee5555eeee5555eeee5555eeee5555eeee5555",
+          "last_arm": {
+            "state": "unknown"
+          },
+          "disarm": {
+            "status": "resolved",
+            "resolution": {
+              "kind": "accepted_risk",
+              "pr_url": "https://anthub.quangle.net/quang/ants#205",
+              "head_at_decision": "eeee5555eeee5555eeee5555eeee5555eeee5555",
+              "arm_at_decision": {
+                "state": "unknown"
+              },
+              "by": "quang",
+              "decided_at": "2026-12-15T18:12:00Z",
+              "reason": "external maintainer unavailable; keeping PR watched until close"
+            }
+          }
+        },
+        "https://anthub.quangle.net/quang/ants#206": {
+          "pr_url": "https://anthub.quangle.net/quang/ants#206",
+          "origin": "at_removal",
+          "joined_seq": 420,
+          "watch_state": {
+            "state": "active"
+          },
+          "last_head": "1111000011110000111100001111000011110000",
+          "last_arm": {
+            "state": "armed"
+          },
+          "disarm": {
+            "status": "pending",
+            "since": "2026-12-15T18:20:00Z",
+            "trigger": {
+              "kind": "re_armed_on_forge",
+              "arm": {
+                "state": "armed"
+              }
+            }
+          },
+          "disarm_history": [
+            {
+              "kind": "observed_disarmed",
+              "pr_url": "https://anthub.quangle.net/quang/ants#206",
+              "head": "1111000011110000111100001111000011110000",
+              "by": "ganondorf",
+              "observed_at": "2026-12-15T18:05:00Z",
+              "recorded_at": "2026-12-15T18:05:02Z",
+              "reason": "seen unarmed before subsequent re-arm at same head"
+            }
+          ]
+        },
+        "https://anthub.quangle.net/quang/ants#207": {
+          "pr_url": "https://anthub.quangle.net/quang/ants#207",
+          "origin": "linked_before_complete",
+          "joined_seq": 448,
+          "watch_state": {
+            "state": "active"
+          },
+          "last_head": "7777888877778888777788887777888877778888",
+          "last_arm": {
+            "state": "unknown"
+          },
+          "disarm": {
+            "status": "pending",
+            "since": "2026-12-15T18:25:00Z",
+            "trigger": {
+              "kind": "late_linked_pr"
+            }
+          }
+        },
+        "https://anthub.quangle.net/quang/ants#208": {
+          "pr_url": "https://anthub.quangle.net/quang/ants#208",
+          "origin": "at_removal",
+          "joined_seq": 420,
+          "watch_state": {
+            "state": "landed",
+            "at": "2026-12-15T19:00:00Z",
+            "head": "8888999988889999888899998888999988889999",
+            "merge_sha": "9999000099990000999900009999000099990000"
+          },
+          "last_head": "8888999988889999888899998888999988889999",
+          "last_arm": {
+            "state": "unknown"
+          },
+          "disarm": {
+            "status": "pending",
+            "since": "2026-12-15T18:00:00Z",
+            "trigger": {
+              "kind": "removal_requested_exclusion"
+            }
+          }
+        },
+        "https://anthub.quangle.net/quang/ants#209": {
+          "pr_url": "https://anthub.quangle.net/quang/ants#209",
+          "origin": "at_removal",
+          "joined_seq": 420,
+          "watch_state": {
+            "state": "closed_without_landing",
+            "at": "2026-12-15T18:30:00Z"
+          },
+          "last_head": "2222333322223333222233332222333322223333",
+          "last_arm": {
+            "state": "unknown"
+          },
+          "arm_since_resolution": "unarmed",
+          "disarm": {
+            "status": "resolved",
+            "resolution": {
+              "kind": "observed_disarmed",
+              "pr_url": "https://anthub.quangle.net/quang/ants#209",
+              "head": "2222333322223333222233332222333322223333",
+              "by": "ganondorf",
+              "observed_at": "2026-12-15T18:15:00Z",
+              "recorded_at": "2026-12-15T18:15:02Z",
+              "reason": "verified unarmed prior to closing PR without landing"
+            }
+          }
+        }
+      },
+      "late_merges": [
+        {
+          "pr_url": "https://anthub.quangle.net/quang/ants#208",
+          "repo": "https://anthub.quangle.net/quang/ants",
+          "head": "8888999988889999888899998888999988889999",
+          "merge_sha": "9999000099990000999900009999000099990000",
+          "observed_at": "2026-12-15T19:00:00Z",
+          "post_completion": true
+        }
+      ]
+    }
+  ],
+  "post_completion_warnings": [
+    {
+      "board": "ants",
+      "removal_seq": 420,
+      "task": "ants-a4",
+      "pr_url": "https://anthub.quangle.net/quang/ants#208",
+      "repo": "https://anthub.quangle.net/quang/ants",
+      "head": "8888999988889999888899998888999988889999",
+      "merge_sha": "9999000099990000999900009999000099990000",
+      "observed_at": "2026-12-15T19:00:00Z",
+      "post_completion": true,
+      "allowed_actions": [
+        "scope_only_ack",
+        "create_revert_tasks",
+        "create_feature_disable_task"
+      ]
+    }
+  ]
+}

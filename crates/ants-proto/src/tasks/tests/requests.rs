@@ -56,6 +56,8 @@ fn what_is_due_is_keyed_by_holder_then_task_and_fired_waits_come_first_and_what_
         since: at(30),
         fence: None,
         wait: None,
+        dispatch_rank: 0,
+        focus_seq: 0,
     };
     let entry = due("sq-1rm.2", DueReason::Ready, 1, 1);
     assert_eq!(entry.key(), "dev-a.sq.1rm.2");

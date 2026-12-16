@@ -63,11 +63,11 @@ async fn a_task_waiting_on_review_gets_the_reviews_its_board_names() {
     assert_eq!(due_of(&stores, "dev-b", &task).await, Some(DueReason::Parked));
 
     // dev-a asks for changes; dev-b, woken, waits again on a new head: the review opens again, none is added.
-    let no_verdict = TaskChange::Closed { resolution: Resolution::Done, reason: "rename it".to_owned(), verdict: None };
+    let no_verdict = TaskChange::closed(Resolution::Done, "rename it", None);
     let refused = asker.ask(&change(&ant("dev-a"), &reviews[1].id, no_verdict)).await.unwrap();
     assert!(matches!(refused, Some(TaskOutcome::Refused { refusal: TaskRefusal::Invalid { .. } })), "{refused:?}");
     let verdict = Some(ants_proto::ReviewVerdict::Changes);
-    let close = TaskChange::Closed { resolution: Resolution::Done, reason: "rename it".to_owned(), verdict };
+    let close = TaskChange::closed(Resolution::Done, "rename it", verdict);
     applied(asker.ask(&change(&ant("dev-a"), &reviews[1].id, close)).await.unwrap());
     let mut fired = change(
         &ant("dev-b"),
@@ -163,7 +163,7 @@ async fn mixed_cycle_reopening_a_review_checks_the_child_before_storing_the_pare
     let blocks = |on: &TaskId| Dependency { kind: DepKind::Blocks, on: on.clone() };
     let block = TaskChange::DependencyAdded { dep: blocks(&b) };
     applied(asker.ask(&change(&human(), &review, block)).await.unwrap());
-    let close = TaskChange::Closed { resolution: Resolution::Failed, reason: "blocked".into(), verdict: None };
+    let close = TaskChange::closed(Resolution::Failed, "blocked", None);
     applied(asker.ask(&change(&ant("dev-a"), &review, close)).await.unwrap());
     let after = create(&human(), "After review", |d| d.deps.push(blocks(&review)));
     let (c, _) = applied(asker.ask(&after).await.unwrap());

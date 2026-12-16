@@ -55,8 +55,9 @@ fn attachment_rights(user: &UserId, role: Role) -> Vec<String> {
 
 /// What an ant asks `ants signer` for, each on a subject naming it: an ant added from a template, should it manage one;
 /// the reactions to a message it reads, and adding or removing its own; saving a trail as its own or removing one it
-/// saved; changing a team it manages; and changing the tasks, which the keeper in `ants signer` checks.
-fn signer_requests(user: &UserId) -> [String; 6] {
+/// saved; changing a team it manages; changing the tasks, which the keeper in `ants signer` checks; and reading the
+/// milestones, removal previews and why a task waits, which the keeper answers.
+fn signer_requests(user: &UserId) -> [String; 7] {
     [
         subject::antreq(user),
         subject::reactions(user),
@@ -64,6 +65,7 @@ fn signer_requests(user: &UserId) -> [String; 6] {
         subject::save_trail(user),
         subject::teamadm(user),
         subject::taskadm(user),
+        subject::taskread(user),
     ]
 }
 
@@ -176,6 +178,8 @@ impl Permissions {
         let mut subscribe = vec![format!("{}.>", inbox_prefix(user))];
         if role.is_human() {
             Self::human_rights(user, &mut publish, &mut subscribe);
+            // The answers to its milestone reads, which neither its web devices nor its assistant hear.
+            subscribe.push(subject::taskread_human_reply(user));
         } else {
             Self::ant_rights(user, &mut publish, &mut subscribe);
         }

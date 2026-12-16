@@ -209,6 +209,21 @@ pub fn refusal(refusal: &TaskRefusal) -> String {
             .to_owned(),
         TaskRefusal::Invalid { .. } => format!("{refusal}; correct it and ask again"),
         TaskRefusal::BoardPaused { board, .. } => format!("{refusal}: `ants board resume {board}` resumes it"),
+        TaskRefusal::NotYetEnabled { .. } => format!("{refusal}: milestones are not enabled on this colony yet"),
+        TaskRefusal::NoSuchMilestone { .. }
+        | TaskRefusal::BoardNotParticipating { .. }
+        | TaskRefusal::MilestoneWrongPhase { .. }
+        | TaskRefusal::MilestoneHeld { .. }
+        | TaskRefusal::QueueStale { .. }
+        | TaskRefusal::RemovalPreviewRequired { .. }
+        | TaskRefusal::RemovalPreviewInvalidated { .. }
+        | TaskRefusal::DisarmHeadMismatch { .. }
+        | TaskRefusal::DisarmContradictsForge { .. }
+        | TaskRefusal::PullAlreadyClosed { .. }
+        | TaskRefusal::PullAlreadyLanded { .. }
+        | TaskRefusal::ApprovalRequired { .. }
+        | TaskRefusal::DecisionRequired { .. }
+        | TaskRefusal::BoardNotReady { .. } => refusal.to_string(),
     }
 }
 
@@ -563,7 +578,7 @@ pub fn event_line(seq: u64, event: &TaskEvent) -> String {
         TaskChange::AreaSet { area } => format!("area set to {}", area.as_deref().unwrap_or("none")),
         TaskChange::DependencyAdded { dep } => format!("dependency added: {} {}", dep.kind.as_str(), dep.on),
         TaskChange::DependencyRemoved { dep } => format!("dependency removed: {} {}", dep.kind.as_str(), dep.on),
-        TaskChange::AttemptStarted { ant, thread, machine, trails, channel } => {
+        TaskChange::AttemptStarted { ant, thread, machine, trails, channel, .. } => {
             let rule = match trails {
                 ants_proto::AttemptTrails::Required => "trail required".to_owned(),
                 ants_proto::AttemptTrails::Exempt { by } => format!("trail optional, exempt by the {}", by.as_str()),
@@ -577,8 +592,8 @@ pub fn event_line(seq: u64, event: &TaskEvent) -> String {
         }
         TaskChange::WaitFired { outcome, .. } => format!("wait fired ({outcome:?})"),
         TaskChange::InputSupplied { input, .. } => format!("input supplied: {input:?}"),
-        TaskChange::Stalled { reason } => format!("stalled: {}", crate::text::one_line(reason, REASON_WIDTH)),
-        TaskChange::Closed { resolution, reason, verdict } => format!(
+        TaskChange::Stalled { reason, .. } => format!("stalled: {}", crate::text::one_line(reason, REASON_WIDTH)),
+        TaskChange::Closed { resolution, reason, verdict, .. } => format!(
             "closed {}{}: {}",
             resolution.as_str(),
             verdict.map_or_default(|v| format!(" ({})", v.as_str())),

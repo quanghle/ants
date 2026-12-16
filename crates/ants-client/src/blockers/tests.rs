@@ -39,6 +39,7 @@ fn parked(id: &str, ant: &str, seq: u64, minute: i64, on: &str) -> Vec<(u64, Tas
         machine: "m1".parse().unwrap(),
         trails: Default::default(),
         channel: None,
+        focus_seq: None,
     };
     let wait = WaitSpec { kind: WaitKind::Task, on: Some(on.to_owned()), deadline: at(NOW + 600) };
     let mut set = event(id, minute + 1, TaskChange::WaitSet { wait });
@@ -117,6 +118,8 @@ fn due(task: &str, ant: &str, reason: DueReason, minute: i64) -> TaskDue {
         since: at(minute),
         fence: None,
         wait: None,
+        dispatch_rank: 0,
+        focus_seq: 0,
     }
 }
 
