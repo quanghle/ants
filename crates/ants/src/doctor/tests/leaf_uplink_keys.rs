@@ -141,8 +141,9 @@ fn uplink_files_come_from_the_leaf_configuration_and_the_team_s_directory() {
 }
 
 /// What `ants doctor` says of the uplink keys of the leaf node of `leaf_config`, asking the hub at `url` with the
-/// keys in `team`, once `wanted` holds or after 10 s.
-async fn uplink_keys(url: &str, team: &Path, leaf_config: &Path, wanted: Status) -> Check {
+/// keys in `team`, once `done` holds of it or after 10 s. The status alone is no wait: Ok holds as soon as the uplinks
+/// connected so far have their files' keys, before all three have connected.
+async fn uplink_keys(url: &str, team: &Path, leaf_config: &Path, done: impl Fn(&Check) -> bool) -> Check {
     let setup = Setup {
         nats: url.to_owned(),
         creds: None,
@@ -162,13 +163,20 @@ async fn uplink_keys(url: &str, team: &Path, leaf_config: &Path, wanted: Status)
     for _ in 0..50 {
         let leaf = Leaf::read(leaf_config).unwrap().unwrap();
         let checked = check_uplink_keys(&setup, Some(&leaf), false).await;
-        if checked.status == wanted {
+        if done(&checked) {
             return checked;
         }
         check = Some(checked);
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     check.unwrap()
+}
+
+/// The three uplinks of `leaf-m1`, each failing on the user it kept.
+const STALE: [&str; 3] = ["leaf-m1.creds holds", "leaf-m1.store.creds holds", "leaf-m1.system.creds holds"];
+
+fn all_three_ok(check: &Check) -> bool {
+    check.status == Status::Ok && check.detail.contains("3 uplinks")
 }
 
 /// Uplink credentials `ants auth leaf` reissues in place: a SIGHUP of the unchanged leaf.conf keeps all three uplinks
@@ -217,7 +225,7 @@ async fn uplinks_kept_on_reissued_credentials_old_users_fail_until_they_connect_
     let leaf_config = leaf_node.dir().join("leaf.conf");
     let hup = || Command::new("kill").arg("-HUP").arg(leaf_node.pid().to_string()).status().unwrap().success();
 
-    let check = uplink_keys(&hub.url, &team, &leaf_config, Status::Ok).await;
+    let check = uplink_keys(&hub.url, &team, &leaf_config, all_three_ok).await;
     assert_eq!(check.status, Status::Ok, "{check}");
     assert!(check.detail.contains("3 uplinks"), "{check}");
 
@@ -226,9 +234,11 @@ async fn uplinks_kept_on_reissued_credentials_old_users_fail_until_they_connect_
     assert!(hup());
     // A real wait for what must not happen: the uplinks would connect again within a moment of the reload.
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let check = uplink_keys(&hub.url, &team, &leaf_config, Status::Fail).await;
+    let all_three_stale =
+        |check: &Check| check.status == Status::Fail && STALE.iter().all(|s| check.detail.contains(s));
+    let check = uplink_keys(&hub.url, &team, &leaf_config, all_three_stale).await;
     assert_eq!(check.status, Status::Fail, "a plain reload moved the uplinks: {check}");
-    for name in ["leaf-m1.creds holds", "leaf-m1.store.creds holds", "leaf-m1.system.creds holds"] {
+    for name in STALE {
         assert!(check.detail.contains(name), "{name}: {check}");
     }
     assert!(check.fix[0].starts_with("on m1: restart the leaf node's nats-server"), "{check}");
@@ -243,8 +253,9 @@ async fn uplinks_kept_on_reissued_credentials_old_users_fail_until_they_connect_
     assert!(said.contains("reloaded to connect its 3 uplinks again with the reissued credentials"), "{said}");
     let after = std::fs::read_to_string(&leaf_config).unwrap();
     assert_eq!(leaf::switch(Some(&before), &after), crate::service::Action::Reload);
-    let check = uplink_keys(&hub.url, &team, &leaf_config, Status::Ok).await;
+    let check = uplink_keys(&hub.url, &team, &leaf_config, all_three_ok).await;
     assert_eq!(check.status, Status::Ok, "the uplinks did not move to the reissued credentials: {check}");
+    assert!(check.detail.contains("3 uplinks"), "{check}");
     drop(leaf_node);
     let _ = std::fs::remove_dir_all(files);
 }
