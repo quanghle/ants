@@ -22,8 +22,8 @@ pub(crate) enum LeafCommand {
     /// they may send once the uplink is back, through the outbox's durable consumer, so the hub goes on within
     /// seconds of the leaf node or the hub returning. Run it again when the machine's ants or humans change; without
     /// members, it takes those its uplink credentials carry, and to have the hub ask for the outbox at once after it
-    /// stopped hearing from it. Fails if the hub does not hear from the outbox within 10 s, as without
-    /// `feature_flags { js_api_reply_v2: true }` on the hub.
+    /// stopped hearing from it. Fails if the hub does not hear from the outbox within 10 s, as without the feature
+    /// flag js_api_reply_v2 on the hub, which the server.conf of `ants auth init` turns on.
     Outbox {
         /// Machine name, as given to `ants leaf config`.
         machine: Machine,

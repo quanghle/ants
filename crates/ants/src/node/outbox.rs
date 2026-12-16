@@ -368,10 +368,10 @@ pub async fn sourced(hub: &Context, machine: &Machine, wait: Duration) -> Result
             ),
             Hearing::Silent if late => anyhow::bail!(
                 "the hub has not heard from the outbox of {machine} within {}s, so nothing kept there reaches the \
-                 hub's stream. The hub's nats-server needs `feature_flags {{ js_api_reply_v2: true }}` in its \
-                 configuration, then a restart. The setup is in place: the hub takes from the outbox once it hears \
+                 hub's stream. The hub needs {}. The setup is in place: the hub takes from the outbox once it hears \
                  from it",
-                wait.as_secs()
+                wait.as_secs(),
+                crate::auth::HUB_FLAGS_FIX
             ),
             Hearing::Silent | Hearing::Stale(_) => tokio::time::sleep(Duration::from_millis(250)).await,
         }

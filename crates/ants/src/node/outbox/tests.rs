@@ -414,11 +414,12 @@ async fn a_post_waiter_reads_back_what_never_comes_live() {
     assert_eq!(quiet, (true, true, true, true), "each once, live or read back");
 }
 
-/// Without `js_api_reply_v2` the hub's intake never hears from a leaf's outbox, and setting it up says so.
+/// Without `js_api_reply_v2` the hub's intake never hears from a leaf's outbox, and setting it up says so. The hub's own
+/// `feature_flags` block replaces the one of the server.conf it includes, which turns the flag on.
 #[tokio::test]
 async fn a_hub_without_js_api_reply_v2_is_reported() {
     let leaf_port = free_port();
-    let Some(hub) = spawn_hub(leaf_port, "") else {
+    let Some(hub) = spawn_hub(leaf_port, "feature_flags { js_api_reply_v2: false }") else {
         return;
     };
     let team = hub.dir().join("auth");
@@ -455,7 +456,7 @@ async fn a_hub_without_js_api_reply_v2_is_reported() {
     let setup = super::connect(&hub.url, Some(&human_creds), &human).await.unwrap();
     eventually("the leaf reaches the hub", async || admit(&setup, &h_js, &m1, &on_m1).await.is_ok()).await;
     let error = sourced(&h_js, &m1, Duration::from_secs(3)).await.unwrap_err().to_string();
-    assert!(error.contains("feature_flags { js_api_reply_v2: true }"), "{error}");
+    assert!(error.contains(crate::auth::HUB_FLAGS_FIX), "{error}");
     assert_eq!(sourcing(&h_js, &m1, &on_m1).await.unwrap().hearing, Hearing::Silent);
 }
 

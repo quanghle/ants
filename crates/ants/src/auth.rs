@@ -416,11 +416,22 @@ pub fn check_not_reserved(user: &UserId) -> Result<()> {
 const SERVER_CONF_HEADER: &str =
     "# Written by `ants auth init`. Include it from the server configuration: include \"server.conf\"\n";
 /// The comment heading a `leaf-server.conf`, which [`is_leaf_server_conf`] tells it by.
+/// The fix of a hub lacking a feature flag the credentials need: both, as the server.conf of `ants auth init` has them.
+pub(crate) const HUB_FLAGS_FIX: &str = "feature_flags { js_ack_fc_v2: true, js_api_reply_v2: true } in the hub's \
+     nats-server configuration (the server.conf of `ants auth init` has it; whichever feature_flags block comes last, the \
+     hub's own or server.conf's, replaces the other whole: leave the hub's own out, or keep both flags in it), then restart it: nats-server reloads no change of flags";
+
+/// How the hub takes a new copy of server.conf: a reload, unless the copy changes its feature flags, which
+/// nats-server reloads no change of, rejecting the whole reload, revocations included.
+pub(crate) const RELOAD_SERVER_CONF: &str = "reload it (SIGHUP), or restart it if the copy changes its feature flags, \
+     as the first server.conf turning on js_ack_fc_v2 and js_api_reply_v2 does: nats-server rejects such a reload \
+     whole, revocations included";
+
 const LEAF_SERVER_CONF_HEADER: &str = "# Written by `ants auth leaf` for a leaf node on a shared cluster: the leaf node's own operator signs these accounts.\n\
      # Include it from the leaf node's configuration (`ants leaf config` does), and copy it again after a revocation.\n";
 
 /// The server configuration of an operator, a system account and the colony's two accounts, with `header`, and
-/// `operator_jwt` if given, else a new one.
+/// `operator_jwt` if given, else a new one, and the feature flags the colony's credentials need of nats-server.
 fn server_conf(keys: &Keys, operator_jwt: Option<&str>, revocations: &Revocations, header: &str) -> Result<String> {
     let Keys { operator, system, store, account } = keys;
     let operator_jwt = match operator_jwt {
@@ -437,6 +448,11 @@ fn server_conf(keys: &Keys, operator_jwt: Option<&str>, revocations: &Revocation
         "{header}\
          # Credentials carry their permissions in the CONNECT line, longer than the 4 KB nats-server allows by default.\n\
          max_control_line: {MAX_CONTROL_LINE}\n\
+         # Credentials allow only v2 ack and flow control subjects, and hub outbox sourcing needs v2 JetStream API\n\
+         # replies. Whichever feature_flags block comes last, the including configuration's or this one, replaces\n\
+         # the other whole: leave the including configuration's out, or keep both flags in it.\n\
+         # nats-server reloads no change of feature_flags: restart it after one.\n\
+         feature_flags {{ js_ack_fc_v2: true, js_api_reply_v2: true }}\n\
          operator: {operator_jwt}\n\
          system_account: {system}\n\
          resolver: MEMORY\n\

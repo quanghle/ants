@@ -337,7 +337,7 @@ pub(super) fn acks(reply: &str) -> Check {
                 "the hub acks with v1 subjects ({reply}): its nats-server runs without js_ack_fc_v2, so every ack \
                  is refused and messages redeliver until they are dead letters"
             ),
-            vec!["feature_flags { js_ack_fc_v2: true } in the hub's nats-server configuration, then restart it".into()],
+            vec![auth::HUB_FLAGS_FIX.to_owned()],
         ),
         Some(9..) => Check::ok(check, "the hub acks with v2 subjects (js_ack_fc_v2)"),
         _ => Check::warn(check, format!("unrecognised ack subject {reply}"), Vec::new()),
@@ -499,7 +499,7 @@ pub(super) async fn check_resolver(setup: &Setup, through_leaf: bool) -> Check {
                      nats-server configuration and restart it (a reload does not switch resolvers)",
                     auth::SERVER_CONF
                 ),
-                copy_server_conf(&conf, "reload it (SIGHUP) until then"),
+                copy_server_conf(&conf, &format!("until then {}", auth::RELOAD_SERVER_CONF)),
             ],
         ),
         _ => Check::skip(check, format!("server {server} did not say how it keeps pushed accounts")),
@@ -551,7 +551,7 @@ pub(super) async fn connect_hub_system(
                  the bus's system account, and `ants auth push` fails",
                 setup.nats
             );
-            Err(Check::warn(check, detail, vec![copy_server_conf(&conf, "reload it (SIGHUP)")]))
+            Err(Check::warn(check, detail, vec![copy_server_conf(&conf, auth::RELOAD_SERVER_CONF)]))
         }
     }
 }

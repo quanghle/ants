@@ -85,10 +85,7 @@ async fn a_hub_without_v2_acks_fails_the_ack_check() {
         }
         assert_eq!(acks[0].status, Status::Fail, "{}", acks[0]);
         assert!(acks[0].detail.contains("without js_ack_fc_v2, so every ack is refused"), "{}", acks[0]);
-        assert_eq!(
-            acks[0].fix,
-            ["feature_flags { js_ack_fc_v2: true } in the hub's nats-server configuration, then restart it"]
-        );
+        assert_eq!(acks[0].fix, [crate::auth::HUB_FLAGS_FIX]);
     }
 }
 

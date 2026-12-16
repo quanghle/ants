@@ -47,6 +47,7 @@ mod reading;
 mod records;
 mod relayed;
 mod roles;
+mod server_conf;
 mod services;
 mod tasks;
 mod threads;

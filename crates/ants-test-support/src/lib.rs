@@ -240,17 +240,31 @@ pub fn ants_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
-/// `config` with feature flag `js_ack_fc_v2` on, in its `feature_flags` block if it has one: a second block would
-/// replace the first.
-fn with_ack_fc_v2(config: &str) -> String {
+/// `config`, read in `dir`, with feature flag `js_ack_fc_v2` on, in its `feature_flags` block if it has one: a second
+/// block would replace the first. A config naming the flag keeps its value, so a test can turn it off, and one whose
+/// included files name it, as an `ants auth init` server.conf does, gets no block of its own, which would replace theirs.
+fn with_ack_fc_v2(config: &str, dir: &Path) -> String {
     const BLOCK: &str = "feature_flags {";
+    const FLAG: &str = "js_ack_fc_v2";
+    if config.contains(FLAG) {
+        return config.to_owned();
+    }
     match config.find(BLOCK) {
         Some(at) => {
             let at = at + BLOCK.len();
-            format!("{}\n  js_ack_fc_v2: true\n{}", &config[..at], &config[at..])
+            format!("{}\n  {FLAG}: true\n{}", &config[..at], &config[at..])
         }
-        None => format!("{config}\nfeature_flags {{ js_ack_fc_v2: true }}\n"),
+        None if included(config, dir).any(|text| text.contains(FLAG)) => config.to_owned(),
+        None => format!("{config}\nfeature_flags {{ {FLAG}: true }}\n"),
     }
+}
+
+/// The text of each file `config`, read in `dir`, includes.
+fn included<'a>(config: &'a str, dir: &'a Path) -> impl Iterator<Item = String> + 'a {
+    config
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("include "))
+        .filter_map(|file| std::fs::read_to_string(dir.join(file.trim().trim_matches(['"', '\'']))).ok())
 }
 
 /// A nats-server with JetStream on a port of its choosing, its files in a scratch directory; stopped and removed on
@@ -299,24 +313,14 @@ impl NatsServer {
         Self::spawn(&format!("127.0.0.1:{port}"), conf)
     }
 
-    /// Like [`spawn_with`](Self::spawn_with), without v2 ack and flow control, as a hand-written hub configuration
-    /// leaving out `js_ack_fc_v2` runs: it acks with v1 subjects, which no credentials of ants allow.
-    pub fn spawn_v1_acks(conf: impl FnOnce(&Path) -> String) -> Option<Self> {
-        Self::spawn_as("127.0.0.1:-1", conf, false)
-    }
-
     fn spawn(listen: &str, conf: impl FnOnce(&Path) -> String) -> Option<Self> {
-        Self::spawn_as(listen, conf, true)
-    }
-
-    fn spawn_as(listen: &str, conf: impl FnOnce(&Path) -> String, ack_fc_v2: bool) -> Option<Self> {
         if !have("nats-server") {
             return None;
         }
         let dir = scratch_dir("nats");
         let path = dir.join("nats.conf");
         let config = format!("listen: {listen}\nports_file_dir: {dir:?}\n{}", conf(&dir));
-        write_conf(&path, &if ack_fc_v2 { with_ack_fc_v2(&config) } else { config });
+        write_conf(&path, &with_ack_fc_v2(&config, &dir));
         let (child, url) = launch(&dir);
         Some(Self { child, dir, url })
     }
@@ -574,10 +578,31 @@ mod tests {
 
     #[test]
     fn the_ack_flag_joins_the_feature_flags_block_a_config_has() {
-        let config = with_ack_fc_v2("jetstream {}\nfeature_flags { js_api_reply_v2: true }\n");
+        let dir = Path::new("/nonexistent");
+        let config = with_ack_fc_v2("jetstream {}\nfeature_flags { js_api_reply_v2: true }\n", dir);
         assert_eq!(config.matches("feature_flags").count(), 1, "{config}");
         assert!(config.contains("js_ack_fc_v2: true") && config.contains("js_api_reply_v2: true"), "{config}");
-        assert!(with_ack_fc_v2("jetstream {}\n").ends_with("feature_flags { js_ack_fc_v2: true }\n"));
+        assert!(with_ack_fc_v2("jetstream {}\n", dir).ends_with("feature_flags { js_ack_fc_v2: true }\n"));
+    }
+
+    #[test]
+    fn a_config_naming_the_ack_flag_keeps_its_value() {
+        let config = "jetstream {}\nfeature_flags { js_ack_fc_v2: false }\n";
+        assert_eq!(with_ack_fc_v2(config, Path::new("/nonexistent")), config);
+    }
+
+    #[test]
+    fn a_config_including_the_ack_flag_gets_no_block_of_its_own() {
+        let dir = scratch_dir("ack-flag");
+        std::fs::create_dir_all(dir.join("auth")).unwrap();
+        let flags = "feature_flags { js_ack_fc_v2: true, js_api_reply_v2: true }\n";
+        std::fs::write(dir.join("auth/server.conf"), flags).unwrap();
+        let config = "jetstream {}\ninclude \"auth/server.conf\"\n";
+        assert_eq!(with_ack_fc_v2(config, &dir), config, "a block of its own would replace the included one");
+        // A block of the config's own replaces the included one, so it takes the flag too.
+        let own = with_ack_fc_v2(&format!("{config}feature_flags {{ js_api_reply_v2: true }}\n"), &dir);
+        assert_eq!(own.matches("js_ack_fc_v2: true").count(), 1, "{own}");
+        remove_scratch(&dir);
     }
 
     #[test]

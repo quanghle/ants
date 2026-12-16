@@ -284,11 +284,7 @@ async fn check_outbox(
                     "the hub sources the outbox of {machine} but has not heard from it since its nats-server started: \
                      the leaf node is not connected, or the hub lacks the feature flag below"
                 ),
-                vec![
-                    admit,
-                    "feature_flags { js_api_reply_v2: true } in the hub's nats-server configuration, then restart it"
-                        .to_owned(),
-                ],
+                vec![admit, crate::auth::HUB_FLAGS_FIX.to_owned()],
             ),
             (outbox::Hearing::Stale(ago), []) => Check::warn(
                 check,

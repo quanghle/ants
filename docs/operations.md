@@ -52,6 +52,27 @@ ants runs with the nats-server release pinned, with the SHA-256 digest of each p
 - **Download:** when that finds none, `ants setup` downloads the pinned archive for this OS and architecture (macOS arm64 and x86_64, Linux x86_64 and arm64, Windows x86_64) from the nats-server GitHub releases through `HTTPS_PROXY` as `ants update` does, refuses a digest not matching the pin or an executable not reporting the pinned version, and puts `nats-server` into `~/.ants/bin`. `scripts/nats-server.sh PLATFORM DIR` does the same for CI and the release workflow.
 - **Moving the pin:** replace the lines of `crates/ants/nats-server.sha256` with those of the new release's `SHA256SUMS`, for every platform listed.
 
+### Feature flags of the hub
+
+ants needs two `nats-server` feature flags on the hub: `js_ack_fc_v2`, as credentials allow only v2 ack and flow
+control subjects (`$JS.ACK.<domain>.<account_hash>.<stream>.…`), and `js_api_reply_v2`, as outbox sourcing under
+scoped leaf credentials takes only v2 JetStream API replies. The pinned release, 2.15.3, leaves both off. Without
+`js_ack_fc_v2`, every ack is refused and messages are redelivered until they become dead letters, while all else
+works; without `js_api_reply_v2`, `ants leaf outbox` finds `ANTS_IN` inactive. `ants doctor` fails the first as its
+`acks` check and warns of the second in a leaf node's outbox check, the fix of each naming both flags and a restart
+([cli.md](cli.md)).
+
+- **Self-hosted hub:** the `server.conf` of `ants auth init` turns both on, and so does each command writing it again
+  (`ants auth revoke`, `ants auth push`). Whichever `feature_flags` block comes last, the hub's own or
+  `server.conf`'s, replaces the other whole: leave the hub's own out, or keep both flags in it. [transport.md](transport.md#hub) shows the configuration.
+- **Shared host:** `hub-base.conf` of `ants host operator init-offline` turns both on; `ants auth host-spec` lists them
+  under `required_server_settings`.
+- **Leaf nodes:** `ants leaf config` writes `js_ack_fc_v2` into `leaf.conf`, `ants setup` into the local server's
+  configuration.
+- **Restart:** `nats-server` reloads no change of feature flags (`config reload not supported for FeatureFlags`) and
+  then applies nothing else of that reload either: restart the hub after the flags change, as after the first
+  `server.conf` carrying them is copied to it.
+
 ### Automatic updates
 
 The top-level `auto_update` of `~/.ants/config.toml` ([config.md](config.md)) lets `ants daemon`, serving the whole file (no `--ant`), keep the machine current, opt-in:

@@ -22,10 +22,10 @@ use crate::{auth, channel};
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum AuthCommand {
-    /// Create the operator and accounts of the bus, and the server.conf that makes nats-server trust them. With
-    /// --shared, create only the bus account and the store account, for a colony on a NATS cluster whose host holds the
-    /// operator: the seeds stay in the auth directory, and the host signs the two accounts from `ants auth keys` and
-    /// `ants auth host-spec`.
+    /// Create the operator and accounts of the bus, and the server.conf that makes nats-server trust them and turns
+    /// on the feature flags js_ack_fc_v2 and js_api_reply_v2 their credentials need. With --shared, create only the
+    /// bus account and the store account, for a colony on a NATS cluster whose host holds the operator: the seeds stay
+    /// in the auth directory, and the host signs the two accounts from `ants auth keys` and `ants auth host-spec`.
     Init {
         /// Create the seeds of the two accounts only: no operator, system account or server.conf.
         #[arg(long)]
@@ -708,7 +708,9 @@ fn init(dir: Option<PathBuf>, shared: bool) -> Result<()> {
     println!(
         "account keys in {0}\ncopy {0}/{1} next to the hub's nats-server configuration and include \"{1}\" from it \
          (include paths are relative), followed by `resolver {{ type: full, dir: \"/ABSOLUTE/DIR\" }}` so the \
-         hub keeps the accounts `ants auth push` sends it across restarts",
+         hub keeps the accounts `ants auth push` sends it across restarts\n{1} turns on the feature flags \
+         js_ack_fc_v2 and js_api_reply_v2: whichever feature_flags block comes last, the hub's own or {1}'s, \
+         replaces the other whole, so leave the hub's own out, or keep both flags in it; restart the hub after a change of flags, which nats-server does not reload",
         dir.display(),
         auth::SERVER_CONF
     );

@@ -256,17 +256,19 @@ async fn push_accounts(url: &str, dir: &Path, say: &mut Say) -> Result<()> {
                 )),
                 Some(false) => say.line(format!(
                     "server {0} keeps it in memory only: a restart brings back the account of its server.conf, so \
-                     copy {1} to it and reload it (SIGHUP); for it to keep pushed accounts, add `resolver {{ type: \
+                     copy {1} to it and {3}; for it to keep pushed accounts, add `resolver {{ type: \
                      full, dir: \"/ABSOLUTE/DIR\" }}` after its `include \"{2}\"` and restart it",
                     pushed.server,
                     conf.display(),
-                    auth::SERVER_CONF
+                    auth::SERVER_CONF,
+                    auth::RELOAD_SERVER_CONF
                 )),
                 None => say.line(format!(
                     "server {} did not tell whether it keeps pushed accounts across restarts (`ants doctor` on this \
-                     machine checks it); without a full resolver, copy {} to it and reload it (SIGHUP)",
+                     machine checks it); without a full resolver, copy {} to it and {}",
                     pushed.server,
-                    conf.display()
+                    conf.display(),
+                    auth::RELOAD_SERVER_CONF
                 )),
             }
             say.line(
@@ -278,8 +280,9 @@ async fn push_accounts(url: &str, dir: &Path, say: &mut Say) -> Result<()> {
         }
         Err(e) => Err(e.context(format!(
             "the account was not pushed to {url}; the revocations stay in {}: push them with `ants auth push \
-             --nats URL` once the hub is in reach, or copy server.conf to the hub and reload it (SIGHUP)",
-            dir.display()
+             --nats URL` once the hub is in reach, or copy server.conf to the hub and {}",
+            dir.display(),
+            auth::RELOAD_SERVER_CONF
         ))),
     }
 }

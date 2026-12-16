@@ -63,9 +63,17 @@ impl Server {
         NatsServer::spawn_with(|dir| team_conf(dir, jetstream, extra)).map(Self)
     }
 
-    /// A server trusting a fresh team, without `js_ack_fc_v2` ([`NatsServer::spawn_v1_acks`]).
+    /// A server trusting a fresh team, without `js_ack_fc_v2`, as a hub whose own `feature_flags` block, coming after
+    /// the include of its server.conf and so replacing that one's, leaves the flag out: it acks with v1 subjects, which
+    /// no credentials of ants allow.
     pub(crate) fn start_v1_acks() -> Option<Self> {
-        NatsServer::spawn_v1_acks(|dir| team_conf(dir, "", "")).map(Self)
+        Self::start_with("", "feature_flags { js_ack_fc_v2: false, js_api_reply_v2: true }\n")
+    }
+
+    /// A server trusting a fresh team, with `flags`, a `feature_flags` block of the hub's own, before the include of
+    /// its server.conf, whose block then replaces it.
+    pub(crate) fn start_flags_before_include(flags: &str) -> Option<Self> {
+        NatsServer::spawn_with(|dir| format!("{flags}\n{}", team_conf(dir, "", ""))).map(Self)
     }
 
     /// A server trusting a fresh team and keeping the accounts pushed to it ([`NatsServer`] with a `full` resolver in
