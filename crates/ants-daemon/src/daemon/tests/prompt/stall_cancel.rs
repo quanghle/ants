@@ -1,11 +1,9 @@
-//! A silence limit survives cancellation during pool checkout, harness startup and a running turn, and a steer that
-//! arrives before dispatch.
+//! Silence limits after pool admission, including when a steering message reaches a silent prompt.
 
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Blocked {
-    Capacity,
     Handshake,
     Prompt,
 }
@@ -19,13 +17,107 @@ enum Interrupt {
 }
 
 #[tokio::test]
-async fn stall_cancel_when_the_pool_is_full() {
-    crate::sync::boxed(|| check(Blocked::Capacity, Interrupt::None)).await;
+async fn a_prompt_waiting_for_pool_capacity_starts_its_stall_clock_at_admission() {
+    let Some((mut bus, mut to_human)) = Bus::start().await else { return };
+    let report_after = Duration::from_secs(1);
+    let cancel_after = Duration::from_secs(2);
+    bus.limits.stall_report = Some(report_after);
+    bus.limits.stall_cancel = Some(cancel_after);
+    let (launch, log, gate) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 1, IDLE);
+    let (thread, peer) = (ThreadId::generate(), ThreadId::generate());
+    let stop = Arc::new(Semaphore::new(0));
+    let check = async {
+        bus.send(&peer, "hold with progress").await;
+        until("the peer to take the sole slot", || log.locked().prompted == 1).await;
+        let (_, seq) = bus.send(&thread, "hold forever").await;
+        eventually_every(Duration::from_millis(10), WAIT, "the waiting prompt to be handled", async || {
+            bus.marked(seq).await
+        })
+        .await;
+        let quiet = cancel_after + Duration::from_secs(1);
+        assert!(timeout(quiet, to_human.next()).await.is_err(), "a prompt waiting for a slot cannot stall");
+        assert_eq!(log.locked().prompted, 1);
+
+        let released = tokio::time::Instant::now();
+        gate.add_permits(1);
+        assert_eq!(next_reply(&mut to_human).await, (peer, "hold with progress".to_owned()));
+        let report = next_envelope(&mut to_human).await;
+        assert_eq!(report.thread_id, thread);
+        assert_eq!(report.notice, Some(ants_proto::NoticeKind::Stalled));
+        assert!(report.text.contains("no progress for 1s"), "{}", report.text);
+        assert!(released.elapsed() >= report_after, "silence before admission counted toward the report");
+        assert_eq!(log.locked().prompted, 2);
+
+        let reply = next_envelope(&mut to_human).await;
+        assert_eq!(reply.thread_id, thread);
+        assert_eq!(reply.text, "[ants] No progress for 2s; the prompt was cancelled.");
+        assert_eq!(ends_on(&bus, &thread, 1).await[0].1.how, PromptEnd::Capped);
+        stop.add_permits(1);
+    };
+    timeout(WAIT, async { tokio::join!(bus.serve(&pool, &stop), check) }).await.unwrap();
+    assert_eq!(bus.unacked().await, 0);
 }
 
 #[tokio::test]
-async fn stall_cancel_when_a_steer_reaches_a_prompt_waiting_for_the_full_pool() {
-    crate::sync::boxed(|| check(Blocked::Capacity, Interrupt::Steer)).await;
+async fn a_steer_reaches_a_prompt_waiting_for_the_full_pool() {
+    let Some((mut bus, mut to_human)) = Bus::start().await else { return };
+    bus.limits.stall_report = Some(Duration::from_secs(1));
+    let cancel_after = Duration::from_secs(2);
+    bus.limits.stall_cancel = Some(cancel_after);
+    let lead: UserId = "lead".parse().unwrap();
+    let dev_b: UserId = "dev-b".parse().unwrap();
+    bus.chain = Chain { escalate_to: vec![lead.clone()], after: None, ..Chain::default() };
+    let [mut to_lead, mut to_dev_b] = inboxes(&bus, &[lead, dev_b]).await;
+    let (launch, log, gate) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 1, IDLE);
+    let (thread, peer) = (ThreadId::generate(), ThreadId::generate());
+    let stop = Arc::new(Semaphore::new(0));
+    let (_trace, steered) = observe_retry("ants_daemon::daemon::queue", "a message steers the thread", None);
+    let check = async {
+        bus.send(&peer, "hold with progress").await;
+        until("the peer to take the sole slot", || log.locked().prompted == 1).await;
+        let (queued, seq) = bus.send_ant(&thread, "never dispatch this prompt").await;
+        eventually_every(Duration::from_millis(10), WAIT, "the waiting prompt to be handled", async || {
+            bus.marked(seq).await
+        })
+        .await;
+        let quiet = cancel_after + Duration::from_secs(1);
+        assert!(timeout(quiet, to_lead.next()).await.is_err(), "the full pool leaves the prompt waiting");
+        let (steer, _) = bus.send_ant_steering(&thread, "after").await;
+        timeout(WAIT, steered.notified()).await.expect("the steer to interrupt the waiting prompt");
+        assert!(
+            timeout(quiet, async {
+                tokio::select! { _ = to_lead.next() => {}, _ = to_dev_b.next() => {} }
+            })
+            .await
+            .is_err(),
+            "the steered prompt still waits for capacity"
+        );
+        assert_eq!(log.locked().prompted, 1);
+
+        gate.add_permits(1);
+        assert_eq!(next_reply(&mut to_human).await, (peer, "hold with progress".to_owned()));
+        let reply = next_envelope(&mut to_dev_b).await;
+        assert_eq!(reply.thread_id, thread);
+        assert_eq!(reply.in_reply_to, Some(queued.id));
+        assert_eq!(reply.text, "[ants] dev-b interrupted the prompt to steer dev-a with a new message.");
+        let (on, after) = next_reply(&mut to_dev_b).await;
+        assert_eq!(on, thread);
+        assert!(after.starts_with("[ants] dev-b interrupted the previous prompt"), "{after}");
+        assert!(after.ends_with("\n\nafter"), "{after}");
+        let ends: Vec<_> = ends_on(&bus, &thread, 2).await.into_iter().map(|(id, end)| (id, end.how)).collect();
+        assert_eq!(ends, [(queued.id, PromptEnd::Replied), (steer.id, PromptEnd::Replied)]);
+        stop.add_permits(1);
+    };
+    timeout(WAIT, async { tokio::join!(bus.serve(&pool, &stop), check) }).await.unwrap();
+    assert_eq!(bus.unacked().await, 0);
+    assert_eq!(log.locked().prompted, 2, "only the peer and the steering message reached a harness");
+}
+
+#[tokio::test]
+async fn stall_cancel_when_a_steer_reaches_a_prompt_during_harness_initialization() {
+    crate::sync::boxed(|| check(Blocked::Handshake, Interrupt::Steer)).await;
 }
 
 #[tokio::test]
@@ -53,22 +145,16 @@ async fn check(blocked: Blocked, interrupt: Interrupt) {
     let dev_b: UserId = "dev-b".parse().unwrap();
     bus.chain = Chain { escalate_to: vec![lead.clone()], after: None, ..Chain::default() };
     let [mut to_lead, mut to_dev_b] = inboxes(&bus, &[lead, dev_b]).await;
-    let (launch, log, gate) = fake::launch();
-    let pool = Pool::new(launch, SessionStore::memory(), if blocked == Blocked::Capacity { 1 } else { 2 }, IDLE);
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
     let (thread, peer) = (ThreadId::generate(), ThreadId::generate());
     let stop = Arc::new(Semaphore::new(0));
     let check = async {
-        if blocked == Blocked::Capacity {
-            bus.send(&peer, "hold with progress").await;
-            until("peer to take the sole slot", || log.locked().prompted == 1).await;
-        } else {
-            bus.send(&peer, "before").await;
-            assert_eq!(next_reply(&mut to_human).await, (peer.clone(), "before".to_owned()));
-        }
+        bus.send(&peer, "before").await;
+        assert_eq!(next_reply(&mut to_human).await, (peer.clone(), "before".to_owned()));
         log.locked().knobs.hang_init = blocked == Blocked::Handshake;
         bus.send_ant(&thread, "hold forever").await;
         match blocked {
-            Blocked::Capacity => {}
             Blocked::Handshake => until("initialization to hang", || !log.locked().knobs.hang_init).await,
             Blocked::Prompt => until("the runner to start the silent prompt", || log.locked().prompted == 2).await,
         }
@@ -76,7 +162,7 @@ async fn check(blocked: Blocked, interrupt: Interrupt) {
             assert!(cancel(&bus, &thread).await);
         }
         if interrupt == Interrupt::Steer {
-            // The report comes from the prompt waiting for the pool, which a steer reaches from then on.
+            // Send the steer while initialization is still pending.
             let report = next_envelope(&mut to_lead).await;
             assert!(report.text.contains("The prompt shows no progress for 1s"), "{}", report.text);
             bus.send_ant_steering(&thread, "after").await;
@@ -96,11 +182,6 @@ async fn check(blocked: Blocked, interrupt: Interrupt) {
             assert!(cap.text.contains("No progress for 2s; needs a decision."), "{}", cap.text);
             PromptEnd::Capped
         };
-        if blocked == Blocked::Capacity {
-            assert_eq!((log.locked().starts, pool.live()), (1, 1));
-            gate.add_permits(1);
-            assert_eq!(next_reply(&mut to_human).await, (peer.clone(), "hold with progress".to_owned()));
-        }
         let (on, after) = next_reply(&mut to_dev_b).await;
         assert_eq!(on, thread);
         if interrupt == Interrupt::Steer {
@@ -109,10 +190,8 @@ async fn check(blocked: Blocked, interrupt: Interrupt) {
         } else {
             assert_eq!(after, "after");
         }
-        if blocked != Blocked::Capacity {
-            bus.send(&peer, "again").await;
-            assert_eq!(next_reply(&mut to_human).await, (peer, "again".to_owned()));
-        }
+        bus.send(&peer, "again").await;
+        assert_eq!(next_reply(&mut to_human).await, (peer, "again".to_owned()));
         let ends: Vec<_> = ends_on(&bus, &thread, 2).await.into_iter().map(|(_, end)| end.how).collect();
         assert_eq!(ends, [end, PromptEnd::Replied]);
         stop.add_permits(1);
@@ -123,7 +202,6 @@ async fn check(blocked: Blocked, interrupt: Interrupt) {
     assert_eq!(
         (log.starts, log.prompted),
         match blocked {
-            Blocked::Capacity => (2, 2),
             Blocked::Handshake => (3, 3),
             Blocked::Prompt => (3, 4),
         }

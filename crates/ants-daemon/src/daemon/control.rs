@@ -132,8 +132,8 @@ pub(super) struct Cancellable<'a> {
 }
 
 impl Cancellable<'_> {
-    /// Return whether this limit won the stop. A steer leaves the stop to a limit: it only cuts a dispatched prompt,
-    /// so one still waiting in checkout or harness startup would otherwise outlive the limit.
+    /// Return whether this limit won the stop. A steer leaves the stop to a limit so it can still end a prompt
+    /// during harness startup.
     pub(super) fn stop(&self, why: String) -> bool {
         if let Some(active) = self.cancels.0.locked().get_mut(&self.thread)
             && active.state.borrow().first.as_ref().is_none_or(|first| first.why == Why::Steer)

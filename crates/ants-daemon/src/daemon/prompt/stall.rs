@@ -35,16 +35,32 @@ pub(super) struct Stall {
     cancel: Option<Duration>,
     last: Instant,
     held_since: Option<Instant>,
+    admitted: bool,
     reports: u64,
     reported: bool,
     cancelled: bool,
 }
 
 impl Stall {
-    /// Start watching a prompt that began now, under the stall limits of `limits`.
+    /// Watch a prompt under the stall limits of `limits` once it is admitted to the pool.
     pub(super) fn new(limits: PromptLimits) -> Self {
         let PromptLimits { stall_report: report, stall_cancel: cancel, .. } = limits;
-        Self { report, cancel, last: Instant::now(), held_since: None, reports: 0, reported: false, cancelled: false }
+        Self {
+            report,
+            cancel,
+            last: Instant::now(),
+            held_since: None,
+            admitted: false,
+            reports: 0,
+            reported: false,
+            cancelled: false,
+        }
+    }
+
+    /// Start the clock at admission, preserving progress already observed since then.
+    pub(super) fn admit(&mut self, at: Instant) {
+        self.admitted = true;
+        self.last = self.last.max(at);
     }
 
     /// Note that the prompt made progress just now. Returns whether it was reported and not yet cancelled: it
@@ -75,9 +91,9 @@ impl Stall {
     }
 
     /// Wait until the prompt has shown no progress for the next limit it has not passed: a report once, then the
-    /// cancel once. Never ends once both are spent, when there are none, or while the prompt is held.
+    /// cancel once. Never ends before admission, while held, when no limits are set or once both are spent.
     pub(super) async fn next(&mut self) -> Stalled {
-        if self.held_since.is_some() {
+        if !self.admitted || self.held_since.is_some() {
             return std::future::pending().await;
         }
         let report = self
@@ -105,11 +121,19 @@ impl Stall {
 
 #[cfg(test)]
 mod tests {
+    //! The stall clock excludes daemon holds and restarts on harness progress.
+
     use super::*;
 
     fn stall(report: u64, cancel: u64) -> Stall {
         let secs = |s: u64| Some(Duration::from_secs(s)).filter(|d| !d.is_zero());
-        Stall::new(PromptLimits { stall_report: secs(report), stall_cancel: secs(cancel), ..PromptLimits::default() })
+        let mut stall = Stall::new(PromptLimits {
+            stall_report: secs(report),
+            stall_cancel: secs(cancel),
+            ..PromptLimits::default()
+        });
+        stall.admit(Instant::now());
+        stall
     }
 
     #[tokio::test(start_paused = true)]
