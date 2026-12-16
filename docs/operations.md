@@ -407,19 +407,33 @@ External ACP harness child processes run outside the daemon's own memory budget.
 prints the slots' holders: their PID, how long they have held the slot and what they run.
 
 ```sh
-scripts/check-slot.sh --status                 # the slots' holders and the queue
+scripts/check-slot.sh --status                 # the slots' holders and the queue, dead ones marked (dead)
 scripts/check-slot.sh cargo test -p ants-sense  # any command, run holding a slot; exits with its status
 ANTS_CHECK_SLOTS=0 scripts/check.sh            # no wait
 ```
 
 A slot is a file under `ANTS_CHECK_SLOT_DIR` (default `/tmp/ants-check-slots`) naming its process; every run using the
-same directory shares the slots. It is released when its run exits, on a signal too (a second signal cuts the release
-short), and a waiting run reclaims the slot of a process that died without releasing it (`SIGKILL`), telling a dead
-holder by its PID and start time as `ps` reads them in UTC. Where `ps` cannot run (a sandbox refusing it), the gate
-stops with an error rather than reclaim slots it cannot check; `ANTS_CHECK_SLOTS=0` runs without it. A command run
-holding a slot (`ANTS_CHECK_SLOT_HELD` set), such as `scripts/check-slot.sh scripts/check.sh`, takes no second one.
-Waiters check the slots every `ANTS_CHECK_SLOT_POLL` seconds (default `2`). `scripts/test-check-slot.sh` tests the gate
-in a throwaway directory.
+same directory shares the slots. It is released when its run exits, on a signal too (its own entry is removed without
+the lock, and a second signal cuts the release short), and a waiting run reclaims the slot of a process that died
+without releasing it (`SIGKILL`), telling a dead holder by its PID and start time as `ps` reads them in UTC. Where `ps`
+cannot run (a sandbox refusing it), the gate stops with an error rather than reclaim slots it cannot check;
+`ANTS_CHECK_SLOTS=0` runs without it. A command run holding a slot (`ANTS_CHECK_SLOT_HELD` set), such as
+`scripts/check-slot.sh scripts/check.sh`, takes no second one. Waiters check the slots every `ANTS_CHECK_SLOT_POLL`
+seconds (default `2`), and every fifth poll look for dead processes' slots and queue entries, which the next waiter
+reclaims and `--status` marks `(dead)` without counting them.
+
+The slot directory's internal lock (`lock`, a file naming its holder's PID and start time, the holder's owner file
+hard-linked into place whole, so it never exists without its owner) is held for milliseconds at a time, and a waiter
+never gives up on it: it keeps trying until it has the lock or a signal ends it. A lock whose holder died is broken by
+one waiter at a time: the waiter that links its own owner file to `lock.break.PID.START`, named for the dead holder,
+re-reads the lock and removes it only if it still names that holder, which cannot change meanwhile, so a lock taken
+since is never touched. An owner file naming a PID with another start time is a dead process's, never this run's. The
+lock directory of an older gate (`lock/`, holding the file `owner`) is waited out while its owner lives, broken the same
+way once it is dead, and removed with `rmdir` once left without an owner file for about 4 seconds. Owner files
+(`lock-owner.PID`) and `lock.break.*` claims left by dead processes are removed by the next waiter. A waiter on a live
+holder that keeps the lock for 10 seconds (stopped, or its `ps` hanging) says once which PID holds it.
+`scripts/test-check-slot.sh` tests the gate in a throwaway directory, and with `ANTS_STRESS` set, many processes
+contending for its lock.
 
 ### Running a gated check in the background
 

@@ -1,10 +1,19 @@
 #!/usr/bin/env bash
 # Tests of scripts/check-slot.sh, the machine-wide check slots: at most N runs hold a slot, the next waits and starts
 # when one frees, waiters are served in arrival order, a killed holder's slot is reclaimed, a signal releases a slot and
-# a queue entry, also a signal to the process group while it takes the lock, a second signal ends a stuck release, an
-# older gate's ownerless lock directory is broken, a waiter with another TZ and locale sees a live holder alive, the
-# gate stops where ps cannot run, a nested run takes no second slot, and ANTS_CHECK_SLOTS=0 skips the gate. Runs in
-# seconds, in a throwaway slot directory.
+# a queue entry, also a signal to the process group while it takes the lock, and ends a waiter at once while a live
+# process holds the lock, a waiter with another TZ and locale sees a live holder alive, the gate stops where ps cannot
+# run, a nested run takes no second slot, and ANTS_CHECK_SLOTS=0 skips the gate. The slot directory's lock: an older
+# gate's owner-less lock directory is broken within seconds, a waiter that finds a holder dead after its lock changed
+# hands leaves the new holder's lock alone, the lock of a dead or reused PID is broken, a waiter on a live holder stuck
+# with the lock names it once, a taker whose link of the lock fails leaves none, a taker whose link went into an older
+# gate's lock directory replaced by a live lock file meanwhile neither takes that lock nor ends, a stale owner file of a
+# taker's PID is replaced, dead processes' owner files are removed and live ones kept, --status marks a dead waiter, and
+# an incomplete queue entry is reclaimed. With ANTS_STRESS set, also the contention cases: 20 waiters with a slow ps and
+# a planted owner-less lock break it within seconds, none gives up and each takes a ticket; 15 waiters polling while the
+# lock changes hands neither give up nor print a shell error; lockers taking and releasing it in a tight loop never hold
+# it together, also while they are killed holding it and the others race to break it. Runs in under two minutes, and in
+# three to six more with ANTS_STRESS, in a throwaway slot directory.
 set -euo pipefail
 
 gate=$(cd "$(dirname "$0")" && pwd)/check-slot.sh
@@ -14,23 +23,25 @@ cleanup() {
     for f in "$work"/*.started; do [ -f "$f" ] && touch "${f%.started}.done"; done
     for p in "${pids[@]}"; do kill -9 "$p" 2>/dev/null || true; done
     [ ! -f "$work/orphan" ] || kill -9 "$(cat "$work/orphan")" 2>/dev/null || true
-    rm -rf "$work"
+    if [ -n "$failed" ]; then echo "test-check-slot: work directory kept: $work" >&2; else rm -rf "$work"; fi
 }
+failed=
 trap cleanup EXIT
 
-export ANTS_CHECK_SLOT_DIR=$work/slots ANTS_CHECK_SLOT_POLL=0.1
+export ANTS_CHECK_SLOT_DIR=$work/slots ANTS_CHECK_SLOT_POLL=0.1 ANTS_CHECK_SLOT_LOG=$work/events
 unset ANTS_CHECK_SLOT_HELD
 
 fail() {
+    failed=1
     printf 'test-check-slot: FAIL: %s\n' "$*" >&2
     for f in "$work"/*.log; do [ -f "$f" ] && { echo "--- $f"; cat "$f"; } >&2; done
     exit 1
 }
 
-# Waits up to 10 s for the condition $@.
+# Waits up to wait_tenths tenths of a second (default 100) for the condition $@.
 until_true() {
     local i
-    for i in $(seq 100); do
+    for i in $(seq "${wait_tenths:-100}"); do
         "$@" && return 0
         sleep 0.1
     done
@@ -105,7 +116,8 @@ kill -9 "$killed"
 kill -9 "$(cat "$work/orphan")"
 start after
 until_true started after || fail "the slot of a killed run was not reclaimed"
-grep -q 'reclaiming slots entry' "$work/after.log" || fail "the reclaim is not reported"
+grep -qE "reclaiming slots entry [0-9]+ of dead pid $killed\$" "$work/after.log" ||
+    fail "the reclaim is not reported, once with the dead pid: $(grep reclaiming "$work/after.log")"
 finish after
 until_true held 0 || fail "slot left behind after the reclaim"
 
@@ -172,8 +184,8 @@ for when in before after; do
     signal_while_locking $when 2 TERM pid
 done
 
-# A second signal ends a release stuck on a lock it cannot take, here one held by a live process: the release does not
-# wait out its retries. The waiter's queue entry left behind is reclaimed by the next waiter.
+# A signal ends a waiter at once even while a live process holds the lock: its release removes its own queue entry
+# without taking the lock.
 sleep 600 &
 locker=$!
 pids+=($locker)
@@ -184,25 +196,13 @@ until_true queued 1 || fail "the stuck waiter is not queued"
 printf '%s\n%s\n' "$locker" "$(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$locker" | xargs)" >"$work/lock-of-locker"
 until_true ln "$work/lock-of-locker" "$ANTS_CHECK_SLOT_DIR/lock" 2>/dev/null || fail "the lock was never free to plant"
 kill -TERM "$stuck"
-sleep 0.5
-gone "$stuck" && fail "the stuck waiter released without the lock"
-kill -TERM "$stuck"
-until_true gone "$stuck" || fail "a second signal did not end a release stuck on the lock"
+wait_tenths=20 until_true gone "$stuck" || fail "a signal did not end a waiter while a live process held the lock"
+queued 0 || fail "the signalled waiter left its queue entry"
 kill -9 "$locker"
 finish s
 until_true held 0 || fail "slots left behind after the signals while taking the lock"
 "$gate" true >"$work/after-stuck.log" 2>&1 || fail "the run after the stuck waiter failed"
-queued 0 || fail "the stuck waiter's queue entry was not reclaimed"
 nolock || fail "the lock of the dead locker was left behind"
-
-# The ownerless lock directory of an older gate is broken once a minute old, as that gate breaks it: a waiter does not
-# keep it fresh, so the older gates waiting beside it can break it too.
-mkdir "$ANTS_CHECK_SLOT_DIR/lock"
-touch -t "$(date -v-2M +%Y%m%d%H%M.%S 2>/dev/null || date -d '2 minutes ago' +%Y%m%d%H%M.%S)" "$ANTS_CHECK_SLOT_DIR/lock"
-"$gate" touch "$work/legacy.ran" >"$work/legacy.log" 2>&1 &
-pids+=($!)
-until_true test -f "$work/legacy.ran" || fail "an ownerless lock directory a minute old was not broken"
-until_true held 0 || fail "slots left behind after breaking an ownerless lock directory"
 
 # A waiter whose TZ and locale differ from the holder's still sees the holder alive: it waits and reclaims nothing.
 start z
@@ -233,5 +233,342 @@ PATH="$work/noexec:$PATH" ANTS_CHECK_SLOTS=0 "$gate" true || fail "ANTS_CHECK_SL
 pids+=($!)
 until_true test -f "$work/nested.ran" || fail "a nested run under one slot did not complete"
 until_true held 0 || fail "the nested run left its slot"
+
+# No log of a run under the gate shows a shell error, such as a redirect from an owner file that vanished. Bash's
+# warning for a locale the machine lacks (the other-TZ run's fr_FR.UTF-8 on a minimal Linux) is not one.
+shell_errors() { grep -v 'warning: setlocale:' "$@" 2>/dev/null | grep -qE 'line [0-9]+:|No such file'; }
+# Lets the runs $1 1 to $2, queued in any order, start and finish, failing past 60 s.
+drain() {
+    local i n t=0
+    while :; do
+        n=0
+        for i in $(seq "$2"); do
+            started "$1$i" && { finish "$1$i"; n=$((n + 1)); }
+        done
+        [ $n -lt "$2" ] || return 0
+        [ $t -lt 600 ] || fail "only $n of the $2 $1 runs started"
+        sleep 0.1
+        t=$((t + 1))
+    done
+}
+inode() { local i; i=$(ls -di "$1" 2>/dev/null) || return 1; read -r i _ <<<"$i"; echo "$i"; }
+
+# Many waiters at once, with a slow ps, an older gate's fresh owner-less lock directory and the owner files of runs that
+# died while taking the lock: the lock is broken within seconds, no waiter gives up on it, each takes its own ticket, all run their
+# command, and nothing is left behind.
+export ANTS_CHECK_SLOTS=3
+# The lock directory of an older gate, left without an owner file, is removed within seconds.
+mkdir "$ANTS_CHECK_SLOT_DIR/lock"
+wait_tenths=80 until_true "$gate" true 2>"$work/ownerless.log" || fail "an owner-less lock was not broken"
+grep -q 'broke a lock left without an owner' "$work/ownerless.log" || fail "the owner-less lock's break is not reported"
+
+# The cases of many processes contending for the lock run with ANTS_STRESS set (as when scripts/check-slot.sh changes),
+# not in every scripts/check.sh: they take minutes and load the machine.
+if [ "${ANTS_STRESS:-0}" != 0 ]; then
+mkdir "$work/slowps"
+printf '#!/bin/sh\nsleep 0.2\nexec %s "$@"\n' "$(command -v ps)" >"$work/slowps/ps"
+chmod +x "$work/slowps/ps"
+tickets_before=$(cat "$ANTS_CHECK_SLOT_DIR/next")
+mkdir "$ANTS_CHECK_SLOT_DIR/lock"
+planted=$(inode "$ANTS_CHECK_SLOT_DIR/lock")
+for i in 1 2 3; do
+    dead=$(sh -c 'echo $$')
+    printf '%s\nThu Jan  1 00:00:00 2020\n' "$dead" >"$ANTS_CHECK_SLOT_DIR/lock-owner.$dead"
+done
+dead=$(sh -c 'echo $$')
+: >"$ANTS_CHECK_SLOT_DIR/lock-owner.$dead"
+many=()
+for i in $(seq 20); do
+    (PATH="$work/slowps:$PATH" exec "$gate" touch "$work/many$i.ran" >"$work/many$i.log" 2>&1) &
+    many+=($!)
+done
+pids+=("${many[@]}")
+broken_after=0
+while [ "$(inode "$ANTS_CHECK_SLOT_DIR/lock")" = "$planted" ] && [ $broken_after -lt 1000 ]; do
+    sleep 0.1
+    broken_after=$((broken_after + 1))
+done
+gave_up=0
+for p in "${many[@]}"; do wait "$p" || gave_up=$((gave_up + 1)); done
+grep -l 'cannot take' "$work"/many*.log && fail "a waiter gave up on the lock"
+[ $gave_up -eq 0 ] || fail "$gave_up of 20 waiters failed"
+[ $broken_after -le 50 ] || fail "the owner-less lock was broken after $broken_after tenths of a second, not within 5 s"
+[ "$(ls "$work" | grep -c '^many[0-9]*\.ran$')" -eq 20 ] || fail "not all of 20 waiters ran their command"
+tickets=$(($(cat "$ANTS_CHECK_SLOT_DIR/next") - tickets_before))
+[ $tickets -eq 20 ] || fail "20 waiters took $tickets tickets"
+shell_errors "$work"/many*.log && fail "a waiter printed a shell error"
+until_true held 0 || fail "the many waiters left slots behind"
+queued 0 || fail "the many waiters left queue entries behind"
+until_true nolock || fail "the many waiters left the lock"
+leftover=$(ls -A "$ANTS_CHECK_SLOT_DIR" | grep '^lock' || true)
+[ -z "$leftover" ] || fail "lock or owner files left behind: $leftover"
+
+# While three slots are held, 15 waiters polling every 0.1 s pass the lock between them for seconds: none gives up or
+# prints a shell error, each stays queued, and all run once the slots free.
+start ha; start hb; start hc
+until_true started ha && until_true started hb && until_true started hc || fail "three holders did not all start"
+for i in $(seq 15); do start "hands$i"; done
+wait_tenths=200 until_true queued 15 || fail "the 15 waiters are not all queued"
+sleep 8
+grep -l 'cannot take' "$work"/hands*.log && fail "a waiter gave up on the lock while it changed hands"
+shell_errors "$work"/hands*.log && fail "a waiter printed a shell error while the lock changed hands"
+queued 15 || fail "a waiter left the queue while the lock changed hands"
+held 3 || fail "the slots changed while their holders ran"
+finish ha; finish hb; finish hc
+drain hands 15
+until_true held 0 || fail "the waiters left slots behind"
+queued 0 || fail "the waiters left queue entries behind"
+fi
+
+# Mutual exclusion: processes taking and releasing the lock in a tight loop, beside waiters polling, never hold it
+# together, which a counter written under the lock shows, also while lockers are killed with SIGKILL holding it and the
+# others race to break their locks. Each locker runs under a supervisor that reaps it and starts another. By default 4
+# lockers, 5 waiters and 6 kills; with ANTS_STRESS, 8 lockers, 15 waiters and 25 kills.
+if [ "${ANTS_STRESS:-0}" != 0 ]; then mx_lockers=8 mx_polls=15 mx_kills=25; else mx_lockers=4 mx_polls=5 mx_kills=6; fi
+echo 0 >"$work/counter"
+: >"$work/violations"
+: >"$work/killed"
+locker='
+    . "$1"
+    while :; do
+        slot_lock
+        c=$(cat "$2/counter")
+        echo "$$ enter, counter $c" >>"$2/events"
+        [ "$c" = 0 ] || grep -qx "$c" "$2/killed" || echo "$$ found $c" >>"$2/violations"
+        echo $$ >"$2/counter"
+        sleep 0.05
+        echo 0 >"$2/counter"
+        echo "$$ leave" >>"$2/events"
+        slot_unlock
+        echo >>"$2/locker.$$.n"
+        [ ! -f "$2/stop" ] || exit 0
+    done'
+lockers=()
+for i in $(seq $mx_lockers); do
+    bash -c 'exec 3>&2 2>/dev/null; while [ ! -f "$3/stop" ]; do bash -c "$1" locker "$2" "$3" 2>&3 & wait $!; done' \
+        supervisor "$locker" "$gate" "$work" >"$work/locker$i.log" 2>&1 &
+    lockers+=($!)
+done
+pids+=("${lockers[@]}")
+start mx; start my; start mz
+for i in $(seq $mx_polls); do start "poll$i"; done
+kills=0
+for i in $(seq $mx_kills); do
+    sleep 0.2
+    for t in $(seq 300); do
+        c=$(cat "$work/counter")
+        [ "$c" = 0 ] || grep -qx "$c" "$work/killed" || break
+        c=0
+        sleep 0.01
+    done
+    [ "$c" != 0 ] || continue
+    echo "$c" >>"$work/killed"
+    echo "test kills $c" >>"$work/events"
+    kill -9 "$c" 2>/dev/null && kills=$((kills + 1))
+done
+sleep 2
+touch "$work/stop"
+for p in "${lockers[@]}"; do wait "$p" || fail "a locker's supervisor failed"; done
+[ ! -s "$work/violations" ] ||
+    fail "two processes held the lock at once: $(head -n 5 "$work/violations"); each take, release and break is in $work/events"
+[ $kills -ge $((mx_kills * 4 / 5)) ] || fail "only $kills of $mx_kills lockers were killed holding the lock"
+[ "$(cat "$work"/locker.*.n | wc -l)" -ge 10 ] || fail "the lockers took the lock only $(cat "$work"/locker.*.n | wc -l) times"
+grep -q 'broke the lock of dead pid' "$work"/locker*.log "$work"/poll*.log || fail "no killed locker's lock was broken"
+shell_errors "$work"/locker*.log "$work"/poll*.log && fail "a shell error under the lock's handoffs"
+grep -l 'cannot take' "$work"/poll*.log && fail "a waiter gave up on the lock beside the lockers"
+finish mx; finish my; finish mz
+drain poll $mx_polls
+until_true held 0 || fail "the pollers left slots behind"
+# A locker killed while releasing the lock may have left it without an owner, which the next run removes.
+"$gate" true >"$work/after-lockers.log" 2>&1 || fail "a run after the lockers failed"
+until_true nolock || fail "the lock is left after the lockers"
+
+# A waiter that finds the holder dead only after another broke its lock and a live holder took it leaves that holder's
+# lock alone: its ps of the dead holder is slowed for 4 s, while the live holder breaks the lock and takes it.
+dead=$(sh -c 'echo $$')
+printf '%s\nThu Jan  1 00:00:00 2020\n' "$dead" >"$ANTS_CHECK_SLOT_DIR/lock"
+mkdir "$work/late"
+printf '#!/bin/sh\ncase " $* " in *" %s "*) touch "%s"; sleep 4; touch "%s.done" ;; esac\nexec %s "$@"\n' \
+    "$dead" "$work/late.ps" "$work/late.ps" "$(command -v ps)" >"$work/late/ps"
+chmod +x "$work/late/ps"
+(PATH="$work/late:$PATH" exec "$gate" touch "$work/late.ran" >"$work/late.log" 2>&1) &
+pids+=($!)
+until_true test -f "$work/late.ps" || fail "the late waiter never checked the dead holder"
+bash -c '. "$1"; slot_lock; echo $$ >"$2/c.locked"; while [ ! -f "$2/c.release" ]; do sleep 0.05; done; slot_unlock' \
+    holder "$gate" "$work" >"$work/c.log" 2>&1 &
+pids+=($!)
+until_true test -s "$work/c.locked" || fail "a live holder did not take the dead holder's lock"
+("$gate" touch "$work/d.ran" >"$work/d.log" 2>&1) &
+pids+=($!)
+[ ! -f "$work/late.ps.done" ] || fail "the live holder took the lock only after the late waiter's slowed ps"
+grep -q "broke the lock of dead pid $dead" "$work/c.log" || fail "the live holder did not break the dead holder's lock"
+until_true test -f "$work/late.ps.done" || fail "the late waiter's slowed ps never returned"
+sleep 1.5
+! grep -q 'broke the lock' "$work/late.log" || fail "the late waiter broke a lock: $(cat "$work/late.log")"
+owner=$(head -n 1 "$ANTS_CHECK_SLOT_DIR/lock" 2>/dev/null || echo none)
+[ "$owner" = "$(cat "$work/c.locked")" ] || fail "the late waiter broke a live holder's lock: now owned by $owner"
+[ ! -f "$work/d.ran" ] && queued 0 || fail "a run took the lock while a live holder held it"
+touch "$work/c.release"
+until_true test -f "$work/late.ran" || fail "the late waiter did not run after the holder unlocked"
+until_true test -f "$work/d.ran" || fail "the third run did not run after the holder unlocked"
+until_true held 0 || fail "the late waiter left its slot"
+until_true nolock || fail "the late waiter left the lock"
+
+# A waiter on a live holder stuck with the lock (stopped, or its ps hanging) names it once, then runs once it is freed.
+bash -c '. "$1"; slot_lock; echo $$ >"$2/stuck.locked"; while [ ! -f "$2/stuck.release" ]; do sleep 0.05; done
+    slot_unlock' holder "$gate" "$work" >"$work/stuck-holder.log" 2>&1 &
+pids+=($!)
+until_true test -s "$work/stuck.locked" || fail "the stuck holder did not take the lock"
+(ANTS_CHECK_SLOT_STUCK=1 exec "$gate" true >"$work/stuck.log" 2>&1) &
+stuck=$!
+pids+=($stuck)
+until_true grep -q "held for 1s and more by pid $(cat "$work/stuck.locked")\$" "$work/stuck.log" ||
+    fail "a waiter on a stuck holder does not name it: $(cat "$work/stuck.log")"
+sleep 1.5
+touch "$work/stuck.release"
+wait "$stuck" || fail "the waiter on a stuck holder failed once it was freed"
+[ "$(grep -c "slot directory's lock" "$work/stuck.log")" -eq 1 ] || fail "the stuck holder is named more than once"
+
+# A lock whose holder died is broken: a dead PID, or a live PID with another start time (a reused PID).
+dead=$(sh -c 'echo $$')
+printf '%s\nThu Jan  1 00:00:00 2020\n' "$dead" >"$ANTS_CHECK_SLOT_DIR/lock"
+wait_tenths=50 until_true "$gate" true 2>"$work/deadlock.log" || fail "the lock of a dead holder was not broken"
+grep -q "broke the lock of dead pid $dead" "$work/deadlock.log" || fail "the broken lock is not reported"
+printf '%s\nThu Jan  1 00:00:00 2020\n' "$$" >"$ANTS_CHECK_SLOT_DIR/lock"
+wait_tenths=50 until_true "$gate" true 2>"$work/reused.log" || fail "the lock of a reused PID was not broken"
+[ ! -e "$ANTS_CHECK_SLOT_DIR/lock" ] || fail "the lock of a reused PID is left"
+
+# A taker whose link of its owner file as the lock fails leaves no lock, and takes it on its next try.
+mkdir "$work/failln"
+printf '#!/bin/sh\ncase "$*" in */lock) [ -f "%s" ] || { touch "%s"; exit 1; } ;; esac\nexec /bin/ln "$@"\n' \
+    "$work/failln.failed" "$work/failln.failed" >"$work/failln/ln"
+chmod +x "$work/failln/ln"
+(PATH="$work/failln:$PATH" exec "$gate" touch "$work/failln.ran" >"$work/failln.log" 2>&1) &
+pids+=($!)
+wait_tenths=25 until_true test -f "$work/failln.ran" || fail "a taker whose link failed did not run its command at once"
+[ -f "$work/failln.failed" ] || fail "the fake ln never failed"
+until_true held 0 || fail "the taker whose link failed left its slot"
+until_true nolock || fail "the taker whose link failed left the lock"
+leftover=$(ls -A "$ANTS_CHECK_SLOT_DIR" | grep '^lock' || true)
+[ -z "$leftover" ] || fail "the taker whose link failed left: $leftover"
+
+# A taker whose link went into an older gate's lock directory, which is then broken and replaced by a live waiter's
+# lock file, takes no lock it does not hold and does not end: whether the swap comes before it tells the directory
+# from the owner file (fake ln) or before it removes its link from the directory (fake rm, which then fails).
+sleep 600 &
+swapper=$!
+pids+=($swapper)
+printf '%s\n%s\n' "$swapper" "$(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$swapper" | xargs)" >"$work/lock-of-swapper"
+for race in ln rm; do
+    mkdir "$work/swap$race"
+    cat >"$work/swap$race/swap" <<EOF
+#!/bin/sh
+[ ! -f "$work/swap$race.done" ] || exit 0
+touch "$work/swap$race.done"
+/bin/rm -rf "$ANTS_CHECK_SLOT_DIR/lock"
+/bin/cp "$work/lock-of-swapper" "$ANTS_CHECK_SLOT_DIR/lock.swap"
+/bin/mv "$ANTS_CHECK_SLOT_DIR/lock.swap" "$ANTS_CHECK_SLOT_DIR/lock"
+EOF
+    cat >"$work/swap$race/ln" <<EOF
+#!/bin/sh
+case "\$2" in
+*/lock)
+    [ -f "$work/swap$race.done" ] && exec /bin/ln "\$@"
+    mkdir "\$2" && /bin/ln "\$@"
+    [ $race = rm ] || "$work/swap$race/swap"
+    exit 0
+    ;;
+esac
+exec /bin/ln "\$@"
+EOF
+    cat >"$work/swap$race/rm" <<EOF
+#!/bin/sh
+case "\$*" in */lock/lock-owner.*) [ $race = ln ] || "$work/swap$race/swap" ;; esac
+exec /bin/rm "\$@"
+EOF
+    chmod +x "$work/swap$race/swap" "$work/swap$race/ln" "$work/swap$race/rm"
+    (PATH="$work/swap$race:$PATH" exec "$gate" touch "$work/swap$race.ran" >"$work/swap$race.log" 2>&1) &
+    pids+=($!)
+    until_true test -f "$work/swap$race.done" || fail "the fake $race never swapped the lock"
+    sleep 1
+    queued 0 || fail "a taker queued while the swapped-in lock was held (race at $race)"
+    [ "$(head -n 1 "$ANTS_CHECK_SLOT_DIR/lock" 2>/dev/null)" = "$swapper" ] ||
+        fail "the swapped-in lock was taken from its live holder (race at $race)"
+    /bin/rm -f "$ANTS_CHECK_SLOT_DIR/lock"
+    until_true test -f "$work/swap$race.ran" || fail "the taker did not run once the swapped-in lock freed ($race)"
+    ! grep -q 'Not a directory' "$work/swap$race.log" || fail "the race at $race printed a shell error"
+    until_true held 0 || fail "the taker of the swapped lock left its slot (race at $race)"
+done
+kill -9 "$swapper"
+
+# A live waiter's owner file, empty while it is being written, is kept; once its process is gone, it is removed.
+sleep 600 &
+live=$!
+pids+=($live)
+: >"$ANTS_CHECK_SLOT_DIR/lock-owner.$live"
+"$gate" true >"$work/owner-live.log" 2>&1 || fail "a run beside a live waiter's owner file failed"
+[ -f "$ANTS_CHECK_SLOT_DIR/lock-owner.$live" ] || fail "the owner file of a live waiter was removed"
+kill -9 "$live"
+wait "$live" 2>/dev/null || true
+"$gate" true >"$work/owner-dead.log" 2>&1 || fail "a run beside a dead waiter's owner file failed"
+[ ! -f "$ANTS_CHECK_SLOT_DIR/lock-owner.$live" ] || fail "the owner file of a dead waiter was not removed"
+
+# An owner file left by a dead process given the PID of a live taker, with another start time or empty, is replaced
+# rather than linked as the lock's owner: a waiter leaves the live holder's lock alone, and its unlock frees it.
+for stale in 'Thu Jan  1 00:00:00 2020' ''; do
+    if [ -n "$stale" ]; then n=old; else n=empty; fi
+    rm -f "$work/s.locked" "$work/s.release" "$work/t.locked"
+    bash -c '. "$1"; f="$slot_dir/lock-owner.$$"
+        if [ -n "$3" ]; then printf "%s\n%s\n" "$$" "$3" >"$f"; else : >"$f"; fi
+        slot_lock; echo $$ >"$2/s.locked"
+        while [ ! -f "$2/s.release" ]; do sleep 0.05; done; slot_unlock' \
+        stale "$gate" "$work" "$stale" >"$work/stale-$n.log" 2>&1 &
+    pids+=($!)
+    until_true test -s "$work/s.locked" || fail "a taker with a stale owner file of its PID ($n) did not take the lock"
+    bash -c '. "$1"; slot_lock; echo $$ >"$2/t.locked"; slot_unlock' \
+        other "$gate" "$work" >"$work/stale-other-$n.log" 2>&1 &
+    other=$!
+    pids+=($other)
+    sleep 5
+    [ ! -f "$work/t.locked" ] || fail "a waiter took a live holder's lock beside its PID's stale owner file ($n)"
+    ! grep -q broke "$work/stale-other-$n.log" || fail "a waiter broke a live holder's lock ($n)"
+    touch "$work/s.release"
+    until_true test -f "$work/t.locked" || fail "the waiter did not take the lock once the holder released it ($n)"
+    wait "$other" || fail "the waiter beside a stale owner file failed ($n)"
+    until_true nolock || fail "the lock is left after a stale owner file ($n)"
+done
+
+# A taker whose owner file is removed after slot_owner wrote it (as a sweep removes a fresh owner file just renamed over
+# a dead same-PID one) links no empty lock: it writes the file again and takes a lock naming it, which it releases.
+rm -f "$work/gone.locked"
+bash -c '. "$1"; eval "real_$(declare -f slot_owner)"
+    gone=0
+    slot_owner() { real_slot_owner; [ $gone -ge 3 ] || { rm -f "$slot_dir/lock-owner.$$"; gone=$((gone + 1)); }; }
+    slot_lock; slot_read "$slot_dir/lock" && [ "$slot_rpid" = $$ ] && echo $$ >"$2/gone.locked"; slot_unlock' \
+    gone "$gate" "$work" >"$work/gone.log" 2>&1 &
+gone=$!
+pids+=($gone)
+wait_tenths=100 until_true test -s "$work/gone.locked" || fail "a taker whose owner file was removed took no lock naming it"
+wait "$gone" || fail "a taker whose owner file was removed failed"
+until_true nolock || fail "a taker whose owner file was removed left the lock"
+shell_errors "$work/gone.log" && fail "a taker whose owner file was removed printed a shell error"
+
+# --status marks a dead waiter's queue entry dead and leaves it out of the count, and a waiter reclaims it.
+dead=$(sh -c 'echo $$')
+printf '%s\nThu Jan  1 00:00:00 2020\n%s\ngone\n' "$dead" "$(date +%s)" >"$ANTS_CHECK_SLOT_DIR/queue/999999999999"
+status_out=$("$gate" --status)
+grep -q "pid $dead, 0 min: gone (dead)" <<<"$status_out" || fail "--status does not mark a dead waiter: $status_out"
+grep -q 'queue: 0 waiting' <<<"$status_out" || fail "--status counts a dead waiter: $status_out"
+"$gate" true >"$work/dead-waiter.log" 2>&1 || fail "a run beside a dead waiter failed"
+queued 0 || fail "a dead waiter's queue entry was not reclaimed"
+grep -q "reclaiming queue entry 999999999999 of dead pid $dead\$" "$work/dead-waiter.log" ||
+    fail "the reclaim of a dead waiter's entry does not name its pid once"
+# An entry left incomplete by a writer that died under the lock is reclaimed rather than block the queue's head.
+: >"$ANTS_CHECK_SLOT_DIR/queue/000000000000"
+wait_tenths=50 until_true "$gate" true 2>"$work/incomplete.log" || fail "an incomplete queue entry blocked the queue"
+queued 0 || fail "an incomplete queue entry was not reclaimed"
+grep -q 'reclaiming queue entry [0-9]* left incomplete$' "$work/incomplete.log" ||
+    fail "the reclaim of an incomplete entry is not reported as such"
+shell_errors "$work"/*.log && fail "a run printed a shell error"
 
 echo "test-check-slot: all passed"

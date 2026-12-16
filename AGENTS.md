@@ -110,6 +110,9 @@ skipped checks.
   `nats-server`), continuing after a case fails but failing the run. The Stress workflow runs by hand, not on pull
   requests. Avoid other Cargo invocations in the same target directory during a run: a replaced executable can
   make the test daemons and signers exit.
+- `scripts/test-check-slot.sh`, run by `scripts/check.sh`, covers the check slots' functions in under two minutes;
+  `ANTS_STRESS=1 scripts/test-check-slot.sh` adds the contention cases (20 waiters, 15 waiters beside held slots,
+  lockers killed while holding the lock: minutes, loading the machine). Run them when `scripts/check-slot.sh` changes.
 - On a quiet Linux or macOS machine, `ANTS_REQUIRE_TOOLS=1 cargo test --locked --release -p ants --test e2e --
   lifecycle_burst` reports provider delivery latency for 1,000 new worktree sessions on 200 ants; compare p99 with
   the two-second target in `ants-gelpo`. The timing is not a test assertion.
