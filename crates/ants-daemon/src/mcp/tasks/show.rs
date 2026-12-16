@@ -136,8 +136,8 @@ pub(super) struct Details {
 
 /// What depends on a task, as `task show` lists it.
 pub(super) struct Dependents {
-    pub(super) blocks: Vec<String>,
-    pub(super) related: Vec<String>,
+    blocks: Vec<String>,
+    related: Vec<String>,
 }
 
 /// The questions this ant asked on the threads of `task` that no answer was read to, or why they could not be read.

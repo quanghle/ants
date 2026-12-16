@@ -98,9 +98,9 @@ is an `await` in a def's decorators, defaults or annotations or in a class's dec
 waypoint is a function too, which another waypoint may await without leaving its leg.
 
 A trail without waypoints is one place, its start, described by the meta's `description`: it may declare its
-`outcomes` beside it, as the examples `verify` and `license-review` do. Everything in a meta is literal, and a place takes
-no other key: a check names what is wrong, as `meta's waypoint "patch" lacks a description saying what the place is
-for`.
+`outcomes` beside it, as the examples [`verify`](examples/verify.md) and [`license-review`](examples/upgrade.md) do.
+Everything in a meta is literal, and a place takes no other key: a check names what is wrong, as `meta's waypoint
+"patch" lacks a description saying what the place is for`.
 
 ```python
 meta = {
