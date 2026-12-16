@@ -208,7 +208,10 @@ Budgets keep an ant from looping or spending without bound.
     human's message it is an `[ants]` notice on the thread to that human, with no escalation, as at a cap.
   - **What pauses the clock.** Time the daemon itself holds the prompt, a tool approval waiting on a human or any
     ants tool that blocks (`ask_ant`, `run_trail` waiting for its run, `request_ant`), is not silence. A harness's own
-    tool that runs silent, a long build, is.
+    tool that runs silent, a long build, is. A prompt waiting for a harness, its pool at capacity or its slot held by
+    watched background work, is held by the daemon too: its clock starts once a harness takes it, so queued work is
+    neither reported nor cancelled as stalled, and `ants cancel` still stops it while it waits (quang, 2026-12-10,
+    ants-c4u; ruling, ants-9jq).
   - **Recovery.** A reported prompt that makes progress again before `stall_cancel` says so with an `[ants]` line to
     whoever got the report, its escalation is closed, and a later silence in the same prompt is reported again.
   - **Where it is set.** An `[[ant_template]]` sets both as ceiling and default, as it does `prompt_timeout`, and
