@@ -274,6 +274,7 @@ fn task(base: &str) -> Task {
         accepted: None,
         review: None,
         no_trail: false,
+        recoverable: false,
         verdict: None,
         created_by: p("boss"),
         created_at: at(0),

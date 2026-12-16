@@ -472,7 +472,7 @@ impl Human {
                     let ant = &members[usize::try_from(rng.below(members.len() as u64)).unwrap()];
                     Some(Assignee::Ant { ant: ant.parse().unwrap() })
                 };
-                (TaskChange::Assigned { to }, "assign")
+                (TaskChange::Assigned { to, recoverable: false }, "assign")
             }
             TaskState::Open if roll < 70 => {
                 let until = chrono::Utc::now() + chrono::TimeDelta::seconds(2 + i64::try_from(rng.below(3)).unwrap());
@@ -512,7 +512,7 @@ impl Human {
         let members = team_of(teams, &task.id);
         let ant = &members[usize::try_from(rng.below(members.len() as u64)).unwrap()];
         let to = Some(Assignee::Ant { ant: ant.parse().unwrap() });
-        self.change(&task.id, TaskChange::Assigned { to }, "unstall", asked).await;
+        self.change(&task.id, TaskChange::Assigned { to, recoverable: false }, "unstall", asked).await;
     }
 
     /// Answer a task waiting on this human, once per wait, on the attempt's thread.

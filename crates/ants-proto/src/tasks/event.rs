@@ -87,6 +87,9 @@ pub struct TaskDraft {
     /// Whether its attempts are exempt from using a trail ([`Task::no_trail`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_trail: bool,
+    /// Whether its assignment to an ant is recoverable ([`Task::recoverable`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recoverable: bool,
 }
 
 impl TaskDraft {
@@ -107,6 +110,7 @@ impl TaskDraft {
             untrusted: false,
             review: None,
             no_trail: false,
+            recoverable: false,
         }
     }
 
@@ -157,6 +161,7 @@ impl TaskDraft {
             accepted: None,
             review: self.review.as_deref().cloned(),
             no_trail: self.no_trail,
+            recoverable: self.recoverable,
             verdict: None,
             created_by: by.clone(),
             created_at: at,
@@ -199,9 +204,19 @@ pub enum TaskChange {
     },
     /// Assigned to `to`, or to none, back to the board's pool. Refused while an attempt of another ant is live. Of a
     /// task in triage it accepts it too; of a stalled task, it opens it again with its misses starting over.
+    /// `recoverable` marks an assignment to an ant recoverable ([`Task::recoverable`]); an assignment without it is
+    /// pinned, clearing any mark.
     Assigned {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<Assignee>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        recoverable: bool,
+    },
+    /// A recoverable task assigned to an ant, ready and unstarted past its assigned clock while its ant is held, goes
+    /// back to its board's pool once, its mark cleared, for the reason given. Refused under a live attempt. Only the
+    /// leads' daemons make it, as a lead of the board, naming the task's last record.
+    Recovered {
+        reason: String,
     },
     DependencyAdded {
         dep: Dependency,
@@ -345,6 +360,7 @@ impl TaskChange {
             Self::Prioritized { .. } => "prioritized",
             Self::AreaSet { .. } => "area_set",
             Self::Assigned { .. } => "assigned",
+            Self::Recovered { .. } => "recovered",
             Self::DependencyAdded { .. } => "dependency_added",
             Self::DependencyRemoved { .. } => "dependency_removed",
             Self::Deferred { .. } => "deferred",
@@ -675,7 +691,9 @@ impl Task {
                 }
                 self.area.clone_from(area);
             }
-            TaskChange::Assigned { .. } | TaskChange::Accepted => self.change_hands(event)?,
+            TaskChange::Assigned { .. } | TaskChange::Recovered { .. } | TaskChange::Accepted => {
+                self.change_hands(event)?;
+            }
             TaskChange::DependencyAdded { dep } => {
                 if self.deps.iter().any(|d| d.on == dep.on) {
                     return Err(invalid(format!("task {} depends on {} already", self.id, dep.on)));
@@ -811,7 +829,7 @@ impl Task {
     fn change_hands(&mut self, event: &TaskEvent) -> Result<(), TaskRefusal> {
         let accepted = Some(Acceptance { by: event.by.clone(), at: event.at });
         match &event.change {
-            TaskChange::Assigned { to } => {
+            TaskChange::Assigned { to, recoverable } => {
                 self.check_open("assigned")?;
                 if let Some(attempt) = self.live_attempt()
                     && !to.as_ref().is_some_and(|to| to.is_ant(&attempt.ant))
@@ -819,6 +837,7 @@ impl Task {
                     return Err(self.wrong_state(&format!("{} is on it; release it first", attempt.ant)));
                 }
                 self.assignee.clone_from(to);
+                self.recoverable = *recoverable;
                 if self.in_triage() {
                     self.accepted = accepted;
                 }
@@ -827,6 +846,18 @@ impl Task {
                     self.misses = 0;
                     self.reason = None;
                 }
+            }
+            TaskChange::Recovered { reason } => {
+                check_reason(reason).map_err(|why| TaskRefusal::Invalid { why })?;
+                if !self.recoverable {
+                    return Err(self.wrong_state("only a recoverable assignment goes back to the pool"));
+                }
+                if self.state != TaskState::Open || self.live_attempt().is_some() {
+                    return Err(self.wrong_state("only an open task with no live attempt goes back to the pool"));
+                }
+                self.assignee = None;
+                self.recoverable = false;
+                self.reason = Some(reason.clone());
             }
             TaskChange::Accepted => {
                 if !self.in_triage() {
@@ -901,6 +932,7 @@ impl Task {
                 check_reason(reason).map_err(invalid)?;
                 self.end_attempt(AttemptEnd::Released, at);
                 self.assignee.clone_from(to);
+                self.recoverable = false;
                 self.state = TaskState::Open;
                 self.defer_until = None;
                 self.reason = Some(reason.clone());

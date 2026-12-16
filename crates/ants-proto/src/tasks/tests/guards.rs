@@ -37,8 +37,10 @@ fn the_third_attempt_ending_lost_or_stalled_stalls_the_task_until_reopened_or_as
     let stall = TaskChange::Stalled { reason: "no declaration twice".into() };
     let second = Task::apply(Some(&started(&first, 4, 20)), &event("sq-a", "dev-a", 5, stall)).unwrap();
     assert_eq!((second.state, second.misses), (TaskState::Stalled, 2));
-    let reassigned =
-        Task::apply(Some(&second), &event("sq-a", "dev-a", 6, TaskChange::Assigned { to: Some(ant("dev-b")) }));
+    let reassigned = Task::apply(
+        Some(&second),
+        &event("sq-a", "dev-a", 6, TaskChange::Assigned { recoverable: false, to: Some(ant("dev-b")) }),
+    );
     let reassigned = reassigned.unwrap();
     assert_eq!((reassigned.state, reassigned.misses), (TaskState::Open, 0), "an assignment starts the count over");
     let mut task = reassigned;
@@ -89,7 +91,9 @@ fn only_a_human_or_the_board_s_lead_takes_a_task_out_of_a_stall() {
     let rights = Rights { board: &board, directory: &directory };
     let mut stalled = task("sq-a", "dev-b", 1, 1, Some(ant("dev-b")));
     stalled.state = TaskState::Stalled;
-    for change in [TaskChange::Reopened { reason: None }, TaskChange::Assigned { to: Some(ant("dev-b")) }] {
+    for change in
+        [TaskChange::Reopened { reason: None }, TaskChange::Assigned { recoverable: false, to: Some(ant("dev-b")) }]
+    {
         assert!(matches!(
             rights.may_change(&Requester::Ant(p("dev-b")), &stalled, &change),
             Err(TaskRefusal::NotAllowed { .. })
@@ -118,15 +122,19 @@ fn a_task_of_untrusted_origin_waits_in_triage_until_a_human_or_the_lead_accepts_
         Task::apply(Some(&accepted), &event("sq-a", "dev-a", 4, TaskChange::Accepted)),
         Err(TaskRefusal::Invalid { .. })
     ));
-    let assigned =
-        Task::apply(Some(&triaged), &event("sq-a", "alice", 5, TaskChange::Assigned { to: Some(ant("dev-b")) }));
+    let assigned = Task::apply(
+        Some(&triaged),
+        &event("sq-a", "alice", 5, TaskChange::Assigned { recoverable: false, to: Some(ant("dev-b")) }),
+    );
     assert_eq!(assigned.unwrap().accepted, Some(Acceptance { by: p("alice"), at: at(5) }), "assigning accepts it");
 
     let (board, directory) = (board(), forest());
     let rights = Rights { board: &board, directory: &directory };
-    for change in
-        [TaskChange::Accepted, TaskChange::Assigned { to: Some(ant("dev-b")) }, TaskChange::Prioritized { priority: 0 }]
-    {
+    for change in [
+        TaskChange::Accepted,
+        TaskChange::Assigned { recoverable: false, to: Some(ant("dev-b")) },
+        TaskChange::Prioritized { priority: 0 },
+    ] {
         assert!(
             matches!(
                 rights.may_change(&Requester::Ant(p("dev-b")), &triaged, &change),

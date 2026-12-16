@@ -63,9 +63,14 @@ impl Hub {
                     Some(name) => Some(self.assignee(name).await?),
                     None => None,
                 };
-                let change = TaskChange::Assigned { to: to.clone() };
+                let recoverable = args.recoverable;
+                let change = TaskChange::Assigned { to: to.clone(), recoverable };
                 let task = self.ask_task(thread, TaskOp::Change { task: id, change }, None).await?;
                 Ok(match to {
+                    Some(to) if recoverable => format!(
+                        "Task {task} is assigned to {to}, recoverable: unstarted past its clock while {to} is held, \
+                         it goes back to its board's pool once."
+                    ),
                     Some(to) => format!("Task {task} is assigned to {to}."),
                     None => format!("Task {task} is assigned to none: it is back in its board's pool."),
                 })
@@ -199,9 +204,11 @@ impl Hub {
         if let Some(from) = &args.discovered_from {
             draft.deps.push(Dependency { kind: DepKind::DiscoveredFrom, on: task_id(from)? });
         }
+        draft.recoverable = args.recoverable;
         draft.origin = Some(thread.clone());
         draft.untrusted = untrusted;
         let assignee = draft.assignee.clone();
+        let recoverable = draft.recoverable;
         let op = TaskOp::Create { board: board.clone(), parent, draft };
         let task = self.ask_task(thread, op, None).await?;
         Ok(match assignee {
@@ -209,6 +216,7 @@ impl Hub {
                 "Created task {task} of untrusted origin: it waits in the triage of board {board}'s lead, due to no \
                  one until the lead or a human accepts it."
             ),
+            Some(to) if recoverable => format!("Created task {task}, assigned to {to}, recoverable."),
             Some(to) => format!("Created task {task}, assigned to {to}."),
             None => format!("Created task {task}, unassigned: in the pool of board {board}'s team."),
         })

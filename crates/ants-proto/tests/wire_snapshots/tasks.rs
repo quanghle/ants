@@ -23,6 +23,7 @@ fn draft() -> TaskDraft {
         untrusted: false,
         review: None,
         no_trail: true,
+        recoverable: true,
     }
 }
 
@@ -102,6 +103,7 @@ fn a_task_as_folded_from_its_log() {
         accepted: Some(Acceptance { by: user("lead"), at: at(2) }),
         review: None,
         no_trail: true,
+        recoverable: true,
         verdict: None,
         created_by: user("lead"),
         created_at: at(1),
@@ -170,7 +172,9 @@ fn task_events_and_every_change() {
         },
         TaskChange::Prioritized { priority: 0 },
         TaskChange::AreaSet { area: Some("layout".to_owned()) },
-        TaskChange::Assigned { to: Some(Assignee::Team { team: user("backend") }) },
+        TaskChange::Assigned { recoverable: false, to: Some(Assignee::Team { team: user("backend") }) },
+        TaskChange::Assigned { recoverable: true, to: Some(Assignee::Ant { ant: user("dev-a") }) },
+        TaskChange::Recovered { reason: "dev-a is paused".to_owned() },
         TaskChange::DependencyAdded { dep: Dependency { kind: DepKind::Blocks, on: tid("sq-b") } },
         TaskChange::DependencyRemoved { dep: Dependency { kind: DepKind::Related, on: tid("sq-c") } },
         TaskChange::Deferred { until: at(40) },

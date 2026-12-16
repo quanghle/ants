@@ -155,6 +155,11 @@ struct TaskArgs {
     /// which). Omitted, a new task is unassigned and an assigned one goes back to its board's pool.
     #[serde(default)]
     assignee: Option<String>,
+    /// create and assign: mark the assignment to an ant recoverable: ready and unstarted past its assigned clock while
+    /// the ant is held, at its cap or served by no daemon, the task goes back to its board's pool once. Without it an
+    /// assignment is pinned, and assigning again clears the mark.
+    #[serde(default)]
+    recoverable: bool,
     /// create: the task the new one is a child of, on its board.
     #[serde(default)]
     parent: Option<String>,
@@ -373,8 +378,9 @@ impl Tools {
         by the daemons. `action` is `list` (without `board`, what this ant holds and what is due to it, and the \
         boards; with `board`, its open tasks, `all` for the closed too), `show` (a task, its references, attempt, wait \
         and latest events), `why` (every reason a task is not ready), `create` (on `board`, or as a child of \
-        `parent`: `title`, `body`, `acceptance`, `kind`, `priority`, `area`, `assignee`, `blocked_by`, \
-        `discovered_from`), `assign` (`assignee`, or none back to the board's pool), `note` (a `note` kept in the \
+        `parent`: `title`, `body`, `acceptance`, `kind`, `priority`, `area`, `assignee`, `recoverable`, `blocked_by`, \
+        `discovered_from`), `assign` (`assignee`, or none back to the board's pool; `recoverable` lets an ant's \
+        unstarted task go back to the pool once while that ant is held), `note` (a `note` kept in the \
         task's log), `add_reference` (`label` and HTTPS `url`) or `remove_reference` (the exact `url`), \
         `add_dependency` or `remove_dependency` (`on`, the task on any board that `task` depends on, and \
         `dependency`: `blocks`, the default, keeps `task` not ready while `on` is open, or `related`; `show` lists \

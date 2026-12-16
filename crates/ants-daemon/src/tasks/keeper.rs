@@ -592,7 +592,7 @@ impl Keeper {
             TaskOp::Create { board, draft, .. } => (board.clone(), draft.assignee.as_ref()),
             TaskOp::Change { task, change } => {
                 let to = match change {
-                    TaskChange::Assigned { to } | TaskChange::Released { to, .. } => to.as_ref(),
+                    TaskChange::Assigned { to, .. } | TaskChange::Released { to, .. } => to.as_ref(),
                     _ => None,
                 };
                 (task.board(), to)

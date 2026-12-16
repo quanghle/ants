@@ -96,6 +96,11 @@ pub(crate) enum TaskCommand {
         /// Leave the task unassigned, in its board's pool.
         #[arg(long, conflicts_with = "who")]
         no_assignee: bool,
+        /// Mark the assignment to an ant recoverable: ready and unstarted past its assigned clock while the ant is
+        /// held, at its cap or served by no daemon, the task goes back to its board's pool once. Without it, the
+        /// assignment is pinned: assigning again to the same ant clears the mark.
+        #[arg(long, conflicts_with = "no_assignee")]
+        recoverable: bool,
     },
     /// Add a dependency to a task: another task, on any board, that blocks it (it is not ready while that one is open)
     /// or is related to it.
@@ -248,6 +253,10 @@ pub(crate) struct CreateArgs {
     /// reason for none.
     #[arg(long)]
     no_trail: bool,
+    /// Mark the assignment to an ant recoverable: ready and unstarted past its assigned clock while the ant is held, at
+    /// its cap or served by no daemon, the task goes back to its board's pool once.
+    #[arg(long, requires = "assign")]
+    recoverable: bool,
 }
 
 #[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
@@ -339,12 +348,12 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: TaskCommand) -> Result<Vec<St
         TaskCommand::RemoveReference { id, url } => {
             TaskOp::Change { task: id, change: TaskChange::ReferenceRemoved { url } }
         }
-        TaskCommand::Assign { id, who, no_assignee: _ } => {
+        TaskCommand::Assign { id, who, no_assignee: _, recoverable } => {
             let to = match who {
                 Some(who) => Some(who.resolve(&directory(&stores).await?, &humans::load(&js, &nats.me).await)),
                 None => None,
             };
-            TaskOp::Change { task: id, change: TaskChange::Assigned { to } }
+            TaskOp::Change { task: id, change: TaskChange::Assigned { to, recoverable } }
         }
         TaskCommand::AddDependency { id, on, kind } => {
             TaskOp::Change { task: id, change: TaskChange::DependencyAdded { dep: Dependency { kind, on } } }
@@ -586,6 +595,7 @@ async fn create_op(
         deps,
         defer_until: args.defer_until,
         no_trail: args.no_trail,
+        recoverable: args.recoverable,
         ..TaskDraft::new(args.title, args.priority)
     };
     Ok(TaskOp::Create { board, parent: args.parent, draft })

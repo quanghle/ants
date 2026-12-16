@@ -590,6 +590,28 @@ incomplete task snapshot pauses judgments for that board, and an unavailable ser
 An unread digest stays queued if an incomplete read prevents a safe replacement. A board whose team has no lead, its
 own or above, gets no clocks, stalls, digest or notices. `ants doctor` warns of it.
 
+### Recoverable assignments
+
+An assignment to an ant is pinned: past its clock the task stalls and waits for the lead. One marked recoverable
+(`ants task create --assign ANT --recoverable`, `ants task assign ID ANT --recoverable`, or `recoverable` of the
+`task` tool's `create` and `assign`) may go back to the pool instead. Whoever may assign the task marks it, with the
+assignment or later by assigning it again; an assignment without the flag clears the mark. `show` names the mark
+beside the assignee, and `history` each assignment's mark and any move.
+
+A recoverable task `ready` for its ant past the `assigned` (or `urgent`) clock, while that ant is held (served by no
+daemon, paused, signed out, held by a provider limit or failing to start its harness, with no fallback answering) or at
+its `max_held` cap, goes back to its board's pool once: the leads' daemon asks the keeper for a `recovered` change
+naming the task's last record, its reason saying why, and the mark is cleared. If the ant starts the task first, the
+record has moved and the request is answered `changed`: the task stays. Any member of the board's team whose
+capabilities name the task's area then pulls it as any pool task, under the same trail and capacity rules, and the
+`unassigned` clock starts with the move: the move is no stall, only a stall of the pool task reaches the lead.
+
+Never moved: a task with a live attempt, an assignment not marked recoverable, a task assigned to a human or a team, a
+review or a decision (the keeper refuses the mark on either), and a task on a paused board, which has no clock. A ready
+task whose ant is idle and served stalls past its clock as a pinned one does, as does one whose ant's colony entry or
+queue could not be read. A recoverable task with no area goes back to the pool and, pulled by no one, stalls on its
+pool clock.
+
 ### Blocked work
 
 `ants board blockers [PREFIX]`, the end of `ants board show` and `ants task show`/`why` name the blocked work of the

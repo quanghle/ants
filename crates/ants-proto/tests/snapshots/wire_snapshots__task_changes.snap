@@ -30,7 +30,8 @@ expression: value
         }
       ],
       "origin": "019a7d2c-0000-7000-8000-000000000001",
-      "no_trail": true
+      "no_trail": true,
+      "recoverable": true
     }
   },
   {
@@ -55,6 +56,18 @@ expression: value
       "kind": "team",
       "team": "backend"
     }
+  },
+  {
+    "op": "assigned",
+    "to": {
+      "kind": "ant",
+      "ant": "dev-a"
+    },
+    "recoverable": true
+  },
+  {
+    "op": "recovered",
+    "reason": "dev-a is paused"
   },
   {
     "op": "dependency_added",

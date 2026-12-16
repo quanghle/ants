@@ -106,6 +106,10 @@ Each acts on the task this thread holds; `task` names another task this ant hold
 A refusal saying the attempt "has ended meanwhile" means the task moved on (a human closed it, a lead reassigned
 it): nothing to retry, stop working on it.
 
+A task assigned to this ant as recoverable (`show` says `recoverable`) may go back to its board's pool if it is not
+started by the end of its clock while this ant is held or at its cap, and another member may pull it. Starting it
+first keeps it: the move is refused once an attempt is live.
+
 ## Waiting
 
 Park the task whenever the next step belongs to someone or something else. The slot frees for other work; the wake
@@ -163,7 +167,8 @@ merge that another merges needs only another wait: the next wake comes as someth
 - **Release** when the task needs another role, other rights, or is wrong as written: the reason says what was done
   and what is missing. A request goes back to the requester's lead, other tasks to the board's pool.
 - **Work found along the way** is a task, not a note in the reply: `{"action": "create", "board": "sq", "title": …,
-  "body": …, "area": …, "discovered_from": "sq-1rm.2"}`, unassigned for the pool, or `"assignee": "ANT"` as a request.
+  "body": …, "area": …, "discovered_from": "sq-1rm.2"}`, unassigned for the pool, or `"assignee": "ANT"` as a request
+  (`"recoverable": true` lets it go back to the pool once if that ant is held past its clock; give it an `area`).
   A step of this task is a child (`"parent": "sq-1rm.2"`), which holds the parent back until it closes. `blocked_by`
   names what must close first.
 - **A note** (`{"action": "note", "task": …, "note": …}`) keeps a fact in the task's log for whoever works it next.

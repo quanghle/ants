@@ -771,7 +771,7 @@ async fn the_gate_path_answers_agy_s_hook_from_the_attempt_s_gate_of_the_thread_
     draft.untrusted = true;
     let create = TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft };
     let (task, _) = applied(asker.ask(&TaskRequest::new(&Requester::Ant(user("dev-b")), create)).await.unwrap());
-    let assign = TaskChange::Assigned { to: Some(Assignee::Ant { ant: user("dev-a") }) };
+    let assign = TaskChange::Assigned { recoverable: false, to: Some(Assignee::Ant { ant: user("dev-a") }) };
     let op = TaskOp::Change { task: task.clone(), change: assign };
     applied(asker.ask(&TaskRequest::new(&Requester::Human(ants_test_support::human()), op)).await.unwrap());
     let hook = |tool: &str| {
@@ -822,7 +822,7 @@ async fn closing_a_task_credits_the_runs_linked_to_its_attempt_with_its_outcome_
         let create =
             TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft: TaskDraft::new("Parse dates", 2) };
         let (task, _) = applied(asker.ask(&TaskRequest::new(&Requester::Ant(user("dev-b")), create)).await.unwrap());
-        let assign = TaskChange::Assigned { to: Some(Assignee::Ant { ant: user("dev-a") }) };
+        let assign = TaskChange::Assigned { recoverable: false, to: Some(Assignee::Ant { ant: user("dev-a") }) };
         let op = TaskOp::Change { task: task.clone(), change: assign };
         applied(asker.ask(&TaskRequest::new(&Requester::Human(ants_test_support::human()), op)).await.unwrap());
         start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
@@ -881,7 +881,7 @@ async fn closing_a_task_suggests_saving_the_script_that_was_its_trail_when_it_wo
         draft.untrusted = untrusted.get();
         let create = TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft };
         let (task, _) = applied(asker.ask(&TaskRequest::new(&Requester::Ant(user("dev-b")), create)).await.unwrap());
-        let assign = TaskChange::Assigned { to: Some(Assignee::Ant { ant: user("dev-a") }) };
+        let assign = TaskChange::Assigned { recoverable: false, to: Some(Assignee::Ant { ant: user("dev-a") }) };
         let op = TaskOp::Change { task: task.clone(), change: assign };
         applied(asker.ask(&TaskRequest::new(&Requester::Human(ants_test_support::human()), op)).await.unwrap());
         start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
@@ -978,7 +978,7 @@ async fn an_attempt_at_a_task_of_untrusted_origin_runs_only_saved_trails_as_untr
     draft.untrusted = true;
     let create = TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft };
     let (task, _) = applied(asker.ask(&TaskRequest::new(&Requester::Ant(user("dev-b")), create)).await.unwrap());
-    let assign = TaskChange::Assigned { to: Some(Assignee::Ant { ant: user("dev-a") }) };
+    let assign = TaskChange::Assigned { recoverable: false, to: Some(Assignee::Ant { ant: user("dev-a") }) };
     let op = TaskOp::Change { task: task.clone(), change: assign };
     applied(asker.ask(&TaskRequest::new(&Requester::Human(ants_test_support::human()), op)).await.unwrap());
     start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
@@ -1035,7 +1035,7 @@ async fn an_attempt_at_a_task_of_untrusted_origin_creates_only_into_triage_and_c
         draft.untrusted = true;
         let create = TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft };
         let (task, _) = applied(asker.ask(&TaskRequest::new(&Requester::Ant(user("dev-b")), create)).await.unwrap());
-        let assign = TaskChange::Assigned { to: Some(Assignee::Ant { ant: user("dev-a") }) };
+        let assign = TaskChange::Assigned { recoverable: false, to: Some(Assignee::Ant { ant: user("dev-a") }) };
         let op = TaskOp::Change { task: task.clone(), change: assign };
         applied(asker.ask(&TaskRequest::new(&Requester::Human(ants_test_support::human()), op)).await.unwrap());
         task
@@ -1140,7 +1140,7 @@ async fn a_thread_woken_for_a_task_of_untrusted_origin_stays_untrusted_once_the_
         draft.untrusted = true;
         let create = TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft };
         let (task, _) = applied(asker.ask(&TaskRequest::new(&Requester::Ant(user("dev-b")), create)).await.unwrap());
-        let assign = TaskChange::Assigned { to: Some(Assignee::Ant { ant: user("dev-a") }) };
+        let assign = TaskChange::Assigned { recoverable: false, to: Some(Assignee::Ant { ant: user("dev-a") }) };
         let op = TaskOp::Change { task: task.clone(), change: assign };
         applied(asker.ask(&TaskRequest::new(&Requester::Human(ants_test_support::human()), op)).await.unwrap());
 

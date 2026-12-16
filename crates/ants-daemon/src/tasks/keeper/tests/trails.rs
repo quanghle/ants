@@ -79,7 +79,7 @@ async fn an_attempt_at_a_task_of_untrusted_origin_may_still_record_why_no_saved_
     let hook = create(&Requester::Webhook(p("ci")), "Red CI on main", |_| {});
     let (task, _) = applied(asker.ask(&hook).await.unwrap());
     applied(asker.ask(&change(&ant("dev-a"), &task, TaskChange::Accepted)).await.unwrap());
-    let take = TaskChange::Assigned { to: Some(Assignee::Ant { ant: p("dev-b") }) };
+    let take = TaskChange::Assigned { recoverable: false, to: Some(Assignee::Ant { ant: p("dev-b") }) };
     applied(asker.ask(&change(&ant("dev-a"), &task, take)).await.unwrap());
     let (_, fence) = applied(asker.ask(&change(&ant("dev-b"), &task, started("dev-b"))).await.unwrap());
 

@@ -25,7 +25,7 @@ fn a_human_and_the_leads_above_the_board_s_team_change_any_of_its_tasks() {
     let (board, directory) = (board(), forest());
     let rights = Rights { board: &board, directory: &directory };
     let task = task("sq-a", "dev-c", 1, 1, Some(ant("dev-d")));
-    let assign = TaskChange::Assigned { to: Some(Assignee::Team { team: p("web") }) };
+    let assign = TaskChange::Assigned { recoverable: false, to: Some(Assignee::Team { team: p("web") }) };
     for who in [human(), by("dev-a"), by("boss")] {
         assert!(rights.manages(&who), "{who:?} manages the board");
         assert!(allowed(rights.may_change(&who, &task, &assign)), "{who:?} assigns");
@@ -46,10 +46,10 @@ fn an_ant_changes_its_own_tasks_and_those_it_created() {
     assert!(allowed(rights.may_change(&by("dev-d"), &theirs, &note)), "assigned to it");
     assert!(allowed(rights.may_change(&by("dev-c"), &theirs, &note)), "created by it");
     assert!(!allowed(rights.may_change(&by("dev-b"), &theirs, &note)), "neither");
-    let to_b = TaskChange::Assigned { to: Some(ant("dev-b")) };
+    let to_b = TaskChange::Assigned { recoverable: false, to: Some(ant("dev-b")) };
     assert!(allowed(rights.may_change(&by("dev-c"), &theirs, &to_b)), "its creator reassigns it to an ant");
     assert!(!allowed(rights.may_change(&by("dev-d"), &theirs, &to_b)), "its assignee only releases it");
-    let to_team = TaskChange::Assigned { to: Some(Assignee::Team { team: p("web") }) };
+    let to_team = TaskChange::Assigned { recoverable: false, to: Some(Assignee::Team { team: p("web") }) };
     assert!(!allowed(rights.may_change(&by("dev-c"), &theirs, &to_team)), "a team is the lead's to assign");
     // Creating: unassigned, its own, or a request to another ant; a child only of a task it may change.
     for assignee in [None, Some(ant("dev-c")), Some(ant("dev-b"))] {

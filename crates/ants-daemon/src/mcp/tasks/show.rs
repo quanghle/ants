@@ -241,7 +241,7 @@ fn show(
         let triage = if task.in_triage() { " It waits in the board lead's triage." } else { "" };
         let _ = writeln!(text, "{UNTRUSTED_TEXT}{triage}");
     }
-    let assignee = task.assignee.as_ref().map_or_else(|| "none".to_owned(), ToString::to_string);
+    let assignee = task.assignee.as_ref().map_or_else(|| "none".to_owned(), |a| assigned(a, task.recoverable));
     let _ = writeln!(
         text,
         "{} {}, priority {}, assigned to {assignee}, created by {}",
@@ -346,12 +346,21 @@ fn events(text: &mut String, history: &TaskHistory) {
     }
 }
 
+/// The assignee `to`, naming a recoverable assignment's mark.
+fn assigned(to: &ants_proto::Assignee, recoverable: bool) -> String {
+    let mark = if recoverable { " (recoverable: back to the pool once if held past its clock)" } else { "" };
+    format!("{to}{mark}")
+}
+
 /// One event of a task's log, as `task show` lists it.
 fn event_line(event: &TaskEvent) -> String {
     let at = event.at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let detail = match &event.change {
-        TaskChange::Assigned { to: Some(to) } => format!(" to {to}"),
-        TaskChange::Assigned { to: None } | TaskChange::Released { to: None, .. } => " to none".to_owned(),
+        TaskChange::Assigned { to: Some(to), recoverable } => {
+            format!(" to {to}{}", if *recoverable { ", recoverable" } else { "" })
+        }
+        TaskChange::Assigned { to: None, .. } | TaskChange::Released { to: None, .. } => " to none".to_owned(),
+        TaskChange::Recovered { reason } => format!(" back to the pool: {reason}"),
         TaskChange::AttemptStarted { thread, channel: None, .. } => format!(" on thread {thread}"),
         TaskChange::AttemptStarted { thread, channel: Some(channel), .. } => {
             format!(" on thread {thread} in channel {channel}")

@@ -12,6 +12,7 @@ mod fold;
 mod guards;
 mod ids;
 mod ready;
+mod recoverable;
 mod requests;
 mod reviews;
 mod rights;

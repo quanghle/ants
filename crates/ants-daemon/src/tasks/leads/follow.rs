@@ -310,19 +310,30 @@ impl Leads<'_> {
 
     async fn act(&self, plan: Plan, memory: &mut Memory) {
         for stall in plan.stalls {
-            let change = TaskChange::Stalled { reason: stall.reason };
+            let what = if stall.recover {
+                "moving a task back to the pool past its clock"
+            } else {
+                "stalling a task past its clock"
+            };
+            let change = if stall.recover {
+                TaskChange::Recovered { reason: stall.reason }
+            } else {
+                TaskChange::Stalled { reason: stall.reason }
+            };
             let op = TaskOp::Change { task: stall.task.clone(), change };
             let request =
                 TaskRequest { last: Some(stall.last), ..TaskRequest::new(&Requester::Ant(self.me.clone()), op) };
             match self.keeping.ask(&request).await {
-                Ok(Some(TaskOutcome::Applied { .. })) => tracing::info!(task = %stall.task, "stalled past its clock"),
+                Ok(Some(TaskOutcome::Applied { .. })) => {
+                    tracing::info!(task = %stall.task, recover = stall.recover, "{what}");
+                }
                 Ok(Some(TaskOutcome::Changed { .. }) | None) => {}
                 Ok(Some(TaskOutcome::Refused { refusal })) => {
-                    tracing::debug!(task = %stall.task, %refusal, "stalling a task past its clock");
+                    tracing::debug!(task = %stall.task, %refusal, "{what}");
                 }
                 Ok(Some(_)) => tracing::warn!(task = %stall.task, "unexpected blocker ledger answer to a stall"),
                 Err(e) => {
-                    tracing::warn!(task = %stall.task, error = format!("{e:#}"), "stalling a task past its clock");
+                    tracing::warn!(task = %stall.task, error = format!("{e:#}"), "{what}");
                 }
             }
         }

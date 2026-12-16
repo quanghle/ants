@@ -903,6 +903,11 @@ pub struct Task {
     /// Whether its attempts are exempt from using a trail ([`TrailExemption::Task`]), as its creator or an update set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_trail: bool,
+    /// Whether its assignment to an ant is recoverable: ready and unstarted past its assigned clock while its ant is
+    /// held, at its cap or served by no daemon, it goes back to its board's pool once ([`TaskChange::Recovered`]).
+    /// Never of a review or a decision, nor of a task assigned to other than an ant.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recoverable: bool,
     /// Of a review closed as done: its verdict, the reason saying what to change for [`ReviewVerdict::Changes`]. A review
     /// closed as failed was not made, and has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1069,6 +1074,16 @@ impl Task {
         }
         if let Some(review) = &self.review {
             check_review(self.kind, review).map_err(invalid)?;
+        }
+        if self.recoverable {
+            if !matches!(self.assignee, Some(Assignee::Ant { .. })) {
+                return Err(invalid("only an assignment to an ant is recoverable".to_owned()));
+            }
+            if matches!(self.kind, TaskKind::Review | TaskKind::Decision) {
+                let why = "a review or a decision is not recoverable: its assignee was chosen for independence or \
+                           authority";
+                return Err(invalid(why.to_owned()));
+            }
         }
         if self.verdict.is_some() && (self.kind != TaskKind::Review || self.state != TaskState::Done) {
             return Err(invalid(format!("only a review closed as done has a verdict; {} is not", self.id)));

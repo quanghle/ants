@@ -399,7 +399,12 @@ fn each_change_takes_only_the_states_it_is_for() {
     assert!(matches!(Task::apply(Some(&open), &past), Err(TaskRefusal::Invalid { .. })));
     let human = Task::apply(
         Some(&open),
-        &event("sq-a", "alice", 2, TaskChange::Assigned { to: Some(Assignee::Human { human: p("alice") }) }),
+        &event(
+            "sq-a",
+            "alice",
+            2,
+            TaskChange::Assigned { recoverable: false, to: Some(Assignee::Human { human: p("alice") }) },
+        ),
     )
     .unwrap();
     assert!(wrong(
@@ -414,7 +419,7 @@ fn each_change_takes_only_the_states_it_is_for() {
     ));
     let done = TaskChange::Closed { resolution: Resolution::Done, reason: "done".into(), verdict: None };
     let done = Task::apply(Some(&open), &event("sq-a", "alice", 2, done)).unwrap();
-    assert!(wrong(&done, TaskChange::Assigned { to: Some(ant("dev-b")) }));
+    assert!(wrong(&done, TaskChange::Assigned { recoverable: false, to: Some(ant("dev-b")) }));
     assert!(wrong(&done, TaskChange::Stalled { reason: "x".into() }));
     let no_reason = TaskChange::Released { reason: " ".into(), to: None };
     assert!(matches!(
@@ -427,13 +432,17 @@ fn each_change_takes_only_the_states_it_is_for() {
 fn a_reassignment_waits_for_the_live_attempt_to_end() {
     let open = Task::apply(None, &created("sq-a", "dev-a", Some(ant("dev-b")))).unwrap();
     let active = Task::apply(Some(&open), &started("dev-b", 2)).unwrap();
-    let to_c = TaskChange::Assigned { to: Some(ant("dev-c")) };
+    let to_c = TaskChange::Assigned { recoverable: false, to: Some(ant("dev-c")) };
     assert!(matches!(
         Task::apply(Some(&active), &event("sq-a", "alice", 3, to_c)),
         Err(TaskRefusal::WrongState { .. })
     ));
     assert!(
-        Task::apply(Some(&active), &event("sq-a", "alice", 3, TaskChange::Assigned { to: Some(ant("dev-b")) })).is_ok()
+        Task::apply(
+            Some(&active),
+            &event("sq-a", "alice", 3, TaskChange::Assigned { recoverable: false, to: Some(ant("dev-b")) })
+        )
+        .is_ok()
     );
 }
 

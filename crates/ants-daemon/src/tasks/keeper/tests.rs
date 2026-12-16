@@ -453,10 +453,18 @@ async fn a_daemon_without_credentials_keeps_the_log_with_the_same_checks() {
     let asker = Asker::local(client, &js, None).await.unwrap();
     let ask = create(&ant("dev-c"), "Mine", |_| {});
     let Some(TaskOutcome::Applied { task, .. }) = asker.ask(&ask).await.unwrap() else { panic!() };
-    let assign = change(&ant("dev-c"), &task, TaskChange::Assigned { to: Some(Assignee::Team { team: p("eng") }) });
+    let assign = change(
+        &ant("dev-c"),
+        &task,
+        TaskChange::Assigned { recoverable: false, to: Some(Assignee::Team { team: p("eng") }) },
+    );
     let TaskRefusal::NotAllowed { what, .. } = refusal(asker.ask(&assign).await.unwrap()) else { panic!() };
     assert_eq!(what, "assign a task to a team or a human; the board's lead does");
-    let ghost = change(&ant("dev-c"), &task, TaskChange::Assigned { to: Some(Assignee::Ant { ant: p("ghost") }) });
+    let ghost = change(
+        &ant("dev-c"),
+        &task,
+        TaskChange::Assigned { recoverable: false, to: Some(Assignee::Ant { ant: p("ghost") }) },
+    );
     assert_eq!(
         refusal(asker.ask(&ghost).await.unwrap()),
         TaskRefusal::Invalid { why: "no ant ghost on the bus".to_owned() }

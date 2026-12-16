@@ -397,7 +397,8 @@ pub fn show_lines(
         field("execution", resume.detail(now));
     }
     field("priority", task.priority.to_string());
-    field("assignee", task.assignee.as_ref().map_or_else(|| "none".to_owned(), ToString::to_string));
+    let recoverable = if task.recoverable { ", recoverable" } else { "" };
+    field("assignee", task.assignee.as_ref().map_or_else(|| "none".to_owned(), |a| format!("{a}{recoverable}")));
     if let Some(area) = &task.area {
         field("area", area.clone());
     }
@@ -544,8 +545,13 @@ fn link_text(link: &ants_proto::Link) -> String {
 pub fn event_line(seq: u64, event: &TaskEvent) -> String {
     let what = match &event.change {
         TaskChange::Created { draft } => format!("created: {}", draft.title),
-        TaskChange::Assigned { to } => {
-            format!("assigned to {}", to.as_ref().map_or_else(|| "none".to_owned(), ToString::to_string))
+        TaskChange::Assigned { to, recoverable } => format!(
+            "assigned to {}{}",
+            to.as_ref().map_or_else(|| "none".to_owned(), ToString::to_string),
+            if *recoverable { ", recoverable" } else { "" }
+        ),
+        TaskChange::Recovered { reason } => {
+            format!("back to the pool: {}", crate::text::one_line(reason, REASON_WIDTH))
         }
         TaskChange::Released { reason, to } => format!(
             "released to {}: {}",

@@ -91,7 +91,7 @@ async fn a_task_whose_third_attempt_ends_lost_stalls_until_the_lead_assigns_it()
     assert_eq!(stalled.reason.as_deref(), Some("3 attempts ended lost or stalled"));
 
     // dev-b may not take it out of the stall; dev-a, the board's lead, may.
-    let again = TaskChange::Assigned { to: Some(Assignee::Ant { ant: p("dev-b") }) };
+    let again = TaskChange::Assigned { recoverable: false, to: Some(Assignee::Ant { ant: p("dev-b") }) };
     assert!(matches!(
         refusal(asker.ask(&change(&ant("dev-b"), &task, again.clone())).await.unwrap()),
         TaskRefusal::NotAllowed { .. }
@@ -121,10 +121,77 @@ async fn what_a_webhook_creates_waits_in_the_lead_s_triage_until_accepted() {
     // dev-b may neither accept it nor take it; dev-a, the lead, accepts it, and it is due to the pool.
     let accept = |by: &str| change(&ant(by), &task, TaskChange::Accepted);
     assert!(matches!(refusal(asker.ask(&accept("dev-b")).await.unwrap()), TaskRefusal::NotAllowed { .. }));
-    let take = change(&ant("dev-b"), &task, TaskChange::Assigned { to: Some(Assignee::Ant { ant: p("dev-b") }) });
+    let take = change(
+        &ant("dev-b"),
+        &task,
+        TaskChange::Assigned { recoverable: false, to: Some(Assignee::Ant { ant: p("dev-b") }) },
+    );
     assert!(matches!(refusal(asker.ask(&take).await.unwrap()), TaskRefusal::NotAllowed { .. }));
     applied(asker.ask(&accept("dev-a")).await.unwrap());
     let accepted = stores.task(&task).await.unwrap().unwrap().task;
     assert_eq!(accepted.accepted.map(|a| a.by), Some(p("dev-a")));
     assert_eq!(due_of(&stores, "backend", &task).await, Some(DueReason::Pool));
+}
+
+#[tokio::test]
+async fn a_recoverable_task_goes_back_to_the_pool_once_unless_its_ant_starts_it_first() {
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let asker = Asker::local_every(client.clone(), &js, None, Duration::from_millis(50)).await.unwrap();
+    let stores = Stores::open(&js, None).await.unwrap();
+    let marked = |title: &'static str| {
+        create(&human(), title, |d| {
+            d.assignee = Some(Assignee::Ant { ant: p("dev-b") });
+            d.recoverable = true;
+            d.area = Some("tasks".to_owned());
+        })
+    };
+    let recover = || TaskChange::Recovered { reason: "[ants] dev-b is paused: back to the pool once".to_owned() };
+
+    // Asked by the lead naming the last record read, it goes to the board's pool, the mark spent.
+    let (moved, last) = applied(asker.ask(&marked("Moved")).await.unwrap());
+    until_queued(&client, "the marked task due to its ant", async || {
+        due_of(&stores, "dev-b", &moved).await == Some(DueReason::Ready)
+    })
+    .await;
+    let before = Utc::now();
+    let request = TaskRequest { last: Some(last), ..change(&ant("dev-a"), &moved, recover()) };
+    applied(asker.ask(&request).await.unwrap());
+    until_queued(&client, "the moved task in the pool", async || {
+        due_of(&stores, "backend", &moved).await == Some(DueReason::Pool)
+    })
+    .await;
+    assert_eq!(due_of(&stores, "dev-b", &moved).await, None);
+    let pooled = entry_of(&stores, "backend", &moved).await.unwrap();
+    assert!(pooled.since >= before, "the pool clock counts from the move, not the assignment: {}", pooled.since);
+    let task = stores.task(&moved).await.unwrap().unwrap().task;
+    assert!(task.assignee.is_none() && !task.recoverable);
+    assert!(matches!(
+        refusal(asker.ask(&change(&ant("dev-a"), &moved, recover())).await.unwrap()),
+        TaskRefusal::WrongState { .. }
+    ));
+
+    // The ant starting it first keeps it: the lead's request names a record that has moved on.
+    let (kept, last) = applied(asker.ask(&marked("Kept")).await.unwrap());
+    applied(asker.ask(&change(&ant("dev-b"), &kept, started("dev-b"))).await.unwrap());
+    let late = TaskRequest { last: Some(last), ..change(&ant("dev-a"), &kept, recover()) };
+    assert!(matches!(asker.ask(&late).await.unwrap(), Some(TaskOutcome::Changed { .. })), "answered changed");
+    let task = stores.task(&kept).await.unwrap().unwrap().task;
+    assert!(task.assignee.as_ref().is_some_and(|a| a.is_ant(&p("dev-b"))) && task.live_attempt().is_some());
+
+    // Its ant may not move it, nor may a member mark it.
+    let (pinned, _) = applied(asker.ask(&marked("Own")).await.unwrap());
+    assert!(matches!(
+        refusal(asker.ask(&change(&ant("dev-b"), &pinned, recover())).await.unwrap()),
+        TaskRefusal::NotAllowed { .. }
+    ));
+    let (plain, _) = applied(
+        asker.ask(&create(&human(), "Plain", |d| d.assignee = Some(Assignee::Ant { ant: p("dev-b") }))).await.unwrap(),
+    );
+    let mark = TaskChange::Assigned { to: Some(Assignee::Ant { ant: p("dev-b") }), recoverable: true };
+    assert!(matches!(
+        refusal(asker.ask(&change(&ant("dev-b"), &plain, mark)).await.unwrap()),
+        TaskRefusal::NotAllowed { .. }
+    ));
+    assert!(!stores.task(&plain).await.unwrap().unwrap().task.recoverable, "the member did not create it");
 }

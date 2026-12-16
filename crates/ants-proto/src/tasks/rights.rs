@@ -221,7 +221,7 @@ impl Rights<'_> {
             _ => {}
         }
         match change {
-            TaskChange::Assigned { to } | TaskChange::Released { to, .. } if task.created_by == *id => {
+            TaskChange::Assigned { to, .. } | TaskChange::Released { to, .. } if task.created_by == *id => {
                 if matches!(to, Some(Assignee::Team { .. } | Assignee::Human { .. })) {
                     return Err(not_allowed(id, "assign a task to a team or a human; the board's lead does"));
                 }
@@ -239,6 +239,9 @@ impl Rights<'_> {
                 Err(not_allowed(id, &format!("release {} but to {target}", task.id)))
             }
             TaskChange::AttemptLost => Err(not_allowed(id, "end the attempt of another ant")),
+            TaskChange::Recovered { .. } => {
+                Err(not_allowed(id, &format!("move {} back to the pool; the board's leads do", task.id)))
+            }
             _ if owns(id, task) => Ok(()),
             _ => Err(not_allowed(id, &format!("change {}, neither assigned to it nor its own", task.id))),
         }

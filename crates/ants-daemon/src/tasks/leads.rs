@@ -8,7 +8,9 @@
 //!   to the team, [`Clocks::unassigned`]; a parked attempt its wait's deadline, and [`WAIT_GRACE`] for the ant's daemon
 //!   to fire it. A task past its clock is stalled, asked of the keeper as the lead naming the task's last record, so of
 //!   the leads' daemons the first stalls it and the others are answered `changed`. A task assigned to a human has no
-//!   clock: it is the human's step.
+//!   clock: it is the human's step. A recoverable task ([`Task::recoverable`]) past its assigned clock while its ant
+//!   is held, at its cap or served by no daemon goes back to its board's pool once instead, asked the same way
+//!   ([`ants_proto::TaskChange::Recovered`]), and its pool clock starts with the move.
 //! - **The climb**: a stalled task reaches the board's lead ([`chain`]) at once, the next lead up the team forest each
 //!   `escalate_after` (the lead's own) later, and the board's owner after the top lead. Any change of the task, a note
 //!   among them, starts its climb again.
@@ -165,12 +167,15 @@ pub struct Plan {
     pub(super) unconfirmed: BTreeSet<(Concern, TaskId)>,
 }
 
-/// A task to stall, asked of the keeper naming its last record.
+/// A task to stall, asked of the keeper naming its last record; or, of a recoverable task whose ant is held, to move
+/// back to its board's pool ([`ants_proto::TaskChange::Recovered`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stall {
     pub task: TaskId,
     pub last: u64,
     pub reason: String,
+    /// Whether it goes back to the pool rather than stalling.
+    pub recover: bool,
 }
 
 /// What a digest lists.
@@ -416,7 +421,13 @@ fn look_at(look: &Look<'_>, watched: &Watched, chain: &[UserId], mine: usize, pl
             && !stored.task.state.is_closed()
             && stored.task.state != TaskState::Stalled
         {
-            plan.stalls.push(Stall { task: due.task.clone(), last: stored.last, reason: format!("[ants] {why}") });
+            let (reason, recover) = match recoverable_hold(look, due, &stored.task) {
+                Some(hold) => {
+                    (format!("[ants] {why}, while {} is {hold}: back to the pool once", due.holder.user()), true)
+                }
+                None => (format!("[ants] {why}"), false),
+            };
+            plan.stalls.push(Stall { task: due.task.clone(), last: stored.last, reason, recover });
         }
     }
     for stored in watched.tasks.iter().filter(|s| s.task.state == TaskState::Stalled) {
@@ -445,6 +456,23 @@ fn look_at(look: &Look<'_>, watched: &Watched, chain: &[UserId], mine: usize, pl
     if mine == 0 {
         look_at_workers(look, watched, &entries, plan);
     }
+}
+
+/// What holds the ant of `due`, a ready task past its assigned clock, when `task` is recoverable and goes back to the
+/// pool rather than stalling: the ant held, at its cap or served by no daemon, as the colony read shows. None when the
+/// task is not recoverable, the colony or the ant's queue was not read, or nothing holds the ant, which stalls it.
+fn recoverable_hold(look: &Look<'_>, due: &TaskDue, task: &Task) -> Option<String> {
+    let Assignee::Ant { ant } = &due.holder else { return None };
+    let colony = look.colony?;
+    let recoverable = task.recoverable
+        && task.assignee.as_ref().is_some_and(|a| a.is_ant(ant))
+        && task.live_attempt().is_none()
+        && task.state == TaskState::Open
+        && !matches!(task.kind, ants_proto::TaskKind::Review | ants_proto::TaskKind::Decision);
+    if !recoverable || due.reason != DueReason::Ready || look.failed_holders.contains(ant) {
+        return None;
+    }
+    hold_of(ant, colony, look.now).map(str::to_owned).or_else(|| at_cap(ant, colony, look.entries, look.now))
 }
 
 /// Worker and pool concerns go to the board's primary lead.
