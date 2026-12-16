@@ -23,14 +23,16 @@ cleanup() {
     for f in "$work"/*.started; do [ -f "$f" ] && touch "${f%.started}.done"; done
     for p in "${pids[@]}"; do kill -9 "$p" 2>/dev/null || true; done
     [ ! -f "$work/orphan" ] || kill -9 "$(cat "$work/orphan")" 2>/dev/null || true
-    rm -rf "$work"
+    if [ -n "$failed" ]; then echo "test-check-slot: work directory kept: $work" >&2; else rm -rf "$work"; fi
 }
+failed=
 trap cleanup EXIT
 
-export ANTS_CHECK_SLOT_DIR=$work/slots ANTS_CHECK_SLOT_POLL=0.1
+export ANTS_CHECK_SLOT_DIR=$work/slots ANTS_CHECK_SLOT_POLL=0.1 ANTS_CHECK_SLOT_LOG=$work/events
 unset ANTS_CHECK_SLOT_HELD
 
 fail() {
+    failed=1
     printf 'test-check-slot: FAIL: %s\n' "$*" >&2
     for f in "$work"/*.log; do [ -f "$f" ] && { echo "--- $f"; cat "$f"; } >&2; done
     exit 1
@@ -316,10 +318,13 @@ finish ha; finish hb; finish hc
 drain hands 15
 until_true held 0 || fail "the waiters left slots behind"
 queued 0 || fail "the waiters left queue entries behind"
+fi
 
 # Mutual exclusion: processes taking and releasing the lock in a tight loop, beside waiters polling, never hold it
 # together, which a counter written under the lock shows, also while lockers are killed with SIGKILL holding it and the
-# others race to break their locks. Each locker runs under a supervisor that reaps it and starts another.
+# others race to break their locks. Each locker runs under a supervisor that reaps it and starts another. By default 4
+# lockers, 5 waiters and 6 kills; with ANTS_STRESS, 8 lockers, 15 waiters and 25 kills.
+if [ "${ANTS_STRESS:-0}" != 0 ]; then mx_lockers=8 mx_polls=15 mx_kills=25; else mx_lockers=4 mx_polls=5 mx_kills=6; fi
 echo 0 >"$work/counter"
 : >"$work/violations"
 : >"$work/killed"
@@ -328,25 +333,27 @@ locker='
     while :; do
         slot_lock
         c=$(cat "$2/counter")
+        echo "$$ enter, counter $c" >>"$2/events"
         [ "$c" = 0 ] || grep -qx "$c" "$2/killed" || echo "$$ found $c" >>"$2/violations"
         echo $$ >"$2/counter"
         sleep 0.05
         echo 0 >"$2/counter"
+        echo "$$ leave" >>"$2/events"
         slot_unlock
         echo >>"$2/locker.$$.n"
         [ ! -f "$2/stop" ] || exit 0
     done'
 lockers=()
-for i in $(seq 8); do
+for i in $(seq $mx_lockers); do
     bash -c 'exec 3>&2 2>/dev/null; while [ ! -f "$3/stop" ]; do bash -c "$1" locker "$2" "$3" 2>&3 & wait $!; done' \
         supervisor "$locker" "$gate" "$work" >"$work/locker$i.log" 2>&1 &
     lockers+=($!)
 done
 pids+=("${lockers[@]}")
 start mx; start my; start mz
-for i in $(seq 15); do start "poll$i"; done
+for i in $(seq $mx_polls); do start "poll$i"; done
 kills=0
-for i in $(seq 25); do
+for i in $(seq $mx_kills); do
     sleep 0.2
     for t in $(seq 300); do
         c=$(cat "$work/counter")
@@ -356,24 +363,25 @@ for i in $(seq 25); do
     done
     [ "$c" != 0 ] || continue
     echo "$c" >>"$work/killed"
+    echo "test kills $c" >>"$work/events"
     kill -9 "$c" 2>/dev/null && kills=$((kills + 1))
 done
 sleep 2
 touch "$work/stop"
 for p in "${lockers[@]}"; do wait "$p" || fail "a locker's supervisor failed"; done
-[ ! -s "$work/violations" ] || fail "two processes held the lock at once: $(head -n 5 "$work/violations")"
-[ $kills -ge 20 ] || fail "only $kills lockers were killed holding the lock"
+[ ! -s "$work/violations" ] ||
+    fail "two processes held the lock at once: $(head -n 5 "$work/violations"); each take, release and break is in $work/events"
+[ $kills -ge $((mx_kills * 4 / 5)) ] || fail "only $kills of $mx_kills lockers were killed holding the lock"
 [ "$(cat "$work"/locker.*.n | wc -l)" -ge 10 ] || fail "the lockers took the lock only $(cat "$work"/locker.*.n | wc -l) times"
 grep -q 'broke the lock of dead pid' "$work"/locker*.log "$work"/poll*.log || fail "no killed locker's lock was broken"
 shell_errors "$work"/locker*.log "$work"/poll*.log && fail "a shell error under the lock's handoffs"
 grep -l 'cannot take' "$work"/poll*.log && fail "a waiter gave up on the lock beside the lockers"
 finish mx; finish my; finish mz
-drain poll 15
+drain poll $mx_polls
 until_true held 0 || fail "the pollers left slots behind"
 # A locker killed while releasing the lock may have left it without an owner, which the next run removes.
 "$gate" true >"$work/after-lockers.log" 2>&1 || fail "a run after the lockers failed"
 until_true nolock || fail "the lock is left after the lockers"
-fi
 
 # A waiter that finds the holder dead only after another broke its lock and a live holder took it leaves that holder's
 # lock alone: its ps of the dead holder is slowed for 4 s, while the live holder breaks the lock and takes it.

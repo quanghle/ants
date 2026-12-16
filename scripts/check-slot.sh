@@ -6,11 +6,12 @@
 #   scripts/check-slot.sh [--] COMMAND [ARG]...   # run COMMAND holding a slot; exits with its status
 #   scripts/check-slot.sh --status                # list the slots' holders and the queue, marking dead ones
 #
-# ANTS_CHECK_SLOTS=0 disables the gate. The slots live under ANTS_CHECK_SLOT_DIR (default /tmp/ants-check-slots),
-# shared by every run on the machine using the same directory. A slot is released on exit, a signal included; one
-# whose process died without releasing it (SIGKILL) is reclaimed by the next waiter. A command run under a slot
-# (ANTS_CHECK_SLOT_HELD set) takes no second one, so scripts/check-slot.sh scripts/check.sh takes one slot. A waiter
-# never gives up on the directory's internal lock: a lock whose holder died is broken by one waiter at a time.
+# ANTS_CHECK_SLOTS=0 disables the gate. The slots live under ANTS_CHECK_SLOT_DIR (default /tmp/ants-check-slots), shared
+# by every run on the machine using the same directory. A slot is released on exit, a signal included; one whose process
+# died without releasing it (SIGKILL) is reclaimed by the next waiter. A command run under a slot (ANTS_CHECK_SLOT_HELD
+# set) takes no second one, so scripts/check-slot.sh scripts/check.sh takes one slot. ANTS_CHECK_SLOT_LOG names a file
+# each take, release and break of the internal lock is appended to, for debugging. A waiter never gives up on the
+# directory's internal lock: a lock whose holder died is broken by one waiter at a time.
 #
 # Sourced (as scripts/check.sh does), it defines slot_acquire DESCRIPTION, which waits for a slot and releases it when
 # the shell exits, and slot_status.
@@ -30,6 +31,11 @@ slot_rpid=
 slot_rlstart=
 slot_dead_files=()
 slot_dead_texts=()
+
+# With ANTS_CHECK_SLOT_LOG set, each take, release and break of the lock is appended to that file, for debugging.
+slot_log() {
+    [ -z "${ANTS_CHECK_SLOT_LOG:-}" ] || echo "$$ $*" >>"$ANTS_CHECK_SLOT_LOG"
+}
 
 slot_say() {
     printf 'check-slot: %s\n' "$*" >&2
@@ -101,18 +107,20 @@ slot_owner() {
 # Removes owner file $1 if it still names the dead process $2 (PID and start time on two lines); fails where it does not,
 # or where another remover is at it. Removers take turns: the one that links this shell's owner file to
 # $3.<the dead process> holds that claim, and while it does, file $1 cannot change, as its owner is dead and only the
-# claim's holder removes it. A claim whose holder died is removed the same way, for the next try.
+# claim's holder removes it. A claim whose holder died is removed the same way, under a claim of the same base named for
+# that holder, for the next try.
 slot_unlink_dead() {
     local claim status=1
     claim=$3.$(slot_key "$2")
     slot_owner
     if ! ln "$slot_dir/lock-owner.$$" "$claim" 2>/dev/null; then
         if slot_read "$claim" && slot_dead "$slot_rpid" "$slot_rlstart"; then
-            slot_unlink_dead "$claim" "$slot_rpid"$'\n'"$slot_rlstart" "$claim" || true
+            slot_unlink_dead "$claim" "$slot_rpid"$'\n'"$slot_rlstart" "$3" || true
         fi
         return 1
     fi
     if slot_read "$1" && [ "$slot_rpid"$'\n'"$slot_rlstart" = "$2" ]; then
+        slot_log "unlink ${1##*/} of dead ${2%%$'\n'*}"
         rm -f "$1"
         status=0
     fi
@@ -130,12 +138,14 @@ slot_lock() {
     local idle_ino= idle_since=0 ino
     while :; do
         slot_owner || true
-        # The lock directory of a gate older than this one is held by that gate: ln would link the file inside it.
-        if [ ! -d "$lock" ] && ln "$owner" "$lock" 2>/dev/null; then
+        # The lock directory of a gate older than this one is held by that gate: ln would link the file inside it. The
+        # owner file is touched first, so that the lock's mtime is that of its take, not of a wait begun minutes
+        # before, as an older gate removes a lock found a minute old.
+        if [ ! -d "$lock" ] && touch "$owner" 2>/dev/null && ln "$owner" "$lock" 2>/dev/null; then
             # The lock is this shell's only if it is the owner file itself: a directory linked into may have been
             # broken and replaced by another waiter's lock file since, and the link removed from it then fails with
             # "Not a directory", which must not end the check under errexit.
-            [ ! "$lock" -ef "$owner" ] || { rm -f "$owner"; return 0; }
+            [ ! "$lock" -ef "$owner" ] || { slot_log took; rm -f "$owner"; return 0; }
             rm -f "$lock/${owner##*/}" 2>/dev/null || true
         fi
         if [ -d "$lock" ]; then
@@ -161,7 +171,11 @@ slot_lock() {
             idle_ino=
             # A signal ending the shell while it held the lock releases it; a lock naming this PID with another start
             # time is a dead process's.
-            [ "$slot_rpid" != "$$" ] || [ "$slot_rlstart" != "$slot_me_lstart" ] || { rm -f "$owner"; return 0; }
+            [ "$slot_rpid" != "$$" ] || [ "$slot_rlstart" != "$slot_me_lstart" ] || {
+                slot_log "took, held already"
+                rm -f "$owner"
+                return 0
+            }
             # The same owner is checked at most once a second, as each check runs ps.
             if [ "$slot_rpid"$'\n'"$slot_rlstart" != "$checked" ] || [ $SECONDS -gt $checked_at ]; then
                 checked="$slot_rpid"$'\n'"$slot_rlstart" checked_at=$SECONDS
@@ -188,6 +202,7 @@ slot_lock() {
 # the check and the removal.
 slot_unlock() {
     slot_read "$slot_dir/lock" && [ "$slot_rpid" = "$$" ] && [ "$slot_rlstart" = "$slot_me_lstart" ] || return 0
+    slot_log released
     rm -f "$slot_dir/lock"
 }
 
@@ -204,7 +219,8 @@ slot_sweep() {
         slot_dead_files+=("$f")
         slot_dead_texts+=("$(cat "$f" 2>/dev/null || true)")
     done
-    for f in "$slot_dir"/lock-owner.*; do
+    # Also the link a run killed while taking the lock left inside an older gate's lock directory.
+    for f in "$slot_dir"/lock-owner.* "$slot_dir"/lock/lock-owner.*; do
         pid=${f##*.}
         [ -f "$f" ] && [ "$pid" != "$$" ] || continue
         # An empty or half-written file is being written by a live process, told by its PID alone.
@@ -217,7 +233,7 @@ slot_sweep() {
     done
     for f in "$slot_dir"/lock.break.*; do
         slot_read "$f" && slot_dead "$slot_rpid" "$slot_rlstart" || continue
-        slot_unlink_dead "$f" "$slot_rpid"$'\n'"$slot_rlstart" "$f" || true
+        slot_unlink_dead "$f" "$slot_rpid"$'\n'"$slot_rlstart" "$slot_dir/lock.break" || true
     done
     return 0
 }
