@@ -418,6 +418,33 @@ async fn an_upstream_base_starts_the_branch_from_the_fetched_remote_default_bran
 }
 
 #[tokio::test]
+async fn a_head_base_counts_only_the_commits_the_remote_default_branch_lacks() {
+    let Some(repo) = repo("worktrees-head-behind") else { return };
+    let home = repo.parent().unwrap().join("home");
+    let (_, other) = with_remote(&repo, true);
+    for n in 0..3 {
+        commit(&other, &format!("upstream work {n}"));
+    }
+    run(&other, &["push", "--quiet", "origin", "main"]);
+    let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap();
+    let a = thread("a");
+    let path = worktrees.checkout(&a).await.unwrap().cwd;
+    assert_eq!(run(&path, &["log", "-1", "--format=%s"]).trim(), "first", "started from the repository's HEAD");
+    run(&path, &["fetch", "--quiet", "origin"]);
+    run(&path, &["reset", "--quiet", "--hard", "origin/main"]);
+    assert_eq!(worktrees.ahead(&a).await, None, "the upstream commits are no commits of the thread");
+    commit(&path, "work of a");
+    assert_eq!(run(&repo, &["rev-list", "--count", "ants/dev-a/a", "--not", "HEAD"]).trim(), "4", "HEAD is behind");
+    let ahead = worktrees.ahead(&a).await.unwrap();
+    assert_eq!((ahead.commits, ahead.upstream.as_deref()), (1, Some("origin/main")));
+    assert_eq!(
+        ahead.holds_line(),
+        "[ants] Branch ants/dev-a/a holds 1 commit not in the repository's HEAD or origin/main."
+    );
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
 async fn ants_sharing_a_repository_fetch_one_at_a_time() {
     let Some(repo) = repo("worktrees-upstream-shared") else { return };
     let root = repo.parent().unwrap().to_owned();

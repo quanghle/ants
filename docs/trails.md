@@ -111,8 +111,9 @@ file (`trail.py`).
 
 With [worktrees](config/worktrees.md#worktrees) on, each step's thread works in a checkout of its own, from the repository's
 `HEAD`, so a step does not see the commits of the steps before it. A reply whose thread's branch holds commits ends with
-`[ants] Branch NAME holds N commits not in the repository's HEAD.`; the latest such reply to an `agent()` step sets the
-run's work branch, kept in its record (`ants trail show RUN --json`, `work_branch`) and by its child runs, and each
+`[ants] Branch NAME holds N commits not in the repository's HEAD or REMOTE/BRANCH.` (the default remote's default
+branch as last fetched, such as `origin/main`; `HEAD.` alone without one); the latest such reply to an `agent()` step
+sets the run's work branch, kept in its record (`ants trail show RUN --json`, `work_branch`) and by its child runs, and each
 `agent()` step sent after it ends with `[ants] The work so far is on branch NAME, in the repository of ANT: this step
 works in a checkout of its own, so merge NAME to build on it.` A run an ant starts with `run_trail` from a thread whose
 branch holds such commits starts with that branch as its work branch, the ant's own, so its first steps name it too.

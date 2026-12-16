@@ -9,19 +9,19 @@ use anyhow::{Context as _, Result, bail};
 use super::{Base, FETCH_TIMEOUT, Worktrees};
 use crate::process::git;
 
-/// A thread's branch holding commits not in the repository's `HEAD`, nor in the remote's default branch with
-/// [`Base::Upstream`].
+/// A thread's branch holding commits not in the repository's `HEAD`, nor in the default remote's default branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Branch {
     pub thread: ThreadId,
     pub name: String,
     pub commits: usize,
-    /// The remote's default branch the commits are not in either, with [`Base::Upstream`], such as `origin/main`.
+    /// The default remote's default branch the commits are not in either, such as `origin/main`, when there is one.
     pub upstream: Option<String>,
 }
 
 impl Branch {
-    /// How many commits the branch holds that the repository's `HEAD` does not, in words.
+    /// How many commits the branch holds that neither the repository's `HEAD` nor the default remote's default branch
+    /// does, in words.
     pub fn commits_text(&self) -> String {
         match self.commits {
             1 => "1 commit".to_owned(),
@@ -73,8 +73,8 @@ impl Worktrees {
         refs.lines().filter_map(|name| name.strip_prefix(&prefix)?.parse().ok()).collect()
     }
 
-    /// The thread's branch, when it holds commits not in the repository's `HEAD`, nor with [`Base::Upstream`] in the
-    /// remote's default branch as last fetched. None too when git fails, as when the branch does not exist.
+    /// The thread's branch, when it holds commits not in the repository's `HEAD`, nor in the default remote's default
+    /// branch as last fetched. None too when git fails, as when the branch does not exist.
     pub async fn ahead(&self, thread: &ThreadId) -> Option<Branch> {
         match self.count(thread).await {
             Ok(branch) => Some(branch).filter(|b| b.commits > 0),
@@ -85,16 +85,15 @@ impl Worktrees {
         }
     }
 
-    /// The thread's branch, with how many commits it holds that are not in the repository's `HEAD`, nor with
-    /// [`Base::Upstream`] in the remote's default branch as last fetched.
+    /// The thread's branch, with how many commits it holds that are not in the repository's `HEAD`, nor in the default
+    /// remote's default branch as last fetched.
     pub(super) async fn count(&self, thread: &ThreadId) -> Result<Branch> {
         let name = self.branch(thread);
-        let upstream = match self.base {
-            Base::Head => None,
-            Base::Upstream => match self.remote().await {
-                Some(remote) => self.upstream(&remote).await,
-                None => None,
-            },
+        // Whatever the base, a thread may have moved its branch onto the remote's default branch, which the
+        // repository's `HEAD` may lag far behind: its commits are merged, not the thread's.
+        let upstream = match self.remote().await {
+            Some(remote) => self.upstream(&remote).await,
+            None => None,
         };
         let tip = format!("refs/heads/{name}");
         let args = ["rev-list", "--count", &tip, "--not", "HEAD"].into_iter().chain(upstream.as_deref());
