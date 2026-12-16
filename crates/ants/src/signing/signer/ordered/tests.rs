@@ -370,6 +370,9 @@ async fn the_signer_signs_on_an_admin_s_order_for_the_machine_asking_only() {
     let checks = async {
         let ok = order("alice", &admin_creds, "m1", "dev-c", add());
         let (first, second) = (KeyPair::new_user(), KeyPair::new_user());
+        // The signer answers each repeat of a request, and an answer names the key asked for, not the order: a
+        // fresh key per ask keeps a late answer to an earlier ask from passing for this one's.
+        let fresh = KeyPair::new_user;
         let Some(EnrollReply::Approved { jwt, .. }) = ask(&client, &host_creds, "dev-c", &first, &ok, WAIT).await
         else {
             panic!("an admin's order is signed")
@@ -380,22 +383,22 @@ async fn the_signer_signs_on_an_admin_s_order_for_the_machine_asking_only() {
         assert!(reused.contains("of dev-c signed already"), "{reused}");
 
         let no_admin = order("bob", &bob_creds, "m1", "dev-d", add());
-        let refused = refusal(ask(&client, &host_creds, "dev-d", &second, &no_admin, WAIT).await);
+        let refused = refusal(ask(&client, &host_creds, "dev-d", &fresh(), &no_admin, WAIT).await);
         assert!(refused.contains("admin"), "{refused}");
         let mut forged = order("alice", &admin_creds, "m1", "dev-d", add());
         forged.op =
             AdminOp::Add { settings: json!({ "model": "o3" }).as_object().unwrap().clone(), assistant_of: None };
-        let refused = refusal(ask(&client, &host_creds, "dev-d", &second, &forged, WAIT).await);
+        let refused = refusal(ask(&client, &host_creds, "dev-d", &fresh(), &forged, WAIT).await);
         assert!(refused.contains("not signed by"), "{refused}");
         let elsewhere = order("alice", &admin_creds, "m2", "dev-d", add());
-        let refused = refusal(ask(&client, &host_creds, "dev-d", &second, &elsewhere, WAIT).await);
+        let refused = refusal(ask(&client, &host_creds, "dev-d", &fresh(), &elsewhere, WAIT).await);
         assert!(refused.contains("for m2, not m1"), "{refused}");
         let other_ant = order("alice", &admin_creds, "m1", "dev-e", add());
-        let refused = refusal(ask(&client, &host_creds, "dev-d", &second, &other_ant, WAIT).await);
+        let refused = refusal(ask(&client, &host_creds, "dev-d", &fresh(), &other_ant, WAIT).await);
         assert!(refused.contains("about dev-e, not dev-d"), "{refused}");
         let clone = AdminOp::Clone { new: p("dev-f"), settings: serde_json::Map::new() };
         let clone = order("alice", &admin_creds, "m1", "dev-c", clone);
-        let refused = refusal(ask(&client, &host_creds, "dev-c", &second, &clone, WAIT).await);
+        let refused = refusal(ask(&client, &host_creds, "dev-c", &fresh(), &clone, WAIT).await);
         assert!(
             refused.contains("about dev-f, not dev-c"),
             "a clone order signs no key of the ant it clones: {refused}"
@@ -406,25 +409,25 @@ async fn the_signer_signs_on_an_admin_s_order_for_the_machine_asking_only() {
             panic!("a clone order is signed for the clone")
         };
         assert_eq!(ants_proto::verified_jwt(&jwt).unwrap().0.name, "dev-f");
-        let (host_too, host_key) = (order("alice", &admin_creds, "m1", "dev-d", add()), KeyPair::new_user());
-        let with_host = ask_with(&client, &host_creds, "dev-d", &second, &host_too, Some(("m1", &host_key)), WAIT);
+        let (host_too, host_key, key) = (order("alice", &admin_creds, "m1", "dev-d", add()), fresh(), fresh());
+        let with_host = ask_with(&client, &host_creds, "dev-d", &key, &host_too, Some(("m1", &host_key)), WAIT);
         let refused = refusal(with_host.await);
         assert!(refused.contains("grants no host credentials"), "{refused}");
         let unasked = order("alice", &admin_creds, "m1", "dev-d", AdminOp::Pause);
-        let refused = refusal(ask(&client, &host_creds, "dev-d", &second, &unasked, WAIT).await);
+        let refused = refusal(ask(&client, &host_creds, "dev-d", &fresh(), &unasked, WAIT).await);
         assert!(refused.contains("asks nothing of the signer"), "{refused}");
 
         let by_human = order("alice", &admin_creds, "m1", "dev-d", add());
-        assert_eq!(ask(&client, &bob_creds, "dev-d", &second, &by_human, IGNORED).await, None, "no machine asks");
+        assert_eq!(ask(&client, &bob_creds, "dev-d", &fresh(), &by_human, IGNORED).await, None, "no machine asks");
 
         let (_, h_js) = server.connect_as(&bob, Role::Human).await;
         crate::test_support::put_team(&h_js, "crew").await;
         let named = order("alice", &admin_creds, "m1", "crew", add());
-        let refused = refusal(ask(&client, &host_creds, "crew", &second, &named, WAIT).await);
+        let refused = refusal(ask(&client, &host_creds, "crew", &fresh(), &named, WAIT).await);
         assert!(refused.contains("the name crew is taken by a team"), "an add order: {refused}");
         let clone = AdminOp::Clone { new: p("crew"), settings: serde_json::Map::new() };
         let clone = order("alice", &admin_creds, "m1", "dev-c", clone);
-        let refused = refusal(ask(&client, &host_creds, "crew", &second, &clone, WAIT).await);
+        let refused = refusal(ask(&client, &host_creds, "crew", &fresh(), &clone, WAIT).await);
         assert!(refused.contains("the name crew is taken by a team"), "a clone order: {refused}");
     };
     tokio::select! {
