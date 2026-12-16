@@ -12,8 +12,9 @@
 # an incomplete queue entry is reclaimed. With ANTS_STRESS set, also the contention cases: 20 waiters with a slow ps and
 # a planted owner-less lock break it within seconds, none gives up and each takes a ticket; 15 waiters polling while the
 # lock changes hands neither give up nor print a shell error; lockers taking and releasing it in a tight loop never hold
-# it together, also while they are killed holding it and the others race to break it. Runs in under two minutes, and in
-# three to six more with ANTS_STRESS, in a throwaway slot directory.
+# it together, also while they are killed holding it and the others race to break it; 30 waiters behind three held slots
+# each retry a live holder's lock 600 times, one breaks it once the holder is killed, none gives up and all start in
+# ticket order. Runs in under two minutes, and in several more with ANTS_STRESS, in a throwaway slot directory.
 set -euo pipefail
 
 gate=$(cd "$(dirname "$0")" && pwd)/check-slot.sh
@@ -318,6 +319,68 @@ finish ha; finish hb; finish hc
 drain hands 15
 until_true held 0 || fail "the waiters left slots behind"
 queued 0 || fail "the waiters left queue entries behind"
+
+# A deep queue under a long hold: 30 waiters queue behind three held slots, then a live process holds the slot
+# directory's lock until each waiter has failed to take it 600 times (the cap an older gate gave up at), counted by a
+# sleep that shortens and counts each retry's jittered pause. Killed with SIGKILL, its lock is broken by one waiter. None
+# gives up, all stay queued, and once the slots free each starts in ticket order: when one starts, no lower ticket is
+# still queued.
+mkdir "$work/fastsleep"
+printf '#!/bin/sh\ncase $1 in 0.0[5-9] | 0.1[0-9] | 0.20) echo >>"%s/tries.$PPID"; exec %s 0.01 ;; esac\nexec %s "$@"\n' \
+    "$work" "$(command -v sleep)" "$(command -v sleep)" >"$work/fastsleep/sleep"
+chmod +x "$work/fastsleep/sleep"
+start fa; start fb; start fc
+until_true started fa && until_true started fb && until_true started fc || fail "three holders did not all start"
+: >"$work/fifo-started"
+: >"$work/fifo-violations"
+fifo=()
+for i in $(seq 30); do
+    (PATH="$work/fastsleep:$PATH" exec "$gate" bash -c '
+        t=${ANTS_CHECK_SLOT_HELD##*/}
+        for f in "$ANTS_CHECK_SLOT_DIR"/queue/*; do
+            [ -f "$f" ] && [ $((10#${f##*/})) -lt $((10#$t)) ] && echo "$t started before ${f##*/}" >>"$1/fifo-violations"
+        done
+        echo "$t" >>"$1/fifo-started"' fifo "$work" >"$work/fifo$i.log" 2>&1) &
+    fifo+=($!)
+done
+pids+=("${fifo[@]}")
+wait_tenths=300 until_true queued 30 || fail "the 30 waiters are not all queued"
+bash -c '. "$1"; slot_lock; echo $$ >"$2/fifo.locked"; exec sleep 600' holder "$gate" "$work" >"$work/fifo-holder.log" 2>&1 &
+fifo_holder=$!
+pids+=($fifo_holder)
+until_true test -s "$work/fifo.locked" || fail "the holder of the lock for the deep queue did not take it"
+rm -f "$work"/tries.*
+tried() {
+    local p n
+    for p in "${fifo[@]}"; do
+        n=$(wc -l 2>/dev/null <"$work/tries.$p") || return 1
+        [ $((n)) -ge "$1" ] || return 1
+    done
+}
+wait_tenths=3000 until_true tried 600 || fail "the 30 waiters did not each retry the held lock 600 times within 300 s"
+kill -9 "$fifo_holder"
+wait "$fifo_holder" 2>/dev/null || true
+until_true eval '[ "$(cat "$ANTS_CHECK_SLOT_DIR/lock" 2>/dev/null | head -n 1)" != "$fifo_holder" ]' ||
+    fail "the lock of the killed holder was not broken"
+sleep 2
+breakers=$(grep -l "broke the lock of dead pid $fifo_holder\$" "$work"/fifo*.log | wc -l || true)
+[ $((breakers)) -eq 1 ] || fail "$((breakers)) waiters, not one, reported breaking the killed holder's lock"
+grep -l 'cannot take' "$work"/fifo*.log && fail "a waiter in the deep queue gave up on the lock"
+queued 30 || fail "a waiter left the deep queue"
+held 3 || fail "the slots changed while their holders ran"
+[ ! -s "$work/fifo-started" ] || fail "a waiter started while the three slots were held"
+finish fa; finish fb; finish fc
+wait_tenths=600 until_true eval '[ "$(wc -l <"$work/fifo-started")" -ge 30 ]' ||
+    fail "only $(wc -l <"$work/fifo-started") of the 30 waiters in the deep queue started"
+gave_up=0
+for p in "${fifo[@]}"; do wait "$p" || gave_up=$((gave_up + 1)); done
+[ $gave_up -eq 0 ] || fail "$gave_up of the 30 waiters in the deep queue failed"
+[ ! -s "$work/fifo-violations" ] || fail "the deep queue was not served in ticket order: $(head -n 5 "$work/fifo-violations")"
+[ "$(sort -u "$work/fifo-started" | wc -l)" -eq 30 ] || fail "the 30 waiters did not start on 30 distinct tickets"
+shell_errors "$work"/fifo*.log && fail "a waiter in the deep queue printed a shell error"
+until_true held 0 || fail "the deep queue left slots behind"
+queued 0 || fail "the deep queue left queue entries behind"
+until_true nolock || fail "the deep queue left the lock"
 fi
 
 # Mutual exclusion: processes taking and releasing the lock in a tight loop, beside waiters polling, never hold it
