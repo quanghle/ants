@@ -38,8 +38,8 @@ pub enum Recreated {
         remote_missing: Option<String>,
         was_detached: bool,
     },
-    /// The local branch holds commits `remote` does not, or `worktree_base` when there is no remote: it is checked
-    /// out as it is.
+    /// The local branch is checked out as it is. `remote` names the remote-tracking branch compared after a fetch,
+    /// or the remote itself when the fetch failed. With no remote, the notice names `worktree_base`.
     FromLocal { branch: String, remote: Option<String> },
 }
 
@@ -141,9 +141,10 @@ impl Worktrees {
     ) -> Result<Recreated> {
         let remote_ref = format!("refs/remotes/{remote}/{wanted}");
         let placed = self.place(thread, path, wanted, &remote_ref, &[&remote_ref]).await?;
+        let remote_ref = shorten(&remote_ref).to_owned();
         Ok(match placed {
-            Placed { local: true, branch } => Recreated::FromLocal { branch, remote: Some(remote.to_owned()) },
-            Placed { .. } => Recreated::FromRemote { branch: placed.branch, remote_ref: format!("{remote}/{wanted}") },
+            Placed { local: true, branch } => Recreated::FromLocal { branch, remote: Some(remote_ref) },
+            Placed { branch, .. } => Recreated::FromRemote { branch, remote_ref },
         })
     }
 

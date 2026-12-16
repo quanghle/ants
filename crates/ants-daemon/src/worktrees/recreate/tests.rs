@@ -144,6 +144,27 @@ async fn a_custom_branch_with_commits_the_remote_lacks_is_checked_out_as_it_is()
 }
 
 #[tokio::test]
+async fn a_custom_branch_ahead_of_the_fetched_branch_names_the_ref_compared() {
+    let Some(fx) = fixture("recreate-local-ahead", Base::Head).await else { return };
+    let a = fx.checkout("a").await;
+    run(&a.cwd, &["switch", "--quiet", "-c", "fix/custom"]);
+    run(&a.cwd, &["push", "--quiet", "origin", "fix/custom"]);
+    commit(&a.cwd, "work published on another branch");
+    run(&a.cwd, &["push", "--quiet", "origin", "HEAD:refs/heads/fix/backup"]);
+    let tip = run(&a.cwd, &["rev-parse", "HEAD"]);
+    fx.remove("a").await;
+
+    let again = fx.checkout("a").await;
+    assert_eq!(run(&again.cwd, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(
+        again.recreated.unwrap().line(),
+        "[ants] This thread's earlier worktree was removed and recreated on branch fix/custom, which holds commits \
+         origin/fix/custom lacks, as it was."
+    );
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
 async fn a_branch_the_remote_dropped_starts_again_from_the_worktree_base() {
     let Some(fx) = fixture("recreate-base", Base::Head).await else { return };
     let a = fx.checkout("a").await;

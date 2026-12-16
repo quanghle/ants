@@ -510,7 +510,13 @@ When a message arrives for `thread` whose worktree was removed (indicated by eit
        ```text
        [ants] This thread's earlier worktree (detached HEAD) was removed and recreated on branch <branch> from worktree_base (<start_ref>).
        ```
-     - From local branch (`Recreated::FromLocal { branch, remote: Some(remote) }`, keeping commits `<remote>` lacks):
+     - From local branch after a successful fetch (`Recreated::FromLocal { branch, remote: Some(remote_ref) }`,
+       keeping commits the compared `<remote>/<wanted>` lacks):
+       ```text
+       [ants] This thread's earlier worktree was removed and recreated on branch <branch>, which holds commits <remote>/<wanted> lacks, as it was.
+       ```
+     - From local branch after a failed fetch (`Recreated::FromLocal { branch, remote: Some(remote) }`, keeping
+       commits every remote-tracking branch of `<remote>` lacks):
        ```text
        [ants] This thread's earlier worktree was removed and recreated on branch <branch>, which holds commits <remote> lacks, as it was.
        ```
