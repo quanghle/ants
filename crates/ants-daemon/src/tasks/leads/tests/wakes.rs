@@ -1,0 +1,214 @@
+//! Tests of the digest's overdue wakes: a wake of a live attempt that never started its turn is named once per wake,
+//! for each stage it stopped at, past its bound and after its ant's daemon tried to recover it; a started wake, a
+//! healthy long turn, an armed wait and a superseded wake name nothing; missing, cut or unreconciled records and an ant
+//! its daemon does not serve name nothing and clear nothing told; a wake moving between stages keeps its one item, and
+//! a new wake gets its own.
+
+use ants_proto::{WaitFiring, WaitOutcome, WakeCapacityHold, WakeRecord, WakeTelemetry};
+
+use super::super::super::dispatch::start_wake_id;
+use super::*;
+
+/// A start wake of `sq-run`'s attempt (fence 3), reconciled once, queued `queued` minutes ago when given.
+fn record(wake_id: String, queued: Option<i64>) -> WakeRecord {
+    WakeRecord {
+        task: id("run"),
+        fence: 3,
+        wake_id,
+        queued_at: queued.map(ago),
+        delivered_at: None,
+        admitted_at: None,
+        started_at: None,
+        reconcile_attempts: 1,
+        capacity_hold: None,
+        reconciled_at: Some(ago(1)),
+    }
+}
+
+/// zelda leads squid; dev-a runs `sq-run` (attempt 3) since `minutes` ago.
+fn running(minutes: i64) -> Case {
+    Case::new("zelda", "squid", vec![task("run")], vec![due("run", ant("dev-a"), DueReason::Running, minutes)])
+}
+
+fn telemetry(case: &mut Case, wakes: Vec<WakeRecord>, truncated: bool) {
+    let entry = case.colony.iter_mut().find(|e| e.ant == p("dev-a")).unwrap();
+    entry.wake_telemetry = Some(WakeTelemetry { version: 1, truncated, wakes });
+}
+
+fn start() -> String {
+    start_wake_id(&id("run"), 3)
+}
+
+fn overdue(plan: &Plan) -> Vec<(String, String)> {
+    plan.digest
+        .items
+        .iter()
+        .filter(|i| i.concern == Concern::OverdueWake)
+        .map(|i| (i.episode.clone().unwrap(), i.line.clone()))
+        .collect()
+}
+
+fn unknown(plan: &Plan) -> bool {
+    plan.unconfirmed.contains(&(Concern::OverdueWake, id("run")))
+}
+
+#[test]
+fn each_stage_a_wake_stops_at_is_named_once_past_its_bound() {
+    let mut case = running(30);
+    type Stage = (&'static str, fn(&mut WakeRecord));
+    let stages: [Stage; 5] = [
+        ("wake_not_queued", |r| r.queued_at = None),
+        ("wake_queued_undelivered", |_| {}),
+        ("wake_waiting_capacity", |r| {
+            r.queued_at = Some(ago(20));
+            r.delivered_at = Some(ago(20));
+            r.capacity_hold = Some(WakeCapacityHold::PoolAtCapacity);
+        }),
+        ("wake_delivered_not_admitted", |r| r.delivered_at = Some(ago(6))),
+        ("wake_admitted_not_started", |r| {
+            r.delivered_at = Some(ago(6));
+            r.admitted_at = Some(ago(6));
+        }),
+    ];
+    let mut keys = BTreeSet::new();
+    for (code, stage) in stages {
+        let mut wake = record(start(), Some(7));
+        stage(&mut wake);
+        telemetry(&mut case, vec![wake], false);
+        if code == "wake_delivered_not_admitted" {
+            case.colony.iter_mut().filter(|e| e.ant == p("dev-a")).for_each(|e| e.handling = 0);
+        }
+        let plan = case.plan();
+        let named = overdue(&plan);
+        assert_eq!(named.len(), 1, "{code}: {named:?}");
+        assert_eq!(named[0].0, start());
+        assert!(named[0].1.contains(code), "{}", named[0].1);
+        assert!(named[0].1.contains("the start wake of dev-a's attempt 3"), "{}", named[0].1);
+        assert!(named[0].1.contains("`ants queue dev-a`"), "{}", named[0].1);
+        assert!(plan.stalls.is_empty(), "a running attempt is never stalled");
+        keys.insert(plan.digest.wake_id(&p("zelda")));
+    }
+    assert_eq!(keys.len(), 1, "a wake moving between stages is the same digest");
+}
+
+#[test]
+fn a_wake_within_its_bound_names_nothing_yet_and_clears_nothing() {
+    let mut case = running(30);
+    telemetry(&mut case, vec![record(start(), Some(4))], false);
+    let plan = case.plan();
+    assert!(overdue(&plan).is_empty());
+    assert!(unknown(&plan));
+    let mut busy = record(start(), Some(10));
+    busy.delivered_at = Some(ago(10));
+    telemetry(&mut case, vec![busy], false);
+    assert!(overdue(&case.plan()).is_empty(), "a busy ant's queue has its longer bound");
+}
+
+#[test]
+fn a_started_wake_and_a_healthy_long_turn_name_nothing() {
+    let mut case = running(20);
+    let mut wake = record(start(), Some(20));
+    wake.delivered_at = Some(ago(20));
+    wake.admitted_at = Some(ago(20));
+    wake.started_at = Some(ago(20));
+    telemetry(&mut case, vec![wake], false);
+    let plan = case.plan();
+    assert!(overdue(&plan).is_empty());
+    assert!(!unknown(&plan), "a started wake clears what was told");
+}
+
+#[test]
+fn missing_cut_or_unreconciled_evidence_is_unknown() {
+    let mut case = running(30);
+    let plan = case.plan();
+    assert!(overdue(&plan).is_empty() && unknown(&plan), "a daemon putting no wake records");
+    for truncated in [false, true] {
+        telemetry(&mut case, Vec::new(), truncated);
+        let plan = case.plan();
+        assert!(overdue(&plan).is_empty() && unknown(&plan), "no record, truncated: {truncated}");
+    }
+    let mut unreconciled = record(start(), Some(30));
+    unreconciled.reconcile_attempts = 0;
+    unreconciled.reconciled_at = None;
+    telemetry(&mut case, vec![unreconciled], false);
+    let plan = case.plan();
+    assert!(overdue(&plan).is_empty() && unknown(&plan), "its daemon has not tried to recover it yet");
+    telemetry(&mut case, vec![record(start(), Some(30))], false);
+    case.failed_holders.insert(p("dev-a"));
+    let plan = case.plan();
+    assert!(overdue(&plan).is_empty() && unknown(&plan), "an unreadable queue of its ant");
+    case.failed_holders.clear();
+    let plan = case.plan_with_colony(None);
+    assert!(overdue(&plan).is_empty() && unknown(&plan), "an unreadable colony");
+}
+
+#[test]
+fn an_ant_its_daemon_does_not_serve_is_held_not_overdue() {
+    let mut case = running(30);
+    telemetry(&mut case, vec![record(start(), Some(30))], false);
+    case.colony.iter_mut().filter(|e| e.ant == p("dev-a")).for_each(|e| {
+        e.paused = Some(ants_proto::Paused { since: ago(30), by: None });
+    });
+    let plan = case.plan();
+    assert_eq!(concerns(&plan), [(Concern::Held, "sq-run".to_owned())]);
+    assert!(unknown(&plan));
+    case.colony.retain(|e| e.ant != p("dev-a"));
+    let plan = case.plan();
+    assert_eq!(concerns(&plan), [(Concern::Held, "sq-run".to_owned())]);
+    assert!(unknown(&plan));
+}
+
+#[test]
+fn an_armed_wait_and_a_superseded_wake_name_nothing() {
+    let mut case =
+        Case::new("zelda", "squid", vec![task("run")], vec![due("run", ant("dev-a"), DueReason::Parked, 30)]);
+    telemetry(&mut case, vec![record(start(), Some(30))], false);
+    let plan = case.plan();
+    assert!(overdue(&plan).is_empty(), "the start wake's turn passed once the attempt set a wait");
+    assert!(!unknown(&plan), "an armed wait expects no wake");
+    let mut later = running(30);
+    telemetry(&mut later, vec![record(start_wake_id(&id("run"), 2), Some(30))], false);
+    assert!(overdue(&later.plan()).is_empty(), "an earlier attempt's wake");
+}
+
+#[test]
+fn a_fired_wait_wake_is_its_own_episode() {
+    let mut case =
+        Case::new("zelda", "squid", vec![task("run")], vec![due("run", ant("dev-a"), DueReason::Parked, 60)]);
+    let stored = &mut case.boards[0].tasks[0].task;
+    let wait = stored.wait.as_mut().unwrap();
+    wait.fired = Some(WaitFiring { outcome: WaitOutcome::Fired, at: ago(30), supplier: None, output: None });
+    stored.state = TaskState::Active;
+    let wait_wake = wait.wake_id(&id("run"));
+    let entry = &mut case.entries[0];
+    entry.reason = DueReason::WaitFired;
+    entry.since = ago(30);
+    telemetry(&mut case, vec![record(start(), Some(60))], false);
+    let plan = case.plan();
+    assert!(overdue(&plan).is_empty());
+    assert!(unknown(&plan), "the fired wait's own wake has no record yet");
+    telemetry(&mut case, vec![record(wait_wake.clone(), None)], false);
+    let named = overdue(&case.plan());
+    assert_eq!(named.len(), 1);
+    assert_eq!(named[0].0, wait_wake);
+    assert!(named[0].1.contains("fired wait's wake") && named[0].1.contains("wake_not_queued"), "{}", named[0].1);
+    let mut fresh = running(30);
+    telemetry(&mut fresh, vec![record(start(), Some(30))], false);
+    assert_ne!(
+        case.plan().digest.wake_id(&p("zelda")),
+        fresh.plan().digest.wake_id(&p("zelda")),
+        "a new wake of the task is told again"
+    );
+}
+
+#[test]
+fn only_the_boards_lead_hears_of_an_overdue_wake() {
+    let mut case = Case::new("dev-c", "web", vec![task("run")], vec![due("run", ant("dev-d"), DueReason::Running, 30)]);
+    let entry = case.colony.iter_mut().find(|e| e.ant == p("dev-d")).unwrap();
+    entry.wake_telemetry = Some(WakeTelemetry { version: 1, truncated: false, wakes: vec![record(start(), Some(30))] });
+    assert_eq!(concerns(&case.plan()), [(Concern::OverdueWake, "sq-run".to_owned())]);
+    let text = case.plan().digest.text();
+    assert!(text.contains("Woken, but the turn never started:"), "{text}");
+    case.me = "zelda";
+    assert!(case.plan().digest.items.is_empty());
+}

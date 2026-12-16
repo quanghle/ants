@@ -2,9 +2,11 @@
 //! state and notices name it by. A wait or a link naming such a pull request in the form of a GitHub or Forgejo page
 //! (`BASE/ACCOUNT/REPO/pulls/N`, `/pull/N`) is stored in it, one the forge cannot hold is refused with why. The
 //! syntax alone decides: the forge is not asked, so a repository that is well-formed but not on the forge is stored as
-//! named, and its wait ends as `cannot_fire` once the forge's announcement covers it ([`super::waits`]).
+//! named, and its wait ends as `cannot_fire` once the forge's announcement covers it ([`super::waits`]). A wait naming a
+//! pull request or a check run in the forge's own form on another origin is refused, as it could never fire: armed, it
+//! would end as `cannot_fire` at once, and an ant arming it again on each wake would be woken in a loop.
 
-use ants_proto::forge::{ForgePullUrl, canonical_pull as pull, origin_ok};
+use ants_proto::forge::{ForgePullUrl, ForgeRunUrl, canonical_pull as pull, origin_ok};
 use ants_proto::{Link, Task, TaskChange, WaitKind};
 
 use crate::tasks::waits::checker::pull_request::{PullRef, is_result};
@@ -25,11 +27,21 @@ pub(in crate::tasks::keeper) fn change(change: &TaskChange, forge: Option<&str>)
     Ok(match change {
         TaskChange::WaitSet { wait } if wait.kind == WaitKind::PullRequest => {
             let Some(on) = wait.on.as_deref() else { return Ok(None) };
+            if ForgePullUrl::parse(on).is_some_and(|url| !url.origin.eq_ignore_ascii_case(forge)) {
+                return Err(elsewhere(on.trim(), "pull request", forge, "ACCOUNT/REPO#N"));
+            }
             pull(on, forge)?.map(|url| {
                 let mut wait = wait.clone();
                 wait.on = Some(url);
                 TaskChange::WaitSet { wait }
             })
+        }
+        TaskChange::WaitSet { wait } if wait.kind == WaitKind::CiRun => {
+            let on = wait.on.as_deref().unwrap_or_default();
+            if ForgeRunUrl::parse(on).is_some_and(|run| !run.origin.eq_ignore_ascii_case(forge)) {
+                return Err(elsewhere(on.trim(), "check run", forge, "ACCOUNT/REPO/runs/ID"));
+            }
+            None
         }
         TaskChange::Linked { link: Link::PullRequest { url, merged, .. } } => pull(url, forge)?.map(|url| {
             let number = url.rsplit('#').next().and_then(|n| n.parse().ok());
@@ -37,6 +49,15 @@ pub(in crate::tasks::keeper) fn change(change: &TaskChange, forge: Option<&str>)
         }),
         _ => None,
     })
+}
+
+/// Why a wait on `url`, a `what` in the form of the colony's forge (`form` after its origin) on another origin than
+/// `forge`'s, is refused.
+fn elsewhere(url: &str, what: &str, forge: &str, form: &str) -> String {
+    format!(
+        "{url} is not on this colony's forge ({forge}), so a wait on it could never fire: name the {what} on the \
+         forge as {forge}/{form}, or one of GitHub or Forgejo by the URL of its page"
+    )
 }
 
 /// MCP cannot see the announcement. Confirm a result page belongs to the forge before
@@ -141,6 +162,33 @@ mod tests {
             let why = change(&wait(Some(wrong)), Some(FORGE)).unwrap_err();
             assert!(why.contains("https://hub.example/ACCOUNT/REPO#N"), "{wrong}: {why}");
         }
+    }
+
+    #[test]
+    fn a_wait_in_the_forges_form_on_another_origin_is_refused_as_it_could_never_fire() {
+        let run = |on: &str| {
+            let mut run = wait(Some(on));
+            if let TaskChange::WaitSet { wait } = &mut run {
+                wait.kind = WaitKind::CiRun;
+            }
+            run
+        };
+        for (other, form) in [
+            (wait(Some("https://forge.elsewhere.example/quang/ants#1")), "https://hub.example/ACCOUNT/REPO#N"),
+            (wait(Some("http://hub.example/quang/ants#1")), "https://hub.example/ACCOUNT/REPO#N"),
+            (wait(Some("https://hub.example:8443/quang/ants#1")), "https://hub.example/ACCOUNT/REPO#N"),
+            (run("https://elsewhere.example/quang/ants/runs/R1-1"), "https://hub.example/ACCOUNT/REPO/runs/ID"),
+        ] {
+            let why = change(&other, Some(FORGE)).unwrap_err();
+            assert!(why.contains("is not on this colony's forge (https://hub.example)"), "{other:?}: {why}");
+            assert!(why.contains(form), "{other:?}: {why}");
+        }
+        let stored = change(&wait(Some("HTTPS://Hub.Example/quang/ants#1")), Some(FORGE)).unwrap().unwrap();
+        assert_eq!(on(&stored), Some("https://hub.example/quang/ants#1"), "the forge's origin in any case");
+        assert_eq!(change(&run("https://hub.example/quang/ants/runs/R1-1"), Some(FORGE)), Ok(None));
+        let github = "https://github.com/quang/ants/actions/runs/1";
+        assert_eq!(change(&run(github), Some(FORGE)), Ok(None));
+        assert_eq!(change(&wait(Some("https://forge.elsewhere.example/quang/ants#1")), None), Ok(None));
     }
 
     #[test]

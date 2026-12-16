@@ -121,7 +121,8 @@ The review keeper uses the qualified `author_member` and `last_pusher` on the cu
 head, publish the member who supplied that head as `last_pusher`. Publish both fields with the new head on each push.
 Resolve account aliases from the active source before comparing members. A known member of another account excludes
 no local user. If provenance for the colony forge is missing, the keeper refuses new review waits with a reason
-that identifies the missing evidence. The author, last pusher and task worker are all excluded from review.
+that identifies the missing evidence: with no `last_pusher`, it asks for a new push of the head by a member. The
+author, last pusher and task worker are all excluded from review.
 A named alternate can take the primary's place only when the primary matches `author_member`. A primary excluded
 solely as the last pusher or task worker requires a policy correction before the review wait can proceed.
 The keeper rechecks armed review waits during its 60-second repair cycle. Ordinary pull and check waits continue

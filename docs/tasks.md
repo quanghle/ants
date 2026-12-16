@@ -303,8 +303,8 @@ The daemon logs overdue reconciliation and exposes it in the colony snapshot so 
 | Kind | `on` | Default deadline | Fires |
 |---|---|---|---|
 | `task` | a task's id | 3 d | as the task closes, done or failed; `cannot_fire` for a task the log lacks or the waiting task itself |
-| `pull_request` | a GitHub (`…/pull/N`), Forgejo (`…/pulls/N`) or the colony forge's (`https://HOST/ACCOUNT/REPO#N`, [below](#waits-on-the-forges-own-pull-requests-and-runs)) URL; none for the task's own | 3 d | as what blocks it changes, and as it merges or closes; at its first check when the pull request is ready to merge or blocked by something the ant acts on that no wake of the attempt told yet; through the saved trail `pr-blocked` ([ants-pr-watch](../contrib/skills/ants-pr-watch/SKILL.md)) every 5 min (30 min once unchanged ten times) |
-| `ci_run` | a CI run's URL: GitHub Actions (`https://github.com/OWNER/REPO/actions/runs/ID`) or Forgejo Actions (`https://HOST/OWNER/REPO/actions/runs/N`) with the shipped trail; the colony forge's (`https://HOST/ACCOUNT/REPO/runs/ID`, [below](#waits-on-the-forges-own-pull-requests-and-runs)) | 2 h | as the run ends, with its conclusion, through the saved trail `ci-run` ([below](#ci-runs-through-the-trail-ci-run)) every 5 min (30 min once found running ten times); `cannot_fire` for a reference the trail cannot read, or with no `ci-run` saved |
+| `pull_request` | a GitHub (`…/pull/N`), Forgejo (`…/pulls/N`) or the colony forge's (`BASE/ACCOUNT/REPO#N`, `BASE` its base URL, `http://` for a forge served so, [below](#waits-on-the-forges-own-pull-requests-and-runs)) URL; none for the task's own | 3 d | as what blocks it changes, and as it merges or closes; at its first check when the pull request is ready to merge or blocked by something the ant acts on that no wake of the attempt told yet; through the saved trail `pr-blocked` ([ants-pr-watch](../contrib/skills/ants-pr-watch/SKILL.md)) every 5 min (30 min once unchanged ten times) |
+| `ci_run` | a CI run's URL: GitHub Actions (`https://github.com/OWNER/REPO/actions/runs/ID`) or Forgejo Actions (`https://HOST/OWNER/REPO/actions/runs/N`) with the shipped trail; the colony forge's (`BASE/ACCOUNT/REPO/runs/ID`, `BASE` its base URL, [below](#waits-on-the-forges-own-pull-requests-and-runs)) | 2 h | as the run ends, with its conclusion, through the saved trail `ci-run` ([below](#ci-runs-through-the-trail-ci-run)) every 5 min (30 min once found running ten times); `cannot_fire` for a reference the trail cannot read, or with no `ci-run` saved |
 | `command` | a command's name, part of its command line, to wait on those of the turn's background commands it names (all with no `on`, and on Windows, which tells no command lines, when none matches); set by the daemon at a turn's end, each command with its pid | `prompt_timeout`, else 24 h, at most a day | as the commands exit, with their exit status where the harness reports it (`claude`, `codex`); `cannot_fire` at once when none it names is seen running as the turn ends, the wake saying so rather than that they ended, and when their harness stops first |
 | `person` | an ant's or human's name | 1 d | `answered` only as that person replies by one of [its keys](#what-ends-a-person-wait); to wait for a child to close, use `task` instead; to wait for an approval of an anthub pull request, wait on its `review`, never on a person |
 | `input` | the person expected to provide a file path or other missing input | 1 d (`person`'s) | `supplied` by the named person or a lead of the board, through the keeper; ordinary messages and notes do not satisfy it |
@@ -382,7 +382,8 @@ filter still describe ownership.
 
 ### Waits on the forge's own pull requests and runs
 
-A pull request of the colony's own forge (`https://HOST/ACCOUNT/REPO#N`) and its check runs (`https://HOST/ACCOUNT/REPO/runs/ID`) need no
+A pull request of the colony's own forge (`BASE/ACCOUNT/REPO#N`) and its check runs (`BASE/ACCOUNT/REPO/runs/ID`), `BASE` the forge's
+base URL as its announcement gives it (scheme, host and port: `http://127.0.0.1:14840` for a forge served so), need no
 trail and no polling: the forge puts what it holds into the bucket `ants_forge_state`, and the keeper (`ants signer`)
 judges every armed `pull_request` and `ci_run` wait on them from the latest value of its key, in a pass at each change, at
 each append to the task log, at its start and every minute. The ant's own daemon does not check such a wait.
@@ -438,8 +439,11 @@ each append to the task log, at its start and every minute. The ant's own daemon
   `https://HOST/REPO#N`; `ACCOUNT` or `REPO` not of lowercase letters, digits, `-` and `_`; a number of 0; another kind
   of page) is refused with the form to name. Only the syntax is checked: the forge is not asked at arming, so a
   repository the forge lacks is stored as named and its wait ends as `cannot_fire` once the forge's announcement covers
-  the wait. Until the keeper has read an announcement, and on a colony with no forge, every URL stays as named, a
-  `/pulls/N` one a Forgejo page. After the announcement, a result wait on the same forge matches an earlier
+  the wait. A `pull_request` wait naming a pull request in the form `https://HOST/ACCOUNT/REPO#N`, or a `ci_run` wait
+  naming a run as `https://HOST/ACCOUNT/REPO/runs/ID`, on another origin than the forge's (another host, port or
+  scheme) is refused with the forge's form, as it could never fire; one armed before the announcement ends as
+  `cannot_fire` once, and arming it again is refused. Until the keeper has read an announcement, and on a colony with
+  no forge, every URL stays as named, a `/pulls/N` one a Forgejo page. After the announcement, a result wait on the same forge matches an earlier
   `/pulls/N` link and records a merge on the original link. Linking a non-GitHub `/pull/N` page as a result or for review requires an
   announcement naming that origin. URLs of another host, and GitHub's, are never rewritten.
 
@@ -526,8 +530,10 @@ the current head and selects a replacement for any reviewer who became ineligibl
 head keeps its verdict if the assignee is still the same. A review wait with no eligible assignment is refused
 before parking. Ask the board lead to correct the review policy, then request review again. A named alternate can
 resolve an author conflict. A last-pusher conflict alone requires an eligible primary.
-On the colony forge, link the PR once its state includes both the author and last pusher. Use the current head for
-`on`, or omit `on` to review the published head. An armed wait on a superseded head wakes with a request to review again.
+On the colony forge, link the PR once its state includes both the author and last pusher. The forge publishes a
+last pusher only from a verified push of the current head: when the state has none, the wait is refused, and a new
+push of the head by a member (an empty commit will do) lets review be requested again on the new head. Use the
+current head for `on`, or omit `on` to review the published head. An armed wait on a superseded head wakes with a request to review again.
 Each review names the head and the pull request under
 review, the task's latest linked as its result: give it to the wait as `pull_request` (`{"kind": "review", "on":
 HEAD, "pull_request": URL}`), or link it with a `pull_request` wait's `result`. A pull request linked while a review is
@@ -570,7 +576,15 @@ The lead's notice is one digest, an own wake from `ants` on thread `digest-<lead
 still waits in the lead's queue, sent only when it holds something new: the stalled tasks that reached the lead, the
 tasks whose assignee is held (served by no daemon, paused, signed out, held by a provider limit or failing to start
 its harness, with no fallback answering), and the pool tasks no member pulled within 5 min while ants under the pool's team are
-idle. A failed colony read supplies no evidence of an offline or idle ant. A failed queue read supplies no evidence
+idle. To the board's lead it also names each wake of a live attempt that never started its turn: the start, fired
+wait, supplied input, failing checks or reminder wake that the ant's daemon records on its colony entry as queued,
+delivered or admitted but not started, after one try of that daemon to recover it, past 5 min (15 min delivered to an
+ant busy with other work). Each line names the attempt, the stage it stopped at (`wake_not_queued`,
+`wake_queued_undelivered`, `wake_waiting_capacity`, `wake_delivered_not_admitted`, `wake_admitted_not_started`), how
+long and `ants queue <ant>` to look closer. A wake is told once, whatever stage it moves to, and a new wake of the task
+once more; a started turn, however long, an armed wait and a wake whose turn passed are never named, nor is a wake of
+an ant held as above, whose held line comes first. A daemon putting no wake records, a cut list, a wake not yet
+recorded or not yet recovered supplies no evidence either way. A failed colony read supplies no evidence of an offline or idle ant. A failed queue read supplies no evidence
 that the holder has spare capacity. A contradictory queue entry pauses queue-based judgments for that task. An
 incomplete task snapshot pauses judgments for that board, and an unavailable server clock pauses timed judgments.
 An unread digest stays queued if an incomplete read prevents a safe replacement. A board whose team has no lead, its

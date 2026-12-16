@@ -414,7 +414,12 @@ pub fn wake_is_current(history: &TaskHistory, fence: u64, what: AttemptWake) -> 
 }
 
 /// Check the current wake from the latest task record and, for reminders, its note's time when known.
-fn wake_is_current_at(task: &Task, fence: u64, what: AttemptWake, reminded_at: Option<DateTime<Utc>>) -> bool {
+pub(crate) fn wake_is_current_at(
+    task: &Task,
+    fence: u64,
+    what: AttemptWake,
+    reminded_at: Option<DateTime<Utc>>,
+) -> bool {
     if task.live_attempt().is_none_or(|a| a.fence != fence) {
         return false;
     }

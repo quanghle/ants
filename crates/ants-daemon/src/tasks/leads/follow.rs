@@ -7,14 +7,14 @@ use std::time::Duration;
 
 use ants_proto::{
     Board, BoardPrefix, COLONY_BUCKET, ColonyEntry, Envelope, JsDomain, Requester, TASK_QUEUE_BUCKET, TASKS_BUCKET,
-    TaskChange, TaskDue, TaskId, TaskOp, TaskOutcome, TaskRequest, TeamDirectory, UserId, Uuid, subject,
+    TaskChange, TaskDue, TaskOp, TaskOutcome, TaskRequest, TeamDirectory, UserId, Uuid, subject,
 };
 use anyhow::Context as _;
 use async_nats::jetstream::{self, kv};
 use futures::StreamExt as _;
 use tokio::time::Instant;
 
-use super::{Clocks, Concern, Look, Plan, Watched, chain, digest_thread, plan};
+use super::{Clocks, Key, Look, Plan, Watched, chain, digest_thread, plan};
 use crate::provider::wake::OwnWakes;
 use crate::records::direct_kv::DirectKv;
 use crate::tasks::Stores;
@@ -47,9 +47,9 @@ pub struct Leads<'a> {
 #[derive(Default)]
 struct Memory {
     /// What the last digest sent held, less what has since gone.
-    told: BTreeSet<(Concern, TaskId)>,
+    told: BTreeSet<Key>,
     /// The wake id of the last digest sent, which the next replaces while unread.
-    digest: Option<(String, BTreeSet<(Concern, TaskId)>)>,
+    digest: Option<(String, BTreeSet<Key>)>,
     /// The notices to humans sent.
     sent: BTreeSet<Uuid>,
 }
@@ -326,8 +326,9 @@ impl Leads<'_> {
                 }
             }
         }
-        let unconfirmed =
-            |key: &(Concern, TaskId)| plan.unreadable_boards.contains(&key.1.board()) || plan.unconfirmed.contains(key);
+        let unconfirmed = |(concern, task, _): &Key| {
+            plan.unreadable_boards.contains(&task.board()) || plan.unconfirmed.contains(&(*concern, task.clone()))
+        };
         let listed = plan.digest.keys();
         memory.told.retain(|key| listed.contains(key) || unconfirmed(key));
         let has_new = !listed.is_subset(&memory.told);
@@ -379,6 +380,9 @@ mod tests {
     use ants_test_support::NatsServer;
     use ants_test_support::user as p;
 
+    use ants_proto::TaskId;
+
+    use super::super::Concern;
     use super::*;
     use crate::sync::MutexExt as _;
 
@@ -453,6 +457,7 @@ mod tests {
                     concern: Concern::Held,
                     task: id(name),
                     priority: 2,
+                    episode: None,
                     line: format!("held task {name}"),
                 })
                 .collect(),
@@ -495,7 +500,7 @@ mod tests {
         let lead = fixture.lead();
         let a: TaskId = "sq-a".parse().unwrap();
         let digest = |concern, task: TaskId| super::super::Digest {
-            items: vec![super::super::Item { concern, line: task.to_string(), task, priority: 2 }],
+            items: vec![super::super::Item { concern, line: task.to_string(), task, priority: 2, episode: None }],
         };
         let mut memory = Memory::default();
         lead.act(Plan { digest: digest(Concern::Held, a.clone()), ..Plan::default() }, &mut memory).await;
@@ -581,6 +586,115 @@ mod tests {
             () = Box::pin(lead.run()) => panic!("lead loop stopped"),
             result = tokio::time::timeout(Duration::from_secs(20), count) => result.unwrap(),
         }
+    }
+
+    /// Wait until `fixture` sent `count` wakes while `lead` runs; how long it took.
+    async fn until_sent(fixture: &Fixture, lead: &Leads<'_>, count: usize) -> Duration {
+        let started = Instant::now();
+        let sent = async {
+            while fixture.sent.locked().len() < count {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            () = Box::pin(lead.run()) => panic!("lead loop stopped"),
+            result = tokio::time::timeout(Duration::from_secs(20), sent) => result.unwrap(),
+        }
+        started.elapsed()
+    }
+
+    #[tokio::test]
+    async fn an_overdue_wake_reaches_the_lead_once_across_a_restart() {
+        let Some(fixture) = Fixture::start().await else { return };
+        let mut directory = TeamDirectory::default();
+        let mut team = ants_proto::Team::new(p("squid"), fixture.me.clone(), p("alice"));
+        team.members.push(p("dev-a"));
+        directory.create(team, None).unwrap();
+        assert!(crate::teams::write(&fixture.stores.teams, &directory, 0).await.unwrap());
+        let board: Board = serde_json::from_value(serde_json::json!({
+            "prefix": "sq", "title": "Squid", "team": "squid", "owner": "alice",
+            "created_by": "alice", "created_at": chrono::Utc::now(),
+        }))
+        .unwrap();
+        fixture.stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
+        let id: TaskId = "sq-run".parse().unwrap();
+        let since = chrono::Utc::now() - chrono::TimeDelta::minutes(30);
+        let mut task =
+            ants_proto::TaskDraft::new("Build run".to_owned(), 2).task(id.clone(), &p("alice"), since).unwrap();
+        task.assignee = Some(ants_proto::Assignee::Ant { ant: p("dev-a") });
+        task.state = ants_proto::TaskState::Active;
+        task.attempt = Some(ants_proto::Attempt {
+            fence: 3,
+            ant: p("dev-a"),
+            thread: ants_proto::ThreadId::generate(),
+            machine: "mac".parse().unwrap(),
+            started_at: since,
+            branch: None,
+            ended: None,
+            trails: ants_proto::AttemptTrails::Required,
+            trail_runs: Vec::new(),
+            no_trail: None,
+        });
+        let event = ants_proto::TaskEvent {
+            task: id.clone(),
+            by: p("alice"),
+            at: since,
+            fence: None,
+            request: Some(Uuid::now_v7()),
+            change: TaskChange::Noted { note: "started".to_owned() },
+        };
+        let record = ants_proto::TaskRecord { event, task: task.clone() };
+        fixture
+            .js
+            .publish(subject::kv(TASKS_BUCKET, id.key()), serde_json::to_vec(&record).unwrap().into())
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        let of_board = super::super::super::queue::OfBoard { team: Some(p("squid")), paused: false };
+        let row = super::super::super::queue::candidate(&task, &of_board, chrono::Utc::now()).unwrap();
+        fixture.stores.queue.put(&row.key(), serde_json::to_vec(&row).unwrap()).await.unwrap();
+        fixture.heartbeat().await;
+        let mut worker = ants_test_support::colony_entry("dev-a", "mac");
+        worker.wake_telemetry = Some(ants_proto::WakeTelemetry {
+            version: 1,
+            truncated: false,
+            wakes: vec![ants_proto::WakeRecord {
+                task: id.clone(),
+                fence: 3,
+                wake_id: crate::tasks::dispatch::start_wake_id(&id, 3),
+                queued_at: Some(since),
+                delivered_at: None,
+                admitted_at: None,
+                started_at: None,
+                reconcile_attempts: 1,
+                capacity_hold: None,
+                reconciled_at: Some(chrono::Utc::now()),
+            }],
+        });
+        let key = subject::kv(COLONY_BUCKET, worker.key());
+        fixture.js.publish(key, serde_json::to_vec(&worker).unwrap().into()).await.unwrap().await.unwrap();
+
+        let latency = until_sent(&fixture, &fixture.lead(), 1).await;
+        eprintln!("an overdue wake reached its lead {latency:?} after the lead's daemon started");
+        assert!(latency < Duration::from_secs(10), "{latency:?}");
+        let sent = fixture.sent.locked().clone();
+        assert!(sent[0].text.contains("wake_queued_undelivered"), "{}", sent[0].text);
+        assert!(sent[0].text.contains("sq-run"), "{}", sent[0].text);
+
+        // A restarted lead's daemon remembers nothing it told, and its digest of the same wake is the one sent.
+        let restarted = fixture.lead();
+        let repeat = async {
+            for _ in 0..3 {
+                fixture.heartbeat().await;
+                tokio::time::sleep(DEBOUNCE + Duration::from_millis(500)).await;
+            }
+        };
+        tokio::select! {
+            () = Box::pin(restarted.run()) => panic!("lead loop stopped"),
+            () = repeat => {}
+        }
+        assert_eq!(fixture.sent.locked().len(), 1, "the same wake is told once across a restart");
     }
 
     #[tokio::test]

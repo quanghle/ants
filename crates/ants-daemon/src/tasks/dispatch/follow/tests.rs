@@ -2,8 +2,9 @@
 //! wakes the ant from ants on the attempt's thread, with no message sent by anyone; of two daemons pulling one pool task
 //! one attempt starts and one ant is woken, and an ant joining a team pulls from its pool within a retry, nothing else
 //! changing on the queue; an ant with nothing due, or paused, is sent nothing; a fired wait wakes the
-//! ant again on its attempt's thread, once, and one the person waited on answered wakes it not at all; input the
-//! board's owner supplies for another wakes it naming both; and a start
+//! ant again on its attempt's thread, once, one that cannot fire too, a turn declaring nothing after it waking nothing
+//! more, and one the person waited on answered wakes it not at all; input the board's owner supplies for another wakes
+//! it naming both; and a start
 //! refused on a paused board leaves the board's tasks unstarted until it reads unpaused, within a retry, its queue entry
 //! unchanged; an attempt started while the colony's settings or the ant's own key say trails optional is exempt,
 //! closed done with neither a trail run nor a reason; and a new thread starts in the channel its board names, the ant
@@ -304,6 +305,66 @@ async fn a_fired_wait_wakes_the_ant_again_on_its_thread_once() {
             .await;
             quiet().await;
             assert_eq!(dev_b.sent().len(), 2, "no wake for an answer: {:?}", dev_b.sent());
+        })
+        .await;
+}
+
+/// The 0.14.0 rehearsal's loop (ants-pt2): a wait that cannot fire wakes the ant once, and a turn declaring nothing
+/// after it wakes nothing more, however often the queue is read again; only the wait armed again, a new firing, wakes
+/// again, which is why the keeper refuses arming again a wait on another origin than the forge's.
+#[tokio::test]
+async fn a_wait_that_cannot_fire_wakes_once_and_a_turn_declaring_nothing_wakes_nothing_more() {
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let keeper = Asker::local(client, &js, None).await.unwrap();
+    let stores = Stores::open(&js, None).await.unwrap();
+    let dev_b = Daemon::of(&server, "dev-b", &[]).await;
+
+    dev_b
+        .running(&running(), async {
+            let task = make(&keeper, assigned_to("dev-b", "Await a pull request")).await;
+            dev_b.until_sent(1).await;
+            let fence = stores.task(&task).await.unwrap().unwrap().task.live_attempt().unwrap().fence;
+            let change = |change: TaskChange| {
+                let mut ask =
+                    TaskRequest::new(&Requester::Ant(p("dev-b")), TaskOp::Change { task: task.clone(), change });
+                ask.fence = Some(fence);
+                ask
+            };
+            let deadline = chrono::Utc::now() + chrono::TimeDelta::hours(1);
+            let on = Some("https://forge.elsewhere.example/acme/app#1".to_owned());
+            let cannot = || TaskChange::WaitFired {
+                outcome: WaitOutcome::CannotFire,
+                output: Some("elsewhere".into()),
+                answered_by: None,
+            };
+            make(
+                &keeper,
+                change(TaskChange::WaitSet {
+                    wait: WaitSpec { kind: WaitKind::PullRequest, on: on.clone(), deadline },
+                }),
+            )
+            .await;
+            make(&keeper, change(cannot())).await;
+            let sent = dev_b.until_sent(2).await;
+            assert!(sent[1].text.contains("it can no longer happen"), "{}", sent[1].text);
+            // The turn declares nothing: the task stays with its wait fired, and the queue read again wakes nothing.
+            for _ in 0..3 {
+                quiet().await;
+            }
+            assert_eq!(dev_b.sent().len(), 2, "woken once for the firing: {:?}", dev_b.sent());
+            // Armed again and fired again is another firing: one more wake, and only one.
+            make(&keeper, change(TaskChange::WaitSet { wait: WaitSpec { kind: WaitKind::PullRequest, on, deadline } }))
+                .await;
+            make(&keeper, change(cannot())).await;
+            let sent = dev_b.until_sent(3).await;
+            assert!(
+                sent[1].wake.is_some() && sent[1].wake != sent[2].wake,
+                "a wake per firing: {:?}",
+                (&sent[1].wake, &sent[2].wake)
+            );
+            quiet().await;
+            assert_eq!(dev_b.sent().len(), 3, "woken once for the second firing: {:?}", dev_b.sent());
         })
         .await;
 }

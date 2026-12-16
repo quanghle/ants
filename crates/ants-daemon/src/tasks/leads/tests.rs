@@ -2,7 +2,7 @@
 //! never again while stalled or closed; the climb from the board's lead to the lead above each `escalate_after` and
 //! then to the owner, never with no `escalate_after`; the digest's held and unrouted items, for the board's lead
 //! alone; the owner's notice of a board running empty; the notice of a task assigned to a human; ids that stay the
-//! same for the same thing; and thread ids that fit.
+//! same for the same thing; and thread ids that fit. Overdue wakes are in [`wakes`].
 
 use std::time::Duration;
 
@@ -16,6 +16,8 @@ use ants_test_support::user as p;
 use chrono::{DateTime, TimeDelta, Utc};
 
 use super::*;
+
+mod wakes;
 
 fn ago(minutes: i64) -> DateTime<Utc> {
     Utc::now() - TimeDelta::minutes(minutes)

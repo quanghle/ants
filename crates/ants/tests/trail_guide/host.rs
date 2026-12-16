@@ -54,7 +54,7 @@ pub fn common_trails() -> Vec<(String, Value)> {
         let section = section.unwrap_or_else(|| panic!("SKILL.md has no section {name}"));
         assert!(section.contains(&format!("(trails/{name}.py)")), "the section {name} links no trails/{name}.py");
         assert!(
-            section.contains(&format!("> {}\n", meta.description)),
+            section.lines().any(|line| line.strip_prefix("> ") == Some(meta.description.as_str())),
             "the section {name} quotes another description"
         );
         let args = blocks(section).into_iter().find(|(lang, _)| *lang == "json");

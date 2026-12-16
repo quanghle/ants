@@ -196,8 +196,13 @@ impl State {
         if !ants_proto::is_commit_sha(&pull.head) || head.is_some_and(|h| !pull.head.eq_ignore_ascii_case(h)) {
             return Err("request review again with the exact current pull request head");
         }
-        let (Some(author), Some(pusher)) = (&pull.author_member, &pull.last_pusher) else {
-            return Err("ask the forge to publish the pull request author and last pusher for this head");
+        let Some(author) = &pull.author_member else {
+            return Err("ask the forge to publish the pull request author, then request review again");
+        };
+        // The forge publishes a last pusher only from a verified push of the head, never from the opener.
+        let Some(pusher) = &pull.last_pusher else {
+            return Err("the forge holds no verified push of this head, so its last pusher is unknown: push the head \
+                again as a member (an empty commit will do), then request review again with the new head");
         };
         Ok((super::local(author, self, source).cloned(), super::local(pusher, self, source).cloned()))
     }

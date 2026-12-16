@@ -204,7 +204,8 @@ struct TaskWait {
     /// What it waits on: a task's id, a pull request's URL (GitHub, Forgejo or the colony's forge, stored as
     /// `https://HOST/ACCOUNT/REPO#N`, a `/pulls/N` or `/pull/N` page of it rewritten so), a CI run's
     /// URL (GitHub or Forgejo Actions, the colony's forge `https://HOST/ACCOUNT/REPO/runs/ID`, or what the colony's trail ci-run
-    /// reads), a background command's name or part of its command line (none: every command the turn leaves running), a
+    /// reads; a URL of the colony's forge starts with its base URL, scheme, host and port alike, `http://` for a forge
+    /// served so, and one of another origin is refused), a background command's name or part of its command line (none: every command the turn leaves running), a
     /// person's name, the commit under review; none for a time, or for the task's own pull request:
     /// the latest linked as its result, as the daemon links the draft pull request it opens at the turn's end with
     /// `publish = "draft-pr"`. On review, a new commit asks the reviews closed again, the same commit keeps their
