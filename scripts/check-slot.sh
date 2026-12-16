@@ -140,8 +140,9 @@ slot_lock() {
         slot_owner || true
         # The lock directory of a gate older than this one is held by that gate: ln would link the file inside it. The
         # owner file is touched first, so that the lock's mtime is that of its take, not of a wait begun minutes
-        # before, as an older gate removes a lock found a minute old.
-        if [ ! -d "$lock" ] && touch "$owner" 2>/dev/null && ln "$owner" "$lock" 2>/dev/null; then
+        # before, as an older gate removes a lock found a minute old. touch -c creates no owner file where a sweep
+        # removed it since slot_owner: an empty one linked as the lock would name no one, and never be released.
+        if [ ! -d "$lock" ] && touch -c "$owner" 2>/dev/null && ln "$owner" "$lock" 2>/dev/null; then
             # The lock is this shell's only if it is the owner file itself: a directory linked into may have been
             # broken and replaced by another waiter's lock file since, and the link removed from it then fails with
             # "Not a directory", which must not end the check under errexit.

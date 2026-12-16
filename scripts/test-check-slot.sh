@@ -538,6 +538,21 @@ for stale in 'Thu Jan  1 00:00:00 2020' ''; do
     until_true nolock || fail "the lock is left after a stale owner file ($n)"
 done
 
+# A taker whose owner file is removed after slot_owner wrote it (as a sweep removes a fresh owner file just renamed over
+# a dead same-PID one) links no empty lock: it writes the file again and takes a lock naming it, which it releases.
+rm -f "$work/gone.locked"
+bash -c '. "$1"; eval "real_$(declare -f slot_owner)"
+    gone=0
+    slot_owner() { real_slot_owner; [ $gone -ge 3 ] || { rm -f "$slot_dir/lock-owner.$$"; gone=$((gone + 1)); }; }
+    slot_lock; slot_read "$slot_dir/lock" && [ "$slot_rpid" = $$ ] && echo $$ >"$2/gone.locked"; slot_unlock' \
+    gone "$gate" "$work" >"$work/gone.log" 2>&1 &
+gone=$!
+pids+=($gone)
+wait_tenths=100 until_true test -s "$work/gone.locked" || fail "a taker whose owner file was removed took no lock naming it"
+wait "$gone" || fail "a taker whose owner file was removed failed"
+until_true nolock || fail "a taker whose owner file was removed left the lock"
+shell_errors "$work/gone.log" && fail "a taker whose owner file was removed printed a shell error"
+
 # --status marks a dead waiter's queue entry dead and leaves it out of the count, and a waiter reclaims it.
 dead=$(sh -c 'echo $$')
 printf '%s\nThu Jan  1 00:00:00 2020\n%s\ngone\n' "$dead" "$(date +%s)" >"$ANTS_CHECK_SLOT_DIR/queue/999999999999"
