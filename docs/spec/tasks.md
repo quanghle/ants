@@ -70,6 +70,20 @@ team, and an idle ant under that team pulls it when one of its capabilities name
 wins, so work ants discover need not wait on the lead (quang, 2026-12-01, ants-h38qy, C2). A pool task with no area is
 pulled by no one, and the lead's digest names it (docs/tasks.md).
 
+A task assigned to an ant stays that ant's unless the assignment is marked recoverable, by whoever may assign the task,
+with the assignment or later (planned; quang, 2026-12-15, ants-r5l):
+
+- **Back to the pool once.** A recoverable task that is ready and not started by the end of its assigned clock, while
+  its ant is held, busy at capacity or served by no daemon, goes back to the pool of the board's team once, and an ant
+  pulls it by its area as any pool task, under the same capability, trail and capacity rules. The task's history
+  records the move and why. A fallback harness of the same ant comes first
+  ([Starting work without a model](#starting-work-without-a-model)), and if the ant starts the task first, it stays.
+- **What never moves.** A task with a live attempt, an assignment not marked recoverable, a task assigned to a human, a
+  review or a decision (their assignee was chosen for independence or authority), a task on a paused board, and a task
+  a milestone's focus holds, whose clock does not run.
+- **No one to take it.** A recoverable task with no area, or that no ant pulls, stalls on its pool clock and reaches
+  the lead as any pool task ([Stalls and the lead's digest](#stalls-and-the-leads-digest)).
+
 ## Starting work without a model
 
 Each ant's daemon starts an attempt when the ant has a free slot and something is due: first a fired wait, then a
@@ -466,7 +480,9 @@ clock, as the turn-end rule covers it, and neither has a human's task, nor a tas
 ([Milestones](#starting-work-with-a-focus); planned, ants-nu3) (ants-r0ilb.20;
 docs/tasks.md#clocks-stalls-and-the-leads-digest). A stall reaches the board's lead, then climbs the leads above, and
 past the top lead reaches the board's owner. A lead hears of stalls in one digest, replaced while unread, naming stalled
-tasks, tasks whose assignee is held, and pool tasks no idle member pulled (ants-r0ilb.21).
+tasks, tasks whose assignee is held, and pool tasks no idle member pulled (ants-r0ilb.21). A recoverable task moved
+back to the pool is no stall: its pool clock starts with the move, and only a stall there reaches the lead
+([Assignment and pools](#assignment-and-pools); planned; quang, 2026-12-15, ants-r5l).
 
 The digest also names work blocked without stalling, across boards (planned; quang, 2026-12-14, ants-w62): waits that
 close a cycle across tasks, pull requests and reviews; workers that report health but take no work; wakes that never
@@ -536,6 +552,19 @@ ants-ck040, C4); it is the one attempt that may give a reason in place of a run 
   an admin planned), and that `task_done` done waits on a result pull request not landed yet (quang, 2026-12-10, ants-tcs;
   ants #74). `ants chat`, admin orders and `ants doctor` need nothing new for it: the close goes through the keeper's
   rules wherever it is asked, and a waiting task is no fault of the colony.
+
+A recoverable assignment reaches the surfaces that assign and show tasks ([above](#assignment-and-pools); planned;
+quang, 2026-12-15, ants-r5l):
+
+- **CLI and MCP tools of an ant.** `ants task` and the `task` tool mark an assignment recoverable when creating or
+  assigning a task, and clear the mark, under the rights to assign; `show` and history name the mark and any move.
+- **`ants chat`.** Work shows the mark and the move with the task's assignee and log.
+- **Web client.** None until it has a board (ants-rix).
+- **Admin orders and `ants doctor`.** None: the mark is a choice recorded on the task, and acts on no machine; a move
+  that finds no taker is a stall, which `ants doctor` already reports.
+- **Docs and skills.** docs/tasks.md says when a recoverable task moves and what never does;
+  `contrib/skills/ants-tasks` tells an ant that a recoverable task it holds may go back to the pool, and that its own
+  start keeps it.
 
 Milestones reach every surface, all reading the one log, so after a restart each agrees with the others on a
 milestone's scope, owners, progress, remaining blockers and why each held task is held (planned; quang, 2026-12-14,
