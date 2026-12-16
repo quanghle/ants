@@ -486,14 +486,19 @@ async fn a_daemon_keeping_the_log_writes_the_queue_again_as_the_signer_does() {
     let every = Duration::from_millis(50);
     let asker = Asker::local_every(client.clone(), &js, None, every).await.unwrap();
     let stores = Stores::open(&js, None).await.unwrap();
+    let (now, _) = applied(asker.ask(&create(&human(), "Now", |_| {})).await.unwrap());
     let until = Utc::now() + chrono::TimeDelta::milliseconds(250);
     let deferred = create(&human(), "Later", |d| {
         d.assignee = Some(Assignee::Ant { ant: p("dev-a") });
         d.defer_until = Some(until);
     });
     let (later, _) = applied(asker.ask(&deferred).await.unwrap());
-    let (now, _) = applied(asker.ask(&create(&human(), "Now", |_| {})).await.unwrap());
-    assert_eq!(due_of(&stores, "dev-a", &later).await, None, "deferred");
+    let before_its_time = due_of(&stores, "dev-a", &later).await;
+    // Under load the time may come before the read ends, the task then rightly due: only a read ended before it
+    // proves the deferral.
+    if Utc::now() < until {
+        assert_eq!(before_its_time, None, "deferred");
+    }
     let pooled = entry_of(&stores, "backend", &now).await.unwrap();
     stores.queue.delete(pooled.key()).await.unwrap();
 
