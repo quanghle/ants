@@ -575,7 +575,15 @@ The lead's notice is one digest, an own wake from `ants` on thread `digest-<lead
 still waits in the lead's queue, sent only when it holds something new: the stalled tasks that reached the lead, the
 tasks whose assignee is held (served by no daemon, paused, signed out, held by a provider limit or failing to start
 its harness, with no fallback answering), and the pool tasks no member pulled within 5 min while ants under the pool's team are
-idle. A failed colony read supplies no evidence of an offline or idle ant. A failed queue read supplies no evidence
+idle. To the board's lead it also names each wake of a live attempt that never started its turn: the start, fired
+wait, supplied input, failing checks or reminder wake that the ant's daemon records on its colony entry as queued,
+delivered or admitted but not started, after one try of that daemon to recover it, past 5 min (15 min delivered to an
+ant busy with other work). Each line names the attempt, the stage it stopped at (`wake_not_queued`,
+`wake_queued_undelivered`, `wake_waiting_capacity`, `wake_delivered_not_admitted`, `wake_admitted_not_started`), how
+long and `ants queue <ant>` to look closer. A wake is told once, whatever stage it moves to, and a new wake of the task
+once more; a started turn, however long, an armed wait and a wake whose turn passed are never named, nor is a wake of
+an ant held as above, whose held line comes first. A daemon putting no wake records, a cut list, a wake not yet
+recorded or not yet recovered supplies no evidence either way. A failed colony read supplies no evidence of an offline or idle ant. A failed queue read supplies no evidence
 that the holder has spare capacity. A contradictory queue entry pauses queue-based judgments for that task. An
 incomplete task snapshot pauses judgments for that board, and an unavailable server clock pauses timed judgments.
 An unread digest stays queued if an incomplete read prevents a safe replacement. A board whose team has no lead, its

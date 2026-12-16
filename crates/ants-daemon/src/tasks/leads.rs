@@ -14,9 +14,11 @@
 //!   among them, starts its climb again.
 //! - **The digest** ([`Digest`]): the stalled tasks that reached the lead, and for the boards the lead leads first, the
 //!   tasks whose assignee is held (paused, signed out, held by a provider limit, failing or served by no daemon) and the
-//!   ready work of a pool no member pulled within [`ROUTE_AFTER`] while members of its team are idle. It goes to the
-//!   lead as one wake from ants on the lead's digest thread, replacing the one before while unread, and only when it
-//!   holds something it did not hold before: each thing is told once.
+//!   ready work of a pool no member pulled within [`ROUTE_AFTER`] while members of its team are idle, and the wakes of
+//!   live attempts that never started their turn past [`WAKE_START`] ([`WAKE_CAPACITY`] queued behind busy slots), as
+//!   the wake records the ant's daemon puts on its colony entry show them. It goes to the lead as one wake from ants on
+//!   the lead's digest thread, replacing the one before while unread, and only when it holds something it did not hold
+//!   before: each thing is told once, an overdue wake once per wake.
 //! - **Notices to humans** ([`Tell`]): a stall that climbed past the top lead to the board's owner
 //!   ([`NoticeKind::TaskStalled`]), a board with fewer ready tasks than idle members to its owner, once a day
 //!   ([`NoticeKind::BoardEmpty`]), and a task assigned to a human and ready to that human
@@ -24,6 +26,7 @@
 //!   that whichever leads' daemons send it, the stream keeps it once; one older than [`TELL_WITHIN`] is not sent.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::time::Duration;
 
 use ants_client::tasks::StoredTask;
@@ -33,6 +36,8 @@ use ants_proto::{
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Deserialize;
+
+use super::dispatch::{AttemptWake, wake_attempt};
 
 pub mod follow;
 #[cfg(test)]
@@ -48,6 +53,11 @@ pub const ROUTE_AFTER: TimeDelta = TimeDelta::minutes(5);
 /// How long after what it tells a notice to a human is still sent: within the stream's duplicate window, so that the
 /// notice every leads' daemon sends under one id is kept once.
 pub const TELL_WITHIN: TimeDelta = TimeDelta::hours(23);
+/// How long a wake of a live attempt may go without starting its turn, its ant's daemon having tried once to recover
+/// it, before the digest names it.
+pub const WAKE_START: TimeDelta = TimeDelta::minutes(5);
+/// The same for a wake delivered and waiting for a slot of an ant busy with other work.
+pub const WAKE_CAPACITY: TimeDelta = TimeDelta::minutes(15);
 /// The most things a digest lists one by one; the rest are counted.
 const MAX_LISTED: usize = 20;
 
@@ -170,6 +180,8 @@ pub enum Concern {
     Stalled,
     /// Due to or held by an ant that is held.
     Held,
+    /// A wake of its live attempt never started its turn.
+    OverdueWake,
     /// Ready in a pool no member pulled from, while members of its team are idle.
     Unrouted,
 }
@@ -180,9 +192,14 @@ pub struct Item {
     pub concern: Concern,
     pub task: TaskId,
     pub priority: u8,
+    /// Which occurrence of the concern for the task it is, where there can be several: an overdue wake's id.
+    pub episode: Option<String>,
     /// The line telling it.
     pub line: String,
 }
+
+/// One thing a digest holds, as told: its concern, task and episode ([`Item::episode`]).
+pub type Key = (Concern, TaskId, Option<String>);
 
 /// What a lead's digest holds: what needs a lead on the boards it leads.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -192,13 +209,17 @@ pub struct Digest {
 
 impl Digest {
     /// What it holds, one key per thing, to tell what is new since the last digest sent.
-    pub fn keys(&self) -> BTreeSet<(Concern, TaskId)> {
-        self.items.iter().map(|i| (i.concern, i.task.clone())).collect()
+    pub fn keys(&self) -> BTreeSet<Key> {
+        self.items.iter().map(|i| (i.concern, i.task.clone(), i.episode.clone())).collect()
     }
 
     /// The id of the wake carrying it for `lead`: the same for the same things, so a repeat sends nothing.
     pub fn wake_id(&self, lead: &UserId) -> String {
-        let keys: Vec<String> = self.keys().iter().map(|(c, t)| format!("{c:?}:{t}")).collect();
+        let keys: Vec<String> = self
+            .keys()
+            .iter()
+            .map(|(c, t, e)| e.as_ref().map_or_else(|| format!("{c:?}:{t}"), |e| format!("{c:?}:{t}:{e}")))
+            .collect();
         let hash = ring::digest::digest(&ring::digest::SHA256, keys.join("\n").as_bytes());
         format!("digest:{lead}:{}", data_encoding::HEXLOWER.encode(&hash.as_ref()[..12]))
     }
@@ -213,6 +234,7 @@ impl Digest {
         let heads = [
             (Concern::Stalled, "Stalled, past their clocks or their attempts:"),
             (Concern::Held, "Assignee held:"),
+            (Concern::OverdueWake, "Woken, but the turn never started:"),
             (Concern::Unrouted, "Ready, pulled by none, with idle members:"),
         ];
         let mut listed = 0;
@@ -317,7 +339,7 @@ pub fn plan(look: &Look<'_>) -> Plan {
             .collect::<Vec<_>>()
     });
     for id in uncertain {
-        for concern in [Concern::Held, Concern::Unrouted] {
+        for concern in [Concern::Held, Concern::OverdueWake, Concern::Unrouted] {
             plan.unconfirmed.insert((concern, id.clone()));
         }
     }
@@ -432,7 +454,7 @@ fn look_at_workers(look: &Look<'_>, watched: &Watched, entries: &[&TaskDue], pla
     let task = |id: &TaskId| watched.tasks.iter().find(|s| s.task.id == *id);
     let Some(colony) = look.colony else {
         for stored in watched.tasks.iter().filter(|s| !s.task.state.is_closed()) {
-            for concern in [Concern::Held, Concern::Unrouted] {
+            for concern in [Concern::Held, Concern::OverdueWake, Concern::Unrouted] {
                 plan.unconfirmed.insert((concern, stored.task.id.clone()));
             }
         }
@@ -446,6 +468,7 @@ fn look_at_workers(look: &Look<'_>, watched: &Watched, entries: &[&TaskDue], pla
             plan.unconfirmed.insert((Concern::Held, stored.task.id.clone()));
         }
     }
+    look_at_wakes(look, watched, entries, colony, plan);
     for due in entries {
         let (Assignee::Ant { ant }, Some(stored)) = (&due.holder, task(&due.task)) else { continue };
         if stored.task.state.is_closed() || stored.task.state == TaskState::Stalled || failed(ant) {
@@ -511,6 +534,154 @@ fn look_at_workers(look: &Look<'_>, watched: &Watched, entries: &[&TaskDue], pla
     }
 }
 
+/// The wakes of the board's live attempts that never started their turn, as the wake records on the colony entry of
+/// each attempt's ant show them: named only on a record of the exact wake, current for its attempt, that its ant's
+/// daemon tried once to recover and that is past [`WAKE_START`] ([`WAKE_CAPACITY`] queued behind busy slots), its ant
+/// held by nothing a held item names. Missing, cut or uncertain evidence names nothing and clears nothing told.
+fn look_at_wakes(look: &Look<'_>, watched: &Watched, entries: &[&TaskDue], colony: &[ColonyEntry], plan: &mut Plan) {
+    let now = look.now;
+    for stored in watched.tasks.iter().filter(|s| !s.task.state.is_closed() && s.task.state != TaskState::Stalled) {
+        let task = &stored.task;
+        let Some(attempt) = task.live_attempt() else { continue };
+        let (ant, fence) = (&attempt.ant, attempt.fence);
+        let unknown = (Concern::OverdueWake, task.id.clone());
+        let due = entries.iter().find(|d| d.task == task.id && d.fence == Some(fence) && d.holder.is_ant(ant));
+        let worker = colony
+            .iter()
+            .filter(|e| e.ant == *ant && ants_client::teams::is_live(e, now))
+            .max_by_key(|e| e.heartbeat_at);
+        // An ant its daemon does not serve is the held item's, whose recovery comes first.
+        let (Some(due), Some(worker), false, None) =
+            (due, worker, look.failed_holders.contains(ant), hold_of(ant, colony, now))
+        else {
+            plan.unconfirmed.insert(unknown);
+            continue;
+        };
+        let Some(telemetry) = worker.wake_telemetry.as_ref().filter(|t| t.version == 1) else {
+            plan.unconfirmed.insert(unknown);
+            continue;
+        };
+        let records: Vec<(&ants_proto::WakeRecord, AttemptWake)> = telemetry
+            .wakes
+            .iter()
+            .filter(|r| r.task == task.id && r.fence == fence)
+            .filter_map(|r| {
+                let (of, at, what) = wake_attempt(&r.wake_id)?;
+                (of == task.id && at == fence && wake_is_current(task, fence, what)).then_some((r, what))
+            })
+            .collect();
+        if expected_wake(task, fence).is_some_and(|id| !records.iter().any(|(r, _)| r.wake_id == id)) {
+            plan.unconfirmed.insert(unknown.clone());
+        }
+        for (record, what) in records {
+            if record.started_at.is_some() {
+                continue;
+            }
+            let overdue = (record.reconcile_attempts >= 1 && record.reconciled_at.is_some())
+                .then(|| overdue_wake(record, what, due, worker))
+                .flatten()
+                .filter(|(at, _, _)| *at <= now);
+            let Some((_, event_at, cause)) = overdue else {
+                plan.unconfirmed.insert(unknown.clone());
+                continue;
+            };
+            let line = format!(
+                "{}: the {} wake of {ant}'s attempt {fence} has not started its turn: {cause} \
+                 ({} since it was due{}). `ants queue {ant}` shows the ant's queue, `ants task show {}` the wake.",
+                heading(task),
+                wake_name(what),
+                span(now - event_at),
+                wake_stages(record, now),
+                task.id,
+            );
+            plan.digest.items.push(Item {
+                concern: Concern::OverdueWake,
+                task: task.id.clone(),
+                priority: task.priority,
+                episode: Some(record.wake_id.clone()),
+                line,
+            });
+        }
+    }
+}
+
+/// Whether ants' own wake `what` of the attempt of fence `fence` still has its turn to come, as the task's last record
+/// shows it. The one more prompt counts only while the attempt has set no wait, as the record alone does not tell
+/// whether a wait came before or after it.
+fn wake_is_current(task: &Task, fence: u64, what: AttemptWake) -> bool {
+    match what {
+        AttemptWake::Remind => {
+            task.live_attempt().is_some_and(|a| a.fence == fence) && task.wait.as_ref().is_none_or(|w| w.fence != fence)
+        }
+        _ => super::dispatch::wake_is_current_at(task, fence, what, None),
+    }
+}
+
+/// The wake the attempt of fence `fence` must have had, as the task's last record shows: its start wake while it has
+/// set no wait, its wait's wake once that fired; none while its wait is armed.
+fn expected_wake(task: &Task, fence: u64) -> Option<String> {
+    match task.wait.as_ref().filter(|w| w.fence == fence) {
+        None => Some(super::dispatch::start_wake_id(&task.id, fence)),
+        Some(wait) if !wait.is_armed() => Some(wait.wake_id(&task.id)),
+        Some(_) => None,
+    }
+}
+
+/// When the wake of `record` is overdue, from when, and the stage it stopped at as the digest names it, with its
+/// cause code; none for one started.
+fn overdue_wake(
+    record: &ants_proto::WakeRecord,
+    what: AttemptWake,
+    due: &TaskDue,
+    worker: &ColonyEntry,
+) -> Option<(DateTime<Utc>, DateTime<Utc>, &'static str)> {
+    // A wake the attempt's own queue entry came due for dates from that entry; another from its records.
+    let came_due = match what {
+        AttemptWake::Start | AttemptWake::Wait { .. } | AttemptWake::Input { .. } => Some(due.since),
+        AttemptWake::Checks { .. } | AttemptWake::Remind => record.reconciled_at,
+    };
+    let event_at = record.queued_at.or(came_due)?;
+    let (bound, cause) = match (record.queued_at, record.delivered_at, record.admitted_at, record.started_at) {
+        (_, _, _, Some(_)) => return None,
+        (None, ..) => (WAKE_START, "never queued (wake_not_queued)"),
+        (Some(_), None, ..) => (WAKE_START, "queued, never delivered (wake_queued_undelivered)"),
+        (Some(_), Some(_), None, _) if record.capacity_hold.is_some() || worker.handling > 0 => {
+            (WAKE_CAPACITY, "delivered, waiting for a slot of the busy ant (wake_waiting_capacity)")
+        }
+        (Some(_), Some(_), None, _) => (WAKE_START, "delivered, never admitted (wake_delivered_not_admitted)"),
+        (Some(_), Some(_), Some(_), None) => {
+            (WAKE_START, "admitted, its harness never started (wake_admitted_not_started)")
+        }
+    };
+    Some((event_at + bound, event_at, cause))
+}
+
+fn wake_name(what: AttemptWake) -> &'static str {
+    match what {
+        AttemptWake::Start => "start",
+        AttemptWake::Wait { .. } => "fired wait's",
+        AttemptWake::Input { .. } => "supplied input's",
+        AttemptWake::Checks { .. } => "failing checks'",
+        AttemptWake::Remind => "reminder",
+    }
+}
+
+/// The stages a wake's record saw, as ages at `now`.
+fn wake_stages(record: &ants_proto::WakeRecord, now: DateTime<Utc>) -> String {
+    let mut stages = String::new();
+    for (stage, at) in [
+        ("queued", record.queued_at),
+        ("delivered", record.delivered_at),
+        ("admitted", record.admitted_at),
+        ("recovery tried", record.reconciled_at),
+    ] {
+        if let Some(at) = at {
+            let _ = write!(stages, ", {stage} {} ago", span(now - at));
+        }
+    }
+    stages
+}
+
 /// How many leads up `chain` a stall since `since` reached at `now`: 0 the board's lead, 1 the lead above, and so on;
 /// the chain's length its owner.
 fn reached(since: DateTime<Utc>, after: Option<Duration>, now: DateTime<Utc>) -> usize {
@@ -520,7 +691,7 @@ fn reached(since: DateTime<Utc>, after: Option<Duration>, now: DateTime<Utc>) ->
 }
 
 fn item(concern: Concern, task: &Task, line: String) -> Item {
-    Item { concern, task: task.id.clone(), priority: task.priority, line }
+    Item { concern, task: task.id.clone(), priority: task.priority, episode: None, line }
 }
 
 /// A task as a digest or notice heads it: its id, priority and title, a title of untrusted origin left out.
