@@ -779,6 +779,12 @@ pub enum MilestoneChange {
         blocker: bool,
         reason: String,
     },
+    /// Task `duplicate` closed as a duplicate of `original`, which takes its place: the duplicate leaves the scope,
+    /// and the original, joining it unless in it already, takes the blocker mark the duplicate's scope entry held.
+    DuplicateResolved {
+        duplicate: TaskId,
+        original: TaskId,
+    },
     ContainmentAttested {
         attestation: ContainmentAttestation,
     },
@@ -928,6 +934,7 @@ impl MilestoneChange {
             Self::BranchTipRecorded { .. } => "branch_tip_recorded",
             Self::ScopeAdded { .. } => "scope_added",
             Self::BlockerSet { .. } => "blocker_set",
+            Self::DuplicateResolved { .. } => "duplicate_resolved",
             Self::ContainmentAttested { .. } => "containment_attested",
             Self::TasksRemoved { .. } => "tasks_removed",
             Self::RemovalPrWatchAdded { .. } => "removal_pr_watch_added",

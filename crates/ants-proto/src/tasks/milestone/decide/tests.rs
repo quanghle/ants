@@ -11,54 +11,58 @@ use crate::tasks::milestone::removal::{CandidateDecision, ScopeApproval};
 use crate::tasks::milestone::state::{BoardFocus, FoldError};
 use crate::{EvidenceTarget, FocusEvent, MilestoneEvent, NotReadyReason, TaskState};
 
-const COMMIT: &str = "8318695e49b19c6230e6db515f89415061cab135";
-const COMMIT2: &str = "9318695e49b19c6230e6db515f89415061cab135";
-const DIGEST: &str = "sha256:9f4c2a1b8e7d6c5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3ee12a";
-const PR: &str = "https://anthub.quangle.net/quang/ants#204";
+pub(super) const COMMIT: &str = "8318695e49b19c6230e6db515f89415061cab135";
+pub(super) const COMMIT2: &str = "9318695e49b19c6230e6db515f89415061cab135";
+pub(super) const DIGEST: &str = "sha256:9f4c2a1b8e7d6c5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3ee12a";
+pub(super) const PR: &str = "https://anthub.quangle.net/quang/ants#204";
 
-fn b(s: &str) -> BoardPrefix {
+pub(super) fn b(s: &str) -> BoardPrefix {
     s.parse().unwrap()
 }
 
-fn t(s: &str) -> TaskId {
+pub(super) fn t(s: &str) -> TaskId {
     s.parse().unwrap()
 }
 
-fn user(s: &str) -> UserId {
+pub(super) fn user(s: &str) -> UserId {
     s.parse().unwrap()
 }
 
-fn human() -> Requester {
+pub(super) fn human() -> Requester {
     Requester::Human(user("quang"))
 }
 
-fn ant(s: &str) -> Requester {
+pub(super) fn ant(s: &str) -> Requester {
     Requester::Ant(user(s))
 }
 
-fn start() -> DateTime<Utc> {
+pub(super) fn start() -> DateTime<Utc> {
     "2026-12-16T12:00:00Z".parse().unwrap()
 }
 
 /// A colony of boards `ants`, `hub` and `web`, led by `ganondorf`, `hubby` and `webby`, with its tasks, milestones and
 /// focus, every record of each key kept with its stream sequence.
-struct Colony {
-    leads: BTreeMap<UserId, BoardPrefix>,
-    tasks: BTreeMap<TaskId, WorldTask>,
-    milestones: BTreeMap<MilestoneId, (Milestone, Vec<(u64, MilestoneEvent)>)>,
-    focus: FocusTable,
-    focus_log: Vec<(u64, FocusEvent)>,
-    evidence: BTreeMap<TaskId, RemovalEvidenceAtApply>,
+pub(super) struct Colony {
+    pub(super) leads: BTreeMap<UserId, BoardPrefix>,
+    pub(super) tasks: BTreeMap<TaskId, WorldTask>,
+    pub(super) milestones: BTreeMap<MilestoneId, (Milestone, Vec<(u64, MilestoneEvent)>)>,
+    pub(super) focus: FocusTable,
+    pub(super) focus_log: Vec<(u64, FocusEvent)>,
+    pub(super) evidence: BTreeMap<TaskId, RemovalEvidenceAtApply>,
     /// The open prerequisites of each task, as the task graph tells them.
-    prereqs: BTreeMap<TaskId, BTreeSet<TaskId>>,
+    pub(super) prereqs: BTreeMap<TaskId, BTreeSet<TaskId>>,
     /// What the preview digest check refuses, when set.
-    stale_preview: bool,
-    seq: u64,
-    next_id: u32,
+    pub(super) stale_preview: bool,
+    /// Every task in full, for the duplicate rules.
+    pub(super) graph: crate::TaskSet,
+    /// The boards whose tasks no requester but a human reads.
+    pub(super) hidden: BTreeSet<BoardPrefix>,
+    pub(super) seq: u64,
+    pub(super) next_id: u32,
 }
 
 impl Colony {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let leads = [("ganondorf", "ants"), ("hubby", "hub"), ("webby", "web")]
             .into_iter()
             .map(|(lead, board)| (user(lead), b(board)))
@@ -72,12 +76,14 @@ impl Colony {
             evidence: BTreeMap::new(),
             prereqs: BTreeMap::new(),
             stale_preview: false,
+            graph: crate::TaskSet::default(),
+            hidden: BTreeSet::new(),
             seq: 0,
             next_id: 0,
         }
     }
 
-    fn with_tasks(mut self, tasks: &[(&str, TaskKind)]) -> Self {
+    pub(super) fn with_tasks(mut self, tasks: &[(&str, TaskKind)]) -> Self {
         for (id, kind) in tasks {
             self.tasks.insert(
                 t(id),
@@ -86,24 +92,33 @@ impl Colony {
                     facts: TaskFacts { state: TaskState::Open, open_reviews: false, unlanded_result: false },
                 },
             );
+            let draft = crate::TaskDraft { kind: *kind, ..crate::TaskDraft::new(format!("Task {id}"), 2) };
+            if let Ok(task) = draft.task(t(id), &user("quang"), start()) {
+                self.graph.insert(task);
+            }
         }
         self
     }
 
-    fn set_state(&mut self, task: &str, state: TaskState) {
+    pub(super) fn set_state(&mut self, task: &str, state: TaskState) {
         self.tasks.get_mut(&t(task)).unwrap().facts.state = state;
     }
 
-    fn at(&self) -> DateTime<Utc> {
+    pub(super) fn at(&self) -> DateTime<Utc> {
         start() + Duration::seconds(i64::try_from(self.seq).unwrap())
     }
 
-    fn get(&self, m: &MilestoneId) -> &Milestone {
+    pub(super) fn get(&self, m: &MilestoneId) -> &Milestone {
         &self.milestones[m].0
     }
 
     /// Create a milestone on `board`, by `by`.
-    fn create(&mut self, by: &Requester, board: &str, release: Option<&str>) -> Result<MilestoneId, TaskRefusal> {
+    pub(super) fn create(
+        &mut self,
+        by: &Requester,
+        board: &str,
+        release: Option<&str>,
+    ) -> Result<MilestoneId, TaskRefusal> {
         let op = MilestoneOp::Create {
             name: "Sign-up on the host".into(),
             board: b(board),
@@ -127,7 +142,7 @@ impl Colony {
     }
 
     /// Decide `op` and, applied, record its change and settle its effects as the keeper would.
-    fn ask(&mut self, by: &Requester, op: MilestoneOp) -> Result<Decision, TaskRefusal> {
+    pub(super) fn ask(&mut self, by: &Requester, op: MilestoneOp) -> Result<Decision, TaskRefusal> {
         let id = op.milestone().unwrap().clone();
         let decision = decide(self.milestones.get(&id).map(|(m, _)| m), &op, by, self.at(), self)?;
         let origin = self.record(&id, by.id(), decision.change.clone());
@@ -154,7 +169,7 @@ impl Colony {
         Ok(decision)
     }
 
-    fn record(&mut self, id: &MilestoneId, by: &UserId, change: MilestoneChange) -> u64 {
+    pub(super) fn record(&mut self, id: &MilestoneId, by: &UserId, change: MilestoneChange) -> u64 {
         self.seq += 1;
         let event = MilestoneEvent { milestone: id.clone(), by: by.clone(), at: self.at(), request: None, change };
         let (m, log) = self.milestones.get_mut(id).unwrap();
@@ -163,25 +178,25 @@ impl Colony {
         self.seq
     }
 
-    fn focus_op(&mut self, by: &Requester, op: FocusOp) -> Result<(), TaskRefusal> {
+    pub(super) fn focus_op(&mut self, by: &Requester, op: FocusOp) -> Result<(), TaskRefusal> {
         let change = decide_focus(&self.focus, &op, by, self)?;
         self.record_focus(by.id(), change);
         Ok(())
     }
 
-    fn record_focus(&mut self, by: &UserId, change: FocusChange) {
+    pub(super) fn record_focus(&mut self, by: &UserId, change: FocusChange) {
         self.seq += 1;
         let event = FocusEvent { by: by.clone(), at: self.at(), request: None, change };
         self.focus.apply(&event, self.seq);
         self.focus_log.push((self.seq, event));
     }
 
-    fn focus_of(&self, board: &str) -> Option<MilestoneId> {
+    pub(super) fn focus_of(&self, board: &str) -> Option<MilestoneId> {
         self.focus.focus(&b(board)).cloned()
     }
 
     /// Invite `board` and accept for it, by its lead, with `release`.
-    fn join(&mut self, m: &MilestoneId, board: &str, release: Option<&str>) {
+    pub(super) fn join(&mut self, m: &MilestoneId, board: &str, release: Option<&str>) {
         self.ask(&human(), MilestoneOp::Invite { milestone: m.clone(), board: b(board) }).unwrap();
         let lead = self.leads.iter().find(|(_, lb)| **lb == b(board)).unwrap().0.clone();
         self.ask(
@@ -198,7 +213,7 @@ impl Colony {
         .unwrap();
     }
 
-    fn scope(
+    pub(super) fn scope(
         &mut self,
         by: &Requester,
         m: &MilestoneId,
@@ -216,12 +231,16 @@ impl Colony {
         )
     }
 
-    fn simple(&mut self, m: &MilestoneId, op: fn(MilestoneId) -> MilestoneOp) -> Result<Decision, TaskRefusal> {
+    pub(super) fn simple(
+        &mut self,
+        m: &MilestoneId,
+        op: fn(MilestoneId) -> MilestoneOp,
+    ) -> Result<Decision, TaskRefusal> {
         self.ask(&human(), op(m.clone()))
     }
 
     /// The milestone and focus as folding every record of their keys gives them.
-    fn replayed(&self, m: &MilestoneId) -> (Milestone, FocusTable) {
+    pub(super) fn replayed(&self, m: &MilestoneId) -> (Milestone, FocusTable) {
         let log = &self.milestones[m].1;
         let milestone = Milestone::fold(log.iter().map(|(seq, e)| (*seq, e))).unwrap().unwrap();
         let focus = FocusTable::fold(self.focus_log.iter().map(|(seq, e)| (*seq, e)));
@@ -291,7 +310,7 @@ impl MilestoneWorld for Colony {
     }
 }
 
-fn terms() -> RemovalTerms {
+pub(super) fn terms() -> RemovalTerms {
     RemovalTerms {
         reason: "deferred".into(),
         preview_digest: DIGEST.into(),
@@ -303,15 +322,15 @@ fn terms() -> RemovalTerms {
     }
 }
 
-fn remove(m: &MilestoneId, tasks: &[&str], terms: RemovalTerms) -> MilestoneOp {
+pub(super) fn remove(m: &MilestoneId, tasks: &[&str], terms: RemovalTerms) -> MilestoneOp {
     MilestoneOp::RemoveTasks { milestone: m.clone(), tasks: tasks.iter().map(|s| t(s)).collect(), removal: terms }
 }
 
-fn activate(m: MilestoneId) -> MilestoneOp {
+pub(super) fn activate(m: MilestoneId) -> MilestoneOp {
     MilestoneOp::Activate { milestone: m, reason: None }
 }
 
-fn freeze(m: MilestoneId) -> MilestoneOp {
+pub(super) fn freeze(m: MilestoneId) -> MilestoneOp {
     MilestoneOp::Freeze { milestone: m, reason: "feature complete".into() }
 }
 
@@ -319,7 +338,7 @@ fn complete(m: MilestoneId) -> MilestoneOp {
     MilestoneOp::Complete { milestone: m, reason: None }
 }
 
-fn candidate(m: &MilestoneId, board: &str, version: &str, commit: &str) -> MilestoneOp {
+pub(super) fn candidate(m: &MilestoneId, board: &str, version: &str, commit: &str) -> MilestoneOp {
     MilestoneOp::RecordCandidate {
         milestone: m.clone(),
         board: b(board),
@@ -328,7 +347,7 @@ fn candidate(m: &MilestoneId, board: &str, version: &str, commit: &str) -> Miles
     }
 }
 
-fn verify(m: &MilestoneId, board: &str, version: &str, commit: &str, tasks: &[&str]) -> MilestoneOp {
+pub(super) fn verify(m: &MilestoneId, board: &str, version: &str, commit: &str, tasks: &[&str]) -> MilestoneOp {
     MilestoneOp::VerifyCandidate {
         milestone: m.clone(),
         board: b(board),
@@ -340,7 +359,7 @@ fn verify(m: &MilestoneId, board: &str, version: &str, commit: &str, tasks: &[&s
     }
 }
 
-fn sign_off(m: &MilestoneId, board: &str, version: &str, commit: &str) -> MilestoneOp {
+pub(super) fn sign_off(m: &MilestoneId, board: &str, version: &str, commit: &str) -> MilestoneOp {
     MilestoneOp::SignOffCandidate {
         milestone: m.clone(),
         board: b(board),
@@ -350,7 +369,7 @@ fn sign_off(m: &MilestoneId, board: &str, version: &str, commit: &str) -> Milest
     }
 }
 
-fn not_allowed(result: Result<Decision, TaskRefusal>) -> String {
+pub(super) fn not_allowed(result: Result<Decision, TaskRefusal>) -> String {
     match result {
         Err(TaskRefusal::NotAllowed { what, .. }) => what,
         other => panic!("expected NotAllowed, got {other:?}"),

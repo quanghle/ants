@@ -848,5 +848,9 @@ fn no_removal(m: &Milestone, task: &TaskId) -> TaskRefusal {
     TaskRefusal::Invalid { why: format!("task {task} has no removal from milestone {}", m.id) }
 }
 
+mod duplicate;
+
+pub use duplicate::{DuplicatePlan, DuplicateWorld, PlanReads, plan_duplicate_close};
+
 #[cfg(test)]
 mod tests;

@@ -164,6 +164,7 @@ impl TaskDraft {
             no_trail: self.no_trail,
             recoverable: self.recoverable,
             verdict: None,
+            duplicate_of: None,
             created_by: by.clone(),
             created_at: at,
             updated_at: at,
@@ -863,6 +864,22 @@ impl Task {
         Ok(())
     }
 
+    /// Open a closed or stalled task again, its misses, verdict and original starting over.
+    fn reopen(&mut self, reason: Option<&String>) -> Result<(), TaskRefusal> {
+        if !self.state.is_closed() && self.state != TaskState::Stalled {
+            return Err(self.wrong_state("only a closed or stalled task is reopened"));
+        }
+        if let Some(reason) = reason {
+            check_reason(reason).map_err(|why| TaskRefusal::Invalid { why })?;
+        }
+        self.state = TaskState::Open;
+        self.misses = 0;
+        self.reason = reason.cloned();
+        self.verdict = None;
+        self.duplicate_of = None;
+        Ok(())
+    }
+
     /// Move `Blocks(from)` onto `to`: dropped where the task is `to` or already blocked by it, a related or
     /// discovered-from dependency on `to` becoming blocks, refused where `to` is the task's parent, a cycle.
     fn replace_duplicate_dep(&mut self, from: &TaskId, to: &TaskId) -> Result<(), TaskRefusal> {
@@ -1106,19 +1123,9 @@ impl Task {
                 self.defer_until = None;
                 self.reason = Some(reason.clone());
                 self.verdict = *verdict;
+                self.duplicate_of.clone_from(&duplicate.duplicate_of);
             }
-            TaskChange::Reopened { reason } => {
-                if !self.state.is_closed() && self.state != TaskState::Stalled {
-                    return Err(self.wrong_state("only a closed or stalled task is reopened"));
-                }
-                if let Some(reason) = reason {
-                    check_reason(reason).map_err(invalid)?;
-                }
-                self.state = TaskState::Open;
-                self.misses = 0;
-                self.reason.clone_from(reason);
-                self.verdict = None;
-            }
+            TaskChange::Reopened { reason } => self.reopen(reason.as_ref())?,
             _ => unreachable!("a change of the task's fields"),
         }
         Ok(())

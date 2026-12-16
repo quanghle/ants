@@ -225,9 +225,10 @@ pub use tasks::{
     parse_task_cursor, task_cursor,
 };
 pub use tasks::{
-    BoardFocus, BoardParticipation, CandidateRecord, CandidateVerification, CarriedOut, ChangeMark, Decision, Effect,
-    FocusTable, FoldError, Milestone, MilestoneWorld, RemovalEvidenceAtApply, ScopeEntry, TaskFacts, WorldTask,
-    decide_focus, decide_milestone,
+    BoardFocus, BoardParticipation, CandidateRecord, CandidateVerification, CarriedOut, ChangeMark, Decision,
+    DuplicatePlan, DuplicateResolution, DuplicateWorld, Effect, FocusTable, FoldError, Milestone, MilestoneWorld,
+    PlanReads, RemovalEvidenceAtApply, ScopeEntry, TaskFacts, WorldTask, decide_focus, decide_milestone,
+    plan_duplicate_close,
 };
 pub use teams::{
     TEAM_DIRECTORY_KEY, Team, TeamAdminOutcome, TeamAdminReply, TeamAdminRequest, TeamDirectory, TeamOp, TeamRefusal,

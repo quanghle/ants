@@ -113,6 +113,18 @@ pub struct CarriedOut {
     pub mark: ChangeMark,
 }
 
+/// A task that left the scope closed as a duplicate of `original`, which took its place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuplicateResolution {
+    pub original: TaskId,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub was_blocker: bool,
+    /// Whether the original joined the scope by it, rather than being in it already.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub original_joined: bool,
+    pub mark: ChangeMark,
+}
+
 /// A milestone as its key's records leave it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Milestone {
@@ -147,6 +159,11 @@ pub struct Milestone {
     pub exposures: Vec<RemovalExposure>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attestations: Vec<ContainmentAttestation>,
+    /// The tasks that left the scope as duplicates, each its latest: counted through their originals. History: a
+    /// duplicate reopened stays out of the scope and keeps its entry, so views of the original commitment follow the
+    /// entry, not the task's current state.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub duplicates: BTreeMap<TaskId, DuplicateResolution>,
     /// The carryovers into it applied, by their origin `(from, origin_seq)`: one applies once.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub applied_origins: BTreeSet<(MilestoneId, u64)>,
@@ -199,6 +216,7 @@ impl Milestone {
             removals: Vec::new(),
             exposures: Vec::new(),
             attestations: Vec::new(),
+            duplicates: BTreeMap::new(),
             applied_origins: BTreeSet::new(),
             last_seq: seq,
         })
@@ -563,6 +581,29 @@ impl Milestone {
                 if let Some(entry) = self.scope.get_mut(task) {
                     entry.is_blocker = *blocker;
                 }
+            }
+            MilestoneChange::DuplicateResolved { duplicate, original } => {
+                let Some(was) = self.scope.remove(duplicate) else { return };
+                self.exceptions.remove(duplicate);
+                let original_joined = !self.scope.contains_key(original);
+                let entry = self.scope.entry(original.clone()).or_insert_with(|| ScopeEntry {
+                    is_blocker: false,
+                    added: mark(None),
+                    carried_from: None,
+                });
+                entry.is_blocker |= was.is_blocker;
+                self.carried_out.remove(original);
+                self.duplicates.insert(
+                    duplicate.clone(),
+                    DuplicateResolution {
+                        original: original.clone(),
+                        was_blocker: was.is_blocker,
+                        original_joined,
+                        mark: mark(None),
+                    },
+                );
+                let tasks = [duplicate.clone(), original.clone()];
+                self.invalidate_candidates(tasks.iter(), seq, event, "a duplicate resolved after the candidate");
             }
             MilestoneChange::ContainmentAttested { attestation } => self.attestations.push(attestation.clone()),
             MilestoneChange::TasksRemoved { removals } => self.remove(removals, seq, event),

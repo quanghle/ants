@@ -105,6 +105,7 @@ fn a_task_as_folded_from_its_log() {
         no_trail: true,
         recoverable: true,
         verdict: None,
+        duplicate_of: None,
         created_by: user("lead"),
         created_at: at(1),
         updated_at: at(9),

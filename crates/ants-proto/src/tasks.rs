@@ -42,7 +42,8 @@ pub use event::{
     AnsweredFor, CloseDuplicate, Resolution, TaskChange, TaskDraft, TaskEvent, TaskRecord, UNTRUSTED_CREATE,
 };
 pub use milestone::decide::{
-    Decision, Effect, MilestoneWorld, RemovalEvidenceAtApply, WorldTask, decide as decide_milestone, decide_focus,
+    Decision, DuplicatePlan, DuplicateWorld, Effect, MilestoneWorld, PlanReads, RemovalEvidenceAtApply, WorldTask,
+    decide as decide_milestone, decide_focus, plan_duplicate_close,
 };
 pub use milestone::evidence::{
     BoardTarget, ContainedEvidence, EvidenceSlot, EvidenceTarget, EvidenceUnknownReason, LandedEvidence, LandedSource,
@@ -57,8 +58,8 @@ pub use milestone::removal::{
     WatchedPrState,
 };
 pub use milestone::state::{
-    BoardFocus, BoardParticipation, CandidateRecord, CandidateVerification, CarriedOut, ChangeMark, FocusTable,
-    FoldError, Milestone, ScopeEntry, TaskFacts,
+    BoardFocus, BoardParticipation, CandidateRecord, CandidateVerification, CarriedOut, ChangeMark,
+    DuplicateResolution, FocusTable, FoldError, Milestone, ScopeEntry, TaskFacts,
 };
 pub use milestone::{
     BoardParticipationState, BranchTip, DisarmDraft, DispatchRank, FOCUS_KEY, FocusChange, FocusEvent, FocusHold,
@@ -951,6 +952,10 @@ pub struct Task {
     /// closed as failed was not made, and has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<ReviewVerdict>,
+    /// Of a task closed as a duplicate: its original, which its dependents and its milestone follow. Reopening it
+    /// clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_of: Option<TaskId>,
     pub created_by: UserId,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
