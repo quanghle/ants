@@ -37,6 +37,9 @@ pub enum ErrorKind {
     /// What was asked for cannot be sent, and why not.
     #[error("{0}")]
     Invalid(String),
+    /// The credentials lack what the read or write needs ([`crate::device::Capabilities`]): it was not sent.
+    #[error("the credentials do not allow it ({capability})")]
+    CapabilityMissing { capability: String },
 }
 
 impl Error {

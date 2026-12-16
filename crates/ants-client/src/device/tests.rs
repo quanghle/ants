@@ -203,6 +203,19 @@ fn what_current_credentials_let_a_page_do_is_what_their_rights_allow() {
     assert!(!batched.hub_version_read, "a human's batched gets name no key");
     assert!(batched.tasks_read && batched.trails_read, "a human reads the tasks and the runs");
 
+    // The keeper's reads go on the route's own subjects, told by the rights and never by the version.
+    assert!(!batched.taskread, "a human CLI's rights read nothing on a web device's subjects");
+    let cli = |rights: &Permissions| Capabilities::of(&p("alice"), rights, None, None, false).taskread;
+    assert!(cli(&human) && !cli(&web), "a web device's rights read nothing on a human CLI's subjects");
+    let pre_v5 = Permissions {
+        publish: web.publish.iter().filter(|s| !s.starts_with("ants.taskread.")).cloned().collect(),
+        subscribe: web.subscribe.clone(),
+    };
+    let old_web = read(tagged(rights(&pre_v5), PermissionsVersion(4)));
+    assert_eq!((old_web.taskread, old_web.tasks_read), (false, true), "older web credentials read the tasks raw");
+    let mislabelled = read(tagged(rights(&pre_v5), PERMISSIONS_VERSION));
+    assert!(!mislabelled.taskread, "no version gate: the rights tell");
+
     let no_forge = Permissions {
         publish: web.publish.clone(),
         subscribe: web.subscribe.iter().filter(|s| !s.starts_with("ants.forge.")).cloned().collect(),
@@ -230,7 +243,7 @@ fn forge_read_requires_the_broad_forge_grant() {
         ("ants.forge.*.>", false),
     ] {
         let rights = Permissions { subscribe: vec![grant.to_owned()], publish: Vec::new() };
-        assert_eq!(Capabilities::of(&p("alice"), &rights, None, None).forge_read, expected, "{grant}");
+        assert_eq!(Capabilities::of(&p("alice"), &rights, None, None, true).forge_read, expected, "{grant}");
     }
 }
 

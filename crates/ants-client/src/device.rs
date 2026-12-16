@@ -96,6 +96,11 @@ pub struct Capabilities {
     /// Hear live forge events ([`crate::client::Client::forge_account`] and [`crate::client::Client::forge_pull`]).
     /// Requires subscription rights covering `ants.forge.>`.
     pub forge_read: bool,
+    /// Ask the keeper for what it computes of the tasks, milestones, removal previews and why a task waits
+    /// ([`crate::client::Client::read_tasks`]): publish on the human's own `ants.taskread` subject of the session's
+    /// route and hear the answers on its reply subject ([`ants_proto::TaskReadRequest`]).
+    #[serde(default)]
+    pub taskread: bool,
     /// Read thread state and verify the human's assistant for home counts.
     #[serde(default)]
     pub home_read: bool,
@@ -114,6 +119,7 @@ impl Capabilities {
             hub_version_read: true,
             tasks_read: true,
             trails_read: true,
+            taskread: true,
             home_read: true,
             forge_read: true,
             permissions_version: None,
@@ -121,12 +127,14 @@ impl Capabilities {
     }
 
     /// What `rights`, of credentials for the hub's JetStream domain `domain` carrying the permissions version
-    /// `version`, let a client do: each view's requests allowed.
+    /// `version`, let a client do: each view's requests allowed. `web` tells a web device's credentials from a human
+    /// CLI's, which read the tasks the keeper computes on subjects of their own ([`Session::web`]).
     pub fn of(
         human: &UserId,
         rights: &Permissions,
         domain: Option<&JsDomain>,
         version: Option<PermissionsVersion>,
+        web: bool,
     ) -> Self {
         let api = crate::requests::api(domain);
         let whole = |bucket: &str| rights.publishes(&format!("{api}DIRECT.GET.{}", subject::kv_stream(bucket)));
@@ -151,6 +159,11 @@ impl Capabilities {
                 && watched(BOARDS_BUCKET)
                 && watched(TASK_QUEUE_BUCKET),
             trails_read: watched(TRAIL_RUNS_BUCKET) && info(TRAIL_RUNS_BUCKET),
+            taskread: if web {
+                rights.publishes(&subject::taskread_web(human)) && rights.hears(&subject::taskread_web_reply(human))
+            } else {
+                rights.publishes(&subject::taskread_human(human)) && rights.hears(&subject::taskread_human_reply(human))
+            },
             home_read: Permissions::web_home_keys(human)
                 .iter()
                 .all(|key| rights.publishes(&crate::requests::kv_get(domain, THREADS_BUCKET, key).subject))
@@ -230,7 +243,7 @@ impl Credentials {
         let time = |secs: Option<u64>| secs.and_then(|s| DateTime::from_timestamp(i64::try_from(s).ok()?, 0));
         Ok(Self {
             device,
-            capabilities: Capabilities::of(&user.id, &rights, domain.as_ref(), version),
+            capabilities: Capabilities::of(&user.id, &rights, domain.as_ref(), version, true),
             domain,
             human: user.id,
             public_key: user.public_key,
@@ -248,6 +261,7 @@ impl Credentials {
             account: Some(self.account.clone()),
             name: CONNECTION_NAME.to_owned(),
             capabilities: self.capabilities,
+            web: true,
         }
     }
 
@@ -268,7 +282,14 @@ impl Credentials {
 /// A client on a server without authentication acting as `human`, as the CLI without credentials acts as the `human`
 /// of its config: it may do everything ([`Capabilities::all`]).
 pub fn unauthenticated(human: UserId) -> Session {
-    Session { human, domain: None, account: None, name: CONNECTION_NAME.to_owned(), capabilities: Capabilities::all() }
+    Session {
+        human,
+        domain: None,
+        account: None,
+        name: CONNECTION_NAME.to_owned(),
+        capabilities: Capabilities::all(),
+        web: true,
+    }
 }
 
 /// The bus's public bootstrap credentials (`ants auth bootstrap`), with which a device asks `ants signer` to register

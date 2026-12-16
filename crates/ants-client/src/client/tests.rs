@@ -274,7 +274,7 @@ impl Subscription for Queue {
 fn alice_on(server: &Server, account: Option<String>) -> Client {
     let domain = Some("hub".parse().unwrap());
     let capabilities = crate::device::Capabilities::all();
-    let session = Session { human: p("alice"), domain, account, name: "ants-web".into(), capabilities };
+    let session = Session { human: p("alice"), domain, account, name: "ants-web".into(), capabilities, web: true };
     Client::new(Rc::new(server.clone()), session)
 }
 
@@ -316,7 +316,8 @@ fn credentials_that_may_not_read_the_hub_s_version_ask_nothing() {
     let server = Server::default();
     server.put("$KV.ants_machines._account", "{}");
     let capabilities = crate::device::Capabilities { hub_version_read: false, ..crate::device::Capabilities::all() };
-    let session = Session { human: p("alice"), domain: None, account: None, name: "ants-web".into(), capabilities };
+    let session =
+        Session { human: p("alice"), domain: None, account: None, name: "ants-web".into(), capabilities, web: true };
     let client = Client::new(Rc::new(server.clone()), session);
     assert_eq!(block_on(client.hub_version()), None);
     assert_eq!(server.asked("ants_machines"), 0);
@@ -786,7 +787,7 @@ fn missing_home_rights_send_no_requests() {
         for missing in required {
             let mut partial = full.clone();
             partial.publish.retain(|s| s != missing);
-            let capabilities = Capabilities::of(&human, &partial, domain, None);
+            let capabilities = Capabilities::of(&human, &partial, domain, None, true);
             assert!(!capabilities.home_read, "{missing}");
             let server = Server::default();
             let session = Session {
@@ -795,6 +796,7 @@ fn missing_home_rights_send_no_requests() {
                 account: None,
                 name: "ants-web".into(),
                 capabilities,
+                web: true,
             };
             let client = Client::new(Rc::new(server.clone()), session);
             assert!(block_on(client.thread_marks()).is_err());

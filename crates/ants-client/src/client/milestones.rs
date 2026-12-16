@@ -1,0 +1,155 @@
+//! What the keeper computes of the tasks, read through it rather than from the buckets: the milestones
+//! ([`Client::milestones`], [`Client::milestone`]), what removing tasks from one would do ([`Client::removal_preview`])
+//! and why a task waits ([`Client::task_why`]), each a [`ReadOutcome`] (`docs/design/milestones.md` §5.1, §7.2).
+//!
+//! A read goes on the subject of the session's route, a web device's or the human CLI's ([`Session::web`]): the client
+//! subscribes to its reply subject before publishing, and takes the one answer echoing its request's id, as every tab
+//! and device of a human on the same route hears the others' answers. A milestone write is a [`ants_proto::TaskOp`]
+//! asked like any other ([`Client::task_request`], [`Client::ask_task`]).
+
+use std::time::Duration;
+
+use ants_proto::{
+    ListMilestonesQuery, MilestoneId, MilestoneListSnapshot, MilestoneSnapshot, RemovalPreview, ShowMilestoneQuery,
+    TaskId, TaskReadDenial, TaskReadOp, TaskReadOutcome, TaskReadReply, TaskReadRequest, TaskReadRoute,
+    TaskWhySnapshot, Uuid,
+};
+use chrono::{TimeDelta, Utc};
+use serde::{Deserialize, Serialize};
+
+use super::Client;
+#[cfg(doc)]
+use super::Session;
+use crate::error::{Error, ErrorKind};
+use crate::transport::{Message, TransportError};
+
+/// How long a read waits for the keeper's answer in all, however many answers to other requests of the same human
+/// arrive meanwhile; its request expires then.
+pub const TASKREAD_WAIT: Duration = Duration::from_secs(10);
+
+/// What the keeper answers a read: what was asked for, or its definitive denial, on which a client drops what it
+/// cached of the resource. A transient failure, or a read the credentials do not allow, is an [`Error`] instead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ReadOutcome<T> {
+    Ok(T),
+    Denied(TaskReadDenial),
+}
+
+impl Client {
+    /// The milestones `query` lists, a page of them.
+    pub async fn milestones(&self, query: ListMilestonesQuery) -> Result<ReadOutcome<MilestoneListSnapshot>, Error> {
+        let outcome = self.read_tasks(TaskReadOp::ListMilestones(query)).await?;
+        typed(outcome, |outcome| match outcome {
+            TaskReadOutcome::Milestones(list) => Ok(*list),
+            other => Err(other),
+        })
+    }
+
+    /// One milestone in detail, with a page of each board's task rows.
+    pub async fn milestone(&self, query: ShowMilestoneQuery) -> Result<ReadOutcome<MilestoneSnapshot>, Error> {
+        let outcome = self.read_tasks(TaskReadOp::ShowMilestone(query)).await?;
+        typed(outcome, |outcome| match outcome {
+            TaskReadOutcome::Milestone(snapshot) => Ok(*snapshot),
+            other => Err(other),
+        })
+    }
+
+    /// What removing `tasks` from milestone `milestone` would do, excluding their work from a release candidate when
+    /// `request_exclusion`, with the digest an apply binds.
+    pub async fn removal_preview(
+        &self,
+        milestone: &MilestoneId,
+        tasks: &[TaskId],
+        request_exclusion: bool,
+    ) -> Result<ReadOutcome<RemovalPreview>, Error> {
+        let op = TaskReadOp::RemovalPreview { milestone: milestone.clone(), tasks: tasks.to_vec(), request_exclusion };
+        typed(self.read_tasks(op).await?, |outcome| match outcome {
+            TaskReadOutcome::RemovalPreview(preview) => Ok(*preview),
+            other => Err(other),
+        })
+    }
+
+    /// Why task `task` is not ready or not due.
+    pub async fn task_why(&self, task: &TaskId) -> Result<ReadOutcome<TaskWhySnapshot>, Error> {
+        typed(self.read_tasks(TaskReadOp::TaskWhy { task: task.clone() }).await?, |outcome| match outcome {
+            TaskReadOutcome::TaskWhy(why) => Ok(*why),
+            other => Err(other),
+        })
+    }
+
+    /// A read of `op` by the client's human on the session's route, expiring [`TASKREAD_WAIT`] from now.
+    pub fn read_request(&self, op: TaskReadOp) -> TaskReadRequest {
+        let requested_at = Utc::now();
+        TaskReadRequest {
+            id: Uuid::now_v7(),
+            by: self.session.human.clone(),
+            route: if self.session.web { TaskReadRoute::Web } else { TaskReadRoute::Person },
+            op,
+            requested_at,
+            expires_at: requested_at + wait(),
+        }
+    }
+
+    /// Ask the keeper for `op`, answered within [`TASKREAD_WAIT`] or failed as [`TransportError::TimedOut`]. Refused
+    /// before anything is sent when the credentials do not allow it ([`ErrorKind::CapabilityMissing`]) or `op` is
+    /// malformed ([`TaskReadOp::check`]).
+    pub async fn read_tasks(&self, op: TaskReadOp) -> Result<TaskReadOutcome, Error> {
+        if !self.session.capabilities.taskread {
+            let missing = ErrorKind::CapabilityMissing { capability: "taskread".to_owned() };
+            return Err(Error::new(READING, missing));
+        }
+        op.check().map_err(|denial| Error::invalid(READING, denial))?;
+        self.ask_read(&self.read_request(op)).await
+    }
+
+    /// Send `request` and take the answer echoing its id that arrived on its reply subject, past answers to other
+    /// requests and those a stream relayed, until [`TASKREAD_WAIT`] in all has passed.
+    async fn ask_read(&self, request: &TaskReadRequest) -> Result<TaskReadOutcome, Error> {
+        let mut answers = self.subscribe(READING, request.reply_subject()).await?;
+        let payload = serde_json::to_vec(request).map_err(|e| Error::invalid(READING, e))?;
+        let deadline = Utc::now() + wait();
+        self.transport
+            .publish(Message::new(request.subject(), payload))
+            .await
+            .map_err(|e| Error::transport(READING, e))?;
+        loop {
+            let left = (deadline - Utc::now()).to_std().unwrap_or_default();
+            if left.is_zero() {
+                return Err(Error::transport(READING, TransportError::TimedOut));
+            }
+            let answer = answers.next(Some(left)).await.map_err(|e| Error::transport(READING, e))?;
+            if crate::relayed::heard_relayed(answer.reply.as_deref(), answer.header_names()) {
+                continue;
+            }
+            let Ok(reply) = serde_json::from_slice::<TaskReadReply>(&answer.payload) else { continue };
+            if reply.request_id == request.id && reply.check_subject(&answer.subject).is_ok() {
+                return Ok(reply.outcome);
+            }
+        }
+    }
+}
+
+const READING: &str = "reading the tasks";
+
+fn wait() -> TimeDelta {
+    TimeDelta::from_std(TASKREAD_WAIT).unwrap_or_default()
+}
+
+/// `outcome` as the read's [`ReadOutcome`], `pick` taking what was asked for out of it; an answer of another kind is
+/// malformed.
+fn typed<T>(
+    outcome: TaskReadOutcome,
+    pick: impl FnOnce(TaskReadOutcome) -> Result<T, TaskReadOutcome>,
+) -> Result<ReadOutcome<T>, Error> {
+    match outcome {
+        TaskReadOutcome::Denied(denial) => Ok(ReadOutcome::Denied(denial)),
+        outcome => pick(outcome).map(ReadOutcome::Ok).map_err(|other| {
+            let kind = serde_json::to_value(&other).ok().and_then(|v| v["outcome"].as_str().map(str::to_owned));
+            Error::malformed(READING, format!("answered {} to another read", kind.unwrap_or_default()))
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests;

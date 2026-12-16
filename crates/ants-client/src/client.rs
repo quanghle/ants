@@ -3,7 +3,8 @@
 //! recorded first and stored once the stream acks it ([`Client::send`]), the human's read marker moved by
 //! compare-and-set ([`Client::mark_read`]), and what is heard live ([`Client::status`], [`Client::inbox`]); beside
 //! them the colony as it is now ([`Client::colony`]), a device's presence ([`Client::present`]), the teams
-//! ([`teams`]) and an ant's memories as any human reads them ([`Client::memories`]).
+//! ([`teams`]), an ant's memories as any human reads them ([`Client::memories`]) and what the keeper computes of the
+//! tasks, milestones among them ([`milestones`]).
 //!
 //! This is what a binding wraps, for a browser or another platform: [`Client`], [`Reader`] and the feeds carry no
 //! lifetime or type parameter, and what their calls take and return are owned values that serialize.
@@ -49,6 +50,10 @@ pub struct Session {
     pub name: String,
     /// What its credentials let it do ([`Client::capabilities`]).
     pub capabilities: Capabilities,
+    /// Whether it is a web device's: its reads of what the keeper computes go on the web device's subjects, else on
+    /// the human CLI's ([`ants_proto::TaskReadRoute`]).
+    #[serde(default)]
+    pub web: bool,
 }
 
 /// Which of the stream's messages a [`Reader`] reads.
@@ -585,6 +590,7 @@ impl ForgePullFeed {
 }
 
 mod home;
+pub mod milestones;
 pub mod tasks;
 pub mod teams;
 pub mod threads;

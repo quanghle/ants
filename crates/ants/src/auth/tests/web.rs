@@ -370,6 +370,7 @@ async fn page(
                 permissions_version: Some(ants_proto::PERMISSIONS_VERSION),
                 ..Capabilities::all()
             },
+            web: true,
         }
     );
     let transport = Rc::new(NatsTransport::new(&server.url, Some(&out)));
