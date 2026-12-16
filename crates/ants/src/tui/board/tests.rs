@@ -1,6 +1,7 @@
 //! Tests of the task boards in `ants chat`: the nav's boards under Work with their open tasks, pause, stalled and
 //! triage; a board's view with its task lines selected and its keys (Enter shows the task, `a`, `c` and `p` write the
-//! slash command in the bar); home's line of the tasks assigned to the human and what is wrong on the boards it owns;
+//! slash command in the bar; `r` and `i` answer a person or input wait on the human, or on anyone for the board's
+//! owner); home's line of the tasks assigned to the human and what is wrong on the boards it owns;
 //! `/task` and `/board` read as `ants task` and `ants board` read their words, a follow refused; `/colony` showing or
 //! setting the colony's settings; a task's trail flag marked on its line; and a bus without boards showing none.
 
@@ -181,6 +182,65 @@ fn task_board_reply_opens_the_attempt_thread_and_supply_input_pins_its_wait() {
         page.key(Key::Char('i'), &m.data, at(1)),
         Some(To::Bar("/task supply-input sq-a --wait-revision 12 ".to_owned())),
     );
+}
+
+#[test]
+fn the_boards_owner_replies_and_supplies_input_on_a_wait_naming_another() {
+    let mut m = showing(false);
+    let board = m.data.boards.as_ref().unwrap().boards[0].clone();
+    let mut task = task("sq-a", "Needs an SVG");
+    let ant = user("dev-a");
+    let thread = ants_proto::ThreadId::generate();
+    task.state = TaskState::Waiting;
+    task.assignee = Some(Assignee::Ant { ant: ant.clone() });
+    task.attempt = Some(ants_proto::Attempt {
+        fence: 7,
+        ant,
+        thread: thread.clone(),
+        machine: "mac".parse().unwrap(),
+        started_at: at(-300),
+        branch: None,
+        ended: None,
+        trails: Default::default(),
+        trail_runs: Vec::new(),
+        no_trail: None,
+    });
+    task.wait = Some(Wait {
+        kind: WaitKind::Person,
+        on: Some("bob".to_owned()),
+        deadline: at(9),
+        fence: 7,
+        set_at: at(0),
+        revision: Some(12),
+        fired: None,
+    });
+    let mut page = Page::new(board.prefix.clone());
+    let read = |m: &mut Model, board: &Board, task: &Task| {
+        let boards = Boards { boards: vec![board.clone()], set: TaskSet::new([task.clone()]) };
+        m.read(Read::Boards(boards), at(1));
+    };
+    // alice owns sq: a person wait on bob is hers to reply to.
+    read(&mut m, &board, &task);
+    assert_eq!(page.key(Key::Char('r'), &m.data, at(1)), Some(To::Reply(thread.clone())));
+    let shown = screen(&m);
+    assert!(shown.contains("r reply on task"), "{shown}");
+
+    task.wait.as_mut().unwrap().kind = WaitKind::Input;
+    read(&mut m, &board, &task);
+    assert_eq!(page.key(Key::Char('r'), &m.data, at(1)), Some(To::Thread(thread)));
+    assert_eq!(
+        page.key(Key::Char('i'), &m.data, at(1)),
+        Some(To::Bar("/task supply-input sq-a --wait-revision 12 ".to_owned())),
+    );
+    assert!(screen(&m).contains("i supply input"), "{}", screen(&m));
+
+    // On a board bob owns, a wait on bob is not alice's.
+    let mut theirs = board;
+    theirs.owner = user("bob");
+    read(&mut m, &theirs, &task);
+    assert!(matches!(page.key(Key::Char('r'), &m.data, at(1)), Some(To::Refused(_))));
+    assert!(matches!(page.key(Key::Char('i'), &m.data, at(1)), Some(To::Refused(_))));
+    assert!(!screen(&m).contains("i supply input"), "{}", screen(&m));
 }
 
 #[test]

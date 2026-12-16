@@ -431,7 +431,7 @@ pub(super) const BOARD: &[Entry] = &[
         &[Key::Char('r')],
         "r",
         "reply on task",
-        "open the selected task's attempt thread for a reply or input wait on the current human",
+        "open the selected task's attempt thread for a reply or input wait on the current human, or on anyone of a board the human owns",
         9,
         always,
     ),

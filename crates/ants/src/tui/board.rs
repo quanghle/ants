@@ -2,8 +2,8 @@
 //! its pause and its stalled tasks among it, read every while ([`super::reads`]). A task in hand is marked when an open
 //! question to the human is on its threads: one in the human's own inbox that no answer was read to or is being sent
 //! to. A task's line is selected: Enter shows
-//! the task (`/task show`), `a` writes `/task assign`, `i` writes `/task supply-input` for a named input wait, `r`
-//! opens the thread of a wait on this human, `c` writes `/task create`, and `p` writes `/board pause` or `/board resume`.
+//! the task (`/task show`), `a` writes `/task assign`, `i` writes `/task supply-input` for an input wait, `r`
+//! opens the thread of a person or input wait, either on this human or on anyone of a board it owns, `c` writes `/task create`, and `p` writes `/board pause` or `/board resume`.
 //! Home's line ([`home_line`]) tells the tasks assigned to the
 //! human, and what is wrong on the boards it owns: stalled tasks, a board running empty, a paused board.
 
@@ -118,6 +118,13 @@ impl Page {
         data.boards.as_ref()?.set.get(&self.selected(data, now)?)
     }
 
+    /// The wait of `task` the human answers: one naming the human, or any on the board the human owns.
+    fn answerable<'a>(&self, task: &'a Task, data: &Data, now: DateTime<Utc>) -> Option<&'a Wait> {
+        let me = data.me();
+        let owner = data.boards.as_ref().and_then(|b| b.board(&self.prefix)).is_some_and(|b| b.owner == *me);
+        waits_on_human(task, me, owner, now)
+    }
+
     pub fn key(&mut self, key: Key, data: &Data, now: DateTime<Utc>) -> Option<To> {
         let prefix = &self.prefix;
         let Some(view) = self.view(data, now) else {
@@ -136,7 +143,7 @@ impl Page {
             }
             Key::Char('r') => {
                 let task = self.selected_task(data, now)?;
-                let Some(wait) = waits_on_human(task, data.me(), now) else {
+                let Some(wait) = self.answerable(task, data, now) else {
                     return Some(To::Refused(format!("task {} has no reply or input wait for {}", task.id, data.me())));
                 };
                 let thread = task.live_attempt()?.thread.clone();
@@ -144,7 +151,7 @@ impl Page {
             }
             Key::Char('i') => {
                 let task = self.selected_task(data, now)?;
-                let revision = waits_on_human(task, data.me(), now).and_then(|wait| wait.revision);
+                let revision = self.answerable(task, data, now).and_then(|wait| wait.revision);
                 let Some(revision) = revision else {
                     return Some(To::Refused(format!("task {} has no input wait for {}", task.id, data.me())));
                 };
@@ -195,7 +202,7 @@ impl Page {
             .collect();
         let at = at.unwrap_or_default();
         let task = selected.as_ref().and_then(|id| data.boards.as_ref()?.set.get(id));
-        let wait = task.and_then(|task| waits_on_human(task, data.me(), now));
+        let wait = task.and_then(|task| self.answerable(task, data, now));
         let actions = match wait.map(|w| w.kind) {
             Some(WaitKind::Person) => " · r reply on task",
             Some(WaitKind::Input) => " · r open task thread · i supply input",
@@ -211,14 +218,16 @@ impl Page {
     }
 }
 
-fn waits_on_human<'a>(task: &'a Task, human: &UserId, now: DateTime<Utc>) -> Option<&'a Wait> {
+/// The armed person or input wait of `task`'s live attempt that `human` answers: one naming `human`, or any when
+/// `owner`, the human owning the task's board.
+fn waits_on_human<'a>(task: &'a Task, human: &UserId, owner: bool, now: DateTime<Utc>) -> Option<&'a Wait> {
     let fence = task.live_attempt()?.fence;
     task.wait.as_ref().filter(|wait| {
         matches!(wait.kind, WaitKind::Person | WaitKind::Input)
             && wait.fence == fence
             && wait.is_armed()
             && now < wait.deadline
-            && wait.on.as_deref() == Some(human.as_str())
+            && (owner || wait.on.as_deref() == Some(human.as_str()))
     })
 }
 
