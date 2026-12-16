@@ -515,8 +515,8 @@ owner and the person named need no proof. A refusal names why the proof failed. 
 (the daemon keeping the log of a server without authentication) takes no one for an admin. Neither the proof nor
 anything of it is stored in the task log. The keeper reads the revocation records with direct gets of
 `$KV.ants_devices.revoked.*`, and a proof whose record it cannot read fails, naming why: the keeper's credentials of
-permissions version 4 do not grant those reads, so until the permissions that do ship, an admin's proof is refused
-while the board's owner and the person named, who need none, are answered as before.
+the current permissions version do not grant those reads, so until permissions that do ship, an admin's proof is
+refused while the board's owner and the person named, who need none, are answered as before.
 
 ### Admin orders
 

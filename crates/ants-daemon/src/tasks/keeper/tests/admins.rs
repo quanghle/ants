@@ -1,8 +1,9 @@
 //! Tests of the keeper's admin proofs (ants-c0k): an admin device's proof lets its human supply input waited on
 //! another, and an ant's daemon record an admin's answer to a person wait on another with the admin's evidence; a
 //! revoked, web or non-admin device's proof, evidence bound to another thread, ant or channel or older than the wait,
-//! and any proof at a keeper without accounts are refused, naming why; the board's owner needs no proof, so one that
-//! fails refuses the owner nothing; and no proof is stored with the record.
+//! evidence riding a firing other than an answer, and any proof at a keeper without accounts are refused, naming why;
+//! the board's owner needs no proof, so one that fails refuses the owner nothing; and no proof is stored with the
+//! record.
 
 use ants_proto::{
     AdminProof, AnswerCarrier, ChannelId, ChannelPost, DeviceRevocation, Envelope, PersonAnswerEvidence, WaitKind,
@@ -158,7 +159,18 @@ async fn a_keeper_without_accounts_takes_no_one_for_an_admin_but_the_owner_needs
 
 /// dev-b's firing of its person wait on `task` as answered by `by`, forwarding `evidence`.
 fn answered(task: &TaskId, fence: u64, by: &str, evidence: Option<PersonAnswerEvidence>) -> TaskRequest {
-    let fired = TaskChange::WaitFired { outcome: WaitOutcome::Answered, output: None, answered_by: Some(p(by)) };
+    fired(WaitOutcome::Answered, task, fence, by, evidence)
+}
+
+/// dev-b's firing of its person wait on `task` with `outcome`, naming `by` and forwarding `evidence`.
+fn fired(
+    outcome: WaitOutcome,
+    task: &TaskId,
+    fence: u64,
+    by: &str,
+    evidence: Option<PersonAnswerEvidence>,
+) -> TaskRequest {
+    let fired = TaskChange::WaitFired { outcome, output: None, answered_by: Some(p(by)) };
     let mut request = change(&ant("dev-b"), task, fired);
     request.fence = Some(fence);
     request.answer_evidence = evidence.map(Box::new);
@@ -199,4 +211,27 @@ async fn an_admin_s_answer_to_a_person_wait_on_another_is_recorded_only_with_its
     applied(bus.ask(&answered(&task, fence, "carol", message(&|_| {}))).await);
     let stored = bus.stored(&task).await;
     assert!(stored.contains("\"answered_by\":\"carol\"") && !stored.contains(&carol.jwt), "{stored}");
+}
+
+#[tokio::test]
+async fn answer_evidence_on_a_firing_other_than_an_answer_is_refused() {
+    let Some(bus) = bus(true).await else { return };
+    let (task, fence, _) = bus.parked(WaitKind::Person).await;
+    let carol = Device::new(&bus.account, "carol", &["ants-admin"]);
+    let mut message = Envelope::on_thread(thread(), p("carol"), p("dev-b"), "use the blue one");
+    message.admin_proof = Some(Box::new(carol.prove(&message.admin_signed())));
+    let evidence = PersonAnswerEvidence::of_envelope(&message);
+
+    let verifier = bus.keeper.admins.as_ref();
+    for outcome in [WaitOutcome::Deadline, WaitOutcome::Fired, WaitOutcome::CannotFire] {
+        let request = fired(outcome, &task, fence, "carol", evidence.clone());
+        let checked = crate::tasks::keeper::admins::check(verifier, &request, Utc::now()).await;
+        assert!(
+            matches!(&checked, Err(ants_proto::AdminProofError::Malformed(why)) if why.contains("firing names")),
+            "{outcome:?}: {checked:?}"
+        );
+    }
+    let request = answered(&task, fence, "carol", evidence);
+    let checked = crate::tasks::keeper::admins::check(verifier, &request, Utc::now()).await;
+    assert_eq!(checked.unwrap().map(|admin| admin.to_string()), Some("carol".to_owned()), "an answer's is taken");
 }
