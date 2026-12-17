@@ -33,6 +33,7 @@ pub mod home;
 pub mod inbox;
 pub mod lasts;
 pub mod markdown;
+pub mod milestones;
 pub mod parser;
 pub mod pulls;
 pub mod questions;

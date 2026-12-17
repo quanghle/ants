@@ -15,12 +15,12 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use ants_client::milestones::{board_readiness, overall_readiness, progress};
 use ants_proto::{
     BlockerRef, BoardFocusEntry, BoardPrefix, CandidateView, DispatchRank, EvidenceTarget, FocusStatus,
     MilestoneBoardSnapshot, MilestoneBoardSummary, MilestoneCounts, MilestoneId, MilestoneListItem,
-    MilestoneListSnapshot, MilestoneOverall, MilestoneSnapshot, MilestoneSummary, MilestoneTaskScope,
-    MilestoneTaskView, PendingReviewRef, ProjectedNotReady, TaskId, TaskReadDenial, TaskReadOp, TaskReadOutcome,
-    TaskWhySnapshot,
+    MilestoneListSnapshot, MilestoneSnapshot, MilestoneSummary, MilestoneTaskScope, MilestoneTaskView,
+    PendingReviewRef, ProjectedNotReady, TaskId, TaskReadDenial, TaskReadOp, TaskReadOutcome, TaskWhySnapshot,
 };
 use chrono::{DateTime, Utc};
 use ratatui::Frame;
@@ -172,7 +172,7 @@ fn list_rows(milestones: &Milestones) -> Vec<Row> {
             for item in &list.milestones {
                 let id = &item.milestone.id;
                 rows.push(summary_row(&item.milestone).opening(Pane::Milestone(id.clone())));
-                rows.push(Row::labelled(2, "overall", overall(&item.overall)));
+                rows.push(Row::labelled(2, "overall", overall_readiness(&item.overall)));
                 rows.extend(item.boards.iter().map(|board| Row::plain(2, "board", board_line(board))));
             }
             let more = if list.truncated { ", more on the next page" } else { "" };
@@ -202,7 +202,7 @@ fn milestone_rows(milestones: &Milestones, id: &MilestoneId) -> Vec<Row> {
                 return vec![Row::plain(0, "missing", format!("milestone {id} is not read yet"))];
             };
             let mut rows = vec![summary_row(&item.milestone), Row::plain(2, "missing", "its detail is not read yet")];
-            rows.push(Row::labelled(2, "overall", overall(&item.overall)));
+            rows.push(Row::labelled(2, "overall", overall_readiness(&item.overall)));
             rows.extend(item.boards.iter().map(|board| Row::plain(2, "board", board_line(board))));
             return rows;
         }
@@ -214,7 +214,7 @@ fn milestone_rows(milestones: &Milestones, id: &MilestoneId) -> Vec<Row> {
         MilestoneTaskScope::All => "every task",
     };
     rows.push(Row::plain(2, "as of", format!("{} (record {}), {scope}", as_of(detail.as_of), detail.log_seq)));
-    rows.push(Row::labelled(2, "overall", overall(&detail.overall)));
+    rows.push(Row::labelled(2, "overall", overall_readiness(&detail.overall)));
     rows.extend(counts(2, &detail.overall.counts));
     let targets: Vec<String> = detail.boards.iter().map(|b| release_target(&b.summary)).collect();
     let targets = if targets.is_empty() { "none".to_owned() } else { targets.join("; ") };
@@ -416,29 +416,7 @@ fn readiness(board: &MilestoneBoardSummary) -> Row {
 }
 
 fn readiness_text(board: &MilestoneBoardSummary) -> String {
-    if board.ready || board.not_ready_reasons.is_empty() {
-        return if board.ready { "ready".to_owned() } else { "not ready".to_owned() };
-    }
-    let reasons: Vec<String> = board.not_ready_reasons.iter().map(|r| clean(&r.to_string())).collect();
-    format!("not ready: {}", reasons.join("; "))
-}
-
-fn overall(overall: &MilestoneOverall) -> String {
-    let ready = if overall.ready {
-        "ready".to_owned()
-    } else if overall.not_ready_boards.is_empty() {
-        "not ready".to_owned()
-    } else {
-        let boards: Vec<String> = overall.not_ready_boards.iter().map(ToString::to_string).collect();
-        format!("not ready (boards {})", boards.join(", "))
-    };
-    format!("{ready}; {}", progress(&overall.counts))
-}
-
-/// Combined or board-local progress: what is done of the scope committed and added, and what is open.
-fn progress(counts: &MilestoneCounts) -> String {
-    let scope = counts.original_committed + counts.added_after_activation;
-    format!("{} of {scope} done, {} open", counts.completed_total, counts.remaining_open)
+    clean(&board_readiness(board))
 }
 
 fn counts(indent: usize, c: &MilestoneCounts) -> Vec<Row> {

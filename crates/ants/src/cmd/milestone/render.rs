@@ -4,6 +4,7 @@
 //! kinds of release-inclusion evidence (landed, contained, verified in the candidate) print apart, and nothing printed
 //! says work is left out of a release.
 
+use ants_client::milestones::{board_readiness, overall_readiness, progress};
 use ants_proto::{
     BlockerRef, BoardFocusEntry, CandidateView, DepKind, DisarmResolution, DisarmStatus, DisarmTrigger, DispatchRank,
     EvidenceSlot, EvidenceTarget, EvidenceUnknownReason, FocusStatus, LandedSource, LateMergeAction, LateMergeWarning,
@@ -107,15 +108,7 @@ fn summary_line(summary: &MilestoneSummary) -> String {
 }
 
 fn overall_line(overall: &MilestoneOverall) -> String {
-    let mut line = if overall.ready {
-        "ready".to_owned()
-    } else if overall.not_ready_boards.is_empty() {
-        "not ready".to_owned()
-    } else {
-        let boards: Vec<String> = overall.not_ready_boards.iter().map(ToString::to_string).collect();
-        format!("not ready (boards {})", boards.join(", "))
-    };
-    line = format!("{line}; {}", progress(&overall.counts));
+    let mut line = overall_readiness(overall);
     if overall.pending_disarms > 0 {
         line = format!("{line}; {} disarm(s) left to do", overall.pending_disarms);
     }
@@ -125,33 +118,19 @@ fn overall_line(overall: &MilestoneOverall) -> String {
     line
 }
 
-fn progress(counts: &MilestoneCounts) -> String {
-    let scope = counts.original_committed + counts.added_after_activation;
-    format!("{} of {scope} done, {} open", counts.completed_total, counts.remaining_open)
-}
-
 fn board_line(board: &MilestoneBoardSummary) -> String {
     if !board.readable {
         return format!("{}: {} (not readable)", board.board, board.participation.as_str());
     }
     let release = board.release_version.as_deref().map_or_else(String::new, |v| format!(", release {}", name(v)));
-    let ready = if board.ready { "ready".to_owned() } else { not_ready(board) };
     format!(
         "{}: {}{release}, {}; {}; {}",
         board.board,
         board.participation.as_str(),
         focus_view(&board.focus.status),
         progress(&board.counts),
-        ready
+        board_readiness(board)
     )
-}
-
-fn not_ready(board: &MilestoneBoardSummary) -> String {
-    if board.not_ready_reasons.is_empty() {
-        return "not ready".to_owned();
-    }
-    let reasons: Vec<String> = board.not_ready_reasons.iter().map(ToString::to_string).collect();
-    format!("not ready: {}", reasons.join("; "))
 }
 
 fn focus_view(status: &FocusStatus) -> String {
@@ -241,7 +220,7 @@ fn board_detail(board: &MilestoneBoardSnapshot) -> Vec<String> {
         ),
     );
     field("candidate", summary.candidate.as_ref().map_or_else(|| "none".to_owned(), candidate));
-    field("readiness", if summary.ready { "ready".to_owned() } else { not_ready(summary) });
+    field("readiness", board_readiness(summary));
     lines.extend(counts_lines(&summary.counts, "  "));
     let shown = board.tasks.len();
     let scope = match board.tasks_scope {
