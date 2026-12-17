@@ -558,7 +558,7 @@ impl Engine {
             Assignee::Human { human } => human,
             Assignee::Team { .. } => return None,
         };
-        let (author, pusher) = self.state.review_parties(pull, head).ok()?;
+        let (author, pusher) = self.state.review_parties(pull, head, false).ok()?;
         if author.as_ref() == Some(reviewer) || pusher.as_ref() == Some(reviewer) {
             return None;
         }

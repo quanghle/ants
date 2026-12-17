@@ -62,11 +62,13 @@ pub async fn announcement(js: &jetstream::Context, domain: Option<&JsDomain>) ->
     Ok(Some(Announcement { source: source.to_owned(), base_url: meta.base_url.clone(), age }))
 }
 
-/// Read the head and the local members excluded from reviewing it. External PRs have no colony forge provenance.
+/// Read the head and the local members excluded from reviewing it, `requesting` reviews of it or closing one
+/// ([`state::State::review_parties`]). External PRs have no colony forge provenance.
 pub(super) async fn review_head(
     tasks: &DirectKv,
     url: &str,
     requested: Option<&str>,
+    requesting: bool,
 ) -> Result<Result<Option<ReviewHead>, &'static str>> {
     let canonical = ForgePullUrl::parse(url);
     let kv = tasks.whole_bucket(FORGE_STATE_BUCKET).await?;
@@ -95,7 +97,7 @@ pub(super) async fn review_head(
         return Ok(Err("wait for the active forge to publish this pull request, then request review again"));
     };
     Ok(state
-        .review_parties(pull, requested)
+        .review_parties(pull, requested, requesting)
         .map(|(author, last_pusher)| Some(ReviewHead { head: pull.head.clone(), author, last_pusher })))
 }
 

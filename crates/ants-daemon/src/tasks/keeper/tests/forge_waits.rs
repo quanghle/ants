@@ -428,6 +428,45 @@ async fn a_review_on_the_forge_closes_the_review_task_of_its_reviewer_for_the_he
     assert!(reason.contains("> Handle an unknown kind."), "{reason}");
 }
 
+/// A review attempt that recorded a branch and links no pull request closes with its verdict after the pull request
+/// under review landed, which no longer takes a request for reviews.
+#[tokio::test]
+async fn a_review_closes_with_its_verdict_after_its_pull_request_landed() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    let js = &colony.js;
+    announce(js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
+    let mut board = colony.stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
+    board.reviews =
+        vec![ReviewRule { aspect: "code".to_owned(), by: Assignee::Ant { ant: p("dev-a") }, alternate: None }];
+    colony.stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
+    let (task, fence) = colony.task("Port the tabs").await;
+    colony.link(&task, fence, &pull_url(7)).await;
+    put(js, "pull.quang.ants.7", &pull_value("s1", 7, "open", &[], json!([]))).await;
+    colony.park(&task, fence, WaitKind::Review, Some("abc1234ffff")).await;
+    let review = colony.stores.descendants(&task).await.unwrap()[0].id.clone();
+    let (_, review_fence) =
+        applied(Some(colony.keeper.answer(&change(&ant("dev-a"), &review, started("dev-a"))).await.unwrap()));
+    let under = |change: TaskChange| {
+        let mut request = super::change(&ant("dev-a"), &review, change);
+        request.fence = Some(review_fence);
+        request.thread_id = Some(thread());
+        request
+    };
+    let branch = ants_proto::Branch { name: "ants/dev-a/review".into(), unpushed: false };
+    applied(Some(colony.keeper.answer(&under(TaskChange::AttemptBranch { branch })).await.unwrap()));
+    let run = TaskChange::AttemptTrailRun { run: "run-7".parse().unwrap() };
+    applied(Some(colony.keeper.answer(&under(run)).await.unwrap()));
+
+    put(js, "pull.quang.ants.7", &pull_value("s1", 7, "landed", &[], json!([]))).await;
+    let why = colony.refused_wait(&task, fence, WaitKind::Review, "abc1234ffff").await;
+    assert!(why.contains("link an open pull request before requesting review"), "{why}");
+    let close = TaskChange::closed(Resolution::Done, "approved at abc1234ffff", Some(ReviewVerdict::Approve));
+    applied(Some(colony.keeper.answer(&under(close)).await.unwrap()));
+    let closed = colony.task_now(&review).await;
+    assert_eq!((closed.state, closed.verdict), (TaskState::Done, Some(ReviewVerdict::Approve)));
+}
+
 #[tokio::test]
 async fn review_wait_reroutes_after_a_push_and_refuses_an_impossible_round() {
     let Some(server) = NatsServer::start() else { return };

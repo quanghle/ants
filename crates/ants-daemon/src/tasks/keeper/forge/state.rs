@@ -180,17 +180,19 @@ impl State {
         (pull.source == source).then_some(pull)
     }
 
-    /// Missing provenance blocks review. A known foreign member excludes no local user.
+    /// Missing provenance blocks review. A known foreign member excludes no local user. Only `requesting` reviews needs
+    /// the pull request open: a review of one landed or closed since still closes with its verdict.
     pub(super) fn review_parties(
         &self,
         pull: &ForgePull,
         head: Option<&str>,
+        requesting: bool,
     ) -> Result<(Option<UserId>, Option<UserId>), &'static str> {
         let (source, meta) = self.active().ok_or("restore the active forge announcement before requesting review")?;
         if pull.source != source || !pull.base_url.eq_ignore_ascii_case(&meta.base_url) {
             return Err("refresh the pull request from the active forge before requesting review");
         }
-        if pull.state != ants_proto::forge::ForgePullState::Open {
+        if requesting && pull.state != ants_proto::forge::ForgePullState::Open {
             return Err("link an open pull request before requesting review");
         }
         if !ants_proto::is_commit_sha(&pull.head) || head.is_some_and(|h| !pull.head.eq_ignore_ascii_case(h)) {
@@ -271,19 +273,19 @@ mod tests {
             value["last_pusher"] = pusher.into();
             state.take("pull.quang.ants.7", Some(&serde_json::to_vec(&value).unwrap()), Utc::now());
             let snapshot = state.pull("quang", "ants", 7).unwrap();
-            let (author, last) = state.review_parties(snapshot, Some(head)).unwrap();
+            let (author, last) = state.review_parties(snapshot, Some(head), true).unwrap();
             assert_eq!(author.unwrap().as_str(), "dev-b");
             assert_eq!(last.as_ref().map(UserId::as_str), expected);
-            assert!(state.review_parties(snapshot, Some(&head[..6])).is_err());
+            assert!(state.review_parties(snapshot, Some(&head[..6]), true).is_err());
             if head != "abc1234" {
-                assert!(state.review_parties(snapshot, Some("abc1234")).is_err());
+                assert!(state.review_parties(snapshot, Some("abc1234"), true).is_err());
             }
         }
         for field in ["author_member", "last_pusher"] {
             let mut unknown = value.clone();
             unknown.as_object_mut().unwrap().remove(field);
             state.take("pull.quang.ants.7", Some(&serde_json::to_vec(&unknown).unwrap()), Utc::now());
-            assert!(state.review_parties(state.pull("quang", "ants", 7).unwrap(), None).is_err());
+            assert!(state.review_parties(state.pull("quang", "ants", 7).unwrap(), None, true).is_err());
         }
     }
 

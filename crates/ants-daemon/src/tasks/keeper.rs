@@ -434,7 +434,7 @@ impl Keeper {
             waited_on(view.set.get(&parent)?, None)
         });
         let forge = if let Some(url) = url {
-            match forge::review_head(&self.stores.tasks, &url, of.head.as_deref()).await? {
+            match forge::review_head(&self.stores.tasks, &url, of.head.as_deref(), false).await? {
                 Ok(forge) => forge,
                 Err(why) => return Ok(Err(TaskRefusal::Invalid { why: why.to_owned() })),
             }
@@ -456,7 +456,7 @@ impl Keeper {
             return Ok(Err(reason));
         }
         let forge = if let Some(url) = waited_on(task, None) {
-            match forge::review_head(&self.stores.tasks, &url, wait.on.as_deref()).await? {
+            match forge::review_head(&self.stores.tasks, &url, wait.on.as_deref(), true).await? {
                 Ok(Some(pull)) => {
                     if reviews::head_moved(&view.set, task, wait.set_at, &url, &pull.head) {
                         return Ok(Err(TaskRefusal::Invalid {
