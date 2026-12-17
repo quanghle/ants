@@ -41,6 +41,7 @@ use crate::records::direct_kv::Lookup;
 
 mod admins;
 mod blocker_ledger;
+mod duplicates;
 mod forge;
 mod milestones;
 mod read;
@@ -395,9 +396,6 @@ impl Keeper {
         if let Err(refusal) = request.check_op() {
             return refused(refusal);
         }
-        if let Some(what) = not_yet_enabled(request) {
-            return refused(TaskRefusal::NotYetEnabled { what: what.to_owned() });
-        }
         if request.op.is_milestone() {
             return self.settle_milestone(view, request).await;
         }
@@ -407,12 +405,18 @@ impl Keeper {
         };
         let admin = admins::check(self.admins.as_ref(), request, Utc::now()).await;
         view.set.set_forge(context.forge.as_deref());
+        let duplicate = self.duplicate_reads(request).await?;
         let mut busy = request.task().cloned();
         for _ in 0..TRIES {
-            let write = match decide(view, &context, request, &admin, Utc::now()) {
+            let mut write = match decide(view, &context, request, &admin, Utc::now()) {
                 Ok(write) => write,
                 Err(outcome) => return Ok(outcome),
             };
+            if let Some(reads) = &duplicate
+                && let Err(refusal) = duplicates::plan(view, reads, request, &mut write)
+            {
+                return refused(refusal);
+            }
             if matches!(write.record.event.change, TaskChange::WaitSet { .. })
                 && reviews::review_wait(&write.record.task).is_some()
             {
@@ -445,6 +449,9 @@ impl Keeper {
                 self.forge_wake.notify_one();
                 if let Ok(moved) = self.catch_up(view).await? {
                     self.write_queue(view, moved).await;
+                }
+                if duplicate.is_some() {
+                    self.reconcile_pending(view).await?;
                 }
                 if !context.board.reviews.is_empty() {
                     let boards = [(context.board.prefix.clone(), context.board.clone())].into();
@@ -685,17 +692,6 @@ impl Keeper {
             return Ok(Err(TaskRefusal::Invalid { why }));
         }
         Ok(Ok(Context { board, directory, forge: self.forge() }))
-    }
-}
-
-/// What of `request` the keeper does not act on yet: closes as a duplicate land with the keeper's duplicate work
-/// (`docs/design/milestones.md` §2.3), and activation with dispatch ([`milestones::ACTIVATION_ENABLED`]).
-fn not_yet_enabled(request: &TaskRequest) -> Option<&'static str> {
-    match &request.op {
-        TaskOp::Change { change: TaskChange::Closed { duplicate, .. }, .. } if !duplicate.is_none() => {
-            Some("closing a task as a duplicate")
-        }
-        _ => None,
     }
 }
 

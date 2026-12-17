@@ -170,6 +170,7 @@ impl TaskDraft {
             updated_at: at,
             graph_seq: 0,
             pending_removal_watches: Vec::new(),
+            pending_duplicate: None,
         };
         task.check()?;
         Ok(task)
@@ -321,6 +322,12 @@ pub enum TaskChange {
         from: TaskId,
         to: TaskId,
     },
+    /// The keeper made what the task's close as a duplicate left pending ([`Task::pending_duplicate`]), but for the
+    /// changes the log refused, `skipped`: it never comes from a request.
+    DuplicateSettled {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skipped: Vec<super::SkippedMove>,
+    },
     /// A closed or stalled task is open again; its misses start over.
     Reopened {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -427,6 +434,7 @@ impl TaskChange {
             Self::Stalled { .. } => "stalled",
             Self::Closed { .. } => "closed",
             Self::DuplicateDepReplaced { .. } => "duplicate_dep_replaced",
+            Self::DuplicateSettled { .. } => "duplicate_settled",
             Self::Reopened { .. } => "reopened",
             Self::Linked { .. } => "linked",
             Self::Unlinked { .. } => "unlinked",
@@ -456,6 +464,9 @@ pub struct CloseDuplicate {
     pub candidate_decision: Option<CandidateDecision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removal_action: Option<RemovalAction>,
+    /// What the close leaves to change on other keys, as the keeper planned it before storing it: never asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<Box<super::PendingDuplicate>>,
 }
 
 impl CloseDuplicate {
@@ -476,6 +487,9 @@ impl CloseDuplicate {
         };
         if original == task {
             return Err(format!("task {task} is no duplicate of itself"));
+        }
+        if self.pending.as_ref().is_some_and(|p| p.original != *original) {
+            return Err(format!("the changes pending of a close as a duplicate of {original} follow another original"));
         }
         if resolution != Resolution::Done {
             return Err("a duplicate closes done".to_owned());
@@ -817,6 +831,7 @@ impl Task {
                 }
             }
             TaskChange::DuplicateDepReplaced { from, to } => self.replace_duplicate_dep(from, to)?,
+            TaskChange::DuplicateSettled { .. } => self.settle_duplicate()?,
             TaskChange::Deferred { until } => {
                 if !matches!(self.state, TaskState::Open | TaskState::Stalled | TaskState::Deferred) {
                     return Err(self.wrong_state("only an open, stalled or deferred task is deferred"));
@@ -882,6 +897,13 @@ impl Task {
 
     /// Move `Blocks(from)` onto `to`: dropped where the task is `to` or already blocked by it, a related or
     /// discovered-from dependency on `to` becoming blocks, refused where `to` is the task's parent, a cycle.
+    fn settle_duplicate(&mut self) -> Result<(), TaskRefusal> {
+        match self.pending_duplicate.take() {
+            Some(_) => Ok(()),
+            None => Err(TaskRefusal::Invalid { why: format!("task {} left nothing pending as a duplicate", self.id) }),
+        }
+    }
+
     fn replace_duplicate_dep(&mut self, from: &TaskId, to: &TaskId) -> Result<(), TaskRefusal> {
         let invalid = |why: String| TaskRefusal::Invalid { why };
         let blocks = |on: &TaskId| Dependency { kind: DepKind::Blocks, on: on.clone() };
@@ -1124,6 +1146,7 @@ impl Task {
                 self.reason = Some(reason.clone());
                 self.verdict = *verdict;
                 self.duplicate_of.clone_from(&duplicate.duplicate_of);
+                self.pending_duplicate.clone_from(&duplicate.pending);
             }
             TaskChange::Reopened { reason } => self.reopen(reason.as_ref())?,
             _ => unreachable!("a change of the task's fields"),

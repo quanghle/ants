@@ -104,6 +104,9 @@ pub(super) struct View {
     pub milestones: BTreeMap<MilestoneId, MilestoneRecord>,
     /// Every board's focus, as the focus key's last record holds it.
     pub focus: FocusTable,
+    /// The tasks closed as duplicates whose closes left changes pending ([`Task::pending_duplicate`]), by the
+    /// sequence of the close.
+    pub duplicates: BTreeSet<(u64, TaskId)>,
     /// The stream sequence of each key's last message.
     last: HashMap<String, u64>,
     /// Why each key whose last message is no record of its task cannot be read.
@@ -233,7 +236,15 @@ impl View {
     /// Take the task of `record` as its record holds it.
     fn take_task_of(&mut self, record: TaskRecord) -> Moved {
         let task = record.task.id.clone();
-        let parents_before = self.set.insert(record.task).map_or_default(|old| old.parents());
+        let pending = record.task.pending_duplicate.as_ref().map(|p| p.close_seq);
+        let old = self.set.insert(record.task);
+        if let Some(seq) = old.as_ref().and_then(|old| old.pending_duplicate.as_ref()).map(|p| p.close_seq) {
+            self.duplicates.remove(&(seq, task.clone()));
+        }
+        if let Some(seq) = pending {
+            self.duplicates.insert((seq, task.clone()));
+        }
+        let parents_before = old.map_or_default(|old| old.parents());
         Moved { task, parents_before }
     }
 

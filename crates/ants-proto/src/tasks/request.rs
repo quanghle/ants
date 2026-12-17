@@ -13,7 +13,7 @@ use super::{
     Assignee, BlockerBatchDraft, BlockerBatchItem, BlockerLedger, BlockerReceiptKey, BoardPrefix, PendingBlockerBatch,
     Requester, TaskChange, TaskDraft, TaskId, TaskKind, TaskRefusal, WaitOutcome, WaitSpec,
 };
-use crate::{AdminProof, Error, PersonAnswerEvidence, TASKADM_TTL, ThreadId, UserId, subject};
+use crate::{AdminProof, CloseDuplicate, Error, PersonAnswerEvidence, TASKADM_TTL, ThreadId, UserId, subject};
 #[cfg(doc)]
 use crate::{TASK_QUEUE_BUCKET, TASKADM_REPEAT, TASKS_BUCKET};
 
@@ -246,9 +246,13 @@ impl TaskRequest {
             }
             TaskOp::Milestone(op) => op.check().or_else(|why| invalid(&why)),
             TaskOp::BoardFocus(op) => op.check().or_else(|why| invalid(&why)),
-            TaskOp::Change { change: TaskChange::DuplicateDepReplaced { .. }, .. } => {
-                invalid("only the keeper moves a duplicate's dependents")
-            }
+            TaskOp::Change {
+                change:
+                    TaskChange::DuplicateDepReplaced { .. }
+                    | TaskChange::DuplicateSettled { .. }
+                    | TaskChange::Closed { duplicate: CloseDuplicate { pending: Some(_), .. }, .. },
+                ..
+            } => invalid("only the keeper moves a duplicate's dependents and milestone"),
             TaskOp::Change { change: TaskChange::Created { .. }, .. } => invalid("a task is created by a creation"),
             TaskOp::Change { change, .. } if change.needs_fence() && self.fence.is_none() => {
                 invalid("a change of the live attempt names its fence")

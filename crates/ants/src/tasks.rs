@@ -614,10 +614,21 @@ pub fn event_line(seq: u64, event: &TaskEvent) -> String {
         TaskChange::Noted { note, .. } => format!("note: {}", crate::text::one_line(note, REASON_WIDTH)),
         TaskChange::Edited { no_trail: Some(true), .. } => "edited: no_trail set".to_owned(),
         TaskChange::Edited { no_trail: Some(false), .. } => "edited: no_trail cleared".to_owned(),
+        TaskChange::DuplicateSettled { skipped } if !skipped.is_empty() => {
+            let keys: Vec<String> = skipped.iter().map(|s| moved_key(&s.of)).collect();
+            format!("duplicate settled, skipped {}", keys.join(", "))
+        }
         change => change.name().replace('_', " "),
     };
     let fence = event.fence.map_or_default(|f| format!(" (attempt {f})"));
     format!("{seq:>6}  {}  {}{fence}: {what}", event.at.to_rfc3339(), event.by)
+}
+
+fn moved_key(key: &ants_proto::MovedKey) -> String {
+    match key {
+        ants_proto::MovedKey::Task(task) => task.to_string(),
+        ants_proto::MovedKey::Milestone(milestone) => milestone.to_string(),
+    }
 }
 
 #[cfg(test)]

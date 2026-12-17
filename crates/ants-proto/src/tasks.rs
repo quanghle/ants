@@ -52,7 +52,8 @@ pub use milestone::evidence::{
 };
 pub use milestone::policy::{BoardPlan, MilestonePolicy, PlanPick, PlanSlot, TaskSchedule, plan_order, prerequisites};
 pub use milestone::record::{
-    FocusRecord, FollowUpSpec, LateMergeRef, MilestoneRecord, Pending, PendingOp, SkippedFollowUp,
+    DuplicateMilestoneMove, DuplicateMove, FocusRecord, FollowUpSpec, LateMergeRef, MilestoneRecord, MovedKey, Pending,
+    PendingDuplicate, PendingOp, SkippedFollowUp, SkippedMove,
 };
 pub use milestone::removal::{
     CandidateDecision, CandidateInvalidation, ContainmentAttestation, DisarmAcceptedRisk, DisarmObservation,
@@ -971,6 +972,10 @@ pub struct Task {
     /// add them to the removal's watch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_removal_watches: Vec<PendingRemovalWatch>,
+    /// Of a task closed as a duplicate: what its close left to change on other keys, until the keeper records it
+    /// settled ([`TaskChange::DuplicateSettled`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_duplicate: Option<Box<PendingDuplicate>>,
 }
 
 fn is_zero(n: &u64) -> bool {

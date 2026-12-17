@@ -70,6 +70,56 @@ pub struct SkippedFollowUp {
     pub refusal: TaskRefusal,
 }
 
+/// What a close as a duplicate leaves to change on other keys (`docs/design/milestones.md` §2.3, close as duplicate):
+/// planned before the close was stored ([`crate::plan_duplicate_close`]), carried by the close's event and by the
+/// duplicate ([`crate::Task::pending_duplicate`]) until the keeper records them settled
+/// ([`crate::TaskChange::DuplicateSettled`]), each made once, in order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingDuplicate {
+    /// The original the duplicate's dependents and milestone follow.
+    pub original: TaskId,
+    /// The sequence of the close: the pending changes of all keys are made in the order of the changes leaving them.
+    pub close_seq: u64,
+    /// The changes of the duplicate's dependents and open parents, each moving a dependency on it onto the original.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moves: Vec<DuplicateMove>,
+    /// The change of the duplicate's milestone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub milestone: Option<DuplicateMilestoneMove>,
+}
+
+/// A change of task `task` a close as a duplicate leaves to make.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuplicateMove {
+    pub task: TaskId,
+    pub change: crate::TaskChange,
+}
+
+/// The change of milestone `milestone` a close as a duplicate leaves to make, planned on its record at `read_seq`: made
+/// only while the milestone is still as it was.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuplicateMilestoneMove {
+    pub milestone: MilestoneId,
+    pub read_seq: u64,
+    pub change: super::MilestoneChange,
+}
+
+/// A change a close as a duplicate left to make that the log refused when the keeper came to make it, and why: not
+/// made, left for repair or a human.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedMove {
+    pub of: MovedKey,
+    pub refusal: TaskRefusal,
+}
+
+/// The key a change of a close as a duplicate is of.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MovedKey {
+    Task(TaskId),
+    Milestone(MilestoneId),
+}
+
 /// The exposure of a removed task whose late merge a resolution decided.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LateMergeRef {

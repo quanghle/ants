@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ants_proto::{
     FOCUS_KEY, FocusOp, FocusRecord, FollowUpDraft, InviteResponse, Link, MergedPull, MilestoneChange, MilestoneId,
-    MilestoneOp, MilestonePhase, MilestoneRecord, PendingOp, RemovalAction, RemovalTerms, TaskState, Uuid,
+    MilestoneOp, MilestonePhase, MilestoneRecord, PendingOp, RemovalAction, RemovalTerms, Uuid,
 };
 
 use super::super::milestones::{Put, World, decide};
@@ -21,7 +21,7 @@ const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
 /// The stores of [`with_board`] with board `hb` of team eng beside `sq` of team backend: dev-a leads backend, so acts
 /// for `sq` alone; boss leads eng, above backend, so acts for both.
-async fn two_boards(server: &NatsServer) -> jetstream::Context {
+pub(super) async fn two_boards(server: &NatsServer) -> jetstream::Context {
     let (_client, js) = bus_with_board(server).await;
     let mut board = Stores::open(&js, None).await.unwrap().board(&"sq".parse().unwrap()).await.unwrap().unwrap();
     board.prefix = "hb".parse().unwrap();
@@ -30,11 +30,11 @@ async fn two_boards(server: &NatsServer) -> jetstream::Context {
     js
 }
 
-async fn keeper(js: &jetstream::Context) -> Keeper {
+pub(super) async fn keeper(js: &jetstream::Context) -> Keeper {
     Keeper::open(js, None).await.unwrap().with_activation()
 }
 
-fn ms(by: &Requester, op: MilestoneOp) -> TaskRequest {
+pub(super) fn ms(by: &Requester, op: MilestoneOp) -> TaskRequest {
     TaskRequest::new(by, TaskOp::Milestone(op))
 }
 
@@ -42,7 +42,7 @@ fn board(prefix: &str) -> BoardPrefix {
     prefix.parse().unwrap()
 }
 
-fn create_ms(name: &str, on: &str, release_version: Option<&str>) -> MilestoneOp {
+pub(super) fn create_ms(name: &str, on: &str, release_version: Option<&str>) -> MilestoneOp {
     MilestoneOp::Create {
         name: name.to_owned(),
         board: board(on),
@@ -52,25 +52,25 @@ fn create_ms(name: &str, on: &str, release_version: Option<&str>) -> MilestoneOp
 }
 
 /// The milestone a create stored, from its outcome.
-fn milestone_applied(outcome: TaskOutcome) -> (MilestoneId, u64) {
+pub(super) fn milestone_applied(outcome: TaskOutcome) -> (MilestoneId, u64) {
     match outcome {
         TaskOutcome::MilestoneApplied { milestone, last, .. } => (milestone, last),
         other => panic!("{other:?} rather than a milestone applied"),
     }
 }
 
-fn refused(outcome: TaskOutcome) -> TaskRefusal {
+pub(super) fn refused(outcome: TaskOutcome) -> TaskRefusal {
     match outcome {
         TaskOutcome::Refused { refusal } => refusal,
         other => panic!("{other:?} rather than a refusal"),
     }
 }
 
-async fn answer(keeper: &Keeper, request: &TaskRequest) -> TaskOutcome {
+pub(super) async fn answer(keeper: &Keeper, request: &TaskRequest) -> TaskOutcome {
     keeper.answer(request).await.unwrap()
 }
 
-async fn task_on(keeper: &Keeper, on: &str, title: &str) -> TaskId {
+pub(super) async fn task_on(keeper: &Keeper, on: &str, title: &str) -> TaskId {
     match answer(keeper, &create_on(on, &human(), title, |_| {})).await {
         TaskOutcome::Applied { task, .. } => task,
         other => panic!("{other:?}"),
@@ -78,7 +78,7 @@ async fn task_on(keeper: &Keeper, on: &str, title: &str) -> TaskId {
 }
 
 /// Every record of milestone `id`'s key, oldest first.
-async fn records(stores: &Stores, id: &MilestoneId) -> Vec<MilestoneRecord> {
+pub(super) async fn records(stores: &Stores, id: &MilestoneId) -> Vec<MilestoneRecord> {
     let entries = stores.tasks.entries_after(&id.key(), 0).await.unwrap();
     entries
         .into_iter()
@@ -91,7 +91,7 @@ async fn records(stores: &Stores, id: &MilestoneId) -> Vec<MilestoneRecord> {
         .collect()
 }
 
-async fn milestone(stores: &Stores, id: &MilestoneId) -> MilestoneRecord {
+pub(super) async fn milestone(stores: &Stores, id: &MilestoneId) -> MilestoneRecord {
     records(stores, id).await.pop().unwrap()
 }
 
@@ -169,7 +169,7 @@ fn removal(m: &MilestoneId, merged: &TaskId, digest: String, titles: &[&str]) ->
 }
 
 /// The digest a preview of removing `merged` from `m` shows now, as the keeper computes it.
-async fn preview_digest(stores: &Stores, m: &MilestoneId, merged: &TaskId) -> String {
+pub(super) async fn preview_digest(stores: &Stores, m: &MilestoneId, merged: &TaskId) -> String {
     let mut view = View::default();
     view.catch_up(&stores.tasks).await.unwrap();
     let boards = stores.boards().await.unwrap().into_iter().map(|b| (b.prefix.clone(), b)).collect();
@@ -293,7 +293,7 @@ async fn whoever_acts_for_a_board_creates_invites_answers_and_leaves_for_it_alon
 }
 
 #[tokio::test]
-async fn activation_is_refused_until_dispatch_follows_milestones_as_a_duplicate_close_is() {
+async fn activation_is_refused_until_dispatch_follows_milestones() {
     let Some(server) = NatsServer::start() else { return };
     let (_client, js) = bus_with_board(&server).await;
     let keeper = Keeper::open(&js, None).await.unwrap();
@@ -314,19 +314,6 @@ async fn activation_is_refused_until_dispatch_follows_milestones_as_a_duplicate_
     };
     assert_eq!(set.as_str(), "sq");
     assert!(focus_records(keeper.stores()).await.pop().unwrap().table.board(&board("sq")).spillover);
-
-    let task = task_on(&keeper, "sq", "Port the fields").await;
-    let original = task_on(&keeper, "sq", "Port the fields again").await;
-    let mut duplicate = TaskChange::closed(Resolution::Done, "a duplicate", None);
-    if let TaskChange::Closed { duplicate, .. } = &mut duplicate {
-        duplicate.duplicate_of = Some(original.clone());
-    }
-    let close = TaskRequest::new(&human(), TaskOp::Change { task: task.clone(), change: duplicate });
-    assert_eq!(
-        refused(answer(&keeper, &close).await),
-        TaskRefusal::NotYetEnabled { what: "closing a task as a duplicate".to_owned() }
-    );
-    assert_eq!(keeper.stores().task(&task).await.unwrap().unwrap().task.state, TaskState::Open);
 }
 
 #[tokio::test]

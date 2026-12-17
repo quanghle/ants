@@ -284,6 +284,7 @@ fn task(base: &str) -> Task {
         updated_at: at(0),
         graph_seq: 0,
         pending_removal_watches: Vec::new(),
+        pending_duplicate: None,
     }
 }
 

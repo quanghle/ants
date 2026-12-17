@@ -106,8 +106,18 @@ sequence and one check order every change of tasks, milestones and focus. A chan
 arriving in its milestone, the revert or disable tasks a removal asks for) records them as pending in its own record;
 the keeper makes each once, checked first, then records them settled, before it answers and before it decides
 anything else, so a keeper stopped between two writes leaves nothing half made and a repeated request is answered as
-first. A removal applies only while its preview digest still matches. Activating a milestone, and closing a task as a
-duplicate, are refused (`not_yet_enabled`) until dispatch follows milestones.
+first. A removal applies only while its preview digest still matches. Activating a milestone is refused
+(`not_yet_enabled`) until dispatch follows milestones.
+
+Closing a task as a duplicate (`duplicate_of`) is planned whole before anything is stored: the original is the task
+the named one leads to past any chain of duplicates; each task blocked by the duplicate is blocked by the original
+instead, and each open parent of the duplicate is blocked by the original; in the duplicate's milestone the original
+takes its place (already in the scope, it takes the blocker mark; on a board taking part, it joins), or else the
+duplicate leaves the milestone by the removal rules, under a removal preview's digest. A move that would close a cycle,
+break a task's bounds, or a milestone change the closer may not make refuses the close, and nothing changes. The close
+stores the moves as pending (`pending_duplicate`); the keeper makes each once, as for a milestone's pending changes,
+then records `duplicate_settled` on the duplicate, with any move the log refused by then recorded as skipped. A change
+of the original or of a dependent stored while the close is decided makes the keeper decide it again.
 
 ## References
 

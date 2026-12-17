@@ -260,6 +260,24 @@ fn malformed_milestone_requests_and_reads_are_refused() {
         TaskOp::Change { task: "ants-a5".parse().unwrap(), change: replaced },
     );
     assert!(invalid(&forged), "only the keeper moves a duplicate's dependents");
+    let mut settled = forged;
+    settled.op = TaskOp::Change {
+        task: "ants-a5".parse().unwrap(),
+        change: TaskChange::DuplicateSettled { skipped: Vec::new() },
+    };
+    assert!(invalid(&settled), "only the keeper settles a duplicate's moves");
+    let mut planned = TaskChange::closed(Resolution::Done, "a duplicate", None);
+    if let TaskChange::Closed { duplicate, .. } = &mut planned {
+        duplicate.duplicate_of = Some("ants-a3".parse().unwrap());
+        duplicate.pending = Some(Box::new(PendingDuplicate {
+            original: "ants-a3".parse().unwrap(),
+            close_seq: 9,
+            moves: Vec::new(),
+            milestone: None,
+        }));
+    }
+    settled.op = TaskOp::Change { task: "ants-a5".parse().unwrap(), change: planned };
+    assert!(invalid(&settled), "only the keeper plans a duplicate's moves");
     assert!(
         !TaskOp::Milestone(MilestoneOp::Invite { milestone: id("ms-k4p"), board: board("hub") }).is_blocker_ledger()
     );
@@ -465,4 +483,21 @@ fn a_duplicate_s_dependents_move_onto_the_original() {
     let parent = Dependency { kind: DepKind::ParentChild, on: "sq-o".parse().unwrap() };
     assert!(replace(&with(vec![blocks("sq-d"), parent])).is_err(), "blocked by its parent is a cycle");
     assert!(replace(&with(vec![])).is_err(), "nothing to move");
+
+    // What a close as a duplicate leaves pending rides on its event and stays on the task until settled, once.
+    let pending =
+        PendingDuplicate { original: "sq-o".parse().unwrap(), close_seq: 2, moves: Vec::new(), milestone: None };
+    let mut close = TaskChange::closed(Resolution::Done, "a duplicate", None);
+    if let TaskChange::Closed { duplicate, .. } = &mut close {
+        duplicate.duplicate_of = Some("sq-o".parse().unwrap());
+        duplicate.pending = Some(Box::new(pending.clone()));
+    }
+    let created = with(vec![]);
+    let closed = TaskEvent { change: close, ..created.clone() };
+    let held = Task::fold([(1, &created), (2, &closed)]).unwrap().unwrap();
+    assert_eq!(held.pending_duplicate.as_deref(), Some(&pending));
+    let settle = TaskEvent { change: TaskChange::DuplicateSettled { skipped: Vec::new() }, ..created.clone() };
+    let settled = Task::fold([(1, &created), (2, &closed), (3, &settle)]).unwrap().unwrap();
+    assert_eq!(settled.pending_duplicate, None);
+    assert!(Task::fold([(1, &created), (2, &closed), (3, &settle), (4, &settle)]).is_err(), "settled once");
 }

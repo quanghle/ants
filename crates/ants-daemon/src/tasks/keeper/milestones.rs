@@ -8,7 +8,8 @@
 //! in its own message ([`Pending`]); [`Keeper::reconcile_pending`] makes them, each checked first so a retry makes none
 //! twice, then records them settled, with the follow-up tasks it could not create. Every request and repair reconciles
 //! first, and again after each catch-up before deciding, so nothing is decided, and no answer given, on a log with a
-//! change half made. Allotting an id, the keeper counts as taken those a pending change reserved.
+//! change half made, the changes a close as a duplicate left ([`super::duplicates`]) taken in the same order.
+//! Allotting an id, the keeper counts as taken those a pending change reserved.
 //!
 //! Activation stays refused ([`TaskRefusal::NotYetEnabled`]) until dispatch follows milestones (ants-nu3.9).
 
@@ -16,9 +17,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ants_proto::{
     Board, BoardPrefix, DisarmStatus, Effect, FOCUS_KEY, FocusRecord, FollowUpSpec, FreshPull, LateMergeRef, Milestone,
-    MilestoneChange, MilestoneEvent, MilestoneId, MilestoneOp, MilestoneRecord, MilestoneWorld, OutstandingDisarm,
-    Pending, PendingOp, PreviewInvalidationReason, RemovalEvidenceAtApply, RemovalTerms, Requester, Rights,
-    SkippedFollowUp, Task, TaskChange, TaskEvent, TaskFacts, TaskId, TaskKind, TaskOp, TaskOutcome, TaskRecord,
+    MilestoneChange, MilestoneEvent, MilestoneId, MilestoneOp, MilestoneRecord, MilestoneWorld, MovedKey,
+    OutstandingDisarm, Pending, PendingOp, PreviewInvalidationReason, RemovalEvidenceAtApply, RemovalTerms, Requester,
+    Rights, SkippedFollowUp, Task, TaskChange, TaskEvent, TaskFacts, TaskId, TaskKind, TaskOp, TaskOutcome, TaskRecord,
     TaskRefusal, TaskRequest, TeamDirectory, UserId, Uuid, WorldTask, decide_focus, decide_milestone,
 };
 use anyhow::Result;
@@ -170,7 +171,7 @@ impl Keeper {
     }
 
     /// The humans of the bus.
-    async fn humans(&self) -> Result<BTreeSet<UserId>> {
+    pub(super) async fn humans(&self) -> Result<BTreeSet<UserId>> {
         let lasts = self.stores.humans.lasts(">").await?;
         Ok(lasts.messages.into_iter().filter(|m| m.value.is_some()).filter_map(|m| m.key.parse().ok()).collect())
     }
@@ -221,43 +222,40 @@ impl Keeper {
         })
     }
 
-    /// Make what the milestones' changes left pending on other keys, oldest first, each once, and record each settled
-    /// (`docs/design/milestones.md` §2.3): before any request is decided or answered and before any repair.
+    /// Make what the milestones' changes and the closes as a duplicate ([`super::duplicates`]) left pending on other
+    /// keys, oldest first, each once, and record each settled (`docs/design/milestones.md` §2.3): before any request
+    /// is decided or answered and before any repair.
     ///
     /// Fails, for the requester to ask again, when [`RECONCILE_WRITES`] writes (a test keeper's own cap) leave changes pending: no request is
     /// decided or answered on a log with a change half made, and the next request or repair settles on.
     pub(super) async fn reconcile_pending(&self, view: &mut View) -> Result<()> {
         let mut refused: BTreeMap<TaskId, TaskRefusal> = BTreeMap::new();
         let mut writes = 0;
-        loop {
-            let next = view
-                .milestones
-                .values()
-                .filter_map(|r| r.pending.first().map(|p| (p.origin_seq, r.milestone.id.clone())))
-                .min();
-            let Some((_, id)) = next else { return Ok(()) };
+        while let Some(next) = super::duplicates::next_of(view) {
             if writes == self.reconcile_writes {
-                anyhow::bail!(
-                    "milestone changes still pending after {writes} writes: the next request or repair goes on"
-                );
+                anyhow::bail!("changes still pending after {writes} writes: the next request or repair goes on");
             }
-            let put = match next_write(view, &id, &refused) {
-                Next::Put(put) => put,
-                Next::Refused(task, refusal) => {
-                    tracing::warn!(%task, %refusal, milestone = %id, "a follow-up task a milestone change asked for is refused");
-                    refused.insert(task, refusal);
-                    continue;
-                }
+            let put = match &next {
+                MovedKey::Task(duplicate) => super::duplicates::next_write(view, duplicate),
+                MovedKey::Milestone(id) => match next_write(view, id, &refused) {
+                    Next::Put(put) => put,
+                    Next::Refused(task, refusal) => {
+                        tracing::warn!(%task, %refusal, milestone = %id, "a follow-up task a milestone change asked for is refused");
+                        refused.insert(task, refusal);
+                        continue;
+                    }
+                },
             };
             writes += 1;
             if self.stores.tasks.append(&put.key, put.payload, view.upto, put.key_last).await? {
-                tracing::info!(key = put.key, milestone = %id, "settled a milestone change on another key");
+                tracing::info!(key = put.key, of = ?next, "settled a change on another key");
             }
             match self.catch_up(view).await? {
                 Ok(moved) => self.write_queue(view, moved).await,
                 Err(refusal) => return Err(refusal.into()),
             }
         }
+        Ok(())
     }
 }
 
@@ -312,12 +310,12 @@ pub(super) fn decide(world: &World<'_>, request: &TaskRequest, now: DateTime<Utc
     }
 }
 
-fn to_json(value: &impl serde::Serialize) -> Vec<u8> {
+pub(super) fn to_json(value: &impl serde::Serialize) -> Vec<u8> {
     serde_json::to_vec(value).expect("a record is plain data")
 }
 
 /// The record of `event`, stored at `seq`, of `current`, none for a creation.
-fn milestone_record(
+pub(super) fn milestone_record(
     current: Option<&Milestone>,
     event: MilestoneEvent,
     seq: u64,
@@ -506,7 +504,7 @@ fn milestone_put(view: &View, current: &MilestoneRecord, event: MilestoneEvent, 
     }
 }
 
-fn keeper_event(milestone: &MilestoneId, at: DateTime<Utc>, change: MilestoneChange) -> MilestoneEvent {
+pub(super) fn keeper_event(milestone: &MilestoneId, at: DateTime<Utc>, change: MilestoneChange) -> MilestoneEvent {
     MilestoneEvent { milestone: milestone.clone(), by: UserId::keeper(), at, request: None, change }
 }
 

@@ -111,6 +111,7 @@ fn a_task_as_folded_from_its_log() {
         updated_at: at(9),
         graph_seq: 0,
         pending_removal_watches: Vec::new(),
+        pending_duplicate: None,
     };
     snap("task", &task);
     let assignees = [

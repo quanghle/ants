@@ -230,7 +230,10 @@ pub use tasks::{
     MilestonePolicy, MilestoneWorld, PlanPick, PlanReads, PlanSlot, RemovalEvidenceAtApply, ScopeEntry, TaskFacts,
     TaskSchedule, WorldTask, decide_focus, decide_milestone, plan_duplicate_close, plan_order, prerequisites,
 };
-pub use tasks::{FocusRecord, FollowUpSpec, LateMergeRef, MilestoneRecord, Pending, PendingOp, SkippedFollowUp};
+pub use tasks::{
+    DuplicateMilestoneMove, DuplicateMove, FocusRecord, FollowUpSpec, LateMergeRef, MilestoneRecord, MovedKey, Pending,
+    PendingDuplicate, PendingOp, SkippedFollowUp, SkippedMove,
+};
 pub use teams::{
     TEAM_DIRECTORY_KEY, Team, TeamAdminOutcome, TeamAdminReply, TeamAdminRequest, TeamDirectory, TeamOp, TeamRefusal,
 };
