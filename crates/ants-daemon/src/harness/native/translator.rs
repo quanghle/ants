@@ -133,6 +133,7 @@ fn answer<R: JsonRpcResponse>(
 
 impl<N: Native> Translator<N> {
     pub(super) fn new(cli: Cli) -> Self {
+        cli.runs().helped_by(N::HELPERS);
         Self { cli, native: tokio::sync::OnceCell::new(), sessions: Mutex::default() }
     }
 
@@ -216,6 +217,7 @@ impl<N: Native> Translator<N> {
     /// How a session serving the thread opens, in `cwd` with `mcp_servers` and `skills`: reporting its sign-ins to MCP
     /// servers and the turns it starts of its own.
     fn open(&self, cwd: PathBuf, mcp_servers: Vec<McpServer>, skills: Option<crate::harness::Skills>) -> Open {
+        self.cli.runs().serves(&mcp_servers);
         Open { cwd, mcp_servers, sign_ins: self.cli.report(), own_turns: self.cli.own_turns(), skills }
     }
 
@@ -240,6 +242,7 @@ impl<N: Native> Translator<N> {
         if !native.info().fork {
             return Err(unsupported("session/fork"));
         }
+        self.cli.runs().serves(&request.mcp_servers);
         let open =
             Open { cwd: request.cwd, mcp_servers: request.mcp_servers, sign_ins: None, own_turns: None, skills: None };
         let session = native.fork_session(&request.session_id.0, open).await?;

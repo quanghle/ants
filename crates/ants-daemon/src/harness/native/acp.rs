@@ -15,7 +15,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_client_protocol::v1::schema::PromptResponse;
+use agent_client_protocol::v1::schema::{McpServer, PromptResponse};
 use agent_client_protocol::{Agent, Channel, Client, ConnectTo, ConnectionDriver, DynConnectTo, Lines};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -164,17 +164,27 @@ impl Turns {
         Self { prompts: Arc::default(), runs: runs.clone() }
     }
 
-    /// Note `line`, sent to the harness, should it prompt it: a turn starts.
+    /// Note `line`, sent to the harness, should it prompt it: a turn starts. Opening a session, its stdio MCP servers
+    /// are helpers of the harness's, never background work ([`Runs::serves`]).
     fn sent(&self, line: &str) {
-        if !line.contains("\"session/prompt\"") {
+        if !line.contains("\"session/prompt\"") && !line.contains("\"mcpServers\"") {
             return;
         }
         let Ok(message) = serde_json::from_str::<Value>(line) else { return };
-        if message.get("method").and_then(Value::as_str) == Some("session/prompt")
-            && let Some(id) = message.get("id")
-        {
-            self.prompts.locked().push(id.clone());
-            self.runs.turn_started();
+        match message.get("method").and_then(Value::as_str) {
+            Some("session/prompt") => {
+                if let Some(id) = message.get("id") {
+                    self.prompts.locked().push(id.clone());
+                    self.runs.turn_started();
+                }
+            }
+            Some("session/new" | "session/load" | "session/fork") => {
+                let servers = message.get("params").and_then(|params| params.get("mcpServers")).cloned();
+                let servers: Vec<McpServer> =
+                    servers.and_then(|servers| serde_json::from_value(servers).ok()).unwrap_or_default();
+                self.runs.serves(&servers);
+            }
+            _ => {}
         }
     }
 

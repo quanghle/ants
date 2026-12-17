@@ -1,5 +1,6 @@
 //! What a turn leaves running in the background: the idle harness is kept for it, stopped last to make room for another,
-//! a run started detached counts too, and one an attempt is parked on keeps its harness from another thread's wake.
+//! a run started detached counts too, and one an attempt is parked on keeps its harness from another thread's wake; the
+//! CLI's own helpers, its MCP servers and the programs its protocol names, neither keep it nor are listed as left running.
 
 use std::sync::Mutex;
 
@@ -213,6 +214,65 @@ async fn an_idle_harness_is_kept_while_its_last_turn_left_a_command_running_in_t
     pool.prompt(&thread, "nothing in the background").await.unwrap();
     assert_eq!(native.cli.runs(), 3);
     assert_eq!(pool.evict_idle(std::time::Instant::now()), 1, "what runs in the CLI's own process group keeps none");
+}
+
+/// The line of a stub CLI's turn starting `program` as a helper of its own runs it, as codex runs its MCP servers: in a
+/// session of its own, its pid written to `file`, which the turn waits for.
+fn helper(file: &Path, program: &str) -> Vec<String> {
+    let file = file.display();
+    vec![
+        format!(
+            "!bg exec perl -MPOSIX -e 'POSIX::setsid() or die; open my $f, \">\", shift or die; print $f \"$$\\n\"; close $f; exec @ARGV' '{file}' {program}"
+        ),
+        format!("!sh while [ ! -s '{file}' ]; do sleep 0.05; done"),
+    ]
+}
+
+#[tokio::test]
+async fn an_idle_harness_with_only_its_own_helpers_running_is_not_kept_but_one_with_a_command_is() {
+    if !ants_test_support::have("perl") {
+        return;
+    }
+    let native = Fixture::new("native-helpers", "");
+    // The helper program the stub protocol names, as codex names its code mode host.
+    let stub_host = native.dir.join("stub-host");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let sleep = std::env::split_paths(&path).map(|dir| dir.join("sleep")).find(|sleep| sleep.is_file()).unwrap();
+    std::os::unix::fs::symlink(sleep, &stub_host).unwrap();
+    let (mcp, host) = ("sleep 61".to_owned(), format!("'{}' 62", stub_host.display()));
+    let (mcp, host) = (mcp.as_str(), host.as_str());
+    let only_helpers = [helper(&native.dir.join("mcp1.pid"), mcp), helper(&native.dir.join("host1.pid"), host)];
+    let only_helpers = [only_helpers.concat(), vec![end_turn(3, 1)]].concat();
+    script(&native, Some(1), &[vec![], vec![hello()], vec![opened("n1")], only_helpers]);
+    let checking =
+        [helper(&native.dir.join("mcp2.pid"), mcp), in_the_background(&native.dir.join("check.pid"), "sleep 60")];
+    script(&native, Some(2), &[vec![], vec![hello()], vec![opened("n1")], checking.concat()]);
+    let launch = native.launch(ModelSettings::default()).with_mcp(Arc::new(|_| {
+        vec![McpServer::Stdio(McpServerStdio::new("helper", "/bin/sleep").args(vec!["61".to_owned()]))]
+    }));
+    let pool = Pool::new(launch, SessionStore::memory(), 1, Duration::ZERO)
+        .keeping_background_for(Some(Duration::from_mins(1)));
+    let thread: ThreadId = "t1".parse().unwrap();
+
+    let reply = pool.run(&thread, Prompt::new("quiet")).await.unwrap();
+    let (mcp1, host1) =
+        (Killed(written_pid(&native.dir, "mcp1.pid").await), Killed(written_pid(&native.dir, "host1.pid").await));
+    // What a task's attempt is parked on when the turn declared nothing (`tasks::attempts`).
+    assert_eq!(reply.background, Vec::new(), "the turn left nothing in the background");
+    assert_eq!(pool.evict_idle(std::time::Instant::now()), 1, "its MCP server and helper program keep none");
+    gone(mcp1.0, "the MCP server, ended with the harness").await;
+    gone(host1.0, "the helper program, ended with the harness").await;
+
+    let reply = pool.run(&thread, Prompt::new("check")).await.unwrap();
+    let mcp2 = Killed(written_pid(&native.dir, "mcp2.pid").await);
+    let check = Killed(written_pid(&native.dir, "check.pid").await);
+    let left: Vec<i32> = reply.background.iter().map(|process| process.pid).collect();
+    assert_eq!(left, [check.0.as_raw_nonzero().get()], "the check alone, not the MCP server");
+    assert_eq!(pool.evict_idle(std::time::Instant::now()), 0, "kept while its background command runs");
+    rustix::process::kill_process(check.0, rustix::process::Signal::KILL).unwrap();
+    gone(check.0, "the background command").await;
+    assert_eq!(pool.evict_idle(std::time::Instant::now()), 1, "stopped once the command ended, its MCP server running");
+    gone(mcp2.0, "the MCP server, ended with the harness").await;
 }
 
 #[tokio::test]

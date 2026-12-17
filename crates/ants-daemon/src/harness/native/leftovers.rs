@@ -20,6 +20,9 @@
 //! of it can be read either: there what lost its parent, hides its environment, started since the turn before ended and
 //! works in the session's directory counts too (`unix::Detached`). That is a guess: it keeps a harness, and ends no
 //! process. What runs is read again as a harness is about to be stopped, idle or to make room ([`Runs::reread`]).
+//! The CLI's own helpers never count, nor what they start ([`Helpers`]): its stdio MCP servers, as the `ants mcp`
+//! bridge, and the programs its protocol names, as codex's code mode host, which codex runs in process groups of
+//! their own for as long as the session lives.
 //!
 //! On Windows each CLI runs in a job object that kills what is left in it once closed, at the release. The end of a
 //! turn lists the processes in it, but the CLI and console hosts, not running as the turn began or that the turn before
@@ -41,6 +44,7 @@ mod windows;
 #[cfg(any(unix, windows))]
 use std::sync::{Arc, Mutex, Weak};
 
+use agent_client_protocol::v1::schema::McpServer;
 use tokio::process::{Child, Command};
 
 use crate::harness::background::Background;
@@ -177,6 +181,8 @@ pub(crate) struct Runs {
     watches: Arc<Mutex<Vec<Weak<Mutex<unix::Watch>>>>>,
     #[cfg(unix)]
     detached: Arc<Mutex<unix::Detached>>,
+    #[cfg(unix)]
+    helpers: Arc<Mutex<Helpers>>,
     #[cfg(windows)]
     jobs: Arc<Mutex<Vec<Weak<windows::Job>>>>,
     #[cfg(windows)]
@@ -184,6 +190,32 @@ pub(crate) struct Runs {
 }
 
 impl Runs {
+    /// The CLI runs `programs`, by the name of their executable, as helpers of its own ([`Helpers`]).
+    pub(crate) fn helped_by(&self, programs: &[&str]) {
+        #[cfg(unix)]
+        self.helpers.locked().programs.extend(programs.iter().map(|&program| program.to_owned()));
+        #[cfg(not(unix))]
+        let _ = programs;
+    }
+
+    /// A session of the CLI is given `servers`: its stdio ones are helpers of the CLI's ([`Helpers`]).
+    pub(crate) fn serves(&self, servers: &[McpServer]) {
+        #[cfg(unix)]
+        {
+            let mut helpers = self.helpers.locked();
+            for server in servers {
+                if let McpServer::Stdio(stdio) = server {
+                    let command = (program_name(&stdio.command.to_string_lossy()).to_owned(), stdio.args.join(" "));
+                    if !helpers.commands.contains(&command) {
+                        helpers.commands.push(command);
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = servers;
+    }
+
     /// The session works in `dir`, where what its turns start detached is looked for.
     pub(crate) fn work_in(&self, dir: &std::path::Path) {
         #[cfg(unix)]
@@ -215,9 +247,9 @@ impl Runs {
             if watches.is_empty() {
                 return Vec::new();
             }
-            let detached = self.detached.clone();
+            let (detached, helpers) = (self.detached.clone(), self.helpers.clone());
             let walking = move || {
-                let background = unix::turn_ended(&watches, &detached);
+                let background = unix::turn_ended(&watches, &detached, &helpers.locked());
                 drop(watches);
                 record::save();
                 background
@@ -253,8 +285,9 @@ impl Runs {
             if watches.is_empty() {
                 return Vec::new();
             }
-            let detached = self.detached.clone();
-            tokio::task::spawn_blocking(move || unix::running(&watches, &detached)).await.unwrap_or_default()
+            let (detached, helpers) = (self.detached.clone(), self.helpers.clone());
+            let reading = move || unix::running(&watches, &detached, &helpers.locked());
+            tokio::task::spawn_blocking(reading).await.unwrap_or_default()
         }
         #[cfg(not(unix))]
         Vec::new()
@@ -351,6 +384,33 @@ pub(crate) fn ended(pid: i32) -> bool {
     unix::os::process(pid).is_none()
 }
 
+/// What a CLI runs for itself rather than for a turn, wherever it runs it: never background work, nor what it starts.
+#[cfg(unix)]
+#[derive(Debug, Default)]
+struct Helpers {
+    /// The names of their executables, as a protocol names them ([`super::Native::HELPERS`]).
+    programs: Vec<String>,
+    /// The name of the executable and the arguments, joined by spaces, of each stdio MCP server of its sessions.
+    commands: Vec<(String, String)>,
+}
+
+#[cfg(unix)]
+impl Helpers {
+    /// Whether `command`, a whole command line, its arguments joined by spaces, is one of them.
+    fn are(&self, command: &str) -> bool {
+        let (program, args) = command.split_once(' ').unwrap_or((command, ""));
+        let program = program_name(program);
+        self.programs.iter().any(|helper| helper == program)
+            || self.commands.iter().any(|(helper, helper_args)| helper == program && helper_args == args)
+    }
+}
+
+/// The name of the executable `program` runs, without its directory.
+#[cfg(unix)]
+fn program_name(program: &str) -> &str {
+    program.rsplit('/').next().unwrap_or(program)
+}
+
 /// `command` cut to its first [`COMMAND_HEAD`] characters.
 #[cfg(any(unix, windows))]
 fn head(mut command: String) -> String {
@@ -389,6 +449,7 @@ mod unix {
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     pub(super) use self::other as os;
+    use super::Helpers;
     #[cfg(target_os = "linux")]
     pub(super) use super::linux as os;
     #[cfg(target_os = "macos")]
@@ -651,7 +712,11 @@ mod unix {
 
     /// At a turn's end: for each run of `watches` whose CLI still runs, its descendants walked, added to its tree in
     /// place of those no longer running. Returns what the turn left running in the background ([`running_in`]).
-    pub(super) fn turn_ended(watches: &[Arc<Mutex<Watch>>], detached: &Mutex<Detached>) -> Vec<Background> {
+    pub(super) fn turn_ended(
+        watches: &[Arc<Mutex<Watch>>],
+        detached: &Mutex<Detached>,
+        helpers: &Helpers,
+    ) -> Vec<Background> {
         let table = os::table();
         let mut first: Option<u64> = None;
         for watch in watches {
@@ -665,12 +730,16 @@ mod unix {
         let mut buffer = Vec::new();
         let mut detached = detached.locked();
         detached.turn_ended(&table, first, &mut buffer);
-        running_in(&table, watches, &mut detached, &mut buffer)
+        running_in(&table, watches, &mut detached, helpers, &mut buffer)
     }
 
     /// What the runs of `watches` have running in the background now ([`running_in`]).
-    pub(super) fn running(watches: &[Arc<Mutex<Watch>>], detached: &Mutex<Detached>) -> Vec<Background> {
-        running_in(&os::table(), watches, &mut detached.locked(), &mut Vec::new())
+    pub(super) fn running(
+        watches: &[Arc<Mutex<Watch>>],
+        detached: &Mutex<Detached>,
+        helpers: &Helpers,
+    ) -> Vec<Background> {
+        running_in(&os::table(), watches, &mut detached.locked(), helpers, &mut Vec::new())
     }
 
     fn listed(table: &[Proc], process: &Proc) -> bool {
@@ -679,11 +748,12 @@ mod unix {
 
     /// The processes of `table` running in the background for the runs of `watches` whose CLI still runs: of the
     /// daemon's user and outside the CLI's process group, those descended from the CLI, from a process tagged with the
-    /// run or one that descends from, or from one found `detached`.
+    /// run or one that descends from, or from one found `detached`; neither the CLI's `helpers` nor what they started.
     fn running_in(
         table: &[Proc],
         watches: &[Arc<Mutex<Watch>>],
         detached: &mut Detached,
+        helpers: &Helpers,
         buffer: &mut Vec<u8>,
     ) -> Vec<Background> {
         detached.found.retain(|process| listed(table, process));
@@ -708,6 +778,10 @@ mod unix {
         let ours: Vec<&Proc> = table.iter().filter(|process| process.uid == uid && process.pid > 1).collect();
         let tags: Vec<(i32, String)> =
             ours.iter().filter_map(|process| Some((process.pid, os::tag(process.pid, buffer)?))).collect();
+        let mut helping: HashMap<i32, bool> = HashMap::new();
+        let mut is_helper = |pid: i32, buffer: &mut Vec<u8>| {
+            *helping.entry(pid).or_insert_with(|| helpers.are(&os::command(pid, buffer)))
+        };
         let mut background: Vec<Background> = Vec::new();
         for (cli, tag) in &runs {
             let mut roots: HashSet<i32> = detached.found.iter().map(|process| process.pid).collect();
@@ -720,6 +794,9 @@ mod unix {
                     && process.pgid != cli.pgid
                     && !background.iter().any(|known| known.pid == process.pid)
                     && line(process.pid).any(|pid| roots.contains(&pid))
+                    && !line(process.pid)
+                        .take_while(|pid| *pid != cli.pid && !daemon.contains(pid))
+                        .any(|pid| is_helper(pid, buffer))
                 {
                     let command = command(process.pid, buffer);
                     background.push(self::background(**process, command));

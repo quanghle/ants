@@ -355,6 +355,10 @@ pub(crate) trait Native: Sized + Send + Sync + 'static {
     /// The sign-in its CLI reports a prompt's cost with, when it reports one with that sign-in only, such as
     /// `"ChatGPT"`: a cap of cost on a definition reporting no cost is then warned of as tripping only with it.
     const COST_WITH: Option<&'static str> = None;
+
+    /// The programs, by the name of their executable, its CLI runs as helpers of its own for as long as a session
+    /// lives, in process groups of their own: never work a turn left running in the background (`leftovers`).
+    const HELPERS: &'static [&'static str] = &[];
 }
 
 /// The credentials a native CLI signs in with ([`Native::credentials`]).

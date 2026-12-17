@@ -1,12 +1,13 @@
 //! Ending what native CLIs left running: the processes tagged with a run that is gone, those of a run or a daemon still
 //! running spared, the descendants walked of a CLI, tagged or not, at a turn's end too for a CLI that died first, and
-//! what a daemon gone recorded.
+//! what a daemon gone recorded; the CLI's own helpers, its stdio MCP servers and the programs its protocol names, are no
+//! background work.
 
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use super::unix::{DAEMON, Daemon, GRACE, Proc, Run, Tag, descendants, end, os};
-use super::{Leftovers, Runs, TAG, record};
+use super::{Helpers, Leftovers, Runs, TAG, record};
 
 /// The environment variable making [`a_loop_left_running`] loop.
 const LOOP: &str = "ANTS_TEST_LOOP";
@@ -203,4 +204,33 @@ fn records_are_kept_only_in_a_directory_of_the_users_alone() {
     std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(record::in_temp(&temp), None, "others may enter it");
     let _ = std::fs::remove_dir_all(temp);
+}
+
+#[test]
+fn a_cli_s_helpers_are_its_stdio_mcp_servers_and_the_programs_its_protocol_names() {
+    use agent_client_protocol::v1::schema::{McpServer, McpServerHttp, McpServerStdio};
+
+    let runs = Runs::default();
+    runs.helped_by(&["codex-code-mode-host"]);
+    let bridge = McpServerStdio::new("ants", "/Users/a/.ants/bin/ants").args(vec![
+        "mcp".into(),
+        "--socket".into(),
+        "/s/mcp.sock".into(),
+    ]);
+    runs.serves(&[
+        McpServer::Stdio(bridge.clone()),
+        McpServer::Http(McpServerHttp::new("web", "http://127.0.0.1:1/mcp")),
+    ]);
+    runs.serves(&[McpServer::Stdio(bridge)]);
+    let helpers = runs.helpers.lock().unwrap();
+    assert_eq!(helpers.commands.len(), 1, "a server given again is one helper");
+    let are = |command: &str| Helpers::are(&helpers, command);
+    assert!(are("/Users/a/.cargo/bin/codex-code-mode-host --listen grpc+stdio://"));
+    assert!(are("codex-code-mode-host"));
+    assert!(are("/Users/a/.ants/bin/ants mcp --socket /s/mcp.sock"));
+    assert!(are("ants mcp --socket /s/mcp.sock"), "the executable found on PATH");
+    assert!(!are("/Users/a/.ants/bin/ants mcp --socket /other/mcp.sock"), "another socket's bridge");
+    assert!(!are("/Users/a/.ants/bin/ants daemon"));
+    assert!(!are("sh scripts/check.sh"));
+    assert!(!are(""));
 }

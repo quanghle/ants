@@ -449,6 +449,8 @@ impl Native for Codex {
 
     const COST_WITH: Option<&'static str> = Some("ChatGPT");
 
+    const HELPERS: &'static [&'static str] = &["codex-code-mode-host"];
+
     fn credentials(&self) -> Option<Credentials> {
         let path = self.home.as_ref()?.join("auth.json");
         let stored = std::fs::read(&path).ok()?;

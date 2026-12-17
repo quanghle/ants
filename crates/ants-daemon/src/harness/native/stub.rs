@@ -187,6 +187,8 @@ impl Native for Stub {
 
     const ASKS: bool = true;
 
+    const HELPERS: &'static [&'static str] = &["stub-host"];
+
     async fn new_session(&self, open: Open) -> Result<StubSession, Error> {
         let cli = &self.shared.cli;
         let params = json!({
