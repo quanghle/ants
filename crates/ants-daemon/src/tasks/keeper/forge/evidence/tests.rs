@@ -1,7 +1,8 @@
 //! What a removal shows of its work and how a watched pull request's observations move its milestone: the bus forge
 //! read only while fresh and on its origin, the three kinds of evidence kept apart and bound to the board's exact
 //! target, the preview's digest moving with what it binds and not with heartbeats, and disarms left to do again on a
-//! new head or a re-arm, never on what cannot be observed (`docs/design/milestones.md` §6, the ants-nu3.8.1 matrix).
+//! new head or a re-arm, never on what cannot be observed, and once on a closed pull request reopened, however often
+//! (`docs/design/milestones.md` §6, the ants-nu3.8.1 matrix).
 
 use ants_proto::ContainmentAttestation;
 use ants_proto::{
@@ -866,4 +867,65 @@ fn a_pull_request_closed_at_a_removal_asking_for_exclusion_has_its_disarm_to_do_
         };
         assert_eq!(trigger, expected, "exclusion asked: {request_exclusion}");
     }
+}
+
+/// A milestone with `ants-a1` removed asking for exclusion while its pull request was closed.
+fn removed_closed() -> (Ledger, u64, String) {
+    let pr = url("quang/ants", 7);
+    let mut state = forge(mins(1));
+    put_pull(&mut state, "quang/ants", 7, json!({"state": "closed"}));
+    let mut ledger = Ledger::new();
+    let t = task("ants-a1", json!([pr_link(&pr, None)]));
+    let shown = evidence(Some(&state), &ledger, &t);
+    let seq = ledger.remove(&t, shown, true);
+    (ledger, seq, pr)
+}
+
+#[test]
+fn a_closed_pull_request_read_stale_stays_closed_and_its_reopen_opens_the_disarm_whatever_its_arm() {
+    for arm in [unarmed(), ObservableArmState::Unknown] {
+        let (mut l, seq, pr) = removed_closed();
+        assert!(l.see(seq, "ants-a1", &pr, gone()).is_empty(), "nothing is known of a closed pull request gone unread");
+        let watched = l.watched(seq, "ants-a1", &pr);
+        assert!(matches!(watched.watch_state, WatchedPrState::ClosedWithoutLanding { .. }));
+        assert_eq!(watched.disarm, None, "an unobservable read opens no disarm");
+
+        l.see(seq, "ants-a1", &pr, open(H1, arm.clone()));
+        let watched = l.watched(seq, "ants-a1", &pr);
+        assert_eq!(watched.watch_state, WatchedPrState::Active, "{arm:?}");
+        assert!(
+            matches!(
+                watched.disarm,
+                Some(DisarmStatus::Pending { trigger: DisarmTrigger::RemovalRequestedExclusion, .. })
+            ),
+            "reopened {arm:?}: {:?}",
+            watched.disarm
+        );
+    }
+}
+
+#[test]
+fn a_second_close_and_reopen_opens_no_second_disarm_and_keeps_one_resolved_since() {
+    // Still to do after the first reopen: a second close and reopen leaves the one disarm to do.
+    let (mut l, seq, pr) = removed_closed();
+    l.see(seq, "ants-a1", &pr, open(H1, unarmed()));
+    let first = l.watched(seq, "ants-a1", &pr).disarm.clone();
+    assert!(matches!(first, Some(DisarmStatus::Pending { .. })));
+    assert!(matches!(l.see(seq, "ants-a1", &pr, closed()).as_slice(), [MilestoneChange::RemovalPrClosed { .. }]));
+    let changes = l.see(seq, "ants-a1", &pr, open(H1, unarmed()));
+    assert!(matches!(changes.as_slice(), [MilestoneChange::RemovalPrObserved { .. }]), "{changes:?}");
+    let watched = l.watched(seq, "ants-a1", &pr);
+    assert_eq!(watched.disarm, first, "the same disarm, not a second one");
+    assert!(watched.disarm_history.is_empty());
+
+    // Resolved after the first reopen: closed and reopened unarmed at the same head, it stays resolved.
+    resolve(&mut l, seq, &pr, observed(&pr, H1));
+    let resolved = l.watched(seq, "ants-a1", &pr).disarm.clone();
+    assert!(matches!(resolved, Some(DisarmStatus::Resolved { .. })), "{resolved:?}");
+    l.see(seq, "ants-a1", &pr, closed());
+    let changes = l.see(seq, "ants-a1", &pr, open(H1, unarmed()));
+    assert_eq!(reopened(&changes), None, "{changes:?}");
+    let watched = l.watched(seq, "ants-a1", &pr);
+    assert_eq!(watched.disarm, resolved);
+    assert!(watched.disarm_history.is_empty());
 }

@@ -3,7 +3,10 @@
 //! the link and the watch or between the watch and the task's note, and one linked after joins none; a resolved
 //! disarm reopened by a new head and by a re-arm, told to the board's lead once each; a late landing before
 //! completion voiding the board's candidate, and after it a warning that leaves the milestone complete, its commit
-//! learned later; and repairs after a restart writing nothing twice.
+//! learned later; repairs after a restart writing nothing twice; a keeper stopped between a watch's record and its
+//! notice, or between the notice and its key, telling the lead once on restart; and the forge follower's passes doing
+//! the same across a restart; and a landing after a release completed leaving its candidate, its late merge decided
+//! once by the board's lead.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -713,4 +716,246 @@ async fn a_landing_the_bus_shows_without_its_commit_learns_it_from_the_task_s_li
     let watched = last(stores, &m).await.exposure(&late, None).unwrap().watched_prs[&pr(6)].clone();
     assert!(matches!(&watched.watch_state, WatchedPrState::Landed { merge_sha: Some(sha), .. } if sha == MERGE));
     assert_eq!(notices(&js).await, (1, 1));
+}
+
+/// Record the next write a pass over the watched pull requests makes, as a keeper stopped right after it leaves it:
+/// the change recorded.
+async fn record_one_watch_write(stores: &Stores) -> MilestoneChange {
+    let view = view_of(stores).await;
+    let forge = BusForge::read(&stores.tasks).await.unwrap();
+    let now = stores.tasks.server_now().await.unwrap();
+    let (id, put) = watches::next_watch_write(&view, &forge.view(now)).expect("a watched pull request to record");
+    assert!(stores.tasks.append(&put.key, put.payload, view.upto, put.key_last).await.unwrap());
+    keeper_changes(stores, &id).await.pop().unwrap()
+}
+
+/// How many of the changes the keeper made on milestone `id` `which` holds of.
+async fn count(stores: &Stores, id: &MilestoneId, which: impl Fn(&MilestoneChange) -> bool) -> usize {
+    keeper_changes(stores, id).await.iter().filter(|c| which(c)).count()
+}
+
+/// Milestone `Plain` with task `Gone` removed asking for exclusion while pull request 1 was open at H1, its disarm
+/// observed at `H1`.
+async fn removed_and_disarmed(js: &jetstream::Context, keeper: &Keeper) -> (MilestoneId, TaskId, MilestoneOp) {
+    let m = create_ms(keeper, "Plain", None).await;
+    let gone = task_on(keeper, "Gone").await;
+    pull(js, 1, "open", H1, "unarmed").await;
+    link(keeper, &gone, &pr(1), None).await;
+    scope(keeper, &m, &gone, false).await;
+    ok(keeper, MilestoneOp::Activate { milestone: m.clone(), reason: None }).await;
+    remove(keeper, &m, &gone, true).await;
+    let resolve = |head: &str| MilestoneOp::ResolveDisarm {
+        milestone: m.clone(),
+        task: gone.clone(),
+        removal_seq: None,
+        pr_url: pr(1),
+        resolution: DisarmDraft::ObservedDisarmed {
+            head: head.to_owned(),
+            observed_at: Utc::now(),
+            reason: "cancelled on the forge".into(),
+        },
+    };
+    ok(keeper, resolve(H1)).await;
+    let at_h2 = resolve(H2);
+    (m, gone, at_h2)
+}
+
+fn reopen(change: &MilestoneChange) -> bool {
+    matches!(change, MilestoneChange::RemovalDisarmReopened { .. })
+}
+
+fn late_merge(change: &MilestoneChange) -> bool {
+    matches!(change, MilestoneChange::RemovalLateMergeObserved { .. })
+}
+
+#[tokio::test]
+async fn a_keeper_stopped_between_a_watch_s_record_and_its_notice_tells_the_lead_once_on_restart() {
+    let Some(server) = NatsServer::start() else { return };
+    let (js, keeper_one) = colony(&server).await;
+    let stores = keeper_one.stores();
+    let (m, gone, resolve_at_h2) = removed_and_disarmed(&js, &keeper_one).await;
+
+    // A new head: the keeper records the reopen and stops before recording the head and telling the lead.
+    pull(&js, 1, "open", H2, "unarmed").await;
+    assert!(reopen(&record_one_watch_write(stores).await), "the reopen is recorded first");
+    assert_eq!(notices(&js).await, (0, 0));
+    keeper(&js).await.repair().await.unwrap();
+    let observed_h2 =
+        |c: &MilestoneChange| matches!(c, MilestoneChange::RemovalPrObserved { head: Some(head), .. } if head == H2);
+    assert_eq!((count(stores, &m, reopen).await, count(stores, &m, observed_h2).await), (1, 1));
+    assert_eq!(notices(&js).await, (1, 1));
+    let before = log_len(stores).await;
+    keeper(&js).await.repair().await.unwrap();
+    assert_eq!((log_len(stores).await, notices(&js).await), (before, (1, 1)));
+
+    // Resolved and completed, then landed: the keeper records the landing and stops before telling the lead.
+    ok(&keeper_one, resolve_at_h2).await;
+    ok(&keeper_one, MilestoneOp::Complete { milestone: m.clone(), reason: None }).await;
+    pull(&js, 1, "landed", H2, "unarmed").await;
+    let landed = record_one_watch_write(stores).await;
+    assert!(matches!(landed, MilestoneChange::RemovalLateMergeObserved { post_completion: true, .. }), "{landed:?}");
+    assert_eq!(notices(&js).await, (1, 1));
+    keeper(&js).await.repair().await.unwrap();
+    assert_eq!(notices(&js).await, (2, 2));
+
+    // Stopped after the notice's publish and before its key: the next keeper's notice is the same message, kept once.
+    let cursors = DirectKv::new(&js, None, FORGE_CURSORS_BUCKET).await.unwrap();
+    let keys = cursors.keys("removal_notice.>").await.unwrap();
+    let landed_key = keys.iter().find(|k| k.ends_with(".landed")).unwrap();
+    cursors.delete(landed_key).await.unwrap();
+    assert_eq!(cursors.get(landed_key).await.unwrap(), None);
+    keeper(&js).await.repair().await.unwrap();
+    assert!(cursors.get(landed_key).await.unwrap().is_some(), "the notice is marked sent again");
+    assert_eq!(notices(&js).await, (2, 2));
+
+    let done = last(stores, &m).await;
+    assert_eq!(done.phase, MilestonePhase::Complete, "a late landing never reopens a complete milestone");
+    let late_merges = &done.exposure(&gone, None).unwrap().late_merges;
+    assert!(late_merges.len() == 1 && late_merges[0].post_completion, "{late_merges:?}");
+    assert_eq!((count(stores, &m, reopen).await, count(stores, &m, late_merge).await), (1, 1));
+}
+
+#[tokio::test]
+async fn the_forge_s_pass_records_a_reopen_and_a_late_landing_once_and_a_restarted_follower_nothing_twice() {
+    let Some(server) = NatsServer::start() else { return };
+    let (js, keeper_one) = colony(&server).await;
+    let stores = keeper_one.stores().clone();
+    let (m, gone, resolve_at_h2) = removed_and_disarmed(&js, &keeper_one).await;
+    let follow = || async {
+        let keeper = std::sync::Arc::new(keeper(&js).await);
+        let (k, j) = (keeper.clone(), js.clone());
+        let pass = tokio::spawn(async move { Box::pin(forge::serve(&k, &j, None, forge::ANNOUNCEMENT_GRACE)).await });
+        (keeper, pass)
+    };
+    // Two passes: the first may have read the forge before the last put.
+    let judged = |keeper: std::sync::Arc<Keeper>| async move {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            for _ in 0..2 {
+                let finished = keeper.forge_judged.notified();
+                keeper.forge_wake.notify_one();
+                finished.await;
+            }
+        })
+        .await
+        .expect("the follower to pass over the forge's state");
+    };
+
+    // The follower's pass reopens the disarm on a new head and tells the lead once.
+    let (follower, pass) = follow().await;
+    pull(&js, 1, "open", H2, "unarmed").await;
+    judged(follower.clone()).await;
+    assert_eq!(count(&stores, &m, reopen).await, 1);
+    assert_eq!(notices(&js).await, (1, 1));
+
+    // Restarted, the follower's passes write nothing twice.
+    pass.abort();
+    let _ = pass.await;
+    let before = log_len(&stores).await;
+    let (follower, pass) = follow().await;
+    judged(follower.clone()).await;
+    assert_eq!((log_len(&stores).await, notices(&js).await), (before, (1, 1)));
+
+    // Completed, the pull request lands: one post-completion warning, told once, across another restart.
+    ok(&keeper_one, resolve_at_h2).await;
+    ok(&keeper_one, MilestoneOp::Complete { milestone: m.clone(), reason: None }).await;
+    pull(&js, 1, "landed", H2, "unarmed").await;
+    judged(follower.clone()).await;
+    assert_eq!(notices(&js).await, (2, 2));
+    pass.abort();
+    let _ = pass.await;
+    let before = log_len(&stores).await;
+    let (follower, pass) = follow().await;
+    judged(follower).await;
+    pass.abort();
+    assert_eq!((log_len(&stores).await, notices(&js).await), (before, (2, 2)));
+    let done = last(&stores, &m).await;
+    assert_eq!(done.phase, MilestonePhase::Complete);
+    let late_merges = &done.exposure(&gone, None).unwrap().late_merges;
+    assert!(late_merges.len() == 1 && late_merges[0].post_completion, "{late_merges:?}");
+    assert_eq!(count(&stores, &m, late_merge).await, 1);
+}
+
+#[tokio::test]
+async fn a_landing_after_a_release_completed_leaves_its_candidate_learns_its_commit_and_is_resolved_once() {
+    let Some(server) = NatsServer::start() else { return };
+    let (js, keeper_one) = colony(&server).await;
+    let stores = keeper_one.stores();
+
+    // A release milestone signed off and completed, its removed task's pull request still open.
+    let r = create_ms(&keeper_one, "Release", Some("1.0")).await;
+    let (kept, gone) = (task_on(&keeper_one, "Kept").await, task_on(&keeper_one, "Gone").await);
+    scope(&keeper_one, &r, &kept, true).await;
+    scope(&keeper_one, &r, &gone, false).await;
+    ok(&keeper_one, MilestoneOp::Activate { milestone: r.clone(), reason: None }).await;
+    pull(&js, 4, "open", H1, "unarmed").await;
+    link(&keeper_one, &gone, &pr(4), None).await;
+    remove(&keeper_one, &r, &gone, false).await;
+    ok(&keeper_one, MilestoneOp::Freeze { milestone: r.clone(), reason: "cut".into() }).await;
+    ok(&keeper_one, MilestoneOp::GrantException { milestone: r.clone(), task: kept.clone(), reason: "fix".into() })
+        .await;
+    let close = change(&human(), &kept, TaskChange::closed(Resolution::Done, "in", None));
+    applied(Some(keeper_one.answer(&close).await.unwrap()));
+    let board: BoardPrefix = "sq".parse().unwrap();
+    let (version, commit) = ("1.0".to_owned(), H1.to_owned());
+    let record = MilestoneOp::RecordCandidate {
+        milestone: r.clone(),
+        board: board.clone(),
+        version: version.clone(),
+        commit: commit.clone(),
+    };
+    ok(&keeper_one, record).await;
+    let verify = MilestoneOp::VerifyCandidate {
+        milestone: r.clone(),
+        board: board.clone(),
+        version: version.clone(),
+        commit: commit.clone(),
+        verified_tasks: BTreeSet::from([kept.clone()]),
+        observed_at: Utc::now(),
+        note: None,
+    };
+    ok(&keeper_one, verify).await;
+    let sign =
+        MilestoneOp::SignOffCandidate { milestone: r.clone(), board: board.clone(), version, commit, reason: None };
+    ok(&keeper_one, sign).await;
+    ok(&keeper_one, MilestoneOp::Complete { milestone: r.clone(), reason: None }).await;
+    let finished = last(stores, &r).await.boards[&board].candidate.clone();
+
+    // Its landing, linked first without its commit: a warning beside the finished milestone, told once.
+    link(&keeper_one, &gone, &pr(4), Some(MergedPull { head: Some(H1.into()), merge: None })).await;
+    keeper_one.repair().await.unwrap();
+    let done = last(stores, &r).await;
+    assert_eq!(done.phase, MilestonePhase::Complete, "a late landing never reopens a complete milestone");
+    assert_eq!(done.boards[&board].candidate, finished, "the finished candidate record is left as it was");
+    let late_merges = &done.exposure(&gone, None).unwrap().late_merges;
+    assert!(late_merges.len() == 1 && late_merges[0].post_completion && late_merges[0].merge_sha.is_none());
+    assert_eq!(notices(&js).await, (1, 1));
+
+    // The forge then shows it landed with its commit: learned once, with no second warning nor notice.
+    pull(&js, 4, "landed", H1, "unarmed").await;
+    keeper_one.repair().await.unwrap();
+    keeper(&js).await.repair().await.unwrap();
+    let learned = |c: &MilestoneChange| matches!(c, MilestoneChange::RemovalLandingCommitLearned { .. });
+    assert_eq!((count(stores, &r, late_merge).await, count(stores, &r, learned).await), (1, 1));
+    let done = last(stores, &r).await;
+    let late_merges = &done.exposure(&gone, None).unwrap().late_merges;
+    assert_eq!(late_merges[0].merge_sha.as_deref(), Some(MERGE));
+    assert_eq!(done.boards[&board].candidate, finished);
+    assert_eq!(notices(&js).await, (1, 1));
+
+    // The board's lead decides what becomes of the merged work, once, the milestone left complete.
+    let resolve = || MilestoneOp::ResolveLateMerge {
+        milestone: r.clone(),
+        task: gone.clone(),
+        removal_seq: None,
+        pr_url: pr(4),
+        action: ants_proto::LateMergeAction::ScopeOnlyAck,
+        reason: "ships disabled".into(),
+        follow_ups: Vec::new(),
+    };
+    ok(&keeper_one, resolve()).await;
+    let again = keeper_one.answer(&ms(resolve())).await.unwrap();
+    assert!(matches!(again, TaskOutcome::Refused { .. }), "{again:?}");
+    let done = last(stores, &r).await;
+    assert_eq!(done.phase, MilestonePhase::Complete);
+    assert!(done.exposure(&gone, None).unwrap().late_merge_decision.is_some());
 }

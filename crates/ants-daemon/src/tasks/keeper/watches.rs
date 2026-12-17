@@ -267,7 +267,7 @@ fn join(view: &View, task: &Task, waiting: &PendingRemovalWatch, now: DateTime<U
 }
 
 /// The next record a watched pull request makes, as `forge` or its task's link shows it: the milestone and the write.
-fn next_watch_write(view: &View, forge: &ForgeView<'_>) -> Option<(MilestoneId, Put)> {
+pub(super) fn next_watch_write(view: &View, forge: &ForgeView<'_>) -> Option<(MilestoneId, Put)> {
     let now = forge.now();
     for record in view.milestones.values().filter(|r| view.unreadable(&r.milestone.id.key()).is_none()) {
         let milestone = &record.milestone;
