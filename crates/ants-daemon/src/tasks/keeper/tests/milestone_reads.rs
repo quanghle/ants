@@ -1,0 +1,148 @@
+//! Reads of the milestones the keeper stores (`docs/design/milestones.md` §7.1): a milestone listed and shown with its
+//! board's counts and task rows, a removal preview whose digest an apply binds, a stale apply refused naming what moved
+//! since the preview (one the keeper no longer remembers naming the milestone changed), why a task in a milestone
+//! waits, and a keeper started on the log projecting each as the one before it.
+
+use ants_proto::{
+    BlockerRef, Link, ListMilestonesQuery, MilestoneId, MilestoneOp, MilestonePhase, PreviewInvalidationReason,
+    RemovalChoice, RemovalWorkState, ShowMilestoneQuery, TaskReadDenial, TaskReadOp, TaskReadOutcome, TaskReadRequest,
+    TaskReadRoute,
+};
+
+use super::milestones::{answer, keeper, merged_in_scope, milestone_applied, ms, preview_digest, refused, removal};
+use super::*;
+
+fn ask(op: TaskReadOp) -> TaskReadRequest {
+    TaskReadRequest {
+        id: Uuid::now_v7(),
+        by: ants_test_support::human(),
+        route: TaskReadRoute::Person,
+        op,
+        requested_at: Utc::now(),
+        expires_at: Utc::now() + chrono::TimeDelta::seconds(10),
+    }
+}
+
+async fn read(keeper: &Keeper, op: TaskReadOp) -> TaskReadOutcome {
+    keeper.answer_read(&ask(op)).await.unwrap().unwrap()
+}
+
+fn show(m: &MilestoneId) -> TaskReadOp {
+    TaskReadOp::ShowMilestone(ShowMilestoneQuery {
+        milestone: m.clone(),
+        board: None,
+        task_scope: Default::default(),
+        cursor: None,
+        limit: None,
+    })
+}
+
+fn preview(m: &MilestoneId, task: &TaskId) -> TaskReadOp {
+    TaskReadOp::RemovalPreview { milestone: m.clone(), tasks: vec![task.clone()], request_exclusion: false }
+}
+
+fn link_pr(number: u64) -> TaskChange {
+    let url = format!("https://github.com/acme/app/pull/{number}");
+    TaskChange::Linked { link: Link::PullRequest { url, number: Some(number), merged: None } }
+}
+
+#[tokio::test]
+async fn a_milestone_is_listed_shown_and_previewed_as_the_log_holds_it() {
+    let Some(server) = NatsServer::start() else { return };
+    let (_client, js) = bus_with_board(&server).await;
+    let keeper = keeper(&js).await;
+    let (m, merged) = merged_in_scope(&keeper).await;
+    let blocker = super::milestones::task_on(&keeper, "sq", "First").await;
+    let on = blocker.clone();
+    let ask = create_on("sq", &human(), "Second", |d| d.deps = vec![Dependency { kind: DepKind::Blocks, on }]);
+    let TaskOutcome::Applied { task: blocked, .. } = answer(&keeper, &ask).await else { panic!() };
+    let scope =
+        MilestoneOp::ScopeAdd { milestone: m.clone(), tasks: vec![blocked.clone()], blocker: true, reason: None };
+    milestone_applied(answer(&keeper, &ms(&ant("dev-a"), scope)).await);
+
+    let TaskReadOutcome::Milestones(list) = read(&keeper, TaskReadOp::ListMilestones(Default::default())).await else {
+        panic!()
+    };
+    assert_eq!((list.total, list.truncated, list.milestones.len()), (1, false, 1));
+    let item = &list.milestones[0];
+    assert_eq!((&item.milestone.id, item.milestone.name.as_str()), (&m, "Now"));
+    assert_eq!(item.milestone.phase, MilestonePhase::Planning);
+    assert_eq!(item.boards.len(), 1);
+    let counts = &item.boards[0].counts;
+    assert_eq!((counts.remaining_open, counts.blockers_total, counts.completed_total), (2, 1, 0));
+    assert_eq!(item.overall.counts, *counts, "one board: overall is its counts");
+    let other = ListMilestonesQuery { phase: Some(MilestonePhase::Active), ..Default::default() };
+    let TaskReadOutcome::Milestones(none) = read(&keeper, TaskReadOp::ListMilestones(other)).await else { panic!() };
+    assert_eq!(none.total, 0);
+
+    let TaskReadOutcome::Milestone(shown) = read(&keeper, show(&m)).await else { panic!() };
+    assert_eq!(shown.overall.counts, item.overall.counts, "a list and a detail count alike");
+    let rows: Vec<_> = shown.boards[0].tasks.iter().map(|t| (&t.id, t.is_blocker)).collect();
+    assert_eq!(rows, [(&blocked, true), (&merged, false)], "blockers first");
+    let blocked_row = &shown.boards[0].tasks[0];
+    assert_eq!(blocked_row.waiting_on_prereqs, [BlockerRef::visible(&blocker, TaskState::Open)]);
+
+    // Why the blocked task waits names its open prerequisite.
+    let TaskReadOutcome::TaskWhy(why) = read(&keeper, TaskReadOp::TaskWhy { task: blocked.clone() }).await else {
+        panic!()
+    };
+    assert_eq!(why.waiting_on_prereqs, [BlockerRef::visible(&blocker, TaskState::Open)]);
+
+    // A preview shows the merged work and the digest the keeper computes, which an apply then binds.
+    let TaskReadOutcome::RemovalPreview(previewed) = read(&keeper, preview(&m, &merged)).await else { panic!() };
+    assert_eq!(previewed.preview_digest, preview_digest(keeper.stores(), &m, &merged).await);
+    assert_eq!(previewed.items.len(), 1);
+    assert_eq!(previewed.items[0].work_state, RemovalWorkState::Merged);
+    assert!(previewed.items[0].may_still_ship_warning);
+    assert!(previewed.items[0].allowed_actions.contains(&RemovalChoice::CreateRevertTasks));
+    assert!(!previewed.approval_required, "a milestone in planning needs no approval");
+    let outside = read(&keeper, preview(&m, &blocker)).await;
+    assert!(matches!(outside, TaskReadOutcome::Denied(TaskReadDenial::Invalid { .. })), "{outside:?}");
+
+    // A keeper started on the log projects each as the one before it.
+    let again = Keeper::open(&js, None).await.unwrap();
+    for op in [TaskReadOp::ListMilestones(Default::default()), show(&m), preview(&m, &merged)] {
+        let then = serde_json::to_value(read(&keeper, op.clone()).await).unwrap();
+        let now = serde_json::to_value(read(&again, op).await).unwrap();
+        let strip = |mut v: serde_json::Value| {
+            let outcome = v.as_object_mut().unwrap();
+            outcome.remove("as_of");
+            outcome.values_mut().filter_map(serde_json::Value::as_object_mut).for_each(|r| _ = r.remove("as_of"));
+            v
+        };
+        assert_eq!(strip(then), strip(now));
+    }
+
+    let applied = answer(&keeper, &removal(&m, &merged, previewed.preview_digest.clone(), &["Revert"])).await;
+    assert!(matches!(applied, TaskOutcome::MilestoneApplied { .. }), "{applied:?}");
+}
+
+#[tokio::test]
+async fn an_apply_its_preview_no_longer_matches_is_refused_naming_what_moved() {
+    let Some(server) = NatsServer::start() else { return };
+    let (_client, js) = bus_with_board(&server).await;
+    let keeper = keeper(&js).await;
+    let (m, merged) = merged_in_scope(&keeper).await;
+    let TaskReadOutcome::RemovalPreview(previewed) = read(&keeper, preview(&m, &merged)).await else { panic!() };
+
+    // Another pull request linked to the task since the preview.
+    applied(Some(answer(&keeper, &change(&human(), &merged, link_pr(8))).await));
+    let stale = removal(&m, &merged, previewed.preview_digest.clone(), &["Revert"]);
+    let TaskRefusal::RemovalPreviewInvalidated { reasons, .. } = refused(answer(&keeper, &stale).await) else {
+        panic!()
+    };
+    let pr = "https://github.com/acme/app/pull/8".to_owned();
+    assert!(reasons.contains(&PreviewInvalidationReason::TaskChanged { task: merged.clone() }), "{reasons:?}");
+    assert!(
+        reasons.contains(&PreviewInvalidationReason::PullRequestChanged { task: merged.clone(), pr_url: pr }),
+        "{reasons:?}"
+    );
+    assert!(!reasons.contains(&PreviewInvalidationReason::MilestoneChanged), "{reasons:?}");
+
+    // A keeper that never answered the preview names the milestone changed.
+    let fresh = Keeper::open(&js, None).await.unwrap().with_activation();
+    let TaskRefusal::RemovalPreviewInvalidated { reasons, .. } = refused(answer(&fresh, &stale).await) else {
+        panic!()
+    };
+    assert_eq!(reasons, [PreviewInvalidationReason::MilestoneChanged]);
+}

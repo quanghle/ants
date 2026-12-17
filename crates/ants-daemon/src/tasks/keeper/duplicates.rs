@@ -8,7 +8,7 @@
 //! The close is appended expecting the whole log's last message, so a change of the original or of anything the plan
 //! read, stored first, makes the close lose the race and be planned again.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use ants_proto::{
     Board, BoardPrefix, CloseDuplicate, DepKind, Dependency, DuplicateMilestoneMove, DuplicateMove, DuplicateWorld,
@@ -20,7 +20,7 @@ use anyhow::Result;
 use chrono::Utc;
 
 use super::forge::BusForge;
-use super::milestones::{Put, World, keeper_event, milestone_record, to_json};
+use super::milestones::{Humans, Put, World, keeper_event, milestone_record, to_json};
 use super::{Keeper, Write};
 use crate::tasks::view::View;
 
@@ -39,8 +39,16 @@ impl DuplicateWorld for World<'_> {
 pub(super) struct Reads {
     boards: BTreeMap<BoardPrefix, Board>,
     directory: TeamDirectory,
-    humans: BTreeSet<UserId>,
+    humans: Humans,
     forge: BusForge,
+}
+
+impl Reads {
+    /// Look up the users the last plan asked of and had not looked up ([`Humans::learn`]): whether there were any,
+    /// for the close to be planned again.
+    pub(super) async fn learn(&mut self, stores: &crate::tasks::Stores) -> Result<bool> {
+        self.humans.learn(stores).await
+    }
 }
 
 impl Keeper {
@@ -53,7 +61,7 @@ impl Keeper {
         Ok(Some(Reads {
             boards: self.stores.boards().await?.into_iter().map(|b| (b.prefix.clone(), b)).collect(),
             directory: self.directory().await?,
-            humans: self.humans().await?,
+            humans: Humans::default(),
             forge: BusForge::read(&self.stores.tasks).await?,
         }))
     }
@@ -71,6 +79,7 @@ pub(super) fn plan(view: &View, reads: &Reads, request: &TaskRequest, write: &mu
         directory: &reads.directory,
         humans: &reads.humans,
         forge: reads.forge.view(event.at),
+        previews: None,
     };
     let plan = plan_duplicate_close(&event.task, reason, duplicate, &request.requester(), event.at, &world)?;
     let TaskChange::Closed { duplicate: planned, .. } = plan.close else {

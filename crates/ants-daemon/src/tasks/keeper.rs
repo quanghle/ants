@@ -83,6 +83,8 @@ pub struct Keeper {
     reconcile_writes: usize,
     /// The keys of the removals' notices this keeper knows are sent, so each pass looks up only the others.
     removal_notices_sent: std::sync::Mutex<BTreeSet<String>>,
+    /// The inputs of the removal previews answered last, for a refused apply to name what moved since.
+    previews: milestones::Previews,
     /// A write another keeper wins the race with: stored right before this keeper's next task write, which then loses.
     #[cfg(test)]
     rival: std::sync::Mutex<Option<milestones::Put>>,
@@ -136,6 +138,7 @@ impl Keeper {
             activation: false,
             reconcile_writes: milestones::RECONCILE_WRITES,
             removal_notices_sent: std::sync::Mutex::default(),
+            previews: milestones::Previews::default(),
             #[cfg(test)]
             rival: std::sync::Mutex::default(),
             #[cfg(test)]
@@ -428,18 +431,13 @@ impl Keeper {
         };
         let admin = admins::check(self.admins.as_ref(), request, Utc::now()).await;
         view.set.set_forge(context.forge.as_deref());
-        let duplicate = self.duplicate_reads(request).await?;
+        let mut duplicate = self.duplicate_reads(request).await?;
         let mut busy = request.task().cloned();
         for _ in 0..TRIES {
-            let mut write = match decide(view, &context, request, &admin, Utc::now()) {
+            let write = match self.planned(view, &context, request, &admin, &mut duplicate).await? {
                 Ok(write) => write,
                 Err(outcome) => return Ok(outcome),
             };
-            if let Some(reads) = &duplicate
-                && let Err(refusal) = duplicates::plan(view, reads, request, &mut write)
-            {
-                return refused(refusal);
-            }
             if matches!(write.record.event.change, TaskChange::WaitSet { .. })
                 && reviews::review_wait(&write.record.task).is_some()
             {
@@ -732,6 +730,31 @@ impl Keeper {
             return Ok(Err(TaskRefusal::Invalid { why }));
         }
         Ok(Ok(Context { board, directory, forge: self.forge() }))
+    }
+}
+
+impl Keeper {
+    /// The write `request` makes, decided on `view` and, for a close as a duplicate, planned with `duplicate` once
+    /// every human the plan asks of is looked up; the outcome when it is refused.
+    async fn planned(
+        &self,
+        view: &View,
+        context: &Context,
+        request: &TaskRequest,
+        admin: &admins::Admin,
+        duplicate: &mut Option<duplicates::Reads>,
+    ) -> Result<Result<Write, TaskOutcome>> {
+        loop {
+            let mut write = match decide(view, context, request, admin, Utc::now()) {
+                Ok(write) => write,
+                Err(outcome) => return Ok(Err(outcome)),
+            };
+            let Some(reads) = duplicate else { return Ok(Ok(write)) };
+            let planned = duplicates::plan(view, reads, request, &mut write);
+            if !reads.learn(&self.stores).await? {
+                return Ok(planned.map(|()| write).map_err(|refusal| TaskOutcome::Refused { refusal }));
+            }
+        }
     }
 }
 

@@ -13,7 +13,7 @@ use ants_proto::{
     MilestoneOp, MilestonePhase, MilestoneRecord, PendingOp, RemovalAction, RemovalTerms, Uuid,
 };
 
-use super::super::milestones::{Put, World, decide};
+use super::super::milestones::{Humans, Put, World, decide};
 use super::*;
 use crate::tasks::view::View;
 
@@ -120,10 +120,16 @@ async fn first_write(js: &jetstream::Context, request: &TaskRequest) -> (Put, u6
     let mut view = View::default();
     view.catch_up(&stores.tasks).await.unwrap();
     let boards = stores.boards().await.unwrap().into_iter().map(|b| (b.prefix.clone(), b)).collect();
-    let humans = BTreeSet::from([ants_test_support::human()]);
+    let humans = Humans::whole([ants_test_support::human()]);
     let forge = super::super::forge::BusForge::default();
-    let world =
-        World { view: &view, boards: &boards, directory: &forest(), humans: &humans, forge: forge.view(Utc::now()) };
+    let world = World {
+        view: &view,
+        boards: &boards,
+        directory: &forest(),
+        humans: &humans,
+        forge: forge.view(Utc::now()),
+        previews: None,
+    };
     (decide(&world, request, Utc::now()).unwrap(), view.upto)
 }
 
@@ -136,7 +142,7 @@ async fn first_write_only(js: &jetstream::Context, request: &TaskRequest) {
 }
 
 /// Milestone "Now" of dev-a's on `sq`, holding a task whose pull request merged: what a removal removes.
-async fn merged_in_scope(keeper: &Keeper) -> (MilestoneId, TaskId) {
+pub(super) async fn merged_in_scope(keeper: &Keeper) -> (MilestoneId, TaskId) {
     let lead = ant("dev-a");
     let (m, _) = milestone_applied(answer(keeper, &ms(&lead, create_ms("Now", "sq", None))).await);
     let merged = task_on(keeper, "sq", "Merged work").await;
@@ -153,7 +159,7 @@ async fn merged_in_scope(keeper: &Keeper) -> (MilestoneId, TaskId) {
 }
 
 /// dev-a's removal of `merged` from `m` under preview `digest`, asking for a revert task of each title.
-fn removal(m: &MilestoneId, merged: &TaskId, digest: String, titles: &[&str]) -> TaskRequest {
+pub(super) fn removal(m: &MilestoneId, merged: &TaskId, digest: String, titles: &[&str]) -> TaskRequest {
     let follow_ups =
         titles.iter().map(|t| FollowUpDraft { board: board("sq"), draft: TaskDraft::new(*t, 1) }).collect();
     let removal = RemovalTerms {
@@ -173,11 +179,17 @@ pub(super) async fn preview_digest(stores: &Stores, m: &MilestoneId, merged: &Ta
     let mut view = View::default();
     view.catch_up(&stores.tasks).await.unwrap();
     let boards = stores.boards().await.unwrap().into_iter().map(|b| (b.prefix.clone(), b)).collect();
-    let humans = BTreeSet::from([ants_test_support::human()]);
+    let humans = Humans::whole([ants_test_support::human()]);
     let forge = super::super::forge::BusForge::default();
     let directory = forest();
-    let world =
-        World { view: &view, boards: &boards, directory: &directory, humans: &humans, forge: forge.view(Utc::now()) };
+    let world = World {
+        view: &view,
+        boards: &boards,
+        directory: &directory,
+        humans: &humans,
+        forge: forge.view(Utc::now()),
+        previews: None,
+    };
     let tasks = world.digest_tasks(std::slice::from_ref(merged)).unwrap();
     let provider = super::super::forge::evidence::Evidence {
         acts_for: |user: &UserId, board: &BoardPrefix| ants_proto::MilestoneWorld::acts_for(&world, user, board),

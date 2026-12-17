@@ -1,7 +1,8 @@
 //! Reads of the tasks the keeper answers (`ants.taskread.*`): through `ants-client`, each read round trip on the
 //! human CLI's and the web device's routes, several reads of one human at once each taking its own answer by id, a
 //! definitive denial apart from a transient failure (no answer), a read on another's subject or expired going
-//! unanswered, and a keeper started on the log answering as the one before it.
+//! unanswered, a keeper started on the log answering as the one before it, and a stored milestone listed, shown and previewed
+//! through the client on both routes, its preview's digest binding an apply.
 
 use std::rc::Rc;
 
@@ -223,4 +224,42 @@ async fn a_keeper_started_on_the_log_answers_a_read_as_the_one_before_it() {
     then.as_of = again.as_of;
     assert_eq!(then, again);
     assert_eq!(again.ready_reasons.len(), 1);
+}
+
+#[tokio::test]
+async fn a_stored_milestone_is_read_through_the_client_on_each_route_and_its_preview_binds_an_apply() {
+    use super::milestones::{keeper, merged_in_scope, removal};
+
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let (m, merged) = merged_in_scope(&keeper(&js).await).await;
+    let serving = tokio::spawn(serve(client.clone(), js.clone(), None, None));
+
+    let mut digests = Vec::new();
+    for web in [false, true] {
+        let reader = reader(&server, web).await;
+        let list = read(reader.milestones(ListMilestonesQuery::default()).await.unwrap());
+        assert_eq!(list.milestones.iter().map(|i| &i.milestone.id).collect::<Vec<_>>(), [&m]);
+        assert_eq!(list.milestones[0].boards[0].counts.remaining_open, 1);
+        let show = ShowMilestoneQuery {
+            milestone: m.clone(),
+            board: None,
+            task_scope: Default::default(),
+            cursor: None,
+            limit: None,
+        };
+        let shown = read(reader.milestone(show).await.unwrap());
+        assert_eq!(shown.viewer.web, web);
+        assert_eq!(shown.boards[0].tasks.iter().map(|t| &t.id).collect::<Vec<_>>(), [&merged]);
+        assert_eq!(shown.overall.counts, list.milestones[0].overall.counts);
+        let preview = read(reader.removal_preview(&m, std::slice::from_ref(&merged), false).await.unwrap());
+        assert_eq!(preview.items.iter().map(|i| &i.task).collect::<Vec<_>>(), [&merged]);
+        digests.push(preview.preview_digest);
+    }
+    assert_eq!(digests[0], digests[1], "both routes preview alike");
+
+    // The removal asked on the bus under the digest the client previewed applies.
+    let outcome = request(&client, &removal(&m, &merged, digests.remove(0), &["Revert"])).await.unwrap();
+    assert!(matches!(outcome, Some(TaskOutcome::MilestoneApplied { .. })), "{outcome:?}");
+    serving.abort();
 }

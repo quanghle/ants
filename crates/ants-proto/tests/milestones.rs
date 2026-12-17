@@ -299,17 +299,17 @@ fn malformed_milestone_requests_and_reads_are_refused() {
     rank["boards"][0]["tasks"][1]["dispatch_rank"] = json!(2);
     assert!(serde_json::from_value::<MilestoneSnapshot>(rank).is_err(), "a rank reads as its name, not its number");
 
-    let show = |limit, cursor: Option<&str>| {
+    let show = |on: Option<&str>, limit, cursor: Option<&str>| {
         TaskReadOp::ShowMilestone(ShowMilestoneQuery {
             milestone: id("ms-k4p"),
-            board: Some(board("ants")),
+            board: on.map(board),
             task_scope: MilestoneTaskScope::Open,
             cursor: cursor.map(str::to_owned),
             limit,
         })
         .check()
     };
-    assert_eq!(show(Some(200), Some("ants:ants-a2")), Ok(()));
+    assert_eq!(show(Some("ants"), Some(200), Some("ants:ants-a2")), Ok(()));
     for (limit, cursor) in [
         (Some(0), None),
         (Some(501), None),
@@ -317,8 +317,13 @@ fn malformed_milestone_requests_and_reads_are_refused() {
         (None, Some("ants:web-w4")),
         (None, Some("ants-a2")),
     ] {
-        assert!(matches!(show(limit, cursor), Err(TaskReadDenial::Invalid { .. })), "{limit:?} {cursor:?}");
+        assert!(
+            matches!(show(Some("ants"), limit, cursor), Err(TaskReadDenial::Invalid { .. })),
+            "{limit:?} {cursor:?}"
+        );
     }
+    let unboarded = show(None, None, Some("ants:ants-a2"));
+    assert!(matches!(unboarded, Err(TaskReadDenial::Invalid { .. })), "a cursor pages the one board it names");
     let list = |limit| TaskReadOp::ListMilestones(ListMilestonesQuery { limit, ..Default::default() }).check();
     assert!(list(Some(201)).is_err() && list(Some(0)).is_err() && list(None).is_ok());
     let preview = |tasks: Vec<&str>| {

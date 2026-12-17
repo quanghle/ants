@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use super::super::forge::BusForge;
 use super::super::forge::evidence::{Evidence, RemovalEvidenceProvider as _};
-use super::super::milestones::World;
+use super::super::milestones::{Humans, World};
 use super::super::watches;
 use super::*;
 use crate::hub::{Finding, Object, Problem, apply};
@@ -113,11 +113,17 @@ async fn remove_all(keeper: &Keeper, m: &MilestoneId, tasks: &[TaskId], exclusio
     let mut view = View::default();
     view.catch_up(&stores.tasks).await.unwrap();
     let boards = stores.boards().await.unwrap().into_iter().map(|b| (b.prefix.clone(), b)).collect();
-    let humans = BTreeSet::from([ants_test_support::human()]);
+    let humans = Humans::whole([ants_test_support::human()]);
     let forge = BusForge::read(&stores.tasks).await.unwrap();
     let directory = forest();
-    let world =
-        World { view: &view, boards: &boards, directory: &directory, humans: &humans, forge: forge.view(Utc::now()) };
+    let world = World {
+        view: &view,
+        boards: &boards,
+        directory: &directory,
+        humans: &humans,
+        forge: forge.view(Utc::now()),
+        previews: None,
+    };
     let digest_tasks = world.digest_tasks(tasks).unwrap();
     let provider = Evidence {
         acts_for: |user: &UserId, board: &BoardPrefix| ants_proto::MilestoneWorld::acts_for(&world, user, board),
@@ -607,7 +613,7 @@ async fn a_landing_another_keeper_links_while_a_change_settles_voids_the_candida
     view.catch_up(&stores.tasks).await.unwrap();
     {
         let boards = stores.boards().await.unwrap().into_iter().map(|b| (b.prefix.clone(), b)).collect();
-        let humans = BTreeSet::from([ants_test_support::human()]);
+        let humans = Humans::whole([ants_test_support::human()]);
         let forge = BusForge::default();
         let directory = forest();
         let world = World {
@@ -616,6 +622,7 @@ async fn a_landing_another_keeper_links_while_a_change_settles_voids_the_candida
             directory: &directory,
             humans: &humans,
             forge: forge.view(Utc::now()),
+            previews: None,
         };
         let put = super::super::milestones::decide(&world, &ms(carry), Utc::now()).unwrap();
         assert!(stores.tasks.append(&put.key, put.payload, view.upto, put.key_last).await.unwrap());

@@ -1,6 +1,7 @@
 //! Reads of the tasks asked of the keeper, against nats-server: each credential asks only on its own subject and hears
 //! only its own answers, and the keeper, with the signer's credentials, answers each on the subject of who asked, so a
-//! human's CLI and its web devices never hear each other's answers.
+//! human's CLI and its web devices never hear each other's answers; and through `ants-client`, the signer's keeper
+//! answers a human's milestone list, detail and removal preview on both, whose digest an apply then binds.
 
 use crate::credentials::issued::Kind as Issued;
 
@@ -203,4 +204,117 @@ async fn the_keeper_answers_a_human_s_cli_and_its_web_device_each_on_its_own_and
     let _sub = web.subscribe(subject::taskread_human_reply(&alice)).await.unwrap();
     let v = next_violation(&web, &mut w_errors).await;
     assert!(v.contains("Subscription to \"_PERSON.alice.taskread\""), "{v}");
+}
+
+/// `ants-client` reading as `human` with `creds`, on the web device's route when `web`.
+async fn client_on(server: &Server, human: &UserId, creds: &std::path::Path, web: bool) -> ants_client::client::Client {
+    let session = ants_client::client::Session {
+        human: human.clone(),
+        domain: None,
+        account: None,
+        name: "test".into(),
+        capabilities: ants_client::device::Capabilities::all(),
+        web,
+    };
+    let transport = ants_test_support::NatsTransport::new(&server.url, Some(creds));
+    let client = ants_client::client::Client::new(std::rc::Rc::new(transport), session);
+    client.connect().await.unwrap();
+    client
+}
+
+fn read<T: std::fmt::Debug>(outcome: ants_client::client::milestones::ReadOutcome<T>) -> T {
+    match outcome {
+        ants_client::client::milestones::ReadOutcome::Ok(read) => read,
+        ants_client::client::milestones::ReadOutcome::Denied(denial) => panic!("denied: {denial}"),
+    }
+}
+
+#[tokio::test]
+async fn the_signer_s_keeper_answers_a_human_s_milestone_reads_on_the_cli_and_the_web_and_binds_an_apply_to_its_preview()
+ {
+    use ants_daemon::tasks::keeper;
+    use ants_proto::{
+        Link, ListMilestonesQuery, MergedPull, MilestoneOp, RemovalAction, RemovalTerms, RemovalWorkState, Requester,
+        ShowMilestoneQuery, TaskChange, TaskDraft, TaskOp, TaskOutcome, TaskRequest, Team,
+    };
+
+    let Some(server) = Server::start() else { return };
+    let team = server.dir().join("auth");
+    let (human, dev_a) = (ants_test_support::human(), p("dev-a"));
+    let (h_client, h_js) = server.connect(&human).await;
+    let (a_client, a_js) = server.connect(&dev_a).await;
+    super::tasks::with_board(&h_js, &human, (&a_js, &dev_a), Team::new(p("backend"), dev_a.clone(), human.clone()))
+        .await;
+    let serving = super::tasks::signer_keeper(&server).await;
+
+    // dev-a, who leads the board's team, makes milestone "Now" holding a task whose pull request merged.
+    let lead = Requester::Ant(dev_a.clone());
+    let ask = async |client: &Client, request: TaskRequest| {
+        let answer = keeper::request(client, &request).await.unwrap();
+        answer.unwrap_or_else(|| panic!("no answer to {:?}", request.op))
+    };
+    let create = MilestoneOp::Create {
+        name: "Now".into(),
+        board: "sq".parse().unwrap(),
+        release_version: None,
+        local_owner: None,
+    };
+    let TaskOutcome::MilestoneApplied { milestone, .. } =
+        ask(&a_client, TaskRequest::new(&lead, TaskOp::Milestone(create))).await
+    else {
+        panic!()
+    };
+    let draft = TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft: TaskDraft::new("Merged work", 2) };
+    let (task, _) = super::tasks::applied(&h_client, &TaskRequest::new(&Requester::Human(human.clone()), draft)).await;
+    let link = Link::PullRequest {
+        url: "https://github.com/acme/app/pull/7".into(),
+        number: Some(7),
+        merged: Some(MergedPull { head: None, merge: Some("0123456789abcdef0123456789abcdef01234567".into()) }),
+    };
+    let linked = TaskOp::Change { task: task.clone(), change: TaskChange::Linked { link } };
+    super::tasks::applied(&h_client, &TaskRequest::new(&Requester::Human(human.clone()), linked)).await;
+    let scope =
+        MilestoneOp::ScopeAdd { milestone: milestone.clone(), tasks: vec![task.clone()], blocker: false, reason: None };
+    let scoped = ask(&a_client, TaskRequest::new(&lead, TaskOp::Milestone(scope))).await;
+    assert!(matches!(scoped, TaskOutcome::MilestoneApplied { .. }), "{scoped:?}");
+
+    // The human reads it on its CLI's credentials and on its web device's, each answered alike.
+    let out = server.dir().join("human-web.creds");
+    let new = Registered { web: true, ..Registered::default() };
+    Issue::new(&team, &human, Kind::Human, Permissions::for_web(&human)).with(&new).into_file(&out).unwrap();
+    let cli = server.creds_as(&human, Role::Human);
+    let mut digest = None;
+    for (creds, web) in [(&cli, false), (&out, true)] {
+        let reader = client_on(&server, &human, creds, web).await;
+        let list = read(reader.milestones(ListMilestonesQuery::default()).await.unwrap());
+        assert_eq!(list.milestones.iter().map(|m| &m.milestone.id).collect::<Vec<_>>(), [&milestone]);
+        assert_eq!(list.viewer.web, web);
+        let show = ShowMilestoneQuery {
+            milestone: milestone.clone(),
+            board: None,
+            task_scope: Default::default(),
+            cursor: None,
+            limit: None,
+        };
+        let shown = read(reader.milestone(show).await.unwrap());
+        assert_eq!(shown.boards[0].tasks.iter().map(|t| &t.id).collect::<Vec<_>>(), [&task]);
+        let preview = read(reader.removal_preview(&milestone, std::slice::from_ref(&task), false).await.unwrap());
+        assert_eq!(preview.items[0].work_state, RemovalWorkState::Merged);
+        assert_eq!(*digest.get_or_insert_with(|| preview.preview_digest.clone()), preview.preview_digest);
+    }
+
+    // dev-a removes the task under the digest the human's preview showed.
+    let removal = RemovalTerms {
+        reason: "not this time".into(),
+        preview_digest: digest.unwrap(),
+        request_exclusion: false,
+        approvals: Default::default(),
+        candidate_decisions: Default::default(),
+        action: RemovalAction::ScopeOnly,
+        follow_ups: Vec::new(),
+    };
+    let remove = MilestoneOp::RemoveTasks { milestone, tasks: vec![task], removal };
+    let removed = ask(&a_client, TaskRequest::new(&lead, TaskOp::Milestone(remove))).await;
+    assert!(matches!(removed, TaskOutcome::MilestoneApplied { .. }), "{removed:?}");
+    serving.abort();
 }

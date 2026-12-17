@@ -111,7 +111,8 @@ pub(crate) enum MilestoneCommand {
         /// Closed tasks too.
         #[arg(long)]
         all: bool,
-        /// The page of a board's tasks after this cursor, as a truncated page names it (`BOARD:TASK`).
+        /// The page of a board's tasks after this cursor, as a truncated page names it (`BOARD:TASK`), showing that
+        /// board's part alone.
         #[arg(long, value_name = "CURSOR")]
         after: Option<String>,
         /// How many tasks of a board a page shows: 1-500, 200 when not given.
@@ -500,6 +501,8 @@ impl MilestoneCommand {
             }
             Self::Show { milestone, board, all, after, limit } => {
                 let task_scope = if all { MilestoneTaskScope::All } else { MilestoneTaskScope::Open };
+                // A cursor pages the board it names: show that board's part.
+                let board = board.or_else(|| after.as_deref().and_then(ants_proto::parse_task_cursor).map(|(b, _)| b));
                 let query = ShowMilestoneQuery { milestone, board, task_scope, cursor: after, limit };
                 return Ok(Ask::Read(TaskReadOp::ShowMilestone(query)));
             }

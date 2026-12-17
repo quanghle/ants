@@ -18,8 +18,8 @@ use ants_proto::forge::{ForgeArm, ForgePullState, ForgePullUrl, canonical_pull};
 use ants_proto::{
     BoardPrefix, ContainedEvidence, EvidenceSlot, EvidenceTarget, EvidenceUnknownReason as Why, LandedEvidence,
     LandedSource, Link, Milestone, MilestoneChange, MilestonePhase, ObservableArmState, ObservedPrState,
-    PrRemovalEvidence, RemovalWorkState, Task, TaskId, TaskRemovalEvidence, UserId, VerifiedCandidateEvidence,
-    WatchedPrState,
+    PrRemovalEvidence, PreviewInvalidationReason, RemovalWorkState, Task, TaskId, TaskRemovalEvidence, UserId,
+    VerifiedCandidateEvidence, WatchedPrState,
 };
 use ants_proto::{DisarmStatus, DisarmTrigger, KnownArmBaseline};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -521,6 +521,84 @@ pub(in crate::tasks::keeper) fn preview_digest(
     };
     let digest = digest(&input);
     (input, digest)
+}
+
+impl PreviewDigestInput {
+    /// What moved from `self`, the input a preview bound, to `now`, the one its apply computes: each bound part named
+    /// once, the milestone's record first. [`PreviewInvalidationReason::MilestoneChanged`] when nothing it names
+    /// moved, as when only the form of the input did.
+    pub(in crate::tasks::keeper) fn changes(&self, now: &Self) -> Vec<PreviewInvalidationReason> {
+        use PreviewInvalidationReason as R;
+        let mut reasons = Vec::new();
+        if (&self.milestone, self.milestone_seq, self.phase, self.schema_version)
+            != (&now.milestone, now.milestone_seq, now.phase, now.schema_version)
+        {
+            reasons.push(R::MilestoneChanged);
+        }
+        if self.request_exclusion != now.request_exclusion {
+            reasons.push(R::ExclusionModeChanged);
+        }
+        let boards = |input: &Self| -> BTreeMap<BoardPrefix, BoardDigest> {
+            input.boards.iter().map(|b| (b.board.clone(), b.clone())).collect()
+        };
+        let (was, is) = (boards(self), boards(now));
+        for board in was.keys().chain(is.keys()).collect::<BTreeSet<_>>() {
+            let (a, b) = (was.get(board), is.get(board));
+            if a.map(|d| &d.active_target) != b.map(|d| &d.active_target) {
+                reasons.push(R::BoardTargetChanged { board: board.clone() });
+            }
+            let candidate =
+                |d: Option<&BoardDigest>| d.map(|d| (d.candidate_recorded_seq, d.candidate_invalidated_seq));
+            if candidate(a) != candidate(b) {
+                reasons.push(R::CandidateChanged { board: board.clone() });
+            }
+        }
+        let tasks = |input: &Self| -> BTreeMap<TaskId, TaskDigest> {
+            input.tasks.iter().map(|t| (t.task.clone(), t.clone())).collect()
+        };
+        let (was, is) = (tasks(self), tasks(now));
+        for task in was.keys().chain(is.keys()).collect::<BTreeSet<_>>() {
+            let (Some(a), Some(b)) = (was.get(task), is.get(task)) else {
+                reasons.push(R::TaskChanged { task: task.clone() });
+                continue;
+            };
+            if (a.task_seq, a.work_state, a.was_blocker) != (b.task_seq, b.work_state, b.was_blocker) {
+                reasons.push(R::TaskChanged { task: task.clone() });
+            }
+            if a.affected_dependents != b.affected_dependents {
+                reasons.push(R::DependenciesChanged { task: task.clone() });
+            }
+            let prs = |d: &TaskDigest| -> BTreeMap<String, PrDigest> {
+                d.prs.iter().map(|p| (p.pr_url.clone(), p.clone())).collect()
+            };
+            let (was_prs, is_prs) = (prs(a), prs(b));
+            for pr_url in was_prs.keys().chain(is_prs.keys()).collect::<BTreeSet<_>>() {
+                let (x, y) = (was_prs.get(pr_url), is_prs.get(pr_url));
+                type Shown<'p> = Option<(
+                    &'p ObservedPrState,
+                    &'p Option<String>,
+                    &'p ObservableArmState,
+                    &'p Option<EvidenceSlot<LandedDigest>>,
+                )>;
+                fn shown(p: Option<&PrDigest>) -> Shown<'_> {
+                    p.map(|p| (&p.pr_state, &p.head, &p.observable_arm, &p.landed))
+                }
+                if shown(x) != shown(y) {
+                    reasons.push(R::PullRequestChanged { task: task.clone(), pr_url: pr_url.clone() });
+                }
+                if x.is_some() && y.is_some() && x.map(|p| &p.contained) != y.map(|p| &p.contained) {
+                    reasons.push(R::ContainmentEvidenceChanged { task: task.clone(), pr_url: pr_url.clone() });
+                }
+            }
+            if a.verified_in_candidate != b.verified_in_candidate {
+                reasons.push(R::CandidateVerificationChanged { task: task.clone() });
+            }
+        }
+        if reasons.is_empty() {
+            reasons.push(R::MilestoneChanged);
+        }
+        reasons
+    }
 }
 
 fn digest(input: &PreviewDigestInput) -> String {

@@ -129,7 +129,7 @@ pub enum TaskReadOp {
 }
 
 impl TaskReadOp {
-    /// Why the read is malformed, if it is: a limit out of bounds, a cursor not of the board it pages.
+    /// Why the read is malformed, if it is: a limit out of bounds, a cursor with no board or not of the board it pages.
     pub fn check(&self) -> Result<(), TaskReadDenial> {
         let invalid = |why: String| Err(TaskReadDenial::Invalid { why });
         match self {
@@ -147,7 +147,7 @@ impl TaskReadOp {
                 }
                 match &query.cursor {
                     Some(cursor) => match parse_task_cursor(cursor) {
-                        Some((board, _)) if query.board.as_ref().is_none_or(|b| *b == board) => Ok(()),
+                        Some((board, _)) if query.board.as_ref() == Some(&board) => Ok(()),
                         _ => invalid(format!("invalid cursor {cursor:?}")),
                     },
                     None => Ok(()),
@@ -199,7 +199,8 @@ pub struct ShowMilestoneQuery {
     pub board: Option<BoardPrefix>,
     #[serde(default)]
     pub task_scope: MilestoneTaskScope,
-    /// Where the previous page of a board's rows ended: `<board>:<task>` ([`MilestoneBoardSnapshot::next_cursor`]).
+    /// Where the previous page of a board's rows ended: `<board>:<task>` ([`MilestoneBoardSnapshot::next_cursor`]),
+    /// with `board` naming that board.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

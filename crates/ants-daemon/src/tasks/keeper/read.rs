@@ -4,21 +4,27 @@
 //! for the reader to fail it as transient; one naming what is not there, or malformed, gets a definitive
 //! [`TaskReadDenial`].
 //!
-//! The keeper stores no milestone yet (milestone ops are [`TaskRefusal::NotYetEnabled`]): a list holds none, and a
-//! milestone's detail or removal preview names one not found.
-//!
-//! [`TaskRefusal::NotYetEnabled`]: ants_proto::TaskRefusal::NotYetEnabled
+//! Milestones are projected from the view alone ([`milestones`]); a removal preview also from the forge evidence
+//! the keeper holds ([`preview`]), whose input the keeper keeps for an apply it no longer matches to be refused with
+//! what moved since.
 
 use ants_proto::{
-    BoardFocusEntry, ListMilestonesFilter, ListMilestonesQuery, MilestoneListSnapshot, ProjectedNotReady,
-    TASKREAD_SCHEMA_VERSION, TaskId, TaskReadDenial, TaskReadOp, TaskReadOutcome, TaskReadReply, TaskReadRequest,
-    TaskReadRoute, TaskWhySnapshot, Viewer,
+    BoardPrefix, MilestonePolicy, ProjectedNotReady, TASKREAD_SCHEMA_VERSION, TaskId, TaskReadDenial, TaskReadOp,
+    TaskReadOutcome, TaskReadReply, TaskReadRequest, TaskReadRoute, TaskWhySnapshot, Viewer,
 };
 use anyhow::{Context as _, Result};
 use chrono::{DateTime, Utc};
 
 use super::Keeper;
+use super::forge::BusForge;
+use super::milestones::{Humans, World};
 use crate::bus::relayed;
+use crate::tasks::view::View;
+
+mod milestones;
+mod preview;
+
+use milestones::Projection;
 
 impl Keeper {
     /// The answer to `request`, whose subject was checked ([`TaskReadRequest::check_subject`]), as the log stands
@@ -32,64 +38,68 @@ impl Keeper {
         if let Err(denial) = request.op.check() {
             return Ok(Some(TaskReadOutcome::Denied(denial)));
         }
+        // The stores a read needs besides the log, read before the view is locked, for writes not to wait on them.
+        let boards = match &request.op {
+            TaskReadOp::ListMilestones(_) | TaskReadOp::RemovalPreview { .. } => self.stores.boards().await?,
+            _ => Vec::new(),
+        };
+        let world = match &request.op {
+            TaskReadOp::RemovalPreview { .. } => {
+                Some((self.directory().await?, BusForge::read(&self.stores.tasks).await?))
+            }
+            _ => None,
+        };
         let mut state = self.state.lock().await;
         if let Err(refusal) = self.catch_up(&mut state.view).await? {
             anyhow::bail!("{refusal}");
         }
-        let log_seq = state.view.upto;
+        let view = &state.view;
         let outcome = match &request.op {
             TaskReadOp::ListMilestones(query) => {
-                drop(state);
-                self.list_milestones(request, query, log_seq, now).await?
+                let mut boards: Vec<BoardPrefix> = boards.into_iter().map(|b| b.prefix).collect();
+                if let Some(board) = &query.board {
+                    boards.retain(|b| b == board);
+                    if boards.is_empty() {
+                        return Ok(Some(not_found(format!("board {board}"))));
+                    }
+                }
+                let list = Projection::new(view, viewer(request), now).list(query, boards);
+                TaskReadOutcome::Milestones(Box::new(list))
             }
-            TaskReadOp::ShowMilestone(query) => not_found(format!("milestone {}", query.milestone)),
-            TaskReadOp::RemovalPreview { milestone, .. } => not_found(format!("milestone {milestone}")),
-            TaskReadOp::TaskWhy { task } => why(&state.view.set, task, log_seq, now),
+            TaskReadOp::ShowMilestone(query) => match Projection::new(view, viewer(request), now).show(query) {
+                Ok(shown) => TaskReadOutcome::Milestone(Box::new(shown)),
+                Err(denial) => TaskReadOutcome::Denied(denial),
+            },
+            TaskReadOp::RemovalPreview { milestone, tasks, request_exclusion } => {
+                let boards = boards.into_iter().map(|b| (b.prefix.clone(), b)).collect();
+                let (directory, forge) = world.expect("read for a preview");
+                // The humans a preview asks of are looked up by key under the lock: a few direct gets, each once.
+                let mut humans = Humans::default();
+                let previewed = loop {
+                    let world = World {
+                        view,
+                        boards: &boards,
+                        directory: &directory,
+                        humans: &humans,
+                        forge: forge.view(now),
+                        previews: None,
+                    };
+                    let previewed = preview::preview(&world, milestone, tasks, *request_exclusion, now);
+                    if !humans.learn(&self.stores).await? {
+                        break previewed;
+                    }
+                };
+                match previewed {
+                    Ok((preview, input)) => {
+                        self.previews.keep(preview.preview_digest.clone(), input);
+                        TaskReadOutcome::RemovalPreview(Box::new(preview))
+                    }
+                    Err(denial) => TaskReadOutcome::Denied(denial),
+                }
+            }
+            TaskReadOp::TaskWhy { task } => why(view, task, now),
         };
         Ok(Some(outcome))
-    }
-
-    async fn list_milestones(
-        &self,
-        request: &TaskReadRequest,
-        query: &ListMilestonesQuery,
-        log_seq: u64,
-        now: DateTime<Utc>,
-    ) -> Result<TaskReadOutcome> {
-        let mut boards = self.stores.boards().await?;
-        if let Some(board) = &query.board {
-            boards.retain(|b| b.prefix == *board);
-            if boards.is_empty() {
-                return Ok(not_found(format!("board {board}")));
-            }
-        }
-        let board_focuses = boards
-            .into_iter()
-            .map(|b| BoardFocusEntry {
-                board: b.prefix,
-                readable: true,
-                active_focus: None,
-                active_focus_name: None,
-                spillover: false,
-                backlog: false,
-            })
-            .collect();
-        Ok(TaskReadOutcome::Milestones(Box::new(MilestoneListSnapshot {
-            schema_version: TASKREAD_SCHEMA_VERSION,
-            log_seq,
-            as_of: now,
-            viewer: viewer(request),
-            filter: ListMilestonesFilter {
-                board: query.board.clone(),
-                phase: query.phase,
-                include_completed: query.include_completed,
-            },
-            board_focuses,
-            milestones: Vec::new(),
-            total: 0,
-            truncated: false,
-            next_cursor: None,
-        })))
     }
 }
 
@@ -101,19 +111,22 @@ fn not_found(what: String) -> TaskReadOutcome {
     TaskReadOutcome::Denied(TaskReadDenial::NotFound { what })
 }
 
-/// Why `task` is not ready at `now`, as `set` holds it at `log_seq`: no milestone holds or ranks it yet.
-fn why(set: &ants_proto::TaskSet, task: &TaskId, log_seq: u64, now: DateTime<Utc>) -> TaskReadOutcome {
-    let Some(found) = set.get(task) else { return not_found(format!("task {task}")) };
+/// Why `task` is not ready at `now`, as `view` holds it: what the set and the milestones' focus hold it on, its rank
+/// among the tasks dispatch starts when it is ready, and the open tasks it waits on.
+fn why(view: &View, task: &TaskId, now: DateTime<Utc>) -> TaskReadOutcome {
+    let Some(found) = view.set.get(task) else { return not_found(format!("task {task}")) };
+    let schedule = MilestonePolicy::new(&view.set, view.milestones.values().map(|r| &r.milestone), &view.focus)
+        .schedule(found, now);
     TaskReadOutcome::TaskWhy(Box::new(TaskWhySnapshot {
         schema_version: TASKREAD_SCHEMA_VERSION,
-        log_seq,
+        log_seq: view.upto,
         as_of: now,
         task: task.clone(),
         board: task.board(),
-        ready_reasons: set.why(found, now).iter().map(ProjectedNotReady::from).collect(),
-        focus_hold: None,
-        dispatch_rank: None,
-        waiting_on_prereqs: Vec::new(),
+        ready_reasons: view.set.why(found, now).iter().map(ProjectedNotReady::from).collect(),
+        focus_hold: schedule.focus_hold,
+        dispatch_rank: schedule.dispatch_rank,
+        waiting_on_prereqs: milestones::waiting_on(&view.set, task),
     }))
 }
 

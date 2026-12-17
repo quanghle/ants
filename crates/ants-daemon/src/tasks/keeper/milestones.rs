@@ -20,13 +20,15 @@ use ants_proto::{
     MilestoneChange, MilestoneEvent, MilestoneId, MilestoneOp, MilestoneRecord, MilestoneWorld, MovedKey,
     OutstandingDisarm, Pending, PendingOp, PreviewInvalidationReason, RemovalEvidenceAtApply, RemovalTerms, Requester,
     Rights, SkippedFollowUp, Task, TaskChange, TaskEvent, TaskFacts, TaskId, TaskKind, TaskOp, TaskOutcome, TaskRecord,
-    TaskRefusal, TaskRequest, TeamDirectory, UserId, Uuid, WorldTask, decide_focus, decide_milestone,
+    TaskRefusal, TaskRequest, TaskSet, TeamDirectory, UserId, Uuid, WorldTask, decide_focus, decide_milestone,
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 
 use super::forge::BusForge;
-use super::forge::evidence::{self, DigestTask, Evidence, ForgeView, PullObservation, RemovalEvidenceProvider as _};
+use super::forge::evidence::{
+    self, DigestTask, Evidence, ForgeView, PreviewDigestInput, PullObservation, RemovalEvidenceProvider as _,
+};
 use super::{Keeper, TRIES};
 use crate::tasks::view::{Stored, StoredOf, View};
 
@@ -42,13 +44,96 @@ pub(super) struct World<'a> {
     pub view: &'a View,
     pub boards: &'a BTreeMap<BoardPrefix, Board>,
     pub directory: &'a TeamDirectory,
-    pub humans: &'a BTreeSet<UserId>,
+    pub humans: &'a Humans,
     pub forge: ForgeView<'a>,
+    /// The inputs of the removal previews the keeper answered last, for a refused apply to name what moved since.
+    pub previews: Option<&'a Previews>,
+}
+
+/// Which users are humans, as far as a decision asked: the keeper reads the humans' entries only by direct gets
+/// naming their key, so a decision asking of a user not looked up yet takes it for no human and records it, for the
+/// keeper to look it up ([`Humans::learn`]) and decide again.
+#[derive(Default)]
+pub(super) struct Humans {
+    found: BTreeMap<UserId, bool>,
+    /// Whether `found` names every human, the users it does not name being none: a test's.
+    whole: bool,
+    asked: std::sync::Mutex<BTreeSet<UserId>>,
+}
+
+impl Humans {
+    /// The humans `humans`, every other user being none.
+    #[cfg(test)]
+    pub fn whole(humans: impl IntoIterator<Item = UserId>) -> Self {
+        Self { found: humans.into_iter().map(|h| (h, true)).collect(), whole: true, ..Self::default() }
+    }
+
+    fn is(&self, user: &UserId) -> bool {
+        match self.found.get(user) {
+            Some(human) => *human,
+            None => {
+                if !self.whole {
+                    self.asked.lock().unwrap().insert(user.clone());
+                }
+                false
+            }
+        }
+    }
+
+    /// Look up the users asked of and not yet looked up: whether there were any, for the decision to be made again.
+    pub async fn learn(&mut self, stores: &crate::tasks::Stores) -> Result<bool> {
+        let asked = std::mem::take(self.asked.get_mut().unwrap());
+        for user in &asked {
+            self.found.insert(user.clone(), stores.is_human(user).await?);
+        }
+        Ok(!asked.is_empty())
+    }
+}
+
+/// How many removal previews' inputs the keeper keeps ([`Previews`]).
+const PREVIEWS: usize = 64;
+
+/// The inputs of the last [`PREVIEWS`] removal previews the keeper answered, by digest: an apply naming one that no
+/// longer matches is refused with what moved since ([`PreviewDigestInput::changes`]). Kept in memory only: after a
+/// restart, or once forgotten, the refusal names the milestone changed.
+#[derive(Default)]
+pub(super) struct Previews(std::sync::Mutex<std::collections::VecDeque<(String, PreviewDigestInput)>>);
+
+impl Previews {
+    pub fn keep(&self, digest: String, input: PreviewDigestInput) {
+        let mut kept = self.0.lock().expect("never poisoned");
+        kept.retain(|(d, _)| *d != digest);
+        kept.push_back((digest, input));
+        while kept.len() > PREVIEWS {
+            kept.pop_front();
+        }
+    }
+
+    fn get(&self, digest: &str) -> Option<PreviewDigestInput> {
+        self.0.lock().expect("never poisoned").iter().find(|(d, _)| d == digest).map(|(_, input)| input.clone())
+    }
+}
+
+/// The open tasks `task` needs, on any board: the open tasks it is blocked by and its open children, and theirs in
+/// turn, each once.
+pub(super) fn open_prerequisites(set: &TaskSet, task: &TaskId) -> BTreeSet<TaskId> {
+    let open = |id: &TaskId| set.get(id).is_some_and(|t| !t.state.is_closed());
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![task.clone()];
+    while let Some(id) = stack.pop() {
+        if let Some(t) = set.get(&id) {
+            stack.extend(t.blockers().filter(|b| open(b) && !seen.contains(*b)).cloned());
+        }
+        stack.extend(set.children(&id).filter(|c| open(c) && !seen.contains(*c)).cloned());
+        seen.insert(id);
+    }
+    seen.remove(task);
+    seen
 }
 
 impl World<'_> {
     fn acts(&self, user: &UserId, board: &BoardPrefix) -> bool {
-        self.humans.contains(user) || self.boards.get(board).is_some_and(|b| self.directory.manages(user, &b.team))
+        self.humans.is(user) || self.boards.get(board).is_some_and(|b| self.directory.manages(user, &b.team))
     }
 
     /// The tasks a removal of `tasks` binds in its preview digest: each with its record's sequence and the open tasks
@@ -109,19 +194,7 @@ impl MilestoneWorld for World<'_> {
     }
 
     fn prerequisites(&self, task: &TaskId) -> BTreeSet<TaskId> {
-        let set = &self.view.set;
-        let open = |id: &TaskId| set.get(id).is_some_and(|t| !t.state.is_closed());
-        let mut seen = BTreeSet::new();
-        let mut stack = vec![task.clone()];
-        while let Some(id) = stack.pop() {
-            if let Some(t) = set.get(&id) {
-                stack.extend(t.blockers().filter(|b| open(b) && !seen.contains(*b)).cloned());
-            }
-            stack.extend(set.children(&id).filter(|c| open(c) && !seen.contains(*c)).cloned());
-            seen.insert(id);
-        }
-        seen.remove(task);
-        seen
+        open_prerequisites(&self.view.set, task)
     }
 
     fn removal_evidence(
@@ -132,12 +205,12 @@ impl MilestoneWorld for World<'_> {
     ) -> Result<BTreeMap<TaskId, RemovalEvidenceAtApply>, TaskRefusal> {
         let digest_tasks = self.digest_tasks(tasks)?;
         let provider = Evidence { acts_for: |user: &UserId, board: &BoardPrefix| self.acts(user, board) };
-        let (_, digest) = provider.preview_digest(&self.forge, milestone, &digest_tasks, terms.request_exclusion);
+        let (input, digest) = provider.preview_digest(&self.forge, milestone, &digest_tasks, terms.request_exclusion);
         if digest != terms.preview_digest {
-            return Err(TaskRefusal::RemovalPreviewInvalidated {
-                milestone: milestone.id.clone(),
-                reasons: vec![PreviewInvalidationReason::MilestoneChanged],
-            });
+            let previewed = self.previews.and_then(|p| p.get(&terms.preview_digest));
+            let reasons =
+                previewed.map_or_else(|| vec![PreviewInvalidationReason::MilestoneChanged], |p| p.changes(&input));
+            return Err(TaskRefusal::RemovalPreviewInvalidated { milestone: milestone.id.clone(), reasons });
         }
         Ok(digest_tasks
             .iter()
@@ -170,12 +243,6 @@ impl Keeper {
         ACTIVATION_ENABLED || self.activation
     }
 
-    /// The humans of the bus.
-    pub(super) async fn humans(&self) -> Result<BTreeSet<UserId>> {
-        let lasts = self.stores.humans.lasts(">").await?;
-        Ok(lasts.messages.into_iter().filter(|m| m.value.is_some()).filter_map(|m| m.key.parse().ok()).collect())
-    }
-
     /// The answer to milestone or focus `request`, on a view caught up and reconciled that holds no record of it.
     pub(super) async fn settle_milestone(&self, view: &mut View, request: &TaskRequest) -> Result<TaskOutcome> {
         let refused = |refusal: TaskRefusal| Ok(TaskOutcome::Refused { refusal });
@@ -185,7 +252,7 @@ impl Keeper {
         let boards: BTreeMap<BoardPrefix, Board> =
             self.stores.boards().await?.into_iter().map(|b| (b.prefix.clone(), b)).collect();
         let directory = self.directory().await?;
-        let humans = self.humans().await?;
+        let mut humans = Humans::default();
         let reads_forge = matches!(
             &request.op,
             TaskOp::Milestone(
@@ -195,8 +262,21 @@ impl Keeper {
         let forge = if reads_forge { BusForge::read(&self.stores.tasks).await? } else { BusForge::default() };
         for _ in 0..TRIES {
             let now = Utc::now();
-            let world = World { view, boards: &boards, directory: &directory, humans: &humans, forge: forge.view(now) };
-            let put = match decide(&world, request, now) {
+            let decided = loop {
+                let world = World {
+                    view,
+                    boards: &boards,
+                    directory: &directory,
+                    humans: &humans,
+                    forge: forge.view(now),
+                    previews: Some(&self.previews),
+                };
+                let decided = decide(&world, request, now);
+                if !humans.learn(&self.stores).await? {
+                    break decided;
+                }
+            };
+            let put = match decided {
                 Ok(put) => put,
                 Err(refusal) => return refused(refusal),
             };
