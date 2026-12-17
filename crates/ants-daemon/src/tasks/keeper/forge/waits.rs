@@ -267,6 +267,14 @@ impl Engine {
             self.seen.retain(|round, _| armed.contains(round));
         }
         again |= self.reviews(keeper, view).await?;
+        // The removals' watched pull requests, in every phase of their milestones (docs/design/milestones.md §6.4).
+        let forge = super::evidence::ForgeView::new(Some(&self.state), clock.now().await?);
+        if let Err(e) = keeper.reconcile_watches(view, &forge).await {
+            tracing::warn!(error = format!("{e:#}"), "reconciling the watched pull requests of removals");
+        }
+        if let Err(e) = keeper.notify_removals(view).await {
+            tracing::warn!(error = format!("{e:#}"), "telling the leads of removals' watched pull requests");
+        }
         // Evidence tracing is opt-in until the keeper can route it through durable receipts.
         let linked = if tracing::enabled!(target: "ants::blockers", tracing::Level::TRACE) {
             blockers::linked_pulls(&self.state, view.set.tasks())

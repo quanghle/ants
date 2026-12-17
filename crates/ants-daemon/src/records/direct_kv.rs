@@ -134,6 +134,11 @@ impl DirectKv {
         Ok(Self { whole: false, ..self.whole_bucket(bucket).await? })
     }
 
+    /// The JetStream context it reads through.
+    pub(crate) fn js(&self) -> &jetstream::Context {
+        &self.js
+    }
+
     /// The server clock from the stream's info, if these credentials can ask for it.
     pub(crate) async fn server_now(&self) -> Result<chrono::DateTime<chrono::Utc>> {
         crate::bus::server_now(&self.js, &subject::kv_stream(&self.bucket)).await

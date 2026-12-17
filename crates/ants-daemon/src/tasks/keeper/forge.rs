@@ -502,7 +502,13 @@ async fn handle(
     Ok(())
 }
 
-async fn send_notice(js: &jetstream::Context, notice: &Envelope) -> Result<()> {
+/// Publishes a keeper notice once, its caller recording it sent (a cursor) only after: delivery is at least once.
+/// A notice already the last on its inbox subject is not sent again, and the stream drops a copy published under the
+/// same id within [`crate::bus::DUPLICATE_WINDOW`]. A keeper stopped after the publish and before its cursor is written
+/// can therefore send the notice a second time, under the same envelope id, only once it restarts more than that
+/// window later and another message has reached the same inbox meanwhile. Recording the cursor first would lose the
+/// notice instead.
+pub(super) async fn send_notice(js: &jetstream::Context, notice: &Envelope) -> Result<()> {
     let stream = js.get_stream_no_info(STREAM).await?;
     let subject = notice.subject();
     let last = match stream.direct_get_last_for_subject(&subject).await {

@@ -549,3 +549,4 @@ mod reads;
 mod results;
 mod reviews;
 mod trails;
+mod watches;

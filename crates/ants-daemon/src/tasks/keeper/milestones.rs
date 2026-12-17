@@ -230,8 +230,12 @@ impl Keeper {
     /// decided or answered on a log with a change half made, and the next request or repair settles on.
     pub(super) async fn reconcile_pending(&self, view: &mut View) -> Result<()> {
         let mut refused: BTreeMap<TaskId, TaskRefusal> = BTreeMap::new();
+        let mut watches_refused = BTreeSet::new();
         let mut writes = 0;
-        while let Some(next) = super::duplicates::next_of(view) {
+        loop {
+            // Each catch-up may bring another keeper's link, whose watches join before any `complete` is decided.
+            self.settle_removal_watches(view, &mut writes, &mut watches_refused).await?;
+            let Some(next) = super::duplicates::next_of(view) else { return Ok(()) };
             if writes == self.reconcile_writes {
                 anyhow::bail!("changes still pending after {writes} writes: the next request or repair goes on");
             }
@@ -247,6 +251,13 @@ impl Keeper {
                 },
             };
             writes += 1;
+            #[cfg(test)]
+            {
+                let rival = self.rival_settling.lock().unwrap().take();
+                if let Some(rival) = rival {
+                    assert!(self.stores.tasks.append(&rival.key, rival.payload, view.upto, rival.key_last).await?);
+                }
+            }
             if self.stores.tasks.append(&put.key, put.payload, view.upto, put.key_last).await? {
                 tracing::info!(key = put.key, of = ?next, "settled a change on another key");
             }
@@ -255,7 +266,6 @@ impl Keeper {
                 Err(refusal) => return Err(refusal.into()),
             }
         }
-        Ok(())
     }
 }
 

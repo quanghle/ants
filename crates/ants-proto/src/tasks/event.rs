@@ -578,7 +578,7 @@ impl TaskRecord {
             if self.task.graph_seq == 0 {
                 task.graph_seq = 0;
             }
-            task == self.task
+            task.replays_as(&self.task)
         })
     }
 
@@ -747,7 +747,17 @@ impl Task {
             prev = Some(task);
             last = *seq;
         }
-        if prev.as_ref() == Some(self) { since } else { None }
+        if prev.as_ref().is_some_and(|prev| prev.replays_as(self)) { since } else { None }
+    }
+
+    /// Whether `self`, replayed from the events, is `stored` but for the removal watches waiting to join, which the
+    /// keeper keeps on the record beside the event that linked the pull request and clears with its note: no replay
+    /// of the events alone makes them ([`Task::pending_removal_watches`]).
+    fn replays_as(&self, stored: &Task) -> bool {
+        if self.pending_removal_watches == stored.pending_removal_watches {
+            return self == stored;
+        }
+        Task { pending_removal_watches: stored.pending_removal_watches.clone(), ..self.clone() } == *stored
     }
 
     pub(super) fn wrong_state(&self, why: &str) -> TaskRefusal {

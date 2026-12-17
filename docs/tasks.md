@@ -119,6 +119,16 @@ stores the moves as pending (`pending_duplicate`); the keeper makes each once, a
 then records `duplicate_settled` on the duplicate, with any move the log refused by then recorded as skipped. A change
 of the original or of a dependent stored while the close is decided makes the keeper decide it again.
 
+A task a milestone removed stays watched for the rest of that milestone, `complete` included
+([design §6.4](design/milestones.md)). A pull request linked to it before the milestone completed joins the removal's
+watch: its record keeps the watch waiting on the task, and the keeper records it on the milestone, then clears it on
+the task with a keeper note, before it answers anything else; one linked once the milestone completed joins none. The
+keeper follows every watched pull request on the colony's forge, and a landing from the task's own link: a new head or
+a re-arm makes a resolved disarm to do again, a close ends nothing (a closed pull request may be reopened), and a late
+landing voids the board's candidate before completion, or is shown as a warning of the complete milestone after it.
+Each reopened disarm and each late landing is told once to the lead of the removed task's board (its owner with no
+lead), on the board's notice thread.
+
 ## References
 
 Keep a design doc, specification or other resource on a task by its label and HTTPS URL, independently of the task

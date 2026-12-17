@@ -44,6 +44,7 @@ mod duplicates;
 mod forge;
 mod milestones;
 mod read;
+mod watches;
 pub use admins::AdminVerifier;
 pub(crate) use forge::canonical::forge_page;
 pub use forge::{Announcement, announcement, parked_on_forge};
@@ -80,9 +81,15 @@ pub struct Keeper {
     activation: bool,
     /// Most writes one reconciliation of milestone changes makes ([`milestones::RECONCILE_WRITES`], or a test's).
     reconcile_writes: usize,
+    /// The keys of the removals' notices this keeper knows are sent, so each pass looks up only the others.
+    removal_notices_sent: std::sync::Mutex<BTreeSet<String>>,
     /// A write another keeper wins the race with: stored right before this keeper's next task write, which then loses.
     #[cfg(test)]
     rival: std::sync::Mutex<Option<milestones::Put>>,
+    /// A write another keeper wins the race with: stored right before this keeper's next write settling a milestone
+    /// change.
+    #[cfg(test)]
+    rival_settling: std::sync::Mutex<Option<milestones::Put>>,
 }
 
 #[derive(Default)]
@@ -128,8 +135,11 @@ impl Keeper {
             admins: None,
             activation: false,
             reconcile_writes: milestones::RECONCILE_WRITES,
+            removal_notices_sent: std::sync::Mutex::default(),
             #[cfg(test)]
             rival: std::sync::Mutex::default(),
+            #[cfg(test)]
+            rival_settling: std::sync::Mutex::default(),
         }
     }
 
@@ -151,6 +161,13 @@ impl Keeper {
     #[cfg(test)]
     fn rival(&self, put: milestones::Put) {
         *self.rival.lock().unwrap() = Some(put);
+    }
+
+    /// Store `put` right before this keeper's next write settling a milestone change, as another keeper winning the
+    /// race would.
+    #[cfg(test)]
+    fn rival_settling(&self, put: milestones::Put) {
+        *self.rival_settling.lock().unwrap() = Some(put);
     }
 
     /// The keeper, taking for an admin who `admins` verifies ([`AdminVerifier`]).
@@ -217,13 +234,14 @@ impl Keeper {
                 request: None,
                 change,
             };
-            let task = match Task::apply(Some(task), &event) {
+            let mut task = match Task::apply(Some(task), &event) {
                 Ok(task) => task,
                 Err(refusal) => {
                     tracing::warn!(task = %id, %refusal, "invalid forge task link");
                     return Ok(None);
                 }
             };
+            watches::queue(view, &mut task, &event.change, view.upto + 1);
             let payload = serde_json::to_vec(&TaskRecord { event, task: task.clone() })?;
             if self.stores.tasks.append(&id.key(), payload, view.upto, view.last(id)).await? {
                 self.forge_wake.notify_one();
@@ -307,6 +325,12 @@ impl Keeper {
         let mut state = self.state.lock().await;
         self.catch_up(&mut state.view).await?.map_err(anyhow::Error::from)?;
         self.reconcile_pending(&mut state.view).await?;
+        if let Err(e) = self.reconcile_watches_now(&mut state.view).await {
+            tracing::warn!(error = format!("{e:#}"), "reconciling the watched pull requests of removals");
+        }
+        if let Err(e) = self.notify_removals(&state.view).await {
+            tracing::warn!(error = format!("{e:#}"), "telling the leads of removals' watched pull requests");
+        }
         self.review_all(&mut state.view).await?;
         state.view.set.set_forge(self.forge().as_deref());
         if let Err(error) = self.report_cycles(&mut state.view).await {
@@ -817,6 +841,7 @@ fn decide(
             {
                 view.set.check_write(&changed).map_err(refused)?;
             }
+            watches::queue(view, &mut changed, &change, view.upto + 1);
             Ok(Write { key: id.key(), key_last: last, record: TaskRecord { event: stored, task: changed } })
         }
         _ => unreachable!("ledger requests use the blocker ledger"),

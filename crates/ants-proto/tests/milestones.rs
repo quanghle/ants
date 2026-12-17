@@ -441,6 +441,16 @@ fn a_close_as_a_duplicate_is_checked_and_moves_the_graph() {
     assert!(record.matches_replay(5, None), "a record of an earlier release");
     record.task.graph_seq = 4;
     assert!(!record.matches_replay(5, None));
+    // The removal watches the keeper keeps waiting on a record beside its event replay as stored.
+    record.task.graph_seq = 5;
+    record.task.pending_removal_watches.push(ants_proto::PendingRemovalWatch {
+        milestone: "ms-abc".parse().unwrap(),
+        removal_seq: 3,
+        pr_url: "https://hub.example/quang/ants#1".to_owned(),
+        link_seq: 5,
+        merged: None,
+    });
+    assert!(record.matches_replay(5, None), "a link joining a removal's watch");
     let written = serde_json::to_value(TaskChange::Closed {
         resolution: Resolution::Done,
         reason: "dup".to_owned(),
