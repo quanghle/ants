@@ -28,6 +28,7 @@ use crate::{Error, UserId};
 pub(super) mod decide;
 pub(super) mod evidence;
 pub(super) mod policy;
+pub(super) mod record;
 pub(super) mod removal;
 pub(super) mod state;
 
@@ -922,6 +923,17 @@ pub enum MilestoneChange {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// What the record at `origin_seq` left to do on other keys is done, by the keeper: with the follow-up tasks it
+    /// created, of a removal or of the late merge `late_merge`, and those it could not create (`skipped`).
+    Settled {
+        origin_seq: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        created_tasks: Vec<TaskId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skipped: Vec<record::SkippedFollowUp>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        late_merge: Option<record::LateMergeRef>,
+    },
 }
 
 impl MilestoneChange {
@@ -957,6 +969,7 @@ impl MilestoneChange {
             Self::CarriedOver { .. } => "carried_over",
             Self::CarriedOverIn { .. } => "carried_over_in",
             Self::Completed { .. } => "completed",
+            Self::Settled { .. } => "settled",
         }
     }
 }

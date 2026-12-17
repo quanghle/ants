@@ -1,6 +1,10 @@
 //! Escalations against a real nats-server: kept in `ants_sessions` across a restart, up the chains the colony
 //! publishes or the chains bucket keeps, and to the human once the chains loop.
 
+#![cfg_attr(
+    target_os = "macos",
+    allow(linker_messages, reason = "a test binary's unwind tables outgrow what ld64 encodes compactly (16 MB)")
+)]
 #![expect(clippy::disallowed_methods, reason = "tests read and hear as they please")]
 
 use std::sync::Arc;

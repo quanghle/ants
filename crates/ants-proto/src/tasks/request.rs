@@ -297,12 +297,15 @@ pub enum TaskOutcome {
         last: u64,
     },
     /// The milestone change is stored as milestone `milestone`'s record at stream sequence `last`, with the
-    /// follow-up tasks it created and the disarms a removal left to do; a repeat of the request answers the same.
+    /// follow-up tasks it created, those it could not create and why, and the disarms a removal left to do; a repeat
+    /// of the request answers the same.
     MilestoneApplied {
         milestone: MilestoneId,
         last: u64,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         created_tasks: Vec<TaskId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skipped_follow_ups: Vec<crate::SkippedFollowUp>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         outstanding_disarms: Vec<OutstandingDisarm>,
     },

@@ -263,9 +263,10 @@ fn read_history(
 }
 
 /// The tasks the last messages of their keys hold, `messages` holding at least those, oldest first, in the id order.
+/// The keys of milestones and focus (`_m.`), which no task id begins with, are no tasks.
 pub fn board_tasks_of(messages: impl IntoIterator<Item = KeyMessage>) -> BoardTasks {
     let mut last = std::collections::BTreeMap::new();
-    for message in messages {
+    for message in messages.into_iter().filter(|m| !is_milestone_key(&m.key)) {
         last.insert(message.key.clone(), message);
     }
     let mut read = BoardTasks::default();
@@ -277,6 +278,12 @@ pub fn board_tasks_of(messages: impl IntoIterator<Item = KeyMessage>) -> BoardTa
     }
     read.tasks.sort_by(|a, b| a.task.id.cmp(&b.task.id));
     read
+}
+
+/// Whether `key` of [`TASKS_BUCKET`] holds milestones or focus rather than a task: a task id begins with its board's
+/// prefix, a lowercase letter.
+pub fn is_milestone_key(key: &str) -> bool {
+    key.starts_with('_')
 }
 
 /// The record `message` holds, settled ([`TaskRecord::read`]).

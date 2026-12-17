@@ -221,39 +221,6 @@ async fn the_keeper_checks_each_change_and_answers_through_the_signer() {
 }
 
 #[tokio::test]
-async fn milestones_focus_and_duplicate_closes_are_refused_until_enabled() {
-    let Some(server) = NatsServer::start() else { return };
-    let (client, js) = bus_with_board(&server).await;
-    let serving = tokio::spawn(serve(client, js.clone(), None, None));
-    let stores = Stores::open(&js, None).await.unwrap();
-    let (h, _) = bus::connect(&server.url, None, None, &ants_test_support::human(), "test").await.unwrap();
-    let (task, _) = applied(request(&h, &create(&human(), "Port the fields", |_| {})).await.unwrap());
-    let (original, _) = applied(request(&h, &create(&human(), "Port the fields again", |_| {})).await.unwrap());
-
-    let milestone = ants_proto::MilestoneOp::Create {
-        name: "Sign-up on the host".to_owned(),
-        board: "sq".parse().unwrap(),
-        release_version: None,
-        local_owner: None,
-    };
-    let focus = ants_proto::FocusOp::SetPolicy { board: "sq".parse().unwrap(), spillover: true, backlog: false };
-    let mut duplicate = TaskChange::closed(Resolution::Done, "a duplicate", None);
-    if let TaskChange::Closed { duplicate, .. } = &mut duplicate {
-        duplicate.duplicate_of = Some(original.clone());
-    }
-    for (op, what) in [
-        (TaskOp::Milestone(milestone), "acting on milestones"),
-        (TaskOp::BoardFocus(focus), "setting a board's focus"),
-        (TaskOp::Change { task: task.clone(), change: duplicate }, "closing a task as a duplicate"),
-    ] {
-        let ask = TaskRequest::new(&human(), op);
-        assert_eq!(refusal(request(&h, &ask).await.unwrap()), TaskRefusal::NotYetEnabled { what: what.to_owned() });
-    }
-    assert_eq!(stores.task(&task).await.unwrap().unwrap().task.state, TaskState::Open, "nothing was closed");
-    serving.abort();
-}
-
-#[tokio::test]
 async fn two_keepers_store_one_of_two_changes_of_a_task_made_at_once() {
     let Some(server) = NatsServer::start() else { return };
     let (_client, js) = bus_with_board(&server).await;
@@ -576,6 +543,7 @@ mod admins;
 mod blocker_ledger;
 mod forge_waits;
 pub(crate) mod guards;
+mod milestones;
 mod reads;
 mod results;
 mod reviews;

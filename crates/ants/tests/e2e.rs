@@ -4,6 +4,10 @@
 //! `stub-adapter` one a config file defines as a harness, it serves ACP on stdio and answers every prompt with
 //! `stub: <prompt>`.
 
+#![cfg_attr(
+    target_os = "macos",
+    allow(linker_messages, reason = "a test binary's unwind tables outgrow what ld64 encodes compactly (16 MB)")
+)]
 #![expect(clippy::disallowed_methods, reason = "tests read and hear as they please")]
 
 use std::cell::RefCell;

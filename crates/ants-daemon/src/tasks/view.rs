@@ -6,12 +6,18 @@
 //! The log keeps every record, so the view starts from the last record of each key alone, every one as of one stream
 //! sequence, and the records of the requests a repeat may still name, read from when they were stored
 //! ([`View::start`]); it catches up from that sequence on.
+//!
+//! The milestones and the boards' focus share the log (`docs/design/milestones.md` §2.2): each milestone's key
+//! (`_m.id.<id>`) and the focus key (`_m.focus`) are taken as their last records hold them, beside the tasks.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use ants_client::requests::Position;
-use ants_client::tasks::{KeyMessage, read_record};
-use ants_proto::{TASKADM_TTL, Task, TaskId, TaskRecord, TaskRefusal, TaskSet, UserId, Uuid};
+use ants_client::tasks::{KeyMessage, is_milestone_key, read_record};
+use ants_proto::{
+    BoardPrefix, FOCUS_KEY, FocusRecord, FocusTable, MilestoneId, MilestoneRecord, TASKADM_TTL, Task, TaskId,
+    TaskRecord, TaskRefusal, TaskSet, UserId, Uuid,
+};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 
@@ -23,12 +29,65 @@ const REMEMBERED: std::time::Duration = TASKADM_TTL.saturating_mul(2);
 /// before [`REMEMBERED`] too, which [`View::forget`] forgets by the keeper's clock.
 const SKEW: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// The record the log holds for a request: the task it changed, at which stream sequence, for whom.
+/// The record the log holds for a request: what it changed, at which stream sequence, for whom.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Stored {
     pub by: UserId,
-    pub task: TaskId,
+    pub of: StoredOf,
     pub seq: u64,
+    /// The follow-up tasks a milestone change created, once settled.
+    pub created: Vec<TaskId>,
+    /// The follow-up tasks a milestone change asked for that could not be created, once settled.
+    pub skipped: Vec<ants_proto::SkippedFollowUp>,
+}
+
+/// What a request's record changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum StoredOf {
+    Task(TaskId),
+    Milestone(MilestoneId),
+    Focus(BoardPrefix),
+}
+
+/// A record of the log, of a task, a milestone or the focus key.
+enum AnyRecord {
+    Task(Box<TaskRecord>),
+    Milestone(Box<MilestoneRecord>),
+    Focus(FocusRecord),
+}
+
+impl AnyRecord {
+    /// What the request it was stored for, if any, by whom, at what time, changed.
+    fn request(&self) -> Option<(Uuid, &UserId, DateTime<Utc>, StoredOf)> {
+        match self {
+            Self::Task(r) => Some((r.event.request?, &r.event.by, r.event.at, StoredOf::Task(r.task.id.clone()))),
+            Self::Milestone(r) => {
+                Some((r.event.request?, &r.event.by, r.event.at, StoredOf::Milestone(r.milestone.id.clone())))
+            }
+            Self::Focus(r) => {
+                let board = match &r.event.change {
+                    ants_proto::FocusChange::FocusSet { board, .. }
+                    | ants_proto::FocusChange::PolicySet { board, .. } => board.clone(),
+                    _ => return None,
+                };
+                Some((r.event.request?, &r.event.by, r.event.at, StoredOf::Focus(board)))
+            }
+        }
+    }
+}
+
+/// The record of `message`, read by its key's kind.
+fn read_any(message: &KeyMessage) -> Result<AnyRecord, TaskRefusal> {
+    if !is_milestone_key(&message.key) {
+        return read_record(message).map(|r| AnyRecord::Task(Box::new(r)));
+    }
+    let unreadable = |why: String| TaskRefusal::Unreadable { key: message.key.clone(), why };
+    let Some(value) = &message.value else { return Err(unreadable("deleted".to_owned())) };
+    if message.key == FOCUS_KEY {
+        return FocusRecord::read(value, message.seq).map(AnyRecord::Focus).map_err(unreadable);
+    }
+    let id = MilestoneId::from_key(&message.key).map_err(|e| unreadable(e.to_string()))?;
+    MilestoneRecord::read(value, &id, message.seq).map(|r| AnyRecord::Milestone(Box::new(r))).map_err(unreadable)
 }
 
 /// A task the log changed since the view last caught up, with the parents it had before.
@@ -41,6 +100,10 @@ pub(super) struct Moved {
 #[derive(Debug, Default)]
 pub(super) struct View {
     pub set: TaskSet,
+    /// Every milestone, as its key's last record holds it, with what it left pending.
+    pub milestones: BTreeMap<MilestoneId, MilestoneRecord>,
+    /// Every board's focus, as the focus key's last record holds it.
+    pub focus: FocusTable,
     /// The stream sequence of each key's last message.
     last: HashMap<String, u64>,
     /// Why each key whose last message is no record of its task cannot be read.
@@ -91,17 +154,17 @@ impl View {
             moved.extend(self.take_task(message));
         }
         self.upto = lasts.upto;
-        // A task whose last record cannot be read stays as its last record that can, as when every record is taken.
+        // A key whose last record cannot be read stays as its last record that can, as when every record is taken.
         let unreadable: Vec<String> = self.unreadable.keys().cloned().collect();
         for key in unreadable {
             let mut earlier = tasks.entries_after(&key, 0).await?.into_iter().filter_map(|entry| match entry {
                 Entry::Put { seq, key, value, .. } if seq <= self.upto => {
-                    read_record(&KeyMessage { seq, key, value }).ok()
+                    read_any(&KeyMessage { seq, key, value }).ok()
                 }
                 _ => None,
             });
             if let Some(record) = earlier.next_back() {
-                moved.push(self.take_task_of(record));
+                moved.extend(self.take_of(record));
             }
         }
         for entry in tasks.entries_from(">", Position::since(since)).await? {
@@ -110,7 +173,7 @@ impl View {
                 break;
             }
             if let Entry::Put { seq, key, value, .. } = entry
-                && let Ok(record) = read_record(&KeyMessage { seq, key, value })
+                && let Ok(record) = read_any(&KeyMessage { seq, key, value })
             {
                 self.remember(&record, seq);
             }
@@ -124,19 +187,34 @@ impl View {
     fn take(&mut self, message: &KeyMessage) -> Option<Moved> {
         let record = self.take_record(message)?;
         self.remember(&record, message.seq);
-        Some(self.take_task_of(record))
+        self.take_of(record)
     }
 
     /// [`View::take`], leaving the request its record names to be remembered otherwise.
     fn take_task(&mut self, message: &KeyMessage) -> Option<Moved> {
         let record = self.take_record(message)?;
-        Some(self.take_task_of(record))
+        self.take_of(record)
+    }
+
+    /// Take `record` as its key's last: the task it moved, none for a milestone's or the focus key's.
+    fn take_of(&mut self, record: AnyRecord) -> Option<Moved> {
+        match record {
+            AnyRecord::Task(record) => Some(self.take_task_of(*record)),
+            AnyRecord::Milestone(record) => {
+                self.milestones.insert(record.milestone.id.clone(), *record);
+                None
+            }
+            AnyRecord::Focus(record) => {
+                self.focus = record.table;
+                None
+            }
+        }
     }
 
     /// The record of `message`, taken as its key's last message: None, the key unreadable, when it cannot be read.
-    fn take_record(&mut self, message: &KeyMessage) -> Option<TaskRecord> {
+    fn take_record(&mut self, message: &KeyMessage) -> Option<AnyRecord> {
         self.last.insert(message.key.clone(), message.seq);
-        let record = match read_record(message) {
+        let record = match read_any(message) {
             Ok(record) => record,
             Err(refusal) => {
                 let why = match refusal {
@@ -160,11 +238,21 @@ impl View {
     }
 
     /// Remember the request `record`, stored at `seq`, names, for a repeat of it.
-    fn remember(&mut self, record: &TaskRecord, seq: u64) {
-        if let Some(request) = record.event.request {
-            let stored = Stored { by: record.event.by.clone(), task: record.task.id.clone(), seq };
-            self.requests.insert(request, stored);
-            self.recent.push_back((record.event.at, request));
+    fn remember(&mut self, record: &AnyRecord, seq: u64) {
+        if let Some((request, by, at, of)) = record.request() {
+            self.requests.insert(request, Stored { by: by.clone(), of, seq, created: Vec::new(), skipped: Vec::new() });
+            self.recent.push_back((at, request));
+        }
+        if let AnyRecord::Milestone(record) = record
+            && let ants_proto::MilestoneChange::Settled { origin_seq, created_tasks, skipped, .. } =
+                &record.event.change
+            && !(created_tasks.is_empty() && skipped.is_empty())
+        {
+            let of = StoredOf::Milestone(record.milestone.id.clone());
+            if let Some(stored) = self.requests.values_mut().find(|s| s.seq == *origin_seq && s.of == of) {
+                stored.created.clone_from(created_tasks);
+                stored.skipped.clone_from(skipped);
+            }
         }
     }
 
@@ -199,9 +287,33 @@ impl View {
         self.last.get(&id.key()).copied().unwrap_or_default()
     }
 
+    /// The stream sequence of the last message of `key`, 0 for none.
+    pub fn last_of(&self, key: &str) -> u64 {
+        self.last.get(key).copied().unwrap_or_default()
+    }
+
+    /// Why the last record of `key` cannot be read, if it cannot.
+    pub fn unreadable(&self, key: &str) -> Option<&str> {
+        self.unreadable.get(key).map(String::as_str)
+    }
+
+    /// The milestone whose scope holds `task`, if any.
+    pub fn milestone_of(&self, task: &TaskId) -> Option<&MilestoneId> {
+        self.milestones.values().find(|r| r.milestone.scope.contains_key(task)).map(|r| &r.milestone.id)
+    }
+
     /// Whether the key of `id` holds any message, a record that cannot be read too.
     pub fn holds(&self, id: &TaskId) -> bool {
         self.last.contains_key(&id.key())
+    }
+
+    /// Whether `id` is taken: its key holds a message, or a milestone change left it allotted to a follow-up task not
+    /// created yet.
+    pub fn taken(&self, id: &TaskId) -> bool {
+        self.holds(id)
+            || self.milestones.values().flat_map(|r| &r.pending).flat_map(|p| &p.ops).any(|op| {
+                matches!(op, ants_proto::PendingOp::CreateFollowUps { follow_ups, .. } if follow_ups.iter().any(|f| f.id == *id))
+            })
     }
 
     /// The highest child number among the keys under `parent`'s, 0 for none.

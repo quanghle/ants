@@ -2,6 +2,10 @@
 //! ([`ants_daemon::trail`]): the ants a run's steps go to are played by the test, which reads the steps the conductor
 //! sends and hands it their replies, as its inbox would.
 
+#![cfg_attr(
+    target_os = "macos",
+    allow(linker_messages, reason = "a test binary's unwind tables outgrow what ld64 encodes compactly (16 MB)")
+)]
 use std::path::Path;
 use std::process::{Output, Stdio};
 use std::sync::Arc;

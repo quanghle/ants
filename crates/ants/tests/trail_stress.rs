@@ -21,6 +21,10 @@
 //! By default 1,000 seeded records, 20 runs on 3 conductors, which runs in under a minute. `ANTS_STRESS=N` seeds
 //! 10,000×N records and runs 20×N runs on 2+N conductors.
 
+#![cfg_attr(
+    target_os = "macos",
+    allow(linker_messages, reason = "a test binary's unwind tables outgrow what ld64 encodes compactly (16 MB)")
+)]
 #![cfg(unix)]
 
 use std::sync::Mutex;

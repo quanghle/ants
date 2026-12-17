@@ -62,6 +62,29 @@ pub async fn announcement(js: &jetstream::Context, domain: Option<&JsDomain>) ->
     Ok(Some(Announcement { source: source.to_owned(), base_url: meta.base_url.clone(), age }))
 }
 
+/// The bus forge's state as a milestone decision reads it (`docs/design/milestones.md` §6.1 rule 4): read whole when
+/// the decision needs it, none on a colony whose forge keeps no state.
+#[derive(Default)]
+pub(super) struct BusForge(Option<state::State>);
+
+impl BusForge {
+    /// The state of [`FORGE_STATE_BUCKET`], read whole, beside the bucket of `tasks`.
+    pub(super) async fn read(tasks: &DirectKv) -> Result<Self> {
+        let kv = tasks.whole_bucket(FORGE_STATE_BUCKET).await?;
+        if matches!(kv.lookup("meta.probe").await?, Lookup::NoBucket) {
+            return Ok(Self(None));
+        }
+        let mut state = state::State::default();
+        state.refresh(&kv).await?;
+        Ok(Self(Some(state)))
+    }
+
+    /// The view of it a decision at `now`, the NATS server's time, judges freshness by.
+    pub(super) fn view(&self, now: DateTime<Utc>) -> evidence::ForgeView<'_> {
+        evidence::ForgeView::new(self.0.as_ref(), now)
+    }
+}
+
 /// Read the head and the local members excluded from reviewing it, `requesting` reviews of it or closing one
 /// ([`state::State::review_parties`]). External PRs have no colony forge provenance.
 pub(super) async fn review_head(

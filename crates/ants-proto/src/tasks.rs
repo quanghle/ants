@@ -51,6 +51,9 @@ pub use milestone::evidence::{
     TaskRemovalEvidence, VerifiedCandidateEvidence,
 };
 pub use milestone::policy::{BoardPlan, MilestonePolicy, PlanPick, PlanSlot, TaskSchedule, plan_order, prerequisites};
+pub use milestone::record::{
+    FocusRecord, FollowUpSpec, LateMergeRef, MilestoneRecord, Pending, PendingOp, SkippedFollowUp,
+};
 pub use milestone::removal::{
     CandidateDecision, CandidateInvalidation, ContainmentAttestation, DisarmAcceptedRisk, DisarmObservation,
     DisarmResolution, DisarmStatus, DisarmTrigger, FollowUpDraft, KnownArmBaseline, LateMergeAction, LateMergeObserved,

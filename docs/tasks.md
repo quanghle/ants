@@ -94,6 +94,21 @@ the ants of a team), `wait_fired` (due again to the attempt's ant), `running` or
 Refusals come back as sentences saying what to do (`not_allowed` naming the rule, `cycle` naming the path,
 `board_paused`, `stale` for a change under an attempt that ended).
 
+### Milestones in the log
+
+The keeper takes milestone and focus changes from a board's lead or a human only, each for the boards it acts for
+([design §3.2](design/milestones.md)): creating, inviting and activating, freezing and completing for the board that
+owns the milestone; accepting, declining, leaving, targets, scope, blockers, exceptions, carryovers, candidates and
+removals for each board's own tasks. Milestones and the boards' focus live in the task log beside the tasks, one key
+per milestone (`_m.id.<id>`) and one for every board's focus (`_m.focus`), every record kept, so one log, one
+sequence and one check order every change of tasks, milestones and focus. A change that leaves other keys to change
+(an activation focusing the boards that focus on none, a completion or a board leaving clearing the focus, a carryover
+arriving in its milestone, the revert or disable tasks a removal asks for) records them as pending in its own record;
+the keeper makes each once, checked first, then records them settled, before it answers and before it decides
+anything else, so a keeper stopped between two writes leaves nothing half made and a repeated request is answered as
+first. A removal applies only while its preview digest still matches. Activating a milestone, and closing a task as a
+duplicate, are refused (`not_yet_enabled`) until dispatch follows milestones.
+
 ## References
 
 Keep a design doc, specification or other resource on a task by its label and HTTPS URL, independently of the task

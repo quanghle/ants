@@ -803,12 +803,13 @@ fn projected(reason_: &ProjectedNotReady) -> String {
 /// What the keeper answered a change, or why it refused.
 pub(crate) fn outcome(outcome: &TaskOutcome) -> Vec<String> {
     match outcome {
-        TaskOutcome::MilestoneApplied { milestone, last, created_tasks, outstanding_disarms } => {
+        TaskOutcome::MilestoneApplied { milestone, last, created_tasks, skipped_follow_ups, outstanding_disarms } => {
             let mut lines = vec![format!("milestone {milestone} changed (record {last})")];
             if !created_tasks.is_empty() {
                 let created: Vec<String> = created_tasks.iter().map(ToString::to_string).collect();
                 lines.push(format!("  created: {}", created.join(", ")));
             }
+            lines.extend(skipped_follow_ups.iter().map(|s| format!("  not created: {}: {}", s.id, s.refusal)));
             lines.extend(outstanding_disarms.iter().map(outstanding));
             lines
         }

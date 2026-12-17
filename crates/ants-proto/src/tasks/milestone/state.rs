@@ -682,7 +682,36 @@ impl Milestone {
                 self.completed = Some(mark(reason.as_ref()));
                 self.phase = MilestonePhase::Complete;
             }
+            MilestoneChange::Settled { origin_seq, created_tasks, late_merge, .. } => {
+                self.apply_settled(*origin_seq, created_tasks, late_merge.as_ref());
+            }
             _ => {}
+        }
+    }
+
+    /// Record the follow-up tasks the record at `origin_seq` created, of its removal or of the late merge `late_merge`.
+    fn apply_settled(
+        &mut self,
+        origin_seq: u64,
+        created_tasks: &[TaskId],
+        late_merge: Option<&super::record::LateMergeRef>,
+    ) {
+        if created_tasks.is_empty() {
+            return;
+        }
+        match late_merge {
+            Some(late) => {
+                if let Some(decision) =
+                    self.exposure_mut(&late.task, late.removal_seq).and_then(|e| e.late_merge_decision.as_mut())
+                {
+                    decision.created_tasks = created_tasks.to_vec();
+                }
+            }
+            None => {
+                for record in self.removals.iter_mut().filter(|r| r.removal_seq == origin_seq) {
+                    record.created_tasks = created_tasks.to_vec();
+                }
+            }
         }
     }
 
@@ -877,5 +906,207 @@ impl FocusTable {
         }
         self.boards.retain(|_, focus| *focus != BoardFocus::default());
         self.last_seq = seq;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The fold of a removal's watch: a pull request closed without landing waits, as it may be reopened, and its
+    //! reopening is watched again (§6.4 T4); and what a settled change created is recorded where it belongs.
+
+    use super::*;
+    use crate::tasks::milestone::evidence::{EvidenceSlot, PrRemovalEvidence, TaskRemovalEvidence};
+    use crate::tasks::milestone::record::LateMergeRef;
+    use crate::tasks::milestone::removal::{
+        DisarmObservation, LateMergeAction, LateMergeResolution, RemovalKind, RemovalWorkState,
+    };
+
+    const PR: &str = "https://hub.example/quang/ants#7";
+    const H1: &str = "1111111111111111111111111111111111111111";
+
+    fn at() -> DateTime<Utc> {
+        "2026-12-16T12:00:00Z".parse().unwrap()
+    }
+
+    fn task() -> TaskId {
+        "ants-a1".parse().unwrap()
+    }
+
+    fn event(m: &MilestoneId, change: MilestoneChange) -> MilestoneEvent {
+        MilestoneEvent { milestone: m.clone(), by: "quang".parse().unwrap(), at: at(), request: None, change }
+    }
+
+    /// A milestone of board ants with `ants-a1` removed at sequence 3 while its pull request was `pr_state`.
+    fn removed(pr_state: ObservedPrState, request_exclusion: bool) -> Milestone {
+        let id: MilestoneId = "ms-k4p".parse().unwrap();
+        let created = MilestoneChange::Created {
+            name: "Sign-up".into(),
+            owner_board: "ants".parse().unwrap(),
+            release_version: None,
+            local_owner: "quang".parse().unwrap(),
+        };
+        let mut m = Milestone::created(&event(&id, created), 1).unwrap();
+        let scope = MilestoneChange::ScopeAdded { tasks: vec![task()], blocker: false, reason: None };
+        m.apply(&event(&id, scope), 2).unwrap();
+        let pr = PrRemovalEvidence {
+            pr_url: PR.to_owned(),
+            pr_state,
+            head: Some(H1.to_owned()),
+            observable_arm: ObservableArmState::Unknown,
+            landed: None,
+            contained: EvidenceSlot::Unknown { reason: None },
+        };
+        let record = RemovalRecord {
+            removal_seq: 0,
+            task: task(),
+            board: "ants".parse().unwrap(),
+            kind: RemovalKind::RemoveTasks,
+            by: "quang".parse().unwrap(),
+            at: at(),
+            reason: "later".into(),
+            request_exclusion,
+            preview_digest: format!("sha256:{}", "0".repeat(64)),
+            was_blocker: false,
+            work_state_at_apply: RemovalWorkState::OpenPr,
+            evidence_at_apply: TaskRemovalEvidence {
+                board_target: EvidenceTarget::Unset,
+                prs: vec![pr],
+                verified_in_candidate: EvidenceSlot::Unknown { reason: None },
+            },
+            approval: None,
+            candidate_decision: None,
+            created_tasks: Vec::new(),
+        };
+        m.apply(&event(&id, MilestoneChange::TasksRemoved { removals: vec![record] }), 3).unwrap();
+        m
+    }
+
+    fn watched(m: &Milestone) -> &WatchedPr {
+        &m.exposure(&task(), Some(3)).unwrap().watched_prs[PR]
+    }
+
+    fn observed(head: Option<&str>, arm: ObservableArmState) -> MilestoneChange {
+        MilestoneChange::RemovalPrObserved {
+            removal_seq: 3,
+            task: task(),
+            pr_url: PR.to_owned(),
+            head: head.map(str::to_owned),
+            arm,
+            at: at(),
+        }
+    }
+
+    #[test]
+    fn a_pull_request_closed_at_the_removal_is_watched_again_once_seen_open() {
+        for request_exclusion in [true, false] {
+            let mut m = removed(ObservedPrState::Closed, request_exclusion);
+            let id = m.id.clone();
+            assert!(matches!(watched(&m).watch_state, WatchedPrState::ClosedWithoutLanding { .. }));
+            assert_eq!(watched(&m).disarm, None, "no disarm on a pull request that cannot merge");
+
+            // Seen with no head, as when the forge cannot be read: still closed, nothing left to do.
+            m.apply(&event(&id, observed(None, ObservableArmState::Unknown)), 4).unwrap();
+            assert!(matches!(watched(&m).watch_state, WatchedPrState::ClosedWithoutLanding { .. }));
+            assert_eq!(watched(&m).disarm, None);
+
+            m.apply(&event(&id, observed(Some(H1), ObservableArmState::Armed)), 5).unwrap();
+            let w = watched(&m);
+            assert_eq!(w.watch_state, WatchedPrState::Active);
+            assert_eq!(w.last_arm, ObservableArmState::Armed);
+            let trigger = match &w.disarm {
+                Some(DisarmStatus::Pending { trigger, .. }) => Some(trigger.clone()),
+                _ => None,
+            };
+            assert_eq!(trigger, request_exclusion.then_some(DisarmTrigger::RemovalRequestedExclusion));
+        }
+    }
+
+    #[test]
+    fn closing_a_resolved_watch_makes_unarmed_the_baseline_a_reopen_armed_is_measured_from() {
+        let mut m = removed(ObservedPrState::Open, true);
+        let id = m.id.clone();
+        assert!(matches!(watched(&m).disarm, Some(DisarmStatus::Pending { .. })));
+        let resolution = DisarmResolution::ObservedDisarmed(DisarmObservation {
+            pr_url: PR.to_owned(),
+            head: H1.to_owned(),
+            by: "quang".parse().unwrap(),
+            observed_at: at(),
+            recorded_at: at(),
+            reason: "cancelled".into(),
+        });
+        let resolved =
+            MilestoneChange::RemovalDisarmResolved { removal_seq: 3, task: task(), pr_url: PR.to_owned(), resolution };
+        m.apply(&event(&id, resolved), 4).unwrap();
+        m.apply(&event(&id, observed(Some(H1), ObservableArmState::Armed)), 5).unwrap();
+        assert_eq!(watched(&m).arm_since_resolution, Some(KnownArmBaseline::ArmedOrQueued));
+
+        let closed = MilestoneChange::RemovalPrClosed { removal_seq: 3, task: task(), pr_url: PR.to_owned(), at: at() };
+        m.apply(&event(&id, closed), 6).unwrap();
+        let w = watched(&m);
+        assert!(matches!(w.watch_state, WatchedPrState::ClosedWithoutLanding { .. }));
+        assert_eq!(w.arm_since_resolution, Some(KnownArmBaseline::Unarmed), "a closed pull request cannot merge");
+        assert!(
+            matches!(w.disarm, Some(DisarmStatus::Resolved { .. })),
+            "a close resolves nothing and reopens nothing"
+        );
+
+        // Reopened unknown: the baseline stays; the reopen itself is a record of its own.
+        m.apply(&event(&id, observed(Some(H1), ObservableArmState::Unknown)), 7).unwrap();
+        let w = watched(&m);
+        assert_eq!(w.watch_state, WatchedPrState::Active);
+        assert_eq!(w.arm_since_resolution, Some(KnownArmBaseline::Unarmed));
+        assert!(matches!(w.disarm, Some(DisarmStatus::Resolved { .. })));
+    }
+
+    #[test]
+    fn a_settled_change_records_the_tasks_it_created_on_its_removal_or_late_merge() {
+        let mut m = removed(ObservedPrState::Open, false);
+        let id = m.id.clone();
+        let revert: TaskId = "ants-r1".parse().unwrap();
+        let settled = MilestoneChange::Settled {
+            origin_seq: 3,
+            created_tasks: vec![revert.clone()],
+            skipped: Vec::new(),
+            late_merge: None,
+        };
+        m.apply(&event(&id, settled), 4).unwrap();
+        assert_eq!(m.removals[0].created_tasks, vec![revert.clone()]);
+
+        let late = MilestoneChange::RemovalLateMergeObserved {
+            removal_seq: 3,
+            task: task(),
+            pr_url: PR.to_owned(),
+            repo: "https://hub.example/quang/ants".into(),
+            branch: None,
+            head: Some(H1.to_owned()),
+            merge_sha: None,
+            at: at(),
+            post_completion: false,
+        };
+        m.apply(&event(&id, late), 5).unwrap();
+        let decided = MilestoneChange::LateMergeResolved {
+            removal_seq: 3,
+            task: task(),
+            pr_url: PR.to_owned(),
+            resolution: LateMergeResolution {
+                by: "quang".parse().unwrap(),
+                at: at(),
+                action: LateMergeAction::CreateRevertTasks,
+                reason: "revert".into(),
+                created_tasks: Vec::new(),
+            },
+        };
+        m.apply(&event(&id, decided), 6).unwrap();
+        let disable: TaskId = "ants-r2".parse().unwrap();
+        let settled = MilestoneChange::Settled {
+            origin_seq: 6,
+            created_tasks: vec![disable.clone()],
+            skipped: Vec::new(),
+            late_merge: Some(LateMergeRef { task: task(), removal_seq: 3 }),
+        };
+        m.apply(&event(&id, settled), 7).unwrap();
+        let decision = m.exposure(&task(), Some(3)).unwrap().late_merge_decision.as_ref().unwrap();
+        assert_eq!(decision.created_tasks, vec![disable]);
+        assert_eq!(m.removals[0].created_tasks, vec![revert], "the removal's own stay");
     }
 }

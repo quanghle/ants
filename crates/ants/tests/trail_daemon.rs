@@ -2,6 +2,10 @@
 //! `ants subprocess` workers: the ants a run's steps go to are played by the test, which reads the steps the conductor
 //! sends and hands it their replies, as its inbox would. Thread notes are kept in memory.
 
+#![cfg_attr(
+    target_os = "macos",
+    allow(linker_messages, reason = "a test binary's unwind tables outgrow what ld64 encodes compactly (16 MB)")
+)]
 #![expect(clippy::disallowed_methods, reason = "tests read and hear as they please")]
 
 use std::path::{Path, PathBuf};

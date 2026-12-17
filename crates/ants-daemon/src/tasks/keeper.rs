@@ -42,6 +42,7 @@ use crate::records::direct_kv::Lookup;
 mod admins;
 mod blocker_ledger;
 mod forge;
+mod milestones;
 mod read;
 pub use admins::AdminVerifier;
 pub(crate) use forge::canonical::forge_page;
@@ -75,6 +76,13 @@ pub struct Keeper {
     forge_origin: std::sync::Mutex<Option<String>>,
     /// What admins' proofs are checked against; none takes no one for an admin.
     admins: Option<AdminVerifier>,
+    /// Whether milestones activate though [`milestones::ACTIVATION_ENABLED`] is off: a test's keeper.
+    activation: bool,
+    /// Most writes one reconciliation of milestone changes makes ([`milestones::RECONCILE_WRITES`], or a test's).
+    reconcile_writes: usize,
+    /// A write another keeper wins the race with: stored right before this keeper's next task write, which then loses.
+    #[cfg(test)]
+    rival: std::sync::Mutex<Option<milestones::Put>>,
 }
 
 #[derive(Default)]
@@ -118,7 +126,31 @@ impl Keeper {
             forge_judged: Notify::new(),
             forge_origin: std::sync::Mutex::default(),
             admins: None,
+            activation: false,
+            reconcile_writes: milestones::RECONCILE_WRITES,
+            #[cfg(test)]
+            rival: std::sync::Mutex::default(),
         }
+    }
+
+    /// The keeper, activating milestones before dispatch follows them: for tests of what activation leaves to do.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_activation(self) -> Self {
+        Self { activation: true, ..self }
+    }
+
+    /// The keeper, making at most `writes` writes per reconciliation: for tests of what the cap leaves pending.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_reconcile_writes(self, writes: usize) -> Self {
+        Self { reconcile_writes: writes, ..self }
+    }
+
+    /// Store `put` right before this keeper's next task write, as another keeper winning the race would.
+    #[cfg(test)]
+    fn rival(&self, put: milestones::Put) {
+        *self.rival.lock().unwrap() = Some(put);
     }
 
     /// The keeper, taking for an admin who `admins` verifies ([`AdminVerifier`]).
@@ -274,6 +306,7 @@ impl Keeper {
     pub async fn repair(&self) -> Result<usize> {
         let mut state = self.state.lock().await;
         self.catch_up(&mut state.view).await?.map_err(anyhow::Error::from)?;
+        self.reconcile_pending(&mut state.view).await?;
         self.review_all(&mut state.view).await?;
         state.view.set.set_forge(self.forge().as_deref());
         if let Err(error) = self.report_cycles(&mut state.view).await {
@@ -352,8 +385,9 @@ impl Keeper {
         if let Err(refusal) = self.catch_up(view).await? {
             return refused(refusal);
         }
+        self.reconcile_pending(view).await?;
         if let Some(stored) = view.stored(&request.id, &request.by) {
-            return Ok(TaskOutcome::Applied { task: stored.task.clone(), last: stored.seq });
+            return Ok(milestones::outcome_of(view, stored));
         }
         if request.is_expired(Utc::now()) {
             return refused(TaskRefusal::Expired);
@@ -363,6 +397,9 @@ impl Keeper {
         }
         if let Some(what) = not_yet_enabled(request) {
             return refused(TaskRefusal::NotYetEnabled { what: what.to_owned() });
+        }
+        if request.op.is_milestone() {
+            return self.settle_milestone(view, request).await;
         }
         let context = match self.context(request).await? {
             Ok(context) => context,
@@ -397,6 +434,13 @@ impl Keeper {
             let task = write.record.task.id.clone();
             let upto = view.upto;
             let payload = serde_json::to_vec(&write.record)?;
+            #[cfg(test)]
+            {
+                let rival = self.rival.lock().unwrap().take();
+                if let Some(put) = rival {
+                    assert!(self.stores.tasks.append(&put.key, put.payload, upto, put.key_last).await?);
+                }
+            }
             if self.stores.tasks.append(&write.key, payload, upto, write.key_last).await? {
                 self.forge_wake.notify_one();
                 if let Ok(moved) = self.catch_up(view).await? {
@@ -413,8 +457,9 @@ impl Keeper {
             if let Err(refusal) = self.catch_up(view).await? {
                 return refused(refusal);
             }
+            self.reconcile_pending(view).await?;
             if let Some(stored) = view.stored(&request.id, &request.by) {
-                return Ok(TaskOutcome::Applied { task: stored.task.clone(), last: stored.seq });
+                return Ok(milestones::outcome_of(view, stored));
             }
             if let (Some(id), Some(last)) = (request.task(), request.last)
                 && view.last(id) != last
@@ -643,12 +688,10 @@ impl Keeper {
     }
 }
 
-/// What of `request` the keeper does not act on yet: milestones, board focus and closes as a duplicate land with the
-/// keeper's milestone work (`docs/design/milestones.md` §4.4).
+/// What of `request` the keeper does not act on yet: closes as a duplicate land with the keeper's duplicate work
+/// (`docs/design/milestones.md` §2.3), and activation with dispatch ([`milestones::ACTIVATION_ENABLED`]).
 fn not_yet_enabled(request: &TaskRequest) -> Option<&'static str> {
     match &request.op {
-        TaskOp::Milestone(_) => Some("acting on milestones"),
-        TaskOp::BoardFocus(_) => Some("setting a board's focus"),
         TaskOp::Change { change: TaskChange::Closed { duplicate, .. }, .. } if !duplicate.is_none() => {
             Some("closing a task as a duplicate")
         }
@@ -806,21 +849,26 @@ fn check_ready(set: &TaskSet, task: &Task, now: DateTime<Utc>) -> Result<(), Tas
 /// [`SHORTEST_BASE`] digits, or more while the id is taken. Any keeper allots the same id to the same request on the
 /// same log.
 fn allot(view: &View, board: &BoardPrefix, request: &Uuid) -> Result<TaskId, TaskRefusal> {
+    let base = base36(request.as_u64_pair().1);
+    for len in SHORTEST_BASE..=base.len() {
+        let id = TaskId::new(board, &base[..len]).map_err(|e| TaskRefusal::Invalid { why: e.to_string() })?;
+        if !view.taken(&id) {
+            return Ok(id);
+        }
+    }
+    Err(TaskRefusal::Invalid { why: format!("no free id on board {board} for the request") })
+}
+
+/// Twelve base-36 digits of the last 62 bits of `bits`: those of a version 7 id are random.
+fn base36(bits: u64) -> String {
     const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
-    // The last 62 bits of a version 7 id are random.
-    let mut bits = request.as_u64_pair().1 & ((1 << 62) - 1);
+    let mut bits = bits & ((1 << 62) - 1);
     let mut base = String::new();
     while base.len() < 12 {
         base.push(char::from(DIGITS[usize::try_from(bits % 36).expect("a digit")]));
         bits /= 36;
     }
-    for len in SHORTEST_BASE..=base.len() {
-        let id = TaskId::new(board, &base[..len]).map_err(|e| TaskRefusal::Invalid { why: e.to_string() })?;
-        if !view.holds(&id) {
-            return Ok(id);
-        }
-    }
-    Err(TaskRefusal::Invalid { why: format!("no free id on board {board} for the request") })
+    base
 }
 
 /// Answer the task changes of ants, humans and webhooks on `client`, in the queue group [`QUEUE`] of every process that does,
