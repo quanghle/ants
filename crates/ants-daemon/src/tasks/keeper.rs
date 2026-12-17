@@ -42,6 +42,7 @@ use crate::records::direct_kv::Lookup;
 mod admins;
 mod blocker_ledger;
 mod forge;
+mod read;
 pub use admins::AdminVerifier;
 pub(crate) use forge::canonical::forge_page;
 pub use forge::{Announcement, announcement, parked_on_forge};
@@ -825,7 +826,9 @@ fn allot(view: &View, board: &BoardPrefix, request: &Uuid) -> Result<TaskId, Tas
 /// Answer the task changes of ants, humans and webhooks on `client`, in the queue group [`QUEUE`] of every process that does,
 /// until the subscriptions end, writing the whole queue from the log first and every [`REPAIR`]: `ants signer`, with
 /// the credentials of [`Permissions::for_task_keeper`]. Each answer goes to the requester's
-/// [`subject::taskadm_reply`] only, and a request on another's subject goes unanswered.
+/// [`subject::taskadm_reply`] only, and a request on another's subject goes unanswered. Reads of the tasks of ants,
+/// humans' CLIs and web devices ([`subject::taskread`] and kin) are answered in the same group, each on the reply
+/// subject its credentials hear.
 ///
 /// [`Permissions::for_task_keeper`]: ants_proto::Permissions::for_task_keeper
 pub async fn serve(
@@ -864,6 +867,14 @@ async fn serve_requests(client: &async_nats::Client, keeper: &Keeper) -> Result<
         humans.await.context("subscribing to task changes")?,
         webhooks.await.context("subscribing to task changes")?,
     ]);
+    let ant_reads = relayed::queue_subscribe(client, subject::ALL_TASKREAD_REQUESTS, QUEUE.to_owned());
+    let human_reads = relayed::queue_subscribe(client, subject::ALL_HUMAN_TASKREAD_REQUESTS, QUEUE.to_owned());
+    let web_reads = relayed::queue_subscribe(client, subject::ALL_WEB_TASKREAD_REQUESTS, QUEUE.to_owned());
+    let mut reads = futures::stream::select_all([
+        ant_reads.await.context("subscribing to task reads")?,
+        human_reads.await.context("subscribing to task reads")?,
+        web_reads.await.context("subscribing to task reads")?,
+    ]);
     let mut next_repair = tokio::time::Instant::now();
     loop {
         let wake = repair_at(keeper, next_repair).await;
@@ -871,6 +882,10 @@ async fn serve_requests(client: &async_nats::Client, keeper: &Keeper) -> Result<
             msg = requests.next() => {
                 let Some(msg) = msg else { break };
                 respond(client, keeper, msg).await;
+            }
+            msg = reads.next() => {
+                let Some(msg) = msg else { break };
+                read::respond(client, keeper, msg).await;
             }
             () = tokio::time::sleep_until(wake) => {
                 repair(keeper).await;
@@ -881,7 +896,7 @@ async fn serve_requests(client: &async_nats::Client, keeper: &Keeper) -> Result<
             }
         }
     }
-    bail!("the subscriptions to task changes ended")
+    bail!("the subscriptions to task changes and reads ended")
 }
 
 /// When `keeper` writes the queue again: at `next_repair`, or earlier as a task deferred to a time becomes ready.
