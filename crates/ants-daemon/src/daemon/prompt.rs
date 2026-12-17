@@ -111,6 +111,21 @@ pub(super) struct Ran {
     pub(super) measured: Measured,
     /// The messages that joined the prompt, in order: the last one gets its answer.
     pub(super) joined: Vec<Join>,
+    /// The turn as the message the prompt started with began it, once a joining message takes the answer.
+    pub(super) began: Option<Began>,
+}
+
+/// When a turn began, and the daemon's own wake that prompted it, if one did.
+pub(super) struct Began {
+    pub(super) started: std::time::SystemTime,
+    pub(super) wake: Option<String>,
+}
+
+impl Began {
+    pub(super) fn of(envelope: &ants_proto::Envelope, started: std::time::SystemTime) -> Self {
+        let wake = envelope.wake_id().filter(|_| envelope.wake_provider() == Some(crate::provider::ANTS));
+        Self { started, wake: wake.map(str::to_owned) }
+    }
 }
 
 /// The senders of the narrowed messages warned of, so a harness running its tools unasked is warned of once per webhook
@@ -309,7 +324,7 @@ impl Inbox<'_> {
             let ran = crate::sync::boxed(|| self.run_prompt(h, text, flush)).await;
             let (ran, notice) = crate::sync::boxed(|| self.one_recipient(h, own, ran)).await;
             if !ran.joined.is_empty() {
-                return crate::sync::boxed(|| self.hand_on(h, own, ran, cut_off)).await;
+                return crate::sync::boxed(|| self.hand_on(h, own, ran, cut_off, started)).await;
             }
             (ran, notice)
         };
@@ -338,6 +353,7 @@ impl Inbox<'_> {
             spend,
             fallback,
             mut measured,
+            began,
             ..
         } = ran;
         // While the turn lasts: it ends with `_turn`.
@@ -366,7 +382,9 @@ impl Inbox<'_> {
         self.note_end(thread, &measured, end_of(cancelled_by.as_ref(), &limit, &unanswered), reply.rebuilt).await;
         let end = turn_end(cancelled_by.as_ref(), limit.as_ref(), harness_notice);
         let (background, harness) = (reply.background.clone(), reply.harness);
-        self.attempts.send(Event::TurnEnded { thread: thread.clone(), started, end, background, harness });
+        // A joining message that took the answer ends the turn of the message the prompt started with.
+        let Began { started, wake } = began.unwrap_or_else(|| Began::of(envelope, started));
+        self.attempts.send(Event::TurnEnded { thread: thread.clone(), started, wake, end, background, harness });
         let limit_notice =
             limit.as_ref().map(|l| format!("[ants] {l}{}", if cut { "; the prompt was cancelled." } else { "." }));
         let [branch_notice, publish_notice] =
@@ -960,6 +978,7 @@ impl Inbox<'_> {
             fallback,
             measured,
             joined,
+            began: None,
         }
     }
 

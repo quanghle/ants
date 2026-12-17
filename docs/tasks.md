@@ -218,13 +218,15 @@ A `command` wait must be set on the attempt's thread. A turn ending otherwise is
 - **Steered or cancelled:** nothing; the next turn's end decides.
 
 A turn on a task whose wait is armed needs no declaration: the task stays parked, unless the turn declares otherwise
-(`task_wait` then replaces the wait, [Waits](#waits)). A wait of kind `command`, declared or
-set by the daemon, is watched from the end of the turn that left the commands running. The wait fires when the watched
-processes exit. On Unix the watch follows descendants it can attribute to the selected commands, even after a launcher
-exits. A Claude Code timeout notice can arrive while those processes still run. The notice reaches the thread and the
-wait stays armed. If the harness stops first (a restart, an eviction, or memory pressure), the wait fails
-(`cannot_fire`). This also applies when the harness stops before the daemon handles the turn's end and a new harness
-has already started on the thread.
+(`task_wait` then replaces the wait, [Waits](#waits)). When a review wait fires, its wake takes over, for an hour
+from the firing, from a turn that ends without declaring and began before the wake was sent, or while it is not sent
+yet. The review wake's own turn, a message joining it included, any turn begun after it, and any turn ending after that
+hour must declare where the task stands. A wait of kind `command`, declared or set by the daemon, is watched from
+the end of the turn that left the commands running. The wait fires when the watched processes exit. On Unix the watch
+follows descendants it can attribute to the selected commands, even after a launcher exits. A Claude Code timeout
+notice can arrive while those processes still run. The notice reaches the thread and the wait stays armed. If the
+harness stops first (a restart, an eviction, or memory pressure), the wait fails (`cannot_fire`). This also applies
+when the harness stops before the daemon handles the turn's end and a new harness has already started on the thread.
 
 ## Attempts
 

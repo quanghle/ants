@@ -9,7 +9,8 @@
 //! At a turn's end on a thread with a live attempt of the ant, nothing more is needed when the ant declared during the
 //! turn (`task_done`, `task_release`: no live attempt is left; `task_wait`: the task is parked, a wait on background
 //! commands watched from the turn's end, or its wait fired already, which the wait's request, made after the turn's
-//! prompt, tells). Nor is anything needed of a turn prompted before the live attempt started, as its request tells:
+//! prompt, tells). A fired review wait takes precedence over an earlier turn's end while its own wake has yet to
+//! run. Nor is anything needed of a turn prompted before the live attempt started, as its request tells:
 //! the turn was of an attempt before, which it ended, and the same ant took the task up again on the same thread. With nothing declared, the daemon records the thread's branch, then parks the
 //! task on the background commands the turn left running, as the ant ([`super::waits`]), failing that wait at once
 //! when their harness was stopped since; with none running, it prompts the ant once more, naming the task, the rule
@@ -29,7 +30,7 @@ use std::time::{Duration, SystemTime};
 use ants_client::tasks::TaskHistory;
 use ants_proto::{
     DueReason, MAX_TASK_FIELD, Machine, Requester, Task, TaskChange, TaskDue, TaskEvent, TaskOp, TaskOutcome,
-    TaskRefusal, TaskRequest, ThreadId, UserId,
+    TaskRefusal, TaskRequest, ThreadId, UserId, Wait, WaitKind,
 };
 use tokio::sync::mpsc;
 
@@ -59,6 +60,10 @@ pub const COMMAND_WAIT: Duration = Duration::from_hours(24);
 /// ([`Attempts::ask_of_wait`]).
 const WAIT_TRIES: usize = 10;
 
+/// How long after a review wait fired an earlier turn's end may leave the attempt to the wait's wake
+/// ([`Attempts::review_wake_pending`]): past it, the turn-end rule applies as if no wake were coming.
+pub(super) const REVIEW_WAKE_GRACE: Duration = Duration::from_hours(1);
+
 /// What the daemon hears of its ant's turns and sessions, for the attempts they hold.
 #[derive(Debug)]
 pub enum Event {
@@ -66,7 +71,15 @@ pub enum Event {
     /// read while the turn held the harness, numbered `harness` by the pool ([`crate::harness::Reply::harness`]), so
     /// a harness stopped before the event is handled, or replaced by a new one on the thread, still tells what it
     /// killed.
-    TurnEnded { thread: ThreadId, started: SystemTime, end: TurnEnd, background: Vec<Background>, harness: u64 },
+    TurnEnded {
+        thread: ThreadId,
+        started: SystemTime,
+        /// The id of the daemon's own wake when it prompted the turn.
+        wake: Option<String>,
+        end: TurnEnd,
+        background: Vec<Background>,
+        harness: u64,
+    },
     /// The thread's message can never be answered (a dead letter, a context window no session holds): its attempt,
     /// if any, is lost.
     Gone { thread: ThreadId },
@@ -178,8 +191,8 @@ impl Attempts<'_> {
     async fn handle(&self, event: Event) {
         tracing::debug!(?event, "an event of the ant's attempts");
         match event {
-            Event::TurnEnded { thread, started, end, background, harness } => {
-                self.turn_ended(&thread, started, end, &background, harness).await;
+            Event::TurnEnded { thread, started, wake, end, background, harness } => {
+                self.turn_ended(&thread, started, wake.as_deref(), end, &background, harness).await;
             }
             Event::Gone { thread } => {
                 if let Some(held) = self.held_on(&thread).await {
@@ -200,6 +213,7 @@ impl Attempts<'_> {
         &self,
         thread: &ThreadId,
         started: SystemTime,
+        wake: Option<&str>,
         end: TurnEnd,
         background: &[Background],
         harness: u64,
@@ -214,6 +228,13 @@ impl Attempts<'_> {
         // closed, or one a human closed and reopened), and the new attempt's own turns decide.
         let since = |seq: u64, event: &TaskEvent| seq >= held.fence && asked_since(event, started);
         if held.history.events.iter().any(|(seq, e)| *seq == held.fence && since(*seq, e)) {
+            return;
+        }
+        let wait = held.task().wait.as_ref().filter(|w| w.fence == held.fence);
+        // The current wait in the log, which may be ahead of the queue.
+        if let Some(wait) = wait.filter(|w| !w.is_armed() && w.kind == WaitKind::Review)
+            && self.review_wake_pending(&held, wait, wake, started).await
+        {
             return;
         }
         // The ant declared a wait during the turn, which fired before the turn's end got here: the wake of its firing
@@ -246,7 +267,7 @@ impl Attempts<'_> {
             TurnEnd::Capped(why) => {
                 self.record_branch(&held).await;
                 let reason = fit(&format!("the turn was cut: {why}"));
-                self.ask(&held, TaskChange::Stalled { reason, focus_seq: None }).await;
+                self.ask_of_wait(&held, TaskChange::Stalled { reason, focus_seq: None }).await;
                 return;
             }
             TurnEnd::Ended | TurnEnd::HarnessNotice => {}
@@ -264,16 +285,36 @@ impl Attempts<'_> {
                 super::waits::park(self, &held, &background, harness, watching).await;
             }
             Left::Nothing if reminded(&held) => {
-                tracing::info!(task = %held.task().id, %thread, "a second turn ended with nothing declared; stalled");
-                self.ask(&held, TaskChange::Stalled { reason: STALLED.to_owned(), focus_seq: None }).await;
+                let change = TaskChange::Stalled { reason: STALLED.to_owned(), focus_seq: None };
+                if self.ask_of_wait(&held, change).await.is_some() {
+                    tracing::info!(task = %held.task().id, %thread, "a second turn ended with nothing declared; stalled");
+                }
             }
             Left::Nothing => self.remind(&held).await,
         }
     }
 
+    /// Whether the wake of the fired review wait `wait` of `held` is still to take the attempt up, so the end of the
+    /// turn started at `started`, prompted by the daemon's own wake `wake` if any, leaves the attempt to it: the turn
+    /// is not that wake's, the wait fired within [`REVIEW_WAKE_GRACE`], and the wake was sent after the turn began or
+    /// is not sent yet. Unreadable, the turn's end is decided as usual.
+    async fn review_wake_pending(&self, held: &Held, wait: &Wait, wake: Option<&str>, started: SystemTime) -> bool {
+        let id = super::waits::wake_id(&held.task().id, held.fence, wait);
+        if wake == Some(id.as_str()) {
+            return false;
+        }
+        match self.wakes.sent_at(&id).await {
+            Ok(sent) => wake_ahead(sent, started, wait.fired.as_ref().map(|f| f.at.into()), SystemTime::now()),
+            Err(error) => {
+                tracing::warn!(task = %held.task().id, %error, "reading the record of the task's review wake");
+                false
+            }
+        }
+    }
+
     /// Prompt the ant once more for a declaration, noted in the log first so it is the attempt's only one.
     async fn remind(&self, held: &Held) {
-        if self.ask(held, TaskChange::Noted { note: REMINDED.to_owned() }).await.is_none() {
+        if self.ask_of_wait(held, TaskChange::Noted { note: REMINDED.to_owned() }).await.is_none() {
             return;
         }
         let task = held.task();
@@ -413,6 +454,20 @@ fn reminded(held: &Held) -> bool {
     held.history.events.iter().any(|(_, event)| {
         event.fence == Some(held.fence) && matches!(&event.change, TaskChange::Noted { note } if note == REMINDED)
     })
+}
+
+/// Whether a wake sent at `sent` (None: not yet) is still to run after the end of a turn started at `started`, as of
+/// `now`: only within [`REVIEW_WAKE_GRACE`] of the wait's firing at `fired`, and only if it was sent after the turn
+/// began or is not sent yet. Past the grace, a wake never sent, or one whose record a repeat moved later, holds no turn
+/// end back.
+pub(super) fn wake_ahead(
+    sent: Option<SystemTime>,
+    started: SystemTime,
+    fired: Option<SystemTime>,
+    now: SystemTime,
+) -> bool {
+    let fresh = fired.is_some_and(|fired| now.duration_since(fired).unwrap_or_default() < REVIEW_WAKE_GRACE);
+    fresh && sent.is_none_or(|at| at > started)
 }
 
 /// Whether `event` was asked for at `started` or later: its request, a version 7 UUID made on the ant's daemon, carries

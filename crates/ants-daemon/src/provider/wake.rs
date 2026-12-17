@@ -125,6 +125,19 @@ fn register(served: &Wakers, waker: Arc<Waker>) -> Serving {
 pub struct OwnWakes(Arc<Waker>);
 
 impl OwnWakes {
+    /// When the wake with this id was last recorded, once it is known sent: its record says so, or its message was
+    /// taken up, as when the record of the send failed after the publish. None while it is not, or once the record is
+    /// gone.
+    pub(crate) async fn sent_at(&self, id: &str) -> Result<Option<SystemTime>, RpcError> {
+        let waker = &self.0;
+        let Some((mark, at)) = waker.read_mark(&mark_key(&waker.ant, ANTS, id)).await?.0 else { return Ok(None) };
+        if mark.sent {
+            return Ok(Some(at));
+        }
+        let message_key = ants_proto::message_mark_key(&waker.ant, &mark.message);
+        Ok(waker.marks.get(&message_key).await.map_err(storing)?.map(|_| at))
+    }
+
     /// Wake the ant with `text` on `thread`, which may be one it holds no session of yet, a new one: the thread the
     /// wake went to. `id` makes it idempotent as a provider's request id does, across restarts and the machines
     /// serving the ant: a repeat within [`WAKE_DEDUP`] sends nothing and names the thread of the first.

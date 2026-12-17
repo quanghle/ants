@@ -1,6 +1,7 @@
 //! Tests of providers' wake requests: messages on the ant's threads or a new one, repeats sent once, retries under the
 //! same id, refusals, the hourly cap, ants' own wakes on a new thread within that cap, only ants served here woken,
-//! and a wake replacing another withdrawing it, a watcher's wake naming the wake it withdrew only when it did.
+//! and a wake replacing another withdrawing it, a watcher's wake naming the wake it withdrew only when it did, and an
+//! own wake known sent by its record or by its message taken up.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -484,4 +485,25 @@ async fn the_sent_shortcut_does_not_create_queue_evidence() {
     wakes.wake(id, setup.thread.clone(), "fired").await.unwrap();
     assert_eq!(setup.stored().await, 1);
     assert!(wakes.progress().get(id).await.unwrap().is_none_or(|wake| wake.queued_at.is_none()));
+}
+
+/// An own wake whose record of the send failed after the publish counts as sent once its message is taken up.
+#[tokio::test]
+async fn an_own_wake_left_recorded_unsent_counts_as_sent_once_its_message_is_taken_up() {
+    let Some(setup) = Setup::start().await else { return };
+    let ant = p("wake-unrecorded");
+    let own = OwnWakes(Arc::new(setup.waker(&ant).await));
+    let thread = own.wake("review-wake", ThreadId::generate(), "the review fired").await.unwrap();
+    assert!(own.sent_at("review-wake").await.unwrap().is_some(), "recorded sent");
+
+    let key = mark_key(&ant, ANTS, "review-wake");
+    let (mark, _) = own.0.read_mark(&key).await.unwrap().0.unwrap();
+    let message = mark.message;
+    own.0.put_mark(&key, &Mark { sent: false, ..mark }).await.unwrap();
+    assert_eq!(own.sent_at("review-wake").await.unwrap(), None, "unsent, its message not taken up");
+
+    let started = MessageMark::Started { thread_id: thread, at: chrono::Utc::now() };
+    let message_key = ants_proto::message_mark_key(&ant, &message);
+    own.0.marks.put(&message_key, serde_json::to_vec(&started).unwrap()).await.unwrap();
+    assert!(own.sent_at("review-wake").await.unwrap().is_some(), "its message was taken up");
 }

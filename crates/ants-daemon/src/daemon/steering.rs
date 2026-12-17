@@ -21,7 +21,7 @@ use crate::delivery::attempts::{Given, Reply};
 use crate::files::Attached;
 use crate::harness::Steer;
 
-use super::prompt::Ran;
+use super::prompt::{Began, Ran};
 use super::{Handling, Inbox, Incoming};
 
 /// The prompts running on threads whose harness takes steers, and where to send the messages joining each.
@@ -170,8 +170,10 @@ impl Inbox<'_> {
         own: bool,
         mut ran: Ran,
         cut_off: bool,
+        started: std::time::SystemTime,
     ) -> Result<()> {
         let mut joined = std::mem::take(&mut ran.joined);
+        ran.began = Some(Began::of(&incoming.envelope, started));
         if ran.cancelled_by.is_none()
             && let Err(e) = ran.reply
         {

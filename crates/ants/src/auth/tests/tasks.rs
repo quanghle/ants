@@ -878,7 +878,7 @@ async fn until_task(
 
 #[tokio::test]
 async fn the_daemon_of_an_ant_keeps_and_ends_its_attempts_under_its_own_credentials() {
-    use ants_daemon::tasks::attempts::{self, Attempts, Event, Events, TurnEnd};
+    use ants_daemon::tasks::attempts::{self, Attempts, Event, Events, TurnEnd::Ended};
     use ants_proto::{AttemptEnd, Branch};
 
     let Some(server) = Server::start() else { return };
@@ -965,7 +965,7 @@ async fn the_daemon_of_an_ant_keeps_and_ends_its_attempts_under_its_own_credenti
         applied(&a_client, &start(&stalled, &thread)).await;
         let started = std::time::SystemTime::now();
         let ended =
-            |thread| Event::TurnEnded { thread, started, end: TurnEnd::Ended, background: Vec::new(), harness: 0 };
+            |thread| Event::TurnEnded { thread, started, wake: None, end: Ended, background: vec![], harness: 0 };
         events.send(ended(thread.clone()));
         let wake = next_in_inbox(&mut inbox).await;
         assert_eq!((&wake.thread_id, wake.wake_provider()), (&thread, Some("ants")));

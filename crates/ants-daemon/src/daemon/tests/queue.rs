@@ -388,6 +388,51 @@ async fn messages_join_a_prompt_whose_harness_takes_steers_and_the_last_gets_the
     assert_eq!(bus.unacked().await, 0);
 }
 
+/// A human message joining the prompt of the ant's own wake takes the answer, but the turn's end it reports is the
+/// wake's: its id and the time the wake's turn began, so the task's turn-end rule reads it as the wake's turn.
+#[tokio::test]
+async fn a_message_joining_a_wake_s_prompt_ends_the_turn_the_wake_began() {
+    let Some((mut bus, _)) = Bus::start().await else { return };
+    let (events, mut heard) = crate::tasks::attempts::Events::channel();
+    bus.attempts = events;
+    let mut replies = bus.replies().await;
+    let (launch, log, gate) = fake::launch();
+    log.locked().knobs.steers = true;
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let t1 = ThreadId::generate();
+    let wake = Envelope::on_thread(t1.clone(), bus.dev.clone(), bus.dev.clone(), "hold the review")
+        .woken_by(crate::provider::ANTS)
+        .waking("review-wake");
+    bus::publish_json(&bus.js, wake.subject(), &wake, None).await.unwrap();
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        until("the wake's prompt to run", || log.locked().prompted == 1).await;
+        let joined_at = std::time::SystemTime::now();
+        let (b, _) = bus.send(&t1, "b").await;
+        until("b to join", || log.locked().steered.len() == 1).await;
+        gate.add_permits(1);
+        let answer = loop {
+            let reply = next_envelope(&mut replies).await;
+            if reply.in_reply_to == Some(b.id) {
+                break reply;
+            }
+        };
+        assert!(answer.text.ends_with("\n\nb"), "b took the answer: {}", answer.text);
+        let (started, wake_id) = loop {
+            let event = heard.recv().await.expect("the attempts' events");
+            if let crate::tasks::attempts::Event::TurnEnded { started, wake, .. } = event {
+                break (started, wake);
+            }
+        };
+        assert_eq!(wake_id.as_deref(), Some("review-wake"), "the wake that began the turn");
+        assert!(started < joined_at, "the turn began with the wake, before b joined");
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert_eq!(log.locked().prompted, 1, "one prompt took both");
+}
+
 #[tokio::test]
 async fn a_steer_the_harness_refuses_waits_for_the_prompt_and_runs_next() {
     let Some((bus, _)) = Bus::start().await else { return };
