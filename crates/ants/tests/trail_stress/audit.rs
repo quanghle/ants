@@ -23,8 +23,10 @@ pub struct Budgets {
     /// The p99 latency of a navigator's wake, from the reply that made its run fork: a script pass, and the reads of
     /// the map, the first of which, on a conductor keeping none of it, reads the whole bucket.
     pub wake_p99: Duration,
-    /// The p99 latency of `find_trails` from a place on a daemon keeping the map's records.
-    pub find_p99: Duration,
+    /// The p95 latency of `find_trails` from a place on a daemon keeping the map's records, at rest and under load
+    /// together: a p99 of these hundred-odd samples is their slowest, one stall of a loaded runner, while a slower
+    /// `find_trails` slows most of them.
+    pub find_p95: Duration,
     /// The latency of the first read, of the whole bucket.
     pub cold_read: Duration,
     /// How much the test process's private memory may grow over its baseline, before the seeding: every conductor and
@@ -40,7 +42,7 @@ impl Budgets {
         let readers = u32::try_from(scale.seats + 1).unwrap();
         Self {
             wake_p99: Duration::from_secs(2) + Duration::from_micros(75) * records,
-            find_p99: Duration::from_millis(250),
+            find_p95: Duration::from_millis(250),
             cold_read: Duration::from_secs(1) + Duration::from_micros(75) * records,
             memory_growth_mb: 48.0 + f64::from(records) * f64::from(readers) / 1024.0,
         }
@@ -95,6 +97,9 @@ impl Report {
         println!("trail_map: find_trails from a place, the scout's first: {}", self.find_cold.summary());
         println!("trail_map: find_trails from a place, the map at rest: {}", self.find_at_rest.summary());
         println!("trail_map: find_trails from a place, under load: {}", self.find_loaded.summary());
+        let mut warm = self.find_at_rest.clone();
+        warm.extend(&self.find_loaded);
+        println!("trail_map: find_trails from a place, at rest and under load: p95 {:?}", warm.percentile(95.0));
         if navigation == Navigation::Colony {
             println!(
                 "trail_map: colony navigator queue: wait {}, at most {} wakes queued",
@@ -120,8 +125,10 @@ impl Report {
         assert!(self.problems.is_empty(), "{} problems:\n{}", self.problems.len(), self.problems.join("\n"));
         let wake = self.wake_latency.percentile(99.0);
         assert!(wake <= budgets.wake_p99, "a navigator's wake took {wake:?} at p99, over its budget: {budgets:?}");
-        let find = self.find_loaded.percentile(99.0).max(self.find_at_rest.percentile(99.0));
-        assert!(find <= budgets.find_p99, "find_trails took {find:?} at p99, over its budget: {budgets:?}");
+        let mut warm = self.find_at_rest.clone();
+        warm.extend(&self.find_loaded);
+        let find = warm.percentile(95.0);
+        assert!(find <= budgets.find_p95, "find_trails took {find:?} at p95, over its budget: {budgets:?}");
         let cold = self.read.cold.max(self.find_cold.max());
         assert!(cold <= budgets.cold_read, "a whole read of the map took {cold:?}, over its budget: {budgets:?}");
         if let Some((baseline, peak)) = self.memory {

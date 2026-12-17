@@ -14,6 +14,11 @@ impl Latencies {
         self.0.push(latency);
     }
 
+    /// Add the samples of `other`.
+    pub fn extend(&mut self, other: &Self) {
+        self.0.extend_from_slice(&other.0);
+    }
+
     pub fn len(&self) -> usize {
         self.0.len()
     }
