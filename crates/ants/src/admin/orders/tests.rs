@@ -481,8 +481,12 @@ async fn a_read_memories_order_answers_with_the_ant_s_core_and_harness_memories(
     std::fs::create_dir_all(&workdir).unwrap();
     std::fs::write(workdir.join("AGENTS.md"), "Run the checks.\n").unwrap();
     let path = server.dir().join("config.toml");
+    // The daemon reads `~` from the real home, so the codex harness keeps only its workdir globs: a developer's
+    // ~/.codex/AGENTS.md would otherwise be read too.
     let text = format!(
-        "harness = \"codex\"\nhuman = \"human\"\n\n[[ant]]\nname = \"dev-a\"\nworkdir = {:?}\nwhoami = \"A tester.\"\ntasks = \
+        "harness = \"codex\"\nhuman = \"human\"\n\n[harnesses.codex]\ncommand = \"codex\"\nmemory_files = \
+         [\"AGENTS.md\", \"AGENTS.override.md\"]\n\n[[ant]]\nname = \"dev-a\"\nworkdir = {:?}\nwhoami = \"A \
+         tester.\"\ntasks = \
          \"Test.\"\n",
         workdir.display().to_string()
     );
