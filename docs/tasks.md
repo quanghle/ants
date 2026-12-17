@@ -404,7 +404,9 @@ A fired wait returns the live attempt to `active`. The attempt keeps its owner a
 be taken up. `ants task show`, `ants task list`, `ants board show`, the board in `ants chat`, and MCP task views
 show the resume separately from task state:
 
-- **Queued** means the daemon observed the wake enter the queue. The age starts at the observed queue time.
+- **Queued** means the daemon observed the wake enter the queue. The age starts at the observed queue time. It is
+  recorded only once the stream accepted the wake; a daemon stopping in between leaves it to delivery or to wake
+  recovery, which take the time the stream stored the wake.
 - **Delivered** means the daemon observed delivery of the matching wake. The age starts at delivery.
 - **Admitted** means the wake reached an available harness slot. The age starts at admission.
 - **Started** means the daemon observed turn activity or successful completion for the matching wake. The time is

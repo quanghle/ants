@@ -512,6 +512,9 @@ impl Waker {
         if let Err(e) = self.put_mark(key, &Mark { sent: true, ..mark }).await {
             tracing::warn!(%thread, error = e.message, "recording the wake sent");
         }
+        // Queued is evidence the stream holds the wake, so it follows the send: stamped before, a failed publish
+        // would look queued to recovery. A daemon stopping in between leaves the stamp to delivery or recovery,
+        // which date it from the stream.
         if by == ANTS && crate::tasks::dispatch::wake_attempt(&request.id).is_some() {
             self.progress.note(&request.id, Stage::Queued, chrono::Utc::now()).await;
         }

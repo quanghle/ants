@@ -1,7 +1,8 @@
 //! Tests of providers' wake requests: messages on the ant's threads or a new one, repeats sent once, retries under the
 //! same id, refusals, the hourly cap, ants' own wakes on a new thread within that cap, only ants served here woken,
-//! and a wake replacing another withdrawing it, a watcher's wake naming the wake it withdrew only when it did, and an
-//! own wake known sent by its record or by its message taken up.
+//! and a wake replacing another withdrawing it, a watcher's wake naming the wake it withdrew only when it did, an
+//! own wake known sent by its record or by its message taken up, and recovery of a task wake stored before a stop
+//! left it unstamped queued.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -485,6 +486,38 @@ async fn the_sent_shortcut_does_not_create_queue_evidence() {
     wakes.wake(id, setup.thread.clone(), "fired").await.unwrap();
     assert_eq!(setup.stored().await, 1);
     assert!(wakes.progress().get(id).await.unwrap().is_none_or(|wake| wake.queued_at.is_none()));
+}
+
+/// A daemon stopping after the stream stored a wait's wake but before stamping it queued, its mark recorded sent or
+/// not, leaves no gap: recovery finds the wake in the stream, dates its queueing from there and sends nothing again.
+#[tokio::test]
+async fn a_wake_stored_but_never_stamped_queued_is_dated_from_the_stream_by_recovery() {
+    let Some(setup) = Setup::start().await else { return };
+    let ant = p("wake-dev");
+    let wakes = OwnWakes(Arc::new(setup.waker(&ant).await));
+    for (n, sent) in [(2, true), (3, false)] {
+        let id = format!("task:sq-a:1:wait:{n}");
+        // Unsent: the stream stored the wake, and the daemon stopped before recording it sent.
+        setup.fail_after_storing.store(!sent, Ordering::SeqCst);
+        assert_eq!(wakes.wake(&id, setup.thread.clone(), "fired").await.is_ok(), sent);
+        let progress = wakes.progress();
+        wakes.0.marks.delete(ants_proto::wake_record_key(&ant, &id)).await.unwrap();
+        progress.discover(&id).await;
+        let record = progress.get(&id).await.unwrap().unwrap();
+        assert!(record.queued_at.is_none(), "as a stop leaves it");
+
+        let stopped = chrono::Utc::now();
+        let restarted = OwnWakes(Arc::new(setup.waker(&ant).await));
+        let reading = (&setup.js, crate::stream::reading::Reading::daemon(false));
+        let recovered = restarted
+            .recover_wait(&id, setup.thread.clone(), "fired", None, reading, async || panic!("no retry"))
+            .await
+            .unwrap();
+        assert!(recovered, "mark sent: {sent}");
+        let queued = restarted.progress().get(&id).await.unwrap().unwrap().queued_at.unwrap();
+        assert!(queued <= stopped, "dated from the stream, not the recovery");
+    }
+    assert_eq!((setup.sent().len(), setup.stored().await), (2, 2), "each sent once");
 }
 
 /// An own wake whose record of the send failed after the publish counts as sent once its message is taken up.
