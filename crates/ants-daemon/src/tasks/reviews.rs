@@ -15,8 +15,6 @@ use ants_proto::{
 };
 use chrono::{DateTime, Utc};
 
-use super::waits::checker::pull_request::waited_on;
-
 /// A change the log needs for the reviews of a task: `change` of `task`, made as `by`, the reviewed task's author.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FollowUp {
@@ -185,14 +183,20 @@ fn assign_team_peer(
     false
 }
 
-/// Project renewals before appending the parent wait. Existing reviews can keep a live wait across rounds.
-pub(super) fn check_round(set: &TaskSet, board: &Board, task: &Task, plan: &Round) -> Result<(), TaskRefusal> {
+/// Project renewals before appending the parent wait, its reviews reviewing `pull`. Existing reviews can keep a live
+/// wait across rounds.
+pub(super) fn check_round(
+    set: &TaskSet,
+    board: &Board,
+    task: &Task,
+    plan: &Round,
+    pull: Option<&String>,
+) -> Result<(), TaskRefusal> {
     let Some(wait) = review_wait(task) else { return Ok(()) };
-    let pull = waited_on(task, None);
     let mut renewed = Vec::new();
     for (rule, by) in board.reviews.iter().zip(&plan.assignees) {
         let Some(review) = review_for(set, &task.id, rule) else { continue };
-        let Some(change) = renew(review, by, wait.set_at, plan.head.as_ref(), pull.as_ref()) else { continue };
+        let Some(change) = renew(review, by, wait.set_at, plan.head.as_ref(), pull) else { continue };
         let event = TaskEvent {
             task: review.id.clone(),
             by: author(task).clone(),
@@ -238,13 +242,15 @@ fn renew(
     })
 }
 
-/// The next change to append for the reviews of `task`, its highest child number being `last_child`.
+/// The next change to append for the reviews of `task`, its highest child number being `last_child`, reviewing
+/// `pull_request` (the keeper's `review_target`).
 pub(super) fn follow_up(
     set: &TaskSet,
     board: &Board,
     task: &Task,
     last_child: u32,
     plan: Option<&Round>,
+    pull_request: Option<String>,
 ) -> Option<FollowUp> {
     let by = author(task).clone();
     if task.state.is_closed() {
@@ -253,7 +259,6 @@ pub(super) fn follow_up(
         let change = TaskChange::closed(Resolution::Failed, reason, None);
         return Some(FollowUp { task: open.id.clone(), by, change });
     }
-    let pull_request = waited_on(task, None);
     if let (Some(wait), Some(plan)) = (review_wait(task), plan) {
         for (rule, assignee) in board.reviews.iter().zip(&plan.assignees) {
             let Some(review) = review_for(set, &task.id, rule) else {
@@ -274,7 +279,7 @@ pub(super) fn follow_up(
     Some(FollowUp { task: review.id.clone(), by, change })
 }
 
-/// An open review of `task` in `set` naming another pull request than `pull_request`, the task's latest linked.
+/// An open review of `task` in `set` naming another pull request than `pull_request`, the one its reviews review.
 pub fn stale_pull_request<'a>(
     set: &'a TaskSet,
     task: &'a Task,

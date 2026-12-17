@@ -68,7 +68,10 @@ impl Hub {
             let reviewed = match pull_request {
                 Some(url) => format!(" They review the pull request {url}."),
                 None => match read_task(self.task_access()?, &held.task).await.map(|h| waited_on(&h.task, None)) {
-                    Ok(Some(url)) => format!(" They review the pull request {url}, the latest linked."),
+                    Ok(Some(url)) => format!(
+                        " They review the latest pull request linked that the forge does not hold closed without \
+                         landing, else {url}, the latest linked."
+                    ),
                     Ok(None) => " No pull request is linked to the task, so they name only the head: once one is \
                                  open, wait on review again with its URL as `pull_request`."
                         .to_owned(),

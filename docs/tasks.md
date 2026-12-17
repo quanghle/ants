@@ -573,8 +573,10 @@ last pusher only from a verified push of the current head: when the state has no
 push of the head by a member (an empty commit will do) lets review be requested again on the new head. Use the
 current head for `on`, or omit `on` to review the published head. An armed wait on a superseded head wakes with a request to review again.
 Each review names the head and the pull request under
-review, the task's latest linked as its result: give it to the wait as `pull_request` (`{"kind": "review", "on":
-HEAD, "pull_request": URL}`), or link it with a `pull_request` wait's `result`. A pull request linked while a review is
+review, the task's latest linked as its result that the colony's forge does not hold closed without landing (a probe
+or duplicate opened later and closed leaves the review on the open one), else its latest linked: give it to the wait
+as `pull_request` (`{"kind": "review", "on": HEAD, "pull_request": URL}`), or link it with a `pull_request` wait's
+`result`. A pull request linked while a review is
 open reaches it, whatever the task waits on then; the reply to a wait on review says when the task links none. The
 reviewer's daemon starts it beside the task it builds; the reviewer posts the verdict on the pull request the review
 names (on the change's own, where it names none), then closes it with `task_done` `done` and its verdict, `approve`

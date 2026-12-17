@@ -80,7 +80,8 @@ fn settle(set: &mut TaskSet, board: &Board, task: &TaskId) -> Vec<FollowUp> {
         let task = set.get(task).unwrap();
         let plan =
             review_wait(task).map(|wait| Round::plan(set, board, &directory(), task, wait.on.clone(), None).unwrap());
-        follow_up(set, board, task, u32::try_from(last).unwrap(), plan.as_ref())
+        let pull = crate::tasks::waits::checker::pull_request::waited_on(task, None);
+        follow_up(set, board, task, u32::try_from(last).unwrap(), plan.as_ref(), pull)
     } {
         let prev = set.get(&next.task).cloned();
         let changed = apply(prev.as_ref(), next.task.as_str(), next.by.as_str(), 30, None, next.change.clone());

@@ -991,8 +991,9 @@ pub struct ReviewOf {
     /// The commit under review, as the parent's wait named it; none when it named none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
-    /// The URL of the pull request under review: the parent's latest linked as its result ([`Link::PullRequest`]),
-    /// kept current as the parent links another while the review is open; none while the parent links none.
+    /// The URL of the pull request under review: the parent's latest linked as its result ([`Link::PullRequest`]) that
+    /// the colony's forge does not hold closed without landing, else its latest linked, kept current as the parent links
+    /// another or one closes while the review is open; none while the parent links none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<String>,
     /// When the parent's wait on review it answers was set ([`Wait::set_at`]): a review answers one wait, and a later

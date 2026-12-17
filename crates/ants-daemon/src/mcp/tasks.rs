@@ -222,7 +222,8 @@ struct TaskWait {
     #[serde(default)]
     result: bool,
     /// On review: the URL of the pull request under review (GitHub, Forgejo or the colony's forge), linked to the task as its result
-    /// first, so its reviews name it; by default the latest linked.
+    /// first, so its reviews name it, unless one linked after it is still open; by default the latest linked that the
+    /// colony's forge does not hold closed without landing.
     #[serde(default)]
     pull_request: Option<String>,
     /// When the wait gives up and the task is this ant's again: a duration from now (`90m`, `2h`, `3d`) or an RFC

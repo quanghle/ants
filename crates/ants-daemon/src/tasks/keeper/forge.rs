@@ -124,6 +124,51 @@ pub(super) async fn review_head(
         .map(|(author, last_pusher)| Some(ReviewHead { head: pull.head.clone(), author, last_pusher })))
 }
 
+/// The pull request the reviews of `task` review: the latest linked as its result that the colony's forge does not hold
+/// closed without landing, else the latest linked. A pull request opened and closed after the change's own (a probe, a
+/// duplicate) so leaves the review on the open one. A pull request off the forge, or one it has not published, counts
+/// as open.
+pub(super) async fn review_target(tasks: &DirectKv, task: &Task) -> Result<Option<String>> {
+    let linked: Vec<&str> = task
+        .links
+        .iter()
+        .filter_map(|link| match link {
+            Link::PullRequest { url, .. } => Some(url.as_str()),
+            _ => None,
+        })
+        .collect();
+    let latest = linked.last().map(|url| (*url).to_owned());
+    if linked.len() < 2 {
+        return Ok(latest);
+    }
+    let kv = tasks.whole_bucket(FORGE_STATE_BUCKET).await?;
+    if matches!(kv.lookup("meta.probe").await?, Lookup::NoBucket) {
+        return Ok(latest);
+    }
+    let mut state = state::State::default();
+    state.refresh_metas(&kv).await?;
+    let Some(base_url) = state.active().map(|(_, meta)| meta.base_url.clone()) else { return Ok(latest) };
+    state.refresh_renames(&kv).await?;
+    for url in linked.iter().rev() {
+        let Some(target) = canonical::linked_pull(url, &base_url).filter(|t| t.origin.eq_ignore_ascii_case(&base_url))
+        else {
+            return Ok(Some((*url).to_owned()));
+        };
+        let account = state.resolve_account(&target.account).to_owned();
+        let key = ants_proto::forge::ForgeKey::pull(&account, &target.repo, target.number)?.to_string();
+        if let Some(bytes) = kv.get(&key).await? {
+            state.take(&key, Some(&bytes), Utc::now());
+        }
+        let closed = state
+            .pull(&target.account, &target.repo, target.number)
+            .is_some_and(|pull| pull.state == ants_proto::forge::ForgePullState::Closed);
+        if !closed {
+            return Ok(Some((*url).to_owned()));
+        }
+    }
+    Ok(latest)
+}
+
 /// Whether `task` is parked on a wait for a pull request or a check run of the form of the colony's forge's URLs
 /// (`https://HOST/ACCOUNT/REPO#N`, `https://HOST/ACCOUNT/REPO/runs/ID`), which only the keeper judges, from the state.
 pub fn parked_on_forge(task: &Task) -> bool {

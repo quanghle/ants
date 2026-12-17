@@ -32,7 +32,6 @@ use futures::StreamExt as _;
 use tokio::sync::{Mutex, Notify};
 
 use super::view::{Moved, View};
-use super::waits::checker::pull_request::waited_on;
 use super::{Stores, queue, reviews};
 use crate::bus::relayed;
 #[cfg(doc)]
@@ -420,12 +419,15 @@ impl Keeper {
             if matches!(write.record.event.change, TaskChange::WaitSet { .. })
                 && reviews::review_wait(&write.record.task).is_some()
             {
-                let plan = match self.review_plan(view, &context.board, &context.directory, &write.record.task).await? {
-                    Ok(Some(plan)) => plan,
-                    Ok(None) => unreachable!("a review wait was just set"),
-                    Err(reason) => return refused(reason),
-                };
-                if let Err(reason) = reviews::check_round(&view.set, &context.board, &write.record.task, &plan) {
+                let pull = forge::review_target(&self.stores.tasks, &write.record.task).await?;
+                let task = &write.record.task;
+                let plan =
+                    match self.review_plan(view, &context.board, &context.directory, task, pull.as_deref()).await? {
+                        Ok(Some(plan)) => plan,
+                        Ok(None) => unreachable!("a review wait was just set"),
+                        Err(reason) => return refused(reason),
+                    };
+                if let Err(reason) = reviews::check_round(&view.set, &context.board, task, &plan, pull.as_ref()) {
                     return refused(reason);
                 }
             }
@@ -481,10 +483,11 @@ impl Keeper {
 
     async fn check_review_result(&self, view: &View, review: &Task, by: &UserId) -> Result<Result<(), TaskRefusal>> {
         let Some(of) = &review.review else { return Ok(Ok(())) };
-        let url = of.pull_request.clone().or_else(|| {
-            let parent = review.id.parent()?;
-            waited_on(view.set.get(&parent)?, None)
-        });
+        let url = match (&of.pull_request, review.id.parent().and_then(|parent| view.set.get(&parent))) {
+            (Some(url), _) => Some(url.clone()),
+            (None, Some(parent)) => forge::review_target(&self.stores.tasks, parent).await?,
+            (None, None) => None,
+        };
         let forge = if let Some(url) = url {
             match forge::review_head(&self.stores.tasks, &url, of.head.as_deref(), false).await? {
                 Ok(forge) => forge,
@@ -502,15 +505,16 @@ impl Keeper {
         board: &Board,
         directory: &TeamDirectory,
         task: &Task,
+        url: Option<&str>,
     ) -> Result<Result<Option<reviews::Round>, TaskRefusal>> {
         let Some(wait) = reviews::review_wait(task) else { return Ok(Ok(None)) };
         if let Err(reason) = reviews::check_wait(board, task) {
             return Ok(Err(reason));
         }
-        let forge = if let Some(url) = waited_on(task, None) {
-            match forge::review_head(&self.stores.tasks, &url, wait.on.as_deref(), true).await? {
+        let forge = if let Some(url) = url {
+            match forge::review_head(&self.stores.tasks, url, wait.on.as_deref(), true).await? {
                 Ok(Some(pull)) => {
-                    if reviews::head_moved(&view.set, task, wait.set_at, &url, &pull.head) {
+                    if reviews::head_moved(&view.set, task, wait.set_at, url, &pull.head) {
                         return Ok(Err(TaskRefusal::Invalid {
                             why: "the pull request head changed. Request review again for the current head".to_owned(),
                         }));
@@ -541,9 +545,10 @@ impl Keeper {
             let mut fence = None;
             for id in ids {
                 let (Some(task), Some(board)) = (view.set.get(id), boards.get(&id.board())) else { continue };
-                match self.review_plan(view, board, directory, task).await? {
+                let pull = forge::review_target(&self.stores.tasks, task).await?;
+                match self.review_plan(view, board, directory, task, pull.as_deref()).await? {
                     Ok(plan) => {
-                        next = reviews::follow_up(&view.set, board, task, view.last_child(id), plan.as_ref());
+                        next = reviews::follow_up(&view.set, board, task, view.last_child(id), plan.as_ref(), pull);
                     }
                     Err(reason) => {
                         fence = reviews::review_wait(task).map(|wait| wait.fence);
@@ -599,7 +604,7 @@ impl Keeper {
     }
 
     /// [`Keeper::review`] of every task whose reviews may need a change: waiting on review, closed with a review open,
-    /// or with an open review naming another pull request than its latest linked.
+    /// or with an open review naming another pull request than the one its reviews review ([`forge::review_target`]).
     async fn review_all(&self, view: &mut View) -> Result<()> {
         let mut ids: BTreeSet<TaskId> = view
             .set
@@ -607,13 +612,24 @@ impl Keeper {
             .filter(|t| t.wait.as_ref().is_some_and(|w| w.is_armed() && w.kind == ants_proto::WaitKind::Review))
             .map(|t| t.id.clone())
             .collect();
-        let open_reviews = view.set.tasks().filter(|t| t.review.is_some() && !t.state.is_closed());
-        ids.extend(open_reviews.filter_map(|t| t.id.parent()).filter(|p| {
-            view.set.get(p).is_some_and(|p| {
-                let pull_request = waited_on(p, None);
-                p.state.is_closed() || reviews::stale_pull_request(&view.set, p, pull_request.as_ref()).is_some()
-            })
-        }));
+        let parents: BTreeSet<TaskId> = view
+            .set
+            .tasks()
+            .filter(|t| t.review.is_some() && !t.state.is_closed())
+            .filter_map(|t| t.id.parent())
+            .filter(|p| !ids.contains(p))
+            .collect();
+        for id in parents {
+            let Some(parent) = view.set.get(&id) else { continue };
+            if parent.state.is_closed() {
+                ids.insert(id);
+                continue;
+            }
+            let pull_request = forge::review_target(&self.stores.tasks, parent).await?;
+            if reviews::stale_pull_request(&view.set, parent, pull_request.as_ref()).is_some() {
+                ids.insert(id);
+            }
+        }
         if ids.is_empty() {
             return Ok(());
         }

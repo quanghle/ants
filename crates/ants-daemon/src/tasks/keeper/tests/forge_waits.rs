@@ -2,7 +2,8 @@
 //! made after its event, one parked while the forge puts its keys again, a keeper restarted, a restore that moves a
 //! pull request's state backwards and leaves keys of its lost source, a check run still in the forge's outbox, a pull
 //! request merged that closes the task linked to it, one that is the result of several tasks closing each as it lands
-//! and waking each as it closes unlanded, a review on the forge that closes its review task, and what the doctor
+//! and waking each as it closes unlanded, a review on the forge that closes its review task, a review left on the open
+//! pull request when one linked after it closed unlanded, and what the doctor
 //! reads of them: the newest announcement and how old it is, and the tasks parked on the forge; and links to its pull
 //! requests made before it announced itself, stored again as it names them with their merges recorded.
 
@@ -465,6 +466,50 @@ async fn a_review_closes_with_its_verdict_after_its_pull_request_landed() {
     applied(Some(colony.keeper.answer(&under(close)).await.unwrap()));
     let closed = colony.task_now(&review).await;
     assert_eq!((closed.state, closed.verdict), (TaskState::Done, Some(ReviewVerdict::Approve)));
+}
+
+/// A probe pull request linked after the change's own and closed unlanded leaves the reviews on the open one: the wait
+/// on review is taken, its review names the open pull request and closes with its verdict.
+#[tokio::test]
+async fn a_review_skips_a_later_linked_pull_request_closed_unlanded() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    let js = &colony.js;
+    announce(js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
+    let mut board = colony.stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
+    board.reviews =
+        vec![ReviewRule { aspect: "code".to_owned(), by: Assignee::Ant { ant: p("dev-a") }, alternate: None }];
+    colony.stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
+    let (task, fence) = colony.task("Port the tabs").await;
+    colony.link(&task, fence, &pull_url(7)).await;
+    colony.link(&task, fence, &pull_url(8)).await;
+    put(js, "pull.quang.ants.7", &pull_value("s1", 7, "open", &[], json!([]))).await;
+    let mut probe = pull_value("s1", 8, "closed", &[], json!([]));
+    probe["head"] = "2cab7cedffff".into();
+    put(js, "pull.quang.ants.8", &probe).await;
+
+    colony.park(&task, fence, WaitKind::Review, Some("abc1234ffff")).await;
+    let reviews = colony.stores.descendants(&task).await.unwrap();
+    assert_eq!(reviews.len(), 1);
+    let of = reviews[0].review.as_ref().unwrap();
+    assert_eq!((of.pull_request.clone(), of.head.as_deref()), (Some(pull_url(7)), Some("abc1234ffff")));
+
+    let review = reviews[0].id.clone();
+    let (_, review_fence) =
+        applied(Some(colony.keeper.answer(&change(&ant("dev-a"), &review, started("dev-a"))).await.unwrap()));
+    let mut run = change(&ant("dev-a"), &review, TaskChange::AttemptTrailRun { run: "run-7".parse().unwrap() });
+    run.fence = Some(review_fence);
+    run.thread_id = Some(thread());
+    applied(Some(colony.keeper.answer(&run).await.unwrap()));
+    let mut close = change(
+        &ant("dev-a"),
+        &review,
+        TaskChange::closed(Resolution::Done, "approved at abc1234ffff", Some(ReviewVerdict::Approve)),
+    );
+    close.fence = Some(review_fence);
+    close.thread_id = Some(thread());
+    applied(Some(colony.keeper.answer(&close).await.unwrap()));
+    assert_eq!(colony.task_now(&review).await.verdict, Some(ReviewVerdict::Approve));
 }
 
 #[tokio::test]
