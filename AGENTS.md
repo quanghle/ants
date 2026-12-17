@@ -4,6 +4,10 @@ The ants repository is https://anthub.quangle.net/ants.git. Open pull requests t
 merge queue. GitHub will mirror `main` and release tags from anthub and continues to publish releases from tags.
 Do not push directly to GitHub. ants does not depend on anthub; anthub uses a pinned release of `ants-proto`.
 
+The rules here on the spec, the code, the docs and what protects `main` and other ants' work always hold. How to get
+there is the ant's judgment: which checks to run and when, how much to plan, when to ask for another look. Weigh the risk
+of the change against the cost of the step, and say on the task or the pull request what was checked and what was not.
+
 ## Work tracking: the board
 
 All work lives on the boards of ants, board `ants` for this repo: tasks, not markdown TODO lists. Requirements do not:
@@ -12,6 +16,9 @@ they live in [docs/spec](docs/spec) ([Spec](#spec)). bd is retired: nothing is e
 - An ant takes work with the `task` tool of ants (`list`, `show`, `create`, `note`, …) and ends a turn with `task_done`,
   `task_wait` or `task_release`; a human uses `ants task` ([docs/cli.md](docs/cli.md)): `ants task ready --board ants`
   lists unblocked work, `show ID` shows a task, `close ID --reason TEXT` closes it.
+- Every task attempt works under a trail: a saved one that serves the work, or a new one written for it and saved when
+  such work will recur ([ants-tasks](contrib/skills/ants-tasks/SKILL.md#find-or-write-a-trail-first)). Which trail fits,
+  and how closely to follow its plan, is the ant's judgment.
 - Record discovered work with `create --discovered-from ID`; a task blocked on another says so with `--blocked-by`.
 - A pull request is titled by what it does and the task it closes, `(ants-xyz)`: release notes
   (`scripts/release-notes.sh`) list the squashed commits' titles, so the title of one breaking what hooks read
@@ -70,11 +77,20 @@ cites its source.
 
 ## Checks
 
-Before finishing, run `scripts/check.sh`: the checks of CI's (`.github/workflows/ci.yml`) check and deny jobs, stopping
-at the first failure. The check job's release build and footprint check (`scripts/footprint.sh`, idle `ants daemon`
-with its ant's sense data open under 10 MB of private memory) run only with `scripts/check.sh --footprint`, as the
-release build is slow: pass it for changes that may grow the daemon's memory or binary. The summary lists the
-skipped checks.
+Anthub's checks (`.anthub/ci.toml`) run on every pull request and again in the merge queue, and a red one is fixed, never
+bypassed. What to run before a push is the ant's judgment: find likely failures early, and leave proving the whole suite
+green to CI. `cargo fmt`, clippy and the tests of the crates touched are a good default. A rebase, a small follow-up or a
+failure the change did not cause seldom calls for another full run; such a failure is recorded as a task, if none has it.
+
+`scripts/check.sh` runs the whole set, stopping at the first failure and listing the checks it skipped. It suits a change
+whose effects are hard to predict. Two things Anthub's checks do not cover are run locally before merging a change that
+may affect them:
+
+- Code particular to macOS: Anthub tests on Linux and only lints for Windows.
+- The daemon's memory and binary size: `scripts/check.sh --footprint` adds the release build and the footprint check
+  (`scripts/footprint.sh`, idle `ants daemon` with its ant's sense data open under 10 MB of private memory).
+
+What the checks are, and what each needs:
 
 - `cargo fmt --all --check`, `cargo clippy --all-targets`, `cargo test`, all with `CARGO_BUILD_WARNINGS=deny` as in
   CI, so any lint warning fails.
