@@ -7,7 +7,9 @@
 //! runs on the thread. A wait on a script started with `&` fires as that script ends, whatever else the turn left
 //! running ends before, and one naming no command seen running says so rather than that it ended.
 //! A person reply resumes the same session with decisions recorded from another thread. An old delivery and
-//! unrelated replies leave a later person wait armed.
+//! unrelated replies leave a later person wait armed. A notice of the harness's own turn that fails to send, or is
+//! delivered only after the pool's wake resumed the attempt, leaves that recorded wake the one resume: delivered late,
+//! it takes the turn the CLI ran already and is not counted as a turn ending with nothing declared.
 
 use std::sync::Mutex;
 
@@ -17,7 +19,8 @@ use ants_proto::{
 use ants_test_support::StubCli;
 
 use super::own_turns::{
-    answering, backgrounding, backgrounding_as, backgrounding_with_timeout, command_completion, pool, pool_with_cap,
+    answering, backgrounding, backgrounding_as, backgrounding_with_timeout, command_completion, pool, pool_sinking,
+    pool_with_cap,
 };
 use super::*;
 use crate::tasks::attempts::{self, Attempts, Event, Events};
@@ -136,6 +139,16 @@ impl Attempted {
 
     async fn task(&self) -> ants_proto::Task {
         self.stores.task(&self.task).await.unwrap().unwrap().task
+    }
+
+    /// Whether the attempt's log holds the one more prompt for a declaration, or a stall.
+    async fn reminded_or_stalled(&self) -> bool {
+        let history = self.stores.task(&self.task).await.unwrap().unwrap();
+        history.events.iter().any(|(_, e)| match &e.change {
+            TaskChange::Noted { note } => note == attempts::REMINDED,
+            TaskChange::Stalled { .. } => true,
+            _ => false,
+        })
     }
 
     /// Until the task is in `state`.
@@ -328,6 +341,107 @@ async fn a_claude_completion_notice_delivers_exit_status_and_process_exit_fires_
         let sent = attempted.until_sent(1).await;
         assert_eq!(sent[0].thread_id, t1);
         assert!(sent[0].text.contains("background commands"), "{}", sent[0].text);
+        // The healthy own turn is left as it was: no reminder, no stall, the pool's wake the only one.
+        attempted.until_handled(&bus).await;
+        assert_eq!(attempted.sent.locked().len(), 1);
+        assert!(!attempted.reminded_or_stalled().await);
+        ctrl_c.add_permits(1);
+    };
+    let kept = attempted.attempts(&bus, &pool);
+    tokio::select! {
+        ((), ()) = async { tokio::join!(bus.serve(&pool, &ctrl_c), check) } => {}
+        () = kept.run(events) => unreachable!("the attempts are kept until dropped"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn an_own_turn_notice_that_fails_to_send_leaves_the_pool_s_recorded_wake_to_resume_the_attempt() {
+    Box::pin(an_own_turn_notice_held_or_lost(false)).await;
+}
+
+#[tokio::test]
+async fn an_own_turn_notice_delivered_after_the_pool_s_wake_runs_no_new_turn_and_counts_as_no_silent_turn() {
+    Box::pin(an_own_turn_notice_held_or_lost(true)).await;
+}
+
+/// The message of the turn Claude Code runs of its own as the check ends is held, delivered only after the pool's wake
+/// resumed the attempt, when `late`, else it fails to send. Either way the pool's wake, with its record, resumes the
+/// attempt once; delivered late, the message takes the turn the CLI ran already, prompting no new one, and its end is
+/// not taken for a second turn ending with nothing declared.
+async fn an_own_turn_notice_held_or_lost(late: bool) {
+    let Some((mut bus, mut replies)) = Bus::start().await else { return };
+    let (attempted, events) = Attempted::on(&mut bus).await;
+    let dir = ants_test_support::scratch_dir("attempt-notice-held").canonicalize().unwrap();
+    let cli = StubCli::new(&dir, "claude");
+    let mut blocks = backgrounding(&dir, 0);
+    blocks.push(answering("Resumed.").remove(2));
+    cli.script(None, &blocks);
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let kept = held.clone();
+    let outbox: crate::mcp::Outbox = Arc::new(move |envelope: Envelope| {
+        kept.locked().push(envelope);
+        Box::pin(async move { if late { Ok(()) } else { anyhow::bail!("the hub is unreachable") } })
+    });
+    let owners = crate::records::owners::Owners::new(bus.js.clone());
+    let pool = pool_sinking(&cli, &dir, 2, bus.own_turns.sink(bus.dev.clone(), outbox, owners));
+    let mut to_itself = bus.client.subscribe(subject::inbox(&bus.dev, &bus.dev)).await.unwrap();
+    bus.client.flush().await.unwrap();
+    let t1 = attempted.thread.clone();
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        attempted.start_settled(&bus.dev).await;
+        bus.send(&t1, "Run the checks in the background.").await;
+        assert_eq!(next_envelope(&mut replies).await.text, "Started the checks.");
+        attempted.until(TaskState::Waiting).await;
+        std::fs::write(dir.join("done"), "").unwrap();
+        until("the CLI's own turn was handed over", || !held.locked().is_empty()).await;
+
+        eventually_every(Duration::from_millis(20), WAIT, "no wake after the check exited", async || {
+            pool.evict_idle(std::time::Instant::now());
+            !attempted.sent.locked().is_empty()
+        })
+        .await;
+        let fired = attempted.until(TaskState::Active).await;
+        let wait = fired.wait.unwrap();
+        assert_eq!(wait.fired.as_ref().unwrap().outcome, WaitOutcome::Fired);
+        let wake = attempted.until_sent(1).await.remove(0);
+        let id = crate::tasks::waits::wake_id(&attempted.task, wait.fence, &wait);
+        assert_eq!(wake.wake_id(), Some(id.as_str()), "the wake of the fired wait");
+        let progress = crate::tasks::wake_progress::Progress::new(bus.markers.clone(), bus.dev.clone());
+        let record = progress.get(&id).await.unwrap().expect("the wake has its record");
+        assert!(record.queued_at.is_some() && record.started_at.is_none(), "{record:?}");
+
+        // The wake prompts the ant, whose turn declares nothing: it is prompted once more.
+        bus::publish_json(&bus.js, wake.subject(), &wake, None).await.unwrap();
+        eventually_every(Duration::from_millis(20), WAIT, "the wake's turn never started", async || {
+            progress.get(&id).await.unwrap().is_some_and(|r| r.started_at.is_some())
+        })
+        .await;
+        let sent = attempted.until_sent(2).await;
+        assert_eq!(
+            sent[1].wake_id(),
+            Some(crate::tasks::dispatch::remind_wake_id(&attempted.task, wait.fence).as_str())
+        );
+
+        if late {
+            let notice = held.locked().remove(0);
+            bus::publish_json(&bus.js, notice.subject(), &notice, None).await.unwrap();
+            let passed = next_envelope(&mut replies).await;
+            assert_eq!((passed.text.as_str(), passed.in_reply_to), ("The checks passed.", Some(notice.id)));
+        } else {
+            let lost = held.locked()[0].id;
+            while let Ok(Some(msg)) = timeout(Duration::from_millis(300), to_itself.next()).await {
+                let envelope: Envelope = serde_json::from_slice(&msg.payload).unwrap();
+                assert_ne!(envelope.id, lost, "the notice was never sent");
+            }
+        }
+        attempted.until_handled(&bus).await;
+        let task = attempted.task().await;
+        assert_eq!(task.state, TaskState::Active, "the late notice is no second silent turn");
+        assert_eq!(attempted.sent.locked().len(), 2, "the wait's wake and the one reminder, nothing more");
+        assert_eq!(cli.received(2).len(), 3, "the initialize, the prompt and the wake: no prompt for the late notice");
         ctrl_c.add_permits(1);
     };
     let kept = attempted.attempts(&bus, &pool);

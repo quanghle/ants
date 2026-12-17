@@ -183,6 +183,12 @@ pub(super) fn pool(bus: &Bus, cli: &StubCli, dir: &Path) -> Pool {
 }
 
 pub(super) fn pool_with_cap(bus: &Bus, cli: &StubCli, dir: &Path, cap: usize) -> Pool {
+    pool_sinking(cli, dir, cap, bus.own_turns_sink())
+}
+
+/// A pool of dev-a's sessions run by `cli` as a claude harness in `dir`, at most `cap` at once, the turns they run of
+/// their own going to `sink`.
+pub(super) fn pool_sinking(cli: &StubCli, dir: &Path, cap: usize, sink: crate::harness::OwnTurns) -> Pool {
     let table = format!("[harnesses.claude-native]\nprotocol = \"claude\"\ncommand = {:?}", cli.path());
     let harness = Harnesses::builtin().define(parse_definitions(&table).unwrap()).unwrap().get("claude-native");
     let config = dir.display().to_string();
@@ -190,7 +196,7 @@ pub(super) fn pool_with_cap(bus: &Bus, cli: &StubCli, dir: &Path, cap: usize) ->
     let env = env.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect();
     let launch =
         Launch::new(harness.unwrap(), dir.to_owned(), env, PermissionPolicy::allow_all(), ModelSettings::default())
-            .with_own_turns(bus.own_turns_sink());
+            .with_own_turns(sink);
     Pool::new(launch, SessionStore::memory(), cap, IDLE)
 }
 

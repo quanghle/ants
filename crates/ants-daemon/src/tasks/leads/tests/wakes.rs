@@ -1,8 +1,8 @@
 //! Tests of the digest's overdue wakes: a wake of a live attempt that never started its turn is named once per wake,
 //! for each stage it stopped at, past its bound and after its ant's daemon tried to recover it; a started wake, a
-//! healthy long turn, an armed wait and a superseded wake name nothing; missing, cut or unreconciled records and an ant
-//! its daemon does not serve name nothing and clear nothing told; a wake moving between stages keeps its one item, and
-//! a new wake gets its own.
+//! healthy long turn, an armed wait and a superseded wake name nothing; a fired wait's wake, on background commands as
+//! on anything else, is its own item; missing, cut or unreconciled records and an ant its daemon does not serve name
+//! nothing and clear nothing told; a wake moving between stages keeps its one item, and a new wake gets its own.
 
 use ants_proto::{WaitFiring, WaitOutcome, WakeCapacityHold, WakeRecord, WakeTelemetry};
 
@@ -173,8 +173,17 @@ fn an_armed_wait_and_a_superseded_wake_name_nothing() {
 
 #[test]
 fn a_fired_wait_wake_is_its_own_episode() {
-    let mut case =
-        Case::new("zelda", "squid", vec![task("run")], vec![due("run", ant("dev-a"), DueReason::Parked, 60)]);
+    for kind in [WaitKind::Time, WaitKind::Command] {
+        a_fired_wait_of_kind_wake_is_its_own_episode(kind);
+    }
+}
+
+/// A fired wait of `kind`, the daemon's wait on background commands as much as any other.
+fn a_fired_wait_of_kind_wake_is_its_own_episode(kind: WaitKind) {
+    let mut parked = due("run", ant("dev-a"), DueReason::Parked, 60);
+    let on = (kind == WaitKind::Command).then(|| "scripts/check.sh (pid 7)".to_owned());
+    parked.wait = Some(WaitSpec { kind, on, deadline: Utc::now() + TimeDelta::hours(1) });
+    let mut case = Case::new("zelda", "squid", vec![task("run")], vec![parked]);
     let stored = &mut case.boards[0].tasks[0].task;
     let wait = stored.wait.as_mut().unwrap();
     wait.fired = Some(WaitFiring { outcome: WaitOutcome::Fired, at: ago(30), supplier: None, output: None });
@@ -185,11 +194,11 @@ fn a_fired_wait_wake_is_its_own_episode() {
     entry.since = ago(30);
     telemetry(&mut case, vec![record(start(), Some(60))], false);
     let plan = case.plan();
-    assert!(overdue(&plan).is_empty());
-    assert!(unknown(&plan), "the fired wait's own wake has no record yet");
+    assert!(overdue(&plan).is_empty(), "{kind:?}");
+    assert!(unknown(&plan), "{kind:?}: the fired wait's own wake has no record yet");
     telemetry(&mut case, vec![record(wait_wake.clone(), None)], false);
     let named = overdue(&case.plan());
-    assert_eq!(named.len(), 1);
+    assert_eq!(named.len(), 1, "{kind:?}: {named:?}");
     assert_eq!(named[0].0, wait_wake);
     assert!(named[0].1.contains("fired wait's wake") && named[0].1.contains("wake_not_queued"), "{}", named[0].1);
     let mut fresh = running(30);
@@ -197,7 +206,7 @@ fn a_fired_wait_wake_is_its_own_episode() {
     assert_ne!(
         case.plan().digest.wake_id(&p("zelda")),
         fresh.plan().digest.wake_id(&p("zelda")),
-        "a new wake of the task is told again"
+        "{kind:?}: a new wake of the task is told again"
     );
 }
 

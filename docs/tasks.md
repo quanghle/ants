@@ -252,6 +252,10 @@ follows descendants it can attribute to the selected commands, even after a laun
 notice can arrive while those processes still run. The notice reaches the thread and the wait stays armed. If the
 harness stops first (a restart, an eviction, or memory pressure), the wait fails (`cannot_fire`). This also applies
 when the harness stops before the daemon handles the turn's end and a new harness has already started on the thread.
+The harness's notice that the commands ended never fires the wait nor resumes the attempt: the pool's wake does,
+recorded and recovered like any other task wake ([Waits](#waits)), even when the notice is lost or held up. A notice
+delivered after that wake takes the turn the harness already ran, prompting no new one, and its end is not counted as
+a turn ending with nothing declared.
 
 ## Attempts
 
