@@ -291,13 +291,22 @@ fn trails() {
     let mut newer = serde_json::to_value(&header).unwrap();
     newer["paused_at"] = serde_json::json!("2025-01-01T12:05:00Z");
     assert_eq!(serde_json::from_value::<TrailRun>(newer).unwrap(), header, "unknown fields are additions");
+    let past_wall = RunState::Failed {
+        error: "past its wall time limit of 2 seconds while stopped by alice".to_owned(),
+        limit: Some(RunLimit::Wall),
+        stopped: Some(user("alice")),
+    };
     let states = [
-        RunState::Running,
-        RunState::Waiting,
-        RunState::Stopped { by: user("alice") },
-        RunState::Failed { error: "steps limit of 20 reached".to_owned(), limit: None, stopped: None },
+        (RunState::Running, None),
+        (RunState::Waiting, None),
+        (RunState::Stopped { by: user("alice") }, Some(at(7))),
+        (RunState::Failed { error: "steps limit of 20 reached".to_owned(), limit: None, stopped: None }, None),
+        (past_wall, Some(at(7))),
     ];
-    let runs: Vec<_> = states.into_iter().map(|state| TrailRun { state, ended_at: None, ..header.clone() }).collect();
+    let runs: Vec<_> = states
+        .into_iter()
+        .map(|(state, stopped_at)| TrailRun { state, ended_at: None, stopped_at, ..header.clone() })
+        .collect();
     snap("trail_run_states", &runs);
     snap("trail_session", &trail_session());
     let args = serde_json::json!(["dev-a", "build it"]);
@@ -498,6 +507,24 @@ fn trail_control() {
             reply(TrailOutcome::Refused { error: "no saved trail release".to_owned() }),
         ],
     );
+}
+
+/// A run stopped and then past its wall time ends failed on its wall time, its end naming who stopped it.
+#[test]
+fn a_run_stopped_then_past_its_wall_time_ends_naming_who_stopped_it() {
+    let state = RunState::Failed {
+        error: "past its wall time limit of 2 seconds while stopped by alice".to_owned(),
+        limit: Some(RunLimit::Wall),
+        stopped: Some(user("alice")),
+    };
+    let run = TrailRun { state, stopped_at: Some(at(7)), ..routed_run() };
+    let Some(StatusUpdate::RunEnded { state, limit, by, .. }) = StatusUpdate::run_ended(&run) else {
+        panic!("a failed run ends");
+    };
+    assert_eq!((state, limit, by), (RunEnd::Failed, Some(RunLimit::Wall), Some(user("alice"))));
+    let run = TrailRun { state: RunState::Stopped { by: user("alice") }, ..run };
+    let Some(StatusUpdate::RunEnded { by, .. }) = StatusUpdate::run_ended(&run) else { panic!("a stopped run ends") };
+    assert_eq!(by, Some(user("alice")));
 }
 
 #[test]

@@ -399,6 +399,32 @@ mod tests {
     }
 
     #[test]
+    fn a_message_on_a_step_unwaited_tells_the_stop_its_time_and_a_wall_time_after_it() {
+        let lead: UserId = "lead".parse().unwrap();
+        let stopped_at = "2025-01-01T12:07:00.250Z".parse().unwrap();
+        let header = |state| TrailRun { stopped_at: Some(stopped_at), ..trail_run(&lead, None, state, Utc::now()) };
+        let unwaited_run = ", which the run no longer waits on";
+        assert_eq!(unwaited(None), unwaited_run);
+        let past_wall = RunState::Failed {
+            error: "past its wall time".to_owned(),
+            limit: Some(RunLimit::Wall),
+            stopped: Some(lead.clone()),
+        };
+        assert_eq!(
+            unwaited(Some(&header(past_wall))),
+            format!("{unwaited_run}, stopped by lead at 2025-01-01T12:07:00Z and then past its wall time")
+        );
+        assert_eq!(
+            unwaited(Some(&header(RunState::Stopped { by: lead.clone() }))),
+            format!("{unwaited_run}, stopped by lead at 2025-01-01T12:07:00Z")
+        );
+        let done = TrailRun { stopped_at: None, ..header(RunState::Done { result: serde_json::Value::Null }) };
+        assert_eq!(unwaited(Some(&done)), format!("{unwaited_run}, ended done"));
+        let running = TrailRun { stopped_at: None, ..header(RunState::Running) };
+        assert_eq!(unwaited(Some(&running)), unwaited_run, "a script giving a step up tells nothing more");
+    }
+
+    #[test]
     fn the_end_of_a_run_failed_on_steps_turns_or_wall_time_names_the_flag_raising_it() {
         let limits = TrailLimits::default();
         let run = failed(RunLimit::Steps, limits);

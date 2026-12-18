@@ -766,7 +766,8 @@ A run reports on the thread it started with, as its conductor:
   `print()` output of each resume of the script becomes one note of `phase: …` and `log: …` lines (at most 4000
   characters). Notices and escalations arriving on a step's thread, and replies the run no longer waits on, are
   quoted in notes too, a reply's note saying why the run no longer waits on it when the run is stopped or ended:
-  `stopped by <who> at <time>` (`and then past its wall time` once it failed so), or `ended done` or `ended failed`. Notes wake nobody and spend no turn.
+  `stopped by <who> at <time>` (`and then past its wall time` once it failed so), or `ended done` or `ended failed`.
+  Notes wake nobody and spend no turn.
 - **Step threads:** each step's thread is a spin-off of the run thread, keeps the run's owner and carries a
   `trail_step`; its recipient answers it as any message, and the first reply answers the call. A human may write on a
   step's thread too: a message steering the prompt answering the step takes the answer, which goes to the human, and the
@@ -828,11 +829,12 @@ A run reports on the thread it started with, as its conductor:
   `find_trails` line, and `After rating, end the turn with complete: nothing needs a reply.` It wakes the conductor
   like any message, spending a turn of its budget, and asks no reply, so rating starts no exchange. A `run_trail` call
   that waited and took the run's end carries the same line in its answer instead, and no message is sent; a stopped
-  run, which may be resumed, gets none, nor does a stopped run past its wall time. The run stays listed in `<ant>.runs` until the message is sent, and its id is
-  derived from the run and the time it ended, so a daemon restarted in between sends it again as the same message,
-  which the bus keeps once. For a run on an untrusted thread the message is narrowed as the run's steps are, the
-  default webhook rules letting `rate_trail` through; it names the run it invites a rating of, so its turn lets
-  `rate_trail` through whatever rules narrow the thread, a webhook's own `allow` included ([Trust](#trust)).
+  run, which may be resumed, gets none, nor does a stopped run past its wall time. The run stays listed in `<ant>.runs`
+  until the message is sent, and its id is derived from the run and the time it ended, so a daemon restarted in between
+  sends it again as the same message, which the bus keeps once. For a run on an untrusted thread the message is narrowed
+  as the run's steps are, the default webhook rules letting `rate_trail` through; it names the run it invites a rating
+  of, so its turn lets `rate_trail` through whatever rules narrow the thread, a webhook's own `allow` included
+  ([Trust](#trust)).
 
 `ants trail runs` lists the runs of every conductor, or `--ant CONDUCTOR`'s, each with the trail it started (its route
 once it went on by `goto()`); `ants trail show RUN` prints a run (its id or a unique start of one): state, phase,

@@ -160,6 +160,20 @@ fn observed_status() {
             },
         ),
         (
+            "run_ended_stopped_past_wall",
+            StatusUpdate::RunEnded {
+                run: run(),
+                trail: Some("release".parse().unwrap()),
+                parent: None,
+                state: RunEnd::Failed,
+                error: Some("past its wall time limit of 2 seconds while stopped by alice".to_owned()),
+                limit: Some(RunLimit::Wall),
+                by: Some(user("alice")),
+                steps: 1,
+                turns: 2,
+            },
+        ),
+        (
             "order_settled",
             StatusUpdate::OrderSettled {
                 order: id(20),

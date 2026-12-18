@@ -220,7 +220,8 @@ naming its parent run in `parent`. `trail` is the saved trail the run started on
 ```
 
 A failed run carries its `error`, cut to 500 characters, and the `limit` it broke, if one (`steps`, `turns`, `wall`,
-`compute`, `session`, `memory`); a stopped run who stopped it in `by`. `steps` and `turns` are what the run spent.
+`compute`, `session`, `memory`); a stopped run who stopped it in `by`, as does a failed run stopped before its wall
+time ran out (`limit` `wall`), whose end sends no other message. `steps` and `turns` are what the run spent.
 `ants trail show RUN` has the rest, the result included.
 
 #### Admin orders settled

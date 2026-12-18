@@ -303,7 +303,8 @@ pub enum StatusUpdate {
     /// The trail run `run`, which the ant conducts and which reports on the thread, ended `state`: started on the
     /// saved trail `trail` (absent for an inline script), as a child of the run `parent`, if one, having sent `steps`
     /// steps and spent `turns` turns. A failed run tells its `error`, cut to [`MAX_RUN_ERROR`] characters, and the
-    /// `limit` it broke, if one; a stopped run who stopped it (`by`). Sent once, as the run ends or stops.
+    /// `limit` it broke, if one; a stopped run who stopped it (`by`), as does a failed one stopped before its wall
+    /// time ran out. Sent once, as the run ends or stops.
     RunEnded {
         run: RunId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -356,8 +357,8 @@ impl StatusUpdate {
         let (state, error, limit, by) = match &run.state {
             RunState::Running | RunState::Waiting => return None,
             RunState::Done { .. } => (RunEnd::Done, None, None, None),
-            RunState::Failed { error, limit, .. } => {
-                (RunEnd::Failed, Some(error.chars().take(MAX_RUN_ERROR).collect()), *limit, None)
+            RunState::Failed { error, limit, stopped } => {
+                (RunEnd::Failed, Some(error.chars().take(MAX_RUN_ERROR).collect()), *limit, stopped.clone())
             }
             RunState::Stopped { by } => (RunEnd::Stopped, None, None, Some(by.clone())),
         };
