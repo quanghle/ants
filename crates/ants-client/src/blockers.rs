@@ -427,8 +427,7 @@ fn unserved_workers(sources: &Sources<'_>, found: &mut Blockers) {
         if sources.failed_holders.contains(ant) {
             continue;
         }
-        let hold = hold_of(ant, colony, sources.now)
-            .filter(|h| !matches!(h, Hold::Unserved { drain: Some(Drain::Reloading), .. }));
+        let hold = hold_of(ant, colony, sources.now).filter(|h| h.told());
         let (code, text, hold_since, affected): (&str, String, Option<DateTime<Utc>>, Vec<&TaskDue>) = match hold {
             Some(hold) => (hold.code(), hold.text().to_owned(), hold.since(), entries),
             None => {
@@ -463,15 +462,7 @@ fn unserved_workers(sources: &Sources<'_>, found: &mut Blockers) {
             let _ = write!(cause, "; no lead on board {board}");
         }
         let task = &first.task;
-        let fix = match hold {
-            Some(Hold::Offline { .. }) => format!("Start the daemon serving {ant} (`ants colony` lists its machines)"),
-            Some(Hold::Paused { .. }) => format!("`ants ant resume {ant}` once the pause's reason is dealt with"),
-            Some(Hold::SignedOut { .. }) => format!("Sign {ant}'s harness in on its machine"),
-            Some(Hold::Limited { .. }) => format!("Wait for {ant}'s provider limit to clear"),
-            Some(Hold::Failing { .. }) => format!("Check {ant}'s harness startup error (`ants colony`)"),
-            Some(Hold::Unserved { .. }) => format!("Check the daemon serving {ant} (`ants doctor`, its logs)"),
-            None => format!("Wait for {ant} to finish a task in hand"),
-        };
+        let fix = fix_of(hold, ant);
         let action = format!("{fix}, or `ants task assign {task} PEER` for a task not started");
         found.blockers.push(Blocker {
             kind: BlockerKind::UnservedWorker,
@@ -486,6 +477,32 @@ fn unserved_workers(sources: &Sources<'_>, found: &mut Blockers) {
             elapsed_secs: context.elapsed(since),
             next_safe_action: bound(&action, MAX_ACTION),
         });
+    }
+}
+
+/// The step that lifts `hold` off `ant`, or with none, its cap.
+fn fix_of(hold: Option<Hold>, ant: &UserId) -> String {
+    match hold {
+        Some(Hold::Offline { .. }) => format!("Start the daemon serving {ant} (`ants colony` lists its machines)"),
+        Some(Hold::Paused { .. }) => format!("`ants ant resume {ant}` once the pause's reason is dealt with"),
+        Some(Hold::SignedOut { .. }) => format!("Sign {ant}'s harness in on its machine"),
+        Some(Hold::Limited { .. }) => format!("Wait for {ant}'s provider limit to clear"),
+        Some(Hold::Failing { .. }) => format!("Check {ant}'s harness startup error (`ants colony`)"),
+        Some(Hold::Unserved { drain: Some(Drain::ReloadOverdue | Drain::Reloading), .. }) => {
+            format!(
+                "`ants queue {ant}` shows the prompts holding the drain, `ants ant restart {ant} --now` cancels them"
+            )
+        }
+        Some(Hold::Unserved { drain: Some(Drain::Removal), .. }) => format!("Serve {ant} on another machine"),
+        Some(Hold::Unserved { drain: None, .. }) => {
+            format!("Check the daemon serving {ant} (`ants doctor`, its logs)")
+        }
+        Some(Hold::Stopping { .. }) => format!("Wait for {ant}'s daemon to stop and start again"),
+        Some(Hold::Silent { .. }) => {
+            format!("`ants queue {ant}` shows the silent prompt, `ants cancel {ant} THREAD` cancels it")
+        }
+        Some(Hold::NotAccepting { .. }) => format!("`ants ant show {ant}` shows its readiness, its daemon's logs why"),
+        None => format!("Wait for {ant} to finish a task in hand"),
     }
 }
 

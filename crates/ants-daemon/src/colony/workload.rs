@@ -33,7 +33,10 @@ pub struct Workload {
 #[derive(Debug, Default, Clone)]
 struct Shown {
     draining: Option<ants_proto::Unserved>,
-    accepting: bool,
+    /// None until the inbox first reports, so a starting daemon is not shown as taking no work.
+    accepting: Option<bool>,
+    stopping: Option<DateTime<Utc>>,
+    refusing_since: Option<DateTime<Utc>>,
     agent: Option<HarnessAgent>,
     signed_out: Option<SignInNeeded>,
     limited: Option<HarnessLimit>,
@@ -53,6 +56,8 @@ impl Shown {
         let Self {
             draining,
             accepting,
+            stopping,
+            refusing_since,
             agent,
             signed_out,
             limited,
@@ -65,7 +70,9 @@ impl Shown {
             sense_unkept,
             wake_telemetry,
         } = self;
-        entry.accepting = Some(accepting && draining.is_none());
+        entry.accepting = if draining.is_some() { Some(false) } else { accepting };
+        entry.stopping = stopping;
+        entry.refusing_since = (accepting == Some(false)).then_some(refusing_since).flatten();
         if draining.is_some() {
             entry.unserved = draining;
         }
@@ -92,8 +99,20 @@ impl Workload {
         self.set(|s| &mut s.draining, Some(status));
     }
 
+    /// Whether the inbox takes new work, noting since when it takes none.
     pub(crate) fn set_accepting(&self, accepting: bool) {
-        self.set(|s| &mut s.accepting, accepting);
+        let mut shown = self.shown.locked();
+        if shown.accepting != Some(accepting) {
+            shown.accepting = Some(accepting);
+            shown.refusing_since = (!accepting).then(Utc::now);
+            self.changed.notify_one();
+        }
+    }
+
+    /// The inbox takes no more work as the daemon stops, from now on.
+    pub(crate) fn stop_taking(&self) {
+        self.set_accepting(false);
+        self.set(|s| &mut s.stopping, Some(Utc::now()));
     }
 
     pub(crate) fn draining(&self) -> bool {
@@ -300,6 +319,24 @@ mod tests {
         workload.stamp(&mut stamped);
         assert!(stamped.wake_telemetry.is_none());
         assert_eq!(stamped.unserved, Some(drain));
+    }
+
+    #[test]
+    fn readiness_is_unreported_until_the_inbox_reports_and_a_stop_is_marked() {
+        let workload = Workload::default();
+        let mut stamped = entry("dev-a", &[]);
+        workload.stamp(&mut stamped);
+        assert_eq!((stamped.accepting, stamped.stopping), (None, None), "a starting daemon says nothing yet");
+        workload.set_accepting(true);
+        workload.stamp(&mut stamped);
+        assert_eq!((stamped.accepting, stamped.stopping, stamped.refusing_since), (Some(true), None, None));
+        workload.set_accepting(false);
+        workload.stamp(&mut stamped);
+        let refusing = stamped.refusing_since.expect("since when it takes no work");
+        workload.stop_taking();
+        workload.stamp(&mut stamped);
+        assert_eq!((stamped.accepting, stamped.refusing_since), (Some(false), Some(refusing)), "kept while refusing");
+        assert!(stamped.stopping.is_some(), "a stop is marked, not left as taking no work");
     }
 
     #[test]

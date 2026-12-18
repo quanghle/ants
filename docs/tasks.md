@@ -637,17 +637,23 @@ again.
 
 The lead's notice is one digest, an own wake from `ants` on thread `digest-<lead>`, replacing the last one while it
 still waits in the lead's queue, sent only when it holds something new: the stalled tasks that reached the lead, the
-tasks whose assignee is held (served by no daemon, paused, signed out, held by a provider limit or failing to start
-its harness, with no fallback answering), and the pool tasks no member pulled within 5 min while ants under the pool's team are
-idle. To the board's lead it also names each wake of a live attempt that never started its turn: the start, fired
-wait, supplied input, failing checks or reminder wake that the ant's daemon records on its colony entry as queued,
-delivered or admitted but not started, after one try of that daemon to recover it, past 5 min (15 min delivered to an
-ant busy with other work). Each line names the attempt, the stage it stopped at (`wake_not_queued`,
-`wake_queued_undelivered`, `wake_waiting_capacity`, `wake_delivered_not_admitted`, `wake_admitted_not_started`), how
-long and `ants queue <ant>` to look closer. A wake is told once, whatever stage it moves to, and a new wake of the task
-once more; a started turn, however long, an armed wait and a wake whose turn passed are never named, nor is a wake of
-an ant held as above, whose held line comes first. A daemon putting no wake records, a cut list, a wake not yet
-recorded or not yet recovered supplies no evidence either way. A failed colony read supplies no evidence of an offline or idle ant. A failed queue read supplies no evidence
+tasks whose assignee is held (served by no daemon, its daemon unable to read its inbox, paused, signed out, held by a
+provider limit or failing to start its harness, with no fallback answering) or reports health but takes no work
+(draining for a reload past its replacement deadline or for its removal, a prompt silent past its report limit, or
+not accepting work with no hold named past a 10 min grace), each line naming the cause and for how long; a drain within its deadline ends
+on its own and is not named, nor counts its ant idle; so does a daemon stopping while its last prompts finish, and
+one starting before its inbox reports. An ant moving from one of these causes to another keeps its one
+line, told once, until it serves again. The digest also names the pool tasks no member pulled within 5 min while ants
+under the pool's team are idle. To the board's lead it also names each wake of a live attempt that never started its
+turn: the start, fired wait, supplied input, failing checks or reminder wake that the ant's daemon records on its
+colony entry as queued, delivered or admitted but not started, after one try of that daemon to recover it, past 5 min
+(15 min delivered to an ant busy with other work). Each line names the attempt, the stage it stopped at
+(`wake_not_queued`, `wake_queued_undelivered`, `wake_waiting_capacity`, `wake_delivered_not_admitted`,
+`wake_admitted_not_started`), how long and `ants queue <ant>` to look closer. A wake is told once, whatever stage it
+moves to, and a new wake of the task once more; a started turn, however long, an armed wait and a wake whose turn
+passed are never named, nor is a wake of an ant held as above, whose held line comes first. A daemon putting no wake
+records, a cut list, a wake not yet recorded or not yet recovered supplies no evidence either way. A failed colony read
+supplies no evidence of an offline or idle ant. A failed queue read supplies no evidence
 that the holder has spare capacity. A contradictory queue entry pauses queue-based judgments for that task. An
 incomplete task snapshot pauses judgments for that board, and an unavailable server clock pauses timed judgments.
 An unread digest stays queued if an incomplete read prevents a safe replacement. A board whose team has no lead, its
@@ -684,7 +690,7 @@ client (`ants_client::blockers`). A board whose team has no lead shows its block
 | Kind | What it is | `cause_code` |
 |---|---|---|
 | `wait_cycle` | Tasks waiting on each other in a circle, across boards: dependencies, open children, review waits, task waits and waits on another task's unlanded pull request, as the keeper's cycle check reads them. One blocker per cycle, its task the first by id. | `circular_wait`, `circular_wait_leadless` (a board in it has no lead), `circular_wait_unattributed` (a task's history could not be replayed: no episode or elapsed time) |
-| `unserved_worker` | An ant holding or due tasks of a board that it cannot take up: one blocker per board and ant, its task the highest priority. A fallback answering for the harness, a reload drain within its deadline, a healthy turn and a task assigned to a human are not blocked. | `served_by_no_daemon`, `not_served`, `reload_overdue`, `removal_draining`, `paused`, `signed_out`, `provider_limit`, `harness_failing`, `at_cap` (ready tasks only) |
+| `unserved_worker` | An ant holding or due tasks of a board that it cannot take up: one blocker per board and ant, its task the highest priority. A fallback answering for the harness, a reload drain within its deadline, a daemon stopping, a healthy turn and a task assigned to a human are not blocked. | `served_by_no_daemon`, `not_served`, `reload_overdue`, `removal_draining`, `paused`, `signed_out`, `provider_limit`, `harness_failing`, `prompt_silent` (a prompt past its report limit with no progress), `not_accepting` (live, taking no work, no hold named), `at_cap` (ready tasks only) |
 
 Each blocker carries an `incident_id` that stays the same across reads (`wait_cycle:A->B->A`,
 `unserved_worker:BOARD:ANT`), an `episode_id` for an attributed wait cycle, its `task` and up to 10 `related_tasks`

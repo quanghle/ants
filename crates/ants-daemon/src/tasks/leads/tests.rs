@@ -2,8 +2,9 @@
 //! never again while stalled or closed; the climb from the board's lead to the lead above each `escalate_after` and
 //! then to the owner, never with no `escalate_after`; a stall naming the policy's sequence of the entry it comes from,
 //! and a task the policy holds, with no entry, stalled never; the digest's held and unrouted items, for the board's lead
-//! alone; the owner's notice of a board running empty; the notice of a task assigned to a human; ids that stay the
-//! same for the same thing; and thread ids that fit. Overdue wakes are in [`wakes`].
+//! alone, a worker draining, silent or taking no work past its grace among them, a stopping one never, one item as it
+//! moves between those; the owner's notice of a board running empty; the notice of a task assigned to a human; ids that
+//! stay the same for the same thing; and thread ids that fit. Overdue wakes are in [`wakes`].
 
 use std::time::Duration;
 
@@ -539,4 +540,111 @@ fn a_clock_of_zero_is_refused() {
     assert!(Clocks::default().validate().is_ok());
     let zero = Clocks { urgent: Duration::ZERO, ..Clocks::default() };
     assert_eq!(zero.validate().unwrap_err().to_string(), "[clocks] urgent is 0; a task's clock runs some time");
+}
+
+/// dev-d, on board web led by dev-c, running sq-run.
+fn worker_case() -> Case {
+    let mut case = Case::new("dev-c", "web", vec![task("run")], vec![due("run", ant("dev-d"), DueReason::Running, 30)]);
+    case.colony.iter_mut().for_each(|e| e.accepting = Some(true));
+    case
+}
+
+fn worker(case: &mut Case) -> &mut ColonyEntry {
+    case.colony.iter_mut().find(|e| e.ant == p("dev-d")).unwrap()
+}
+
+fn drain(since: i64, deadline: Option<i64>) -> ants_proto::Unserved {
+    let requested = ants_proto::RequestedWorker { harness: "codex".to_owned(), model: None, reasoning_effort: None };
+    ants_proto::Unserved {
+        since: ago(since),
+        error: "draining for a config reload".to_owned(),
+        retry_at: deadline.map_or_else(|| ago(since), ago),
+        reload: Some(ants_proto::ReloadDrain { requested: deadline.map(|_| requested) }),
+    }
+}
+
+/// The one line of the digest of `case`, naming sq-run.
+fn worker_line(case: &Case) -> String {
+    let plan = case.plan();
+    assert_eq!(concerns(&plan), [(Concern::Held, "sq-run".to_owned())]);
+    plan.digest.items[0].line.clone()
+}
+
+#[test]
+fn a_drain_past_its_deadline_or_for_a_removal_is_told_and_one_within_it_holds_quietly() {
+    let mut case = worker_case();
+    worker(&mut case).unserved = Some(drain(2, Some(-3)));
+    worker(&mut case).accepting = Some(false);
+    let within = case.plan();
+    assert!(within.digest.items.is_empty(), "a drain within its deadline ends on its own");
+    assert!(!is_idle(&p("dev-d"), &case.colony, &case.entries, Utc::now()), "nor is a draining ant idle");
+    worker(&mut case).unserved = Some(drain(9, Some(4)));
+    let line = worker_line(&case);
+    assert!(line.contains("dev-d is draining for a config reload past its replacement deadline for 9m"), "{line}");
+    worker(&mut case).unserved = Some(drain(0, None));
+    let line = worker_line(&case);
+    assert!(line.contains("dev-d is draining, removed from its daemon's config for under a minute"), "{line}");
+    worker(&mut case).unserved = Some(ants_proto::Unserved { reload: None, ..drain(1, None) });
+    assert!(worker_line(&case).contains("dev-d is not served: its daemon cannot read its inbox"));
+}
+
+#[test]
+fn a_live_worker_taking_no_work_or_with_a_silent_prompt_is_told_until_it_serves_again() {
+    let mut case = worker_case();
+    worker(&mut case).accepting = Some(false);
+    worker(&mut case).refusing_since = Some(ago(3));
+    assert!(case.plan().digest.items.is_empty(), "a hub stall or hand-over within the grace");
+    worker(&mut case).refusing_since = Some(ago(12));
+    let line = worker_line(&case);
+    assert!(line.contains("dev-d is live, but takes no new work and names no hold for 12m"), "{line}");
+    worker(&mut case).fallback = Some(ants_proto::ServingFallback { name: "claude".to_owned(), since: ago(5) });
+    assert!(case.plan().digest.items.is_empty(), "a fallback answers for it");
+    worker(&mut case).fallback = None;
+    worker(&mut case).accepting = Some(true);
+    assert!(case.plan().digest.items.is_empty(), "serving again clears it");
+    worker(&mut case).silent = Some(ants_proto::SilentPrompt { since: ago(95), thread: ThreadId::generate() });
+    let line = worker_line(&case);
+    assert!(line.contains("dev-d is live, but a prompt of it shows no progress for 1h35m"), "{line}");
+    worker(&mut case).silent = None;
+    assert!(case.plan().digest.items.is_empty(), "progress clears it");
+}
+
+#[test]
+fn a_stopping_daemon_finishing_its_prompts_holds_quietly() {
+    let mut case = worker_case();
+    worker(&mut case).accepting = Some(false);
+    worker(&mut case).stopping = Some(ago(30));
+    assert!(case.plan().digest.items.is_empty(), "a stop ends on its own, however long its last turn");
+    assert!(!is_idle(&p("dev-d"), &case.colony, &case.entries, Utc::now()), "nor is a stopping ant idle");
+}
+
+#[test]
+fn healthy_busy_workers_older_daemons_and_a_missing_heartbeat_stream_are_not_told() {
+    let mut case = worker_case();
+    assert!(case.plan().digest.items.is_empty(), "busy and accepting");
+    worker(&mut case).accepting = None;
+    assert!(case.plan().digest.items.is_empty(), "a daemon not reporting readiness");
+    let unread = case.plan_with_colony(None);
+    assert!(unread.digest.items.is_empty(), "no colony read is no evidence of an unserved worker");
+    assert!(unread.unconfirmed.contains(&(Concern::Held, id("run"))));
+}
+
+#[test]
+fn a_worker_moving_between_holds_stays_one_item_under_one_wake() {
+    let mut case = worker_case();
+    worker(&mut case).unserved = Some(drain(9, Some(4)));
+    worker(&mut case).accepting = Some(false);
+    let draining = case.plan().digest;
+    worker(&mut case).unserved = None;
+    let refusing = case.plan().digest;
+    worker(&mut case).silent = Some(ants_proto::SilentPrompt { since: ago(40), thread: ThreadId::generate() });
+    worker(&mut case).accepting = Some(true);
+    let silent = case.plan().digest;
+    let lead = p("dev-c");
+    for digest in [&draining, &refusing, &silent] {
+        assert_eq!(digest.keys(), BTreeSet::from([(Concern::Held, id("run"), None)]));
+        assert_eq!(digest.wake_id(&lead), draining.wake_id(&lead), "a repeat sends nothing");
+    }
+    assert_ne!(draining.items[0].line, refusing.items[0].line);
+    assert_ne!(refusing.items[0].line, silent.items[0].line);
 }

@@ -99,6 +99,17 @@ pub struct ColonyEntry {
     /// Whether the inbox can take new work. Absent on daemons without readiness reporting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepting: Option<bool>,
+    /// Set once its daemon stopped taking work to stop, while the prompts in hand finish: when it stopped taking work.
+    /// Missing otherwise, and on daemons that do not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopping: Option<DateTime<Utc>>,
+    /// Set while `accepting` is false: since when. Missing otherwise, and on daemons that do not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusing_since: Option<DateTime<Utc>>,
+    /// Set while a prompt of the ant has shown no progress (no tool call, text, thought or plan) past its report
+    /// limit: the oldest such prompt. Missing otherwise, and on daemons that do not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silent: Option<SilentPrompt>,
     /// Set while a fallback of the ant answers its messages, its own harness signed out, out of quota or failing to
     /// start. Missing otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -265,6 +276,16 @@ pub struct HarnessFailing {
     pub since: DateTime<Utc>,
     /// The harness's last error.
     pub error: String,
+}
+
+/// A prompt of an ant showing no progress past its report limit, as its colony entry reports it
+/// ([`ColonyEntry::silent`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SilentPrompt {
+    /// When the prompt last showed progress, or started.
+    pub since: DateTime<Utc>,
+    /// The thread the prompt answers on.
+    pub thread: crate::ThreadId,
 }
 
 /// An ant its daemon cannot serve for now, as its colony entry reports it ([`ColonyEntry::unserved`]).
@@ -437,6 +458,9 @@ mod tests {
             drift: Vec::new(),
             mcp: false,
             wake_telemetry: None,
+            silent: None,
+            stopping: None,
+            refusing_since: None,
         }
     }
 

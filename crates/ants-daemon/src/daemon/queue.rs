@@ -271,7 +271,7 @@ impl Inbox<'_> {
             }
         }
 
-        self.workload.set_accepting(false);
+        self.workload.stop_taking();
         drop(messages);
         self.finish(running, stop, threads, asks, answering).await;
     }

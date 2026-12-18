@@ -51,6 +51,12 @@ expression: value
     "retry_at": "2025-01-01T12:07:00Z"
   },
   "accepting": false,
+  "stopping": "2025-01-01T12:06:00Z",
+  "refusing_since": "2025-01-01T12:05:00Z",
+  "silent": {
+    "since": "2025-01-01T12:07:00Z",
+    "thread": "019a7d2c-0000-7000-8000-000000000001"
+  },
   "fallback": {
     "name": "claude:sonnet",
     "since": "2025-01-01T12:05:00Z"

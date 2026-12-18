@@ -83,8 +83,8 @@ pub use chanadm::{ChannelAdminOutcome, ChannelAdminReply, ChannelAdminRequest, C
 pub use channels::{ChannelEntry, ChannelPost, TeamMention, TeamPostRefusal, ThreadOrigin};
 pub use colony::{
     Activity, AntModel, ColonyEntry, ColonySettings, HarnessAgent, HarnessFailing, HarnessLimit, LimitKind,
-    MAX_WAKE_RECORDS, MemoryLow, Paused, ReloadDrain, RequestedWorker, ServingFallback, SignInNeeded, TrailRule,
-    Unserved, WakeCapacityHold, WakeRecord, WakeTelemetry,
+    MAX_WAKE_RECORDS, MemoryLow, Paused, ReloadDrain, RequestedWorker, ServingFallback, SignInNeeded, SilentPrompt,
+    TrailRule, Unserved, WakeCapacityHold, WakeRecord, WakeTelemetry,
 };
 pub use consent::{
     Act, ActAnswer, CONFIRMATIONS, Confirmations, ConfirmedAct, ConsentApplied, ConsentError, ConsentKey, Consents,

@@ -2,7 +2,7 @@
 //! the tasks due to it ([`hold_of`], [`at_cap`]), as the leads' digests and the blocker views share it.
 
 use ants_proto::{ColonyEntry, DueReason, TaskDue, UserId};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
 
 use crate::teams::is_live;
@@ -93,6 +93,10 @@ impl<'a> Readiness<'a> {
     }
 }
 
+/// How long an inbox may take no work, holding nothing it names (a hub stall, a start or hand-over), before a lead is
+/// told.
+pub const NOT_ACCEPTING_GRACE: TimeDelta = TimeDelta::minutes(10);
+
 /// What holds an ant from the tasks due to it, as its newest live colony entry shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hold {
@@ -117,6 +121,20 @@ pub enum Hold {
     Failing {
         since: DateTime<Utc>,
     },
+    /// Its daemon stopped taking work to stop, since `since`, while the prompts in hand finish.
+    Stopping {
+        since: DateTime<Utc>,
+    },
+    /// Live and taking work, but a prompt of it has shown no progress since `since`, past its report limit.
+    Silent {
+        since: DateTime<Utc>,
+    },
+    /// Live and held by nothing it names, but its inbox takes no new work, since `since` where its daemon says;
+    /// `settled` once past [`NOT_ACCEPTING_GRACE`], or with no `since`.
+    NotAccepting {
+        since: Option<DateTime<Utc>>,
+        settled: bool,
+    },
 }
 
 /// A config drain an unserved entry reports.
@@ -135,11 +153,19 @@ impl Hold {
     pub fn text(self) -> &'static str {
         match self {
             Self::Offline { .. } => "served by no daemon",
-            Self::Unserved { .. } => "not served: its daemon cannot read its inbox",
+            Self::Unserved { drain: None, .. } => "not served: its daemon cannot read its inbox",
+            Self::Unserved { drain: Some(Drain::Reloading), .. } => "draining for a config reload",
+            Self::Unserved { drain: Some(Drain::ReloadOverdue), .. } => {
+                "draining for a config reload past its replacement deadline"
+            }
+            Self::Unserved { drain: Some(Drain::Removal), .. } => "draining, removed from its daemon's config",
             Self::Paused { .. } => "paused",
             Self::SignedOut { .. } => "signed out",
             Self::Limited { .. } => "held by a provider limit",
             Self::Failing { .. } => "failing to start its harness",
+            Self::Stopping { .. } => "stopping: its daemon finishes the prompts in hand",
+            Self::Silent { .. } => "live, but a prompt of it shows no progress",
+            Self::NotAccepting { .. } => "live, but takes no new work and names no hold",
         }
     }
 
@@ -155,7 +181,21 @@ impl Hold {
             Self::SignedOut { .. } => "signed_out",
             Self::Limited { .. } => "provider_limit",
             Self::Failing { .. } => "harness_failing",
+            Self::Stopping { .. } => "stopping",
+            Self::Silent { .. } => "prompt_silent",
+            Self::NotAccepting { .. } => "not_accepting",
         }
+    }
+
+    /// Whether a lead is told of it: not a reload drain still within its deadline, a daemon stopping nor an inbox taking
+    /// no work within [`NOT_ACCEPTING_GRACE`], which end on their own.
+    pub fn told(self) -> bool {
+        !matches!(
+            self,
+            Self::Unserved { drain: Some(Drain::Reloading), .. }
+                | Self::Stopping { .. }
+                | Self::NotAccepting { settled: false, .. }
+        )
     }
 
     /// Since when it holds the ant, as far as the colony tells.
@@ -166,13 +206,17 @@ impl Hold {
             | Self::Paused { since }
             | Self::SignedOut { since }
             | Self::Limited { since }
-            | Self::Failing { since } => Some(since),
+            | Self::Failing { since }
+            | Self::Stopping { since }
+            | Self::Silent { since } => Some(since),
+            Self::NotAccepting { since, .. } => since,
         }
     }
 }
 
 /// What holds `ant`, as the colony's `entries` show it at `now`: none while a daemon serves it and nothing holds it. A
-/// fallback answering for the ant's harness lifts a sign-out, a provider limit and a failing start.
+/// fallback answering for the ant's harness lifts a sign-out, a provider limit, a failing start and an inbox taking no
+/// work. A daemon not reporting readiness or silent prompts is taken to take work.
 pub fn hold_of(ant: &UserId, entries: &[ColonyEntry], now: DateTime<Utc>) -> Option<Hold> {
     let own = entries.iter().filter(|e| e.ant == *ant);
     let Some(entry) = own.clone().filter(|e| is_live(e, now)).max_by_key(|e| e.heartbeat_at) else {
@@ -191,8 +235,16 @@ pub fn hold_of(ant: &UserId, entries: &[ColonyEntry], now: DateTime<Utc>) -> Opt
         Some(Hold::SignedOut { since: signed_out.since })
     } else if let Some(limit) = entry.limited.as_ref().filter(|l| l.until > now && entry.fallback.is_none()) {
         Some(Hold::Limited { since: limit.since })
+    } else if let Some(failing) = entry.failing.as_ref().filter(|_| entry.fallback.is_none()) {
+        Some(Hold::Failing { since: failing.since })
+    } else if let Some(since) = entry.stopping {
+        Some(Hold::Stopping { since })
+    } else if let Some(silent) = &entry.silent {
+        Some(Hold::Silent { since: silent.since })
     } else {
-        entry.failing.as_ref().filter(|_| entry.fallback.is_none()).map(|f| Hold::Failing { since: f.since })
+        let since = entry.refusing_since;
+        let settled = since.is_none_or(|since| now - since >= NOT_ACCEPTING_GRACE);
+        (entry.accepting == Some(false) && entry.fallback.is_none()).then_some(Hold::NotAccepting { since, settled })
     }
 }
 
@@ -256,11 +308,45 @@ mod tests {
         let code = |e: &ColonyEntry, at| hold_of(&ant, std::slice::from_ref(e), at).map(Hold::code);
         assert_eq!(code(&e, now), Some("reload_draining"));
         assert_eq!(code(&e, retry_at), Some("reload_overdue"));
-        assert_eq!(
-            hold_of(&ant, std::slice::from_ref(&e), now).map(Hold::text),
-            Some("not served: its daemon cannot read its inbox")
-        );
+        let text = |e: &ColonyEntry, at| hold_of(&ant, std::slice::from_ref(e), at).map(Hold::text);
+        assert_eq!(text(&e, now), Some("draining for a config reload"));
+        assert!(!hold_of(&ant, std::slice::from_ref(&e), now).unwrap().told(), "a drain within its deadline");
+        assert_eq!(text(&e, retry_at), Some("draining for a config reload past its replacement deadline"));
+        assert!(hold_of(&ant, std::slice::from_ref(&e), retry_at).unwrap().told());
         e.unserved.as_mut().unwrap().reload = Some(ants_proto::ReloadDrain { requested: None });
         assert_eq!(code(&e, now), Some("removal_draining"));
+        assert_eq!(text(&e, now), Some("draining, removed from its daemon's config"));
+        e.unserved.as_mut().unwrap().reload = None;
+        assert_eq!(text(&e, now), Some("not served: its daemon cannot read its inbox"));
+    }
+
+    #[test]
+    fn a_live_worker_with_a_silent_prompt_or_taking_no_work_is_held_unless_a_fallback_answers() {
+        let now = Utc::now();
+        let ant = p("dev-a");
+        let mut e = entry(now);
+        let hold = |e: &ColonyEntry| hold_of(&ant, std::slice::from_ref(e), now);
+        e.accepting = Some(true);
+        assert_eq!(hold(&e), None);
+        e.accepting = None;
+        assert_eq!(hold(&e), None, "a daemon not reporting readiness");
+        e.accepting = Some(false);
+        assert_eq!(hold(&e).map(Hold::code), Some("not_accepting"));
+        assert_eq!(hold(&e).and_then(Hold::since), None);
+        assert!(hold(&e).unwrap().told(), "a daemon not saying since when");
+        e.refusing_since = Some(now - TimeDelta::minutes(2));
+        assert!(!hold(&e).unwrap().told(), "a short stall or hand-over, within the grace");
+        e.refusing_since = Some(now - NOT_ACCEPTING_GRACE);
+        assert!(hold(&e).unwrap().told());
+        assert_eq!(hold(&e).and_then(Hold::since), e.refusing_since);
+        e.fallback = Some(ants_proto::ServingFallback { name: "codex".into(), since: now });
+        assert_eq!(hold(&e), None, "a fallback answers for it");
+        let since = now - TimeDelta::minutes(40);
+        e.silent = Some(ants_proto::SilentPrompt { since, thread: "t-1".parse().unwrap() });
+        assert_eq!(hold(&e), Some(Hold::Silent { since }));
+        assert_eq!(hold(&e).map(Hold::code), Some("prompt_silent"));
+        e.stopping = Some(since);
+        assert_eq!(hold(&e), Some(Hold::Stopping { since }), "a stop comes before what it leaves in hand");
+        assert!(!hold(&e).unwrap().told(), "a stop ends on its own");
     }
 }

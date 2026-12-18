@@ -15,12 +15,13 @@
 //!   `escalate_after` (the lead's own) later, and the board's owner after the top lead. Any change of the task, a note
 //!   among them, starts its climb again.
 //! - **The digest** ([`Digest`]): the stalled tasks that reached the lead, and for the boards the lead leads first, the
-//!   tasks whose assignee is held (paused, signed out, held by a provider limit, failing or served by no daemon) and the
-//!   ready work of a pool no member pulled within [`ROUTE_AFTER`] while members of its team are idle, and the wakes of
-//!   live attempts that never started their turn past [`WAKE_START`] ([`WAKE_CAPACITY`] queued behind busy slots), as
-//!   the wake records the ant's daemon puts on its colony entry show them. It goes to the lead as one wake from ants on
-//!   the lead's digest thread, replacing the one before while unread, and only when it holds something it did not hold
-//!   before: each thing is told once, an overdue wake once per wake.
+//!   tasks whose assignee is held (served by no daemon, unserved, draining past its deadline or for its removal,
+//!   paused, signed out, held by a provider limit, failing, with a silent prompt or taking no work), the ready work of a
+//!   pool no member pulled within [`ROUTE_AFTER`] while members of its team are idle, and the wakes of live attempts
+//!   that never started their turn past [`WAKE_START`] ([`WAKE_CAPACITY`] queued behind busy slots), as the wake records
+//!   the ant's daemon puts on its colony entry show them. It goes to the lead as one wake from ants on the lead's digest
+//!   thread, replacing the one before while unread, and only when it holds something it did not hold before: each thing
+//!   is told once, an assignee moving between holds keeping its task's one item, an overdue wake once per wake.
 //! - **Notices to humans** ([`Tell`]): a stall that climbed past the top lead to the board's owner
 //!   ([`NoticeKind::TaskStalled`]), a board with fewer ready tasks than idle members to its owner, once a day
 //!   ([`NoticeKind::BoardEmpty`]), and a task assigned to a human and ready to that human
@@ -300,10 +301,29 @@ pub fn chain(directory: &TeamDirectory, team: &UserId) -> Vec<UserId> {
     chain
 }
 
-/// What holds `ant`, as the colony's `entries` show it at `now`: none while a daemon serves it and nothing holds it
-/// ([`ants_client::readiness::hold_of`]).
-pub fn hold_of(ant: &UserId, entries: &[ColonyEntry], now: DateTime<Utc>) -> Option<&'static str> {
-    ants_client::readiness::hold_of(ant, entries, now).map(ants_client::readiness::Hold::text)
+/// What holds `ant`, as the colony's `entries` show it at `now` and a digest says it, with how long where the colony
+/// tells: none while a daemon serves it and nothing holds it, nor while it is held by what a lead is not told of, a
+/// reload drain within its deadline ([`ants_client::readiness::hold_of`]).
+fn told_hold(ant: &UserId, entries: &[ColonyEntry], now: DateTime<Utc>) -> Option<String> {
+    let hold = ants_client::readiness::hold_of(ant, entries, now).filter(|h| h.told())?;
+    Some(hold_line(hold, now))
+}
+
+/// `hold` as a digest says it at `now`, with how long where the colony tells.
+fn hold_line(hold: ants_client::readiness::Hold, now: DateTime<Utc>) -> String {
+    match hold.since() {
+        Some(since) if !matches!(hold, ants_client::readiness::Hold::Offline { .. }) => {
+            format!("{} for {}", hold.text(), span(now - since))
+        }
+        _ => hold.text().to_owned(),
+    }
+}
+
+/// What holds `ant` from starting the wakes of its attempts: any hold but a silent prompt, which holds one thread
+/// rather than the ant.
+fn worker_hold(ant: &UserId, colony: &[ColonyEntry], now: DateTime<Utc>) -> Option<ants_client::readiness::Hold> {
+    ants_client::readiness::hold_of(ant, colony, now)
+        .filter(|hold| !matches!(hold, ants_client::readiness::Hold::Silent { .. }))
 }
 
 /// Whether `ant` starts no new task as it holds as many as its `max_held` allows, as the colony's `entries` name the
@@ -316,7 +336,7 @@ fn at_cap(ant: &UserId, colony: &[ColonyEntry], queue: &[TaskDue], now: DateTime
 /// Whether `ant` is idle as the colony's `entries` and the queue's `entries` show it at `now`: served, held by
 /// nothing, below its `max_held`, handling no message and building no task.
 fn is_idle(ant: &UserId, colony: &[ColonyEntry], entries: &[TaskDue], now: DateTime<Utc>) -> bool {
-    if hold_of(ant, colony, now).is_some() || at_cap(ant, colony, entries, now).is_some() {
+    if ants_client::readiness::hold_of(ant, colony, now).is_some() || at_cap(ant, colony, entries, now).is_some() {
         return false;
     }
     let busy = colony.iter().any(|e| {
@@ -476,7 +496,10 @@ fn recoverable_hold(look: &Look<'_>, due: &TaskDue, task: &Task) -> Option<Strin
     if !recoverable || due.reason != DueReason::Ready || look.failed_holders.contains(ant) {
         return None;
     }
-    hold_of(ant, colony, look.now).map(str::to_owned).or_else(|| at_cap(ant, colony, look.entries, look.now))
+    // Any hold, a quiet one among them: a reload drain within its deadline sends the task back rather than stalling it.
+    ants_client::readiness::hold_of(ant, colony, look.now)
+        .map(|hold| hold_line(hold, look.now))
+        .or_else(|| at_cap(ant, colony, look.entries, look.now))
 }
 
 /// Worker and pool concerns go to the board's primary lead.
@@ -506,7 +529,7 @@ fn look_at_workers(look: &Look<'_>, watched: &Watched, entries: &[&TaskDue], pla
         if stored.task.state.is_closed() || stored.task.state == TaskState::Stalled || failed(ant) {
             continue;
         }
-        let hold = hold_of(ant, colony, now).map(str::to_owned).or_else(|| {
+        let hold = told_hold(ant, colony, now).or_else(|| {
             (due.reason == DueReason::Ready && !due.is_review())
                 .then(|| at_cap(ant, colony, look.entries, now))
                 .flatten()
@@ -584,7 +607,7 @@ fn look_at_wakes(look: &Look<'_>, watched: &Watched, entries: &[&TaskDue], colon
             .max_by_key(|e| e.heartbeat_at);
         // An ant its daemon does not serve is the held item's, whose recovery comes first.
         let (Some(due), Some(worker), false, None) =
-            (due, worker, look.failed_holders.contains(ant), hold_of(ant, colony, now))
+            (due, worker, look.failed_holders.contains(ant), worker_hold(ant, colony, now))
         else {
             plan.unconfirmed.insert(unknown);
             continue;

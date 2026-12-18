@@ -13,7 +13,7 @@ use std::time::Duration;
 use ants_client::tasks::StoredTask;
 use ants_daemon::config::Ant;
 use ants_daemon::secrets::creds;
-use ants_daemon::tasks::leads::{self, Clocks};
+use ants_daemon::tasks::leads::Clocks;
 use ants_daemon::tasks::{Stores, keeper};
 use ants_proto::{
     Assignee, AttemptEnd, BOARDS_BUCKET, Board, ChannelId, ColonyEntry, ColonySettings, FORGE_STATE_BUCKET, Requester,
@@ -393,6 +393,16 @@ pub(super) struct Look<'a> {
     pub channels: Option<&'a [ChannelId]>,
 }
 
+/// Whether no daemon serves `ant`: none is live, one cannot read its inbox, or one drains it past its reload's deadline
+/// or as removed from its config.
+fn unserved_by_any_daemon(ant: &UserId, colony: &[ColonyEntry], now: DateTime<Utc>) -> bool {
+    use ants_client::readiness::{Drain, Hold};
+    matches!(
+        ants_client::readiness::hold_of(ant, colony, now),
+        Some(Hold::Offline { .. } | Hold::Unserved { drain: None | Some(Drain::ReloadOverdue | Drain::Removal), .. })
+    )
+}
+
 /// What is wrong with the boards of `look` at `now`, a check per board and finding: a team with no lead, nor any team
 /// above it, whose tasks get no clocks, stalls, digest or owner's notices; a channel named that does not exist, when
 /// the channels were read, so the threads of its tasks start as their ants' own; open tasks assigned to an ant no
@@ -440,7 +450,7 @@ pub(super) fn findings(look: &Look<'_>, clocks: &Clocks, now: DateTime<Utc>) -> 
             let mut unserved: BTreeMap<&UserId, Vec<&str>> = BTreeMap::new();
             for task in &tasks {
                 if let Some(Assignee::Ant { ant }) = &task.assignee
-                    && leads::hold_of(ant, colony, now).is_some_and(|hold| hold.contains("served"))
+                    && unserved_by_any_daemon(ant, colony, now)
                 {
                     unserved.entry(ant).or_default().push(task.id.as_str());
                 }

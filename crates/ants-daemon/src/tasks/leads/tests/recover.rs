@@ -1,5 +1,5 @@
 //! Recoverable assignments in the leads' plan: past its assigned clock, a recoverable task whose ant is held, at its
-//! cap or served by no daemon goes back to the pool rather than stalling; a pinned one, one whose ant is free, a review
+//! cap or served by no daemon, a reload drain within its deadline among the holds, goes back to the pool rather than stalling; a pinned one, one whose ant is free, a review
 //! or a decision, one whose colony or queue read failed, and one with a live attempt stall or stay as before; once
 //! moved, a task no one pulls stalls on its pool clock, counted from the move, and reaches the lead.
 
@@ -40,7 +40,7 @@ fn a_recoverable_task_of_a_held_ant_goes_back_to_the_pool_past_its_clock() {
     let plan = plan_of(tasks, entries, |c| pause(c, "dev-a"));
     assert_eq!(moves(&plan), [("sq-marked".to_owned(), true), ("sq-pinned".to_owned(), false)]);
     let reason = &plan.stalls[0].reason;
-    assert!(reason.contains("while dev-a is paused: back to the pool once"), "{reason}");
+    assert!(reason.contains("while dev-a is paused for 5m: back to the pool once"), "{reason}");
     assert_eq!(plan.stalls[0].last, 7, "asked naming the read record, so the ant's own start wins");
 }
 
@@ -56,6 +56,17 @@ fn an_ant_at_its_cap_or_served_by_no_daemon_is_held_too() {
     });
     assert_eq!(moves(&plan), [("sq-capped".to_owned(), true), ("sq-gone".to_owned(), true)]);
     assert!(plan.stalls[1].reason.contains("dev-x is served by no daemon"), "{}", plan.stalls[1].reason);
+}
+
+#[test]
+fn a_reload_drain_within_its_deadline_sends_a_recoverable_task_back_though_no_lead_is_told_of_it() {
+    let entries = vec![due("marked", ant("dev-a"), DueReason::Ready, 121)];
+    let plan = plan_of(vec![recoverable("marked")], entries, |c| {
+        c.iter_mut().filter(|e| e.ant == p("dev-a")).for_each(|e| e.unserved = Some(drain(2, Some(-3))));
+    });
+    assert_eq!(moves(&plan), [("sq-marked".to_owned(), true)]);
+    let reason = &plan.stalls[0].reason;
+    assert!(reason.contains("while dev-a is draining for a config reload for 2m"), "{reason}");
 }
 
 #[test]

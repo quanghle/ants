@@ -80,6 +80,8 @@ fn colony() {
                 reload: None,
             }),
             accepting: Some(false),
+            stopping: Some(at(6)),
+            refusing_since: Some(at(5)),
             fallback: Some(ServingFallback { name: "claude:sonnet".to_owned(), since: at(5) }),
             memory_low: Some(MemoryLow { since: at(5), available: 805_306_368, max_harnesses: 1 }),
             max_held: Some(2),
@@ -92,6 +94,7 @@ fn colony() {
             drift: Vec::new(),
             mcp: true,
             wake_telemetry: None,
+            silent: Some(SilentPrompt { since: at(7), thread: thread() }),
         },
     );
     snap("activity_variants", &[Activity::Idle, Activity::Working, Activity::Unknown]);
