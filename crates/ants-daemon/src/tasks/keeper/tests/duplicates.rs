@@ -2,11 +2,13 @@
 //! onto the original past a chain of duplicates, and a repeat answered as first, stored once; a change of the original
 //! stored first making the close be planned again, refused as a cycle or moving the new dependent too; a refusal
 //! leaving the original, the duplicate, their milestone marks, histories and dependencies as they were; a keeper
-//! stopped after the close leaving its changes for the next keepers, made once by two at once; and the duplicate's
-//! milestone: the blocker mark moved onto the original in its scope, the original joining it, or the duplicate leaving
-//! it only under a preview of its removal.
+//! stopped after the close leaving its changes for the next keepers, made once by two at once; a move the log refuses
+//! by then left unmade and recorded skipped on the settle; and the duplicate's milestone: the blocker mark moved onto
+//! the original in its scope, the original joining it, or the duplicate leaving it only under a preview of its removal.
 
-use ants_proto::{CloseDuplicate, MilestoneChange, MilestoneId, MilestoneOp, TaskEvent, TaskRecord, TaskState};
+use ants_proto::{
+    CloseDuplicate, MilestoneChange, MilestoneId, MilestoneOp, MovedKey, SkippedMove, TaskEvent, TaskRecord, TaskState,
+};
 
 use super::milestones::{
     answer, create_ms, keeper, milestone, milestone_applied, ms, preview_digest, records, refused, task_on, two_boards,
@@ -209,6 +211,45 @@ async fn a_keeper_stopped_after_the_close_leaves_its_moves_to_the_next_made_once
     assert_eq!(resolutions, 1, "the transfer is applied once");
     let scope = &resolved.last().unwrap().milestone.scope;
     assert!(!scope.contains_key(&dup) && scope[&original].is_blocker);
+}
+
+#[tokio::test]
+async fn a_move_the_log_refuses_by_reconcile_is_recorded_skipped_on_the_settle() {
+    let Some(server) = NatsServer::start() else { return };
+    let (_client, js) = bus_with_board(&server).await;
+    let keeper = Keeper::open(&js, None).await.unwrap().with_reconcile_writes(0);
+    let stores = keeper.stores();
+    let original = task_on(&keeper, "sq", "Port the fields").await;
+    let dup = task_on(&keeper, "sq", "Port the fields again").await;
+    let dependent = blocked_by(&keeper, "Ship the form", &dup).await;
+
+    // The close is stored with its move planned, none made before the keeper stops.
+    let close = duplicate(&human(), &dup, &original, |_| {});
+    assert!(keeper.answer(&close).await.is_err(), "no answer on a half-made log");
+    assert!(history(stores, &dup).await.task.pending_duplicate.is_some());
+
+    // The original then waits on the dependent: moving the dependent onto it closes a cycle.
+    let put = rival(stores, &original, TaskChange::DependencyAdded { dep: blocks(&dependent) }).await;
+    assert!(stores.tasks.update(&put.key, put.payload, put.key_last).await.unwrap());
+    applied(Some(answer(&Keeper::open(&js, None).await.unwrap(), &close).await));
+
+    assert_eq!(history(stores, &dependent).await.task.deps, vec![blocks(&dup)], "the refused move is not made");
+    assert_eq!(count(stores, &dependent, "duplicate_dep_replaced").await, 0);
+    let closed = history(stores, &dup).await;
+    assert_eq!(closed.task.pending_duplicate, None, "the close is settled all the same");
+    let settles: Vec<_> = closed
+        .events
+        .iter()
+        .filter_map(|(_, e)| match &e.change {
+            TaskChange::DuplicateSettled { skipped } => Some(skipped),
+            _ => None,
+        })
+        .collect();
+    let [skipped] = settles[..] else { panic!("one settle: {settles:?}") };
+    let [SkippedMove { of: MovedKey::Task(of), refusal: TaskRefusal::Cycle { .. } }] = &skipped[..] else {
+        panic!("{skipped:?}")
+    };
+    assert_eq!(of, &dependent);
 }
 
 /// Milestone "Now" of board sq holding `task`, a blocker as `blocker` says.

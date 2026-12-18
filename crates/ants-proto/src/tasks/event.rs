@@ -911,8 +911,8 @@ impl Task {
         Ok(())
     }
 
-    /// Move `Blocks(from)` onto `to`: dropped where the task is `to` or already blocked by it, a related or
-    /// discovered-from dependency on `to` becoming blocks, refused where `to` is the task's parent, a cycle.
+    /// Clear what the task's close as a duplicate left pending, once the keeper has made or skipped it; refused where
+    /// nothing is pending.
     fn settle_duplicate(&mut self) -> Result<(), TaskRefusal> {
         match self.pending_duplicate.take() {
             Some(_) => Ok(()),
@@ -920,6 +920,8 @@ impl Task {
         }
     }
 
+    /// Move `Blocks(from)` onto `to`: dropped where the task is `to` or already blocked by it, a related or
+    /// discovered-from dependency on `to` becoming blocks, refused where `to` is the task's parent, a cycle.
     fn replace_duplicate_dep(&mut self, from: &TaskId, to: &TaskId) -> Result<(), TaskRefusal> {
         let invalid = |why: String| TaskRefusal::Invalid { why };
         let blocks = |on: &TaskId| Dependency { kind: DepKind::Blocks, on: on.clone() };
