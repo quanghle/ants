@@ -125,9 +125,10 @@ watch: its record keeps the watch waiting on the task, and the keeper records it
 the task with a keeper note, before it answers anything else; one linked once the milestone completed joins none. The
 keeper follows every watched pull request on the colony's forge, and a landing from the task's own link: a new head or
 a re-arm makes a resolved disarm to do again, a close ends nothing (a closed pull request may be reopened), and a late
-landing voids the board's candidate before completion, or is shown as a warning of the complete milestone after it.
-Each reopened disarm and each late landing is told once to the lead of the removed task's board (its owner with no
-lead), on the board's notice thread.
+landing voids the board's candidate before completion, or is shown as a warning of the complete milestone after it:
+the keeper's milestone detail read returns it, with its board's lead's decision once made, and `ants milestone show`
+lists it under the milestone. Each reopened disarm and each late landing is told once to the lead of the removed
+task's board (its owner with no lead), on the board's notice thread.
 
 ## References
 

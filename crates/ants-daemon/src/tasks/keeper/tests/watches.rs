@@ -6,14 +6,15 @@
 //! learned later; repairs after a restart writing nothing twice; a keeper stopped between a watch's record and its
 //! notice, or between the notice and its key, telling the lead once on restart; and the forge follower's passes doing
 //! the same across a restart; and a landing after a release completed leaving its candidate, its late merge decided
-//! once by the board's lead.
+//! once by the board's lead, a keeper started afresh showing the warning and then its decision in the milestone's
+//! detail read.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use ants_proto::{
-    DisarmDraft, DisarmStatus, DisarmTrigger, FORGE_CURSORS_BUCKET, FORGE_STATE_BUCKET, Link, MergedPull,
-    MilestoneChange, MilestoneId, MilestoneOp, MilestonePhase, MilestoneRecord, RemovalAction, RemovalTerms,
-    WatchOrigin, WatchedPrState,
+    DisarmDraft, DisarmStatus, DisarmTrigger, FORGE_CURSORS_BUCKET, FORGE_STATE_BUCKET, LateMergeAction, Link,
+    MergedPull, MilestoneChange, MilestoneId, MilestoneOp, MilestonePhase, MilestoneRecord, RemovalAction,
+    RemovalTerms, WatchOrigin, WatchedPrState,
 };
 use futures::TryStreamExt as _;
 use serde_json::{Value, json};
@@ -160,6 +161,28 @@ async fn records(stores: &Stores, id: &MilestoneId) -> Vec<MilestoneRecord> {
 async fn keeper_changes(stores: &Stores, id: &MilestoneId) -> Vec<MilestoneChange> {
     let records = records(stores, id).await;
     records.into_iter().filter(|r| r.event.request.is_none()).map(|r| r.event.change).collect()
+}
+
+/// Milestone `m` in detail, as a keeper started afresh on the log answers a person's `ShowMilestone`.
+async fn shown(js: &jetstream::Context, m: &MilestoneId) -> ants_proto::MilestoneSnapshot {
+    let request = ants_proto::TaskReadRequest {
+        id: Uuid::now_v7(),
+        by: ants_test_support::human(),
+        route: ants_proto::TaskReadRoute::Person,
+        op: ants_proto::TaskReadOp::ShowMilestone(ants_proto::ShowMilestoneQuery {
+            milestone: m.clone(),
+            board: None,
+            task_scope: Default::default(),
+            cursor: None,
+            limit: None,
+        }),
+        requested_at: Utc::now(),
+        expires_at: Utc::now() + chrono::TimeDelta::seconds(10),
+    };
+    match keeper(js).await.answer_read(&request).await.unwrap().unwrap() {
+        ants_proto::TaskReadOutcome::Milestone(snapshot) => *snapshot,
+        other => panic!("{other:?} rather than a milestone"),
+    }
 }
 
 async fn last(stores: &Stores, id: &MilestoneId) -> ants_proto::Milestone {
@@ -942,6 +965,18 @@ async fn a_landing_after_a_release_completed_leaves_its_candidate_learns_its_com
     assert_eq!(done.boards[&board].candidate, finished);
     assert_eq!(notices(&js).await, (1, 1));
 
+    // A keeper started afresh shows the warning beside the complete milestone, its actions open.
+    let detail = shown(&js, &r).await;
+    assert_eq!(detail.milestone.summary.phase, MilestonePhase::Complete);
+    assert!(detail.milestone.post_completion_exposure);
+    let [warning] = detail.post_completion_warnings.as_slice() else { panic!("{detail:?}") };
+    assert_eq!((&warning.board, &warning.task, warning.pr_url.as_str()), (&board, &gone, pr(4).as_str()));
+    assert!(warning.post_completion && warning.resolution.is_none());
+    assert_eq!((warning.head.as_deref(), warning.merge_sha.as_deref()), (Some(H1), Some(MERGE)));
+    let open =
+        [LateMergeAction::ScopeOnlyAck, LateMergeAction::CreateRevertTasks, LateMergeAction::CreateFeatureDisableTask];
+    assert_eq!(warning.allowed_actions, open, "{warning:?}");
+
     // The board's lead decides what becomes of the merged work, once, the milestone left complete.
     let resolve = || MilestoneOp::ResolveLateMerge {
         milestone: r.clone(),
@@ -958,4 +993,10 @@ async fn a_landing_after_a_release_completed_leaves_its_candidate_learns_its_com
     let done = last(stores, &r).await;
     assert_eq!(done.phase, MilestonePhase::Complete);
     assert!(done.exposure(&gone, None).unwrap().late_merge_decision.is_some());
+
+    // Decided, the warning stays on the record with its decision and no action left.
+    let detail = shown(&js, &r).await;
+    let [warning] = detail.post_completion_warnings.as_slice() else { panic!("{detail:?}") };
+    assert_eq!(warning.resolution.as_ref().map(|d| d.action), Some(LateMergeAction::ScopeOnlyAck));
+    assert!(warning.allowed_actions.is_empty(), "{warning:?}");
 }
