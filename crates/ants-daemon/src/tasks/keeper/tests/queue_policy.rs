@@ -13,7 +13,7 @@ use super::milestones::{answer, create_ms, keeper, milestone_applied, ms, task_o
 use super::*;
 
 /// The entry of task `task` in board `sq`'s team pool.
-async fn pooled(stores: &Stores, task: &TaskId) -> Option<TaskDue> {
+pub(super) async fn pooled(stores: &Stores, task: &TaskId) -> Option<TaskDue> {
     entry_of(stores, "backend", task).await
 }
 
@@ -22,7 +22,7 @@ fn rank(entry: &Option<TaskDue>) -> Option<u8> {
 }
 
 /// That repairing writes nothing: the queue written change by change is the queue written whole.
-async fn as_whole(keeper: &Keeper, what: &str) {
+pub(super) async fn as_whole(keeper: &Keeper, what: &str) {
     assert_eq!(keeper.repair().await.unwrap(), 0, "{what}");
 }
 
@@ -30,13 +30,13 @@ fn blocks(on: &TaskId) -> Dependency {
     Dependency { kind: DepKind::Blocks, on: on.clone() }
 }
 
-async fn depend(keeper: &Keeper, task: &TaskId, on: &TaskId, add: bool) {
+pub(super) async fn depend(keeper: &Keeper, task: &TaskId, on: &TaskId, add: bool) {
     let dep = blocks(on);
     let edit = if add { TaskChange::DependencyAdded { dep } } else { TaskChange::DependencyRemoved { dep } };
     applied(Some(answer(keeper, &change(&human(), task, edit)).await));
 }
 
-fn backlog(on: bool) -> TaskRequest {
+pub(super) fn backlog(on: bool) -> TaskRequest {
     let policy = FocusOp::SetPolicy { board: "sq".parse().unwrap(), spillover: false, backlog: on };
     TaskRequest::new(&ant("dev-a"), TaskOp::BoardFocus(policy))
 }
@@ -275,14 +275,14 @@ async fn a_removal_a_cross_board_prerequisite_a_board_leaving_a_freeze_a_candida
 }
 
 /// The stored change's last sequence, under the attempt's `fence` when given.
-async fn ok(keeper: &Keeper, by: &Requester, task: &TaskId, edit: TaskChange, fence: Option<u64>) -> u64 {
+pub(super) async fn ok(keeper: &Keeper, by: &Requester, task: &TaskId, edit: TaskChange, fence: Option<u64>) -> u64 {
     let mut request = change(by, task, edit);
     request.fence = fence;
     applied(Some(answer(keeper, &request).await)).1
 }
 
 /// Milestone "Now" on `sq` with `tasks` in scope, activated, so `sq` focuses on it.
-async fn focused_on(keeper: &Keeper, tasks: Vec<TaskId>) -> MilestoneId {
+pub(super) async fn focused_on(keeper: &Keeper, tasks: Vec<TaskId>) -> MilestoneId {
     let lead = ant("dev-a");
     let (m, _) = milestone_applied(answer(keeper, &ms(&lead, create_ms("Now", "sq", None))).await);
     let scope = MilestoneOp::ScopeAdd { milestone: m.clone(), tasks, blocker: false, reason: None };
@@ -395,11 +395,11 @@ async fn a_board_focusing_on_none_keeps_its_entries_through_settings_and_once_it
     as_whole(&keeper, "settings after the clearing").await;
 }
 
-struct FocusAt {
-    last: u64,
+pub(super) struct FocusAt {
+    pub last: u64,
 }
 
-fn focus_applied(outcome: TaskOutcome) -> FocusAt {
+pub(super) fn focus_applied(outcome: TaskOutcome) -> FocusAt {
     match outcome {
         TaskOutcome::FocusApplied { last, .. } => FocusAt { last },
         other => panic!("{other:?} rather than a focus applied"),

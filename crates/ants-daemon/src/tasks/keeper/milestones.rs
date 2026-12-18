@@ -10,8 +10,6 @@
 //! first, and again after each catch-up before deciding, so nothing is decided, and no answer given, on a log with a
 //! change half made, the changes a close as a duplicate left ([`super::duplicates`]) taken in the same order.
 //! Allotting an id, the keeper counts as taken those a pending change reserved.
-//!
-//! Activation stays refused ([`TaskRefusal::NotYetEnabled`]) until dispatch follows milestones (ants-nu3.9).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -32,9 +30,6 @@ use super::forge::evidence::{
 use super::{Keeper, TRIES};
 use crate::tasks::view::{Stored, StoredOf, View};
 
-/// Whether a milestone activates: not until dispatch and the start checks follow milestones (ants-nu3.9), so no
-/// focus holds work before the queue and the dispatcher honour it.
-pub(super) const ACTIVATION_ENABLED: bool = false;
 /// Most writes one reconciliation makes before it leaves the rest to the next request or repair.
 pub(super) const RECONCILE_WRITES: usize = 256;
 
@@ -238,17 +233,9 @@ pub(super) struct Put {
 }
 
 impl Keeper {
-    /// Whether milestones activate on this keeper: [`ACTIVATION_ENABLED`], or a test's.
-    fn activates(&self) -> bool {
-        ACTIVATION_ENABLED || self.activation
-    }
-
     /// The answer to milestone or focus `request`, on a view caught up and reconciled that holds no record of it.
     pub(super) async fn settle_milestone(&self, view: &mut View, request: &TaskRequest) -> Result<TaskOutcome> {
         let refused = |refusal: TaskRefusal| Ok(TaskOutcome::Refused { refusal });
-        if matches!(&request.op, TaskOp::Milestone(MilestoneOp::Activate { .. })) && !self.activates() {
-            return refused(TaskRefusal::NotYetEnabled { what: "activating a milestone".to_owned() });
-        }
         let boards: BTreeMap<BoardPrefix, Board> =
             self.stores.boards().await?.into_iter().map(|b| (b.prefix.clone(), b)).collect();
         let directory = self.directory().await?;

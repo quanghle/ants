@@ -11,7 +11,6 @@ reducing the scope of milestone ms-k4p on board ants needs a decision naming its
 board ants is not ready:
   1 blocker(s) open
   no candidate recorded
-milestones is not enabled yet: milestones are not enabled on this colony yet
 mipha may not freeze milestone ms-k4p: a human, or the lead of the board's team or of a team above it, makes that change
 milestone ms-zzz not found
 invalid read: a list shows 1-200 milestones

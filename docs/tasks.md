@@ -106,8 +106,7 @@ sequence and one check order every change of tasks, milestones and focus. A chan
 arriving in its milestone, the revert or disable tasks a removal asks for) records them as pending in its own record;
 the keeper makes each once, checked first, then records them settled, before it answers and before it decides
 anything else, so a keeper stopped between two writes leaves nothing half made and a repeated request is answered as
-first. A removal applies only while its preview digest still matches. Activating a milestone is refused
-(`not_yet_enabled`) until dispatch follows milestones.
+first. A removal applies only while its preview digest still matches.
 
 Closing a task as a duplicate (`duplicate_of`) is planned whole before anything is stored: the original is the task
 the named one leads to past any chain of duplicates; each task blocked by the duplicate is blocked by the original
@@ -163,7 +162,13 @@ change reads them again. It starts an attempt when a slot is free and something 
    included, until it merges), but reviews; the pool tasks stay to the other ants at the cap.
 
 A parked task frees its slot of `max_building`, not its place under `max_held`. Of two daemons pulling one pool task, the keeper takes the first `attempt_started` and
-refuses the other, whose daemon takes its next entry. Nothing starts for an ant that is paused or set `dispatch = false`, nor on a paused board. A rate limit also blocks dispatch.
+refuses the other, whose daemon takes its next entry. Under a board's focus ([milestones](design/milestones.md)) the
+queue holds only what the focus lets start, ranked as it ranks it; each start names the policy's sequence of the entry
+it was taken from (`focus_seq`), and the keeper checks it against the log as it stands: a task the focus holds is
+refused (`milestone_held`), an entry read before a change that could move the task's rank or hold is refused
+(`queue_stale`), and either refusal writes the task's entry again, so the daemon takes its next entry. The leads'
+stall of a task with no live attempt is checked the same way, so a held task is never stalled or escalated, and its
+clocks start afresh once the hold lifts. Nothing starts for an ant that is paused or set `dispatch = false`, nor on a paused board. A rate limit also blocks dispatch.
 During an outage, dispatch follows the [fallback rules for messages](config/harnesses.md#fallbacks). A fallback up, not passed over, takes
 a task as the own harness would: the attempt starts and its turns run on the fallback, one that enforces the trail gate
 taking any task, one that does not only an attempt needing no trail (the task waits for the own harness or a fallback

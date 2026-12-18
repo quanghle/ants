@@ -470,7 +470,6 @@ pub(super) fn refused(refusal: &TaskRefusal, declared: bool) -> String {
         TaskRefusal::BoardPaused { board, .. } => {
             format!("{refusal}: a human resumes it with `ants board resume {board}`; tell the thread's owner")
         }
-        TaskRefusal::NotYetEnabled { .. } => format!("{refusal}: milestones are not enabled on this colony yet"),
         TaskRefusal::NoSuchMilestone { .. }
         | TaskRefusal::BoardNotParticipating { .. }
         | TaskRefusal::MilestoneWrongPhase { .. }

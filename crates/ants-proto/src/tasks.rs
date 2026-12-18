@@ -1331,8 +1331,6 @@ pub enum TaskRefusal {
     DecisionRequired { board: BoardPrefix, milestone: MilestoneId },
     #[error("board {board} is not ready: {}", reasons.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
     BoardNotReady { board: BoardPrefix, reasons: Vec<NotReadyReason> },
-    #[error("{what} is not enabled yet")]
-    NotYetEnabled { what: String },
     #[error(
         "task {task} is not done: its result, pull request {url}, has not landed. Wait on it as the result (`task_wait` \
          on it with `result`) and the task closes as it lands; a lead of the board or a human may close it with a \

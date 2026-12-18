@@ -1,6 +1,7 @@
 //! Tests of the leads' plan, without a server: the clocks of each state and the tasks with none; a task stalled once,
 //! never again while stalled or closed; the climb from the board's lead to the lead above each `escalate_after` and
-//! then to the owner, never with no `escalate_after`; the digest's held and unrouted items, for the board's lead
+//! then to the owner, never with no `escalate_after`; a stall naming the policy's sequence of the entry it comes from,
+//! and a task the policy holds, with no entry, stalled never; the digest's held and unrouted items, for the board's lead
 //! alone; the owner's notice of a board running empty; the notice of a task assigned to a human; ids that stay the
 //! same for the same thing; and thread ids that fit. Overdue wakes are in [`wakes`].
 
@@ -299,6 +300,28 @@ fn each_state_has_its_clock() {
     let reason = &plan.stalls[0].reason;
     assert!(reason.contains("ready and assigned to dev-a for 2h, no attempt started"), "{reason}");
     assert!(plan.stalls.iter().all(|s| s.last == 7), "asked naming the read record");
+}
+
+#[test]
+fn a_stall_names_the_entry_it_comes_from_and_a_held_task_has_none() {
+    let parked = TaskDue {
+        wait: Some(WaitSpec { kind: WaitKind::Time, on: None, deadline: ago(11) }),
+        ..due("parked", ant("dev-b"), DueReason::Parked, 300)
+    };
+    let tasks = ["late", "pooled", "parked", "held"].into_iter().map(task).collect();
+    let entries = vec![
+        TaskDue { focus_seq: 42, ..due("late", ant("dev-a"), DueReason::Ready, 121) },
+        due("pooled", pool("squid"), DueReason::Pool, 61),
+        parked,
+    ];
+    let plan = Case::new("zelda", "squid", tasks, entries).plan();
+    let named: Vec<_> = plan.stalls.iter().map(|s| (s.task.to_string(), s.focus_seq)).collect();
+    // The policy holding sq-held, the keeper keeps no entry of it: no clock runs, and nothing stalls or climbs.
+    assert_eq!(
+        named,
+        [("sq-late".to_owned(), Some(42)), ("sq-pooled".to_owned(), Some(0)), ("sq-parked".to_owned(), None)]
+    );
+    assert!(plan.digest.items.is_empty());
 }
 
 #[test]

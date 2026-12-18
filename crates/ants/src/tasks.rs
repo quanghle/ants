@@ -209,7 +209,6 @@ pub fn refusal(refusal: &TaskRefusal) -> String {
             .to_owned(),
         TaskRefusal::Invalid { .. } => format!("{refusal}; correct it and ask again"),
         TaskRefusal::BoardPaused { board, .. } => format!("{refusal}: `ants board resume {board}` resumes it"),
-        TaskRefusal::NotYetEnabled { .. } => format!("{refusal}: milestones are not enabled on this colony yet"),
         TaskRefusal::NoSuchMilestone { .. }
         | TaskRefusal::BoardNotParticipating { .. }
         | TaskRefusal::MilestoneWrongPhase { .. }

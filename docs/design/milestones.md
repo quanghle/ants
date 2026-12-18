@@ -59,7 +59,8 @@ This design enforces nine invariants:
    transition is appended to the non-expiring log with actor, server timestamp, reason, approval, and decision metadata.
 9. **Safe staged rollout.** Activation remains unavailable (`TaskRefusal::NotYetEnabled`) through `ants-nu3.8` and
    `ants-nu3.9.1`, and is enabled only in `ants-nu3.9` once both queue recovery and authoritative `AttemptStarted` /
-   `Stalled` validation have landed. Unfocused boards keep 100% identical behavior.
+   `Stalled` validation have landed. Unfocused boards keep 100% identical behavior. As built, `ants-nu3.9` enabled it
+   and removed the refusal.
 
 ---
 
@@ -636,6 +637,18 @@ Daemon (stale queue seq 90)                     Keeper (authoritative TASKS_BUCK
     `Keeper::with_milestone_dispatch(true)`).
   - `ants-nu3.9` flips `MILESTONE_DISPATCH_ENABLED = true` only once BOTH `.9.1` (queue projection/recovery) and `.9`
     (dispatcher + keeper `AttemptStarted` / `Stalled` revalidation + `QueueStale` retry) are present together.
+
+> **As built (`.9`).** The gate is gone: `ACTIVATION_ENABLED`, `Keeper::with_activation` and
+> `TaskRefusal::NotYetEnabled` are removed, so `Activate` focuses boards on every keeper. `decide()` runs
+> `check_policy` after `check_ready` for `AttemptStarted`, and for `Stalled` of a task with no live attempt (a stall of
+> a live attempt keeps to its fence): `Held` refuses `MilestoneHeld`, and `focus_seq.unwrap_or(0) != policy_seq(T)`
+> refuses `QueueStale` (the per-task sequence of `§4.2`, as built, in place of `board_policy_seq(B)`), so a task no
+> focus or milestone touches starts naming no entry or 0, as before milestones. Either refusal syncs the task's entry
+> (the whole queue first when a policy record is still to be written), not the board's. The dispatcher sends the
+> entry's `focus_seq`, and treats both refusals as any refusal it passes over: `memory.passed` matches an entry by its
+> `since`, which a rewrite at a new `focus_seq` resets, so the entry written again is taken up on the next read. The
+> leads send the entry's `focus_seq` with the stall of a ready or pool task, none with a parked one's; a `Recovered`
+> is not checked against the policy.
 
 ---
 

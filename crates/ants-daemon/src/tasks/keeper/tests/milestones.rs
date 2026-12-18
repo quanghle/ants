@@ -31,7 +31,7 @@ pub(super) async fn two_boards(server: &NatsServer) -> jetstream::Context {
 }
 
 pub(super) async fn keeper(js: &jetstream::Context) -> Keeper {
-    Keeper::open(js, None).await.unwrap().with_activation()
+    Keeper::open(js, None).await.unwrap()
 }
 
 pub(super) fn ms(by: &Requester, op: MilestoneOp) -> TaskRequest {
@@ -115,7 +115,7 @@ async fn focus_of(stores: &Stores, on: &str) -> Option<MilestoneId> {
 
 /// The milestone record `request` decides on the log as it stands, what a keeper writes first, and the log's last
 /// sequence it was decided at.
-async fn first_write(js: &jetstream::Context, request: &TaskRequest) -> (Put, u64) {
+pub(super) async fn first_write(js: &jetstream::Context, request: &TaskRequest) -> (Put, u64) {
     let stores = Stores::open(js, None).await.unwrap();
     let mut view = View::default();
     view.catch_up(&stores.tasks).await.unwrap();
@@ -305,19 +305,10 @@ async fn whoever_acts_for_a_board_creates_invites_answers_and_leaves_for_it_alon
 }
 
 #[tokio::test]
-async fn activation_is_refused_until_dispatch_follows_milestones() {
+async fn a_board_policy_is_set_with_no_focus() {
     let Some(server) = NatsServer::start() else { return };
     let (_client, js) = bus_with_board(&server).await;
     let keeper = Keeper::open(&js, None).await.unwrap();
-    let (m, _) = milestone_applied(answer(&keeper, &ms(&human(), create_ms("Sign-up", "sq", None))).await);
-    let activate = ms(&human(), MilestoneOp::Activate { milestone: m.clone(), reason: None });
-    assert_eq!(
-        refused(answer(&keeper, &activate).await),
-        TaskRefusal::NotYetEnabled { what: "activating a milestone".to_owned() }
-    );
-    assert_eq!(milestone(keeper.stores(), &m).await.milestone.phase, MilestonePhase::Planning);
-
-    // A board's policy is set, though no focus holds work yet.
     let policy = FocusOp::SetPolicy { board: board("sq"), spillover: true, backlog: false };
     let TaskOutcome::FocusApplied { board: set, .. } =
         answer(&keeper, &TaskRequest::new(&human(), TaskOp::BoardFocus(policy))).await
@@ -684,7 +675,7 @@ async fn a_follow_up_the_log_refuses_is_recorded_skipped_and_answered_with_why()
     assert!(
         matches!(&settled.event.change, MilestoneChange::Settled { skipped, .. } if skipped == &skipped_follow_ups)
     );
-    let again = Keeper::open(&js, None).await.unwrap().with_activation();
+    let again = Keeper::open(&js, None).await.unwrap();
     let TaskOutcome::MilestoneApplied { skipped_follow_ups: repeated, .. } = answer(&again, &remove).await else {
         panic!()
     };

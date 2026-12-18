@@ -12,11 +12,12 @@
 //! ordinary one, the wake and the task's log saying why; an ant whose own harness is held, signed out, limited or
 //! failing, starts attempts when a fallback is up that takes them, one enforcing the trail gate any, one not only an
 //! attempt needing no trail, and none otherwise, the tasks needing a trail behind it passed over without using up the steps
-//! of a take-up.
+//! of a take-up; a start names the policy's sequence of its entry, and a stale entry of a task the board's focus holds
+//! is passed over, the keeper deleting it.
 
 use ants_proto::{
-    Assignee, AttemptTrails, DueReason, Envelope, Requester, Resolution, TaskChange, TaskId, TaskOp, TaskRequest,
-    TrailExemption, TrailRule, WaitKind, WaitOutcome, WaitSpec,
+    Assignee, AttemptTrails, DueReason, Envelope, MilestoneOp, Requester, Resolution, TaskChange, TaskDue, TaskId,
+    TaskOp, TaskOutcome, TaskRequest, TrailExemption, TrailRule, WaitKind, WaitOutcome, WaitSpec,
 };
 use ants_test_support::{NatsServer, user as p};
 
@@ -809,6 +810,67 @@ async fn a_paused_board_starts_nothing_until_resumed_with_its_entry_unchanged() 
         .await;
     assert_eq!(unchanged.iter().map(|d| (&d.task, d.reason)).collect::<Vec<_>>(), vec![(&mine, DueReason::Ready)]);
     assert_eq!(stores.task(&mine).await.unwrap().unwrap().task.attempts, 1);
+}
+
+#[tokio::test]
+async fn a_start_names_its_entry_s_focus_and_a_stale_entry_of_a_held_task_is_passed_over_and_deleted() {
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let keeper = Asker::local(client, &js, None).await.unwrap();
+    let stores = Stores::open(&js, None).await.unwrap();
+    let dev_b = Daemon::of(&server, "dev-b", &[]).await;
+    let scoped = make(&keeper, assigned_to("dev-b", "Scoped")).await;
+    let loose = make(&keeper, assigned_to("dev-b", "Loose")).await;
+    let before = stores.due(&p("dev-b")).await.unwrap().into_iter().find(|d| d.task == loose).unwrap();
+    let ms = |op| TaskRequest::new(&human(), TaskOp::Milestone(op));
+    let create = MilestoneOp::Create {
+        name: "Now".to_owned(),
+        board: "sq".parse().unwrap(),
+        release_version: None,
+        local_owner: None,
+    };
+    let Some(TaskOutcome::MilestoneApplied { milestone, .. }) = keeper.ask(&ms(create)).await.unwrap() else {
+        panic!()
+    };
+    let scope = MilestoneOp::ScopeAdd {
+        milestone: milestone.clone(),
+        tasks: vec![scoped.clone()],
+        blocker: false,
+        reason: None,
+    };
+    assert!(matches!(keeper.ask(&ms(scope)).await.unwrap(), Some(TaskOutcome::MilestoneApplied { .. })));
+    let activate = MilestoneOp::Activate { milestone, reason: None };
+    assert!(matches!(keeper.ask(&ms(activate)).await.unwrap(), Some(TaskOutcome::MilestoneApplied { .. })));
+    // Open dev-b's keeper now, so that its first repair of the queue comes before the stale entry is left.
+    let nothing = TaskRequest::new(
+        &Requester::Ant(p("dev-b")),
+        TaskOp::Change { task: "sq-zzz".parse().unwrap(), change: TaskChange::Noted { note: "-".to_owned() } },
+    );
+    dev_b.keeping.ask(&nothing).await.unwrap();
+    let due = stores.due(&p("dev-b")).await.unwrap();
+    assert_eq!(due.iter().map(|d| &d.task).collect::<Vec<_>>(), [&scoped], "the focus holds the loose task");
+    let entry = due[0].clone();
+    assert!(entry.focus_seq > 0);
+    // An entry of the loose task a missed write left from before the focus, ranked first.
+    let stale = TaskDue { dispatch_rank: 0, ..before };
+    stores.queue.put(stale.key(), serde_json::to_vec(&stale).unwrap()).await.unwrap();
+
+    dev_b
+        .running(&running(), async {
+            dev_b.until_sent(1).await;
+            quiet().await;
+        })
+        .await;
+    assert_eq!(dev_b.sent().len(), 1, "one wake: {:?}", dev_b.sent());
+    assert_eq!(stores.task(&loose).await.unwrap().unwrap().task.attempts, 0, "the held task is not started");
+    let history = stores.task(&scoped).await.unwrap().unwrap();
+    let focus_seq = history.events.iter().find_map(|(_, e)| match &e.change {
+        TaskChange::AttemptStarted { focus_seq, .. } => Some(*focus_seq),
+        _ => None,
+    });
+    assert_eq!(focus_seq, Some(Some(entry.focus_seq)), "the start names its entry's policy sequence");
+    let left: Vec<_> = stores.due(&p("dev-b")).await.unwrap().into_iter().map(|d| (d.task, d.reason)).collect();
+    assert_eq!(left, [(scoped, DueReason::Running)], "the refusal deleted the stale entry");
 }
 
 /// The trail rule of the attempt `daemon`'s dispatcher starts on a new task assigned to it, which is then closed done

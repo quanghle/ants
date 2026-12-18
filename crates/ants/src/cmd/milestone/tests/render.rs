@@ -75,7 +75,6 @@ fn refusals_and_denials_say_what_to_do_next() {
         {"refusal": "decision_required", "board": "ants", "milestone": "ms-k4p"},
         {"refusal": "board_not_ready", "board": "ants",
          "reasons": [{"code": "blocker_open", "count": 1}, {"code": "candidate_missing"}]},
-        {"refusal": "not_yet_enabled", "what": "milestones"},
         {"refusal": "not_allowed", "by": "mipha", "what": "freeze milestone ms-k4p"},
     ]))
     .unwrap();

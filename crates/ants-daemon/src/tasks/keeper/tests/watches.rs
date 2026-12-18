@@ -45,7 +45,7 @@ async fn colony(server: &NatsServer) -> (jetstream::Context, Keeper) {
 }
 
 async fn keeper(js: &jetstream::Context) -> Keeper {
-    Keeper::open(js, None).await.unwrap().with_activation()
+    Keeper::open(js, None).await.unwrap()
 }
 
 async fn put(js: &jetstream::Context, key: &str, value: &Value) {

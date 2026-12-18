@@ -318,7 +318,7 @@ impl Leads<'_> {
             let change = if stall.recover {
                 TaskChange::Recovered { reason: stall.reason }
             } else {
-                TaskChange::Stalled { reason: stall.reason, focus_seq: None }
+                TaskChange::Stalled { reason: stall.reason, focus_seq: stall.focus_seq }
             };
             let op = TaskOp::Change { task: stall.task.clone(), change };
             let request =

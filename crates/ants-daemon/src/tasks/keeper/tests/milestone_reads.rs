@@ -140,7 +140,7 @@ async fn an_apply_its_preview_no_longer_matches_is_refused_naming_what_moved() {
     assert!(!reasons.contains(&PreviewInvalidationReason::MilestoneChanged), "{reasons:?}");
 
     // A keeper that never answered the preview names the milestone changed.
-    let fresh = Keeper::open(&js, None).await.unwrap().with_activation();
+    let fresh = Keeper::open(&js, None).await.unwrap();
     let TaskRefusal::RemovalPreviewInvalidated { reasons, .. } = refused(answer(&fresh, &stale).await) else {
         panic!()
     };

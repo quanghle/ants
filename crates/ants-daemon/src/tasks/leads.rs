@@ -176,6 +176,9 @@ pub struct Stall {
     pub reason: String,
     /// Whether it goes back to the pool rather than stalling.
     pub recover: bool,
+    /// The policy's sequence of the entry the stall comes from, for a task with no live attempt, which the keeper
+    /// checks against the milestone policy as it stands ([`ants_proto::TaskDue::focus_seq`]); None for a parked one.
+    pub focus_seq: Option<u64>,
 }
 
 /// What a digest lists.
@@ -427,7 +430,8 @@ fn look_at(look: &Look<'_>, watched: &Watched, chain: &[UserId], mine: usize, pl
                 }
                 None => (format!("[ants] {why}"), false),
             };
-            plan.stalls.push(Stall { task: due.task.clone(), last: stored.last, reason, recover });
+            let focus_seq = (due.reason != DueReason::Parked).then_some(due.focus_seq);
+            plan.stalls.push(Stall { task: due.task.clone(), last: stored.last, reason, recover, focus_seq });
         }
     }
     for stored in watched.tasks.iter().filter(|s| s.task.state == TaskState::Stalled) {

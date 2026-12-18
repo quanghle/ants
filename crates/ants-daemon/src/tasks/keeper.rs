@@ -21,9 +21,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ants_proto::{
-    Assignee, Board, BoardPrefix, JsDomain, Link, Requester, Resolution, Rights, TASKADM_REPEAT, TASKADM_WAIT,
-    TEAM_DIRECTORY_KEY, Task, TaskChange, TaskDraft, TaskEvent, TaskId, TaskOp, TaskOutcome, TaskRecord, TaskRefusal,
-    TaskReply, TaskRequest, TaskSet, TeamDirectory, UserId, Uuid, override_reason, subject,
+    Assignee, Board, BoardPrefix, JsDomain, Link, Requester, Resolution, Rights, ScheduleDecision, TASKADM_REPEAT,
+    TASKADM_WAIT, TEAM_DIRECTORY_KEY, Task, TaskChange, TaskDraft, TaskEvent, TaskId, TaskOp, TaskOutcome, TaskRecord,
+    TaskRefusal, TaskReply, TaskRequest, TaskSet, TeamDirectory, UserId, Uuid, override_reason, subject,
 };
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream;
@@ -77,8 +77,6 @@ pub struct Keeper {
     forge_origin: std::sync::Mutex<Option<String>>,
     /// What admins' proofs are checked against; none takes no one for an admin.
     admins: Option<AdminVerifier>,
-    /// Whether milestones activate though [`milestones::ACTIVATION_ENABLED`] is off: a test's keeper.
-    activation: bool,
     /// Most writes one reconciliation of milestone changes makes ([`milestones::RECONCILE_WRITES`], or a test's).
     reconcile_writes: usize,
     /// The keys of the removals' notices this keeper knows are sent, so each pass looks up only the others.
@@ -135,7 +133,6 @@ impl Keeper {
             forge_judged: Notify::new(),
             forge_origin: std::sync::Mutex::default(),
             admins: None,
-            activation: false,
             reconcile_writes: milestones::RECONCILE_WRITES,
             removal_notices_sent: std::sync::Mutex::default(),
             previews: milestones::Previews::default(),
@@ -144,13 +141,6 @@ impl Keeper {
             #[cfg(test)]
             rival_settling: std::sync::Mutex::default(),
         }
-    }
-
-    /// The keeper, activating milestones before dispatch follows them: for tests of what activation leaves to do.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn with_activation(self) -> Self {
-        Self { activation: true, ..self }
     }
 
     /// The keeper, making at most `writes` writes per reconciliation: for tests of what the cap leaves pending.
@@ -442,7 +432,7 @@ impl Keeper {
         for _ in 0..TRIES {
             let write = match self.planned(view, &context, request, &admin, &mut duplicate).await? {
                 Ok(write) => write,
-                Err(outcome) => return Ok(outcome),
+                Err(outcome) => return Ok(self.resynced(view, outcome).await),
             };
             if matches!(write.record.event.change, TaskChange::WaitSet { .. })
                 && reviews::review_wait(&write.record.task).is_some()
@@ -680,6 +670,34 @@ impl Keeper {
         }
     }
 
+    /// `outcome`, once the queue entry of a task whose start or stall the milestone policy refused is written again.
+    async fn resynced(&self, view: &mut View, outcome: TaskOutcome) -> TaskOutcome {
+        if let TaskOutcome::Refused {
+            refusal: TaskRefusal::MilestoneHeld { task, .. } | TaskRefusal::QueueStale { task },
+        } = &outcome
+        {
+            self.resync(view, task).await;
+        }
+        outcome
+    }
+
+    /// Write again the queue entry of `task`, whose start or stall the milestone policy refused, as `view` holds the
+    /// log: the entry a missed write left stale is put at the policy's sequence, or deleted while the policy holds the
+    /// task, so the dispatcher and the leads stop acting on it. A whole write still owed goes first. Best effort, as
+    /// [`Keeper::write_queue`].
+    async fn resync(&self, view: &mut View, task: &TaskId) {
+        if view.policy_moved() {
+            self.write_queue(view, Vec::new()).await;
+            return;
+        }
+        let (policy, now) = (view.policy(), Utc::now());
+        let touched = BTreeSet::from([task.clone()]);
+        if let Err(e) = queue::sync(&self.stores, &view.set, &policy, &touched, now).await {
+            tracing::warn!(%task, error = format!("{e:#}"), "writing the queue entry of a task the policy refused");
+            view.rewrite_whole();
+        }
+    }
+
     /// Write the queue entries of the tasks `moved` touched, with those whose standing as a milestone's prerequisite
     /// moved, or the queue whole when a milestone or the focus moved, again while other changes are stored meanwhile,
     /// which their keepers write too: best effort, as [`Keeper::repair`] writes it whole again.
@@ -868,11 +886,7 @@ fn decide(
                 stored = event(id, change.clone());
                 changed = Task::apply(Some(task), &stored).map_err(refused)?;
             }
-            if matches!(change, TaskChange::AttemptStarted { .. }) {
-                check_unpaused(&context.board).map_err(refused)?;
-                check_channel(&context.board, task, &change).map_err(refused)?;
-                check_ready(&view.set, task, now).map_err(refused)?;
-            }
+            check_start(view, &context.board, task, &change, now).map_err(refused)?;
             if changed.deps != task.deps
                 || matches!(change, TaskChange::WaitSet { .. })
                 || changed.unlanded_result() != task.unlanded_result()
@@ -884,6 +898,27 @@ fn decide(
             Ok(Write { key: id.key(), key_last: last, record: TaskRecord { event: stored, task: changed } })
         }
         _ => unreachable!("ledger requests use the blocker ledger"),
+    }
+}
+
+/// Refuse an attempt `change` starts on `task` of `board` that may not start at `now`, or a stall of `task` with no
+/// live attempt that the milestone policy refuses.
+fn check_start(
+    view: &View,
+    board: &Board,
+    task: &Task,
+    change: &TaskChange,
+    now: DateTime<Utc>,
+) -> Result<(), TaskRefusal> {
+    match change {
+        TaskChange::AttemptStarted { focus_seq, .. } => {
+            check_unpaused(board)?;
+            check_channel(board, task, change)?;
+            check_ready(&view.set, task, now)?;
+            check_policy(view, task, *focus_seq)
+        }
+        TaskChange::Stalled { focus_seq, .. } if task.live_attempt().is_none() => check_policy(view, task, *focus_seq),
+        _ => Ok(()),
     }
 }
 
@@ -919,6 +954,23 @@ fn check_ready(set: &TaskSet, task: &Task, now: DateTime<Utc>) -> Result<(), Tas
         return Ok(());
     }
     Err(TaskRefusal::NotReady { task: task.id.clone(), reasons })
+}
+
+/// Refuse an attempt started on `task`, or a stall of it with no live attempt, while the milestone policy of `view`
+/// holds it, or when `focus_seq`, the policy's sequence of the queue entry it was taken from (None counting as 0), is
+/// not the task's now ([`ants_proto::MilestonePolicy::policy_seq`]): the entry predates a record that could have
+/// moved the task's rank or hold, so dispatch or the leads acted on an answer the policy no longer gives
+/// (`docs/design/milestones.md` §4.2, §4.4). The append expecting the whole log's last message fences the check: a
+/// record stored meanwhile fails the append, and the request is decided again on the log caught up.
+fn check_policy(view: &View, task: &Task, focus_seq: Option<u64>) -> Result<(), TaskRefusal> {
+    let policy = view.policy();
+    if let ScheduleDecision::Held(hold) = policy.evaluate(task) {
+        return Err(TaskRefusal::MilestoneHeld { task: task.id.clone(), board: task.id.board(), hold: Box::new(hold) });
+    }
+    if focus_seq.unwrap_or_default() != policy.policy_seq(task) {
+        return Err(TaskRefusal::QueueStale { task: task.id.clone() });
+    }
+    Ok(())
 }
 
 /// The id of a new top-level task of `board` created for request `request`: the request's random bits in base 36,
