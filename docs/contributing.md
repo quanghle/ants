@@ -32,11 +32,22 @@ A shard builds in a persistent workspace of its runner rather than in its fresh 
 job at a time with `flock`, moves it to the commit under test, and so recompiles only the crates that changed or
 depend on one that did. A checkout cannot share its build: tests compile their package directory into their binaries
 (`env!("CARGO_MANIFEST_DIR")`), and a checkout lives at a new path for each job. A `target` above 6 GiB
-(`ANTS_CI_TARGET_MAX_MB`) is removed first; the log reports its size before and after the shard and the disk left
-free. Three slots of 6 GiB fit the smallest runners, some of which keep under 5 GiB free: raise the bound only on a
-runner whose logs show the room for three larger slots. With no `flock`, no git or no free slot the shard builds in the checkout, as it does with
-`anthub ci run test` on a machine without `flock`. The log's `ci-workspace:` line names the host, the slot and the
-commit of its last run.
+(`ANTS_CI_TARGET_MAX_MB`) is removed first, and so is one built by another toolchain (a hash of `rustc -vV`, kept in
+`target/.ants-ci-rustc`): cargo would rebuild every crate beside the old artifacts, about 3.7 GB more, which the
+smallest runners have no room for. A change of `Cargo.lock` keeps the target: cargo rebuilds only the packages that
+changed and the crates depending on them, and the size bound covers their growth. The log reports its size before and after the shard and
+the disk left free. Three slots of 6 GiB fit the smallest runners, some of which keep under 5 GiB free: raise the bound
+only on a runner whose logs show the room for three larger slots. With no `flock`, no git or no free slot the shard
+builds in the checkout, as it does with `anthub ci run test` on a machine without `flock`. The log's `ci-workspace:`
+line names the host, the slot and the commit of its last run.
+The slots are not a trust boundary: pull request trials and merge queue runs take the same slots, and a job runs as the
+runner's user, whose home (`~/.cargo`, `~/.rustup`, the slots) every job on the runner can write. A pull request's
+`build.rs` or tests can change what a later run of the check builds against, so a pass of a merge queue run vouches
+for the code only as far as the pull requests run on the runner before it are trusted: those of the colony's members,
+reviewed before they merge. Releases do not build on these runners but on GitHub's.
+No compiler cache (sccache) is used: it would only spare rebuilding the packages from outside the workspace after a
+slot's target is removed, about 70 s on the one shard in eight that rebuilds from nothing, and it would add a second
+cache to the runners' disk.
 GitHub Actions still runs the macOS and Windows test checks, Linux release build and footprint check, weekly advisory
 scan, releases, and manual scaled stress tests.
 

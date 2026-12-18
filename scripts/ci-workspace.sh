@@ -8,9 +8,10 @@
 # workspace is a git clone under $ANTS_CI_CACHE (default ~/.cache/ants-ci), one of up to $ANTS_CI_SLOTS (default 3) slots
 # named NAME-1, NAME-2, …, the first one no other job holds: a job takes it with flock, moves it to the commit of the
 # checkout that runs it, which rewrites only the files that differ from the slot's last commit, and so rebuilds only the
-# crates that changed or depend on one that did, besides what the toolchain or Cargo.lock changed. Its target directory
-# above $ANTS_CI_TARGET_MAX_MB (default 6144) is removed first, bounding the disk a slot takes; the log reports its size
-# before and after the command, and the space left on the cache's file system.
+# crates that changed or depend on one that did. Its target directory is removed first when it is above
+# $ANTS_CI_TARGET_MAX_MB (default 6144), or when the toolchain (`rustc -vV`) changed since its last build, which would
+# rebuild everything beside the old artifacts: this bounds the disk a slot takes. The log reports its size before and
+# after the command, and the space left on the cache's file system.
 #
 # Where this cannot be done (no flock or git, an unwritable cache, no free slot) the command runs in the checkout as it
 # is, as it would without this script.
@@ -77,13 +78,27 @@ target_mb() {
 free_mb() {
     df -Pk "$cache" | awk 'NR == 2 { print int($4 / 1024) }'
 }
+# A new compiler makes every artifact stale: cargo rebuilds them all beside the old ones, which it keeps, doubling a
+# full target. A change of locked packages rebuilds only them and their dependents, which the size bound covers.
 rm -rf "$dir/target/tmp"
 used_mb=$(target_mb)
+# Where rustc cannot answer (rustup fetching the pinned toolchain), the target is neither removed nor stamped.
+compiler=$(cd "$dir" && rustc -vV 2>/dev/null) && compiler=$(printf '%s\n' "$compiler" | cksum | cut -d ' ' -f 1) ||
+    compiler=
+stamp=$dir/target/.ants-ci-rustc
+removed=
 if [ "$used_mb" -gt "$max_mb" ]; then
-    echo "ci-workspace: target is $used_mb MB, over $max_mb MB: removed" >&2
+    removed="target is $used_mb MB, over $max_mb MB"
+elif [ -n "$compiler" ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" != "$compiler" ]; then
+    removed="the toolchain changed since the last build"
+fi
+if [ -n "$removed" ]; then
+    echo "ci-workspace: $removed: removed the target ($used_mb MB)" >&2
     rm -rf "$dir/target"
+    used_mb=0
     prev=none
 fi
+[ -z "$compiler" ] || { mkdir -p "$dir/target" && echo "$compiler" >"$stamp"; }
 echo "ci-workspace: $(hostname) $name-$slot at $(git -C "$dir" rev-parse --short HEAD), last at $prev, ready in $(($(date +%s) - start)) s, target $used_mb MB of $max_mb MB, $(free_mb) MB free" >&2
 cd "$dir" || exit 1
 "$@" 9>&-
