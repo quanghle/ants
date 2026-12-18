@@ -65,6 +65,7 @@ footprint_unmeasurable() {
 run scripts/test-release-notes.sh
 run scripts/test-check-slot.sh
 run scripts/test-ci-workspace.sh
+run scripts/test-nats-server.sh
 run cargo fmt --all --check
 
 # The builds wait for one of the machine's check slots (scripts/check-slot.sh, ANTS_CHECK_SLOTS=0 to skip).

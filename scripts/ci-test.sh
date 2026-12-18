@@ -6,7 +6,9 @@ set -eu
 
 cd "$(dirname "$0")/.."
 date -u "+Linux test check ${ANTHUB_SHARD:-1/1} started at %Y-%m-%dT%H:%M:%SZ"
-scripts/nats-server.sh linux-amd64 "$PWD/target/ci-bin"
+# The pinned archive is kept beside the workspaces, so a shard downloads it only once per runner.
+NATS_SERVER_CACHE=${ANTS_CI_CACHE:-${HOME:-/nonexistent}/.cache/ants-ci}/nats-server \
+    scripts/nats-server.sh linux-amd64 "$PWD/target/ci-bin"
 export PATH="$PWD/target/ci-bin:$PATH"
 export ANTS_REQUIRE_TOOLS=1 CARGO_BUILD_JOBS=3 CARGO_BUILD_WARNINGS=deny
 export CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 RUST_TEST_THREADS=4
