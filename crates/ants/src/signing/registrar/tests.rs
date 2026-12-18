@@ -524,11 +524,12 @@ async fn a_page_registers_and_renews_its_device_with_the_requests_of_ants_client
         let key = KeyPair::new_user();
         let mut steps = register(&key, "https://GitHub.example/").await;
         let Some(Ok(Step::Signed { jwt, credentials })) = steps.pop() else { panic!("not signed: {steps:?}") };
+        // The request repeats every REPEAT until signed, and the signer answers each repeat with its answer so far:
+        // under load the sign-in outlasts a repeat, and the page sees the same Verify more than once.
         let page = "https://github.example/login/device".to_owned();
-        assert!(
-            matches!(&steps[..], [Ok(Step::Verify { page: shown, user_code, .. })] if *shown == page && user_code.starts_with("CODE-")),
-            "{steps:?}"
-        );
+        let Some(Ok(Step::Verify { page: shown, user_code, .. })) = steps.first() else { panic!("{steps:?}") };
+        assert!(*shown == page && user_code.starts_with("CODE-"), "{steps:?}");
+        assert!(steps.iter().all(|s| s == &steps[0]), "{steps:?}");
         assert_eq!((&credentials.human, credentials.public_key.as_str()), (&alice, key.public_key().as_str()));
         assert_eq!((credentials.account.as_str(), &credentials.domain), (bootstrap.account(), &None));
         let device = credentials.device;
