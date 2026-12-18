@@ -468,6 +468,45 @@ async fn a_review_closes_with_its_verdict_after_its_pull_request_landed() {
     assert_eq!((closed.state, closed.verdict), (TaskState::Done, Some(ReviewVerdict::Approve)));
 }
 
+/// An approval that lands an auto-merging pull request at once: the review closes with its verdict after the merge,
+/// and the wait on review it answers stays armed to fire with that verdict, not as one that can no longer fire.
+#[tokio::test]
+async fn an_approval_merging_its_pull_request_at_once_leaves_the_wait_on_review_its_verdict() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    let js = &colony.js;
+    announce(js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
+    let mut board = colony.stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
+    board.reviews =
+        vec![ReviewRule { aspect: "code".to_owned(), by: Assignee::Ant { ant: p("dev-a") }, alternate: None }];
+    colony.stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
+    let (task, fence) = colony.task("Port the tabs").await;
+    colony.link(&task, fence, &pull_url(7)).await;
+    put(js, "pull.quang.ants.7", &pull_value("s1", 7, "open", &[], json!([]))).await;
+    colony.park(&task, fence, WaitKind::Review, Some("abc1234ffff")).await;
+    let review = colony.stores.descendants(&task).await.unwrap()[0].id.clone();
+    let (_, review_fence) =
+        applied(Some(colony.keeper.answer(&change(&ant("dev-a"), &review, started("dev-a"))).await.unwrap()));
+
+    put(js, "pull.quang.ants.7", &pull_value("s1", 7, "landed", &[], json!([]))).await;
+    let close = TaskChange::closed(Resolution::Done, "approved at abc1234ffff", Some(ReviewVerdict::Approve));
+    let mut request = change(&ant("dev-a"), &review, close);
+    request.fence = Some(review_fence);
+    request.thread_id = Some(thread());
+    let mut run = change(&ant("dev-a"), &review, TaskChange::AttemptTrailRun { run: "run-7".parse().unwrap() });
+    (run.fence, run.thread_id) = (Some(review_fence), Some(thread()));
+    applied(Some(colony.keeper.answer(&run).await.unwrap()));
+    applied(Some(colony.keeper.answer(&request).await.unwrap()));
+    assert_eq!(colony.task_now(&review).await.verdict, Some(ReviewVerdict::Approve));
+    colony.judged().await;
+    let waiting = colony.task_now(&task).await;
+    let wait = waiting.wait.unwrap();
+    assert!(wait.is_armed(), "{:?}", wait.fired);
+    let children = colony.stores.descendants(&task).await.unwrap();
+    let output = crate::tasks::reviews::verdict(&task, &children, wait.set_at, &board.reviews).unwrap();
+    assert!(output.contains("approved: approved at abc1234ffff"), "{output}");
+}
+
 /// A probe pull request linked after the change's own and closed unlanded leaves the reviews on the open one: the wait
 /// on review is taken, its review names the open pull request and closes with its verdict.
 #[tokio::test]

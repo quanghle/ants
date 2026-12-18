@@ -440,13 +440,13 @@ impl Keeper {
                 && reviews::review_wait(&write.record.task).is_some()
             {
                 let pull = forge::review_target(&self.stores.tasks, &write.record.task).await?;
-                let task = &write.record.task;
-                let plan =
-                    match self.review_plan(view, &context.board, &context.directory, task, pull.as_deref()).await? {
-                        Ok(Some(plan)) => plan,
-                        Ok(None) => unreachable!("a review wait was just set"),
-                        Err(reason) => return refused(reason),
-                    };
+                let (task, (board, teams)) = (&write.record.task, (&context.board, &context.directory));
+                let read = forge::ReviewRead::Request;
+                let plan = match self.review_plan(view, board, teams, task, pull.as_deref(), read).await? {
+                    Ok(Some(plan)) => plan,
+                    Ok(None) => unreachable!("a review wait was just set"),
+                    Err(reason) => return refused(reason),
+                };
                 if let Err(reason) = reviews::check_round(&view.set, &context.board, task, &plan, pull.as_ref()) {
                     return refused(reason);
                 }
@@ -509,7 +509,7 @@ impl Keeper {
             (None, None) => None,
         };
         let forge = if let Some(url) = url {
-            match forge::review_head(&self.stores.tasks, &url, of.head.as_deref(), false).await? {
+            match forge::review_head(&self.stores.tasks, &url, of.head.as_deref(), forge::ReviewRead::Verdict).await? {
                 Ok(forge) => forge,
                 Err(why) => return Ok(Err(TaskRefusal::Invalid { why: why.to_owned() })),
             }
@@ -519,6 +519,8 @@ impl Keeper {
         Ok(reviews::check_result(&view.set, review, by, forge.as_ref()))
     }
 
+    /// The next round of reviews of `task` for its wait on review, reviewing pull request `url`, read for `read`: a
+    /// request as the wait is set needs the pull request open, a follow-up on a wait set before takes it landed too.
     async fn review_plan(
         &self,
         view: &View,
@@ -526,13 +528,14 @@ impl Keeper {
         directory: &TeamDirectory,
         task: &Task,
         url: Option<&str>,
+        read: forge::ReviewRead,
     ) -> Result<Result<Option<reviews::Round>, TaskRefusal>> {
         let Some(wait) = reviews::review_wait(task) else { return Ok(Ok(None)) };
         if let Err(reason) = reviews::check_wait(board, task) {
             return Ok(Err(reason));
         }
         let forge = if let Some(url) = url {
-            match forge::review_head(&self.stores.tasks, url, wait.on.as_deref(), true).await? {
+            match forge::review_head(&self.stores.tasks, url, wait.on.as_deref(), read).await? {
                 Ok(Some(pull)) => {
                     if reviews::head_moved(&view.set, task, wait.set_at, url, &pull.head) {
                         return Ok(Err(TaskRefusal::Invalid {
@@ -566,7 +569,10 @@ impl Keeper {
             for id in ids {
                 let (Some(task), Some(board)) = (view.set.get(id), boards.get(&id.board())) else { continue };
                 let pull = forge::review_target(&self.stores.tasks, task).await?;
-                match self.review_plan(view, board, directory, task, pull.as_deref()).await? {
+                match self
+                    .review_plan(view, board, directory, task, pull.as_deref(), forge::ReviewRead::FollowUp)
+                    .await?
+                {
                     Ok(plan) => {
                         next = reviews::follow_up(&view.set, board, task, view.last_child(id), plan.as_ref(), pull);
                     }

@@ -117,9 +117,10 @@ All state types implement `Serialize` and `Deserialize` with JSON wire-snapshot 
 | `pull.<account>.<repo>.<n>` | `ForgePull` | `source: String`, `at: DateTime<Utc>`, `base_url: String`, `repo: String` (`ACCOUNT/REPO`), `pull: u64`, `url: String`, `head: String`, `author_member: Option<ForgeMember>`, `last_pusher: Option<ForgeMember>`, `task: Option<TaskId>`, `thread: Option<ThreadId>`, `state: ForgePullState` (`open` \| `closed` \| `landed`), `merge_sha: Option<String>`, `blockers: Vec<ForgeBlocker>` (`{kind, act, text}`), `merge_readiness: Option<ForgeMergeReadiness>`, `reviews: Vec<ForgeReview>` (`{reviewer: ForgeMember, verdict: ForgeReviewVerdict, sha, at?, body?, truncated?}`) |
 | `run.<account>.<repo>.<run_id>` | `ForgeRun` | `source: String`, `at: DateTime<Utc>`, `base_url: String`, `repo: String` (`ACCOUNT/REPO`), `run_id: String`, `url: String`, `pull: Option<u64>`, `name: String`, `sha: String`, `state: ForgeRunState` (`queued` \| `running` \| `success` \| `failure` \| `cancelled` \| `skipped`), `runner: Option<String>`, `summary: Option<String>`, `log_tail: Option<String>` |
 
-The review keeper uses the qualified `author_member` and `last_pusher` on the current pull: a review wait needs it
-open, while a review closing with its verdict, by `task_done` or a review on the forge, reads them from it open, landed
-or closed, as a pull request often merges once approved. For the initial
+The review keeper uses the qualified `author_member` and `last_pusher` on the current pull: setting a review wait
+needs it open, the keeper's follow-ups on a wait already set take it open or landed, as a pull request often merges
+once approved, the wait then firing with the verdicts, and a review closing with its verdict, by `task_done` or a
+review on the forge, reads them from it open, landed or closed. For the initial
 head, publish the member who supplied that head as `last_pusher`. Publish both fields with the new head on each push.
 Resolve account aliases from the active source before comparing members. A known member of another account excludes
 no local user. If provenance for the colony forge is missing, the keeper refuses new review waits with a reason

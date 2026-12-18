@@ -12,11 +12,23 @@ use std::collections::BTreeMap;
 #[cfg(doc)]
 use ants_proto::FORGE_STATE_BUCKET;
 use ants_proto::UserId;
-use ants_proto::forge::{ForgeKey, ForgePull, ForgeRename, ForgeRun, ForgeValue};
+use ants_proto::forge::{ForgeKey, ForgePull, ForgePullState, ForgeRename, ForgeRun, ForgeValue};
 use anyhow::Result;
 use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::records::direct_kv::{DirectKv, Entry};
+
+/// What a read of the parties to a pull request's review is for, and so which states of the pull request serve it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tasks::keeper) enum ReviewRead {
+    /// Requesting reviews, as a wait on review is set: the pull request must be open.
+    Request,
+    /// The keeper following up a wait on review set before: the pull request open or landed, its reviews still
+    /// closing with their verdicts once an approval merged it; one closed unlanded can no longer fire the wait.
+    FollowUp,
+    /// A review closing with its verdict: the pull request open, landed or closed.
+    Verdict,
+}
 
 /// How old the announcement of the active source may be for a key missing from its state to mean the item is gone.
 pub(super) const FRESH: TimeDelta = TimeDelta::minutes(5);
@@ -180,19 +192,24 @@ impl State {
         (pull.source == source).then_some(pull)
     }
 
-    /// Missing provenance blocks review. A known foreign member excludes no local user. Only `requesting` reviews needs
-    /// the pull request open: a review of one landed or closed since still closes with its verdict.
+    /// Missing provenance blocks review. A known foreign member excludes no local user. What the read is `for_` decides
+    /// which states of the pull request serve ([`ReviewRead`]).
     pub(super) fn review_parties(
         &self,
         pull: &ForgePull,
         head: Option<&str>,
-        requesting: bool,
+        for_: ReviewRead,
     ) -> Result<(Option<UserId>, Option<UserId>), &'static str> {
         let (source, meta) = self.active().ok_or("restore the active forge announcement before requesting review")?;
         if pull.source != source || !pull.base_url.eq_ignore_ascii_case(&meta.base_url) {
             return Err("refresh the pull request from the active forge before requesting review");
         }
-        if requesting && pull.state != ants_proto::forge::ForgePullState::Open {
+        let serves = match for_ {
+            ReviewRead::Request => pull.state == ForgePullState::Open,
+            ReviewRead::FollowUp => pull.state != ForgePullState::Closed,
+            ReviewRead::Verdict => true,
+        };
+        if !serves {
             return Err("link an open pull request before requesting review");
         }
         if !ants_proto::is_commit_sha(&pull.head) || head.is_some_and(|h| !pull.head.eq_ignore_ascii_case(h)) {
@@ -273,19 +290,19 @@ mod tests {
             value["last_pusher"] = pusher.into();
             state.take("pull.quang.ants.7", Some(&serde_json::to_vec(&value).unwrap()), Utc::now());
             let snapshot = state.pull("quang", "ants", 7).unwrap();
-            let (author, last) = state.review_parties(snapshot, Some(head), true).unwrap();
+            let (author, last) = state.review_parties(snapshot, Some(head), ReviewRead::Request).unwrap();
             assert_eq!(author.unwrap().as_str(), "dev-b");
             assert_eq!(last.as_ref().map(UserId::as_str), expected);
-            assert!(state.review_parties(snapshot, Some(&head[..6]), true).is_err());
+            assert!(state.review_parties(snapshot, Some(&head[..6]), ReviewRead::Request).is_err());
             if head != "abc1234" {
-                assert!(state.review_parties(snapshot, Some("abc1234"), true).is_err());
+                assert!(state.review_parties(snapshot, Some("abc1234"), ReviewRead::Request).is_err());
             }
         }
         for field in ["author_member", "last_pusher"] {
             let mut unknown = value.clone();
             unknown.as_object_mut().unwrap().remove(field);
             state.take("pull.quang.ants.7", Some(&serde_json::to_vec(&unknown).unwrap()), Utc::now());
-            assert!(state.review_parties(state.pull("quang", "ants", 7).unwrap(), None, true).is_err());
+            assert!(state.review_parties(state.pull("quang", "ants", 7).unwrap(), None, ReviewRead::Request).is_err());
         }
     }
 
