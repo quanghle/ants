@@ -1286,6 +1286,8 @@ struct LocalKeeping {
     js: jetstream::Context,
     js_domain: Option<JsDomain>,
     asker: tokio::sync::OnceCell<Asker>,
+    #[cfg(test)]
+    faults: std::sync::Mutex<std::collections::VecDeque<tests::Fault>>,
 }
 
 impl Keeping {
@@ -1297,19 +1299,40 @@ impl Keeping {
     /// Keeping the log of `js` itself, as a daemon without credentials does, from the first change asked.
     pub fn local(client: async_nats::Client, js: jetstream::Context, js_domain: Option<JsDomain>) -> Self {
         let asker = tokio::sync::OnceCell::new();
-        Self(Way::Local(Arc::new(LocalKeeping { client, js, js_domain, asker })))
+        Self(Way::Local(Arc::new(LocalKeeping {
+            client,
+            js,
+            js_domain,
+            asker,
+            #[cfg(test)]
+            faults: std::sync::Mutex::default(),
+        })))
     }
 
     /// The keeper's answer to `request`, None when none answered within [`TASKADM_WAIT`].
     pub async fn ask(&self, request: &TaskRequest) -> Result<Option<TaskOutcome>> {
+        #[cfg(test)]
+        if let Way::Local(local) = &self.0 {
+            let fault = local.faults.lock().unwrap().pop_front();
+            if let Some(fault) = fault {
+                return fault.ask(self.asker().await?, request).await;
+            }
+        }
         self.asker().await?.ask(request).await
+    }
+
+    /// Make the next asks of a local keeping go as `faults` say, one each, in order.
+    #[cfg(test)]
+    pub(crate) fn fail_next(&self, faults: impl IntoIterator<Item = tests::Fault>) {
+        let Way::Local(local) = &self.0 else { panic!("faults are for a local keeping") };
+        local.faults.lock().unwrap().extend(faults);
     }
 
     async fn asker(&self) -> Result<&Asker> {
         Ok(match &self.0 {
             Way::Signer(asker) => asker,
             Way::Local(local) => {
-                let LocalKeeping { client, js, js_domain, asker } = &**local;
+                let LocalKeeping { client, js, js_domain, asker, .. } = &**local;
                 asker.get_or_try_init(|| Asker::local(client.clone(), js, js_domain.as_ref())).await?
             }
         })

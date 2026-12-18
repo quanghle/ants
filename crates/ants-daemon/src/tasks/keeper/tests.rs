@@ -125,6 +125,31 @@ pub(crate) fn applied(outcome: Option<TaskOutcome>) -> (TaskId, u64) {
     }
 }
 
+/// How a local keeping's ask goes wrong, as a keeper whose reply is late or lost makes it go
+/// ([`Keeping::fail_next`]).
+#[derive(Clone)]
+pub(crate) enum Fault {
+    /// The keeper stores the change, but its answer never arrives.
+    Lost,
+    /// No keeper answers yet: the request is kept here, for the test to have it answered later, a late answer.
+    Unanswered(Arc<std::sync::Mutex<Vec<TaskRequest>>>),
+    /// The keeper answers that the request expired, storing nothing.
+    Expired,
+}
+
+impl Fault {
+    pub(super) async fn ask(self, asker: &Asker, request: &TaskRequest) -> Result<Option<TaskOutcome>> {
+        match self {
+            Self::Lost => asker.ask(request).await.map(|_| None),
+            Self::Unanswered(held) => {
+                held.lock().unwrap().push(request.clone());
+                Ok(None)
+            }
+            Self::Expired => Ok(Some(TaskOutcome::Refused { refusal: TaskRefusal::Expired })),
+        }
+    }
+}
+
 fn refusal(outcome: Option<TaskOutcome>) -> TaskRefusal {
     match outcome {
         Some(TaskOutcome::Refused { refusal }) => refusal,

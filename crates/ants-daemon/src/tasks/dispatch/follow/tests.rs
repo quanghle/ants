@@ -13,7 +13,8 @@
 //! failing, starts attempts when a fallback is up that takes them, one enforcing the trail gate any, one not only an
 //! attempt needing no trail, and none otherwise, the tasks needing a trail behind it passed over without using up the steps
 //! of a take-up; a start names the policy's sequence of its entry, and a stale entry of a task the board's focus holds
-//! is passed over, the keeper deleting it.
+//! is passed over, the keeper deleting it; a start whose answer is lost or late, or never comes until the request
+//! expired unstored, starts one attempt and wakes the ant once.
 
 use ants_proto::{
     Assignee, AttemptTrails, DueReason, Envelope, MilestoneOp, Requester, Resolution, TaskChange, TaskDue, TaskId,
@@ -27,7 +28,8 @@ use crate::bus;
 use crate::pool::SessionStore;
 use crate::tasks::attempts::tests::{Sent, quiet};
 use crate::tasks::keeper::Asker;
-use crate::tasks::keeper::tests::{add_board, applied, bus_with_board, create, create_on, human};
+use crate::tasks::keeper::tests::{Fault, add_board, applied, bus_with_board, create, create_on, human};
+use ants_client::tasks::TaskHistory;
 
 /// How often the dispatchers of the tests read the queue again at least: short, so that what they do on a retry, and
 /// what they leave undone within a [`quiet`] moment, takes many of them.
@@ -199,6 +201,88 @@ async fn an_assignment_to_an_idle_ant_starts_its_attempt_and_wakes_it() {
     assert_eq!(history.task.attempts, 1);
     let held: Vec<_> = stores.due(&p("dev-b")).await.unwrap().into_iter().map(|d| d.reason).collect();
     assert_eq!(held, vec![DueReason::Running]);
+}
+
+/// Assign a task to dev-b, whose first asks of its keeper go as `faults` say, `meanwhile` running beside its
+/// dispatcher with the requests no keeper answered: once dev-b was woken once and a quiet moment passed, the task's
+/// history and the requests of its `attempt_started` records.
+async fn started_through(
+    server: &NatsServer,
+    faults: impl FnOnce(&Arc<std::sync::Mutex<Vec<TaskRequest>>>) -> Vec<Fault>,
+    meanwhile: impl AsyncFnOnce(&Asker, &Arc<std::sync::Mutex<Vec<TaskRequest>>>),
+) -> (TaskHistory, Vec<uuid::Uuid>) {
+    let (client, js) = bus_with_board(server).await;
+    let keeper = Asker::local(client, &js, None).await.unwrap();
+    let stores = Stores::open(&js, None).await.unwrap();
+    let dev_b = Daemon::of(server, "dev-b", &[]).await;
+    let unanswered = Arc::default();
+    dev_b.keeping.fail_next(faults(&unanswered));
+
+    let task = dev_b
+        .running(&running(), async {
+            let task = make(&keeper, assigned_to("dev-b", "Port the slider")).await;
+            meanwhile(&keeper, &unanswered).await;
+            dev_b.until_sent(1).await;
+            quiet().await;
+            task
+        })
+        .await;
+
+    let history = stores.task(&task).await.unwrap().unwrap();
+    let starts = history
+        .events
+        .iter()
+        .filter(|(_, e)| matches!(e.change, TaskChange::AttemptStarted { .. }))
+        .map(|(_, e)| e.request.unwrap())
+        .collect();
+    let sent = dev_b.sent();
+    assert_eq!(sent.len(), 1, "one wake: {sent:?}");
+    let attempt = history.task.live_attempt().expect("a live attempt");
+    assert_eq!(attempt.thread, sent[0].thread_id, "the wake is on the attempt's thread");
+    assert_eq!(history.task.attempts, 1, "one attempt");
+    (history, starts)
+}
+
+#[tokio::test]
+async fn a_start_stored_with_its_answer_lost_wakes_the_ant_once() {
+    let Some(server) = NatsServer::start() else { return };
+    let (_, starts) = Box::pin(started_through(&server, |_| vec![Fault::Lost], async |_, _| {})).await;
+    assert_eq!(starts.len(), 1, "stored once");
+}
+
+#[tokio::test]
+async fn a_start_answered_late_is_stored_once_and_wakes_the_ant_once() {
+    let Some(server) = NatsServer::start() else { return };
+    let late = async |keeper: &Asker, unanswered: &Arc<std::sync::Mutex<Vec<TaskRequest>>>| {
+        let request = loop {
+            if let Some(request) = unanswered.lock().unwrap().first().cloned() {
+                break request;
+            }
+            tokio::time::sleep(RETRY).await;
+        };
+        // The keeper stores the start after dev-b stopped waiting for its answer, or has it again from dev-b first.
+        applied(keeper.ask(&request).await.unwrap());
+    };
+    let faults = |held: &Arc<_>| vec![Fault::Unanswered(Arc::clone(held))];
+    let (history, starts) = Box::pin(started_through(&server, faults, late)).await;
+    assert_eq!(starts.len(), 1, "stored once");
+    let (fence, event) = history.events.iter().find(|(_, e)| e.request == Some(starts[0])).unwrap();
+    assert_eq!(history.task.live_attempt().unwrap().fence, *fence, "{event:?}");
+}
+
+#[tokio::test]
+async fn a_start_unanswered_until_it_expired_unstored_starts_afresh_once() {
+    let Some(server) = NatsServer::start() else { return };
+    let held = std::cell::RefCell::new(None);
+    let faults = |unanswered: &Arc<_>| {
+        *held.borrow_mut() = Some(Arc::clone(unanswered));
+        vec![Fault::Unanswered(Arc::clone(unanswered)), Fault::Expired]
+    };
+    let (_, starts) = Box::pin(started_through(&server, faults, async |_, _| {})).await;
+    let asked = held.into_inner().unwrap().lock().unwrap().clone();
+    assert_eq!(asked.len(), 1, "the first start went unanswered");
+    assert_eq!(starts.len(), 1, "one start stored");
+    assert_ne!(starts[0], asked[0].id, "a fresh request, the expired one never stored");
 }
 
 #[tokio::test]

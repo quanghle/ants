@@ -205,7 +205,10 @@ change reads them again. It starts an attempt when a slot is free and something 
    included, until it merges), but reviews; the pool tasks stay to the other ants at the cap.
 
 A parked task frees its slot of `max_building`, not its place under `max_held`. Of two daemons pulling one pool task, the keeper takes the first `attempt_started` and
-refuses the other, whose daemon takes its next entry. Under a board's focus ([milestones](design/milestones.md)) the
+refuses the other, whose daemon takes its next entry. A start no keeper answered in time may still have been stored:
+the daemon starts nothing more of that task until the task's log shows the `attempt_started` its request stored, when
+it wakes the ant once on that attempt's thread, or until the keeper, asked the same request again, stores or answers
+it once, or answers it expired with no record of it, when the task starts afresh. Under a board's focus ([milestones](design/milestones.md)) the
 queue holds only what the focus lets start, ranked as it ranks it; each start names the policy's sequence of the entry
 it was taken from (`focus_seq`), and the keeper checks it against the log as it stands: a task the focus holds is
 refused (`milestone_held`), an entry read before a change that could move the task's rank or hold is refused

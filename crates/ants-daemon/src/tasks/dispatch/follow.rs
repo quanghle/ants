@@ -6,6 +6,9 @@
 //! here locally of who starts a task: every start is the keeper's `attempt_started`, the first of two daemons winning.
 //! A start the keeper refuses because the task's board is paused leaves that board's tasks unstarted, its live attempts
 //! going on, until the board reads unpaused, read again every [`RETRY`] and at each change of the queue.
+//! A start no answer came to may have been stored, its answer late or lost: the task starts nothing more until the
+//! task's log shows the attempt that request started, whose ant is then woken once, or the keeper, asked the same
+//! request again, answers it, stored once, or answers it expired with no record of it, when the task starts afresh.
 //! A task's new thread starts in the channel its board names, the ant added to it by the channel manager when not a
 //! member, by the ant's top-level post there before the wake; when it cannot, the thread is an ordinary one and the
 //! wake and a note on the task say why.
@@ -14,9 +17,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ants_proto::{
-    Assignee, BoardPrefix, CHANNELS_BUCKET, ChannelAdminOutcome, ChannelAdminRequest, ChannelId, ChannelPost,
-    DueReason, MAX_TASK_REASON, Machine, Requester, TASK_QUEUE_BUCKET, Task, TaskChange, TaskDue, TaskId, TaskOp,
-    TaskOutcome, TaskRefusal, TaskRequest, ThreadId, UserId,
+    Assignee, AttemptTrails, BoardPrefix, CHANNELS_BUCKET, ChannelAdminOutcome, ChannelAdminRequest, ChannelId,
+    ChannelPost, DueReason, MAX_TASK_REASON, Machine, Requester, TASK_QUEUE_BUCKET, Task, TaskChange, TaskDue, TaskId,
+    TaskOp, TaskOutcome, TaskRefusal, TaskRequest, ThreadId, UserId,
 };
 use anyhow::{Context as _, Result};
 use async_nats::jetstream::{self, kv};
@@ -24,7 +27,7 @@ use futures::{FutureExt as _, StreamExt as _};
 
 mod wake_recovery;
 
-use super::{Held, Hold, Idle, Next, Settings, next, same, start_wake_id, wake_text};
+use super::{AttemptWake, Held, Hold, Idle, Next, Settings, next, same, start_wake_id, wake_is_current_at, wake_text};
 use crate::provider::wake::OwnWakes;
 use crate::tasks::Stores;
 use crate::tasks::keeper::Keeping;
@@ -75,6 +78,8 @@ struct Memory {
     passed: Vec<TaskDue>,
     /// The wakes of attempts the keeper started that are not sent yet.
     unsent: Vec<Unsent>,
+    /// The starts asked of the keeper that no answer settled yet, whose task starts nothing more until they are.
+    pending: Vec<PendingStart>,
     /// The boards the keeper refused an attempt on as paused, whose tasks start nothing until read unpaused.
     paused: Vec<BoardPrefix>,
     /// The entries the fallbacks up cannot take, none enforcing the trail gate their attempt needs while the ant's own
@@ -97,6 +102,29 @@ struct Opening {
     root: Option<ChannelPost>,
     /// Why a new thread is an ordinary one though its board names a channel.
     outside: Option<String>,
+}
+
+/// A start asked of the keeper whose answer did not come: the keeper may have stored it, its answer late or lost. It is
+/// settled by the task's log, which names the request of its `attempt_started` record, or by asking the same request
+/// again, which the keeper answers with that record or decides once: only its expiry with no record of it in the log
+/// lets the task start afresh.
+struct PendingStart {
+    due: TaskDue,
+    request: TaskRequest,
+    opening: Opening,
+    trails: AttemptTrails,
+    /// The task as read before the start, whose wake tells of it.
+    task: Task,
+}
+
+/// How a start asked of the keeper stands.
+enum Started {
+    /// The keeper stored it, the attempt of this fence.
+    At(u64),
+    /// It did not start, or not on this thread any more: the step to take.
+    Not(Step),
+    /// No answer yet.
+    Unknown,
 }
 
 /// How one step of the dispatcher went.
@@ -200,7 +228,8 @@ impl Dispatcher<'_> {
     async fn take_up(&self, teams: &[UserId], held: &impl Fn() -> Hold, memory: &mut Memory) -> Result<bool> {
         let stores = &self.stores;
         memory.ungated.clear();
-        let later = !self.send_unsent(memory).await;
+        let settled = crate::sync::boxed(|| self.settle_pending(memory)).await;
+        let later = !self.send_unsent(memory).await || !settled;
         self.forget_resumed(memory).await;
         let mut steps = 0;
         while steps < STEPS {
@@ -224,7 +253,10 @@ impl Dispatcher<'_> {
             let held = hold.any();
             // A fired wait on background commands is the ant's prompt already, or woken by the attempts' events.
             let woken = |d: &TaskDue| memory.woken.iter().any(|w| same(w, d)) || waits::is_watched_here(d);
-            let passed = |d: &TaskDue| memory.passed.iter().chain(&memory.ungated).any(|p| same(p, d));
+            let passed = |d: &TaskDue| {
+                memory.passed.iter().chain(&memory.ungated).any(|p| same(p, d))
+                    || memory.pending.iter().any(|p| p.due.task == d.task)
+            };
             let step = match next(&self.settings, held, &own, &pool, woken, passed) {
                 Next::Nothing(Idle::Held(why)) => {
                     let due = own.iter().chain(&pool).any(TaskDue::is_due);
@@ -236,7 +268,7 @@ impl Dispatcher<'_> {
                     Step::Done
                 }
                 Next::Resume(due) => self.resume(due, hold, memory).await?,
-                Next::Start(due) => self.start(due, hold, memory).await?,
+                Next::Start(due) => crate::sync::boxed(|| self.start(due, hold, memory)).await?,
             };
             match step {
                 Step::Again => {}
@@ -306,7 +338,7 @@ impl Dispatcher<'_> {
     }
 
     /// Ask the keeper to start an attempt on `due` as the ant, on the task's thread for it or a new one, then wake
-    /// the ant there: a refusal passes it over for the next, no answer tries again later.
+    /// the ant there: a refusal passes it over for the next, no answer leaves it pending ([`PendingStart`]).
     async fn start(&self, due: &TaskDue, hold: Hold, memory: &mut Memory) -> Result<Step> {
         if !self.wakes.has_room() {
             tracing::info!(task = %due.task, "the ant was woken as often as an hour allows; starting the task later");
@@ -323,60 +355,133 @@ impl Dispatcher<'_> {
             memory.ungated.push(due.clone());
             return Ok(Step::Skipped);
         }
-        let Opening { thread, root, outside } = match self.thread_of(&history.task) {
+        let opening = match self.thread_of(&history.task) {
             Some(thread) => Opening { thread, root: None, outside: None },
             None => self.open(&due.task, &history.task).await?,
         };
         let change = TaskChange::AttemptStarted {
             ant: self.ant.clone(),
-            thread: thread.clone(),
+            thread: opening.thread.clone(),
             machine: self.machine.clone(),
             trails,
-            channel: root.as_ref().map(|root| root.channel.clone()),
+            channel: opening.root.as_ref().map(|root| root.channel.clone()),
             focus_seq: Some(due.focus_seq),
         };
         let request =
             TaskRequest::new(&Requester::Ant(self.ant.clone()), TaskOp::Change { task: due.task.clone(), change });
-        let fence = match self.keeping.ask(&request).await {
-            Ok(Some(TaskOutcome::Applied { last, .. })) => last,
+        let outcome = self.keeping.ask(&request).await;
+        let pending = PendingStart { due: due.clone(), request, opening, trails, task: history.task };
+        match self.decide(&pending.due, outcome, memory) {
+            Started::At(fence) => {
+                self.queue_wake(pending, fence, memory).await;
+                Ok(if self.send_unsent(memory).await { Step::Again } else { Step::Later })
+            }
+            Started::Not(step) => Ok(step),
+            Started::Unknown => {
+                tracing::warn!(task = %due.task, "no keeper answered starting an attempt; settling it by the task's log");
+                memory.pending.push(pending);
+                Ok(Step::Later)
+            }
+        }
+    }
+
+    /// How the keeper's answer to a start of `due` leaves it: a refusal passes it over for the next, or tries again
+    /// later.
+    fn decide(&self, due: &TaskDue, outcome: Result<Option<TaskOutcome>>, memory: &mut Memory) -> Started {
+        match outcome {
+            Ok(Some(TaskOutcome::Applied { last, .. })) => Started::At(last),
             Ok(Some(TaskOutcome::Refused { refusal: TaskRefusal::BoardPaused { board, .. } })) => {
                 tracing::info!(%board, task = %due.task, "the board is paused; starting none of its tasks until resumed");
                 memory.paused.push(board);
-                return Ok(Step::Again);
+                Started::Not(Step::Again)
             }
             Ok(Some(TaskOutcome::Refused { refusal })) if passes(&refusal) => {
                 tracing::debug!(task = %due.task, %refusal, "the keeper refused the attempt; taking the next task");
                 memory.passed.push(due.clone());
-                return Ok(Step::Again);
+                Started::Not(Step::Again)
             }
             Ok(Some(TaskOutcome::Refused { refusal })) => {
                 tracing::warn!(task = %due.task, %refusal, "starting an attempt; trying again later");
-                return Ok(Step::Later);
+                Started::Not(Step::Later)
             }
-            Ok(Some(TaskOutcome::Changed { .. })) => return Ok(Step::Again),
+            Ok(Some(TaskOutcome::Changed { .. })) => Started::Not(Step::Again),
             Ok(Some(_)) => {
                 tracing::warn!(task = %due.task, "unexpected blocker ledger answer to an attempt start");
-                return Ok(Step::Later);
+                Started::Not(Step::Later)
             }
-            Ok(None) => {
-                tracing::warn!(task = %due.task, "no keeper answered starting an attempt; trying again later");
-                return Ok(Step::Later);
-            }
+            Ok(None) => Started::Unknown,
             Err(e) => {
-                tracing::warn!(task = %due.task, error = format!("{e:#}"), "starting an attempt; trying again later");
-                return Ok(Step::Later);
+                tracing::warn!(task = %due.task, error = format!("{e:#}"), "starting an attempt");
+                Started::Unknown
             }
-        };
+        }
+    }
+
+    /// Settle the starts no answer settled yet, queueing the wakes of those that started: whether none is left.
+    async fn settle_pending(&self, memory: &mut Memory) -> bool {
+        for pending in std::mem::take(&mut memory.pending) {
+            match self.settle(&pending, memory).await {
+                Ok(Started::At(fence)) => self.queue_wake(pending, fence, memory).await,
+                Ok(Started::Not(_)) => {}
+                Ok(Started::Unknown) => memory.pending.push(pending),
+                Err(e) => {
+                    tracing::warn!(task = %pending.due.task, error = format!("{e:#}"), "settling an attempt's start");
+                    memory.pending.push(pending);
+                }
+            }
+        }
+        memory.pending.is_empty()
+    }
+
+    /// How the start `pending` stands: as the task's log holds it, else as the keeper answers the same request again.
+    async fn settle(&self, pending: &PendingStart, memory: &mut Memory) -> Result<Started> {
+        if let Some(started) = self.logged(pending).await? {
+            return Ok(started);
+        }
+        let outcome = self.keeping.ask(&pending.request).await;
+        if matches!(outcome, Ok(Some(TaskOutcome::Refused { refusal: TaskRefusal::Expired }))) {
+            // Expired by the keeper's clock and not stored: unless the log holds it by now, the task may start afresh.
+            let started = self.logged(pending).await?;
+            if started.is_none() {
+                tracing::info!(task = %pending.due.task, "an attempt's start asked with no answer never started");
+            }
+            return Ok(started.unwrap_or(Started::Not(Step::Again)));
+        }
+        Ok(match self.decide(&pending.due, outcome, memory) {
+            Started::Not(Step::Later) => Started::Unknown,
+            started => started,
+        })
+    }
+
+    /// The attempt the log holds `pending` started, if it does, with no wake when it moved on since.
+    async fn logged(&self, pending: &PendingStart) -> Result<Option<Started>> {
+        let Some(history) = self.stores.task(&pending.due.task).await? else { return Ok(None) };
+        let fence = history.events.iter().find_map(|(seq, event)| {
+            let start = matches!(event.change, TaskChange::AttemptStarted { .. });
+            (start && event.request == Some(pending.request.id)).then_some(*seq)
+        });
+        Ok(fence.map(|fence| {
+            if wake_is_current_at(&history.task, fence, AttemptWake::Start, None) {
+                Started::At(fence)
+            } else {
+                tracing::info!(task = %pending.due.task, fence, "an attempt started with no answer moved on; not waking it");
+                Started::Not(Step::Again)
+            }
+        }))
+    }
+
+    /// Queue the wake of the attempt `pending` started, at `fence`.
+    async fn queue_wake(&self, pending: PendingStart, fence: u64, memory: &mut Memory) {
+        let PendingStart { due, opening: Opening { thread, root, outside }, trails, task, .. } = pending;
         let channel = root.as_ref().map(|root| root.channel.as_str());
         tracing::info!(task = %due.task, %thread, fence, channel, "started an attempt");
-        let mut text = wake_text(due, &history.task, trails);
+        let mut text = wake_text(&due, &task, trails);
         if let Some(outside) = outside {
             text.push_str("\n\n[ants] ");
             text.push_str(&outside);
             self.note(&due.task, outside).await;
         }
         memory.unsent.push(Unsent { id: start_wake_id(&due.task, fence), thread, text, root });
-        Ok(if self.send_unsent(memory).await { Step::Again } else { Step::Later })
     }
 
     /// Send the wakes of the attempts started not sent yet: whether all went. They are kept in memory only: an attempt
