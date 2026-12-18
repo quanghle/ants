@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use ants_proto::TASK_QUEUE_BUCKET;
 use ants_proto::{
     Assignee, BoardPrefix, DueReason, MilestonePolicy, ScheduleDecision, Task, TaskDue, TaskId, TaskSet, UserId,
-    WaitSpec,
+    WaitSpec, due_order,
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -119,7 +119,8 @@ impl Boards {
 }
 
 /// Put and delete the entries of the queue of the tasks `touched` so that each has the one it should have at `now`:
-/// how many entries were put or deleted.
+/// how many entries were put or deleted. Every entry is read and decided before the first is written, so the change's
+/// entries are written together, in the order [`write()`] puts them.
 pub(super) async fn sync(
     stores: &Stores,
     set: &TaskSet,
@@ -128,22 +129,20 @@ pub(super) async fn sync(
     now: DateTime<Utc>,
 ) -> Result<usize> {
     let mut boards = Boards::default();
-    let mut written = 0;
+    let mut have = BTreeMap::new();
+    let mut should = Vec::new();
     for id in touched {
-        let mut have = BTreeMap::new();
         stores
             .queue
             .scan(&format!("*.{}", id.key()), |key, value| {
                 have.insert(key.to_owned(), serde_json::from_slice::<TaskDue>(value).ok());
             })
             .await?;
-        let should = match set.get(id) {
-            Some(task) => due(set, policy, task, &boards.of(stores, id.board()).await?, now),
-            None => None,
-        };
-        written += write(stores, have, should.into_iter().collect()).await?;
+        if let Some(task) = set.get(id) {
+            should.extend(due(set, policy, task, &boards.of(stores, id.board()).await?, now));
+        }
     }
-    Ok(written)
+    write(stores, have, should).await
 }
 
 /// Put and delete the entries of the whole queue so that every task of `set` has the one it should have at `now`, and
@@ -171,10 +170,18 @@ pub(super) async fn rebuild(
 
 /// Make the queue hold `should` where it holds `have`, each entry by its key: an entry left as it is when it holds the
 /// same but for `since`, which an entry due for the same reason, projected at the same policy sequence, keeps; every
-/// other entry of `have` deleted.
-async fn write(stores: &Stores, mut have: BTreeMap<String, Option<TaskDue>>, should: Vec<TaskDue>) -> Result<usize> {
-    let mut written = 0;
-    for mut entry in should {
+/// other entry of `have` deleted. Each write signals the dispatchers following its holder, so the writes go in an order
+/// where one reading the queue between two of them starts none ranked below one not written yet (`docs/spec/tasks.md`,
+/// Starting work with a focus): first the deletes of entries waiting to start (ready or pool), which free no slot, then
+/// the puts in the order a dispatcher takes entries up ([`plan_order`]), and last the deletes of the other entries,
+/// which may free a slot.
+async fn write(
+    stores: &Stores,
+    mut have: BTreeMap<String, Option<TaskDue>>,
+    mut should: Vec<TaskDue>,
+) -> Result<usize> {
+    let mut puts = Vec::new();
+    for entry in &mut should {
         let key = entry.key();
         if let Some(Some(old)) = have.remove(&key)
             && old.check_key(&key).is_ok()
@@ -182,16 +189,36 @@ async fn write(stores: &Stores, mut have: BTreeMap<String, Option<TaskDue>>, sho
             && old.focus_seq == entry.focus_seq
         {
             entry.since = old.since;
-            if old == entry {
+            if old == *entry {
                 continue;
             }
         }
-        stores.queue.put(&key, serde_json::to_vec(&entry)?).await?;
+        puts.push(&*entry);
+    }
+    puts.sort_by(|a, b| plan_order(a, b));
+    let (waiting, holding): (Vec<_>, Vec<_>) = have
+        .into_iter()
+        .partition(|(_, old)| old.as_ref().is_some_and(|d| matches!(d.reason, DueReason::Ready | DueReason::Pool)));
+    let mut written = 0;
+    for (key, _) in waiting {
+        stores.queue.delete(&key).await?;
         written += 1;
     }
-    for key in have.into_keys() {
+    for entry in puts {
+        stores.queue.put(&entry.key(), serde_json::to_vec(entry)?).await?;
+        written += 1;
+    }
+    for (key, _) in holding {
         stores.queue.delete(&key).await?;
         written += 1;
     }
     Ok(written)
+}
+
+/// The order a dispatcher takes entries up ([`super::dispatch::next`]): fired waits, then reviews ready for an ant,
+/// then the rest, each in [`due_order`].
+fn plan_order(a: &TaskDue, b: &TaskDue) -> std::cmp::Ordering {
+    let review = |d: &TaskDue| !(d.reason == DueReason::Ready && d.is_review());
+    let fired = |d: &TaskDue| d.reason != DueReason::WaitFired;
+    (fired(a), review(a)).cmp(&(fired(b), review(b))).then_with(|| due_order(a, b))
 }

@@ -2,13 +2,15 @@
 //! the log stands on a real task log: a task the policy holds refused as held, an entry read before a record that moved
 //! the policy refused as stale and written again, the entry's own sequence taken, also by a keeper started again; a
 //! focus record stored while a start is decided having it decided again; of two pulls of one pool entry one start; a
-//! stall of a live attempt left to its fence; and a prerequisite made ready due and started at once.
+//! stall of a live attempt left to its fence; a prerequisite made ready due and started at once; and the tasks one
+//! change makes due put in the order a dispatcher starts them, whatever their ids, before a slot they wait on is freed.
 
 use ants_proto::{DispatchRank, FocusHold, FocusOp, MilestoneOp};
 
 use super::milestones::{answer, create_ms, first_write, keeper, milestone_applied, ms, refused, task_on};
 use super::queue_policy::{FocusAt, as_whole, backlog, depend, focus_applied, focused_on, ok, pooled};
 use super::*;
+use crate::records::direct_kv::Entry;
 
 fn started_at(ant: &str, focus_seq: Option<u64>) -> TaskChange {
     match started(ant) {
@@ -177,6 +179,78 @@ async fn a_prerequisite_made_ready_is_due_at_once_and_starts_at_its_entry() {
     assert_eq!(due.dispatch_rank, DispatchRank::BlockerOrPrereq.as_u8());
     as_whole(&keeper, "the prerequisite closed").await;
     applied(Some(start(&keeper, &near, Some(due.focus_seq)).await));
+}
+
+/// A task created on board `sq` at `priority`, assigned to dev-b.
+async fn task_at(keeper: &Keeper, title: &str, priority: u8) -> TaskId {
+    let assigned = |d: &mut TaskDraft| {
+        d.priority = priority;
+        d.assignee = Some(Assignee::Ant { ant: p("dev-b") });
+    };
+    match answer(keeper, &create_on("sq", &human(), title, assigned)).await {
+        TaskOutcome::Applied { task, .. } => task,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn one_change_making_several_tasks_due_writes_them_in_the_order_they_start_before_freeing_a_slot() {
+    let Some(server) = NatsServer::start() else { return };
+    let (_client, js) = bus_with_board(&server).await;
+    let keeper = keeper(&js).await;
+    let stores = keeper.stores();
+    let lead = ant("dev-a");
+    // A backlog task at P1 whose id sorts before a prerequisite's at P3, as in the milestone e2e that found the race.
+    let (loose, near) = loop {
+        let (loose, near) = (task_at(&keeper, "Loose", 1).await, task_at(&keeper, "Near", 3).await);
+        if loose < near {
+            break (loose, near);
+        }
+    };
+    let blocker = task_on(&keeper, "sq", "Blocker").await;
+    let built = task_at(&keeper, "Built", 2).await;
+    let (m, _) = milestone_applied(answer(&keeper, &ms(&lead, create_ms("Now", "sq", None))).await);
+    let scope =
+        MilestoneOp::ScopeAdd { milestone: m.clone(), tasks: vec![blocker.clone()], blocker: true, reason: None };
+    milestone_applied(answer(&keeper, &ms(&lead, scope)).await);
+    milestone_applied(answer(&keeper, &ms(&lead, MilestoneOp::Activate { milestone: m, reason: None })).await);
+    focus_applied(answer(&keeper, &backlog(true)).await);
+    depend(&keeper, &blocker, &near, true).await;
+    depend(&keeper, &near, &built, true).await;
+    depend(&keeper, &loose, &built, true).await;
+    // dev-b builds the task both wait on, holding its one building slot.
+    let seq = entry_of(stores, "dev-b", &built).await.map(|e| e.focus_seq);
+    applied(Some(start(&keeper, &built, seq).await));
+    let running = entry_of(stores, "dev-b", &built).await.unwrap();
+    assert_eq!(running.reason, DueReason::Running);
+    assert_eq!((entry_of(stores, "dev-b", &near).await, entry_of(stores, "dev-b", &loose).await), (None, None));
+
+    let entries = stores.queue.entries_after(">", 0).await.unwrap();
+    let mark = entries.iter().map(|e| match e {
+        Entry::Put { seq, .. } | Entry::Relayed { seq } => *seq,
+    });
+    let mark = mark.max().unwrap_or(0);
+    let done = TaskChange::closed(Resolution::Failed, "closed", None);
+    applied(Some(answer(&keeper, &change(&human(), &built, done)).await));
+    let near_due = entry_of(stores, "dev-b", &near).await.unwrap();
+    let loose_due = entry_of(stores, "dev-b", &loose).await.unwrap();
+    assert_eq!(near_due.dispatch_rank, DispatchRank::BlockerOrPrereq.as_u8());
+    assert_eq!(loose_due.dispatch_rank, DispatchRank::Backlog.as_u8());
+    assert_eq!(entry_of(stores, "dev-b", &built).await, None);
+    let writes: Vec<(String, bool)> = stores
+        .queue
+        .entries_after("dev-b.>", mark)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e {
+            Entry::Put { key, value, .. } => Some((key, value.is_some())),
+            Entry::Relayed { .. } => None,
+        })
+        .collect();
+    let expected = [(near_due.key(), true), (loose_due.key(), true), (running.key(), false)];
+    assert_eq!(writes, expected, "the prerequisite first whatever the ids, the slot freed last");
+    as_whole(&keeper, "the task built closed").await;
 }
 
 #[tokio::test]
