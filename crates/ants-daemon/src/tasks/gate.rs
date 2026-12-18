@@ -112,6 +112,7 @@ impl AttemptGate {
 pub(crate) fn before_trail(name: &str, action: Option<&str>) -> bool {
     match name {
         "task" => matches!(action.map(str::trim), Some("show" | "list" | "why" | "no_trail")),
+        "milestone" => action.is_some_and(|a| crate::mcp::MILESTONE_READS.contains(&a.trim())),
         "ask_human" | "find_trails" | "run_trail" | "save_trail" | "trail_status" | "trail_tips" | "task_wait"
         | "task_done" | "task_release" | "read_attachment" | "read_notes" | "list_ants" | "list_teams"
         | "list_reactions" => true,

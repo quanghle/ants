@@ -108,7 +108,9 @@ the keeper makes each once, checked first, then records them settled, before it 
 anything else, so a keeper stopped between two writes leaves nothing half made and a repeated request is answered as
 first. A removal applies only while its preview digest still matches. `ants milestone` and `/milestone` in `ants chat`
 ask for these changes, `ants task create|update --milestone` adds a task to a scope, and `ants task why` names the
-focus hold the keeper reads for a task ([cli.md](cli.md)).
+focus hold the keeper reads for a task ([cli.md](cli.md)); an ant asks the same through its `milestone` tool and the
+`task` tool's `create` (`milestone`), `why` and `close` (`duplicate_of`)
+([mcp-tools.md](architecture/mcp-tools.md)).
 
 Closing a task as a duplicate (`duplicate_of`) is planned whole before anything is stored: the original is the task
 the named one leads to past any chain of duplicates; each task blocked by the duplicate is blocked by the original

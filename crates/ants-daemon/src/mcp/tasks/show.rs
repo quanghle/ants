@@ -470,13 +470,19 @@ pub(super) fn refused(refusal: &TaskRefusal, declared: bool) -> String {
         TaskRefusal::BoardPaused { board, .. } => {
             format!("{refusal}: a human resumes it with `ants board resume {board}`; tell the thread's owner")
         }
+        TaskRefusal::RemovalPreviewRequired { milestone }
+        | TaskRefusal::RemovalPreviewInvalidated { milestone, .. } => {
+            format!(
+                "{refusal}: milestone(action: \"removal_preview\", milestone: \"{milestone}\", tasks: …) shows what \
+                 leaving the scope does and its digest; once approved, ask again naming it (`preview_digest` on milestone's `remove`, \
+                 `removal_preview_digest` on task's `close`)"
+            )
+        }
         TaskRefusal::NoSuchMilestone { .. }
         | TaskRefusal::BoardNotParticipating { .. }
         | TaskRefusal::MilestoneWrongPhase { .. }
         | TaskRefusal::MilestoneHeld { .. }
         | TaskRefusal::QueueStale { .. }
-        | TaskRefusal::RemovalPreviewRequired { .. }
-        | TaskRefusal::RemovalPreviewInvalidated { .. }
         | TaskRefusal::DisarmHeadMismatch { .. }
         | TaskRefusal::DisarmContradictsForge { .. }
         | TaskRefusal::PullAlreadyClosed { .. }

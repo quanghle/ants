@@ -109,6 +109,7 @@ pub use reactions::{ReactionAsker, local_reaction_asker, nats_reaction_asker};
 pub(crate) use routing::why_unserved;
 pub use routing::{Colony, ColonyLookup, jetstream_colony, jetstream_lookup};
 pub use serve::bridge_stdio;
+pub use tasks::milestone::{ACTIONS as MILESTONE_ACTIONS, READS as MILESTONE_READS};
 pub use tasks::{QuestionReads, TaskAccess};
 pub use teams::{TeamAccess, nats_teams};
 pub use tools::own_names;

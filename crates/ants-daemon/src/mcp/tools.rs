@@ -57,6 +57,7 @@ impl Tools {
         }
         if hub.tasks.get().is_some() {
             tool_router.merge(Self::tasks_router());
+            tool_router.merge(Self::milestones_router());
         }
         Self { hub, caller, tool_router }
     }
@@ -110,7 +111,8 @@ pub fn own_names() -> &'static HashSet<String> {
             + Tools::tips_router()
             + Tools::saving_router()
             + Tools::ratings_router()
-            + Tools::tasks_router();
+            + Tools::tasks_router()
+            + Tools::milestones_router();
         all.list_all().into_iter().map(|tool| tool.name.into_owned()).collect()
     });
     &NAMES

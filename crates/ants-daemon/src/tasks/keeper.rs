@@ -20,10 +20,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
+use ants_client::client::milestones::TASKREAD_WAIT;
 use ants_proto::{
     Assignee, Board, BoardPrefix, JsDomain, Link, Requester, Resolution, Rights, ScheduleDecision, TASKADM_REPEAT,
-    TASKADM_WAIT, TEAM_DIRECTORY_KEY, Task, TaskChange, TaskDraft, TaskEvent, TaskId, TaskOp, TaskOutcome, TaskRecord,
-    TaskRefusal, TaskReply, TaskRequest, TaskSet, TeamDirectory, UserId, Uuid, override_reason, subject,
+    TASKADM_WAIT, TEAM_DIRECTORY_KEY, Task, TaskChange, TaskDraft, TaskEvent, TaskId, TaskOp, TaskOutcome, TaskReadOp,
+    TaskReadOutcome, TaskReadReply, TaskReadRequest, TaskReadRoute, TaskRecord, TaskRefusal, TaskReply, TaskRequest,
+    TaskSet, TeamDirectory, UserId, Uuid, override_reason, subject,
 };
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream;
@@ -1221,6 +1223,49 @@ impl Asker {
             None => self::request(&self.client, request).await,
         }
     }
+
+    /// The answer to the read `request`, None when no keeper answered before it expired.
+    pub async fn read(&self, request: &TaskReadRequest) -> Result<Option<TaskReadOutcome>> {
+        match &self.local {
+            Some(keeper) => keeper.answer_read(request).await,
+            None => self::read_request(&self.client, request).await,
+        }
+    }
+}
+
+/// A read of `op` by ant `by`, expiring [`TASKREAD_WAIT`] from now, as the shared client's reads expire.
+pub fn read_of(by: &UserId, op: TaskReadOp) -> TaskReadRequest {
+    let requested_at = Utc::now();
+    TaskReadRequest {
+        id: Uuid::now_v7(),
+        by: by.clone(),
+        route: TaskReadRoute::Ant,
+        op,
+        requested_at,
+        expires_at: requested_at + chrono::TimeDelta::from_std(TASKREAD_WAIT).expect("a short duration"),
+    }
+}
+
+/// Make the read `request` on `client`, as its reader: the answer echoing its id on its reply subject, None when none
+/// came before it expired.
+async fn read_request(client: &async_nats::Client, request: &TaskReadRequest) -> Result<Option<TaskReadOutcome>> {
+    let mut replies =
+        relayed::subscribe(client, request.reply_subject()).await.context("subscribing to the answers")?;
+    let payload = serde_json::to_vec(request)?;
+    client.publish(request.subject(), payload.into()).await.context("asking to read the tasks")?;
+    let wait = (request.expires_at - Utc::now()).to_std().unwrap_or_default();
+    let deadline = tokio::time::Instant::now() + wait;
+    while let Ok(msg) = tokio::time::timeout_at(deadline, replies.next()).await {
+        let msg = msg.context("the answers ended")?;
+        match serde_json::from_slice::<TaskReadReply>(&msg.payload) {
+            Ok(reply) if reply.request_id == request.id && reply.check_subject(&msg.subject).is_ok() => {
+                return Ok(Some(reply.outcome));
+            }
+            Ok(_) => tracing::debug!("ignoring an answer to another task read"),
+            Err(e) => tracing::warn!(error = %e, "ignoring a malformed task read answer"),
+        }
+    }
+    Ok(None)
 }
 
 /// The one way a daemon's task tools and dispatcher ask for changes, shared by both: of `ants signer` with credentials,
@@ -1257,14 +1302,22 @@ impl Keeping {
 
     /// The keeper's answer to `request`, None when none answered within [`TASKADM_WAIT`].
     pub async fn ask(&self, request: &TaskRequest) -> Result<Option<TaskOutcome>> {
-        let asker = match &self.0 {
+        self.asker().await?.ask(request).await
+    }
+
+    async fn asker(&self) -> Result<&Asker> {
+        Ok(match &self.0 {
             Way::Signer(asker) => asker,
             Way::Local(local) => {
                 let LocalKeeping { client, js, js_domain, asker } = &**local;
                 asker.get_or_try_init(|| Asker::local(client.clone(), js, js_domain.as_ref())).await?
             }
-        };
-        asker.ask(request).await
+        })
+    }
+
+    /// The keeper's answer to the read `request`, None when none answered before it expired.
+    pub async fn read(&self, request: &TaskReadRequest) -> Result<Option<TaskReadOutcome>> {
+        self.asker().await?.read(request).await
     }
 
     /// Whether the local keeper is open: false asking `ants signer`, or before the first change asked.

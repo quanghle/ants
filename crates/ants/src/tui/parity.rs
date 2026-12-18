@@ -243,6 +243,7 @@ const MCP: &[(&str, Chat)] = &[
     ("list_teams", Shown("the nav's teams, and a team's view with its members tree")),
     ("manage_team", Press(View::Team, Key::Char('M'), "manage")),
     ("task", Slash("task")),
+    ("milestone", Slash("milestone")),
     ("task_wait", Exempt("an ant's own turn: it parks the task it holds on a wait")),
     ("task_done", Exempt("an ant's own turn: it closes the task it holds")),
     ("task_release", Exempt("an ant's own turn: it leaves the task it holds")),

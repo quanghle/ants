@@ -1,5 +1,5 @@
 //! The parity of `ants milestone` with `ants chat` and the MCP `milestone` tool: every subcommand has exactly one row
-//! of [`PARITY`], naming where each of the others does the same.
+//! of [`PARITY`], naming where each of the others does the same, and the actions the rows name are the tool's.
 
 use std::collections::BTreeSet;
 
@@ -30,4 +30,11 @@ fn every_subcommand_has_one_row_and_every_row_a_subcommand() {
     for (cli, chat, mcp) in PARITY {
         assert!(!chat.is_empty() && !mcp.is_empty(), "{cli} names no place in ants chat or the MCP tool");
     }
+}
+
+#[test]
+fn the_rows_name_every_action_of_the_mcp_tool_and_no_other() {
+    let named: BTreeSet<&str> = PARITY.iter().flat_map(|(_, _, mcp)| mcp.split(", ")).collect();
+    let actions: BTreeSet<&str> = ants_daemon::mcp::MILESTONE_ACTIONS.iter().copied().collect();
+    assert_eq!(named, actions);
 }

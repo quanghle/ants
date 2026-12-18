@@ -35,6 +35,7 @@ mod action;
 mod blocked;
 mod declare;
 mod held;
+pub(super) mod milestone;
 mod show;
 mod trust;
 
@@ -121,8 +122,9 @@ impl super::Mcp {
 struct TaskArgs {
     /// `list` (without `board`, what this ant holds and what is due to it, and the boards; with `board`, its tasks),
     /// `show` a task with its latest events, `create` one, `assign` one, `note` on one, `add_reference` or
-    /// `remove_reference` on one, `add_dependency` or `remove_dependency` on one, `supply_input` to a parked attempt, `why` one is not ready, or `no_trail`, for an
-    /// attempt at a task of untrusted origin only, to record why no saved trail serves it, before development.
+    /// `remove_reference` on one, `add_dependency` or `remove_dependency` on one, `supply_input` to a parked attempt,
+    /// `why` one is not ready or is held, `close` one as a duplicate of another, or `no_trail`, for an attempt at a
+    /// task of untrusted origin only, to record why no saved trail serves it, before development.
     action: String,
     /// The task, such as `sq-1rm.2`: for every action other than list and create.
     #[serde(default)]
@@ -192,9 +194,23 @@ struct TaskArgs {
     #[serde(default)]
     wait_revision: Option<u64>,
     /// no_trail: why no saved trail serves this attempt at a task of untrusted origin, up to 500 characters; a
-    /// trusted attempt is refused and links a run instead.
+    /// trusted attempt is refused and links a run instead. close: why it is a duplicate.
     #[serde(default)]
     reason: Option<String>,
+    /// create: add the new task to the scope of this milestone (`ms-…`), as milestone(action: "scope_add") does.
+    #[serde(default)]
+    milestone: Option<String>,
+    /// close: the task `task` duplicates. It closes as done: what it blocks and its open parents wait on the original
+    /// instead, and in its milestone the original takes its place, or it leaves by the removal rules.
+    #[serde(default)]
+    duplicate_of: Option<String>,
+    /// close: the digest of the approved preview of its leaving its milestone (`sha256:…`), as
+    /// milestone(action: "removal_preview") returns it: needed when the original takes no place in that milestone.
+    #[serde(default)]
+    removal_preview_digest: Option<String>,
+    /// close: ask that its open pull requests stay out of the release; it proves nothing left out.
+    #[serde(default)]
+    request_exclusion: bool,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -378,9 +394,12 @@ impl Tools {
     #[tool(description = "The task board: tasks of a project's board, assigned to ants, teams or humans and started \
         by the daemons. `action` is `list` (without `board`, what this ant holds and what is due to it, and the \
         boards; with `board`, its open tasks, `all` for the closed too), `show` (a task, its references, attempt, wait \
-        and latest events), `why` (every reason a task is not ready), `create` (on `board`, or as a child of \
-        `parent`: `title`, `body`, `acceptance`, `kind`, `priority`, `area`, `assignee`, `recoverable`, `blocked_by`, \
-        `discovered_from`), `assign` (`assignee`, or none back to the board's pool; `recoverable` lets an ant's \
+        and latest events), `why` (every reason a task is not ready, and the keeper's milestone focus hold or \
+        dispatch rank), `create` (on `board`, or as a child of `parent`: `title`, `body`, `acceptance`, `kind`, \
+        `priority`, `area`, `assignee`, `recoverable`, `blocked_by`, `discovered_from`, and `milestone` to scope it \
+        there), `close` (a `task` as done, a duplicate of `duplicate_of`, with `reason`; leaving a milestone the \
+        original is not in takes `removal_preview_digest` from milestone(action: \"removal_preview\") and optional \
+        `request_exclusion`), `assign` (`assignee`, or none back to the board's pool; `recoverable` lets an ant's \
         unstarted task go back to the pool once while that ant is held), `note` (a `note` kept in the \
         task's log), `add_reference` (`label` and HTTPS `url`) or `remove_reference` (the exact `url`), \
         `add_dependency` or `remove_dependency` (`on`, the task on any board that `task` depends on, and \

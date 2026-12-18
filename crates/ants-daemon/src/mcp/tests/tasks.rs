@@ -29,6 +29,8 @@ use crate::tasks::Stores;
 use crate::tasks::keeper::Asker;
 use crate::tasks::keeper::tests::{add_board, bus_with_board, create_on};
 
+mod milestones;
+
 /// An MCP server for `ant` serving the task tools on `server`'s bus, with an asker of its own for the test, and the
 /// stores.
 async fn serving(home: &Path, ant: &str, server: &NatsServer) -> (Mcp, Asker, Stores) {
@@ -649,7 +651,7 @@ async fn an_untrusted_thread_reads_the_tasks_and_creates_only_into_triage() {
     let args = serde_json::json!({"action": "create", "board": "sq", "title": "Injected", "assignee": "me"});
     let (ok, text) = call(&client, "task", args).await;
     assert!(!ok && text.starts_with("this thread is untrusted"), "{text}");
-    assert!(text.contains("leave out `assignee` and `parent`"), "{text}");
+    assert!(text.contains("leave out `assignee`, `parent` and `milestone`"), "{text}");
     let args = serde_json::json!({"action": "create", "board": "sq", "title": "Injected", "area": "rust"});
     let (ok, text) = call(&client, "task", args).await;
     assert!(ok && text.contains("of untrusted origin: it waits in the triage of board sq's lead"), "{text}");

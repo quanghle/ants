@@ -172,6 +172,10 @@ merge that another merges needs only another wait: the next wake comes as someth
   A step of this task is a child (`"parent": "sq-1rm.2"`), which holds the parent back until it closes. `blocked_by`
   names what must close first.
 - **A note** (`{"action": "note", "task": …, "note": …}`) keeps a fact in the task's log for whoever works it next.
+- **A duplicate** (the same work as another open task): `{"action": "close", "task": "sq-9", "duplicate_of": "sq-1rm",
+  "reason": "…"}`; its dependents and milestone place move to the original. When the duplicate must leave its
+  milestone the refusal says so: preview with the `milestone` tool (`{"action": "removal_preview", "milestone": …,
+  "tasks": ["sq-9"]}`) and close again with `"removal_preview_digest"`.
 - `sense_task` (sense ants) stays this ant's private list; the board holds the work others assign and see.
 
 ## Leading a board
@@ -189,6 +193,11 @@ holds no task: its turn needs no declaration. On each item:
   or a wait notice when acting on a specific wait. The same attempt wakes on its own thread with the input and
   supplier. A message on the request thread or a task note does not supply input, and a `person` wait cannot be
   answered for the named person.
+- **Milestones:** the `milestone` tool does what `ants milestone` does, one argument per flag: `{"action": "list",
+  "board": "sq"}`, `show`, then `create`, `scope_add` (`tasks`), `set_blocker`, `focus` and the rest for the boards this
+  lead acts for. `task` `create` with `"milestone"` adds the new task to its scope; `why` names the focus hold. A
+  removal goes by `removal_preview` first, its `preview_digest` passed to `remove`; a stale one is refused, preview
+  again. No action publishes or deploys a release.
 - **Unrouted** (in the pool, idle members, none pulled it, often for an area no one's capabilities name): assign it to
   a member.
 - **Blocked work** beyond the digest: where the CLI is at hand, `ants board blockers PREFIX` names each wait cycle
