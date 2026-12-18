@@ -75,6 +75,32 @@ cites its source.
   submodules and integration tests alike, open with a `//!` doc saying what behaviour they test, like any other
   module; an inline `mod tests { … }` needs none, sitting under the doc of the module it tests.
 
+## Anti-shortcut rules
+
+- **Finish the implementation.** No TODOs, ellipsis comments, empty stubs, `todo!()` or `unimplemented!()` unless
+  explicitly scaffolding. Handle known failures explicitly; propagate or report unexpected I/O, storage and
+  transport errors instead of discarding them or returning a default. In particular, a failed write is not a
+  successful JetStream ack. Reuse workspace helpers and configuration rather than hardcoding secrets, endpoints
+  or unexplained constants.
+- **Keep the checks strict.** Verify Rust APIs, features, wire fields and CLI flags against the pinned versions
+  and the contract. Do not use unchecked casts, unsafe code or lint suppressions to get around an error. Do not
+  lower Clippy, rustdoc, compiler or schema checks to pass. Fix the type, logic or data.
+- **Test the contract.** Keep the daemon, CLI or protocol logic under test real; fake only external boundaries.
+  Use `ants-test-support` and an isolated `nats-server` when the test covers JetStream delivery or acknowledgments.
+  Assert actual replies, stored effects and state transitions, not just success or a configured mock result.
+  Derive expected values from the spec, not the implementation. Exercise relevant boundaries, empty or invalid
+  requests, duplicates and failure paths. Do not special-case fixtures in production.
+- **Keep regression tests intact.** Do not weaken, skip or disable a failing test, or rerun it until it passes.
+  Change a failing expectation only when `docs/spec` or the applicable contract proves it wrong. Keep the
+  documented missing-tool policy under [Checks](#checks); it is not a way to clear a failure.
+- **Isolate concurrent tests.** Use explicit readiness, replies or bounded polling of a condition rather than
+  sleeps. Use injected time and UTC fixtures for time-dependent logic, and deterministic data or seeded randomness.
+  Give each test its own subjects or server, temporary paths and ephemeral ports as applicable. Never depend on
+  execution order, shared mutable state or live services. Compare concurrent results without assuming order.
+  On failure too, restore process state, close connections and stop and reap spawned tasks and processes.
+- **Fix and verify the cause.** Do not mask failures with delays, retry loops or blanket defaults. Preserve edge
+  cases, logging and error semantics during refactors. Name the checks run and any that did not run.
+
 ## Checks
 
 Anthub's checks (`.anthub/ci.toml`) run on every pull request and again in the merge queue, and a red one is fixed, never
