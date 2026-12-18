@@ -12,7 +12,7 @@ use crate::cli::{Cli, Command};
 use crate::connection::Nats;
 use crate::test_support::Server;
 
-fn p(id: &str) -> UserId {
+pub(super) fn p(id: &str) -> UserId {
     id.parse().unwrap()
 }
 
@@ -33,7 +33,7 @@ fn parse(args: &str) -> Command {
 }
 
 /// What `ants ARGS` prints, joined, or why it failed; a removal whose preview changed is not approved again.
-async fn ants(nats: &Nats<'_>, args: &str) -> Result<String, String> {
+pub(super) async fn ants(nats: &Nats<'_>, args: &str) -> Result<String, String> {
     let lines = match parse(args) {
         Command::Milestone(args) => Box::pin(super::super::exec(nats, args, |_| None)).await,
         Command::Task(command) => Box::pin(crate::cmd::task::exec(nats, command)).await,
@@ -51,7 +51,7 @@ async fn ants(nats: &Nats<'_>, args: &str) -> Result<String, String> {
     out
 }
 
-async fn keeper(server: &Server) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+pub(super) async fn keeper(server: &Server) -> tokio::task::JoinHandle<anyhow::Result<()>> {
     let wait = Duration::from_secs(5);
     let approver =
         crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, wait)
@@ -61,13 +61,13 @@ async fn keeper(server: &Server) -> tokio::task::JoinHandle<anyhow::Result<()>> 
 }
 
 /// The id the first line of a `created …` or `milestone … changed` answer names.
-fn id(out: &str) -> String {
+pub(super) fn id(out: &str) -> String {
     let first = out.lines().next().unwrap();
     first.strip_prefix("created ").unwrap_or(first).split(' ').find(|w| w.contains('-')).unwrap().to_owned()
 }
 
 /// A milestone's whole state as `show --all` prints it, but for the time of the read: its record says what changed.
-async fn state(nats: &Nats<'_>, m: &str) -> String {
+pub(super) async fn state(nats: &Nats<'_>, m: &str) -> String {
     let shown = ants(nats, &format!("milestone show {m} --all")).await.unwrap();
     shown
         .lines()
@@ -76,12 +76,12 @@ async fn state(nats: &Nats<'_>, m: &str) -> String {
         .join("\n")
 }
 
-fn digest(preview: &str) -> String {
+pub(super) fn digest(preview: &str) -> String {
     preview.lines().find_map(|l| l.trim().strip_prefix("digest: ")).unwrap().to_owned()
 }
 
 /// Link a merged pull request to `task`, as the forge reports one: what a revert or a disabling follows.
-async fn merged(nats: &Nats<'_>, task: &str, number: u64) {
+pub(super) async fn merged(nats: &Nats<'_>, task: &str, number: u64) {
     let (client, js) = nats.connect("test").await.unwrap();
     let asker = crate::tasks::asker(nats, &client, &js).await.unwrap();
     let link = Link::PullRequest {
@@ -96,6 +96,15 @@ async fn merged(nats: &Nats<'_>, task: &str, number: u64) {
 
 /// The team squid, its boards ants and web and the keeper serving them.
 async fn colony(server: &Server, nats: &Nats<'_>) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+    colony_of(server, nats, &["ants", "web"]).await
+}
+
+/// The team squid, its `boards` and the keeper serving them.
+pub(super) async fn colony_of(
+    server: &Server,
+    nats: &Nats<'_>,
+    boards: &[&str],
+) -> tokio::task::JoinHandle<anyhow::Result<()>> {
     let js = nats.connect("test").await.unwrap().1;
     ants_daemon::hub::create_identities(&js).await.unwrap();
     ants_daemon::hub::ensure_bucket(&js, ants_daemon::hub::Object::Teams).await.unwrap();
@@ -113,8 +122,9 @@ async fn colony(server: &Server, nats: &Nats<'_>) -> tokio::task::JoinHandle<any
     };
     Box::pin(crate::cmd::team::run(nats, squid)).await.unwrap();
     let signer = keeper(server).await;
-    ants(nats, "board create ants --title Ants --team squid").await.unwrap();
-    ants(nats, "board create web --title Web --team squid").await.unwrap();
+    for board in boards {
+        ants(nats, &format!("board create {board} --title {board} --team squid")).await.unwrap();
+    }
     signer
 }
 

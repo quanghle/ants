@@ -195,9 +195,22 @@ holds no task: its turn needs no declaration. On each item:
   answered for the named person.
 - **Milestones:** the `milestone` tool does what `ants milestone` does, one argument per flag: `{"action": "list",
   "board": "sq"}`, `show`, then `create`, `scope_add` (`tasks`), `set_blocker`, `focus` and the rest for the boards this
-  lead acts for. `task` `create` with `"milestone"` adds the new task to its scope; `why` names the focus hold. A
-  removal goes by `removal_preview` first, its `preview_digest` passed to `remove`; a stale one is refused, preview
-  again. No action publishes or deploys a release.
+  lead acts for. `task` `create` with `"milestone"` adds the new task to its scope; `why` names the focus hold
+  (`held: backlog off`, `held: spillover off`, `held: frozen`): a held task is not stalled, so an idle member beside it is no
+  fault. A milestone pending on the board (focused on another) waits for the lead's `focus`, never switched without a
+  reason. After the freeze only bugs, reviews and tasks given `grant_exception` start.
+  - **Targets and evidence:** `{"action": "set_target", "repo": …, "branch": …}` and `record_branch_tip` say where the board's work lands;
+    `attest_containment` records only that a landed commit is in that history, never that the code is in or out of a
+    release. A removal goes by `removal_preview` first, its `preview_digest` passed to `remove` with the terms the
+    preview asks for (approve after the freeze, void_candidates naming a pinned candidate); a stale one is refused:
+    preview again and decide again on what changed.
+  - **Disarms and late merges:** a disarm left to do is resolved by `{"action": "resolve_disarm", "kind": "observed_disarmed"}`
+    (the head seen disarmed on the forge) or kind accepted_risk, saying which is true; neither shows the work left out. A
+    late merge of a removed task's pull request voids the board's candidate, or warns a complete milestone: decide it
+    with `resolve_late_merge` (then: ack, revert or disable-feature, with follow_ups for the last two).
+  - **Candidates and completion:** on a board with a release version, settle the scope (removals, `carry_over`)
+    before `candidate_record`, `candidate_verify` and `candidate_sign_off`, since a later change voids the candidate's
+    readiness. No action tags, publishes or deploys a release: that stays the project's own release step.
 - **Unrouted** (in the pool, idle members, none pulled it, often for an area no one's capabilities name): assign it to
   a member.
 - **Blocked work** beyond the digest: where the CLI is at hand, `ants board blockers PREFIX` names each wait cycle

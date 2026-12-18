@@ -16,9 +16,9 @@ an ant works its tasks, and how a lead triages, is the skill
 `AGENTS.md` for tracker, lease and pull request watching rules.
 
 - [The model](#the-model) · [States](#states) · [Who may change what](#who-may-change-what) · [References](#references) ·
-  [Starting tasks](#starting-tasks) · [The turn-end rule](#the-turn-end-rule) · [Attempts](#attempts) ·
-  [Waits](#waits) · [Reviews and rulings](#reviews-and-rulings) · [Clocks, stalls and the lead's
-  digest](#clocks-stalls-and-the-leads-digest) · [Tasks for a person](#tasks-for-a-person) · [Guards](#guards) ·
+  [Starting tasks](#starting-tasks) · [Milestones](#milestones) · [The turn-end rule](#the-turn-end-rule) ·
+  [Attempts](#attempts) · [Waits](#waits) · [Reviews and rulings](#reviews-and-rulings) · [Clocks, stalls and the
+  lead's digest](#clocks-stalls-and-the-leads-digest) · [Tasks for a person](#tasks-for-a-person) · [Guards](#guards) ·
   [Where it shows](#where-it-shows) · [Limits](#limits)
 
 ## The model
@@ -277,6 +277,242 @@ a post mentioning someone works as on any thread.
 When the channel does not exist, or the manager refuses or does not answer, the thread is an ordinary one, the ant's
 own, and the wake and a note on the task say why (`The thread of ID is an ordinary one, not in #CHANNEL, which board
 PREFIX names: …`). `ants doctor` warns of a board naming a channel that does not exist.
+
+## Milestones
+
+A milestone is a planning goal of one board or several: a versioned release, a migration or an initiative. A board
+plans several, focuses on at most one, and its daemons start that milestone's work first, so ants build toward one
+goal without a human ordering each task. The rules are in the [spec](spec/tasks.md#milestones), the stores and rights
+in [Milestones in the log](#milestones-in-the-log) and the [design](design/milestones.md); this section says how to run
+one. Every change below is `ants milestone` ([cli.md](cli.md#commands)), `/milestone` in `ants chat`, or an ant's
+`milestone` tool ([mcp-tools.md](architecture/mcp-tools.md)), and is made by one who acts for the board: its lead, a
+lead above it, or a human.
+
+- **Create and take part.** `ants milestone create NAME --board BOARD [--release-version VERSION]` makes a milestone
+  owned by BOARD, which takes part at once. A name alone makes an initiative, which goes from planning to active and
+  complete; a release version makes it a release, which also goes through feature freeze and release candidate. The
+  owner invites other boards (`invite`); each accepts with its own release version or none (`accept MILESTONE BOARD
+  [--release-version VERSION]`), or declines. The release version is each board's, distinct from the others' and from
+  `ants --version`.
+- **Scope.** `ants task create|update --milestone MILESTONE` or `milestone scope-add MILESTONE TASK... [--blocker]`
+  scopes a task of the board acted for; a task is in one milestone at most and stays on its home board. A blocker is
+  a must-have: it and its open prerequisites, on any board, start first. Scope set before the first `activate` is the
+  original commitment, kept apart from what is added, removed or carried over later.
+- **Focus.** `activate` focuses every participating board that focuses on none. A board already focused on another
+  milestone keeps that focus and shows the new one `pending (focused on ID)` until its lead switches (`milestone focus
+  BOARD MILESTONE --reason WHY`) or declines: the focus never changes silently, and switching leaves the old milestone
+  active on its other boards, its work under way untouched. `milestone policy BOARD --spillover on|off --backlog on|off`
+  says whether a focused board also starts tasks of other milestones and of none; both are off until turned on.
+- **Freeze and exceptions.** `freeze MILESTONE --reason WHY` narrows new starts to the milestone's bugs (kind `bug`),
+  reviews of its tasks and the tasks an exception names (`exception grant MILESTONE TASK --reason WHY`, `revoke` to
+  take it back), on every board, focused on it or not; P0 work, fired waits and attempts under way go on.
+- **Candidates.** On each board with a release version, `candidate record MILESTONE BOARD VERSION COMMIT`, then
+  `candidate verify … --task TASK...` naming the work the candidate holds, then `candidate sign-off`. A newer
+  candidate voids the verification and sign-off of the old; a board with no release version records none (the keeper
+  refuses: `board BOARD names no release version`).
+- **Removal.** `remove MILESTONE TASK... --preview` prints what removing does, the evidence on each board's target
+  (landed, contained, verified in the candidate, each shown apart) and a digest; the removal names that digest with
+  its terms (`--reason`, `--approve BOARD` after the freeze, `--action scope-only|revert|disable-feature`,
+  `--request-exclusion`, `--void-candidate`). It changes the plan only: nothing reverts by itself, and none of the
+  evidence shows code left out of a release.
+- **Carryover and completion.** `complete` is refused while a scoped task is open; `carryover MILESTONE TASK... --to
+  MILESTONE | --backlog --reason WHY` moves unfinished work forward, marking none done. Completion then needs every
+  board ready: its blockers done and, with a release version, its current candidate verified and signed off. A
+  carryover or removal recorded on a board after its candidate voids that candidate's readiness until another is
+  recorded, verified and signed off, so on a board with a release version settle the scope first. Completion leaves
+  the boards focused on the milestone focused on none; each lead focuses its board again.
+
+### What starts under a focus
+
+Fired waits, attempts under way, review slots, the trail rule and every capacity limit hold unchanged; within a rank,
+tasks come by priority, then age, then id. `ants task why ID` (the tool's `why`) prints the rank of a task due
+(`due: …`) or the hold keeping it back (`held: …`), from the keeper:
+
+| Task | Active focus | Feature freeze or candidate | `why` says |
+| ---- | ------------ | --------------------------- | ---------- |
+| P0 | first among new tasks | the same | `due: priority 0 first` |
+| A blocker of the focus, or an open prerequisite of one on any board | next | only a bug of the milestone or an exception | `due: a blocker of the focus, or its prerequisite`; `held: frozen: …` |
+| Another task in the focus's scope | next | only a bug of the milestone or an exception | `due: in the focus's scope`; `held: frozen: milestone M (NAME) is in feature_freeze` |
+| A task of another milestone (spillover) | with spillover on, as that milestone's own state lets | held | `due: spillover from another milestone`; `held: spillover off: board B focuses on M (NAME), and the task is in M2` |
+| A task in no milestone (backlog) | with backlog on | held | `due: backlog, in no milestone`; `held: backlog off: …` |
+| Anything, on a board with no focus | as without milestones | — | `due: the board focuses on none` |
+
+A held task is not yet due: its clocks do not run, it never stalls or climbs to a lead, and they start afresh once the
+hold lifts. An ant idle beside held work is explained by `why` on the held tasks.
+
+### Conflicts, refusals and recovery
+
+- **Two milestones, one board.** The board keeps its focus, and the other shows `pending` on it ([above](#milestones)).
+- **Cycles.** A dependency that would close a cycle, across boards too, is refused naming the path (`a dependency
+  cycle: ants-ebl -> hub-shk -> ants-ebl: …`).
+- **Rights.** A change by one who does not act for the board is refused, naming the rule; the CLI's changes need a
+  human's credentials, and an ant's `milestone` tool acts only for the boards its ant leads.
+- **A stale removal.** When anything the preview showed changes before the removal applies, it is refused with the
+  reasons and the new preview: on a terminal the CLI asks whether to remove under the new digest, else it fails
+  printing it; the tool says to call `removal_preview` again.
+- **After the freeze.** A removal or carryover needs `--approve BOARD`, and on a board with a pinned candidate a
+  `--void-candidate BOARD=VERSION@COMMIT` naming it, or it is refused and nothing changes.
+- **Recovery.** Every change is kept in the task log without expiry. A keeper stopped between the writes of one
+  change finishes them before it answers anything else, a repeated request is answered as the first, and a keeper
+  restarted reads the same milestones, focus and history back. A daemon's start read before a focus change is refused
+  (`queue_stale`, `milestone_held`) and the daemon takes its next entry.
+
+### Releases stay separate
+
+Setting a release version, recording, verifying or signing off a candidate, and completing a milestone record the
+plan and nothing else: no action of `ants milestone`, `/milestone` or the `milestone` tool tags, builds, publishes or
+deploys a release. Publishing each release stays its project's own act, before or after the milestone completes.
+
+### Rollout
+
+- **Nothing changes until a focus.** A board with no active milestone starts its work as before; creating or planning
+  milestones holds nothing.
+- **Permissions.** The milestone reads (`ants milestone list`, `show`, `remove --preview`, the keeper's line of `ants
+  task why`, the Milestones view of `ants chat` and the tool's `list`, `show` and `removal_preview`) go on the keeper's
+  read subjects `ants.taskread.*` ([auth.md](auth.md#wire-acls-and-verification-invariants)), rights of permissions
+  version 5, which v0.16.0 and earlier releases lack. Moving from version 4 takes `ants auth push` first (the new
+  `ants.kv` export and import), then every credential renewed or reissued into staged files installed with the new
+  release's clients, `ants signer`, whose keeper answers the reads, among them, then `ants init` with a human's
+  current credentials ([Credentials across upgrades](auth.md#credentials-across-upgrades)). Credentials without
+  these rights read nothing: `ants milestone` fails naming `ants renew`, `ants task why` prints no keeper line, the
+  tool's `why` says `focus hold: not read`, and the Milestones view of `ants chat` stays out of the nav.
+- **Who may act.** No new role: a board's lead or a human acts for it; an ant's milestone reads pass before its
+  attempt's trail, its changes do not, and on an untrusted thread only the reads are allowed.
+
+### Example: one milestone across ants, hub and web
+
+Three boards, ants, hub and web; a human runs the commands, acting for each board, and the ids are those the
+commands print. This is the test `cmd::milestone::tests::example` of `crates/ants`, run through a real keeper.
+
+board web already focuses on a named initiative with no release version:
+
+```sh
+ants milestone create 'Messages first' --board web                  # ms-3ok
+ants task create 'Inbox view' --board web --milestone ms-3ok
+ants milestone activate ms-3ok
+```
+
+board ants creates the shared milestone with its release version 0.9.0; hub takes part with 1.4.0, and web with
+none, as its part ships in no versioned release:
+
+```sh
+ants milestone create 'Sign-up on the host' --board ants --release-version 0.9.0    # ms-0oz
+ants milestone invite ms-0oz hub
+ants milestone invite ms-0oz web
+ants milestone accept ms-0oz hub --release-version 1.4.0
+ants milestone accept ms-0oz web
+ants milestone create 'Sign-up, part two' --board web               # ms-j4f, planned
+ants task create 'Publish the accounts records' --board ants --milestone ms-0oz    # ants-ebl
+ants task create 'Old sign-up flag' --board ants --milestone ms-0oz                # ants-7ps
+ants task create 'Pair a terminal over HTTPS' --board hub --blocked-by ants-ebl    # hub-shk
+ants milestone scope-add ms-0oz hub-shk --blocker --reason must-have
+ants task create 'Sign-up page' --board web --milestone ms-0oz                     # web-9q5
+ants task create 'Sign-up form rejects plus' --board web --kind bug --milestone ms-0oz   # web-n8i
+ants task create 'Sign-up emails' --board web --milestone ms-0oz                   # web-p2v
+ants task create 'Tidy the logs' --board ants                                      # ants-x8h, no milestone
+ants task add-dependency ants-ebl hub-shk
+# refused: a dependency cycle: ants-ebl -> hub-shk -> ants-ebl: …
+```
+
+Activating focuses ants and hub; web keeps its focus and shows the milestone pending:
+
+```console
+$ ants milestone activate ms-0oz
+milestone ms-0oz changed (record 26)
+$ ants milestone list
+focus:
+  ants: ms-0oz (Sign-up on the host), spillover off, backlog off
+  hub: ms-0oz (Sign-up on the host), spillover off, backlog off
+  web: ms-3ok (Messages first), spillover off, backlog off
+ms-0oz [active] Sign-up on the host (owner board ants, release path)
+  overall: not ready (boards ants, hub); 0 of 6 done, 6 open
+  ants: accepted, release 0.9.0, focused; 0 of 2 done, 2 open; not ready: no candidate recorded
+  hub: accepted, release 1.4.0, focused; 0 of 1 done, 1 open; not ready: 1 blocker(s) open; no candidate recorded
+  web: accepted, pending (focused on ms-3ok); 0 of 3 done, 3 open; ready
+…
+```
+
+Each held task says why, and ants's task blocking hub's must-have ranks first:
+
+```console
+$ ants task why ants-x8h
+ants-x8h is ready
+  held: backlog off: board ants focuses on ms-0oz (Sign-up on the host), and the task is in no milestone
+$ ants task why web-9q5
+web-9q5 is ready
+  held: spillover off: board web focuses on ms-3ok (Messages first), and the task is in ms-0oz
+$ ants task why hub-shk
+hub-shk is not ready:
+  ants-ebl blocks it (open)
+$ ants task why ants-ebl
+ants-ebl is ready
+  due: a blocker of the focus, or its prerequisite
+```
+
+`ants milestone policy ants --spillover off --backlog on` lets ants start its backlog beside the focus. web's lead
+switches; "Messages first" stays active, unfocused on web, its task waiting (`held: spillover off`):
+
+```sh
+ants milestone focus web ms-0oz --reason 'sign-up first'
+```
+
+At feature freeze web's bug starts, its features wait, and one gets an exception:
+
+```console
+$ ants milestone freeze ms-0oz --reason 'code complete'
+milestone ms-0oz changed (record 31)
+$ ants task why web-p2v
+web-p2v is ready
+  held: frozen: milestone ms-0oz (Sign-up on the host) is in feature_freeze
+$ ants task why web-n8i
+web-n8i is ready
+  due: in the focus's scope
+$ ants milestone exception grant ms-0oz web-9q5 --reason 'the copy only'
+milestone ms-0oz changed (record 32)
+```
+
+ants's "Old sign-up flag" has a merged pull request. The preview warns that its code may still ship and that nothing
+shows it left out; ants's lead removes it from the scope only, approving for the frozen board:
+
+```sh
+ants milestone remove ms-0oz ants-7ps --preview          # needs an approval; choices: scope-only, revert, …
+ants milestone remove ms-0oz ants-7ps --reason 'ships dark' --action scope-only --approve ants \
+  --preview-digest sha256:…
+```
+
+As the work lands, ants and hub each record, verify and sign off their candidate; web, with no release version,
+records none:
+
+```sh
+ants milestone candidate record ms-0oz ants 0.9.0 COMMIT
+ants milestone candidate verify ms-0oz ants 0.9.0 COMMIT --task ants-ebl
+ants milestone candidate sign-off ms-0oz ants 0.9.0 COMMIT
+ants milestone candidate record ms-0oz hub 1.4.0 COMMIT   # then verify --task hub-shk and sign-off
+```
+
+"Sign-up emails" is still open, so completion is refused until web carries it to the planned "Sign-up, part two",
+its history kept and nothing marked done. Then the milestone completes, and web focuses on its initiative again:
+
+```console
+$ ants milestone complete ms-0oz
+Error: invalid request: task web-p2v is open in the scope: carry it over or remove it first; correct it and ask again
+$ ants milestone carryover ms-0oz web-p2v --to ms-j4f --reason 'after launch' --approve web
+milestone ms-0oz changed (record 45)
+$ ants milestone complete ms-0oz
+milestone ms-0oz changed (record 48)
+$ ants milestone show ms-0oz --all
+ms-0oz [complete] Sign-up on the host (owner board ants, release path, frozen …)
+  as of … (record 48), every task
+  overall: ready; 4 of 6 done, 0 open
+  scope: 6 committed at activation, 0 added after; 4 done (4 of the original), 0 failed, 0 open
+  left the scope: 1 removed and 1 carried over of the original, 0 removed and 0 carried over of those added
+…
+$ ants milestone focus web ms-3ok --reason 'back to messages'
+the focus of board web changed (record 51)
+```
+
+A keeper restarted then shows the same milestone. Publishing ants 0.9.0 and hub 1.4.0, and deploying web, stay
+each project's own release steps.
 
 ## The turn-end rule
 

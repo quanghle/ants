@@ -12,6 +12,12 @@
   forge none of whose members is the colony's own: it links no task and silences no notice, and nothing replays it. Until
   then each such event holds the events of every other source. Waits on pull requests and check runs are judged from the
   state again once the forge has put its keys in the form `pull.<account>.<repo>.<n>`, `run.<account>.<repo>.<id>`.
+- **Milestones:** the keeper in `ants signer` answers the milestone reads on `ants.taskread.*`, rights of
+  permissions version 5, which v0.16.0 and earlier releases lack: `ants auth push`, then credentials renewed into
+  staged files installed with the new clients, then `ants init`, as
+  [Credentials across upgrades](auth.md#credentials-across-upgrades) says. Nothing changes for a board until a
+  milestone is active on it, and no milestone action tags, publishes or deploys a release
+  ([tasks.md](tasks.md#rollout)).
 
 ### Updating from a release
 
