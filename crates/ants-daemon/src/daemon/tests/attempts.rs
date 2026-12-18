@@ -410,8 +410,13 @@ async fn an_own_turn_notice_held_or_lost(late: bool) {
         let id = crate::tasks::waits::wake_id(&attempted.task, wait.fence, &wait);
         assert_eq!(wake.wake_id(), Some(id.as_str()), "the wake of the fired wait");
         let progress = crate::tasks::wake_progress::Progress::new(bus.markers.clone(), bus.dev.clone());
+        // The wake's record is stamped queued once the wake is sent, after the send the test saw.
+        eventually_every(Duration::from_millis(20), WAIT, "the wake's record was never stamped queued", async || {
+            progress.get(&id).await.unwrap().is_some_and(|r| r.queued_at.is_some())
+        })
+        .await;
         let record = progress.get(&id).await.unwrap().expect("the wake has its record");
-        assert!(record.queued_at.is_some() && record.started_at.is_none(), "{record:?}");
+        assert!(record.started_at.is_none(), "{record:?}");
 
         // The wake prompts the ant, whose turn declares nothing: it is prompted once more.
         bus::publish_json(&bus.js, wake.subject(), &wake, None).await.unwrap();
