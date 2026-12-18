@@ -33,7 +33,7 @@ pub use publish::{
     store_in_hub, uncaptured,
 };
 pub(crate) use pull::settled;
-pub use pull::{IDLE_HEARTBEAT, Pull, Settings, pull, pull_anew};
+pub use pull::{IDLE_HEARTBEAT, Pull, Settings, hand_back, pull, pull_anew};
 
 /// How long the stream keeps messages, the sessions bucket a thread's session, and the attempts bucket a marker: a
 /// message can be redelivered for as long as the stream keeps it.

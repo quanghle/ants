@@ -247,15 +247,20 @@ pub fn credentials_of_another_colony_or_half_written_are_refused_and_the_ants_st
     // renewal does, with a reload in the middle of every write.
     let (stop, sent) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(Vec::new())));
     let sender = {
-        let (stop, sent, fixture, home, human) =
-            (stop.clone(), sent.clone(), fixture.clone(), home.clone(), human.clone());
+        let (stop, sent, fixture, home, human, log) =
+            (stop.clone(), sent.clone(), fixture.clone(), home.clone(), human.clone(), serving.log.clone());
         std::thread::spawn(move || {
             let mut n = 0;
             while !stop.load(Ordering::Relaxed) {
                 let token = format!("tok-1x{n:05}");
                 let args = ["--creds", human.to_str().unwrap(), "ask", "--wait", "@dev-a", &token];
                 let out = run(as_user(&fixture, &home, &args));
-                assert!(out.status.success(), "ants ask: {}", String::from_utf8_lossy(&out.stderr));
+                assert!(
+                    out.status.success(),
+                    "ants ask {token}: {}\ndaemon log:\n{}",
+                    String::from_utf8_lossy(&out.stderr),
+                    super::read_log(&log)
+                );
                 sent.locked().push(token);
                 n += 1;
                 // Pacing of the load, not a wait for anything.

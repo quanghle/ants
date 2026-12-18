@@ -1,6 +1,6 @@
 //! Tests of a pull consumer the hub lost: it is created again delivering what was stored while there was none and what
 //! was not settled, not what was; a hub out of reach has lost none, and one no longer pulled from stays gone until it is
-//! opened again, at its place.
+//! opened again, at its place; and a reader stopping hands back at once what it received but never yielded.
 
 use std::time::{Duration, SystemTime};
 
@@ -192,6 +192,38 @@ async fn a_hub_out_of_reach_has_lost_no_consumer() {
     eventually("the hub back", async || publish_json(&js, envelope.subject(), &envelope, None).await.is_ok()).await;
     assert_eq!(next(&mut pull).await.0, "back");
     assert_eq!(info(&stream, &name).await.unwrap().created, created);
+}
+
+/// A reader stopping hands back the messages it received but never yielded: the next reader has them at once, not
+/// after their ack wait.
+#[tokio::test]
+async fn messages_received_but_not_yielded_are_handed_back_at_once() {
+    let Some(server) = NatsServer::start() else { return };
+    let (js, stream, dev) = connect(&server).await;
+    let mut pull = inbox_consumer(&stream, &dev, ACK_WAIT, 5, 4).await.unwrap();
+    for text in ["first", "second", "third"] {
+        let envelope = Envelope::new(human(), dev.clone(), text);
+        publish_json(&js, envelope.subject(), &envelope, None).await.unwrap();
+    }
+    let (text, first) = next(&mut pull).await;
+    assert_eq!(text, "first");
+    double_ack(&js.client(), &first).await.unwrap();
+    let name = ants_proto::inbox_consumer(&dev);
+    eventually("the rest delivered", async || {
+        info(&stream, &name).await.is_some_and(|i| i.num_pending == 0 && i.num_ack_pending == 2)
+    })
+    .await;
+    // What the server sent before the flush's answer is in the reader's buffer.
+    js.client().flush().await.unwrap();
+    bus::hand_back(pull).await;
+
+    let mut pull = inbox_consumer(&stream, &dev, ACK_WAIT, 5, 4).await.unwrap();
+    let again = tokio::time::timeout(ACK_WAIT / 4, async { [next(&mut pull).await, next(&mut pull).await] });
+    let mut again = again.await.expect("handed back, not left to the ack wait");
+    again.sort_by(|a, b| a.0.cmp(&b.0));
+    let again: Vec<_> = again.iter().map(|(text, msg)| (text.as_str(), msg.info().unwrap().delivered)).collect();
+    // Delivered once more only: not again into the stopping reader's request.
+    assert_eq!(again, [("second", 2), ("third", 2)]);
 }
 
 /// As with a paused ant, or a retired one whose daemon deletes its consumers.

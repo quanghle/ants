@@ -7,7 +7,8 @@ use std::path::Path;
 
 use ants_daemon::config::{Ant, HostSettings};
 use ants_daemon::schedule::Schedule;
-use anyhow::{Context as _, Result, bail};
+use ants_daemon::secrets::creds::Seed;
+use anyhow::{Context as _, Result, anyhow, bail};
 
 /// Check that the credentials of `ants`, of the `schedules` and the host's (`host`) name one bus account, and that no
 /// ant or schedule is served without credentials beside others served with them.
@@ -64,12 +65,22 @@ pub(super) fn one_colony(ants: &[Ant], schedules: &[Schedule], host: Option<&Hos
     Ok(())
 }
 
-/// The public key of the bus account that signed the credentials file at `path`.
+/// The public key of the bus account that signed the credentials file at `path`, whose seed, or the public key it is
+/// stored under, is whole and the user JWT's: a file the ant could not connect with fails here, not at its restart.
 fn account_of(path: &Path) -> Result<String> {
     let text = std::fs::read_to_string(path).context("cannot be read")?;
     let jwt = crate::auth::creds_jwt(&text).context("no user JWT (a half-written file?)")?;
     let (claims, body) =
         crate::auth::verified_body(jwt).context("the user JWT does not verify (a half-written file?)")?;
+    let key = match ants_daemon::secrets::creds::seed_of(&text).context("no seed (a half-written file?)")? {
+        Seed::File(seed) => nkeys::KeyPair::from_seed(seed)
+            .map_err(|e| anyhow!("the seed does not parse (a half-written file?): {e}"))?
+            .public_key(),
+        Seed::Stored(key) => key.to_owned(),
+    };
+    if key != claims.sub {
+        bail!("the seed is not of the user JWT's key {} (a half-written file?)", claims.sub);
+    }
     Ok(account_in(&claims.iss, &body))
 }
 
@@ -188,6 +199,16 @@ mod tests {
             let text = whole.replacen(jwt, &jwt[..cut], 1);
             let err = format!("{:#}", check(Some(&text)).unwrap_err());
             assert!(err.contains("ant dev-b") && err.contains("torn.creds"), "cut at {cut}: {err}");
+        }
+        let seed = whole.lines().find(|line| line.starts_with("SU")).unwrap();
+        let after_jwt = whole.find(jwt).unwrap() + jwt.len();
+        for (text, says) in [
+            (whole.replacen(seed, &seed[..seed.len() / 2], 1), "does not parse"),
+            (whole[..after_jwt + 40].to_owned(), "no seed"),
+            (whole.replacen(seed, &nkeys::KeyPair::new_user().seed().unwrap(), 1), "not of the user JWT's key"),
+        ] {
+            let err = format!("{:#}", check(Some(&text)).unwrap_err());
+            assert!(err.contains("ant dev-b") && err.contains(says), "{says}: {err}");
         }
         check(Some(&whole)).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();

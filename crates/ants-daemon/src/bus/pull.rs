@@ -175,6 +175,26 @@ pub fn pull_anew() {
     }
 }
 
+/// Drop `messages`, a reader stopping, and hand back at once, rather than after their ack wait, the messages it
+/// received and has yet to yield: dropped unread, they would come again only once their ack wait is over.
+///
+/// They are taken out without awaiting, so no new request goes out, and naked only once `messages` is dropped: its
+/// subscription is withdrawn before the server, its slots freed, could deliver them again into it. Taking out stops at
+/// the first error or a message being acked unseen, leaving those after it to their ack wait.
+pub async fn hand_back<S, E>(mut messages: S)
+where
+    S: futures::Stream<Item = Result<jetstream::Message, E>> + Unpin,
+{
+    let mut received = Vec::new();
+    while let Some(Some(Ok(msg))) = messages.next().now_or_never() {
+        received.push(msg);
+    }
+    drop(messages);
+    for msg in received {
+        super::nak(&msg, None).await;
+    }
+}
+
 async fn open(consumer: PullConsumer) -> Result<Stream, StreamError> {
     consumer.stream().heartbeat(IDLE_HEARTBEAT).messages().await
 }

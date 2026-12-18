@@ -272,7 +272,7 @@ impl Inbox<'_> {
         }
 
         self.workload.stop_taking();
-        drop(messages);
+        bus::hand_back(messages).await;
         self.finish(running, stop, threads, asks, answering).await;
     }
 
