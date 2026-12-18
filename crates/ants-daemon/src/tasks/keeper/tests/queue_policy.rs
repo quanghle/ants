@@ -4,8 +4,8 @@
 //! even when a keeper missed deleting it, an interrupted write mended by repair, a keeper started again writing
 //! nothing new, a live attempt and a fired wait kept whatever the focus, a review moving with the task it reviews, and
 //! a board focusing on none keeping its entries through its settings and once its focus is cleared, and a failed
-//! write or repair leaving the queue for the next ordinary write to write whole, and a removal, a board leaving, a
-//! freeze and a recorded candidate written as writing the queue whole would write them.
+//! write or repair leaving the queue for the next ordinary write to write whole, and a removal, a prerequisite on
+//! another board, a board leaving, a freeze, a recorded candidate and completion written as writing the queue whole would write them.
 
 use ants_proto::{DispatchRank, FocusOp, MilestoneId, MilestoneOp};
 
@@ -163,7 +163,8 @@ async fn removal_terms(stores: &Stores, m: &MilestoneId, tasks: &TaskId) -> ants
 }
 
 #[tokio::test]
-async fn a_removal_a_board_leaving_a_freeze_and_a_candidate_write_the_queue_as_writing_it_whole_would() {
+async fn a_removal_a_cross_board_prerequisite_a_board_leaving_a_freeze_a_candidate_and_completion_write_the_queue_as_writing_it_whole_would()
+ {
     let Some(server) = NatsServer::start() else { return };
     let js = super::milestones::two_boards(&server).await;
     let keeper = keeper(&js).await;
@@ -202,6 +203,20 @@ async fn a_removal_a_board_leaving_a_freeze_and_a_candidate_write_the_queue_as_w
     assert_eq!(pooled(stores, &gone).await, None);
     as_whole(&keeper, "a task removed").await;
 
+    // A blocker on sq needing a task of hb: a prerequisite across boards, gained and lost as the whole queue has it.
+    let blocker = task_on(&keeper, "sq", "Blocker").await;
+    let prereq = task_on(&keeper, "hb", "Prereq").await;
+    let blocking =
+        MilestoneOp::ScopeAdd { milestone: m.clone(), tasks: vec![blocker.clone()], blocker: true, reason: None };
+    milestone_applied(answer(&keeper, &ms(&lead, blocking)).await);
+    depend(&keeper, &blocker, &prereq, true).await;
+    assert_eq!(rank(&entry_of(stores, "eng", &prereq).await), Some(DispatchRank::BlockerOrPrereq.as_u8()));
+    as_whole(&keeper, "a prerequisite on another board").await;
+    depend(&keeper, &blocker, &prereq, false).await;
+    as_whole(&keeper, "the prerequisite on another board lost").await;
+    let done = |task: &TaskId| change(&human(), task, TaskChange::closed(Resolution::Done, "in", None));
+    applied(Some(answer(&keeper, &done(&blocker)).await));
+
     // hb leaves, its task removed with it.
     let terms = removal_terms(stores, &m, &theirs).await;
     let leave =
@@ -232,6 +247,31 @@ async fn a_removal_a_board_leaving_a_freeze_and_a_candidate_write_the_queue_as_w
     assert_eq!(pooled(stores, &scoped).await.unwrap().focus_seq, last);
     assert!(pooled(stores, &scoped).await.unwrap().since > before.since);
     as_whole(&keeper, "a candidate recorded").await;
+
+    // Completed once its work is in and signed off: the focus cleared, the held task back unfocused.
+    applied(Some(answer(&keeper, &done(&scoped)).await));
+    let (version, commit) = ("1.0".to_owned(), "0123456789abcdef0123456789abcdef01234567".to_owned());
+    let verify = MilestoneOp::VerifyCandidate {
+        milestone: m.clone(),
+        board: "sq".parse().unwrap(),
+        version: version.clone(),
+        commit: commit.clone(),
+        verified_tasks: [scoped.clone(), blocker.clone()].into(),
+        observed_at: Utc::now(),
+        note: None,
+    };
+    milestone_applied(answer(&keeper, &ms(&lead, verify)).await);
+    let sign = MilestoneOp::SignOffCandidate {
+        milestone: m.clone(),
+        board: "sq".parse().unwrap(),
+        version,
+        commit,
+        reason: None,
+    };
+    milestone_applied(answer(&keeper, &ms(&lead, sign)).await);
+    milestone_applied(answer(&keeper, &ms(&lead, MilestoneOp::Complete { milestone: m.clone(), reason: None })).await);
+    assert_eq!(rank(&pooled(stores, &loose).await), Some(DispatchRank::Unfocused.as_u8()));
+    as_whole(&keeper, "completed").await;
 }
 
 /// The stored change's last sequence, under the attempt's `fence` when given.
