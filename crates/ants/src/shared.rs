@@ -37,8 +37,14 @@ fn capabilities(human: &UserId, permissions: Option<&Permissions>, domain: Optio
     capabilities.taskread.then_some(capabilities)
 }
 
-/// How long a subscription waits for the server to have it: as long as a read of the keeper waits for its answer.
-const FLUSH_WAIT: Duration = ants_client::client::milestones::TASKREAD_WAIT;
+/// How long a publish or a subscription waits at most, as long as a read of the keeper waits for its answer: while the
+/// connection is down, async-nats holds both until it is back.
+const CALL_WAIT: Duration = ants_client::client::milestones::TASKREAD_WAIT;
+
+/// `call`, failed as [`TransportError::TimedOut`] past [`CALL_WAIT`].
+async fn bounded<T>(call: impl Future<Output = Result<T, TransportError>>) -> Result<T, TransportError> {
+    tokio::time::timeout(CALL_WAIT, call).await.unwrap_or(Err(TransportError::TimedOut))
+}
 
 /// A client's [`Transport`] over a connection already made: connecting again does nothing, and a subscription hears
 /// and requests hear only what clients published ([`relayed::subscribe`]).
@@ -79,7 +85,7 @@ impl Transport for Link {
     }
 
     fn publish(&self, message: Message) -> Pending<'_, Result<(), TransportError>> {
-        Box::pin(async move {
+        Box::pin(bounded(async move {
             let headers = headers_of(&message).unwrap_or_default();
             let Message { subject, reply, payload, .. } = message;
             let published = match reply {
@@ -87,18 +93,16 @@ impl Transport for Link {
                 None => self.0.publish_with_headers(subject, headers, payload.into()).await,
             };
             published.map_err(other)
-        })
+        }))
     }
 
     fn subscribe(&self, subject: String) -> Pending<'_, Result<Box<dyn Subscription>, TransportError>> {
-        Box::pin(async move {
+        Box::pin(bounded(async move {
             let heard = relayed::subscribe(&self.0, subject).await.map_err(other)?;
-            // The server has the subscription before a request it is to hear the answer of goes out. While the
-            // connection is down a flush waits for it to come back, so it waits no longer than a read does.
-            let flushed = tokio::time::timeout(FLUSH_WAIT, self.0.flush()).await;
-            flushed.map_err(|_| TransportError::TimedOut)?.map_err(other)?;
+            // The server has the subscription before a request it is to hear the answer of goes out.
+            self.0.flush().await.map_err(other)?;
             Ok(Box::new(Subscribed(heard)) as Box<dyn Subscription>)
-        })
+        }))
     }
 
     fn request(&self, message: Message, wait: Duration) -> Pending<'_, Result<Message, TransportError>> {
@@ -142,6 +146,14 @@ mod tests {
 
     fn alice() -> UserId {
         "alice".parse().unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_held_while_the_connection_is_down_times_out() {
+        let started = tokio::time::Instant::now();
+        let held = bounded(std::future::pending::<Result<(), TransportError>>()).await;
+        assert_eq!((held, started.elapsed()), (Err(TransportError::TimedOut), CALL_WAIT));
+        assert_eq!(bounded(async { Ok(1) }).await, Ok(1));
     }
 
     #[test]
