@@ -171,6 +171,10 @@ pub struct AntTemplate {
     pub max_parked_on_review: Option<usize>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// The commands registering and retiring the commit signing key of an ant added from it where its commits are
+    /// checked.
+    #[serde(default)]
+    pub signing_key: SigningKeyCommands,
     pub worktrees: Option<bool>,
     #[serde(default = "default_idle_timeout", deserialize_with = "ants_proto::duration::deserialize")]
     pub idle_timeout: Duration,
@@ -189,6 +193,24 @@ pub struct AntTemplate {
     #[serde(default)]
     pub(crate) fallback: Vec<String>,
 }
+
+/// A template's `signing_key`: the commands, each a program and its arguments, run with an ant's `env` once its commit
+/// signing key is made or found as it is added (`register`), and as it is retired (`retire`). In their arguments,
+/// [`KEY`] stands for the public key's file, [`FINGERPRINT`] for its SHA256 fingerprint, [`ANT`] and [`MANAGER`] as in
+/// `env`. Empty: none run.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SigningKeyCommands {
+    #[serde(default)]
+    pub register: Vec<String>,
+    #[serde(default)]
+    pub retire: Vec<String>,
+}
+
+/// The placeholder of a `signing_key` command's argument for the public key's file.
+pub const KEY: &str = "<key>";
+/// The placeholder of a `signing_key` command's argument for the public key's SHA256 fingerprint.
+pub const FINGERPRINT: &str = "<fingerprint>";
 
 /// How long the credentials of an added ant are valid unless its template says.
 pub const DEFAULT_TTL: Duration = Duration::from_hours(30 * 24);
@@ -393,6 +415,11 @@ impl AntTemplate {
             bail!("{}: turn_budget must be at least 1", at());
         }
         crate::harness::validate_env(&self.env).with_context(at)?;
+        for (which, command) in [("register", &self.signing_key.register), ("retire", &self.signing_key.retire)] {
+            if command.first().is_some_and(|program| program.trim().is_empty()) {
+                bail!("{}: signing_key.{which} names no program", at());
+            }
+        }
         crate::permission::Allowlist::parse(&self.allow).with_context(|| format!("{}: allow", at()))?;
         for (set, rules) in &self.allow_sets {
             crate::permission::Allowlist::parse(rules).with_context(|| format!("{}: allow_sets.{set}", at()))?;

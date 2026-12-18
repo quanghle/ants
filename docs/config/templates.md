@@ -35,6 +35,7 @@ worktrees = true                           # worktree_base, worktree_cap, publis
                                            # spend_warn_percent, fallback
 fallback = ["copilot", ":claude-haiku-4-5"] # fallbacks of every ant from this template, see below
 ttl = "30d"                                # validity of its ants' credentials (default 30d, at least 1h), see below
+signing_key = { register = ["anthub", "key", "add", "<key>"], retire = ["anthub", "key", "remove", "<fingerprint>"] } # see below
 ```
 
 Allowed per-ant overrides within template bounds:
@@ -59,3 +60,9 @@ For private Git origins, append the [unattended Git helper entries](worktrees.md
 The credentials `ants signer` signs for an ant added from the template expire after its `ttl`, and the ant's daemon renews them while the ant is served ([Added ants' credentials](../auth.md#added-ants-credentials)): at half of their lifetime it asks the signer, which gives new credentials valid for the template's `ttl` at that time, so a changed `ttl` reaches an ant at its next renewal. `ttl` is fixed on the template: a request cannot set it, and it is not an `[[ant]]` key. Retiring an ant revokes its keys, whose revocations the account drops once the keys' credentials have expired, so a short `ttl` (`7d`, `1d`) keeps a template whose workers come and go from filling the account's revocation list; a long one outlasts more days without a running signer. Zero and anything under `1h` fail config loading.
 
 Removing a manager from `managers` blocks new additions and the renewal of the credentials of the workers it added, which keep running until their credentials expire; removing the template does the same for its workers.
+
+## Commit signing keys
+
+An ant whose template `env` has Git sign commits with an SSH key in a file (`GIT_CONFIG_*` setting `gpg.format = ssh` and `user.signingkey` to a path, `~/` the user's home) gets that key as `request_ant` adds it, before it is listed: an ed25519 key pair made on the manager's machine with `ssh-keygen` (the private key never leaving it), or the pair already there from an earlier add of the name, signing again. Its public key is listed for the ant's `user.email` in the allowed signers file (`gpg.ssh.allowedSignersFile` of the `env`, else of the user's Git configuration), replacing the lines naming that key. Then the template's `signing_key.register` command, if any, registers it where the ant's commits are checked: a program and its arguments, run in the ant's workdir with the ant's `env`, `<key>` standing for the public key's file, `<fingerprint>` for its SHA256 fingerprint, `<ant>` and `<manager>` as in `env`. ants calls no forge itself; with anthub, `anthub key add <key>` signs in with the `ANTHUB_URL` and `ANTHUB_CREDS` the `env` sets. `request_ant`'s outcome names the key made or found, and what failed: a key that could not be made does not exist, and one not registered is not verified by the forge until a human registers it; neither stops the add.
+
+Retiring the ant (`retire_ant`, `ants retire`) runs `signing_key.retire`, if any, with the same placeholders, before its credentials are revoked, and marks the key's lines in the allowed signers file `valid-before` the retirement, so the commits it signed before stay verified and later ones are refused. The key's files stay: a later `request_ant` of the name signs with the same key, listed and registered again. A template naming a command with an empty program fails config loading.

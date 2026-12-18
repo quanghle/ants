@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ants_daemon::profile::template::SigningKeyCommands;
 use ants_daemon::records::direct_kv::{DirectKv, Lookup};
 use ants_daemon::secrets::creds::Finding;
 use ants_daemon::secrets::keystore;
@@ -132,6 +133,11 @@ async fn end_runs(js: &Context, domain: Option<&JsDomain>, ant: &UserId) -> Resu
 pub struct Unlisted {
     pub env: std::collections::BTreeMap<String, String>,
     pub template: String,
+    /// The manager that added it.
+    pub added_by: Option<UserId>,
+    pub workdir: PathBuf,
+    /// Its template's commands retiring its commit signing key, none when the file has the template no more.
+    pub signing_key: SigningKeyCommands,
     /// Its credentials file, as the entry named it.
     pub creds: Option<PathBuf>,
     /// The public key of those credentials, when the file reads.
@@ -175,7 +181,18 @@ pub fn unlist(path: &Path, name: &UserId, manager: Option<&UserId>, user_home: &
         ants_daemon::provider::events::unmark_retired(&home);
         return Err(e);
     }
-    Ok(Unlisted { env: ant.env.clone(), template, creds: ant.creds.clone(), key, home })
+    let signing_key =
+        loaded.templates.iter().find(|t| t.name == template).map_or_else(Default::default, |t| t.signing_key.clone());
+    Ok(Unlisted {
+        env: ant.env.clone(),
+        template,
+        added_by: ant.added_by.clone(),
+        workdir: ant.workdir.clone(),
+        signing_key,
+        creds: ant.creds.clone(),
+        key,
+        home,
+    })
 }
 
 /// The public key of the credentials at `path`.
@@ -441,6 +458,14 @@ async fn home_lines(
     lines
 }
 
+/// Retire the commit signing key of `name`, unlisted as `unlisted`, if any: [`crate::signing::commit_key::retire`].
+async fn retire_commit_key(name: &UserId, unlisted: Option<&Unlisted>, user_home: &Path) -> Option<String> {
+    let u = unlisted?;
+    let at = chrono::Utc::now();
+    crate::signing::commit_key::retire(name, u.added_by.as_ref(), &u.env, &u.signing_key, &u.workdir, user_home, at)
+        .await
+}
+
 /// Retire the ant `args` names, as a human: any ant added from a template, whichever manager added it, unless it leads
 /// a team. `colony`, the connection to read the colony and the teams through, if any, waits up to `wait` for the
 /// daemon to stop the ant, and takes the ant off its team; `url` is where to
@@ -488,6 +513,8 @@ pub async fn retire(
         None => None,
     };
     let dir = crate::auth::team_dir(args.dir.clone())?;
+    // Before the revocation, as the retire command may sign in with the ant's credentials.
+    retire_commit_key(name, unlisted.as_ref(), user_home).await.inspect(|said| println!("{said}"));
     let revoked = match crate::auth::account_key(&dir) {
         Ok(_) => {
             let revoked = crate::signing::signer::revoke_added(&dir, name, None, key.as_deref())?;
@@ -611,6 +638,9 @@ mod tests {
         let unlisted = Unlisted {
             env: Default::default(),
             template: "worker".to_owned(),
+            added_by: None,
+            workdir: dir.clone(),
+            signing_key: Default::default(),
             creds: None,
             key: None,
             home: home.clone(),

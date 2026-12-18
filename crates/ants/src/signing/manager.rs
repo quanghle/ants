@@ -18,7 +18,7 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use nkeys::KeyPair;
 
-use crate::signing::{retire, signer};
+use crate::signing::{commit_key, retire, signer};
 use crate::{ants::add, auth};
 
 /// Where and how a manager ant's daemon adds ants.
@@ -136,6 +136,18 @@ impl Manager {
             };
             said.push_str(&uplink);
         }
+        // Before listing the ant, so its first commit is signed.
+        let signing_key = loaded
+            .templates
+            .iter()
+            .find(|t| t.name == template)
+            .map_or_else(Default::default, |t| t.signing_key.clone());
+        if let Some(key) =
+            commit_key::provision(&name, &manager, &ant.env, &signing_key, &ant.workdir, &self.user_home).await
+        {
+            said.push(' ');
+            said.push_str(&key);
+        }
         let entry = config::template_entry(&name, &template, &manager, Some(&out), &request)?;
         config::append(&self.config, &entry)
             .with_context(|| format!("listing {name}, whose credentials are in {}", out.display()))?;
@@ -153,15 +165,18 @@ impl Manager {
         let creds = self.creds.as_deref().context("the manager has no credentials (`creds`) to sign a request")?;
         let left = self.keys.join(format!("{name}.creds"));
         let listed = config::load(&self.config)?.ants.iter().any(|a| a.name == name);
-        let (template, path, key, home, env) = match listed {
+        let (unlisted, path, key) = match listed {
             true => {
                 let unlisted = retire::unlist(&self.config, &name, Some(&manager), &self.user_home)?;
-                let path = unlisted.creds.unwrap_or(left);
-                (Some(unlisted.template), path, unlisted.key, Some(unlisted.home), Some(unlisted.env))
+                let (path, key) = (unlisted.creds.clone().unwrap_or(left), unlisted.key.clone());
+                (Some(unlisted), path, key)
             }
-            false if left.exists() => (None, left.clone(), Some(retire::key_of(&left)?), None, None),
+            false if left.exists() => (None, left.clone(), Some(retire::key_of(&left)?)),
             false => bail!("the config file lists no ant {name}"),
         };
+        let template = unlisted.as_ref().map(|u| u.template.clone());
+        let home = unlisted.as_ref().map(|u| u.home.clone());
+        let env = unlisted.as_ref().map(|u| u.env.clone());
         let key = key.with_context(|| {
             format!(
                 "{name} is unlisted, but its credentials {} do not read: a human retires it with `ants retire {name}`",
@@ -172,6 +187,22 @@ impl Manager {
         let (client, js) =
             ants_daemon::bus::connect(&self.nats, Some(creds), self.js_domain.as_ref(), &manager, "retire_ant").await?;
         let stopped = retire::stopped(&js, &name, retire::STOP_WAIT).await;
+        // Before the revocation, as the retire command may sign in with the ant's credentials.
+        let commit_key = match &unlisted {
+            Some(u) => {
+                commit_key::retire(
+                    &name,
+                    Some(&manager),
+                    &u.env,
+                    &u.signing_key,
+                    &u.workdir,
+                    &self.user_home,
+                    Utc::now(),
+                )
+                .await
+            }
+            None => None,
+        };
         let until = Utc::now() + SIGNER_WAIT;
         let template_name = template.as_deref().unwrap_or_default();
         let leaf = match &self.leaf_config {
@@ -197,6 +228,7 @@ impl Manager {
                 n => format!("The signer revoked {n} key(s) of it."),
             },
         ];
+        said.extend(commit_key);
         if let Some(e) = &retired.push_error {
             said.push(format!(
                 "Pushing the revocation to the hub failed ({e}): the hub refuses the credentials once a human runs \
