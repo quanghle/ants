@@ -294,7 +294,6 @@ async fn session(
         me.clone(),
         thread_meta::open(nats, &js).await.map(|m| m.checking(feed.behalf())),
     );
-    let people = people::Io::new(js.clone());
     let searches = Searches::new(js.clone(), feed.keyring(), feed.behalf());
     let trees = tree::Io::new(js.clone(), nats.domain.cloned(), me.clone());
     let ants = ant::Io::new(js.clone(), nats.domain.cloned(), me.clone());
@@ -318,7 +317,7 @@ async fn session(
         let images = cli.inline_images.then(|| images::Io::new(images::picker(), js.clone(), feed.keyring()));
         let watched = Watched {
             acts,
-            people,
+            people: people::Io::new(js.clone()),
             searches,
             trees,
             steps: steps::Io::new(js.clone()),
@@ -332,6 +331,7 @@ async fn session(
             summaries,
             images,
             looks: faces::Io::new(js.clone()),
+            milestones: milestones::io::Io::new(crate::shared::client(nats, ctx.client.clone(), "ants-chat")),
         };
         let chat = Chat {
             feed,

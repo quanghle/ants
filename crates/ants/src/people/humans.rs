@@ -158,6 +158,17 @@ impl Rights {
         })
     }
 
+    /// What they allow publishing and hearing, as their allow lists say, a list missing allowing everything (`>`);
+    /// none without credentials, which allow everything.
+    pub fn permissions(&self) -> Option<ants_proto::Permissions> {
+        let claims = self.claims.as_ref()?;
+        let allowed = |kind: &str| match claims["nats"][kind]["allow"].as_array() {
+            Some(allow) => allow.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
+            None => vec![">".to_owned()],
+        };
+        Some(ants_proto::Permissions { publish: allowed("pub"), subscribe: allowed("sub") })
+    }
+
     /// Whether they allow publishing `subject`: listed as it is, or no publish allow list at all.
     pub fn may_publish(&self, subject: &str) -> bool {
         match &self.claims {
@@ -308,6 +319,17 @@ mod tests {
         let part = |v: &Value| BASE64URL_NOPAD.encode(&serde_json::to_vec(v).unwrap());
         let jwt = format!("{}.{}.c2ln", part(&json!({ "typ": "JWT" })), part(&claims));
         format!("-----BEGIN NATS USER JWT-----\n{jwt}\n------END NATS USER JWT------\n\nseed follows\n")
+    }
+
+    #[test]
+    fn the_permissions_are_the_allow_lists_a_list_missing_allowing_everything() {
+        assert_eq!(Rights::from_creds(None).unwrap().permissions(), None);
+        let claims = json!({ "nats": { "pub": { "allow": ["ants.taskread.alice.human"] }, "sub": {} } });
+        let rights = Rights { claims: Some(creds_claims(&creds_with(claims)).unwrap()) };
+        let permissions = rights.permissions().unwrap();
+        assert_eq!(permissions.publish, ["ants.taskread.alice.human"]);
+        assert_eq!(permissions.subscribe, [">"], "no subscribe allow list");
+        assert!(!permissions.publishes("ants.taskread.bob.human"));
     }
 
     #[test]

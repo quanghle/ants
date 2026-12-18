@@ -18,6 +18,7 @@ mod defaults;
 mod files;
 mod forge;
 mod http;
+mod shared;
 mod text;
 
 // Channels, teams, tasks and tool requests.

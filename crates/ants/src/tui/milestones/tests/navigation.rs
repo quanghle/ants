@@ -108,7 +108,7 @@ fn keys_without_milestones_handed_are_refused() {
     keys(&mut m, [Key::Enter]);
     assert_eq!(pane(&m), Pane::List);
     let shown = screen(&m, 60, 5);
-    assert!(shown.contains("no milestones handed to the view yet"), "{shown}");
+    assert!(shown.contains("no milestones read yet"), "{shown}");
 }
 
 /// The trimmed text of each row of `pane` not blank, as cut to an 80-column screen's pane.

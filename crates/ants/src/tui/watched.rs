@@ -11,7 +11,8 @@ use super::acts::{self, Acted, Acts};
 use super::model::{Action, Level, Model, Page};
 use super::search::{self, Searches};
 use super::{
-    ant, cards, catchup, credentials, faces, held, images, mcp, memories, people, settings, steps, thread, tree,
+    ant, cards, catchup, credentials, faces, held, images, mcp, memories, milestones, people, settings, steps, thread,
+    tree,
 };
 use crate::ants::avatars::Identities;
 use crate::text::excerpt;
@@ -38,6 +39,8 @@ pub struct Watched {
     pub held: held::Io,
     pub cards: cards::Io,
     pub summaries: catchup::Io,
+    /// The milestone reads, reading nothing on a bus whose credentials may not ask the keeper for them.
+    pub milestones: milestones::io::Io,
     /// The images drawn, with `[cli]` `inline_images` on.
     pub images: Option<images::Io>,
     /// The reads of the ants' identity records, for their avatars.
@@ -60,6 +63,7 @@ pub enum ViewEvent {
     Credentials(credentials::Event),
     Held(held::Event),
     Looks(Identities),
+    Milestones(milestones::io::Event),
     Image(AttachmentHandle, Option<Protocol>),
 }
 
@@ -75,6 +79,7 @@ impl Watched {
         self.mcp.watch(model.mcp_wanted());
         let (shown, unread) = model.settings_wanted().unzip();
         self.settings.watch(shown, unread.unwrap_or(false));
+        self.milestones.watch(model.milestones_wanted());
         if let Some(images) = &mut self.images {
             let wanted = images::wanted(model);
             images.want(&wanted);
@@ -105,6 +110,7 @@ impl Watched {
             event = self.credentials.next() => ViewEvent::Credentials(event),
             event = self.held.next() => ViewEvent::Held(event),
             identities = self.looks.next() => ViewEvent::Looks(identities),
+            read = self.milestones.next() => ViewEvent::Milestones(read),
             (handle, image) = next_image(self.images.as_mut()) => ViewEvent::Image(handle, image),
         }
     }
@@ -120,6 +126,7 @@ impl Watched {
         self.held.refresh();
         self.cards.refresh();
         self.looks.refresh();
+        self.milestones.refresh();
     }
 
     /// Have the images drawn again, after the terminal was handed over.
@@ -156,6 +163,7 @@ impl Model {
             ViewEvent::Credentials(event) => self.credentials_event(event, now),
             ViewEvent::Held(event) => self.held_event(event, now),
             ViewEvent::Looks(identities) => self.data.looks.set(identities),
+            ViewEvent::Milestones(read) => self.milestones_event(read),
             ViewEvent::Image(handle, image) => self.data.images.insert(handle, image),
         }
         Vec::new()
@@ -209,6 +217,20 @@ impl Model {
     pub fn settings_wanted(&self) -> Option<(UserId, bool)> {
         let Page::Ant(page) = self.page() else { return None };
         (page.pane == ant::Pane::Settings).then(|| (page.ant.clone(), page.settings.reading.is_none()))
+    }
+
+    /// What the milestones' view wants read besides the list: the milestone and task of the pane shown, if it shows.
+    pub fn milestones_wanted(&self) -> milestones::io::Wanted {
+        let Page::Milestones(page) = self.page() else { return milestones::io::Wanted::default() };
+        page.wanted()
+    }
+
+    /// Take what a milestone read brought. A read that got no answer before any did leaves the view unlisted.
+    pub fn milestones_event(&mut self, read: milestones::io::Event) {
+        match (&mut self.data.milestones, read) {
+            (None, milestones::io::Event(op, Err(e))) => tracing::debug!(?op, "reading the milestones: {e}"),
+            (shown, read) => shown.get_or_insert_default().read(read),
+        }
     }
 
     /// Take what was done to or read of the open thread besides its messages.

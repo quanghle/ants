@@ -1,7 +1,8 @@
 //! Tests of the milestones' view in `ants chat`, over the ants-proto milestone fixtures of ants-nu3.4: what each pane
 //! draws ([`render`]), focused, unfocused, restricted and missing data ([`states`]), strings made terminal-safe
-//! ([`sanitize`]) and the keys moving between and scrolling the panes ([`navigation`]). This module holds the fixtures
-//! and helpers they share. Every read-view fixture of ants-nu3.4 is handed in ([`handed`]) but
+//! ([`sanitize`]), the keys moving between and scrolling the panes ([`navigation`]) and the reads following the keeper
+//! through the shared client, across a lost connection ([`live`]). This module holds the fixtures and helpers they
+//! share. Every read-view fixture of ants-nu3.4 is handed in ([`handed`]) but
 //! 2b-removal-preview-invalidated and 2c-removal-exposure: they are removal previews, which the view drops, as it does
 //! 2-removal-preview. events.json, focus-events.json and requests.json hold events and requests, no read view.
 
@@ -19,6 +20,7 @@ use crate::tui::model::{Focus, Model, Page as View};
 use crate::tui::nav;
 use crate::tui::test_support::model;
 
+mod live;
 mod navigation;
 mod render;
 mod sanitize;
@@ -91,6 +93,25 @@ pub(crate) fn handed() -> Milestones {
     m
 }
 
+/// The lead's decision on a late merge, as the keeper's ShowMilestone carries it once ResolveLateMerge is made: no
+/// fixture holds one.
+pub(crate) fn decided() -> ants_proto::LateMergeResolution {
+    ants_proto::LateMergeResolution {
+        by: "quang".parse().unwrap(),
+        at: at(3_600),
+        action: ants_proto::LateMergeAction::ScopeOnlyAck,
+        reason: "landed after the release\u{1b}[2J, harmless".to_owned(),
+        created_tasks: Vec::new(),
+    }
+}
+
+/// Milestone ms-r7q's history with its first late merge decided ([`decided`]).
+fn resolved_history() -> MilestoneSnapshot {
+    let mut history: MilestoneSnapshot = parse(HISTORY);
+    history.post_completion_warnings[0].resolution = Some(decided());
+    history
+}
+
 /// Every pane the rows of `milestones` open, from the list down, then the task of the denied why (hub-42) and a
 /// milestone not read (ms-zzz).
 fn panes(milestones: &Milestones) -> Vec<Pane> {
@@ -112,7 +133,12 @@ fn panes(milestones: &Milestones) -> Vec<Pane> {
 /// The fields the view shows of every fixture, on every pane.
 pub(crate) fn every_field_shown() -> BTreeSet<&'static str> {
     let handed = handed();
-    panes(&handed).iter().flat_map(|pane| rows(&handed, pane)).filter_map(|row| row.field).collect()
+    let mut shown: BTreeSet<&'static str> =
+        panes(&handed).iter().flat_map(|pane| rows(&handed, pane)).filter_map(|row| row.field).collect();
+    let mut resolved = handed;
+    resolved.take(&show_op("ms-r7q"), TaskReadOutcome::Milestone(Box::new(resolved_history())));
+    shown.extend(rows(&resolved, &Pane::Milestone(id("ms-r7q"))).into_iter().filter_map(|row| row.field));
+    shown
 }
 
 /// The text of `pane`'s rows, a line each.

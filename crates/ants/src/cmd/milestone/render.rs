@@ -636,7 +636,8 @@ fn landing(repo: &str, branch: Option<&str>, merge_sha: Option<&str>) -> String 
     format!("in {} {branch} {sha}", url(repo))
 }
 
-fn late_action(action: LateMergeAction) -> &'static str {
+/// How a lead's decision on a late merge reads, here and in `ants chat`.
+pub(crate) fn late_action(action: LateMergeAction) -> &'static str {
     match action {
         LateMergeAction::ScopeOnlyAck => "acknowledged, scope unchanged",
         LateMergeAction::CreateRevertTasks => "revert",

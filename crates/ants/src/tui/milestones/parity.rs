@@ -57,6 +57,12 @@ pub const FIELDS: &[(&str, &str, &str)] = &[
         "show: the late merge warnings",
     ),
     (
+        "late merge decided",
+        "LateMergeWarning.resolution, LateMergeResolution.by, LateMergeResolution.at, LateMergeResolution.action, \
+         LateMergeResolution.reason",
+        "show: a late merge warning's `decided by`",
+    ),
+    (
         "board focus",
         "BoardFocusEntry.active_focus, BoardFocusEntry.spillover, BoardFocusEntry.backlog",
         "list: `focus:`",
@@ -125,7 +131,7 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
-    use crate::tui::milestones::tests::{ENVELOPE, HISTORY, LIST, SNAPSHOT, WHY, every_field_shown};
+    use crate::tui::milestones::tests::{ENVELOPE, HISTORY, LIST, SNAPSHOT, WHY, decided, every_field_shown};
 
     /// A JSON object of the proto type `name`, as the fixtures hold one.
     fn object(name: &str) -> Value {
@@ -148,7 +154,13 @@ mod tests {
             "MilestoneTaskView" => snapshot["boards"][0]["tasks"][0].clone(),
             "RemovalRecord" => board_with("removal_records")["removal_records"][0].clone(),
             "RemovalExposure" => history["boards"][0]["removal_exposures"][0].clone(),
-            "LateMergeWarning" => history["post_completion_warnings"][0].clone(),
+            "LateMergeWarning" => {
+                let warning = history["post_completion_warnings"][0].clone();
+                let mut warning: ants_proto::LateMergeWarning = serde_json::from_value(warning).unwrap();
+                warning.resolution = Some(decided());
+                serde_json::to_value(warning).unwrap()
+            }
+            "LateMergeResolution" => serde_json::to_value(decided()).unwrap(),
             "TaskWhySnapshot" => json(WHY),
             "TaskReadReply" => json(ENVELOPE)["reply"].clone(),
             other => panic!("no fixture object of {other}: add one to object()"),

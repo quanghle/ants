@@ -5,9 +5,11 @@
 //! blockers, dependencies, pending reviews, why it is not ready). Enter or → opens the row selected, ← or Esc goes back
 //! a pane.
 //!
-//! The view shows the snapshots handed to it ([`Milestones::take`]) and reads nothing itself: no board, task or queue
-//! read, as v1 restricts no board (`docs/design/milestones.md` §5.2). A read the keeper denied shows as restricted, a
-//! board not readable as restricted without its counts, never as zero, and what is not read yet as such. Every string
+//! The view shows the snapshots handed to it ([`Milestones::take`]), which [`io`] reads through the shared client: the
+//! list every while, and the milestone drilled into and the task's why while shown. It reads no board, task or queue
+//! itself, as v1 restricts no board (`docs/design/milestones.md` §5.2). A read the keeper denied shows as restricted,
+//! a board not readable as restricted without its counts, never as zero, and what is not read yet as such; a read
+//! that got no answer leaves what was read before, saying it is not updated. Every string
 //! of a snapshot is made one printable line ([`one_line`]) and every line clipped to the pane's width.
 //! `parity` maps each field shown to the proto field and to `ants milestone`'s output.
 
@@ -18,9 +20,10 @@ use std::fmt::Write as _;
 use ants_client::milestones::{board_readiness, overall_readiness, progress};
 use ants_proto::{
     BlockerRef, BoardFocusEntry, BoardPrefix, CandidateView, DispatchRank, EvidenceTarget, FocusStatus,
-    MilestoneBoardSnapshot, MilestoneBoardSummary, MilestoneCounts, MilestoneId, MilestoneListItem,
-    MilestoneListSnapshot, MilestoneSnapshot, MilestoneSummary, MilestoneTaskScope, MilestoneTaskView,
-    PendingReviewRef, ProjectedNotReady, TaskId, TaskReadDenial, TaskReadOp, TaskReadOutcome, TaskWhySnapshot,
+    LateMergeResolution, MilestoneBoardSnapshot, MilestoneBoardSummary, MilestoneCounts, MilestoneId,
+    MilestoneListItem, MilestoneListSnapshot, MilestoneSnapshot, MilestoneSummary, MilestoneTaskScope,
+    MilestoneTaskView, PendingReviewRef, ProjectedNotReady, TaskId, TaskReadDenial, TaskReadOp, TaskReadOutcome,
+    TaskWhySnapshot,
 };
 use chrono::{DateTime, Utc};
 use ratatui::Frame;
@@ -34,6 +37,7 @@ use super::select::{PAGE, Selection};
 use super::style;
 use crate::text::one_line;
 
+pub mod io;
 #[cfg(test)]
 mod parity;
 
@@ -41,19 +45,42 @@ mod parity;
 const MAX_TEXT: usize = 300;
 
 /// What the keeper answered of the milestone reads, as handed to the view: each read's latest answer, a denial
-/// among them.
+/// among them, and for each read whose latest try got no answer, why, until it gets one.
 #[derive(Debug, Clone, Default)]
 pub struct Milestones {
     pub list: Option<Result<MilestoneListSnapshot, TaskReadDenial>>,
     pub details: BTreeMap<MilestoneId, Result<MilestoneSnapshot, TaskReadDenial>>,
     pub why: BTreeMap<TaskId, Result<TaskWhySnapshot, TaskReadDenial>>,
+    pub failed: BTreeMap<Read, String>,
+}
+
+/// A read of the view, by what it reads: the list, a milestone in detail or why a task is not ready.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Read {
+    List,
+    Milestone(MilestoneId),
+    Why(TaskId),
+}
+
+impl Read {
+    /// What `op` reads, if the view shows it.
+    fn of(op: &TaskReadOp) -> Option<Self> {
+        match op {
+            TaskReadOp::ListMilestones(_) => Some(Self::List),
+            TaskReadOp::ShowMilestone(query) => Some(Self::Milestone(query.milestone.clone())),
+            TaskReadOp::TaskWhy { task } => Some(Self::Why(task.clone())),
+            TaskReadOp::RemovalPreview { .. } => None,
+        }
+    }
 }
 
 impl Milestones {
     /// Keep the keeper's `outcome` of the read `op`, replacing what an earlier answer to the same read held. A removal
     /// preview is not shown here.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the live reads of ants-nu3.11 hand the answers over"))]
     pub fn take(&mut self, op: &TaskReadOp, outcome: TaskReadOutcome) {
+        if let Some(read) = Read::of(op) {
+            self.failed.remove(&read);
+        }
         match (op, outcome) {
             (_, TaskReadOutcome::Milestones(list)) => self.list = Some(Ok(*list)),
             (_, TaskReadOutcome::Milestone(detail)) => {
@@ -72,6 +99,30 @@ impl Milestones {
             }
             (TaskReadOp::RemovalPreview { .. }, TaskReadOutcome::Denied(_)) => {}
         }
+    }
+
+    /// Take what a read brought: the keeper's answer, or why none came, which leaves what was read before shown.
+    pub fn read(&mut self, io::Event(op, read): io::Event) {
+        match read {
+            Ok(outcome) => self.take(&op, outcome),
+            Err(e) => {
+                if let Some(read) = Read::of(&op) {
+                    self.failed.insert(read, e);
+                }
+            }
+        }
+    }
+
+    /// Why a read the pane `wanted` shows got no answer the last time, if one did not: the task's, the milestone's,
+    /// then the list's.
+    pub fn not_updated(&self, wanted: &io::Wanted) -> Option<&str> {
+        let task = wanted.task.clone().map(Read::Why);
+        let milestone = wanted.milestone.clone().map(Read::Milestone);
+        [task, milestone, Some(Read::List)]
+            .into_iter()
+            .flatten()
+            .find_map(|read| self.failed.get(&read))
+            .map(String::as_str)
     }
 
     /// Whether anything was handed to the view: the nav lists it only then.
@@ -233,7 +284,14 @@ fn milestone_rows(milestones: &Milestones, id: &MilestoneId) -> Vec<Row> {
     }
     for warning in &detail.post_completion_warnings {
         let text = format!("{} {} on board {}", warning.task, clean(&warning.pr_url), warning.board);
-        rows.push(Row::labelled(2, "late merge", text).styled(Style::new().fg(style::WARNING)));
+        let row = Row::labelled(2, "late merge", text);
+        match &warning.resolution {
+            None => rows.push(row.styled(Style::new().fg(style::WARNING))),
+            Some(resolution) => {
+                rows.push(row);
+                rows.push(Row::plain(4, "late merge decided", late_merge_resolution(resolution)));
+            }
+        }
     }
     rows.push(Row::blank());
     rows.push(Row::heading("boards".to_owned()));
@@ -511,6 +569,12 @@ fn task_line(task: &MilestoneTaskView) -> String {
     format!("{kind}{id} [{state}] P{priority} {assignee}{marks}: {title}")
 }
 
+fn late_merge_resolution(resolution: &LateMergeResolution) -> String {
+    let action = crate::cmd::milestone::render::late_action(resolution.action);
+    let (by, at, reason) = (&resolution.by, time(resolution.at), clean(&resolution.reason));
+    format!("decided by {by} at {at}: {action}: {reason}")
+}
+
 fn pending_review(review: &PendingReviewRef) -> String {
     let assignee = review.assignee.as_ref().map_or_else(|| "unassigned".to_owned(), ToString::to_string);
     format!("review {} [{}] {assignee}: {}", review.id, review.state.as_str(), clean(&review.title))
@@ -720,6 +784,15 @@ impl Page {
         self.panes.last().expect("the list pane is never left")
     }
 
+    /// What the pane shown wants read besides the list: its milestone, and the task whose why it shows.
+    pub fn wanted(&self) -> io::Wanted {
+        match &self.shown().pane {
+            Pane::List => io::Wanted::default(),
+            Pane::Milestone(id) | Pane::Board(id, _) => io::Wanted { milestone: Some(id.clone()), task: None },
+            Pane::Task(id, _, task) => io::Wanted { milestone: Some(id.clone()), task: Some(task.clone()) },
+        }
+    }
+
     /// The pane the selected row of the pane shown opens, if any and in view.
     pub fn selected(&self, data: &Data) -> Option<Pane> {
         let milestones = data.milestones.as_ref()?;
@@ -739,7 +812,7 @@ impl Page {
 
     pub fn key(&mut self, key: Key, data: &Data) -> Option<To> {
         let Some(milestones) = data.milestones.as_ref() else {
-            return Some(To::Refused("no milestones handed to the view yet".to_owned()));
+            return Some(To::Refused("no milestones read yet".to_owned()));
         };
         match key {
             Key::Enter | Key::Right => {
@@ -769,9 +842,13 @@ impl Page {
         let keys = Line::styled(" Enter/→ open · ←/Esc back ", style::dim()).right_aligned();
         let mut block = style::block(title, focused).title_bottom(keys);
         let Some(milestones) = model.data.milestones.as_ref() else {
-            let line = Line::styled("no milestones handed to the view yet", style::dim());
+            let line = Line::styled("no milestones read yet", style::dim());
             return frame.render_widget(Paragraph::new(line).block(block), area);
         };
+        if let Some(failed) = milestones.not_updated(&self.wanted()) {
+            let text = format!(" not updated: {} ", clean(failed));
+            block = block.title(Line::styled(text, Style::new().fg(style::WARNING)).right_aligned());
+        }
         let rows = rows(milestones, &state.pane);
         let laid = Laid::new(&rows);
         let room = usize::from(area.height.saturating_sub(2)).max(1);
