@@ -15,8 +15,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use ants_client::requests::Position;
 use ants_client::tasks::{KeyMessage, is_milestone_key, read_record};
 use ants_proto::{
-    BoardPrefix, FOCUS_KEY, FocusRecord, FocusTable, MilestoneId, MilestoneRecord, TASKADM_TTL, Task, TaskId,
-    TaskRecord, TaskRefusal, TaskSet, UserId, Uuid,
+    BoardPrefix, FOCUS_KEY, FocusRecord, FocusTable, MilestoneId, MilestonePolicy, MilestoneRecord, TASKADM_TTL, Task,
+    TaskId, TaskKind, TaskRecord, TaskRefusal, TaskSet, UserId, Uuid,
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -118,6 +118,12 @@ pub(super) struct View {
     recent: VecDeque<(DateTime<Utc>, Uuid)>,
     /// Whether the view took the log once ([`View::start`]).
     started: bool,
+    /// Whether it took a record of the focus, or of a milestone that can move the policy
+    /// ([`ants_proto::MilestoneChange::moves_policy`]), since the queue was last written whole ([`View::policy_moved`]).
+    policy_moved: bool,
+    /// The prerequisites of each live milestone, each with the record it has been one since, as the queue was last
+    /// written ([`View::prereqs_moved`]).
+    prereqs: BTreeMap<MilestoneId, BTreeMap<TaskId, u64>>,
 }
 
 impl View {
@@ -204,11 +210,15 @@ impl View {
         match record {
             AnyRecord::Task(record) => Some(self.take_task_of(*record)),
             AnyRecord::Milestone(record) => {
+                if record.event.change.moves_policy() {
+                    self.policy_moved = true;
+                }
                 self.milestones.insert(record.milestone.id.clone(), *record);
                 None
             }
             AnyRecord::Focus(record) => {
                 self.focus = record.table;
+                self.policy_moved = true;
                 None
             }
         }
@@ -334,8 +344,60 @@ impl View {
         children.filter_map(|n| n.parse::<u32>().ok()).max().unwrap_or_default()
     }
 
+    /// The milestone policy over the view's tasks, milestones and focus.
+    pub fn policy(&self) -> MilestonePolicy<'_> {
+        MilestonePolicy::new(&self.set, self.milestones.values().map(|r| &r.milestone), &self.focus)
+    }
+
+    /// Whether a record of the focus, or of a milestone that can move the policy, was taken since the last
+    /// [`View::take_policy_moved`].
+    pub fn policy_moved(&self) -> bool {
+        self.policy_moved
+    }
+
+    /// Whether a record of the focus, or of a milestone that can move the policy, was taken since the last call: one
+    /// may change the due state of any task, which only writing the queue whole covers.
+    pub fn take_policy_moved(&mut self) -> bool {
+        std::mem::take(&mut self.policy_moved)
+    }
+
+    /// Have the next queue write write it whole: one failed after [`Self::take_policy_moved`] and
+    /// [`Self::prereqs_moved`] had cleared what it was to write.
+    pub fn rewrite_whole(&mut self) {
+        self.policy_moved = true;
+    }
+
+    /// The tasks whose standing as a prerequisite of a live milestone changed since the last call, and their reviews,
+    /// which rank as they do: each one gained or lost, the paths an edit opened and those it ended alike, and each
+    /// whose record it has been one since ([`MilestonePolicy::prereqs`]) moved. One whose paths changed elsewhere is
+    /// not.
+    pub fn prereqs_moved(&mut self) -> BTreeSet<TaskId> {
+        let policy = MilestonePolicy::new(&self.set, self.milestones.values().map(|r| &r.milestone), &self.focus);
+        let now: BTreeMap<_, _> =
+            self.milestones.keys().filter_map(|id| Some((id.clone(), policy.prereqs(id)?.clone()))).collect();
+        let empty = BTreeMap::new();
+        let mut touched = BTreeSet::new();
+        for id in self.prereqs.keys().chain(now.keys()) {
+            let (before, after) = (self.prereqs.get(id).unwrap_or(&empty), now.get(id).unwrap_or(&empty));
+            for task in before.keys().chain(after.keys()) {
+                if before.get(task) != after.get(task) {
+                    touched.insert(task.clone());
+                }
+            }
+        }
+        let reviews: Vec<TaskId> = touched
+            .iter()
+            .flat_map(|t| self.set.children(t))
+            .filter(|c| self.set.get(c).is_some_and(|c| c.kind == TaskKind::Review))
+            .cloned()
+            .collect();
+        touched.extend(reviews);
+        self.prereqs = now;
+        touched
+    }
+
     /// The tasks a change of the tasks of `moved` may change the due state of: each task itself, the parents it has
-    /// and had, which wait for it, and the tasks it blocks.
+    /// and had, which wait for it, the tasks it blocks, and its reviews, which rank and hold as the task they review.
     pub fn touched(&self, moved: &[Moved]) -> BTreeSet<TaskId> {
         let mut touched = BTreeSet::new();
         for Moved { task, parents_before } in moved {
@@ -344,6 +406,9 @@ impl View {
             if let Some(now) = self.set.get(task) {
                 touched.extend(now.parents());
             }
+            let reviews =
+                self.set.children(task).filter(|c| self.set.get(c).is_some_and(|c| c.kind == TaskKind::Review));
+            touched.extend(reviews.cloned());
         }
         let changed: BTreeSet<&TaskId> = moved.iter().map(|m| &m.task).collect();
         for task in self.set.tasks() {

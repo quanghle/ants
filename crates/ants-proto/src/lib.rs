@@ -229,6 +229,7 @@ pub use tasks::{
     Decision, DuplicatePlan, DuplicateResolution, DuplicateWorld, Effect, FocusTable, FoldError, FreshPull, Milestone,
     MilestonePolicy, MilestoneWorld, PlanPick, PlanReads, PlanSlot, RemovalEvidenceAtApply, ScopeEntry, TaskFacts,
     TaskSchedule, WorldTask, decide_focus, decide_milestone, plan_duplicate_close, plan_order, prerequisites,
+    prerequisites_since,
 };
 pub use tasks::{
     DuplicateMilestoneMove, DuplicateMove, FocusRecord, FollowUpSpec, LateMergeRef, MilestoneRecord, MovedKey, Pending,

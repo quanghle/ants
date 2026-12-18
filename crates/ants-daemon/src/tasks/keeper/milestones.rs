@@ -281,13 +281,17 @@ impl Keeper {
                 Err(refusal) => return refused(refusal),
             };
             let stored = self.stores.tasks.append(&put.key, put.payload, view.upto, put.key_last).await?;
-            if let Err(refusal) = self.catch_up(view).await? {
-                return refused(refusal);
-            }
+            let moved = match self.catch_up(view).await? {
+                Ok(moved) => moved,
+                Err(refusal) => return refused(refusal),
+            };
             if stored {
                 tracing::info!(by = %request.by, key = put.key, "stored a milestone change");
             }
             self.reconcile_pending(view).await?;
+            if !moved.is_empty() || view.policy_moved() {
+                self.write_queue(view, moved).await;
+            }
             if let Some(stored) = view.stored(&request.id, &request.by) {
                 return Ok(outcome_of(view, stored));
             }

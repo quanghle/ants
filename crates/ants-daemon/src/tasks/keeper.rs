@@ -339,7 +339,13 @@ impl Keeper {
         if let Err(error) = self.report_cycles(&mut state.view).await {
             tracing::warn!(%error, "reporting circular waits");
         }
-        queue::rebuild(&self.stores, &state.view.set, Utc::now()).await
+        state.view.take_policy_moved();
+        state.view.prereqs_moved();
+        let written = queue::rebuild(&self.stores, &state.view.set, &state.view.policy(), Utc::now()).await;
+        if written.is_err() {
+            state.view.rewrite_whole();
+        }
+        written
     }
 
     /// One keeper note on the first task by id. The log survives changes of keeper, and the
@@ -674,18 +680,28 @@ impl Keeper {
         }
     }
 
-    /// Write the queue entries of the tasks `moved` touched, again while other changes are stored meanwhile, which
-    /// their keepers write too: best effort, as [`Keeper::repair`] writes it whole again.
+    /// Write the queue entries of the tasks `moved` touched, with those whose standing as a milestone's prerequisite
+    /// moved, or the queue whole when a milestone or the focus moved, again while other changes are stored meanwhile,
+    /// which their keepers write too: best effort, as [`Keeper::repair`] writes it whole again.
     async fn write_queue(&self, view: &mut View, mut moved: Vec<Moved>) {
         let mut touched = BTreeSet::new();
         for _ in 0..QUEUE_TRIES {
+            let whole = view.take_policy_moved();
             touched.extend(view.touched(&moved));
-            if let Err(e) = queue::sync(&self.stores, &view.set, &touched, Utc::now()).await {
+            touched.extend(view.prereqs_moved());
+            let (policy, now) = (view.policy(), Utc::now());
+            let written = if whole {
+                queue::rebuild(&self.stores, &view.set, &policy, now).await
+            } else {
+                queue::sync(&self.stores, &view.set, &policy, &touched, now).await
+            };
+            if let Err(e) = written {
                 tracing::warn!(error = format!("{e:#}"), "writing what is due");
+                view.rewrite_whole();
                 return;
             }
             moved = match self.catch_up(view).await {
-                Ok(Ok(moved)) if !moved.is_empty() => moved,
+                Ok(Ok(moved)) if !moved.is_empty() || view.policy_moved() => moved,
                 _ => return,
             };
         }

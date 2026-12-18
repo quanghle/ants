@@ -169,6 +169,7 @@ impl TaskDraft {
             created_at: at,
             updated_at: at,
             graph_seq: 0,
+            priority_seq: 0,
             pending_removal_watches: Vec::new(),
             pending_duplicate: None,
         };
@@ -578,16 +579,21 @@ impl TaskRecord {
             if self.task.graph_seq == 0 {
                 task.graph_seq = 0;
             }
+            if self.task.priority_seq == 0 {
+                task.priority_seq = 0;
+            }
             task.replays_as(&self.task)
         })
     }
 
-    /// Settle the attempt fence or input wait revision from the record's stream sequence, which it cannot hold itself.
+    /// Settle the attempt fence, input wait revision, graph or priority sequence from the record's stream sequence,
+    /// which it cannot hold itself.
     pub fn settle(&mut self, seq: u64) {
         if self.event.change.moves_graph() {
             self.task.graph_seq = seq;
         }
         match &self.event.change {
+            TaskChange::Prioritized { .. } => self.task.priority_seq = seq,
             TaskChange::AttemptStarted { .. } => {
                 if let Some(attempt) = self.task.attempt.as_mut().filter(|a| a.fence == 0) {
                     attempt.fence = seq;

@@ -169,6 +169,18 @@ pub struct Milestone {
     pub applied_origins: BTreeSet<(MilestoneId, u64)>,
     /// The stream sequence of its key's last record.
     pub last_seq: u64,
+    /// The stream sequence of the record that last changed its phase: its creation's while planning.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub phase_seq: u64,
+    /// The stream sequence of the record that last changed where each task stands in it: added to or removed from its
+    /// scope, marked a blocker or not, excepted from its freeze, carried over or resolved as a duplicate. Kept once the
+    /// task leaves, so what a task's schedule was read at never goes back ([`crate::MilestonePolicy::policy_seq`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub task_seq: BTreeMap<TaskId, u64>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Why a milestone's records do not fold.
@@ -219,6 +231,8 @@ impl Milestone {
             duplicates: BTreeMap::new(),
             applied_origins: BTreeSet::new(),
             last_seq: seq,
+            phase_seq: seq,
+            task_seq: BTreeMap::new(),
         })
     }
 
@@ -242,6 +256,20 @@ impl Milestone {
     /// The boards that accepted it.
     pub fn accepted_boards(&self) -> impl Iterator<Item = &BoardPrefix> {
         self.boards.iter().filter(|(_, p)| p.is_accepted()).map(|(b, _)| b)
+    }
+
+    /// The tasks it keeps, in its scope, carried out, excepted or resolved as duplicates, that no record of its own
+    /// sequenced in [`Self::task_seq`]: kept by a record stored before it did ([`Self::task_seq_of`]).
+    pub fn unsequenced_tasks(&self) -> impl Iterator<Item = &TaskId> {
+        let kept = self.scope.keys().chain(self.carried_out.keys()).chain(self.exceptions.keys());
+        kept.chain(self.duplicates.keys()).filter(|t| !self.task_seq.contains_key(*t))
+    }
+
+    /// The record that last moved `task` in it ([`Self::task_seq`]), or for a task kept by a record stored before
+    /// `task_seq` existed, its creation: such a record came before any focus or activation, and its creation, unlike
+    /// its last record, is a value no later record moves.
+    pub fn task_seq_of(&self, task: &TaskId) -> u64 {
+        self.task_seq.get(task).copied().unwrap_or(self.created.seq)
     }
 
     pub fn accepted(&self, board: &BoardPrefix) -> Option<&BoardParticipation> {
@@ -325,6 +353,7 @@ impl Milestone {
         if seq <= self.last_seq {
             return Err(FoldError::OutOfOrder { milestone: self.id.clone(), seq, last: self.last_seq });
         }
+        let phase = self.phase;
         match &event.change {
             MilestoneChange::Created { .. } => {
                 return Err(FoldError::CreatedTwice { milestone: self.id.clone(), seq });
@@ -347,6 +376,12 @@ impl Milestone {
             | MilestoneChange::LateMergeResolved { .. } => self.apply_watch(event, seq),
             MilestoneChange::RemovalLateMergeObserved { .. } => self.apply_late_merge(event, seq),
             _ => self.apply_scope(event, seq),
+        }
+        for task in scope_tasks(&event.change) {
+            self.task_seq.insert(task.clone(), seq);
+        }
+        if self.phase != phase {
+            self.phase_seq = seq;
         }
         self.last_seq = seq;
         Ok(())
@@ -816,6 +851,23 @@ fn known_arm(arm: &ObservableArmState) -> Option<KnownArmBaseline> {
     }
 }
 
+/// The tasks a change of a milestone's scope moves in it, as [`Milestone::task_seq`] records them.
+fn scope_tasks(change: &MilestoneChange) -> Vec<&TaskId> {
+    match change {
+        MilestoneChange::ScopeAdded { tasks, .. }
+        | MilestoneChange::CarriedOver { tasks, .. }
+        | MilestoneChange::CarriedOverIn { tasks, .. } => tasks.iter().collect(),
+        MilestoneChange::BlockerSet { task, .. }
+        | MilestoneChange::ExceptionGranted { task, .. }
+        | MilestoneChange::ExceptionRevoked { task, .. } => vec![task],
+        MilestoneChange::DuplicateResolved { duplicate, original } => vec![duplicate, original],
+        MilestoneChange::TasksRemoved { removals } | MilestoneChange::Left { removals, .. } => {
+            removals.iter().map(|r| &r.task).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// What the milestone rules need of a task, as the keeper's view of the task log tells it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TaskFacts {
@@ -844,6 +896,10 @@ pub struct BoardFocus {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FocusTable {
     pub boards: BTreeMap<BoardPrefix, BoardFocus>,
+    /// The stream sequence of the record that last changed each board's focus, or its spillover or backlog while it
+    /// focuses on a milestone, kept once the board focuses on none again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub changed: BTreeMap<BoardPrefix, u64>,
     /// The stream sequence of the key's last record.
     pub last_seq: u64,
 }
@@ -879,6 +935,7 @@ impl FocusTable {
     }
 
     pub fn apply(&mut self, event: &FocusEvent, seq: u64) {
+        let before = self.boards.clone();
         match &event.change {
             FocusChange::FocusSet { board, milestone, .. } => {
                 self.boards.entry(board.clone()).or_default().active_focus.clone_from(milestone);
@@ -905,6 +962,15 @@ impl FocusTable {
             }
         }
         self.boards.retain(|_, focus| *focus != BoardFocus::default());
+        let boards: BTreeSet<&BoardPrefix> = before.keys().chain(self.boards.keys()).collect();
+        for board in boards {
+            let (was, is) = (before.get(board), self.boards.get(board));
+            // Spillover and backlog change nothing the policy answers on a board focusing on none, before or after.
+            let focused = [was, is].into_iter().flatten().any(|f| f.active_focus.is_some());
+            if was != is && focused {
+                self.changed.insert(board.clone(), seq);
+            }
+        }
         self.last_seq = seq;
     }
 }
@@ -948,6 +1014,13 @@ mod tests {
         let mut m = Milestone::created(&event(&id, created), 1).unwrap();
         let scope = MilestoneChange::ScopeAdded { tasks: vec![task()], blocker: false, reason: None };
         m.apply(&event(&id, scope), 2).unwrap();
+        let record = removal(pr_state, request_exclusion);
+        m.apply(&event(&id, MilestoneChange::TasksRemoved { removals: vec![record] }), 3).unwrap();
+        m
+    }
+
+    /// The removal of `ants-a1` from board ants while its pull request was `pr_state`.
+    fn removal(pr_state: ObservedPrState, request_exclusion: bool) -> RemovalRecord {
         let pr = PrRemovalEvidence {
             pr_url: PR.to_owned(),
             pr_state,
@@ -956,7 +1029,7 @@ mod tests {
             landed: None,
             contained: EvidenceSlot::Unknown { reason: None },
         };
-        let record = RemovalRecord {
+        RemovalRecord {
             removal_seq: 0,
             task: task(),
             board: "ants".parse().unwrap(),
@@ -976,9 +1049,29 @@ mod tests {
             approval: None,
             candidate_decision: None,
             created_tasks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_board_leaving_sequences_the_tasks_it_removes_and_a_forge_observation_moves_no_policy() {
+        let mut m = removed(ObservedPrState::Open, false);
+        let id = m.id.clone();
+        assert_eq!(m.task_seq[&task()], 3);
+        let observe = observed(Some(H1), ObservableArmState::Unknown);
+        assert!(!observe.moves_policy());
+        m.apply(&event(&id, observe), 4).unwrap();
+        assert_eq!((m.task_seq[&task()], m.phase_seq, m.last_seq), (3, 1, 4), "a forge observation moves no input");
+        let scope = MilestoneChange::ScopeAdded { tasks: vec![task()], blocker: false, reason: None };
+        m.apply(&event(&id, scope), 5).unwrap();
+        let left = MilestoneChange::Left {
+            board: "ants".parse().unwrap(),
+            reason: "out".into(),
+            removals: vec![removal(ObservedPrState::Open, false)],
         };
-        m.apply(&event(&id, MilestoneChange::TasksRemoved { removals: vec![record] }), 3).unwrap();
-        m
+        assert!(left.moves_policy());
+        m.apply(&event(&id, left), 6).unwrap();
+        assert!(!m.scope.contains_key(&task()));
+        assert_eq!(m.task_seq[&task()], 6, "the board leaving moved the task out");
     }
 
     fn watched(m: &Milestone) -> &WatchedPr {

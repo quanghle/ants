@@ -972,6 +972,46 @@ impl MilestoneChange {
             Self::Settled { .. } => "settled",
         }
     }
+
+    /// Whether it can change what [`crate::MilestonePolicy`] makes of a task: the milestone's phase, its scope,
+    /// blockers or exceptions, or a board's part in it. A recorded candidate moves a frozen milestone to its release
+    /// candidate; a forge observation, a target, a candidate's verification or sign-off, an attestation or a
+    /// settlement changes none of them.
+    pub fn moves_policy(&self) -> bool {
+        match self {
+            Self::Created { .. }
+            | Self::Invited { .. }
+            | Self::Accepted { .. }
+            | Self::Declined { .. }
+            | Self::Left { .. }
+            | Self::ScopeAdded { .. }
+            | Self::BlockerSet { .. }
+            | Self::DuplicateResolved { .. }
+            | Self::TasksRemoved { .. }
+            | Self::Activated { .. }
+            | Self::Frozen { .. }
+            | Self::ExceptionGranted { .. }
+            | Self::ExceptionRevoked { .. }
+            | Self::CarriedOver { .. }
+            | Self::CarriedOverIn { .. }
+            | Self::CandidateRecorded { .. }
+            | Self::Completed { .. } => true,
+            Self::BoardTargetSet { .. }
+            | Self::BranchTipRecorded { .. }
+            | Self::ContainmentAttested { .. }
+            | Self::RemovalPrWatchAdded { .. }
+            | Self::RemovalPrObserved { .. }
+            | Self::RemovalDisarmResolved { .. }
+            | Self::RemovalDisarmReopened { .. }
+            | Self::RemovalPrClosed { .. }
+            | Self::RemovalLateMergeObserved { .. }
+            | Self::RemovalLandingCommitLearned { .. }
+            | Self::LateMergeResolved { .. }
+            | Self::CandidateVerified { .. }
+            | Self::CandidateSignedOff { .. }
+            | Self::Settled { .. } => false,
+        }
+    }
 }
 
 /// One change of the boards' focus, made by `by` at `at`: a message of [`FOCUS_KEY`] in [`crate::TASKS_BUCKET`].

@@ -50,7 +50,9 @@ pub use milestone::evidence::{
     ObservableArmState, ObservedPrState, PrRemovalEvidence, PreviewInvalidationReason, ResolvedBranchTip,
     TaskRemovalEvidence, VerifiedCandidateEvidence,
 };
-pub use milestone::policy::{BoardPlan, MilestonePolicy, PlanPick, PlanSlot, TaskSchedule, plan_order, prerequisites};
+pub use milestone::policy::{
+    BoardPlan, MilestonePolicy, PlanPick, PlanSlot, TaskSchedule, plan_order, prerequisites, prerequisites_since,
+};
 pub use milestone::record::{
     DuplicateMilestoneMove, DuplicateMove, FocusRecord, FollowUpSpec, LateMergeRef, MilestoneRecord, MovedKey, Pending,
     PendingDuplicate, PendingOp, SkippedFollowUp, SkippedMove,
@@ -968,6 +970,10 @@ pub struct Task {
     /// ([`TaskChange::moves_graph`]): settled on read ([`TaskRecord::settle`]), 0 before any did.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub graph_seq: u64,
+    /// The stream sequence of its last record that changed its priority: settled on read ([`TaskRecord::settle`]), 0
+    /// before any did. A focus holds no P0 task, so a change of priority can lift a hold.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub priority_seq: u64,
     /// Pull requests linked to it after it was removed from a milestone not yet complete, waiting for the keeper to
     /// add them to the removal's watch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -382,6 +382,41 @@ pub enum ScheduleDecision {
 
 ### 4.2 `queue::due`, `TaskDue`, `due_order`, Missed-Delete `since` Reset, and Stall Revalidation
 
+> **As built (`.9.1`).** A per-task sequence replaces the board-wide `board_policy_seq(B)` and its persisted
+> `last_unheld_seq`/`last_unheld_at` below. `MilestonePolicy::policy_seq(T)` is the sequence of the last record that
+> could have changed what the policy makes of `T` (rank or hold), the maximum of:
+> - `FocusTable::changed[B]`, the `_m.focus` record that last changed board `B`'s focus, or its spillover or backlog
+>   while it focuses (on a board focusing on none they change no answer, so its entries keep their clocks), kept once
+>   the board focuses on none again;
+> - while `B` names a focus `F`, `F.phase_seq` and the record that last changed `B`'s part in `F`;
+> - for each milestone `M` the task (or, for a review, the task it reviews) is or was in, `M.task_seq[T]`, the record
+>   that last moved it there (scope added or removed, blocker marked, exception granted or revoked, carried over,
+>   duplicate resolved, kept after it leaves), and `M.phase_seq`; while `focus(B)` is none (no
+>   focus named, or one not live or not accepted for `B`), which only a freeze holds, a milestone never frozen
+>   counts not at all and one that left a freeze (`M.frozen` set) by `M.phase_seq` alone, and a review, which no freeze
+>   of its task's milestone holds, counts none of them;
+> - once `focus(B)` or a frozen milestone touches the task, its own and its reviewed task's `priority_seq` and `graph_seq`;
+>   and while it is a prerequisite of `focus(B)`, its own prerequisite since (`prerequisites_since`): over the paths
+>   that make it one, the earliest record from which the path has held, each path taking the latest `graph_seq` along
+>   it and the `F.task_seq` of the blocker it starts from (`Milestone::task_seq_of`: for a blocker marked before
+>   `task_seq` existed, `F.created`, which no later record moves). A change to another prerequisite's path
+>   leaves it as it was.
+>
+> It is 0 for a task no focus or milestone touches, so its entry is written as before milestones. Each of its
+> inputs is the stream sequence of a record: a task's `priority_seq` and `graph_seq` as read, and `phase_seq`,
+> `task_seq` and `FocusTable::changed` as the writer sets them at `view.upto + 1`, which is the record's own sequence because
+> `DirectKv::append` stores it at `stream_last + 1` or not at all. So it is batch-independent and restart-identical,
+> and the record lifting a hold is always one of its inputs and the latest of them. `queue::due` stores it as
+> `TaskDue::focus_seq` on each eligible non-live entry (live attempts: rank 0, `focus_seq` 0, unchanged by any focus)
+> and writes no entry for a held task. `queue::write` keeps `old.since` only when the reason **and** `focus_seq` are the
+> same, so a lifted hold restarts the clocks, also when the held entry's delete was missed or the keeper restarted in
+> between: the lift moved `policy_seq(T)` past the stale entry's. `.9`'s `Stalled` fence compares `stalled.focus_seq`
+> with `policy_seq(T)` in place of `board_policy_seq(B)`.
+>
+> The inputs over-count on purpose: a priority or graph edit of a task a milestone touches, or any settings change
+> on a focused board, restarts that task's clocks though no hold lifted. That only delays a stall or climb and never
+> loses a lift; an optimization must not narrow the inputs below the set of records that can lift a hold.
+
 Extend `TaskDue` (`crates/ants-proto/src/tasks/request.rs:248-272`) with two additive fields:
 
 ```rust
@@ -500,6 +535,20 @@ pub fn board_policy_seq(&self, board: &BoardPrefix) -> u64 {
        `TaskRefusal::QueueStale { task }` (triggering queue sync so the lead re-evaluates against the refreshed `since`!).
 
 ### 4.3 Transitive Multi-Hop `View::touched_with_milestones` and Full-Rebuild Equivalence
+
+> **As built (`.9.1`).** A catch-up batch that takes a focus record, or a milestone record that can move the policy
+> (`MilestoneChange::moves_policy`: a phase, scope, blocker, exception or board participation change, and a recorded
+> candidate, which moves a frozen milestone to `ReleaseCandidate`), writes the queue
+> whole (`queue::rebuild`, one scan of `TASK_QUEUE_BUCKET`), which is equivalent to a full rebuild by construction;
+> such records are rare beside task changes. A forge observation, target, candidate verification or sign-off,
+> attestation or settlement moves
+> none of the policy's inputs: a task kept by a record stored before `task_seq` existed counts at the milestone's
+> creation (`Milestone::task_seq_of`), not at its last record, which every record moves.
+> `Left` sequences the tasks it removes, as `TasksRemoved` does. Any other batch writes `View::touched(moved)` (each task, its old and new parents, what
+> it blocks and its reviews) and `View::prereqs_moved()`: each task whose standing or prerequisite since in a
+> live milestone changed since the queue was last written, so a removed edge touches the path it ended and an added
+> one the path it opened, and a prerequisite whose paths did not change is not touched. A milestone or focus answer writes the queue after its pending
+> changes settle; `Keeper::repair` writes it whole every 60 s and after a start.
 
 For every milestone `M` with `phase` in `{Active, FeatureFreeze, ReleaseCandidate}`, compute `prereqs(M)`:
 
@@ -3248,9 +3297,9 @@ armed PR (`1`); `ants-a4`'s pending disarm on `#208` stays on its landed watch f
 | Failure / Race Case | Behavior & Recovery |
 |---|---|
 | **Keeper crashes after primary append during `Activate` / `Leave` / `Complete` / `CarryOver` / `RemoveTasks` (revert/disable) / `Closed(duplicate_of)`** | Next keeper runs `catch_up()` + `reconcile_pending()` **before** `view.stored()`, `decide()`, `answer_read()`, or `queue::sync`. All multi-key ops carry durable `PendingOp` (with pre-allotted `FollowUpSpec { id, draft }` for follow-ups, `explicit_dependents` + `parent_blocks_targets` for duplicates, and `ClearFocus`/`AutoFocus` for focus). Client retries same `request.id` and gets the complete `MilestoneApplied` / `Applied` outcome (including `outstanding_disarms`). |
-| **Queue sync fails after focus switch, freeze, or scope edit commits (or lead races a freeze → unhold cycle)** | `TASKS_BUCKET` holds authoritative state and deterministic `board_policy_seq(B)`. Stale `AttemptStarted` fails (`MilestoneHeld` or `QueueStale`); stale non-live `Stalled` fails (`MilestoneHeld` if held, or `QueueStale` if `stalled.focus_seq != Some(board_policy_seq(B))`, preserving parked wait-deadline stalls where `focus_seq: None`). Both trigger best-effort board sync and 60s `Keeper::repair` rebuilds the whole queue. |
-| **Missed delete during freeze followed by unhold / restart** | `queue::write` checks `old.focus_seq >= last_unheld_seq(T)` before preserving `old.since`. A missed freeze delete followed by unhold (even across restart) resets `since = now.max(last_unheld_at(T))`, preventing immediate false stalls. |
-| **Two keepers race `Activate` / `SetFocus` / `AttemptStarted` or process `[focus@100, note@101]` in 1 vs 2 batches** | Both append to `TASKS_BUCKET` expecting `view.upto`; loser catches up and re-runs `decide()`. Because `board_policy_seq(B)` is a pure function of key-settled `updated_seq`/`last_seq`/`phase_seq`/`graph_seq`, 1-batch, 2-batch, and cold-restart keepers all compute the exact same revision (`100`). |
+| **Queue sync fails after focus switch, freeze, or scope edit commits (or lead races a freeze → unhold cycle)** | `TASKS_BUCKET` holds authoritative state and a deterministic `policy_seq(T)` per task (§4.2). Stale `AttemptStarted` fails (`MilestoneHeld` or `QueueStale`); stale non-live `Stalled` fails (`MilestoneHeld` if held, or `QueueStale` if `stalled.focus_seq != Some(policy_seq(T))`, preserving parked wait-deadline stalls where `focus_seq: None`). A failed queue write has the next one write the queue whole, and 60s `Keeper::repair` rebuilds the whole queue. |
+| **Missed delete during freeze followed by unhold / restart** | `queue::write` preserves `old.since` only when `old.focus_seq == policy_seq(T)` (`§4.2`, as built). The unhold moved `policy_seq(T)` past the stale entry's, so a missed freeze delete followed by unhold (even across restart) resets `since = now`, preventing immediate false stalls. |
+| **Two keepers race `Activate` / `SetFocus` / `AttemptStarted` or process `[focus@100, note@101]` in 1 vs 2 batches** | Both append to `TASKS_BUCKET` expecting `view.upto`; loser catches up and re-runs `decide()`. Because `policy_seq(T)` is a pure function of record sequences that `DirectKv::append` pins (§4.2), 1-batch, 2-batch, and cold-restart keepers all compute the exact same value (`100`). |
 | **Any bound preview field changes before removal apply (PR state/head/merge_sha/arm, incoming dep, board target/tip, containment attestation, candidate, or `request_exclusion`)** | Keeper recomputes live `preview_digest` from `TASKS_BUCKET` + fresh `FORGE_STATE_BUCKET` under `view.upto` CAS; mismatch refuses apply with `TaskRefusal::RemovalPreviewInvalidated { milestone, reasons }` (redacted to `RestrictedBoardChanged` on unreadable boards), requiring fresh preview + fresh approval. Advisory heartbeat ticks (`ForgeMeta.{put_at, covered}` within `< 5m`) and unrelated edits never invalidate. |
 | **PR linked to a removed task after apply — before vs after `Complete` (including crash mid-link)** | `RemovalExposure` is persisted on every removal even with 0 PRs. When `TaskChange::Linked(PullRequest)` commits while `M.completed_seq.is_none()`, `<T.key()>` stores durable `PendingRemovalWatch`; `reconcile_pending()` (which runs before `Complete`, `decide()`, and `answer_read()`) appends idempotent `RemovalPrWatchAdded` to `_m.id.<M>` (opening `DisarmStatus::Pending { LateLinkedPr }` if `request_exclusion`, or immediately recording `RemovalLateMergeObserved` if `merged.is_some()`). Links at `seq >= M.completed_seq` create no watch on `M` and belong to the later milestone alone. |
 | **External Anthub cancel races landing, fails/denies, or PR re-arms / pushes new head after `ResolveDisarm` (including across restart)** | If landing wins before apply/resolve: refused (`RemovalPreviewInvalidated` / `PullAlreadyLanded`), surfacing merged-work choices. Denied or indeterminate external cancel leaves disarm `Pending` (and live KV `Unarmed(Cancelled)` alone never auto-resolves `Pending`). On external/stale forges with no fresh bus head, `ObservedDisarmed` accepts the actor's newer 40-hex `head` and updates `last_head`. On any later fresh `Open` observation with a new `head` (`HeadChanged` wins if both new head and `Armed`/`Queued` arrive together) or an observed `Unarmed -> Armed|Queued` re-arm edge tracked via `arm_since_resolution` (`Unknown`/stale gaps neither make nor break the edge; `Armed -> Queued` is not a re-arm; `Armed -> Unarmed -> Armed` reopens `AcceptedRisk`), `waits.rs` / `Keeper::repair()` appends idempotent `RemovalDisarmReopened`, preserves prior resolution in `disarm_history`, and sends one deduped lead notice. |

@@ -302,7 +302,8 @@ fn a_cycle_history_requires_the_snapshot_revision_and_every_readable_record() {
     let created = record(None, "sq-a", 1, TaskChange::Created { draft: TaskDraft::new("A", 2) });
     let noted = record(Some(&created.task), "sq-a", 2, TaskChange::Noted { note: "progress".into() });
     let raised = record(Some(&noted.task), "sq-a", 3, TaskChange::Prioritized { priority: 0 });
-    let snapshot = StoredTask { task: raised.task.clone(), last: 90 };
+    // A snapshot is read settled, its priority's sequence that of the record raising it.
+    let snapshot = StoredTask { task: ants_proto::Task { priority_seq: 90, ..raised.task.clone() }, last: 90 };
     let messages = [stored(10, &created), stored(40, &noted), stored(90, &raised)];
     assert_eq!(
         cycle_history_of(&snapshot, messages.clone()).unwrap(),

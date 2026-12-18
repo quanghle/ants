@@ -36,6 +36,37 @@ pub fn prerequisites(set: &TaskSet, milestone: &Milestone) -> BTreeSet<TaskId> {
     seen
 }
 
+/// [`prerequisites`], each with the stream sequence of the record from which it has been one without a break: over
+/// every path from a blocker to it, the latest record that made one of the path's tasks open, a blocker or a part of
+/// the path (its creation, a dependency edit or its reopening, settling its `graph_seq`, or the blocker's mark); the
+/// earliest of these over its paths. A path opened later than another, or another lost, moves none it does not end;
+/// it never falls while the task stays one, and a task becoming one again does so at the record that made it one.
+pub fn prerequisites_since(set: &TaskSet, milestone: &Milestone) -> BTreeMap<TaskId, u64> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    let open = |id: &TaskId| set.get(id).filter(|t| !t.state.is_closed());
+    let mut since: BTreeMap<TaskId, u64> = BTreeMap::new();
+    let mut heap = BinaryHeap::new();
+    for (id, _) in milestone.scope.iter().filter(|(_, e)| e.is_blocker) {
+        if let Some(task) = open(id) {
+            let marked = milestone.task_seq_of(id);
+            heap.push(Reverse((task.graph_seq.max(marked), id.clone())));
+        }
+    }
+    while let Some(Reverse((seq, id))) = heap.pop() {
+        if since.contains_key(&id) {
+            continue;
+        }
+        since.insert(id.clone(), seq);
+        let Some(task) = set.get(&id) else { continue };
+        let next = task.blockers().chain(set.children(&id)).filter_map(open).filter(|n| !since.contains_key(&n.id));
+        for n in next.collect::<Vec<_>>() {
+            heap.push(Reverse((seq.max(n.graph_seq), n.id.clone())));
+        }
+    }
+    since
+}
+
 /// Where a task stands for its board's dispatch, as read surfaces show it (`MilestoneTaskView`, `TaskWhySnapshot`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TaskSchedule {
@@ -91,8 +122,11 @@ pub struct MilestonePolicy<'a> {
     milestones: BTreeMap<&'a MilestoneId, &'a Milestone>,
     /// The milestone each scoped task is in.
     scope: BTreeMap<&'a TaskId, &'a Milestone>,
-    /// The prerequisites of each live milestone ([`MilestonePhase::is_live`](super::MilestonePhase::is_live)).
-    prereqs: BTreeMap<&'a MilestoneId, BTreeSet<TaskId>>,
+    /// The prerequisites of each live milestone ([`MilestonePhase::is_live`](super::MilestonePhase::is_live)), each
+    /// with the record it has been one since ([`prerequisites_since`]).
+    prereqs: BTreeMap<&'a MilestoneId, BTreeMap<TaskId, u64>>,
+    /// The milestones each task is or was in, by the record that last moved it there.
+    touching: BTreeMap<&'a TaskId, Vec<(&'a Milestone, u64)>>,
 }
 
 impl<'a> MilestonePolicy<'a> {
@@ -108,9 +142,21 @@ impl<'a> MilestonePolicy<'a> {
                 scope.entry(task).or_insert(m);
             }
         }
-        let prereqs =
-            milestones.values().filter(|m| m.phase.is_live()).map(|m| (&m.id, prerequisites(set, m))).collect();
-        Self { set, focus, milestones, scope, prereqs }
+        let prereqs: BTreeMap<_, _> =
+            milestones.values().filter(|m| m.phase.is_live()).map(|m| (&m.id, prerequisites_since(set, m))).collect();
+        let mut touching: BTreeMap<&TaskId, Vec<(&Milestone, u64)>> = BTreeMap::new();
+        for m in milestones.values() {
+            for (task, seq) in &m.task_seq {
+                touching.entry(task).or_default().push((m, *seq));
+            }
+            for task in m.unsequenced_tasks() {
+                let entries = touching.entry(task).or_default();
+                if !entries.iter().any(|(e, _)| e.id == m.id) {
+                    entries.push((m, m.task_seq_of(task)));
+                }
+            }
+        }
+        Self { set, focus, milestones, scope, prereqs, touching }
     }
 
     /// The milestone not complete whose scope holds `task`, if any: the one that ranks or holds it.
@@ -126,13 +172,14 @@ impl<'a> MilestonePolicy<'a> {
         (m.phase.is_live() && m.accepted(board).is_some()).then_some(m)
     }
 
-    /// The open prerequisites of live milestone `milestone`'s blockers ([`prerequisites`]); none for another.
-    pub fn prereqs(&self, milestone: &MilestoneId) -> Option<&BTreeSet<TaskId>> {
+    /// The open prerequisites of live milestone `milestone`'s blockers, each with the record it has been one since
+    /// ([`prerequisites_since`]); none for another milestone.
+    pub fn prereqs(&self, milestone: &MilestoneId) -> Option<&BTreeMap<TaskId, u64>> {
         self.prereqs.get(milestone)
     }
 
     fn is_prereq(&self, milestone: &Milestone, task: &TaskId) -> bool {
-        self.prereqs.get(&milestone.id).is_some_and(|p| p.contains(task))
+        self.prereqs.get(&milestone.id).is_some_and(|p| p.contains_key(task))
     }
 
     /// Where `task` would rank on its board, holds aside: P0 first, then a prerequisite of the focus's blockers, the
@@ -221,6 +268,60 @@ impl<'a> MilestonePolicy<'a> {
             }
         }
         ScheduleDecision::Eligible { rank: self.rank(parent.unwrap_or(review)) }
+    }
+
+    /// The stream sequence of the last record that could have changed what the policy makes of `task`, its rank or
+    /// its hold, and so could have lifted a hold on it: its board's focus, and its settings while it focuses; the
+    /// phase of the milestone its board focuses on and the board's part in it; each milestone `task` is or was in, its
+    /// phase and the record that last moved the task in it; its priority and graph once a focus or milestone touches
+    /// it; and, while it is a prerequisite of its board's focus, the record it has been one since
+    /// ([`prerequisites_since`]), which a change elsewhere among the prerequisites leaves. A review counts the task it
+    /// reviews as well. The record lifting a hold is always one of these and the latest, so the task is projected at a
+    /// sequence it never had while held, and a queue entry left from before restarts its clocks (`docs/spec/tasks.md`,
+    /// A hold is no stall). 0 for a task no focus or milestone touches, whose entry keeps its clocks as without
+    /// milestones. On a board with no focus that orders it (none named, or one not live or not accepted there), which
+    /// only a freeze holds, a milestone never frozen counts not at all, one that left a freeze by its phase alone, and
+    /// only a frozen one by the record that moved the task in it and the task's priority and graph; a review, which no
+    /// freeze of its task's milestone holds, by none of them.
+    pub fn policy_seq(&self, task: &Task) -> u64 {
+        let board = task.id.board();
+        let mut seq = self.focus.changed.get(&board).copied().unwrap_or_default();
+        let named = self.focus.focus(&board).and_then(|id| self.milestones.get(id)).copied();
+        if let Some(f) = named {
+            seq = seq.max(f.phase_seq).max(f.boards.get(&board).map_or(0, |p| p.changed.seq));
+        }
+        let parent = (task.kind == TaskKind::Review).then(|| task.id.parent().and_then(|p| self.set.get(&p))).flatten();
+        let subjects: Vec<&Task> = std::iter::once(task).chain(parent).collect();
+        // A named focus that is not live, or whose board part is not accepted, orders nothing: as no focus.
+        let ordering = self.focus(&board).is_some();
+        if !ordering && parent.is_some() {
+            // Without a focus ordering the board nothing holds a review: a freeze holds only its milestone's tasks.
+            return seq;
+        }
+        let mut touched = ordering;
+        for subject in &subjects {
+            for (m, moved) in self.touching.get(&subject.id).into_iter().flatten() {
+                if !ordering && !m.phase.is_frozen() {
+                    // On a board with no focus only a freeze holds: the phase that left one lifted its hold.
+                    if m.frozen.is_some() {
+                        seq = seq.max(m.phase_seq);
+                    }
+                    continue;
+                }
+                touched = true;
+                seq = seq.max(*moved).max(m.phase_seq);
+            }
+        }
+        if !touched {
+            return seq;
+        }
+        for subject in &subjects {
+            seq = seq.max(subject.priority_seq).max(subject.graph_seq);
+        }
+        if let Some(prereqs) = self.focus(&board).and_then(|f| self.prereqs.get(&f.id)) {
+            seq = subjects.iter().filter_map(|s| prereqs.get(&s.id)).fold(seq, |seq, since| seq.max(*since));
+        }
+        seq
     }
 
     /// Where `task` stands at `now`: ranked only while ready ([`TaskSet::why`]), not live and eligible; held, with

@@ -571,3 +571,223 @@ fn the_plan_is_the_same_whatever_order_the_milestones_come_in() {
     let backward = MilestonePolicy::new(&set, c.milestones.values().rev(), &c.focus).plan(&b("ants"), false, now());
     assert_eq!(forward, backward);
 }
+
+/// What the policy over `colony` projects task `id` at ([`MilestonePolicy::policy_seq`]).
+fn policy_seq(colony: &Colony, id: &str) -> u64 {
+    let set = colony.set();
+    let policy = MilestonePolicy::new(&set, colony.milestones.values(), &colony.focus);
+    policy.policy_seq(set.get(&t(id)).unwrap())
+}
+
+#[test]
+fn a_task_no_focus_or_live_milestone_touches_projects_at_zero() {
+    let mut c = Colony::default();
+    c.task("ants-a", 2, 1).task("ants-b", 2, 2).task("hub-a", 2, 3);
+    let planned = c.milestone("plan", "ants", &[]);
+    c.scope(&planned, &["ants-b"], false);
+    let rel = c.milestone("rel", "hub", &[]);
+    c.scope(&rel, &["hub-a"], false).activate(&rel);
+    assert_eq!(policy_seq(&c, "ants-a"), 0);
+    assert_eq!(policy_seq(&c, "ants-b"), 0, "planning orders and holds nothing on a board with no focus");
+    assert_eq!(policy_seq(&c, "hub-a"), 0, "an active milestone never frozen orders and holds nothing");
+    c.get("hub-a").priority_seq = c.next();
+    c.get("hub-a").graph_seq = c.next();
+    c.task("hub-b", 2, 4).scope(&rel, &["hub-b"], false);
+    c.record(&rel, MilestoneChange::Completed { reason: None });
+    assert_eq!(policy_seq(&c, "hub-a"), 0, "nor does its completion, which lifts no hold");
+    // A focus named on a planned milestone orders nothing: only its own records count.
+    let named = c.focus_on("ants", Some(&planned)).seq;
+    c.get("ants-a").priority_seq = c.next();
+    c.get("ants-b").graph_seq = c.next();
+    assert_eq!(policy_seq(&c, "ants-a"), named);
+    assert_eq!(policy_seq(&c, "ants-b"), named);
+}
+
+#[test]
+fn a_frozen_milestone_completing_lifts_its_hold_at_the_completion_on_a_board_with_no_focus() {
+    let mut c = Colony::default();
+    c.task("hub-a", 2, 1).review("hub-a.1", 2, 2);
+    let rel = c.milestone("rel", "hub", &[]);
+    c.scope(&rel, &["hub-a"], false).activate(&rel);
+    let frozen = c.freeze(&rel);
+    decisions(&c, &[("hub-a", held_frozen(&c, &rel)), ("hub-a.1", eligible(DispatchRank::Unfocused))]);
+    assert_eq!(policy_seq(&c, "hub-a"), frozen);
+    // While frozen, what can lift the hold counts: the task's priority, and an exception.
+    c.get("hub-a").priority_seq = c.next();
+    assert_eq!(policy_seq(&c, "hub-a"), c.seq);
+    assert_eq!(policy_seq(&c, "hub-a.1"), 0, "the freeze holds no review: its clocks keep");
+    c.except(&rel, "hub-a");
+    decisions(&c, &[("hub-a", eligible(DispatchRank::Unfocused))]);
+    assert_eq!(policy_seq(&c, "hub-a"), c.seq, "the exception lifted the hold");
+    c.record(&rel, MilestoneChange::ExceptionRevoked { task: t("hub-a"), reason: "no".into() });
+    let done = c.record(&rel, MilestoneChange::Completed { reason: None });
+    decisions(&c, &[("hub-a", eligible(DispatchRank::Unfocused))]);
+    assert_eq!(policy_seq(&c, "hub-a"), done, "the completion lifted the hold");
+}
+
+#[test]
+fn each_lifted_hold_projects_at_the_record_that_lifted_it() {
+    let (mut c, _, next) = focused();
+    c.settings("ants", false, false);
+    let held = policy_seq(&c, "ants-back");
+    c.settings("ants", false, true);
+    decisions(&c, &[("ants-back", eligible(DispatchRank::Backlog))]);
+    assert!(policy_seq(&c, "ants-back") > held);
+    assert_eq!(policy_seq(&c, "ants-back"), c.seq, "the policy change lifted it");
+
+    c.settings("ants", true, true).activate(&next);
+    c.freeze(&next);
+    assert_eq!(policy_seq(&c, "ants-other"), c.seq, "the freeze holds it");
+    c.except(&next, "ants-other");
+    decisions(&c, &[("ants-other", eligible(DispatchRank::Spillover))]);
+    assert_eq!(policy_seq(&c, "ants-other"), c.seq, "the exception lifted it");
+
+    let review = policy_seq(&c, "ants-rev.1");
+    c.get("ants-rev").priority_seq = c.next();
+    assert_eq!(policy_seq(&c, "ants-rev.1"), c.seq, "a review follows the priority of the task it reviews");
+    assert!(c.seq > review);
+}
+
+#[test]
+fn a_task_leaving_a_milestone_keeps_the_record_that_moved_it() {
+    let mut c = Colony::default();
+    c.task("ants-a", 2, 1);
+    let rel = c.milestone("rel", "ants", &[]);
+    c.scope(&rel, &["ants-a"], true).activate(&rel);
+    c.focus_on("ants", Some(&rel));
+    let removed =
+        c.record(&rel, MilestoneChange::BlockerSet { task: t("ants-a"), blocker: false, reason: "not".into() });
+    assert_eq!(policy_seq(&c, "ants-a"), removed);
+    let target =
+        MilestoneChange::BoardTargetSet { board: b("ants"), repo: "ants".into(), branch: "main".into(), tip: None };
+    c.record(&rel, target);
+    assert_eq!(policy_seq(&c, "ants-a"), removed, "a record moving no task changes no projection");
+}
+
+impl Colony {
+    /// Record a change of `id`'s graph (its creation, a dependency edit, its close or reopening) at the next sequence.
+    fn moved(&mut self, id: &str) -> u64 {
+        let seq = self.next();
+        self.get(id).graph_seq = seq;
+        seq
+    }
+
+    fn since(&self, m: &MilestoneId) -> BTreeMap<String, u64> {
+        prerequisites_since(&self.set(), &self.milestones[m])
+            .into_iter()
+            .map(|(id, seq)| (id.to_string(), seq))
+            .collect()
+    }
+}
+
+#[test]
+fn each_prerequisite_is_one_since_its_earliest_path_and_a_change_elsewhere_moves_none() {
+    let mut c = Colony::default();
+    // ants-blk needs hub-a and hub-b, and both need web-c (a diamond).
+    c.task("ants-blk", 1, 1).task("hub-a", 2, 2).task("hub-b", 2, 3).task("web-c", 2, 4);
+    let blk = c.moved("ants-blk");
+    let a = c.moved("hub-a");
+    c.moved("hub-b");
+    let web = c.moved("web-c");
+    c.blocked_by("ants-blk", "hub-a").blocked_by("ants-blk", "hub-b");
+    c.blocked_by("hub-a", "web-c").blocked_by("hub-b", "web-c");
+    let b_edge = c.moved("hub-b");
+    let rel = c.milestone("rel", "ants", &["hub", "web"]);
+    c.scope(&rel, &["ants-blk"], true).activate(&rel).focus_on("hub", Some(&rel));
+    let marked = c.milestones[&rel].task_seq[&t("ants-blk")];
+    assert!(marked > blk);
+    let since = c.since(&rel);
+    let set = c.set();
+    let keys: Vec<_> = prerequisites(&set, &c.milestones[&rel]).into_iter().map(|id| id.to_string()).collect();
+    assert_eq!(since.keys().cloned().collect::<Vec<_>>(), keys);
+    assert_eq!(since["ants-blk"], marked);
+    assert_eq!(since["hub-a"], marked.max(a));
+    assert_eq!(since["hub-b"], marked.max(b_edge));
+    assert_eq!(since["web-c"], marked.max(web), "the earlier of its two paths");
+    let pre_a = policy_seq(&c, "hub-a");
+
+    // A child of hub-b, a dependency of hub-b and its close move neither hub-a nor web-c.
+    c.task("hub-b.1", 2, 5);
+    let child = c.moved("hub-b.1");
+    assert_eq!(c.since(&rel)["hub-b.1"], child);
+    c.task("hub-new", 2, 6);
+    c.moved("hub-new");
+    c.blocked_by("hub-b", "hub-new");
+    let edit = c.moved("hub-b");
+    let after = c.since(&rel);
+    assert_eq!(after["hub-new"], edit);
+    for kept in ["ants-blk", "hub-a", "web-c"] {
+        assert_eq!(after[kept], since[kept], "{kept}");
+    }
+    assert_eq!(policy_seq(&c, "hub-a"), pre_a, "a change elsewhere among the prerequisites lifts no hold on hub-a");
+    c.state("hub-b", TaskState::Done);
+    c.moved("hub-b");
+    let closed = c.since(&rel);
+    assert!(!closed.contains_key("hub-b.1") && !closed.contains_key("hub-new"));
+    for kept in ["ants-blk", "hub-a", "web-c"] {
+        assert_eq!(closed[kept], since[kept], "{kept}");
+    }
+}
+
+#[test]
+fn a_prerequisite_never_falls_while_one_and_is_one_again_at_the_record_that_made_it() {
+    let mut c = Colony::default();
+    c.task("ants-blk", 1, 1).task("hub-a", 2, 2).task("hub-b", 2, 3).task("web-c", 2, 4);
+    for id in ["ants-blk", "hub-a", "hub-b", "web-c"] {
+        c.moved(id);
+    }
+    c.blocked_by("ants-blk", "hub-a").blocked_by("ants-blk", "hub-b").blocked_by("hub-a", "web-c");
+    c.moved("ants-blk");
+    c.moved("hub-a");
+    let rel = c.milestone("rel", "ants", &["hub", "web"]);
+    c.scope(&rel, &["ants-blk"], true).activate(&rel);
+    let first = c.since(&rel)["web-c"];
+    // A later second path leaves web-c where it was; losing the first leaves it on the second, never earlier.
+    c.blocked_by("hub-b", "web-c");
+    let second = c.moved("hub-b");
+    assert_eq!(c.since(&rel)["web-c"], first);
+    c.get("hub-a").deps.clear();
+    c.moved("hub-a");
+    assert_eq!(c.since(&rel)["web-c"], second);
+    // Losing every path and gaining one again makes it one at the record that did.
+    c.get("hub-b").deps.clear();
+    c.moved("hub-b");
+    assert!(!c.since(&rel).contains_key("web-c"));
+    c.blocked_by("hub-a", "web-c");
+    let again = c.moved("hub-a");
+    assert_eq!(c.since(&rel)["web-c"], again);
+}
+
+#[test]
+fn a_blocker_marked_before_task_seq_existed_counts_at_the_milestone_s_creation_whatever_follows() {
+    let mut c = Colony::default();
+    c.task("ants-blk", 1, 1).task("hub-a", 2, 2);
+    c.blocked_by("ants-blk", "hub-a");
+    let rel = c.milestone("rel", "ants", &["hub"]);
+    c.scope(&rel, &["ants-blk"], true).activate(&rel).focus_on("hub", Some(&rel));
+    c.milestones.get_mut(&rel).unwrap().task_seq.clear();
+    let created = c.milestones[&rel].created.seq;
+    let since = c.since(&rel);
+    assert_eq!(since["ants-blk"], created);
+    let (pre_blk, pre_a) = (policy_seq(&c, "ants-blk"), policy_seq(&c, "hub-a"));
+    c.record(&rel, MilestoneChange::Invited { board: b("web") });
+    assert_eq!(c.since(&rel), since, "a later record of the milestone moves no prerequisite");
+    assert_eq!((policy_seq(&c, "ants-blk"), policy_seq(&c, "hub-a")), (pre_blk, pre_a));
+}
+
+#[test]
+fn a_candidate_recorded_on_a_frozen_milestone_moves_the_policy_of_its_tasks() {
+    let mut c = Colony::default();
+    c.task("ants-a", 1, 1);
+    let rel = c.milestone("rel", "ants", &[]);
+    c.scope(&rel, &["ants-a"], false).activate(&rel).focus_on("ants", Some(&rel));
+    c.freeze(&rel);
+    let before = policy_seq(&c, "ants-a");
+    let change =
+        MilestoneChange::CandidateRecorded { board: b("ants"), version: "1.0.0-rc.1".into(), commit: "c0ffee".into() };
+    assert!(change.moves_policy());
+    let seq = c.record(&rel, change);
+    assert_eq!(c.milestones[&rel].phase, crate::MilestonePhase::ReleaseCandidate);
+    assert_eq!(policy_seq(&c, "ants-a"), seq);
+    assert!(seq > before);
+}

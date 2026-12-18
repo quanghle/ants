@@ -4,15 +4,23 @@
 //!
 //! A task has one entry at most. A task with a live attempt is under the attempt's ant: due to it when the attempt's
 //! wait fired, else held by it, parked while a wait of the attempt is armed and running otherwise, a paused board
-//! changing none of it, as attempts already live go on. A task with none is due, when it is ready ([`TaskSet::why`],
-//! so out of triage) and its board not paused, to the ant or human assigned, or to the pool of the team assigned, or of
-//! its board's team when it is assigned to none.
+//! changing none of it, as attempts already live go on, and no focus or milestone changing any of it either. A task
+//! with none is due, when it is ready ([`TaskSet::why`], so out of triage), its board not paused and the milestone
+//! policy holds it not ([`MilestonePolicy::evaluate`]), to the ant or human assigned, or to the pool of the team
+//! assigned, or of its board's team when it is assigned to none, at the rank the policy gives it
+//! ([`TaskDue::dispatch_rank`]). A task the policy holds has no entry, so its clocks do not run; each entry names the
+//! sequence of the last record that could have changed the policy's answer for it ([`TaskDue::focus_seq`],
+//! [`MilestonePolicy::policy_seq`]), and an entry found at another keeps no clock, so a hold lifted restarts them,
+//! even when the entry was left in place while held (`docs/spec/tasks.md`, A hold is no stall).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[cfg(doc)]
 use ants_proto::TASK_QUEUE_BUCKET;
-use ants_proto::{Assignee, BoardPrefix, DueReason, Task, TaskDue, TaskId, TaskSet, UserId, WaitSpec};
+use ants_proto::{
+    Assignee, BoardPrefix, DueReason, MilestonePolicy, ScheduleDecision, Task, TaskDue, TaskId, TaskSet, UserId,
+    WaitSpec,
+};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 
@@ -26,13 +34,28 @@ pub(super) struct OfBoard {
     pub paused: bool,
 }
 
-/// The entry `task` should have in the queue at `now`, with the tasks of `set`, and its board as `board` says: None
-/// when it is due to no one and held by none. Its `since` is `now`.
-pub(super) fn due(set: &TaskSet, task: &Task, board: &OfBoard, now: DateTime<Utc>) -> Option<TaskDue> {
-    if task.live_attempt().is_none() && !set.is_ready(task, now) {
+/// The entry `task` should have in the queue at `now`, with the tasks of `set`, the milestone policy `policy` over them,
+/// and its board as `board` says: None when it is due to no one and held by none. Its `since` is `now`.
+pub(super) fn due(
+    set: &TaskSet,
+    policy: &MilestonePolicy<'_>,
+    task: &Task,
+    board: &OfBoard,
+    now: DateTime<Utc>,
+) -> Option<TaskDue> {
+    if task.live_attempt().is_some() {
+        return candidate(task, board, now);
+    }
+    if !set.is_ready(task, now) {
         return None;
     }
-    candidate(task, board, now)
+    let entry = candidate(task, board, now)?;
+    match policy.evaluate(task) {
+        ScheduleDecision::Held(_) => None,
+        ScheduleDecision::Eligible { rank } => {
+            Some(TaskDue { dispatch_rank: rank.as_u8(), focus_seq: policy.policy_seq(task), ..entry })
+        }
+    }
 }
 
 /// The shape of a row that can represent this task. Dependencies are checked by the keeper before publishing it.
@@ -100,6 +123,7 @@ impl Boards {
 pub(super) async fn sync(
     stores: &Stores,
     set: &TaskSet,
+    policy: &MilestonePolicy<'_>,
     touched: &BTreeSet<TaskId>,
     now: DateTime<Utc>,
 ) -> Result<usize> {
@@ -114,7 +138,7 @@ pub(super) async fn sync(
             })
             .await?;
         let should = match set.get(id) {
-            Some(task) => due(set, task, &boards.of(stores, id.board()).await?, now),
+            Some(task) => due(set, policy, task, &boards.of(stores, id.board()).await?, now),
             None => None,
         };
         written += write(stores, have, should.into_iter().collect()).await?;
@@ -124,7 +148,12 @@ pub(super) async fn sync(
 
 /// Put and delete the entries of the whole queue so that every task of `set` has the one it should have at `now`, and
 /// no entry is left of a task it does not hold: how many entries were put or deleted.
-pub(super) async fn rebuild(stores: &Stores, set: &TaskSet, now: DateTime<Utc>) -> Result<usize> {
+pub(super) async fn rebuild(
+    stores: &Stores,
+    set: &TaskSet,
+    policy: &MilestonePolicy<'_>,
+    now: DateTime<Utc>,
+) -> Result<usize> {
     let mut have = BTreeMap::new();
     stores
         .queue
@@ -135,13 +164,14 @@ pub(super) async fn rebuild(stores: &Stores, set: &TaskSet, now: DateTime<Utc>) 
     let mut boards = Boards::default();
     let mut should = Vec::new();
     for task in set.tasks() {
-        should.extend(due(set, task, &boards.of(stores, task.id.board()).await?, now));
+        should.extend(due(set, policy, task, &boards.of(stores, task.id.board()).await?, now));
     }
     write(stores, have, should).await
 }
 
 /// Make the queue hold `should` where it holds `have`, each entry by its key: an entry left as it is when it holds the
-/// same but for `since`, which an entry due for the same reason keeps; every other entry of `have` deleted.
+/// same but for `since`, which an entry due for the same reason, projected at the same policy sequence, keeps; every
+/// other entry of `have` deleted.
 async fn write(stores: &Stores, mut have: BTreeMap<String, Option<TaskDue>>, should: Vec<TaskDue>) -> Result<usize> {
     let mut written = 0;
     for mut entry in should {
@@ -149,6 +179,7 @@ async fn write(stores: &Stores, mut have: BTreeMap<String, Option<TaskDue>>, sho
         if let Some(Some(old)) = have.remove(&key)
             && old.check_key(&key).is_ok()
             && old.reason == entry.reason
+            && old.focus_seq == entry.focus_seq
         {
             entry.since = old.since;
             if old == entry {

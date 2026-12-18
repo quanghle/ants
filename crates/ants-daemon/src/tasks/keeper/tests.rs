@@ -547,6 +547,7 @@ pub(crate) mod guards;
 mod milestone_reads;
 mod milestone_rounds;
 mod milestones;
+mod queue_policy;
 mod reads;
 mod results;
 mod reviews;
