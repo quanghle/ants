@@ -39,7 +39,7 @@ async fn record(kv: &DirectKv, order: &AdminOrder, machine: &Machine, state: Ord
 async fn a_move_is_one_order_to_two_machines_until_both_decided_it() {
     let Some(server) = Server::start() else { return };
     let (alice, dev_a, m1, m2) = (p("alice"), p("dev-a"), m("m1"), m("m2"));
-    let (_, h_js) = server.connect_as(&p("bob"), Role::Human).await;
+    let (_, h_js) = server.connect_patient_as(&p("bob"), Role::Human).await;
     ants_daemon::bus::ensure_stream(&h_js).await.unwrap();
     h_js.create_key_value(ants_daemon::hub::machines_config()).await.unwrap();
     ants_daemon::hub::create_identities(&h_js).await.unwrap();
@@ -77,7 +77,7 @@ async fn a_move_is_one_order_to_two_machines_until_both_decided_it() {
     assert!(on_target.ends_with("alice m2 move here pending"), "{listed}");
 
     // Under way: listed, and not unsealed.
-    let (_, a_js) = server.connect_as(&dev_a, Role::Ant).await;
+    let (_, a_js) = server.connect_patient_as(&dev_a, Role::Ant).await;
     let identity = Identity::new(&a_js, None, &dev_a).await.unwrap();
     identity.ensure().await.unwrap();
     assert!(identity.depart(half.id, &m2, &alice).await.unwrap());

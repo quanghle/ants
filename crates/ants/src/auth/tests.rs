@@ -33,7 +33,7 @@ use super::uplink::allowed;
 use super::*;
 use crate::credentials::devices;
 use crate::node::members::EnrollApprover;
-use crate::test_support::{Server, issue, issue_with};
+use crate::test_support::{Server, denied, issue, issue_with};
 
 mod channels;
 mod credentials;

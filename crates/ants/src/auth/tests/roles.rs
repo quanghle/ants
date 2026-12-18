@@ -10,9 +10,9 @@ async fn credentials_confine_each_user_to_its_role() {
 
     assert!(bus::connect(&server.url, None, None, &human, "anonymous").await.is_err(), "credentials are required");
 
-    let (_, a_js) = server.connect(&dev_a).await;
-    assert!(bus::open_stream(&a_js, &dev_a).await.is_err(), "only the human creates the stream");
-    let (h_client, h_js) = server.connect(&human).await;
+    let (_, a_js) = server.connect_patient(&dev_a).await;
+    assert!(denied(bus::open_stream(&a_js, &dev_a)).await, "only the human creates the stream");
+    let (h_client, h_js) = server.connect_patient(&human).await;
     bus::ensure_stream(&h_js).await.unwrap();
     // dev-a finds JetStream on connecting as the daemon does, without the stream's info.
     let a_creds = server.creds(&dev_a);
@@ -36,23 +36,23 @@ async fn credentials_confine_each_user_to_its_role() {
     assert_eq!(serde_json::from_slice::<Envelope>(&got.payload).unwrap(), reply);
 
     // dev-a cannot read dev-b's inbox, through a consumer or the stream.
-    assert!(bus::inbox_consumer(&stream, &dev_b, WAIT, 5, 2).await.is_err());
-    assert!(stream.get_raw_message(1).await.is_err());
+    assert!(Box::pin(denied(bus::inbox_consumer(&stream, &dev_b, WAIT, 5, 2))).await);
+    assert!(denied(stream.get_raw_message(1)).await);
 
     // dev-a keeps its sessions under its own keys, and cannot touch dev-b's.
     let thread: ThreadId = "t1".parse().unwrap();
-    assert!(bus::ensure_sessions(&a_js, None, &dev_a).await.is_err(), "only the human creates the bucket");
-    assert!(bus::ensure_attempts(&a_js, None, &dev_a).await.is_err(), "only the human creates the bucket");
+    assert!(denied(bus::ensure_sessions(&a_js, None, &dev_a)).await, "only the human creates the bucket");
+    assert!(denied(bus::ensure_attempts(&a_js, None, &dev_a)).await, "only the human creates the bucket");
     bus::init_own_buckets(&h_js).await.unwrap();
     let sessions = bus::ensure_sessions(&a_js, None, &dev_a).await.unwrap();
     sessions.put(session_key(&dev_a, &thread), "s1").await.unwrap();
     assert_eq!(sessions.get(session_key(&dev_a, &thread)).await.unwrap().as_deref(), Some(&b"s1"[..]));
-    assert!(sessions.put(session_key(&dev_b, &thread), "s1").await.is_err());
-    assert!(sessions.get(session_key(&dev_b, &thread)).await.is_err());
+    assert!(denied(sessions.put(session_key(&dev_b, &thread), "s1")).await);
+    assert!(denied(sessions.get(session_key(&dev_b, &thread))).await);
     // Except that it reads dev-b's daily spend, for pool caps, though it cannot write it.
     let day = ants_proto::daily_spend_key(&dev_b, "2026-11-13");
     assert_eq!(sessions.get(&day).await.unwrap(), None);
-    assert!(sessions.put(&day, "{}").await.is_err());
+    assert!(denied(sessions.put(&day, "{}")).await);
 
     // So it does with the markers of its attempts.
     let attempts = bus::ensure_attempts(&a_js, None, &dev_a).await.unwrap();
@@ -60,8 +60,8 @@ async fn credentials_confine_each_user_to_its_role() {
     assert_eq!(attempts.get(attempt_key(&dev_a, 1)).await.unwrap().as_deref(), Some(&b"started"[..]));
     attempts.delete(attempt_key(&dev_a, 1)).await.unwrap();
     assert_eq!(attempts.get(attempt_key(&dev_a, 1)).await.unwrap(), None);
-    assert!(attempts.put(attempt_key(&dev_b, 1), "started").await.is_err());
-    assert!(attempts.get(attempt_key(&dev_b, 1)).await.is_err());
+    assert!(denied(attempts.put(attempt_key(&dev_b, 1), "started")).await);
+    assert!(denied(attempts.get(attempt_key(&dev_b, 1))).await);
     // A human withdraws a message waiting for dev-a, and reads what became of one, but no attempt marker; dev-a
     // marks only its own messages.
     let marks = DirectKv::new(&h_js, None, ants_proto::ATTEMPTS_BUCKET).await.unwrap();
@@ -71,9 +71,9 @@ async fn credentials_confine_each_user_to_its_role() {
     assert!(!attempts.create(mark(&dev_a, &queued), "started").await.unwrap(), "withdrawn first");
     assert!(attempts.create(mark(&dev_a, &taken), "started").await.unwrap());
     assert_eq!(marks.get(mark(&dev_a, &taken)).await.unwrap().as_deref(), Some(&b"started"[..]));
-    assert!(marks.put(attempt_key(&dev_a, 2), "started").await.is_err());
-    assert!(marks.get(attempt_key(&dev_a, 1)).await.is_err());
-    assert!(attempts.create(mark(&dev_b, &queued), "started").await.is_err());
+    assert!(denied(marks.put(attempt_key(&dev_a, 2), "started")).await);
+    assert!(denied(marks.get(attempt_key(&dev_a, 1))).await);
+    assert!(denied(attempts.create(mark(&dev_b, &queued), "started")).await);
     // Watching the messages it sent for those that keep waiting, dev-a reads them back through its own reader and
     // what became of them, and marks those told of under its own keys; the human only under its own.
     let (sent, all) = (subject::inbox_from(&dev_a), jetstream::consumer::DeliverPolicy::All);
@@ -88,16 +88,16 @@ async fn credentials_confine_each_user_to_its_role() {
         .map(|()| read)
     };
     assert_eq!(read_sent(&dev_a, &sent).await.unwrap().len(), 1, "its reply");
-    assert!(read_sent(&dev_a, &subject::inbox_from(&dev_b)).await.is_err());
-    assert!(read_sent(&dev_b, &subject::inbox_from(&dev_b)).await.is_err());
+    assert!(denied(read_sent(&dev_a, &subject::inbox_from(&dev_b))).await);
+    assert!(denied(read_sent(&dev_b, &subject::inbox_from(&dev_b))).await);
     assert_eq!(attempts.get(mark(&dev_b, &queued)).await.unwrap(), None);
     let told = |user: &UserId, message| ants_proto::unserved_key(user, message);
     assert!(attempts.create(told(&dev_a, &queued), "{}").await.unwrap());
     assert!(!attempts.create(told(&dev_a, &queued), "{}").await.unwrap(), "told once");
-    assert!(attempts.create(told(&dev_b, &queued), "{}").await.is_err());
+    assert!(denied(attempts.create(told(&dev_b, &queued), "{}")).await);
     assert!(marks.create(told(&human, &queued), "{}").await.unwrap());
-    assert!(marks.create(told(&dev_a, &taken), "{}").await.is_err());
-    assert!(marks.get(told(&dev_a, &queued)).await.is_err());
+    assert!(denied(marks.create(told(&dev_a, &taken), "{}")).await);
+    assert!(denied(marks.get(told(&dev_a, &queued))).await);
 
     // Nor list their keys, which a stream info request with a subjects filter would, as of the owners bucket.
     let (a_raw, mut errors) = server.watched(&dev_a).await;

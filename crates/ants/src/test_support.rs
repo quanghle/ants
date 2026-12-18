@@ -35,6 +35,15 @@ use crate::tools;
 /// How long a patient connection waits for a JetStream answer.
 pub(crate) const PATIENT: Duration = Duration::from_secs(30);
 
+/// How long a JetStream request is given to be denied: one denied only goes unanswered.
+pub(crate) const DENIAL: Duration = Duration::from_secs(1);
+
+/// Whether `request` fails or goes unanswered within [`DENIAL`], as a denied JetStream request does: a patient
+/// connection's requests wait longer, so that a slow answer to an allowed one fails nothing.
+pub(crate) async fn denied<T, E>(request: impl Future<Output = Result<T, E>>) -> bool {
+    tokio::time::timeout(DENIAL, request).await.map_or(true, |answer| answer.is_err())
+}
+
 /// A nats-server trusting a fresh team, whose keys are in its directory.
 pub(crate) struct Server(NatsServer);
 
@@ -134,7 +143,12 @@ impl Server {
     /// no JetStream request of the test is denied (a human's, say) and for tests asserting no denial by timeout:
     /// [`Server::connect`]'s wait is as short as a denied request's.
     pub(crate) async fn connect_patient(&self, user: &UserId) -> (Client, jetstream::Context) {
-        let (client, mut js) = self.connect(user).await;
+        self.connect_patient_as(user, role_of(user)).await
+    }
+
+    /// [`Server::connect_patient`] with credentials of `user` issued in `role`: assert a denial on it with [`denied`].
+    pub(crate) async fn connect_patient_as(&self, user: &UserId, role: Role) -> (Client, jetstream::Context) {
+        let (client, mut js) = self.connect_as(user, role).await;
         js.set_timeout(PATIENT);
         (client, js)
     }
@@ -151,7 +165,7 @@ impl Server {
         let creds = self.creds_as(user, role);
         let (client, mut js) = bus::connect(&self.url, Some(&creds), None, user, "test").await.unwrap();
         // Denied JetStream requests only time out.
-        js.set_timeout(Duration::from_secs(1));
+        js.set_timeout(DENIAL);
         (client, js)
     }
 
