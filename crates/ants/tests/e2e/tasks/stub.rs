@@ -181,7 +181,8 @@ fn hash(text: &str) -> u64 {
 }
 
 /// The declarations of the turn, as the task's title plans it: `stress N: PLAN [ARG]` for the scenario's tasks,
-/// `Review …` for the keeper's reviews.
+/// `Review …` for the keeper's reviews. A person's wait gives up after 40 seconds unless its plan names a deadline
+/// (`wait-person alice 30m`).
 fn plan(dir: &Path, kind: Kind, task: Option<&str>, title: Option<&str>, text: &str) -> Vec<(String, Value)> {
     let done = |reason: &str| vec![("task_done".to_owned(), json!({ "reason": reason }))];
     let (Some(task), Some(title)) = (task, title) else {
@@ -223,7 +224,10 @@ fn plan(dir: &Path, kind: Kind, task: Option<&str>, title: Option<&str>, text: &
         "wait-time" => wait("time", None, &format!("{arg}s")),
         "wait-task" => wait("task", Some(arg), "40s"),
         "wait-command" => wait("command", Some("cargo test"), "30s"),
-        "wait-person" => wait("person", Some(arg), "40s"),
+        "wait-person" => {
+            let (on, deadline) = arg.split_once(' ').unwrap_or((arg, "40s"));
+            wait("person", Some(on), deadline)
+        }
         "review" => wait("review", Some("head-1"), "3m"),
         _ => done("done"),
     }

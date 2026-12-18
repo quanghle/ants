@@ -268,16 +268,21 @@ pub fn a_loaded_task_board_closes_each_task_once() {
 
 /// The scenario's directory, auth directory and server: the `ants` commands of its humans, ants, daemons and signer.
 #[derive(Clone)]
-struct Colony {
-    dir: PathBuf,
-    auth: PathBuf,
-    bin: PathBuf,
-    url: String,
+pub(super) struct Colony {
+    pub(super) dir: PathBuf,
+    pub(super) auth: PathBuf,
+    pub(super) bin: PathBuf,
+    pub(super) url: String,
 }
 
 impl Colony {
     fn new() -> Self {
-        let dir = ants_test_support::scratch_dir("tasks-stress");
+        Self::named("tasks-stress")
+    }
+
+    /// A colony in a scratch directory named after `name`, with the stub harness on its PATH.
+    pub(super) fn named(name: &str) -> Self {
+        let dir = ants_test_support::scratch_dir(name);
         let (auth, bin) = (dir.join("auth"), dir.join("bin"));
         std::fs::create_dir_all(&bin).unwrap();
         link_self(&bin, "copilot");
@@ -285,26 +290,26 @@ impl Colony {
     }
 
     /// `ants ARGS…` with the colony's auth directory.
-    fn base(&self, args: &[&str]) -> Command {
+    pub(super) fn base(&self, args: &[&str]) -> Command {
         let mut command = ants_command(ANTS);
         command.args(args).env("ANTS_AUTH_DIR", &self.auth);
         command
     }
 
     /// The path of `who`'s credentials.
-    fn creds(&self, who: &str) -> String {
+    pub(super) fn creds(&self, who: &str) -> String {
         self.auth.join(format!("{who}.creds")).to_str().unwrap().to_owned()
     }
 
     /// `ants ARGS…` as `who` on the server.
-    fn user(&self, who: &str, args: &[&str]) -> Command {
+    pub(super) fn user(&self, who: &str, args: &[&str]) -> Command {
         let mut command = self.base(args);
         command.env("ANTS_NATS_URL", &self.url).env("ANTS_CREDS", self.creds(who));
         command
     }
 
     /// Run `command`, which must succeed.
-    fn ok(&self, command: Command) -> String {
+    pub(super) fn ok(&self, command: Command) -> String {
         let out = run(command);
         assert!(
             out.status.success(),
@@ -316,7 +321,7 @@ impl Colony {
     }
 
     /// `ants signer`, its log `signer.RUN.log`.
-    fn signer(&self, run: usize) -> Daemon {
+    pub(super) fn signer(&self, run: usize) -> Daemon {
         let config = self.dir.join("signer.toml");
         std::fs::write(&config, "").unwrap();
         let mut command = self.base(&["signer", "--config", config.to_str().unwrap()]);
@@ -326,10 +331,17 @@ impl Colony {
 
     /// Daemon `d` of `count`, serving every `count`-th of `ants` from the `d`-th, its log `daemon-D.RUN.log`.
     fn daemon(&self, d: usize, count: usize, ants: &[String], run: usize) -> Daemon {
+        let served: Vec<&str> = ants.iter().skip(d).step_by(count).map(String::as_str).collect();
+        let tasks = self.dir.clone().into_os_string();
+        self.serve(&format!("daemon-{d}"), &served, (stub::TASKS_ENV, &tasks), run)
+    }
+
+    /// A daemon serving `ants`, its stub harnesses told by `env` what to do, its log `NAME.RUN.log`.
+    pub(super) fn serve(&self, name: &str, ants: &[&str], env: (&str, &std::ffi::OsStr), run: usize) -> Daemon {
         let mut config = "messenger = false\nsage = \"none\"\nharness = \"copilot\"\nhuman = \"alice\"\n\
                           provider = \"none\"\n"
             .to_owned();
-        for ant in ants.iter().skip(d).step_by(count) {
+        for ant in ants {
             let (workdir, home) = (self.dir.join("work").join(ant), self.dir.join("homes").join(ant));
             std::fs::create_dir_all(&workdir).unwrap();
             std::fs::create_dir_all(&home).unwrap();
@@ -340,20 +352,20 @@ impl Colony {
                 self.creds(ant)
             );
         }
-        let path = self.dir.join(format!("daemon-{d}.toml"));
+        let path = self.dir.join(format!("{name}.toml"));
         std::fs::write(&path, config).unwrap();
         let mut command = self.base(&["--nats", &self.url, "daemon", "--config", path.to_str().unwrap()]);
         command
             .env("PATH", &self.bin)
             .env("HOME", self.dir.join("homes"))
             .env("RUST_LOG", "info")
-            .env(stub::TASKS_ENV, &self.dir)
+            .env(env.0, env.1)
             .env("ANTS_TEST_PROMPT_DELAY_MS", "1000");
-        Daemon::spawn(&mut command, self.dir.join(format!("daemon-{d}.{run}.log")))
+        Daemon::spawn(&mut command, self.dir.join(format!("{name}.{run}.log")))
     }
 
     /// The ants in the colony.
-    fn served(&self) -> BTreeSet<String> {
+    pub(super) fn served(&self) -> BTreeSet<String> {
         let colony = self.user("alice", &["colony", "--json"]).output().unwrap();
         String::from_utf8_lossy(&colony.stdout)
             .lines()
@@ -363,7 +375,7 @@ impl Colony {
     }
 
     /// The last lines of every log of the daemons and the signer.
-    fn logs(&self) -> String {
+    pub(super) fn logs(&self) -> String {
         let mut names: Vec<_> = std::fs::read_dir(&self.dir)
             .into_iter()
             .flatten()
@@ -624,7 +636,7 @@ struct History {
 }
 
 /// Every turn of the stub harnesses, oldest first.
-fn read_turns(dir: &Path) -> Vec<stub::Turn> {
+pub(super) fn read_turns(dir: &Path) -> Vec<stub::Turn> {
     let mut turns: Vec<stub::Turn> = std::fs::read_dir(dir)
         .unwrap()
         .flatten()

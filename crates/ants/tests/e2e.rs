@@ -51,6 +51,8 @@ mod leaf;
 mod lifecycle_burst;
 #[path = "e2e/many.rs"]
 mod many;
+#[path = "e2e/milestones.rs"]
+mod milestones;
 #[path = "e2e/moves.rs"]
 mod moves;
 #[path = "e2e/restart.rs"]
@@ -142,6 +144,10 @@ fn main() {
         ("ants_move_between_machines_and_back", moves::ants_move_between_machines_and_back),
         ("an_ant_moves_between_leaf_machines_and_back", moves::leaf::an_ant_moves_between_leaf_machines_and_back),
         ("a_loaded_task_board_closes_each_task_once", tasks::a_loaded_task_board_closes_each_task_once),
+        (
+            "a_shared_milestone_orders_dispatch_across_three_boards_and_survives_restart",
+            milestones::a_shared_milestone_orders_dispatch_across_three_boards_and_survives_restart,
+        ),
         (
             "worktrees_go_when_nothing_is_lost_and_doctor_names_the_rest",
             worktrees::worktrees_go_when_nothing_is_lost_and_doctor_names_the_rest,

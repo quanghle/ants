@@ -135,6 +135,43 @@ lists it under the milestone, and the milestone's pane in `ants chat` shows it a
 lead's decision once made. Each reopened disarm and each late landing is told once to the lead of the removed
 task's board (its owner with no lead), on the board's notice thread.
 
+#### Milestones end to end
+
+`ANTS_REQUIRE_TOOLS=1 cargo test -p ants --test e2e -- a_shared_milestone` (about two and a half minutes, needs
+`nats-server`) runs milestones in a throwaway colony (`crates/ants/tests/e2e/milestones.rs`). The colony has boards
+`ants`, `hub` and `web`, a lead and a worker ant on each, `ants signer` and stub harnesses. It has no forge and no
+remote, so nothing is tagged, published or deployed. A human uses `ants milestone` and `ants task`; the leads use the
+`milestone` tool. The scenario checks the following:
+
+- With no focus, tasks start by priority.
+- A single-board milestone without a release version runs to completion.
+- A shared milestone has three boards, each with its own release version.
+- One invitation is declined and another left.
+- A lead of another board is refused a change to the scope and an activation, and a dependency cycle is refused.
+- An activation meets a board focused elsewhere: that board keeps its focus and the shared milestone is pending there.
+- A P0 task starts first, and a fired wait outside the milestone is taken up during the focus.
+- The backlog and another milestone's task are held until their board turns backlog or spillover on.
+- A prerequisite reached through two blockers starts once, ahead of a higher-priority backlog task.
+- A task waiting on a person is carried over with its attempt and wait unchanged.
+- After the signer and a daemon restart, the CLI and the tool read the same milestone as before.
+- The freeze holds a task but not a bug, until an exception.
+- Each board's candidate is recorded, verified and signed off, and completion clears every focus.
+- The counts are exact, and every task is started exactly once.
+
+With `ANTS_E2E_MILESTONE_EVIDENCE=DIR` set, the scenario writes what the CLI and the tool read, and every start, to
+`DIR` for comparison with the web client's fixtures in `crates/ants-proto/tests/fixtures/milestones`.
+
+Tests nearer the keeper cover the rest:
+
+- `crates/ants-daemon/src/tasks/keeper/tests/` covers concurrent activations, removals across work states with their
+  digests, approvals after the freeze, voided candidates, late merges and disarms, duplicates, the start policy, and
+  replay through `ants-client`.
+- `crates/ants-proto/src/tasks/milestone/policy/tests.rs` covers the dispatch order, including reviews that follow
+  their task and reviews of attempts made before the freeze.
+- `crates/ants/src/tui/milestones/parity.rs` covers `ants chat`.
+
+Every member of a colony reads every board, so the colony has no restricted task to test.
+
 ## References
 
 Keep a design doc, specification or other resource on a task by its label and HTTPS URL, independently of the task
