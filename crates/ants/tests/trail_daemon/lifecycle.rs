@@ -43,7 +43,8 @@ async fn ask_at_once(
     }
     let mut outcomes: Vec<Option<TrailOutcome>> = vec![None; requests.len()];
     while outcomes.iter().any(Option::is_none) {
-        let answer = tokio::time::timeout(Duration::from_secs(30), answers.next()).await.expect("an answer").unwrap();
+        let answer =
+            tokio::time::timeout(ants_test_support::PATIENCE, answers.next()).await.expect("an answer").unwrap();
         let answer: TrailReply = serde_json::from_slice(&answer.payload).unwrap();
         if matches!(answer.outcome, TrailOutcome::Stopping { .. }) {
             continue;
@@ -105,7 +106,7 @@ async fn resumes_of_one_run_asked_at_once_resume_it_once_and_a_stop_beside_one_s
     let request = TrailRequest::new(ant("lead"), human.clone(), resume.clone());
     lead.client.publish(request.subject(), serde_json::to_vec(&request).unwrap().into()).await.unwrap();
     let direct = lead.trails.resume(&run, &human, None).await;
-    let requested = answers_to(&mut answers, request.id, Duration::from_secs(30)).await.expect("an answer");
+    let requested = answers_to(&mut answers, request.id, ants_test_support::PATIENCE).await.expect("an answer");
     assert!(resumed_once(&run, &[direct.clone(), as_result(requested.clone())]), "{direct:?}, {requested:?}");
     fan_out_steps(&mut lead).await;
     assert_eq!(lead.header(&run).await.steps, 2);
@@ -375,7 +376,7 @@ await parallel(agent("build it", ant="dev", tips="build"), agent("review it", ca
         thread: ThreadId::generate(),
         limits: TrailLimits::default(),
     };
-    let started = ask(start, Duration::from_secs(10)).await.expect("an answer");
+    let started = ask(start, ants_test_support::PATIENCE).await.expect("an answer");
     let TrailOutcome::Started { run } = started else { panic!("not started: {started:?}") };
 
     let (first, second) = (lead.step().await, lead.step().await);
@@ -580,29 +581,29 @@ async fn a_stop_while_the_script_computes_is_told_pending_and_a_start_asked_agai
         }
     }
     publish(&start).await;
-    let started = answers_to(&mut answers, start.id, Duration::from_secs(5)).await;
+    let started = answers_to(&mut answers, start.id, ants_test_support::PATIENCE).await;
     assert_eq!(started, Some(TrailOutcome::Started { run: run.clone() }), "the run takes the request's id");
     eventually("the script computes", async || computing.exists()).await;
 
     let stop = TrailRequest::new(ant("lead"), ants_test_support::human(), TrailAction::Stop { run: run.clone() });
     publish(&stop).await;
-    let pending = answers_to(&mut answers, stop.id, Duration::from_secs(5)).await;
+    let pending = answers_to(&mut answers, stop.id, ants_test_support::PATIENCE).await;
     assert_eq!(pending, Some(TrailOutcome::Stopping { run: run.clone() }), "the stop waits for the pass");
     publish(&start).await;
-    let again = answers_to(&mut answers, start.id, Duration::from_secs(5)).await;
+    let again = answers_to(&mut answers, start.id, ants_test_support::PATIENCE).await;
     assert_eq!(again, Some(TrailOutcome::Started { run: run.clone() }), "answered while the stop waits");
     assert_eq!(lead.trails.unfinished().len(), 1, "a start asked again starts no second run");
 
     std::fs::write(&go, "").unwrap();
     let step = lead.step().await;
     let waiting = vec![WaitingStep { to: ant("dev"), message: step.id }];
-    let stopped = answers_to(&mut answers, stop.id, Duration::from_secs(30)).await;
+    let stopped = answers_to(&mut answers, stop.id, ants_test_support::PATIENCE).await;
     assert_eq!(stopped, Some(TrailOutcome::Stopped { run: run.clone(), waiting: waiting.clone() }));
     assert_eq!(lead.header(&run).await.state, RunState::Stopped { by: ants_test_support::human() });
 
     let again = TrailRequest::new(ant("lead"), ants_test_support::human(), TrailAction::Stop { run: run.clone() });
     publish(&again).await;
-    let listed = answers_to(&mut answers, again.id, Duration::from_secs(5)).await;
+    let listed = answers_to(&mut answers, again.id, ants_test_support::PATIENCE).await;
     assert_eq!(listed, Some(TrailOutcome::Stopped { run, waiting }), "a stopped run lists the steps to withdraw");
     std::fs::remove_dir_all(&dir).unwrap();
 }

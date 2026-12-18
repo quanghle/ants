@@ -273,7 +273,7 @@ await parallel(part("one"), part("two"))
     let step = lead.step().await;
 
     let phase = loop {
-        let event = tokio::time::timeout(Duration::from_secs(10), status.next()).await.expect("a status").unwrap();
+        let event = tokio::time::timeout(ants_test_support::PATIENCE, status.next()).await.expect("a status").unwrap();
         if let StatusUpdate::Phase { run: of, phase } =
             serde_json::from_slice::<StatusEvent>(&event.payload).unwrap().update
         {

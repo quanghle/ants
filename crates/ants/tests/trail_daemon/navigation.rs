@@ -83,7 +83,7 @@ async fn a_route_change_under_ask_waits_for_its_navigator_to_take_or_refuse_it()
     assert_eq!(done, "Refused the detour to lint.");
     let mut told: Vec<Option<NavigationWait>> = Vec::new();
     while told.len() < 3 {
-        let event = tokio::time::timeout(Duration::from_secs(10), status.next()).await.expect("a status").unwrap();
+        let event = tokio::time::timeout(ants_test_support::PATIENCE, status.next()).await.expect("a status").unwrap();
         let event: StatusEvent = serde_json::from_slice(&event.payload).unwrap();
         if let StatusUpdate::Navigation { run: of, navigation } = event.update {
             assert_eq!(of, run);

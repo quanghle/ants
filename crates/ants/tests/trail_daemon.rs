@@ -30,7 +30,7 @@ use ants_proto::{
     trail_runs_index_key, trail_session_key, trail_thread_step_key,
 };
 use ants_test_support::user as ant;
-use ants_test_support::{NatsServer, eventually, eventually_within, scratch_dir};
+use ants_test_support::{NatsServer, eventually, scratch_dir};
 use futures::StreamExt as _;
 use futures::future::BoxFuture;
 use rmcp::RoleClient;
@@ -310,7 +310,8 @@ impl Conductor {
     /// The next step the conductor sends.
     async fn step(&mut self) -> Envelope {
         loop {
-            let sent = tokio::time::timeout(Duration::from_secs(30), self.sent.recv()).await.expect("a step").unwrap();
+            let sent =
+                tokio::time::timeout(ants_test_support::PATIENCE, self.sent.recv()).await.expect("a step").unwrap();
             if sent.trail_step.is_some() {
                 return sent;
             }
@@ -334,7 +335,7 @@ impl Conductor {
                 return self.invited.remove(0);
             }
             let sent =
-                tokio::time::timeout(Duration::from_secs(30), self.sent.recv()).await.expect("a message").unwrap();
+                tokio::time::timeout(ants_test_support::PATIENCE, self.sent.recv()).await.expect("a message").unwrap();
             assert!(sent.trail_step.is_none(), "a step: {sent:?}");
             self.aside(sent);
         }
@@ -362,7 +363,7 @@ impl Conductor {
                 return self.told.remove(0);
             }
             let sent =
-                tokio::time::timeout(Duration::from_secs(30), self.sent.recv()).await.expect("a message").unwrap();
+                tokio::time::timeout(ants_test_support::PATIENCE, self.sent.recv()).await.expect("a message").unwrap();
             assert!(sent.trail_step.is_none(), "a step: {sent:?}");
             self.aside(sent);
         }
@@ -415,7 +416,7 @@ async fn answers_to(
 /// The next status event on `status` that tells a step.
 async fn step_status(status: &mut async_nats::Subscriber) -> (StatusEvent, StepStage) {
     loop {
-        let event = tokio::time::timeout(Duration::from_secs(10), status.next()).await.expect("a status").unwrap();
+        let event = tokio::time::timeout(ants_test_support::PATIENCE, status.next()).await.expect("a status").unwrap();
         let event: StatusEvent = serde_json::from_slice(&event.payload).unwrap();
         if let StatusUpdate::Step { stage, .. } = event.update {
             return (event, stage);
@@ -426,7 +427,7 @@ async fn step_status(status: &mut async_nats::Subscriber) -> (StatusEvent, StepS
 /// The next run end told on `status`, skipping other updates.
 async fn run_ended(status: &mut async_nats::Subscriber) -> StatusEvent {
     loop {
-        let event = tokio::time::timeout(Duration::from_secs(10), status.next()).await.expect("a status").unwrap();
+        let event = tokio::time::timeout(ants_test_support::PATIENCE, status.next()).await.expect("a status").unwrap();
         let event: StatusEvent = serde_json::from_slice(&event.payload).unwrap();
         if let StatusUpdate::RunEnded { .. } = event.update {
             return event;

@@ -352,7 +352,7 @@ async def report(state):
 async fn legs_and_steps(status: &mut async_nats::Subscriber, run: &RunId, count: usize) -> Vec<String> {
     let mut seen = Vec::new();
     while seen.len() < count {
-        let event = tokio::time::timeout(Duration::from_secs(10), status.next()).await.expect("a status").unwrap();
+        let event = tokio::time::timeout(ants_test_support::PATIENCE, status.next()).await.expect("a status").unwrap();
         let event: StatusEvent = serde_json::from_slice(&event.payload).unwrap();
         match event.update {
             StatusUpdate::Leg { run: of, leg, trail, waypoint, .. } => {

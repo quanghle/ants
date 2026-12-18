@@ -88,14 +88,14 @@ async fn a_run_started_from_a_thread_whose_branch_holds_commits_names_it_to_its_
 
     let (ok, text) = call(&client, "run_trail", json!({"script": script})).await;
     assert!(ok, "{text}");
-    let step = tokio::time::timeout(Duration::from_secs(20), sent.recv()).await.unwrap().unwrap();
+    let step = tokio::time::timeout(ants_test_support::PATIENCE, sent.recv()).await.unwrap().unwrap();
     assert_eq!(step.text, "check", "no commits on the thread's branch: none named");
     assert_eq!(trails.run(&started(&text)).await.unwrap().unwrap().work_branch, None);
 
     git(&work, &["commit", "--quiet", "--allow-empty", "-m", "the work so far"]);
     let (ok, text) = call(&client, "run_trail", json!({"script": script})).await;
     assert!(ok, "{text}");
-    let step = tokio::time::timeout(Duration::from_secs(20), sent.recv()).await.unwrap().unwrap();
+    let step = tokio::time::timeout(ants_test_support::PATIENCE, sent.recv()).await.unwrap().unwrap();
     let branch = format!("ants/dev/{thread}");
     assert_eq!(step.text, format!("check\n\n{}", work_line(&branch, "dev")));
     let header = trails.run(&started(&text)).await.unwrap().unwrap();

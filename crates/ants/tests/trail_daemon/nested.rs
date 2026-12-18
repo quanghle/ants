@@ -72,7 +72,7 @@ async fn answer_until_ended(
         async move { trails.run(&run).await.unwrap().is_some_and(|header| header.finished()) }
     };
     while answered < 3 || !ended(runs[0]).await || !ended(runs[1]).await || spent_notices.len() < 2 {
-        let out = tokio::time::timeout(Duration::from_secs(30), sent.recv()).await.unwrap().unwrap();
+        let out = tokio::time::timeout(ants_test_support::PATIENCE, sent.recv()).await.unwrap().unwrap();
         if out.trail_step.is_some() {
             assert!(trails.take(&out.reply(ant("x"), "done", Role::Ant).unwrap()).await.unwrap());
             answered += 1;
@@ -301,7 +301,7 @@ async fn a_stopped_run_answering_a_step_tells_what_it_spent_until_the_notice_goe
     dev_trails.stop(&run, &ants_test_support::human()).await.unwrap();
 
     let notice = loop {
-        let sent = tokio::time::timeout(Duration::from_secs(30), dev_sent.recv()).await.unwrap().unwrap();
+        let sent = tokio::time::timeout(ants_test_support::PATIENCE, dev_sent.recv()).await.unwrap().unwrap();
         if sent.notice == Some(NoticeKind::RunSpent) {
             break sent;
         }
@@ -358,7 +358,7 @@ async fn a_nested_run_s_trail_call_on_the_route_of_its_step_s_run_is_refused_and
     let (ok, text) = call(&client, "send_message", json!({"to": "lead", "text": "built"})).await;
     assert!(ok, "{text}");
     let reply = loop {
-        let sent = tokio::time::timeout(Duration::from_secs(30), dev_sent.recv()).await.unwrap().unwrap();
+        let sent = tokio::time::timeout(ants_test_support::PATIENCE, dev_sent.recv()).await.unwrap().unwrap();
         if sent.text == "built" {
             break sent;
         }
@@ -371,7 +371,7 @@ async fn a_nested_run_s_trail_call_on_the_route_of_its_step_s_run_is_refused_and
 /// The next message `sent` carries: a step, else a `run_spent` notice.
 async fn next_sent(sent: &mut mpsc::UnboundedReceiver<Envelope>, step: bool) -> Envelope {
     loop {
-        let out = tokio::time::timeout(Duration::from_secs(30), sent.recv()).await.unwrap().unwrap();
+        let out = tokio::time::timeout(ants_test_support::PATIENCE, sent.recv()).await.unwrap().unwrap();
         let wanted = if step { out.trail_step.is_some() } else { out.notice == Some(NoticeKind::RunSpent) };
         if wanted {
             return out;

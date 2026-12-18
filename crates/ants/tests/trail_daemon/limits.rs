@@ -247,7 +247,7 @@ async fn a_run_past_its_wall_time_fails() {
     let run = lead.start(r#"await agent("never answered", ant="dev")"#, limits).await;
     lead.step().await;
     let mut state = RunState::Running;
-    eventually_within(Duration::from_secs(10), "the run fails", async || {
+    eventually("the run fails", async || {
         state = lead.header(&run).await.state;
         state.finished()
     })

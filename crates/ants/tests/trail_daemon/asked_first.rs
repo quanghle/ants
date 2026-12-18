@@ -48,7 +48,7 @@ fn escalator(humans: &Registry, after: Option<Duration>) -> (Arc<Escalator>, mps
 }
 
 async fn next(sent: &mut mpsc::UnboundedReceiver<Envelope>) -> Envelope {
-    tokio::time::timeout(Duration::from_secs(30), sent.recv()).await.expect("a message").unwrap()
+    tokio::time::timeout(ants_test_support::PATIENCE, sent.recv()).await.expect("a message").unwrap()
 }
 
 /// A run of [`ASK`] whose question went to pa first: the run and the message asking pa.

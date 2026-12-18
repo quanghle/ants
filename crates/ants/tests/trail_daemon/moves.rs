@@ -128,7 +128,7 @@ async fn a_goto_and_a_switch_are_recorded_with_who_made_them_and_why() {
     assert_eq!(notes[3], format!("route: {route}"));
     let mut told = Vec::new();
     while told.len() < 2 {
-        let event = tokio::time::timeout(Duration::from_secs(10), status.next()).await.expect("a status").unwrap();
+        let event = tokio::time::timeout(ants_test_support::PATIENCE, status.next()).await.expect("a status").unwrap();
         let event: StatusEvent = serde_json::from_slice(&event.payload).unwrap();
         if let StatusUpdate::Leg { leg, via, .. } = event.update
             && leg > 0
@@ -364,7 +364,7 @@ async fn change_route_and_run_trail_answering_a_step_reach_its_conductor_with_th
 /// The next route change notice `sent` carries.
 async fn next_notice(sent: &mut mpsc::UnboundedReceiver<Envelope>) -> Envelope {
     loop {
-        let out = tokio::time::timeout(Duration::from_secs(30), sent.recv()).await.expect("a notice").unwrap();
+        let out = tokio::time::timeout(ants_test_support::PATIENCE, sent.recv()).await.expect("a notice").unwrap();
         if out.notice == Some(NoticeKind::RouteChange) {
             return out;
         }

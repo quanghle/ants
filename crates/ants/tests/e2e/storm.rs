@@ -74,19 +74,29 @@ pub fn a_channel_storm_ends_at_the_turn_budget() {
         .map(|thread| (thread, format!("escalated thread={thread} why=\"Turn budget spent\"")))
         .collect();
     let activity = |log: &str| log.matches("prompting thread=").count() + log.matches("escalated thread=").count();
-    let limit = Duration::from_secs(120 + 600 * stress as u64);
+    // The storms fail only on a stall, as a loaded machine slows them without bound; the cap catches a storm that
+    // never ends.
+    let stalled = Duration::from_secs(120);
+    let limit = Duration::from_secs(600 + 600 * stress as u64);
     let start = Instant::now();
-    let (mut last, mut quiet) = (activity(&read_log()), 0);
+    let (mut last, mut quiet, mut moved) = (activity(&read_log()), 0, Instant::now());
     while quiet < 3 {
-        if start.elapsed() >= limit {
+        if start.elapsed() >= limit || moved.elapsed() >= stalled {
             let log = read_log();
             let missing: Vec<_> =
                 budget_escalations.iter().filter(|(_, event)| !log.contains(event)).map(|(thread, _)| thread).collect();
-            panic!("the storms went on past {limit:?}; no turn-budget escalation on {missing:?}\n{}", logs());
+            let (took, still) = (start.elapsed(), moved.elapsed());
+            panic!(
+                "the storms went on for {took:?}, {still:?} of it with no prompt or escalation; no turn-budget escalation on {missing:?}\n{}",
+                logs()
+            );
         }
         std::thread::sleep(Duration::from_secs(1));
         let log = read_log();
         let now = activity(&log);
+        if now != last {
+            moved = Instant::now();
+        }
         // Under load there can be seconds between prompts before a thread spends its budget.
         quiet =
             if now == last && budget_escalations.iter().all(|(_, event)| log.contains(event)) { quiet + 1 } else { 0 };

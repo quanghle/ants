@@ -120,9 +120,13 @@ fn pauses_up_to(longest: Duration) -> impl Iterator<Item = Duration> {
     std::iter::successors(Some(first), move |pause| Some(pause.saturating_mul(2).min(longest)))
 }
 
-/// Wait until `check` holds, for up to a minute; panics naming `what` otherwise.
+/// How long a test waits for something that must happen, a step sent or an answer: a bound for a failure, not a time
+/// waited, long enough that a loaded machine (`scripts/check.sh` beside other builds) only makes the test slower.
+pub const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Wait until `check` holds, for up to [`PATIENCE`]; panics naming `what` otherwise.
 pub async fn eventually(what: &str, check: impl AsyncFnMut() -> bool) {
-    eventually_within(Duration::from_secs(60), what, check).await;
+    eventually_within(PATIENCE, what, check).await;
 }
 
 /// Wait until `check` holds, polling at growing pauses (2 ms up to 100 ms) for up to `limit`, a bound for a failure and

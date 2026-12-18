@@ -56,7 +56,7 @@ async fn a_conductor_that_could_not_read_its_index_at_start_continues_its_runs_o
     assert!(format!("{e:#}").contains("reading the trail runs to continue"), "{e:#}");
 
     runs.put(&index, kept).await.unwrap();
-    eventually_within(Duration::from_secs(10), "the run is continued", async || again.holds(&run)).await;
+    eventually("the run is continued", async || again.holds(&run)).await;
     assert!(again.trails.take(&reply).await.unwrap(), "the reply delivered again answers the step");
     assert_eq!(again.ended(&run).await, RunState::Done { result: json!("A") });
 }

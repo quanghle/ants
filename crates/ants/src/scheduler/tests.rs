@@ -85,11 +85,9 @@ async fn a_missed_firing_is_caught_up_once_across_daemons() {
 
     let (logged, _logging) = Logged::capture();
     let daemons = [tokio::spawn(run(schedule.clone())), tokio::spawn(run(schedule.clone()))];
-    ants_test_support::eventually_within(
-        Duration::from_secs(10),
-        "one scheduler to fire and the other to report the duplicate",
-        async || logged.lines("INFO", "schedule fired").len() == 1 && logged.lines("INFO", "already fired").len() == 1,
-    )
+    ants_test_support::eventually("one scheduler to fire and the other to report the duplicate", async || {
+        logged.lines("INFO", "schedule fired").len() == 1 && logged.lines("INFO", "already fired").len() == 1
+    })
     .await;
     daemons.iter().for_each(tokio::task::JoinHandle::abort);
     let inbox = subject::webhook_inbox(&p("dev-a"), &nightly);
