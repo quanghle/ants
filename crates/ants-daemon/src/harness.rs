@@ -31,7 +31,7 @@ pub(crate) use native::ProcessWatch;
 pub use native::Protocol;
 pub use own_turn::{OwnTurn, OwnTurns};
 use process::one_of;
-pub use process::{ModelSettings, on_path};
+pub use process::{FusionTier, ModelSettings, on_path};
 pub use session::{
     DEFAULT_MAX_TOOL_CALLS, DEFAULT_PROMPT_TIMEOUT, DEFAULT_STALL_CANCEL, DEFAULT_STALL_REPORT, Prompt, PromptLimits,
     Reply, Session, Spend, Steer, Steering, fork, probe, prompt_once,

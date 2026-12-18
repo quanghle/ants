@@ -69,6 +69,7 @@ Review changes for correctness."""
         ModelSettings {
             model: Some("test-model".to_owned()),
             reasoning_effort: Some("high".to_owned()),
+            fusion_tier: None,
             context: Some("long_context".to_owned()),
             history_budget: Some(131072),
         }
@@ -383,4 +384,33 @@ fn the_worktree_cap_reads_bytes_or_a_size_and_is_more_than_zero() {
     ] {
         assert!(cap(bad).is_err(), "{bad} loaded");
     }
+}
+
+#[test]
+fn copilot_fusion_tier_is_local_config_and_requires_the_sdk_protocol() {
+    let text = r#"
+        [harnesses.sdk]
+        protocol = "copilot-sdk"
+        command = "copilot"
+
+        [[ant]]
+        name = "dev"
+        workdir = "."
+        harness = "sdk"
+        fusion_tier = "max"
+    "#;
+    let (mut ants, harnesses) = parse_with_harnesses(text).unwrap();
+    let ant = ants.remove(0);
+    let saved = super::super::entry(&ant).unwrap();
+    assert!(saved.contains(r#"fusion_tier = "max""#));
+    let config = ant.into_config("nats://unused", &harnesses).unwrap();
+    assert_eq!(config.harness.model_settings.fusion_tier, Some(crate::harness::FusionTier::Max));
+
+    let invalid = parse_here(&text.replace("max", "fast")).unwrap_err();
+    assert!(format!("{invalid:#}").contains("unknown variant `fast`"), "{invalid:#}");
+    let acp = parse_here(&text.replace(r#"harness = "sdk""#, r#"harness = "copilot""#)).unwrap().remove(0);
+    let Err(error) = acp.into_config("nats://unused", &harnesses) else {
+        panic!("Copilot ACP accepted fusion_tier");
+    };
+    assert!(format!("{error:#}").contains("fusion_tier requires protocol copilot-sdk"), "{error:#}");
 }

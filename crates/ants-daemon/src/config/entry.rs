@@ -36,6 +36,9 @@ fn entry_settings(ant: &Ant, out: &mut String) -> Result<()> {
             set(key, toml_string(value));
         }
     }
+    if let Some(tier) = ant.fusion_tier {
+        set("fusion_tier", toml_string(tier.as_str()));
+    }
     if let Some(creds) = &ant.creds {
         set("creds", path(creds)?);
     }

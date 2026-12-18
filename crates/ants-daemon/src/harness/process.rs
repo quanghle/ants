@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use agent_client_protocol::{Client, DynConnectTo};
 use anyhow::{Result, bail};
 
-use super::{Harness, native};
+use serde::Deserialize;
+
+use super::{Harness, Protocol, native};
 
 impl Harness {
     /// Its arguments with those of the ant's `context`.
@@ -70,11 +72,32 @@ pub fn on_path(name: &std::ffi::OsStr, path: &std::ffi::OsStr) -> Option<PathBuf
     })
 }
 
+/// Copilot Fusion preferences understood by the SDK.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FusionTier {
+    Standard,
+    High,
+    Max,
+}
+
+impl FusionTier {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+}
+
 /// Explicit per-ant settings; absent values keep the harness's defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelSettings {
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
+    /// Copilot Fusion routing for the virtual model.
+    pub fusion_tier: Option<FusionTier>,
     /// Provider-native context selection, not a token spending cap.
     pub context: Option<String>,
     /// Bytes of the thread's history a rebuilt session is seeded with, over the harness's.
@@ -89,6 +112,9 @@ impl ModelSettings {
             if value.as_ref().is_some_and(|s| s.trim().is_empty()) {
                 bail!("{name} must not be blank; omit it to keep the harness default");
             }
+        }
+        if self.fusion_tier.is_some() && harness.protocol() != Protocol::CopilotSdk {
+            bail!("harness {harness}: fusion_tier requires protocol copilot-sdk");
         }
         let Some(context) = self.context.as_deref() else { return Ok(()) };
         if harness.context.is_empty() {

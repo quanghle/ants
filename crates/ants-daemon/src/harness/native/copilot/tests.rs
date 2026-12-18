@@ -325,6 +325,7 @@ async fn copilot_turns_stream_through_the_translator() {
     assert_eq!(played.args(1), [&SERVER_ARGS[..], &["--log-level", "debug"]].concat(), "no session settings or MCP");
     let entra = json!({ "clientId": "00000000-1111-2222-3333-444444444444" });
     assert_eq!(played.requests("connect")[0]["entra"], entra, "no MATS telemetry");
+    assert!(played.requests("models.list").is_empty());
     let created = &played.requests("session.create")[0];
     assert_eq!(created["sessionId"], json!(*id.0));
     let keys = [
@@ -392,6 +393,85 @@ async fn copilot_sessions_resume_and_fork_by_id_counting_only_their_own_cost() {
     assert!((total - 0.0025).abs() < 1e-12, "not the parent's cost again: {total}");
     let resumed: Vec<_> = played.requests("session.resume").iter().map(|r| r["sessionId"].clone()).collect();
     assert_eq!(resumed, [json!("s1"), json!("forked"), json!("forked")]);
+}
+
+/// The Fusion entries advertised by Copilot CLI 1.0.128.
+fn fusion_catalog(high: bool, max: bool) -> Value {
+    json!({
+        "models": [],
+        "auto": {
+            "defaultTier": "balance",
+            "tiers": [
+                { "id": "balance", "displayName": "Standard", "description": "", "type": "auto",
+                  "fusionTier": "standard", "status": { "enabled": true } },
+                { "id": "hydrafusion", "displayName": "High", "description": "", "type": "fusion",
+                  "fusionTier": "high", "status": { "enabled": high, "message": "Account requires an upgrade" } },
+                { "id": "hydrafusion-max", "displayName": "Max", "description": "", "type": "fusion",
+                  "fusionTier": "max", "status": { "enabled": max } }
+            ]
+        }
+    })
+}
+
+#[tokio::test]
+async fn copilot_fusion_tier_reaches_create_resume_fork_and_model_switches() {
+    for (tier, name) in [(FusionTier::High, "high"), (FusionTier::Max, "max")] {
+        let played = Played::new("copilot-fusion", "", |method, _| {
+            (method == "models.list").then(|| Answer::ok(fusion_catalog(true, true)))
+        });
+        let settings = ModelSettings { fusion_tier: Some(tier), ..Default::default() };
+        let cli = Cli::new(&played.harness, &[], &settings);
+        let copilot = Copilot::start(cli).await.unwrap();
+        let open =
+            Open { cwd: played.dir.clone(), mcp_servers: Vec::new(), sign_ins: None, own_turns: None, skills: None };
+        let session = copilot.new_session(open.clone()).await.unwrap();
+        let id = session.id();
+        session.configure(Setting::Model, "claude-haiku-4.5").await.unwrap();
+        session.configure(Setting::Model, "auto").await.unwrap();
+        session.configure(Setting::Model, "fusion").await.unwrap();
+        session.close().await;
+        copilot.load_session(&id, open.clone()).await.unwrap().close().await;
+        copilot.fork_session(&id, open).await.unwrap().close().await;
+
+        let created = played.requests("session.create");
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0]["model"], "auto");
+        assert_eq!(created[0].pointer("/github/capi/fusionTier"), Some(&json!(name)));
+        let resumed = played.requests("session.resume");
+        assert_eq!(resumed.len(), 2);
+        for request in resumed {
+            assert_eq!(request["model"], "auto");
+            assert_eq!(request.pointer("/github/capi/fusionTier"), Some(&json!(name)));
+        }
+        assert_eq!(played.requests("sessions.fork").len(), 1);
+        let switched = played.requests("session.model.switchTo");
+        assert_eq!(switched.len(), 3);
+        assert_eq!(switched[0]["modelId"], "claude-haiku-4.5");
+        assert!(switched[0].get("fusionTier").is_none());
+        for (request, model) in switched[1..].iter().zip(["auto", "fusion"]) {
+            assert_eq!(request["modelId"], model);
+            assert_eq!(request["fusionTier"], name);
+        }
+    }
+}
+
+#[tokio::test]
+async fn copilot_refuses_a_fusion_tier_disabled_or_missing_in_the_catalog() {
+    for (catalog, detail) in [
+        (fusion_catalog(false, false), "Account requires an upgrade"),
+        (json!({ "models": [] }), "unavailable in the account's routing catalog"),
+    ] {
+        let played = Played::new("copilot-fusion-unavailable", "", move |method, _| {
+            (method == "models.list").then(|| Answer::ok(catalog.clone()))
+        });
+        let settings =
+            ModelSettings { model: Some("auto".to_owned()), fusion_tier: Some(FusionTier::High), ..Default::default() };
+        let launch = played.launch(settings);
+        let Err(error) = Session::start(&launch, None).await else { panic!("unavailable tier accepted") };
+        let message = format!("{error:#}");
+        assert!(message.contains(r#"fusion_tier "high""#) && message.contains(detail), "{message}");
+        assert!(played.requests("session.create").is_empty());
+    }
 }
 
 #[tokio::test]

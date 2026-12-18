@@ -14,7 +14,7 @@ use super::leftovers::Runs;
 use crate::harness::launch::Reports;
 use crate::harness::mcp_sign_in::Report;
 use crate::harness::own_turn::OwnTurnReport;
-use crate::harness::{Harness, ModelSettings, Tools};
+use crate::harness::{FusionTier, Harness, ModelSettings, Tools};
 use crate::monitoring::metrics::Processes;
 
 /// A native CLI as an ant runs it: the definition with the ant's environment and model settings.
@@ -30,6 +30,7 @@ pub(crate) struct Cli {
     /// The ant's model, with the suffix its `context` selects.
     model: Option<String>,
     effort: Option<String>,
+    fusion_tier: Option<FusionTier>,
     /// Where its sessions serving a thread report their sign-ins to MCP servers and the turns of their own.
     reports: Reports,
     /// The runs of its processes, shared by its clones: walked at the end of each turn.
@@ -43,8 +44,9 @@ impl Cli {
             program: harness.executable(env),
             args: harness.launch_args(settings),
             env: harness.launch_env(env),
-            model: settings.model_id(harness),
+            model: settings.model_id(harness).or_else(|| settings.fusion_tier.map(|_| "auto".to_owned())),
             effort: settings.reasoning_effort.clone(),
+            fusion_tier: settings.fusion_tier,
             reports: Reports::default(),
             runs: Runs::default(),
         }
@@ -151,6 +153,10 @@ impl Cli {
     /// The reasoning effort the ant runs at, if it sets one.
     pub(crate) fn effort(&self) -> Option<&str> {
         self.effort.as_deref()
+    }
+
+    pub(super) fn fusion_tier(&self) -> Option<FusionTier> {
+        self.fusion_tier
     }
 
     /// The CLI's command: its executable, with `protocol_args` before the definition's arguments and those of the ant's

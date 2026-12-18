@@ -41,6 +41,7 @@ use super::{
     Cli, Harness, Info, Native, NativeSession, Open, Process, Setting, Updates, based_id, cost_base, failed, is_flag,
     mcp_servers_json, signed_out, unsupported,
 };
+use crate::harness::FusionTier;
 use crate::harness::mcp_sign_in::Report;
 use crate::sync::MutexExt as _;
 
@@ -129,6 +130,38 @@ impl Shared {
         Ok(status.version)
     }
 
+    /// Resolve the requested Fusion preference against the signed-in account's current catalog.
+    async fn fusion_tier(&self, model: Option<&str>) -> Result<Option<sdk::FusionTier>, Error> {
+        let Some(tier) = self.cli.fusion_tier().filter(|_| matches!(model, Some("auto" | "fusion"))) else {
+            return Ok(None);
+        };
+        let name = tier.as_str();
+        let catalog = match self.client.rpc().models().list().await {
+            Ok(catalog) => catalog,
+            Err(error) => {
+                let error = self.error(&error).await;
+                return Err(failed(format!("checking Copilot fusion_tier {name:?}: {error}")));
+            }
+        };
+        let descriptor = catalog
+            .auto
+            .and_then(|auto| auto.tiers.into_iter().find(|entry| entry.fusion_tier.as_deref() == Some(name)));
+        match descriptor {
+            Some(entry) if entry.status.enabled => Ok(Some(match tier {
+                FusionTier::Standard => sdk::FusionTier::Standard,
+                FusionTier::High => sdk::FusionTier::High,
+                FusionTier::Max => sdk::FusionTier::Max,
+            })),
+            Some(entry) => {
+                let detail = entry.status.message.or(entry.status.reason).unwrap_or_else(|| "disabled".to_owned());
+                Err(failed(format!("Copilot fusion_tier {name:?} is unavailable: {detail}")))
+            }
+            None => {
+                Err(failed(format!("Copilot fusion_tier {name:?} is unavailable in the account's routing catalog")))
+            }
+        }
+    }
+
     /// The handler answering the CLI's permission requests of a session whose prompt running sends them to `asking`
     /// and whose ants MCP servers are `ants` ([`Permissions`]).
     fn permissions(&self, asking: Asking, ants: &Map<String, Value>) -> Arc<dyn sdk::handler::PermissionHandler> {
@@ -145,7 +178,7 @@ impl Shared {
 /// directory, MCP servers and skills, the ant's model and reasoning effort, no session telemetry, and the permission
 /// handler.
 macro_rules! settings {
-    ($config:expr, $shared:expr, $open:expr, $asking:expr) => {{
+    ($config:expr, $shared:expr, $open:expr, $asking:expr, $tier:expr) => {{
         let shared: &Shared = $shared;
         let open: Open = $open;
         let ants = match mcp_servers_json(&open.mcp_servers) {
@@ -156,7 +189,13 @@ macro_rules! settings {
         let mut config = $config
             .with_working_directory(open.cwd)
             .with_events(|events| events.with_streaming(true))
-            .with_github(|github| github.with_telemetry_enabled(false))
+            .with_github(|github| {
+                let github = github.with_telemetry_enabled(false);
+                match $tier {
+                    Some(tier) => github.with_capi(sdk::CapiSessionOptions::new().with_fusion_tier(tier)),
+                    None => github,
+                }
+            })
             .with_permissions(|permissions| permissions.with_on_request(shared.permissions($asking, &ants)))
             .with_inference(|mut inference| {
                 if let Some(effort) = effort {
@@ -265,7 +304,8 @@ impl Native for Copilot {
         let id = uuid::Uuid::new_v4().to_string();
         let sign_ins = open.sign_ins.clone();
         let asking = Asking::default();
-        let config = settings!(CreateSessionOptions::default().with_session_id(id), shared, open, asking.clone());
+        let tier = shared.fusion_tier(shared.cli.model()).await?;
+        let config = settings!(CreateSessionOptions::default().with_session_id(id), shared, open, asking.clone(), tier);
         let prepared = shared.client.prepare_session(config).map_err(failed)?;
         let events = prepared.subscribe();
         match prepared.start().await {
@@ -276,10 +316,12 @@ impl Native for Copilot {
 
     async fn load_session(&self, id: &str, open: Open) -> Result<CopilotSession, Error> {
         let (id, base) = cost_base(id);
-        self.resume(id, open, base).await
+        let tier = self.shared.fusion_tier(self.shared.cli.model()).await?;
+        self.resume(id, open, base, tier).await
     }
 
     async fn fork_session(&self, id: &str, open: Open) -> Result<CopilotSession, Error> {
+        let tier = self.shared.fusion_tier(self.shared.cli.model()).await?;
         let parent = SessionId::from(cost_base(id).0);
         let request = sdk::rpc::SessionsForkRequest { session_id: parent, ..Default::default() };
         let forked = match self.shared.client.rpc().sessions().fork(request).await {
@@ -292,17 +334,23 @@ impl Native for Copilot {
             Ok(metrics) => metrics["totalNanoAiu"].as_f64().unwrap_or_default() * USD_PER_NANO_AIU,
             Err(e) => return Err(self.shared.error(&e).await),
         };
-        self.resume(&forked, open, base).await
+        self.resume(&forked, open, base, tier).await
     }
 }
 
 impl Copilot {
     /// Resume the CLI's session `id`, whose totals start at `base` US dollars.
-    async fn resume(&self, id: &str, open: Open, base: f64) -> Result<CopilotSession, Error> {
+    async fn resume(
+        &self,
+        id: &str,
+        open: Open,
+        base: f64,
+        tier: Option<sdk::FusionTier>,
+    ) -> Result<CopilotSession, Error> {
         let shared = &self.shared;
         let sign_ins = open.sign_ins.clone();
         let asking = Asking::default();
-        let config = settings!(ResumeSessionOptions::new(SessionId::from(id)), shared, open, asking.clone());
+        let config = settings!(ResumeSessionOptions::new(SessionId::from(id)), shared, open, asking.clone(), tier);
         let prepared = shared.client.prepare_resume_session(config).map_err(failed)?;
         let events = prepared.subscribe();
         match prepared.start().await {
@@ -699,9 +747,12 @@ impl NativeSession for CopilotSession {
             Setting::ReasoningEffort => effort = Some(value.to_owned()),
         }
         let Some(model) = model else { return Err(unsupported("a reasoning effort without a model")) };
-        let options =
-            effort.clone().map(|effort| SetModelOptions { reasoning_effort: Some(effort), ..Default::default() });
-        if let Err(e) = self.session.set_model(&model, options).await {
+        let tier = self.shared.fusion_tier(Some(&model)).await?;
+        let mut options = SetModelOptions { reasoning_effort: effort.clone(), ..Default::default() };
+        if let Some(tier) = tier {
+            options = options.with_fusion_tier(tier);
+        }
+        if let Err(e) = self.session.set_model(&model, Some(options)).await {
             return Err(self.shared.error(&e).await);
         }
         *self.model.locked() = Some(model);

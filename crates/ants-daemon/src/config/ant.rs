@@ -72,6 +72,7 @@ pub struct Ant {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
+    pub fusion_tier: Option<harness::FusionTier>,
     pub context: Option<String>,
     /// Bytes of the thread's history a rebuilt session is seeded with, over the harness's and its context's.
     pub history_budget: Option<usize>,
@@ -299,6 +300,7 @@ impl Ant {
             provider: None,
             model: None,
             reasoning_effort: None,
+            fusion_tier: None,
             context: None,
             history_budget: None,
             fallback: Vec::new(),
@@ -378,6 +380,7 @@ impl Ant {
         let model_settings = ModelSettings {
             model: self.model,
             reasoning_effort: self.reasoning_effort,
+            fusion_tier: self.fusion_tier,
             context: self.context,
             history_budget: self.history_budget,
         };
