@@ -904,8 +904,15 @@ async fn a_harness_stopped_and_another_started_on_the_thread_before_the_turn_s_e
 /// alice, a human `bus` knows, whose assistant `pa` her grant names, and `pb`, an ant it does not: both ants carry
 /// records of their assistant tokens for alice.
 async fn assisted(bus: &mut Bus) -> [UserId; 3] {
+    let [alice] = ants(["alice"]);
+    assisted_human(bus, alice).await
+}
+
+/// `alice`, a human `bus` knows, whose assistant `pa` her grant names, and `pb`, an ant it does not: both ants carry
+/// records of their assistant tokens for her.
+async fn assisted_human(bus: &mut Bus, alice: UserId) -> [UserId; 3] {
     use ants_proto::AssistantRecord;
-    let [alice, pa, pb] = ants(["alice", "pa", "pb"]);
+    let [pa, pb] = ants(["pa", "pb"]);
     let device = crate::people::humans::TestDevice::default();
     bus.humans = Registry::with(ants_test_support::human(), &["alice"]).verifying_grants(Some(device.account()));
     bus.account = Some(device.account());
@@ -955,6 +962,50 @@ async fn a_person_wait_is_answered_by_an_assistant_s_message_for_the_human_not_b
         bus::publish_json(&bus.js, honoured.subject(), &honoured, None).await.unwrap();
         let fired = attempted.until(TaskState::Active).await;
         assert_eq!(fired.wait.unwrap().fired.unwrap().outcome, WaitOutcome::Answered);
+        ctrl_c.add_permits(1);
+    };
+    let kept = attempted.attempts(&bus, &pool);
+    tokio::select! {
+        ((), ()) = async { tokio::join!(bus.serve(&pool, &ctrl_c), check) } => {}
+        () = kept.run(events) => unreachable!("the attempts are kept until dropped"),
+    }
+}
+
+/// The board's owner answers a person wait on anyone of the board only in a message of the owner's own: the owner's
+/// assistant acts under its own name, so its message for the owner, direct or posted on the attempt's thread, ends
+/// no wait on another person. The owner's own post there, @mentioning another member, does, naming the owner.
+#[tokio::test]
+async fn the_owner_s_assistant_answers_no_wait_on_another_while_the_owner_s_post_mentioning_another_does() {
+    let Some((mut bus, _)) = Bus::start().await else { return };
+    let (attempted, events) = Attempted::on(&mut bus).await;
+    let (launch, _log, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let owner = ants_test_support::human();
+    let [_, pa, _] = assisted_human(&mut bus, owner.clone()).await;
+    let (ops, _replies) = bus.channel("ops", &["dev-a", "dev-b", "pa"]).await;
+    let thread = attempted.thread.clone();
+    let for_owner = Some(owner.clone());
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        attempted.start(&bus.dev).await;
+        attempted.declare_wait(&bus.dev, WaitKind::Person, "dev-b").await;
+        let mut direct = Envelope::on_thread(thread.clone(), pa.clone(), bus.dev.clone(), "the owner says go ahead");
+        direct.on_behalf_of = for_owner.clone();
+        bus::publish_json(&bus.js, direct.subject(), &direct, None).await.unwrap();
+        let posted = ChannelPost::on_thread(ops.clone(), thread.clone(), pa.clone(), "@dev-a the owner says go ahead");
+        bus.post(&posted.on_behalf(for_owner.clone())).await;
+        ants_test_support::quiet_for(Duration::from_millis(500), "the assistant's message, taken, would end the wait")
+            .await;
+        let task = attempted.task().await;
+        assert_eq!(task.state, TaskState::Waiting, "the owner's assistant answers for no one");
+        assert!(task.wait.is_some_and(|w| w.is_armed()));
+
+        let own = ChannelPost::on_thread(ops.clone(), thread.clone(), owner.clone(), "@dev-b no need, go ahead");
+        bus.post(&own).await;
+        let fired = attempted.until(TaskState::Active).await.wait.unwrap().fired.unwrap();
+        assert_eq!(fired.outcome, WaitOutcome::Answered);
+        assert_eq!(fired.supplier.as_ref(), Some(&owner), "the firing names the owner who answered");
         ctrl_c.add_permits(1);
     };
     let kept = attempted.attempts(&bus, &pool);

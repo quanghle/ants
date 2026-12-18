@@ -350,9 +350,9 @@ impl Inbox<'_> {
 
     /// The task whose live attempt on the post's thread waits, armed, on the person `post` is by, when `woken` leaves
     /// that post unanswered: any message by that person on the attempt's thread, however addressed, is a key to the
-    /// wait and prompts the ant. The person is the human an honoured assistant posted for, else the post's author.
-    /// Only a reply, not a root post, in a channel the ant is a member of reads the ant's queue; failing to read it
-    /// fails.
+    /// wait and prompts the ant. The person is the human an honoured assistant posted for, else the post's author. A
+    /// post of the board's owner's own, not by its assistant, is a key to a person wait on anyone of the board. Only a reply, not a root post, in a channel the ant is a member of reads the ant's
+    /// queue; failing to read it fails.
     async fn person_wait(
         &self,
         post: &ChannelPost,
@@ -370,16 +370,21 @@ impl Inbox<'_> {
             return Ok(None);
         };
         let held = stores.due(self.ant).await?;
-        Ok(held
-            .into_iter()
-            .find(|held| {
-                held.reason == DueReason::Parked
-                    && held.thread.as_ref() == Some(&post.thread_id)
-                    && held.wait.as_ref().is_some_and(|wait| {
-                        wait.kind == WaitKind::Person && wait.on.as_deref() == Some(person.as_str())
-                    })
-            })
-            .map(|held| held.task))
+        let Some(held) = held.into_iter().find(|held| {
+            held.reason == DueReason::Parked
+                && held.thread.as_ref() == Some(&post.thread_id)
+                && held.wait.as_ref().is_some_and(|wait| wait.kind == WaitKind::Person)
+        }) else {
+            return Ok(None);
+        };
+        if held.wait.as_ref().and_then(|wait| wait.on.as_deref()) == Some(person.as_str()) {
+            return Ok(Some(held.task));
+        }
+        if post.on_behalf_of.is_some() {
+            return Ok(None);
+        }
+        let owner = stores.board(&held.task.board()).await?.map(|board| board.owner);
+        Ok((owner.as_ref() == Some(&post.from)).then_some(held.task))
     }
 
     /// Notify the human members `post`, in `msg`, @mentions ([`Threads::notify_mentioned`]) before the post is acked,

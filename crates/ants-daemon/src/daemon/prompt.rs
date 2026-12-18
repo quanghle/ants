@@ -229,14 +229,13 @@ impl Inbox<'_> {
         }
     }
 
-    /// Tell the task attempts of the thread that the message, published when its stream says, was prompted for the
-    /// person who wrote it: the human an honoured assistant sent it for (admission cleared a forged claim), else its
-    /// sender.
+    /// Tell the task attempts of the thread that the message, published when its stream says, was prompted, by its
+    /// sender or by an honoured assistant for a human (admission cleared a forged claim).
     fn note_prompted(&self, envelope: &Envelope, msg: &jetstream::Message) {
         match msg.info() {
             Ok(info) => {
-                let by = envelope.on_behalf_of.as_ref().unwrap_or(&envelope.from);
-                self.attempts.send(Event::prompted(&envelope.thread_id, by, info.published.into()));
+                let (from, on_behalf_of) = (&envelope.from, envelope.on_behalf_of.as_ref());
+                self.attempts.send(Event::prompted(&envelope.thread_id, from, on_behalf_of, info.published.into()));
             }
             Err(error) => tracing::warn!(
                 thread = %envelope.thread_id,

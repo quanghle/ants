@@ -344,13 +344,16 @@ async fn finish_command_wait(
     }
 }
 
-/// A message from `from` prompts the ant on `thread` at `at`: fire the attempt's wait on that person, if one was set
-/// there before, as answered, with no wake, the message being the ant's prompt. The board's owner answers a wait on
-/// anyone of the board so, the firing naming who answered. A message published before the wait was set answers none.
+/// A message for the person `from` (sent by `from`'s assistant when `assisted`) prompts the ant on `thread` at `at`:
+/// fire the attempt's wait on that person, if one was set there before, as answered, with no wake, the message being
+/// the ant's prompt. The board's owner answers a wait on anyone of the board so, the firing naming who answered, but
+/// only in a message of the owner's own: the owner's assistant acts under its own name. A message published before the
+/// wait was set answers none.
 pub(super) async fn prompted(
     attempts: &Attempts<'_>,
     thread: &ThreadId,
     from: &UserId,
+    assisted: bool,
     at: SystemTime,
     published: SystemTime,
 ) {
@@ -366,7 +369,7 @@ pub(super) async fn prompted(
     };
     let answered_by = if on == from.as_str() {
         None
-    } else if owns_board(attempts, held.task(), from).await {
+    } else if !assisted && owns_board(attempts, held.task(), from).await {
         Some(from.clone())
     } else {
         return;

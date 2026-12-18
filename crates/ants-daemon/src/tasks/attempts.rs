@@ -83,8 +83,9 @@ pub enum Event {
     /// The thread's message can never be answered (a dead letter, a context window no session holds): its attempt,
     /// if any, is lost.
     Gone { thread: ThreadId },
-    /// A message by `from`, stored at `published`, prompts the ant on the thread at `at`.
-    Prompted { thread: ThreadId, from: UserId, at: SystemTime, published: SystemTime },
+    /// A message for the person `from`, stored at `published`, prompts the ant on the thread at `at`: sent by `from`
+    /// itself, or by `from`'s assistant when `assisted`.
+    Prompted { thread: ThreadId, from: UserId, assisted: bool, at: SystemTime, published: SystemTime },
     /// The background work an attempt waits on, watched under `token` (the stream sequence of its wait's record),
     /// ended as `end` says.
     Background { thread: ThreadId, token: u64, end: BackgroundEnd },
@@ -94,10 +95,15 @@ pub enum Event {
 }
 
 impl Event {
-    /// A message by the person `from` prompts the ant on `thread` now: the human an honoured assistant sent it for, else
-    /// its sender.
-    pub fn prompted(thread: &ThreadId, from: &UserId, published: SystemTime) -> Self {
-        Self::Prompted { thread: thread.clone(), from: from.clone(), at: SystemTime::now(), published }
+    /// A message by `from`, sent for the human `on_behalf_of` by an honoured assistant, prompts the ant on `thread` now.
+    pub fn prompted(thread: &ThreadId, from: &UserId, on_behalf_of: Option<&UserId>, published: SystemTime) -> Self {
+        Self::Prompted {
+            thread: thread.clone(),
+            from: on_behalf_of.unwrap_or(from).clone(),
+            assisted: on_behalf_of.is_some(),
+            at: SystemTime::now(),
+            published,
+        }
     }
 }
 
@@ -199,8 +205,8 @@ impl Attempts<'_> {
                     self.end_lost(&held).await;
                 }
             }
-            Event::Prompted { thread, from, at, published } => {
-                super::waits::prompted(self, &thread, &from, at, published).await;
+            Event::Prompted { thread, from, assisted, at, published } => {
+                super::waits::prompted(self, &thread, &from, assisted, at, published).await;
             }
             Event::Background { thread, token, end } => super::waits::background_ended(self, &thread, token, end).await,
             Event::Published { thread, url } => super::waits::published(self, &thread, &url).await,
