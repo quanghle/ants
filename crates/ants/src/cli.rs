@@ -13,9 +13,9 @@ use crate::cmd::{
     ant::AntCommand, assistant::AssistantCommand, attachment::AttachmentCommand, auth::AuthCommand,
     board::BoardCommand, bridge::BridgeCommand, channel::ChannelCommand, colony::ColonyCommand, dead::DeadCommand,
     doctor, enroll::EnrollCommand, harness::HarnessCommand, hook::HookCommand, inbox, keys::KeysCommand,
-    leaf::LeafCommand, login, notify::NotifyCommand, remind::RemindCommand, renew, schedule::ScheduleCommand, send,
-    setup, signer, spend::SpendArgs, task::TaskCommand, team::TeamCommand, thread::ThreadCommand, tools::ToolsCommand,
-    trail::TrailCommand, webhook::WebhookCommand,
+    leaf::LeafCommand, login, milestone::MilestoneArgs, notify::NotifyCommand, remind::RemindCommand, renew,
+    schedule::ScheduleCommand, send, setup, signer, spend::SpendArgs, task::TaskCommand, team::TeamCommand,
+    thread::ThreadCommand, tools::ToolsCommand, trail::TrailCommand, webhook::WebhookCommand,
 };
 use crate::messages::{attachments, progress};
 use crate::release::update;
@@ -145,6 +145,11 @@ pub(crate) enum Command {
     /// owner; `show` prints who is on what. How a board's tasks start, wait and stall: docs/tasks.md.
     #[command(subcommand)]
     Board(BoardCommand),
+    /// Milestones: a release goal over the tasks of one or more boards, each board consenting, with its own target
+    /// and candidate, changed through the keeper in `ants signer` by a board's lead or a human. `--release-version`
+    /// names the release a milestone or a board aims at, publishing nothing; `ants --version` is the CLI's version.
+    /// How milestones scope, hold, freeze and complete: docs/design/milestones.md.
+    Milestone(MilestoneArgs),
     /// Show the notes of a thread, or post TEXT to them as the CLI's human, which gives them a fresh turn budget.
     /// Thread notes are a passive board, one per thread: a post wakes nobody, and ants read the notes with
     /// read_notes. They are distinct from the execution plan an ant reports, which `ants watch <ant>` shows.

@@ -9,6 +9,7 @@ use serde::de::DeserializeOwned;
 use super::{MilestoneArgs, MilestoneCommand};
 
 mod args;
+mod keeper;
 mod parity;
 mod render;
 

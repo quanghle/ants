@@ -106,6 +106,7 @@ pub(crate) async fn run(cli: Cli) -> Result<()> {
         Command::Team(command) => team::run(&nats()?, command).await,
         Command::Task(command) => Box::pin(task::run(&nats()?, command)).await,
         Command::Board(command) => Box::pin(board::run(&nats()?, command)).await,
+        Command::Milestone(args) => Box::pin(milestone::run(&nats()?, args)).await,
         Command::Notes { thread, attach, text, json } => send::notes(&nats()?, thread, attach, text, json).await,
         Command::React { message, reaction, remove } => send::react(&nats()?, message, reaction, remove).await,
         Command::Answer { message, answer } => send::answer(&nats()?, message, answer).await,

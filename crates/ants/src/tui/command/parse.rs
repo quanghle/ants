@@ -13,6 +13,7 @@ use crate::cmd::assistant::AssistantCommand;
 use crate::cmd::board::BoardCommand;
 use crate::cmd::channel::ChannelCommand;
 use crate::cmd::colony::ColonyCommand;
+use crate::cmd::milestone::MilestoneCommand;
 use crate::cmd::task::TaskCommand;
 use crate::threads::thread_meta::Marking;
 use crate::tui::exec::{AddAnt, CloneAnt};
@@ -165,6 +166,14 @@ pub const COMMANDS: &[Row] = &[
         Needs::Nothing,
     ),
     row(
+        "milestone",
+        "list [--all] | show MILESTONE | create NAME --board PREFIX | focus PREFIX MILESTONE --reason REASON | freeze \
+         MILESTONE --reason REASON | remove MILESTONE TASK --preview | complete MILESTONE",
+        "read or change the milestones as ants milestone does, with all its words and flags: a change asks y first, a read and \
+         remove --preview run at once; more than two lines show in the pager",
+        Needs::Nothing,
+    ),
+    row(
         "task",
         "create TITLE --board PREFIX [--priority N] [--assign WHO] [--no-trail] | update TASK --no-trail|--trail \
          [--title TITLE] | show TASK | list [--board PREFIX] | ready [--board PREFIX] | why TASK | assign TASK WHO | \
@@ -299,6 +308,8 @@ pub enum Slash {
     Assistant(AssistantCommand),
     /// What `ants task` does.
     Task(TaskCommand),
+    /// What `ants milestone` does, a change asking y first, with the words typed.
+    Milestone(MilestoneCommand, String),
     /// What `ants board` does, but following a board.
     Board(BoardCommand),
     /// Show the colony's settings, or with `set` change them as `ants colony set` does.
@@ -477,6 +488,7 @@ fn slash(text: &str) -> Result<Slash, String> {
         "channel" => channel(args).map_err(|why| why.unwrap_or_else(usage)),
         "assistant" => assistant(args).map(Slash::Assistant).map_err(|why| why.unwrap_or_else(usage)),
         "task" => subcommand("/task", args).map(Slash::Task).map_err(|why| why.unwrap_or_else(usage)),
+        "milestone" => milestone(args, usage),
         "board" => match subcommand("/board", args) {
             Ok(BoardCommand::Show { follow: true, .. }) => {
                 Err("/board show follows no board: the board's view under Work reads it again every while".to_owned())
@@ -619,6 +631,19 @@ fn goto(to: &str) -> Result<Goto, String> {
     let thread = to.to_ascii_lowercase();
     thread.parse::<ThreadId>().map_err(error)?;
     Ok(Goto::Thread(thread))
+}
+
+/// `/milestone ARGS`, with the words typed: a change, shown whole before y, refused with a control or reordering
+/// character in its words.
+fn milestone(args: &str, usage: impl FnOnce() -> String) -> Result<Slash, String> {
+    let command: MilestoneCommand = subcommand("/milestone", args).map_err(|why| why.unwrap_or_else(usage))?;
+    if !command.reads() && !args.chars().all(ants_proto::text::shown) {
+        return Err(
+            "/milestone changes are shown whole before y: their words cannot hold control or reordering characters"
+                .to_owned(),
+        );
+    }
+    Ok(Slash::Milestone(command, args.trim().to_owned()))
 }
 
 #[cfg(test)]
@@ -864,6 +889,7 @@ pub(super) mod tests {
             "RULE..." => "'dev-a/execute:cargo test*' '*/read:/work/*'",
             "RULE" => "optional",
             "TASK" => "sq-1rm",
+            "MILESTONE" => "ms-k4p",
             "PULL" => "quang/ants#7",
             "REPO" => "ants",
             "PREFIX" => "sq",

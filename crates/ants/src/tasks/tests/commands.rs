@@ -272,7 +272,9 @@ async fn dependencies_with_human_credentials(nats: &Nats<'_>) {
     assert!(cycle.contains("cycle"), "{cycle}");
 
     run_task(nats, &format!("close {work} --reason built")).await.unwrap();
-    assert!(run_task(nats, &format!("why {uses}")).await.unwrap().ends_with("is ready"));
+    let ready = run_task(nats, &format!("why {uses}")).await.unwrap();
+    let (ready_line, rank) = ready.split_once('\n').expect("is ready, then where it ranks");
+    assert!(ready_line.ends_with("is ready") && rank.starts_with("  due: "), "{ready}");
     run_task(nats, &format!("remove-dependency {uses} {work}")).await.unwrap();
     run_task(nats, &format!("remove-dependency {uses} {info} --kind related")).await.unwrap();
     let gone = run_task(nats, &format!("remove-dependency {uses} {work}")).await.unwrap_err();

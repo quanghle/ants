@@ -38,6 +38,10 @@ use super::style;
 use crate::text::one_line;
 
 pub mod io;
+
+mod confirm;
+pub use confirm::Confirm;
+
 #[cfg(test)]
 mod parity;
 

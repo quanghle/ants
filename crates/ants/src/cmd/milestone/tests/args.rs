@@ -6,6 +6,7 @@ use ants_proto::{
     TaskOp, TaskReadOp, TaskRequest, UserId,
 };
 use chrono::{DateTime, Utc};
+use clap::Parser as _;
 
 use super::super::Ask;
 use super::{REQUESTS, command, parse, read};
@@ -300,6 +301,31 @@ fn the_release_version_is_its_own_flag_and_version_stays_the_clis() {
 }
 
 #[test]
+fn ants_version_still_prints_the_clis_version() {
+    let Err(error) = crate::cli::Cli::try_parse_from(["ants", "--version"]) else { panic!("--version parsed") };
+    assert_eq!(error.kind(), clap::error::ErrorKind::DisplayVersion);
+    assert!(error.to_string().contains(env!("CARGO_PKG_VERSION")), "{error}");
+}
+
+#[test]
+fn a_duplicates_removal_terms_need_its_digest_and_a_candidate_named_version_at_commit() {
+    let close = |terms: &str| {
+        let words = format!("ants task close ants-a2 --reason same --duplicate-of ants-a1 {terms}");
+        crate::cli::Cli::try_parse_from(words.split(' ')).map(|_| ()).map_err(|e| e.to_string())
+    };
+    let commit = "1".repeat(40);
+    assert_eq!(close(&format!("--preview-digest sha256:x --approve --void-candidate 1.0.0@{commit}")), Ok(()));
+    for terms in ["--approve", "--request-exclusion", &format!("--void-candidate 1.0.0@{commit}")] {
+        let error = close(terms).unwrap_err();
+        assert!(error.contains("--preview-digest"), "{terms}: {error}");
+    }
+    for candidate in ["1.0.0", "1.0.0@", "@abc"] {
+        let error = close(&format!("--preview-digest sha256:x --void-candidate {candidate}")).unwrap_err();
+        assert!(error.contains("--void-candidate"), "{candidate}: {error}");
+    }
+}
+
+#[test]
 fn malformed_and_conflicting_arguments_are_refused_before_asking() {
     let cases: &[(&[&str], &str)] = &[
         (&["freeze", "ms-k4p"], "--reason"),
@@ -376,6 +402,9 @@ fn malformed_and_conflicting_arguments_are_refused_before_asking() {
             "once",
         ),
         (&["accept", "ms-k4p", "hub", "--owner", "Not A Name"], "Not A Name"),
+        (&["policy", "web", "--spillover", "on"], "--backlog"),
+        (&["policy", "web", "--backlog", "off"], "--spillover"),
+        (&["leave", "ms-k4p", "hub", "--reason", "why", "--request-exclusion"], "--preview-digest"),
     ];
     for (argv, expected) in cases {
         let error = refused(argv);

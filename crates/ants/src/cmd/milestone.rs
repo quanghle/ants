@@ -4,26 +4,32 @@
 //! (`docs/design/milestones.md` §10). Each subcommand turns into one keeper request ([`Ask`]): a change
 //! ([`TaskOp::Milestone`], [`TaskOp::BoardFocus`]) or a read ([`TaskReadOp`]), whose answer [`render`] prints.
 //!
-//! Not wired to `ants` yet: the calls go through the shared client of ants-nu3.10, and until it lands the
-//! subcommands are parsed and rendered against the ants-proto fixtures in the tests only.
-#![cfg_attr(not(test), expect(dead_code, reason = "wired to `ants` with the shared client (ants-nu3.10, ants-nu3.12)"))]
+//! A change is asked of the keeper in `ants signer` as `ants task` asks its own ([`crate::tasks::asker`]); a read goes
+//! through the shared client ([`crate::shared::client`]) on the human CLI's read subject, as `ants chat` reads its
+//! Milestones view. A removal the keeper refuses because its preview changed since it was approved is previewed again:
+//! on a terminal the new preview is shown and its digest approved with y, which asks again; otherwise, and with
+//! `--json`, the command fails with the changes and the new preview.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use ants_proto::{
     BoardPrefix, BranchTip, CandidateDecision, DisarmDraft, EvidenceTarget, FocusOp, FollowUpDraft, InviteResponse,
     LateMergeAction, ListMilestonesQuery, MilestoneId, MilestoneOp, MilestonePhase, MilestoneTaskScope, RemovalAction,
-    RemovalTerms, ScopeApproval, ShowMilestoneQuery, TaskDraft, TaskId, TaskOp, TaskReadOp, UserId,
+    RemovalTerms, Requester, ScopeApproval, ShowMilestoneQuery, TaskDraft, TaskId, TaskOp, TaskOutcome, TaskReadOp,
+    TaskReadOutcome, TaskRefusal, TaskRequest, UserId,
 };
+use anyhow::{Context as _, Result, bail};
 use chrono::{DateTime, Utc};
 use clap::{Args, Subcommand};
 
+use crate::connection::Nats;
 use crate::teams::parse_name;
 
 pub(crate) mod render;
 
-/// Where `ants chat` (ants-nu3.11, its Milestones Work view and `/milestone`) and the MCP `milestone` tool
-/// (ants-nu3.13, by action) do what each subcommand does: the rows `tui/parity.rs` takes once `ants milestone` is wired.
+/// Where `ants chat` (its Milestones Work view and `/milestone`) and the MCP `milestone` tool (ants-nu3.13, by
+/// action) do what each subcommand does; `tui/parity.rs` maps `ants milestone` to `/milestone` and the view.
+#[cfg(test)]
 pub(crate) const PARITY: &[(&str, &str, &str)] = &[
     ("milestone create", "/milestone create", "create"),
     ("milestone list", "Work: Milestones", "list"),
@@ -37,9 +43,9 @@ pub(crate) const PARITY: &[(&str, &str, &str)] = &[
     ("milestone scope-add", "/milestone scope-add", "scope_add"),
     ("milestone blocker", "/milestone blocker", "set_blocker"),
     ("milestone attest-containment", "/milestone attest-containment", "attest_containment"),
-    ("milestone remove", "Work: Milestones, the removal preview", "removal_preview, remove"),
-    ("milestone resolve-disarm", "Work: Milestones, Removal Watch & Forge Actions", "resolve_disarm"),
-    ("milestone resolve-late-merge", "Work: Milestones, Removal Watch & Forge Actions", "resolve_late_merge"),
+    ("milestone remove", "/milestone remove, --preview for the preview", "removal_preview, remove"),
+    ("milestone resolve-disarm", "/milestone resolve-disarm", "resolve_disarm"),
+    ("milestone resolve-late-merge", "/milestone resolve-late-merge", "resolve_late_merge"),
     ("milestone activate", "/milestone activate", "activate"),
     ("milestone focus", "/milestone focus", "focus"),
     ("milestone policy", "/milestone policy", "policy"),
@@ -477,6 +483,48 @@ pub(crate) enum Ask {
 }
 
 impl MilestoneCommand {
+    /// Whether it only reads: `list`, `show` and `remove --preview`, which `/milestone` runs without asking y.
+    pub(crate) fn reads(&self) -> bool {
+        match self {
+            Self::List { .. } | Self::Show { .. } => true,
+            Self::Remove(args) => args.preview,
+            _ => false,
+        }
+    }
+
+    /// The words naming the subcommand, such as `candidate sign-off`, and the milestone or board it acts on.
+    pub(crate) fn name(&self) -> String {
+        let (words, on): (&str, &dyn std::fmt::Display) = match self {
+            Self::Create { name, .. } => ("create", name),
+            Self::List { .. } => return "list".to_owned(),
+            Self::Show { milestone, .. } => ("show", milestone),
+            Self::Invite { milestone, .. } => ("invite", milestone),
+            Self::Accept { milestone, .. } => ("accept", milestone),
+            Self::Decline { milestone, .. } => ("decline", milestone),
+            Self::Leave { milestone, .. } => ("leave", milestone),
+            Self::Target(TargetCommand::Set { milestone, .. }) => ("target set", milestone),
+            Self::Target(TargetCommand::Tip { milestone, .. }) => ("target tip", milestone),
+            Self::ScopeAdd { milestone, .. } => ("scope-add", milestone),
+            Self::Blocker { milestone, .. } => ("blocker", milestone),
+            Self::AttestContainment(args) => ("attest-containment", &args.milestone),
+            Self::Remove(args) => ("remove", &args.milestone),
+            Self::ResolveDisarm(args) => ("resolve-disarm", &args.milestone),
+            Self::ResolveLateMerge(args) => ("resolve-late-merge", &args.milestone),
+            Self::Activate { milestone, .. } => ("activate", milestone),
+            Self::Focus { board, .. } => ("focus", board),
+            Self::Policy { board, .. } => ("policy", board),
+            Self::Freeze { milestone, .. } => ("freeze", milestone),
+            Self::Exception(ExceptionCommand::Grant { milestone, .. }) => ("exception grant", milestone),
+            Self::Exception(ExceptionCommand::Revoke { milestone, .. }) => ("exception revoke", milestone),
+            Self::Candidate(CandidateCommand::Record { milestone, .. }) => ("candidate record", milestone),
+            Self::Candidate(CandidateCommand::Verify { milestone, .. }) => ("candidate verify", milestone),
+            Self::Candidate(CandidateCommand::SignOff { milestone, .. }) => ("candidate sign-off", milestone),
+            Self::Carryover { milestone, .. } => ("carryover", milestone),
+            Self::Complete { milestone, .. } => ("complete", milestone),
+        };
+        format!("{words} {on}")
+    }
+
     /// The request it makes as `by` at `now`, checked as the keeper checks its shape.
     pub(crate) fn ask(self, by: &UserId, now: DateTime<Utc>) -> Result<Ask, String> {
         let ask = self.into_ask(by, now)?;
@@ -524,6 +572,12 @@ impl MilestoneCommand {
                 reason,
             },
             Self::Leave { milestone, board, reason, terms } => {
+                if terms.preview_digest.is_none() && terms != RemovalArgs::default() {
+                    return Err(format!(
+                        "the terms of a removal go with --preview-digest, the digest of its approved preview: `ants \
+                         milestone remove {milestone} TASK… --preview` shows it"
+                    ));
+                }
                 let removal = terms.preview_digest.is_some().then(|| terms.into_terms(reason.clone(), by, now));
                 MilestoneOp::Leave { milestone, board, reason, removal }
             }
@@ -677,6 +731,163 @@ impl AttestArgs {
     }
 }
 
+/// How many times a removal whose preview changed is previewed again and approved before the command gives up.
+const REPREVIEWS: usize = 3;
+
+/// A refusal or denial of the keeper: its words, and with `--json` the keeper's answer as one JSON object, which
+/// [`run`] prints before failing.
+#[derive(Debug)]
+pub(crate) struct Refused {
+    pub json: Option<String>,
+    pub text: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// `ants milestone`: what [`exec`] prints, a line each, a changed removal preview approved with y on a terminal.
+pub(crate) async fn run(nats: &Nats<'_>, args: MilestoneArgs) -> Result<()> {
+    use std::io::IsTerminal as _;
+
+    let terminal = !args.json && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let approve = |lines: &[String]| {
+        if !terminal {
+            return None;
+        }
+        for line in lines {
+            println!("{line}");
+        }
+        Some(crate::tty::confirm_on_stdout("Remove under the new digest?").ok().flatten().unwrap_or(false))
+    };
+    let (lines, result) = printed(Box::pin(exec(nats, args, approve)).await);
+    for line in lines {
+        println!("{line}");
+    }
+    result
+}
+
+/// What `ants milestone` prints on stdout for what [`exec`] gave, and how it exits: a refusal with `--json` prints
+/// its JSON and fails all the same.
+pub(crate) fn printed(outcome: Result<Vec<String>>) -> (Vec<String>, Result<()>) {
+    match outcome {
+        Ok(lines) => (lines, Ok(())),
+        Err(e) => match e.downcast_ref::<Refused>() {
+            Some(Refused { json: Some(json), .. }) => (vec![json.clone()], Err(e)),
+            _ => (Vec::new(), Err(e)),
+        },
+    }
+}
+
+/// What `args` print, a line each, or why the keeper refused, as [`Refused`]. A removal refused because its preview
+/// changed is previewed again and asked again under the new digest while `approve`, shown the changes and the new
+/// preview, approves it: `approve` answers None when it showed nothing and asked nothing, and a refusal it was shown
+/// and declined fails without its lines again.
+pub(crate) async fn exec(
+    nats: &Nats<'_>,
+    args: MilestoneArgs,
+    mut approve: impl FnMut(&[String]) -> Option<bool>,
+) -> Result<Vec<String>> {
+    let MilestoneArgs { command, json } = args;
+    let ask = command.ask(&nats.me.id, Utc::now()).map_err(anyhow::Error::msg)?;
+    let (connection, js) = nats.connect("ants-cli").await?;
+    let client = || {
+        crate::shared::client(nats, connection.clone(), "ants-cli").with_context(|| {
+            format!(
+                "the credentials of {} may not ask the keeper for what it computes of the tasks: a human's \
+                 credentials do, `ants renew` renewing older ones",
+                nats.me.id
+            )
+        })
+    };
+    let mut op = match ask {
+        Ask::Read(op) => return read(&client()?, op, json).await,
+        Ask::Change(op) => op,
+    };
+    let asker = crate::tasks::asker(nats, &connection, &js).await?;
+    let mut previewed = 0;
+    loop {
+        let request = TaskRequest::new(&Requester::Human(nats.me.id.clone()), op.clone());
+        let answer = asker.ask(&request).await.context("asking to change the milestones")?;
+        let Some(outcome) = answer else { return crate::tasks::outcome(None).map(|_| Vec::new()) };
+        let refused = match &outcome {
+            TaskOutcome::MilestoneApplied { .. } | TaskOutcome::FocusApplied { .. } => {
+                return Ok(if json { vec![serde_json::to_string(&outcome)?] } else { render::outcome(&outcome) });
+            }
+            TaskOutcome::Refused { refusal } => refusal,
+            other => bail!(Refused { json: json.then(|| json_of(other)), text: render::outcome(other).join("\n") }),
+        };
+        let removal = match (&mut op, refused) {
+            (TaskOp::Milestone(MilestoneOp::RemoveTasks { milestone, tasks, removal }), invalidated)
+                if matches!(invalidated, TaskRefusal::RemovalPreviewInvalidated { .. }) && previewed < REPREVIEWS =>
+            {
+                Some((milestone.clone(), tasks.clone(), removal))
+            }
+            _ => None,
+        };
+        let Some((milestone, tasks, removal)) = removal else {
+            bail!(Refused { json: json.then(|| json_of(&outcome)), text: render::refused(refused).join("\n") });
+        };
+        previewed += 1;
+        let preview_op = TaskReadOp::RemovalPreview { milestone, tasks, request_exclusion: removal.request_exclusion };
+        let fresh = read_outcome(&client()?, preview_op).await.context("previewing the removal again")?;
+        let TaskReadOutcome::RemovalPreview(preview) = &fresh else {
+            let text = render::refused(refused).join("\n");
+            bail!(Refused { json: json.then(|| json_of(&outcome)), text });
+        };
+        let mut lines = render::refused(refused);
+        lines.pop();
+        lines.push("the removal previewed again:".to_owned());
+        lines.extend(render::preview(preview));
+        let approved = if json { None } else { approve(&lines) };
+        if approved != Some(true) {
+            let both = serde_json::json!({ "outcome": outcome, "preview": preview });
+            let text = if approved.is_some() { "nothing removed".to_owned() } else { lines.join("\n") };
+            bail!(Refused { json: json.then(|| both.to_string()), text });
+        }
+        removal.preview_digest.clone_from(&preview.preview_digest);
+    }
+}
+
+/// What the keeper answers read `op`, printed.
+async fn read(client: &ants_client::client::Client, op: TaskReadOp, json: bool) -> Result<Vec<String>> {
+    let outcome = read_outcome(client, op).await.context("reading the milestones")?;
+    let lines = match &outcome {
+        TaskReadOutcome::Denied(denial) => {
+            bail!(Refused { json: json.then(|| json_of(&outcome)), text: render::denial(denial) })
+        }
+        _ if json => return Ok(vec![json_of(&outcome)]),
+        TaskReadOutcome::Milestones(list) => render::list(list),
+        TaskReadOutcome::Milestone(snapshot) => render::show(snapshot),
+        TaskReadOutcome::RemovalPreview(preview) => render::preview(preview),
+        TaskReadOutcome::TaskWhy(why) => render::why(why),
+    };
+    Ok(lines)
+}
+
+/// What the keeper answers read `op`, within its wait.
+pub(crate) async fn read_outcome(client: &ants_client::client::Client, op: TaskReadOp) -> Result<TaskReadOutcome> {
+    read_within(client, op, ants_client::client::milestones::TASKREAD_WAIT + std::time::Duration::from_secs(1)).await
+}
+
+/// What the keeper answers read `op` within `wait`.
+pub(crate) async fn read_within(
+    client: &ants_client::client::Client,
+    op: TaskReadOp,
+    wait: std::time::Duration,
+) -> Result<TaskReadOutcome> {
+    let answer = tokio::time::timeout(wait, client.read_tasks(op)).await;
+    Ok(answer.ok().context("no answer from the task keeper: `ants doctor` checks it")??)
+}
+
+fn json_of(value: &impl serde::Serialize) -> String {
+    serde_json::to_string(value).unwrap_or_default()
+}
+
 /// A phase as the command line names it.
 fn parse_phase(s: &str) -> Result<MilestonePhase, String> {
     serde_json::from_value(serde_json::Value::String(s.to_owned()))
@@ -699,7 +910,7 @@ fn parse_observed(s: &str) -> Result<DateTime<Utc>, String> {
 }
 
 /// A candidate as the command line names it: VERSION@COMMIT.
-fn parse_candidate(s: &str) -> Result<(String, String), String> {
+pub(crate) fn parse_candidate(s: &str) -> Result<(String, String), String> {
     match s.rsplit_once('@') {
         Some((version, commit)) if !version.is_empty() && !commit.is_empty() => {
             Ok((version.to_owned(), commit.to_owned()))

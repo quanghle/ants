@@ -10,7 +10,7 @@ use super::{Action, Data, Key, Model};
 use crate::tui::approvals::{self, Asking};
 use crate::tui::help::Help;
 use crate::tui::react::{self, Pick, Picker};
-use crate::tui::{assistant, catchup, clipboard, dead, interrupt, notices, snooze, trail};
+use crate::tui::{assistant, catchup, clipboard, dead, interrupt, milestones, notices, snooze, trail};
 
 /// A prompt in the footer taking the keys, at most one at a time.
 #[derive(Debug)]
@@ -23,6 +23,8 @@ pub enum Prompt {
     Drop(dead::Letter),
     /// `/assistant disable` without --retire, waiting for y to retire the dedicated assistant too or n not to.
     Disable(assistant::Disabling),
+    /// A change `/milestone` asks of the keeper, waiting for y, shown whole in a box over the view.
+    Milestone(milestones::Confirm),
     /// The run of a trail `/trail run` planned, waiting for y to start, its summary in a box over the view.
     Start(trail::Planned),
     /// How long to snooze a thread from home, or when to be reminded of it, being asked.
@@ -39,6 +41,7 @@ impl Prompt {
             Self::Interrupt(confirm) => confirm.line(),
             Self::Drop(letter) => letter.line(),
             Self::Disable(disabling) => disabling.line(),
+            Self::Milestone(confirm) => confirm.line(),
             Self::Start(planned) => planned.line(),
             Self::Snooze(prompt) => prompt.line(data),
             Self::Switch(switching) => switching.line(),
@@ -47,12 +50,14 @@ impl Prompt {
 
     /// Whether it covers the view with a box taking the keys alone, rather than only taking the footer.
     pub fn covers(&self) -> bool {
-        matches!(self, Self::Start(_))
+        matches!(self, Self::Start(_) | Self::Milestone(_))
     }
 
     fn draw(&self, frame: &mut Frame) {
-        if let Self::Start(planned) = self {
-            planned.draw(frame);
+        match self {
+            Self::Start(planned) => planned.draw(frame),
+            Self::Milestone(confirm) => confirm.draw(frame),
+            _ => {}
         }
     }
 
@@ -71,6 +76,7 @@ impl Prompt {
             Self::Interrupt(confirm) => (None, confirm.key(key, model)),
             Self::Drop(letter) => (None, letter.key(key, model)),
             Self::Disable(disabling) => (None, disabling.key(key, model)),
+            Self::Milestone(confirm) => (None, confirm.key(key, model)),
             Self::Switch(switching) => (None, switching.key(key, model)),
             Self::Start(planned) => {
                 let (planned, action) = planned.key(key, model);
@@ -212,7 +218,12 @@ impl Model {
             || matches!(
                 self.prompt,
                 Some(
-                    Prompt::Interrupt(_) | Prompt::Drop(_) | Prompt::Disable(_) | Prompt::Start(_) | Prompt::Switch(_)
+                    Prompt::Interrupt(_)
+                        | Prompt::Drop(_)
+                        | Prompt::Disable(_)
+                        | Prompt::Milestone(_)
+                        | Prompt::Start(_)
+                        | Prompt::Switch(_)
                 )
             )
     }

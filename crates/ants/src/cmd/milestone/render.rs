@@ -516,6 +516,10 @@ fn arm(arm: &ObservableArmState) -> String {
 
 /// What removals still expose, each task's watched pull requests with their disarms and late merges, and the late
 /// merges after completion: the removal watch, as a milestone's detail shows it per board.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "whole for the MCP `milestone` tool (ants-nu3.13); `show` has it per board")
+)]
 pub(crate) fn removal_watch(exposures: &[RemovalExposure], warnings: &[LateMergeWarning]) -> Vec<String> {
     let mut lines = Vec::new();
     for exposure in exposures {
@@ -763,6 +767,15 @@ pub(crate) fn why(snapshot: &TaskWhySnapshot) -> Vec<String> {
         lines.push(format!("  waits on prerequisite {}", blocker(prereq)));
     }
     lines
+}
+
+/// What the keeper adds to `ants task why`'s reasons: its board's focus holding it, else where it ranks once ready.
+pub(crate) fn why_hold(snapshot: &TaskWhySnapshot) -> Option<String> {
+    match (&snapshot.focus_hold, snapshot.dispatch_rank) {
+        (Some(hold), _) => Some(format!("  held: {hold}")),
+        (None, Some(rank)) => Some(format!("  due: {}", rank_text(rank))),
+        (None, None) => None,
+    }
 }
 
 fn projected(reason_: &ProjectedNotReady) -> String {

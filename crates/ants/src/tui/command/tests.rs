@@ -17,6 +17,7 @@ mod assistant;
 mod attach;
 mod channel;
 mod forge;
+mod milestone;
 mod notes;
 mod quoting;
 mod send;

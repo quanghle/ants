@@ -150,6 +150,8 @@ pub enum Job {
     Assistant(AssistantCommand),
     /// What `ants task` does, its lines printed.
     Task(crate::cmd::task::TaskCommand),
+    /// What `ants milestone` does, its lines printed.
+    Milestone(crate::cmd::milestone::MilestoneCommand),
     /// What `ants board` does, its lines printed.
     Board(crate::cmd::board::BoardCommand),
     /// The colony's settings shown, or changed as `ants colony set` does.
@@ -483,6 +485,7 @@ impl Job {
             }
             Self::Assistant(command) => super::assistant::run(ctx, command).await,
             Self::Task(command) => super::board::task(ctx, command).await,
+            Self::Milestone(command) => super::board::milestone(ctx, command).await,
             Self::Board(command) => super::board::board(ctx, command).await,
             Self::Colony(command) => {
                 let lines = crate::cmd::colony::settings_lines(&ctx.js, ctx.domain.as_ref(), &ctx.me, command).await?;

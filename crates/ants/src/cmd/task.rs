@@ -6,10 +6,11 @@
 use ants_daemon::tasks::Stores;
 use ants_daemon::tasks::keeper::Asker;
 use ants_proto::{
-    BoardPrefix, DepKind, Dependency, Link, Requester, Resolution, ReviewVerdict, TaskChange, TaskDraft, TaskId,
-    TaskKind, TaskOp, TaskOutcome, TaskRefusal, TaskRequest, TaskState, TeamDirectory, UserId,
+    BoardPrefix, CandidateDecision, CloseDuplicate, DepKind, Dependency, Link, MilestoneId, MilestoneOp, Requester,
+    Resolution, ReviewVerdict, ScopeApproval, TaskChange, TaskDraft, TaskId, TaskKind, TaskOp, TaskOutcome, TaskReadOp,
+    TaskReadOutcome, TaskRefusal, TaskRequest, TaskState, TeamDirectory, UserId,
 };
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use chrono::{DateTime, Utc};
 use clap::Subcommand;
 
@@ -75,12 +76,15 @@ pub(crate) enum TaskCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Say every reason a task is not ready, or that it is.
+    /// Say every reason a task is not ready, or that it is, and, from the keeper, whether its board's focus holds it
+    /// or where it ranks once ready.
     Why {
         /// The task.
         id: TaskId,
         /// One JSON object: the task's `id`, whether it is `ready`, the `reasons` it is not, `trail_gate`
-        /// (the reason development is blocked, or null) and the `blockers` naming it.
+        /// (the reason development is blocked, or null), the `blockers` naming it and `keeper`, the keeper's
+        /// projection with its board's focus hold and dispatch rank (null when it cannot be read), and
+        /// `keeper_error`, why it could not be read (null when it was, or the credentials may not ask it).
         #[arg(long)]
         json: bool,
     },
@@ -151,6 +155,8 @@ pub(crate) enum TaskCommand {
         /// on a review closed as done, refused on any other kind.
         #[arg(long, value_name = "VERDICT", value_parser = tasks::parse_verdict)]
         verdict: Option<ReviewVerdict>,
+        #[command(flatten)]
+        duplicate: DuplicateArgs,
     },
     /// Accept a task of untrusted origin out of its board lead's triage, as the lead or a human: it is then due as any
     /// other task. Assigning it accepts it too.
@@ -257,6 +263,52 @@ pub(crate) struct CreateArgs {
     /// its cap or served by no daemon, the task goes back to its board's pool once.
     #[arg(long, requires = "assign")]
     recoverable: bool,
+    /// Add it to the scope of this milestone once created, as `ants milestone scope-add` does.
+    #[arg(long, value_name = "MILESTONE")]
+    milestone: Option<MilestoneId>,
+}
+
+/// A close as a duplicate of another task, and the terms of its leaving a milestone the original is not in.
+#[derive(clap::Args, Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DuplicateArgs {
+    /// Close it, as done, as a duplicate of this task: what it blocks and its open parents wait on the original
+    /// instead, and in its milestone the original takes its place, or it leaves by the removal rules.
+    #[arg(long, value_name = "ID", conflicts_with_all = ["failed", "verdict"])]
+    duplicate_of: Option<TaskId>,
+    /// The digest of the approved preview of its leaving the milestone (`sha256:…`), as `ants milestone remove
+    /// MILESTONE ID --preview` shows it: needed when the original takes no place in that milestone.
+    #[arg(long, value_name = "DIGEST", requires = "duplicate_of")]
+    preview_digest: Option<String>,
+    /// Ask that its open pull requests stay out of the release; it proves nothing left out.
+    #[arg(long, requires = "preview_digest")]
+    request_exclusion: bool,
+    /// Approve its leaving the frozen milestone for its board, as one who acts for it.
+    #[arg(long, requires = "preview_digest")]
+    approve: bool,
+    /// Void its board's pinned candidate, naming it VERSION@COMMIT, for the close's reason.
+    #[arg(long, value_name = "VERSION@COMMIT", value_parser = super::milestone::parse_candidate, requires = "preview_digest")]
+    void_candidate: Option<(String, String)>,
+}
+
+impl DuplicateArgs {
+    /// What the close carries, by `by` at `now`, for `reason`.
+    fn terms(self, reason: &str, by: &UserId, now: DateTime<Utc>) -> CloseDuplicate {
+        CloseDuplicate {
+            duplicate_of: self.duplicate_of,
+            removal_preview_digest: self.preview_digest,
+            request_exclusion: self.request_exclusion,
+            approval: self.approve.then(|| ScopeApproval { by: by.clone(), at: now }),
+            candidate_decision: self.void_candidate.map(|(version, commit)| CandidateDecision {
+                version,
+                commit,
+                by: by.clone(),
+                at: now,
+                reason: reason.to_owned(),
+            }),
+            removal_action: None,
+            pending: None,
+        }
+    }
 }
 
 #[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
@@ -282,28 +334,36 @@ pub(crate) struct UpdateArgs {
     /// Clear --no-trail: its attempts need a trail again, unless the colony or the ant says optional.
     #[arg(long, group = "change")]
     trail: bool,
+    /// Add it to the scope of this milestone, as `ants milestone scope-add` does.
+    #[arg(long, value_name = "MILESTONE", group = "change")]
+    milestone: Option<MilestoneId>,
 }
 
 impl UpdateArgs {
-    /// The change asked for.
-    fn change(self) -> TaskChange {
+    /// The change asked for, if any but the milestone.
+    fn change(self) -> Option<TaskChange> {
         let no_trail = match (self.no_trail, self.trail) {
             (true, _) => Some(true),
             (_, true) => Some(false),
             _ => None,
         };
-        TaskChange::Edited {
+        let edited = self.title.is_some()
+            || self.body.is_some()
+            || self.acceptance.is_some()
+            || self.kind.is_some()
+            || no_trail.is_some();
+        edited.then_some(TaskChange::Edited {
             title: self.title,
             body: self.body,
             acceptance: self.acceptance,
             kind: self.kind,
             no_trail,
-        }
+        })
     }
 }
 
 pub(crate) async fn run(nats: &Nats<'_>, command: TaskCommand) -> Result<()> {
-    for line in exec(nats, command).await? {
+    for line in Box::pin(exec(nats, command)).await? {
         println!("{line}");
     }
     Ok(())
@@ -314,6 +374,7 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: TaskCommand) -> Result<Vec<St
     let (client, js) = nats.connect("ants-cli").await?;
     let stores = Stores::open(&js, nats.domain).await?;
     let now = Utc::now();
+    let mut scope = None;
     let op = match command {
         TaskCommand::Show { id, json } => return show(nats, &js, &stores, &id, json, now).await,
         TaskCommand::List { filter, all, state, json } => {
@@ -334,15 +395,29 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: TaskCommand) -> Result<Vec<St
             }
             return Ok(lines);
         }
-        TaskCommand::Why { id, json } => return why(nats, &js, &stores, &id, json, now).await,
+        TaskCommand::Why { id, json } => return why(nats, &client, &js, &stores, &id, json, now).await,
         TaskCommand::History { id, json } => return history(&stores, id, json).await,
         TaskCommand::SupplyInput { id, input, wait_revision } => {
             let asker = tasks::asker(nats, &client, &js).await?;
             let admin = crate::admin::orders::Admin::proving(nats);
             return supply_input(&stores, &asker, &nats.me.id, admin.as_ref(), id, wait_revision, input).await;
         }
-        TaskCommand::Create(args) => create_op(nats, &js, &stores, *args).await?,
-        TaskCommand::Update(args) => TaskOp::Change { task: args.id.clone(), change: args.change() },
+        TaskCommand::Create(mut args) => {
+            scope = args.milestone.take();
+            create_op(nats, &js, &stores, *args).await?
+        }
+        TaskCommand::Update(mut args) => {
+            scope = args.milestone.take();
+            let id = args.id.clone();
+            match args.change() {
+                Some(change) => TaskOp::Change { task: id, change },
+                None => {
+                    let asker = tasks::asker(nats, &client, &js).await?;
+                    let milestone = scope.unwrap_or_else(|| unreachable!("clap asks for a change"));
+                    return Ok(vec![scope_add(&asker, &nats.me.id, milestone, id).await?]);
+                }
+            }
+        }
         TaskCommand::AddReference { id, label, url } => {
             TaskOp::Change { task: id, change: TaskChange::Linked { link: Link::Reference { label, url } } }
         }
@@ -364,9 +439,10 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: TaskCommand) -> Result<Vec<St
         }
         TaskCommand::Defer { id, until } => TaskOp::Change { task: id, change: TaskChange::Deferred { until } },
         TaskCommand::Undefer { id } => TaskOp::Change { task: id, change: TaskChange::Undeferred },
-        TaskCommand::Close { id, reason, failed, verdict } => {
+        TaskCommand::Close { id, reason, failed, verdict, duplicate } => {
             let resolution = if failed { Resolution::Failed } else { Resolution::Done };
-            TaskOp::Change { task: id, change: TaskChange::closed(resolution, reason, verdict) }
+            let duplicate = duplicate.terms(&reason, &nats.me.id, now);
+            TaskOp::Change { task: id, change: TaskChange::Closed { resolution, reason, verdict, duplicate } }
         }
         TaskCommand::Reopen { id, reason } => TaskOp::Change { task: id, change: TaskChange::Reopened { reason } },
         TaskCommand::Accept { id } => TaskOp::Change { task: id, change: TaskChange::Accepted },
@@ -378,7 +454,39 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: TaskCommand) -> Result<Vec<St
         Some(history) => tasks::line(&history.task),
         None => id.to_string(),
     };
-    Ok(vec![if created { format!("created {line}") } else { line }])
+    let line = if created { format!("created {line}") } else { line };
+    let Some(milestone) = scope else { return Ok(vec![line]) };
+    match scope_add(&asker, &nats.me.id, milestone, id).await {
+        Ok(added) => Ok(vec![line, added]),
+        Err(error) => Err(scope_failed(&line, &error)),
+    }
+}
+
+/// The error of a `--milestone` that failed after its task was created or changed: the line saying so first, so the
+/// task's id is not lost.
+fn scope_failed(line: &str, error: &anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!("{line}\n{error:#}")
+}
+
+/// Add task `id` to the scope of `milestone`, as `ants milestone scope-add` does: the line saying so, or the refusal.
+async fn scope_add(asker: &Asker, me: &UserId, milestone: MilestoneId, id: TaskId) -> Result<String> {
+    let op =
+        MilestoneOp::ScopeAdd { milestone: milestone.clone(), tasks: vec![id.clone()], blocker: false, reason: None };
+    let not_added = || format!("task {id} not added to milestone {milestone}");
+    let answer = asker
+        .ask(&TaskRequest::new(&Requester::Human(me.clone()), TaskOp::Milestone(op)))
+        .await
+        .with_context(not_added)?;
+    match answer {
+        Some(TaskOutcome::MilestoneApplied { last, .. }) => {
+            Ok(format!("task {id} in the scope of milestone {milestone} (record {last})"))
+        }
+        Some(other) => bail!("{}: {}", not_added(), super::milestone::render::outcome(&other).join("; ")),
+        None => {
+            tasks::outcome(None).with_context(not_added)?;
+            unreachable!("no answer is an error")
+        }
+    }
 }
 
 async fn supply_input(
@@ -471,9 +579,29 @@ async fn list(
     Ok(lines)
 }
 
-/// Why task `id` is not ready, as `ants task why` prints it at `now`, with the blockers naming it.
+/// How long `ants task why` waits for the keeper's read before printing without it: the keeper answers a read at
+/// once, and the rest of `why` reads no keeper.
+const WHY_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// What the keeper projects of why task `id` is not ready or held: None when the credentials may not ask it.
+async fn keeper_why(
+    nats: &Nats<'_>,
+    client: &async_nats::Client,
+    id: &TaskId,
+) -> Result<Option<Box<ants_proto::TaskWhySnapshot>>> {
+    let Some(shared) = crate::shared::client(nats, client.clone(), "ants-cli") else { return Ok(None) };
+    match super::milestone::read_within(&shared, TaskReadOp::TaskWhy { task: id.clone() }, WHY_WAIT).await? {
+        TaskReadOutcome::TaskWhy(snapshot) => Ok(Some(snapshot)),
+        TaskReadOutcome::Denied(denial) => bail!(super::milestone::render::denial(&denial)),
+        _ => bail!("the keeper answered another read"),
+    }
+}
+
+/// Why task `id` is not ready, as `ants task why` prints it at `now`, with the blockers naming it and the keeper's
+/// focus hold.
 async fn why(
     nats: &Nats<'_>,
+    client: &async_nats::Client,
     js: &async_nats::jetstream::Context,
     stores: &Stores,
     id: &TaskId,
@@ -484,16 +612,23 @@ async fn why(
     let task = known(stores, &read, id).await?;
     let found = tasks::blockers(js, nats.domain, stores, &boards, &read).await;
     let blockers = found.naming(id);
+    let keeper = keeper_why(nats, client, id).await;
     if json {
         let reasons = read.set.why(&task, now);
         let trail_gate = ants_client::tasks::trail_gate(&task);
         let why = serde_json::json!({
             "id": id, "ready": reasons.is_empty(), "reasons": reasons, "trail_gate": trail_gate,
-            "blockers": blockers,
+            "blockers": blockers, "keeper": keeper.as_ref().ok().and_then(Option::as_ref),
+            "keeper_error": keeper.as_ref().err().map(|e| format!("{e:#}")),
         });
         return Ok(vec![why.to_string()]);
     }
     let mut lines = tasks::why_lines(&read.set, &task, now);
+    match &keeper {
+        Ok(Some(snapshot)) => lines.extend(super::milestone::render::why_hold(snapshot)),
+        Ok(None) => {}
+        Err(e) => lines.push(format!("warning: no focus hold or rank read from the keeper: {e:#}")),
+    }
     if !blockers.is_empty() {
         lines.extend(tasks::blocker_lines(&blockers, &[]));
     }

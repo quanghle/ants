@@ -12,7 +12,7 @@ use crate::messages::forward;
 use crate::people::quiet;
 use crate::tui::exec::Job;
 use crate::tui::model::{Action, Focus, Model, Page, Prompt};
-use crate::tui::{assistant, attach, nav, thread, trail};
+use crate::tui::{assistant, attach, milestones, nav, thread, trail};
 use crate::{live, tools};
 
 /// What `/grant` without a text sends the stuck ant.
@@ -123,6 +123,11 @@ impl Model {
             }
             Slash::Assistant(command) => run(Job::Assistant(command)),
             Slash::Task(command) => run(Job::Task(command)),
+            Slash::Milestone(command, _) if command.reads() => run(Job::Milestone(command)),
+            Slash::Milestone(command, typed) => {
+                self.prompt = Some(Prompt::Milestone(milestones::Confirm::new(command, typed)));
+                Ok(None)
+            }
             Slash::Board(command) => run(Job::Board(command)),
             Slash::Colony(Some(ColonyCommand::List { json })) => {
                 run(Job::ColonyList { active: self.data.colonies.active.clone(), json })
