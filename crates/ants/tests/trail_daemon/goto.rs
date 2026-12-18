@@ -466,7 +466,7 @@ async def second(state):
         let step = lead.step().await;
         assert!(lead.reply(&step, &step.text.to_uppercase()).await);
     }
-    let RunState::Failed { error, limit } = lead.ended(&run).await else { panic!("not failed") };
+    let RunState::Failed { error, limit, stopped: None } = lead.ended(&run).await else { panic!("not failed") };
     assert!(error.ends_with("the run reached its limit of 2 steps"), "{error}");
     assert_eq!(limit, Some(RunLimit::Steps), "refused by the conductor, the leg's own steps within the limit");
 

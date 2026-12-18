@@ -92,8 +92,8 @@ async fn a_dead_lettered_step_raises_its_error_and_its_replay_s_reply_is_late() 
     assert!(lead.reply(&step, "done after all").await, "the late reply prompts no conductor");
     let call = step.trail_step.as_ref().unwrap().call;
     let late = format!(
-        "A reply from dev on the thread {} of step {call} to dev, which the run no longer waits on, run {run}:\ndone \
-         after all",
+        "A reply from dev on the thread {} of step {call} to dev, which the run no longer waits on, ended done, run \
+         {run}:\ndone after all",
         step.thread_id
     );
     let notes = lead.notes(&thread, 3).await;

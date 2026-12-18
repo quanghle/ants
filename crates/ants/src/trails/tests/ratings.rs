@@ -63,7 +63,8 @@ async fn humans_see_the_ratings_of_trails_and_runs_and_removing_a_trail_purges_t
     let ((_a, a_js), (_b, b_js)) = (server.connect(&dev_a).await, server.connect(&dev_b).await);
     let mut first = record(&dev_a, Some("deploy"), RunState::Done { result: "shipped".into() }, now);
     first.ended_at = Some(now);
-    let second = record(&dev_b, Some("deploy"), RunState::Failed { error: "no".to_owned(), limit: None }, now);
+    let second =
+        record(&dev_b, Some("deploy"), RunState::Failed { error: "no".to_owned(), limit: None, stopped: None }, now);
     let rating = |trail: &str, run: &ants_proto::TrailRun, outcome, why: &str, ago| TrailRating {
         trail: trail.parse().unwrap(),
         conductor: run.conductor.clone(),

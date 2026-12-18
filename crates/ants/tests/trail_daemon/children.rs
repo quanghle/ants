@@ -236,7 +236,7 @@ out
         let step = lead.step().await;
         assert!(lead.reply(&step, &step.text.to_uppercase()).await);
     }
-    let RunState::Failed { error, limit } = lead.ended(&run).await else { panic!("not failed") };
+    let RunState::Failed { error, limit, stopped: None } = lead.ended(&run).await else { panic!("not failed") };
     assert!(error.contains("trail many failed: the run reached its limit of 2 turns"), "{error}");
     assert_eq!(limit, Some(RunLimit::Turns), "failed on its child's turns, its own");
     let header = lead.header(&run).await;
@@ -307,7 +307,7 @@ async fn resuming_a_run_failed_on_its_child_s_limit_resumes_the_child() {
         assert!(lead.reply(&step, &step.text.to_uppercase()).await);
     }
     let child = child.unwrap();
-    let RunState::Failed { error, limit } = lead.ended(&run).await else { panic!("not failed") };
+    let RunState::Failed { error, limit, stopped: None } = lead.ended(&run).await else { panic!("not failed") };
     assert!(
         error.contains("trail each failed: ") && error.ends_with("the run reached its limit of 3 steps"),
         "{error}"
@@ -441,7 +441,7 @@ await parallel(trail("echo", args={"say": "a"}), fail())
     let child = child_step.trail_step.as_ref().unwrap().run.clone();
     assert_ne!(child, run);
     assert!(lead.reply(&own, "X").await);
-    let RunState::Failed { error, limit } = lead.ended(&run).await else { panic!("not failed") };
+    let RunState::Failed { error, limit, stopped: None } = lead.ended(&run).await else { panic!("not failed") };
     assert!(error.contains("ValueError: boom"), "{error}");
     assert_eq!(limit, None);
     assert_eq!(lead.header(&child).await.state, RunState::Stopped { by: ant("lead") }, "stopped by its conductor");

@@ -130,7 +130,7 @@ fn journey(text: &str) -> &str {
 async fn a_fork_at_an_undeclared_outcome_raises_and_one_at_a_declared_outcome_wakes_the_navigator_once() {
     let Some(server) = NatsServer::start() else { return };
     init(&server).await;
-    let (mut lead, run, thread) = classified(&server, "bug").await;
+    let (mut lead, run, thread) = Box::pin(classified(&server, "bug")).await;
     let woken = lead.wake().await;
     assert_eq!((&woken.from, &woken.to, &woken.thread_id), (&ant("lead"), &ant("lead"), &thread));
     let wake = woken.navigates.as_deref().unwrap();
@@ -213,7 +213,7 @@ async fn a_fork_at_an_undeclared_outcome_raises_and_one_at_a_declared_outcome_wa
 async fn the_navigator_works_a_freehand_place_and_leaves_it_at_an_outcome_it_declares() {
     let Some(server) = NatsServer::start() else { return };
     init(&server).await;
-    let (mut lead, run, _) = classified(&server, "unsure").await;
+    let (mut lead, run, _) = Box::pin(classified(&server, "unsure")).await;
     let woken = lead.wake().await;
     let wake = woken.navigates.as_deref().unwrap();
     assert_eq!(

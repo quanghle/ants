@@ -157,7 +157,7 @@ async fn a_run_s_result_or_error_past_its_record_fails_or_is_cut_and_its_owner_i
     init(&server).await;
     let mut lead = conductor(&server, &ants_binary(), Vec::new()).await;
     let run = lead.start("phase(\"p\" * 1100000)\n\"x\" * 1100000\n", TrailLimits::default()).await;
-    let RunState::Failed { error, limit } = lead.ended(&run).await else { panic!("not failed") };
+    let RunState::Failed { error, limit, stopped: None } = lead.ended(&run).await else { panic!("not failed") };
     assert_eq!(error, format!("the trail's result has 1100002 bytes of JSON; a result holds at most {MAX_RESULT}"));
     assert_eq!(limit, None, "no raised limit holds a larger record");
     assert_eq!(lead.header(&run).await.phase.map(|phase| phase.chars().count()), Some(1000), "the phase is cut");
@@ -451,7 +451,7 @@ async fn a_reply_after_the_run_ended_is_noted_on_its_thread_not_prompted() {
     let noted = |text: &str| {
         let (thread, call) = (&step.thread_id, step.trail_step.as_ref().unwrap().call);
         format!(
-            "A reply from dev on the thread {thread} of step {call} to dev, which the run no longer waits on, run {run}:\n{text}"
+            "A reply from dev on the thread {thread} of step {call} to dev, which the run no longer waits on, ended done, run {run}:\n{text}"
         )
     };
     assert_eq!(lead.notes(&thread, 2).await[1], noted("A, again"));

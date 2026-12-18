@@ -356,7 +356,7 @@ impl StatusUpdate {
         let (state, error, limit, by) = match &run.state {
             RunState::Running | RunState::Waiting => return None,
             RunState::Done { .. } => (RunEnd::Done, None, None, None),
-            RunState::Failed { error, limit } => {
+            RunState::Failed { error, limit, .. } => {
                 (RunEnd::Failed, Some(error.chars().take(MAX_RUN_ERROR).collect()), *limit, None)
             }
             RunState::Stopped { by } => (RunEnd::Stopped, None, None, Some(by.clone())),

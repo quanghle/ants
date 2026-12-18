@@ -158,7 +158,9 @@ async fn a_worker_crashing_again_and_again_fails_the_run_and_tells_its_owner() {
 
     let mut lead = conductor(&server, &worker, Vec::new()).await;
     let run = lead.start(r#"await agent("go", ant="dev")"#, TrailLimits::default()).await;
-    let RunState::Failed { error, limit: None } = lead.ended(&run).await else { panic!("the run fails") };
+    let RunState::Failed { error, limit: None, stopped: None } = lead.ended(&run).await else {
+        panic!("the run fails")
+    };
     assert!(error.contains("crashed") && error.contains("stack overflow"), "{error}");
     assert!(error.ends_with("(3 times in a row)"), "{error}");
     assert_eq!(std::fs::read_to_string(&tries).unwrap().lines().count(), 3, "tried three times");
@@ -190,7 +192,7 @@ async fn a_missing_snapshot_is_replayed_but_an_incompatible_snapshot_is_preserve
         if snapshot.is_null() {
             assert_eq!(ended, RunState::Done { result: json!("AB") });
         } else {
-            let RunState::Failed { error, limit: None } = ended else { panic!("incompatible snapshot: {ended:?}") };
+            let RunState::Failed { error, limit: None, .. } = ended else { panic!("incompatible snapshot: {ended:?}") };
             assert!(error.contains("migrate the run's records manually"), "{error}");
             assert_eq!(again.session(&run).await.1["snapshot"], snapshot);
         }
@@ -213,7 +215,7 @@ async fn a_replay_of_a_changed_script_fails_the_run_naming_the_call_that_differs
 
     let again = conductor(&server, &ants_binary(), Vec::new()).await;
     assert!(again.reply(&b, "B").await);
-    let RunState::Failed { error, limit } = again.ended(&run).await else { panic!("not failed") };
+    let RunState::Failed { error, limit, stopped: None } = again.ended(&run).await else { panic!("not failed") };
     assert!(error.contains("diverges from the journal: call "), "{error}");
     assert!(error.contains(r#""prompt":"z""#) && error.contains(r#""prompt":"a""#), "{error}");
     assert_eq!(limit, None);

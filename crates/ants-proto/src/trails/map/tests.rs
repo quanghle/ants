@@ -65,6 +65,7 @@ fn run(route: Vec<TrailLeg>, by: Starter) -> TrailRun {
         started_at: day(0),
         updated_at: day(0),
         ended_at: None,
+        stopped_at: None,
     }
 }
 

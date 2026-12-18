@@ -136,12 +136,18 @@ impl Trails {
                 // Ended in memory, its end not stored yet.
                 return self.close(slot).await;
             }
+            // A run stopped past its wall time ends untold ([`RunState::expired_stopped`]).
+            let stopped = match &header.state {
+                RunState::Stopped { by } => Some(by.clone()),
+                _ => None,
+            };
             let progress = if overdue(&header) {
                 if matches!(engine.status(), Status::Running) {
                     broke = Some(RunLimit::Wall);
                 }
-                engine.fail(format!("the run ran past its wall time limit of {}", wall(&header)))
-            } else if matches!(header.state, RunState::Stopped { .. }) {
+                let while_stopped = stopped.as_ref().map_or_else(String::new, |by| format!(" while stopped by {by}"));
+                engine.fail(format!("the run ran past its wall time limit of {}{while_stopped}", wall(&header)))
+            } else if stopped.is_some() {
                 return Ok(());
             } else if self.take_changes(slot, &mut engine).await? {
                 continue;
@@ -163,7 +169,7 @@ impl Trails {
                     if limit.is_some() {
                         self.forget_refusals(&header.run, &engine).await?;
                     }
-                    return self.end(slot, RunState::Failed { error, limit }).await;
+                    return self.end(slot, RunState::Failed { error, limit, stopped }).await;
                 }
                 Status::Running => {}
             }
@@ -360,7 +366,9 @@ impl Trails {
 
     /// Tell the end of the run of `header`, stored: to the run_trail call waiting on it, else by the invitation to rate
     /// it, to its owner, and, for a run started answering a step, what the runs answering the step spent to the step's
-    /// conductor. A message not stored is sent again, under the same id, until it is.
+    /// conductor. A message not stored is sent again, under the same id, until it is. A run that ran out of its wall
+    /// time while stopped ([`RunState::expired_stopped`]) gets neither invitation nor end message, its stop told
+    /// already.
     async fn tell_end(&self, header: &TrailRun) {
         let mut invited = self.hand_end(header);
         let (mut told, mut spent) = (false, false);
@@ -710,7 +718,7 @@ fn fit_end(header: &mut TrailRun) {
             let bytes = serde_json::to_vec(result).map_or(usize::MAX, |result| result.len());
             let error =
                 format!("the run's result, {bytes} bytes as JSON, outgrew the {MAX_RECORD} bytes its record holds");
-            header.state = RunState::Failed { error, limit: None };
+            header.state = RunState::Failed { error, limit: None, stopped: None };
         }
         RunState::Failed { error, .. } => *error = clip(error, MAX_ERROR),
         RunState::Running | RunState::Waiting | RunState::Stopped { .. } => {}
@@ -819,9 +827,9 @@ mod tests {
     #[test]
     fn an_end_that_fits_its_record_is_kept_whole() {
         let error = "e".repeat(MAX_ERROR * 2);
-        let mut header = ended(1000, RunState::Failed { error: error.clone(), limit: None });
+        let mut header = ended(1000, RunState::Failed { error: error.clone(), limit: None, stopped: None });
         fit_end(&mut header);
-        assert_eq!(header.state, RunState::Failed { error, limit: None });
+        assert_eq!(header.state, RunState::Failed { error, limit: None, stopped: None });
     }
 
     #[test]
@@ -831,16 +839,17 @@ mod tests {
         let mut header = ended(MAX_RECORD - 200 * 1024, RunState::Done { result });
         fit_end(&mut header);
         let error = format!("the run's result, {bytes} bytes as JSON, outgrew the {MAX_RECORD} bytes its record holds");
-        assert_eq!(header.state, RunState::Failed { error, limit: None });
+        assert_eq!(header.state, RunState::Failed { error, limit: None, stopped: None });
         assert!(size(&header) <= MAX_RECORD);
     }
 
     #[test]
     fn an_error_outgrowing_the_record_is_cut() {
         let error = "e".repeat(16 * 1024);
-        let mut header = ended(MAX_RECORD - 10 * 1024, RunState::Failed { error, limit: Some(RunLimit::Steps) });
+        let mut header =
+            ended(MAX_RECORD - 10 * 1024, RunState::Failed { error, limit: Some(RunLimit::Steps), stopped: None });
         fit_end(&mut header);
-        let RunState::Failed { error, limit } = &header.state else { panic!("not failed") };
+        let RunState::Failed { error, limit, stopped: None } = &header.state else { panic!("not failed") };
         assert_eq!((error.chars().count(), *limit), (MAX_ERROR, Some(RunLimit::Steps)));
         assert!(error.ends_with('…'));
         assert!(size(&header) <= MAX_RECORD);
@@ -849,7 +858,7 @@ mod tests {
     #[test]
     fn an_end_with_a_phase_on_a_record_near_its_room_still_fits() {
         let error = "\u{1}".repeat(16 * 1024);
-        let mut header = ended(MAX_RECORD - 2 * 1024, RunState::Failed { error, limit: None });
+        let mut header = ended(MAX_RECORD - 2 * 1024, RunState::Failed { error, limit: None, stopped: None });
         header.phase = Some("p".repeat(MAX_PHASE));
         fit_end(&mut header);
         assert!(size(&header) <= MAX_RECORD, "{} bytes", size(&header));

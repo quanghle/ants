@@ -463,12 +463,13 @@ async fn humans_stop_and_resume_runs_by_a_unique_start_of_their_id() {
     let asked = std::time::Instant::now();
     let error = control::resume(&client, &alice, &done, None).await.unwrap_err().to_string();
     assert_eq!(error, format!("run {} has ended: done", done.run));
-    let failed = RunState::Failed { error: "boom".into(), limit: None };
+    let failed = RunState::Failed { error: "boom".into(), limit: None, stopped: None };
     let failed = ants_proto::TrailRun { state: failed, ..done.clone() };
     let error = control::resume(&client, &alice, &failed, None).await.unwrap_err().to_string();
     assert_eq!(error, format!("run {} has ended: failed, not on a limit", done.run));
     assert!(asked.elapsed() < control::ANSWER_WAIT, "the conductor was asked");
-    let on_limit = RunState::Failed { error: "out of turns".into(), limit: Some(ants_proto::RunLimit::Turns) };
+    let on_limit =
+        RunState::Failed { error: "out of turns".into(), limit: Some(ants_proto::RunLimit::Turns), stopped: None };
     assert!(control::resumable(&ants_proto::TrailRun { state: on_limit, ..done.clone() }).is_ok());
     assert!(control::resumable(&stopped).is_ok());
     let offline = p("offline");

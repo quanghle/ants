@@ -116,6 +116,7 @@ impl Trails {
             started_at: now,
             updated_at: now,
             ended_at: None,
+            stopped_at: None,
         };
         self.launch(header, engine, session).await?;
         Ok(Ok(()))

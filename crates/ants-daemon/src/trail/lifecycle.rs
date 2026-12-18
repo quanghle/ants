@@ -123,6 +123,7 @@ impl Trails {
             started_at: now,
             updated_at: now,
             ended_at: None,
+            stopped_at: None,
         };
         let run = header.run.clone();
         self.launch(header, engine, session).await.map_err(|e| format!("storing the run: {e:#}"))?;
@@ -214,6 +215,7 @@ impl Trails {
                 let mut stopped = book.header.clone();
                 stopped.state = RunState::Stopped { by: by.clone() };
                 stopped.updated_at = Utc::now();
+                stopped.stopped_at = Some(stopped.updated_at);
                 // The steps never sent go out anew on resuming, counted then.
                 driver::uncount_steps(&mut stopped, children::unsent(&book, &book.pending));
                 (stopped, book.pending.clone())
@@ -224,6 +226,7 @@ impl Trails {
             driver::uncount_steps(&mut book.header, unsent);
             book.header.state = stopped.state;
             book.header.updated_at = stopped.updated_at;
+            book.header.stopped_at = stopped.stopped_at;
             let header = book.header.clone();
             drop(book);
             self.give_back_above(&header, unsent);
@@ -283,7 +286,9 @@ impl Trails {
                 if slot.header().finished() {
                     return Ok(false);
                 }
-                self.end(&slot, RunState::Failed { error: why.to_owned(), limit: None }).await.map(|()| true)
+                self.end(&slot, RunState::Failed { error: why.to_owned(), limit: None, stopped: None })
+                    .await
+                    .map(|()| true)
             };
             match self.holding(run, true, Box::pin(ending)).await.expect("waited for") {
                 Ok(true) => {
@@ -341,6 +346,7 @@ impl Trails {
             None => None,
         };
         header.state = RunState::Running;
+        header.stopped_at = None;
         header.ended_at = None;
         header.updated_at = Utc::now();
         // Its navigator is woken anew, the wake before the stop given up with its steps.

@@ -927,8 +927,8 @@ mod tests {
         ant.woken();
         for state in [
             ants_proto::RunState::Done { result: serde_json::Value::Null },
-            ants_proto::RunState::Failed { error: "no".to_owned(), limit: None },
-            ants_proto::RunState::Failed { error: "no".to_owned(), limit: None },
+            ants_proto::RunState::Failed { error: "no".to_owned(), limit: None, stopped: None },
+            ants_proto::RunState::Failed { error: "no".to_owned(), limit: None, stopped: None },
             ants_proto::RunState::Waiting,
         ] {
             ant.run_ended(&state);

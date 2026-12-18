@@ -1,6 +1,6 @@
 //! A run failing on its wall time, compute, session or memory, named in its record, and resumed from it where a
 //! resume may continue it; a stop arriving while the script computes, and a resume after the conductor's daemon
-//! restarted while the run was stopped.
+//! restarted while the run was stopped; a stopped run past its wall time, which ends untold.
 
 use super::*;
 
@@ -21,7 +21,7 @@ const COUNT: &str = "3000000";
 /// The state `run` ended in, failed, and the error and limit of it.
 async fn failed(lead: &Conductor, run: &RunId) -> (String, Option<RunLimit>) {
     match lead.ended(run).await {
-        RunState::Failed { error, limit } => (error, limit),
+        RunState::Failed { error, limit, .. } => (error, limit),
         state => panic!("not failed: {state:?}"),
     }
 }
@@ -252,7 +252,7 @@ async fn a_run_past_its_wall_time_fails() {
         state.finished()
     })
     .await;
-    let RunState::Failed { error, limit } = state else { panic!("not failed: {state:?}") };
+    let RunState::Failed { error, limit, stopped: None } = state else { panic!("not failed: {state:?}") };
     assert!(error.contains("wall time"), "{error}");
     assert_eq!(limit, Some(RunLimit::Wall), "the record says which limit failed it");
     let told = lead.told().await;
@@ -268,6 +268,46 @@ async fn a_run_past_its_wall_time_fails() {
 }
 
 #[tokio::test]
+async fn a_run_stopped_past_its_wall_time_ends_untold_and_a_late_reply_names_the_stop() {
+    let Some(server) = NatsServer::start() else { return };
+    init(&server).await;
+    let mut lead = conductor(&server, &ants_binary(), Vec::new()).await;
+    let thread = ThreadId::generate();
+    let limits = TrailLimits { wall_secs: 2, ..TrailLimits::default() };
+    let run = lead.start_on(r#"await agent("a", ant="dev")"#, limits, thread.clone()).await;
+    let step = lead.step().await;
+    let lead_ant = ant("lead");
+    lead.trails.stop(&run, &lead_ant).await.unwrap();
+    assert!(lead.told().await.text.contains("was stopped by lead"), "the stop is told");
+
+    assert!(lead.reply(&step, "late").await, "a reply after the stop prompts no conductor");
+    let call = step.trail_step.as_ref().unwrap().call;
+    let at = lead.header(&run).await.stopped_at.expect("the stop is dated");
+    let noted = format!(
+        "A reply from dev on the thread {} of step {call} to dev, which the run no longer waits on, stopped by lead at \
+         {}, run {run}:\nlate",
+        step.thread_id,
+        at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    );
+    eventually("the late reply is noted", async || lead.notes.on(&thread).iter().any(|note| note.text == noted)).await;
+
+    let RunState::Failed { error, limit, stopped } = lead.ended(&run).await else { panic!("not failed") };
+    assert_eq!((limit, stopped), (Some(RunLimit::Wall), Some(lead_ant)), "{error}");
+    assert!(error.ends_with("wall time limit of 2 seconds while stopped by lead"), "{error}");
+    eventually("the end is handled", async || lead.trails.unfinished().iter().all(|header| header.run != run)).await;
+    assert!(lead.sends_no_step().await);
+    assert!(lead.told.is_empty() && lead.invited.is_empty(), "told {:?}, invited {:?}", lead.told, lead.invited);
+    let status = lead.trails.status(&run).await.unwrap();
+    assert!(status.header.state.expired_stopped(), "trail_status still shows it: {:?}", status.header.state);
+
+    let raised = TrailLimits { wall_secs: 3600, ..limits };
+    lead.trails.resume(&run, &ants_test_support::human(), Some(raised)).await.unwrap();
+    let step = lead.step().await;
+    assert!(lead.reply(&step, "answered").await);
+    assert_eq!(lead.ended(&run).await, RunState::Done { result: json!("answered") }, "resumed with more wall time");
+}
+
+#[tokio::test]
 async fn a_fan_out_whose_record_would_pass_the_payload_fails_on_its_session_before_a_step() {
     let Some(server) = NatsServer::start() else { return };
     init(&server).await;
@@ -278,7 +318,7 @@ prompt = "x" * 990
 await parallel(*[agent(prompt + f"f{i}", ant="dev", label=f"f{i}") for i in range(250)])
 "#;
     let run = lead.start(script, limits).await;
-    let RunState::Failed { error, limit } = lead.ended(&run).await else { panic!("not failed") };
+    let RunState::Failed { error, limit, stopped: None } = lead.ended(&run).await else { panic!("not failed") };
     assert_eq!(limit, Some(RunLimit::Session), "{error}");
     let max = ants_daemon::trail::MAX_RECORD;
     assert!(error.contains(&format!(" bytes, past the {max} it holds")), "{error}");

@@ -177,7 +177,7 @@ r = await parallel(human([{"question": "ok?", "options": ["yes", "no"]}]), agent
     let run = lead.start(script, TrailLimits { steps: 3, turns: 1, ..TrailLimits::default() }).await;
     let x = lead.step().await;
     assert!(lead.reply(&x, "X").await);
-    let RunState::Failed { error, limit } = lead.ended(&run).await else { panic!("not failed") };
+    let RunState::Failed { error, limit, stopped: None } = lead.ended(&run).await else { panic!("not failed") };
     assert_eq!(limit, Some(RunLimit::Turns), "{error}");
     assert!(lead.sends_no_step().await, "a step of the failed pass went out");
     assert_eq!(lead.header(&run).await.steps, 1, "the step sent alone counts");
@@ -536,7 +536,7 @@ async fn a_retired_conductor_ends_its_running_and_stopped_runs_each_owner_told_w
     let told = [lead.told().await, lead.told().await];
     for run in [&running, &stopped] {
         let header = lead.header(run).await;
-        assert_eq!(header.state, RunState::Failed { error: why.to_owned(), limit: None });
+        assert_eq!(header.state, RunState::Failed { error: why.to_owned(), limit: None, stopped: None });
         let told = told.iter().find(|told| told.thread_id == header.thread).expect("the owner is told");
         assert_eq!(told.to, human);
         assert!(told.text.contains(&format!("{run}")) && told.text.contains(why), "{}", told.text);

@@ -13,6 +13,7 @@ use ants_proto::{
     RunState, StatusUpdate, StepStage, ThreadId, TrailEnd, TrailLimits, TrailRun, UserId, step_phase,
 };
 use ants_trail::{Event, Meta};
+use chrono::SecondsFormat;
 
 use super::Trails;
 use super::invite::end_id;
@@ -163,7 +164,7 @@ impl Trails {
 
     /// Tell `message`, which arrived on a step's thread and answers no call, in the notes of the run's thread.
     pub(super) async fn report_stray(&self, stray: Stray<'_>, message: &Envelope) {
-        let Stray { run, run_thread, call, to, waited } = stray;
+        let Stray { run, run_thread, call, to, waited, header } = stray;
         let what = match (&message.notice, &message.escalation) {
             (Some(kind), _) => format!("A {} notice", kind.as_str()),
             (None, Some(escalation)) => format!("A {} escalation", escalation.reason.as_str()),
@@ -172,7 +173,7 @@ impl Trails {
         let from = &message.from;
         let thread = &message.thread_id;
         let step = call.map_or_else(|| "a step".to_owned(), |call| format!("step {call}"));
-        let state = if waited { "" } else { ", which the run no longer waits on" };
+        let state = if waited { String::new() } else { unwaited(header) };
         let text = format!(
             "{what} from {from} on the thread {thread} of {step} to {to}{state}, run {run}:\n{}",
             clip(&message.text, MAX_QUOTE)
@@ -184,8 +185,13 @@ impl Trails {
     /// Tell the end of `run` to its owner, else the default human, on the run's thread: its result, its error, or who
     /// stopped it and which run to resume; a child run's in the notes of its thread, its parent telling the owner. True
     /// once told: the message stored, under an id derived from the run's end, which a restart sends again as the same
-    /// message, for a run ended done or failed.
+    /// message, for a run ended done or failed. A run that ran out of its wall time while stopped ends untold, its stop
+    /// told already.
     pub(super) async fn report_end(&self, run: &TrailRun) -> bool {
+        if run.state.expired_stopped() {
+            tracing::info!(run = %run.run, "a stopped trail run ran out of its wall time, its end untold");
+            return true;
+        }
         tracing::info!(run = %run.run, state = ?run.state, steps = run.steps, turns = run.turns, "trail run ended");
         // A child run's error answers its parent's call: only its parent's resume resumes it, once failed on a limit.
         let resume = match (&run.parent, &run.state) {
@@ -248,6 +254,26 @@ pub(super) struct Stray<'a> {
     pub(super) to: &'a UserId,
     /// Whether the run still waits on the call.
     pub(super) waited: bool,
+    /// The run's header, when known: a run stopped or ended is why it no longer waits on the call.
+    pub(super) header: Option<&'a TrailRun>,
+}
+
+/// Why the run of `header` no longer waits on a step, for a message arriving on the step's thread: its stop, by whom
+/// and when, or its end, when it stopped or ended, else nothing more, its script having given the step up.
+fn unwaited(header: Option<&TrailRun>) -> String {
+    let unwaited = ", which the run no longer waits on";
+    let Some(header) = header else { return unwaited.to_owned() };
+    let at = header
+        .stopped_at
+        .map_or_else(String::new, |at| format!(" at {}", at.to_rfc3339_opts(SecondsFormat::Secs, true)));
+    match &header.state {
+        RunState::Stopped { by } => format!("{unwaited}, stopped by {by}{at}"),
+        RunState::Failed { stopped: Some(by), .. } => {
+            format!("{unwaited}, stopped by {by}{at} and then past its wall time")
+        }
+        state if state.finished() => format!("{unwaited}, ended {}", state.name()),
+        _ => unwaited.to_owned(),
+    }
 }
 
 /// The message telling the end of `run`, naming `resume` as the run whose resume continues it; None while it runs. Past
@@ -269,7 +295,7 @@ fn end_state(run: &TrailRun, resume: Option<&RunId>) -> Option<String> {
             format!("{name} was stopped by {by} ({spent}); `ants trail resume {resume}` continues it.")
         }
         (RunState::Stopped { by }, None) => format!("{name} was stopped by {by} ({spent})."),
-        (RunState::Failed { error, limit: Some(limit) }, Some(resume)) => {
+        (RunState::Failed { error, limit: Some(limit), .. }, Some(resume)) => {
             format!("{name} failed ({spent}): {error}\n{}", resume_after(&run.limits, *limit, resume))
         }
         (RunState::Failed { error, .. }, _) => format!("{name} failed ({spent}): {error}"),
@@ -359,7 +385,7 @@ mod tests {
     /// A run of trail deploy failed on `limit` under `limits`, having spent 2 steps and 7 turns.
     fn failed(limit: RunLimit, limits: TrailLimits) -> TrailRun {
         let now = Utc::now();
-        let state = RunState::Failed { error: "the limit".to_owned(), limit: Some(limit) };
+        let state = RunState::Failed { error: "the limit".to_owned(), limit: Some(limit), stopped: None };
         let leg = TrailLeg { script: "agent('build')\n".to_owned(), steps: 2, ..trail_leg(Some("deploy"), now) };
         let run = trail_run(&"lead".parse().unwrap(), Some("deploy"), state, now);
         TrailRun { route: vec![leg], limits, steps: 2, turns: 7, ..run }

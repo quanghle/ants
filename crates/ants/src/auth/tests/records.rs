@@ -426,7 +426,7 @@ async fn revoking_a_conductor_ends_its_unfinished_runs_on_their_threads() {
     assert_eq!(told.len(), 2, "{told:?}");
     for run in [&running, &stopped] {
         let ended = header(run).await;
-        assert_eq!(ended.state, RunState::Failed { error: why.to_owned(), limit: None });
+        assert_eq!(ended.state, RunState::Failed { error: why.to_owned(), limit: None, stopped: None });
         assert!(ended.ended_at.is_some());
         let told = told.iter().find(|told| told.thread_id == run.thread).expect("the owner is told on the thread");
         assert!(told.text.contains(run.run.as_str()) && told.text.contains(why), "{}", told.text);

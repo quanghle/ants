@@ -110,7 +110,7 @@ async fn end_runs(js: &Context, domain: Option<&JsDomain>, ant: &UserId) -> Resu
             continue;
         }
         let now = chrono::Utc::now();
-        run.state = RunState::Failed { error: why.clone(), limit: None };
+        run.state = RunState::Failed { error: why.clone(), limit: None, stopped: None };
         (run.ended_at, run.updated_at) = (Some(now), now);
         kv.put(trail_run_key(ant, &run.run), serde_json::to_vec(&run)?).await?;
         tracing::info!(%ant, run = %run.run, "ended a trail run of the retired conductor");

@@ -765,7 +765,8 @@ A run reports on the thread it started with, as its conductor:
   ([Moves](#moves-change_route)). The `phase()`, `log()` and
   `print()` output of each resume of the script becomes one note of `phase: …` and `log: …` lines (at most 4000
   characters). Notices and escalations arriving on a step's thread, and replies the run no longer waits on, are
-  quoted in notes too. Notes wake nobody and spend no turn.
+  quoted in notes too, a reply's note saying why the run no longer waits on it when the run is stopped or ended:
+  `stopped by <who> at <time>` (`and then past its wall time` once it failed so), or `ended done` or `ended failed`. Notes wake nobody and spend no turn.
 - **Step threads:** each step's thread is a spin-off of the run thread, keeps the run's owner and carries a
   `trail_step`; its recipient answers it as any message, and the first reply answers the call. A human may write on a
   step's thread too: a message steering the prompt answering the step takes the answer, which goes to the human, and the
@@ -818,7 +819,8 @@ A run reports on the thread it started with, as its conductor:
   stopped it and how to resume it; a run of more than one leg ends it with a line `route: <route>`. The end of a run
   done or failed is stored before it is told, a store that fails being tried again; the message is sent again until the
   outbox takes it, the run staying listed in `<ant>.runs` meanwhile, under an id derived from the run and the time it
-  ended, so a daemon restarted in between sends it again as the same message, which the bus keeps once.
+  ended, so a daemon restarted in between sends it again as the same message, which the bus keeps once. A stopped run
+  past its wall time ends quietly, with no message ([Restarts, stops and resumes](#restarts-stops-and-resumes)).
 - **Rating invitation:** once the run is done or failed, child runs included, the conductor's daemon also messages the
   conductor itself on the run thread, answering to the run's owner: `[ants] Run <run> of trail <name> ended done (N
   steps, M turns). Result: …` (or `ended failed (…): <error>`), with the run's args, its route, the call a child run
@@ -826,7 +828,7 @@ A run reports on the thread it started with, as its conductor:
   `find_trails` line, and `After rating, end the turn with complete: nothing needs a reply.` It wakes the conductor
   like any message, spending a turn of its budget, and asks no reply, so rating starts no exchange. A `run_trail` call
   that waited and took the run's end carries the same line in its answer instead, and no message is sent; a stopped
-  run, which may be resumed, gets none. The run stays listed in `<ant>.runs` until the message is sent, and its id is
+  run, which may be resumed, gets none, nor does a stopped run past its wall time. The run stays listed in `<ant>.runs` until the message is sent, and its id is
   derived from the run and the time it ended, so a daemon restarted in between sends it again as the same message,
   which the bus keeps once. For a run on an untrusted thread the message is narrowed as the run's steps are, the
   default webhook rules letting `rate_trail` through; it names the run it invites a rating of, so its turn lets
@@ -856,7 +858,7 @@ they may be raised on resume:
 | Steps, `agent()`, `human()` and `trail()` calls sent (child runs included; re-asks, and a step sent anew on resuming, not counted) | 50 | 500 | `--steps`, `steps` | the call raises `RuntimeError: the run reached its limit of N steps` |
 | Steps outstanding at once | 4 | 16 | `--at-once`, `at_once` | later steps wait in the run; nothing raises |
 | Turns the steps spend, as ant messages spend them | 500 | 2000 | `--turns`, `turns` | the run fails |
-| Wall time from start, stopped time included | 24h | 7d | `--wall`, `wall` | the run fails, waiting or not |
+| Wall time from start, stopped time included | 24h | 7d | `--wall`, `wall` | the run fails, waiting or not; stopped, quietly |
 | Navigator moves to places no credited edge leads to ([Exploration](#exploration)) | 2 | 10 | `--explore`, `explore` | the move is refused |
 | Autopilot at forks ([Autopilot](#autopilot)), on or off | on | | `--autopilot`, `autopilot` | |
 | Compute of one resume of the script | 10 s | 10 s | none | `TimeoutError`, the run fails; the worker is killed 5 s later |
@@ -1195,7 +1197,9 @@ the longest wall time, so a finished run stays at least 30 days. The full layout
   the pass outlasts its 15 s wait. A stop takes effect once the run's record stores it: one that cannot be stored is
   refused with the storing's error, the run going on. Stopping a stopped run again lists the steps still to withdraw,
   those whose messages went out. Ending a parent run stops its still-running children. Wall time keeps running while
-  stopped.
+  stopped: past it, the run fails on its wall time, its error ending `while stopped by <who>`, quietly: no end message
+  to its owner, no rating invitation and no prompt of its conductor. `trail_status` and `ants trail show` still show
+  it, and `ants trail resume RUN --wall DUR` continues it.
 - **Resume:** `ants trail resume RUN` resumes a stopped run, or one whose record names the limit it failed on (its
   steps, turns, wall time or compute; one failed on its memory is refused, as is one failed on its session size
   unless the request raises it), from

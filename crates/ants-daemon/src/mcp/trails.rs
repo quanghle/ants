@@ -476,8 +476,8 @@ fn state(header: &TrailRun) -> String {
     match &header.state {
         RunState::Waiting => "waiting on humans".to_owned(),
         RunState::Stopped { by } => format!("stopped by {by}"),
-        RunState::Failed { error, limit: Some(limit) } => format!("failed on its {limit} limit: {error}"),
-        RunState::Failed { error, limit: None } => format!("failed: {error}"),
+        RunState::Failed { error, limit: Some(limit), .. } => format!("failed on its {limit} limit: {error}"),
+        RunState::Failed { error, limit: None, .. } => format!("failed: {error}"),
         other @ (RunState::Running | RunState::Done { .. }) => other.name().to_owned(),
     }
 }

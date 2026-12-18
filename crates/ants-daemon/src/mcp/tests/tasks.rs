@@ -909,7 +909,7 @@ async fn closing_a_task_suggests_saving_the_script_that_was_its_trail_when_it_wo
         (text.strip_prefix(&closed).unwrap_or_else(|| panic!("{text}")).to_owned(), last.unwrap())
     };
     let done = || RunState::Done { result: serde_json::json!(1) };
-    let failed = || RunState::Failed { error: "no".to_owned(), limit: None };
+    let failed = || RunState::Failed { error: "no".to_owned(), limit: None, stopped: None };
 
     let (added, run) = close(&[(None, failed()), (None, done())], "done", chrono::Utc::now()).await;
     assert!(added.starts_with(&format!("\nIts trail, run {run}, ran a script that is not saved.")), "{added}");

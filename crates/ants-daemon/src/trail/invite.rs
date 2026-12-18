@@ -77,8 +77,12 @@ impl Trails {
     }
 
     /// Ask the conductor itself, on the thread of `run`, ended done or failed, to rate it: true once the message is
-    /// stored, which a run ended again (resumed) sends anew under another id.
+    /// stored, which a run ended again (resumed) sends anew under another id. A run that ran out of its wall time while
+    /// stopped is not to rate: the conductor stopped it, or was told of its stop.
     pub(super) async fn invite(&self, run: &TrailRun) -> bool {
+        if run.state.expired_stopped() {
+            return true;
+        }
         let Some(message) = invitation(&self.inner.ant, run) else { return true };
         match (self.inner.outbox)(message).await {
             Ok(()) => {
@@ -236,7 +240,7 @@ After rating, end the turn with complete: nothing needs a reply.",
 
     #[test]
     fn a_failed_child_run_started_untrusted_invites_a_narrowed_rating_pointing_to_other_trails() {
-        let mut run = ended(RunState::Failed { error: "no reviewer".to_owned(), limit: None });
+        let mut run = ended(RunState::Failed { error: "no reviewer".to_owned(), limit: None, stopped: None });
         let root = ThreadId::generate();
         run.parent = Some(TrailParent { run: RunId::generate(), call: 2, origin_thread: root.clone() });
         run.origin = Origin { by: Starter::Webhook { user: "ci".parse().unwrap() }, channel: None };

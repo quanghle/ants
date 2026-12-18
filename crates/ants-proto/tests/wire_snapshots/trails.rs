@@ -48,6 +48,7 @@ fn trail_child_runs() {
         started_at: at(4),
         updated_at: at(5),
         ended_at: None,
+        stopped_at: None,
     };
     snap("trail_run_child", &child);
     let call = PendingCall {
@@ -190,6 +191,7 @@ fn routed_run() -> TrailRun {
         started_at: at(0),
         updated_at: at(9),
         ended_at: Some(at(9)),
+        stopped_at: None,
     }
 }
 
@@ -293,7 +295,7 @@ fn trails() {
         RunState::Running,
         RunState::Waiting,
         RunState::Stopped { by: user("alice") },
-        RunState::Failed { error: "steps limit of 20 reached".to_owned(), limit: None },
+        RunState::Failed { error: "steps limit of 20 reached".to_owned(), limit: None, stopped: None },
     ];
     let runs: Vec<_> = states.into_iter().map(|state| TrailRun { state, ended_at: None, ..header.clone() }).collect();
     snap("trail_run_states", &runs);
@@ -503,7 +505,11 @@ fn trail_run_limits() {
     use ants_proto::RunLimit;
     let limits =
         [RunLimit::Steps, RunLimit::Turns, RunLimit::Wall, RunLimit::Compute, RunLimit::Session, RunLimit::Memory];
-    let failed = limits.map(|limit| RunState::Failed { error: format!("past its {limit} limit"), limit: Some(limit) });
+    let failed = limits.map(|limit| RunState::Failed {
+        error: format!("past its {limit} limit"),
+        limit: Some(limit),
+        stopped: None,
+    });
     snap("trail_run_failed_on_limits", &failed.to_vec());
 }
 

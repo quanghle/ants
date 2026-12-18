@@ -457,10 +457,10 @@ fn standing(r: &TrailRun, navigation: Option<&NavigationWait>, now: DateTime<Utc
     let mut out = match &r.state {
         RunState::Stopped { by } => format!("state: stopped by {by}\n"),
         RunState::Done { result } => format!("state: done, result: {}\n", one_line(&result.to_string(), usize::MAX)),
-        RunState::Failed { error, limit: Some(limit) } => {
+        RunState::Failed { error, limit: Some(limit), .. } => {
             format!("state: failed on its {limit} limit:{}\n", after_colon(error))
         }
-        RunState::Failed { error, limit: None } => format!("state: failed:{}\n", after_colon(error)),
+        RunState::Failed { error, limit: None, .. } => format!("state: failed:{}\n", after_colon(error)),
         other => format!("state: {}\n", other.name()),
     };
     if let Some(phase) = &r.phase {

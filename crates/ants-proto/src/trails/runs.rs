@@ -189,6 +189,9 @@ pub struct TrailRun {
     pub updated_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<DateTime<Utc>>,
+    /// When the run was last stopped, while it is stopped or has run out of its wall time stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<DateTime<Utc>>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -355,12 +358,21 @@ pub enum RunState {
         /// The limit the run broke, failing on it: a run failed on one resumes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<RunLimit>,
+        /// Who had stopped the run when it ran out of its wall time stopped: such an end is told to no one, the run
+        /// staying stopped in all but name, resumable with more wall time.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stopped: Option<UserId>,
     },
 }
 
 impl RunState {
     pub fn finished(&self) -> bool {
         matches!(self, Self::Done { .. } | Self::Failed { .. })
+    }
+
+    /// Whether the run ran out of its wall time while stopped ([`RunState::Failed::stopped`]), its end told to no one.
+    pub fn expired_stopped(&self) -> bool {
+        matches!(self, Self::Failed { stopped: Some(_), .. })
     }
 
     /// The limit a failed run broke.
@@ -394,7 +406,7 @@ impl RunState {
                 Err(Unresumable::Broke(RunLimit::Session))
             }
             Self::Stopped { .. } | Self::Failed { limit: Some(_), .. } => Ok(()),
-            Self::Failed { error, limit: None } => Err(Unresumable::Failed(error)),
+            Self::Failed { error, limit: None, .. } => Err(Unresumable::Failed(error)),
             Self::Done { .. } => Err(Unresumable::Done),
             Self::Running | Self::Waiting => Err(Unresumable::NotStopped),
         }
@@ -676,11 +688,11 @@ mod tests {
 
     #[test]
     fn a_runs_state_sits_beside_its_other_fields() {
-        let state = RunState::Failed { error: "steps limit reached".to_owned(), limit: None };
+        let state = RunState::Failed { error: "steps limit reached".to_owned(), limit: None, stopped: None };
         let json = json!({"state": "failed", "error": "steps limit reached"});
         assert_eq!(serde_json::to_value(&state).unwrap(), json);
         assert!(state.finished() && !RunState::Stopped { by: p("alice") }.finished());
-        let state = RunState::Failed { error: "out of turns".to_owned(), limit: Some(RunLimit::Turns) };
+        let state = RunState::Failed { error: "out of turns".to_owned(), limit: Some(RunLimit::Turns), stopped: None };
         let json = json!({"state": "failed", "error": "out of turns", "limit": "turns"});
         assert_eq!(serde_json::to_value(&state).unwrap(), json);
         assert_eq!(serde_json::from_value::<RunState>(json).unwrap().failed_on(), Some(RunLimit::Turns));

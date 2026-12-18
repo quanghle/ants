@@ -168,7 +168,9 @@ async fn runs_started_answering_a_step_share_its_grant_and_tell_all_they_spent_a
         "the restarted daemon still tells all the runs answering the step spent"
     );
     assert!(lead.trails.take(&reply).await.unwrap());
-    let RunState::Failed { error, limit } = lead.ended(&root).await else { panic!("the root run did not fail") };
+    let RunState::Failed { error, limit, stopped: None } = lead.ended(&root).await else {
+        panic!("the root run did not fail")
+    };
     assert_eq!(limit, Some(RunLimit::Steps), "its second step is past its steps: {error}");
     let header = lead.header(&root).await;
     assert_eq!((header.steps, header.turns), (4, 4), "nothing told twice: its step, the nested three, a reply turn");

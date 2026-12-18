@@ -30,12 +30,13 @@ fn record(conductor: &str, state: RunState, hours: i64, now: DateTime<Utc>) -> T
         turns: 7,
         updated_at: now - TimeDelta::minutes(30),
         ended_at: None,
+        stopped_at: None,
         ..trail_run(&p(conductor), Some("deploy"), state, started)
     }
 }
 
 fn failed(error: &str, limit: Option<RunLimit>) -> RunState {
-    RunState::Failed { error: error.to_owned(), limit }
+    RunState::Failed { error: error.to_owned(), limit, stopped: None }
 }
 
 /// A step a run sent to `to`, waiting on its answer.

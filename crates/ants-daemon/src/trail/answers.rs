@@ -48,7 +48,8 @@ impl Trails {
                 return Ok(true);
             }
             let call = Some(pending.call);
-            let stray = Stray { run: &run, run_thread: &header.thread, call, to: &pending.to, waited: true };
+            let stray =
+                Stray { run: &run, run_thread: &header.thread, call, to: &pending.to, waited: true, header: None };
             self.report_stray(stray, message).await;
             if let Some(error) = steps::unanswered(&pending, message) {
                 self.resolve(&slot, &header, &pending, CallAnswer::Error(error), 0).await?;
@@ -191,8 +192,8 @@ impl Trails {
                 return Ok(true);
             }
         }
-        let run_thread = slot.header().thread;
-        let stray = Stray { run, run_thread: &run_thread, call, to, waited: false };
+        let header = slot.header();
+        let stray = Stray { run, run_thread: &header.thread, call, to, waited: false, header: Some(&header) };
         self.report_stray(stray, message).await;
         Ok(true)
     }
@@ -218,11 +219,22 @@ impl Trails {
         }
         // After a restart, an answered step's thread is known from its record alone.
         let slot = locked(&self.inner.runs).get(&step.run).cloned();
-        if let Some(slot) = slot {
-            self.store_told(&slot, step.call, &step.to, message).await?;
-        }
-        let stray =
-            Stray { run: &step.run, run_thread: &step.run_thread, call: Some(step.call), to: &step.to, waited: false };
+        let header = match slot {
+            Some(slot) => {
+                self.store_told(&slot, step.call, &step.to, message).await?;
+                Some(slot.header())
+            }
+            // An ended run's record tells how it ended; one that cannot be read leaves the note saying less.
+            None => self.inner.store.header(&step.run).await.ok().flatten(),
+        };
+        let stray = Stray {
+            run: &step.run,
+            run_thread: &step.run_thread,
+            call: Some(step.call),
+            to: &step.to,
+            waited: false,
+            header: header.as_ref(),
+        };
         self.report_stray(stray, message).await;
         Ok(true)
     }

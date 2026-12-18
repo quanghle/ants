@@ -42,7 +42,12 @@ fn the_summary_shows_a_description_on_one_line_without_control_characters() {
 fn a_run_shows_its_phase_error_labels_and_answers_on_their_own_lines() {
     let now = Utc::now();
     let error = "Traceback:\n\tline 3\u{1b}[8m\nValueError: x\u{7}";
-    let mut run = record(&p("dev-a"), Some("deploy"), RunState::Failed { error: error.to_owned(), limit: None }, now);
+    let mut run = record(
+        &p("dev-a"),
+        Some("deploy"),
+        RunState::Failed { error: error.to_owned(), limit: None, stopped: None },
+        now,
+    );
     run.phase = Some("build\nstate: done, result: \"forged\"\u{1b}[2J".to_owned());
     let pending = PendingCall {
         phase: None,
