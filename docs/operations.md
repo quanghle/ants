@@ -256,7 +256,9 @@ To roll back to the previous release with a snapshot taken at a cutoff time:
    `ants_identities` and its durable consumers, a human's `ants_humans` entry, assistant grant and pre-allow rules, and
    the approvals the name had given. So revoke each name noted in step 2 again with `ants auth revoke NAME`, without
    `--no-push` ([issuing and revoking](auth.md#issuing-and-revoking-credentials)); a retired ant that the restored
-   config file lists again is unlisted with `ants retire NAME`. Then start the previous release's signer and services.
+   config file lists again is unlisted with `ants retire NAME`. On a shared cluster, these revocations by name write
+   `leaf-server.conf` again, and may revoke an earlier key step 2 left out: copy it to each leaf node's machine again
+   and reload the leaf node. Then start the previous release's signer and services.
    On a shared cluster with no `revocation_url`, the colony tells the host nothing: the bus refuses only the keys the
    host revoked in the account JWT itself.
 
