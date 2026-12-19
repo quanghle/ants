@@ -605,7 +605,8 @@ is unchanged. Passkeys are the host's only: a self-hosted colony's passkeys are 
   public_origin` exactly. The page runs the ceremony on the shared origin and sends its JSON to the accounts API on
   `https://accounts.<domain>`; WebAuthn needs nothing from the API's origin. **`rp_id` is permanent:** changing it
   strands every passkey, so passkeys go live only once the shared domain is settled (Open Question 7), and
-  `docs/operations.md` says so.
+  `docs/operations.md` says so. There are no Related Origin Requests (no `/.well-known/webauthn`): passkeys work on
+  the shared origin only, and a self-hosted colony's page offers none.
 - **One WebAuthn user handle per person.** `user.id` is a random v4 UUID (16 bytes, the `user_unique_id: Uuid`
   `webauthn-rs` takes and parses back from an assertion) kept on the person (`persons.webauthn_user_id`), never the
   `person_id`, so a password manager groups a person's passkeys and replaces one on re-registration without
@@ -638,9 +639,12 @@ names every identity crate:
 - `persons` gains `webauthn_user_id BLOB UNIQUE` (a random v4 UUID, 16 bytes; set at the person's first passkey, or at
   a passkey sign-up).
 - `passkeys(credential_id BLOB PRIMARY KEY, person_id TEXT NOT NULL REFERENCES persons, passkey BLOB NOT NULL,
-  label TEXT NOT NULL, backup_eligible INTEGER NOT NULL, backed_up INTEGER NOT NULL, created_at INTEGER NOT NULL,
-  last_used_at INTEGER)` — `passkey` is `webauthn-rs`'s serialized `Passkey` (public key, algorithm, signature
-  counter); `backed_up` and the counter are updated on each use. Deleting the person deletes its passkeys.
+  label TEXT NOT NULL, aaguid BLOB, backup_eligible INTEGER NOT NULL, backed_up INTEGER NOT NULL,
+  created_at INTEGER NOT NULL, last_used_at INTEGER)` — `passkey` is `webauthn-rs`'s serialized `Passkey` (public
+  key, algorithm, signature counter); `aaguid` is the authenticator's AAGUID from the registration's authenticator
+  data, kept only when non-zero (some managers send zeros with attestation `none`) and sent as a UUID string, so the
+  page can name the manager holding it; `backed_up` and the counter are updated on each use. Deleting the person
+  deletes its passkeys.
 - `passkey_ceremonies(state_id TEXT PRIMARY KEY, kind TEXT NOT NULL, purpose TEXT NOT NULL, device_pub TEXT NOT NULL,
   colony_bus_pub TEXT, person_id TEXT, user_id BLOB, handle TEXT, invite_token_hash BLOB, state BLOB NOT NULL,
   expires_at INTEGER NOT NULL, consumed INTEGER NOT NULL)` — `kind ∈ {'register', 'authenticate'}`; `state` is the
@@ -708,6 +712,9 @@ standard JSON through untouched (`PublicKeyCredential.parseCreationOptionsFromJS
 from the device list. A synced passkey survives the loss of every device; a device-bound one does not, so `GET /v1/me`
 reports `backup_eligible` per passkey and the page warns a person whose only methods are device-bound passkeys.
 
+Renaming a passkey (`PATCH /v1/passkeys/{credential_id} { label }`) is left for later; the label is set once, by the
+page, at `options`.
+
 **Removing a passkey:** `DELETE /v1/passkeys/{credential_id}` (device-signed; `credential_id` base64url) checks
 `404 NotFound` and `409 LastProvider` first, then answers `202 { status: "needs_fresh_check", purpose:
 "fresh:unlink-passkey:<credential_id>" }` under the same pending toggle as unlinking a provider (Open Question 11), or
@@ -717,25 +724,34 @@ page calls `PublicKeyCredential.signalAllAcceptedCredentials` with the remaining
 **Other rules that count sign-in methods** now count passkeys: Apple's `consent-revoked` unlinks Apple when another
 provider *or passkey* remains, and Open Question 5's "no provider left" means no provider and no passkey.
 
-**Sign-up abuse.** A provider account costs an attacker something; a software authenticator mints passkeys for free,
-and each sign-up provisions a colony. Passkey sign-ups therefore have their own caps in `accounts.toml`
-(`[passkeys] signups_per_ip_per_day`, default 3, and `signups_per_day`, a host-wide cap, default 200), beside the
-existing per-IP sign-up limits; `options` and `verify` share the auth start's per-IP buckets. Both caps are
-operational defaults, as Open Question 8's. The host-wide cap trades availability for cost: sign-ups from many
-addresses can use it up and turn away real passkey sign-ups until the next day (provider sign-ups are unaffected), which
-`docs/operations.md` states beside the setting.
+**Sign-up abuse.** A provider account costs an attacker something; a software authenticator mints passkeys for free, and
+each sign-up provisions a colony. Passkey sign-ups therefore have their own caps in `accounts.toml` (`[passkeys]
+signups_per_ip_per_day`, default 3, and `signups_per_day`, a host-wide cap, default 200), beside the existing per-IP
+sign-up limits; `options` and `verify` share the auth start's per-IP buckets. A `signin` ceremony provisions nothing,
+and conditional UI fetches `signin` options on every signed-out page load and again before each `expires_at` while the
+page is visible (about 12 an hour per open tab), so `signin` options count against their own per-IP bucket (`[passkeys]
+signin_options_per_ip_per_hour`, default 120), not the sign-up caps; every `options.timeout` equals the ceremony's
+5-minute TTL. All these caps are operational defaults, as Open Question 8's. The per-IP sign-up cap can turn away real
+people behind carrier-grade NAT, who then sign up with a provider (the page shows `RateLimited` at `options` and points
+to one). The host-wide cap trades availability for cost: sign-ups from many addresses can use it up and turn away real
+passkey sign-ups until the next day (provider sign-ups are unaffected). `docs/operations.md` states both trade-offs
+beside the settings.
 
 ### Contract additions
 
 - **HTTP API:** `POST /v1/auth/passkey/options`, `POST /v1/auth/passkey/verify`, `DELETE /v1/passkeys/{credential_id}`;
-  `GET /v1/me` adds `passkeys: [{ credential_id, label, created_at, last_used_at, backup_eligible, backed_up }]`;
+  `GET /v1/me` adds `passkeys: [{ credential_id, label, aaguid?, created_at, last_used_at, backup_eligible,
+  backed_up }]` and `passkey_user: { rp_id, user_id } | null` (`user_id` base64url of `persons.webauthn_user_id`, null
+  while the person has none), which the page needs for `signalAllAcceptedCredentials` after a removal or a sign-in
+  and for `signalCurrentUserDetails`, outside any ceremony;
   purposes add `signup` and `fresh:unlink-passkey:<credential_id>`. CORS is unchanged (`POST` and `DELETE` are
   already allowed).
 - **`ants_client::accounts`:** `passkey_options(...) -> HttpRequest<PasskeyOptions>` (`state_id`, `options` as
   `serde_json::Value`, `expires_at`), `passkey_verify(state_id, credential: serde_json::Value) ->
-  HttpRequest<RedeemCode>`, `remove_passkey(credential_id)`, `Me::passkeys`; `Action::PasskeyAdded { credential_id }`
-  and `Action::PasskeyRemoved { credential_id }`; `AccountsErrorKind::UnknownPasskey` and `PasskeyRejected`. No new
-  signing bytes: the redeem and signup proofs are unchanged. It stays `wasm32`-clean with no WebAuthn dependency.
+  HttpRequest<RedeemCode>`, `remove_passkey(credential_id)`, `Me::passkeys`, `Me::passkey_user`; `Action::PasskeyAdded {
+  credential_id }` and `Action::PasskeyRemoved { credential_id }`; `AccountsErrorKind::UnknownPasskey` and
+  `PasskeyRejected`. No new signing bytes: the redeem and signup proofs are unchanged. It stays `wasm32`-clean with no
+  WebAuthn dependency.
 - **Test mode (`ants-404`):** nothing is stubbed; `ants-web`'s headless runs use Chromium's virtual authenticator
   (CDP `WebAuthn.addVirtualAuthenticator`). An IP address is never a valid `rp.id`, so passkey tests need
   `public_origin` on `http://localhost:<port>` (`rp_id = "localhost"`), which test mode already allows; `/__test/clock`
@@ -1574,21 +1590,22 @@ land under the single `PERMISSIONS_VERSION` `3 -> 4` bump, signed off by `quang`
     - *Scope:* `crates/ants/src/host/accounts/passkeys.rs` (the only module naming the WebAuthn crate), the
       `passkeys` and `passkey_ceremonies` tables and `persons.webauthn_user_id` in `db.rs`, redeem and signup binding
       in `http.rs`, `Cargo.toml` (`webauthn-rs` under feature `host`), `deny.toml` (after Open Question 12),
-      `docs/operations.md` (`rp_id` permanent; what the host-wide sign-up cap turns away).
+      `docs/operations.md` (`rp_id` permanent; what the per-IP and host-wide sign-up caps turn away).
     - *Depends on:* Tasks 9a and 9b, `ants-292.17` (the crate choice).
     - *Acceptance:* `POST /v1/auth/passkey/options` and `verify` for `signup`, `signin`, `invite:<token>`, `link` and
       `fresh:*`, ending in the standard redeem code; `DELETE /v1/passkeys/{credential_id}` with `LastProvider` counting
-      passkeys; `GET /v1/me` lists passkeys; Apple `consent-revoked` counts them; passkey sign-up caps; tests with a
-      software authenticator cover each purpose, a replayed or expired ceremony, a wrong origin or `rp.id`, missing user
-      verification, an unknown credential, a missing or mismatched `userHandle`, a backwards counter, and a handle taken
-      between `options` and signup (the retry keeps the passkey and its user id).
+      passkeys; `GET /v1/me` lists passkeys (with `aaguid`) and `passkey_user`; `signin` options have their own per-IP
+      bucket; Apple `consent-revoked` counts them; passkey sign-up caps; tests with a software authenticator cover each
+      purpose, a replayed or expired ceremony, a wrong origin or `rp.id`, missing user verification, an unknown
+      credential, a missing or mismatched `userHandle`, a backwards counter, and a handle taken between `options` and
+      signup (the retry keeps the passkey and its user id).
 
 15. **Task 13 — Passkeys in `ants_client::accounts`** *(area: `wire`)*
     - *Scope:* `crates/ants-client/src/accounts/{auth,person,error}.rs`.
     - *Depends on:* none beyond the merged client (`ants-292.7`); ships with the next client release for `ants-web`.
-    - *Acceptance:* `passkey_options`, `passkey_verify`, `remove_passkey`, `Me::passkeys`, `Action::PasskeyAdded` and
-      `PasskeyRemoved`, `AccountsErrorKind::UnknownPasskey` and `PasskeyRejected`, with WebAuthn JSON as
-      `serde_json::Value`; still `wasm32`-clean.
+    - *Acceptance:* `passkey_options`, `passkey_verify`, `remove_passkey`, `Me::passkeys` (with `aaguid`),
+      `Me::passkey_user`, `Action::PasskeyAdded` and `PasskeyRemoved`, `AccountsErrorKind::UnknownPasskey` and
+      `PasskeyRejected`, with WebAuthn JSON as `serde_json::Value`; still `wasm32`-clean.
 
 16. **Task 14 — Passkey checks in `ants doctor` and test mode (`ants-404`)** *(area: `accounts`)*
     - *Scope:* `crates/ants/src/doctor/web.rs`, `crates/ants/src/host/accounts/test_mode.rs`.
