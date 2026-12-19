@@ -14,7 +14,8 @@
 //! attempt needing no trail, and none otherwise, the tasks needing a trail behind it passed over without using up the steps
 //! of a take-up; a start names the policy's sequence of its entry, and a stale entry of a task the board's focus holds
 //! is passed over, the keeper deleting it; a start whose answer is lost or late, or never comes until the request
-//! expired unstored, starts one attempt and wakes the ant once.
+//! expired unstored, starts one attempt and wakes the ant once; an assignment the queue's watch never tells of starts
+//! its attempt within a retry, and one made while the hub's JetStream is out of a leaf's reach starts once it is back.
 
 use ants_proto::{
     Assignee, AttemptTrails, DueReason, Envelope, MilestoneOp, Requester, Resolution, TaskChange, TaskDue, TaskId,
@@ -53,13 +54,18 @@ struct Daemon {
 impl Daemon {
     /// The daemon of `ant` over `server`, with `capabilities`, keeping the log itself.
     async fn of(server: &NatsServer, ant: &str, capabilities: &[&str]) -> Self {
-        let (client, js) = bus::connect(&server.url, None, None, &p(ant), "test").await.unwrap();
+        Self::through(&server.url, None, ant, capabilities).await
+    }
+
+    /// The daemon of `ant` on the server at `url`, reaching JetStream in `domain`.
+    async fn through(url: &str, domain: Option<&ants_proto::JsDomain>, ant: &str, capabilities: &[&str]) -> Self {
+        let (client, js) = bus::connect(url, None, domain, &p(ant), "test").await.unwrap();
         let sent = Sent::default();
-        let marks = bus::ensure_attempts(&js, None, &p(ant)).await.unwrap();
+        let marks = bus::ensure_attempts(&js, domain, &p(ant)).await.unwrap();
         let wakes = OwnWakes::of(&p(ant), &js, sent.outbox(), SessionStore::memory(), marks);
         let capabilities = capabilities.iter().map(|c| (*c).to_owned()).collect();
-        let stores = Stores::served(&js, None, &p(ant)).await.expect("a bus keeping the task queue");
-        let keeping = Keeping::local(client.clone(), js.clone(), None);
+        let stores = Stores::served(&js, domain, &p(ant)).await.expect("a bus keeping the task queue");
+        let keeping = Keeping::local(client.clone(), js.clone(), domain.cloned());
         let settings = Settings { capabilities, ..Settings::default() };
         let trails = crate::colony::settings::TrailSwitches::default();
         Self {
@@ -1181,4 +1187,102 @@ async fn a_task_needing_no_trail_starts_behind_more_tasks_needing_one_than_a_tak
     for task in gated {
         assert_eq!(stores.task(&task).await.unwrap().unwrap().task.attempts, 0, "{task} waits for a gating fallback");
     }
+}
+
+#[tokio::test]
+async fn an_assignment_the_queue_s_watch_never_tells_of_starts_its_attempt_within_a_retry() {
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let keeper = Asker::local(client, &js, None).await.unwrap();
+    let dev_b = Daemon::of(&server, "dev-b", &[]).await;
+    // A watch up, its heartbeats coming, that tells of no change, as one recreated past what it missed: that of a
+    // queue on another server, which nothing writes.
+    let elsewhere = NatsServer::start().unwrap();
+    let silent = jetstream::new(async_nats::connect(&elsewhere.url).await.unwrap());
+    silent.create_key_value(kv::Config { bucket: TASK_QUEUE_BUCKET.into(), ..kv::Config::default() }).await.unwrap();
+    let mut dispatcher = dev_b.dispatcher(running());
+    dispatcher.js = &silent;
+
+    tokio::select! {
+        () = dispatcher.run(|| dev_b.hold.get()) => unreachable!("the dispatcher runs until dropped"),
+        () = async {
+            quiet().await;
+            let task = make(&keeper, assigned_to("dev-b", "Unannounced work")).await;
+            let sent = dev_b.until_sent(1).await;
+            assert!(sent[0].text.contains(task.as_str()), "{}", sent[0].text);
+        } => {}
+    }
+}
+
+/// A hub (JetStream domain `hub`) and a leaf node whose uplink to it can be cut, as an ant's daemon reaches the hub.
+struct Uplink {
+    leaf: NatsServer,
+    up: u16,
+    down: u16,
+}
+
+impl Uplink {
+    fn write(dir: &std::path::Path, port: u16) {
+        let remote = format!("leafnodes {{ remotes: [{{ url: \"nats-leaf://127.0.0.1:{port}\" }}] }}\n");
+        std::fs::write(dir.join("uplink.conf"), remote).unwrap();
+    }
+
+    /// Point the uplink at the hub, or at a dead port, and wait until the hub's JetStream answers through the leaf,
+    /// or nobody does.
+    async fn switch(&self, up: bool) {
+        Self::write(self.leaf.dir(), if up { self.up } else { self.down });
+        let reload = std::process::Command::new("kill").arg("-HUP").arg(self.leaf.pid().to_string()).status();
+        assert!(reload.unwrap().success());
+        let client = async_nats::connect(&self.leaf.url).await.unwrap();
+        ants_test_support::eventually("the uplink to switch", async || {
+            let info = client.request("$JS.hub.API.INFO", "".into());
+            match tokio::time::timeout(Duration::from_secs(1), info).await {
+                Ok(Ok(_)) => up,
+                Ok(Err(e)) => !up && e.kind() == async_nats::RequestErrorKind::NoResponders,
+                Err(_) => false,
+            }
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn an_assignment_made_while_the_hub_s_jetstream_is_out_of_reach_starts_its_attempt_once_back() {
+    let (up, down) = (ants_test_support::free_port(), ants_test_support::free_port());
+    let Some(hub) = NatsServer::spawn_with(|dir| {
+        format!(
+            "jetstream {{ store_dir: {:?}, domain: hub }}\nleafnodes {{ listen: \"127.0.0.1:{up}\" }}\n",
+            dir.join("js")
+        )
+    }) else {
+        return;
+    };
+    let leaf = NatsServer::spawn_with(|dir| {
+        Uplink::write(dir, up);
+        format!("jetstream {{ store_dir: {:?}, domain: m1 }}\ninclude \"uplink.conf\"\n", dir.join("js"))
+    })
+    .unwrap();
+    let uplink = Uplink { leaf, up, down };
+    uplink.switch(true).await;
+    let (client, js) = bus_with_board(&hub).await;
+    // Through a leaf, a read of a missing bucket waits out the client's timeout: the wake reads the thread's owner.
+    let owners = kv::Config { bucket: ants_proto::OWNERS_BUCKET.into(), ..kv::Config::default() };
+    js.create_key_value(owners).await.unwrap();
+    let keeper = Asker::local(client, &js, None).await.unwrap();
+    let domain: ants_proto::JsDomain = "hub".parse().unwrap();
+    let ant = Daemon::through(&uplink.leaf.url, Some(&domain), "dev-b", &[]).await;
+
+    ant.running(&running(), async {
+        quiet().await;
+        uplink.switch(false).await;
+        // Past the watch's missed heartbeats and every retry of a read.
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let task = make(&keeper, assigned_to("dev-b", "Assigned during the outage")).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        uplink.switch(true).await;
+        let woken = tokio::time::timeout(Duration::from_secs(30), ant.until_sent(1)).await;
+        let woken = woken.expect("the attempt started once the hub was back");
+        assert!(woken[0].text.contains(task.as_str()), "{}", woken[0].text);
+    })
+    .await;
 }

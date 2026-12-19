@@ -134,7 +134,7 @@ enum Step {
     /// The fallbacks up cannot take what is due, remembered in [`Memory::ungated`] until the queue is read for the next
     /// take-up: read the queue again, the step not counted, as each such entry is skipped once.
     Skipped,
-    /// Nothing more to take up until the queue changes.
+    /// Nothing more to take up until the queue changes, or a retry passes.
     Done,
     /// Something due waits on a hold or a failure: try again after [`Dispatcher::retry`].
     Later,
@@ -165,8 +165,9 @@ impl Dispatcher<'_> {
         }
     }
 
-    /// Follow the queue's keys of the ant and of the teams it is under, until those teams change (Ok), as read again
-    /// at least every [`Dispatcher::retry`], or the watch fails.
+    /// Follow the queue's keys of the ant and of the teams it is under, until those teams change (Ok), or the watch
+    /// fails. The teams and the queue are read again at least every [`Dispatcher::retry`]: a watch that stays up yet
+    /// tells of nothing, as one recreated past what it missed during an outage, leaves nothing due untaken longer.
     async fn follow(
         &self,
         held: &impl Fn() -> Hold,
@@ -184,36 +185,29 @@ impl Dispatcher<'_> {
         )]
         let mut changes = kv.watch_many(filters).await.context("watching the task queue")?;
         loop {
-            let later = match self.take_up(&teams, held, memory).await {
-                Ok(later) => later,
-                Err(e) => {
-                    tracing::warn!(error = format!("{e:#}"), "taking up the ant's tasks");
-                    true
-                }
-            };
+            if let Err(e) = self.take_up(&teams, held, memory).await {
+                tracing::warn!(error = format!("{e:#}"), "taking up the ant's tasks");
+            }
             // Nothing tells of a change of the teams: they are read again at least every retry, so that a team the
             // ant joined has its pool followed within one.
-            loop {
-                if self.teams(stores).await != teams {
-                    return Ok(());
+            if self.teams(stores).await != teams {
+                return Ok(());
+            }
+            let paused = async {
+                if pause.changed().await.is_err() {
+                    std::future::pending::<()>().await;
                 }
-                let paused = async {
-                    if pause.changed().await.is_err() {
-                        std::future::pending::<()>().await;
-                    }
-                };
-                tokio::select! {
-                    change = changes.next() => {
+            };
+            tokio::select! {
+                change = changes.next() => {
+                    end_of(change)?;
+                    while let Some(change) = changes.next().now_or_never() {
                         end_of(change)?;
-                        while let Some(change) = changes.next().now_or_never() {
-                            end_of(change)?;
-                        }
                     }
-                    () = paused => {}
-                    () = progress.reconciled() => {}
-                    () = tokio::time::sleep(self.retry) => if !later { continue },
                 }
-                break;
+                () = paused => {}
+                () = progress.reconciled() => {}
+                () = tokio::time::sleep(self.retry) => {}
             }
         }
     }
@@ -224,12 +218,12 @@ impl Dispatcher<'_> {
         directory.ancestors(self.ant).into_iter().map(|team| team.team.clone()).collect()
     }
 
-    /// Take up what is due, step by step: whether to try again after [`Dispatcher::retry`].
-    async fn take_up(&self, teams: &[UserId], held: &impl Fn() -> Hold, memory: &mut Memory) -> Result<bool> {
+    /// Take up what is due, step by step.
+    async fn take_up(&self, teams: &[UserId], held: &impl Fn() -> Hold, memory: &mut Memory) -> Result<()> {
         let stores = &self.stores;
         memory.ungated.clear();
-        let settled = crate::sync::boxed(|| self.settle_pending(memory)).await;
-        let later = !self.send_unsent(memory).await || !settled;
+        crate::sync::boxed(|| self.settle_pending(memory)).await;
+        self.send_unsent(memory).await;
         self.forget_resumed(memory).await;
         let mut steps = 0;
         while steps < STEPS {
@@ -249,7 +243,6 @@ impl Dispatcher<'_> {
             memory.forget_gone(&own, &pool);
             memory.skip_paused(&mut own);
             memory.skip_paused(&mut pool);
-            let later = later || !memory.paused.is_empty() || !memory.ungated.is_empty();
             let held = hold.any();
             // A fired wait on background commands is the ant's prompt already, or woken by the attempts' events.
             let woken = |d: &TaskDue| memory.woken.iter().any(|w| same(w, d)) || waits::is_watched_here(d);
@@ -273,11 +266,10 @@ impl Dispatcher<'_> {
             match step {
                 Step::Again => {}
                 Step::Skipped => steps -= 1,
-                Step::Done => return Ok(later),
-                Step::Later => return Ok(true),
+                Step::Done | Step::Later => return Ok(()),
             }
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Wake the ant on the thread of the live attempt of `due`, whose wait fired, the wake replacing the one of the
@@ -417,8 +409,8 @@ impl Dispatcher<'_> {
         }
     }
 
-    /// Settle the starts no answer settled yet, queueing the wakes of those that started: whether none is left.
-    async fn settle_pending(&self, memory: &mut Memory) -> bool {
+    /// Settle the starts no answer settled yet, queueing the wakes of those that started.
+    async fn settle_pending(&self, memory: &mut Memory) {
         for pending in std::mem::take(&mut memory.pending) {
             match self.settle(&pending, memory).await {
                 Ok(Started::At(fence)) => self.queue_wake(pending, fence, memory).await,
@@ -430,7 +422,6 @@ impl Dispatcher<'_> {
                 }
             }
         }
-        memory.pending.is_empty()
     }
 
     /// How the start `pending` stands: as the task's log holds it, else as the keeper answers the same request again.
