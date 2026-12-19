@@ -554,11 +554,12 @@ impl Inbox<'_> {
             let (ant, machine) = (self.ant, self.machine);
             let text = format!(
                 "[ants] {ant} could not make the git worktree of this thread on {machine} {failed} times ({error}). \
-                 The message waits, spending no attempts, and is tried again up to {WORKTREE_HOLDS} times, every \
-                 {max:?} at most, before each failure spends an attempt. Free disk space on {machine}, or see to what \
-                 keeps the thread's worktree from being made (`ants doctor` checks the worktrees' disk), or withdraw the \
+                 The message waits, spending no attempts, and is tried again, at most {max} apart; after {remaining} \
+                 more failures each further one spends an attempt. Free disk space on {machine}, or see to what keeps \
+                 the thread's worktree from being made (`ants doctor` checks the worktrees' disk), or withdraw the \
                  message.",
-                max = self.pacing.worktree_wait_max,
+                max = ants_proto::duration::format(self.pacing.worktree_wait_max),
+                remaining = WORKTREE_HOLDS - failed,
             );
             let notice = self.outage_notice(incoming, &[]).with_text(text).as_notice(ants_proto::NoticeKind::Worktree);
             let id = format!("worktree-{}-{}", self.ant, incoming.envelope.id);

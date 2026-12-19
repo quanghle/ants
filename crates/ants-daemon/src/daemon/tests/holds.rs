@@ -638,6 +638,11 @@ async fn a_message_whose_worktree_keeps_failing_waits_unspent_and_its_owner_is_t
         assert_eq!((notice.notice, &notice.thread_id), (Some(NoticeKind::Worktree), &t1), "{notice:?}");
         let told = format!("could not make the git worktree of this thread on test-machine {} times", MAX_DELIVER);
         assert!(notice.text.contains(&told), "{}", notice.text);
+        let remaining = format!(
+            "after {} more failures each further one spends",
+            crate::daemon::holds::WORKTREE_HOLDS - MAX_DELIVER as u32
+        );
+        assert!(notice.text.contains(&remaining), "{}", notice.text);
         assert_eq!(bus.consumer().await.num_redelivered, 0, "no delivery spent");
         bus.until_unmarked(seq).await;
         // Another thread goes on meanwhile.
