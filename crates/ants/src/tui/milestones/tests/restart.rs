@@ -2,8 +2,8 @@
 //! `ants milestone show --all --json` before the signer and the workers' daemon restarted, after, and with the lead's
 //! `milestone` tool after: captured with `ANTS_E2E_MILESTONE_EVIDENCE` into `restart/`. Every pane draws the same
 //! rows of all three but the time read, and shows each board's owner, focus, readiness and progress, the blockers,
-//! their shared prerequisite (drawn under each, counted in no board's scope) and the pending reviews as the CLI and
-//! the tool print them, board by board.
+//! their shared prerequisite (drawn under each, counted in no board's scope), the review open on a done blocker and
+//! the open prerequisite holding a scoped task, as the CLI and the tool print them, board by board.
 
 use std::collections::BTreeMap;
 
@@ -64,53 +64,58 @@ fn the_view_shows_owner_scope_holds_reviews_progress_blockers_and_readiness_of_t
         "  overall: not ready (boards ants, hub, web); 2 of 5 done, 2 open",
         "  scope: 5 committed at activation, 0 added after; 2 done (2 of the original), 0 failed, 2 open",
         "  left the scope: 0 removed and 1 carried over of the original, 0 removed and 0 carried over of those added",
-        "  blockers: 2 of 2 done, 0 failed, 0 waiting on reviews or a result not landed; 0 review(s) pending",
+        "  blockers: 1 of 2 done, 0 failed, 1 waiting on reviews or a result not landed; 1 review(s) pending",
         "  owner: l-ants",
         "  owner: l-hub",
         "  owner: l-web",
         "  focus: focused, spillover on, backlog off",
         "  focus: focused, spillover off, backlog on",
         "  readiness: not ready: no candidate recorded",
-        "  review: none pending",
     ] {
         assert!(all.contains(line), "no {line:?} in:\n{all}");
     }
     // The shared prerequisite on `hub` is drawn under both blockers it holds, and counted in no board's scope.
-    let board = |b: &str| &drawn[&format!("{:?}", Pane::Board(id("ms-tx9"), b.parse().unwrap()))];
+    let board = |b: &str| &drawn[&format!("{:?}", Pane::Board(id("ms-rd2"), b.parse().unwrap()))];
     for b in ["ants", "web"] {
-        assert!(board(b).contains("blocked by hub-q42 [done]"), "{}", board(b));
+        assert!(board(b).contains("blocked by hub-8zy [done]"), "{}", board(b));
     }
     assert!(board("hub").contains("  scope: 0 committed at activation, 0 added after"), "{}", board("hub"));
+    // The blocker a1, done, with its review open, and ft held by its open prerequisite, as the e2e left them; w1,
+    // done with no review, says none is pending on its own pane.
+    for line in ["review ants-a0w.1 [open] unassigned: Review a1", "waits on ants-0v8 [open]"] {
+        assert!(board("ants").contains(line), "no {line:?} in:\n{}", board("ants"));
+    }
+    let w1 = &drawn[&format!("{:?}", Pane::Task(id("ms-rd2"), "web".parse().unwrap(), "web-fkh".parse().unwrap()))];
+    assert!(w1.lines().any(|l| l == "  review: none pending"), "{w1}");
     // Each board's own focus, progress and readiness, on its pane and its row of the milestone's.
-    let milestone = &drawn[&format!("{:?}", Pane::Milestone(id("ms-tx9")))];
-    for (b, focus, scope, row) in [
+    let milestone = &drawn[&format!("{:?}", Pane::Milestone(id("ms-rd2")))];
+    for (b, focus, scope, row, readiness) in [
         (
             "ants",
             "focused, spillover on, backlog off",
             "4 committed at activation, 0 added after; 1 done (1 of the original), 0 failed, 2 open",
             "ants: accepted, owner l-ants, release 0.9.0-e2e, focused; 1 of 4 done, 2 open",
+            "not ready: 1 blocker(s) wait on reviews or a result pull request not landed; no candidate recorded",
         ),
         (
             "hub",
             "focused, spillover off, backlog on",
             "0 committed at activation, 0 added after; 0 done (0 of the original), 0 failed, 0 open",
             "hub: accepted, owner l-hub, release 1.4.0-e2e, focused; 0 of 0 done, 0 open",
+            "not ready: no candidate recorded",
         ),
         (
             "web",
             "focused, spillover off, backlog off",
             "1 committed at activation, 0 added after; 1 done (1 of the original), 0 failed, 0 open",
             "web: accepted, owner l-web, release 0.6.0-e2e, focused; 1 of 1 done, 0 open",
+            "not ready: no candidate recorded",
         ),
     ] {
-        for line in [
-            format!("  focus: {focus}"),
-            format!("  scope: {scope}"),
-            "  readiness: not ready: no candidate recorded".to_owned(),
-        ] {
+        for line in [format!("  focus: {focus}"), format!("  scope: {scope}"), format!("  readiness: {readiness}")] {
             assert!(board(b).lines().any(|l| l == line), "no {line:?} on {b}:\n{}", board(b));
         }
-        let row = format!("  {row}; not ready: no candidate recorded");
+        let row = format!("  {row}; {readiness}");
         assert!(milestone.lines().any(|l| l == row), "no {row:?} in:\n{milestone}");
     }
 }

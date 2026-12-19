@@ -11,11 +11,12 @@
 //! of a task outside the milestone taken up during the focus, the backlog and another milestone's tasks held until the
 //! board opts in, a prerequisite on `web` of a blocker on `hub` that two blockers on `ants` and `web` need started
 //! exactly once ahead of a competing higher-priority task. A task waiting on a person is carried over to the next
-//! milestone with its attempt and its wait unchanged; the signer and the workers' daemon are killed and restarted, the
-//! milestone read the same before and after, by the CLI as by the tool, and the backlog's hold alike by `task why` of
-//! both; the freeze holds a task but not a bug until an exception; each board's candidate is recorded, verified and
-//! signed off; completion clears the focus and the backlog starts, and tags or commits nothing in the ants' repositories.
-//! Every task is started exactly once.
+//! milestone with its attempt and its wait unchanged; with a review of a done blocker and a prerequisite of a scoped
+//! task open, the signer and the workers' daemon are killed and restarted, the milestone, its pending review and the
+//! prerequisite's hold read the same before and after, by the CLI as by the tool, and the backlog's hold alike by
+//! `task why` of both; the freeze holds a task but not a bug until an exception; each board's candidate is recorded,
+//! verified and signed off; completion clears the focus and the backlog starts, and tags or commits nothing in the
+//! ants' repositories. Every task is started exactly once.
 //!
 //! `ANTS_E2E_MILESTONE_EVIDENCE=DIR` writes what the CLI and the tool read to `DIR`, to compare with the web client's
 //! fixtures (`crates/ants-proto/tests/fixtures/milestones`); the chat view's restart test draws three of them
@@ -215,8 +216,27 @@ pub fn a_shared_milestone_orders_dispatch_across_three_boards_and_survives_resta
     c.alice(&["milestone", "policy", "ants", "--spillover", "on", "--backlog", "off"]);
     c.reaches(&an, "done");
 
+    // Open across the restart: a review of the blocker a1, done, and fp, a prerequisite of ft in the next milestone,
+    // in no one's hands.
+    let review = c.task_for("Review a1", "ants", 2, None, &["--parent", &a1, "--kind", "review"]);
+    let fp = c.task_for("fp: done", "ants", 2, None, &["--milestone", &mn]);
+    c.alice(&["task", "add-dependency", &ft, &fp]);
+
     // Restart: the signer and the workers' daemon killed and started again read the same milestone, as the tool does.
     let read = c.show(&ms);
+    let counts = &read["overall"]["counts"];
+    assert_eq!(
+        (&counts["pending_reviews"], &counts["blockers_unlanded_or_review"], &counts["blockers_done"]),
+        (&json!(1), &json!(1), &json!(1)),
+        "a1 done with its review open: {counts}"
+    );
+    assert_eq!(row(&read, &a1)["pending_reviews"][0]["id"], review, "{read}");
+    assert_eq!(
+        row(&read, &ft)["waiting_on_prereqs"],
+        json!([{ "kind": "visible", "task": fp, "board": "ants", "state": "open" }])
+    );
+    let why_ft = c.why(&ft);
+    assert_eq!(why_ft["waiting_on_prereqs"][0]["task"], fp, "{why_ft}");
     let why_ab = c.hold(&ab);
     let held_ab = json!({ "hold": "backlog_off", "board": "ants", "focus": ms, "focus_name": "Shared" });
     assert_eq!(why_ab, held_ab, "ants' focus holds its backlog");
@@ -231,6 +251,7 @@ pub fn a_shared_milestone_orders_dispatch_across_three_boards_and_survives_resta
     assert_eq!(without(&again, &["as_of"]), without(&read, &["as_of"]), "the milestone replays as it was");
     assert_eq!(c.hold(&ab), why_ab);
     assert_eq!(c.tool_hold(&ab), tool_held_ab, "and after the restart");
+    assert_eq!(without(&c.why(&ft), &["as_of", "log_seq"]), without(&why_ft, &["as_of", "log_seq"]));
     assert_eq!(c.task_json(&ar)["task"]["wait"], before["wait"], "the live wait's deadline survives the restart");
     let by_tool = c.tool("l-ants", json!({ "action": "show", "milestone": ms, "all": true })).unwrap();
     assert_eq!(
@@ -240,6 +261,13 @@ pub fn a_shared_milestone_orders_dispatch_across_three_boards_and_survives_resta
     );
     let typed: ants_proto::TaskReadOutcome = serde_json::from_value(again.clone()).expect("the shared snapshot");
     assert!(matches!(typed, ants_proto::TaskReadOutcome::Milestone(_)));
+    // The review approved and the prerequisite done release both.
+    c.alice(&["task", "close", &review, "--reason", "approved", "--verdict", "approve"]);
+    c.alice(&["task", "assign", &fp, "ant:w-ants"]);
+    c.reaches(&fp, "done");
+    let counts = c.show(&ms)["overall"]["counts"].clone();
+    assert_eq!((&counts["pending_reviews"], &counts["blockers_done"]), (&json!(0), &json!(2)), "{counts}");
+    assert_eq!(c.why(&ft)["waiting_on_prereqs"], json!([]));
 
     // The freeze holds a task of the milestone, not a bug, until an exception.
     c.tool("l-ants", json!({ "action": "freeze", "milestone": ms, "reason": "release candidate next" })).unwrap();
@@ -302,7 +330,7 @@ pub fn a_shared_milestone_orders_dispatch_across_three_boards_and_survives_resta
     assert_eq!(counts["remaining_open"], 0, "{counts}");
 
     // Every task started once, its one attempt the first; ar still waits on alice, as carried over.
-    let all = [&control[..], &[fw, wm1, wp, h1, hc, a1, w1, ar.clone(), p0, ab, an, ft, fx]].concat();
+    let all = [&control[..], &[fw, wm1, wp, h1, hc, a1, w1, ar.clone(), p0, ab, an, ft, fx, fp]].concat();
     let mut starts: BTreeMap<String, usize> = BTreeMap::new();
     for (_, task, _) in c.starts() {
         *starts.entry(task).or_default() += 1;
@@ -443,8 +471,13 @@ impl Scenario {
 
     /// What the keeper says holds task `id`, as `ants task why --json` reads it.
     fn hold(&self, id: &str) -> Value {
+        self.why(id)["focus_hold"].clone()
+    }
+
+    /// The keeper's answer to `ants task why ID --json`.
+    fn why(&self, id: &str) -> Value {
         let why: Value = serde_json::from_str(&self.alice(&["task", "why", id, "--json"])).unwrap();
-        why["keeper"]["focus_hold"].clone()
+        why["keeper"].clone()
     }
 
     /// Alice answering the person's wait of task `id` on its attempt's thread.
@@ -465,6 +498,12 @@ impl Scenario {
     fn started_on(&self, ant: &str) -> Vec<String> {
         self.starts().into_iter().filter(|s| s.0 == ant).map(|s| s.1).collect()
     }
+}
+
+/// The row of task `id` in milestone detail `shown`.
+fn row<'a>(shown: &'a Value, id: &str) -> &'a Value {
+    let rows = shown["boards"].as_array().unwrap().iter().flat_map(|b| b["tasks"].as_array().unwrap());
+    rows.into_iter().find(|t| t["id"] == id).unwrap_or_else(|| panic!("no row {id}: {shown}"))
 }
 
 /// Every ref of the repository `repo` and the commit it names, one per line.
