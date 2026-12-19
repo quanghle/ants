@@ -258,3 +258,36 @@ async fn a_worktree_made_again_resumes_the_session_and_tells_the_thread_once() {
     assert_eq!(pool.run(&thread(1), Prompt::new("d")).await.unwrap().text, "s1: d");
     std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
 }
+
+/// Time a prompt waits for its worktree is no silence of its harness: a slow checkout, or one queued behind other
+/// threads', does not count towards the stall limits.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_prompt_is_held_while_its_worktree_is_made() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some(repo) = crate::test_support::repo("pool-worktrees-held") else { return };
+    let home = repo.parent().unwrap().join("home");
+    let go = repo.parent().unwrap().join("go");
+    let hook = repo.join(".git/hooks/post-checkout");
+    std::fs::write(&hook, format!("#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.05; done\n", go.display())).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (launch, log, _) = fake::launch();
+    let worktrees = Worktrees::find(&"dev-a".parse().unwrap(), &repo, &home).await.unwrap();
+    let held = crate::limits::held::Held::default();
+    let pool = Pool::new(launch.in_dir(repo.clone()), SessionStore::memory(), 4, IDLE)
+        .with_worktrees(worktrees)
+        .holding(held.clone());
+    let t1 = thread(1);
+    let mut watch = held.watch(&t1);
+    let prompt = pool.prompt(&t1, "a");
+    tokio::pin!(prompt);
+    tokio::select! {
+        r = &mut prompt => panic!("answered before its worktree was made: {r:?}"),
+        () = async { while !watch.is_held() { watch.changed().await } } => {}
+    }
+    assert!(log.locked().cwds.is_empty(), "no harness started yet");
+    std::fs::write(&go, "").unwrap();
+    assert_eq!(prompt.await.unwrap(), "s1: a");
+    assert!(!watch.is_held(), "the hold ends with the checkout");
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}

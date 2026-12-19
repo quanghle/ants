@@ -263,6 +263,8 @@ pub struct Pool {
     lifecycle: Option<Lifecycle>,
     /// The order the ant last moved to another machine on; None also while that is not known.
     arrived: Option<Uuid>,
+    /// Holds a thread's prompt while its worktree is made, which is no silence of its harness ([`Pool::holding`]).
+    held: Option<crate::limits::held::Held>,
 }
 
 /// What a [`Pool::restart`] did.
@@ -311,6 +313,7 @@ impl Pool {
             harnesses: AtomicU64::new(0),
             lifecycle: None,
             arrived: None,
+            held: None,
         }
     }
 
@@ -369,6 +372,13 @@ impl Pool {
     #[must_use]
     pub fn arrived_on(self, arrived: Option<Uuid>) -> Self {
         Self { arrived, ..self }
+    }
+
+    /// Hold a thread's prompt in `held` while it waits for its worktree to be made, git's own time limits bounding
+    /// that, so the watch for silence counts only the harness's time.
+    #[must_use]
+    pub(crate) fn holding(self, held: crate::limits::held::Held) -> Self {
+        Self { held: Some(held), ..self }
     }
 
     /// Each thread works in its own git worktree ([`Worktrees`]).
@@ -998,6 +1008,7 @@ impl Pool {
                 if let Some(was) = was {
                     worktrees.gone(thread, was);
                 }
+                let _held = self.held.as_ref().map(|held| held.hold(thread));
                 match worktrees.checkout_for_prompt(thread.clone()).await {
                     Ok(checkout) => {
                         if let Some(recreated) = checkout.recreated {

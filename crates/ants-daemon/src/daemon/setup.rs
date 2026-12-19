@@ -680,6 +680,7 @@ pub(super) async fn harness_pool(
         .reporting_to(workload.clone())
         .with_lifecycle(services.lifecycle.clone())
         .arrived_on(services.arrived)
+        .holding(services.held.clone())
         .with_memory_pressure(pooling.memory_pressure, crate::limits::pressure::system_probe());
     let isolating = if config.worktrees.per_thread == Some(true) {
         Worktrees::find(&config.ant, &config.harness.workdir, home).await
