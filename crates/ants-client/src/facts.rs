@@ -233,7 +233,11 @@ fn acting_for(acting: &Acting) -> Option<&UserId> {
     }
 }
 
-/// Whether a notice of `kind` tells of an ant's harness unable to serve, its messages waiting until it serves again.
+/// Whether a notice of `kind` tells of an ant unable to serve, its harness or the thread's git worktree, its messages
+/// waiting until it serves again.
 pub fn waits(kind: NoticeKind) -> bool {
-    matches!(kind, NoticeKind::SignedOut | NoticeKind::Quota | NoticeKind::Failing | NoticeKind::NoFallback)
+    matches!(
+        kind,
+        NoticeKind::SignedOut | NoticeKind::Quota | NoticeKind::Failing | NoticeKind::NoFallback | NoticeKind::Worktree
+    )
 }

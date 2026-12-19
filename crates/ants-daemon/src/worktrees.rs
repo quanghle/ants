@@ -100,7 +100,8 @@ impl Base {
 }
 
 /// A thread's worktree that could not be made, the context of the error: the thread's prompt does not run, rather than
-/// run in the workdir live threads share, and its message is tried again as after a failed attempt. Nothing ran.
+/// run in the workdir live threads share, and its message waits in hand, spending no delivery, to be tried again.
+/// Nothing ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorktreeFailed;
 

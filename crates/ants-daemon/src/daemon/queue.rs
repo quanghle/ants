@@ -45,6 +45,8 @@ pub(super) struct Thread {
     /// The thread is a task attempt needing a trail while only fallbacks that cannot enforce the gate answer for the
     /// ant's own harness ([`Handled::Gated`]): its messages wait in hand until the next [`Ready::All`].
     gated: bool,
+    /// The thread's git worktree could not be made ([`Handled::NoWorktree`]): its messages wait in hand until then.
+    worktree_wait: Option<tokio::time::Instant>,
 }
 
 /// A message joining the prompt in flight on its thread.
@@ -199,6 +201,7 @@ impl Inbox<'_> {
         loop {
             let junk_waits = !self.holds.junk.is_empty() && waits.stalling.is_terminated();
             let retry_deadline = threads.values().filter_map(|t| t.retry.as_ref().map(|r| r.until)).min();
+            let worktree_deadline = threads.values().filter_map(|t| t.worktree_wait).min();
             // A fallback was turned away lately: the first to be tried again lets on the messages held for want of one.
             let now = tokio::time::Instant::now();
             let fallback_up = self.holds.failover.next_up(now).filter(|_| self.outage().is_some());
@@ -218,6 +221,10 @@ impl Inbox<'_> {
                 _ = progress.tick() => ack_progress(&threads, self.holds.junk.messages()).await,
                 () = sleep_until(retry_deadline), if retry_deadline.is_some() => {
                     give_up_retries(&mut threads);
+                    ready = Ready::All;
+                }
+                () = sleep_until(worktree_deadline), if worktree_deadline.is_some() => {
+                    end_worktree_waits(&mut threads);
                     ready = Ready::All;
                 }
                 () = &mut waits.signing_in => ready = Ready::All,
@@ -322,7 +329,8 @@ impl Inbox<'_> {
                 | Handled::Broken(held)
                 | Handled::Failover(held)
                 | Handled::Gated(held)
-                | Handled::Stalled(held) => {
+                | Handled::Stalled(held)
+                | Handled::NoWorktree(held, _) => {
                     tracing::info!(%thread, "returning a held message during inbox drain");
                     bus::nak(&held.1, None).await;
                 }
@@ -556,6 +564,14 @@ fn give_up_retries(threads: &mut HashMap<ThreadId, Thread>) {
     }
 }
 
+/// Let the threads whose git worktree could not be made try again once their wait is over.
+fn end_worktree_waits(threads: &mut HashMap<ThreadId, Thread>) {
+    let now = tokio::time::Instant::now();
+    for t in threads.values_mut() {
+        t.worktree_wait = t.worktree_wait.filter(|until| *until > now);
+    }
+}
+
 /// Note how handling the message in flight on `thread`, or the `joiner` of its prompt, ended. Returns what it waits
 /// for, first on its thread, if it was handed back.
 fn handed_back(
@@ -605,6 +621,11 @@ fn handed_back(
             t.waiting.push_front(*held);
             Some(Wait::Hub)
         }
+        Handled::NoWorktree(held, until) => {
+            t.waiting.push_front(*held);
+            t.worktree_wait = Some(until);
+            None
+        }
     }
 }
 
@@ -613,7 +634,7 @@ fn handed_back(
 fn next_turn(threads: &mut HashMap<ThreadId, Thread>, thread: ThreadId) -> Option<InHand> {
     let Entry::Occupied(mut entry) = threads.entry(thread) else { return None };
     let t = entry.get_mut();
-    if t.retry.is_some() || t.gated {
+    if t.retry.is_some() || t.gated || t.worktree_wait.is_some() {
         return None;
     }
     let joins = t.waiting.front().is_some_and(|(waiting, _)| waiting.steered == Steered::Joining);

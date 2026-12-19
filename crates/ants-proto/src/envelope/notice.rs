@@ -73,6 +73,9 @@ pub enum NoticeKind {
     TaskStalled,
     /// A board the human owns has fewer ready tasks than idle members.
     BoardEmpty,
+    /// The git worktree of the thread keeps failing to be made: its message waits, spending no attempts, and is tried
+    /// again.
+    Worktree,
 }
 
 impl NoticeKind {
@@ -105,11 +108,12 @@ impl NoticeKind {
             Self::TaskWaiting => "task_waiting",
             Self::TaskStalled => "task_stalled",
             Self::BoardEmpty => "board_empty",
+            Self::Worktree => "worktree",
         }
     }
 
     /// Whether it needs a human to act: to sign the ant's harness or one of its MCP servers in, wait for or raise its
-    /// quota, mend its harness, replay the message given up on, or see to a task of a board ([`NoticeKind::is_task`]).
+    /// quota, mend its harness or the thread's git worktree, replay the message given up on, or see to a task of a board ([`NoticeKind::is_task`]).
     pub fn needs_action(self) -> bool {
         self.holds_thread() || self == Self::McpSignIn || self.is_task()
     }
@@ -123,6 +127,6 @@ impl NoticeKind {
     /// Whether the ant answers nothing on the thread until a human acts ([`NoticeKind::needs_action`]): what the
     /// thread is stuck on. An MCP server to sign in to holds nothing: the ant answers without it.
     pub fn holds_thread(self) -> bool {
-        matches!(self, Self::SignedOut | Self::Quota | Self::Failing | Self::NoFallback | Self::GaveUp)
+        matches!(self, Self::SignedOut | Self::Quota | Self::Failing | Self::NoFallback | Self::GaveUp | Self::Worktree)
     }
 }

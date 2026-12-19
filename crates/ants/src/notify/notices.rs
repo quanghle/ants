@@ -622,6 +622,7 @@ pub(super) fn action_notice(envelope: &Envelope) -> Option<Notice> {
         NoticeKind::TaskWaiting => "task waiting",
         NoticeKind::TaskStalled => "task stalled",
         NoticeKind::BoardEmpty => "board running empty",
+        NoticeKind::Worktree => "worktree failing",
         _ => "gave up",
     };
     // A task board's notice tells of a board, not of the ant whose daemon sent it.

@@ -616,3 +616,53 @@ async fn a_late_rate_limit_wakes_the_inbox_before_a_quota_wait_ends() {
     };
     tokio::join!(bus.serve(&pool, &ctrl_c), check);
 }
+
+#[tokio::test]
+async fn a_message_whose_worktree_keeps_failing_waits_unspent_and_its_owner_is_told() {
+    let Some(repo) = crate::test_support::repo("daemon-worktree-fails") else { return };
+    let Some((bus, mut replies)) = Bus::start().await else { return };
+    let home = repo.parent().unwrap().join("home");
+    let (t1, t2) = (ThreadId::generate(), ThreadId::generate());
+    // The thread's branch checked out in the repository: its worktree cannot be made.
+    crate::test_support::run(&repo, &["switch", "--quiet", "--create", &format!("ants/dev-a/{t1}")]);
+    let (launch, log, _) = fake::launch();
+    let worktrees = Worktrees::find(&bus.dev, &repo, &home).await.unwrap();
+    let pool = Pool::new(launch.in_dir(repo.clone()), SessionStore::memory(), 2, IDLE).with_worktrees(worktrees);
+    let (_, seq) = bus.send(&t1, "a").await;
+    bus.send(&t1, "b").await;
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        // Failed as often as would have spent every delivery, the message waits, and its owner is told once.
+        let notice = next_envelope(&mut replies).await;
+        assert_eq!((notice.notice, &notice.thread_id), (Some(NoticeKind::Worktree), &t1), "{notice:?}");
+        let told = format!("could not make the git worktree of this thread on test-machine {} times", MAX_DELIVER);
+        assert!(notice.text.contains(&told), "{}", notice.text);
+        assert_eq!(bus.consumer().await.num_redelivered, 0, "no delivery spent");
+        bus.until_unmarked(seq).await;
+        // Another thread goes on meanwhile.
+        bus.send(&t2, "c").await;
+        assert_eq!(next_reply(&mut replies).await, (t2.clone(), "c".to_owned()));
+        assert!(timeout(Duration::from_millis(500), replies.next()).await.is_err(), "told once");
+
+        crate::test_support::run(&repo, &["switch", "--quiet", "main"]);
+        assert_eq!(next_reply(&mut replies).await, (t1.clone(), "a".to_owned()), "answered unwarned");
+        assert_eq!(next_reply(&mut replies).await, (t1.clone(), "b".to_owned()));
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert_eq!(log.locked().answered, ["c", "a", "b"]);
+    assert!(dead::list(&bus.stream).await.unwrap().is_empty());
+    assert_eq!(bus.unacked().await, 0);
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn a_failing_worktree_backs_off_up_to_its_cap_then_spends_attempts() {
+    use crate::daemon::holds::{WORKTREE_HOLDS, worktree_wait};
+    let (base, max) = (Duration::from_secs(30), Duration::from_mins(10));
+    let waits: Vec<_> = (1..=7).map(|failed| worktree_wait(failed, base, max).unwrap().as_secs()).collect();
+    assert_eq!(waits, [30, 60, 120, 240, 480, 600, 600]);
+    assert_eq!(worktree_wait(WORKTREE_HOLDS, base, max), Some(max));
+    assert_eq!(worktree_wait(WORKTREE_HOLDS + 1, base, max), None, "bounded: the failure spends an attempt");
+}

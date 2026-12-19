@@ -40,6 +40,8 @@ pub(super) struct Holds {
     pub(super) junk: Junk,
     /// The deliveries of messages in hand that were no attempt.
     pub(super) uncounted: Uncounted,
+    /// The messages in hand whose thread's git worktree could not be made.
+    pub(super) worktree: NoWorktree,
 }
 
 impl Holds {
@@ -141,6 +143,43 @@ impl Uncounted {
     pub(super) fn forget(&self, seq: u64) {
         self.0.locked().remove(&seq);
     }
+}
+
+/// How often a message waits in hand, spending no attempt, for its thread's git worktree that could not be made, before
+/// each failure spends an attempt as any other: about an hour and a half with the default retry delay.
+pub(super) const WORKTREE_HOLDS: u32 = 12;
+
+/// The failures to make its thread's git worktree after which the thread's owner is told that the message waits: as
+/// many as would have spent its deliveries.
+pub(super) const WORKTREE_TELL: u32 = super::MAX_DELIVER as u32;
+
+/// The longest a message waits for its thread's git worktree to be tried again.
+pub(super) const WORKTREE_WAIT_MAX: Duration = Duration::from_mins(10);
+
+/// By stream sequence, how often each message in hand found its thread's git worktree could not be made, until the
+/// message is done with ([`Inbox::wait_for_worktree`]).
+#[derive(Default)]
+pub(super) struct NoWorktree(std::sync::Mutex<std::collections::HashMap<u64, u32>>);
+
+impl NoWorktree {
+    /// Note that the worktree of the message at stream sequence `seq` failed again: how often it has.
+    fn failed(&self, seq: u64) -> u32 {
+        let mut failures = self.0.locked();
+        let failed = failures.entry(seq).or_default();
+        *failed += 1;
+        *failed
+    }
+
+    /// Forget the message at stream sequence `seq`, done with.
+    pub(super) fn forget(&self, seq: u64) {
+        self.0.locked().remove(&seq);
+    }
+}
+
+/// How long a message waits after its `failed`th failure to have its thread's git worktree made: `base` doubled after
+/// each failure, up to `max`. None once it has waited [`WORKTREE_HOLDS`] times: the failure spends an attempt.
+pub(super) fn worktree_wait(failed: u32, base: Duration, max: Duration) -> Option<Duration> {
+    (failed <= WORKTREE_HOLDS).then(|| base.saturating_mul(1 << failed.saturating_sub(1).min(16)).min(max))
 }
 
 /// What of the hub a message waits for in hand, its handling having failed only for it.
@@ -488,6 +527,46 @@ impl Inbox<'_> {
             tracing::warn!(%thread, error = format!("{e:#}"), "telling a human the harness fails to start");
             self.holds.breaker.untold();
         }
+    }
+
+    /// Hold `incoming`, the message at stream sequence `seq`, whose prompt failed with `e` only because its thread's
+    /// git worktree could not be made ([`crate::worktrees::WorktreeFailed`]): nothing ran, so it waits in hand,
+    /// spending no attempt, and is tried again after a backoff ([`worktree_wait`]). Its thread's owner, else the default
+    /// human, is told once it has failed [`WORKTREE_TELL`] times. Returns when it is tried again; None once it has
+    /// waited [`WORKTREE_HOLDS`] times, the failure then spending an attempt.
+    pub(super) async fn wait_for_worktree(
+        &self,
+        incoming: &Incoming,
+        seq: u64,
+        e: &anyhow::Error,
+    ) -> Option<tokio::time::Instant> {
+        let thread = &incoming.envelope.thread_id;
+        let failed = self.holds.worktree.failed(seq);
+        let error = self.redactor.redact(&format!("{e:#}")).into_owned();
+        let Some(wait) = worktree_wait(failed, self.pacing.retry_delay, self.pacing.worktree_wait_max) else {
+            tracing::warn!(%thread, failed, %error, "the thread's git worktree keeps failing; the message spends attempts");
+            return None;
+        };
+        self.marks.attempts.release(&incoming.envelope).await;
+        status::state(self.client, self.ant, thread, State::Idle);
+        tracing::warn!(%thread, failed, ?wait, %error, "the thread's git worktree failed; the message waits unspent");
+        if failed == WORKTREE_TELL {
+            let (ant, machine) = (self.ant, self.machine);
+            let text = format!(
+                "[ants] {ant} could not make the git worktree of this thread on {machine} {failed} times ({error}). \
+                 The message waits, spending no attempts, and is tried again up to {WORKTREE_HOLDS} times, every \
+                 {max:?} at most, before each failure spends an attempt. Free disk space on {machine}, or see to what \
+                 keeps the thread's worktree from being made (`ants doctor` checks the worktrees' disk), or withdraw the \
+                 message.",
+                max = self.pacing.worktree_wait_max,
+            );
+            let notice = self.outage_notice(incoming, &[]).with_text(text).as_notice(ants_proto::NoticeKind::Worktree);
+            let id = format!("worktree-{}-{}", self.ant, incoming.envelope.id);
+            if let Err(e) = bus::publish_json(self.js, notice.subject(), &notice, Some(&id)).await {
+                tracing::warn!(%thread, error = format!("{e:#}"), "telling a human the thread's worktree keeps failing");
+            }
+        }
+        Some(tokio::time::Instant::now() + wait)
     }
 
     /// Check the harness every `sign_in_every`, starting it as for a thread ([`harness::probe`]), until it starts or

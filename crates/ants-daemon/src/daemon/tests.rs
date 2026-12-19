@@ -430,6 +430,7 @@ impl Bus {
                 },
                 fallback_retry: Duration::from_millis(300),
                 store_every: self.store_every,
+                worktree_wait_max: Duration::from_secs(1),
             },
             holds: super::holds::Holds { own_turns: self.own_turns.clone(), ..super::holds::Holds::default() },
             provider: Provider {

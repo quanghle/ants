@@ -850,6 +850,8 @@ struct Pacing {
     fallback_retry: Duration,
     /// How often messages held for the hub are tried again.
     store_every: Duration,
+    /// The longest a message waits for its thread's git worktree to be tried again.
+    worktree_wait_max: Duration,
 }
 
 impl Default for Pacing {
@@ -862,6 +864,7 @@ impl Default for Pacing {
             backoffs: ratelimit::BACKOFFS,
             fallback_retry: crate::limits::fallback::RETRY_AFTER,
             store_every: STORE_EVERY,
+            worktree_wait_max: holds::WORKTREE_WAIT_MAX,
         }
     }
 }

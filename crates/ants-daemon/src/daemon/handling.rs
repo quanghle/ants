@@ -58,6 +58,15 @@ pub(super) enum Handled {
     /// Handling failed only for the hub, its store full or out of reach: the message, as it arrived, waits in hand for
     /// it, spending no attempt.
     Stalled(Box<InHand>),
+    /// Its thread's git worktree could not be made, so nothing ran: the message, as it arrived, waits in hand, spending
+    /// no attempt, until the time given, its thread's later messages behind it ([`Inbox::wait_for_worktree`]).
+    NoWorktree(Box<InHand>, tokio::time::Instant),
+}
+
+/// Why a message no harness was started for waits in hand ([`Inbox::unstarted`]).
+enum Unstarted {
+    Broken,
+    NoWorktree(tokio::time::Instant),
 }
 
 /// What became of a message as it was taken up ([`Inbox::take_up`]).
@@ -83,7 +92,8 @@ enum TaskWake {
 
 impl Inbox<'_> {
     /// Answer one message. A failed attempt is redelivered after a delay, and the last one becomes a dead letter; one
-    /// the harness failed for want of signing in, or for a provider limit, is no attempt, and is handed back to wait,
+    /// the harness failed for want of signing in, or for a provider limit, or whose thread's git worktree could not be
+    /// made ([`Inbox::wait_for_worktree`]), is no attempt, and is handed back to wait,
     /// as is one that failed only for the hub, its store full or out of reach ([`Inbox::stalled_by`]). A reply past
     /// the server's `max_payload` is never worth another prompt: the message becomes a dead letter at once. A delivery
     /// the server made while a copy of the message was in hand is no attempt either ([`super::holds::Uncounted`]).
@@ -93,6 +103,7 @@ impl Inbox<'_> {
         let handled = crate::sync::boxed(|| self.handle_delivery(incoming, msg)).await;
         if let (Ok(seq), Handled::Done) = (seq, &handled.1) {
             self.holds.uncounted.forget(seq);
+            self.holds.worktree.forget(seq);
         }
         handled
     }
@@ -146,17 +157,12 @@ impl Inbox<'_> {
         if self.passed_over(&e, &arrived).await {
             return (thread, Handled::Failover(Box::new((arrived, msg))));
         }
-        match e.downcast_ref::<StartFailed>() {
-            Some(failed) => {
-                if let Some(hold) = self.holds.breaker.failed(&thread, &self.redactor.redact(&failed.detail)) {
-                    self.marks.attempts.release(&arrived.envelope).await;
-                    self.wait_for_repair(&arrived, failed, hold).await;
-                    return (thread, Handled::Broken(Box::new((arrived, msg))));
-                }
+        match self.unstarted(&e, &arrived, seq).await {
+            Some(Unstarted::Broken) => return (thread, Handled::Broken(Box::new((arrived, msg)))),
+            Some(Unstarted::NoWorktree(until)) => {
+                return (thread, Handled::NoWorktree(Box::new((arrived, msg)), until));
             }
-            // No harness was started: the breaker learns nothing of it.
-            None if e.is::<WorktreeFailed>() => {}
-            None => self.holds.breaker.settled(),
+            None => {}
         }
         if let Some(signed_out) = e.downcast_ref::<SignedOut>() {
             self.wait_for_sign_in(&arrived, signed_out).await;
@@ -208,6 +214,29 @@ impl Inbox<'_> {
             queued: queued_message(&arrived, &msg, Place::Retry),
         });
         (thread, retry.map_or(Handled::Done, Handled::Retry))
+    }
+
+    /// Whether `arrived`, the message at stream sequence `seq` whose handling failed with `e`, waits in hand because no
+    /// harness was started for it: the harness keeps failing to start ([`Inbox::wait_for_repair`]), or its thread's git
+    /// worktree could not be made ([`Inbox::wait_for_worktree`]). Notes with the breaker whether the harness started.
+    async fn unstarted(&self, e: &anyhow::Error, arrived: &Incoming, seq: u64) -> Option<Unstarted> {
+        let thread = &arrived.envelope.thread_id;
+        match e.downcast_ref::<StartFailed>() {
+            Some(failed) => {
+                let hold = self.holds.breaker.failed(thread, &self.redactor.redact(&failed.detail))?;
+                self.marks.attempts.release(&arrived.envelope).await;
+                self.wait_for_repair(arrived, failed, hold).await;
+                Some(Unstarted::Broken)
+            }
+            // No harness was started: the breaker learns nothing of it.
+            None if e.is::<WorktreeFailed>() => {
+                self.wait_for_worktree(arrived, seq, e).await.map(Unstarted::NoWorktree)
+            }
+            None => {
+                self.holds.breaker.settled();
+                None
+            }
+        }
     }
 
     /// The harness answered: the holds that wait for it to are over.
