@@ -16,6 +16,7 @@ pub mod mcp;
 pub mod permission;
 pub mod pool;
 mod process;
+pub use process::origins_without_helper;
 mod publish;
 pub mod worktrees;
 

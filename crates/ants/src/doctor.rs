@@ -18,9 +18,9 @@ use async_nats::jetstream;
 use serde::Serialize;
 
 use self::ants::{
-    check_ants, check_bypassed, check_caps, check_conditions_and_watchers, check_host, check_machine_name,
-    check_mcp_sockets, check_open_files, check_reactions, check_sense_kept, check_sense_logs, check_shared_workdirs,
-    check_trail_gates, check_trail_saves, check_turn_budgets,
+    check_ants, check_bypassed, check_caps, check_conditions_and_watchers, check_git_helpers, check_host,
+    check_machine_name, check_mcp_sockets, check_open_files, check_reactions, check_sense_kept, check_sense_logs,
+    check_shared_workdirs, check_trail_gates, check_trail_saves, check_turn_budgets,
 };
 use self::channels::check_channels;
 use self::credentials::{check_backup, check_cli_creds, check_revocations};
@@ -234,6 +234,7 @@ pub async fn run(setup: &Setup) -> Vec<Check> {
     checks.extend(check_sense_kept(kept_host, ants, &hostname, colony, chrono::Utc::now()));
     checks.extend(host.and_then(|host| check_machine_name(host, &hostname)));
     checks.extend(check_shared_workdirs(ants, &setup.config));
+    checks.extend(check_git_helpers(ants, &setup.config, |name: &str| std::env::var_os(name)));
     checks.extend(check_mcp_sockets(ants, &setup.config));
     checks.extend(check_open_files(ants, ants_daemon::limits::files::reachable()));
     checks.extend(check_sense_logs(ants));

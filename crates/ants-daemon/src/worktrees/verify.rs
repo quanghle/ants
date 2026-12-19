@@ -50,8 +50,9 @@ enum Remotes {
     Unknown(String),
     /// The repository has no remote.
     None,
-    /// Tracking refs can be stale or replaced by a later fetch for a different owner.
-    Some { names: Vec<String>, tips: Arc<[String]> },
+    /// Tracking refs can be stale or replaced by a later fetch for a different owner. `failed`: each remote whose
+    /// fetch failed, with Git's error.
+    Some { names: Vec<String>, tips: Arc<[String]>, failed: Vec<(String, String)> },
 }
 
 impl Fetched {
@@ -183,6 +184,7 @@ impl Worktrees {
         let _fetching = self.repository.fetching.lock().await;
         let mut names = Vec::new();
         let mut tips = Vec::new();
+        let mut failed = Vec::new();
         for remote in remotes {
             let error = if remote.starts_with('-') {
                 "not a name git fetches".to_owned()
@@ -200,10 +202,11 @@ impl Worktrees {
             if warned.insert(remote.clone()) {
                 tracing::warn!(repo = %self.common().display(), remote, error, "fetching a remote to check worktrees");
             }
+            failed.push((remote, error));
         }
         tips.sort_unstable();
         tips.dedup();
-        Fetched(Remotes::Some { names, tips: tips.into() })
+        Fetched(Remotes::Some { names, tips: tips.into(), failed })
     }
 
     /// Whether nothing would be lost by removing the thread's worktree, as its repository, `evidence` and, for a pull
@@ -421,8 +424,10 @@ impl Worktrees {
         let not: &[String] = match &fetched.0 {
             Remotes::Unknown(e) => return Err(format!("could not list the repository's remotes: {e}")),
             Remotes::None => &["HEAD".to_owned()],
-            Remotes::Some { names, .. } if names.is_empty() => {
-                return Err("could not fetch remote".to_owned());
+            Remotes::Some { names, failed, .. } if names.is_empty() => {
+                let failed: Vec<String> =
+                    failed.iter().map(|(remote, error)| format!("{remote} ({})", one_line(error))).collect();
+                return Err(format!("could not fetch remote {}", failed.join("; ")));
             }
             Remotes::Some { tips, .. } => tips,
         };
@@ -587,6 +592,11 @@ fn pull_label(url: &str) -> String {
         Some(number) => format!("PR #{number}"),
         None => url.to_owned(),
     }
+}
+
+/// Git's error on one line, as a reason kept in the state file is shown.
+fn one_line(error: &str) -> String {
+    error.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn plural(n: usize, what: &str) -> String {

@@ -715,7 +715,75 @@ async fn shared_repository_fetches_with_each_owners_environment() {
     }));
     assert_eq!(removed(&fx.sweeper.sweep_once().await), ["dev-a/first"]);
     assert!(b.exists("second"));
-    assert_eq!(b.kept("second").1.as_deref(), Some("could not fetch remote"));
+    let why = b.kept("second").1.unwrap();
+    assert!(why.starts_with("could not fetch remote origin (") && why.contains("missing.git"), "{why}");
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+/// Serve the bare repository `dir` at `/r` over Git's dumb HTTP protocol to clients authenticating as `ant` with
+/// password `secret`, answering 401 to the others. Returns the repository's URL.
+fn serve_with_password(dir: PathBuf) -> String {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            let _ = reader.read_line(&mut request);
+            let path = request.split_whitespace().nth(1).unwrap_or("/").split('?').next().unwrap_or("/").to_owned();
+            let mut authorized = false;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                authorized |= line.trim_end().eq_ignore_ascii_case("authorization: Basic YW50OnNlY3JldA==");
+            }
+            let file = path.strip_prefix("/r/").map(|path| dir.join(path)).filter(|file| file.is_file());
+            let (status, body) = match file {
+                _ if !authorized => ("401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"git\"", Vec::new()),
+                Some(file) => ("200 OK", std::fs::read(file).unwrap()),
+                None => ("404 Not Found", Vec::new()),
+            };
+            let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(&body));
+        }
+    });
+    format!("{url}/r")
+}
+
+#[tokio::test]
+async fn a_remote_whose_credential_helper_needs_the_owners_environment_is_fetched_with_it() {
+    let Some(fx) = fixture("sweep-owner-credentials") else { return };
+    let mut a = Rig::new(&fx.sweeper, &fx.repo, "dev-a", None, 0).await;
+    let b = Rig::new(&fx.sweeper, &fx.repo, "dev-b", None, 0).await;
+    a.worktree("first", 30).await;
+    b.worktree("second", 30).await;
+    let upstream = fx.repo.parent().unwrap().join("upstream.git");
+    run(&fx.repo, &["clone", "--quiet", "--bare", ".", upstream.to_str().unwrap()]);
+    run(&upstream, &["update-server-info"]);
+    let url = serve_with_password(upstream);
+    run(&fx.repo, &["remote", "add", "origin", &url]);
+    // As `anthub setup` writes it: the helper answers only with the ant's credentials in its environment. The reset
+    // keeps the machine's helpers, as a keychain, out of the test.
+    let key = format!("credential.{}.helper", url.trim_end_matches("/r"));
+    run(&fx.repo, &["config", "--add", &key, ""]);
+    let helper = r#"!f() { if test "$1" = get && test -n "$FORGE_TOKEN"; then echo username=ant; echo "password=$FORGE_TOKEN"; fi; }; f"#;
+    run(&fx.repo, &["config", "--add", &key, helper]);
+    a.registration = Some(fx.sweeper.register(Ant {
+        ant: a.ant.clone(),
+        worktrees: a.worktrees.clone(),
+        threads: a.pool.clone(),
+        board: None,
+        checks: Some(PrChecks { env: [("FORGE_TOKEN".to_owned(), "secret".to_owned())].into(), ..Default::default() }),
+        cap: 0,
+    }));
+    assert_eq!(removed(&fx.sweeper.sweep_once().await), ["dev-a/first"]);
+    assert!(b.exists("second"));
+    let why = b.kept("second").1.unwrap();
+    assert!(why.starts_with("could not fetch remote origin (git fetch "), "{why}");
+    assert!(why.contains("unable to get password from user"), "Git's error is kept: {why}");
     std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
 }
 

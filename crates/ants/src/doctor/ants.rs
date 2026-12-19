@@ -302,6 +302,50 @@ pub(super) fn check_shared_workdirs(ants: &[Ant], config: &Path) -> Vec<Check> {
         .collect()
 }
 
+/// A warning for each ant the daemon's Git protects an origin of ([`ants_daemon::origins_without_helper`]: `ANTHUB_URL`
+/// in its `env`, or `ANTS_GIT_PROTECTED_ORIGINS`, read by `daemon` from the daemon's environment) whose
+/// `env` sets no credential helper for that origin, and for each whose Git options or protected origins are malformed:
+/// the daemon's fetches, pushes and worktree sweep there fail.
+pub(super) fn check_git_helpers(
+    ants: &[Ant],
+    config: &Path,
+    daemon: impl Fn(&str) -> Option<std::ffi::OsString> + Copy,
+) -> Vec<Check> {
+    ants.iter()
+        .filter_map(|ant| {
+            let check = format!("ant {} git credentials", ant.name);
+            let origins = match ants_daemon::origins_without_helper(&ant.env, daemon) {
+                Ok(origins) if origins.is_empty() => return None,
+                Ok(origins) => origins,
+                Err(why) => {
+                    let detail = format!("the daemon runs no Git command for it: {why}");
+                    let fix = format!("correct the env of the [[ant]] named {} in {}", ant.name, config.display());
+                    return Some(Check::warn(check, detail, vec![fix]));
+                }
+            };
+            let detail = format!(
+                "the daemon protects {} (ANTHUB_URL or ANTS_GIT_PROTECTED_ORIGINS), clearing every other helper, and \
+                 the ant's env sets no credential helper there: the daemon's fetches, pushes and worktree sweep fail, \
+                 keeping every worktree",
+                origins.join(", ")
+            );
+            let fixes = origins
+                .iter()
+                .map(|origin| {
+                    format!(
+                        "set the helper in the env of the [[ant]] named {} in {}: GIT_CONFIG_KEY_<n> = \
+                         \"credential.{origin}.helper\" and GIT_CONFIG_VALUE_<n> the helper command with the ant's \
+                         credentials, raising GIT_CONFIG_COUNT (docs/config/worktrees.md, Unattended Git)",
+                        ant.name,
+                        config.display()
+                    )
+                })
+                .collect();
+            Some(Check::warn(check, detail, fixes))
+        })
+        .collect()
+}
+
 /// Whether the open-file limit a daemon started here would run with, its soft limit raised to the hard one
 /// ([`ants_daemon::limits::files::raise`]), is what `ants`, each running at most its `max_harnesses`, need. `limit` is
 /// that limit, None where there is none (Windows).

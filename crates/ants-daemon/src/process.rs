@@ -40,9 +40,23 @@ fn no_prompts(command: &mut Command) {
 
 /// Wrap the owner's Git options between origin-specific resets and stop helpers.
 pub(crate) fn protect_origins(command: &mut Command) {
+    let Some(origins) = protected_origins(command, |name: &str| std::env::var_os(name)) else {
+        // Git must refuse a malformed launch policy before consulting any helper.
+        command.env("GIT_CONFIG_COUNT", "invalid-ANTS_GIT_PROTECTED_ORIGINS");
+        return;
+    };
+    protect(command, &origins);
+}
+
+/// The origins `command` gets protected, from the daemon's environment, which `daemon` reads, and the owner's set on
+/// `command`: none when `ANTS_GIT_PROTECTED_ORIGINS` names anything but HTTP(S) origins.
+fn protected_origins(
+    command: &Command,
+    daemon: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<std::collections::BTreeSet<String>> {
     let mut origins = std::collections::BTreeSet::new();
     for name in ["ANTS_GIT_PROTECTED_ORIGINS", "ANTHUB_URL"] {
-        let ambient = std::env::var_os(name);
+        let ambient = daemon(name);
         let owner =
             command.as_std().get_envs().find(|(key, _)| *key == name).and_then(|(_, value)| value).map(OsStr::to_owned);
         for value in ambient.as_deref().into_iter().chain(owner.as_deref()) {
@@ -52,18 +66,40 @@ pub(crate) fn protect_origins(command: &mut Command) {
                 }
                 continue;
             }
-            let Some(list) = value
-                .to_str()
-                .and_then(|value| value.split_ascii_whitespace().map(git_origin).collect::<Option<Vec<_>>>())
-            else {
-                // Git must refuse a malformed launch policy before consulting any helper.
-                command.env("GIT_CONFIG_COUNT", "invalid-ANTS_GIT_PROTECTED_ORIGINS");
-                return;
-            };
+            let list = value.to_str()?.split_ascii_whitespace().map(git_origin).collect::<Option<Vec<_>>>()?;
             origins.extend(list);
         }
     }
-    protect(command, &origins);
+    Some(origins)
+}
+
+/// The origins the daemon's Git protects for an ant whose `env` is this, with `daemon` reading the daemon's environment,
+/// for which the numbered Git options of `env` set no credential helper: the daemon's fetches and pushes
+/// there stop at the stop helper. Err, saying why, when the protected origins or the Git options of `env` are
+/// malformed, which stops every Git command of the ant's.
+pub fn origins_without_helper(
+    env: &std::collections::BTreeMap<String, String>,
+    daemon: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<Vec<String>, String> {
+    let mut command = Command::new("git");
+    command.envs(env);
+    let origins = protected_origins(&command, daemon)
+        .ok_or("ANTS_GIT_PROTECTED_ORIGINS names something other than HTTP(S) origins")?;
+    let options = owner_options(&command)
+        .ok_or("its GIT_CONFIG_COUNT is not a number of GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n> pairs it sets")?;
+    let helps = |key: &str, origin: &str| {
+        let key = key.to_ascii_lowercase();
+        let Some(scope) = key.strip_prefix("credential.").and_then(|key| key.strip_suffix(".helper")) else {
+            return key == "credential.helper";
+        };
+        let (scheme, rest) = scope.split_once("://").unwrap_or((scope, ""));
+        let authority = rest.split('/').next().unwrap_or_default();
+        git_origin(&format!("{scheme}://{authority}")).as_deref() == Some(origin)
+    };
+    Ok(origins
+        .into_iter()
+        .filter(|origin| !options.iter().any(|(key, value)| !value.is_empty() && helps(key, origin)))
+        .collect())
 }
 
 /// The canonical origin of an HTTP(S) Git service, with no path or user information.

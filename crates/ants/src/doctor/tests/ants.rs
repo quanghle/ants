@@ -233,6 +233,62 @@ fn ants_sharing_a_git_workdir_with_worktrees_turned_off_are_warned() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn ants_whose_protected_git_origin_has_no_helper_in_their_env_are_warned() {
+    let dir = ants_test_support::scratch_dir("doctor-git-helpers").canonicalize().unwrap();
+    let config = dir.join("config.toml");
+    std::fs::write(
+        &config,
+        r#"messenger = false
+harness = "copilot"
+human = "human"
+[[ant]]
+name = "dev-a"
+workdir = "."
+env = { ANTHUB_URL = "https://git.example", ANTHUB_CREDS = "/a.creds" }
+[[ant]]
+name = "dev-b"
+workdir = "."
+env = { ANTHUB_URL = "https://git.example", GIT_CONFIG_COUNT = "2", GIT_CONFIG_KEY_0 = "credential.https://GIT.example.helper", GIT_CONFIG_VALUE_0 = "", GIT_CONFIG_KEY_1 = "credential.https://git.example/org.helper", GIT_CONFIG_VALUE_1 = "!helper" }
+[[ant]]
+name = "dev-c"
+workdir = "."
+env = { GIT_CONFIG_COUNT = "1", GIT_CONFIG_KEY_0 = "credential.helper", GIT_CONFIG_VALUE_0 = "store" }
+[[ant]]
+name = "dev-d"
+workdir = "."
+env = { ANTS_GIT_PROTECTED_ORIGINS = "ssh://git.example" }
+[[ant]]
+name = "dev-e"
+workdir = "."
+"#,
+    )
+    .unwrap();
+    let mut loaded = config::load(&config).unwrap();
+    loaded.ants.retain(|ant| ant.name.as_str().starts_with("dev-"));
+    let daemon = |name: &str| (name == "ANTS_GIT_PROTECTED_ORIGINS").then(|| "https://forge.example:8443".into());
+    let checks = check_git_helpers(&loaded.ants, &config, daemon);
+    assert_eq!(
+        checks.iter().map(|c| (c.check.as_str(), c.status)).collect::<Vec<_>>(),
+        [
+            ("ant dev-a git credentials", Status::Warn),
+            ("ant dev-b git credentials", Status::Warn),
+            ("ant dev-d git credentials", Status::Warn),
+            ("ant dev-e git credentials", Status::Warn),
+        ]
+    );
+    assert!(checks[0].detail.contains("protects https://forge.example:8443, https://git.example "), "{}", checks[0]);
+    assert!(checks[0].fix[1].contains("\"credential.https://git.example.helper\""), "{}", checks[0]);
+    assert!(checks[1].detail.contains("protects https://forge.example:8443 "), "{}", checks[1]);
+    assert!(checks[2].detail.contains("ANTS_GIT_PROTECTED_ORIGINS names something other"), "{}", checks[2]);
+    let none = check_git_helpers(&loaded.ants, &config, |_: &str| None);
+    assert_eq!(
+        none.iter().map(|c| c.check.as_str()).collect::<Vec<_>>(),
+        ["ant dev-a git credentials", "ant dev-d git credentials"]
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn a_home_too_long_for_a_socket_fails_no_check_with_a_runtime_directory_to_bind_in() {

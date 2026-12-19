@@ -289,7 +289,8 @@ async fn a_remote_that_cannot_be_fetched_proves_nothing() {
     let gone = fx.repo.parent().unwrap().join("gone.git");
     run(&fx.repo, &["remote", "set-url", "origin", gone.to_str().unwrap()]);
     let why = fx.kept("a").await;
-    assert_eq!(why, "could not fetch remote");
+    assert!(why.starts_with("could not fetch remote origin (git fetch "), "{why}");
+    assert!(why.contains("gone.git"), "Git's error is kept: {why}");
     assert!(
         run(&fx.repo, &["branch", "--remotes", "--list", "origin/ants/*"]).contains("origin/ants/dev-a/a"),
         "the stale ref is still there: the fetch failing is what keeps the worktree"
