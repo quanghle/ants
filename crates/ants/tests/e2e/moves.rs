@@ -84,7 +84,15 @@ pub fn ants_move_between_machines_and_back() {
     assert!(said.contains("dev-a moved from m2 to m1"), "{said}\n{}", team.logs());
     team.ask("dev-a", Some(&thread));
     assert_eq!(std::fs::read_to_string(m1.home("dev-a").join("notes.txt")).unwrap(), "kept");
-    assert!(worktree.join("half.txt").exists() && !worktree.join("draft.txt").exists(), "{}", team.logs());
+    // `ask --wait` ends at the first reply on the thread. m2, killed by this move after replying to the last ask but
+    // before acking it, leaves that message to be delivered again to m1, which sends the recorded reply ahead of
+    // prompting this ask's message in the thread's worktree.
+    let remade = || worktree.join("half.txt").exists() && !worktree.join("draft.txt").exists();
+    let deadline = Instant::now() + Duration::from_mins(2);
+    while !remade() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(remade(), "{}", team.logs());
     assert!(m1.lists("dev-a") && !m2.lists("dev-a") && m2.left("dev-a").len() == 1 && left.is_dir());
 
     let stress: u64 = std::env::var("ANTS_STRESS").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
