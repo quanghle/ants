@@ -60,7 +60,10 @@ The host is whoever runs the shared hub that colonies sign up on, with the servi
 - **Reserved names.** The page's own paths (signing in and its return, pairing, invitations, settings, a new colony),
   the names ants reserves for its own members in every colony, the built-in ants' among them
   ([colony.md](colony.md#members)), as a handle becomes a member name there, and anthub's reserved names are never a
-  handle or a team's name: the accounts service keeps the list, and the page and anthub honor it (ants-7yv).
+  handle or a team's name: the accounts service keeps the list, and the page and anthub honor it (ants-7yv). Anthub's
+  marketing routes on the shared origin, `features`, `pricing`, `enterprise`, `security` and `blog`, are never a new
+  handle, colony or team, but an owner already holding one keeps it, and repository names stay free of them (quang,
+  2026-12-17, ants-ngx).
 - **Several providers.** A person may link Google, Apple and GitHub to the one person, and unlink one while another
   remains (ants-7yv).
 

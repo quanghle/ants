@@ -733,6 +733,10 @@ directly to JetStream on `accounts-store`.
    - **anthub & generic reserved slugs:** `api`, `releases`, `anthub`, `health`, `healthz`, `metrics`, `git`, `ssh`,
      `webhooks`, `admin`, `org`, `orgs`, `repo`, `repos`, `user`, `users`, `explore`, `search`, `help`, `docs`,
      `status`, `raw`, `blobs`, `issues`, `pulls`.
+   - **anthub marketing routes, new claims only (`CLAIM_RESERVED_NAMES`):** `features`, `pricing`, `enterprise`,
+     `security`, `blog`. Handle, colony and team creation checks them with `validate_claim`; a path serving an existing
+     owner (credential issuance and renewal, anthub's owner refresh) checks only `validate_name`, so an owner already
+     holding one stays online, and repository names stay free of them (quang, 2026-12-17, ants-ngx).
 
 ---
 
@@ -1013,7 +1017,8 @@ implementation:
   `NotOwner`, `NotMember`, `LastOwner { colonies: Vec<ColonyRef> }`, `LastProvider`, `QuotaExceeded`, `NotFound`,
   `Conflict`, `Unavailable`.
 - **Reserved names & handle rule:** Re-exports `ants_proto::accounts::reserved` (`RESERVED_NAMES`, `is_reserved`,
-  `validate_name`) for `ants-web`'s `/:colony` route filter and CI check.
+  `validate_name`, and for new claims `CLAIM_RESERVED_NAMES`, `is_claim_reserved`, `validate_claim`) for `ants-web`'s
+  `/:colony` route filter, sign-up and team forms, and CI check.
 
 ### `ants login` pairing over HTTPS
 

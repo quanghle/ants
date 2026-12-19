@@ -83,7 +83,22 @@ fn identity_and_namespace() {
     }
     for name in RESERVED_NAMES {
         assert_eq!(validate_name(name), Err(NameError::Reserved));
+        assert_eq!(validate_claim(name), Err(NameError::Reserved));
     }
+}
+
+#[test]
+fn marketing_routes_are_reserved_for_new_claims_only() {
+    for name in ["features", "pricing", "enterprise", "security", "blog"] {
+        assert!(is_claim_reserved(name), "{name}");
+        assert_eq!(validate_claim(name), Err(NameError::Reserved), "{name} as a new handle, colony or team");
+        assert!(!is_reserved(name), "{name}");
+        assert_eq!(validate_name(name), Ok(()), "{name} as an existing owner");
+    }
+    for name in ["docs", "status"] {
+        assert_eq!(validate_claim(name), Err(NameError::Reserved));
+    }
+    validate_claim("alice").unwrap();
 }
 
 #[test]

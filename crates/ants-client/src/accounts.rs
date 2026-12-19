@@ -7,7 +7,7 @@
 //! Colony arguments are immutable bus public keys, never display names.
 pub use ants_proto::accounts::{
     ColonyCredentials, ColonyKind, ColonyRole, PersonId, reserved,
-    reserved::{RESERVED_NAMES, is_reserved, validate_name},
+    reserved::{CLAIM_RESERVED_NAMES, RESERVED_NAMES, is_claim_reserved, is_reserved, validate_claim, validate_name},
 };
 use chrono::{DateTime, Utc};
 use data_encoding::BASE64URL_NOPAD;
