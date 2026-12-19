@@ -62,18 +62,31 @@ pub fn a_flapping_uplink_loses_no_message() {
     let uplink = format!("nats-leaf://127.0.0.1:{}", proxy.port);
     let listen = format!("127.0.0.1:{leaf_port}");
     ok(base(&["leaf", "config", "m1", "--uplink", &uplink, "--listen", &listen, "--out", &leaf_conf]));
-    let mut leaf = Command::new("nats-server");
-    leaf.args(["-c", &leaf_conf]).stdout(Stdio::null()).stderr(Stdio::null());
-    let _leaf = Killed(leaf.spawn().unwrap());
-    let leaf_url = format!("nats://{listen}");
+    let leaf_log = dir.join("leaf.log");
+    let start_leaf = || {
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(&leaf_log).unwrap();
+        let mut leaf = Command::new("nats-server");
+        leaf.args(["-c", &leaf_conf]).stdout(Stdio::null()).stderr(log);
+        Killed(leaf.spawn().unwrap())
+    };
     // The leaf node connects to the hub in the background.
-    wait_until(Duration::from_secs(30), Duration::from_millis(500), || {
-        let out = run(as_user("alice", &hub.url, &["leaf", "outbox", "m1", "--leaf-config", &leaf_conf]));
-        if out.status.success() {
-            return Ok(());
-        }
-        Err(format!("ants leaf outbox: {}", String::from_utf8_lossy(&out.stderr)))
-    });
+    let set_up_outbox = || {
+        wait_until(Duration::from_secs(30), Duration::from_millis(500), || {
+            let out = run(as_user("alice", &hub.url, &["leaf", "outbox", "m1", "--leaf-config", &leaf_conf]));
+            if out.status.success() {
+                return Ok(());
+            }
+            Err(format!("ants leaf outbox: {}", String::from_utf8_lossy(&out.stderr)))
+        });
+    };
+    let leaf = start_leaf();
+    set_up_outbox();
+    // A leaf node's first start, with no JetStream store yet, can leave its outbox out of the team's reach until it
+    // restarts (ants-sxs). Restarted, the leaf node loads the store account with its JetStream, before its uplinks.
+    drop(leaf);
+    let _leaf = start_leaf();
+    set_up_outbox();
+    let leaf_url = format!("nats://{listen}");
 
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -109,7 +122,12 @@ pub fn a_flapping_uplink_loses_no_message() {
                 while !stop.load(Ordering::Relaxed) {
                     let token = format!("tok-{tag}x{n:05}");
                     let out = run(users.user(who, &url, &["ask", "@dev-a", &token]));
-                    assert!(out.status.success(), "{who}'s ants ask: {}", String::from_utf8_lossy(&out.stderr));
+                    assert!(
+                        out.status.success(),
+                        "{who}'s ants ask: {}\nthe leaf node's log:\n{}",
+                        String::from_utf8_lossy(&out.stderr),
+                        super::flood::tail(&std::fs::read_to_string(users.0.join("leaf.log")).unwrap_or_default(), 30)
+                    );
                     sent.locked().push(token);
                     n += 1;
                     // Pacing of the load, not a wait for anything.
