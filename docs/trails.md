@@ -1172,12 +1172,14 @@ its dumped session by SHA-256 (`dump`, its `session` left empty) and the dump is
 `<ant>.<run>.dump.<sha256>`, once for each state, before the first record naming it, so the records put between two
 suspensions repeat no state. A record put a day or more after the dump it names puts the dump again: as a key expires 37
 days after its last put, a dump expires at most a day before the record naming it, and a finished run's session still
-stays at least 30 days, for a resume. A daemon stopped between the two puts leaves the dump unnamed, harmless, and the
-record before it naming the dump it was put with; a dump put again is put under the same key. A restarted daemon reads
-the record, then the dump it names, each past messages a stream relayed onto its key, and checks the dump's SHA-256: a
-dump missing or not matching its record leaves the run unrestored, as a record that does not parse does, its records
-kept. A record holding its dumped session in `session`, without `dump`, as daemons up to 0.17.0 put every record, is
-read as before, and the next record its daemon puts names its dump.
+stays at least 30 days, for a resume. Until a restart the daemon's clock reads both ends of that day; after one, the day
+starts from the put time the hub stored, so a daemon clock behind the hub's lengthens that bound by the skew. A daemon
+stopped between the two puts leaves the dump unnamed, harmless, and the record before it naming the dump it was put
+with; a dump put again is put under the same key. A restarted daemon reads the record, then the dump it names, each past
+messages a stream relayed onto its key, and checks the dump's SHA-256: a dump missing or not matching its record leaves
+the run unrestored, as a record that does not parse does, its records kept. A record holding its dumped session in
+`session`, without `dump`, as daemons up to 0.17.0 put every record, is read as before, and the next record its daemon
+puts names its dump.
 
 Rollout and rollback:
 
