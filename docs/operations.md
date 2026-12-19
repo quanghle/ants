@@ -232,8 +232,33 @@ To roll back to the previous release with a snapshot taken at a cutoff time:
    names the wait and the attempt's thread, and `ants thread show THREAD` what the turns after
    the firing did. Note the external effects of those turns: the restored colony wakes the same ants again and the new
    turns redo that work.
-3. Stop the services, restore the snapshot's stores, credentials and executables together, and start the previous
-   release.
+
+   List the revocations made after the cutoff too: the restore rewinds `revoked.json` and `ants_devices`, so the
+   readers of `ants_devices` accept a key revoked since at once, and on a self-hosted colony it rewinds the account
+   JWTs too, so the key connects again. On a [shared cluster](auth.md#revoking-on-a-shared-cluster) the host keeps its
+   account JWT, and the bus refuses the key until the restored colony's next push posts its rewound revocations, which
+   the host takes in place of its own; a leaf node there hears no push, and the restored `leaf-server.conf` accepts the
+   key on the leaf node at once. Where the account keys are, `ants auth revoked` prints each revoked key with its name
+   and when it was revoked; note the keys revoked at or after the cutoff, leaving out the earlier keys of an upgrade
+   (those `ants enroll renew` printed for `ants auth revoke --key K --earlier`): the restored credentials of the
+   previous release run on them. Note too the names revoked whole after the cutoff (a retirement, an offboarding, an
+   `ants auth revoke NAME`): every key of the name is in the list.
+3. Stop the services and restore the snapshot's stores, credentials and executables together. Before starting
+   anything that pushes the account or posts revocations (`ants signer`, whose pending retirements, moves and
+   offboardings post the rewound revocations, `ants daemon` and the other services), record the keys listed in step 2
+   again where the account keys are, with `ants auth revoke --key K --no-push` (repeatable), which writes them into
+   `server.conf` or `revoked.json` without reaching the hub. On a self-hosted colony, copy `server.conf` to the hub
+   ([revocation](transport.md#revocation)); on a shared cluster, copy the `leaf-server.conf` it writes again (or that
+   `ants auth leaf MACHINE` writes) to each leaf node's machine ([leaf nodes on a shared
+   cluster](auth.md#leaf-nodes-on-a-shared-cluster)). Start the hub and the leaf nodes, run `ants auth push`, which
+   pushes the account, records the keys in `ants_devices` and tells a shared cluster's host. A revocation by key
+   restores none of what revoking a name removed, which the restore brought back: an ant's identity in
+   `ants_identities` and its durable consumers, a human's `ants_humans` entry, assistant grant and pre-allow rules, and
+   the approvals the name had given. So revoke each name noted in step 2 again with `ants auth revoke NAME`, without
+   `--no-push` ([issuing and revoking](auth.md#issuing-and-revoking-credentials)); a retired ant that the restored
+   config file lists again is unlisted with `ants retire NAME`. Then start the previous release's signer and services.
+   On a shared cluster with no `revocation_url`, the colony tells the host nothing: the bus refuses only the keys the
+   host revoked in the account JWT itself.
 
 ### Worktrees on disk
 
