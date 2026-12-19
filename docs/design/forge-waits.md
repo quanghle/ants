@@ -479,11 +479,27 @@ conflicts with its base: rebase it.`) and then the rendering above. They read `h
 - **Short:** a blocker of kind `review`, a review with verdict `approve` of a commit that is not `head` (either may be
   shortened), and no open review task of the pull request whose `head` is unset or is the head. The keeper keeps the
   last standing of each wait next to its hash; a wait's first look wakes for a standing the attempt's last firing on
-  the URL (`told`) did not say, so a wait set again after the wake stays parked.
+  the URL (`told`) did not say, so a wait set again after the wake stays parked (unless refused, below).
 - **Conflict:** a blocker of kind `conflict`. The hash of the rendering leaves the text of a conflict blocker out (which
   files conflict moves with the base), so only a change of whether it conflicts wakes a wait by itself.
 
 Anthub names the kinds `review` and `conflict` and sends `head`, which `ants.md` already lists.
+
+#### A wait set again on a blocker only the ant clears
+
+A wait's first look wakes only for news, so a wait set again on an open pull request whose blockers the last firing
+already told would park silently until its deadline when they are the ant's to clear (sq-dxx: one test shard failed,
+the wait fired, the ant set it again while another shard ran; that shard failing too changed nothing told). The keeper
+refuses such a wait as it is set (`Keeper::settle`, `TaskRefusal::Invalid`), from the key as it stands:
+`waits::told_blockers` lists the blockers with `act` when every one's line is in `told`, exactly when the first look
+would find no actionable news; none when one of them is new (the first look wakes at once, naming it), the pull request
+is not open, nothing was told or a blocker is transient. A conflict whose files changed reads as new, as it does to the
+first look.
+When any is listed the refusal names them and the check runs of the forge still running on the head
+(`ForgeState::running`: same repository, `pull` the number, `sha` the head, not ended), and points the ant at fixing
+them, a `ci_run` wait on such a run, or a `time` wait. Blockers without `act` (approvals pending, checks queued or
+running) clear by themselves, so their wait still parks deduplicated. A push the forge checks again replaces the told
+blockers with queued checks, and the wait is set.
 
 A blocker whose text is `checking mergeability` (`ForgeBlocker::is_transient`, case-insensitive) is a state the forge
 passes through: while an open pull request has one, the keeper judges nothing of it and keeps the last hash and

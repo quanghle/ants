@@ -126,6 +126,57 @@ pub(super) async fn review_head(
         .map(|(author, last_pusher)| Some(ReviewHead { head: pull.head.clone(), author, last_pusher })))
 }
 
+/// Why a wait on the pull request at `url` of the colony's forge, `told` being what the attempt's last firing on it said,
+/// would park silently: the pull request is still blocked on what was told and only the ant clears it
+/// ([`waits::told_blockers`]), so no blocker changes to wake it before its deadline. None of a pull request off the
+/// forge or not in its state, or with nothing told still standing.
+pub(super) async fn parks_silently(tasks: &DirectKv, url: &str, told: &str) -> Result<Option<String>> {
+    if told.is_empty() || ForgePullUrl::parse(url).is_none() {
+        return Ok(None);
+    }
+    let kv = tasks.whole_bucket(FORGE_STATE_BUCKET).await?;
+    if matches!(kv.lookup("meta.probe").await?, Lookup::NoBucket) {
+        return Ok(None);
+    }
+    let mut state = state::State::default();
+    state.refresh_metas(&kv).await?;
+    let Some((_, meta)) = state.active() else { return Ok(None) };
+    let Some(target) = canonical::linked_pull(url, &meta.base_url) else { return Ok(None) };
+    if !target.origin.eq_ignore_ascii_case(&meta.base_url) {
+        return Ok(None);
+    }
+    state.refresh_renames(&kv).await?;
+    let account = state.resolve_account(&target.account).to_owned();
+    let key = ants_proto::forge::ForgeKey::pull(&account, &target.repo, target.number)?.to_string();
+    if let Some(bytes) = kv.get(&key).await? {
+        state.take(&key, Some(&bytes), Utc::now());
+    }
+    let Some(pull) = state.pull(&account, &target.repo, target.number) else { return Ok(None) };
+    let redactor = crate::secrets::redact::Redactor::off().with_process_env();
+    let blockers = waits::told_blockers(pull, told, &redactor);
+    if blockers.is_empty() {
+        return Ok(None);
+    }
+    let pull = pull.clone();
+    for entry in kv.entries_after(&format!("run.{account}.{}.*", target.repo), 0).await? {
+        if let crate::records::direct_kv::Entry::Put { key, value, at, .. } = entry {
+            state.take(&key, value.as_deref(), at.into());
+        }
+    }
+    let running: Vec<&str> = state.running(&pull).into_iter().map(|run| run.url.as_str()).collect();
+    let listed: String = blockers.iter().map(|b| format!("\n- {b}")).collect();
+    let instead = match running.as_slice() {
+        [] => "with `ci_run` on the check run of a rerun, or with `time`".to_owned(),
+        runs => format!("with `ci_run` on a check run still running on its head ({}), or with `time`", runs.join(", ")),
+    };
+    Ok(Some(format!(
+        "{url} is still blocked on what the last wake on it told, which only this ant clears:{listed}\nA wait on it \
+         would wake for none of these again and stay parked until its deadline. Fix them first (push, rebase, answer \
+         the review), or wait {instead}. A push the forge has not checked yet leaves them standing: set the wait \
+         again once the forge shows the new head."
+    )))
+}
+
 /// The pull request the reviews of `task` review: the latest linked as its result that the colony's forge does not hold
 /// closed without landing, else the latest linked. A pull request opened and closed after the change's own (a probe, a
 /// duplicate) so leaves the review on the open one. A pull request off the forge, or one it has not published, counts

@@ -39,6 +39,7 @@ use crate::bus::relayed;
 #[cfg(doc)]
 use crate::records::direct_kv::DirectKv;
 use crate::records::direct_kv::Lookup;
+use crate::tasks::waits::checker::pull_request::{told as told_before, waited_on};
 
 mod admins;
 mod blocker_ledger;
@@ -451,6 +452,9 @@ impl Keeper {
                     return refused(reason);
                 }
             }
+            if let Err(reason) = self.parks_silently(&write.record.task, &write.record.event.change).await? {
+                return refused(reason);
+            }
             if matches!(write.record.event.change, TaskChange::Closed { resolution: Resolution::Done, .. })
                 && write.record.task.review.is_some()
                 && let Err(reason) = self.check_review_result(view, &write.record.task, &request.by).await?
@@ -499,6 +503,22 @@ impl Keeper {
         }
         let task = busy.expect("a task decided on");
         refused(TaskRefusal::Busy { task })
+    }
+
+    /// Refuses a wait on a pull request that `change` sets on `task` when it would park silently
+    /// ([`forge::parks_silently`]): its attempt was told of blockers on it that only the ant clears and that still stand.
+    async fn parks_silently(&self, task: &Task, change: &TaskChange) -> Result<Result<(), TaskRefusal>> {
+        let TaskChange::WaitSet { wait: set } = change else { return Ok(Ok(())) };
+        if set.kind != ants_proto::WaitKind::PullRequest {
+            return Ok(Ok(()));
+        }
+        let (Some(wait), Some(url)) = (task.wait.as_ref(), waited_on(task, set.on.as_deref())) else {
+            return Ok(Ok(()));
+        };
+        let Some(history) = self.stores.task(&task.id).await? else { return Ok(Ok(())) };
+        let Some(told) = told_before(&history, wait.fence, &url) else { return Ok(Ok(())) };
+        let why = forge::parks_silently(&self.stores.tasks, &url, told).await?;
+        Ok(why.map_or(Ok(()), |why| Err(TaskRefusal::Invalid { why })))
     }
 
     async fn check_review_result(&self, view: &View, review: &Task, by: &UserId) -> Result<Result<(), TaskRefusal>> {

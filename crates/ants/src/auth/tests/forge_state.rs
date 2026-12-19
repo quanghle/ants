@@ -3,9 +3,10 @@
 
 use std::time::Duration;
 
-use ants_daemon::tasks::Stores;
+use ants_daemon::tasks::{Stores, keeper};
 use ants_proto::{
-    Assignee, Requester, TaskChange, TaskDraft, TaskId, TaskOp, TaskRequest, TaskState, Team, WaitKind, WaitSpec,
+    Assignee, Requester, TaskChange, TaskDraft, TaskId, TaskOp, TaskOutcome, TaskRefusal, TaskRequest, TaskState, Team,
+    WaitKind, WaitSpec,
 };
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -20,9 +21,9 @@ async fn put(js: &jetstream::Context, key: &str, value: &Value) {
     js.publish(subject, serde_json::to_vec(value).unwrap().into()).await.unwrap().await.unwrap();
 }
 
-fn pull_value(state: &str, blockers: &[&str]) -> Value {
+fn pull_value(state: &str, blockers: &[(&str, bool)]) -> Value {
     let blockers: Vec<Value> =
-        blockers.iter().map(|text| json!({"kind": "check", "act": true, "text": text})).collect();
+        blockers.iter().map(|(text, act)| json!({"kind": "check", "act": act, "text": text})).collect();
     json!({
         "source": FORGE_SOURCE, "at": "2026-12-10T09:00:00Z", "base_url": BASE, "repo": "quang/ants", "pull": 12,
         "url": format!("{BASE}/quang/ants#12"), "head": "3f2c9a1e", "state": state,
@@ -89,7 +90,7 @@ async fn the_signer_judges_waits_on_the_state_the_forge_puts_and_leaves_out_the_
         "base_url": BASE, "covered": chrono::Utc::now() - chrono::TimeDelta::hours(1), "account": "quang",
     });
     put(&js, &format!("meta.{FORGE_SOURCE}"), &meta).await;
-    put(&js, "pull.quang.ants.12", &pull_value("open", &["CI check test failed"])).await;
+    put(&js, "pull.quang.ants.12", &pull_value("open", &[("CI check test failed", true)])).await;
     let park = || {
         let wait = WaitSpec {
             kind: WaitKind::PullRequest,
@@ -103,8 +104,17 @@ async fn the_signer_judges_waits_on_the_state_the_forge_puts_and_leaves_out_the_
     let fired = stores.last(&task).await.unwrap().unwrap().wait.unwrap().fired.unwrap();
     assert_eq!(fired.output.as_deref(), Some("quang/ants#12 is blocked:\n- CI check test failed"));
 
-    // Told once, it parks; the forge's events of the pull request then link it to the task and, but for a comment,
-    // wake the thread no more, the wait delivering what they say.
+    // Set again while the failed check it was told of stands, the wait is refused: it would park until its deadline.
+    match keeper::request(&a_client, &park()).await.unwrap() {
+        Some(TaskOutcome::Refused { refusal: TaskRefusal::Invalid { why } }) => {
+            assert!(why.contains("- CI check test failed\n"), "{why}");
+        }
+        other => panic!("{other:?} rather than refused"),
+    }
+
+    // Checked again after a push, it parks; the forge's events of the pull request then link it to the task and, but
+    // for a comment, wake the thread no more, the wait delivering what they say.
+    put(&js, "pull.quang.ants.12", &pull_value("open", &[("CI check test is running", false)])).await;
     applied(&a_client, &park()).await;
     let [mut push, _, _, _, land] =
         serde_json::from_str::<[Value; 5]>(include_str!("forge-events.json")).unwrap().map(|mut event| {

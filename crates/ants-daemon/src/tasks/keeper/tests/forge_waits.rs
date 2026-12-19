@@ -212,11 +212,19 @@ async fn a_wait_made_after_its_event_a_restart_and_a_restore_are_judged_from_the
     assert_eq!(outcome, WaitOutcome::Fired);
     assert_eq!(output, "quang/ants#7 is blocked:\n- CI check test failed\n- waiting for review");
 
-    // The same news is told once: the wait parks, and the forge putting its keys again changes nothing.
+    // The same news is told once: a wait set again while the ant's blocker stands would park until its deadline, so
+    // it is refused (sq-dxx).
+    let why = colony.refused_wait(&task, fence, WaitKind::PullRequest, &pull_url(7)).await;
+    assert!(why.contains("- CI check test failed\n"), "{why}");
+    assert!(!why.contains("waiting for review"), "{why}");
+
+    // With only what clears by itself blocking it, the wait parks, and the forge putting its keys again changes nothing.
+    let reviewing = [("waiting for review", false)];
+    put(&js, "pull.quang.ants.7", &pull_value("s1", 7, "open", &reviewing, json!([]))).await;
     colony.park(&task, fence, WaitKind::PullRequest, Some(&pull_url(7))).await;
     colony.stays_waiting(&task).await;
     announce(&js, "s1", Utc::now() - chrono::TimeDelta::minutes(30)).await;
-    put(&js, "pull.quang.ants.7", &pull_value("s1", 7, "open", &blocked, json!([]))).await;
+    put(&js, "pull.quang.ants.7", &pull_value("s1", 7, "open", &reviewing, json!([]))).await;
     colony.stays_waiting(&task).await;
 
     // A change of what blocks it wakes the wait.
@@ -233,6 +241,7 @@ async fn a_wait_made_after_its_event_a_restart_and_a_restore_are_judged_from_the
 
     // A restore: the forge's database went back to an older state under a new source, announced after, and the
     // pull request of the lost source and another it has only are none of its.
+    put(&js, "pull.quang.ants.7", &pull_value("s1", 7, "open", &reviewing, json!([]))).await;
     colony.park(&task, fence, WaitKind::PullRequest, Some(&pull_url(7))).await;
     let other = colony.task("Wait for the lost one").await;
     put(&js, "pull.quang.ants.9", &pull_value("s1", 9, "open", &[("waiting for review", false)], json!([]))).await;
@@ -774,19 +783,22 @@ async fn a_pull_request_that_begins_to_conflict_wakes_the_wait_once_whatever_the
         "The pull request conflicts with its base: rebase it.\n\nquang/ants#9 is blocked:\n- conflicts with main: a.rs"
     );
 
-    // Told once; the base moving on while it conflicts, and more files conflicting, wake nothing.
-    colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
-    colony.stays_waiting(&task).await;
+    // Told once: while it conflicts as told, a wait set again would never wake, so it is refused; more files
+    // conflicting are what the first look tells, the conflict's sentence not again.
+    let why = colony.refused_wait(&task, fence, WaitKind::PullRequest, &url).await;
+    assert!(why.contains("- conflicts with main: a.rs\n"), "{why}");
     put(
         &js,
         "pull.quang.ants.9",
         &pull_at(9, "abc1234", &[("conflict", true, "conflicts with main: a.rs, b.rs")], json!([])),
     )
     .await;
-    colony.stays_waiting(&task).await;
+    colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
+    assert_eq!(colony.fired(&task).await.1, "quang/ants#9 is blocked:\n- conflicts with main: a.rs, b.rs");
 
     // Rebased, it is ready, and a new conflict is a new change.
     put(&js, "pull.quang.ants.9", &pull_at(9, "def5678", &[], json!([]))).await;
+    colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
     assert_eq!(colony.fired(&task).await.1, "quang/ants#9 is ready to merge");
     colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
     colony.stays_waiting(&task).await;
@@ -797,6 +809,63 @@ async fn a_pull_request_that_begins_to_conflict_wakes_the_wait_once_whatever_the
     )
     .await;
     assert!(colony.fired(&task).await.1.starts_with("The pull request conflicts with its base"));
+}
+
+#[tokio::test]
+async fn a_wait_set_again_on_a_failed_check_it_was_told_of_is_refused_naming_the_runs_still_running() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    let js = colony.js.clone();
+    announce(&js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
+    let (task, fence) = colony.task("Fix the shards").await;
+    let url = pull_url(12);
+    let shard = |run: &str, state: &str, sha: &str| {
+        let mut value = run_value("s1", run, state);
+        (value["pull"], value["sha"], value["name"]) = (json!(12), json!(sha), json!(format!("test shard {run}")));
+        value
+    };
+    let running = ("check", false, "required trial check test is running");
+    let failed = ("check", true, "required trial check test failed");
+    put(&js, "pull.quang.ants.12", &pull_at(12, "abc1234", &[running], json!([]))).await;
+    for run in ["2", "4"] {
+        put(&js, &format!("run.quang.ants.{run}"), &shard(run, "running", "abc1234")).await;
+    }
+    colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
+    colony.stays_waiting(&task).await;
+
+    // The sq-dxx sequence: shard 2 fails and the wait fires; set again while shard 4 runs, it is refused, as shard 4
+    // failing too would leave the blocker as told and the wait parked until its deadline.
+    put(&js, "run.quang.ants.2", &shard("2", "failure", "abc1234")).await;
+    put(&js, "pull.quang.ants.12", &pull_at(12, "abc1234", &[failed], json!([]))).await;
+    assert!(colony.fired(&task).await.1.contains("required trial check test failed"));
+    let why = colony.refused_wait(&task, fence, WaitKind::PullRequest, &url).await;
+    assert!(why.contains("- required trial check test failed\n"), "{why}");
+    assert!(
+        why.contains(&format!("`ci_run` on a check run still running on its head ({BASE}/quang/ants/runs/4)")),
+        "{why}"
+    );
+    assert!(!why.contains("runs/2"), "{why}");
+
+    // A blocker the ant acts on that the wake did not tell, beside the one it did, is news: the wait is set and wakes
+    // at once naming both.
+    let lint = ("check", true, "required trial check lint failed");
+    put(&js, "pull.quang.ants.12", &pull_at(12, "abc1234", &[failed, lint], json!([]))).await;
+    colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
+    let output = colony.fired(&task).await.1;
+    assert!(output.contains("- required trial check test failed\n- required trial check lint failed"), "{output}");
+
+    // The wait it names fires as shard 4 ends; once it ended, none runs on the head, and the wait is still refused.
+    colony.park(&task, fence, WaitKind::CiRun, Some(&format!("{BASE}/quang/ants/runs/4"))).await;
+    put(&js, "run.quang.ants.4", &shard("4", "failure", "abc1234")).await;
+    assert!(colony.fired(&task).await.1.starts_with("conclusion: failure"));
+    let why = colony.refused_wait(&task, fence, WaitKind::PullRequest, &url).await;
+    assert!(why.contains("`ci_run` on the check run of a rerun, or with `time`"), "{why}");
+
+    // A push the forge checks again clears the blocker the ant was told of: the wait is set, and parks.
+    let queued = ("check", false, "required trial check test is queued");
+    put(&js, "pull.quang.ants.12", &pull_at(12, "def5678", &[queued], json!([]))).await;
+    colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
+    colony.stays_waiting(&task).await;
 }
 
 #[tokio::test]

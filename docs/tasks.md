@@ -738,12 +738,21 @@ each append to the task log, at its start and every minute. The ant's own daemon
   Reordering blockers, moving in the merge queue and changes in the number of commits behind the base leave the
   wait parked. A pull request becoming ready to merge still wakes the wait.
 
+  A `pull_request` wait set while every blocker of the pull request that the ant acts on (a failed or cancelled check,
+  a conflict, a review asking for changes, a draft) is one the attempt's last wake on it told is refused:
+  it would wake for none of that again and park until its deadline. The refusal names those blockers and the check
+  runs still running on the head; fix them first (push, rebase, answer the review), or wait with `ci_run` on such a
+  run (or the run of a rerun), or with `time`. Blockers that clear by themselves (approvals pending, checks queued or
+  running) leave the wait to park, and a new blocker the ant acts on beside them wakes it at once. A push the forge has
+  not checked yet leaves the blockers standing, and the wait is refused until it has.
+
   While the forge works out whether the pull request merges, it shows the blocker `checking mergeability`: a state it
   passes through, so the wait is not judged while it shows (nothing wakes as it comes, and the pull request is judged
   once it goes, against the last judgment: the same blockers wake nothing, a changed state does). A pull request that
   keeps showing it wakes nothing but its deadline.
 
-  Waiting again on a pull request in a standing the last wake of the attempt told stays parked.
+  Waiting again on a pull request in a standing the last wake of the attempt told stays parked, unless that standing
+  is blockers the ant acts on, which refuses the wait (above).
 - **Check run:** the wait fires as the run ends, the wake carrying its conclusion, and for a failure its summary and log
   tail as quoted data from outside trust.
 - **Reviews:** a review task of a pull request whose reviewer the forge records as having reviewed its head commit closes by

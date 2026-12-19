@@ -751,6 +751,19 @@ fn progress(blocker: &ForgeBlocker) -> bool {
         })
 }
 
+/// The blockers of `pull` that the ant acts on (a failing required check, a conflict, changes asked, ...) when `told`,
+/// the last firing of the attempt's wait on it, already named every one of them as the wake rendered them: what a wait
+/// set again on it would stay parked behind, as the first look wakes only for news. None when one of them is news, the
+/// first look then waking at once, nor of a pull request not open, or one the forge is still checking.
+pub(super) fn told_blockers(pull: &ForgePull, told: &str, redactor: &Redactor) -> Vec<String> {
+    if pull.state != ForgePullState::Open || told.is_empty() || pull.blockers.iter().any(ForgeBlocker::is_transient) {
+        return Vec::new();
+    }
+    let line = |text: &str| fit(&text.replace('\n', " "), redactor);
+    let acts: Vec<String> = pull.blockers.iter().filter(|b| b.act).map(|b| line(&b.text)).collect();
+    if acts.iter().all(|said| told.contains(said.as_str())) { acts } else { Vec::new() }
+}
+
 fn render(pull: &ForgePull, redactor: &Redactor) -> Rendered {
     let line = |text: &str| fit(&text.replace('\n', " "), redactor);
     let (text, actionable) = if pull.blockers.is_empty() {

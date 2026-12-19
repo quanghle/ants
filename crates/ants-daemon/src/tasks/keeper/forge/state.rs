@@ -226,6 +226,16 @@ impl State {
         Ok((super::local(author, self, source).cloned(), super::local(pusher, self, source).cloned()))
     }
 
+    /// The check runs of the active source that check `pull` at its head and have not ended.
+    pub fn running(&self, pull: &ForgePull) -> Vec<&ForgeRun> {
+        let Some((source, _)) = self.active() else { return Vec::new() };
+        self.runs
+            .values()
+            .filter(|run| run.source == source && run.repo == pull.repo && run.pull == Some(pull.pull))
+            .filter(|run| !run.state.ended() && !pull.head.is_empty() && run.sha.eq_ignore_ascii_case(&pull.head))
+            .collect()
+    }
+
     /// Check run `run_id` of `ACCOUNT/REPO`, if the active source has it.
     pub fn run(&self, account: &str, repo: &str, run_id: &str) -> Option<&ForgeRun> {
         let (source, _) = self.active()?;
