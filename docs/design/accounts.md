@@ -606,8 +606,9 @@ is unchanged. Passkeys are the host's only: a self-hosted colony's passkeys are 
   `https://accounts.<domain>`; WebAuthn needs nothing from the API's origin. **`rp_id` is permanent:** changing it
   strands every passkey, so passkeys go live only once the shared domain is settled (Open Question 7), and
   `docs/operations.md` says so.
-- **One WebAuthn user handle per person.** `user.id` is 32 random bytes kept on the person (`persons.webauthn_user_id`),
-  never the `person_id`, so a password manager groups a person's passkeys and replaces one on re-registration without
+- **One WebAuthn user handle per person.** `user.id` is a random v4 UUID (16 bytes, the `user_unique_id: Uuid`
+  `webauthn-rs` takes and parses back from an assertion) kept on the person (`persons.webauthn_user_id`), never the
+  `person_id`, so a password manager groups a person's passkeys and replaces one on re-registration without
   the handle or id leaking into it. `user.name` and `user.displayName` are the handle.
 - **Zero PII on the bus.** Passkeys stay in `accounts.db`: no published record, JWT or `ants-proto` type carries a
   credential id or public key.
@@ -634,8 +635,8 @@ names every identity crate:
 
 ### Data model (`accounts.db`)
 
-- `persons` gains `webauthn_user_id BLOB UNIQUE` (32 random bytes; set at the person's first passkey, or at a passkey
-  sign-up).
+- `persons` gains `webauthn_user_id BLOB UNIQUE` (a random v4 UUID, 16 bytes; set at the person's first passkey, or at
+  a passkey sign-up).
 - `passkeys(credential_id BLOB PRIMARY KEY, person_id TEXT NOT NULL REFERENCES persons, passkey BLOB NOT NULL,
   label TEXT NOT NULL, backup_eligible INTEGER NOT NULL, backed_up INTEGER NOT NULL, created_at INTEGER NOT NULL,
   last_used_at INTEGER)` — `passkey` is `webauthn-rs`'s serialized `Passkey` (public key, algorithm, signature
@@ -646,8 +647,11 @@ names every identity crate:
   serialized `PasskeyRegistration` or authentication state holding the challenge; 5-minute TTL, single-use, `state_id`
   128 random bits. It plays the part `auth_states` plays for providers.
 - `redeem_codes` and `signup_tokens` take `provider = 'passkey'` and `provider_sub = <credential id, base64url>`, and
-  gain `pending_passkey BLOB`: a passkey registered for `signup` or `link` is held there, verified but bound to no
-  one, and inserted into `passkeys` only by the redeem or signup transaction that binds it. An unredeemed one expires
+  gain `pending_passkey BLOB` and `pending_user_id BLOB`: a passkey registered for `signup` or `link` is held there,
+  verified but bound to no one, with the ceremony's `user.id`, and inserted into `passkeys` only by the redeem or signup
+  transaction that binds it. `verify` copies both from the consumed ceremony into the redeem code, the `signup` redeem
+  copies them into the signup token, and signup sets `persons.webauthn_user_id` from `pending_user_id`. A signup token
+  is consumed only by a signup that succeeds, so it carries both across a `409 Taken` retry. An unredeemed one expires
   with its code; the orphan left in the password manager signs in to nothing.
 
 ### Ceremonies over the HTTP API
@@ -674,7 +678,10 @@ standard JSON through untouched (`PublicKeyCredential.parseCreationOptionsFromJS
    `/auth/done#code=` carries. The service consumes the ceremony, then verifies with `webauthn-rs`: challenge, origin,
    `rp.id` hash, user verification, signature, and the counter (a counter that goes backwards on a non-zero counter is
    refused). For `get`, the credential id must be on file (`404 UnknownPasskey` otherwise, and the page calls
-   `PublicKeyCredential.signalUnknownCredential` so the manager drops it); the counter, `backed_up` and
+   `PublicKeyCredential.signalUnknownCredential` so the manager drops it), and the assertion's `userHandle` must be
+   present for `signin` and `invite:<token>` and, whenever present, equal the owner's `persons.webauthn_user_id`
+   (WebAuthn §7.2 step 6; `webauthn-rs` returns the handle and leaves the comparison to the service), else
+   `400 PasskeyRejected`; the counter, `backed_up` and
    `last_used_at` are written in the same transaction that issues the code. For `create`, the verified passkey goes
    into the code's `pending_passkey`. Failures answer `400 PasskeyRejected` (or `410 Expired` for a consumed or
    expired ceremony), with the detail only in the service's log.
@@ -689,7 +696,10 @@ standard JSON through untouched (`PublicKeyCredential.parseCreationOptionsFromJS
      `409 Taken`, the person picks another, and the page renames the passkey in the manager with
      `PublicKeyCredential.signalCurrentUserDetails`.
    - **`link`:** inserts the passkey for the caller's person and answers `{ status: "passkey_added", credential_id }`;
-     a credential id already on file answers `409 Conflict`.
+     a credential id already on file answers `409 Conflict`. Like linking a provider, it takes only the device's
+     signature, so a stolen device key could add a sign-in method that outlives the device's revocation; whether
+     adding a method takes a fresh check is put under Open Question 11, and until then `GET /v1/me` shows every
+     method so the person removes one not theirs.
    - **`fresh:*`:** the passkey's person must be the caller's (`403 IdentityMismatch`), and `now - checked_at <= 300s`
      as for providers, so a passkey completes an admin pairing's fresh check without leaving the page.
 
@@ -711,7 +721,9 @@ provider *or passkey* remains, and Open Question 5's "no provider left" means no
 and each sign-up provisions a colony. Passkey sign-ups therefore have their own caps in `accounts.toml`
 (`[passkeys] signups_per_ip_per_day`, default 3, and `signups_per_day`, a host-wide cap, default 200), beside the
 existing per-IP sign-up limits; `options` and `verify` share the auth start's per-IP buckets. Both caps are
-operational defaults, as Open Question 8's.
+operational defaults, as Open Question 8's. The host-wide cap trades availability for cost: sign-ups from many
+addresses can use it up and turn away real passkey sign-ups until the next day (provider sign-ups are unaffected), which
+`docs/operations.md` states beside the setting.
 
 ### Contract additions
 
@@ -729,7 +741,7 @@ operational defaults, as Open Question 8's.
   `public_origin` on `http://localhost:<port>` (`rp_id = "localhost"`), which test mode already allows; `/__test/clock`
   ages ceremonies and codes alike.
 - **`ants doctor`** (host config, beside the `allowed_origins` check of `ants-9lt`): warns when `[passkeys] rp_id` is
-  not the host of `public_origin` or a registrable suffix of it, or is an IP address.
+  neither the host of `public_origin` nor a registrable suffix of it, is a public suffix, or is an IP address.
 
 ---
 
@@ -1408,7 +1420,7 @@ what each blocks and the forward-compatible default this design prepares:
 | 8 | **Hosted tier caps, leaf policy, & team-colony quota** *(operational, non-blocking for wire)*. | Production `operator.toml` / `accounts.toml` defaults (`personal` vs `team` caps, `leaf = 0` vs allowed, proposed `max_team_colonies = 5`). | Host-configurable operational defaults (not product-spec decisions). |
 | 9 | **Deleting a personal colony on its own** *(escalated by `riju`)*: may a person delete their personal colony without deleting themselves, and if so can they create a new personal colony later? | Whether `DELETE /v1/colonies/{personal}` stays open and whether a recreate endpoint is needed. | Follows `docs/spec/accounts.md` as written (owner can delete any colony; `accounts_jwt` keeps the person functional with zero colonies). |
 | 10 | **Sole owner of a team colony leaving / deleted** *(escalated by `riju`)*: refuse self-service leave & `DELETE /v1/me` with `LastOwner`? On mandatory Apple `account-delete`, auto-promote longest-standing remaining human (or delete if solo)? | Final policy in `DELETE .../members/...`, `DELETE /v1/me`, and `/v1/webhooks/apple`. | `colony_members.joined_at` is stored so auto-promotion needs zero schema change; holds any host-operator ownership transfer until decided. |
-| 11 | **Fresh identity check on destructive actions** *(escalated by `riju`)*: require `<= 5m` fresh check before key export, deleting a colony, deleting the person, and unlinking a provider (mirroring admin pairing)? | Whether `fresh:export:*`, `fresh:delete-*`, `fresh:unlink-provider:*` are enforced or optional. | Included in the `purpose` enum and redeem flow; dropping the gate on any of them is a one-line policy change. |
+| 11 | **Fresh identity check on destructive actions** *(escalated by `riju`)*: require `<= 5m` fresh check before key export, deleting a colony, deleting the person, unlinking a provider or passkey, and adding one (`link`, which otherwise lets a stolen device key add a method that outlives its revocation) (mirroring admin pairing)? | Whether `fresh:export:*`, `fresh:delete-*`, `fresh:unlink-provider:*` are enforced or optional. | Included in the `purpose` enum and redeem flow; dropping the gate on any of them is a one-line policy change. |
 | 12 | **MPL-2.0 for the WebAuthn library** *(`ants-292.16`, `ants-292.17`)*: allow a `deny.toml` license exception for `webauthn-rs`, `webauthn-rs-core`, `webauthn-rs-proto`, `webauthn-attestation-ca` and `crypto-glue` (MPL-2.0, used unmodified, host build only)? | Which crate the passkey build tasks use. | Designs on `webauthn-rs` 0.6; if refused, `webauthn_rp` (MIT OR Apache-2.0) behind the same module, with no change to the HTTP contract. |
 
 ---
@@ -1562,13 +1574,14 @@ land under the single `PERMISSIONS_VERSION` `3 -> 4` bump, signed off by `quang`
     - *Scope:* `crates/ants/src/host/accounts/passkeys.rs` (the only module naming the WebAuthn crate), the
       `passkeys` and `passkey_ceremonies` tables and `persons.webauthn_user_id` in `db.rs`, redeem and signup binding
       in `http.rs`, `Cargo.toml` (`webauthn-rs` under feature `host`), `deny.toml` (after Open Question 12),
-      `docs/operations.md`.
+      `docs/operations.md` (`rp_id` permanent; what the host-wide sign-up cap turns away).
     - *Depends on:* Tasks 9a and 9b, `ants-292.17` (the crate choice).
     - *Acceptance:* `POST /v1/auth/passkey/options` and `verify` for `signup`, `signin`, `invite:<token>`, `link` and
       `fresh:*`, ending in the standard redeem code; `DELETE /v1/passkeys/{credential_id}` with `LastProvider` counting
       passkeys; `GET /v1/me` lists passkeys; Apple `consent-revoked` counts them; passkey sign-up caps; tests with a
       software authenticator cover each purpose, a replayed or expired ceremony, a wrong origin or `rp.id`, missing user
-      verification, an unknown credential, a backwards counter, and a handle taken between `options` and signup.
+      verification, an unknown credential, a missing or mismatched `userHandle`, a backwards counter, and a handle taken
+      between `options` and signup (the retry keeps the passkey and its user id).
 
 15. **Task 13 — Passkeys in `ants_client::accounts`** *(area: `wire`)*
     - *Scope:* `crates/ants-client/src/accounts/{auth,person,error}.rs`.
@@ -1580,6 +1593,6 @@ land under the single `PERMISSIONS_VERSION` `3 -> 4` bump, signed off by `quang`
 16. **Task 14 — Passkey checks in `ants doctor` and test mode (`ants-404`)** *(area: `accounts`)*
     - *Scope:* `crates/ants/src/doctor/web.rs`, `crates/ants/src/host/accounts/test_mode.rs`.
     - *Depends on:* Tasks 9c and 12.
-    - *Acceptance:* `ants doctor` warns on an `rp_id` that is not `public_origin`'s host or a suffix of it, or is an
-      IP address; test mode with `public_origin` on `localhost` passes an end-to-end passkey sign-up, sign-in and fresh
-      check driven by a virtual authenticator.
+    - *Acceptance:* `ants doctor` warns on an `rp_id` that is neither `public_origin`'s host nor a registrable suffix of
+      it, is a public suffix, or is an IP address; test mode with `public_origin` on `localhost` passes an end-to-end
+      passkey sign-up, sign-in and fresh check driven by a virtual authenticator.
