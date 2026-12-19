@@ -39,7 +39,7 @@ fn text_someone_else_wrote_shows_without_control_or_reordering_characters() {
     let quote = ants_proto::Quote::new(alice.clone(), HOSTILE);
     let reply = Envelope::on_thread(t("t1"), dev_a.clone(), alice, HOSTILE).quoting(ask.id, quote);
     let post = ChannelPost::on_thread("ops".parse().unwrap(), t("t1"), dev_a.clone(), HOSTILE);
-    let dead = DeadLetter::of_payload(dev_a, 7, 3, HOSTILE, HOSTILE.as_bytes());
+    let dead = DeadLetter::of_payload(dev_a, ants_proto::LogSeq::of_stream(7), 3, HOSTILE, HOSTILE.as_bytes());
     let read = entries(&[
         (ask.subject(), json(&ask)),
         (reply.subject(), json(&reply)),

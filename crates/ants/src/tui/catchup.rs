@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use ants_daemon::bus;
 use ants_daemon::config::{Summaries, SummaryConfig};
-use ants_proto::{ChannelId, JsDomain, SummaryRequest, ThreadId, ThreadSummary, UserId};
+use ants_proto::{ChannelId, JsDomain, LogSeq, SummaryRequest, ThreadId, ThreadSummary, UserId};
 use anyhow::{Context as _, Result, anyhow};
 use async_nats::jetstream;
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
@@ -254,7 +254,7 @@ pub fn draw_tldr(frame: &mut Frame, area: Rect, model: &Model, thread: &ThreadId
 
 /// Whether the TL;DR `tldr` of `thread` covers its last entry.
 fn current(data: &Data, thread: &ThreadId, tldr: &ThreadSummary) -> bool {
-    tldr.is_current(data.live.summary(thread).map_or(0, |s| s.last_reopening))
+    tldr.is_current(LogSeq::of_stream(data.live.summary(thread).map_or(0, |s| s.last_reopening)))
 }
 
 /// Draw the digest overlay.
@@ -703,7 +703,7 @@ mod tests {
             by: user("messenger"),
             asker: user("alice"),
             at: at(4),
-            upto: 2,
+            upto: ants_proto::LogSeq::of_stream(2),
             tokens: 9,
         };
         let ask = Ask::Tldr { thread: thread.clone(), ahead: false };

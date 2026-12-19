@@ -175,13 +175,15 @@ async fn the_hub_takes_what_a_leaf_kept_while_its_uplink_was_down() {
     let chan = ChannelPost::new("ops".parse().unwrap(), dev_a.clone(), "@dev-b kept");
     let stored = bus::store(&a_js, chan.subject(), &chan, &chan.id.to_string()).await.unwrap();
     assert_eq!(stored, bus::Stored::Outbox);
-    let dead = DeadLetter::of_envelope(dev_a.clone(), 1, 5, "harness crashed", direct.clone());
+    let dead =
+        DeadLetter::of_envelope(dev_a.clone(), ants_proto::LogSeq::of_stream(1), 5, "harness crashed", direct.clone());
     let stored = bus::store(&a_js, dead.subject(), &dead, &dead.msg_id()).await.unwrap();
     assert_eq!(stored, bus::Stored::Outbox);
     // dev-b may post these itself, but is not admitted from m1.
     let stray = NotesPost::new(thread.clone(), dev_b.clone(), "stray");
     assert!(notes::publish(&b_js, &stray, None).await.unwrap());
-    let stray_dead = DeadLetter::of_envelope(dev_b.clone(), 2, 5, "stray", direct.clone());
+    let stray_dead =
+        DeadLetter::of_envelope(dev_b.clone(), ants_proto::LogSeq::of_stream(2), 5, "stray", direct.clone());
     let stored = bus::store(&b_js, stray_dead.subject(), &stray_dead, &stray_dead.msg_id()).await.unwrap();
     assert_eq!(stored, bus::Stored::Outbox);
     // With a human on m1, the store takes chunks under every sender, as the stream does inboxes.

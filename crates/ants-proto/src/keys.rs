@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::LogSeq;
 #[cfg(doc)]
 use crate::{
     ATTEMPTS_BUCKET, ApprovalDecision, ApprovalRequest, ChannelPost, ChannelReadMarkers, ColonyEntry, DeadLetter,
@@ -63,7 +64,7 @@ pub fn thread_spend_key(ant: &UserId, thread: &ThreadId) -> String {
     format!("{ant}.{thread}.spend")
 }
 
-/// Key of the stream sequence of the last post on a channel thread the ant was shown, in [`SESSIONS_BUCKET`] beside
+/// Key of the [`LogSeq`] of the last post on a channel thread the ant was shown, in [`SESSIONS_BUCKET`] beside
 /// the thread's session: its next prompt on the thread shows the posts after it.
 pub fn channel_seen_key(ant: &UserId, thread: &ThreadId) -> String {
     format!("{ant}.{thread}.seen")
@@ -75,9 +76,9 @@ pub fn thread_origin_key(ant: &UserId, thread: &ThreadId) -> String {
     format!("{ant}.{thread}.origin")
 }
 
-/// Key of the marker that the mention notice of the ant's own channel post at stream sequence `seq` reached `human`,
+/// Key of the marker that the mention notice of the ant's own channel post at `seq` reached `human`,
 /// in [`SESSIONS_BUCKET`] ([`ChannelPost::mention_notice`]).
-pub fn mention_key(ant: &UserId, seq: u64, human: &UserId) -> String {
+pub fn mention_key(ant: &UserId, seq: LogSeq, human: &UserId) -> String {
     format!("{ant}.mention.{seq}.{human}")
 }
 
@@ -115,9 +116,9 @@ pub fn storage_warning_key(domain: Option<&str>, store: &str) -> String {
 
 pub(crate) const STORAGE_WARNING_PREFIX: &str = "_storage";
 
-/// Key of the attempt marker of the inbox message at stream sequence `seq` in [`ATTEMPTS_BUCKET`]. Keys start with the
+/// Key of the attempt marker of the inbox message at `seq` in [`ATTEMPTS_BUCKET`]. Keys start with the
 /// ant, so its credentials can be confined to its own.
-pub fn attempt_key(ant: &UserId, seq: u64) -> String {
+pub fn attempt_key(ant: &UserId, seq: LogSeq) -> String {
     format!("{ant}.{seq}")
 }
 

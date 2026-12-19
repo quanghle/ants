@@ -704,7 +704,7 @@ async fn the_assistant_lists_cancels_and_withdraws_for_its_human_on_requests_nam
         from: alice.clone(),
         channel: None,
         sent_at: chrono::Utc::now(),
-        seq,
+        seq: ants_proto::LogSeq::of_stream(seq),
         running,
         ahead: 0,
         redelivery: false,
@@ -913,10 +913,20 @@ async fn the_queue_counts_dead_letters_lists_finished_threads_and_leaves_out_ant
     store.store(Envelope::on_thread(owned.clone(), dev_b.clone(), alice.clone(), "deployed"));
     let build = Envelope::on_thread(dead.clone(), alice.clone(), dev_c.clone(), "build");
     store.store(build.clone());
-    store.dead(&ants_proto::DeadLetter::of_envelope(dev_c.clone(), 3, 5, "harness failed", build));
+    store.dead(&ants_proto::DeadLetter::of_envelope(
+        dev_c.clone(),
+        ants_proto::LogSeq::of_stream(3),
+        5,
+        "harness failed",
+        build,
+    ));
     store.store(Envelope::on_thread(fyi.clone(), dev_c.clone(), alice.clone(), "fyi"));
     store.store(Envelope::on_thread(done.clone(), bob.clone(), alice.clone(), "Lunch?"));
-    store.done.locked().push(ants_proto::ThreadDone::new(done.clone(), alice.clone(), 6));
+    store.done.locked().push(ants_proto::ThreadDone::new(
+        done.clone(),
+        alice.clone(),
+        ants_proto::LogSeq::of_stream(6),
+    ));
     let (url, token) = http_server(&mcp, &ThreadId::generate());
     let client = http_client(&url, &token).await;
 

@@ -177,9 +177,9 @@ fn kv_entries() {
         let reply = ReactionsReply { request_id: id(1), ant: user("dev-a"), message: id(2), outcome, responder };
         snap(&format!("reactions_reply_{kind}"), &reply);
     }
-    let unread = BTreeSet::from([4198]);
-    snap("read_marker", &ReadMarker { below: 4200, read: BTreeSet::from([4203, 4207]), unread });
-    let marker = ReadMarker { below: 4200, read: BTreeSet::from([4207]), ..ReadMarker::default() };
+    let unread = BTreeSet::from([seq(4198)]);
+    snap("read_marker", &ReadMarker { below: seq(4200), read: BTreeSet::from([seq(4203), seq(4207)]), unread });
+    let marker = ReadMarker { below: seq(4200), read: BTreeSet::from([seq(4207)]), ..ReadMarker::default() };
     snap("channel_read_markers", &ChannelReadMarkers { channels: BTreeMap::from([(channel(), marker)]) });
     snap(
         "thread_title",
@@ -204,7 +204,7 @@ fn kv_entries() {
         },
     );
     snap("sealed_title", &SealedTitle { thread_id: thread(), by: user("alice"), title: "Lunch".to_owned() });
-    let done = ThreadDone { thread_id: thread(), by: user("alice"), at: at(0), after: 4211, on_behalf_of: None };
+    let done = ThreadDone { thread_id: thread(), by: user("alice"), at: at(0), after: seq(4211), on_behalf_of: None };
     snap("thread_done", &done);
     let on_behalf = ThreadDone { by: user("asst"), ..done }.on_behalf(Some(user("alice")));
     snap("thread_done_on_behalf", &on_behalf);
@@ -216,7 +216,7 @@ fn kv_entries() {
             by: user("messenger"),
             asker: user("alice"),
             at: at(0),
-            upto: 4211,
+            upto: seq(4211),
             tokens: 1834,
         },
     );
@@ -224,7 +224,7 @@ fn kv_entries() {
         "thread_marks",
         &ThreadMarks {
             pinned: BTreeMap::from([(thread(), at(0))]),
-            archived: BTreeMap::from([(other_thread(), Archived { at: at(1), after: 4211 })]),
+            archived: BTreeMap::from([(other_thread(), Archived { at: at(1), after: seq(4211) })]),
             kept: BTreeMap::from([(thread(), at(2))]),
         },
     );

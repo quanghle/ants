@@ -1336,7 +1336,7 @@ async fn a_fired_wake_waits_behind_a_copilot_watchdog_and_a_legitimate_detached_
         assert!(held.queued_at.is_some() && held.admitted_at.is_none() && held.started_at.is_none());
         assert_eq!(held.reconcile_attempts, 0);
         let queue = queue_with(&bus, QueueRequest::new(bus.dev.clone(), ants_test_support::human())).await;
-        assert!(queue.messages.iter().any(|message| message.seq == wake_seq && message.running));
+        assert!(queue.messages.iter().any(|message| message.seq.get() == wake_seq && message.running));
         assert_eq!(copilot.prompts().len(), 2);
         let running = pool.background().await;
         assert!(children.iter().all(|pid| running.iter().any(|job| job.pid == *pid)));

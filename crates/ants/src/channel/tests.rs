@@ -177,8 +177,8 @@ fn archived_and_idle_threads_are_left_out_by_their_last_post() {
         at(ChannelPost::new(ops(), ants_test_support::human(), "deploying"), 2),
     );
     let mut archive = Archive { idle_before: Some(quiet.sent_at), ..Archive::default() };
-    archive.marks.archive(&done.thread_id, 3);
-    archive.marks.archive(&busy.thread_id, 3);
+    archive.marks.archive(&done.thread_id, ants_proto::LogSeq::of_stream(3));
+    archive.marks.archive(&busy.thread_id, ants_proto::LogSeq::of_stream(3));
     let reply = at(busy.reply(p("dev-a"), "done", &[], &Humans::default()).unwrap(), 4);
     let posts = [(1, &done), (2, &quiet), (3, &busy), (4, &reply)];
     let hidden = archive.hidden(posts);
@@ -496,15 +496,22 @@ async fn a_human_marks_channel_posts_read_for_itself_only() {
     assert_eq!(unread_at(none.clone(), ChannelNotify::All).await, all, "dev-a's chatter counts too");
     let mentions = reads::Unread { posts: 1, mentions: 1, other: 2 };
     assert_eq!(unread_at(none.clone(), ChannelNotify::Mentions).await, mentions, "bob's post goes apart too");
-    laptop.change(|m| [2, 3].into_iter().for_each(|i| m.mark(&ops(), seqs[i]))).await.unwrap();
-    let marked = phone.change(|m| m.mark(&ops(), seqs[0])).await.unwrap();
-    assert!(marked.is_read(&ops(), seqs[0]) && marked.is_read(&ops(), seqs[2]), "the phone keeps the laptop's mark");
+    laptop
+        .change(|m| [2, 3].into_iter().for_each(|i| m.mark(&ops(), ants_proto::LogSeq::of_stream(seqs[i]))))
+        .await
+        .unwrap();
+    let marked = phone.change(|m| m.mark(&ops(), ants_proto::LogSeq::of_stream(seqs[0]))).await.unwrap();
+    assert!(
+        marked.is_read(&ops(), ants_proto::LogSeq::of_stream(seqs[0]))
+            && marked.is_read(&ops(), ants_proto::LogSeq::of_stream(seqs[2])),
+        "the phone keeps the laptop's mark"
+    );
     assert_eq!(laptop.markers().await.unwrap().0, marked);
     assert_eq!(unread(marked).await, reads::Unread::default());
 
     let theirs = reads::ChannelReads::open(&b_js, &alice).await.unwrap();
     assert!(theirs.markers().await.is_err(), "bob reads alice's channel read markers");
-    assert!(theirs.change(|m| m.mark_through(&ops(), 9)).await.is_err());
+    assert!(theirs.change(|m| m.mark_through(&ops(), ants_proto::LogSeq::of_stream(9))).await.is_err());
     let ants = async { reads::ChannelReads::open(&d_js, &dev_a).await?.markers().await };
     assert!(ants.await.is_err(), "an ant has channel read markers");
 }

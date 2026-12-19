@@ -930,12 +930,16 @@ mod tests {
         let whys: Vec<Why> = items(&m.data, at(3)).into_iter().map(|i| i.why).collect();
         assert_eq!(whys, [Why::Finished]);
 
-        m.data.marker = Some(ants_proto::ReadMarker { below: 2, read: [].into(), unread: [].into() });
+        m.data.marker = Some(ants_proto::ReadMarker {
+            below: ants_proto::LogSeq::of_stream(2),
+            read: [].into(),
+            unread: [].into(),
+        });
         assert!(items(&m.data, at(3)).is_empty(), "read on any device, it leaves home");
         assert!(m.data.finished(&done));
         assert_eq!(m.data.state(&done), crate::tui::work::ThreadState::WaitingOnMe);
 
-        m.data.marker.as_mut().unwrap().unmark(2);
+        m.data.marker.as_mut().unwrap().unmark(ants_proto::LogSeq::of_stream(2));
         let whys: Vec<Why> = items(&m.data, at(3)).into_iter().map(|i| i.why).collect();
         assert_eq!(whys, [Why::Finished], "marked unread, it is back");
     }
@@ -1070,7 +1074,11 @@ mod tests {
         assert_eq!(m.key(Key::Char('d'), at(6)), Some(Action::Change(asked.clone(), Change::Done(true), last)));
         assert_eq!(m.key(Key::Enter, at(6)), Some(Action::Open(asked)));
         m.key(Key::Esc, at(6));
-        m.data.marker = Some(ants_proto::ReadMarker { below: 0, read: [1].into(), ..Default::default() });
+        m.data.marker = Some(ants_proto::ReadMarker {
+            below: ants_proto::LogSeq::ZERO,
+            read: [ants_proto::LogSeq::of_stream(1)].into(),
+            ..Default::default()
+        });
         assert_eq!(items(&m.data, at(6)).len(), 1, "read, it leaves home");
     }
 

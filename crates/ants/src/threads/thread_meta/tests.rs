@@ -40,8 +40,11 @@ async fn an_archived_thread_comes_back_flagged_once_a_message_is_stored_on_it() 
     };
 
     let after = last_sequence(&js).await.unwrap();
-    assert!(meta.change_marks(|m| m.archive(thread, after)).await.unwrap());
-    assert!(!meta.change_marks(|m| m.archive(thread, after)).await.unwrap(), "archived already");
+    assert!(meta.change_marks(|m| m.archive(thread, ants_proto::LogSeq::of_stream(after))).await.unwrap());
+    assert!(
+        !meta.change_marks(|m| m.archive(thread, ants_proto::LogSeq::of_stream(after))).await.unwrap(),
+        "archived already"
+    );
     assert!(listed(&Select::default()).await.is_empty(), "hidden by default");
     let archived = listed(&Select { archived: true, ..Default::default() }).await;
     assert!(archived[0].archived && !archived[0].new_activity);
@@ -53,7 +56,10 @@ async fn an_archived_thread_comes_back_flagged_once_a_message_is_stored_on_it() 
     assert_eq!(js.get_stream(STREAM).await.unwrap().cached_info().state.messages, 2, "nothing deleted");
 
     let after = last_sequence(&js).await.unwrap();
-    assert!(meta.change_marks(|m| m.archive(thread, after)).await.unwrap(), "archiving again moves on");
+    assert!(
+        meta.change_marks(|m| m.archive(thread, ants_proto::LogSeq::of_stream(after))).await.unwrap(),
+        "archiving again moves on"
+    );
     assert!(listed(&Select::default()).await.is_empty());
     assert!(meta.change_marks(|m| m.pin(thread)).await.unwrap());
     let pinned = listed(&Select { pinned: true, ..Default::default() }).await;
@@ -91,12 +97,15 @@ async fn a_thread_done_for_every_human_reopens_once_a_message_is_stored_on_it() 
     assert!(mark_done(&meta, thread, true, last).await.unwrap());
     assert!(!mark_done(&bob_meta, thread, true, last).await.unwrap(), "done already, for bob too");
     let done = bob_meta.done(thread).await.unwrap().unwrap();
-    assert_eq!((&done.by, done.after), (&alice, last));
+    assert_eq!((&done.by, done.after.get()), (&alice, last));
     assert!(meta.dones([thread, &ThreadId::generate()]).await.unwrap().contains_key(thread));
 
     store(&ask.reply(ask.to.clone(), "built", Role::Human).unwrap()).await;
     let later = last_reopening(&js, thread).await.unwrap();
-    assert!(!meta.done(thread).await.unwrap().unwrap().holds(later), "a reply reopens it");
+    assert!(
+        !meta.done(thread).await.unwrap().unwrap().holds(ants_proto::LogSeq::of_stream(later)),
+        "a reply reopens it"
+    );
     assert!(!mark_done(&meta, thread, false, later).await.unwrap(), "reopened: nothing to clear");
     assert_eq!(meta.done(thread).await.unwrap(), None, "the stale state is gone though");
     assert!(mark_done(&bob_meta, thread, true, later).await.unwrap());
@@ -129,7 +138,8 @@ async fn marks_and_titles_of_threads_with_no_message_left_are_forgotten_once_old
         meta.kv.put(title_key(thread), old_title(thread)).await.unwrap();
     }
     for thread in [&gone, &alive] {
-        let done = ThreadDone { at: long_ago, ..ThreadDone::new(thread.clone(), alice.clone(), 0) };
+        let done =
+            ThreadDone { at: long_ago, ..ThreadDone::new(thread.clone(), alice.clone(), ants_proto::LogSeq::ZERO) };
         meta.kv.put(done_key(thread), serde_json::to_vec(&done).unwrap()).await.unwrap();
     }
     meta.set_title(&fresh, "new").await.unwrap();
@@ -137,7 +147,7 @@ async fn marks_and_titles_of_threads_with_no_message_left_are_forgotten_once_old
         for thread in [&gone, &alive, &unordered] {
             m.pinned.insert(thread.clone(), long_ago);
         }
-        m.archived.insert(renamed.clone(), ants_proto::Archived { at: long_ago, after: 0 });
+        m.archived.insert(renamed.clone(), ants_proto::Archived { at: long_ago, after: ants_proto::LogSeq::ZERO });
         m.kept.insert(alive.clone(), Utc::now() - chrono::Duration::days(1));
         m.kept.insert(fresh.clone(), Utc::now());
         m.kept.insert(gone.clone(), long_ago);

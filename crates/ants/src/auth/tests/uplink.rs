@@ -480,7 +480,7 @@ async fn clients_on_a_leaf_node_reach_the_hub_stream_through_its_domain() {
     sessions.put(&key, "s1").await.unwrap();
     assert_eq!(sessions.get(&key).await.unwrap().as_deref(), Some(&b"s1"[..]));
     let attempts = bus::ensure_attempts(&a_js, Some(&domain), &dev_a).await.unwrap();
-    let marker = attempt_key(&dev_a, msg.info().unwrap().stream_sequence);
+    let marker = attempt_key(&dev_a, ants_proto::LogSeq::of_stream(msg.info().unwrap().stream_sequence));
     attempts.put(&marker, "started").await.unwrap();
     assert!(attempts.get(&marker).await.unwrap().is_some());
     attempts.delete(&marker).await.unwrap();

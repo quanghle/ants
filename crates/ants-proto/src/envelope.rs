@@ -9,8 +9,8 @@ use uuid::Uuid;
 
 use crate::{
     AdminProof, Answer, ApprovalDecision, ApprovalRequest, Attachment, DEFAULT_TURN_BUDGET, Error, Escalation, Humans,
-    Navigate, NavigatorWake, Questions, Role, RouteChange, RunId, Sealed, ThreadId, TrailEnd, TrailSpent, TrailStart,
-    TrailStep, UserId, subject,
+    LogSeq, Navigate, NavigatorWake, Questions, Role, RouteChange, RunId, Sealed, ThreadId, TrailEnd, TrailSpent,
+    TrailStart, TrailStep, UserId, subject,
 };
 #[cfg(doc)]
 use crate::{
@@ -252,13 +252,13 @@ pub struct Envelope {
 
 /// What a summary request ([`Envelope::summary`]) asks to summarise: the entries of one thread, a TL;DR stored under
 /// the thread's [`summary_key`] in [`THREADS_BUCKET`] ([`ThreadSummary`]), or of every thread with entries since a
-/// time, a digest nobody stores. Either covers the entries up to the ANTS stream sequence `upto`.
+/// time, a digest nobody stores. Either covers the entries up to [`LogSeq`] `upto`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SummaryRequest {
     #[serde(flatten)]
     pub of: SummaryOf,
-    /// The ANTS sequence of the last entry the text carries.
-    pub upto: u64,
+    /// The `log_seq` of the last entry the text carries.
+    pub upto: LogSeq,
     /// On the reply, the tokens the prompt spent, as the harness reported them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<u64>,
@@ -276,12 +276,12 @@ pub enum SummaryOf {
 
 impl SummaryRequest {
     /// A TL;DR of `thread` up to sequence `upto`.
-    pub fn thread(thread: ThreadId, upto: u64) -> Self {
+    pub fn thread(thread: ThreadId, upto: LogSeq) -> Self {
         Self { of: SummaryOf::Thread(thread), upto, tokens: None }
     }
 
     /// A digest of every thread with entries since `since`, up to sequence `upto`.
-    pub fn since(since: DateTime<Utc>, upto: u64) -> Self {
+    pub fn since(since: DateTime<Utc>, upto: LogSeq) -> Self {
         Self { of: SummaryOf::Since(since), upto, tokens: None }
     }
 

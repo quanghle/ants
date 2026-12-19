@@ -277,7 +277,9 @@ mod tests {
         let threads = HashSet::from([thread.clone()]);
         let mut entries = Entries::default();
         let title = |of: &ThreadId| serde_json::to_vec(&ThreadTitle::new(of.clone(), "Deploy", user("alice")).unwrap());
-        let done = serde_json::to_vec(&ThreadDone::new(thread.clone(), user("alice"), 7)).unwrap();
+        let done =
+            serde_json::to_vec(&ThreadDone::new(thread.clone(), user("alice"), ants_proto::LogSeq::of_stream(7)))
+                .unwrap();
         for of in [&thread, &other] {
             entries.take(THREADS_BUCKET, &title_key(of), &title(of).unwrap());
         }

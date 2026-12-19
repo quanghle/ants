@@ -35,7 +35,7 @@ async fn any_human_titles_a_thread_and_keeps_its_tldr_but_each_marks_only_its_ow
         by: dev_a.clone(),
         asker: alice.clone(),
         at: chrono::Utc::now(),
-        upto: 7,
+        upto: ants_proto::LogSeq::of_stream(7),
         tokens: 42,
     };
     alice_meta.put_summary(&tldr).await.unwrap();
@@ -50,7 +50,7 @@ async fn any_human_titles_a_thread_and_keeps_its_tldr_but_each_marks_only_its_ow
 
     assert!(alice_meta.change_marks(|m| m.pin(&thread)).await.unwrap());
     assert!(!alice_meta.change_marks(|m| m.pin(&thread)).await.unwrap(), "pinned already");
-    assert!(bob_meta.change_marks(|m| m.archive(&thread, 1)).await.unwrap());
+    assert!(bob_meta.change_marks(|m| m.archive(&thread, ants_proto::LogSeq::of_stream(1))).await.unwrap());
     assert!(alice_meta.marks().await.unwrap().pinned.contains_key(&thread), "bob's archive is bob's");
     assert!(bob_meta.change_marks(|m| m.unarchive(&thread)).await.unwrap());
     assert!(alice_meta.change_marks(|m| m.unpin(&thread)).await.unwrap());
@@ -100,7 +100,7 @@ async fn an_ant_s_daemon_reads_what_a_human_did_about_an_escalation() {
         async move { kv.put(key, value.into()).await.unwrap() }
     };
     crate::threads::thread_meta::Meta::open(&a_js, None, &alice).await.unwrap().set_done(&done, 20).await.unwrap();
-    let marker = ReadMarker { below: 10, ..ReadMarker::default() };
+    let marker = ReadMarker { below: ants_proto::LogSeq::of_stream(10), ..ReadMarker::default() };
     put(&reads, alice.to_string(), serde_json::to_vec(&marker).unwrap()).await;
     let mut prefs = NotifyPrefs::default();
     prefs.muted.insert(muted.clone(), now + chrono::TimeDelta::days(1));

@@ -5,8 +5,8 @@ use std::pin::pin;
 use std::time::Duration;
 
 use ants_proto::{
-    ChannelPost, DeadLetter, Envelope, SESSIONS_BUCKET, STREAM, ThreadOrigin, UserId, chan_consumer, inbox_consumer,
-    subject,
+    ChannelPost, DeadLetter, Envelope, LogSeq, SESSIONS_BUCKET, STREAM, ThreadOrigin, UserId, chan_consumer,
+    inbox_consumer, subject,
 };
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream;
@@ -191,7 +191,10 @@ pub async fn bury_undelivered(
                 });
                 origin.apply(post);
             }
-            (DeadLetter::of_payload(ant.clone(), seq, advisory.deliveries, &error, &msg.payload), post)
+            (
+                DeadLetter::of_payload(ant.clone(), LogSeq::of_stream(seq), advisory.deliveries, &error, &msg.payload),
+                post,
+            )
         }
     };
     // Straight to the hub's stream: the message to bury came from there.
@@ -221,7 +224,7 @@ async fn find(stream: &stream::Stream, ant: &UserId, seq: u64) -> Result<Option<
     let subject = subject::dead(ant);
     let mut letters = pin!(letters_on(stream, &subject));
     while let Some((dead_seq, letter)) = letters.try_next().await? {
-        if letter.is_ok_and(|dead| dead.stream_seq == seq) {
+        if letter.is_ok_and(|dead| dead.log_seq == LogSeq::of_stream(seq)) {
             return Ok(Some(dead_seq));
         }
     }

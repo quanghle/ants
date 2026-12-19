@@ -5,7 +5,7 @@
 //! ([`ChannelNotify`]) says which unread posts count.
 
 use ants_daemon::bus::relayed::GuardedKv as _;
-use ants_proto::{ChannelId, ChannelNotify, ChannelReadMarkers, Humans, ReadMarker, UserId, channel_reads_key};
+use ants_proto::{ChannelId, ChannelNotify, ChannelReadMarkers, Humans, LogSeq, ReadMarker, UserId, channel_reads_key};
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream;
 use async_nats::jetstream::kv::{self, Operation};
@@ -91,7 +91,7 @@ impl Unread {
     ) -> Self {
         let mut unread = Self::default();
         for (seq, from, mentions) in posts {
-            if from == me || marker.is_some_and(|m| m.is_read(seq)) {
+            if from == me || marker.is_some_and(|m| m.is_read(LogSeq::of_stream(seq))) {
                 continue;
             }
             let mentioned = mentions.contains(me);
@@ -119,7 +119,7 @@ pub async fn unread(
     archive: Option<&super::Archive>,
 ) -> Result<Unread> {
     let marker = markers.channels.get(channel);
-    let from = marker.map_or(0, |m| m.below + 1);
+    let from = marker.map_or(0, |m| m.below.get() + 1);
     let posts = super::read_from(js, reader, channel, from).await?;
     // A thread with an unread post has its later posts read too, so its last post is among those read.
     let hidden =

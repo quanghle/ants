@@ -22,7 +22,7 @@ use std::cell::{Cell, RefCell};
 
 use ants_client::attachments::Listed;
 use ants_client::entry::{Entry, Kind, last_reopening, repeated_posts};
-use ants_proto::{ApprovalRequest, Quote, ThreadId, UserId, Uuid};
+use ants_proto::{ApprovalRequest, LogSeq, Quote, ThreadId, UserId, Uuid};
 use chrono::{DateTime, Utc};
 
 use super::acts::{About, Change};
@@ -412,7 +412,9 @@ impl Page {
             pinned: marks.pinned.contains_key(thread),
             muted: about.and_then(|a| a.muted).is_some_and(|until| now < until),
             archived: marks.archived.contains_key(thread) || idle,
-            done: about.and_then(|a| a.done.as_ref()).is_some_and(|d| d.holds(self.last_reopening(data))),
+            done: about
+                .and_then(|a| a.done.as_ref())
+                .is_some_and(|d| d.holds(LogSeq::of_stream(self.last_reopening(data)))),
         }
     }
 

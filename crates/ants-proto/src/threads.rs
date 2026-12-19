@@ -10,7 +10,7 @@ use crate::{
     Envelope, STREAM, THREADS_BUCKET, assisted_marks_key, assisted_reminders_key, done_key, marks_key, reminders_key,
     summary_key, title_key,
 };
-use crate::{Error, MAX_TITLE, Sealed, ThreadId, UserId, Uuid};
+use crate::{Error, LogSeq, MAX_TITLE, Sealed, ThreadId, UserId, Uuid};
 
 /// The title of a thread, under its [`title_key`] in [`THREADS_BUCKET`]: one per thread, shared by every human, which
 /// any human sets, renames or clears. `by` is the human that last set it, as its CLI says, or the ant whose suggestion
@@ -60,8 +60,8 @@ impl ThreadTitle {
 }
 
 /// The TL;DR of a thread, under its [`summary_key`] in [`THREADS_BUCKET`]: the text of `by`'s reply to the summary
-/// request ([`Envelope::summary`]) of `asker` (`for` on the wire), covering the thread's entries up to the [`STREAM`]
-/// sequence `upto`, and the tokens the prompt spent. Any human's CLI puts or deletes it, for every human; no ant reads
+/// request ([`Envelope::summary`]) of `asker` (`for` on the wire), covering the thread's entries up to the [`LogSeq`]
+/// `upto`, and the tokens the prompt spent. Any human's CLI puts or deletes it, for every human; no ant reads
 /// or writes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadSummary {
@@ -73,14 +73,14 @@ pub struct ThreadSummary {
     #[serde(rename = "for")]
     pub asker: UserId,
     pub at: DateTime<Utc>,
-    pub upto: u64,
+    pub upto: LogSeq,
     pub tokens: u64,
 }
 
 impl ThreadSummary {
-    /// Whether it still covers the thread whose last message, post or note is at [`STREAM`] sequence `last_seq`: no
+    /// Whether it still covers the thread whose last message, post or note is at `last_seq`: no
     /// entry came after `upto`.
-    pub fn is_current(&self, last_seq: u64) -> bool {
+    pub fn is_current(&self, last_seq: LogSeq) -> bool {
         last_seq <= self.upto
     }
 }
@@ -90,8 +90,8 @@ fn breaks_title(c: char) -> bool {
 }
 
 /// A thread marked done, under its [`done_key`] in [`THREADS_BUCKET`]: one state per thread, shared by every human,
-/// which any human sets or clears and no ant writes. `by` is the human that marked it, `after` the [`STREAM`]
-/// sequence of the last message, channel post or note on the thread it saw: one stored above it reopens the thread
+/// which any human sets or clears and no ant writes. `by` is the human that marked it, `after` the [`LogSeq`]
+/// of the last message, channel post or note on the thread it saw: one stored above it reopens the thread
 /// ([`ThreadDone::holds`]) without a write, as new activity shows on an archived thread. Being done changes no ant's
 /// work, reply or notification, but ends the reminders of an escalation it came after, which an ant's daemon reads it
 /// for.
@@ -100,7 +100,7 @@ pub struct ThreadDone {
     pub thread_id: ThreadId,
     pub by: UserId,
     pub at: DateTime<Utc>,
-    pub after: u64,
+    pub after: LogSeq,
     /// The human whose assistant, `by`, marked the thread done for it ([`crate::Acting`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_behalf_of: Option<UserId>,
@@ -110,8 +110,8 @@ pub struct ThreadDone {
 pub const THREAD_UNDONE: &[u8] = b"undone";
 
 impl ThreadDone {
-    /// `thread_id` marked done by `by` now, as of sequence `after`.
-    pub fn new(thread_id: ThreadId, by: UserId, after: u64) -> Self {
+    /// `thread_id` marked done by `by` now, as of `after`.
+    pub fn new(thread_id: ThreadId, by: UserId, after: LogSeq) -> Self {
         Self { thread_id, by, at: Utc::now(), after, on_behalf_of: None }
     }
 
@@ -121,8 +121,8 @@ impl ThreadDone {
         Self { on_behalf_of: human, ..self }
     }
 
-    /// Whether the thread is still done, the last message, channel post or note stored on it having sequence `last`.
-    pub fn holds(&self, last: u64) -> bool {
+    /// Whether the thread is still done, the last message, channel post or note stored on it at `last`.
+    pub fn holds(&self, last: LogSeq) -> bool {
         last <= self.after
     }
 }
@@ -275,12 +275,12 @@ pub struct ThreadMarks {
     pub kept: std::collections::BTreeMap<ThreadId, DateTime<Utc>>,
 }
 
-/// When a thread was archived, and the last [`STREAM`] sequence then: a message on the thread stored after it is new
+/// When a thread was archived, and the last [`LogSeq`] then: a message on the thread stored after it is new
 /// activity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Archived {
     pub at: DateTime<Utc>,
-    pub after: u64,
+    pub after: LogSeq,
 }
 
 /// How a human marked a thread ([`ThreadMarks::mark`]).
@@ -312,9 +312,9 @@ impl ThreadMarks {
         self.pinned.remove(thread).is_some()
     }
 
-    /// Archive `thread` as of `after`, the last [`STREAM`] sequence now, unpinning it. Whether that changed anything:
+    /// Archive `thread` as of `after`, the last [`LogSeq`] now, unpinning it. Whether that changed anything:
     /// archiving it again once a message was stored on it since moves `after` on, so that message is no longer new.
-    pub fn archive(&mut self, thread: &ThreadId, after: u64) -> bool {
+    pub fn archive(&mut self, thread: &ThreadId, after: LogSeq) -> bool {
         let unpinned = self.pinned.remove(thread).is_some();
         self.kept.remove(thread);
         if self.archived.get(thread).is_some_and(|a| a.after >= after) {
@@ -367,8 +367,8 @@ impl ThreadMarks {
         had - self.pinned.len() - self.archived.len() - self.kept.len()
     }
 
-    /// How `thread`, whose last message read has [`STREAM`] sequence `last`, is marked.
-    pub fn mark(&self, thread: &ThreadId, last: u64) -> Option<Mark> {
+    /// How `thread`, whose last message read is at `last`, is marked.
+    pub fn mark(&self, thread: &ThreadId, last: LogSeq) -> Option<Mark> {
         if self.pinned.contains_key(thread) {
             return Some(Mark::Pinned);
         }
@@ -393,12 +393,12 @@ impl ThreadMarks {
         !self.pinned.contains_key(thread) && !self.archived.contains_key(thread) && active_at <= cutoff
     }
 
-    /// How `thread`, whose last message read has [`STREAM`] sequence `last` and was stored at `last_at`, is marked,
+    /// How `thread`, whose last message read is at `last` and was stored at `last_at`, is marked,
     /// [`Mark::Idle`] included when threads idle since `cutoff` count as archived.
     pub fn mark_at(
         &self,
         thread: &ThreadId,
-        last: u64,
+        last: LogSeq,
         last_at: DateTime<Utc>,
         cutoff: Option<DateTime<Utc>>,
     ) -> Option<Mark> {
@@ -407,7 +407,13 @@ impl ThreadMarks {
 
     /// Whether lists leave `thread` out, marked as [`ThreadMarks::mark_at`] says: archived with no message stored on
     /// it since, or idle.
-    pub fn hides(&self, thread: &ThreadId, last: u64, last_at: DateTime<Utc>, cutoff: Option<DateTime<Utc>>) -> bool {
+    pub fn hides(
+        &self,
+        thread: &ThreadId,
+        last: LogSeq,
+        last_at: DateTime<Utc>,
+        cutoff: Option<DateTime<Utc>>,
+    ) -> bool {
         matches!(self.mark_at(thread, last, last_at, cutoff), Some(Mark::Archived { new_activity: false } | Mark::Idle))
     }
 }
@@ -422,18 +428,18 @@ mod tests {
         let (t1, t2) = (ThreadId::generate(), ThreadId::generate());
         let mut marks = ThreadMarks::default();
         assert!(marks.pin(&t1) && !marks.pin(&t1));
-        assert_eq!(marks.mark(&t1, 5), Some(Mark::Pinned));
-        assert!(marks.archive(&t1, 10), "archiving unpins");
+        assert_eq!(marks.mark(&t1, LogSeq::of_stream(5)), Some(Mark::Pinned));
+        assert!(marks.archive(&t1, LogSeq::of_stream(10)), "archiving unpins");
         assert!(!marks.pinned.contains_key(&t1));
-        assert!(!marks.archive(&t1, 10), "archived already");
-        assert_eq!(marks.mark(&t1, 10), Some(Mark::Archived { new_activity: false }));
-        assert_eq!(marks.mark(&t1, 11), Some(Mark::Archived { new_activity: true }));
-        assert!(marks.archive(&t1, 11), "archiving again moves past the new message");
-        assert_eq!(marks.mark(&t1, 11), Some(Mark::Archived { new_activity: false }));
+        assert!(!marks.archive(&t1, LogSeq::of_stream(10)), "archived already");
+        assert_eq!(marks.mark(&t1, LogSeq::of_stream(10)), Some(Mark::Archived { new_activity: false }));
+        assert_eq!(marks.mark(&t1, LogSeq::of_stream(11)), Some(Mark::Archived { new_activity: true }));
+        assert!(marks.archive(&t1, LogSeq::of_stream(11)), "archiving again moves past the new message");
+        assert_eq!(marks.mark(&t1, LogSeq::of_stream(11)), Some(Mark::Archived { new_activity: false }));
         assert!(marks.pin(&t1) && marks.archived.is_empty(), "pinning unarchives");
         assert!(marks.unpin(&t1) && !marks.unpin(&t1));
         assert!(!marks.unarchive(&t2));
-        assert_eq!(marks.mark(&t2, 1), None);
+        assert_eq!(marks.mark(&t2, LogSeq::of_stream(1)), None);
         let json = serde_json::to_string(&marks).unwrap();
         assert_eq!(json, "{}");
         assert_eq!(serde_json::from_str::<ThreadMarks>(&json).unwrap(), marks);
@@ -447,31 +453,42 @@ mod tests {
         let (cutoff, old, recent) = (now - chrono::TimeDelta::days(14), now - chrono::TimeDelta::days(20), now);
         assert!(marks.idle(&thread, old, cutoff) && marks.idle(&thread, cutoff, cutoff));
         assert!(!marks.idle(&thread, recent, cutoff), "a new message makes it active");
-        assert_eq!(marks.mark_at(&thread, 1, old, Some(cutoff)), Some(Mark::Idle));
-        assert_eq!(marks.mark_at(&thread, 1, old, None), None, "auto-archiving off");
+        assert_eq!(marks.mark_at(&thread, LogSeq::of_stream(1), old, Some(cutoff)), Some(Mark::Idle));
+        assert_eq!(marks.mark_at(&thread, LogSeq::of_stream(1), old, None), None, "auto-archiving off");
 
         assert!(marks.keep(&thread));
         assert!(!marks.idle(&thread, old, cutoff), "kept from now on");
         assert!(marks.idle(&thread, old, now + chrono::TimeDelta::days(1)), "idle again once idle since keeping it");
-        assert!(marks.archive(&thread, 1) && marks.kept.is_empty(), "archiving drops the keep");
-        assert_eq!(marks.mark_at(&thread, 1, old, Some(cutoff)), Some(Mark::Archived { new_activity: false }));
+        assert!(marks.archive(&thread, LogSeq::of_stream(1)) && marks.kept.is_empty(), "archiving drops the keep");
+        assert_eq!(
+            marks.mark_at(&thread, LogSeq::of_stream(1), old, Some(cutoff)),
+            Some(Mark::Archived { new_activity: false })
+        );
         assert!(!marks.idle(&thread, old, cutoff), "archived by hand instead");
         assert!(marks.keep(&thread) && marks.pin(&thread) && marks.kept.is_empty(), "pinning drops the keep");
         assert!(!marks.idle(&thread, old, cutoff) && !marks.keep(&thread), "a pinned thread is never idle");
-        assert_eq!(marks.mark_at(&thread, 1, old, Some(cutoff)), Some(Mark::Pinned));
+        assert_eq!(marks.mark_at(&thread, LogSeq::of_stream(1), old, Some(cutoff)), Some(Mark::Pinned));
     }
 
     #[test]
     fn an_assistant_s_marks_and_snoozes_count_only_where_the_human_has_none_of_its_own() {
         let (t1, t2, t3) = (ThreadId::generate(), ThreadId::generate(), ThreadId::generate());
         let (mut own, mut assisted) = (ThreadMarks::default(), ThreadMarks::default());
-        assert!(own.pin(&t1) && own.archive(&t2, 5));
-        assert!(assisted.archive(&t1, 7) && assisted.pin(&t2) && assisted.pin(&t3));
+        assert!(own.pin(&t1) && own.archive(&t2, LogSeq::of_stream(5)));
+        assert!(assisted.archive(&t1, LogSeq::of_stream(7)) && assisted.pin(&t2) && assisted.pin(&t3));
         assisted.kept.insert(t3.clone(), Utc::now());
         let merged = own.clone().with_assisted(&assisted);
-        assert_eq!(merged.mark(&t1, 9), Some(Mark::Pinned), "the human's own pin wins");
-        assert_eq!(merged.mark(&t2, 9), Some(Mark::Archived { new_activity: true }), "as does its own archive");
-        assert_eq!(merged.mark(&t3, 9), Some(Mark::Pinned), "the assistant's pin counts where the human has none");
+        assert_eq!(merged.mark(&t1, LogSeq::of_stream(9)), Some(Mark::Pinned), "the human's own pin wins");
+        assert_eq!(
+            merged.mark(&t2, LogSeq::of_stream(9)),
+            Some(Mark::Archived { new_activity: true }),
+            "as does its own archive"
+        );
+        assert_eq!(
+            merged.mark(&t3, LogSeq::of_stream(9)),
+            Some(Mark::Pinned),
+            "the assistant's pin counts where the human has none"
+        );
         assert!(merged.kept.is_empty(), "the assistant keeps no thread");
         assert_eq!(own.clone().with_assisted(&ThreadMarks::default()), own);
 
@@ -495,7 +512,7 @@ mod tests {
         let long_ago = before - chrono::Duration::seconds(1);
         marks.pin(&gone);
         marks.pinned.insert(old_gone.clone(), long_ago);
-        marks.archived.insert(kept.clone(), Archived { at: long_ago, after: 1 });
+        marks.archived.insert(kept.clone(), Archived { at: long_ago, after: LogSeq::of_stream(1) });
         let mut pruned = marks.clone();
         let inactive = |_: &ThreadId, _| false;
         assert_eq!(pruned.prune(before, |t| *t != kept, inactive), 1, "only the old mark of a thread gone");
@@ -517,10 +534,10 @@ mod tests {
 
     #[test]
     fn a_thread_is_done_until_a_message_is_stored_after_the_one_seen() {
-        let done = ThreadDone::new(ThreadId::generate(), p("alice"), 10);
+        let done = ThreadDone::new(ThreadId::generate(), p("alice"), LogSeq::of_stream(10));
         assert_eq!(done_key(&done.thread_id), format!("done.{}", done.thread_id));
-        assert!(done.holds(3) && done.holds(10));
-        assert!(!done.holds(11), "a later message reopens it");
+        assert!(done.holds(LogSeq::of_stream(3)) && done.holds(LogSeq::of_stream(10)));
+        assert!(!done.holds(LogSeq::of_stream(11)), "a later message reopens it");
     }
 
     #[test]

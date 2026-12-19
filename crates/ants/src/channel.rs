@@ -19,8 +19,8 @@ pub use ants_daemon::channel::list;
 use ants_daemon::channel::{CLOCK_SLACK, Stored, load, read_back};
 use ants_daemon::records::direct_kv::{DirectKv, Lookup};
 use ants_proto::{
-    CHANNELS_BUCKET, ChannelEntry, ChannelId, ChannelPost, Humans, ThreadId, ThreadMarks, ThreadOrigin, UserId, Uuid,
-    subject,
+    CHANNELS_BUCKET, ChannelEntry, ChannelId, ChannelPost, Humans, LogSeq, ThreadId, ThreadMarks, ThreadOrigin, UserId,
+    Uuid, subject,
 };
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream::kv;
@@ -663,7 +663,7 @@ impl Archive {
             last.insert(&post.thread_id, (seq, post.sent_at));
         }
         last.into_iter()
-            .filter(|(thread, (seq, at))| self.marks.hides(thread, *seq, *at, self.idle_before))
+            .filter(|(thread, (seq, at))| self.marks.hides(thread, LogSeq::of_stream(*seq), *at, self.idle_before))
             .map(|(thread, _)| thread.clone())
             .collect()
     }

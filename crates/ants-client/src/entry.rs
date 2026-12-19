@@ -540,7 +540,7 @@ mod tests {
             reason: Some(EscalationReason::Cap),
             stuck: Some(user("dev-b")),
             suggested_title: Some("A title".into()),
-            summary: Some(SummaryRequest::thread(thread.clone(), 4)),
+            summary: Some(SummaryRequest::thread(thread.clone(), ants_proto::LogSeq::of_stream(4))),
             question: Some(Questions::new(vec![question]).unwrap()),
             answer: Some(Answer { question: id(2), picks: vec![ants_proto::Pick::option(1)] }),
             tool: Some(ToolCall {

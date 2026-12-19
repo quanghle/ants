@@ -12,7 +12,7 @@ use ants_daemon::bus::relayed::GuardedKv as _;
 use ants_daemon::records::reactions::{self, Change, Reactions};
 use ants_proto::{
     CHANNELS_BUCKET, ChannelEntry, ChannelId, ChannelNotify, ChannelReadMarkers, HUMANS_BUCKET, Humans, JsDomain,
-    Reaction, ReadMarker, TeamDirectory, ThreadId, UserId, Uuid,
+    LogSeq, Reaction, ReadMarker, TeamDirectory, ThreadId, UserId, Uuid,
 };
 use anyhow::Result;
 use async_nats::jetstream;
@@ -460,8 +460,8 @@ async fn mark_channel(
         ChannelReads::open(&js, &me)
             .await?
             .change(|markers| match &marks {
-                Mark::Through(seq) => markers.mark_through(&channel, *seq),
-                Mark::Posts(seqs) => seqs.iter().for_each(|seq| markers.mark(&channel, *seq)),
+                Mark::Through(seq) => markers.mark_through(&channel, LogSeq::of_stream(*seq)),
+                Mark::Posts(seqs) => seqs.iter().for_each(|seq| markers.mark(&channel, LogSeq::of_stream(*seq))),
             })
             .await
     }
@@ -491,7 +491,7 @@ impl super::model::Model {
             return None;
         }
         if let Some(marker) = &mut self.data.marker {
-            seqs.iter().for_each(|seq| marker.unmark(*seq));
+            seqs.iter().for_each(|seq| marker.unmark(LogSeq::of_stream(*seq)));
         }
         if self.open() == Some(&thread) && self.pages.len() > 1 {
             self.pop();

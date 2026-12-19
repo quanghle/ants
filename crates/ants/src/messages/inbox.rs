@@ -23,7 +23,7 @@ use ants_daemon::delivery::unserved;
 use ants_daemon::people::humans::Registry;
 use ants_daemon::records::reactions::{self, Reacted};
 use ants_daemon::stream::reading::{self, Reading};
-use ants_proto::{Acting, Envelope, Question, Questions, ReadMarker, Role, ThreadId, UserId, Uuid, subject};
+use ants_proto::{Acting, Envelope, LogSeq, Question, Questions, ReadMarker, Role, ThreadId, UserId, Uuid, subject};
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream;
 use async_nats::jetstream::consumer::DeliverPolicy;
@@ -220,8 +220,8 @@ impl Inbox {
         let (marker, _) = self.marker().await?;
         let mut found = Vec::new();
         let mut marks = Vec::new();
-        for (seq, envelope) in self.read(marker.first_unread()).await? {
-            if marker.is_read(seq) {
+        for (seq, envelope) in self.read(marker.first_unread().get()).await? {
+            if marker.is_read(LogSeq::of_stream(seq)) {
                 continue;
             }
             match envelope {
@@ -275,7 +275,7 @@ impl Inbox {
         if self.start.is_none() {
             // Only what is stored from now on.
             let (marker, _) = self.marker().await?;
-            self.read(marker.first_unread()).await?;
+            self.read(marker.first_unread().get()).await?;
         }
         let mut rescan = tokio::time::interval(RESCAN);
         rescan.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -543,7 +543,10 @@ mod tests {
         assert_eq!(json["notice"], "mcp_sign_in");
         assert_eq!(texts(&inbox.unread(&select).await.unwrap()), ["sign in", "model still unavailable"]);
         assert!(inbox.unread(&peek).await.unwrap().is_empty());
-        assert!(inbox.marker().await.unwrap().0.is_read(inbox.cursor), "the skipped notice cannot pin the marker");
+        assert!(
+            inbox.marker().await.unwrap().0.is_read(ants_proto::LogSeq::of_stream(inbox.cursor)),
+            "the skipped notice cannot pin the marker"
+        );
 
         let seqs = inbox.on_thread(&thread, DeliverPolicy::All).await.unwrap();
         assert_eq!(seqs.len(), 2, "the actionable notice and the escalation are eligible for --unread");
@@ -809,7 +812,7 @@ mod tests {
         assert!(b_kv.get("alice").await.is_err());
         assert!(b_kv.put("alice", "{}".into()).await.is_err(), "bob moves alice's read marker");
         let marker: ReadMarker = serde_json::from_slice(&kv.get("alice").await.unwrap().unwrap()).unwrap();
-        assert!(marker.below > 0);
+        assert!(marker.below > ants_proto::LogSeq::ZERO);
         let consumer = jetstream::consumer::pull::Config {
             durable_name: Some(inbox_consumer(&alice)),
             filter_subject: subject::inbox_of(&alice),

@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use ants_proto::{
-    JsDomain, NOTIFY_BUCKET, NotifyPrefs, READ_BUCKET, ReadMarker, Reminders, THREADS_BUCKET, ThreadDone, ThreadId,
-    ThreadSnoozes, UserId, done_key, reminders_key,
+    JsDomain, LogSeq, NOTIFY_BUCKET, NotifyPrefs, READ_BUCKET, ReadMarker, Reminders, THREADS_BUCKET, ThreadDone,
+    ThreadId, ThreadSnoozes, UserId, done_key, reminders_key,
 };
 use anyhow::Result;
 use async_nats::jetstream;
@@ -81,11 +81,11 @@ impl State {
         let latest = seqs.iter().max();
         let done = self.done.as_ref().filter(|d| d.thread_id == *thread);
         if let (Some(done), Some(latest)) = (done, latest)
-            && *latest <= done.after
+            && *latest <= done.after.get()
         {
             return Heeded::Done;
         }
-        if self.read.as_ref().is_some_and(|read| seqs.iter().any(|seq| read.is_read(*seq))) {
+        if self.read.as_ref().is_some_and(|read| seqs.iter().any(|seq| read.is_read(LogSeq::of_stream(*seq)))) {
             return Heeded::Read;
         }
         if self.prefs.as_ref().is_some_and(|prefs| prefs.is_muted(thread, now)) {
@@ -108,14 +108,20 @@ mod tests {
     #[test]
     fn done_after_the_latest_read_muted_or_snoozed_each_heed_the_escalation() {
         let (thread, now) = (ThreadId::generate(), Utc::now());
-        let done = |after| Some(ThreadDone::new(thread.clone(), ants_test_support::human(), after));
+        let done = |after| {
+            Some(ThreadDone::new(thread.clone(), ants_test_support::human(), ants_proto::LogSeq::of_stream(after)))
+        };
         let heeded = |state: State, seqs: &[u64]| state.heeded(&thread, seqs, now);
         assert_eq!(heeded(State::default(), &[3]), Heeded::No);
         assert_eq!(heeded(State { done: done(5), ..State::default() }, &[3, 5]), Heeded::Done);
         assert_eq!(heeded(State { done: done(4), ..State::default() }, &[3, 5]), Heeded::No, "before the latest");
         assert_eq!(heeded(State { done: done(4), ..State::default() }, &[]), Heeded::No, "no sequence");
 
-        let read = ReadMarker { below: 2, read: [5].into(), unread: Default::default() };
+        let read = ReadMarker {
+            below: ants_proto::LogSeq::of_stream(2),
+            read: [ants_proto::LogSeq::of_stream(5)].into(),
+            unread: Default::default(),
+        };
         assert_eq!(heeded(State { read: Some(read.clone()), ..State::default() }, &[3, 5]), Heeded::Read);
         assert_eq!(heeded(State { read: Some(read), ..State::default() }, &[3, 4]), Heeded::No);
 

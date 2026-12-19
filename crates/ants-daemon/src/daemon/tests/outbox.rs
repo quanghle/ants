@@ -363,7 +363,7 @@ async fn dead_letter_kept_on_the_extra_delivery(back: UplinkBack) {
     let ((), kept) = tokio::join!(bus.serve_timed(&pool, &ctrl_c, progress_every, ack_wait), down);
     drop(pool);
     assert!(kept.last_delivery.is_some(), "{kept:?}");
-    assert_eq!(kept.dead.stream_seq, seq);
+    assert_eq!(kept.dead.log_seq.get(), seq);
 
     let notices = || async {
         let mut notices = Vec::new();
@@ -603,7 +603,7 @@ async fn a_message_held_past_the_ack_wait_keeps_its_attempts() {
     tokio::join!(bus.serve_timed(&pool, &ctrl_c, progress_every, ack_wait), check);
     let letters = dead::list(&stream).await.unwrap();
     assert_eq!(letters.len(), 1);
-    assert_eq!(letters[0].1.stream_seq, seq);
+    assert_eq!(letters[0].1.log_seq.get(), seq);
     assert!(letters[0].1.deliveries > MAX_ATTEMPTS as u64, "the server counted the delivery in hand");
     assert_eq!(log.locked().doomed_failed, MAX_ATTEMPTS as usize, "every attempt prompted");
 }
@@ -650,7 +650,7 @@ async fn junk_whose_dead_letter_is_kept_in_the_outbox_is_terminated_once_the_upl
     tokio::join!(bus.serve_timed(&pool, &ctrl_c, progress_every, ack_wait), check);
     let letters = dead::list(&stream).await.unwrap();
     assert_eq!(letters.len(), 1, "{letters:?}");
-    assert_eq!(letters[0].1.stream_seq, seq);
+    assert_eq!(letters[0].1.log_seq.get(), seq);
     assert!(letters[0].1.error.contains("not an envelope"), "{}", letters[0].1.error);
     assert_eq!(bus.metrics.dead_letters(), 1, "counted once");
     assert_eq!(log.locked().prompted, 0);

@@ -2,7 +2,7 @@
 //! webhook posts triaged, and the owner, creator and origin threads keep.
 
 use super::*;
-use crate::{HumanEntry, Role, mention_key, p};
+use crate::{HumanEntry, LogSeq, Role, mention_key, p};
 
 #[test]
 fn channel_posts_start_threads_and_are_checked_against_their_subject() {
@@ -144,7 +144,7 @@ fn a_mention_notifies_human_members_and_wakes_ant_members() {
     assert_eq!(notice.mention, Some(Mention { channel: c, post: mixed.id, author: None }));
     assert_eq!(notice.subject(), subject::inbox(&alice, &p("dev-a")));
     assert_eq!(mixed.mention_msg_id(&alice), format!("mention.{}.alice", mixed.id));
-    assert_eq!(mention_key(&p("dev-a"), 7, &alice), "dev-a.mention.7.alice");
+    assert_eq!(mention_key(&p("dev-a"), LogSeq::of_stream(7), &alice), "dev-a.mention.7.alice");
 
     let json = serde_json::to_value(&notice).unwrap();
     assert_eq!(json["mention"]["channel"], "ops");

@@ -529,15 +529,19 @@ fn reading_marks_read_on_every_device_by_compare_and_set() {
     assert_eq!(block_on(client.marker()).unwrap(), Marked::default(), "no marker yet");
     let read = MarkRead { seqs: vec![2, 3], start: Some(1), inbox: vec![2, 3, 5] };
     let marked = block_on(client.mark_read(read)).unwrap();
-    assert_eq!((marked.marker.below, marked.revision), (3, 1));
+    assert_eq!((marked.marker.below.get(), marked.revision), (3, 1));
     assert_eq!(server.value("$KV.ants_read.alice").as_deref(), Some(r#"{"below":3}"#));
     assert_eq!(block_on(client.marker()).unwrap(), marked);
 
     // Another device marks message 9 read between this one's read of the marker and its put: both marks stay.
-    let theirs = ReadMarker { below: 3, read: [9].into(), ..ReadMarker::default() };
+    let theirs = ReadMarker {
+        below: ants_proto::LogSeq::of_stream(3),
+        read: [ants_proto::LogSeq::of_stream(9)].into(),
+        ..ReadMarker::default()
+    };
     server.0.borrow_mut().racing.push_back(theirs);
     let marked = block_on(client.mark_read(MarkRead { seqs: vec![5], ..MarkRead::default() })).unwrap();
-    assert_eq!(marked.marker.read.iter().copied().collect::<Vec<_>>(), [5, 9]);
+    assert_eq!(marked.marker.read.iter().map(|seq| seq.get()).collect::<Vec<_>>(), [5, 9]);
     assert_eq!(marked.revision, 3);
     assert!(!inbox::unread(Some(&marked.marker), 9) && inbox::unread(Some(&marked.marker), 6));
 
@@ -546,7 +550,8 @@ fn reading_marks_read_on_every_device_by_compare_and_set() {
     assert_eq!(block_on(client.mark_read(MarkRead::default())).unwrap(), unmarked, "nothing to mark");
 
     // A marker that keeps moving is given up on.
-    let moving = (0..inbox::CONFLICTS as u64).map(|n| ReadMarker { below: 100 + n, ..ReadMarker::default() });
+    let moving = (0..inbox::CONFLICTS as u64)
+        .map(|n| ReadMarker { below: ants_proto::LogSeq::of_stream(100 + n), ..ReadMarker::default() });
     server.0.borrow_mut().racing.extend(moving);
     let failed = block_on(client.mark_read(MarkRead { seqs: vec![200], ..MarkRead::default() })).unwrap_err();
     assert_eq!(failed, Error { what: "marking read".into(), kind: ErrorKind::Conflict });
@@ -704,10 +709,10 @@ fn home_reads_the_humans_entries_and_only_the_current_assistants_marks_and_snooz
     let thread: ThreadId = "t1".parse().unwrap();
     let now = Utc::now();
     assert_eq!(block_on(client.thread_done(&thread)).unwrap(), None);
-    let done = ThreadDone::new(thread.clone(), p("alice"), 7);
+    let done = ThreadDone::new(thread.clone(), p("alice"), ants_proto::LogSeq::of_stream(7));
     server.put("$KV.ants_threads.done.t1", serde_json::to_vec(&done).unwrap());
     let state = block_on(client.thread_done(&thread)).unwrap().unwrap();
-    assert!(state.holds(7) && !state.holds(8));
+    assert!(state.holds(ants_proto::LogSeq::of_stream(7)) && !state.holds(ants_proto::LogSeq::of_stream(8)));
 
     let mut marks = ThreadMarks::default();
     marks.pin(&thread);

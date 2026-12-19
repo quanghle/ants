@@ -238,7 +238,9 @@ async fn a_hook_runs_once_per_dead_letter_from_where_its_consumer_left_off() {
         timeout: Duration::from_secs(10),
         concurrency: 1,
     };
-    let bury = |seq: u64, ant: &UserId| ants_proto::DeadLetter::of_payload(ant.clone(), seq, 6, "failed", b"x");
+    let bury = |seq: u64, ant: &UserId| {
+        ants_proto::DeadLetter::of_payload(ant.clone(), ants_proto::LogSeq::of_stream(seq), 6, "failed", b"x")
+    };
     let lines = async |want: usize| {
         let mut text = String::new();
         ants_test_support::eventually_within(WAIT, "the hook ran", async || {
@@ -262,7 +264,7 @@ async fn a_hook_runs_once_per_dead_letter_from_where_its_consumer_left_off() {
     bus::publish_json(&a_js, subject::dead(&dev_a), &bury(1, &p("dev-b")), None).await.unwrap();
     bus::publish_json(&a_js, subject::dead(&dev_a), &bury(2, &dev_a), None).await.unwrap();
     let got = timeout(WAIT, lines(1)).await.expect("the hook ran");
-    assert_eq!(got.iter().map(|d| d.stream_seq).collect::<Vec<_>>(), [2]);
+    assert_eq!(got.iter().map(|d| d.log_seq.get()).collect::<Vec<_>>(), [2]);
     running.abort();
     let _ = running.await;
     // A dead letter the server delivers to the stopped reader's pull request, until it learns the reader is gone, waits
@@ -286,6 +288,6 @@ async fn a_hook_runs_once_per_dead_letter_from_where_its_consumer_left_off() {
         async move { hook.run(&o_js, &audit).await }
     });
     let got = timeout(WAIT, lines(2)).await.expect("the hook ran again");
-    assert_eq!(got.iter().map(|d| d.stream_seq).collect::<Vec<_>>(), [2, 3]);
+    assert_eq!(got.iter().map(|d| d.log_seq.get()).collect::<Vec<_>>(), [2, 3]);
     running.abort();
 }

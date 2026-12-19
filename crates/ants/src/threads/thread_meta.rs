@@ -15,9 +15,9 @@ use std::time::Duration;
 use ants_client::entry::Entry;
 use ants_daemon::records::direct_kv::{DirectKv, Lookup};
 use ants_proto::{
-    JsDomain, Mark, Reminders, STREAM, THREAD_UNDONE, THREADS_BUCKET, ThreadDone, ThreadId, ThreadMarks, ThreadSnoozes,
-    ThreadSummary, ThreadTitle, UserId, assisted_marks_key, assisted_reminders_key, done_key, marks_key, reminders_key,
-    subject, summary_key, title_key,
+    JsDomain, LogSeq, Mark, Reminders, STREAM, THREAD_UNDONE, THREADS_BUCKET, ThreadDone, ThreadId, ThreadMarks,
+    ThreadSnoozes, ThreadSummary, ThreadTitle, UserId, assisted_marks_key, assisted_reminders_key, done_key, marks_key,
+    reminders_key, subject, summary_key, title_key,
 };
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream;
@@ -99,10 +99,18 @@ pub async fn of_or_none(
         }
         let marks = meta.marks().await?;
         let mark = match entries.last() {
-            Some(e) => marks.mark_at(thread, e.seq, e.stored_at, thread::idle_before(auto_archive, Utc::now())),
-            None => marks.mark(thread, 0),
+            Some(e) => marks.mark_at(
+                thread,
+                LogSeq::of_stream(e.seq),
+                e.stored_at,
+                thread::idle_before(auto_archive, Utc::now()),
+            ),
+            None => marks.mark(thread, LogSeq::ZERO),
         };
-        let done = meta.done(thread).await?.filter(|d| d.holds(ants_client::entry::last_reopening(entries)));
+        let done = meta
+            .done(thread)
+            .await?
+            .filter(|d| d.holds(LogSeq::of_stream(ants_client::entry::last_reopening(entries))));
         anyhow::Ok(About { title, mark, done })
     };
     read.await.unwrap_or_else(|e| {
@@ -221,7 +229,7 @@ pub async fn marked(js: &jetstream::Context, meta: &Meta, thread: &ThreadId, mar
         .change_thread_marks(thread, |marks| match marking {
             Marking::Pin => marks.pin(thread),
             Marking::Unpin => marks.unpin(thread),
-            Marking::Archive => marks.archive(thread, after),
+            Marking::Archive => marks.archive(thread, LogSeq::of_stream(after)),
             Marking::Unarchive => {
                 let unarchived = marks.unarchive(thread);
                 let idle = last_at.zip(idle_before).is_some_and(|(at, before)| marks.idle(thread, at, before));
@@ -276,7 +284,7 @@ pub async fn mark_done(meta: &Meta, thread: &ThreadId, done: bool, last: u64) ->
     if done {
         meta.set_done(thread, last).await
     } else {
-        Ok(meta.clear_done(thread).await?.is_some_and(|had| had.holds(last)))
+        Ok(meta.clear_done(thread).await?.is_some_and(|had| had.holds(LogSeq::of_stream(last))))
     }
 }
 
@@ -474,10 +482,10 @@ impl Meta {
     /// Mark `thread` done as the human, as of `after`, the sequence of the last message, channel post or note stored
     /// on it the human saw. Whether that changed anything: a thread done as of `after` or later stays as it is.
     pub async fn set_done(&self, thread: &ThreadId, after: u64) -> Result<bool> {
-        if self.done(thread).await?.is_some_and(|had| had.holds(after)) {
+        if self.done(thread).await?.is_some_and(|had| had.holds(LogSeq::of_stream(after))) {
             return Ok(false);
         }
-        let done = ThreadDone::new(thread.clone(), self.human.clone(), after);
+        let done = ThreadDone::new(thread.clone(), self.human.clone(), LogSeq::of_stream(after));
         ants_daemon::provider::events::done::mark(&self.kv, &done).await?;
         Ok(true)
     }

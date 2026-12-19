@@ -108,7 +108,7 @@ impl Source for Home {
     }
 
     fn unread(&self, seq: u64) -> bool {
-        !self.marker.is_read(seq)
+        !self.marker.is_read(ants_proto::LogSeq::of_stream(seq))
     }
 
     fn done(&self, thread: &ThreadId) -> bool {
@@ -178,8 +178,8 @@ fn a_thread_is_listed_once_under_its_most_pressing_reason_the_others_its_badges(
     assert_eq!(Why::Mention.badge(2), "2 mentions");
     assert_eq!((found[2].count, found[2].seq), (2, Some(4)), "two unread, the first listed");
 
-    home.marker.mark(4);
-    home.marker.mark(5);
+    home.marker.mark(ants_proto::LogSeq::of_stream(4));
+    home.marker.mark(ants_proto::LogSeq::of_stream(5));
     assert_eq!(home.whys(at(10)).len(), 2, "read, the messages leave");
 }
 
@@ -190,7 +190,7 @@ fn a_thread_is_stuck_on_an_escalation_a_dead_letter_or_an_ant_unable_to_serve_un
     home.message(&escalation(&escalated, "dev-a"));
     let sent = Envelope::on_thread(dead.clone(), p("alice"), p("dev-b"), "deploy");
     home.message(&sent);
-    let letter = DeadLetter::of_envelope(p("dev-b"), 2, 5, "harness failed", sent);
+    let letter = DeadLetter::of_envelope(p("dev-b"), ants_proto::LogSeq::of_stream(2), 5, "harness failed", sent);
     home.read(&subject::dead(&p("dev-b")), serde_json::to_vec(&letter).unwrap());
     let notice = Envelope {
         notice: Some(NoticeKind::Quota),
@@ -226,7 +226,7 @@ fn a_task_boards_notice_is_listed_while_unread_and_holds_no_thread() {
     let to_bob =
         Envelope::on_thread(thread, p("zelda"), p("bob"), "[ants] board empty").as_notice(NoticeKind::BoardEmpty);
     home.message(&to_bob);
-    home.marker.mark(seq);
+    home.marker.mark(ants_proto::LogSeq::of_stream(seq));
     assert!(home.whys(at(10)).is_empty(), "read, it leaves; bob's is not alice's");
 }
 
@@ -253,7 +253,7 @@ fn only_other_humans_messages_are_listed_and_an_ant_s_answer_finishes_a_thread_t
     home.say(&owned, "dev-b", "dev-a", "fine");
     home.say(&owned, "dev-a", "alice", "checked");
     assert_eq!(home.whys(at(10)), [(Why::Finished, owned.clone())]);
-    home.marker.mark(home.seq);
+    home.marker.mark(ants_proto::LogSeq::of_stream(home.seq));
     assert!(home.whys(at(10)).is_empty(), "read, it leaves");
 }
 

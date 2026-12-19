@@ -267,7 +267,11 @@ mod tests {
             vec![message(1, &done, "alice", "dev-a", "deploy"), message(2, &open, "alice", "dev-b", "test")],
             at(2),
         );
-        let read = [(done.clone(), ants_proto::ThreadDone::new(done.clone(), user("alice"), 1))].into();
+        let read = [(
+            done.clone(),
+            ants_proto::ThreadDone::new(done.clone(), user("alice"), ants_proto::LogSeq::of_stream(1)),
+        )]
+        .into();
         m.dones_read(Ok(read), at(3));
         let shown = screen(&m, at(3));
         assert!(shown.contains("alice,dev-a done deploy"), "{shown}");

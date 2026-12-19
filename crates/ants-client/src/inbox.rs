@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use ants_proto::{Envelope, NoticeKind, ReadMarker, ThreadId, UserId};
+use ants_proto::{Envelope, LogSeq, NoticeKind, ReadMarker, ThreadId, UserId};
 
 use crate::entry::{Entry, Kind};
 
@@ -40,21 +40,21 @@ pub fn marker_of(value: &[u8]) -> Result<ReadMarker, serde_json::Error> {
 /// human stored from `start` on, as the reader read them: when they follow the marker with none left out, it moves
 /// past the read ones ([`ReadMarker::compact`]).
 pub fn mark_read(marker: &mut ReadMarker, seqs: &[u64], start: Option<u64>, inbox: &[u64]) {
-    seqs.iter().for_each(|seq| marker.mark(*seq));
+    seqs.iter().for_each(|seq| marker.mark(LogSeq::of_stream(*seq)));
     // The sequences read cover the inbox from `start` on only.
-    if start.is_some_and(|start| marker.below + 1 >= start) {
-        marker.compact(inbox.iter().copied());
+    if start.is_some_and(|start| marker.below.get() + 1 >= start) {
+        marker.compact(inbox.iter().copied().map(LogSeq::of_stream));
     }
 }
 
 /// Mark the messages at `seqs` unread again in `marker`.
 pub fn mark_unread(marker: &mut ReadMarker, seqs: &[u64]) {
-    seqs.iter().for_each(|seq| marker.unmark(*seq));
+    seqs.iter().for_each(|seq| marker.unmark(LogSeq::of_stream(*seq)));
 }
 
 /// Whether the human's inbox message at `seq` is unread; not while the read marker is unknown.
 pub fn unread(marker: Option<&ReadMarker>, seq: u64) -> bool {
-    marker.is_some_and(|marker| !marker.is_read(seq))
+    marker.is_some_and(|marker| !marker.is_read(LogSeq::of_stream(seq)))
 }
 
 /// Whether `entry` is in the inbox of `me`.
@@ -161,10 +161,10 @@ mod tests {
 
         // Reading the second thread alone keeps an entry above the marker; reading the first moves it past both.
         mark_read(&mut marker, &[3], Some(1), &[2, 3, 4, 5]);
-        assert_eq!((marker.below, marker.read.iter().copied().collect::<Vec<_>>()), (0, vec![3]));
+        assert_eq!((marker.below.get(), marker.read.iter().map(|seq| seq.get()).collect::<Vec<_>>()), (0, vec![3]));
         assert_eq!(unread_by_thread(Some(&marker), &alice, &read).len(), 1);
         mark_read(&mut marker, &[2], Some(1), &[2, 3, 4, 5]);
-        assert_eq!((marker.below, marker.read.len()), (3, 0));
+        assert_eq!((marker.below.get(), marker.read.len()), (3, 0));
         assert!(unread_by_thread(Some(&marker), &alice, &read).is_empty());
         assert!(!unread(Some(&marker), 2));
 
@@ -173,6 +173,6 @@ mod tests {
         // A read that started past the marker moves nothing.
         let mut late = ReadMarker::default();
         mark_read(&mut late, &[5], Some(4), &[5]);
-        assert_eq!((late.below, late.read.len()), (0, 1));
+        assert_eq!((late.below.get(), late.read.len()), (0, 1));
     }
 }

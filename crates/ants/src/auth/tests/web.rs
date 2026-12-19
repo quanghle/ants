@@ -495,10 +495,13 @@ async fn the_client_s_reads_and_writes_pass(server: &Server, domain: Option<&JsD
 
     // The reply marked read by compare-and-set, as stored, and unread again.
     let marked = client.mark_read(MarkRead { seqs: vec![replied], ..MarkRead::default() }).await.unwrap();
-    assert!(marked.revision > 0 && marked.marker.is_read(replied), "{marked:?}");
+    assert!(marked.revision > 0 && marked.marker.is_read(ants_proto::LogSeq::of_stream(replied)), "{marked:?}");
     assert_eq!(client.marker().await.unwrap(), marked);
     let unmarked = client.mark_unread(vec![replied]).await.unwrap();
-    assert!(unmarked.revision > marked.revision && !unmarked.marker.is_read(replied), "{unmarked:?}");
+    assert!(
+        unmarked.revision > marked.revision && !unmarked.marker.is_read(ants_proto::LogSeq::of_stream(replied)),
+        "{unmarked:?}"
+    );
 
     // A message stored with the stream's headers under other cases of their names, and a time under the stream's
     // own: read where and when the stream has it, from who its subject says.

@@ -451,7 +451,7 @@ mod tests {
         let archived = ChannelPost::new(ops.clone(), user("bob"), "fixed");
         let answer = message(4, &asked.thread_id, "dev-a", "alice", "deployed");
         let mut m = model();
-        m.data.live.marks.archive(&archived.thread_id, 3);
+        m.data.live.marks.archive(&archived.thread_id, ants_proto::LogSeq::of_stream(3));
         m.stored(vec![post(1, &idle), post(2, &asked), post(3, &archived), answer], at(4));
         m.select(nav::Item::Channel(ops.clone()));
         let page = |m: &Model| {
@@ -502,7 +502,7 @@ mod tests {
         let done = ChannelPost::new(ops.clone(), user("bob"), "fixed");
         let open = ChannelPost::new(ops.clone(), user("bob"), "deploy at noon");
         let mut m = model();
-        m.data.live.marks.archive(&done.thread_id, 2);
+        m.data.live.marks.archive(&done.thread_id, ants_proto::LogSeq::of_stream(2));
         m.stored(vec![post(1, &done), post(2, &open)], at(2));
         m.select(nav::Item::Channel(ops.clone()));
         let shown = |m: &crate::tui::model::Model| {

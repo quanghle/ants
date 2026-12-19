@@ -6,7 +6,7 @@
 //! in all, and left out when it fails.
 
 use ants_proto::{
-    DecidedBy, JsDomain, MergedRejection, ReactionsOutcome, ReactionsRequest, THREAD_UNDONE, THREADS_BUCKET,
+    DecidedBy, JsDomain, LogSeq, MergedRejection, ReactionsOutcome, ReactionsRequest, THREAD_UNDONE, THREADS_BUCKET,
     ThreadDone, ThreadId, UserId, done_key,
 };
 use ants_sense::dream::Action;
@@ -69,7 +69,9 @@ impl<'a> Actions<'a> {
             match mark {
                 Mark::Done(done) if between(&done.at) => {
                     actions.push(done_by(&done));
-                    if let Some(reopening) = reopenings.iter().find(|reopening| !done.holds(reopening.seq)) {
+                    if let Some(reopening) =
+                        reopenings.iter().find(|reopening| !done.holds(LogSeq::of_stream(reopening.seq)))
+                    {
                         let article = if reopening.kind.starts_with("unreadable ") { "an" } else { "a" };
                         let by = format!("{article} {} from {}", reopening.kind, reopening.from);
                         actions.push(Action::Reopened { at: reopening.at.into(), by });

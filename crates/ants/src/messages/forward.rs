@@ -166,7 +166,7 @@ mod tests {
             by: p("messenger"),
             asker: p("alice"),
             at: chrono::Utc.with_ymd_and_hms(2026, 11, 16, 10, 0, 0).unwrap(),
-            upto: 9,
+            upto: ants_proto::LogSeq::of_stream(9),
             tokens: 40,
         };
         let source = Source::Thread(Box::new(tldr));

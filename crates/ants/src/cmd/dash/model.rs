@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use ants_client::entry::Entry;
-use ants_proto::{ApprovalRequest, ThreadDone, ThreadId, Verdict};
+use ants_proto::{ApprovalRequest, LogSeq, ThreadDone, ThreadId, Verdict};
 use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::live::{self, History, State};
@@ -111,7 +111,7 @@ impl Model {
     /// The thread's shared done state, unless a message since reopened it.
     pub fn done(&self, thread: &ThreadId) -> Option<&ThreadDone> {
         let last = self.live.summary(thread)?.last_reopening;
-        self.dones.get(thread).filter(|d| d.holds(last))
+        self.dones.get(thread).filter(|d| d.holds(LogSeq::of_stream(last)))
     }
 
     /// Take the done states read, telling why a read failed once.

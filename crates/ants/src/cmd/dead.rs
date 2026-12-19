@@ -117,12 +117,24 @@ mod tests {
     fn dead_rows_show_the_message_or_the_bad_payload() {
         let mut ask = Envelope::new(ants_test_support::human(), "dev-a".parse().unwrap(), "build it\nand test it");
         ask.thread_id = "t1".parse().unwrap();
-        let letter = DeadLetter::of_envelope("dev-a".parse().unwrap(), 3, 5, "harness crashed", ask);
+        let letter = DeadLetter::of_envelope(
+            "dev-a".parse().unwrap(),
+            ants_proto::LogSeq::of_stream(3),
+            5,
+            "harness crashed",
+            ask,
+        );
         let row = dead_row(12, &letter);
         assert!(row.starts_with("12\tdev-a\tt1\thuman\t5x\t"), "{row}");
         assert!(row.ends_with("\tharness crashed\tbuild it…"), "{row}");
 
-        let letter = DeadLetter::of_payload("dev-a".parse().unwrap(), 4, 1, "not an envelope", b"{oops");
+        let letter = DeadLetter::of_payload(
+            "dev-a".parse().unwrap(),
+            ants_proto::LogSeq::of_stream(4),
+            1,
+            "not an envelope",
+            b"{oops",
+        );
         assert!(dead_row(13, &letter).ends_with("\tnot an envelope\t{oops"));
 
         let json: serde_json::Value = serde_json::from_str(&dead_json(12, &letter)).unwrap();
@@ -130,7 +142,13 @@ mod tests {
         assert_eq!(json["payload"], "{oops");
 
         let junk = crate::test_support::hostile::HOSTILE;
-        let letter = DeadLetter::of_payload("dev-a".parse().unwrap(), 4, 1, junk, junk.as_bytes());
+        let letter = DeadLetter::of_payload(
+            "dev-a".parse().unwrap(),
+            ants_proto::LogSeq::of_stream(4),
+            1,
+            junk,
+            junk.as_bytes(),
+        );
         let row = dead_row(14, &letter);
         let fields: Vec<&str> = row.split('\t').collect();
         assert_eq!(fields.len(), 8, "{row:?}");

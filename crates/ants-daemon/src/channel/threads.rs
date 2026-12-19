@@ -9,8 +9,8 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use ants_proto::{
-    CHANNELS_BUCKET, ChannelEntry, ChannelId, ChannelPost, Humans, ThreadId, ThreadOrigin, UserId, Uuid, chan_reader,
-    channel_seen_key, mention_key, subject,
+    CHANNELS_BUCKET, ChannelEntry, ChannelId, ChannelPost, Humans, LogSeq, ThreadId, ThreadOrigin, UserId, Uuid,
+    chan_reader, channel_seen_key, mention_key, subject,
 };
 use anyhow::{Context as _, Result};
 use async_nats::jetstream::{self, consumer};
@@ -388,7 +388,7 @@ impl Threads {
         let mut notified = Vec::new();
         let Some(entry) = entry.filter(|entry| entry.notifier(post) == self.ant) else { return Ok(notified) };
         for human in entry.notified(post, humans) {
-            let key = mention_key(&self.ant, seq, &human);
+            let key = mention_key(&self.ant, LogSeq::of_stream(seq), &human);
             if self.seen.get(&key).await.context("reading a mention marker")?.is_some() {
                 continue;
             }

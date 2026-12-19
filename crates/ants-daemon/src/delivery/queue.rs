@@ -74,7 +74,7 @@ pub async fn waiting(
     let mut held: Vec<QueuedMessage> = answers.iter().flat_map(|a| a.messages.iter().cloned()).collect();
     held.sort_by_key(|m| m.seq);
     held.dedup_by_key(|m| m.seq);
-    let held_seqs: HashSet<u64> = held.iter().map(|m| m.seq).collect();
+    let held_seqs: HashSet<u64> = held.iter().map(|m| m.seq.get()).collect();
     let held_posts = held.iter().filter(|m| m.channel.is_some()).count() as u64;
     let held_inbox = held.len() as u64 - held_posts;
     let mut waiting: Vec<Waiting> = held.into_iter().map(held_waiting).collect();
@@ -92,7 +92,7 @@ pub async fn waiting(
     if let Some(inbox) = inbox {
         let missing = inbox.ack_pending.saturating_sub(held_inbox) as usize;
         if missing > 0 && inbox.acked < inbox.delivered {
-            let (from, to) = (inbox.acked + 1, Some(inbox.delivered));
+            let (from, to) = (inbox.acked.get() + 1, Some(inbox.delivered.get()));
             let read = read(js, &subject::inbox_of(ant), from, to, &held_seqs, missing, inbox_message).await;
             found.extend(read.context("reading the messages awaiting redelivery")?);
         }
@@ -100,7 +100,7 @@ pub async fn waiting(
     if let Some(posts) = posts {
         let missing = posts.ack_pending.saturating_sub(held_posts) as usize;
         if missing > 0 && posts.acked < posts.delivered {
-            let (from, to) = (posts.acked + 1, Some(posts.delivered));
+            let (from, to) = (posts.acked.get() + 1, Some(posts.delivered.get()));
             let read = read(js, subject::ALL_CHANNELS, from, to, &held_seqs, usize::MAX, |msg| wakes.candidate(msg));
             let read = read.await.context("reading the posts awaiting redelivery")?;
             found.extend(wakes.waking(read).await.into_iter().take(missing));
@@ -122,12 +122,13 @@ pub async fn waiting(
     let none = HashSet::new();
     if let Some(inbox) = inbox.filter(|p| p.undelivered > 0) {
         let filter = subject::inbox_of(ant);
-        let read = read(js, &filter, inbox.delivered + 1, None, &none, usize::MAX, inbox_message);
+        let read = read(js, &filter, inbox.delivered.get() + 1, None, &none, usize::MAX, inbox_message);
         stored.extend(read.await.context("reading the messages waiting in the stream")?);
     }
     if let Some(posts) = posts.filter(|p| p.undelivered > 0) {
-        let read =
-            read(js, subject::ALL_CHANNELS, posts.delivered + 1, None, &none, usize::MAX, |msg| wakes.candidate(msg));
+        let read = read(js, subject::ALL_CHANNELS, posts.delivered.get() + 1, None, &none, usize::MAX, |msg| {
+            wakes.candidate(msg)
+        });
         let read = read.await.context("reading the posts waiting in the stream")?;
         stored.extend(wakes.waking(read).await);
     }
@@ -179,7 +180,7 @@ pub fn held_waiting(m: QueuedMessage) -> Waiting {
         from: m.from,
         channel: m.channel,
         sent_at: m.sent_at,
-        seq: m.seq,
+        seq: m.seq.get(),
         running: m.running,
         ahead: m.ahead,
         delivered: !m.redelivery,
@@ -381,6 +382,7 @@ mod tests {
 
     #[tokio::test]
     async fn redeliveries_and_posts_waking_the_ant_are_listed_after_the_messages_held() {
+        let seq = ants_proto::LogSeq::of_stream;
         let Some(server) = NatsServer::start() else { return };
         let (alice, ant): (UserId, UserId) = ("alice".parse().unwrap(), "dev-a".parse().unwrap());
         let (_, js) = bus::connect(&server.url, None, None, &alice, "test").await.unwrap();
@@ -428,18 +430,30 @@ mod tests {
             from: alice.clone(),
             channel: None,
             sent_at: running.sent_at,
-            seq: 1,
+            seq: seq(1),
             running: true,
             ahead: 0,
             redelivery: false,
         };
         // Held for a provider limit after its tools ran.
-        let in_hand = QueuedMessage { id: limited.id, seq: 2, running: false, ahead: 1, ..held.clone() };
-        let awaiting =
-            QueuedMessage { id: held_retry.id, seq: 3, running: false, ahead: 2, redelivery: true, ..held.clone() };
+        let in_hand = QueuedMessage { id: limited.id, seq: seq(2), running: false, ahead: 1, ..held.clone() };
+        let awaiting = QueuedMessage {
+            id: held_retry.id,
+            seq: seq(3),
+            running: false,
+            ahead: 2,
+            redelivery: true,
+            ..held.clone()
+        };
         // The messages at 2 to 7 are delivered and not acked; the channel consumer has delivered no post yet.
-        let inbox = ConsumerPlace { acked: 0, delivered: 7, undelivered: 1, ack_pending: 7 };
-        let posts = ConsumerPlace { acked: 0, delivered: 0, undelivered: 2, ack_pending: 0 };
+        let inbox =
+            ConsumerPlace { acked: ants_proto::LogSeq::ZERO, delivered: seq(7), undelivered: 1, ack_pending: 7 };
+        let posts = ConsumerPlace {
+            acked: ants_proto::LogSeq::ZERO,
+            delivered: ants_proto::LogSeq::ZERO,
+            undelivered: 2,
+            ack_pending: 0,
+        };
         let answer = QueueRequest::new(ant.clone(), alice.clone()).answer(
             vec![held, in_hand, awaiting],
             Some(inbox),

@@ -57,7 +57,7 @@ fn every_kind_of_stored_message_lands_on_its_thread() {
         Duration::from_secs(60),
     );
     let decision = request.decide(Verdict::AllowOnce);
-    let dead = DeadLetter::of_envelope(dev_a.clone(), 3, 5, "harness died", ask.clone());
+    let dead = DeadLetter::of_envelope(dev_a.clone(), ants_proto::LogSeq::of_stream(3), 5, "harness died", ask.clone());
     let unknown = ApprovalDecision::new(Uuid::now_v7(), dev_a, Verdict::Reject);
     let messages = [
         (ask.subject(), json(&ask)),
@@ -290,7 +290,7 @@ fn a_sealed_message_is_an_entry_marked_sealed_and_opened_only_by_the_reader_s_lo
     let forged = entries_with(&Device { state: State::Forged }, &messages);
     assert_eq!((forged[0].sealed, forged[0].text.as_str()), (Some(State::Forged), "[forged]"));
 
-    let dead = DeadLetter::of_envelope(p("dev-a"), 3, 5, "harness died", sealed);
+    let dead = DeadLetter::of_envelope(p("dev-a"), ants_proto::LogSeq::of_stream(3), 5, "harness died", sealed);
     let read = entries(&[(dead.subject(), json(&dead))]);
     assert_eq!(read[0].text, "[sealed, 3 bytes]");
 }

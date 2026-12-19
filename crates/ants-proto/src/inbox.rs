@@ -5,33 +5,33 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::{ChannelId, ThreadId};
+use crate::{ChannelId, LogSeq, ThreadId};
 #[cfg(doc)]
-use crate::{NOTIFY_BUCKET, READ_BUCKET, STREAM, channel_reads_key, held_key};
+use crate::{NOTIFY_BUCKET, READ_BUCKET, channel_reads_key, held_key};
 
-/// Which of a human's inbox messages, by [`STREAM`] sequence, the human has read: every one up to `below` but those
+/// Which of a human's inbox messages, by [`LogSeq`], the human has read: every one up to `below` but those
 /// in `unread`, marked unread again, and those in `read` above it. Kept under the human's key in [`READ_BUCKET`] and shared by all its devices, which update it
 /// with compare-and-set, so reading on one device marks read on all of them without consuming the message.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadMarker {
-    /// Every inbox message of the human at or below this sequence is read.
+    /// Every inbox message of the human at or below this `log_seq` is read.
     #[serde(default)]
-    pub below: u64,
+    pub below: LogSeq,
     /// Inbox messages above `below` read too, as when only one thread's were read.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
-    pub read: std::collections::BTreeSet<u64>,
+    pub read: std::collections::BTreeSet<LogSeq>,
     /// Inbox messages at or below `below` marked unread again.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
-    pub unread: std::collections::BTreeSet<u64>,
+    pub unread: std::collections::BTreeSet<LogSeq>,
 }
 
 impl ReadMarker {
-    pub fn is_read(&self, seq: u64) -> bool {
+    pub fn is_read(&self, seq: LogSeq) -> bool {
         (seq <= self.below && !self.unread.contains(&seq)) || self.read.contains(&seq)
     }
 
     /// Mark the message at `seq` read.
-    pub fn mark(&mut self, seq: u64) {
+    pub fn mark(&mut self, seq: LogSeq) {
         if seq > self.below {
             self.read.insert(seq);
         } else {
@@ -40,7 +40,7 @@ impl ReadMarker {
     }
 
     /// Mark the message at `seq` unread again.
-    pub fn unmark(&mut self, seq: u64) {
+    pub fn unmark(&mut self, seq: LogSeq) {
         if seq > self.below {
             self.read.remove(&seq);
         } else {
@@ -49,14 +49,14 @@ impl ReadMarker {
     }
 
     /// The first sequence a reader of the unread messages reads from: past `below`, or the first marked unread again.
-    pub fn first_unread(&self) -> u64 {
-        self.unread.first().copied().unwrap_or(self.below + 1).min(self.below + 1)
+    pub fn first_unread(&self) -> LogSeq {
+        self.unread.first().copied().unwrap_or(self.below.next()).min(self.below.next())
     }
 
     /// Move `below` past the read messages that follow it, given `inbox`, the sequences, in order, of every inbox
     /// message of the human stored after some sequence at or below `below`: what is read before the first unread one
     /// needs no entry of its own. Sequences of messages gone from the stream are skipped over as well.
-    pub fn compact(&mut self, inbox: impl IntoIterator<Item = u64>) {
+    pub fn compact(&mut self, inbox: impl IntoIterator<Item = LogSeq>) {
         for seq in inbox {
             if seq <= self.below {
                 continue;
@@ -71,7 +71,7 @@ impl ReadMarker {
     }
 }
 
-/// Which channel posts, by [`STREAM`] sequence, a human has read: per channel, a [`ReadMarker`] over the sequences of
+/// Which channel posts, by [`LogSeq`], a human has read: per channel, a [`ReadMarker`] over the sequences of
 /// that channel's posts. Kept under [`channel_reads_key`] in [`READ_BUCKET`], apart from the human's inbox
 /// [`ReadMarker`], so a CLI that knows only the inbox marker keeps both; shared by all the human's devices, which
 /// update it with compare-and-set.
@@ -83,19 +83,19 @@ pub struct ChannelReadMarkers {
 
 impl ChannelReadMarkers {
     /// Whether the post of `channel` at `seq` is read.
-    pub fn is_read(&self, channel: &ChannelId, seq: u64) -> bool {
+    pub fn is_read(&self, channel: &ChannelId, seq: LogSeq) -> bool {
         self.channels.get(channel).is_some_and(|m| m.is_read(seq))
     }
 
     /// Mark the post of `channel` at `seq` read.
-    pub fn mark(&mut self, channel: &ChannelId, seq: u64) {
+    pub fn mark(&mut self, channel: &ChannelId, seq: LogSeq) {
         if !self.is_read(channel, seq) {
             self.channels.entry(channel.clone()).or_default().mark(seq);
         }
     }
 
     /// Mark every post of `channel` at or below `seq` read.
-    pub fn mark_through(&mut self, channel: &ChannelId, seq: u64) {
+    pub fn mark_through(&mut self, channel: &ChannelId, seq: LogSeq) {
         let marker = self.channels.entry(channel.clone()).or_default();
         if seq > marker.below {
             marker.below = seq;
@@ -106,7 +106,7 @@ impl ChannelReadMarkers {
 
     /// Move the marker of `channel` past the read posts that follow it ([`ReadMarker::compact`]), given `posts`, the
     /// sequences, in order, of every post of the channel stored after some sequence at or below its `below`.
-    pub fn compact(&mut self, channel: &ChannelId, posts: impl IntoIterator<Item = u64>) {
+    pub fn compact(&mut self, channel: &ChannelId, posts: impl IntoIterator<Item = LogSeq>) {
         if let Some(marker) = self.channels.get_mut(channel) {
             marker.compact(posts);
         }
@@ -259,23 +259,31 @@ impl HeldNotices {
 mod tests {
     use super::*;
 
+    fn s(seq: u64) -> LogSeq {
+        LogSeq::of_stream(seq)
+    }
+
+    fn ss<const N: usize>(seqs: [u64; N]) -> [LogSeq; N] {
+        seqs.map(s)
+    }
+
     #[test]
     fn a_read_marker_keeps_selective_reads_until_the_unread_before_them_are_read() {
         let mut marker = ReadMarker::default();
         // Inbox messages at 3, 5, 8 and 9; 5 and 9 are read first, as on one thread.
-        for seq in [5, 9] {
+        for seq in ss([5, 9]) {
             marker.mark(seq);
         }
-        marker.compact([3, 5, 8, 9]);
-        assert_eq!((marker.below, marker.read.iter().copied().collect::<Vec<_>>()), (0, vec![5, 9]));
-        assert!(!marker.is_read(3) && marker.is_read(5) && !marker.is_read(8));
-        marker.mark(3);
-        marker.compact([3, 5, 8, 9]);
-        assert_eq!((marker.below, marker.read.len()), (5, 1), "3 and 5 read, 8 not");
+        marker.compact(ss([3, 5, 8, 9]));
+        assert_eq!((marker.below, marker.read.iter().copied().collect::<Vec<_>>()), (s(0), ss([5, 9]).to_vec()));
+        assert!(!marker.is_read(s(3)) && marker.is_read(s(5)) && !marker.is_read(s(8)));
+        marker.mark(s(3));
+        marker.compact(ss([3, 5, 8, 9]));
+        assert_eq!((marker.below, marker.read.len()), (s(5), 1), "3 and 5 read, 8 not");
         // 8 left the stream before it was read: nothing holds the marker back any more.
-        marker.compact([9]);
-        assert_eq!(marker, ReadMarker { below: 9, ..ReadMarker::default() });
-        marker.mark(2);
+        marker.compact(ss([9]));
+        assert_eq!(marker, ReadMarker { below: s(9), ..ReadMarker::default() });
+        marker.mark(s(2));
         assert!(marker.read.is_empty(), "already read");
         let json = serde_json::to_string(&marker).unwrap();
         assert_eq!(json, r#"{"below":9}"#);
@@ -284,39 +292,39 @@ mod tests {
 
     #[test]
     fn a_read_marker_marks_messages_unread_again_on_either_side_of_below() {
-        let mut marker = ReadMarker { below: 9, read: [12].into(), ..ReadMarker::default() };
-        assert_eq!(marker.first_unread(), 10);
-        for seq in [5, 12] {
+        let mut marker = ReadMarker { below: s(9), read: [s(12)].into(), ..ReadMarker::default() };
+        assert_eq!(marker.first_unread(), s(10));
+        for seq in ss([5, 12]) {
             marker.unmark(seq);
         }
-        assert!(!marker.is_read(5) && !marker.is_read(12) && marker.is_read(4) && marker.is_read(9));
-        assert_eq!(marker.first_unread(), 5, "a reader reads from the first marked unread again");
-        marker.compact([10, 11]);
-        assert!(!marker.is_read(5), "moving below on keeps what was marked unread");
-        marker.mark(5);
-        assert_eq!(marker, ReadMarker { below: 9, ..ReadMarker::default() });
-        assert_eq!(marker.first_unread(), 10);
+        assert!(!marker.is_read(s(5)) && !marker.is_read(s(12)) && marker.is_read(s(4)) && marker.is_read(s(9)));
+        assert_eq!(marker.first_unread(), s(5), "a reader reads from the first marked unread again");
+        marker.compact(ss([10, 11]));
+        assert!(!marker.is_read(s(5)), "moving below on keeps what was marked unread");
+        marker.mark(s(5));
+        assert_eq!(marker, ReadMarker { below: s(9), ..ReadMarker::default() });
+        assert_eq!(marker.first_unread(), s(10));
     }
 
     #[test]
     fn channel_read_markers_keep_a_marker_per_channel() {
         let (ops, dev) = ("ops".parse::<ChannelId>().unwrap(), "dev".parse::<ChannelId>().unwrap());
         let mut markers = ChannelReadMarkers::default();
-        markers.mark(&ops, 7);
-        markers.mark(&ops, 9);
-        assert!(markers.is_read(&ops, 7) && !markers.is_read(&ops, 8) && !markers.is_read(&dev, 7));
-        markers.compact(&ops, [7, 8, 9]);
+        markers.mark(&ops, s(7));
+        markers.mark(&ops, s(9));
+        assert!(markers.is_read(&ops, s(7)) && !markers.is_read(&ops, s(8)) && !markers.is_read(&dev, s(7)));
+        markers.compact(&ops, ss([7, 8, 9]));
         assert_eq!(
             markers.channels[&ops],
-            ReadMarker { below: 7, read: [9].into(), ..ReadMarker::default() },
+            ReadMarker { below: s(7), read: [s(9)].into(), ..ReadMarker::default() },
             "8 holds the marker back"
         );
-        markers.mark_through(&ops, 8);
-        assert_eq!(markers.channels[&ops], ReadMarker { below: 8, read: [9].into(), ..ReadMarker::default() });
-        markers.mark_through(&ops, 9);
-        markers.mark_through(&ops, 3);
-        assert_eq!(markers.channels[&ops], ReadMarker { below: 9, ..ReadMarker::default() }, "never moves back");
-        markers.compact(&dev, [1, 2]);
+        markers.mark_through(&ops, s(8));
+        assert_eq!(markers.channels[&ops], ReadMarker { below: s(8), read: [s(9)].into(), ..ReadMarker::default() });
+        markers.mark_through(&ops, s(9));
+        markers.mark_through(&ops, s(3));
+        assert_eq!(markers.channels[&ops], ReadMarker { below: s(9), ..ReadMarker::default() }, "never moves back");
+        markers.compact(&dev, ss([1, 2]));
         assert!(!markers.channels.contains_key(&dev), "no marker for a channel with nothing read");
         assert_eq!(serde_json::to_string(&markers).unwrap(), r#"{"channels":{"ops":{"below":9}}}"#);
         assert_eq!(serde_json::from_str::<ChannelReadMarkers>("{}").unwrap(), ChannelReadMarkers::default());

@@ -299,7 +299,7 @@ fn cancel_and_queue() {
         from: user("alice"),
         channel: Some(channel()),
         sent_at: at(0),
-        seq: 4211,
+        seq: seq(4211),
         running: true,
         ahead: 0,
         redelivery: false,
@@ -308,9 +308,9 @@ fn cancel_and_queue() {
     let reply =
         QueueReply { request_id: id(1), ant: user("dev-a"), messages: vec![queued.clone()], inbox: None, posts: None };
     snap("queue_reply", &reply);
-    let retry = QueuedMessage { channel: None, seq: 4209, running: false, redelivery: true, ..queued };
-    let inbox = ConsumerPlace { acked: 4208, delivered: 4211, undelivered: 3, ack_pending: 2 };
-    let posts = ConsumerPlace { acked: 4210, delivered: 4210, undelivered: 0, ack_pending: 0 };
+    let retry = QueuedMessage { channel: None, seq: seq(4209), running: false, redelivery: true, ..queued };
+    let inbox = ConsumerPlace { acked: seq(4208), delivered: seq(4211), undelivered: 3, ack_pending: 2 };
+    let posts = ConsumerPlace { acked: seq(4210), delivered: seq(4210), undelivered: 0, ack_pending: 0 };
     let consumers = QueueReply { messages: vec![retry], inbox: Some(inbox), posts: Some(posts), ..reply };
     snap("queue_reply_with_consumers", &consumers);
     snap(

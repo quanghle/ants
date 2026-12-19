@@ -142,7 +142,7 @@ async fn a_dead_letter_refused_by_a_full_store_is_buried_once_there_is_room() {
     assert_eq!(log.locked().doomed, attempts, "not prompted again");
     let letters = dead::list(&bus.stream).await.unwrap();
     assert_eq!(letters.len(), 1, "{letters:?}");
-    assert_eq!(letters[0].1.stream_seq, seq);
+    assert_eq!(letters[0].1.log_seq.get(), seq);
     assert!(letters[0].1.error.contains("doomed"), "{}", letters[0].1.error);
     assert!(bus.marks.buried.get(&doomed).await.is_none(), "forgotten once terminated");
     assert_eq!(bus.unacked().await, 0);
@@ -180,7 +180,7 @@ async fn junk_met_while_the_store_is_full_is_a_dead_letter_once_there_is_room() 
     tokio::join!(bus.serve(&pool, &ctrl_c), check);
     let letters = dead::list(&bus.stream).await.unwrap();
     assert_eq!(letters.len(), 1, "{letters:?}");
-    assert_eq!(letters[0].1.stream_seq, seq);
+    assert_eq!(letters[0].1.log_seq.get(), seq);
     assert!(letters[0].1.error.contains("not an envelope"), "{}", letters[0].1.error);
     assert_eq!(log.locked().prompted, 0);
     assert_eq!(bus.consumer().await.num_redelivered, 0, "no delivery spent");
@@ -507,7 +507,7 @@ async fn the_dead_letter_of_a_message_near_max_payload_is_stored_and_told() {
     let letters = dead::list(&bus.stream).await.unwrap();
     assert_eq!(letters.len(), 1, "{letters:?}");
     let letter = &letters[0].1;
-    assert_eq!(letter.stream_seq, seq);
+    assert_eq!(letter.log_seq.get(), seq);
     let raw = bus.stream.get_raw_message(letters[0].0).await.unwrap();
     assert!(raw.payload.len() <= max, "{} bytes", raw.payload.len());
     let envelope = letter.envelope.as_ref().expect("the envelope is kept, ready to replay");

@@ -21,7 +21,7 @@ fn hooks_doc_examples_parse() {
     );
     assert_eq!(approval, decision());
     let dead: DeadLetter = parse(
-        r#"{"ant": "dev-a", "stream_seq": 4211, "deliveries": 6, "error": "harness exited", "died_at": "2025-01-01T12:00:00Z",
+        r#"{"ant": "dev-a", "log_seq": 4211, "deliveries": 6, "error": "harness exited", "died_at": "2025-01-01T12:00:00Z",
             "envelope": {"id": "019a7d2e-0000-7000-8000-000000000001", "thread_id": "019a7d2c-0000-7000-8000-000000000001",
                          "from": "alice", "to": "dev-a", "text": "fix the build", "turn_budget": 8,
                          "sent_at": "2025-01-01T12:00:00Z"}}"#,

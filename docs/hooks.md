@@ -109,16 +109,17 @@ claims it. Check: `subject == "ants.approvals." + ant + "." + request_id`.
 ### `DeadLetter` on `ants.dead.<ant>`
 
 A message an ant gave up on, stored by its daemon or by `ants dead watch` (see
-[Dead letters](architecture/storage.md#dead-letters)), with `Nats-Msg-Id` `dead-<stream_seq>`. Replaying or dropping it deletes
+[Dead letters](architecture/storage.md#dead-letters)), with `Nats-Msg-Id` `dead-<log_seq>`. Replaying or dropping it deletes
 it from the stream, which no feed tells.
 
 ```json
-{"ant": "dev-a", "stream_seq": 4211, "deliveries": 6, "error": "harness exited", "died_at": "2025-01-01T12:00:00Z",
+{"ant": "dev-a", "log_seq": 4211, "deliveries": 6, "error": "harness exited", "died_at": "2025-01-01T12:00:00Z",
  "envelope": {"id": "…", "thread_id": "…", "from": "alice", "to": "dev-a", "text": "…", "turn_budget": 8}}
 ```
 
 `envelope` is the message itself, ready to replay, and absent when the payload was not an envelope: `payload` then
-holds its first 4096 bytes. Check: `subject == "ants.dead." + ant`.
+holds its first 4096 bytes. `log_seq` is the original message's place in the messaging log, today its `ANTS` stream
+sequence. Check: `subject == "ants.dead." + ant`.
 
 ### `StatusEvent` on `ants.status.<ant>.<thread>`
 

@@ -39,7 +39,9 @@
 use std::path::Path;
 use std::time::Duration;
 
-use ants_proto::{ChannelPost, DeadLetter, Envelope, Escalation, EscalationReason, STREAM, UserId, Uuid, dead_reader};
+use ants_proto::{
+    ChannelPost, DeadLetter, Envelope, Escalation, EscalationReason, LogSeq, STREAM, UserId, Uuid, dead_reader,
+};
 use anyhow::{Context as _, Result, anyhow};
 use async_nats::jetstream::{self, AckKind, consumer};
 use futures::StreamExt as _;
@@ -210,7 +212,7 @@ impl Burying<'_> {
     ) -> Result<Burial> {
         let Some(ack) = bus::store_acked(self.js, dead.subject(), dead, &dead.msg_id()).await? else {
             tracing::warn!(
-                stream_seq = dead.stream_seq,
+                log_seq = dead.log_seq.get(),
                 error = dead.error,
                 "dead letter kept in this machine's outbox"
             );
@@ -235,7 +237,7 @@ impl Burying<'_> {
                 }
             }
             Err(e) => {
-                tracing::warn!(stream_seq = dead.stream_seq, error = format!("{e:#}"), "reading dead letters back");
+                tracing::warn!(log_seq = dead.log_seq.get(), error = format!("{e:#}"), "reading dead letters back");
             }
         }
         self.bury_letter(msg, dead, post).await
@@ -255,7 +257,7 @@ impl Burying<'_> {
         msg.ack_with(AckKind::Term).await.map_err(|e| anyhow!(e))?;
         bus::settled(msg);
         tracing::warn!(
-            stream_seq = dead.stream_seq,
+            log_seq = dead.log_seq.get(),
             dead_seq,
             deliveries = dead.deliveries,
             error = dead.error,
@@ -275,7 +277,7 @@ impl Burying<'_> {
             (None, Some(post)) => (post_notice(&dead.ant, post, dead, humans), None),
             (None, None) => return Ok(()),
         };
-        let id = format!("dead-notice-{}", dead.stream_seq);
+        let id = format!("dead-notice-{}", dead.log_seq);
         if let Some(step) = about.filter(|e| e.trail_step.is_some()) {
             Box::pin(tell_conductor(js, step, dead, &notice.text)).await?;
         }
@@ -297,7 +299,7 @@ impl Burying<'_> {
 /// that the step's call fails with the dead letter's error. The notice's message id keeps a second one out of the stream.
 async fn tell_conductor(js: &jetstream::Context, step: &Envelope, dead: &DeadLetter, text: &str) -> Result<()> {
     let told = step.step_notice(dead.ant.clone(), ants_proto::NoticeKind::GaveUp, text);
-    bus::publish_json(js, told.subject(), &told, Some(&format!("dead-step-{}", dead.stream_seq))).await?;
+    bus::publish_json(js, told.subject(), &told, Some(&format!("dead-step-{}", dead.log_seq))).await?;
     Ok(())
 }
 
@@ -311,7 +313,7 @@ async fn tell_conductor(js: &jetstream::Context, step: &Envelope, dead: &DeadLet
 pub async fn finish(js: &jetstream::Context, kept: &Kept, humans: &Registry) -> Result<Option<u64>> {
     let Kept { dead, post, last_delivery } = kept;
     let letters = stored(js, dead).await.unwrap_or_else(|e| {
-        tracing::debug!(stream_seq = dead.stream_seq, error = format!("{e:#}"), "reading dead letters back");
+        tracing::debug!(log_seq = dead.log_seq.get(), error = format!("{e:#}"), "reading dead letters back");
         Vec::new()
     });
     let dead_seq = match letters.first() {
@@ -331,7 +333,7 @@ pub async fn finish(js: &jetstream::Context, kept: &Kept, humans: &Registry) -> 
         client.flush().await.context("terminating the message")?;
     }
     tracing::warn!(
-        stream_seq = dead.stream_seq,
+        log_seq = dead.log_seq.get(),
         dead_seq,
         error = dead.error,
         "dead-lettered from this machine's outbox"
@@ -347,7 +349,7 @@ pub async fn stored(js: &jetstream::Context, dead: &DeadLetter) -> Result<Vec<(u
     let name = dead_reader(&dead.ant);
     let config = consumer::pull::Config {
         filter_subject: dead.subject(),
-        deliver_policy: consumer::DeliverPolicy::ByStartSequence { start_sequence: dead.stream_seq + 1 },
+        deliver_policy: consumer::DeliverPolicy::ByStartSequence { start_sequence: dead.log_seq.get() + 1 },
         ack_policy: consumer::AckPolicy::None,
         inactive_threshold: INACTIVE,
         // In memory, so it never starts from the state the reader deleted before it left on disk (as a reading
@@ -356,7 +358,7 @@ pub async fn stored(js: &jetstream::Context, dead: &DeadLetter) -> Result<Vec<(u
         ..Default::default()
     };
     let reader = create_reader(js, STREAM, &name, config).await.context("reading dead letters back")?;
-    let letters = read_back(&reader, dead.stream_seq).await;
+    let letters = read_back(&reader, dead.log_seq.get()).await;
     if let Err(e) = js.delete_consumer_from_stream(&name, STREAM).await {
         tracing::debug!(error = %e, consumer = name, "deleting the dead letter reader");
     }
@@ -373,8 +375,9 @@ async fn read_back(reader: &consumer::PullConsumer, seq: u64) -> Result<Vec<(u64
             let msg = msg.map_err(|e| anyhow!(e))?;
             got += 1;
             let Ok(info) = msg.info() else { continue };
-            if let Some(dead) =
-                letter(&msg.subject, msg.headers.as_ref(), &msg.payload).ok().filter(|dead| dead.stream_seq == seq)
+            if let Some(dead) = letter(&msg.subject, msg.headers.as_ref(), &msg.payload)
+                .ok()
+                .filter(|dead| dead.log_seq == LogSeq::of_stream(seq))
             {
                 letters.push((info.stream_sequence, dead));
             }
@@ -400,8 +403,8 @@ fn letter_of(
     max_payload: usize,
 ) -> DeadLetter {
     let dead = match envelope {
-        Some(e) => DeadLetter::of_envelope(ant.clone(), seq, deliveries, error, e.clone()),
-        None => DeadLetter::of_payload(ant.clone(), seq, deliveries, error, payload),
+        Some(e) => DeadLetter::of_envelope(ant.clone(), LogSeq::of_stream(seq), deliveries, error, e.clone()),
+        None => DeadLetter::of_payload(ant.clone(), LogSeq::of_stream(seq), deliveries, error, payload),
     };
     dead.fit(max_payload.saturating_sub(DEAD_HEADROOM))
 }
@@ -479,7 +482,8 @@ mod tests {
         let alice: UserId = "alice".parse().unwrap();
         let humans = Registry::with(alice.clone(), &["bob"]);
         let ask = Envelope::new("dev-b".parse().unwrap(), ant.clone(), "build it");
-        let dead = DeadLetter::of_envelope(ant.clone(), 3, 5, "harness crashed", ask.clone());
+        let dead =
+            DeadLetter::of_envelope(ant.clone(), ants_proto::LogSeq::of_stream(3), 5, "harness crashed", ask.clone());
         let told = notice(&ant, &ask, &dead, 9, &humans);
         assert_eq!((&told.from, &told.to), (&ant, &alice));
         assert_eq!((told.thread_id, told.in_reply_to), (ask.thread_id.clone(), Some(ask.id)));
@@ -498,7 +502,7 @@ mod tests {
         let (ant, human) = ("dev-a".parse::<UserId>().unwrap(), ants_test_support::human());
         let humans = Registry::with(human.clone(), &["alice"]);
         let post = ChannelPost::new("ops".parse().unwrap(), "dev-b".parse().unwrap(), "@dev-a check");
-        let dead = DeadLetter::of_payload(ant.clone(), 3, 5, "harness crashed", b"{}");
+        let dead = DeadLetter::of_payload(ant.clone(), ants_proto::LogSeq::of_stream(3), 5, "harness crashed", b"{}");
         let told = post_notice(&ant, &post, &dead, &humans);
         assert_eq!((&told.to, &told.thread_id, &told.owner), (&human, &post.thread_id, &None));
         let owned = post.clone().with_owner(Some("alice".parse().unwrap()));
@@ -513,7 +517,8 @@ mod tests {
         let (ant, lead) = ("dev-a".parse::<UserId>().unwrap(), "lead".parse::<UserId>().unwrap());
         let humans = Registry::with(ants_test_support::human(), &["alice"]);
         let ask = Envelope::new("dev-b".parse().unwrap(), ant.clone(), "build it");
-        let dead = DeadLetter::of_envelope(ant.clone(), 3, 5, "harness crashed", ask.clone());
+        let dead =
+            DeadLetter::of_envelope(ant.clone(), ants_proto::LogSeq::of_stream(3), 5, "harness crashed", ask.clone());
         let told = direct(notice(&ant, &ask, &dead, 9, &humans), &humans);
         let escalation = told.escalation.as_deref().expect("an escalation");
         let fresh = Escalation::new(ant.clone(), ask.thread_id.clone(), EscalationReason::DeadLetter);

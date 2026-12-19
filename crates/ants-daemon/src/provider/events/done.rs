@@ -151,7 +151,8 @@ mod tests {
         let lifecycle = Lifecycle::open(&outbox, &ant, "id-1", &home).await.unwrap();
         let has_session = async |thread: &ThreadId| *thread != other;
         let done_as_of = async |thread: &ThreadId, after| {
-            let done = ThreadDone::new(thread.clone(), ants_test_support::human(), after);
+            let done =
+                ThreadDone::new(thread.clone(), ants_test_support::human(), ants_proto::LogSeq::of_stream(after));
             super::mark(&threads, &done).await.unwrap();
             done
         };
@@ -244,7 +245,7 @@ mod tests {
         let lifecycle = Lifecycle::open(&outbox, &ant, "id-1", &server.dir().join("lifecycle")).await.unwrap();
         let [history, first, second] = std::array::from_fn(|_| ThreadId::generate());
         let mark = async |thread: &ThreadId| {
-            let done = ThreadDone::new(thread.clone(), ants_test_support::human(), 7);
+            let done = ThreadDone::new(thread.clone(), ants_test_support::human(), ants_proto::LogSeq::of_stream(7));
             super::mark(&threads, &done).await.unwrap();
         };
         let told = |thread: &ThreadId| {

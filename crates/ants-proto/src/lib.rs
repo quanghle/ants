@@ -33,6 +33,7 @@ mod identity;
 mod ids;
 mod inbox;
 mod keys;
+mod log_seq;
 mod login;
 mod machines;
 mod mcp;
@@ -139,6 +140,7 @@ pub use keys::{
     trail_tip_retired_key, trail_tip_vote_key,
 };
 pub use keys::{wake_index_key, wake_record_key};
+pub use log_seq::LogSeq;
 pub use login::{
     BOOTSTRAP_MAX_PAYLOAD, BOOTSTRAP_USER, LOGIN_REPEAT, LOGIN_TTL, LoginAnswer, LoginReply, LoginRequest,
     MAX_REGISTRATIONS, REGISTERED_TAG, tagged_registered,

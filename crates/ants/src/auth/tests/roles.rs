@@ -56,12 +56,15 @@ async fn credentials_confine_each_user_to_its_role() {
 
     // So it does with the markers of its attempts.
     let attempts = bus::ensure_attempts(&a_js, None, &dev_a).await.unwrap();
-    attempts.put(attempt_key(&dev_a, 1), "started").await.unwrap();
-    assert_eq!(attempts.get(attempt_key(&dev_a, 1)).await.unwrap().as_deref(), Some(&b"started"[..]));
-    attempts.delete(attempt_key(&dev_a, 1)).await.unwrap();
-    assert_eq!(attempts.get(attempt_key(&dev_a, 1)).await.unwrap(), None);
-    assert!(denied(attempts.put(attempt_key(&dev_b, 1), "started")).await);
-    assert!(denied(attempts.get(attempt_key(&dev_b, 1))).await);
+    attempts.put(attempt_key(&dev_a, ants_proto::LogSeq::of_stream(1)), "started").await.unwrap();
+    assert_eq!(
+        attempts.get(attempt_key(&dev_a, ants_proto::LogSeq::of_stream(1))).await.unwrap().as_deref(),
+        Some(&b"started"[..])
+    );
+    attempts.delete(attempt_key(&dev_a, ants_proto::LogSeq::of_stream(1))).await.unwrap();
+    assert_eq!(attempts.get(attempt_key(&dev_a, ants_proto::LogSeq::of_stream(1))).await.unwrap(), None);
+    assert!(denied(attempts.put(attempt_key(&dev_b, ants_proto::LogSeq::of_stream(1)), "started")).await);
+    assert!(denied(attempts.get(attempt_key(&dev_b, ants_proto::LogSeq::of_stream(1)))).await);
     // A human withdraws a message waiting for dev-a, and reads what became of one, but no attempt marker; dev-a
     // marks only its own messages.
     let marks = DirectKv::new(&h_js, None, ants_proto::ATTEMPTS_BUCKET).await.unwrap();
@@ -71,8 +74,8 @@ async fn credentials_confine_each_user_to_its_role() {
     assert!(!attempts.create(mark(&dev_a, &queued), "started").await.unwrap(), "withdrawn first");
     assert!(attempts.create(mark(&dev_a, &taken), "started").await.unwrap());
     assert_eq!(marks.get(mark(&dev_a, &taken)).await.unwrap().as_deref(), Some(&b"started"[..]));
-    assert!(denied(marks.put(attempt_key(&dev_a, 2), "started")).await);
-    assert!(denied(marks.get(attempt_key(&dev_a, 1))).await);
+    assert!(denied(marks.put(attempt_key(&dev_a, ants_proto::LogSeq::of_stream(2)), "started")).await);
+    assert!(denied(marks.get(attempt_key(&dev_a, ants_proto::LogSeq::of_stream(1)))).await);
     assert!(denied(attempts.create(mark(&dev_b, &queued), "started")).await);
     // Watching the messages it sent for those that keep waiting, dev-a reads them back through its own reader and
     // what became of them, and marks those told of under its own keys; the human only under its own.

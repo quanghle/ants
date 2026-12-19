@@ -367,7 +367,8 @@ mod tests {
             Duration::from_secs(60),
         );
         let decision = request.decide(Verdict::AllowOnce);
-        let dead = DeadLetter::of_envelope(dev_a.clone(), 3, 5, "harness died", ask.clone());
+        let dead =
+            DeadLetter::of_envelope(dev_a.clone(), ants_proto::LogSeq::of_stream(3), 5, "harness died", ask.clone());
         let publish = |js: &jetstream::Context, subject: String, payload: Vec<u8>| {
             let js = js.clone();
             async move { js.publish(subject, payload.into()).await.unwrap().await.unwrap() }

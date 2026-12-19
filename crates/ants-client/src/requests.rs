@@ -555,7 +555,7 @@ mod tests {
     fn the_read_marker_is_read_by_a_direct_get_and_put_by_compare_and_set() {
         let alice = p("alice");
         assert_eq!(marker_get(None, &alice).subject, "$JS.API.DIRECT.GET.KV_ants_read.$KV.ants_read.alice");
-        let marker = ReadMarker { below: 7, ..ReadMarker::default() };
+        let marker = ReadMarker { below: ants_proto::LogSeq::of_stream(7), ..ReadMarker::default() };
         let put = marker_put(None, &alice, &marker, 41);
         assert_eq!(put.subject, "$KV.ants_read.alice");
         assert_eq!(headers(&put), [("Nats-Expected-Last-Subject-Sequence", "41")]);

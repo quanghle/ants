@@ -360,7 +360,11 @@ async fn an_assistant_s_marks_and_snoozes_count_for_its_human_while_granted() {
     assert!(meta.change_snoozes(own_snooze).await.unwrap());
     let kv = DirectKv::new(&pa_js, None, THREADS_BUCKET).await.unwrap();
     let mut marks = ThreadMarks::default();
-    assert!(marks.pin(&pinned) && marks.archive(&archived, 1) && marks.archive(&mine, 1));
+    assert!(
+        marks.pin(&pinned)
+            && marks.archive(&archived, ants_proto::LogSeq::of_stream(1))
+            && marks.archive(&mine, ants_proto::LogSeq::of_stream(1))
+    );
     kv.put(assisted_marks_key(&alice, &pa), serde_json::to_vec(&marks).unwrap()).await.unwrap();
     let mut snoozes = Reminders::default();
     snoozes.snoozed.snooze(&snoozed, now, now + TimeDelta::hours(1));
@@ -529,7 +533,7 @@ async fn an_assistant_s_credentials_reach_what_its_tools_act_on_for_its_human() 
     let request = ApprovalRequest::new(dev_a.clone(), thread.clone(), call, Vec::new(), Duration::from_secs(600))
         .for_human(Some(alice.clone()), None);
     publish(&dev_js, request.subject(), serde_json::to_vec(&request).unwrap()).await;
-    let marker = ReadMarker { below: seq, ..ReadMarker::default() };
+    let marker = ReadMarker { below: ants_proto::LogSeq::of_stream(seq), ..ReadMarker::default() };
     read.put(alice.as_str(), serde_json::to_vec(&marker).unwrap().into()).await.unwrap();
 
     let store = ants_daemon::mcp::jetstream_store(pa_js.clone(), None, assistant.clone());
@@ -539,13 +543,14 @@ async fn an_assistant_s_credentials_reach_what_its_tools_act_on_for_its_human() 
     assert_eq!(ids, [asked.id, from_bob.id, to_bob.id]);
     let (requests, decided) = store.approvals(since).await.unwrap();
     assert_eq!((requests.iter().map(|r| r.id).collect::<Vec<_>>(), decided.len()), (vec![request.id], 0));
-    assert!(store.read_marker(alice.clone()).await.unwrap().is_read(seq));
+    assert!(store.read_marker(alice.clone()).await.unwrap().is_read(ants_proto::LogSeq::of_stream(seq)));
     let last = store.last_sequence().await.unwrap();
     assert!(last > seq);
 
     let title = ThreadTitle::new(thread.clone(), "Release", pa.clone()).unwrap().on_behalf(Some(alice.clone()));
     store.put_title(title).await.unwrap();
-    let done = ThreadDone::new(thread.clone(), pa.clone(), last).on_behalf(Some(alice.clone()));
+    let done =
+        ThreadDone::new(thread.clone(), pa.clone(), ants_proto::LogSeq::of_stream(last)).on_behalf(Some(alice.clone()));
     store.put_done(done).await.unwrap();
     let found = store.done(thread.clone()).await.unwrap().unwrap();
     assert_eq!((found.by, found.on_behalf_of), (pa.clone(), Some(alice.clone())));

@@ -4,7 +4,7 @@ expression: value
 ---
 {
   "ant": "dev-a",
-  "stream_seq": 4211,
+  "log_seq": 4211,
   "deliveries": 6,
   "error": "harness exited",
   "died_at": "2025-01-01T12:00:00Z",

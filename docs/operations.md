@@ -18,6 +18,16 @@
   [Credentials across upgrades](auth.md#credentials-across-upgrades) says. Nothing changes for a board until a
   milestone is active on it, and no milestone action tags, publishes or deploys a release
   ([tasks.md](tasks.md#rollout)).
+- **Dead letters' `log_seq`:** a dead letter names the message it buried by `log_seq`, formerly `stream_seq`, with no
+  alias, so a release with `log_seq` cannot read the dead letters an earlier one stored: `ants dead list` skips them
+  with a warning, and `ants dead replay` and `ants dead drop` refuse them. Nor can its daemon read those kept in an
+  ant's `<home>/buried`, the dead letters waiting in the machine's outbox for the hub ([storage](architecture/storage.md)):
+  it would handle their messages again rather than bury them, and never finish one kept on its last delivery. Before
+  upgrading, with each machine's uplink up, leave the old daemons running until every ant's `<home>/buried` is empty;
+  then stop the daemons and `ants dead watch` and, with the old release, replay or drop every dead letter
+  `ants dead list` shows. Install the new executables only once it shows none: a replaced executable restarts the
+  services at their next upgrade check. A dead letter left in the old form is cleared with the old release's
+  `ants dead drop`, or by deleting its message from stream `ANTS` (`nats stream rmm ANTS SEQ`).
 
 ### Updating from a release
 

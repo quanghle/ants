@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use ants_proto::{ThreadDone, ThreadId, ThreadMarks, ThreadTitle};
+use ants_proto::{LogSeq, ThreadDone, ThreadId, ThreadMarks, ThreadTitle};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::CallToolResult;
 use rmcp::{ErrorData, schemars, tool, tool_router};
@@ -87,7 +87,8 @@ impl Hub {
         let messages = self.human_messages(&human, store).await?;
         let thread = self.human_thread(&messages, &args.thread)?;
         let last = store.last_sequence().await.map_err(|e| format!("{e:#}"))?;
-        let done = ThreadDone::new(thread.clone(), self.ant.clone(), last).on_behalf(Some(human.clone()));
+        let done =
+            ThreadDone::new(thread.clone(), self.ant.clone(), LogSeq::of_stream(last)).on_behalf(Some(human.clone()));
         store.put_done(done).await.map_err(|e| format!("{e:#}"))?;
         let told = self.tell(&human, format!("marked thread {thread} done for {human}.")).await;
         Ok(format!("Marked thread {thread} done for {human}; a new message on it brings it back.{told}"))
@@ -98,7 +99,7 @@ impl Hub {
         let messages = self.human_messages(&human, store).await?;
         let thread = self.human_thread(&messages, &args.thread)?;
         let own = store.marks(human.clone()).await.map_err(|e| format!("{e:#}"))?;
-        let marked = match own.mark(&thread, 0) {
+        let marked = match own.mark(&thread, LogSeq::ZERO) {
             Some(ants_proto::Mark::Pinned) => Some("pinned"),
             Some(_) => Some("archived"),
             None => None,
@@ -116,7 +117,11 @@ impl Hub {
             "archive" => {
                 let after = store.last_sequence().await.map_err(|e| format!("{e:#}"))?;
                 let t = thread.clone();
-                (Box::new(move |m| m.archive(&t, after)), ("Archived", "archived"), "is archived already")
+                (
+                    Box::new(move |m| m.archive(&t, LogSeq::of_stream(after))),
+                    ("Archived", "archived"),
+                    "is archived already",
+                )
             }
             "unpin" => {
                 let t = thread.clone();

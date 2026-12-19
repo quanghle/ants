@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use ants_client::entry::{Entry, Kind};
-use ants_proto::{Acting, ChannelId, EscalationReason, Humans, Mark, ThreadId, ThreadMarks, UserId};
+use ants_proto::{Acting, ChannelId, EscalationReason, Humans, LogSeq, Mark, ThreadId, ThreadMarks, UserId};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
@@ -213,7 +213,7 @@ impl Threads {
             .by_id
             .into_values()
             .map(|mut t| {
-                match marks.mark_at(&t.thread_id, t.last_seq, t.last_at, select.idle_before) {
+                match marks.mark_at(&t.thread_id, LogSeq::of_stream(t.last_seq), t.last_at, select.idle_before) {
                     Some(Mark::Pinned) => t.pinned = true,
                     Some(Mark::Archived { new_activity }) => (t.archived, t.new_activity) = (true, new_activity),
                     Some(Mark::Idle) => (t.archived, t.auto_archived) = (true, true),

@@ -75,14 +75,18 @@ fn keys_move_the_selection_copy_it_and_toggle_how_the_human_holds_the_thread() {
     data.live.marks.pin(&thread);
     page.about = Some(About {
         muted: Some(at(100)),
-        done: Some(ThreadDone::new(thread.clone(), crate::test_support::live::user("bob"), 7)),
+        done: Some(ThreadDone::new(
+            thread.clone(),
+            crate::test_support::live::user("bob"),
+            ants_proto::LogSeq::of_stream(7),
+        )),
         ..About::default()
     });
     assert_eq!(page.key(Key::Char('p'), data, at(8)), change(Change::Pin(false)), "pressed again, undone");
     assert_eq!(page.key(Key::Char('m'), data, at(8)), change(Change::Mute(false)));
     assert_eq!(page.key(Key::Char('d'), data, at(8)), change(Change::Done(false)));
     assert_eq!(page.key(Key::Char('m'), data, at(200)), change(Change::Mute(true)), "the mute ended");
-    data.live.marks.archive(&thread, 7);
+    data.live.marks.archive(&thread, ants_proto::LogSeq::of_stream(7));
     assert_eq!(page.key(Key::Char('e'), data, at(8)), change(Change::Archive(false)));
 }
 

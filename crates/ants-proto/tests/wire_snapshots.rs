@@ -69,6 +69,10 @@ fn id(n: u128) -> Uuid {
     Uuid::from_u128(0x019a7d2e_0000_7000_8000_000000000000 | n)
 }
 
+fn seq(n: u64) -> LogSeq {
+    LogSeq::of_stream(n)
+}
+
 fn user(name: &str) -> UserId {
     name.parse().unwrap()
 }
@@ -184,7 +188,7 @@ fn envelope() -> Envelope {
         allow: Some(vec!["read:*".to_owned(), "other:send_message".to_owned()]),
         mention: Some(mention()),
         title: Some("Fix the build".to_owned()),
-        summary: Some(SummaryRequest { tokens: Some(1834), ..SummaryRequest::thread(other_thread(), 4211) }),
+        summary: Some(SummaryRequest { tokens: Some(1834), ..SummaryRequest::thread(other_thread(), seq(4211)) }),
         question: Some(Questions {
             questions: vec![
                 Question {

@@ -6,7 +6,9 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use ants_client::entry::Entry;
-use ants_proto::{ApprovalRequest, ColonyEntry, StatusEvent, StatusUpdate, ThreadId, ThreadMarks, UserId, Uuid};
+use ants_proto::{
+    ApprovalRequest, ColonyEntry, LogSeq, StatusEvent, StatusUpdate, ThreadId, ThreadMarks, UserId, Uuid,
+};
 use chrono::{DateTime, Utc};
 
 use crate::messages::progress;
@@ -101,7 +103,7 @@ impl State {
         self.hidden = self
             .threads
             .summaries()
-            .filter(|s| self.marks.hides(&s.thread_id, s.last_seq, s.last_at, idle_before))
+            .filter(|s| self.marks.hides(&s.thread_id, LogSeq::of_stream(s.last_seq), s.last_at, idle_before))
             .map(|s| s.thread_id.clone())
             .collect();
         let mut order: Vec<&Summary> =
@@ -324,7 +326,7 @@ mod tests {
         let (archived, idle, kept, live) =
             (ThreadId::generate(), ThreadId::generate(), ThreadId::generate(), ThreadId::generate());
         let mut s = state();
-        s.marks.archive(&archived, 1);
+        s.marks.archive(&archived, ants_proto::LogSeq::of_stream(1));
         s.marks.kept.insert(kept.clone(), at(15));
         s.auto_archive = Some(Duration::from_secs(10));
         let read = [

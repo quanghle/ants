@@ -51,7 +51,7 @@ fn envelopes() {
         "envelope_mention_notice",
         &Envelope { from: user("dev-b"), to: user("alice"), mention: Some(mention()), ..message.clone() },
     );
-    let digest = SummaryRequest::since(at(0), 4211);
+    let digest = SummaryRequest::since(at(0), seq(4211));
     snap(
         "envelope_summary_request",
         &Envelope { from: user("alice"), to: user("messenger"), summary: Some(digest.clone()), ..message.clone() },
@@ -257,7 +257,7 @@ fn dead_letters() {
         "dead_letter_full",
         &DeadLetter {
             ant: user("dev-a"),
-            stream_seq: 4211,
+            log_seq: seq(4211),
             deliveries: 6,
             error: "harness exited".to_owned(),
             died_at: at(0),

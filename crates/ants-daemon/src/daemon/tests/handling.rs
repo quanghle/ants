@@ -329,7 +329,7 @@ async fn a_queued_message_is_listed_and_withdrawn_while_the_running_prompt_goes_
         })
         .await
         .expect("all three in hand");
-        let at = |m: &QueuedMessage| (m.id, m.seq, m.running, m.ahead, m.from.clone(), m.thread_id.clone());
+        let at = |m: &QueuedMessage| (m.id, m.seq.get(), m.running, m.ahead, m.from.clone(), m.thread_id.clone());
         let human = ants_test_support::human();
         assert_eq!(
             listed.messages.iter().map(at).collect::<Vec<_>>(),
@@ -340,7 +340,7 @@ async fn a_queued_message_is_listed_and_withdrawn_while_the_running_prompt_goes_
             ]
         );
         let inbox = listed.inbox.expect("the inbox consumer's place");
-        assert_eq!((inbox.delivered, inbox.undelivered), (c_seq, 0));
+        assert_eq!((inbox.delivered.get(), inbox.undelivered), (c_seq, 0));
 
         assert_eq!(withdraw(&bus, &b).await, None, "b is withdrawn");
         assert!(
@@ -430,14 +430,14 @@ async fn a_message_awaiting_its_retry_is_listed_ahead_of_its_thread_and_withdraw
         })
         .await
         .expect("a listed as awaiting its retry");
-        let at = |m: &QueuedMessage| (m.id, m.seq, m.running, m.ahead, m.redelivery);
+        let at = |m: &QueuedMessage| (m.id, m.seq.get(), m.running, m.ahead, m.redelivery);
         assert_eq!(
             listed.messages.iter().map(at).collect::<Vec<_>>(),
             [(a.id, a_seq, false, 0, true), (b.id, b_seq, false, 1, false)]
         );
         let inbox = listed.inbox.expect("the inbox consumer's place");
-        assert_eq!((inbox.delivered, inbox.undelivered, inbox.ack_pending), (b_seq, 0, 2), "{inbox:?}");
-        assert!(inbox.acked < a_seq, "{inbox:?}");
+        assert_eq!((inbox.delivered.get(), inbox.undelivered, inbox.ack_pending), (b_seq, 0, 2), "{inbox:?}");
+        assert!(inbox.acked.get() < a_seq, "{inbox:?}");
         assert!(listed.posts.is_some(), "the channel consumer's place");
         assert!(matches!(mark_of(&bus, &a).await, Some(MessageMark::Retrying { .. })));
         assert_eq!(withdraw(&bus, &a).await, None, "a awaits its retry, withdrawable");

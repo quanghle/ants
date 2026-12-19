@@ -1087,7 +1087,13 @@ mod tests {
         let (_, ant_js) = server.connect(&dev_a).await;
         let ask = Envelope::new(alice, dev_a.clone(), "build it");
         let bury = async || {
-            let dead = DeadLetter::of_envelope(dev_a.clone(), 1, 5, "harness crashed", ask.clone());
+            let dead = DeadLetter::of_envelope(
+                dev_a.clone(),
+                ants_proto::LogSeq::of_stream(1),
+                5,
+                "harness crashed",
+                ask.clone(),
+            );
             bus::publish_json(&ant_js, dead.subject(), &dead, None).await.unwrap()
         };
         let (me, sealing) = (nats.me.clone(), Sealing::of(&nats));

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use ants_daemon::stream::reading::{self, Reading};
-use ants_proto::{Mark, ThreadId, ThreadMarks, Timeline, TimelineEntry, Timelines, UserId, Uuid, subject};
+use ants_proto::{LogSeq, Mark, ThreadId, ThreadMarks, Timeline, TimelineEntry, Timelines, UserId, Uuid, subject};
 use anyhow::{Result, anyhow, bail};
 use async_nats::jetstream::{self, consumer};
 use chrono::{DateTime, Utc};
@@ -204,7 +204,7 @@ pub async fn listed(nats: &Nats<'_>, since: Option<Duration>, select: &Select) -
         let behalf = crate::people::behalf::Checker::new(nats, &js);
         for thread in &mut threads {
             thread.title = titles.remove(&thread.thread_id).map(|t| t.title);
-            let done = dones.remove(&thread.thread_id).filter(|d| d.holds(thread.last_reopening));
+            let done = dones.remove(&thread.thread_id).filter(|d| d.holds(LogSeq::of_stream(thread.last_reopening)));
             thread.done = match done {
                 Some(d) => {
                     Some(Done { acting: behalf.check(&d.by, d.on_behalf_of.as_ref()).await, by: d.by, at: d.at })

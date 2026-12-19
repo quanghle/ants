@@ -88,7 +88,7 @@ fn f_forwards_the_selected_message_else_the_thread_s_tldr() {
         by: user("messenger"),
         asker: user("alice"),
         at: at(2),
-        upto: 2,
+        upto: ants_proto::LogSeq::of_stream(2),
         tokens: 9,
     };
     m.data.cards.tldr.insert(thread, tldr.clone());

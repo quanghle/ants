@@ -270,7 +270,7 @@ mod tests {
         assert_eq!(states(&m), [], "settling");
         m.stored(vec![message(4, &late.thread_id, "dev-a", "alice", "fixed")], at(20));
         m.look(at(20));
-        m.data.marker.as_mut().unwrap().mark(4);
+        m.data.marker.as_mut().unwrap().mark(ants_proto::LogSeq::of_stream(4));
         m.look(at(21));
         assert_eq!(
             states(&m),

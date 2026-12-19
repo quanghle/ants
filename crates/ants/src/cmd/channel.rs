@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use ants_proto::{ChannelId, ChannelNotify, UserId};
+use ants_proto::{ChannelId, ChannelNotify, LogSeq, UserId};
 use anyhow::{Result, bail};
 use clap::Subcommand;
 use clap_complete::engine::ArgValueCandidates;
@@ -438,12 +438,12 @@ async fn mark_read(
             .await?
             .change(|markers| {
                 for seq in &marks {
-                    markers.mark(channel, *seq);
+                    markers.mark(channel, LogSeq::of_stream(*seq));
                 }
                 // Every post was read from `read.from` on, so what the marker covers has no gap once it reaches it.
-                let below = markers.channels.get(channel).map_or(0, |m| m.below);
+                let below = markers.channels.get(channel).map_or(0, |m| m.below.get());
                 if read.from <= below.saturating_add(1) {
-                    markers.compact(channel, read.seqs.iter().copied());
+                    markers.compact(channel, read.seqs.iter().copied().map(LogSeq::of_stream));
                 }
             })
             .await

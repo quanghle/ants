@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use ants_client::facts::{Alert, Asked, Inboxed};
 use ants_client::home;
-use ants_proto::{ThreadDone, ThreadId, UserId, Uuid};
+use ants_proto::{LogSeq, ThreadDone, ThreadId, UserId, Uuid};
 
 use super::super::model::Data;
 
@@ -75,7 +75,7 @@ impl Data {
     /// The thread's shared done state, while nothing said on it since reopened it.
     pub fn done(&self, thread: &ThreadId) -> Option<&ThreadDone> {
         let last = self.live.summary(thread)?.last_reopening;
-        self.cards.done.get(thread).filter(|d| d.holds(last))
+        self.cards.done.get(thread).filter(|d| d.holds(LogSeq::of_stream(last)))
     }
 
     /// Whether a question to the human on the thread has no answer yet.

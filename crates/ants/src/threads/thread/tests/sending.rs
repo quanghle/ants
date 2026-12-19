@@ -111,7 +111,7 @@ async fn ask_forward_thread_hands_its_kept_tldr_to_another_ant_and_refuses_witho
         by: p("messenger"),
         asker: alice.clone(),
         at: chrono::Utc::now(),
-        upto: 1,
+        upto: ants_proto::LogSeq::of_stream(1),
         tokens: 40,
     };
     crate::threads::thread_meta::open(&nats, &js).await.unwrap().put_summary(&tldr).await.unwrap();

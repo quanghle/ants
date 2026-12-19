@@ -31,7 +31,7 @@ fn a_thread_keeps_the_first_title_an_ant_suggested_but_none_from_a_forged_messag
 fn threads_opened_by_summary_requests_are_left_out_but_not_for_a_forged_one() {
     let (alice, dev_a, messenger) = (p("alice"), p("dev-a"), UserId::messenger());
     let work = Envelope::on_thread(t("t1"), alice.clone(), dev_a.clone(), "fix it");
-    let request = Some(SummaryRequest::thread(t("t1"), 1));
+    let request = Some(SummaryRequest::thread(t("t1"), ants_proto::LogSeq::of_stream(1)));
     let ask =
         Envelope { summary: request.clone(), ..Envelope::on_thread(t("t2"), alice.clone(), messenger.clone(), "x") };
     let tldr = Envelope { summary: request.clone(), ..ask.reply(messenger, "fixed", ants_proto::Role::Human).unwrap() };
@@ -131,8 +131,8 @@ fn pinned_threads_list_last_and_archived_ones_only_with_a_message_since() {
     let read = entries(&messages);
     let mut marks = ThreadMarks::default();
     marks.pin(&t("t1"));
-    marks.archive(&t("t2"), 3);
-    marks.archive(&t("t3"), 3);
+    marks.archive(&t("t2"), ants_proto::LogSeq::of_stream(3));
+    marks.archive(&t("t3"), ants_proto::LogSeq::of_stream(3));
     let threads = |select: &Select| {
         let mut threads = Threads::new(None);
         read.iter().for_each(|e| threads.add(e));
@@ -202,7 +202,7 @@ fn threads_idle_since_the_cutoff_list_only_as_auto_archived() {
     let read = entries(&messages);
     let mut marks = ThreadMarks::default();
     marks.pin(&t("t1"));
-    marks.archive(&t("t2"), 5);
+    marks.archive(&t("t2"), ants_proto::LogSeq::of_stream(5));
     marks.kept.insert(t("t3"), at(10));
     let threads = |select: &Select| {
         let mut threads = Threads::new(None);

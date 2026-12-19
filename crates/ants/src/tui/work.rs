@@ -2,7 +2,7 @@
 //! What each thread's messages tell ([`Facts`]) also feeds home and the nav's counts. An assistant's activity threads
 //! ([`ThreadId::is_activity`]) are listed apart, in their own view, and left out of the counts.
 
-use ants_proto::{ThreadId, UserId};
+use ants_proto::{LogSeq, ThreadId, UserId};
 use chrono::{DateTime, Utc};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -293,7 +293,7 @@ fn card(data: &Data, thread: &ThreadId, now: DateTime<Utc>, width: usize) -> Vec
     let tldr = match data.cards.tldr.get(thread) {
         Some(t) => {
             let last = data.live.summary(thread).map_or(0, |s| s.last_reopening);
-            let stale = if t.is_current(last) { "" } else { ", stale" };
+            let stale = if t.is_current(LogSeq::of_stream(last)) { "" } else { ", stale" };
             let about = format!(" ({}, {}{stale})", t.by, ago(t.at, now));
             let text = crate::text::excerpt(&t.text, (width * 3).saturating_sub(about.len() + 8));
             vec![Span::raw(text), Span::styled(about, style::dim())]
@@ -399,7 +399,7 @@ mod tests {
         m.data.live.progress.clear();
         m.stored(vec![message(2, &thread, "dev-a", "alice", "deployed")], at(2));
         assert_eq!(state(&m, &thread), ThreadState::WaitingOnMe, "an unread answer");
-        m.data.marker.as_mut().unwrap().mark(2);
+        m.data.marker.as_mut().unwrap().mark(ants_proto::LogSeq::of_stream(2));
         assert_eq!(state(&m, &thread), ThreadState::Idle, "nobody owns it, so read means done");
     }
 
@@ -509,7 +509,7 @@ mod tests {
         let mut opening = message(1, &thread, "alice", "dev-a", "deploy");
         opening.owner = Some(user("alice"));
         m.stored(vec![opening, message(2, &thread, "dev-a", "alice", "deployed")], at(2));
-        m.data.marker.as_mut().unwrap().mark(2);
+        m.data.marker.as_mut().unwrap().mark(ants_proto::LogSeq::of_stream(2));
         assert!(m.data.finished(&thread));
         assert_eq!(state(&m, &thread), ThreadState::WaitingOnMe);
         m.stored(vec![message(3, &thread, "alice", "dev-a", "and the docs?")], at(3));
@@ -530,7 +530,7 @@ mod tests {
         assert_ne!(state(&m, &thread), ThreadState::Stuck);
 
         m.stored(vec![escalation(5, &asked, "dev-a", "alice", EscalationReason::Approval)], at(5));
-        m.data.marker.as_mut().unwrap().mark(5);
+        m.data.marker.as_mut().unwrap().mark(ants_proto::LogSeq::of_stream(5));
         assert_eq!(state(&m, &asked), ThreadState::Idle, "a tool request counts while pending only");
         let push = ants_proto::ApprovalRequest {
             thread_id: asked.clone(),
@@ -547,9 +547,12 @@ mod tests {
         let mut opening = message(1, &thread, "alice", "dev-a", "deploy");
         opening.owner = Some(user("alice"));
         m.stored(vec![opening, message(2, &thread, "dev-a", "alice", "deployed")], at(2));
-        m.data.marker.as_mut().unwrap().mark(2);
+        m.data.marker.as_mut().unwrap().mark(ants_proto::LogSeq::of_stream(2));
         assert_eq!(state(&m, &thread), ThreadState::WaitingOnMe);
-        m.data.cards.done.insert(thread.clone(), ThreadDone::new(thread.clone(), user("bob"), 2));
+        m.data
+            .cards
+            .done
+            .insert(thread.clone(), ThreadDone::new(thread.clone(), user("bob"), ants_proto::LogSeq::of_stream(2)));
         assert_eq!(state(&m, &thread), ThreadState::Done, "done comes first, for every human");
         assert!(!m.data.finished(&thread), "nothing to review once done");
         assert_eq!(why(&m.data, &thread).to_string(), "done: by bob");
@@ -565,7 +568,7 @@ mod tests {
         asked.question =
             Some(ants_proto::Question::new("Which policy?", &["a".into(), "b".into()], true).unwrap().into());
         m.stored(vec![asked.clone()], at(1));
-        m.data.marker.as_mut().unwrap().mark(1);
+        m.data.marker.as_mut().unwrap().mark(ants_proto::LogSeq::of_stream(1));
         assert_eq!(state(&m, &thread), ThreadState::WaitingOnMe, "read, but not answered");
         assert_eq!(doing(&m.data, &thread, 60), "question");
         let mut answer = message(2, &thread, "alice", "dev-a", "a");
@@ -624,7 +627,7 @@ mod tests {
             by: user("messenger"),
             asker: user("alice"),
             at: at(1),
-            upto: 1,
+            upto: ants_proto::LogSeq::of_stream(1),
             tokens: 10,
         };
         m.data.cards.tldr.insert(thread, tldr);

@@ -360,7 +360,11 @@ impl Bus {
     }
 
     async fn marked(&self, seq: u64) -> bool {
-        self.markers.get(ants_proto::attempt_key(&self.dev, seq)).await.unwrap().is_some()
+        self.markers
+            .get(ants_proto::attempt_key(&self.dev, ants_proto::LogSeq::of_stream(seq)))
+            .await
+            .unwrap()
+            .is_some()
     }
 
     /// Until the message at `seq` has no attempt marker: a held message is marked while each try runs and unmarked

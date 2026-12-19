@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use ants_daemon::records::direct_kv::DirectKv;
-use ants_proto::{JsDomain, Reminder, SESSIONS_BUCKET, ThreadDone, ThreadId, ThreadMarks, UserId};
+use ants_proto::{JsDomain, LogSeq, Reminder, SESSIONS_BUCKET, ThreadDone, ThreadId, ThreadMarks, UserId};
 use anyhow::Result;
 use async_nats::jetstream;
 use chrono::{DateTime, Utc};
@@ -231,7 +231,7 @@ async fn changing(
         }
         Change::Archive(true) => {
             let after = thread_meta::last_sequence(js).await?;
-            meta()?.change_thread_marks(thread, |marks| marks.archive(thread, after)).await
+            meta()?.change_thread_marks(thread, |marks| marks.archive(thread, LogSeq::of_stream(after))).await
         }
         // Keeping it too unarchives one archived for having been idle.
         Change::Archive(false) => {

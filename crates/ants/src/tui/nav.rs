@@ -323,7 +323,7 @@ mod tests {
         m.stored(vec![mention], at(1));
         let inbox = Unread { posts: 0, mentions: 1, other: 0 };
         assert_eq!(unread(&m.data, &ops), inbox, "without channel markers, the inbox's");
-        m.data.marker.as_mut().unwrap().mark(1);
+        m.data.marker.as_mut().unwrap().mark(ants_proto::LogSeq::of_stream(1));
         assert_eq!(unread(&m.data, &ops).mentions, 0);
 
         m.data.channel_reads = Some(ChannelReadMarkers::default());
@@ -332,7 +332,7 @@ mod tests {
         let other = ChannelPost::new("dev".parse().unwrap(), user("dev-a"), "@alice elsewhere");
         m.stored(vec![post(2, &look), post(3, &mine), post(4, &other)], at(2));
         assert_eq!(unread(&m.data, &ops), Unread { posts: 1, mentions: 1, other: 0 }, "the human's own posts are read");
-        m.data.channel_reads.as_mut().unwrap().mark(&ops, 2);
+        m.data.channel_reads.as_mut().unwrap().mark(&ops, ants_proto::LogSeq::of_stream(2));
         assert_eq!(unread(&m.data, &ops), Unread::default());
 
         m.data.humans = Some(ants_proto::Humans::from_entries([("bob", ants_proto::HumanEntry::new(user("bob")))]));

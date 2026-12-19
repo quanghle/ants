@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use ants_daemon::records::reactions::Reactions;
 use ants_proto::{
-    ApprovalRequest, ChannelEntry, ChannelId, ChannelNotify, ChannelReadMarkers, Humans, Reaction, ReadMarker,
+    ApprovalRequest, ChannelEntry, ChannelId, ChannelNotify, ChannelReadMarkers, Humans, LogSeq, Reaction, ReadMarker,
     TeamDirectory, ThreadId, UserId, Uuid, Verdict,
 };
 use chrono::{DateTime, TimeDelta, Utc};
@@ -545,19 +545,19 @@ impl Model {
         match self.pages.last()? {
             Page::Channel(page) => {
                 let newest = data.feeds.newest(&page.channel)?;
-                if markers.channels.get(&page.channel).is_some_and(|m| m.below >= newest) {
+                if markers.channels.get(&page.channel).is_some_and(|m| m.below >= LogSeq::of_stream(newest)) {
                     return None;
                 }
-                markers.mark_through(&page.channel, newest);
+                markers.mark_through(&page.channel, LogSeq::of_stream(newest));
                 Some(Action::MarkChannel(page.channel.clone(), Mark::Through(newest)))
             }
             Page::Thread(page) => {
                 let (channel, mut seqs) = data.feeds.thread_posts(&page.history.thread)?;
-                seqs.retain(|seq| !markers.is_read(channel, *seq));
+                seqs.retain(|seq| !markers.is_read(channel, LogSeq::of_stream(*seq)));
                 if seqs.is_empty() {
                     return None;
                 }
-                seqs.iter().for_each(|seq| markers.mark(channel, *seq));
+                seqs.iter().for_each(|seq| markers.mark(channel, LogSeq::of_stream(*seq)));
                 Some(Action::MarkChannel(channel.clone(), Mark::Posts(seqs)))
             }
             Page::Home(_)
@@ -719,7 +719,7 @@ mod tests {
             message(3, &thread, "dev-a", "alice", "done"),
         ];
         m.stored(messages.clone(), at(1));
-        m.data.marker = Some(ReadMarker { below: 3, ..Default::default() });
+        m.data.marker = Some(ReadMarker { below: ants_proto::LogSeq::of_stream(3), ..Default::default() });
         assert_eq!(m.key(Key::Char('u'), at(2)), Some(Action::MarkUnread(thread.clone(), vec![3])), "the latest");
         assert!(m.data.unread(3) && !m.data.unread(2));
 
@@ -748,7 +748,7 @@ mod tests {
         assert_eq!(m.open(), Some(&thread));
 
         let mut about = crate::tui::acts::About::default();
-        about.marks.archive(&thread, 3);
+        about.marks.archive(&thread, ants_proto::LogSeq::of_stream(3));
         m.acts_event(Acted::About(thread.clone(), Ok(about.clone())), at(4));
         assert!(m.data.live.order.is_empty(), "archived, the thread leaves the work");
         let Page::Thread(page) = m.page() else { panic!("not a thread") };

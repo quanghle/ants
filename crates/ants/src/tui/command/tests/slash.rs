@@ -230,7 +230,7 @@ fn views() -> Vec<(&'static str, Model)> {
         by: user("messenger"),
         asker: user("alice"),
         at: at(1),
-        upto: 1,
+        upto: ants_proto::LogSeq::of_stream(1),
         tokens: 9,
     };
     summarised.data.cards.tldr.insert(thread.clone(), tldr);

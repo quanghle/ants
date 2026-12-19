@@ -406,7 +406,7 @@ mod tests {
         let Some(Action::Open(to)) = m.key(Key::Ctrl('t'), at(3)) else { panic!("no thread opened") };
         let then = if to == first { second } else { first };
         assert_eq!(m.key(Key::Ctrl('t'), at(3)), Some(Action::Open(then)), "the next one");
-        m.data.marker.as_mut().unwrap().mark(2);
+        m.data.marker.as_mut().unwrap().mark(ants_proto::LogSeq::of_stream(2));
         assert_eq!(m.key(Key::Ctrl('t'), at(4)), None);
         assert_eq!(m.ui.notice.as_ref().unwrap().text, "nothing unread elsewhere");
     }

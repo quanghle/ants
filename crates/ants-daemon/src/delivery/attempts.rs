@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use ants_proto::{
-    Attachment, ChannelPost, Envelope, Hold, MessageMark, NoReplyWhy, NotesPost, ThreadId, UserId, Uuid,
+    Attachment, ChannelPost, Envelope, Hold, LogSeq, MessageMark, NoReplyWhy, NotesPost, ThreadId, UserId, Uuid,
     assisted_withdrawal_key, attempt_key, message_mark_key,
 };
 use anyhow::{Context as _, Result};
@@ -93,7 +93,9 @@ impl Attempts {
 
     /// What an earlier attempt at `envelope`, stored at stream sequence `seq`, left.
     pub async fn get(&self, seq: u64, envelope: &Envelope) -> Result<Option<Marker>> {
-        let Some(value) = self.kv.get(attempt_key(&self.ant, seq)).await.context("reading the attempt marker")? else {
+        let Some(value) =
+            self.kv.get(attempt_key(&self.ant, LogSeq::of_stream(seq))).await.context("reading the attempt marker")?
+        else {
             return Ok(None);
         };
         let record: Record = match serde_json::from_slice(&value) {
@@ -123,7 +125,7 @@ impl Attempts {
 
     /// Remove the marker of a message that is acked or dead-lettered. A failure only leaves it to expire.
     pub async fn forget(&self, seq: u64) {
-        if let Err(e) = self.kv.delete(attempt_key(&self.ant, seq)).await {
+        if let Err(e) = self.kv.delete(attempt_key(&self.ant, LogSeq::of_stream(seq))).await {
             tracing::warn!(seq, error = %e, "removing the attempt marker");
         }
     }
@@ -239,7 +241,7 @@ impl Attempts {
     }
 
     async fn put(&self, seq: u64, record: &Record) -> Result<()> {
-        self.kv.put(attempt_key(&self.ant, seq), serde_json::to_vec(record)?).await?;
+        self.kv.put(attempt_key(&self.ant, LogSeq::of_stream(seq)), serde_json::to_vec(record)?).await?;
         Ok(())
     }
 }

@@ -239,7 +239,7 @@ mod tests {
         assert_eq!(dms[1].messages.len(), 2);
         assert_eq!(unread(&m.data, &user("bob")), 2);
         m.data.marker = Some(ReadMarker::default());
-        m.data.marker.as_mut().unwrap().mark(2);
+        m.data.marker.as_mut().unwrap().mark(ants_proto::LogSeq::of_stream(2));
         assert_eq!(unread(&m.data, &user("bob")), 1, "read by the human's marker");
         assert_eq!(said(&dms[0].latest, 80), "bob: review my PR");
     }
@@ -248,7 +248,7 @@ mod tests {
     fn archived_dm_threads_leave_the_list_and_its_unread_count() {
         let (old, new) = (ThreadId::generate(), ThreadId::generate());
         let mut m = model();
-        m.data.live.marks.archive(&old, 2);
+        m.data.live.marks.archive(&old, ants_proto::LogSeq::of_stream(2));
         m.stored(vec![message(1, &old, "bob", "alice", "lunch?"), message(2, &new, "bob", "alice", "PR")], at(2));
         let threads = |m: &crate::tui::model::Model| -> Vec<ThreadId> {
             shown(&m.data, &user("bob")).into_iter().map(|dm| dm.thread.clone()).collect()

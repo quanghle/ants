@@ -8,8 +8,8 @@ use std::fmt::Display;
 use std::time::Duration;
 
 use ants_proto::{
-    ConsumerPlace, NoReplyWhy, QueueRequest, QueuedMessage, State, StatusUpdate, ThreadId, Timeline, TimelineEntry,
-    UserId, Uuid, subject,
+    ConsumerPlace, LogSeq, NoReplyWhy, QueueRequest, QueuedMessage, State, StatusUpdate, ThreadId, Timeline,
+    TimelineEntry, UserId, Uuid, subject,
 };
 use anyhow::{Context as _, Result};
 use async_nats::jetstream;
@@ -550,8 +550,8 @@ impl Inbox<'_> {
                 let stream = self.js.get_stream_no_info(ants_proto::STREAM).await?;
                 let info = stream.consumer_info(&name).await?;
                 anyhow::Ok(ConsumerPlace {
-                    acked: info.ack_floor.stream_sequence,
-                    delivered: info.delivered.stream_sequence,
+                    acked: LogSeq::of_stream(info.ack_floor.stream_sequence),
+                    delivered: LogSeq::of_stream(info.delivered.stream_sequence),
                     undelivered: info.num_pending,
                     ack_pending: u64::try_from(info.num_ack_pending).unwrap_or(u64::MAX),
                 })
@@ -767,7 +767,7 @@ pub(super) fn queued_message(incoming: &Incoming, msg: &jetstream::Message, plac
         from: envelope.from.clone(),
         channel: incoming.post.as_ref().map(|posted| posted.post.channel.clone()),
         sent_at: envelope.sent_at,
-        seq: stream_seq(msg)?,
+        seq: LogSeq::of_stream(stream_seq(msg)?),
         running,
         ahead,
         redelivery: matches!(place, Place::Retry),

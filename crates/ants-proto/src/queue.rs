@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 #[cfg(doc)]
 use crate::{ATTEMPTS_BUCKET, Envelope, message_mark_key};
-use crate::{ChannelId, Error, ThreadId, UserId, subject};
+use crate::{ChannelId, Error, LogSeq, ThreadId, UserId, subject};
 
 /// A human asking the daemons of `ant` to cancel the prompt running on `thread_id`, on [`subject::cancel`] with
 /// core NATS: never stored, so only daemons connected at the time hear it. Each one answers with a [`CancelReply`].
@@ -184,7 +184,7 @@ impl QueueRequest {
 pub struct QueueReply {
     pub request_id: Uuid,
     pub ant: UserId,
-    /// The messages the daemon holds, in flight or waiting their turn on their thread, by stream sequence.
+    /// The messages the daemon holds, in flight or waiting their turn on their thread, by [`LogSeq`].
     pub messages: Vec<QueuedMessage>,
     /// Where the ant's inbox consumer stands. None when its info could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -195,13 +195,13 @@ pub struct QueueReply {
     pub posts: Option<ConsumerPlace>,
 }
 
-/// Where one of an ant's consumers stands, by stream sequence, as a [`QueueReply`] tells.
+/// Where one of an ant's consumers stands, by [`LogSeq`], as a [`QueueReply`] tells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsumerPlace {
     /// Every message up to this one is acked.
-    pub acked: u64,
+    pub acked: LogSeq,
     /// The last message delivered: later ones wait in the stream.
-    pub delivered: u64,
+    pub delivered: LogSeq,
     /// How many wait in the stream, not delivered yet.
     pub undelivered: u64,
     /// How many delivered messages are not acked: in a daemon's hands, or back with the server awaiting redelivery
@@ -234,8 +234,8 @@ pub struct QueuedMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<ChannelId>,
     pub sent_at: DateTime<Utc>,
-    /// Its stream sequence.
-    pub seq: u64,
+    /// Its place in the messaging log.
+    pub seq: LogSeq,
     /// Whether the daemon is handling it now.
     pub running: bool,
     /// How many messages of its thread go before it: 0 for the one running, or next.

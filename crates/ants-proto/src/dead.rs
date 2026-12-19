@@ -4,7 +4,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::{Envelope, UserId, subject};
+use crate::{Envelope, LogSeq, UserId, subject};
 
 /// A message an ant gave up on: it failed on every allowed delivery, or was not an envelope. Kept on
 /// [`subject::dead`] until the human replays or drops it.
@@ -12,8 +12,8 @@ use crate::{Envelope, UserId, subject};
 pub struct DeadLetter {
     /// The ant whose inbox held the message.
     pub ant: UserId,
-    /// Stream sequence of the original message.
-    pub stream_seq: u64,
+    /// The original message's place in the messaging log.
+    pub log_seq: LogSeq,
     /// Deliveries the message got.
     pub deliveries: u64,
     /// Why it was given up on.
@@ -36,14 +36,14 @@ impl DeadLetter {
     /// The dead letter of an envelope that failed `deliveries` times.
     pub fn of_envelope(
         ant: UserId,
-        stream_seq: u64,
+        log_seq: LogSeq,
         deliveries: u64,
         error: impl Into<String>,
         envelope: Envelope,
     ) -> Self {
         Self {
             ant,
-            stream_seq,
+            log_seq,
             deliveries,
             error: error.into(),
             died_at: Utc::now(),
@@ -53,12 +53,12 @@ impl DeadLetter {
     }
 
     /// The dead letter of a payload that is not an envelope; keeps at most [`Self::PAYLOAD_EXCERPT`] bytes of it.
-    pub fn of_payload(ant: UserId, stream_seq: u64, deliveries: u64, error: impl Into<String>, payload: &[u8]) -> Self {
+    pub fn of_payload(ant: UserId, log_seq: LogSeq, deliveries: u64, error: impl Into<String>, payload: &[u8]) -> Self {
         // A cut through a multi-byte character leaves a replacement character, which is fine for inspection.
         let payload = String::from_utf8_lossy(&payload[..payload.len().min(Self::PAYLOAD_EXCERPT)]).into_owned();
         Self {
             ant,
-            stream_seq,
+            log_seq,
             deliveries,
             error: error.into(),
             died_at: Utc::now(),
@@ -97,13 +97,13 @@ impl DeadLetter {
             }
         }
         let payload = serde_json::to_vec(&self.envelope).unwrap_or_default();
-        let excerpt = Self::of_payload(self.ant, self.stream_seq, self.deliveries, self.error, &payload);
+        let excerpt = Self::of_payload(self.ant, self.log_seq, self.deliveries, self.error, &payload);
         Self { died_at: self.died_at, ..excerpt }
     }
 
     /// `Nats-Msg-Id` of the dead letter, so a daemon that crashes after storing it does not store it twice.
     pub fn msg_id(&self) -> String {
-        format!("dead-{}", self.stream_seq)
+        format!("dead-{}", self.log_seq)
     }
 
     pub fn subject(&self) -> String {
@@ -128,7 +128,7 @@ mod tests {
         let text = "\"é\u{1}x".repeat(MAX / 4);
         let msg = Envelope::new(crate::human(), p("dev-a"), text);
         let error = "e".repeat(2 * MAX);
-        let dead = DeadLetter::of_envelope(p("dev-a"), 7, 5, error, msg.clone()).fit(MAX - 1024);
+        let dead = DeadLetter::of_envelope(p("dev-a"), LogSeq::of_stream(7), 5, error, msg.clone()).fit(MAX - 1024);
         let json = serde_json::to_vec(&dead).unwrap();
         assert!(json.len() <= MAX - 1024, "{} bytes", json.len());
         assert_eq!(dead.error.len(), DeadLetter::ERROR_MAX);
@@ -143,7 +143,7 @@ mod tests {
 
         let small = DeadLetter::of_envelope(
             p("dev-a"),
-            8,
+            LogSeq::of_stream(8),
             5,
             "harness crashed",
             Envelope::new(crate::human(), p("dev-a"), "hi"),
@@ -160,14 +160,14 @@ mod tests {
     #[test]
     fn dead_letters_keep_the_envelope_or_an_excerpt_of_the_payload() {
         let msg = Envelope::new(crate::human(), p("dev-a"), "build it");
-        let dead = DeadLetter::of_envelope(p("dev-a"), 7, 5, "harness crashed", msg.clone());
+        let dead = DeadLetter::of_envelope(p("dev-a"), LogSeq::of_stream(7), 5, "harness crashed", msg.clone());
         assert_eq!((dead.subject().as_str(), dead.msg_id().as_str()), ("ants.dead.dev-a", "dead-7"));
         let json = serde_json::to_string(&dead).unwrap();
         assert!(!json.contains("payload"));
         assert_eq!(serde_json::from_str::<DeadLetter>(&json).unwrap().envelope, Some(msg));
 
         let junk = vec![b'x'; DeadLetter::PAYLOAD_EXCERPT + 10];
-        let dead = DeadLetter::of_payload(p("dev-a"), 8, 1, "not an envelope", &junk);
+        let dead = DeadLetter::of_payload(p("dev-a"), LogSeq::of_stream(8), 1, "not an envelope", &junk);
         assert_eq!(dead.envelope, None);
         assert_eq!(dead.payload.unwrap().len(), DeadLetter::PAYLOAD_EXCERPT);
     }

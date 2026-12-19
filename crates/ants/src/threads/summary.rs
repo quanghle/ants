@@ -13,7 +13,7 @@ use ants_client::entry::Entry;
 use ants_daemon::bus;
 use ants_daemon::records::owners;
 use ants_daemon::stream::reading::{self, Reading};
-use ants_proto::{Envelope, SummaryRequest, ThreadId, ThreadSummary, UserId, subject};
+use ants_proto::{Envelope, LogSeq, SummaryRequest, ThreadId, ThreadSummary, UserId, subject};
 use anyhow::{Result, bail};
 use async_nats::jetstream::{self, consumer};
 use chrono::{DateTime, Utc};
@@ -74,7 +74,7 @@ pub async fn tldr_request(js: &jetstream::Context, thread: &ThreadId) -> Result<
         .filter(|e| e.summary.is_none())
         .collect();
     let Some(last) = entries.last() else { return Ok(None) };
-    let request = SummaryRequest::thread(thread.clone(), last.seq);
+    let request = SummaryRequest::thread(thread.clone(), LogSeq::of_stream(last.seq));
     Ok(Some((entries_text(&entries, false), request)))
 }
 
@@ -88,7 +88,7 @@ pub async fn digest_request(js: &jetstream::Context, since: DateTime<Utc>) -> Re
         entries.iter().filter(|e| e.summary.is_some()).map(|e| e.thread_id.clone()).collect();
     entries.retain(|e| !catch_up.contains(&e.thread_id));
     let Some(last) = entries.last() else { return Ok(None) };
-    let request = SummaryRequest::since(since, last.seq);
+    let request = SummaryRequest::since(since, LogSeq::of_stream(last.seq));
     Ok(Some((entries_text(&entries, true), request)))
 }
 

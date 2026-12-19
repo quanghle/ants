@@ -223,7 +223,7 @@ async fn a_human_s_summary_request_is_prompted_as_one_and_the_reply_carries_it_w
     let mut to_dev_b = bus.client.subscribe(subject::inbox_of(&dev_b)).await.unwrap();
     bus.client.flush().await.unwrap();
     let (asked, summarised) = (ThreadId::generate(), ThreadId::generate());
-    let request = ants_proto::SummaryRequest::thread(summarised.clone(), 42);
+    let request = ants_proto::SummaryRequest::thread(summarised.clone(), ants_proto::LogSeq::of_stream(42));
     for (from, thread) in [(ants_test_support::human(), asked.clone()), (dev_b.clone(), ThreadId::generate())] {
         let mut envelope = Envelope::on_thread(thread, from, bus.dev.clone(), "tokens 7");
         envelope.summary = Some(request.clone());

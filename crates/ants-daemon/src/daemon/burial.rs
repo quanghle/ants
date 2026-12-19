@@ -144,7 +144,7 @@ impl Inbox<'_> {
         loop {
             every.tick().await;
             for (message, kept) in self.marks.buried.undelivered().await {
-                let seq = kept.dead.stream_seq;
+                let seq = kept.dead.log_seq.get();
                 match dead::finish(self.js, &kept, self.humans).await {
                     Ok(Some(_)) => {
                         self.marks.attempts.forget(seq).await;

@@ -99,7 +99,7 @@ async fn a_thread_marked_done_in_the_period_shows_who_marked_it() {
     js.create_stream(crate::hub::threads_config()).await.unwrap();
     let threads = js.get_key_value(THREADS_BUCKET).await.unwrap();
     let (ant, done, open) = (p("dev-a"), ThreadId::generate(), ThreadId::generate());
-    let marked = ThreadDone::new(done.clone(), p("asst"), 7).on_behalf(Some(p("alice")));
+    let marked = ThreadDone::new(done.clone(), p("asst"), ants_proto::LogSeq::of_stream(7)).on_behalf(Some(p("alice")));
     threads.put(done_key(&done), serde_json::to_vec(&marked).unwrap().into()).await.unwrap();
     let mut actions = Actions::new(&js, None, &ant, None).await;
     let period = (marked.at - TimeDelta::hours(1), marked.at + TimeDelta::minutes(1));
@@ -136,7 +136,7 @@ async fn review_distinguishes_explicit_undo_from_an_absent_or_pruned_done_mark()
     let since = Utc::now();
     for id in [&undone, &pruned] {
         let key = done_key(id);
-        let marked = ThreadDone::new(id.clone(), p("alice"), 7);
+        let marked = ThreadDone::new(id.clone(), p("alice"), ants_proto::LogSeq::of_stream(7));
         kv.put(&key, serde_json::to_vec(&marked).unwrap()).await.unwrap();
         let (_, last) = kv.lookup_last(&key).await.unwrap();
         let deleted = if *id == undone {
@@ -181,7 +181,7 @@ async fn an_unreadable_entry_reopens_a_thread_only_with_matching_metadata() {
         (&inbox.thread_id, prior),
         (&channel.thread_id, put(channel.subject(), serde_json::to_vec(&channel).unwrap()).await),
     ] {
-        let done = ThreadDone::new(thread.clone(), alice.clone(), seq);
+        let done = ThreadDone::new(thread.clone(), alice.clone(), ants_proto::LogSeq::of_stream(seq));
         kv.put(done_key(thread), serde_json::to_vec(&done).unwrap()).await.unwrap();
     }
     put(inbox.subject(), b"opaque inbox bytes".to_vec()).await;

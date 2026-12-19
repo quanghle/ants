@@ -13,8 +13,8 @@ use ants_client::home::{self, Item, Source, Why};
 use ants_client::parser::{Lookups, Parser};
 use ants_client::sealed::State;
 use ants_proto::{
-    Acting, ApprovalRequest, ChannelId, ChannelPost, Envelope, NotesPost, Pick, Reaction, ReadMarker, Reminders,
-    ThreadId, ThreadSnoozes, UserId, Uuid, Verdict,
+    Acting, ApprovalRequest, ChannelId, ChannelPost, Envelope, LogSeq, NotesPost, Pick, Reaction, ReadMarker,
+    Reminders, ThreadId, ThreadSnoozes, UserId, Uuid, Verdict,
 };
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::CallToolResult;
@@ -136,7 +136,7 @@ impl Source for Queue<'_> {
     }
 
     fn unread(&self, seq: u64) -> bool {
-        !self.marker.is_read(seq)
+        !self.marker.is_read(LogSeq::of_stream(seq))
     }
 
     fn done(&self, thread: &ThreadId) -> bool {
@@ -305,7 +305,7 @@ impl Hub {
         for thread in marked.map(|i| i.thread).collect::<HashSet<_>>() {
             let last = queue.facts.get(&thread).map_or(0, |f| f.last_reopening);
             let mark = store.done(thread.clone()).await.map_err(|e| format!("{e:#}"))?;
-            if mark.is_some_and(|d| d.holds(last)) {
+            if mark.is_some_and(|d| d.holds(LogSeq::of_stream(last))) {
                 queue.done.insert(thread);
             }
         }
