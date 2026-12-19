@@ -543,7 +543,7 @@ impl Inbox<'_> {
         if let Some(limit) = limit.as_ref()
             && !self.humans.sender_role(envelope).is_human()
         {
-            self.escalate_cap(incoming, limit, seq).await?;
+            self.escalate_cut(incoming, limit, seq).await?;
         } else {
             self.close_terminal_report(&envelope.thread_id, limit.as_ref()).await;
         }
@@ -1089,6 +1089,7 @@ impl Inbox<'_> {
             return Some(Reported { id, human: Some(human) });
         }
         let stuck = self.stuck(incoming, &why, EscalationReason::Cap, id.clone(), None);
+        let stuck = Stuck { answer: self.answers_escalation(incoming), ..stuck };
         match self.escalate_stuck(incoming, &why, stuck).await {
             Ok(()) => Some(Reported { id, human: None }),
             Err(e) => {
@@ -1146,6 +1147,24 @@ impl Inbox<'_> {
             Stuck { daily: cap.daily, replaces_report: cap.terminal_report.clone(), ..stuck },
         )
         .await
+    }
+
+    /// [`Self::escalate_cap`] for `cap`, which cut the prompt of `incoming` short. The leader's answer to the ant's
+    /// escalation so cut, as one stalled, sends nothing up ([`Stuck::answer`]): its reply, if any, tells the leader.
+    pub(super) async fn escalate_cut(&self, incoming: &Incoming, cap: &Limit, seq: u64) -> Result<()> {
+        let stuck = self.stuck(incoming, &cap.why, EscalationReason::Cap, self.escalation_id(seq), None);
+        let stuck = Stuck {
+            daily: cap.daily,
+            replaces_report: cap.terminal_report.clone(),
+            answer: self.answers_escalation(incoming),
+            ..stuck
+        };
+        self.escalate_stuck(incoming, &cap.why, stuck).await
+    }
+
+    /// Whether `incoming` is the leader's answer to the ant's escalation on its thread.
+    fn answers_escalation(&self, incoming: &Incoming) -> bool {
+        incoming.post.is_none() && crate::escalation::leader_answer(self.ant, &incoming.envelope).is_some()
     }
 
     async fn escalate_stuck(&self, incoming: &Incoming, why: &str, stuck: Stuck) -> Result<()> {

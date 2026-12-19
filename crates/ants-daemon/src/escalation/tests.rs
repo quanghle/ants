@@ -40,7 +40,8 @@ fn step(ant: &str, carried: Option<&Escalation>, pending: Option<&Pending>) -> S
 
 fn step_from(ant: &str, origin: Option<&str>, carried: Option<&Escalation>, pending: Option<&Pending>) -> Step {
     let (ant, origin, thread) = (p(ant), origin.map(p), t());
-    let fresh = Fresh { ant: &ant, origin: origin.as_ref(), thread: &thread, reason: EscalationReason::Cap };
+    let fresh =
+        Fresh { ant: &ant, origin: origin.as_ref(), thread: &thread, reason: EscalationReason::Cap, answer: false };
     next_step(fresh, None, carried, pending)
 }
 
@@ -299,6 +300,31 @@ async fn a_thread_out_of_turns_escalates_once_per_level_whatever_wakes_the_ant()
     }
     let sent = sent.lock().unwrap();
     assert_eq!(sent.iter().map(|(e, _)| &e.to).collect::<Vec<_>>(), [&p("alice")], "{sent:?}");
+}
+
+#[tokio::test]
+async fn a_cut_of_the_leader_s_answer_keeps_the_level_and_sends_nothing() {
+    let (escalator, sent) = recording(&["lead"]);
+    let first = escalator.escalate(stuck_on(EscalationReason::TurnBudget, "e-1")).await.unwrap();
+    let carried = escalator.ledger.pending(&t()).await.unwrap().unwrap().escalation;
+    let mut answer = Envelope::on_thread(t(), p("lead"), p("dev-a"), "go on").with_escalation(Some(carried.clone()));
+    assert!(escalator.arrived(&mut answer, Role::Ant).await.unwrap());
+    sent.lock().unwrap().clear();
+    // The answer's prompt stalls, then is cut: neither the report nor the cut climbs to alice.
+    let cut = |id: &str, replaces: Option<&str>| Stuck {
+        carried: Some(carried.clone()),
+        answer: true,
+        replaces_report: replaces.map(str::to_owned),
+        ..stuck_on(EscalationReason::Cap, id)
+    };
+    assert_eq!(escalator.escalate(cut(&format!("e-2-1{STALLED_ID}"), None)).await.unwrap(), first);
+    assert_eq!(escalator.escalate(cut("e-2", Some(&format!("e-2-1{STALLED_ID}")))).await.unwrap(), first);
+    assert!(sent.lock().unwrap().is_empty(), "{:?}", sent.lock().unwrap());
+    let pending = escalator.ledger.pending(&t()).await.unwrap().unwrap();
+    assert_eq!((pending.escalation.level, pending.to), (carried.level, vec![p("lead")]));
+    // The same cut of a message that is no answer of the leader's climbs.
+    let other = Stuck { answer: false, ..cut("e-3", None) };
+    assert_eq!(escalator.escalate(other).await.unwrap(), Escalated::Owner(p("alice")));
 }
 
 /// Stuck on a daily or pool cap, which 00:00 UTC renews, under message id `id`.

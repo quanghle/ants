@@ -28,6 +28,18 @@ pub fn group<'a>(ant: &UserId, envelope: &'a Envelope) -> Option<&'a Escalation>
         .filter(|e| e.thread_id == envelope.thread_id && e.stuck != *ant && e.reason != EscalationReason::Approval)
 }
 
+/// The escalation of `ant` that `envelope` answers, when it is its leader's answer to it: the escalation of `ant` on the
+/// message's thread, from its leader, not the escalation itself nor an approval request's.
+pub fn leader_answer<'a>(ant: &UserId, envelope: &'a Envelope) -> Option<&'a Escalation> {
+    envelope.escalation.as_deref().filter(|e| {
+        !envelope.escalating
+            && e.thread_id == envelope.thread_id
+            && e.stuck == *ant
+            && e.is_leader(&envelope.from)
+            && e.reason != EscalationReason::Approval
+    })
+}
+
 /// The escalation of the group `ant` is a member of on `envelope` ([`group`]), and where its reply goes.
 pub fn route<'a>(ant: &UserId, envelope: &'a Envelope) -> Option<(&'a Escalation, Route)> {
     let e = group(ant, envelope)?;

@@ -488,13 +488,7 @@ impl Inbox<'_> {
         let blocker = incoming.blocker_batch().is_some();
         // Every message an ant sends on an escalation's thread carries it: only the escalation itself, and its
         // leader's answer to the stuck ant, are the chain's own, whose notice would wake the chain.
-        let chain = envelope.escalating
-            || envelope.escalation.as_deref().is_some_and(|e| {
-                e.thread_id == *thread
-                    && e.stuck == *ant
-                    && e.is_leader(&envelope.from)
-                    && e.reason != ants_proto::EscalationReason::Approval
-            });
+        let chain = envelope.escalating || crate::escalation::leader_answer(ant, envelope).is_some();
         let notice = if blocker && by == ant {
             // The sender replaced its own digest. A notice to itself would start a turn for the withdrawn wake.
             None

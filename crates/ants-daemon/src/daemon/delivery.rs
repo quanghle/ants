@@ -87,7 +87,7 @@ impl Inbox<'_> {
         let record = Timeline::new(self.ant.clone(), thread.clone(), envelope.id, vec![entry], 0);
         crate::monitoring::timeline::publish(self.js, &record).await;
         if let Some(limit) = limit {
-            self.escalate_cap(incoming, limit, seq).await?;
+            self.escalate_cut(incoming, limit, seq).await?;
         }
         if incoming.post.is_some()
             && let Err(e) = self.threads.seen(thread, seq).await

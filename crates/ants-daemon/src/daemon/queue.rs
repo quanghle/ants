@@ -7,13 +7,17 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Display;
 use std::time::Duration;
 
-use ants_proto::{ConsumerPlace, QueueRequest, QueuedMessage, State, StatusUpdate, ThreadId, Uuid, subject};
+use ants_proto::{
+    ConsumerPlace, NoReplyWhy, QueueRequest, QueuedMessage, State, StatusUpdate, ThreadId, Timeline, TimelineEntry,
+    UserId, Uuid, subject,
+};
 use anyhow::{Context as _, Result};
 use async_nats::jetstream;
 use futures::future::{BoxFuture, Fuse, FusedFuture as _, FutureExt as _};
 use futures::stream::{FuturesUnordered, Stream, StreamExt as _};
 
 use crate::channel::Channels;
+use crate::escalation;
 use crate::monitoring::status;
 
 use super::control::{Cancel, Why};
@@ -37,6 +41,8 @@ pub(super) struct Thread {
     in_flight: Option<u64>,
     /// The message in flight, as `ants queue` lists it.
     running: Option<QueuedMessage>,
+    /// The level and sender of the escalation the message in flight carries, if any ([`superseded`]).
+    running_escalation: Option<(u32, UserId)>,
     /// A failed message that is to be redelivered. Until it is back (or the deadline passes) the rest of the thread
     /// waits rather than overtake it.
     retry: Option<Retry>,
@@ -117,6 +123,7 @@ impl Thread {
                 self.busy = false;
                 self.in_flight = None;
                 self.running = None;
+                self.running_escalation = None;
                 self.retry = None;
             }
         }
@@ -427,6 +434,20 @@ impl Inbox<'_> {
             for (before, message) in behind.filter(|(_, message)| t.queued.contains(message)) {
                 status::publish(self.client, self.ant, &thread, StatusUpdate::Queued { message, ahead: before + 1 });
             }
+        } else if let Some(at) = superseded(self.ant, &incoming, t) {
+            // At most one answer of the leader waits behind the one in flight: the latest.
+            let later = stream_seq(&t.waiting[at].1) > stream_seq(&msg);
+            let dropped = if later {
+                (incoming, msg)
+            } else {
+                let (message, ahead) = (incoming.envelope.id, t.ahead() - t.waiting.len() + at);
+                t.queued.insert(message);
+                status::publish(self.client, self.ant, &thread, StatusUpdate::Queued { message, ahead });
+                std::mem::replace(&mut t.waiting[at], (incoming, msg))
+            };
+            t.queued.remove(&dropped.0.envelope.id);
+            let by = t.waiting[at].0.envelope.id;
+            self.supersede(dropped, by).await;
         } else {
             let (message, ahead) = (incoming.envelope.id, t.ahead());
             t.waiting.push_back((incoming, msg));
@@ -485,6 +506,21 @@ impl Inbox<'_> {
             && envelope.escalation.is_none()
             && envelope.notice.is_none()
             && envelope.from != *self.ant
+    }
+
+    /// Ack `dropped`, a leader's answer to the ant's escalation waiting on its thread, unprompted: the leader's later
+    /// answer `by`, in hand already, takes its place. The thread's timeline tells it went with no reply.
+    async fn supersede(&self, (incoming, msg): InHand, by: Uuid) {
+        let envelope = &incoming.envelope;
+        let thread = &envelope.thread_id;
+        tracing::info!(%thread, from = %envelope.from, superseded = %envelope.id, %by, "a later answer supersedes one");
+        let reason = Some(format!("superseded by the later answer {by} to the escalation"));
+        let entry = TimelineEntry::NoReply { why: NoReplyWhy::Steered, reason, text: String::new() };
+        let record = Timeline::new(self.ant.clone(), thread.clone(), envelope.id, vec![entry], 0);
+        crate::monitoring::timeline::publish(self.js, &record).await;
+        if let Err(e) = bus::double_ack(self.client, &msg).await {
+            tracing::warn!(%thread, error = format!("{e:#}"), "acking a superseded answer");
+        }
     }
 
     /// Tell the messages waiting on `thread` where they stand now that `started` left the queue, and `started` that
@@ -629,6 +665,20 @@ fn handed_back(
     }
 }
 
+/// Where the answer `incoming` supersedes another on its thread `t`: the leader's answer to the ant's escalation
+/// ([`escalation::leader_answer`]) arriving while another answer of the same leader at the same level is in flight and
+/// a third waits its turn. Of the two waiting, the one later in the stream stays. Answers behind any other message,
+/// such as the one the ant got stuck on, each wait their turn: the first renews the escalation, the next climbs.
+fn superseded(ant: &UserId, incoming: &Incoming, t: &Thread) -> Option<usize> {
+    let answer = |incoming: &Incoming| {
+        let envelope = &incoming.envelope;
+        let level = escalation::leader_answer(ant, envelope).filter(|_| incoming.post.is_none())?.level;
+        Some((level, envelope.from.clone()))
+    };
+    let this = answer(incoming).filter(|this| t.busy && t.running_escalation.as_ref() == Some(this))?;
+    t.waiting.iter().position(|(waiting, _)| waiting.steered == Steered::No && answer(waiting).as_ref() == Some(&this))
+}
+
 /// The thread's next message to prompt, unless one is in flight, being answered by the prompt it joined, or waiting
 /// for a redelivery; a message joining the prompt in flight starts at once. Forgets a thread with nothing left in hand.
 fn next_turn(threads: &mut HashMap<ThreadId, Thread>, thread: ThreadId) -> Option<InHand> {
@@ -656,6 +706,8 @@ fn next_turn(threads: &mut HashMap<ThreadId, Thread>, thread: ThreadId) -> Optio
             t.busy = true;
             t.in_flight = stream_seq(&msg);
             t.running = queued_message(&incoming, &msg, Place::Running);
+            let envelope = &incoming.envelope;
+            t.running_escalation = envelope.escalation.as_ref().map(|e| (e.level, envelope.from.clone()));
             Some((incoming, msg))
         }
         None => {

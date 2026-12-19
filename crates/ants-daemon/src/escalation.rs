@@ -72,9 +72,10 @@ mod step;
 mod text;
 mod time;
 
-pub use route::{Route, group, members_at, route};
+pub use route::{Route, group, leader_answer, members_at, route};
 use step::{
-    Fresh, Step, chain_of, next_step, passes_on, repeats, settled_question, supersede, superseded, waits_for_turns,
+    Fresh, Step, chain_of, next_step, passes_on, repeats, settled_question, supersede, superseded, waiting,
+    waits_for_turns,
 };
 use text::{chain_text, join, notes_text, owner_text, summary, what_passes, why_text};
 pub use text::{fit, group_note};
@@ -189,6 +190,9 @@ pub struct Stuck {
     pub stall_report: Option<Box<StallReport>>,
     /// The original stall report that this terminal cap replaces.
     pub(crate) replaces_report: Option<String>,
+    /// Stuck on its leader's answer to the thread's escalation, its prompt stalled or cut short: the escalation keeps
+    /// its level and sends nothing, the leader told by the reply to its answer if one is sent.
+    pub answer: bool,
 }
 
 impl Stuck {
@@ -208,6 +212,7 @@ impl Stuck {
             channel: None,
             daily: false,
             replaces_report: None,
+            answer: false,
         }
     }
 
@@ -348,7 +353,8 @@ impl Escalator {
     /// on it for another ant, goes one level above it, to its leader's chain. A thread whose escalation was
     /// answered by its leader goes one level higher too; one still waiting for its leader goes to the same members
     /// again, unless the ant is stuck for want of turns again on another message (`step::repeats`): it waits then,
-    /// sending nothing. The escalation is stored before it is sent, so a retry sends the same messages.
+    /// sending nothing. So it does when the prompt of the leader's answer stalled or was cut short ([`Stuck::answer`]).
+    /// The escalation is stored before it is sent, so a retry sends the same messages.
     pub async fn escalate(&self, stuck: Stuck) -> Result<Escalated> {
         self.escalate_explained(stuck).await.map(|(escalated, _)| escalated)
     }
@@ -387,7 +393,13 @@ impl Escalator {
             return self.send_pending(terminal, &stuck).await;
         }
         let origin = self.humans.ant_creator(stuck.notice.creator.as_ref());
-        let fresh = Fresh { ant: &self.ant, origin: origin.as_ref(), thread: &thread, reason: stuck.reason };
+        let fresh = Fresh {
+            ant: &self.ant,
+            origin: origin.as_ref(),
+            thread: &thread,
+            reason: stuck.reason,
+            answer: stuck.answer,
+        };
         let step = next_step(fresh, stuck.request_id, stuck.carried.as_ref(), pending.as_ref());
         tracing::info!(%thread, reason = stuck.reason.as_str(), ?step, "escalating");
         match step {
@@ -395,14 +407,13 @@ impl Escalator {
                 let summary = stuck.notice.text.clone();
                 self.climb(pending.escalation, &summary, &stuck, true).await
             }
+            Step::Wait(pending) => {
+                tracing::info!(%thread, reason = stuck.reason.as_str(), "the leader's answer was cut; not escalated");
+                Ok((waiting(*pending, &stuck), None))
+            }
             Step::Again(pending) if repeats(&pending, &stuck, &today()) => {
                 tracing::info!(%thread, reason = stuck.reason.as_str(), "the thread's escalation waits; not sent again");
-                let escalated = if pending.at_owner() {
-                    Escalated::Owner(stuck.notice.to.clone())
-                } else {
-                    chain_of(&pending.escalation, pending.to)
-                };
-                Ok((escalated, None))
+                Ok((waiting(*pending, &stuck), None))
             }
             Step::Again(pending) => {
                 let pending = Pending { stall_report: stuck.stall_report.clone(), ..*pending };
@@ -629,6 +640,7 @@ impl Escalator {
             channel: pending.channel.clone(),
             daily: false,
             replaces_report: None,
+            answer: false,
         }
     }
 

@@ -13,6 +13,9 @@ pub(super) enum Step {
     /// Go to the same members again, at the same level: the leader has not answered yet. Not for a stuck ant only
     /// repeating it ([`repeats`]).
     Again(Box<Pending>),
+    /// Send nothing, the escalation kept at its level: the prompt of the leader's answer to it stalled or was cut
+    /// short, and the reply to the answer, if one is sent, tells the leader so.
+    Wait(Box<Pending>),
     /// Go one level above this escalation.
     Climb(Box<Escalation>),
 }
@@ -26,27 +29,42 @@ pub(super) struct Fresh<'a> {
     pub(super) origin: Option<&'a UserId>,
     pub(super) thread: &'a ThreadId,
     pub(super) reason: EscalationReason,
+    /// Stuck on its leader's answer to the escalation ([`Stuck::answer`]).
+    pub(super) answer: bool,
 }
 
 /// What `fresh.ant`'s escalation for `fresh.reason` on `fresh.thread` does next, given the escalation `carried` by
 /// the message it got stuck on and the thread's `pending` one. A carried escalation the ant started itself, with none
-/// pending, was ended by a human: it starts afresh, from the thread's origin ([`Escalation::new_from`]).
+/// pending, was ended by a human: it starts afresh, from the thread's origin ([`Escalation::new_from`]). Stuck on the
+/// leader's answer to the pending escalation, or to a lower level of it, the ant waits ([`Step::Wait`]): the escalation
+/// climbing for it would ask the level above about an answer it never saw, and each further answer would climb again.
 pub(super) fn next_step(
     fresh: Fresh<'_>,
     request_id: Option<Uuid>,
     carried: Option<&Escalation>,
     pending: Option<&Pending>,
 ) -> Step {
-    let Fresh { ant, origin, thread, reason } = fresh;
+    let Fresh { ant, origin, thread, reason, answer } = fresh;
     let carried = carried.filter(|c| &c.thread_id == thread);
     let pending = pending.filter(|p| !settled_question(p));
     let retarget = |e: &Escalation| Box::new(Escalation { reason, request_id, ..e.clone() });
     match (carried, pending) {
+        (Some(c), Some(p)) if answer && c.level <= p.escalation.level => Step::Wait(Box::new(p.clone())),
         (Some(c), Some(p)) if c.level > p.escalation.level => Step::Climb(retarget(c)),
         (Some(c), None) if c.stuck != *ant => Step::Climb(retarget(c)),
         (_, Some(p)) if p.renewed_by.is_some() => Step::Climb(retarget(&p.escalation)),
         (_, Some(p)) => Step::Again(Box::new(p.clone())),
         _ => Step::Climb(retarget(&Escalation::new_from(ant.clone(), thread.clone(), reason, origin))),
+    }
+}
+
+/// Where the thread's escalation `pending` waits, sending nothing for `stuck`: with the owner `stuck`'s notice is to, or
+/// up its chain.
+pub(super) fn waiting(pending: Pending, stuck: &Stuck) -> Escalated {
+    if pending.at_owner() {
+        Escalated::Owner(stuck.notice.to.clone())
+    } else {
+        chain_of(&pending.escalation, pending.to)
     }
 }
 

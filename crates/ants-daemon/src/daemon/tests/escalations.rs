@@ -313,6 +313,85 @@ async fn withdrawing_a_leader_s_answer_keeps_the_allowance_for_a_live_answer() {
 }
 
 #[tokio::test]
+async fn answers_to_an_ant_held_for_capacity_neither_grow_its_queue_nor_climb() {
+    let Some((mut bus, mut to_human)) = Bus::start().await else { return };
+    bus.limits.stall_report = Some(Duration::from_secs(1));
+    bus.limits.stall_cancel = Some(Duration::from_secs(2));
+    let [lead, boss, carol] = ants(["lead", "boss", "carol"]);
+    bus.chain = Chain { escalate_to: vec![lead.clone()], after: None, ..Chain::default() };
+    bus.put_colony(&lead, std::slice::from_ref(&boss)).await;
+    let [mut to_lead, mut to_boss] = inboxes(&bus, &[lead.clone(), boss.clone()]).await;
+    let (launch, log, gate) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 1, IDLE);
+    let thread = ThreadId::generate();
+    // The pool's one slot is held, the window of four in hand taking in every answer.
+    let peer = ThreadId::generate();
+    let human = ants_test_support::human();
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        bus.send(&peer, "hold with progress").await;
+        until("the peer to hold the pool's slot", || log.locked().prompted == 1).await;
+        bus.send_spent(&carol, &thread, "no turns", None).await;
+        let escalation = next_envelope(&mut to_lead).await;
+        let carried = escalation.escalation.as_deref().expect("the escalation").clone();
+        let answer = |text: &str| {
+            escalation.reply(lead.clone(), text, Role::Ant).unwrap().with_escalation(Some(carried.clone()))
+        };
+        // The first answer renews the escalation and waits for a slot; the leader answers again meanwhile.
+        let (first, second, third) = (answer("hold: first answer"), answer("second answer"), answer("third answer"));
+        let on_thread = |reply: &ants_proto::QueueReply| {
+            reply.messages.iter().filter(|m| m.thread_id == thread).map(|m| (m.id, m.running)).collect::<Vec<_>>()
+        };
+        let listed_until = async |want: &[(Uuid, bool)]| loop {
+            let listed = queue_with(&bus, QueueRequest::new(bus.dev.clone(), human.clone())).await;
+            if on_thread(&listed) == want {
+                break listed;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        bus::publish_json(&bus.js, first.subject(), &first, None).await.unwrap();
+        listed_until(&[(first.id, true)]).await;
+        for message in [&second, &third] {
+            bus::publish_json(&bus.js, message.subject(), message, None).await.unwrap();
+        }
+        // The queue counts the messages waiting behind the one held for a slot: one, the latest answer. The second is
+        // acked unprompted, the peer's message and the two answers left in hand.
+        let listed = timeout(WAIT, listed_until(&[(first.id, true), (third.id, false)])).await.unwrap();
+        assert_eq!(listed.inbox.unwrap().ack_pending, 3, "the second answer was superseded");
+        let withdrawal = crate::delivery::attempts::withdraw(&bus.markers, &bus.dev, &third.id, &human, None).await;
+        assert_eq!(withdrawal.unwrap(), None);
+
+        // A slot frees: the first answer runs, shows no progress and is cut, which sends no escalation.
+        gate.add_permits(1);
+        let cut = next_envelope(&mut to_lead).await;
+        assert_eq!(cut.in_reply_to, Some(first.id));
+        assert!(cut.text.ends_with("the prompt was cancelled."), "{}", cut.text);
+        assert!(cut.escalation.is_none() && !cut.escalating, "the leader can complete the cut reply");
+        let (mut withdrawn, mut peer_done) = (None, false);
+        while withdrawn.is_none() || !peer_done {
+            let to_human = next_envelope(&mut to_human).await;
+            if to_human.in_reply_to == Some(third.id) {
+                withdrawn = Some(to_human);
+            } else {
+                peer_done |= to_human.thread_id == peer;
+            }
+        }
+        let withdrawn = withdrawn.unwrap();
+        assert_eq!(withdrawn.notice, Some(ants_proto::NoticeKind::Withdrawn));
+        assert!(withdrawn.escalation.is_none());
+        ctrl_c.add_permits(1);
+    };
+    timeout(WAIT * 2, async { tokio::join!(bus.serve(&pool, &ctrl_c), check) }).await.unwrap();
+    assert_eq!(bus.unacked().await, 0);
+    assert_eq!(log.locked().prompted, 2, "the peer and the first answer");
+    assert!(timeout(Duration::from_millis(200), to_lead.next()).await.is_err(), "the leader got the cut reply only");
+    assert!(timeout(Duration::from_millis(50), to_boss.next()).await.is_err(), "nothing climbed to boss");
+    let pending = bus.ledger.pending(&thread).await.unwrap().expect("the escalation is kept");
+    assert_eq!((pending.escalation.level, pending.to), (1, vec![lead]));
+}
+
+#[tokio::test]
 async fn the_leader_s_answer_to_a_channel_thread_out_of_turns_is_posted_back_with_fresh_turns() {
     for turn_budget in [DEFAULT_TURN_BUDGET, 3, 20] {
         Box::pin(a_leader_s_answer_resumes_a_channel_thread_with(turn_budget)).await;
