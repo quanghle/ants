@@ -467,6 +467,7 @@ impl Steers {
 
 impl Drop for CopilotSession {
     fn drop(&mut self) {
+        self.asking.closing.send_replace(true);
         self.router.abort();
         if let Some(watcher) = &self.watcher {
             watcher.abort();
@@ -830,6 +831,7 @@ impl NativeSession for CopilotSession {
     }
 
     async fn close(&self) {
+        self.asking.closing.send_replace(true);
         if let Err(e) = self.session.disconnect().await {
             tracing::warn!(harness = self.shared.cli.name(), error = %e, "detaching the Copilot CLI's session");
         }
