@@ -114,14 +114,15 @@ impl Hub {
                 let id = needed()?;
                 self.may_write(thread).await?;
                 let url = args.url.ok_or_else(|| format!("{action} takes `url`"))?;
-                let (change, verb) = if action == "add_reference" {
+                // A removal takes a reference, or else an unmerged pull request link: "link" names either.
+                let (change, done) = if action == "add_reference" {
                     let label = args.label.ok_or("add_reference takes `label`")?;
-                    (TaskChange::Linked { link: Link::Reference { label, url } }, "added to")
+                    (TaskChange::Linked { link: Link::Reference { label, url } }, "Reference added to")
                 } else {
-                    (TaskChange::ReferenceRemoved { url }, "removed from")
+                    (TaskChange::ReferenceRemoved { url }, "Link removed from")
                 };
                 let task = self.ask_task(thread, TaskOp::Change { task: id, change }, None).await?;
-                Ok(format!("Reference {verb} task {task}."))
+                Ok(format!("{done} task {task}."))
             }
             "add_dependency" | "remove_dependency" => self.task_dependency(thread, &action, args).await,
             "supply_input" => {

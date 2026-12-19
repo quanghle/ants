@@ -15,9 +15,10 @@ A task is work on a board (KV `ants_boards`; how tasks start, wait, stall and re
   - The reviewer posts the verdict on the pull request, then closes the review as done with `approve` or `changes`, or closes it as failed when the review could not be made. A waiter wakes on the first request for changes or failed review, or when every required aspect has a verdict from a distinct peer. Only the keeper creates and renews review tasks.
 - **Decisions:** a task of kind `decision` assigned to an ant or a human is closed only by that assignee or a human; its creator and the leads still note it. One unassigned or assigned to a team closes as other tasks do.
 - **References:** a labeled HTTPS URL is a task link `{kind: "reference", label, url}`. `linked` adds it;
-  `reference_removed` `{url}` removes only the reference at that exact URL, leaving branch, pull request and
-  external issue links alone. The keeper checks the ordinary task write rights, the link cap and URL uniqueness.
-  The task log stores only the label and URL, never the linked contents.
+  `reference_removed` `{url}` removes the reference at that exact URL or, with none, an unmerged pull request link
+  of that exact URL (a wrong link), leaving branch, merged pull request and external issue links alone. The keeper
+  checks the ordinary task write rights, the link cap and URL uniqueness. The task log stores only the label and URL,
+  never the linked contents.
 - **Pull request links:** `linked` adds a pull request link, or records a merge on the link of the same URL and
   number where it stands; `unlinked` removes a link equal to the one named. `link_replaced` `{from, to}` replaces
   the link equal to `from` where it stands by `to`, both pull request links of one number, none other holding `to`:

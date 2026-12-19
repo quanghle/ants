@@ -35,7 +35,8 @@ pub(crate) enum TaskCommand {
         /// The absolute HTTPS URL.
         url: String,
     },
-    /// Remove a labeled reference from a task by its exact URL.
+    /// Remove a labeled reference from a task by its exact URL; with no reference of it, the unmerged pull request link
+    /// of it, linked by mistake.
     RemoveReference {
         /// The task.
         id: TaskId,

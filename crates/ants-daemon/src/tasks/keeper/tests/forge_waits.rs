@@ -3,9 +3,10 @@
 //! pull request's state backwards and leaves keys of its lost source, a check run still in the forge's outbox, a pull
 //! request merged that closes the task linked to it, one that is the result of several tasks closing each as it lands
 //! and waking each as it closes unlanded, a review on the forge that closes its review task, a review left on the open
-//! pull request when one linked after it closed unlanded, and what the doctor
-//! reads of them: the newest announcement and how old it is, and the tasks parked on the forge; and links to its pull
-//! requests made before it announced itself, stored again as it names them with their merges recorded.
+//! pull request when one linked after it closed unlanded or the forge does not know, one it has yet to publish waited
+//! for, and what the doctor reads of them: the newest announcement and how old it is, and the tasks parked on the
+//! forge; and links to its pull requests made before it announced itself, stored again as it names them with their
+//! merges recorded.
 
 use std::time::Duration;
 
@@ -558,6 +559,70 @@ async fn a_review_skips_a_later_linked_pull_request_closed_unlanded() {
     close.thread_id = Some(thread());
     applied(Some(colony.keeper.answer(&close).await.unwrap()));
     assert_eq!(colony.task_now(&review).await.verdict, Some(ReviewVerdict::Approve));
+}
+
+/// A pull request the forge has not published, of a repository it holds or of a new one, is waited for while the
+/// forge's announcement does not cover its link: the wait on review names it, rather than an older link, and is refused
+/// as one to wait for. Once an announcement covers it, a link the forge still lacks (a wrong account) is passed
+/// over for the published one, also after a later change of the task, and, linked alone, refused as unknown, then
+/// removed by exact URL.
+#[tokio::test]
+async fn a_review_passes_over_a_linked_pull_request_the_forge_covers_and_does_not_hold() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    let js = &colony.js;
+    announce(js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
+    let mut board = colony.stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
+    board.reviews =
+        vec![ReviewRule { aspect: "code".to_owned(), by: Assignee::Ant { ant: p("dev-a") }, alternate: None }];
+    colony.stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
+    put(js, "pull.quang.ants.7", &pull_value("s1", 7, "open", &[], json!([]))).await;
+    let publish = "wait for the active forge to publish this pull request";
+    let wrong = format!("{BASE}/ants/ants#7");
+
+    let (pending, pending_fence) = colony.task("Port the tabs").await;
+    colony.link(&pending, pending_fence, &pull_url(7)).await;
+    colony.link(&pending, pending_fence, &pull_url(8)).await;
+    let why = colony.refused_wait(&pending, pending_fence, WaitKind::Review, "abc1234ffff").await;
+    assert!(why.contains(publish), "the unpublished #8 is reviewed, not #7: {why}");
+    let (fresh_repo, fresh_fence) = colony.task("Port the menus").await;
+    colony.link(&fresh_repo, fresh_fence, &format!("{BASE}/quang/fresh#1")).await;
+    let why = colony.refused_wait(&fresh_repo, fresh_fence, WaitKind::Review, "abc1234ffff").await;
+    assert!(why.contains(publish), "a new repository's first pull request: {why}");
+
+    let (task, fence) = colony.task("Port the tables").await;
+    colony.link(&task, fence, &pull_url(7)).await;
+    colony.link(&task, fence, &wrong).await;
+    let (alone, alone_fence) = colony.task("Port the lists").await;
+    colony.link(&alone, alone_fence, &wrong).await;
+    let (.., linked) = colony.stores.tasks.lookup_stored(alone.key()).await.unwrap();
+    let covered = chrono::DateTime::<Utc>::from(linked.unwrap()) + chrono::TimeDelta::milliseconds(1);
+    announce(js, "s1", covered).await;
+
+    colony.park(&task, fence, WaitKind::Review, Some("abc1234ffff")).await;
+    let reviews = colony.stores.descendants(&task).await.unwrap();
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0].review.as_ref().unwrap().pull_request, Some(pull_url(7)));
+    timeout(Duration::from_secs(10), async {
+        while colony.stores.tasks.server_now().await.unwrap() <= covered {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the server's clock passes the coverage");
+    let mut note = change(&ant("dev-b"), &task, TaskChange::Noted { note: "Written after the coverage".to_owned() });
+    note.fence = Some(fence);
+    applied(Some(colony.keeper.answer(&note).await.unwrap()));
+    colony.keeper.repair().await.unwrap();
+    let reviews = colony.stores.descendants(&task).await.unwrap();
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0].review.as_ref().unwrap().pull_request, Some(pull_url(7)), "a later write keeps the target");
+    let why = colony.refused_wait(&alone, alone_fence, WaitKind::Review, "abc1234ffff").await;
+    assert!(why.contains(&format!("holds no pull request {wrong}")) && !why.contains(publish), "{why}");
+    let mut remove = change(&ant("dev-b"), &alone, TaskChange::ReferenceRemoved { url: wrong.clone() });
+    remove.fence = Some(alone_fence);
+    applied(Some(colony.keeper.answer(&remove).await.unwrap()));
+    assert!(colony.task_now(&alone).await.links.is_empty());
 }
 
 #[tokio::test]

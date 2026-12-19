@@ -6,7 +6,7 @@ use ants_proto::forge::{
 };
 use ants_proto::{
     Assignee, Envelope, FORGE_CONSUMER, FORGE_CURSORS_BUCKET, FORGE_EVENTS, FORGE_STATE_BUCKET, FORGE_STREAM, JsDomain,
-    Link, STREAM, Task, ThreadId, UserId, Uuid, WaitKind,
+    Link, STREAM, Task, TaskId, ThreadId, UserId, Uuid, WaitKind,
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use async_nats::header::NATS_MESSAGE_ID;
@@ -21,7 +21,7 @@ use futures::StreamExt as _;
 
 use super::Keeper;
 use crate::bus::{self, relayed};
-use crate::records::direct_kv::{DirectKv, Lookup};
+use crate::records::direct_kv::{DirectKv, Entry, Lookup};
 use crate::tasks::reviews::ReviewHead;
 use crate::tasks::waits::checker::pull_request::waited_on;
 
@@ -94,36 +94,77 @@ pub(super) async fn review_head(
     url: &str,
     requested: Option<&str>,
     for_: ReviewRead,
-) -> Result<Result<Option<ReviewHead>, &'static str>> {
+    linked_on: Option<&TaskId>,
+) -> Result<Result<Option<ReviewHead>, String>> {
     let canonical = ForgePullUrl::parse(url);
     let kv = tasks.whole_bucket(FORGE_STATE_BUCKET).await?;
     let mut state = state::State::default();
     if !matches!(kv.lookup("meta.probe").await?, Lookup::NoBucket) {
         state.refresh_metas(&kv).await?;
     }
-    let Some((_, meta)) = state.active() else {
+    let Some(meta) = state.active().map(|(_, meta)| meta.clone()) else {
         return Ok(if canonical.is_some() {
-            Err("restore the active forge announcement before requesting review")
+            Err("restore the active forge announcement before requesting review".to_owned())
         } else {
             Ok(None)
         });
     };
     let Some(target) = canonical::linked_pull(url, &meta.base_url) else { return Ok(Ok(None)) };
     if !target.origin.eq_ignore_ascii_case(&meta.base_url) {
-        return Ok(Err("link a pull request on the active forge before requesting review"));
+        return Ok(Err("link a pull request on the active forge before requesting review".to_owned()));
     }
     state.refresh_renames(&kv).await?;
-    let account = state.resolve_account(&target.account);
-    let key = ants_proto::forge::ForgeKey::pull(account, &target.repo, target.number)?.to_string();
+    let account = state.resolve_account(&target.account).to_owned();
+    let key = ants_proto::forge::ForgeKey::pull(&account, &target.repo, target.number)?.to_string();
     if let Some(bytes) = kv.get(&key).await? {
         state.take(&key, Some(&bytes), Utc::now());
     }
     let Some(pull) = state.pull(&target.account, &target.repo, target.number) else {
-        return Ok(Err("wait for the active forge to publish this pull request, then request review again"));
+        if let Some(task) = linked_on
+            && unknown(tasks, &meta, &account, task, url).await?
+        {
+            return Ok(Err(format!(
+                "the active forge holds no pull request {url}, though it covers every change made before the task \
+                 linked it: link the pull request as the forge names it (its account, repository and number), \
+                 remove this link with remove_reference, then request review again"
+            )));
+        }
+        return Ok(Err("wait for the active forge to publish this pull request, then request review again".to_owned()));
     };
     Ok(state
         .review_parties(pull, requested, for_)
-        .map(|(author, last_pusher)| Some(ReviewHead { head: pull.head.clone(), author, last_pusher })))
+        .map(|(author, last_pusher)| Some(ReviewHead { head: pull.head.clone(), author, last_pusher }))
+        .map_err(str::to_owned))
+}
+
+/// Whether pull request `url` of `account`, which the forge's state lacks, is one the forge does not know, rather than
+/// one it has yet to publish: its announcement `meta` covers every change made before `task` linked it, as a wait on a
+/// missing item judges it gone ([`waits::covers`]). The link dates from the first record of the latest run of the
+/// task's records that hold it, and coverage up to a time stays true as the announcement ages, so neither a later
+/// change of the task nor a forge that stops announcing turns the judgment back.
+async fn unknown(tasks: &DirectKv, meta: &state::Meta, account: &str, task: &TaskId, url: &str) -> Result<bool> {
+    let Some(linked) = linked_since(tasks, task, url).await? else { return Ok(false) };
+    Ok(waits::covers(meta, account, linked))
+}
+
+/// When the bus stored the first of the latest unbroken run of `task`'s records whose links hold pull request `url`,
+/// None when its last record does not hold it. A log trimmed of older records dates the link no earlier than the oldest
+/// kept, which errs towards waiting for the forge.
+async fn linked_since(tasks: &DirectKv, task: &TaskId, url: &str) -> Result<Option<DateTime<Utc>>> {
+    let key = task.key();
+    let mut since = None;
+    for entry in tasks.entries_after(&key, 0).await.context("reading the task's history")? {
+        let Entry::Put { seq, key: put, value, at } = entry else { continue };
+        if put != key {
+            continue;
+        }
+        let message = ants_client::tasks::KeyMessage { seq, key: put, value };
+        let holds = ants_client::tasks::read_record(&message).is_ok_and(|record| {
+            record.task.links.iter().any(|link| matches!(link, Link::PullRequest { url: held, .. } if held == url))
+        });
+        since = holds.then(|| since.unwrap_or_else(|| DateTime::<Utc>::from(at)));
+    }
+    Ok(since)
 }
 
 /// Why a wait on the pull request at `url` of the colony's forge, `told` being what the attempt's last firing on it said,
@@ -180,7 +221,8 @@ pub(super) async fn parks_silently(tasks: &DirectKv, url: &str, told: &str) -> R
 /// The pull request the reviews of `task` review: the latest linked as its result that the colony's forge does not hold
 /// closed without landing, else the latest linked. A pull request opened and closed after the change's own (a probe, a
 /// duplicate) so leaves the review on the open one. A pull request off the forge, or one it has not published, counts
-/// as open.
+/// as open, unless the forge does not know it ([`unknown`]: a URL of a wrong account, repository or number), which is
+/// passed over for another.
 pub(super) async fn review_target(tasks: &DirectKv, task: &Task) -> Result<Option<String>> {
     let linked: Vec<&str> = task
         .links
@@ -200,7 +242,8 @@ pub(super) async fn review_target(tasks: &DirectKv, task: &Task) -> Result<Optio
     }
     let mut state = state::State::default();
     state.refresh_metas(&kv).await?;
-    let Some(base_url) = state.active().map(|(_, meta)| meta.base_url.clone()) else { return Ok(latest) };
+    let Some(meta) = state.active().map(|(_, meta)| meta.clone()) else { return Ok(latest) };
+    let base_url = meta.base_url.clone();
     state.refresh_renames(&kv).await?;
     for url in linked.iter().rev() {
         let Some(target) = canonical::linked_pull(url, &base_url).filter(|t| t.origin.eq_ignore_ascii_case(&base_url))
@@ -212,10 +255,11 @@ pub(super) async fn review_target(tasks: &DirectKv, task: &Task) -> Result<Optio
         if let Some(bytes) = kv.get(&key).await? {
             state.take(&key, Some(&bytes), Utc::now());
         }
-        let closed = state
-            .pull(&target.account, &target.repo, target.number)
-            .is_some_and(|pull| pull.state == ants_proto::forge::ForgePullState::Closed);
-        if !closed {
+        let held = state.pull(&target.account, &target.repo, target.number).map(|pull| pull.state);
+        if held.is_none() && unknown(tasks, &meta, &account, &task.id, url).await? {
+            continue;
+        }
+        if held != Some(ants_proto::forge::ForgePullState::Closed) {
             return Ok(Some((*url).to_owned()));
         }
     }

@@ -65,7 +65,7 @@ fn an_override_names_the_pull_request_and_keeps_within_the_reason_s_limit() {
 }
 
 #[test]
-fn named_references_are_unique_by_exact_url_and_removal_leaves_other_links() {
+fn named_references_are_unique_by_exact_url_and_removal_leaves_other_links_then_takes_an_unmerged_pull_request() {
     let url = "https://example.com/design?version=1#notes";
     let add = |label, url: &str| {
         event("sq-a", "dev-a", 2, TaskChange::Linked { link: Link::Reference { label, url: url.into() } })
@@ -84,7 +84,13 @@ fn named_references_are_unique_by_exact_url_and_removal_leaves_other_links() {
     let remove = event("sq-a", "dev-a", 3, TaskChange::ReferenceRemoved { url: url.into() });
     let removed = Task::apply(Some(&both), &remove).unwrap();
     assert_eq!(removed.links, [pr, Link::Reference { label: "Design draft".into(), url: another.into() }]);
-    assert!(Task::apply(Some(&removed), &remove).is_err());
+    // With no reference of the URL left, the pull request link of it goes, as one linked by mistake.
+    let unlinked = Task::apply(Some(&removed), &remove).unwrap();
+    assert_eq!(unlinked.links, [Link::Reference { label: "Design draft".into(), url: another.into() }]);
+    assert!(Task::apply(Some(&unlinked), &remove).is_err());
+    let merged = Link::PullRequest { url: url.into(), number: None, merged: Some(MergedPull::default()) };
+    let landed = Task::apply(Some(&open), &event("sq-a", "dev-a", 2, TaskChange::Linked { link: merged })).unwrap();
+    assert!(Task::apply(Some(&landed), &remove).is_err(), "a merge recorded stays");
 }
 
 #[test]

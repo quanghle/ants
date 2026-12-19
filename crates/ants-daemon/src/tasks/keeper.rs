@@ -440,7 +440,7 @@ impl Keeper {
             if matches!(write.record.event.change, TaskChange::WaitSet { .. })
                 && reviews::review_wait(&write.record.task).is_some()
             {
-                let pull = forge::review_target(&self.stores.tasks, &write.record.task).await?;
+                let pull = Box::pin(forge::review_target(&self.stores.tasks, &write.record.task)).await?;
                 let (task, (board, teams)) = (&write.record.task, (&context.board, &context.directory));
                 let read = forge::ReviewRead::Request;
                 let plan = match self.review_plan(view, board, teams, task, pull.as_deref(), read).await? {
@@ -525,13 +525,15 @@ impl Keeper {
         let Some(of) = &review.review else { return Ok(Ok(())) };
         let url = match (&of.pull_request, review.id.parent().and_then(|parent| view.set.get(&parent))) {
             (Some(url), _) => Some(url.clone()),
-            (None, Some(parent)) => forge::review_target(&self.stores.tasks, parent).await?,
+            (None, Some(parent)) => Box::pin(forge::review_target(&self.stores.tasks, parent)).await?,
             (None, None) => None,
         };
         let forge = if let Some(url) = url {
-            match forge::review_head(&self.stores.tasks, &url, of.head.as_deref(), forge::ReviewRead::Verdict).await? {
+            match forge::review_head(&self.stores.tasks, &url, of.head.as_deref(), forge::ReviewRead::Verdict, None)
+                .await?
+            {
                 Ok(forge) => forge,
-                Err(why) => return Ok(Err(TaskRefusal::Invalid { why: why.to_owned() })),
+                Err(why) => return Ok(Err(TaskRefusal::Invalid { why })),
             }
         } else {
             None
@@ -555,7 +557,9 @@ impl Keeper {
             return Ok(Err(reason));
         }
         let forge = if let Some(url) = url {
-            match forge::review_head(&self.stores.tasks, url, wait.on.as_deref(), read).await? {
+            match Box::pin(forge::review_head(&self.stores.tasks, url, wait.on.as_deref(), read, Some(&task.id)))
+                .await?
+            {
                 Ok(Some(pull)) => {
                     if reviews::head_moved(&view.set, task, wait.set_at, url, &pull.head) {
                         return Ok(Err(TaskRefusal::Invalid {
@@ -565,7 +569,7 @@ impl Keeper {
                     Some(pull)
                 }
                 Ok(None) => None,
-                Err(why) => return Ok(Err(TaskRefusal::Invalid { why: why.to_owned() })),
+                Err(why) => return Ok(Err(TaskRefusal::Invalid { why })),
             }
         } else {
             None
@@ -588,7 +592,7 @@ impl Keeper {
             let mut fence = None;
             for id in ids {
                 let (Some(task), Some(board)) = (view.set.get(id), boards.get(&id.board())) else { continue };
-                let pull = forge::review_target(&self.stores.tasks, task).await?;
+                let pull = Box::pin(forge::review_target(&self.stores.tasks, task)).await?;
                 match self
                     .review_plan(view, board, directory, task, pull.as_deref(), forge::ReviewRead::FollowUp)
                     .await?
@@ -671,7 +675,7 @@ impl Keeper {
                 ids.insert(id);
                 continue;
             }
-            let pull_request = forge::review_target(&self.stores.tasks, parent).await?;
+            let pull_request = Box::pin(forge::review_target(&self.stores.tasks, parent)).await?;
             if reviews::stale_pull_request(&view.set, parent, pull_request.as_ref()).is_some() {
                 ids.insert(id);
             }

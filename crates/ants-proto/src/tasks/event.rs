@@ -348,7 +348,8 @@ pub enum TaskChange {
         from: Link,
         to: Link,
     },
-    /// Remove the named reference by exact URL, without removing any other kind of link.
+    /// Remove the named reference by exact URL, without removing any other kind of link; with no reference of that URL,
+    /// the pull request link of that URL instead, unless it records a merge (a link made by mistake).
     ReferenceRemoved {
         url: String,
     },
@@ -983,7 +984,16 @@ impl Task {
         let before = self.links.len();
         self.links.retain(|link| link.reference_url() != Some(url));
         if self.links.len() == before {
-            return Err(TaskRefusal::Invalid { why: "the task has no reference with that URL".to_owned() });
+            self.links.retain(|link| !matches!(link, Link::PullRequest { url: u, merged: None, .. } if u == url));
+        }
+        if self.links.len() == before {
+            let merged = self.links.iter().any(|link| matches!(link, Link::PullRequest { url: u, .. } if u == url));
+            let why = if merged {
+                "the pull request link with that URL records a merge, which stays"
+            } else {
+                "the task has no reference or pull request link with that URL"
+            };
+            return Err(TaskRefusal::Invalid { why: why.to_owned() });
         }
         Ok(())
     }

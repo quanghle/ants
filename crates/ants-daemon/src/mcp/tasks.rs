@@ -401,7 +401,8 @@ impl Tools {
         original is not in takes `removal_preview_digest` from milestone(action: \"removal_preview\") and optional \
         `request_exclusion`), `assign` (`assignee`, or none back to the board's pool; `recoverable` lets an ant's \
         unstarted task go back to the pool once while that ant is held), `note` (a `note` kept in the \
-        task's log), `add_reference` (`label` and HTTPS `url`) or `remove_reference` (the exact `url`), \
+        task's log), `add_reference` (`label` and HTTPS `url`) or `remove_reference` (the exact `url`; with no \
+        reference of it, the unmerged pull request link of it, linked by mistake), \
         `add_dependency` or `remove_dependency` (`on`, the task on any board that `task` depends on, and \
         `dependency`: `blocks`, the default, keeps `task` not ready while `on` is open, or `related`; `show` lists \
         on every board what the task blocks), `supply_input` (`input` for the named `task` and optional \

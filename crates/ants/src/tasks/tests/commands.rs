@@ -242,7 +242,7 @@ async fn references_with_human_credentials(nats: &Nats<'_>, id: &str) {
     assert!(!shown.contains(url), "{shown}");
     let history = run_task(nats, &format!("history {id}")).await.unwrap();
     assert!(history.contains(&format!("alice: linked reference Design draft: {url}")), "{history}");
-    assert!(history.contains(&format!("alice: removed reference {url}")), "{history}");
+    assert!(history.contains(&format!("alice: removed link {url}")), "{history}");
 }
 
 /// A dependency on a task of another board is added and removed after creation, and each side shows it.

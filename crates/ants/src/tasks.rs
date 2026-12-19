@@ -609,7 +609,7 @@ pub fn event_line(seq: u64, event: &TaskEvent) -> String {
         TaskChange::Linked { link } => format!("linked {}", link_text(link)),
         TaskChange::Unlinked { link } => format!("unlinked {}", link_text(link)),
         TaskChange::LinkReplaced { from, to } => format!("replaced {} by {}", link_text(from), link_text(to)),
-        TaskChange::ReferenceRemoved { url } => format!("removed reference {url}"),
+        TaskChange::ReferenceRemoved { url } => format!("removed link {url}"),
         TaskChange::Noted { note, .. } => format!("note: {}", crate::text::one_line(note, REASON_WIDTH)),
         TaskChange::Edited { no_trail: Some(true), .. } => "edited: no_trail set".to_owned(),
         TaskChange::Edited { no_trail: Some(false), .. } => "edited: no_trail cleared".to_owned(),

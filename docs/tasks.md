@@ -185,10 +185,13 @@ ants task remove-reference sq-1rm 'https://docs.example.com/design'
 
 In the ant's `task` tool, use `add_reference` with `task`, `label` and `url`, and `remove_reference` with `task` and
 `url`. The task detail (`ants task show`, the board's `Enter` in chat, or MCP `task show`) lists each current reference.
-`ants task history` records additions and removals with their actors. Removal matches the exact URL; adding the
-same URL twice is refused. Labels and URLs are single-line fields of up to 500 characters each, within the task's
-32-link limit. A reference does not change file access or lifetime, and Ants neither stores nor fetches the linked
-content. Use a URL reachable by its intended readers; do not put credentials in the task log.
+`ants task history` records additions and removals with their actors. Removal matches the exact URL; adding the same URL
+twice is refused. With no reference of that URL, removal takes the task's pull request link of it instead, unless the
+link records a merge: a pull request linked by mistake, such as a URL of a wrong account or repository, which a wait on
+review otherwise refuses as a pull request the forge does not know. Labels and URLs are single-line fields of up to 500
+characters each, within the task's 32-link limit. A reference does not change file access or lifetime, and Ants neither
+stores nor fetches the linked content. Use a URL reachable by its intended readers; do not put credentials in the task
+log.
 
 ## Starting tasks
 
@@ -887,7 +890,12 @@ push of the head by a member (an empty commit will do) lets review be requested 
 current head for `on`, or omit `on` to review the published head. An armed wait on a superseded head wakes with a request to review again.
 Each review names the head and the pull request under
 review, the task's latest linked as its result that the colony's forge does not hold closed without landing (a probe
-or duplicate opened later and closed leaves the review on the open one), else its latest linked: give it to the wait
+or duplicate opened later and closed leaves the review on the open one, and one the forge does not know is passed
+over), else its latest linked. A pull request the forge's state lacks is one it has yet to publish, and a wait on
+review naming it is refused until it does, unless the forge's announcement, however old, covers every change made
+before the task linked it: then the forge does not know it (a URL of a wrong account, repository or
+number), and the wait is refused naming the URL: link the pull request as the forge names it and remove the wrong
+link with `remove_reference` ([References](#references)). Give the pull request under review to the wait
 as `pull_request` (`{"kind": "review", "on": HEAD, "pull_request": URL}`), or link it with a `pull_request` wait's
 `result`. A pull request linked while a review is
 open reaches it, whatever the task waits on then; the reply to a wait on review says when the task links none. The

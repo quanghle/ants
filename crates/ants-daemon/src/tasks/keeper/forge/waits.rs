@@ -601,7 +601,7 @@ fn last_review<'a>(
 /// Whether the announcement `meta` covers what the item of `account` that was missing at `stored` could have changed
 /// since: the forge's database, and for an account other than its own the boards it serves besides, when it says what
 /// of them it covers.
-fn covers(meta: &Meta, account: &str, stored: DateTime<Utc>) -> bool {
+pub(super) fn covers(meta: &Meta, account: &str, stored: DateTime<Utc>) -> bool {
     meta.covered > stored && (account == meta.account || meta.boards_covered.is_none_or(|covered| covered > stored))
 }
 
