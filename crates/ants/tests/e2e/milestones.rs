@@ -12,19 +12,22 @@
 //! board opts in, a prerequisite on `web` of a blocker on `hub` that two blockers on `ants` and `web` need started
 //! exactly once ahead of a competing higher-priority task. A task waiting on a person is carried over to the next
 //! milestone with its attempt and its wait unchanged; the signer and the workers' daemon are killed and restarted, the
-//! milestone read the same before and after, by the CLI as by the tool; the freeze holds a task but not a bug until an
-//! exception; each board's candidate is recorded, verified and signed off; completion clears the focus and the backlog
-//! starts. Every task is started exactly once.
+//! milestone read the same before and after, by the CLI as by the tool, and the backlog's hold alike by `task why` of
+//! both; the freeze holds a task but not a bug until an exception; each board's candidate is recorded, verified and
+//! signed off; completion clears the focus and the backlog starts, and tags or commits nothing in the ants' repositories.
+//! Every task is started exactly once.
 //!
 //! `ANTS_E2E_MILESTONE_EVIDENCE=DIR` writes what the CLI and the tool read to `DIR`, to compare with the web client's
-//! fixtures (`crates/ants-proto/tests/fixtures/milestones`).
+//! fixtures (`crates/ants-proto/tests/fixtures/milestones`); the chat view's restart test draws three of them
+//! (`crates/ants/src/tui/milestones/tests/restart/`).
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use ants_test_support::{NatsServer, wait_until};
+use ants_test_support::{NatsServer, have, wait_until};
 use serde_json::{Value, json};
 
+use super::many::make_repo;
 use super::run;
 use super::tasks::{Colony, read_turns, stub};
 
@@ -56,6 +59,13 @@ pub fn a_shared_milestone_orders_dispatch_across_three_boards_and_survives_resta
         }
     }
     c.alice(&["init"]);
+    // Each ant works in a repository, where a release would leave a tag or a ref: completion must leave none.
+    let git = have("git");
+    let repos: Vec<_> = BOARDS.iter().flat_map(|b| [b.2, b.3]).map(|ant| c.colony.dir.join("work").join(ant)).collect();
+    if git {
+        repos.iter().for_each(|repo| make_repo(repo));
+    }
+    let refs_before: Vec<String> = if git { repos.iter().map(|r| refs(r)).collect() } else { Vec::new() };
     let mut signer = c.colony.signer(1);
     let leads: Vec<&str> = BOARDS.iter().map(|b| b.2).collect();
     let workers: Vec<&str> = BOARDS.iter().map(|b| b.3).collect();
@@ -63,7 +73,8 @@ pub fn a_shared_milestone_orders_dispatch_across_three_boards_and_survives_resta
     let _leads = c.colony.serve("leads", &leads, (stub::TOOLS_ENV, &tools), 1);
     let journal = c.colony.dir.clone().into_os_string();
     let serve = |name, ants: &[&str], run| c.colony.serve(name, ants, (stub::TASKS_ENV, &journal), run);
-    // The worker of `hub` has a daemon of its own, so that its board's start order is read whole (see below).
+    // The worker of `hub` has a daemon of its own, served throughout: idle as wp closes, it starts h1 and hc as they
+    // rank (ants-n2l).
     let serve_workers = |run| serve("workers", &["w-ants", "w-web"], run);
     let mut workers_daemon = serve_workers(1);
     let hub_daemon = serve("hub-worker", &["w-hub"], 1);
@@ -77,7 +88,7 @@ pub fn a_shared_milestone_orders_dispatch_across_three_boards_and_survives_resta
         c.alice(&["board", "create", board, "--title", "Milestones e2e", "--team", team]);
     }
 
-    drop((workers_daemon, hub_daemon));
+    drop(workers_daemon);
 
     // The control, no board focused: the worker starts by priority. A task outside any milestone parks on alice.
     let control =
@@ -182,10 +193,8 @@ pub fn a_shared_milestone_orders_dispatch_across_three_boards_and_survives_resta
     c.tool("l-web", json!({ "action": "focus", "board": "web", "milestone": ms, "reason": "the release" })).unwrap();
     c.milestone(&["complete", &m1, "--reason", "delivered"]);
     assert_eq!(c.focus(&ms)["web"]["status"], "focused");
-    // The worker of `hub` comes up once wp is done, h1 and hc then both due: started as they rank. With it up as wp
-    // closes, the keeper writes their entries one by one and its dispatcher may start the first written (ants-n2l).
+    // wp done makes h1 and hc due at once to the idle worker of `hub`: started as they rank, whatever their ids.
     c.reaches(&wp, "done");
-    let hub_daemon = serve("hub-worker", &["w-hub"], 2);
     for id in [&h1, &hc, &a1, &w1] {
         c.reaches(id, "done");
     }
@@ -209,6 +218,11 @@ pub fn a_shared_milestone_orders_dispatch_across_three_boards_and_survives_resta
     // Restart: the signer and the workers' daemon killed and started again read the same milestone, as the tool does.
     let read = c.show(&ms);
     let why_ab = c.hold(&ab);
+    let held_ab = json!({ "hold": "backlog_off", "board": "ants", "focus": ms, "focus_name": "Shared" });
+    assert_eq!(why_ab, held_ab, "ants' focus holds its backlog");
+    let tool_held_ab =
+        format!("held: backlog off: board ants focuses on {ms} (Shared), and the task is in no milestone");
+    assert_eq!(c.tool_hold(&ab), tool_held_ab, "the tool's why names the hold the CLI's does");
     drop(workers_daemon);
     drop(signer);
     signer = c.colony.signer(2);
@@ -216,6 +230,7 @@ pub fn a_shared_milestone_orders_dispatch_across_three_boards_and_survives_resta
     let again = wait_until(LONG, LOOK, || c.try_show(&ms));
     assert_eq!(without(&again, &["as_of"]), without(&read, &["as_of"]), "the milestone replays as it was");
     assert_eq!(c.hold(&ab), why_ab);
+    assert_eq!(c.tool_hold(&ab), tool_held_ab, "and after the restart");
     assert_eq!(c.task_json(&ar)["task"]["wait"], before["wait"], "the live wait's deadline survives the restart");
     let by_tool = c.tool("l-ants", json!({ "action": "show", "milestone": ms, "all": true })).unwrap();
     assert_eq!(
@@ -298,6 +313,13 @@ pub fn a_shared_milestone_orders_dispatch_across_three_boards_and_survives_resta
     }
     assert_eq!(c.task_json(&ar)["task"]["state"], "waiting");
 
+    // Completion with release versions, candidates and sign-offs released nothing: no tag, no new ref or commit.
+    if git {
+        let refs_after: Vec<String> = repos.iter().map(|r| refs(r)).collect();
+        assert_eq!(refs_after, refs_before, "completion leaves every repository as it was");
+        assert!(refs_after.iter().all(|r| !r.contains("refs/tags/")), "{refs_after:?}");
+    }
+
     if let Some(dir) = std::env::var_os("ANTS_E2E_MILESTONE_EVIDENCE").map(std::path::PathBuf::from) {
         std::fs::create_dir_all(&dir).unwrap();
         let dispatch: Vec<Value> =
@@ -350,11 +372,24 @@ impl Scenario {
 
     /// The `milestone` tool called by `lead` with `args`: its JSON, or its refusal.
     fn tool(&self, lead: &str, args: Value) -> Result<Value, String> {
-        let asked = format!("call milestone {args}");
+        let answer = self.call(lead, "milestone", &args);
+        serde_json::from_str(&answer).map_err(|_| answer)
+    }
+
+    /// Tool `tool` called by `lead` with `args`: what it answered.
+    fn call(&self, lead: &str, tool: &str, args: &Value) -> String {
+        let asked = format!("call {tool} {args}");
         let said = self.alice(&["ask", "--wait", "--timeout", "3m", &format!("@{lead}"), &asked]);
-        let (_, answer) = said.split_once("milestone: ").unwrap_or_else(|| panic!("{said}\n{}", self.colony.logs()));
-        let answer = answer.trim();
-        serde_json::from_str(answer).map_err(|_| answer.to_owned())
+        let (_, answer) =
+            said.split_once(&format!("{tool}: ")).unwrap_or_else(|| panic!("{said}\n{}", self.colony.logs()));
+        answer.trim().to_owned()
+    }
+
+    /// What holds task `id`, as the `task` tool's `why` says it to the lead of `ants`: its `held:` line.
+    fn tool_hold(&self, id: &str) -> String {
+        let why = self.call("l-ants", "task", &json!({ "action": "why", "task": id }));
+        let held = why.lines().find(|l| l.trim_start().starts_with("held: "));
+        held.unwrap_or_else(|| panic!("no hold in {why:?}")).trim().to_owned()
     }
 
     /// A task on `board` at `priority` titled `title`, assigned to the board's worker, with `extra` arguments: its id.
@@ -430,6 +465,17 @@ impl Scenario {
     fn started_on(&self, ant: &str) -> Vec<String> {
         self.starts().into_iter().filter(|s| s.0 == ant).map(|s| s.1).collect()
     }
+}
+
+/// Every ref of the repository `repo` and the commit it names, one per line.
+fn refs(repo: &std::path::Path) -> String {
+    let out = std::process::Command::new("git")
+        .args(["for-each-ref", "--format=%(refname) %(objectname)"])
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git for-each-ref: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 /// `value` without the keys `keys` at any depth.

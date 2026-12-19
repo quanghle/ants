@@ -1,7 +1,8 @@
 //! Tests of the milestones' view in `ants chat`, over the ants-proto milestone fixtures of ants-nu3.4: what each pane
 //! draws ([`render`]), focused, unfocused, restricted and missing data ([`states`]), strings made terminal-safe
 //! ([`sanitize`]), the keys moving between and scrolling the panes ([`navigation`]) and the reads following the keeper
-//! through the shared client, across a lost connection ([`live`]). This module holds the fixtures and helpers they
+//! through the shared client, across a lost connection ([`live`]), and the milestone e2e's answers across a restart
+//! ([`restart`]). This module holds the fixtures and helpers they
 //! share. Every read-view fixture of ants-nu3.4 is handed in ([`handed`]) but
 //! 2b-removal-preview-invalidated and 2c-removal-exposure: they are removal previews, which the view drops, as it does
 //! 2-removal-preview. events.json, focus-events.json and requests.json hold events and requests, no read view.
@@ -23,6 +24,7 @@ use crate::tui::test_support::model;
 mod live;
 mod navigation;
 mod render;
+mod restart;
 mod sanitize;
 mod states;
 

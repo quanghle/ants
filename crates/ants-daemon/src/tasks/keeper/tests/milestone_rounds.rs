@@ -11,8 +11,8 @@ use ants_client::client::{Client, Session};
 use ants_client::device::Capabilities;
 use ants_client::milestones::{agrees, board_readiness, derive_overall};
 use ants_proto::{
-    InviteResponse, ListMilestonesQuery, MilestoneBoardSummary, MilestoneId, MilestoneOp, MilestoneSnapshot,
-    MilestoneTaskScope, RemovalAction, RemovalTerms, ShowMilestoneQuery,
+    InviteResponse, ListMilestonesQuery, MilestoneBoardSummary, MilestoneId, MilestoneListSnapshot, MilestoneOp,
+    MilestoneSnapshot, MilestoneTaskScope, RemovalAction, RemovalTerms, ShowMilestoneQuery,
 };
 use ants_test_support::NatsTransport;
 
@@ -161,6 +161,12 @@ async fn a_milestone_across_two_boards_round_trips_through_the_client_as_every_c
     // One task fails, another leaves the scope by a removal previewed through the client.
     let failed = TaskChange::closed(Resolution::Failed, "could not", None);
     ask(&web, TaskOp::Change { task: failing.clone(), change: failed }).await;
+    let completed = |list: &MilestoneListSnapshot| {
+        let item = &list.milestones[0];
+        let sq = item.boards.iter().find(|b| b.board.as_str() == "sq").unwrap();
+        (sq.counts.completed_from_original, item.overall.counts.completed_from_original)
+    };
+    let before_removal = completed(&read(cli.milestones(ListMilestonesQuery::default()).await.unwrap()));
     let preview = read(web.removal_preview(&m, std::slice::from_ref(&dropped), false).await.unwrap());
     let removal = RemovalTerms {
         reason: "not this time".into(),
@@ -182,6 +188,7 @@ async fn a_milestone_across_two_boards_round_trips_through_the_client_as_every_c
         let sq = &sq_board.counts;
         assert_eq!(sq.original_committed, 5, "the original commitment keeps its denominator");
         assert_eq!((sq.failed_not_delivered, sq.removed_from_original, sq.remaining_open), (1, 1, 3));
+        assert_eq!(completed(&list), before_removal, "a removal never raises completion");
         assert!(agrees(&item.overall, &item.boards), "a list's overall is its boards'");
         let derived = derive_overall(&item.boards);
         assert_eq!((derived.ready, &derived.not_ready_boards), (item.overall.ready, &item.overall.not_ready_boards));

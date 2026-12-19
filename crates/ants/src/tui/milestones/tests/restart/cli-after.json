@@ -1,0 +1,287 @@
+{
+  "outcome": "milestone",
+  "schema_version": 1,
+  "log_seq": 78,
+  "as_of": "2026-12-18T21:44:32.537140Z",
+  "viewer": {
+    "by": "alice",
+    "web": false
+  },
+  "filter": {
+    "board": null,
+    "task_scope": "all"
+  },
+  "milestone": {
+    "id": "ms-tx9",
+    "name": "Shared",
+    "owner_board": "ants",
+    "phase": "active",
+    "release_path": true,
+    "frozen_at": null,
+    "post_completion_exposure": false
+  },
+  "overall": {
+    "ready": false,
+    "not_ready_boards": [
+      "ants",
+      "hub",
+      "web"
+    ],
+    "pending_disarms": 0,
+    "late_merge_warnings": 0,
+    "counts": {
+      "original_committed": 5,
+      "added_after_activation": 0,
+      "completed_from_original": 2,
+      "completed_total": 2,
+      "failed_not_delivered": 0,
+      "removed_from_original": 0,
+      "removed_added": 0,
+      "carried_over_from_original": 1,
+      "carried_over_added": 0,
+      "remaining_open": 2,
+      "blockers_total": 2,
+      "blockers_done": 2,
+      "blockers_failed": 0,
+      "blockers_unlanded_or_review": 0,
+      "pending_reviews": 0
+    }
+  },
+  "post_completion_warnings": [],
+  "boards": [
+    {
+      "board": "ants",
+      "readable": true,
+      "participation": "accepted",
+      "local_owner": "l-ants",
+      "release_version": "0.9.0-e2e",
+      "target": {
+        "kind": "unset"
+      },
+      "focus": {
+        "status": "focused",
+        "spillover": true,
+        "backlog": false
+      },
+      "candidate": null,
+      "ready": false,
+      "not_ready_reasons": [
+        {
+          "code": "candidate_missing"
+        }
+      ],
+      "counts": {
+        "original_committed": 4,
+        "added_after_activation": 0,
+        "completed_from_original": 1,
+        "completed_total": 1,
+        "failed_not_delivered": 0,
+        "removed_from_original": 0,
+        "removed_added": 0,
+        "carried_over_from_original": 1,
+        "carried_over_added": 0,
+        "remaining_open": 2,
+        "blockers_total": 1,
+        "blockers_done": 1,
+        "blockers_failed": 0,
+        "blockers_unlanded_or_review": 0,
+        "pending_reviews": 0
+      },
+      "tasks_scope": "all",
+      "tasks_total": 3,
+      "tasks_truncated": false,
+      "next_cursor": null,
+      "tasks": [
+        {
+          "id": "ants-u6u",
+          "title": "a1: done",
+          "state": "done",
+          "kind": "task",
+          "priority": 2,
+          "assignee": {
+            "kind": "ant",
+            "ant": "w-ants"
+          },
+          "is_blocker": true,
+          "in_original_commitment": true,
+          "freeze_exception": null,
+          "dispatch_rank": null,
+          "focus_hold": null,
+          "unlanded_result_pr": null,
+          "pending_reviews": [],
+          "waiting_on_prereqs": [],
+          "dependencies": [
+            {
+              "kind": "blocks",
+              "target": {
+                "kind": "visible",
+                "task": "hub-q42",
+                "board": "hub",
+                "state": "done"
+              }
+            }
+          ]
+        },
+        {
+          "id": "ants-vbb",
+          "title": "ft: done",
+          "state": "open",
+          "kind": "task",
+          "priority": 2,
+          "assignee": null,
+          "is_blocker": false,
+          "in_original_commitment": true,
+          "freeze_exception": null,
+          "dispatch_rank": "focused_scope",
+          "focus_hold": null,
+          "unlanded_result_pr": null,
+          "pending_reviews": [],
+          "waiting_on_prereqs": [],
+          "dependencies": []
+        },
+        {
+          "id": "ants-xtr",
+          "title": "fx: done",
+          "state": "open",
+          "kind": "bug",
+          "priority": 2,
+          "assignee": null,
+          "is_blocker": false,
+          "in_original_commitment": true,
+          "freeze_exception": null,
+          "dispatch_rank": "focused_scope",
+          "focus_hold": null,
+          "unlanded_result_pr": null,
+          "pending_reviews": [],
+          "waiting_on_prereqs": [],
+          "dependencies": []
+        }
+      ],
+      "removal_records": [],
+      "removal_exposures": []
+    },
+    {
+      "board": "hub",
+      "readable": true,
+      "participation": "accepted",
+      "local_owner": "l-hub",
+      "release_version": "1.4.0-e2e",
+      "target": {
+        "kind": "unset"
+      },
+      "focus": {
+        "status": "focused",
+        "spillover": false,
+        "backlog": true
+      },
+      "candidate": null,
+      "ready": false,
+      "not_ready_reasons": [
+        {
+          "code": "candidate_missing"
+        }
+      ],
+      "counts": {
+        "original_committed": 0,
+        "added_after_activation": 0,
+        "completed_from_original": 0,
+        "completed_total": 0,
+        "failed_not_delivered": 0,
+        "removed_from_original": 0,
+        "removed_added": 0,
+        "carried_over_from_original": 0,
+        "carried_over_added": 0,
+        "remaining_open": 0,
+        "blockers_total": 0,
+        "blockers_done": 0,
+        "blockers_failed": 0,
+        "blockers_unlanded_or_review": 0,
+        "pending_reviews": 0
+      },
+      "tasks_scope": "all",
+      "tasks_total": 0,
+      "tasks_truncated": false,
+      "next_cursor": null,
+      "tasks": [],
+      "removal_records": [],
+      "removal_exposures": []
+    },
+    {
+      "board": "web",
+      "readable": true,
+      "participation": "accepted",
+      "local_owner": "l-web",
+      "release_version": "0.6.0-e2e",
+      "target": {
+        "kind": "unset"
+      },
+      "focus": {
+        "status": "focused",
+        "spillover": false,
+        "backlog": false
+      },
+      "candidate": null,
+      "ready": false,
+      "not_ready_reasons": [
+        {
+          "code": "candidate_missing"
+        }
+      ],
+      "counts": {
+        "original_committed": 1,
+        "added_after_activation": 0,
+        "completed_from_original": 1,
+        "completed_total": 1,
+        "failed_not_delivered": 0,
+        "removed_from_original": 0,
+        "removed_added": 0,
+        "carried_over_from_original": 0,
+        "carried_over_added": 0,
+        "remaining_open": 0,
+        "blockers_total": 1,
+        "blockers_done": 1,
+        "blockers_failed": 0,
+        "blockers_unlanded_or_review": 0,
+        "pending_reviews": 0
+      },
+      "tasks_scope": "all",
+      "tasks_total": 1,
+      "tasks_truncated": false,
+      "next_cursor": null,
+      "tasks": [
+        {
+          "id": "web-0be",
+          "title": "w1: done",
+          "state": "done",
+          "kind": "task",
+          "priority": 2,
+          "assignee": {
+            "kind": "ant",
+            "ant": "w-web"
+          },
+          "is_blocker": true,
+          "in_original_commitment": true,
+          "freeze_exception": null,
+          "dispatch_rank": null,
+          "focus_hold": null,
+          "unlanded_result_pr": null,
+          "pending_reviews": [],
+          "waiting_on_prereqs": [],
+          "dependencies": [
+            {
+              "kind": "blocks",
+              "target": {
+                "kind": "visible",
+                "task": "hub-q42",
+                "board": "hub",
+                "state": "done"
+              }
+            }
+          ]
+        }
+      ],
+      "removal_records": [],
+      "removal_exposures": []
+    }
+  ]
+}
