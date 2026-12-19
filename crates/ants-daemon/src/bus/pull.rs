@@ -4,8 +4,11 @@
 //! its reply subject (`_R_.…`) into the store account. A reconnect of the leaf node's uplink leaves the request waiting
 //! and its mapping in place, but what the stream sends through it no longer reaches the client: the request goes
 //! silent, and a message the stream delivers to it comes again only after its ack wait. A [`Pull`] makes a new request,
-//! on a new reply subject, once two idle heartbeats in a row went missing, and at once when the daemon has its leaf
-//! node reconnect the uplink ([`pull_anew`]). Dropping the old reply subject's subscription withdraws its interest: the
+//! on a new reply subject, once idle heartbeats went missing twice in a row ([`MISSED_AGAIN`]), and at once when the
+//! daemon has its leaf node reconnect the uplink ([`pull_anew`]). Missing them once does not do: a process whose
+//! runtime stalled past two heartbeats, under load, misses them though the request is alive and their heartbeats wait
+//! unread on its connection, and abandoning it then would leave a message the stream delivers to it meanwhile to its
+//! ack wait. Dropping the old reply subject's subscription withdraws its interest: the
 //! stream's next heartbeat to the old request then reaches nobody, which drops the mapping, and the stream drops the
 //! request; a message the stream delivers to it before that comes again only after its ack wait.
 //!
@@ -23,6 +26,7 @@
 //! did, so it delivers what was stored while there was none, and what came before once more: the messages settled
 //! ([`settled`]) are acked unseen. One lost while nothing pulls from it starts at its [`Place`].
 
+use std::cell::RefCell;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker, ready};
@@ -43,18 +47,26 @@ mod taken;
 
 use taken::Taken;
 
-/// How often the stream tells an idle pull request it is still there: two missed in a row make a new request.
+/// How often the stream tells an idle pull request it is still there: two missed in a row, told twice in a row
+/// (`MISSED_AGAIN`), make a new request.
 pub const IDLE_HEARTBEAT: Duration = Duration::from_secs(2);
+/// How soon after heartbeats were first told missing a second report means none came in between. A first report alone
+/// may come from a runtime that stalled while the heartbeats waited unread on its connection.
+const MISSED_AGAIN: Duration = IDLE_HEARTBEAT.saturating_mul(3);
 
 /// How long after the hub first said it has no such consumer it is asked again, before creating it.
 const CONFIRM: Duration = Duration::from_secs(2);
 /// How long apart at most a consumer the hub refuses to create is tried again.
 const CREATE_AGAIN: Duration = Duration::from_mins(1);
-/// Heartbeats missed again this soon make the consumer suspect: a new request misses them after two intervals.
-const STILL_SILENT: Duration = IDLE_HEARTBEAT.saturating_mul(5);
+/// Heartbeats missed again this soon make the consumer suspect: a new request is given up after four intervals.
+const STILL_SILENT: Duration = IDLE_HEARTBEAT.saturating_mul(7);
 
-/// Every [`Pull`] of the process, for [`pull_anew`] and [`settled`].
-static PULLS: Mutex<Vec<Weak<Mutex<Reading>>>> = Mutex::new(Vec::new());
+thread_local! {
+    /// Every [`Pull`] of the thread, for [`pull_anew`] and [`settled`]: the thread of a current-thread runtime, so of
+    /// one daemon or client process, not of the other daemons a test process runs beside it, whose readers its
+    /// [`pull_anew`] would otherwise leave to their ack wait.
+    static PULLS: RefCell<Vec<Weak<Mutex<Reading>>>> = const { RefCell::new(Vec::new()) };
+}
 
 /// The messages of a pull consumer ([`pull`]), as [`Stream`] yields them, but for missed heartbeats, after which it
 /// pulls anew. A consumer the hub lost is created again.
@@ -66,7 +78,9 @@ pub struct Pull {
     opening: Option<BoxFuture<'static, Result<Stream, StreamError>>>,
     /// Looking for the consumer after its request failed: whether it was lost.
     looking: Option<BoxFuture<'static, bool>>,
-    /// When heartbeats last went missing.
+    /// When heartbeats of the current request were first told missing, unless they came since ([`MISSED_AGAIN`]).
+    missed: Option<Instant>,
+    /// When a request was last given up for missing heartbeats.
     silent: Option<Instant>,
     /// The ack of a message settled before.
     acking: Option<BoxFuture<'static, ()>>,
@@ -122,10 +136,10 @@ pub async fn pull(stream: stream::Stream<()>, consumer: PullConsumer) -> Result<
         messages: Some(messages),
         waker: None,
     }));
-    let mut pulls = PULLS.locked();
-    pulls.retain(|pull| pull.strong_count() > 0);
-    pulls.push(Arc::downgrade(&reading));
-    drop(pulls);
+    PULLS.with_borrow_mut(|pulls| {
+        pulls.retain(|pull| pull.strong_count() > 0);
+        pulls.push(Arc::downgrade(&reading));
+    });
     Ok(Pull {
         stream,
         consumer,
@@ -133,6 +147,7 @@ pub async fn pull(stream: stream::Stream<()>, consumer: PullConsumer) -> Result<
         reading,
         opening: None,
         looking: None,
+        missed: None,
         silent: None,
         acking: None,
         keeping: None,
@@ -150,7 +165,7 @@ impl Reading {
 /// Note that `msg`, of a [`Pull`], was acked or terminated, so it is not taken again should its consumer be lost.
 pub(crate) fn settled(msg: &jetstream::Message) {
     let Ok(info) = msg.info() else { return };
-    let pulls: Vec<_> = PULLS.locked().iter().filter_map(Weak::upgrade).collect();
+    let pulls: Vec<_> = PULLS.with_borrow(|pulls| pulls.iter().filter_map(Weak::upgrade).collect());
     for pull in pulls {
         let mut reading = pull.locked();
         if reading.consumer == info.consumer {
@@ -159,10 +174,10 @@ pub(crate) fn settled(msg: &jetstream::Message) {
     }
 }
 
-/// Have every [`Pull`] of the process drop its request and make a new one, as after the daemon had its leaf node
-/// reconnect the uplink: a reader busy with a message makes it once it asks for the next.
+/// Have every [`Pull`] of the thread, the daemon's runtime, drop its request and make a new one, as after the daemon
+/// had its leaf node reconnect the uplink: a reader busy with a message makes it once it asks for the next.
 pub fn pull_anew() {
-    let pulls: Vec<_> = PULLS.locked().iter().filter_map(Weak::upgrade).collect();
+    let pulls: Vec<_> = PULLS.with_borrow(|pulls| pulls.iter().filter_map(Weak::upgrade).collect());
     for pull in pulls {
         let mut reading = pull.locked();
         let dropped = reading.messages.take();
@@ -265,7 +280,13 @@ impl Pull {
     fn failed(&mut self, e: MessagesError) -> Option<MessagesError> {
         match e.kind() {
             MessagesErrorKind::MissingHeartbeat => {
-                tracing::debug!(consumer = self.consumer.cached_info().name, "missed heartbeats; pulling anew");
+                let consumer = &self.consumer.cached_info().name;
+                if self.missed.is_none_or(|first| first.elapsed() >= MISSED_AGAIN) {
+                    tracing::debug!(consumer, "missed heartbeats; waiting for the next before pulling anew");
+                    self.missed = Some(Instant::now());
+                    return None;
+                }
+                tracing::debug!(consumer, "missed heartbeats again; pulling anew");
                 self.drop_request();
                 if self.silent.replace(Instant::now()).is_some_and(|last| last.elapsed() < STILL_SILENT) {
                     self.look();
@@ -312,7 +333,10 @@ impl futures::Stream for Pull {
                 let opened = ready!(opening.poll_unpin(cx));
                 this.opening = None;
                 match opened {
-                    Ok(messages) => this.reading.locked().messages = Some(messages),
+                    Ok(messages) => {
+                        this.missed = None;
+                        this.reading.locked().messages = Some(messages);
+                    }
                     // Only a closed connection fails a subscription: nothing more comes.
                     Err(e) => {
                         this.ended = true;

@@ -1,6 +1,7 @@
 //! Tests of a pull consumer the hub lost: it is created again delivering what was stored while there was none and what
 //! was not settled, not what was; a hub out of reach has lost none, and one no longer pulled from stays gone until it is
-//! opened again, at its place; and a reader stopping hands back at once what it received but never yielded.
+//! opened again, at its place; a reader stopping hands back at once what it received but never yielded; and a reader
+//! whose runtime stalled keeps its request.
 
 use std::time::{Duration, SystemTime};
 
@@ -11,7 +12,7 @@ use async_nats::jetstream::{self, message, stream};
 use futures::StreamExt as _;
 
 use super::taken::Taken;
-use super::{CONFIRM, Place, Pull};
+use super::{CONFIRM, IDLE_HEARTBEAT, Place, Pull};
 use crate::bus::{self, chan_consumer, double_ack, inbox_consumer, open_stream, publish_json};
 use crate::profile::identity::Identity;
 
@@ -224,6 +225,40 @@ async fn messages_received_but_not_yielded_are_handed_back_at_once() {
     let again: Vec<_> = again.iter().map(|(text, msg)| (text.as_str(), msg.info().unwrap().delivered)).collect();
     // Delivered once more only: not again into the stopping reader's request.
     assert_eq!(again, [("second", 2), ("third", 2)]);
+}
+
+/// A reader whose runtime stalls past two heartbeats, as under load, keeps its request: a message the stream delivers to
+/// it meanwhile is yielded at once, not left to its ack wait in a request given up before its heartbeats were read.
+#[tokio::test]
+async fn a_reader_stalled_past_its_heartbeats_keeps_its_request() {
+    let Some(server) = NatsServer::start() else { return };
+    let (js, stream, dev) = connect(&server).await;
+    let mut pull = inbox_consumer(&stream, &dev, ACK_WAIT, 5, 4).await.unwrap();
+    let before = Envelope::new(human(), dev.clone(), "before");
+    publish_json(&js, before.subject(), &before, None).await.unwrap();
+    let (text, before) = next(&mut pull).await;
+    assert_eq!(text, "before");
+    double_ack(&js.client(), &before).await.unwrap();
+
+    let stall = async {
+        // Waiting on the request, its heartbeats timed, before the runtime stalls.
+        tokio::time::sleep(IDLE_HEARTBEAT / 4).await;
+        let (url, stalled) = (server.url.clone(), Envelope::new(human(), dev.clone(), "stalled"));
+        let sender = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                let (_, js) = bus::connect(&url, None, None, &human(), "test").await.unwrap();
+                tokio::time::sleep(IDLE_HEARTBEAT).await;
+                publish_json(&js, stalled.subject(), &stalled, None).await.unwrap();
+            });
+        });
+        std::thread::sleep(IDLE_HEARTBEAT * 3);
+        sender.join().unwrap();
+    };
+    let read = tokio::time::timeout(ACK_WAIT / 4, next(&mut pull));
+    let (read, ()) = tokio::join!(read, stall);
+    let (text, msg) = read.expect("yielded, not left to the ack wait");
+    assert_eq!((text.as_str(), msg.info().unwrap().delivered), ("stalled", 1));
 }
 
 /// As with a paused ant, or a retired one whose daemon deletes its consumers.

@@ -16,7 +16,7 @@ use super::{Daemon, Killed, WAIT, link_self, read_log, run, wait_answered};
 
 /// How long the connections are watched once the ants answer: past the first retries of what failed while the server
 /// was starting, and past the missed heartbeats by which a reader notices that its consumer went silent.
-const SETTLED: Duration = Duration::from_secs(6);
+const SETTLED: Duration = Duration::from_secs(10);
 
 pub fn a_restarted_server_is_asked_for_nothing_denied() {
     let Some(mut colony) = Colony::start("restart", false) else { return };
