@@ -1145,7 +1145,8 @@ mod tests {
         let config = server.dir().join("config.toml");
         std::fs::write(&config, "").unwrap();
         let alice = p("alice");
-        let (page, device) = crate::test_support::presence::page(&server, &alice).await;
+        let (mut page, device) = crate::test_support::presence::page(&server, &alice).await;
+        page.set_timeout(crate::test_support::ACROSS_RESTARTS);
         let subject = format!("$KV.{PRESENCE_BUCKET}.{}", presence_key(&alice, &device, Following::Inbox));
         let put = async || match page.publish(subject.clone(), "{}".into()).await {
             Ok(ack) => ack.await.is_ok(),

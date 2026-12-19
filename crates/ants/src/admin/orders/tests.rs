@@ -10,8 +10,8 @@ use ants_proto::{FieldChange, MACHINES_BUCKET, Permissions, Role};
 use super::*;
 use crate::auth::{Issue, Registered, issue_host};
 use crate::credentials::issued::Kind;
-use crate::test_support::Server;
 use crate::test_support::orders::{WAIT, await_outcome, host_of_m1, host_of_m1_serving, p};
+use crate::test_support::{PATIENT, Server, denied};
 
 /// Send `op` as [`Admin::send`] does, signed with the admin credentials of `nats`: the order, and its outcome as the
 /// daemon recorded it.
@@ -102,9 +102,9 @@ async fn a_machine_s_daemon_decides_each_order_to_its_ants_once_and_records_why(
             .await
             .unwrap(),
     );
-    m_js.set_timeout(Duration::from_secs(1));
+    m_js.set_timeout(PATIENT);
     let as_host = DirectKv::new(&m_js, None, MACHINES_BUCKET).await.unwrap();
-    assert!(as_host.put(away.outcome_key(), b"{}".to_vec()).await.is_err(), "m1 records no outcome of m2's");
+    assert!(denied(as_host.put(away.outcome_key(), b"{}".to_vec())).await, "m1 records no outcome of m2's");
 
     let (ants, task) = host_of_m1(&server, &js, false, None).await;
     let (_, off) = send(&admin, &js, None, &dev_a, AdminOp::Pause, WAIT).await.unwrap();

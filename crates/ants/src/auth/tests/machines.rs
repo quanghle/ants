@@ -101,13 +101,13 @@ async fn a_host_records_only_its_own_machine_s_ants_and_humans_read_where_each_a
         .await
         .unwrap();
     let mut m_js = jetstream::new(client);
-    m_js.set_timeout(Duration::from_secs(1));
+    m_js.set_timeout(PATIENT);
     let as_host = DirectKv::new(&m_js, None, ants_proto::MACHINES_BUCKET).await.unwrap();
-    assert!(as_host.put("m2", b"{}".to_vec()).await.is_err(), "a host writes only its own machine's record");
+    assert!(denied(as_host.put("m2", b"{}".to_vec())).await, "a host writes only its own machine's record");
     let holder = ants_proto::ACCOUNT_HOLDER_KEY;
-    assert!(as_host.put(holder, b"{}".to_vec()).await.is_err(), "a host never says it holds the account key");
+    assert!(denied(as_host.put(holder, b"{}".to_vec())).await, "a host never says it holds the account key");
     assert!(as_host.get(holder).await.is_ok(), "a host reads the version the bus runs from the record");
-    assert!(as_host.get("m2").await.is_err(), "and no other machine's record");
+    assert!(denied(as_host.get("m2")).await, "and no other machine's record");
     let as_ant = DirectKv::new(&a_js, None, ants_proto::MACHINES_BUCKET).await.unwrap();
     assert!(as_ant.put("m1", b"{}".to_vec()).await.is_err(), "an ant has no host powers");
 
@@ -147,7 +147,7 @@ async fn only_a_host_reaches_the_sense_event_logs() {
         .await
         .unwrap();
     let mut m_js = jetstream::new(client);
-    m_js.set_timeout(Duration::from_secs(1));
+    m_js.set_timeout(PATIENT);
     let log = JetStreamLog::open(&m_js).await.unwrap();
     let accounts = vec![ants_daemon::secrets::creds::account(&host_creds).unwrap()];
     let signer = AntSigner::load(&dev_a, Some(&server.creds(&dev_a)), &accounts).unwrap();

@@ -33,7 +33,7 @@ use super::uplink::allowed;
 use super::*;
 use crate::credentials::devices;
 use crate::node::members::EnrollApprover;
-use crate::test_support::{Server, denied, issue, issue_with};
+use crate::test_support::{DENIAL, PATIENT, Server, denied, issue, issue_with};
 
 mod channels;
 mod credentials;
@@ -71,7 +71,7 @@ async fn next_violation(client: &Client, errors: &mut mpsc::UnboundedReceiver<St
 
 async fn connect_to(url: &str, creds: &Path, domain: Option<&JsDomain>, user: &UserId) -> jetstream::Context {
     let (_, mut js) = bus::connect(url, Some(creds), domain, user, "test").await.unwrap();
-    js.set_timeout(Duration::from_secs(1));
+    js.set_timeout(PATIENT);
     js
 }
 

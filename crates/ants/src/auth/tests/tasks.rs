@@ -1111,8 +1111,7 @@ async fn a_credentialed_lead_uses_the_keeper_for_the_blocker_ledger() {
     let Some(server) = Server::start() else { return };
     let (human, lead) = (ants_test_support::human(), p("dev-a"));
     let (_, h_js) = server.connect(&human).await;
-    let (a_client, mut a_js) = server.connect(&lead).await;
-    a_js.set_timeout(Duration::from_secs(1));
+    let (a_client, a_js) = server.connect_patient(&lead).await;
     with_board(&h_js, &human, (&a_js, &lead), Team::new(p("backend"), lead.clone(), human.clone())).await;
     apply(&h_js, &Finding { object: Object::ForgeCursors, problem: Problem::Missing }).await.unwrap();
     let serving = signer_keeper(&server).await;
@@ -1138,8 +1137,8 @@ async fn a_credentialed_lead_uses_the_keeper_for_the_blocker_ledger() {
     let TaskOutcome::BatchPrepared { batch } = batch else { panic!("keeper prepare failed: {batch:?}") };
     let key = format!("blocker_ledger.{lead}");
     let direct = DirectKv::new(&a_js, None, FORGE_CURSORS_BUCKET).await.unwrap();
-    assert!(direct.get(&key).await.is_err(), "ant credentials cannot read even its own ledger key");
-    assert!(direct.put(&key, "{}").await.is_err(), "ant credentials cannot write its own ledger key");
+    assert!(denied(direct.get(&key)).await, "ant credentials cannot read even its own ledger key");
+    assert!(denied(direct.put(&key, "{}")).await, "ant credentials cannot write its own ledger key");
 
     let message_id = ants_proto::Uuid::now_v7();
     let batch_id = batch.batch_id;

@@ -341,7 +341,7 @@ async fn the_longest_uplink_credentials_connect() {
         bus::connect(&hub.url, Some(&hub.creds_in(&human, Some(&domain))), Some(&domain), &human, "test")
             .await
             .unwrap();
-    h_js.set_timeout(Duration::from_secs(1));
+    h_js.set_timeout(PATIENT);
     bus::ensure_stream(&h_js).await.unwrap();
     let leaf_creds = hub.dir().join("leaf-m1.creds");
     let (ants, _) = uplink_for_most_ants(&team, &m1, Some(&domain), &leaf_creds);
@@ -357,11 +357,9 @@ async fn the_longest_uplink_credentials_connect() {
     .unwrap();
     let last = ants.last().unwrap();
     let js = connect_to(&leaf.url, &hub.creds_in(last, Some(&domain)), Some(&domain), last).await;
-    ants_test_support::eventually_within(
-        Duration::from_secs(5),
-        "the last ant on the leaf reaches the hub stream",
-        async || bus::open_stream(&js, last).await.is_ok(),
-    )
+    ants_test_support::eventually("the last ant on the leaf reaches the hub stream", async || {
+        bus::open_stream(&js, last).await.is_ok()
+    })
     .await;
 }
 
@@ -386,7 +384,7 @@ async fn clients_on_a_leaf_node_reach_the_hub_stream_through_its_domain() {
         bus::connect(&hub.url, Some(&hub.creds_in(&human, Some(&domain))), Some(&domain), &human, "test")
             .await
             .unwrap();
-    h_js.set_timeout(Duration::from_secs(1));
+    h_js.set_timeout(PATIENT);
     bus::ensure_stream(&h_js).await.unwrap();
     bus::init_own_buckets(&h_js).await.unwrap();
     crate::test_support::webhook::ensure_bucket(&h_js).await.unwrap();
@@ -434,28 +432,22 @@ async fn clients_on_a_leaf_node_reach_the_hub_stream_through_its_domain() {
     let a_plain = connect_to(&leaf.url, &hub.creds(&dev_a), None, &dev_a).await;
     let a_js = connect_to(&leaf.url, &hub.creds_in(&dev_a, Some(&domain)), Some(&domain), &dev_a).await;
     let mut stream = None;
-    ants_test_support::eventually_within(
-        Duration::from_secs(5),
-        "dev-a on the leaf reaches the hub stream",
-        async || {
-            stream = bus::open_stream(&a_js, &dev_a).await.ok();
-            stream.is_some()
-        },
-    )
+    ants_test_support::eventually("dev-a on the leaf reaches the hub stream", async || {
+        stream = bus::open_stream(&a_js, &dev_a).await.ok();
+        stream.is_some()
+    })
     .await;
     let stream = stream.unwrap();
-    assert!(bus::open_stream(&a_plain, &dev_a).await.is_err(), "no JetStream without the domain");
+    assert!(denied(bus::open_stream(&a_plain, &dev_a)).await, "no JetStream without the domain");
     let usages = ants_daemon::monitoring::storage::measure(&a_js, Some(&domain), &Default::default()).await.unwrap();
     assert!(usages.iter().all(|u| !u.leaf && u.domain.as_deref() == Some("hub")), "{usages:?}");
 
     // github, as `ants webhook serve` on the leaf, keeps its events in the bucket and delivers to dev-b's inbox.
     let hook_js = connect_to(&leaf.url, &team.join("github.creds"), Some(&domain), &github).await;
     let seen = DirectKv::new(&hook_js, Some(&domain), ants_proto::WEBHOOKS_BUCKET).await.unwrap();
-    ants_test_support::eventually_within(
-        Duration::from_secs(5),
-        "github on the leaf reaches the hub's webhooks bucket",
-        async || seen.exists(&github).await.unwrap_or(false),
-    )
+    ants_test_support::eventually("github on the leaf reaches the hub's webhooks bucket", async || {
+        seen.exists(&github).await.unwrap_or(false)
+    })
     .await;
     assert!(seen.create(ants_proto::webhook_seen_key(&github, "e1"), "{}").await.unwrap());
     let event = Envelope::new(github.clone(), dev_b.clone(), "build red").from_webhook();
@@ -465,7 +457,8 @@ async fn clients_on_a_leaf_node_reach_the_hub_stream_through_its_domain() {
     assert_eq!(serde_json::from_slice::<Envelope>(&on_hub.payload).unwrap(), event);
     let alerts_js = connect_to(&leaf.url, &team.join("alerts.creds"), Some(&domain), &alerts).await;
     let alerts_seen = DirectKv::new(&alerts_js, Some(&domain), ants_proto::WEBHOOKS_BUCKET).await.unwrap();
-    assert!(!alerts_seen.exists(&alerts).await.unwrap_or(false), "alerts is not on the uplink");
+    let exists = timeout(DENIAL, alerts_seen.exists(&alerts)).await;
+    assert!(!matches!(exists, Ok(Ok(true))), "alerts is not on the uplink");
 
     // dev-a serves its inbox from the leaf, keeps its session, and replies.
     let mut human_inbox = h_client.subscribe(subject::inbox_of(&human)).await.unwrap();
@@ -496,7 +489,7 @@ async fn clients_on_a_leaf_node_reach_the_hub_stream_through_its_domain() {
 
     // The uplink carries only what dev-a may do: the leaf accepts dev-b, but nothing of dev-b crosses either way.
     let b_js = connect_to(&leaf.url, &hub.creds_in(&dev_b, Some(&domain)), Some(&domain), &dev_b).await;
-    assert!(bus::open_stream(&b_js, &dev_b).await.is_err(), "dev-b's JetStream requests stay on the leaf");
+    assert!(denied(bus::open_stream(&b_js, &dev_b)).await, "dev-b's JetStream requests stay on the leaf");
     let (a_client, b_client) = (a_js.client(), b_js.client());
     let mut a_live = a_client.subscribe(subject::inbox_of(&dev_a)).await.unwrap();
     let mut b_live = b_client.subscribe(subject::inbox_of(&dev_b)).await.unwrap();
@@ -591,7 +584,7 @@ async fn a_human_behind_a_leaf_node_stores_decisions_on_approval_requests() {
     crate::credentials::push::push(&hub.url, &team).await.unwrap();
     // The hub withdraws the interest and sends it again, once the uplink allows it.
     let probe = subject::approval_decision(&UserId::signer(), &ants_proto::Uuid::now_v7());
-    ants_test_support::eventually_within(Duration::from_secs(5), "the interest crosses the uplink again", async || {
+    ants_test_support::eventually("the interest crosses the uplink again", async || {
         js.publish(probe.clone(), "deny".into()).await.unwrap().await.is_ok()
     })
     .await;

@@ -14,6 +14,7 @@ use tokio::time::timeout;
 use super::*;
 use crate::auth;
 use crate::node::members::EnrollApprover;
+use crate::test_support::{PATIENT, denied};
 
 mod shared;
 
@@ -190,15 +191,17 @@ fn includes_are_relative_to_the_configuration() {
     assert_eq!(normalize(Path::new("/a/./b/../c")).unwrap(), Path::new("/a/c"));
 }
 
+/// Whether the hub stream is reached, or not when `expected` is false, within as long as a loaded machine may take.
 async fn reaches_hub_stream(js: &jetstream::Context, user: &UserId, expected: bool) -> bool {
-    reaches_hub_stream_within(js, user, expected, Duration::from_secs(5)).await
+    reaches_hub_stream_within(js, user, expected, ants_test_support::PATIENCE).await
 }
 
-/// Whether the hub stream is reached, or not when `expected` is false, within `limit`.
+/// Whether the hub stream is reached, or not when `expected` is false, within `limit`: a probe for no hub stream
+/// gives each request [`DENIAL`](crate::test_support::DENIAL), as one the uplink does not carry goes unanswered.
 async fn reaches_hub_stream_within(js: &jetstream::Context, user: &UserId, expected: bool, limit: Duration) -> bool {
     // The inner bound only keeps a wait that never ends from hanging; the outer one is the time given.
     let reached = ants_test_support::eventually("the hub stream is reached or not", async || {
-        bus::open_stream(js, user).await.is_ok() == expected
+        if expected { bus::open_stream(js, user).await.is_ok() } else { denied(bus::open_stream(js, user)).await }
     });
     tokio::time::timeout(limit, reached).await.is_ok()
 }
@@ -258,7 +261,7 @@ async fn a_generated_leaf_reaches_the_hub_and_switches_its_uplink_on_reload() {
     assert_eq!(leaf_node.url, format!("nats://{listen}"));
     let (_a, mut a_js) =
         bus::connect(&leaf_node.url, Some(&creds(&dev_a)), Some(&domain), &dev_a, "test").await.unwrap();
-    a_js.set_timeout(Duration::from_secs(1));
+    a_js.set_timeout(PATIENT);
     assert!(reaches_hub_stream(&a_js, &dev_a, true).await, "no hub stream over nats-leaf://");
     // Only dev-a is on the leaf, so the uplink allows no inbox, notes or channel subject without a wildcard before
     // the sender. The hub's stream interest crosses all the same: the leaf has no outbox to fall back on.
@@ -273,13 +276,13 @@ async fn a_generated_leaf_reaches_the_hub_and_switches_its_uplink_on_reload() {
     let dev_b: UserId = "dev-b".parse().unwrap();
     let (_b, mut b_js) =
         bus::connect(&leaf_node.url, Some(&creds(&dev_b)), Some(&domain), &dev_b, "test").await.unwrap();
-    b_js.set_timeout(Duration::from_secs(1));
+    b_js.set_timeout(PATIENT);
     let stray = Envelope::new(dev_b.clone(), human.clone(), "stray");
-    assert!(bus::publish(&b_js, &stray).await.is_err());
+    assert!(denied(bus::publish(&b_js, &stray)).await);
     let stray = NotesPost::new("t1".parse().unwrap(), dev_b.clone(), "stray");
-    assert!(notes::publish(&b_js, &stray, Some(2)).await.is_err());
+    assert!(denied(notes::publish(&b_js, &stray, Some(2))).await);
     let stray = ChannelPost::new("ops".parse().unwrap(), dev_b.clone(), "stray");
-    assert!(bus::store(&b_js, stray.subject(), &stray, &stray.id.to_string()).await.is_err());
+    assert!(denied(bus::store(&b_js, stray.subject(), &stray, &stray.id.to_string())).await);
     let stored = h_js.get_stream(ants_proto::STREAM).await.unwrap().info().await.unwrap().state.messages;
     assert_eq!(stored, 3, "only dev-a's message and posts");
 
@@ -348,7 +351,7 @@ async fn renewed_uplink_credentials_reconnect_the_uplink_alone_on_reload() {
     let conf = leaf_node.dir().join("leaf.conf");
     let connect = async |p: &UserId| {
         let (_, mut js) = bus::connect(&leaf_node.url, Some(&creds(p)), Some(&domain), p, "test").await.unwrap();
-        js.set_timeout(Duration::from_secs(1));
+        js.set_timeout(PATIENT);
         js
     };
     let (a_js, b_js) = (connect(&dev_a).await, connect(&dev_b).await);
@@ -362,8 +365,8 @@ async fn renewed_uplink_credentials_reconnect_the_uplink_alone_on_reload() {
     auth::write_creds(&leaf_creds, &renewed, &key).unwrap();
     let hup = || Command::new("kill").arg("-HUP").arg(leaf_node.pid().to_string()).status().unwrap().success();
     assert!(hup());
-    // A real wait for what must not happen: the uplink would be up again within a moment of the reload, and a failed
-    // request times out after the second `set_timeout` gives it.
+    // A real wait for what must not happen: the uplink would be up again within a moment of the reload, and a request
+    // it does not carry goes unanswered for the 2 s given.
     let limit = Duration::from_secs(2);
     assert!(!reaches_hub_stream_within(&b_js, &dev_b, true, limit).await, "a plain reload reconnected the uplink");
 

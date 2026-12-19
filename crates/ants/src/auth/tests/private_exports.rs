@@ -122,7 +122,7 @@ async fn the_forge_watches_the_revocations_through_the_private_imports() {
         .await
         .unwrap();
     let mut js = async_nats::jetstream::new(client);
-    js.set_timeout(Duration::from_secs(2));
+    js.set_timeout(crate::test_support::PATIENT);
     // The forge publishes its events into ANTS_FORGE through the private import of `ants.forge.>`.
     let ack = js.publish("ants.forge.app.pull.1", b"{}".as_slice().into()).await.unwrap().await.unwrap();
     assert_eq!(ack.stream, FORGE_STREAM);

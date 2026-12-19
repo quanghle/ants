@@ -354,7 +354,7 @@ async fn an_assistant_reads_its_human_s_marker_but_writes_only_its_own() {
     let rights = Permissions::for_assistant(&pa, &alice);
     Issue::new(&server.dir().join("auth"), &pa, Kind::Assistant, rights).with(&new).into_file(&creds).unwrap();
     let (pa_client, mut pa_js) = bus::connect(&server.url, Some(&creds), None, &pa, "test").await.unwrap();
-    pa_js.set_timeout(Duration::from_secs(1));
+    pa_js.set_timeout(PATIENT);
     bus::ensure_stream(&a_js).await.unwrap();
     bus::init_own_buckets(&a_js).await.unwrap();
 
@@ -371,8 +371,8 @@ async fn an_assistant_reads_its_human_s_marker_but_writes_only_its_own() {
         .put(format!("{bob}.chan"), marker("5").into())
         .await
         .unwrap();
-    assert!(pa_read.get(&format!("{bob}.chan")).await.is_err(), "but no other marker of another human");
-    assert!(pa_read.put(alice.as_str(), marker("3").into()).await.is_err(), "nor moves it");
+    assert!(denied(pa_read.get(&format!("{bob}.chan"))).await, "but no other marker of another human");
+    assert!(denied(pa_read.put(alice.as_str(), marker("3").into())).await, "nor moves it");
     pa_read.put(pa.as_str(), marker("4").into()).await.unwrap();
     assert_eq!(a_read.get(alice.as_str()).await.unwrap().unwrap(), marker("1"));
 
@@ -384,18 +384,18 @@ async fn an_assistant_reads_its_human_s_marker_but_writes_only_its_own() {
     assert_eq!(timeout(WAIT, all.next()).await.unwrap().unwrap().subject.as_str(), to_pa.subject());
     let mut inbox = crate::messages::inbox::Inbox::open(&pa_js, &pa).await.unwrap();
     assert!(inbox.unread(&crate::messages::inbox::Select::default()).await.is_ok());
-    assert!(bus::publish(&pa_js, &Envelope::new(alice.clone(), bob.clone(), "as alice")).await.is_err());
+    assert!(denied(bus::publish(&pa_js, &Envelope::new(alice.clone(), bob.clone(), "as alice"))).await);
     bus::publish(&pa_js, &Envelope::new(pa.clone(), alice.clone(), "as itself")).await.unwrap();
     let alice_s =
         async { crate::messages::inbox::Inbox::open(&pa_js, &alice).await?.unread(&Default::default()).await };
-    assert!(alice_s.await.is_err(), "it reads no human's inbox");
+    assert!(Box::pin(denied(alice_s)).await, "it reads no human's inbox");
 
     // Its daemon reads a thread back by direct gets, holding none of an ant's readers.
     let thread = to_pa.thread_id.clone();
     bus::publish(&pa_js, &Envelope::on_thread(thread.clone(), pa.clone(), alice.clone(), "hi")).await.unwrap();
     notes::publish(&pa_js, &NotesPost::new(thread.clone(), pa.clone(), "noted"), None).await.unwrap();
-    let read = |reading| ants_daemon::stream::history::Thread {
-        js: pa_js.clone(),
+    let read = |js: &jetstream::Context, reading| ants_daemon::stream::history::Thread {
+        js: js.clone(),
         ant: pa.clone(),
         thread: thread.clone(),
         channel: None,
@@ -403,11 +403,14 @@ async fn an_assistant_reads_its_human_s_marker_but_writes_only_its_own() {
         reading,
         home: None,
     };
-    let history = read(Reading::daemon(true)).history()(ants_daemon::stream::history::DEFAULT_BUDGET).await;
+    let history = read(&pa_js, Reading::daemon(true)).history()(ants_daemon::stream::history::DEFAULT_BUDGET).await;
     for said in ["hello", "hi", "noted"] {
         assert!(history.contains(said), "{said} missing from {history}");
     }
-    let history = read(Reading::Consumer).history()(ants_daemon::stream::history::DEFAULT_BUDGET).await;
+    // The readers it asks for are denied, which only goes unanswered.
+    let mut hasty = pa_js.clone();
+    hasty.set_timeout(DENIAL);
+    let history = read(&hasty, Reading::Consumer).history()(ants_daemon::stream::history::DEFAULT_BUDGET).await;
     assert!(history.contains("could not be read back"), "{history}");
 
     // While no daemon of an ant answers, it withdraws a message for its human under a key naming it, which the ant's
@@ -418,7 +421,7 @@ async fn an_assistant_reads_its_human_s_marker_but_writes_only_its_own() {
     let pa_attempts = DirectKv::new(&pa_js, None, ants_proto::ATTEMPTS_BUCKET).await.unwrap();
     let recorded = record_withdrawal(&pa_attempts, &dev_a, &message.id, &pa, &alice).await.unwrap();
     assert_eq!(recorded, Recorded::Holds);
-    assert!(pa_attempts.put(ants_proto::message_mark_key(&dev_a, &message.id), "{}").await.is_err());
+    assert!(denied(pa_attempts.put(ants_proto::message_mark_key(&dev_a, &message.id), "{}")).await);
     let (_, d_js) = server.connect(&dev_a).await;
     let attempts = Attempts::new(bus::ensure_attempts(&d_js, None, &dev_a).await.unwrap(), dev_a.clone());
     assert_eq!(attempts.take_up(&message, std::time::SystemTime::now()).await.unwrap(), TakenUp::Started(None));
@@ -467,7 +470,7 @@ async fn a_humans_domain_wildcards_reach_no_further_than_its_plain_rights() {
     let (domain, human) = ("hub".parse::<JsDomain>().unwrap(), ants_test_support::human());
     let creds = hub.creds_in(&human, Some(&domain));
     let (client, mut js) = bus::connect(&hub.url, Some(&creds), Some(&domain), &human, "test").await.unwrap();
-    js.set_timeout(Duration::from_secs(1));
+    js.set_timeout(PATIENT);
     bus::ensure_stream(&js).await.unwrap();
     let ask = |subject: &str, body: &str| {
         let request = client.request(subject.to_owned(), body.to_owned().into());

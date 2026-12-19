@@ -33,7 +33,7 @@ async fn connect_forge(dir: &Path, url: &str, domain: Option<&JsDomain>) -> jets
         Some(domain) => jetstream::with_domain(client, domain.as_str()),
         None => jetstream::new(client),
     };
-    js.set_timeout(Duration::from_secs(1));
+    js.set_timeout(PATIENT);
     js
 }
 
@@ -83,9 +83,12 @@ async fn the_forge_puts_reads_lists_and_purges_its_keys_but_not_the_stream() {
     kv.delete("run.1").await.unwrap();
 
     let stream = forge.get_stream(format!("KV_{FORGE_STATE_BUCKET}")).await.unwrap();
-    assert!(stream.purge().await.is_err(), "no right to purge the whole stream");
-    assert!(stream.purge().filter(format!("$KV.{FORGE_STATE_BUCKET}.pull.>")).await.is_err(), "nor part of it");
-    assert!(forge.delete_stream(format!("KV_{FORGE_STATE_BUCKET}")).await.is_err(), "nor to delete it");
+    assert!(denied(stream.purge().into_future()).await, "no right to purge the whole stream");
+    assert!(
+        denied(stream.purge().filter(format!("$KV.{FORGE_STATE_BUCKET}.pull.>")).into_future()).await,
+        "nor part of it"
+    );
+    assert!(denied(forge.delete_stream(format!("KV_{FORGE_STATE_BUCKET}"))).await, "nor to delete it");
     assert!(kv.entry("clock.hub").await.unwrap().is_some(), "the entries stay");
 }
 

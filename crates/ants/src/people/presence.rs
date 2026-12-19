@@ -250,7 +250,7 @@ mod tests {
     use ants_test_support::user as p;
 
     use super::*;
-    use crate::test_support::Server;
+    use crate::test_support::{Server, denied};
 
     /// The humans online now, as one starting to follow them hears.
     async fn online(js: &jetstream::Context) -> Result<HashSet<UserId>> {
@@ -297,9 +297,9 @@ mod tests {
             assert_eq!(b_present.following(&alice, devices, Following::Inbox).await, HashSet::from([laptop_id]));
             assert_eq!(online(&b_js).await.unwrap(), HashSet::from([alice.clone()]));
             let b_kv = DirectKv::new(&b_js, None, PRESENCE_BUCKET).await.unwrap();
-            assert!(b_kv.put(presence_key(&alice, &phone_id, Following::Inbox), "{}").await.is_err());
-            assert!(b_kv.delete(presence_key(&alice, &laptop_id, Following::Inbox)).await.is_err());
-            assert!(b_js.get_key_value(PRESENCE_BUCKET).await.is_err(), "bob gets the bucket's stream info");
+            assert!(denied(b_kv.put(presence_key(&alice, &phone_id, Following::Inbox), "{}")).await);
+            assert!(denied(b_kv.delete(presence_key(&alice, &laptop_id, Following::Inbox))).await);
+            assert!(denied(b_js.get_key_value(PRESENCE_BUCKET)).await, "bob gets the bucket's stream info");
             b_kv.put(presence_key(&bob, &b_id, Following::Inbox), "{}").await.unwrap();
             assert_eq!(present.following(&alice, devices, Following::Inbox).await, HashSet::from([laptop_id]));
             assert_eq!(online(&phone).await.unwrap(), HashSet::from([alice.clone(), bob.clone()]));
@@ -364,8 +364,8 @@ mod tests {
         let mut headers = async_nats::HeaderMap::new();
         headers.insert("Nats-Rollup", "sub");
         let subject = format!("$KV.{PRESENCE_BUCKET}.{}", presence_key(&alice, &laptop_id, Following::Inbox));
-        let rollup = laptop.publish_with_headers(subject, headers, "".into()).await.unwrap().await;
-        assert!(rollup.is_err(), "the bucket denies rollups");
+        let rollup = laptop.publish_with_headers(subject, headers, "".into()).await.unwrap();
+        assert!(denied(rollup.into_future()).await, "the bucket denies rollups");
     }
 
     /// A restart of nats-server drops the bucket, held in memory: the following CLI creates it again and its presence
@@ -374,8 +374,10 @@ mod tests {
     async fn a_following_device_is_present_again_after_the_server_restarts() {
         let Some(mut server) = Server::start_restartable() else { return };
         let alice = p("alice");
-        let (laptop, laptop_id) = device(&server, &alice, "laptop").await;
-        let (phone, _) = device(&server, &alice, "phone").await;
+        let (mut laptop, laptop_id) = device(&server, &alice, "laptop").await;
+        let (mut phone, _) = device(&server, &alice, "phone").await;
+        laptop.set_timeout(crate::test_support::ACROSS_RESTARTS);
+        phone.set_timeout(crate::test_support::ACROSS_RESTARTS);
         let present = Present::new(&phone, None).await.unwrap();
         let following = async || present.following(&alice, [laptop_id], Following::Inbox).await.contains(&laptop_id);
 

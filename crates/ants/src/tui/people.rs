@@ -193,8 +193,10 @@ mod tests {
     async fn who_is_online_shows_again_after_the_server_restarts() {
         let Some(mut server) = crate::test_support::Server::start_restartable() else { return };
         let (alice, bob) = (user("alice"), user("bob"));
-        let (phone, _) = crate::test_support::presence::device(&server, &alice, "phone").await;
-        let (laptop, device) = crate::test_support::presence::device(&server, &bob, "laptop").await;
+        let (mut phone, _) = crate::test_support::presence::device(&server, &alice, "phone").await;
+        let (mut laptop, device) = crate::test_support::presence::device(&server, &bob, "laptop").await;
+        phone.set_timeout(crate::test_support::ACROSS_RESTARTS);
+        laptop.set_timeout(crate::test_support::ACROSS_RESTARTS);
         presence::ensure_bucket(&laptop).await.unwrap();
         let kv = DirectKv::new(&laptop, None, PRESENCE_BUCKET).await.unwrap();
         kv.put(key(&bob, device), "{}").await.unwrap();

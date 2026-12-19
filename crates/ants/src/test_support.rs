@@ -35,6 +35,10 @@ use crate::tools;
 /// How long a patient connection waits for a JetStream answer.
 pub(crate) const PATIENT: Duration = Duration::from_secs(30);
 
+/// How long a connection used across a restart of its server waits for a JetStream answer: the restart drops the
+/// requests in flight, unanswered, so it waits as long as a connection of async-nats' defaults, as a daemon's does.
+pub(crate) const ACROSS_RESTARTS: Duration = Duration::from_secs(5);
+
 /// How long a JetStream request is given to be denied: one denied only goes unanswered.
 pub(crate) const DENIAL: Duration = Duration::from_secs(1);
 

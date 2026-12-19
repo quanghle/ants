@@ -56,7 +56,7 @@ impl Uplinked {
             .await
             .unwrap();
         let mut through_leaf = bus::jetstream(local.clone(), Some(&"hub".parse().unwrap()));
-        through_leaf.set_timeout(Duration::from_secs(1));
+        through_leaf.set_timeout(ants_test_support::PATIENCE);
         let uplinked = Self { leaf, uplink_port, dead_port, hub_js, through_leaf, local, outbox };
         uplinked.until(Link::Up).await;
         Some((hub, uplinked))
@@ -494,12 +494,15 @@ async fn a_direct_get_tells_a_missing_bucket_from_the_hub_out_of_reach() {
     let domain: JsDomain = "hub".parse().unwrap();
     bus::ensure_sessions(&uplinked.hub_js, None, &ants_test_support::human()).await.unwrap();
     let missing = DirectKv::new(&uplinked.hub_js, None, "nowhere").await.unwrap();
-    let through = DirectKv::new(&uplinked.through_leaf, Some(&domain), "nowhere").await.unwrap();
+    // The hub drops a direct get through the leaf that no stream answers: it times out, after a second here, and still
+    // reads as missing.
+    let mut hasty = uplinked.through_leaf.clone();
+    hasty.set_timeout(Duration::from_secs(1));
+    let through = DirectKv::new(&hasty, Some(&domain), "nowhere").await.unwrap();
     let there = DirectKv::new(&uplinked.through_leaf, Some(&domain), ants_proto::SESSIONS_BUCKET).await.unwrap();
     assert!(matches!(missing.lookup("human.probe").await.unwrap(), Lookup::NoBucket));
     assert!(matches!(there.lookup("human.probe").await.unwrap(), Lookup::NoValue));
-    // The hub drops a direct get through the leaf that no stream answers: it times out, and still reads as missing.
-    let whole = DirectKv::whole(&uplinked.through_leaf, Some(&domain), "nowhere").await.unwrap();
+    let whole = DirectKv::whole(&hasty, Some(&domain), "nowhere").await.unwrap();
     for kv in [&through, &whole] {
         assert!(matches!(kv.lookup("human.probe").await.unwrap(), Lookup::NoBucket));
     }

@@ -331,12 +331,12 @@ async fn only_humans_and_webhooks_to_ants_record_a_thread_s_owner_and_the_first_
     owners::record(&hook_js, None, &delivered, &dev_a, &alice).await.unwrap();
     owners::record(&hook_js, None, &asked, &dev_a, &alice).await.unwrap();
     assert!(
-        owners::record(&hook_js, None, &forged, &dev_b, &alice).await.is_err(),
+        denied(owners::record(&hook_js, None, &forged, &dev_b, &alice)).await,
         "a webhook records for its ants only"
     );
     assert!(owners::record(&a_js, None, &forged, &dev_a, &alice).await.is_err(), "an ant records no owner");
     let alerts_js = connect_to(&server.url, &alerts_creds, None, &alerts).await;
-    assert!(owners::record(&alerts_js, None, &forged, &dev_a, &alice).await.is_err(), "nor a webhook to channels");
+    assert!(denied(owners::record(&alerts_js, None, &forged, &dev_a, &alice)).await, "nor a webhook to channels");
 
     let (a_raw, mut errors) = server.watched(&dev_a).await;
     let denied = format!("$KV.{}.{}", ants_proto::OWNERS_BUCKET, ants_proto::owner_key(&forged, &dev_a));

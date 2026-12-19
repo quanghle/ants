@@ -494,7 +494,7 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
-    use crate::test_support::Server;
+    use crate::test_support::{PATIENT, Server, denied};
 
     fn texts(envelopes: &[Envelope]) -> Vec<&str> {
         envelopes.iter().map(|e| e.text.as_str()).collect()
@@ -575,7 +575,8 @@ mod tests {
         assert_eq!(shown, ["sign in again"]);
     }
 
-    /// A connection of a new device of `human`, with credentials of its own.
+    /// A patient connection of a new device of `human`, with credentials of its own: assert a denial on it with
+    /// [`denied`].
     async fn device(server: &Server, human: &UserId, label: &str) -> (async_nats::Client, jetstream::Context) {
         let creds = server.dir().join(format!("{human}-{label}.creds"));
         let permissions = ants_proto::Permissions::for_user(human, Role::Human);
@@ -585,7 +586,7 @@ mod tests {
             .into_file(&creds);
         assert!(device.unwrap().is_some());
         let (client, mut js) = bus::connect(&server.url, Some(&creds), None, human, "test").await.unwrap();
-        js.set_timeout(Duration::from_secs(1));
+        js.set_timeout(PATIENT);
         (client, js)
     }
 
@@ -807,10 +808,10 @@ mod tests {
         bus::publish(&ant_js, &Envelope::new(dev_a.clone(), bob.clone(), "for bob")).await.unwrap();
         assert_eq!(texts(&read_as(&b_js, &bob, Select::default()).await), ["for bob"]);
         let alices = async { Inbox::open(&b_js, &alice).await?.unread(&Select::default()).await };
-        assert!(alices.await.is_err(), "bob reads alice's read marker");
+        assert!(Box::pin(denied(alices)).await, "bob reads alice's read marker");
         let b_kv = ensure_bucket(&b_js).await.unwrap();
-        assert!(b_kv.get("alice").await.is_err());
-        assert!(b_kv.put("alice", "{}".into()).await.is_err(), "bob moves alice's read marker");
+        assert!(denied(b_kv.get("alice")).await);
+        assert!(denied(b_kv.put("alice", "{}".into())).await, "bob moves alice's read marker");
         let marker: ReadMarker = serde_json::from_slice(&kv.get("alice").await.unwrap().unwrap()).unwrap();
         assert!(marker.below > ants_proto::LogSeq::ZERO);
         let consumer = jetstream::consumer::pull::Config {
@@ -818,7 +819,7 @@ mod tests {
             filter_subject: subject::inbox_of(&alice),
             ..Default::default()
         };
-        assert!(b_js.create_consumer_on_stream(consumer, STREAM).await.is_err(), "bob reads alice's inbox");
+        assert!(denied(b_js.create_consumer_on_stream(consumer, STREAM)).await, "bob reads alice's inbox");
         let mut announced = b_client.subscribe(subject::stored_inbox(&alice)).await.unwrap();
         let mut own = b_client.subscribe(subject::stored_inbox(&bob)).await.unwrap();
         b_client.flush().await.unwrap();

@@ -513,7 +513,7 @@ async fn an_assistant_s_credentials_reach_what_its_tools_act_on_for_its_human() 
         .into_file(&assistant)
         .unwrap();
     let (_, mut pa_js) = bus::connect(&server.url, Some(&assistant), None, &pa, "test").await.unwrap();
-    pa_js.set_timeout(Duration::from_secs(2));
+    pa_js.set_timeout(crate::test_support::PATIENT);
 
     let thread = ThreadId::generate();
     let (_, dev_js) = server.connect_as(&dev_a, Role::Ant).await;
@@ -582,7 +582,7 @@ async fn a_human_confirms_denies_or_pre_allows_its_assistant_s_decisions() {
     let _watching = reader.watch(js.clone(), ants_daemon::people::humans::RETRY);
 
     let (_, ant_js) = server.connect(&dev_a).await;
-    let (_, pa_js) = server.connect(&pa).await;
+    let (_, pa_js) = server.connect_patient(&pa).await;
     let [push, rm, test] = ["git push", "rm -rf build", "cargo test"].map(|command| {
         let input = Some(serde_json::json!({ "command": command }).to_string());
         let tool = ToolCall { kind: "execute".into(), title: command.into(), input, ..Default::default() };

@@ -60,7 +60,7 @@ async fn a_webhook_posts_as_itself_to_its_destinations_only_and_reads_no_message
     // Yet it finds JetStream on connecting, and records and reads its own events by key, as `ants webhook serve`.
     let connecting = bus::connect_retrying(&server.url, Some(&creds), None, &hook, "test", std::future::pending());
     let (_, mut hook_js) = timeout(WAIT, connecting).await.expect("github reaches JetStream").unwrap().unwrap();
-    hook_js.set_timeout(Duration::from_secs(1));
+    hook_js.set_timeout(PATIENT);
     let seen = DirectKv::new(&hook_js, None, ants_proto::WEBHOOKS_BUCKET).await.unwrap();
     assert!(seen.exists(&hook).await.unwrap());
     let key = ants_proto::webhook_seen_key(&hook, "e1");
@@ -70,8 +70,8 @@ async fn a_webhook_posts_as_itself_to_its_destinations_only_and_reads_no_message
     seen.delete(&key).await.unwrap();
     assert!(seen.create(&key, "after").await.unwrap(), "a deleted record is no record");
     assert_eq!(seen.get(&key).await.unwrap().as_deref(), Some(&b"after"[..]));
-    assert!(seen.create(ants_proto::webhook_seen_key(&p("gitlab"), "e1"), "x").await.is_err());
-    assert!(seen.get(ants_proto::webhook_seen_key(&p("gitlab"), "e1")).await.is_err());
+    assert!(denied(seen.create(ants_proto::webhook_seen_key(&p("gitlab"), "e1"), "x")).await);
+    assert!(denied(seen.get(ants_proto::webhook_seen_key(&p("gitlab"), "e1"))).await);
 
     // Its marker, which it empties at will, says only the version it runs. Ants read nothing of the bucket, put no
     // marker, and never send on a webhook's subjects: an ant never passes for a webhook either.
@@ -131,7 +131,7 @@ async fn an_observer_reads_approvals_dead_letters_status_and_the_colony_and_publ
     // It finds JetStream on connecting, reads each feed through its own consumer and watches the colony.
     let connecting = bus::connect_retrying(&server.url, Some(&creds), None, &audit, "test", std::future::pending());
     let (o, mut o_js) = timeout(WAIT, connecting).await.expect("audit reaches JetStream").unwrap().unwrap();
-    o_js.set_timeout(Duration::from_secs(1));
+    o_js.set_timeout(PATIENT);
     for (feed, want) in [
         (Feed::ApprovalRequests, subject::approvals(&dev_a)),
         (Feed::ApprovalDecisions, subject::approval_decision(&dev_a, &request)),

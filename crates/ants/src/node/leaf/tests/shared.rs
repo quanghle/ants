@@ -171,7 +171,7 @@ async fn a_shared_cluster_leaf_keeps_the_outbox_and_admits_only_the_colony_s_cli
 
     let mut a_js =
         bus::connect(&leaf_node.url, Some(&hub.creds(&dev_a)), Some(&hub.domain), &dev_a, "test").await.unwrap().1;
-    a_js.set_timeout(Duration::from_secs(2));
+    a_js.set_timeout(crate::test_support::PATIENT);
     ants_test_support::eventually("the leaf reaches the hub", async || bus::open_stream(&a_js, &dev_a).await.is_ok())
         .await;
     let members = [(dev_a.clone(), Role::Ant), ("dev-b".parse().unwrap(), Role::Ant)];
@@ -188,9 +188,12 @@ async fn a_shared_cluster_leaf_keeps_the_outbox_and_admits_only_the_colony_s_cli
 
     hub.configure(free_port());
     Shared::reload(&leaf_node);
-    ants_test_support::eventually("the uplink is down", async || bus::open_stream(&a_js, &dev_a).await.is_err()).await;
+    // With the uplink down the hub's JetStream may go unanswered rather than refuse: a short timeout sees it gone.
+    let mut hasty = a_js.clone();
+    hasty.set_timeout(Duration::from_secs(2));
+    ants_test_support::eventually("the uplink is down", async || bus::open_stream(&hasty, &dev_a).await.is_err()).await;
     let kept = Envelope::new(dev_a.clone(), human.clone(), "kept");
-    assert_eq!(bus::publish(&a_js, &kept).await.unwrap(), bus::Stored::Outbox);
+    assert_eq!(bus::publish(&hasty, &kept).await.unwrap(), bus::Stored::Outbox);
     assert_eq!(messages(&h_js, ants_proto::STREAM).await, 0);
 
     hub.configure(hub.leaf_port);
