@@ -127,8 +127,8 @@ pub use keys::{
     parse_daily_spend_key, parse_link_key, parse_reaction_key, parse_thread_spend_key, parse_trail_run_key,
     parse_webhook_marker_key, reaction_key, reactions_to, reminders_key, sent_reader, session_key, spare_readers,
     storage_warning_key, summary_key, thread_origin_key, thread_spend_key, title_key, trail_answering_key,
-    trail_call_key, trail_run_key, trail_runs_index_key, trail_runs_reader, trail_session_key, trail_step_key,
-    unserved_key, webhook_marker_key, webhook_seen_key,
+    trail_call_key, trail_dump_key, trail_run_key, trail_runs_index_key, trail_runs_reader, trail_session_key,
+    trail_step_key, unserved_key, webhook_marker_key, webhook_seen_key,
 };
 pub use keys::{
     MAP_CREDIT, MAP_DREAM, MAP_HUMAN_CREDIT, MAP_MARK, MAP_RETIRED, trail_map_credit_key, trail_map_human_credit_key,
@@ -499,7 +499,7 @@ pub const IDENTITIES_BUCKET: &str = "ants_identities";
 /// them, by direct gets naming no subject ([`Permissions::for_user`]). Entries never expire.
 pub const TRAILS_BUCKET: &str = "ants_trails";
 /// KV bucket of the trail runs, each under its conductor's keys: its [`TrailRun`] ([`trail_run_key`]), its
-/// [`TrailSession`] ([`trail_session_key`]), the [`JournalEntry`] of each call answered ([`trail_call_key`]), and the
+/// [`TrailSession`] ([`trail_session_key`]) and each state it dumped ([`trail_dump_key`]), the [`JournalEntry`] of each call answered ([`trail_call_key`]), and the
 /// conductor's [`TrailRunIndex`] ([`trail_runs_index_key`]) and the [`TrailStepThread`] of each step's thread
 /// ([`trail_step_key`]), kept again under the thread of the step's run ([`trail_thread_step_key`]). Each ant reads and
 /// writes only its own keys

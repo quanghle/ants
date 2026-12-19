@@ -277,6 +277,7 @@ fn a_run_waiting_on_its_navigator_shows_why_on_whom_since_when_and_whether_woken
 fn waiting_on(human: &ants_proto::UserId, step: &ThreadId, now: chrono::DateTime<Utc>) -> TrailSession {
     TrailSession {
         session: "opaque".to_owned(),
+        dump: None,
         pending: vec![PendingCall {
             phase: None,
             call: 2,

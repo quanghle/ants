@@ -51,7 +51,7 @@ impl Trails {
     pub(super) async fn load(&self, mut header: TrailRun, resumed: bool) -> Result<Arc<Slot>> {
         let store = &self.inner.store;
         let run = header.run.clone();
-        let mut stored = store.session(&run).await?.context("the run has no stored session")?;
+        let (mut stored, dumped_at) = store.session(&run).await?.context("the run has no stored session")?;
         let mut session: Session = serde_json::from_str(&stored.session).context("parsing the run's session")?;
         // A run for a goal holds a run of no script of its legs until its first place ([`super::goals`]).
         let moved = match header.leg() {
@@ -124,10 +124,10 @@ impl Trails {
         changes.retain(|held| {
             (!resumed || held.answer.is_some()) && engine.outstanding().iter().any(|c| c.call == held.call)
         });
-        let session = stored.session;
         let book = Book {
             header,
-            session,
+            session: stored.session,
+            dumped: stored.dump.zip(dumped_at).map(|(digest, at)| super::Dumped { digest, at }),
             pending,
             queued,
             left: Vec::new(),
@@ -159,6 +159,7 @@ impl Trails {
         let book = Book {
             header,
             session,
+            dumped: None,
             pending: Vec::new(),
             queued: Vec::new(),
             left: stored.pending,

@@ -499,11 +499,20 @@ impl TrailFunction {
 
 /// A run's suspended session in [`TRAIL_RUNS_BUCKET`], under [`trail_session_key`]: the interpreter's dumped state and
 /// the calls it waits on. The conductor's daemon puts it after each suspension, before acking the answer that resumed
-/// it, and only it reads it.
+/// it, and again as the calls it waits on change, and only it reads the dumped state.
+///
+/// The dumped state is put apart, once for each state, under [`trail_dump_key`](crate::trail_dump_key) of its
+/// [`TrailSession::digest`], before the first record naming it ([`TrailSession::dump`]): a record put as only the calls
+/// changed repeats no state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrailSession {
-    /// The dumped session, opaque JSON of at most the run's [`TrailLimits::session_bytes`].
+    /// The dumped session, opaque JSON of at most the run's [`TrailLimits::session_bytes`]; empty as stored when
+    /// [`TrailSession::dump`] names it, and always stored, as readers of the calls alone require it.
     pub session: String,
+    /// The [`TrailSession::digest`] of the dumped session, put apart under [`trail_dump_key`](crate::trail_dump_key);
+    /// None for a record holding it in [`TrailSession::session`], as every record did before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dump: Option<String>,
     /// The calls sent as steps, waiting for their answers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending: Vec<PendingCall>,
@@ -518,6 +527,20 @@ pub struct TrailSession {
     /// The route changes the ants answering its steps asked, held until applied or refused ([`HeldChange`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changes: Vec<HeldChange>,
+}
+
+impl TrailSession {
+    /// The SHA-256 of a dumped session, in lowercase hex: the last token of its
+    /// [`trail_dump_key`](crate::trail_dump_key).
+    pub fn digest(session: &[u8]) -> String {
+        use sha2::{Digest as _, Sha256};
+        data_encoding::HEXLOWER.encode(&Sha256::digest(session))
+    }
+
+    /// Whether `digest` is one [`TrailSession::digest`] gives, and so one key token.
+    pub fn is_digest(digest: &str) -> bool {
+        digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
 }
 
 /// A call of the script sent as a step, waiting for its answer ([`TrailSession::pending`]).
@@ -709,5 +732,23 @@ mod tests {
         let explore = TrailLimits { explore: 11, ..TrailLimits::DEFAULT };
         assert_eq!(explore.check(), Err(Error::TrailLimit { limit: "explore", value: 11, max: 10 }));
         assert!(TrailLimits::MAX.wall_time() >= TrailLimits::DEFAULT.wall_time());
+    }
+
+    #[test]
+    fn a_session_record_names_its_state_or_holds_it_as_before() {
+        let digest = TrailSession::digest(b"{}");
+        assert!(TrailSession::is_digest(&digest));
+        assert!(!TrailSession::is_digest(&digest.to_uppercase()) && !TrailSession::is_digest("../x"));
+        let named = TrailSession {
+            session: String::new(),
+            dump: Some(digest.clone()),
+            pending: Vec::new(),
+            queued: Vec::new(),
+            anew: Vec::new(),
+            changes: Vec::new(),
+        };
+        assert_eq!(serde_json::to_value(&named).unwrap(), json!({"session": "", "dump": digest}));
+        let held: TrailSession = serde_json::from_value(json!({"session": "{}"})).unwrap();
+        assert_eq!(held, TrailSession { session: "{}".to_owned(), dump: None, ..named });
     }
 }

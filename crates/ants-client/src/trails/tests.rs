@@ -293,8 +293,14 @@ impl Bucket {
             self.put(trail_thread_step_key(&run.conductor, &run.thread, &call.thread), &marker, 5);
         }
         self.put(run.key(), run, 5);
-        let session =
-            TrailSession { session: "opaque".to_owned(), pending, queued, anew: Vec::new(), changes: Vec::new() };
+        let session = TrailSession {
+            session: "opaque".to_owned(),
+            dump: None,
+            pending,
+            queued,
+            anew: Vec::new(),
+            changes: Vec::new(),
+        };
         self.put(trail_session_key(&run.conductor, &run.run), &session, 5);
     }
 
@@ -521,6 +527,7 @@ fn a_run_waits_on_its_navigator_as_its_record_and_session_tell_and_updates_chang
     let held = HeldChange { call: 2, by: p("dev-a"), thread: ThreadId::generate(), change, answer: None };
     let session = TrailSession {
         session: String::new(),
+        dump: None,
         pending: Vec::new(),
         queued: Vec::new(),
         anew: Vec::new(),

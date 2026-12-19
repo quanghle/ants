@@ -118,6 +118,7 @@ async fn a_human_reads_what_the_step_threads_of_a_run_spent() {
     };
     let session = TrailSession {
         session: "opaque".to_owned(),
+        dump: None,
         pending: vec![asking],
         queued: Vec::new(),
         anew: Vec::new(),

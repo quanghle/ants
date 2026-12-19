@@ -26,8 +26,8 @@ use ants_proto::{
     AdminOp, AdminOrder, AdminOutcome, AssistantGrant, ColonyEntry, DeviceId, Envelope, MACHINES_BUCKET, Machine,
     NotesPost, NoticeKind, OrderState, Pick, Role, RunEnd, RunId, RunLimit, RunState, StatusEvent, StatusUpdate,
     StepStage, TRAIL_RUNS_BUCKET, ThreadId, TrailAction, TrailLimits, TrailOutcome, TrailReply, TrailRequest, TrailRun,
-    TrailRunIndex, TrailSession, TrailSource, TrailStart, TrailStepThread, UserId, WaitingStep, subject, trail_run_key,
-    trail_runs_index_key, trail_session_key, trail_thread_step_key,
+    TrailRunIndex, TrailSession, TrailSource, TrailStart, TrailStepThread, UserId, WaitingStep, subject,
+    trail_dump_key, trail_run_key, trail_runs_index_key, trail_session_key, trail_thread_step_key,
 };
 use ants_test_support::user as ant;
 use ants_test_support::{NatsServer, eventually, scratch_dir};
@@ -48,6 +48,8 @@ mod asked_first;
 mod children;
 #[path = "trail_daemon/detours.rs"]
 mod detours;
+#[path = "trail_daemon/dumps.rs"]
+mod dumps;
 #[path = "trail_daemon/ends.rs"]
 mod ends;
 #[path = "trail_daemon/forks.rs"]
@@ -440,14 +442,19 @@ impl Conductor {
     async fn session(&self, run: &RunId) -> (TrailSession, Value) {
         let runs = DirectKv::new(&self.js, None, TRAIL_RUNS_BUCKET).await.unwrap();
         let stored = runs.get(trail_session_key(&ant("lead"), run)).await.unwrap().unwrap();
-        let stored: TrailSession = serde_json::from_slice(&stored).unwrap();
+        let mut stored: TrailSession = serde_json::from_slice(&stored).unwrap();
+        if let Some(digest) = &stored.dump {
+            let state = runs.get(trail_dump_key(&ant("lead"), run, digest)).await.unwrap().unwrap();
+            stored.session = String::from_utf8(state).unwrap();
+        }
         let state = serde_json::from_str(&stored.session).unwrap();
         (stored, state)
     }
 
-    /// Store `state` as the session of `run`, as a daemon stopped since would find it.
+    /// Store `state` as the session of `run`, in its record as a daemon before dumped states were put apart did, as a
+    /// daemon stopped since would find it.
     async fn put_session(&self, run: &RunId, mut stored: TrailSession, state: &Value) {
-        stored.session = state.to_string();
+        (stored.session, stored.dump) = (state.to_string(), None);
         let runs = DirectKv::new(&self.js, None, TRAIL_RUNS_BUCKET).await.unwrap();
         runs.put(trail_session_key(&ant("lead"), run), serde_json::to_vec(&stored).unwrap()).await.unwrap();
     }

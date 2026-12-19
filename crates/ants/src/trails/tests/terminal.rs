@@ -94,6 +94,7 @@ fn a_run_shows_its_phase_error_labels_and_answers_on_their_own_lines() {
     let mut lines = follower.header(&run);
     let session = ants_proto::TrailSession {
         session: String::new(),
+        dump: None,
         pending: vec![pending],
         queued: Vec::new(),
         anew: Vec::new(),

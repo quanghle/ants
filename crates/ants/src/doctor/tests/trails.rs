@@ -289,6 +289,7 @@ async fn the_runs_check_reads_every_conductor_s_runs_with_a_human_s_credentials(
     put(&a_js, &run.key(), &run).await;
     let session = TrailSession {
         session: "opaque".to_owned(),
+        dump: None,
         pending: vec![step("dev-b")],
         queued: Vec::new(),
         anew: Vec::new(),

@@ -191,6 +191,7 @@ fn a_follower_prints_each_change_of_a_run_once() {
     let pending0 = pending(0, "dev-a", TrailFunction::Agent);
     let mut session = TrailSession {
         session: String::new(),
+        dump: None,
         pending: vec![pending0],
         queued: vec![queued],
         anew: Vec::new(),

@@ -1,20 +1,22 @@
 //! A run's records in [`TRAIL_RUNS_BUCKET`], under the conductor's own keys: its header ([`TrailRun`]), its session
-//! ([`TrailSession`]), one journal entry per answered call, the index of the conductor's runs not finished
-//! ([`TrailRunIndex`]), which the daemon reads at start, as an ant cannot list the bucket's keys, and what it keeps of
+//! ([`TrailSession`]) and each state it dumped, one journal entry per answered call, the index of the conductor's runs
+//! not finished ([`TrailRunIndex`]), which the daemon reads at start, as an ant cannot list the bucket's keys, and what it keeps of
 //! each step's thread ([`TrailStepThread`]), under the step's thread and the run's; and, as the recipient of a step, the
 //! runs it started answering it ([`TrailAnswering`]).
 
 use ants_proto::{
     JournalEntry, JsDomain, RunId, TRAIL_RUNS_BUCKET, ThreadId, TrailAnswering, TrailRun, TrailRunIndex, TrailSession,
-    TrailStepThread, UserId, trail_answering_key, trail_call_key, trail_run_key, trail_runs_index_key,
+    TrailStepThread, UserId, trail_answering_key, trail_call_key, trail_dump_key, trail_run_key, trail_runs_index_key,
     trail_runs_reader, trail_session_key, trail_step_key, trail_thread_step_key,
 };
-use anyhow::{Context as _, Result};
+use std::time::SystemTime;
+
+use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::records::direct_kv::DirectKv;
+use crate::records::direct_kv::{DirectKv, Lookup};
 
 pub(super) struct Store {
     kv: DirectKv,
@@ -53,8 +55,30 @@ impl Store {
         self.put(header.key(), header).await
     }
 
-    pub(super) async fn session(&self, run: &RunId) -> Result<Option<TrailSession>> {
-        self.get(trail_session_key(&self.ant, run)).await
+    /// The session of `run`, holding its dumped state, read from where its record names it
+    /// ([`TrailSession::dump`]) and checked against the record's digest of it; with when that state was last put apart,
+    /// None for a record holding it.
+    pub(super) async fn session(&self, run: &RunId) -> Result<Option<(TrailSession, Option<SystemTime>)>> {
+        let Some(mut session): Option<TrailSession> = self.get(trail_session_key(&self.ant, run)).await? else {
+            return Ok(None);
+        };
+        let Some(digest) = &session.dump else { return Ok(Some((session, None))) };
+        if !TrailSession::is_digest(digest) {
+            bail!("the session of {run} names no dumped state: {digest:?}");
+        }
+        let key = trail_dump_key(&self.ant, run, digest);
+        let (found, _, at) = self.kv.lookup_stored(&key).await.with_context(|| format!("reading {key}"))?;
+        let Lookup::Value(state) = found else { bail!("{key}, which the session of {run} names, holds nothing") };
+        if TrailSession::digest(&state) != *digest {
+            bail!("{key} holds another state than the session of {run} names");
+        }
+        session.session = String::from_utf8(state).with_context(|| format!("parsing {key}"))?;
+        Ok(Some((session, at)))
+    }
+
+    /// Put `state`, the dumped session of `run` whose [`TrailSession::digest`] is `digest`, apart.
+    pub(super) async fn put_dump(&self, run: &RunId, digest: &str, state: Vec<u8>) -> Result<()> {
+        self.put_bytes(trail_dump_key(&self.ant, run, digest), state).await
     }
 
     pub(super) fn session_key(&self, run: &RunId) -> String {

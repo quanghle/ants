@@ -35,6 +35,7 @@ mod work;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use ants_proto::provider::Origin;
 use ants_proto::{
@@ -242,11 +243,33 @@ struct Slot {
     told: Mutex<Option<NavigationWait>>,
 }
 
+/// A run's dumped session put apart: its [`TrailSession::digest`] and when it was put.
+#[derive(Clone)]
+struct Dumped {
+    digest: String,
+    at: SystemTime,
+}
+
+/// How long after its dumped session a record naming it puts it again, so the dump, expiring with the bucket's age
+/// after its last put as the record does, expires at most this long before it.
+const DUMP_RENEWED: Duration = Duration::from_hours(24);
+
+impl Dumped {
+    /// Whether a record naming `digest` at `now` needs this dump put no second time. A dump put at a time later than
+    /// now, by the hub's clock, counts as just put.
+    fn holds(&self, digest: &str, now: SystemTime) -> bool {
+        self.digest == digest && now.duration_since(self.at).map_or(true, |age| age < DUMP_RENEWED)
+    }
+}
+
 /// What a run's records hold.
 struct Book {
     header: TrailRun,
     /// The session as last stored: [`ants_trail::Session`] as JSON.
     session: String,
+    /// The session last put apart ([`TrailSession::dump`]): a record put while the session is unchanged names it and
+    /// puts it no second time, unless [`DUMP_RENEWED`] or more after it.
+    dumped: Option<Dumped>,
     pending: Vec<PendingCall>,
     queued: Vec<QueuedCall>,
     /// The steps of the leg the run left by a goto(), still to give up once its stored header lists the next leg.
@@ -541,10 +564,11 @@ impl Trails {
         self.save_session_with(slot, None).await
     }
 
-    /// Store the session of the run of `slot`, with `call` in place of the pending call of its id when given.
+    /// Store the session of the run of `slot`, with `call` in place of the pending call of its id when given: its
+    /// dumped state first, unless put less than [`DUMP_RENEWED`] ago, then the record naming it.
     async fn save_session_with(&self, slot: &Slot, call: Option<&PendingCall>) -> Result<()> {
         let _held = slot.writes.lock().await;
-        let (run, session) = {
+        let (run, mut session, dumped) = {
             let book = slot.book();
             let mut pending = book.pending.clone();
             if let Some(call) = call {
@@ -555,13 +579,21 @@ impl Trails {
             }
             let session = TrailSession {
                 session: book.session.clone(),
+                dump: None,
                 pending,
                 queued: book.queued.clone(),
                 anew: book.anew.clone(),
                 changes: book.changes.clone(),
             };
-            (book.header.run.clone(), session)
+            (book.header.run.clone(), session, book.dumped.clone())
         };
+        let state = std::mem::take(&mut session.session);
+        let digest = TrailSession::digest(state.as_bytes());
+        if !dumped.is_some_and(|dumped| dumped.holds(&digest, SystemTime::now())) {
+            self.inner.store.put_dump(&run, &digest, state.into_bytes()).await?;
+            slot.book().dumped = Some(Dumped { digest: digest.clone(), at: SystemTime::now() });
+        }
+        session.dump = Some(digest);
         let key = self.inner.store.session_key(&run);
         self.inner.store.put_bytes(key, serde_json::to_vec(&session)?).await
     }
@@ -608,5 +640,22 @@ impl Drop for Changing {
         if Arc::strong_count(&self.lock) == 2 {
             changing.remove(&self.run);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! When a record puts its dumped session again.
+
+    use super::*;
+
+    #[test]
+    fn a_record_puts_its_dump_again_once_it_changed_or_a_day_after_it_was_put() {
+        let at = SystemTime::UNIX_EPOCH + Duration::from_hours(1000);
+        let dumped = Dumped { digest: TrailSession::digest(b"a"), at };
+        assert!(dumped.holds(&TrailSession::digest(b"a"), at + Duration::from_hours(23)));
+        assert!(!dumped.holds(&TrailSession::digest(b"b"), at), "another state is put");
+        assert!(!dumped.holds(&TrailSession::digest(b"a"), at + DUMP_RENEWED), "a day on, the same state is put again");
+        assert!(dumped.holds(&TrailSession::digest(b"a"), at - Duration::from_secs(60)), "a hub clock ahead");
     }
 }

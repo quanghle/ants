@@ -438,6 +438,12 @@ pub fn trail_session_key(conductor: &UserId, run: &RunId) -> String {
     format!("{conductor}.{run}.session")
 }
 
+/// Key of a trail run's dumped session in [`crate::TRAIL_RUNS_BUCKET`], by its [`TrailSession::digest`], which the
+/// run's [`TrailSession::dump`] names: put once for each state the run dumps.
+pub fn trail_dump_key(conductor: &UserId, run: &RunId, digest: &str) -> String {
+    format!("{conductor}.{run}.dump.{digest}")
+}
+
 /// Key of the [`JournalEntry`] of a trail run's answered call `call` in [`crate::TRAIL_RUNS_BUCKET`].
 pub fn trail_call_key(conductor: &UserId, run: &RunId, call: u32) -> String {
     format!("{conductor}.{run}.call.{call}")
@@ -602,6 +608,7 @@ mod tests {
             trail_run_key(&dev_a, &run),
             trail_session_key(&dev_a, &run),
             trail_call_key(&dev_a, &run, 7),
+            trail_dump_key(&dev_a, &run, &"0".repeat(64)),
             trail_runs_index_key(&dev_a),
             trail_step_key(&dev_a, &ThreadId::generate()),
             trail_thread_step_key(&dev_a, &ThreadId::generate(), &ThreadId::generate()),

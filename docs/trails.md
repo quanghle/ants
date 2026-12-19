@@ -1152,7 +1152,7 @@ They are saved by an ant (`save_trail`), so only that ant or a human replaces th
 | Store | Kept | Holds |
 |---|---|---|
 | KV `ants_trails` | never expires | Saved trails, keyed by name: name, description, phases, places (each waypoint's description, what it takes, its outcomes and a freehand place's instructions, or the outcomes of a trail without waypoints), script, who saved it (a human or an ant) and when, and the run an ant saved it from. |
-| KV `ants_trail_runs` | 37 days after the last write | Each conductor's runs, keyed under the conductor: `<ant>.<run>` the run's header (its route: each leg's trail or inline script, waypoint, the outcome its place ended with, args, first call id, start and steps; owner, origin, limits, state (a failed one's broken `limit`), spending, the goal and explorations of a run started for a goal or navigated, the grants its steps hold or whose runs told spending, thread, parent run, the step it spends from and its grant, the turn it waits on its navigator for (`navigation`: why, the navigator, the leg, since when, whether woken, a detour under way), times), `<ant>.<run>.session` the current leg's dumped session with the calls waiting and queued, `<ant>.<run>.call.<n>` one journal entry per answered call (`{call, function, args, answer}`, call ids numbered on across legs), `<ant>.runs` the conductor's unfinished runs, `<ant>.steps.<thread>` a marker per step's thread (`{run, call, to, run_thread, label?}`), and `<ant>.on.<thread>.<step thread>` the same marker under the thread of the step's run, put with it before the step goes out; a `trail()` step, whose thread is its child run's, keeps the latter alone. An ant answering a step keeps `<ant>.answering.<thread>`, the runs it started answering the step on that thread. |
+| KV `ants_trail_runs` | 37 days after the last write | Each conductor's runs, keyed under the conductor: `<ant>.<run>` the run's header (its route: each leg's trail or inline script, waypoint, the outcome its place ended with, args, first call id, start and steps; owner, origin, limits, state (a failed one's broken `limit`), spending, the goal and explorations of a run started for a goal or navigated, the grants its steps hold or whose runs told spending, thread, parent run, the step it spends from and its grant, the turn it waits on its navigator for (`navigation`: why, the navigator, the leg, since when, whether woken, a detour under way), times), `<ant>.<run>.session` the current leg's session record, the calls waiting and queued with the SHA-256 of its dumped session (`dump`), `<ant>.<run>.dump.<sha256>` each dumped session a run suspended in, put once, before the first record naming it, `<ant>.<run>.call.<n>` one journal entry per answered call (`{call, function, args, answer}`, call ids numbered on across legs), `<ant>.runs` the conductor's unfinished runs, `<ant>.steps.<thread>` a marker per step's thread (`{run, call, to, run_thread, label?}`), and `<ant>.on.<thread>.<step thread>` the same marker under the thread of the step's run, put with it before the step goes out; a `trail()` step, whose thread is its child run's, keeps the latter alone. An ant answering a step keeps `<ant>.answering.<thread>`, the runs it started answering the step on that thread. |
 | KV `ants_trail_tips` | never expires | The [tips](#tips) left on saved trails and their votes, each under the trail and the ant that wrote it: `<trail>.<writer>.<id>` a tip (trail, id, writer, text, tip key, run, script's SHA-256, time written), `<trail>.<voter>.<writer>.<id>` a vote on it (voter, verdict, reason, the SHA-256 of the tip's text it judged, the SHA-256 of the script voted on, time), `<trail>._retired.<writer>.<id>` a human's retirement of it (the human, time), a key no ant writes. |
 | KV `ants_trail_ratings` | never expires | The [ratings](#rating-and-finding-trails) conductors gave saved trails, `<trail>.<conductor>.<run>` one per run and trail: trail, conductor, run, outcome, task, reason, the SHA-256 of the script rated, time. |
 | KV `ants_trail_map` | a conductor's records 91 days after their write; a human's never | [The map](#the-map): `<conductor>.<run>.<leg>` the move that entered each leg of a run (conductor, run, leg, place left, outcome, place entered, kind, mover, reason, time, untrusted, goal), `<conductor>.<run>.credit` the conductor's credit of the run (outcome, source `own` or `task`, task, reason, time), `_credit.<conductor>.<run>` a human's credit of it, `_mark.<edge id>` a human's pin or ban of an edge, `_retired.<place id>` a human's retirement of a place (place, human, reason, time), the id 16 hex digits of the place's SHA-256. |
@@ -1163,6 +1163,38 @@ hides no entry: readers skip it and take the last message the key's writer put. 
 steps only), `stopped`, `done` and `failed`. Its records stay 37 days after their last write: 30 days of keeping plus
 the longest wall time, so a finished run stays at least 30 days. The full layout is in
 [architecture.md](architecture/stores.md#stores-and-subjects).
+
+### Session records and dumped sessions
+
+A run's session record changes far more often than its dumped session: the record is put again as each step goes out, is
+marked sent, is answered or queued, while the dumped session changes only as the script suspends anew. The record names
+its dumped session by SHA-256 (`dump`, its `session` left empty) and the dump is put apart under
+`<ant>.<run>.dump.<sha256>`, once for each state, before the first record naming it, so the records put between two
+suspensions repeat no state. A record put a day or more after the dump it names puts the dump again: as a key expires 37
+days after its last put, a dump expires at most a day before the record naming it, and a finished run's session still
+stays at least 30 days, for a resume. A daemon stopped between the two puts leaves the dump unnamed, harmless, and the
+record before it naming the dump it was put with; a dump put again is put under the same key. A restarted daemon reads
+the record, then the dump it names, each past messages a stream relayed onto its key, and checks the dump's SHA-256: a
+dump missing or not matching its record leaves the run unrestored, as a record that does not parse does, its records
+kept. A record holding its dumped session in `session`, without `dump`, as daemons up to 0.17.0 put every record, is
+read as before, and the next record its daemon puts names its dump.
+
+Rollout and rollback:
+
+- **Rollout:** each conductor's daemon puts and reads only its own runs' sessions, so daemons are upgraded one at a
+  time, in any order, with no change to the hub, its buckets or permissions: an ant's grant covers its own keys,
+  `<ant>.<run>.dump.<sha256>` among them. Runs under way continue from their records as stored.
+- **No cleanup:** nothing removes the records already put, each holding its dumped session: the bucket keeps every
+  message of a key, and its deletes and purges are denied. They expire 37 days after their last put, as every record
+  of the bucket does; the bucket's size falls as they age out. No purge or compaction of the bucket is run, by hand
+  or otherwise.
+- **Rollback:** a daemon of 0.17.0 or earlier reads an unfinished run's record naming its dump as a record that does not
+  parse: the run is tried again while that daemon lives, its records intact, and continues once a daemon of a later
+  release runs again. Finished runs, their headers, journals and step markers read as before, by every version. Before
+  downgrading a conductor's daemon whose runs must go on meanwhile, let them finish or stop them
+  (`ants trail runs`, `ants trail stop RUN`) and resume them after upgrading again; or restore the snapshot taken
+  before the upgrade ([operations.md](operations.md#restoring-a-snapshot-and-rolling-back)), which loses the runs'
+  progress since.
 
 ## Restarts, stops and resumes
 
@@ -1183,7 +1215,9 @@ the longest wall time, so a finished run stays at least 30 days. The full layout
   wakes the navigator again once, the fork's state kept.
 - **Replay:** an absent snapshot is rebuilt from the current leg's pinned script, input, clock, seed and journal.
   The run fails on the first step that differs from the journal. A snapshot is Monty's versioned CBOR dump
-  encoded as a base64 string in the JSON session record; the size cap applies to that JSON string.
+  encoded as a base64 string in JSON, put apart from the session record that names it
+  ([Session records and dumped sessions](#session-records-and-dumped-sessions)); the size cap applies to that JSON
+  string, as held in the record.
   The worker restores only its current Monty dump version. An existing snapshot it cannot read, including
   an older binary dump or a legacy JSON snapshot, is preserved and the run fails without replay.
 - **Stop:** `ants trail stop RUN` stops a run and its running child runs: no further step goes out and the replies of

@@ -138,6 +138,7 @@ impl Trails {
         let book = Book {
             header,
             session,
+            dumped: None,
             pending: Vec::new(),
             queued: Vec::new(),
             left: Vec::new(),

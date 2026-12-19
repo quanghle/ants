@@ -193,7 +193,8 @@ impl Trails {
                 continue;
             }
             let record = session_record(slot, &engine)?;
-            // The record as save_session stores it: the session escaped once more, beside the calls it waits on.
+            // The record holding its session, escaped once more, beside the calls it waits on: larger than either part
+            // save_session puts, and what a daemon rolled back to one holding its session would put.
             let size = serde_json::to_vec(&record)?.len();
             if size > MAX_RECORD {
                 broke = Some(RunLimit::Session);
@@ -544,7 +545,7 @@ impl Trails {
     /// it, as a step answered before a resume, which stored the session it restored.
     async fn forget_refusals(&self, run: &RunId, engine: &Run) -> Result<()> {
         let store = &self.inner.store;
-        let Some(stored) = store.session(run).await? else { return Ok(()) };
+        let Some((stored, _)) = store.session(run).await? else { return Ok(()) };
         let session: ants_trail::Session = serde_json::from_str(&stored.session)?;
         let pending = stored.pending.iter().map(|call| call.call);
         let mut kept: HashSet<u32> = session.answered().iter().copied().chain(pending).collect();
@@ -775,7 +776,7 @@ fn session_record(slot: &Slot, engine: &Run) -> Result<TrailSession> {
         book.anew.retain(|call| engine.outstanding().iter().any(|c| c.call == *call));
         (book.pending.clone(), book.anew.clone(), book.changes.clone())
     };
-    Ok(TrailSession { session, pending, queued: load::queued(engine), anew, changes })
+    Ok(TrailSession { session, dump: None, pending, queued: load::queued(engine), anew, changes })
 }
 
 /// Whether the run of `header` ran past its wall time.

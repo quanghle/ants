@@ -209,6 +209,7 @@ fn a_route_reads_with_its_moves_and_detours_or_its_legs_alone() {
 fn trail_session() -> TrailSession {
     TrailSession {
         session: r#"{"monty":"dump"}"#.to_owned(),
+        dump: None,
         pending: vec![PendingCall {
             phase: None,
             call: 3,
