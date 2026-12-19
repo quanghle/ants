@@ -819,6 +819,11 @@ async fn a_failed_remote_does_not_block_sweeping_pushed_worktrees() {
     let log = fx.repo.parent().unwrap().join("sweep.log");
     let subscriber =
         tracing_subscriber::fmt().with_writer(Arc::new(std::fs::File::create(&log).unwrap())).without_time().finish();
+    // While one scoped dispatcher alone is live, tracing-core asks only the registering thread's dispatcher whether
+    // an event is wanted: another test first reaching the warning, with none of its own, would mute it for good. A
+    // second dispatcher kept for the test binary makes every thread ask all live ones, this test's included.
+    static SECOND: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    SECOND.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
     let guard = tracing::subscriber::set_default(subscriber);
     let warnings = || std::fs::read_to_string(&log).unwrap().matches("fetching a remote to check worktrees").count();
     assert_eq!(removed(&fx.sweeper.sweep_once().await), ["dev-a/pushed", "dev-b/idle"]);
