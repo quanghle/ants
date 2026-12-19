@@ -228,10 +228,18 @@ impl Sending {
                 let token = format!("tok-{named}-{}", sent.len());
                 team.ok(&["ask", "@lead-docs", &token]);
                 sent.push(token);
-                served.extend(team.ok(&["colony", "--json"]).lines().find_map(|line| {
-                    let entry: Value = serde_json::from_str(line).unwrap();
-                    (entry["ant"] == "lead-docs").then(|| entry["machine"].as_str().unwrap().to_owned())
-                }));
+                // A look that fails, the hub's JetStream timing out or finding no responders while an uplink is cut
+                // and restored under load, is a look missed: the scenario sees which machine serves the ant by the
+                // next one.
+                let out = team.ants(&["colony", "--json"]).output().unwrap();
+                if out.status.success() {
+                    served.extend(String::from_utf8_lossy(&out.stdout).lines().find_map(|line| {
+                        let entry: Value = serde_json::from_str(line).unwrap();
+                        (entry["ant"] == "lead-docs").then(|| entry["machine"].as_str().unwrap().to_owned())
+                    }));
+                } else {
+                    eprintln!("ants colony --json: {}", String::from_utf8_lossy(&out.stderr));
+                }
                 // Pacing of the load, not a wait for anything.
                 std::thread::sleep(Duration::from_secs(1));
             }
@@ -245,8 +253,10 @@ impl Sending {
     fn stop(self, machines: &[&str]) -> Vec<String> {
         self.stop.store(true, Ordering::Relaxed);
         let (sent, served) = self.sent.join().unwrap();
-        // The last one may serve it only since the last look.
-        assert!(machines.iter().zip(&served).all(|(a, b)| a == b) && served.len() <= machines.len(), "{served:?}");
+        // The last one may serve it only since the last look; every one before it was seen, a look that failed
+        // missing a sample but not the order.
+        let seen = served.len() >= machines.len() - 1 && served.len() <= machines.len();
+        assert!(seen && machines.iter().zip(&served).all(|(a, b)| a == b), "{served:?}");
         sent
     }
 }
