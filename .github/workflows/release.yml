@@ -16,11 +16,11 @@ on:
       baseline:
         description: Expected previous final tag
         required: true
-        default: v0.15.1
+        default: v0.16.0
       baseline_sha:
         description: Full commit SHA of the expected tag
         required: true
-        default: '19af6da076de5c542af81078f0f2648eb4265d85'
+        default: '62f5b5e3ad3113b4fc0c0dd6ec8c367a3fd731a5'
 
 permissions:
   contents: read

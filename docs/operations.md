@@ -99,12 +99,12 @@ The version the bus runs is the one `ants signer` records running in `ants_machi
 ## Rehearsing a final release
 
 Run the GitHub mirror’s Release workflow manually on the candidate branch and verify the run SHA against the
-approved commit. Set the expected previous final tag and full commit SHA. For v0.16.0 the defaults pin v0.15.1.
+approved commit. Set the expected previous final tag and full commit SHA. For v0.17.0 the defaults pin v0.16.0.
 For a local rehearsal, use a full mirror clone with current tags and authenticate `gh` with read access to
 the GitHub mirror. Set `candidate` to the exact mirrored commit SHA and run
 
 ```sh
-scripts/release-notes.sh --check v0.15.1 19af6da076de5c542af81078f0f2648eb4265d85 "$candidate"
+scripts/release-notes.sh --check v0.16.0 62f5b5e3ad3113b4fc0c0dd6ec8c367a3fd731a5 "$candidate"
 ```
 
 The check requires the expected baseline, a higher untagged final workspace version (no prerelease suffix), a nonempty range and identical
