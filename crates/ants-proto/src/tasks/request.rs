@@ -416,8 +416,9 @@ pub struct TaskDue {
     /// What the live attempt waits on, parked, or waited on, its wait fired.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<WaitSpec>,
-    /// Where it ranks on its board ([`crate::DispatchRank::as_u8`]): 0 for a live attempt, a fired wait or P0 work, and for
-    /// every task while no milestone orders dispatch.
+    /// Where it ranks on its board ([`crate::DispatchRank::as_u8`]): 0 for a live attempt, a fired wait, P0 work or
+    /// the review of P0 work. On a board with no focused milestone, any other task ranks
+    /// [`crate::DispatchRank::Unfocused`] (3).
     #[serde(default, skip_serializing_if = "is_zero_rank")]
     pub dispatch_rank: u8,
     /// Its board's policy sequence when the entry was projected, which an attempt started or a stall from it names
@@ -466,8 +467,12 @@ pub fn task_due_key(holder: &UserId, task: &TaskId) -> String {
 }
 
 /// The order a daemon takes up what is due: fired waits first, then the board's rank ([`TaskDue::dispatch_rank`]),
-/// then priority, then age, then id; what is held, not due, after all of it, in the same order. With no milestone
-/// ordering dispatch every rank is 0, and the order is priority, age and id.
+/// then priority, then age, then id; what is held, not due, after all of it, in the same order. On a board with no
+/// focused milestone, a live attempt, priority-0 work and the review of priority-0 work rank 0 and the others 3
+/// ([`crate::DispatchRank::Unfocused`]). Ready tasks other than reviews then order by priority, age and id, as the
+/// rank only splits priority 0 from the rest; a review of priority-0 work of priority above 0 sorts ahead of
+/// priority 1 to 4 tasks ranked 3. A live attempt's rank 0 changes nothing: its entry is held, after every due
+/// one, or its wait fired, before them.
 pub fn due_order(a: &TaskDue, b: &TaskDue) -> Ordering {
     fn rank(d: &TaskDue) -> (bool, bool, u8, u8, DateTime<Utc>, &TaskId) {
         (!d.is_due(), d.reason != DueReason::WaitFired, d.dispatch_rank, d.priority, d.created_at, &d.task)
