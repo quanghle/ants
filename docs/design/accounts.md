@@ -636,8 +636,8 @@ names every identity crate:
 
 ### Data model (`accounts.db`)
 
-- `persons` gains `webauthn_user_id BLOB UNIQUE` (a random v4 UUID, 16 bytes; set at the person's first passkey, or at
-  a passkey sign-up).
+- `persons` gains `webauthn_user_id BLOB UNIQUE` (a random v4 UUID, 16 bytes; set by the redeem or signup that binds the
+  person's first passkey).
 - `passkeys(credential_id BLOB PRIMARY KEY, person_id TEXT NOT NULL REFERENCES persons, passkey BLOB NOT NULL,
   label TEXT NOT NULL, aaguid BLOB, backup_eligible INTEGER NOT NULL, backed_up INTEGER NOT NULL,
   created_at INTEGER NOT NULL, last_used_at INTEGER)` — `passkey` is `webauthn-rs`'s serialized `Passkey` (public
@@ -649,14 +649,20 @@ names every identity crate:
   colony_bus_pub TEXT, person_id TEXT, user_id BLOB, handle TEXT, invite_token_hash BLOB, state BLOB NOT NULL,
   expires_at INTEGER NOT NULL, consumed INTEGER NOT NULL)` — `kind ∈ {'register', 'authenticate'}`; `state` is the
   serialized `PasskeyRegistration` or authentication state holding the challenge; 5-minute TTL, single-use, `state_id`
-  128 random bits. It plays the part `auth_states` plays for providers.
+  128 random bits. It plays the part `auth_states` plays for providers. Signed-out page loads write it, so a periodic
+  sweep (`[passkeys] sweep`, default 10 min) deletes rows `WHERE expires_at <= now OR consumed`, and does the same for
+  `auth_states`, `redeem_codes` and `signup_tokens`.
 - `redeem_codes` and `signup_tokens` take `provider = 'passkey'` and `provider_sub = <credential id, base64url>`, and
   gain `pending_passkey BLOB` and `pending_user_id BLOB`: a passkey registered for `signup` or `link` is held there,
   verified but bound to no one, with the ceremony's `user.id`, and inserted into `passkeys` only by the redeem or signup
   transaction that binds it. `verify` copies both from the consumed ceremony into the redeem code, the `signup` redeem
-  copies them into the signup token, and signup sets `persons.webauthn_user_id` from `pending_user_id`. A signup token
-  is consumed only by a signup that succeeds, so it carries both across a `409 Taken` retry. An unredeemed one expires
-  with its code; the orphan left in the password manager signs in to nothing.
+  copies them into the signup token, and signup sets `persons.webauthn_user_id` from `pending_user_id`. `link` options
+  mint a new v4 UUID when the person has none; the `link` redeem sets it with `UPDATE persons SET webauthn_user_id = ?
+  WHERE person_id = ? AND webauthn_user_id IS NULL` in the binding transaction, then binds the passkey only if the
+  stored `webauthn_user_id` equals `pending_user_id`, so of two concurrent first links one wins and the other's redeem
+  answers `400 PasskeyRejected`. A signup token is consumed only by a signup that succeeds, so it carries both across a
+  `409 Taken` retry. An unredeemed one expires with its code; the orphan left in the password manager signs in to
+  nothing.
 
 ### Ceremonies over the HTTP API
 
@@ -671,7 +677,7 @@ standard JSON through untouched (`PublicKeyCredential.parseCreationOptionsFromJS
    | Purpose | Ceremony | Auth | `options` |
    | --- | --- | --- | --- |
    | `signup` (new; takes `handle`, optional `invite_token`) | create | Public, rate-limited | Creation options, a new random `user.id`, `user.name = handle`; `handle` is checked (syntax, reserved, free) but not held |
-   | `link` | create | Device-signed (existing key) | Creation options with the person's `user.id`, `excludeCredentials` = the person's passkeys |
+   | `link` | create | Device-signed (existing key) | Creation options with the person's `user.id` (a new one when the person has none), `excludeCredentials` = the person's passkeys |
    | `signin`, `invite:<token>` | get | Public, rate-limited | Request options with empty `allowCredentials` (discoverable; the page may run it as conditional UI) |
    | `fresh:*` | get | Device-signed (existing key) | Request options with `allowCredentials` = the caller's person's passkeys; `404 NotFound` if it has none |
 
@@ -727,15 +733,17 @@ provider *or passkey* remains, and Open Question 5's "no provider left" means no
 **Sign-up abuse.** A provider account costs an attacker something; a software authenticator mints passkeys for free, and
 each sign-up provisions a colony. Passkey sign-ups therefore have their own caps in `accounts.toml` (`[passkeys]
 signups_per_ip_per_day`, default 3, and `signups_per_day`, a host-wide cap, default 200), beside the existing per-IP
-sign-up limits; `options` and `verify` share the auth start's per-IP buckets. A `signin` ceremony provisions nothing,
-and conditional UI fetches `signin` options on every signed-out page load and again before each `expires_at` while the
-page is visible (about 12 an hour per open tab), so `signin` options count against their own per-IP bucket (`[passkeys]
-signin_options_per_ip_per_hour`, default 120), not the sign-up caps; every `options.timeout` equals the ceremony's
-5-minute TTL. All these caps are operational defaults, as Open Question 8's. The per-IP sign-up cap can turn away real
-people behind carrier-grade NAT, who then sign up with a provider (the page shows `RateLimited` at `options` and points
-to one). The host-wide cap trades availability for cost: sign-ups from many addresses can use it up and turn away real
-passkey sign-ups until the next day (provider sign-ups are unaffected). `docs/operations.md` states both trade-offs
-beside the settings.
+sign-up limits. `options` and `verify` for `signup`, `invite:<token>`, `link` and `fresh:*` share the auth start's
+per-IP buckets. A `signin` ceremony provisions nothing, and conditional UI fetches `signin` options on every signed-out
+page load and again before each `expires_at` while the page is visible (about 12 an hour per open tab), so `signin`
+options count against their own per-IP bucket (`[passkeys] signin_options_per_ip_per_hour`, default 120): `signin`
+`options` and its `verify` count only there, never against the auth start's buckets or the sign-up caps, so an open tab
+cannot use up provider sign-in for its address; every `options.timeout` equals the ceremony's 5-minute TTL. All these
+caps are operational defaults, as Open Question 8's. The per-IP sign-up cap can turn away real people behind
+carrier-grade NAT, who then sign up with a provider (the page shows `RateLimited` at `options` and points to one). The
+host-wide cap trades availability for cost: sign-ups from many addresses can use it up and turn away real passkey
+sign-ups until the next day (provider sign-ups are unaffected). `docs/operations.md` states both trade-offs beside the
+settings.
 
 ### Contract additions
 
@@ -1587,18 +1595,20 @@ land under the single `PERMISSIONS_VERSION` `3 -> 4` bump, signed off by `quang`
       colony.
 
 14. **Task 12 — Passkeys in the accounts service (`ants-292.16`)** *(area: `accounts`)*
-    - *Scope:* `crates/ants/src/host/accounts/passkeys.rs` (the only module naming the WebAuthn crate), the
-      `passkeys` and `passkey_ceremonies` tables and `persons.webauthn_user_id` in `db.rs`, redeem and signup binding
-      in `http.rs`, `Cargo.toml` (`webauthn-rs` under feature `host`), `deny.toml` (after Open Question 12),
+    - *Scope:* `crates/ants/src/host/accounts/passkeys.rs` (the only module naming the WebAuthn crate), the `passkeys`
+      and `passkey_ceremonies` tables and `persons.webauthn_user_id` in `db.rs`, redeem and signup binding in `http.rs`,
+      the TTL sweep, `Cargo.toml` (`webauthn-rs` under feature `host`), `deny.toml` (after Open Question 12),
       `docs/operations.md` (`rp_id` permanent; what the per-IP and host-wide sign-up caps turn away).
     - *Depends on:* Tasks 9a and 9b, `ants-292.17` (the crate choice).
     - *Acceptance:* `POST /v1/auth/passkey/options` and `verify` for `signup`, `signin`, `invite:<token>`, `link` and
       `fresh:*`, ending in the standard redeem code; `DELETE /v1/passkeys/{credential_id}` with `LastProvider` counting
-      passkeys; `GET /v1/me` lists passkeys (with `aaguid`) and `passkey_user`; `signin` options have their own per-IP
-      bucket; Apple `consent-revoked` counts them; passkey sign-up caps; tests with a software authenticator cover each
-      purpose, a replayed or expired ceremony, a wrong origin or `rp.id`, missing user verification, an unknown
-      credential, a missing or mismatched `userHandle`, a backwards counter, and a handle taken between `options` and
-      signup (the retry keeps the passkey and its user id).
+      passkeys; `GET /v1/me` lists passkeys (with `aaguid`) and `passkey_user`; `signin` options and verify count only
+      in their own per-IP bucket; the sweep deletes expired and consumed rows of the four TTL tables; Apple
+      `consent-revoked` counts them; passkey sign-up caps; tests with a software authenticator cover each purpose, a
+      replayed or expired ceremony, a wrong origin or `rp.id`, missing user verification, an unknown credential, a
+      missing or mismatched `userHandle`, a backwards counter, and a handle taken between `options` and signup (the
+      retry keeps the passkey and its user id), a first passkey added by `link`, two concurrent first links (one binds,
+      the other is rejected), and the sweep.
 
 15. **Task 13 — Passkeys in `ants_client::accounts`** *(area: `wire`)*
     - *Scope:* `crates/ants-client/src/accounts/{auth,person,error}.rs`.
