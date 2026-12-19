@@ -93,6 +93,7 @@ pub fn as_envelope(post: &ChannelPost, ant: &UserId) -> Envelope {
         watcher: None,
         wake: None,
         queue: post.queue,
+        escalating: false,
         allow: post.allow.clone(),
         mention: None,
         title: None,

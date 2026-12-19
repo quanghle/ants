@@ -20,16 +20,6 @@ fn envelopes() {
         },
     );
     snap(
-        "envelope_escalation",
-        &Envelope {
-            from: user("dev-a"),
-            to: user("lead"),
-            escalation: Some(Box::new(escalation())),
-            owner: Some(user("alice")),
-            ..message.clone()
-        },
-    );
-    snap(
         "envelope_decision",
         &Envelope { from: user("lead"), to: user("dev-a"), approval: Some(Box::new(decision())), ..message.clone() },
     );
@@ -109,6 +99,17 @@ fn envelopes() {
 
 #[test]
 fn escalations() {
+    snap(
+        "envelope_escalation",
+        &Envelope {
+            from: user("dev-a"),
+            to: user("lead"),
+            escalation: Some(Box::new(escalation())),
+            escalating: true,
+            owner: Some(user("alice")),
+            ..plain_envelope()
+        },
+    );
     snap("escalation", &escalation());
     let relayed = Escalation {
         stand_in: Some(user("bob")),

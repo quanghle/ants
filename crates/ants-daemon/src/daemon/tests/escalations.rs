@@ -172,6 +172,147 @@ async fn a_spent_budget_goes_up_the_chain_and_its_leader_renews_it_once_per_leve
 }
 
 #[tokio::test]
+async fn withdrawing_an_escalation_tells_the_human_and_never_prompts_the_lead() {
+    let Some((bus, mut to_human)) = Bus::start().await else { return };
+    let [stuck] = ants(["stuck"]);
+    let [mut to_stuck] = inboxes(&bus, std::array::from_ref(&stuck)).await;
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let thread = ThreadId::generate();
+    let escalation = escalated(&stuck, &thread, &[std::slice::from_ref(&bus.dev)]);
+    let message = Envelope::on_thread(thread.clone(), stuck, bus.dev.clone(), "help")
+        .with_escalation(Some(escalation))
+        .as_escalation();
+    let human = ants_test_support::human();
+    let publish = async || bus::publish_json(&bus.js, message.subject(), &message, None).await;
+    let seq = publish().await.unwrap();
+    let withdrawn =
+        crate::delivery::attempts::withdraw(&bus.markers, &bus.dev, &message.id, &human, None).await.unwrap();
+    assert_eq!(withdrawn, None);
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        let notice = tokio::select! {
+            notice = next_envelope(&mut to_human) => notice,
+            notice = next_envelope(&mut to_stuck) => panic!("withdrawal went to the stuck ant: {}", notice.text),
+        };
+        assert_eq!(notice.to, human);
+        assert_eq!(notice.from, bus.dev);
+        assert_eq!(notice.thread_id, thread);
+        assert_eq!(notice.in_reply_to, Some(message.id));
+        assert_eq!(notice.notice, Some(ants_proto::NoticeKind::Withdrawn));
+        assert!(notice.escalation.is_none());
+        bus.until_acked(seq).await;
+
+        // Another delivery of the same withdrawn envelope must settle without storing another notice.
+        bus.until_acked(publish().await.unwrap()).await;
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert_eq!(log.locked().prompted, 0);
+    assert_eq!(bus.unacked().await, 0);
+    // The redelivery publishes the notice again under the same id: the hub keeps one copy.
+    assert_eq!(bus.stored(&subject::inbox_of(&human)).await, 1, "only one notice was stored");
+    assert!(timeout(Duration::from_millis(100), to_stuck.next()).await.is_err(), "nothing wakes the stuck ant");
+}
+
+#[tokio::test]
+async fn withdrawing_an_ordinary_message_to_a_member_of_the_level_tells_its_sender() {
+    let Some((bus, _)) = Bus::start().await else { return };
+    let [stuck, carol] = ants(["stuck", "carol"]);
+    let [to_stuck, to_carol] = inboxes(&bus, &[stuck.clone(), carol.clone()]).await;
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let thread = ThreadId::generate();
+    // As Hub::follow_on makes them: every message sent on the thread carries its escalation, here to the level's lead,
+    // from the stuck ant itself and from a third ant.
+    let escalation = escalated(&stuck, &thread, &[std::slice::from_ref(&bus.dev)]);
+    let human = ants_test_support::human();
+    let mut sent = Vec::new();
+    for (from, inbox) in [(stuck, to_stuck), (carol, to_carol)] {
+        let message = Envelope::on_thread(thread.clone(), from, bus.dev.clone(), "a question")
+            .with_escalation(Some(escalation.clone()));
+        let seq = bus::publish_json(&bus.js, message.subject(), &message, None).await.unwrap();
+        crate::delivery::attempts::withdraw(&bus.markers, &bus.dev, &message.id, &human, None).await.unwrap();
+        sent.push((message, seq, inbox));
+    }
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        for (message, seq, inbox) in &mut sent {
+            let notice = next_envelope(inbox).await;
+            assert_eq!(notice.to, message.from);
+            assert_eq!(notice.in_reply_to, Some(message.id));
+            assert_eq!(notice.notice, Some(ants_proto::NoticeKind::Withdrawn));
+            assert!(notice.escalation.is_none());
+            bus.until_acked(*seq).await;
+        }
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert_eq!(log.locked().prompted, 0);
+    assert_eq!(bus.stored(&subject::inbox_of(&human)).await, 0, "the senders alone are told");
+}
+
+#[tokio::test]
+async fn withdrawing_a_leader_s_answer_keeps_the_allowance_for_a_live_answer() {
+    let Some((mut bus, mut to_human)) = Bus::start().await else { return };
+    let [lead, carol] = ants(["lead", "carol"]);
+    let turn_budget = 3;
+    bus.chain = Chain { escalate_to: vec![lead.clone()], after: None, turn_budget, ..Chain::default() };
+    let [mut to_lead] = inboxes(&bus, std::array::from_ref(&lead)).await;
+    let (launch, log, gate) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let thread = ThreadId::generate();
+    bus.send_spent(&carol, &thread, "no turns", None).await;
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        let escalation = next_envelope(&mut to_lead).await;
+        let carried = escalation.escalation.as_deref().unwrap();
+        let mut answer =
+            escalation.reply(lead.clone(), "withdraw this", Role::Ant).unwrap().with_escalation(Some(carried.clone()));
+        answer.turn_budget = turn_budget;
+        let human = ants_test_support::human();
+        let withdrawn =
+            crate::delivery::attempts::withdraw(&bus.markers, &bus.dev, &answer.id, &human, None).await.unwrap();
+        assert_eq!(withdrawn, None);
+        let seq = bus::publish_json(&bus.js, answer.subject(), &answer, None).await.unwrap();
+        let notice = tokio::select! {
+            notice = next_envelope(&mut to_human) => notice,
+            notice = next_envelope(&mut to_lead) => panic!("withdrawal went to the lead: {}", notice.text),
+        };
+        assert_eq!(notice.to, human);
+        assert_eq!(notice.in_reply_to, Some(answer.id));
+        assert_eq!(notice.notice, Some(ants_proto::NoticeKind::Withdrawn));
+        assert!(notice.escalation.is_none());
+        bus.until_acked(seq).await;
+
+        let pending = bus.ledger.pending(&thread).await.unwrap().expect("a pending escalation");
+        assert_eq!(pending.renewed_by, None);
+        assert_eq!(log.locked().prompted, 0);
+
+        let mut live = escalation
+            .reply(lead.clone(), "hold for withdrawal", Role::Ant)
+            .unwrap()
+            .with_escalation(Some(carried.clone()));
+        live.turn_budget = 0;
+        bus::publish_json(&bus.js, live.subject(), &live, None).await.unwrap();
+        until("the live answer to reach the harness", || log.locked().prompted == 1).await;
+        let mark = crate::delivery::attempts::withdraw(&bus.markers, &bus.dev, &live.id, &human, None).await.unwrap();
+        assert!(matches!(mark, Some(ants_proto::MessageMark::Started { .. })));
+        gate.add_permits(1);
+        let reply = next_envelope(&mut to_lead).await;
+        assert!(reply.text.ends_with(": hold for withdrawal"), "{}", reply.text);
+        assert_eq!(reply.turn_budget, turn_budget - 1);
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert_eq!(log.locked().answered, ["hold for withdrawal"]);
+    assert_eq!(bus.unacked().await, 0);
+}
+
+#[tokio::test]
 async fn the_leader_s_answer_to_a_channel_thread_out_of_turns_is_posted_back_with_fresh_turns() {
     for turn_budget in [DEFAULT_TURN_BUDGET, 3, 20] {
         Box::pin(a_leader_s_answer_resumes_a_channel_thread_with(turn_budget)).await;

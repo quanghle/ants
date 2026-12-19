@@ -456,10 +456,11 @@ impl Inbox<'_> {
     /// retried it after a failed attempt or a hold for a sign-in or a provider limit, once a notice of it is stored on
     /// its thread, so `ants thread show` tells what became of it. The notice answers the sender, as a reply would,
     /// unless no reply can go to it: a webhook's goes to the thread's owner, and one to an ant out of turns, or to a
-    /// channel post, to the human who withdrew it. The human an assistant withdrew a message for by a record of its own
-    /// is told too, unless the notice goes to it. What a failed attempt kept on the machine for the retry, the harness's
-    /// answer or its reply, is forgotten. The ant goes idle on the thread then, unless the message joined a prompt
-    /// running there.
+    /// channel post, an escalation going up to a member of its level or its leader's answer to the stuck ant, to the
+    /// human who withdrew it. The human an assistant withdrew a message for by
+    /// a record of its own is told too, unless the notice goes to it. What a failed attempt kept on the machine for
+    /// the retry, the harness's answer or its reply, is forgotten. The ant goes idle on the thread then, unless the
+    /// message joined a prompt running there.
     async fn withdrawn(&self, Handling { incoming, msg, seq }: Handling<'_>, withdrawal: &Withdrawal) -> Result<()> {
         let (by, on_behalf_of) = (&withdrawal.by, withdrawal.on_behalf_of.as_ref());
         let envelope = &incoming.envelope;
@@ -485,18 +486,25 @@ impl Inbox<'_> {
             notice
         };
         let blocker = incoming.blocker_batch().is_some();
+        // Every message an ant sends on an escalation's thread carries it: only the escalation itself, and its
+        // leader's answer to the stuck ant, are the chain's own, whose notice would wake the chain.
+        let chain = envelope.escalating
+            || envelope.escalation.as_deref().is_some_and(|e| {
+                e.thread_id == *thread
+                    && e.stuck == *ant
+                    && e.is_leader(&envelope.from)
+                    && e.reason != ants_proto::EscalationReason::Approval
+            });
         let notice = if blocker && by == ant {
             // The sender replaced its own digest. A notice to itself would start a turn for the withdrawn wake.
             None
-        } else if blocker || incoming.post.is_some() {
+        } else if blocker || incoming.post.is_some() || chain {
             Some(to_human(by.clone()))
         } else if envelope.webhook {
             Some(to_human(self.humans.human_owner(envelope.owner.as_ref()).unwrap_or_else(|| by.clone())))
         } else {
             Some(match envelope.reply(self.ant.clone(), text.clone(), self.humans.sender_role(envelope)) {
-                Ok(reply) => reply
-                    .with_escalation(envelope.escalation.as_deref().cloned())
-                    .as_notice(ants_proto::NoticeKind::Withdrawn),
+                Ok(reply) => reply.as_notice(ants_proto::NoticeKind::Withdrawn),
                 Err(_) => to_human(by.clone()),
             })
         };

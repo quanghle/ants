@@ -78,6 +78,13 @@ pub struct Envelope {
     /// [`Envelope::follow_up`]: the daemon sets it with [`Envelope::with_escalation`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalation: Option<Box<Escalation>>,
+    /// The escalation itself, as the daemon of the ant escalating sends it up a chain: its copy to each member of a
+    /// level, and its notice to the stuck ant of a member's climb. Every other message on the escalation's thread
+    /// carries [`Envelope::escalation`] too; a withdrawal of this one tells the human who asked for it, not its
+    /// sender. Never copied by [`Envelope::reply`] or [`Envelope::follow_up`]: the daemon sets it with
+    /// [`Envelope::as_escalation`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub escalating: bool,
     /// An ant's decision on an approval request of `to`, for its daemon rather than its harness. The subject pins the
     /// sender, and the requester takes it only from its own chain ([`Envelope::chain_decision`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -315,6 +322,7 @@ impl Envelope {
             watcher: None,
             wake: None,
             queue: false,
+            escalating: false,
             allow: None,
             mention: None,
             title: None,
@@ -461,6 +469,12 @@ impl Envelope {
         Self { escalation: escalation.map(Box::new), ..self }
     }
 
+    /// The envelope as the escalation itself, sent up its chain ([`Envelope::escalating`]).
+    #[must_use]
+    pub fn as_escalation(self) -> Self {
+        Self { escalating: true, ..self }
+    }
+
     /// `from`'s decision on an approval request, to the requesting ant on `thread_id`, the request's thread; made for
     /// a human when the decision says so ([`ApprovalDecision::on_behalf_of`]).
     pub fn decision(thread_id: ThreadId, from: UserId, decision: ApprovalDecision) -> Self {
@@ -550,6 +564,7 @@ impl Envelope {
             watcher: None,
             wake: None,
             queue: false,
+            escalating: false,
             allow: self.allow.clone(),
             mention: None,
             title: None,

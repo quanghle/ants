@@ -158,6 +158,7 @@ fn quote() -> Quote {
     Quote::new(user("dev-b"), "the build fails on main")
 }
 
+#[expect(clippy::too_many_lines, reason = "every field of the envelope, set")]
 fn envelope() -> Envelope {
     Envelope {
         id: id(1),
@@ -172,6 +173,7 @@ fn envelope() -> Envelope {
         creator: Some(user("planner")),
         origin_thread: Some(other_thread()),
         escalation: Some(Box::new(escalation())),
+        escalating: true,
         approval: Some(Box::new(decision())),
         on_behalf_of: Some(user("alice")),
         webhook: true,
@@ -270,6 +272,7 @@ fn plain_envelope() -> Envelope {
         creator: None,
         origin_thread: None,
         escalation: None,
+        escalating: false,
         approval: None,
         on_behalf_of: None,
         webhook: false,

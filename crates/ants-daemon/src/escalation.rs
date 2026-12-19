@@ -743,6 +743,7 @@ impl Escalator {
                 .with_origin_thread(stuck.notice.origin_thread.clone())
                 .with_escalation(Some(escalation.clone()))
                 .with_allow(allow.clone())
+                .as_escalation()
         };
         if escalation.stuck != self.ant {
             let (thread, leader) = (&escalation.thread_id, &escalation.leader);
