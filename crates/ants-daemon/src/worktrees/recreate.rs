@@ -96,7 +96,7 @@ impl Worktrees {
     }
 
     /// Make the thread's worktree at `path` again, as `removed` says it was: on its branch from the remote while that
-    /// has it, else from where `worktree_base` says. Held under [`Worktrees::changing`] by the caller.
+    /// has it, else from where `worktree_base` says. Held alone under [`Worktrees::changing`] by the caller.
     pub(super) async fn recreate(&self, thread: &ThreadId, path: &Path, removed: &Removed) -> Result<Recreated> {
         let wanted = if removed.detached || !is_branch_name(&self.repo, &removed.branch).await {
             self.branch(thread)

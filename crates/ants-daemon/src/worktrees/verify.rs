@@ -241,7 +241,7 @@ impl Worktrees {
         verified: &Verified,
         idle: impl AsyncFnOnce(&ThreadId) -> bool,
     ) -> anyhow::Result<Outcome> {
-        let _changing = self.changing.lock().await;
+        let _changing = self.changing.alone().await;
         if !idle(thread).await {
             return Ok(Outcome::Kept("work began on the thread".to_owned()));
         }

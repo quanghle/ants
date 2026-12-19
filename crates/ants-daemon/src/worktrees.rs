@@ -22,9 +22,11 @@
 //! Ants of one daemon may share a repository. Git does not take a `git worktree prune` beside a `git worktree add` on
 //! one repository (the prune removes the add's half-made registration), so the removals, prunes and branch deletions
 //! of a repository go alone across the daemon, by its git common directory. Adds do run beside each other,
-//! `ADDS_AT_ONCE` at a time, so a burst of new threads of many ants does not wait for each checkout one after the
-//! other. A worktree on a new branch is registered by hand rather than by `git worktree add`, which takes the longer
-//! the more worktrees the repository has (`register`). It is removed by hand too, with its branch: `git worktree
+//! `ADDS_AT_ONCE` at a time, so a burst of new threads, of one ant or many, does not wait for each checkout one after
+//! the other. Within one ant, a removal, a prune and the making again of a removed worktree, which may take a branch
+//! another thread wants, go alone (`changing`), so a thread's worktree is never removed while it is being set up. A
+//! worktree on a new branch is registered by hand rather than by `git worktree add`, which takes the longer the more
+//! worktrees the repository has (`register`). It is removed by hand too, with its branch: `git worktree
 //! remove`, `git worktree prune` and `git branch --delete` take the longer as well, while new threads' worktrees wait
 //! for the removal. An add that fails anyway, as with another process's git racing it, is tried once more, alone, and
 //! a branch made by an add that failed is deleted; an add git does not finish within [`ADD_TIMEOUT`] is stopped, and
@@ -39,16 +41,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use self::changing::Changing;
+use self::repository::{Repository, repository};
+use crate::process::git;
 use ants_proto::{TaskId, ThreadId, UserId};
 use anyhow::{Context as _, Result, bail};
 use chrono::Utc;
 use serde::Deserialize;
-use tokio::sync::Mutex;
-
-use self::repository::{Repository, repository};
-use crate::process::git;
 
 mod branches;
+mod changing;
 pub mod disk;
 mod policy;
 mod recreate;
@@ -127,8 +129,9 @@ pub struct Worktrees {
     born: AtomicBool,
     /// A directory per thread.
     dir: PathBuf,
-    /// One change to the worktrees at a time, so a thread's worktree is never removed while it is being set up.
-    changing: Mutex<()>,
+    /// What orders the changes to the ant's worktrees: checkouts of different threads at once, any other change alone,
+    /// so a thread's worktree is never removed while it is being set up.
+    changing: Changing,
     /// What orders the changes to the repository's worktrees and branches, and its fetches, shared by every ant of the
     /// daemon working in it ([`repository::repository`]). Its [`repository::Changes`] are taken after
     /// [`Worktrees::changing`], never before.
@@ -230,7 +233,7 @@ impl Worktrees {
             within,
             workdir: PathBuf::new(),
             born: AtomicBool::new(true),
-            changing: Mutex::new(()),
+            changing: Changing::default(),
             repository: repository(&common),
             common,
             by_hand: false,
@@ -280,18 +283,38 @@ impl Worktrees {
     /// when the thread's earlier worktree was removed ([`Recreated`]). The workdir instead, shared, while the
     /// repository has no commit: whoever asks keeps a thread that started there in it.
     pub async fn checkout(&self, thread: &ThreadId) -> Result<Checkout> {
-        let _changing = self.changing.lock().await;
+        let _changing = self.changing_for(thread).await;
         self.checkout_locked(thread).await
     }
 
-    /// Keep the worktree lock until Git and its cleanup finish, even if the prompt is cancelled.
+    /// What a checkout of `thread` holds: the thread, beside other threads' checkouts, or the ant's worktrees alone to
+    /// make again a removed worktree, whose branch another thread may want.
+    async fn changing_for(&self, thread: &ThreadId) -> Hold<'_> {
+        loop {
+            if self.recreates(thread) {
+                return Hold::Alone { _guard: self.changing.alone().await };
+            }
+            let held = self.changing.thread(thread).await;
+            // Removed while waiting: made again alone.
+            if !self.recreates(thread) {
+                return Hold::Thread { _guard: held };
+            }
+        }
+    }
+
+    /// Whether the thread's worktree is to be made again, as it was removed.
+    fn recreates(&self, thread: &ThreadId) -> bool {
+        !self.path(thread).join(".git").is_file() && self.state.removed(thread).is_some()
+    }
+
+    /// Keep the worktree locks until Git and its cleanup finish, even if the prompt is cancelled.
     pub(crate) async fn checkout_for_prompt(self: Arc<Self>, thread: ThreadId) -> Result<Checkout> {
         let (mut answer, result) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let _changing = tokio::select! {
                 biased;
                 () = answer.closed() => return,
-                lock = self.changing.lock() => lock,
+                held = self.changing_for(&thread) => held,
             };
             let _ = answer.send(self.checkout_locked(&thread).await);
         });
@@ -360,7 +383,7 @@ impl Worktrees {
             if !expired(&thread).await {
                 continue;
             }
-            let _changing = self.changing.lock().await;
+            let _changing = self.changing.alone().await;
             if self.path(&thread).exists() || !self.count(&thread).await.is_ok_and(|b| b.commits == 0) {
                 continue;
             }
@@ -496,6 +519,12 @@ impl Worktrees {
         }
         Ok(())
     }
+}
+
+/// What a checkout holds ([`Worktrees::changing_for`]).
+enum Hold<'a> {
+    Thread { _guard: changing::Thread<'a> },
+    Alone { _guard: tokio::sync::RwLockWriteGuard<'a, ()> },
 }
 
 /// Whether the repository `dir` is in has a commit at its `HEAD`.

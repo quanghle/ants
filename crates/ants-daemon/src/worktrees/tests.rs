@@ -1,5 +1,6 @@
 //! A git worktree per thread: made, reused, pruned with its branch, started from HEAD or the remote, by ants sharing
-//! a repository at once, registered by hand or by git, made again when cut short, and whether an ant gets them at all.
+//! a repository and by one ant's threads at once, registered by hand or by git, made again when cut short, and whether
+//! an ant gets them at all.
 
 use std::process::Command;
 
@@ -26,7 +27,7 @@ impl Worktrees {
     async fn prune(&self, mut expired: impl AsyncFnMut(&ThreadId) -> bool) -> Pruned {
         let mut pruned = Pruned::default();
         for thread in &self.threads() {
-            let _changing = self.changing.lock().await;
+            let _changing = self.changing.alone().await;
             if !expired(thread).await {
                 continue;
             }
@@ -235,6 +236,52 @@ async fn ants_of_one_repository_share_its_changes() {
     let _alone = a.repository.changes.alone().await;
     let waiting = tokio::time::timeout(Duration::from_millis(300), b.checkout(&thread("t"))).await;
     assert!(waiting.is_err(), "no add beside another ant's removal");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn new_threads_of_one_ant_get_their_worktrees_at_once_but_no_removal_beside() {
+    use futures::FutureExt as _;
+    let Some(repo) = repo("worktrees-one-ant-at-once") else { return };
+    let root = repo.parent().unwrap();
+    let (started, seen, release) = (root.join("started"), root.join("seen"), root.join("release"));
+    std::fs::create_dir(&started).unwrap();
+    std::fs::create_dir(&seen).unwrap();
+    // Each add waits up to 10s for the other to start, notes how many started, then holds its setup until the test
+    // has tried a removal (30s at most): one after the other, the first would see itself alone.
+    hook(
+        &repo,
+        &format!(
+            "cd '{}' && touch $$ && i=0; while [ $(ls | wc -l) -lt 2 ] && [ $i -lt 100 ]; do sleep 0.1; \
+             i=$((i+1)); done; n=$(ls | wc -l | tr -d ' '); i=0; while [ ! -e '{}' ] && [ $i -lt 300 ]; do \
+             sleep 0.1; i=$((i+1)); done; echo $n > '{}/'$$",
+            started.display(),
+            release.display(),
+            seen.display()
+        ),
+    );
+    let worktrees = Worktrees::find(&ant(), &repo, &root.join("home")).await.unwrap();
+    let (a, b) = (thread("a"), thread("b"));
+    let checkouts = futures::future::join(worktrees.checkout(&a), worktrees.checkout(&b));
+    let removal = async {
+        let both = async {
+            while std::fs::read_dir(&started).unwrap().count() < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(15), both).await;
+        let waited = worktrees.changing.alone().now_or_never().is_none();
+        std::fs::write(&release, "").unwrap();
+        waited
+    };
+    let ((a, b), waited) = futures::future::join(checkouts, removal).await;
+    a.unwrap();
+    b.unwrap();
+    assert!(waited, "no removal beside a thread's setup");
+    let seen: Vec<String> =
+        std::fs::read_dir(&seen).unwrap().map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap()).collect();
+    assert_eq!(seen.iter().map(|s| s.trim()).collect::<Vec<_>>(), ["2", "2"], "the two adds overlapped");
     std::fs::remove_dir_all(root).unwrap();
 }
 
