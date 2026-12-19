@@ -169,6 +169,21 @@ async fn a_prompt_that_outgrows_the_context_window_runs_again_in_a_new_session_o
 }
 
 #[tokio::test]
+async fn a_prompt_outgrowing_a_session_reopened_for_the_ants_tools_runs_again_within_half_the_budget() {
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(launch.clone(), SessionStore::memory(), 4, IDLE);
+    pool.run(&thread(1), with_history("a")).await.unwrap();
+    let reply = pool.run(&thread(1), with_history("stranded")).await.unwrap();
+    assert!(reply.rebuilt);
+    assert!(reply.text.starts_with("s3: "), "{}", reply.text);
+    assert!(reply.text.contains("HISTORY 32768\n\n[ants message]\nstranded"), "{}", reply.text);
+    let log = log.locked();
+    assert_eq!((log.prompted, log.new_sessions), (4, 3));
+    assert!(log.prompts[2].contains("could not reach the ants tools"), "{}", log.prompts[2]);
+    assert!(log.prompts[2].contains("HISTORY 65536"), "{}", log.prompts[2]);
+}
+
+#[tokio::test]
 async fn ant_and_tool_instructions_reach_every_prompt_and_resumed_session() {
     let (launch, log, _) = fake::launch();
     let mut ant = crate::config::Ant::new("dev-a".parse().unwrap(), env!("CARGO_MANIFEST_DIR").into());

@@ -26,11 +26,12 @@ pub mod cloned;
 mod entry;
 mod timeline;
 
-/// The history of a thread as a prompt shows it, read when the prompt needs it and shown within the bytes given.
-pub type History = Box<dyn FnOnce(usize) -> Pin<Box<dyn Future<Output = String> + Send>> + Send>;
+/// The history of a thread as a prompt shows it, read when the prompt needs it and shown within the bytes given: read
+/// again, within fewer bytes, should the prompt it seeded outgrow the context window.
+pub type History = Box<dyn Fn(usize) -> Pin<Box<dyn Future<Output = String> + Send>> + Send + Sync>;
 
 /// The [`History`] `read` makes for the budget given.
-pub fn from_fn<F>(read: impl FnOnce(usize) -> F + Send + 'static) -> History
+pub fn from_fn<F>(read: impl Fn(usize) -> F + Send + Sync + 'static) -> History
 where
     F: Future<Output = String> + Send + 'static,
 {
@@ -87,7 +88,7 @@ pub(crate) async fn sent_turn(reading: Reading) -> Option<tokio::sync::MutexGuar
 
 /// What a prompt in a session rebuilt for `why` starts with: why, and the thread's history within `budget` bytes, or
 /// half of it after a context overflow so that the new session has room to spare.
-pub(crate) async fn seed(why: &Rebuild, history: Option<History>, budget: usize) -> String {
+pub(crate) async fn seed(why: &Rebuild, history: Option<&History>, budget: usize) -> String {
     let relocated;
     let (what, budget) = match why {
         Rebuild::Relocated(from) => {
@@ -142,30 +143,36 @@ pub struct Thread {
 impl Thread {
     /// The thread's history, oldest first, the most recent entries within the budget given.
     pub fn history(self) -> History {
-        from_fn(move |budget| async move {
-            let (entries, failed) = self.read().await;
-            let earlier = match &self.home {
-                Some(home) => cloned::earlier(home, &self.thread).await.unwrap_or_else(|e| {
-                    tracing::warn!(thread = %self.thread, error = format!("{e:#}"), "reading the copied history");
-                    None
-                }),
-                None => None,
-            };
-            if failed == SOURCES.len() - usize::from(self.channel.is_none()) && earlier.is_none() {
-                return "[ants] The thread's history could not be read back, so its earlier context is lost."
-                    .to_owned();
-            }
-            let entries = match earlier {
-                Some((earlier, cut)) => cloned::then(earlier, cut, entries.into_values()),
-                None => entries.into_values().collect(),
-            };
-            tracing::info!(thread = %self.thread, entries = entries.len(), budget, "read back the thread's history");
-            let history = format(entries, budget);
-            match failed {
-                0 => history,
-                _ => format!("[ants] Part of the thread's history could not be read back.\n{history}"),
-            }
+        let this = std::sync::Arc::new(self);
+        from_fn(move |budget| {
+            let this = this.clone();
+            async move { this.read_within(budget).await }
         })
+    }
+
+    /// The thread's history, oldest first, the most recent entries within `budget`.
+    async fn read_within(&self, budget: usize) -> String {
+        let (entries, failed) = self.read().await;
+        let earlier = match &self.home {
+            Some(home) => cloned::earlier(home, &self.thread).await.unwrap_or_else(|e| {
+                tracing::warn!(thread = %self.thread, error = format!("{e:#}"), "reading the copied history");
+                None
+            }),
+            None => None,
+        };
+        if failed == SOURCES.len() - usize::from(self.channel.is_none()) && earlier.is_none() {
+            return "[ants] The thread's history could not be read back, so its earlier context is lost.".to_owned();
+        }
+        let entries = match earlier {
+            Some((earlier, cut)) => cloned::then(earlier, cut, entries.into_values()),
+            None => entries.into_values().collect(),
+        };
+        tracing::info!(thread = %self.thread, entries = entries.len(), budget, "read back the thread's history");
+        let history = format(entries, budget);
+        match failed {
+            0 => history,
+            _ => format!("[ants] Part of the thread's history could not be read back.\n{history}"),
+        }
     }
 
     /// The entries, by stream sequence, and how many sources failed to read.
@@ -301,8 +308,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_seed_after_an_overflow_takes_half_the_budget() {
-        let history = || Some(from_fn(|budget| async move { budget.to_string() }));
-        assert!(seed(&Rebuild::Lost, history(), 1000).await.ends_with("history.\n\n1000"));
-        assert!(seed(&Rebuild::Overflow, history(), 1000).await.ends_with("history.\n\n500"));
+        let history = from_fn(|budget| async move { budget.to_string() });
+        assert!(seed(&Rebuild::Lost, Some(&history), 1000).await.ends_with("history.\n\n1000"));
+        assert!(seed(&Rebuild::Overflow, Some(&history), 1000).await.ends_with("history.\n\n500"));
     }
 }

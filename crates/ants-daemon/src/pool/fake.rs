@@ -88,7 +88,8 @@ pub struct Log {
 /// `hold with progress` sends thoughts until the permit arrives.
 /// `plans` reports a plan of two steps before anything else, a held prompt's before it waits. `overflows` fails as a
 /// prompt that outgrew the context window, and so does `overflow` unless the session was
-/// rebuilt for it. While [`Knobs::signed_out`] is set, sessions and prompts fail as with a harness that is not signed
+/// rebuilt for it; `stranded` reaches no ants tools, then outgrows the session reopened for that, unless rebuilt for
+/// it. While [`Knobs::signed_out`] is set, sessions and prompts fail as with a harness that is not signed
 /// in, and a prompt with the word `sign-out` starts its `tools N`, then sets it and fails so; while
 /// [`Knobs::limited`] is, prompts start their `tools N`, then stream its text and fail with it, or end with it as
 /// their reply; while [`Knobs::broken`] is, the handshake fails; while [`Knobs::takes_images`] is, harnesses starting
@@ -357,6 +358,14 @@ impl Fake {
         let rebuilt = text.contains("[ants] The session of this thread outgrew");
         if words.contains(&"overflows") || words.contains(&"overflow") && !rebuilt {
             return responder.respond_with_internal_error("Prompt is too long");
+        }
+        // Reaches no ants tools in a session not rebuilt, then outgrows the one rebuilt for that.
+        if words.contains(&"stranded") && !rebuilt {
+            if text.contains("[ants] The earlier session of this thread could not reach the ants tools") {
+                return responder.respond_with_internal_error("Prompt is too long");
+            }
+            return responder
+                .respond_with_internal_error(crate::harness::native::ants_unreachable("ants: failed").message);
         }
         if words.contains(&"toolless") {
             return responder

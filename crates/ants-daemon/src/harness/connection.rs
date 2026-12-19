@@ -230,7 +230,7 @@ impl Connected<'_> {
             mut steer_stop,
             progress,
             first_output,
-            mut history,
+            history,
             attachments,
             steering,
             brief,
@@ -248,8 +248,9 @@ impl Connected<'_> {
             let _ = steering.ready.send(());
             steering.steers
         });
-        // Once in a new session when the prompt outgrows the context window, unless it ran in one already; once when the
-        // session cannot reach the ants tools, the prompt unsent.
+        // Once in a new session when the prompt outgrows the context window, unless it ran in a rebuilt one from the
+        // start, a session reopened for the ants tools counting as none; once when the session cannot reach the ants
+        // tools, the prompt unsent.
         let (mut retry, mut reopen) = (rebuild.is_none(), true);
         // The prompt as composed for a session that never got it, sent again in the next.
         let mut unsent: Option<String> = None;
@@ -262,7 +263,7 @@ impl Connected<'_> {
                     self.compose(
                         rebuild.as_ref(),
                         (&briefed, unsupported_mcp, &mcp_notice),
-                        &mut history,
+                        history.as_ref(),
                         (from.as_deref(), &text),
                         &lines,
                     )
@@ -304,10 +305,11 @@ impl Connected<'_> {
                             return Err(e);
                         }
                     };
-                    (unsupported_mcp, retry) = (self.unsupported_mcp, false);
+                    (unsupported_mcp, retry) = (self.unsupported_mcp, retry && why != Rebuild::Overflow);
                     reopen &= why != Rebuild::Unreachable;
-                    // A session rebuilt already took the thread's history into the prompt, which it never got.
-                    if rebuild.is_some() {
+                    // A session rebuilt already took the thread's history into the prompt, which it never got, unless
+                    // the prompt outgrew it: then the history is read again within half the budget.
+                    if rebuild.is_some() && why != Rebuild::Overflow {
                         unsent = Some(sent);
                     } else {
                         rebuild = Some(why);
@@ -394,14 +396,14 @@ impl Connected<'_> {
         &self,
         rebuild: Option<&Rebuild>,
         (briefed, unsupported_mcp, mcp_notice): (&str, &str, &str),
-        history: &mut Option<History>,
+        history: Option<&History>,
         (from, text): (Option<&str>, &str),
         lines: &str,
     ) -> String {
         let seed = match rebuild {
             Some(why) => {
                 let budget = self.launch.harness.history_budget(&self.launch.settings);
-                crate::stream::history::seed(why, history.take(), budget).await
+                crate::stream::history::seed(why, history, budget).await
             }
             None => String::new(),
         };
