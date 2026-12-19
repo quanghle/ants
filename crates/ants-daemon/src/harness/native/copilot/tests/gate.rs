@@ -1,4 +1,4 @@
-//! The SDK's pre-tool requests gate native and MCP tools, letting reads and tool search through, independently of permission requests, on create and resume.
+//! The SDK's pre-tool requests gate native and MCP tools, letting reads and tool search through, independently of permission requests, on create and resume: in a session whose ants MCP server was restarted before the prompt too, and in the new session a prompt moves to when the restart fails.
 
 use ants_proto::{Envelope, Requester, TaskChange, TaskOp, TaskOutcome, TaskRequest, UserId};
 
@@ -17,24 +17,25 @@ async fn pre_tool_use_gates_auto_approved_shell_and_writes_on_create_and_resume(
 
     const HOOK_ID: usize = 100;
     let names = ["view", "tool_search_tool", "ants-task", "ants-run_trail", "bash", "create", "task", "elsewhere-task"];
+    // Each session opens with the ants server failed; restarting it connects it but for the third time.
+    let (status, restarts) = (Arc::new(Mutex::new("failed")), Arc::new(Mutex::new(0)));
     let played = Played::new("copilot-trail-gate", "", move |method, params| {
         let sid = &params["sessionId"];
+        let mut status = status.lock().unwrap();
         match method {
+            "session.create" | "session.resume" => {
+                *status = "failed";
+                None
+            }
+            "session.mcp.list" => Some(Answer::ok(json!({ "servers": [{ "name": "ants", "status": *status }] }))),
+            "session.mcp.restartServer" => {
+                let mut restarts = restarts.lock().unwrap();
+                *restarts += 1;
+                *status = if *restarts == 3 { "failed" } else { "connected" };
+                Some(Answer::ok(json!({})))
+            }
             "session.send" => {
-                let mut events: Vec<_> = names
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &name)| {
-                        json!({
-                            "jsonrpc": "2.0", "id": HOOK_ID + i, "method": "hooks.invoke",
-                            "params": {
-                                "sessionId": sid, "hookType": "preToolUse", "input": {
-                                    "sessionId": sid, "timestamp": 1.0, "cwd": "/w", "toolName": name, "toolArgs": {}
-                                }
-                            }
-                        })
-                    })
-                    .collect();
+                let mut events = pre_tool_uses(sid, HOOK_ID, &names);
                 events.push(event(
                     sid,
                     "permission.requested",
@@ -86,10 +87,17 @@ async fn pre_tool_use_gates_auto_approved_shell_and_writes_on_create_and_resume(
     session.close().await;
     assert_eq!(played.requests("session.create")[0]["hooks"]["hasHandlers"], true);
 
-    let session = Session::start(&launch, Some(id)).await.unwrap();
+    let session = Session::start(&launch, Some(id.clone())).await.unwrap();
     prompt(&session, "after the wait").await;
     check(names.len(), true).await;
     assert_eq!(played.requests("session.resume")[0]["hooks"]["hasHandlers"], true);
+    session.close().await;
+
+    // The third restart fails: the prompt goes to a new session, gated as well.
+    let session = Session::start(&launch, Some(id)).await.unwrap();
+    prompt(&session, "after another wait").await;
+    check(2 * names.len(), true).await;
+    restarted_before_each_send(&played);
 
     let op = TaskOp::Change { task, change: TaskChange::AttemptTrailRun { run: "run-1".parse().unwrap() } };
     let mut link = TaskRequest::new(&Requester::Ant(ant), op);
@@ -97,13 +105,51 @@ async fn pre_tool_use_gates_auto_approved_shell_and_writes_on_create_and_resume(
     link.fence = Some(fence);
     assert!(matches!(fixture.keeping.ask(&link).await.unwrap(), Some(TaskOutcome::Applied { .. })));
     prompt(&session, "after recording a skip").await;
-    check(2 * names.len(), false).await;
+    check(3 * names.len(), false).await;
     let decisions = played.requests("session.permissions.handlePendingPermissionRequest");
     assert_eq!(
         decisions.iter().map(|request| request["result"]["kind"].as_str().unwrap()).collect::<Vec<_>>(),
-        ["reject", "reject", "approve-once"]
+        ["reject", "reject", "reject", "approve-once"]
     );
     session.close().await;
+}
+
+/// A pre-tool request of each of `names`, numbered from `first`.
+fn pre_tool_uses(sid: &Value, first: usize, names: &[&str]) -> Vec<Value> {
+    let input = |name| json!({ "sessionId": sid, "timestamp": 1.0, "cwd": "/w", "toolName": name, "toolArgs": {} });
+    let invoke = |(i, name)| {
+        json!({
+            "jsonrpc": "2.0", "id": first + i, "method": "hooks.invoke",
+            "params": { "sessionId": sid, "hookType": "preToolUse", "input": input(name) }
+        })
+    };
+    names.iter().copied().enumerate().map(invoke).collect()
+}
+
+/// The ants server was restarted in each session opened, the prompt of the session whose restart failed going to a new
+/// one.
+fn restarted_before_each_send(played: &Played) {
+    let created = played.requests("session.create");
+    assert_eq!((created.len(), &created[1]["hooks"]["hasHandlers"]), (2, &json!(true)));
+    let sent = played.requests("session.send");
+    assert_eq!(
+        sent.iter().map(|send| send["sessionId"].clone()).collect::<Vec<_>>()[1..],
+        [played.requests("session.resume")[0]["sessionId"].clone(), created[1]["sessionId"].clone()]
+    );
+    let restarts = played.requests("session.mcp.restartServer");
+    let config = json!({ "type": "stdio", "command": "/bin/ants", "args": [], "env": {} });
+    assert_eq!(restarts.len(), 4, "once per session opened, each opening the server failed");
+    let order: Vec<String> = {
+        let requests = played.requests.lock().unwrap();
+        let of = ["session.create", "session.resume", "session.mcp.restartServer", "session.send"];
+        requests.iter().map(|(method, _)| method.clone()).filter(|method| of.contains(&method.as_str())).collect()
+    };
+    let (open, restart, send) = ("session.create", "session.mcp.restartServer", "session.send");
+    let resume = "session.resume";
+    assert_eq!(order, [open, restart, send, resume, restart, send, resume, restart, open, restart, send]);
+    for restart in &restarts {
+        assert_eq!((&restart["serverName"], &restart["config"]["command"]), (&json!("ants"), &config["command"]));
+    }
 }
 
 #[tokio::test]

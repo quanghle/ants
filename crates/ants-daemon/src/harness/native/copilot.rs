@@ -38,8 +38,8 @@ use self::permissions::{Asking, Permissions};
 use self::turn::{Turn, message, text, tokens, tool_call};
 use super::turn::Spent;
 use super::{
-    Cli, Harness, Info, Native, NativeSession, Open, Process, Setting, Updates, based_id, cost_base, failed, is_flag,
-    mcp_servers_json, signed_out, unsupported,
+    Cli, Harness, Info, Native, NativeSession, Open, Process, Setting, Updates, ants_unreachable, based_id, cost_base,
+    failed, is_flag, mcp_servers_json, signed_out, unsupported,
 };
 use crate::harness::FusionTier;
 use crate::harness::mcp_sign_in::Report;
@@ -181,10 +181,7 @@ macro_rules! settings {
     ($config:expr, $shared:expr, $open:expr, $asking:expr, $tier:expr) => {{
         let shared: &Shared = $shared;
         let open: Open = $open;
-        let ants = match mcp_servers_json(&open.mcp_servers) {
-            Value::Object(ants) => ants,
-            _ => Map::new(),
-        };
+        let ants = ants_servers(&open);
         let (model, effort, args) = (shared.cli.model(), shared.cli.effort(), &shared.args);
         let mut config = $config
             .with_working_directory(open.cwd)
@@ -260,7 +257,7 @@ impl Native for Copilot {
     async fn start(cli: Cli) -> Result<Self, Error> {
         let mut own = cli.args().to_vec();
         let args = SessionArgs::take(&mut own).map_err(failed)?;
-        let cli = cli.with_args(own);
+        let cli = cli.with_args(own).with_loopback_unproxied();
         let mcp = args.mcp_servers().map_err(failed)?;
         let (process, stdin, stdout) = cli.spawn(SERVER_ARGS, None).await?;
         let (closing, closed) = watch::channel(false);
@@ -302,14 +299,14 @@ impl Native for Copilot {
     async fn new_session(&self, open: Open) -> Result<CopilotSession, Error> {
         let shared = &self.shared;
         let id = uuid::Uuid::new_v4().to_string();
-        let sign_ins = open.sign_ins.clone();
+        let (sign_ins, ants) = (open.sign_ins.clone(), ants_servers(&open));
         let asking = Asking::default();
         let tier = shared.fusion_tier(shared.cli.model()).await?;
         let config = settings!(CreateSessionOptions::default().with_session_id(id), shared, open, asking.clone(), tier);
         let prepared = shared.client.prepare_session(config).map_err(failed)?;
         let events = prepared.subscribe();
         match prepared.start().await {
-            Ok(session) => Ok(CopilotSession::open(shared.clone(), session, events, 0.0, sign_ins, asking).await),
+            Ok(session) => Ok(CopilotSession::open(shared.clone(), session, events, 0.0, sign_ins, ants, asking).await),
             Err(e) => Err(shared.error(&e).await),
         }
     }
@@ -348,13 +345,15 @@ impl Copilot {
         tier: Option<sdk::FusionTier>,
     ) -> Result<CopilotSession, Error> {
         let shared = &self.shared;
-        let sign_ins = open.sign_ins.clone();
+        let (sign_ins, ants) = (open.sign_ins.clone(), ants_servers(&open));
         let asking = Asking::default();
         let config = settings!(ResumeSessionOptions::new(SessionId::from(id)), shared, open, asking.clone(), tier);
         let prepared = shared.client.prepare_resume_session(config).map_err(failed)?;
         let events = prepared.subscribe();
         match prepared.start().await {
-            Ok(session) => Ok(CopilotSession::open(shared.clone(), session, events, base, sign_ins, asking).await),
+            Ok(session) => {
+                Ok(CopilotSession::open(shared.clone(), session, events, base, sign_ins, ants, asking).await)
+            }
             Err(e) => Err(shared.error(&e).await),
         }
     }
@@ -378,6 +377,18 @@ impl<R: AsyncRead + Unpin> AsyncRead for Output<R> {
         read
     }
 }
+
+/// The ants MCP servers of a session opening with `open`, by name, as the CLI is given them.
+fn ants_servers(open: &Open) -> Map<String, Value> {
+    match mcp_servers_json(&open.mcp_servers) {
+        Value::Object(ants) => ants,
+        _ => Map::new(),
+    }
+}
+
+/// How long a prompt waits for the session's ants MCP servers to connect before it goes without them
+/// ([`CopilotSession::reach_ants`]).
+const ANTS_CONNECTING: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 2 } else { 15 });
 
 /// An MCP server as the CLI's `session.mcp.list` reports it.
 fn mcp_server(server: &Value) -> McpServerState {
@@ -405,6 +416,8 @@ pub(crate) struct CopilotSession {
     steers: Steers,
     /// The session, for sign-ins to MCP servers.
     opened: Arc<mcp_sign_in::Opened>,
+    /// Its ants MCP servers, by name, as the CLI was given them.
+    ants: Map<String, Value>,
     /// Signs it in to the definition's `mcp_sign_in` servers as they need it, if it serves a thread.
     watcher: Option<tokio::task::JoinHandle<()>>,
 }
@@ -479,6 +492,7 @@ impl CopilotSession {
         events: EventSubscription,
         base: f64,
         sign_ins: Option<Report>,
+        ants: Map<String, Value>,
         asking: Asking,
     ) -> Self {
         let current = Current::default();
@@ -507,12 +521,92 @@ impl CopilotSession {
             spent: Mutex::new(Spent::from(base)),
             steers: Steers::default(),
             opened,
+            ants,
             watcher,
         };
         if let Some(ready) = ready {
             let _ = ready.await;
         }
         opened
+    }
+
+    /// Have the session's ants MCP servers connected before a prompt, so the turn has their tools. The CLI never
+    /// retries a server whose connection failed, leaving its tools out for the rest of the session: one it reports
+    /// failed, or does not list, is restarted once with its configuration. One still connecting is waited for. All of
+    /// it within [`ANTS_CONNECTING`], calls included; servers not connected by then fail the prompt unsent
+    /// ([`ants_unreachable`]), which the daemon retries once in a new session.
+    async fn reach_ants(&self) -> Result<(), Error> {
+        if self.ants.is_empty() {
+            return Ok(());
+        }
+        let harness = self.shared.cli.name();
+        let deadline = tokio::time::Instant::now() + ANTS_CONNECTING;
+        let within = async |method: &str, params: Value| match tokio::time::timeout_at(
+            deadline,
+            self.call(method, params),
+        )
+        .await
+        {
+            Ok(answer) => answer,
+            Err(_) => Err(failed(format!("{method} did not answer within {}s", ANTS_CONNECTING.as_secs()))),
+        };
+        let mut restarted = HashSet::new();
+        loop {
+            let list = match within("session.mcp.list", json!({})).await {
+                Ok(list) => list,
+                Err(e) => {
+                    tracing::warn!(harness, error = %e, "listing the Copilot CLI's MCP servers before a prompt");
+                    return Ok(());
+                }
+            };
+            // A CLI listing no servers at all says nothing of them.
+            let Some(servers) = list["servers"].as_array() else { return Ok(()) };
+            let (mut connecting, mut lost) = (false, Vec::new());
+            for (name, config) in &self.ants {
+                let server = servers.iter().find(|server| server["name"] == name.as_str());
+                let status = server.and_then(|server| server["status"].as_str()).unwrap_or("absent");
+                let error = server.and_then(|server| server["error"].as_str()).unwrap_or_default();
+                match status {
+                    "connected" => {}
+                    "pending" => connecting = true,
+                    _ if restarted.insert(name.clone()) => {
+                        tracing::warn!(
+                            harness,
+                            server = %name,
+                            status,
+                            error,
+                            session = %self.session.id(),
+                            "restarting the session's ants MCP server before a prompt"
+                        );
+                        let restart = json!({ "serverName": name, "config": config });
+                        match within("session.mcp.restartServer", restart).await {
+                            Ok(_) => connecting = true,
+                            Err(e) => lost.push(format!("{name}: restart failed: {e}")),
+                        }
+                    }
+                    _ => lost.push(format!("{name}: {status} {error}").trim_end().to_owned()),
+                }
+            }
+            if lost.is_empty() && !connecting {
+                return Ok(());
+            }
+            if lost.is_empty() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(100).min(deadline - tokio::time::Instant::now()))
+                    .await;
+                continue;
+            }
+            if connecting {
+                lost.push(format!("still connecting after {}s", ANTS_CONNECTING.as_secs()));
+            }
+            let lost = lost.join("; ");
+            tracing::warn!(
+                harness,
+                servers = %lost,
+                session = %self.session.id(),
+                "the session's ants MCP servers did not connect: the prompt is not sent"
+            );
+            return Err(ants_unreachable(lost));
+        }
     }
 
     /// Report the context window's use and the session's cost, as `change` updates them.
@@ -652,6 +746,7 @@ impl NativeSession for CopilotSession {
     }
 
     async fn prompt(&self, prompt: Vec<ContentBlock>, updates: Updates) -> Result<PromptResponse, Error> {
+        self.reach_ants().await?;
         let (sender, mut events) = mpsc::unbounded_channel();
         *self.current.locked() = Some(sender);
         let _running = Running(&self.current);

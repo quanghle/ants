@@ -25,6 +25,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use super::background::{self, Work};
 use super::configure::{Opened, new_session, open, session_mcp};
+use super::native::{AntsUnreachable, reaches_no_ants};
 use super::observe::{Current, Observed};
 use super::session::Turn;
 use super::sign_in::harness_error;
@@ -247,20 +248,28 @@ impl Connected<'_> {
             let _ = steering.ready.send(());
             steering.steers
         });
-        // Once in a new session when the prompt outgrows the context window, unless it ran in one already.
-        let mut retry = rebuild.is_none();
+        // Once in a new session when the prompt outgrows the context window, unless it ran in one already; once when the
+        // session cannot reach the ants tools, the prompt unsent.
+        let (mut retry, mut reopen) = (rebuild.is_none(), true);
+        // The prompt as composed for a session that never got it, sent again in the next.
+        let mut unsent: Option<String> = None;
         let mut unsupported_mcp = if opened.is_some() { self.unsupported_mcp } else { "" };
         let ended = loop {
             let too_many = self.observe(id, limits, spend.as_ref(), progress.as_ref(), first_output.clone());
-            let text = self
-                .compose(
-                    rebuild.as_ref(),
-                    (&briefed, unsupported_mcp, &mcp_notice),
-                    &mut history,
-                    (from.as_deref(), &text),
-                    &lines,
-                )
-                .await;
+            let text = match unsent.take() {
+                Some(text) => text,
+                None => {
+                    self.compose(
+                        rebuild.as_ref(),
+                        (&briefed, unsupported_mcp, &mcp_notice),
+                        &mut history,
+                        (from.as_deref(), &text),
+                        &lines,
+                    )
+                    .await
+                }
+            };
+            let sent = text.clone();
             let content = std::iter::once(ContentBlock::Text(TextContent::new(text))).chain(images.iter().cloned());
             let request =
                 PromptRequest::new(id.clone(), content.collect()).meta(own_turn.as_deref().map(super::own_turn::meta));
@@ -283,24 +292,30 @@ impl Connected<'_> {
             let (done, cut) = bounded(self.cx, id, request, bounds, self.cancelled).await;
             let ended = self.ended(done, cut);
             let overflowed = |e: &agent_client_protocol::Error| overflows(&self.launch.harness, &e.to_string());
+            let unreachable = |e: &agent_client_protocol::Error| reaches_no_ants(&e.to_string());
             match &ended.done {
-                Some(Err(e)) if ended.cut.is_none() && retry && overflowed(e) => {
-                    tracing::warn!(session = %id, error = %e, "the prompt outgrew the context window");
+                Some(Err(e)) if ended.cut.is_none() && (retry && overflowed(e) || reopen && unreachable(e)) => {
+                    let why = if overflowed(e) { Rebuild::Overflow } else { Rebuild::Unreachable };
+                    tracing::warn!(session = %id, error = %e, ?why, "the session cannot take the prompt; opening a new one");
                     mcp_notice = match self.renew(id).await {
                         Ok(notice) => notice,
                         Err(e) => {
-                            let methods = self.methods.locked();
-                            let _ = reply.send(Err(harness_error(self.launch, "session", &e, &methods)));
+                            let _ = reply.send(Err(harness_error(self.launch, "session", &e, &self.methods.locked())));
                             return Err(e);
                         }
                     };
-                    unsupported_mcp = self.unsupported_mcp;
-                    (rebuild, retry) = (Some(Rebuild::Overflow), false);
-                    briefed = self.brief(brief.as_ref(), &notes, Some(BriefReason::Rebuilt)).await;
+                    (unsupported_mcp, retry) = (self.unsupported_mcp, false);
+                    reopen &= why != Rebuild::Unreachable;
+                    // A session rebuilt already took the thread's history into the prompt, which it never got.
+                    if rebuild.is_some() {
+                        unsent = Some(sent);
+                    } else {
+                        rebuild = Some(why);
+                        briefed = self.brief(brief.as_ref(), &notes, Some(BriefReason::Rebuilt)).await;
+                    }
                 }
-                Some(Err(e)) if ended.cut.is_none() && overflowed(e) => {
-                    let harness = self.launch.harness.name.clone();
-                    let _ = reply.send(Err(ContextOverflow { harness, detail: e.to_string() }.into()));
+                Some(Err(e)) if ended.cut.is_none() && (overflowed(e) || unreachable(e)) => {
+                    let _ = reply.send(Err(self.unrecoverable(e, overflowed(e))));
                     return Err(e.clone());
                 }
                 _ => break ended,
@@ -414,7 +429,15 @@ impl Connected<'_> {
         Ended { done, cut, text, errors_only }
     }
 
-    /// Move from session `id`, whose context window the prompt outgrew, to a new one.
+    /// What a prompt failing with `e` even in a new session answers: it outgrew the context window when `overflowed`,
+    /// else the session could not reach the ants tools.
+    fn unrecoverable(&self, e: &agent_client_protocol::Error, overflowed: bool) -> anyhow::Error {
+        let (harness, detail) = (self.launch.harness.name.clone(), e.to_string());
+        if overflowed { ContextOverflow { harness, detail }.into() } else { AntsUnreachable { harness, detail }.into() }
+    }
+
+    /// Move from session `id`, whose context window the prompt outgrew or which cannot reach the ants tools, to a new
+    /// one.
     async fn renew(&self, id: &mut SessionId) -> Result<String, agent_client_protocol::Error> {
         // The thread leaves the session for good: what the agent runs for it can stop.
         if self.close

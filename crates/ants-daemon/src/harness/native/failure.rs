@@ -31,6 +31,37 @@ pub(crate) fn context_overflow(detail: impl fmt::Display) -> Error {
     failed(format!("context window exceeded: {detail}"))
 }
 
+/// What opens the error of a prompt not sent because the session's ants MCP servers did not connect.
+const ANTS_UNREACHABLE: &str = "the session's ants MCP servers did not connect";
+
+/// The session's ants MCP servers did not connect, so the prompt was not sent: a message [`reaches_no_ants`]
+/// recognizes, so the daemon retries the prompt once in a new session seeded with the thread's history.
+pub(crate) fn ants_unreachable(detail: impl fmt::Display) -> Error {
+    failed(format!("{ANTS_UNREACHABLE}: {detail}"))
+}
+
+/// Whether `error`, a prompt error, is an [`ants_unreachable`] one.
+pub(crate) fn reaches_no_ants(error: &str) -> bool {
+    error.contains(ANTS_UNREACHABLE)
+}
+
+/// A prompt whose session could not reach the ants MCP servers even when new: without their tools the ant could not
+/// report or declare its work, so no further attempt is made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AntsUnreachable {
+    pub harness: String,
+    /// What the harness said.
+    pub detail: String,
+}
+
+impl fmt::Display for AntsUnreachable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} cannot reach the ants tools, even in a new session: {}", self.harness, self.detail)
+    }
+}
+
+impl std::error::Error for AntsUnreachable {}
+
 /// Any other failure, `detail` naming it as the CLI did; the daemon still reads the common phrases of sign-in, limits
 /// and context overflow in it.
 pub(crate) fn failed(detail: impl fmt::Display) -> Error {

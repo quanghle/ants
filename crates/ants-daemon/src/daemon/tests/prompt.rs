@@ -429,6 +429,32 @@ async fn a_prompt_too_large_even_for_a_new_session_goes_to_the_owner_with_the_th
 }
 
 #[tokio::test]
+async fn a_prompt_reaching_the_ants_tools_in_no_session_goes_to_the_owner() {
+    let Some((bus, mut replies)) = Bus::start().await else { return };
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let t1 = ThreadId::generate();
+    bus.send(&t1, "toolless").await;
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        let notice = next_envelope(&mut replies).await;
+        let why = "test cannot reach the ants tools, even in a new session: ";
+        assert!(notice.text.starts_with(why), "{}", notice.text);
+        assert!(notice.text.contains("ants MCP servers did not connect: ants: failed"), "{}", notice.text);
+        assert!(notice.text.ends_with("; needs a decision. Last message from human:\ntoolless"), "{}", notice.text);
+        assert_eq!(notice.thread_id, t1);
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    let prompts = log.locked().prompts.clone();
+    assert_eq!(prompts.len(), 2, "once in a new session: {prompts:?}");
+    assert!(prompts[1].contains("could not reach the ants tools, so this one starts over"), "{}", prompts[1]);
+    assert_eq!(bus.unacked().await, 0);
+    assert!(dead::list(&bus.stream).await.unwrap().is_empty(), "no dead letter");
+}
+
+#[tokio::test]
 async fn a_prompt_past_its_limit_is_cancelled_and_the_human_told() {
     let Some((mut bus, mut replies)) = Bus::start().await else { return };
     bus.limits.timeout = Some(Duration::from_millis(100));

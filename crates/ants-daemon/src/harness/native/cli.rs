@@ -69,6 +69,27 @@ impl Cli {
         self
     }
 
+    /// The CLI with `NO_PROXY` and `no_proxy` both listing the hosts either lists in the definition, the ant or the
+    /// daemon's environment, and the loopback hosts: the ants MCP server it reaches over HTTP is on loopback, where a
+    /// proxy of the environment would fail it.
+    pub(crate) fn with_loopback_unproxied(mut self) -> Self {
+        let listed = [self.var("NO_PROXY"), self.var("no_proxy")].into_iter().flatten().collect::<Vec<_>>().join(",");
+        let listed = listed.split(',').map(str::trim).chain(["127.0.0.1", "localhost", "::1"]);
+        let mut hosts: Vec<&str> = Vec::new();
+        for host in listed {
+            if !host.is_empty() && !hosts.iter().any(|known| known.eq_ignore_ascii_case(host)) {
+                hosts.push(host);
+            }
+        }
+        if hosts.contains(&"*") {
+            hosts.retain(|&host| host == "*");
+        }
+        let hosts = hosts.join(",");
+        self.env.insert("NO_PROXY".to_owned(), hosts.clone());
+        self.env.insert("no_proxy".to_owned(), hosts);
+        self
+    }
+
     /// The CLI with `args` for the definition's arguments and those of the ant's `context`.
     pub(crate) fn with_args(&self, args: Vec<String>) -> Self {
         Self { args, ..self.clone() }

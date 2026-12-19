@@ -358,6 +358,10 @@ impl Fake {
         if words.contains(&"overflows") || words.contains(&"overflow") && !rebuilt {
             return responder.respond_with_internal_error("Prompt is too long");
         }
+        if words.contains(&"toolless") {
+            return responder
+                .respond_with_internal_error(crate::harness::native::ants_unreachable("ants: failed").message);
+        }
         // A word followed by a number, so prose such as the redelivery warning is no command.
         let arg = |word: &str| {
             let i = words.iter().position(|w| *w == word)?;

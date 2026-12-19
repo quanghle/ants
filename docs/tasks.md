@@ -567,9 +567,9 @@ meanwhile; nothing to retry").
 
 - **Live** while the daemon that started it is live and holds its prompt, a background command of its session, or an
   armed wait for it.
-- **Lost** when its daemon or its session is gone: a message dead-lettered, a session past its context window, or, as
-  a daemon starts, a running attempt it holds whose daemon was gone. The task returns to `open` with its assignee kept,
-  and the dispatcher starts it again on the same thread. An attempt parked on background commands has its wait failed
+- **Lost** when its daemon or its session is gone: a message dead-lettered, a session past its context window or
+  reaching no ants tools even when new, or, as a daemon starts, a running attempt it holds whose daemon was gone. The
+  task returns to `open` with its assignee kept, and the dispatcher starts it again on the same thread. An attempt parked on background commands has its wait failed
   instead (`cannot_fire`), the ant woken saying so; one parked on anything else keeps its wait. A wake of an attempt
   whose turn passed, handed again to the daemon after a stopped one, is acked without prompting the ant: one of an
   attempt no longer live, such as the start wake of the attempt that daemon held, ended lost as the daemon after it

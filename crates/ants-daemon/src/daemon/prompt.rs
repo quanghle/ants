@@ -18,6 +18,7 @@ use crate::channel::{Context, Earlier};
 use crate::delivery::attempts::{Given, GivenFiles, Marker, Reply};
 use crate::escalation::{STALLED_ID, Stuck};
 use crate::files::Attached;
+use crate::harness::native::AntsUnreachable;
 use crate::harness::{Prompt, SignedOut, Spend, Steering};
 use crate::limits::breaker::StartFailed;
 use crate::limits::caps::{AskedStep, Limit};
@@ -652,10 +653,13 @@ impl Inbox<'_> {
             }
             return Err(e);
         }
-        // Not even a new session holds the prompt: no further attempt can, so the owner decides.
-        if e.is::<ContextOverflow>() {
+        // Not even a new session holds the prompt, or reaches the ants tools the ant answers with: no further attempt
+        // can, so the owner decides.
+        if e.is::<ContextOverflow>() || e.is::<AntsUnreachable>() {
+            let reason =
+                if e.is::<ContextOverflow>() { EscalationReason::ContextWindow } else { EscalationReason::Harness };
             self.attempts.send(Event::Gone { thread: envelope.thread_id.clone() });
-            self.escalate(incoming, &e.to_string(), EscalationReason::ContextWindow, seq, None).await?;
+            self.escalate(incoming, &e.to_string(), reason, seq, None).await?;
             self.abandon_blocker_batch(incoming).await?;
             bus::double_ack(self.client, msg).await?;
             self.marks.attempts.forget(seq).await;

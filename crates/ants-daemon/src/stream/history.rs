@@ -44,6 +44,8 @@ pub enum Rebuild {
     Lost,
     /// The session outgrew the model's context window, so the prompt runs again in a new one.
     Overflow,
+    /// The session could not reach the ants tools, so the prompt runs in a new one.
+    Unreachable,
     /// The thread's earlier session ran in another harness, the ant's own or a fallback (`crate::limits::fallback`).
     Moved,
     /// The ant is a clone of another, whose session of the thread could not be forked ([`crate::clone`]).
@@ -98,6 +100,9 @@ pub(crate) async fn seed(why: &Rebuild, history: Option<History>, budget: usize)
         Rebuild::Lost => ("The earlier session of this thread could not be resumed, so this one starts over", budget),
         Rebuild::Overflow => {
             ("The session of this thread outgrew the model's context window, so this one starts over", budget / 2)
+        }
+        Rebuild::Unreachable => {
+            ("The earlier session of this thread could not reach the ants tools, so this one starts over", budget)
         }
         Rebuild::Moved => {
             ("The earlier session of this thread ran in another harness, so this one starts over", budget)

@@ -25,21 +25,28 @@ use crate::harness::{
 use crate::limits::ratelimit::Limited;
 use crate::permission::{Allowlist, PermissionPolicy};
 
+mod ants_mcp;
 mod gate;
 mod sign_in;
 
-/// How the played server answers a request: its result or error message, the notifications it sends next, and whether
-/// it then closes its output, as a CLI exiting does.
+/// How the played server answers a request: its result or error message (none when `silent`, a CLI hanging on it), the
+/// notifications it sends next, and whether it then closes its output, as a CLI exiting does.
 struct Answer {
     result: Result<Value, String>,
     then: Vec<Value>,
     close: bool,
     wait_for: Option<PathBuf>,
+    silent: bool,
 }
 
 impl Answer {
     fn ok(result: Value) -> Self {
-        Self { result: Ok(result), then: Vec::new(), close: false, wait_for: None }
+        Self { result: Ok(result), then: Vec::new(), close: false, wait_for: None, silent: false }
+    }
+
+    /// No answer at all.
+    fn silent() -> Self {
+        Self { silent: true, ..Self::ok(Value::Null) }
     }
 
     fn then(mut self, notifications: Vec<Value>) -> Self {
@@ -134,6 +141,9 @@ async fn serve(dir: PathBuf, run: usize, script: Arc<Mutex<Script>>, requests: R
         let params = message.get("params").cloned().unwrap_or_default();
         requests.lock().unwrap().push((method.to_owned(), params.clone()));
         let answer = (script.lock().unwrap())(method, &params).unwrap_or_else(|| default_answer(method, &params));
+        if answer.silent {
+            continue;
+        }
         let response = match answer.result {
             Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
             Err(message) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": message } }),
@@ -701,6 +711,7 @@ async fn a_copilot_prompt_is_cancelled_at_once_when_the_cli_refuses_a_permission
                 then: Vec::new(),
                 close: false,
                 wait_for: None,
+                silent: false,
             }),
             "session.abort" => {
                 let mut events = vec![event(id, "abort", json!({ "reason": "user_initiated" }))];
@@ -731,6 +742,7 @@ async fn a_copilot_prompt_fails_when_the_cli_refuses_a_permission_decision_and_t
         then: Vec::new(),
         close: false,
         wait_for: None,
+        silent: false,
     };
     let played = Played::new("copilot-undelivered-abort", "", move |method, params| {
         let id = &params["sessionId"];
