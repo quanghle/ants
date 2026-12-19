@@ -77,6 +77,31 @@ fn check_leaf_store(leaf: &Leaf, generic: String, now: u64) -> Check {
     }
 }
 
+/// The store account's directory in the leaf node's JetStream store ([`leaf::store_seed`]), which has nats-server load
+/// that account before the uplinks: without it, a first start may leave the team account without the store
+/// account's imports, and what is sent while the uplink is down without the outbox.
+fn check_store_seed(leaf: &Leaf) -> Check {
+    let check = "leaf store";
+    let machine = &leaf.machine;
+    let rewrite = format!("ants leaf config {machine} --uplink URL ... (writes it)");
+    match leaf::store_seed(&leaf.path) {
+        Ok(seed) => {
+            let dir = seed.parent().unwrap_or(&seed);
+            if dir.is_dir() {
+                Check::ok(check, format!("{}: the store account loads before the uplinks", dir.display()))
+            } else {
+                let detail = format!(
+                    "no {}: on a first start the leaf node may leave the team account without the store account's \
+                     imports, the outbox's among them, until it restarts",
+                    dir.display()
+                );
+                Check::warn(check, detail, vec![rewrite, "then restart the leaf node".to_owned()])
+            }
+        }
+        Err(e) => Check::warn(check, format!("{e:#}"), vec![rewrite]),
+    }
+}
+
 /// The leaf node's system account credentials, which carry the revocations pushed to the hub.
 fn check_leaf_system(
     setup: &Setup,
@@ -153,6 +178,7 @@ pub(super) async fn check_leaf(
         checks.push(Check::skip("leaf uplink ants", detail));
     }
     checks.push(check_leaf_store(&leaf, generic.clone(), now));
+    checks.push(check_store_seed(&leaf));
     checks.push(check_leaf_system(setup, &leaf, &uplink, generic, now));
     checks.push(check_listening(setup, &leaf, managed).await);
     checks.push(check_outbox(machine, members.as_deref(), uplink.as_ref().ok(), connected).await);

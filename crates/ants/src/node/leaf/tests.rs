@@ -518,9 +518,14 @@ impl Revocable {
     }
 
     fn start_leaf(&self) -> NatsServer {
+        self.start_leaf_with("")
+    }
+
+    /// The leaf node, with the configuration lines `extra` after its own.
+    fn start_leaf_with(&self, extra: &str) -> NatsServer {
         NatsServer::spawn_with(|dir| {
             let include = relative(&normalize(dir).unwrap(), &normalize(&self.files.join("leaf.conf")).unwrap());
-            format!("include {}\n", quote(&include.unwrap().to_string_lossy()))
+            format!("include {}\n{extra}", quote(&include.unwrap().to_string_lossy()))
         })
         .unwrap()
     }
@@ -566,6 +571,24 @@ async fn a_revocation_pushed_to_the_hub_reaches_the_leaf_and_outlives_its_restar
     let leaf_node = team.start_leaf();
     assert!(watched(&leaf_node.url, &team.b).await.is_ok(), "the restarted leaf refuses dev-b");
     assert!(watched(&leaf_node.url, &team.a).await.is_err(), "the restarted leaf forgot dev-a's revocation");
+}
+
+/// A leaf node's first start, with nothing in its JetStream store but what `ants leaf config` put there, registers the
+/// store account as JetStream starts, before its uplinks: loaded by the team and store accounts' uplinks at once,
+/// nats-server may leave the team account without the store account's imports.
+#[tokio::test]
+async fn a_first_start_loads_the_store_account_before_the_uplinks() {
+    let Some(team) = Revocable::new(false) else { return };
+    let seed = store_seed(&team.files.join("leaf.conf")).unwrap();
+    assert!(seed.is_file(), "no {}", seed.display());
+    let account = seed.parent().unwrap().file_name().unwrap().to_str().unwrap().to_owned();
+    let log = team.files.join("leaf.log");
+    let leaf_node = team.start_leaf_with(&format!("debug: true\nlog_file: {}\n", quote(&log.to_string_lossy())));
+    let text = fs::read_to_string(&log).unwrap();
+    drop(leaf_node);
+    let fetched = text.find(&format!("Account [{account}] fetch")).expect("the store account never loaded");
+    let uplinks = text.find("LeafNode Remote for Account").expect("no uplinks");
+    assert!(fetched < uplinks, "the store account loaded after the uplinks:\n{text}");
 }
 
 /// A leaf node down while a revocation is pushed to a hub with a `full` resolver catches up once back, with no

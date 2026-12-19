@@ -134,13 +134,59 @@ pub struct Leaf<'a> {
     pub listen: &'a str,
 }
 
-/// Write the leaf node configuration of `leaf` to `out`, replacing any earlier one.
+/// The file [`write()`] keeps in the store account's directory of the leaf node's JetStream store ([`store_seed`]).
+/// nats-server registers the accounts it finds a directory of there as JetStream starts, before the uplinks; without
+/// one, on a first start, the team and store accounts' uplinks both load the store account at once, and nats-server
+/// (2.15.3 and 2.15.4 alike) may leave the team account without some of its imports from it, the outbox's among
+/// them, until the leaf node restarts. nats-server removes an empty account directory as it starts, hence the file.
+const STORE_SEED: &str = "ants-store-account";
+
+/// Write the leaf node configuration of `leaf` to `out`, replacing any earlier one, and the store account's directory
+/// in its JetStream store ([`STORE_SEED`]).
 pub fn write(leaf: &Leaf, out: &Path) -> Result<()> {
     let out = normalize(out)?;
     let dir = out.parent().context("no directory for the leaf configuration")?;
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let text = render(leaf, dir)?;
-    fs::write(&out, text).with_context(|| format!("writing {}", out.display()))
+    fs::write(&out, text).with_context(|| format!("writing {}", out.display()))?;
+    let seed = store_seed(&out)?;
+    let account = seed.parent().context("no directory for the store account")?;
+    fs::create_dir_all(account).with_context(|| format!("creating {}", account.display()))?;
+    fs::write(&seed, "Has the leaf node load the store account before its uplinks (`ants leaf config`).\n")
+        .with_context(|| format!("writing {}", seed.display()))
+}
+
+/// Where [`write()`] keeps [`STORE_SEED`] for the leaf node configuration at `path`: in the directory of the store
+/// account, the one whose remote uses the store account credentials, under the `jetstream` directory nats-server puts
+/// in its `store_dir`.
+pub fn store_seed(path: &Path) -> Result<PathBuf> {
+    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let store_dir = value(&text, path, "store_dir")?;
+    let store_creds = crate::auth::leaf_store_creds(&PathBuf::from(value(&text, path, "credentials")?));
+    let account = store_account(&text, &store_creds)
+        .with_context(|| format!("{}: no remote with {}", path.display(), store_creds.display()))?;
+    Ok(Path::new(&store_dir).join("jetstream").join(account).join(STORE_SEED))
+}
+
+/// The account of the remote of the leaf node configuration `text`, as [`write()`] writes it, that connects with the
+/// credentials file `creds`.
+fn store_account(text: &str, creds: &Path) -> Option<String> {
+    let creds = normalize(creds).ok()?;
+    let quoted = |line: &str, key: &str| {
+        let value = line.trim().strip_prefix(key)?.trim_start().strip_prefix(':')?;
+        serde_json::from_str::<String>(value.trim()).ok()
+    };
+    let mut account = None;
+    for line in text.lines() {
+        if let Some(named) = quoted(line, "account") {
+            account = Some(named);
+        } else if let Some(named) = quoted(line, "credentials")
+            && normalize(Path::new(&named)).is_ok_and(|named| named == creds)
+        {
+            return account;
+        }
+    }
+    None
 }
 
 /// The machine name and uplink credentials of the leaf node configuration at `path`, as [`write()`] writes it.

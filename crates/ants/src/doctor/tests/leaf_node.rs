@@ -68,6 +68,7 @@ async fn a_leaf_reports_an_ant_its_uplink_misses_and_a_node_not_listening() {
     assert!(store.detail.starts_with("the store account uplink of the leaf node of m1"), "{store}");
     assert!(store.detail.ends_with("never expiring"), "{store}");
     assert_eq!(named(&checks, "leaf system uplink")[0].status, Status::Ok, "{checks:#?}");
+    assert_eq!(named(&checks, "leaf store")[0].status, Status::Ok, "{checks:#?}");
     let node = named(&checks, "leaf node")[0];
     assert_eq!(node.status, Status::Fail, "{node}");
     assert!(node.detail.starts_with("nothing listens on 127.0.0.1:1"), "{node}");
@@ -94,6 +95,13 @@ async fn a_leaf_reports_an_ant_its_uplink_misses_and_a_node_not_listening() {
     let skipped = named(&none, "leaf uplink ants")[0];
     assert_eq!(skipped.status, Status::Skip, "{skipped}");
     assert!(skipped.detail.starts_with("no ants served here"), "{skipped}");
+
+    // A leaf configuration written before the store account's directory: its first start may race.
+    std::fs::remove_dir_all(dir.join("jetstream")).unwrap();
+    let unseeded = check_leaf(&setup, Leaf::read(&leaf_config), &[], None, None, None, 0).await;
+    let unseeded = named(&unseeded, "leaf store")[0];
+    assert_eq!(unseeded.status, Status::Warn, "{unseeded}");
+    assert!(unseeded.fix[0].starts_with("ants leaf config m1"), "{unseeded}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -142,7 +150,7 @@ async fn a_leaf_s_store_and_system_uplinks_pass_after_the_uplink_is_respelled() 
     };
 
     let checks = check_leaf(&setup, Leaf::read(&leaf_config), &[], None, None, None, 0).await;
-    for name in ["leaf uplink", "leaf store uplink", "leaf system uplink"] {
+    for name in ["leaf uplink", "leaf store uplink", "leaf store", "leaf system uplink"] {
         let check = named(&checks, name)[0];
         assert_eq!(check.status, Status::Ok, "{check}");
         assert!(!check.detail.contains("/./"), "{check}");
@@ -205,7 +213,7 @@ async fn a_shared_cluster_leaf_has_no_system_uplink_to_fail() {
     let system = named(&checks, "leaf system uplink")[0];
     assert_eq!(system.status, Status::Ok, "{system}");
     assert!(system.detail.contains("shared-cluster leaf (no hub system account uplink)"), "{system}");
-    for check in ["leaf", "leaf uplink", "leaf store uplink"] {
+    for check in ["leaf", "leaf uplink", "leaf store uplink", "leaf store"] {
         assert_eq!(named(&checks, check)[0].status, Status::Ok, "{checks:#?}");
     }
     assert_eq!(named(&checks, "leaf node")[0].status, Status::Fail, "nothing listens on the port: {checks:#?}");
