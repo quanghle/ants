@@ -386,7 +386,8 @@ fi
 # Mutual exclusion: processes taking and releasing the lock in a tight loop, beside waiters polling, never hold it
 # together, which a counter written under the lock shows, also while lockers are killed with SIGKILL holding it and the
 # others race to break their locks. Each locker runs under a supervisor that reaps it and starts another. By default 4
-# lockers, 5 waiters and 6 kills; with ANTS_STRESS, 8 lockers, 15 waiters and 25 kills.
+# lockers, 5 waiters and 6 kills; with ANTS_STRESS, 8 lockers, 15 waiters and 25 kills. A locker writes the counter
+# through a file of its own renamed over it, so a kill mid-write leaves the old value or the new, never an empty one.
 if [ "${ANTS_STRESS:-0}" != 0 ]; then mx_lockers=8 mx_polls=15 mx_kills=25; else mx_lockers=4 mx_polls=5 mx_kills=6; fi
 echo 0 >"$work/counter"
 : >"$work/violations"
@@ -398,9 +399,9 @@ locker='
         c=$(cat "$2/counter")
         echo "$$ enter, counter $c" >>"$2/events"
         [ "$c" = 0 ] || grep -qx "$c" "$2/killed" || echo "$$ found $c" >>"$2/violations"
-        echo $$ >"$2/counter"
+        echo $$ >"$2/counter.$$" && mv -f "$2/counter.$$" "$2/counter"
         sleep 0.05
-        echo 0 >"$2/counter"
+        echo 0 >"$2/counter.$$" && mv -f "$2/counter.$$" "$2/counter"
         echo "$$ leave" >>"$2/events"
         slot_unlock
         echo >>"$2/locker.$$.n"
