@@ -69,6 +69,19 @@ The host is whoever runs the shared hub that colonies sign up on, with the servi
 - **One page for every hosted colony.** Every colony on the host is reached at one shared origin, the colony named in
   the path (quang, 2026-12-11, ants-7yv). Google and Apple accept sign-in only from origins registered with them, and a
   new colony never waits for a restart of the hub.
+- **The host's domains.** `https://anthubai.com` is that origin: the host's product, its page, sign-in and API (quang,
+  2026-12-17, ants-jbg). Passkeys are bound to this domain. Changing it invalidates existing passkeys and can
+  lock out a person with no other sign-in method (quang, 2026-12-16, ants-f5w).
+  Its root shows the marketing homepage to a visitor signed out and the dashboard to a person
+  signed in (quang, 2026-12-17, web-lyn). After enrollment the browser sets a fixed, identifier-free, host-only
+  cookie with `Secure`, `SameSite=Lax` and `Path=/`. At `/` this hint selects the dashboard or marketing page without
+  asking the accounts service. A stale hint grants no access. Every read and write still needs authorization, and
+  shared caches hold no private data. With a missing or blocked cookie an enrolled device reaches the app
+  from the marketing homepage, with no redirect loop and no new enrollment
+  (quang, 2026-12-17, web-lyn). Untrusted content, such as raw files, uploads, previews and artifacts, is served only
+  from `anthubusercontent.com`, a site apart with no login and no application cookies, out of storage that stays
+  private (quang, 2026-12-17, ants-jbg). `anthub.dev`, its subdomains included, is reserved and serves nothing (quang,
+  2026-12-17, ants-jbg).
 - **Sign-in is bound to the browser's key.** The page starts signing in with its device's public key, and the result
   is redeemed once, by proof that the page holds that key, so a code caught on its way back cannot sign credentials
   for another key (ants-7yv).
@@ -150,9 +163,9 @@ Inside ants nothing crosses colonies: no message, thread, board, team, trail or 
 
 ## What the host publishes
 
-The accounts service publishes on a bus account of its own, which a service such as anthub reads with a read-only
-role of its own beside its forge credentials in each colony; ants never calls the service, and the service never
-calls back (quang, 2026-12-10, ants-lxj; ants-7yv):
+The host publishes a signed directory. anthub reads the directory and follows changes through ants HTTP and
+SSE with read-only access separate from each colony's forge credentials (planned, quang, 2026-12-20, ants-jbg.1).
+ants never calls anthub (quang, 2026-12-10, ants-lxj). The directory covers the following records (ants-7yv).
 
 - **The handle directory**, handle to person id.
 - **Each colony's membership record**: the persons of its humans, with each one's name in the colony and role.

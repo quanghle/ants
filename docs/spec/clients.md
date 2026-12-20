@@ -45,11 +45,52 @@ a time:
 - **The docs** say how to set up a colony on a shared cluster and how to switch colonies; **`contrib/skills/`** need
   nothing, as an ant works in one colony.
 
+## Remote clients
+
+Planned after 0.17 (quang, 2026-12-16, ants-jbg, web-2x5). A CLI-only install, including `ants chat`, and
+ants-web use the same authenticated HTTP operations and resumable server-sent events (SSE). A human can send
+and read messages, follow tasks and live progress, and see the same [milestone status](tasks.md#milestones)
+from either. A read-only view stays read-only. The clients share a machine-readable contract for operations,
+errors and events. The page uses native TypeScript for this contract (quang, 2026-12-16, web-2x5).
+
+- **One contract.** The API schema is generated from ants-proto and checked for drift. The service computes
+  shared views such as home for the page. Results are checked against the CLI so both show the same work
+  (quang, 2026-12-20, ants-jbg.1).
+- **One device, one colony at a time.** Keys stay on the device. The device signs each ants request.
+  No ants session is issued (quang, 2026-12-20, ants-jbg.1). Registration and renewal reach the signer
+  through the service. An administrator can approve a new device over HTTP from any authenticated
+  device of that administrator. Only the signer holds the account key and signs credentials
+  (quang, 2026-12-16, ants-jbg). Granting admin rights requires an explicit grant
+  for that device and fresh authentication by the approver for that grant. A web device can approve only
+  non-admin devices ([colony.md](colony.md#admins-and-admin-orders), quang, 2026-12-20, ants-f5w).
+- **Access follows the device.** Each operation preserves the rights and limits of permissions version 5.
+  No request, event or cursor gives access across accounts or colonies. The service checks current rights on
+  request, replay and live delivery. Revocation ends the affected streams at once and late answers can no longer
+  update the view (quang, 2026-12-16, ants-jbg, ants-vct).
+- **Sealed messages** and attachments stay sealed through storage, delivery and replay. Only a device with a
+  recipient key can open them. The page shows a sealed message as sealed until opening it is supported
+  ([messaging.md](messaging.md#sealed-messages-between-humans), quang, 2026-12-16, ants-jbg).
+- **While disconnected** a client fails writes immediately and marks cached reads stale, even on a machine
+  where [workers keep running](operations.md#what-runs-where) (quang, 2026-12-20, ants-jbg.1).
+- **On reconnect** the client resumes from the last event with an opaque cursor valid only for that service,
+  colony, scope, source generation and restore epoch. Repeated events for the same item and revision count
+  once. A gap or stale cursor calls for a fresh snapshot of the affected scope. Stored messages, deadlines
+  and wakes survive a longer absence (quang, 2026-12-16, ants-vct, ants-l1m). The initial replay window is
+  24 hours. Confirm the final window after measurements in ants-zf9 and hub-g6t (quang, 2026-12-20, ants-jbg.1).
+- **Versions.** The service supports the current and immediately preceding API protocols so the CLI and open
+  pages can keep working through a service upgrade. This window follows protocol versions, independent of
+  release numbers (quang, 2026-12-20, ants-jbg.1).
+- **Other surfaces** (quang, 2026-12-16, ants-jbg). Admin orders travel over HTTP with the administrator's
+  proof for the target machine to check. Session MCP tools stay local to the daemon, so the board and trail
+  skills need no changes. The messaging skill in `contrib/skills/` covers selecting a service and signing in.
+  The docs cover the API, device access, installing each role, restarting the service, upgrading and recovering
+  from an interrupted upgrade.
+
 ## The `ants` command line
 
-One binary, `ants`, is every role: the CLI, `ants chat`, the daemon and the services (README.md). As a client it gives
-humans and scripts every action one command at a time, grouped by area: setup and identity (colony.md), conversation and
-delivery (messaging.md), ants and teams (ants.md, colony.md), tasks and boards (tasks.md), trails (trails.md), schedules
+The CLI gives humans and scripts remote commands grouped by area (planned, quang, 2026-12-16, ants-jbg).
+These cover identity (colony.md), conversation and delivery (messaging.md),
+ants and teams (ants.md, colony.md), tasks and boards (tasks.md), trails (trails.md), schedules
 and reminders, and operations (operations.md). The commands are listed in docs/cli.md#commands. Bare `ants` on a
 terminal opens `ants chat` (docs/cli.md).
 
@@ -94,12 +135,10 @@ terminal's mouse, notifications and clipboard (quang, 2026-11-18, ants-yyiru).
 The web client lets a human use ants from a browser, phone first, without installing ants (quang, 2026-11-23,
 ants-e6n5e).
 
-- **The browser is a device of its human.** It reaches the bus itself with web credentials of its own, signed when
-  the person signs in on the host or registers with a self-hosted colony's signer, or granted by an admin; no server
-  holds a human's credentials for it (quang, 2026-11-23, ants-e6n5e, C1 a, C4 b; quang, 2026-11-23, ants-9tty7.22;
-  quang, 2026-12-11, ants-7yv). The browser talks to the hub's WebSocket, to anthub's API and, on the host, to the
-  accounts service directly, with nothing between them, and the CDN that serves the page is one more server that holds
-  no credentials and keeps no session (quang, 2026-12-10, web-c8k; ants-9tty7.1, .22; ants-7yv).
+- **The browser is a device of its human.** Its own credentials come from signing in on the host, registering
+  with a self-hosted colony's signer or an admin grant. No server holds the human's private key (quang, 2026-11-23,
+  ants-e6n5e, C1 a, C4 b). The page reaches the [ants service](#remote-clients), anthub when configured and,
+  on the host, the accounts service (planned, quang, 2026-12-16, ants-jbg, web-2x5).
 - **Signing up.** The hosted page offers Google, Apple, GitHub and passkeys, lists colonies, devices and linked
   providers, and creates team colonies and invitation links ([accounts.md](accounts.md)) (quang, 2026-12-11,
   ants-7yv) (quang, 2026-12-16, ants-f5w). A hosted team colony can also offer sign-in through the enterprise
@@ -107,32 +146,28 @@ ants-e6n5e).
   (quang, 2026-12-20, ants-f5w) (planned, web-idv.14).
 - **Its key stays in the browser.** The browser's key cannot be copied out of it, and a browser that cannot keep one so
   is refused (quang, 2026-11-23, ants-e6n5e, C5 b).
-- **Same logic.** The page runs the client logic the CLI and `ants chat` share (quang, 2026-11-23, ants-e6n5e, C2 b).
+- **Shared views.** The page displays the [service's results](#remote-clients) for views shared with the CLI
+  and `ants chat` (planned, quang, 2026-12-20, ants-jbg.1).
 - **Released and hosted apart from ants.** ants-web releases on its own and its page is hosted on its own, as a
   Cloudflare Worker, scaling apart from ants (quang, 2026-12-10, web-c8k; quang, 2026-12-10, ants-vxe). Every colony
   signed up on the host shares one origin, the colony named in the path, and a self-hosted colony has an origin of its
-  own (quang, 2026-12-11, ants-7yv). A self-hosted colony's page learns its hub, its anthub when the colony runs one,
-  and the bootstrap credentials it registers its device with from its host's entry in the deployment's directory, not
-  from anything ants generates (quang, 2026-12-10, web-c8k; ants-9tty7.12); its content security policy allows its own
-  origin, its colony's hub and, when configured, its anthub only, set per host from that directory (ants-9tty7.38;
-  web-c8k). On the host the page needs no bootstrap credentials, as its device's credentials come from signing in, and
-  its content security policy allows its own origin, the shared hub, the shared anthub and the accounts service only
-  (ants-7yv).
+  own (quang, 2026-12-11, ants-7yv). The deployment directory names the self-hosted
+  colony's service and optional anthub. The page's content security policy allows its own origin and the configured
+  services only, including the accounts service on the host. The page needs no bus credentials to register
+  (quang, 2026-12-10, web-c8k, planned, quang, 2026-12-16, ants-jbg).
 - **ants serves no page.** ants never fetches, pins, embeds or serves the web client's page, on a hub or on a single
   machine: ants has no `ants web` or `ants web export`, no build feature for the page and no pinned digest of it
   (quang, 2026-12-10, ants-vxe; ants-9tty7.21, .29) ([operations.md](operations.md#upgrades-and-releases)).
-- **The latest page, versions informational.** Before 1.0 the hubs and the latest page are upgraded together, and an
-  older hub is told to run `ants update` (quang, 2026-12-10, web-c8k, settled question 3; ants-9tty7.28). The page
-  shows the ants release it is built against and the hub's ants version where the hub states one, refuses nothing on
-  them, and offers a reload when a newer page is deployed (quang, 2026-12-10, web-c8k; ants-9tty7.25; planned,
-  ants-vb5).
-- **Rights from its credentials.** Web credentials carry a device id, and the page's views follow the rights their
-  allow lists grant; neither web nor bootstrap credentials are refused for another permissions version (ants-9tty7.34;
-  web-c8k; planned, ants-bwb). A view its credentials lack a right for is hidden, with an offer to renew them. Besides
-  messages, a web device reads tasks, trail runs and anthub's events on the bus, read-only: boards, tasks, the task
-  queue and trail runs by direct gets, their changes from the republish of their streams on `ants.kv.<bucket>.>`,
-  creating no consumer, from permissions version 5 (web-c8k; quang, 2026-12-15, ants-iun). It also reads its own human's thread states, read-only, so that it counts what waits on the human as home
-  does: the human's reminders, snoozes, pinned and archived threads, the snoozes, pins and archives its assistant keeps
+- **Versions.** The page shows the release used to build it and the service release when available, and
+  offers a reload when a new page is deployed (quang, 2026-12-10, web-c8k, planned, ants-vb5). The
+  [API protocol](#remote-clients) determines support (planned, quang, 2026-12-20, ants-jbg.1).
+- **Rights from its credentials.** Web credentials identify the device. A different permissions version alone
+  never disqualifies web or bootstrap credentials. A view without the required rights is hidden with an offer
+  to renew (quang, 2026-12-10, web-c8k, ants-9tty7.34, planned, ants-bwb). Besides messaging, the page has
+  read-only access to boards, tasks, the queue, milestones, trail runs and forge events (quang, 2026-12-15,
+  ants-iun, planned, quang, 2026-12-16, ants-jbg). It also reads its own human's thread states, read-only,
+  so that it counts what waits on the human as home does: the human's reminders, snoozes,
+  pinned and archived threads, the snoozes, pins and archives its assistant keeps
   for it included, and which threads are done; never another human's, and never a write (quang, 2026-12-09,
   hub-p95.7, ants-vlz). It takes the assistant's only from an ant both the human's standing grant designates
   and a current record verifies, issued as that human's assistant with a key not revoked; neither alone is enough
@@ -144,7 +179,7 @@ ants-e6n5e).
   status view, read-only, agrees with `ants chat`'s (planned; quang, 2026-12-14, ants-nu3;
   [tasks.md](tasks.md#milestones)).
 - **Its own repo.** The page is built in the repo ants-web (quang, 2026-11-23, ants-a7pr0: "we should separate web app
-  into another repo"), against ants-client at an ants release tag, never a checkout of ants beside it; its checks run
+  into another repo"), against the contract at an ants release tag, never a checkout of ants beside it; its checks run
   the page against the downloaded, verified ants release of that tag (ants-9tty7.27, .29; web-c8k). ants-web is the web
   client of the colony and of anthub, and its repo lives on anthub (ants-web.git) (quang, 2026-12-10, web-cc9), with
   no GitHub mirror (quang, 2026-12-10, ants-vxe).
@@ -181,10 +216,10 @@ instruction (docs/architecture/mcp-tools.md).
 ## `ants doctor`
 
 `ants doctor` audits a machine without changing it: each check reports ok, warn, fail or skip, with the fix for anything
-not ok. It covers config and credentials, the bus and the colony, ants and sense, trails, schedules, teams, channels,
-tasks, the services and the WebSocket listeners, each of which must set a non-empty `allowed_origins`, as the hosted
-page reaches the hub's WebSocket; it checks no page (docs/cli.md#identity-setup-completions-and-doctor; quang,
-2026-11-23, ants-9tty7.21; quang, 2026-12-10, ants-vxe).
+not ok. On a CLI-only install it checks configuration, device credentials, service reachability, versions and
+colony health. Local service and worker checks cover the bus, listeners, storage, ants and sense, harnesses,
+trails, schedules, teams, channels and tasks. There is no page to check locally (docs/cli.md, quang, 2026-12-10,
+ants-vxe, planned, quang, 2026-12-16, ants-jbg).
 
 ## Admin orders
 
@@ -218,9 +253,8 @@ running trails, working the task board, and watching a pull request with a trail
 - **Everything in the web client's first version.** It leaves out tool requests, questions, home, channels, reactions,
   attachments and human direct messages, which come with parity later (quang, 2026-11-23, ants-9tty7.23; quang,
   2026-12-10, ants-lxj).
-- **Compatibility between the page, ants and anthub before 1.0.** No backward compatibility (quang, 2026-12-10,
-  ants-lxj): any change may break between them and none bumps a version; the hubs and the latest page are upgraded
-  together, and the versions the page shows are informational (quang, 2026-12-10, web-c8k; ants-9tty7.28).
+- **General backward compatibility before 1.0.** Releases may break compatibility (quang, 2026-12-10,
+  ants-lxj). The only exception is the [ants API window](#remote-clients) (planned, quang, 2026-12-20, ants-jbg.1).
 - **`ants dash`.** It is to be removed; the terminal's client is `ants chat` (quang, 2026-11-18, ants-yyiru; quang,
   2026-12-10, ants-lxj).
 - **Home order steering ants.** Marking a thread done, snoozing it or reordering home changes what the human sees, never

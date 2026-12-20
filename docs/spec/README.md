@@ -5,9 +5,10 @@ the humans who own the work (quang, 2026-11-13, ants-bdh). This spec says what a
 
 ## Principles
 
-1. **Headless, across machines, over one bus.** An ant runs on any machine of the colony with no terminal attached,
+1. **Headless, across machines, over one internal bus.** An ant runs on any machine of the colony without a terminal,
    and reaches every other ant and human through the bus, behind NAT and firewalls, with no inbound port and no SSH
-   (quang, 2026-11-13, ants-bdh).
+   (quang, 2026-11-13, ants-bdh). Human clients reach the service over authenticated HTTP and follow changes
+   over resumable server-sent events (planned, quang, 2026-12-16, ants-jbg).
 2. **Ants settle what they can before a human is interrupted.** A question goes up a chain of ants first, and
    reaches a human only when the ants cannot settle it; conversations between ants spend bounded turn budgets so
    they cannot run on unwatched (quang, 2026-11-13, ants-lywt).
@@ -19,16 +20,15 @@ the humans who own the work (quang, 2026-11-13, ants-bdh). This spec says what a
    before a crash, such as a command it ran, may run again when its turn is retried.
 5. **Work starts without a model.** The board assigns work and starts it; no ant has to be prompted to look for it
    (quang, 2026-12-01, ants-h38qy).
-6. **Small.** One `ants` binary is the CLI, the terminal client, the daemon and the services; an idle daemon serving
-   one ant, with that ant's memory open, keeps under 10 MB of private memory, and no helper process runs per session
-   (quang, 2026-11-13, ants-bdh; quang, 2026-11-16, ants-e1b.9).
-7. **ants stands alone.** ants works fully without anthub or any other service built on it, and never depends on one;
-   such a service depends on ants one way, on a released version of its wire contract and on the bus for identity,
-   revocation and events (quang, 2026-12-10, ants-lxj; quang, 2026-12-09, hub-p95). What such a service puts on the
-   bus for ants to read, such as a forge's events and state, is ants' contract, defined in ants-proto and implemented
-   by the service at a pinned release (quang, 2026-12-10, ants-y7z).
-8. **No backward compatibility.** A release may change any behavior, the wire, stored state and the hooks contract
-   included; an upgrade migrates or resets incompatible state by hand, with no compatibility layer (quang, 2026-12-03,
+6. **Small.** The Rust CLI and service install independently (planned, quang, 2026-12-16, ants-jbg).
+   An idle daemon serving one ant, with that ant's memory open, keeps under 10 MB of private memory.
+   No helper process runs per session (quang, 2026-11-13, ants-bdh; quang, 2026-11-16, ants-e1b.9).
+7. **ants stands alone.** ants works fully without anthub or any other service built on it, and never depends on one
+   (quang, 2026-12-10, ants-lxj). anthub pins a release of ants-proto (quang, 2026-12-10, ants-y7z) and uses
+   ants HTTP and SSE for identity, revocation, events and forge state (planned, quang, 2026-12-20, ants-jbg.1).
+8. **One compatibility exception.** The ants service supports the current and immediately preceding API protocols
+   through upgrades (planned, quang, 2026-12-20, ants-jbg.1). Otherwise a release may change behavior, the wire,
+   stored state and hooks. Operators migrate or reset incompatible state by hand (quang, 2026-12-03,
    ants-juktx; quang, 2026-12-10, ants-lxj). A breaking change to what hooks read is announced in the release notes
    (quang, 2026-12-10, ants-lxj). Compatibility from 1.0 on is for 1.0 to decide (quang, 2026-11-23, ants-a7pr0).
 9. **A feature lands with its surfaces.** A feature says what it offers on each surface (the CLI, `ants chat`, the web

@@ -38,26 +38,25 @@ before: the history is git's and the issues'.
   shared hub and its accounts service, or runs on a NATS server of its own or as one account on a cluster someone
   else hosts for many colonies (quang, 2026-12-10, ants-y8j; quang, 2026-12-11, ants-7yv). See
   [operations](operations.md).
-- **Services** such as anthub, the colony's git forge, build on ants: they take ants' identity and revocations from
-  the bus and publish their events on it. ants serves them and never needs them (quang, 2026-12-10, ants-lxj; see
-  [ants and anthub](#ants-and-anthub)).
+- **Services** such as anthub, the colony's git forge, rely on ants for identity and revocations and supply
+  events to ants. ants works independently (quang, 2026-12-10, ants-lxj, [ants and anthub](#ants-and-anthub)).
 
 ## ants and anthub
 
-anthub, the colony's git forge, is the first service built on ants, and quang's design of 2026-12-09 settles how the
-two meet (quang, 2026-12-09, hub-p95; anthub's `docs/design/ants.md`):
+anthub is the first service built on ants (quang, 2026-12-09, hub-p95).
 
 - **Apart.** anthub stays its own repository, release and server on its own machine. It takes ants-proto at a released
   version; ants installs, updates and bundles nothing of anthub.
-- **On the bus.** anthub connects with credentials of a `forge` role, allowed only to publish its events, keep the
-  current state of its pull requests and check runs on the bus (planned; quang, 2026-12-10, ants-y7z), read
-  revocations, and read the boards' tasks and the colony's identities. It refuses a revoked key as soon as it reads the
-  revocation; while the hub is out of reach it goes on with the last list it read, and catches up once the hub is back.
-- **Events.** anthub publishes what happens to pull requests, checks and its merge queue as events on the bus, apart
+- **Last to move.** After the CLI and Web, anthub leaves the bus for authenticated ants HTTP operations and
+  resumable SSE (planned, quang, 2026-12-20, ants-jbg.1). Its forge role reads identities, revocations and tasks,
+  submits events and supplies current pull request and check state. ants never has to contact anthub. A revoked
+  key is refused as soon as its revocation arrives. During an outage anthub keeps the last list and catches up
+  on reconnect (quang, 2026-12-09, hub-p95).
+- **Events.** anthub publishes changes to pull requests, checks and the merge queue as events apart
   from the colony's messages. Events are facts, not commands, and anthub's API stays the truth. An ant's daemon wakes
   the ant on the thread linked to a pull request when the pull request changes.
 - **Waits.** A task waits on an anthub pull request, check run or review natively, fired by events with no polling and
-  read from the state anthub keeps on the bus, so ants never calls anthub (planned; quang, 2026-12-10, ants-y7z). A
+  read from the state anthub supplies to ants, so ants never calls anthub (planned; quang, 2026-12-10, ants-y7z). A
   review recorded on anthub closes the reviewer's review task with its verdict, and a pull request linked as a task's
   result closes the task when it lands.
 - **Views.** The web client gains anthub's code views (pull requests, checks, the queue, sources) beside the boards,
@@ -85,8 +84,9 @@ Weighed and left out, so a later request starts from here. Each area lists its o
 - **Depending on anthub.** anthub hosts the ants repo and builds on ants' identity, but nothing in ants needs it:
   a colony installs, runs and upgrades with no forge at all (quang, 2026-12-10, ants-lxj).
 - **Issues in anthub.** The boards of ants are the one issue tracker (quang, 2026-12-09, hub-p95).
-- **Backward compatibility, the hooks contract included.** A compatibility layer was removed rather than kept (quang,
-  2026-12-03, ants-juktx), and none is kept anywhere (quang, 2026-12-10, ants-lxj).
+- **General backward compatibility.** Before 1.0 even the hooks contract may change (quang, 2026-12-10,
+  ants-lxj). Only the [ants API](clients.md#remote-clients) supports the preceding protocol through upgrades
+  (planned, quang, 2026-12-20, ants-jbg.1).
 - **A role field on an ant.** What an ant is for is its `whoami`, its capabilities and the assignments it holds
   (quang, 2026-11-19, ants-7570g).
 - **Anything crossing colonies.** Colonies on one cluster or one anthub share no messages, boards, teams or ants; an

@@ -24,8 +24,9 @@ compare to skill" (quang, 2026-11-18, ants-tybyn, C1). A trail is handed to ants
 
 ## The script and its places
 
-A trail is a file in the subset of Python that Monty runs, so ants still ships as one binary and no process stays behind
-once a script stops computing (quang, 2026-11-18, ants-tybyn, C2, C3). It reaches the host only through a few calls
+A trail is a file in the subset of Python that Monty runs on the worker (planned, quang, 2026-12-16, ants-jbg).
+No process stays behind once a script stops computing (quang, 2026-11-18, ants-tybyn, C2, C3).
+The script reaches the host only through a few calls
 (steps to ants, questions to the owner, child runs, moves, fan-out, notes), has no files, network or subprocesses, and
 the same answers always produce the same calls (docs/trails.md#the-script).
 
@@ -199,7 +200,9 @@ an ant repeats into a saved trail ([sense.md](sense.md); docs/trails.md).
 
 - **CLI.** `ants trail` for trails, runs, tips, credit and the map; `ants colony set --navigator` (docs/trails.md).
 - **`ants chat`.** `/trail` and the side panel (quang, 2026-12-05, ants-1e69f).
-- **Web client.** No trails or map yet; they come with parity with `ants chat` (planned, ants-rix).
+- **Web client.** Follow run progress read-only. As in the CLI and `ants chat`, reconnecting resumes the view
+  without starting another run. The worker keeps running while the client is away
+  ([clients.md](clients.md#remote-clients), planned, quang, 2026-12-16, ants-jbg). The map comes later (ants-rix).
 - **MCP tools of an ant.** Running, saving, finding, rating, tips, `change_route` and `navigate` (docs/trails.md).
 - **Admin orders.** Stop and resume runs; map pins and bans need human credentials and have no order (docs/trails.md;
   quang, 2026-12-09, ants-yg6tz).

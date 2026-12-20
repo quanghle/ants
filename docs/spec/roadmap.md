@@ -4,6 +4,10 @@ What is decided and not yet built, what the current build does not do, and what 
 
 ## What is planned
 
+- **After 0.17** the [CLI and service install separately](operations.md#what-runs-where). The CLI and Web
+  move to [HTTP and resumable SSE](clients.md#remote-clients) first. [anthub](product.md#ants-and-anthub)
+  leaves the bus last (quang, 2026-12-16, ants-jbg, quang, 2026-12-20, ants-jbg.1).
+
 Work quang has decided and the team has not finished, each area marking its part as planned with the task that carries
 it: the web client's first version and its way to parity with `ants chat` (ants-8u0, ants-rix); the web client released
 and hosted by ants-web on its own (web-c8k's follow-ups); the board's pilot and the questions asked again after it
@@ -39,9 +43,8 @@ What the current build does not yet do, so no area promises it:
   (docs/transport.md#revocation). With enterprise OIDC, a removal notice triggers immediate revocation and periodic
   membership checks cover missed notices ([colony](colony.md#humans-joining-and-leaving))
   (quang, 2026-12-20, ants-f5w) (planned, ants-f5w).
-- **One forge on the bus.** A colony's waits read the state of one bus forge: a second anthub, or another forge
-  keeping state on the same colony's bus, is not supported. GitHub and Forgejo waits are unaffected, as they go through
-  trails (quang, 2026-12-10, ants-y7z).
+- **One forge per colony.** A colony's waits use the state supplied to ants by one forge. GitHub and Forgejo
+  waits still go through trails (quang, 2026-12-10, ants-y7z, quang, 2026-12-20, ants-jbg.1).
 - **The account key's machine.** Until the keeper is split off (ants-qg9.9), `ants signer`, which holds the account
   key, also serves tasks, teams, trails and reactions.
 - **Growth.** Sense data is append-only and nothing compacts it yet (ants-x39hk.11.1), and the trail buckets keep every
@@ -81,6 +84,3 @@ A rule nobody decided goes here, as a question with its options, until quang ans
   the host admit no email domain. Does a self-hosted colony keep its grants by GitHub organization or team and by
   email domain, and does a Google Workspace domain count as one? Options: (a) all kept, Google Workspace domains
   included; (b) GitHub grants kept, email domains dropped; (c) only approval by a human of the colony.
-- **The shared origin's domain** ([accounts](accounts.md#signing-up), ants-7yv). Which domain serves the host's page,
-  and so is registered with Google, Apple and GitHub? Passkeys are bound to it too: changing the domain later voids
-  every passkey, and a person who signed up with a passkey alone loses access (ants-f5w).

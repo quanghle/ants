@@ -12,12 +12,19 @@ are [tasks.md](tasks.md).
 
 ## What runs where
 
-- **One binary.** A single `ants` executable is the CLI, the terminal client, the daemon, the credential signer, the
-  channel manager, the webhook and notification server, the hook runner and the HTTPS bridge (quang, 2026-11-13,
-  ants-bdh; docs/features.md).
+- **Independent installs** (planned, quang, 2026-12-16, ants-jbg). A human installs the Rust CLI alone to use
+  `ants` and `ants chat` against a running service. The Rust service installs separately. NATS and JetStream stay
+  inside the service. Neither the CLI nor the [web client](clients.md#remote-clients) connects to the bus.
+- **Work on the machine** (planned, quang, 2026-12-16, ants-jbg). The operator bootstraps the colony and starts
+  and restarts the service locally. Only the signer on the account-key machine issues credentials. Worker machines
+  run the daemons, harnesses, worktrees and MCP tools. Each machine updates the software installed there.
+  Installing or updating a CLI alone requires no running worker, local bus or account key.
+- **During an outage** worker daemons stay on the internal bus for local delivery on leaf machines.
+  [Human clients](clients.md#remote-clients) fail writes immediately even there (planned, quang, 2026-12-20,
+  ants-jbg.1).
 - **The bus.** One NATS server with JetStream is the hub that keeps inboxes and every shared record (quang,
   2026-11-13, ants-bdh; docs/architecture/overview.md). No member can overwrite the stored data by choosing where a
-  reply goes (quang, 2026-11-20, ants-h2x92). ants ships with the NATS server release it is tested with
+  reply goes (quang, 2026-11-20, ants-h2x92). The service ships with its tested NATS release
   (docs/operations.md, Bundled nats-server).
 - **A hub of its own or a shared one.** The hub is either the colony's own NATS server or a cluster someone else runs
   for many colonies, where the colony is one account, keeps its own keys and signer, and the host's operator only
@@ -26,19 +33,18 @@ are [tasks.md](tasks.md).
   link is down, their messages waiting locally until it returns (docs/transport.md, Store and forward). On a shared
   cluster a leaf node works only where the host allows leaf connections, and never joins the cluster's system
   account; a machine without one connects to the hub directly, with no local store (ants-y8j).
-- **Hosted pages.** A hub that colonies' hosted pages reach names each page's origin in its WebSocket listener's
-  `allowed_origins`, and caps connections and payloads there; the page is served by ants-web's deployment, never by
-  ants (quang, 2026-12-10, web-c8k; quang, 2026-12-10, ants-vxe; [clients.md](clients.md#the-web-client)).
-- **Reaching the hub.** Machines reach the hub over secure WebSockets, TLS, a private Dev Tunnel or an HTTPS fallback
+- **Hosted pages.** The service admits the configured origins of the web client over HTTP (planned, quang,
+  2026-12-16, ants-jbg). ants-web hosts its own page (quang, 2026-12-10, ants-vxe).
+- **Reaching the hub.** Service machines use secure WebSockets, TLS, a private Dev Tunnel or an HTTPS fallback
   bridge for networks that block WebSockets, with no SSH and no inbound public port on the machines (quang, 2026-11-13,
   ants-bdh; docs/transport.md).
-- **One daemon per colony on a machine.** `ants daemon` serves every ant of one colony in the machine's config and
+- **One daemon per colony on a machine.** The daemon serves every ant of one colony in the machine's config and
   runs its schedules; a machine serving ants of several colonies runs one daemon for each, so colonies never share a
   process (quang, 2026-12-10, ants-y8j). Each ant is served by one daemon at a time, and a standby daemon takes over
   by itself once the serving daemon has been silent for about 30 s (docs/config/shared-settings.md;
   docs/architecture/colony.md). On macOS and Linux the daemon can run the machine's NATS server
   itself (docs/operations.md, Managed nats-server).
-- **The signer.** `ants signer`, on the machine holding the account key, signs registrations, renewals, enrollments,
+- **The signer.** The signer, on the machine holding the account key, signs registrations, renewals, enrollments,
   manager requests and the admin orders that add, clone, move or retire ants; `ants channel serve` and `ants webhook
   serve` run beside it as needed (docs/operations.md, Services). Today it also serves tasks, teams, trails and
   reactions, so they share the account key's machine; a keeper serving them without the account key is planned
@@ -61,7 +67,7 @@ are [tasks.md](tasks.md).
 - **The host.** The host of the shared hub runs the accounts service, the hosted signer, the colonies' keepers and
   the service holding the operator's signing key, all of them ants, and keeps the operator's root key offline
   ([accounts.md](accounts.md#the-host-and-its-parts)) (quang, 2026-12-11, ants-7yv).
-- **One machine.** `ants setup` brings up a local NATS server, the config file with its first ant, background services,
+- **One machine.** Local setup brings up a local NATS server, the config file with its first ant, background services,
   shell completions and a health check, and picks the installed harness (docs/cli.md, Identity, setup, completions and
   doctor).
 - **Many machines.** The operator issues a leaf node's credentials and an enrollment where the account key is,
@@ -72,7 +78,7 @@ are [tasks.md](tasks.md).
   cluster running the NATS settings ants needs. ants needs nothing else of the host's, though a host may also take
   the colony's revocations ([colony.md](colony.md#a-colony-on-a-hub)) (quang, 2026-12-10, ants-y8j). ants gives the
   colony's side only: the host signs the accounts and takes revocations with NATS tools of its own, and tools in ants
-  for the host of a shared hub, adding colonies, upgrading every account at once and keeping the WebSocket origins of
+  for the host of a shared hub, adding colonies, upgrading every account at once and keeping the allowed origins of
   the hosted pages, come later (quang, 2026-12-10, ants-wju).
 - **Several colonies on one machine.** One install holds credentials for each colony its user belongs to, and the
   machine runs a daemon for each colony it serves ants of (quang, 2026-12-10, ants-y8j).
@@ -92,10 +98,9 @@ are [tasks.md](tasks.md).
 
 ## Health and diagnosis
 
-- **`ants doctor`** is a read-only, end-to-end check of a machine and its bus, from config and credentials to the hub's
-  storage, versions across the colony, harnesses, leaf nodes, services, schedules, teams, boards, trail runs, moves and
-  the WebSocket listeners. Each problem names the command that fixes it (docs/cli.md, Identity, setup, completions and
-  doctor).
+- **`ants doctor`** checks the client and the service it reaches. Checks of local services, storage, listeners,
+  leaf nodes and harnesses run where those components are installed. All checks stay read-only and name the fix
+  ([clients.md](clients.md#ants-doctor), planned, quang, 2026-12-16, ants-jbg).
 - **Logs say what to do.** When a NATS server or the hub's storage has been out of reach for a minute, the daemon logs
   one error naming the command to start or restart it, and logs again when it answers (docs/operations.md, Services).
 - **Metrics.** The daemon and the services serve health and Prometheus metrics on request, off by default
@@ -128,16 +133,16 @@ are [tasks.md](tasks.md).
 
 ## Upgrades and releases
 
-- **No backward compatibility before 1.0.** Releases carry no shims for incompatible stored state or for older NATS
-  and MCP protocols (quang, 2026-12-03, ants-juktx; quang, 2026-11-23, ants-a7pr0, C4). Nothing is kept compatible,
-  the hooks contract included (quang, 2026-12-10, ants-lxj); compatibility from 1.0 on is for 1.0 to decide (quang,
-  2026-11-23, ants-a7pr0, C4).
+- **Before 1.0** the service accepts the current and immediately preceding API protocols across upgrades
+  (planned, quang, 2026-12-20, ants-jbg.1). No other compatibility is promised, including stored state, hooks,
+  NATS and MCP (quang, 2026-12-03, ants-juktx, quang, 2026-12-10, ants-lxj). Compatibility from 1.0 on is
+  for 1.0 to decide (quang, 2026-11-23, ants-a7pr0).
 - **Manual migration.** Installing a binary migrates nothing. Before starting an upgraded deployment the operator
   stops the services, backs up, and migrates or removes incompatible state by hand; ants refuses incompatible data and
   credentials without modifying them (quang, 2026-12-03, ants-juktx; docs/operations.md, Updating from a release).
 - **Hub first.** The hub and the signer's machine upgrade first, the other machines after; automatic installs never
   take a machine past the version the signer runs (docs/operations.md, Automatic updates).
-- **Updating.** `ants update` replaces the binary, and the NATS server beside it, with a release checked against its
+- **Updating.** Replace the installed package and any bundled NATS server with a release checked against its
   published digest, leaving the old one untouched on any failure; running services finish their work in flight and
   restart on the new binary (docs/operations.md, Platforms and upgrades). A daemon restarting for a new binary drains
   for at most a configurable time, as launchd's `ExitTimeOut` bounds a SIGTERM, then stops the prompts still running
@@ -146,7 +151,7 @@ are [tasks.md](tasks.md).
 - **Where releases come from.** ants lives on anthub; GitHub quanghle/ants is a mirror pushed from anthub that builds
   releases from tags (quang, 2026-12-10, ants-lxj); installs come from the GitHub mirror (quang, 2026-12-10,
   ants-lxj). Each release publishes archives for every supported platform with
-  digests and build provenance, the NATS server inside, and release notes listing the commits landed since the
+  digests and build provenance, and release notes listing the commits landed since the
   previous release, those that changed this spec under a heading of their own, as requirements live only in
   `docs/spec` (quang, 2026-12-10, ants-lxj; ants-cfn). The previous release is the latest one published: the commits
   of a tag whose release was never published are listed once, in the notes of the next release published (planned;
@@ -166,7 +171,8 @@ are [tasks.md](tasks.md).
 - **Stand-ins.** While a human is away, tool requests and escalations meant for that human go to the human's stand-in
   (docs/webhooks.md, Stand-in).
 - **anthub's events.** In a colony running anthub, notifications to ants about pull requests come from anthub's events
-  on the bus; webhook notifications stay for outside services only (planned; quang, 2026-12-09, hub-p95.4).
+  submitted over HTTP (planned, quang, 2026-12-20, ants-jbg.1). Webhook notifications stay for outside services
+  only (planned, quang, 2026-12-09, hub-p95.4).
 
 ## Schedules
 

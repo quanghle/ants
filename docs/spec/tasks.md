@@ -258,8 +258,8 @@ tasks come by priority, then age, then id (quang, 2026-12-14, ants-nu3).
 
 Removing work changes the plan, nothing else: it never deletes commits, closes a task or proves code is left out of a
 release (quang, 2026-12-14, ants-nu3). ants reads no repository and calls no forge ([principle
-7](README.md#principles)): what it knows of code is what its task log and links record, the state a forge keeps on the
-bus and what one who acts for the board attests; anything else shows as unknown, never guessed from times. Before a
+7](README.md#principles)): what it knows of code is what its task log and links record, the state a forge supplies
+to ants and what one who acts for the board attests; anything else shows as unknown, never guessed from times. Before a
 removal applies, it shows the tasks, dependencies and linked pull requests it affects and, for each board, its target
 and the evidence on it (quang, 2026-12-14, ants-nu3, ants-nu3.3.2):
 
@@ -267,8 +267,8 @@ and the evidence on it (quang, 2026-12-14, ants-nu3, ants-nu3.3.2):
   set by one who acts for the board; each piece of evidence names the target it is of and when it was observed (quang,
   2026-12-14, ants-nu3.3.2).
 - **Three kinds of evidence, shown apart.** *Landed*: the pull request landed, with the commit its landing made (for a
-  squash, that commit, not the pull request's head), from the links and the forge's bus state; it names the repository
-  the pull request landed in and its branch when the forge's bus state gives it, else the branch shows as unknown, and
+  squash, that commit, not the pull request's head), from the links and the forge's state; it names the repository
+  the pull request landed in and its branch when the forge's state gives it, else the branch shows as unknown, and
   it still shows beside a candidate once one is recorded. *Contained*: that commit is in the target's history, known
   only from an attestation by one who acts for the board. *Verified in the candidate*: the candidate's
   [verification](#lifecycle) names the work. Containment or verification of a target other than the board's current one,
@@ -285,7 +285,7 @@ and the evidence on it (quang, 2026-12-14, ants-nu3, ants-nu3.3.2):
 | ---------------- | ----------------- | ------- |
 | Not started | Moves to the backlog or another milestone | — |
 | Under way | Its attempt finishes or parks safely, its branch and progress kept, and it leaves the scope | as not started |
-| With an open pull request | The pull request stays open. When exclusion is asked for, the removal shows disarming its automatic merge as left to do on the forge, by those allowed there, until resolved, as below; ants checks from its links and the forge's bus state that it did not merge meanwhile, and shows what it cannot observe, such as whether a merge is armed, as unknown | as not started |
+| With an open pull request | The pull request stays open. When exclusion is asked for, the removal shows disarming its automatic merge as left to do on the forge, by those allowed there, until resolved, as below; ants checks from its links and the forge's state that it did not merge meanwhile, and shows what it cannot observe, such as whether a merge is armed, as unknown | as not started |
 | Merged, or in a candidate | Warns the code may still ship | remove from the scope only; create revert tasks; create a task disabling the feature; cancel. Nothing reverts by itself, and disabling a feature is never said to remove its code |
 
 - **After freeze.** Any reduction of scope needs an explicit approval by one who acts for the board; on a board with
@@ -297,7 +297,7 @@ and the evidence on it (quang, 2026-12-14, ants-nu3, ants-nu3.3.2):
   observation, that pull request at that head seen disarmed on the forge, or an accepted risk, each with who, when and
   why; views show the two apart, and neither proves the code left out (quang, 2026-12-14, ants-nu3.3.2).
 - **Watched until closed or landed.** After a removal, ants watches its linked pull requests, by their links and the
-  forge's bus state, until each closes or lands. A re-arm or a new head seen on one makes its disarm left to do again; a
+  forge's state, until each closes or lands. A re-arm or a new head seen on one makes its disarm left to do again; a
   pull request first linked to the removed task later, before the milestone completes, joins the watch, its disarm left
   to do when exclusion was asked, while one linked after completion, as when the task is worked in a later milestone, is
   that milestone's alone. A watched pull request landing late is shown with the choices for merged work and voids its
@@ -461,9 +461,9 @@ prompt (docs/tasks.md#waits). A new `task_wait` replaces the armed one.
 - **No forge in the board's waits.** Pull request and CI waits on GitHub and Forgejo are checked by the colony's saved
   trails `pr-blocked` and `ci-run`, so supporting another host means changing a trail, not ants (docs/tasks.md#waits).
   Waits on anthub's pull requests, check runs and reviews fire on anthub's events instead, with no trail and no polling
-  (planned; quang, 2026-12-09, hub-p95.5). What they wait on is read from the state the forge keeps on the bus, never
+  (planned; quang, 2026-12-09, hub-p95.5). What they wait on is read from the state the forge supplies to ants, never
   from anthub itself, so a keeper that missed events, or a forge down for a while, loses no wait (planned; quang,
-  2026-12-10, ants-y7z, hub-p95.5.1; see [ants and anthub](product.md#ants-and-anthub)).
+  2026-12-10, ants-y7z, hub-p95.5.1, quang, 2026-12-20, ants-jbg.1, see [ants and anthub](product.md#ants-and-anthub)).
 - **Supplied input.** An `input` wait is met only when the named person, a lead of the board, or, as below, the board's
   owner or an admin explicitly supplies the input; an ordinary message does not meet it (ants-r0ilb.47; quang,
   2026-12-10, ants-gt0, ants-niz; an admin planned).

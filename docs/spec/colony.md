@@ -131,7 +131,7 @@ In a self-hosted colony:
   holds the account key and signs the credentials (quang, 2026-12-16, ants-jbg, option A). Admin enrollment requires
   an explicit grant for that device and fresh authentication by the approver. A web device may approve only
   non-admin devices (quang, 2026-12-20, ants-f5w) (planned, ants-jbg).
-- **What admins may do.** An admin manages any ant on any machine from anywhere, online or offline: change its
+- **What admins may do.** An admin manages any ant remotely, even on an offline target machine: change its
   settings (tool rules, environment and harness commands included, so an admin can run code on every machine), pause,
   resume and restart it, read its memories, add and retire it (quang, 2026-11-15, ants-5ggma), move it (quang,
   2026-12-03, ants-axnl0), clone it, and stop or resume the trail runs it conducts (docs/auth.md, Admin orders).
@@ -189,8 +189,7 @@ made the key their template names, so their commits failed to sign or went unsig
   moved ant gets a new key on its new machine, and the old one is retired (quang, 2026-12-10, ants-5xv).
 - **Registered where its commits are checked, with no forge needed.** The public key reaches the forge that checks the
   ant's commits through what the template, the ant's settings or the forge names, never by ants calling anthub, so a
-  colony with no forge still makes the key and signs with it (quang, 2026-12-10, ants-5xv). Whether that is a hook or
-  command or the forge reading the key from the bus with its `forge` role is rauru's design.
+  colony with no forge still makes the key and signs with it (quang, 2026-12-10, ants-5xv).
 - **Retired with the ant, back with its home.** Retiring the ant retires its key: the commits it signed before stay
   verified, and the key is refused only for commits made after. A later add of the same name with its home brings the
   same key back, accepted again (quang, 2026-12-10, ants-5xv).
@@ -269,14 +268,13 @@ anthub, the colony's small git forge, and later services use the colony's identi
 - **ants keeps the accounts.** ants issues credentials, through the host's accounts service and hosted signer or a
   self-hosted colony's own signer, and services check them offline against the bus's account key (quang, 2026-12-05,
   ants-ay3y0, D1; quang, 2026-12-11, ants-7yv).
-- **One way only.** ants never depends on anthub and works fully without it; anthub depends on ants one way, through a
-  released ants-proto and the bus, for identity, revocation and events pushed instantly. Neither side keeps backward
-  compatibility with the other (quang, 2026-12-10, ants-lxj).
-- **A role of its own.** anthub joins the bus with credentials of a `forge` role that may only publish its events, read
-  revocations, and read the boards' tasks and the colony's identities, issued with `ants auth user NAME --forge`; it
-  refuses a revoked key at once and keeps the last list it read while the bus is away (quang, 2026-12-09, hub-p95.3).
-  The role also keeps the current state of the forge's pull requests and check runs on the bus, which the board's
-  waits read (planned; quang, 2026-12-10, ants-y7z, hub-p95.5.1).
+- **One way only.** ants works fully without anthub. anthub pins a release of ants-proto (quang, 2026-12-10,
+  ants-lxj) and moves last to the [ants API](product.md#ants-and-anthub) for identity, immediate revocations
+  and events (planned, quang, 2026-12-20, ants-jbg.1).
+- **A role of its own.** The forge role may read only identities, revocations and board tasks, and submit only
+  forge events and current pull request and check state for the board's waits (quang, 2026-12-09, hub-p95.3,
+  quang, 2026-12-10, ants-y7z). These operations use HTTP and SSE through the service (planned, quang,
+  2026-12-20, ants-jbg.1).
 - **One anthub, many colonies.** An anthub may serve many colonies. Each is known to it by its bus account's public key:
   the shared anthub learns it from the host when the colony signs up
   ([accounts.md](accounts.md#what-the-host-publishes)), and a dedicated anthub from its operator. anthub connects to
