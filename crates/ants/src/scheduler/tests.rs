@@ -9,6 +9,7 @@ use ants_proto::{webhook_marker_key, webhook_seen_key};
 use ants_test_support::user as p;
 
 use chrono::Timelike as _;
+use tracing::instrument::WithSubscriber as _;
 
 use super::*;
 use crate::test_support::Logged;
@@ -83,13 +84,40 @@ async fn a_missed_firing_is_caught_up_once_across_daemons() {
     schedule.nats = Some(server.url.clone());
     schedule.catch_up = true;
 
-    let (logged, _logging) = Logged::capture();
-    let daemons = [tokio::spawn(run(schedule.clone())), tokio::spawn(run(schedule.clone()))];
-    ants_test_support::eventually("one scheduler to fire and the other to report the duplicate", async || {
-        logged.lines("INFO", "schedule fired").len() == 1 && logged.lines("INFO", "already fired").len() == 1
+    // The two daemons have separate subscribers, attached to their futures rather than inherited from a thread.
+    let (first, guard) = Logged::capture();
+    let first_dispatch = tracing::dispatcher::get_default(Clone::clone);
+    drop(guard);
+    let (second, guard) = Logged::capture();
+    let second_dispatch = tracing::dispatcher::get_default(Clone::clone);
+    drop(guard);
+    let daemons = [
+        tokio::spawn(run(schedule.clone()).with_subscriber(first_dispatch)),
+        tokio::spawn(run(schedule.clone()).with_subscriber(second_dispatch)),
+    ];
+    let outcomes =
+        |logged: &Logged| (logged.lines("INFO", "schedule fired").len(), logged.lines("INFO", "already fired").len());
+    let completed = tokio::time::timeout(ants_test_support::PATIENCE, async {
+        loop {
+            let (a, b) = (outcomes(&first), outcomes(&second));
+            if a.0 + a.1 == 1 && b.0 + b.1 == 1 && a.0 + b.0 == 1 && a.1 + b.1 == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     })
     .await;
+    let exited = daemons.iter().map(tokio::task::JoinHandle::is_finished).collect::<Vec<_>>();
     daemons.iter().for_each(tokio::task::JoinHandle::abort);
+    assert!(
+        completed.is_ok(),
+        "one scheduler must fire and the other report the duplicate: {:?} and {:?}; scheduler exits: {:?}; logs: {:?} and {:?}",
+        outcomes(&first),
+        outcomes(&second),
+        exited,
+        first.lines("", ""),
+        second.lines("", ""),
+    );
     let inbox = subject::webhook_inbox(&p("dev-a"), &nightly);
     let messages: Vec<Envelope> = stored(&js, &inbox).await;
     let [message] = &messages[..] else { panic!("one message: {messages:?}") };
