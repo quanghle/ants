@@ -13,21 +13,21 @@
 //! [`MAX_REGISTRATIONS`] at once. The user's GitHub token stays in the task that reads the user with it.
 //!
 //! The signer also answers the renewal requests ([`RenewRequest`]) of the credentials a registration granted
-//! ([`issued::registered`]), which `ants enroll renew` leaves to it: an organization or team grant renews only while
-//! the signer's own GitHub token finds the user still a member under the policy, reread; else the signer refuses,
-//! revokes every key of the name and pushes the account. An approval grant renews while it stands; an email-domain
-//! grant, which only the user's token shows, is refused, naming `ants login`.
+//! ([`issued::registered`]), which `ants enroll renew` leaves to it, from its own records alone, never asking GitHub:
+//! an organization or team grant renews until the credentials are revoked, and an approval grant while it stands; an
+//! email-domain grant, which only the user's token shows, is refused, naming `ants login`.
 //!
-//! Between renewals, a membership sweep checks again every `[registration] sweep` the GitHub users of the live
-//! credentials an organization or team granted ([`swept`]), with the signer's token, one user at a time, leaving
-//! [`SWEEP_RESERVE`] requests of GitHub's rate limit to registrations and renewals: it revokes every key of a name whose
-//! user GitHub definitely finds outside the policy, or gone, as a refused renewal does ([`Registrar::offboard`]), and
-//! keeps it when GitHub cannot tell. It runs only while the signer's token sees every organization and team of the
+//! The membership sweep is the only check on GitHub after a registration: every `[registration] sweep` it checks again
+//! the GitHub users of the live credentials an organization or team granted ([`swept`]), with the signer's token, one
+//! user at a time, leaving [`SWEEP_RESERVE`] requests of GitHub's rate limit to registrations: it revokes every key of a
+//! name whose user GitHub definitely finds outside the policy, or gone ([`Registrar::offboard`]), and keeps it when
+//! GitHub cannot tell. It runs only while the signer's token sees every organization and team of the
 //! policy ([`Github::sees_policy`]). Each name revoked so is recorded in [`OFFBOARDED`].
 //!
 //! [`binding`]: crate::signing::binding
 //! [`issued::standing_approval`]: crate::credentials::issued::standing_approval
 //! [`LoginReply`]: ants_proto::LoginReply
+//! [`RenewRequest`]: ants_proto::RenewRequest
 //! [`MAX_REGISTRATIONS`]: ants_proto::MAX_REGISTRATIONS
 //! [`issued::registered`]: crate::credentials::issued::registered
 //! [`swept`]: offboard::swept
@@ -39,7 +39,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use ants_daemon::config::registration::{GithubAccount, GithubUser, Grant};
-use ants_proto::{ApprovalRequest, JsDomain, LoginAnswer, LoginRequest, RenewReply, RenewRequest, UserId};
+use ants_proto::{ApprovalRequest, JsDomain, LoginAnswer, LoginRequest, RenewReply, UserId};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use nkeys::XKey;
@@ -57,13 +57,13 @@ mod renewal;
 const MAX_WAITING_REGISTRATIONS: usize = 3;
 /// Least time a request must have left for a human to be asked about it.
 const LEAST_ASKING: Duration = Duration::from_secs(10);
-/// How long a renewal's answer is kept for the repeats of its request, and its membership check at most runs.
+/// How long a renewal's answer is kept for the repeats of its request.
 const RENEWAL_KEPT: Duration = Duration::from_mins(10);
 /// Pause between the GitHub users a membership sweep checks.
 const SWEEP_PACE: Duration = Duration::from_secs(1);
 /// How long until the signer looks again whether a membership sweep may run, when one may not.
 const SWEEP_RECHECK: Duration = Duration::from_mins(10);
-/// Requests of the GitHub API rate limit's window a membership sweep leaves to registrations and renewals.
+/// Requests of the GitHub API rate limit's window a membership sweep leaves to registrations.
 const SWEEP_RESERVE: u64 = 100;
 /// The record, in the auth directory, of the names whose keys the signer revoked as their GitHub users left the
 /// registration policy: one [`Offboarded`] per line.
@@ -77,11 +77,9 @@ enum Progress {
     Verify { url: String, user_code: String, expires_at: DateTime<Utc> },
     /// Who signed in, or why no one did.
     SignedIn(Result<GithubUser>),
-    /// For a renewal of `name`: the GitHub user of the credentials as the signer's token finds it now, and what of
-    /// the policy grants it (none when no organization or team of it does); none when GitHub has no such user any
-    /// more. Fails when GitHub cannot tell.
-    Member { name: String, found: Result<Option<(GithubAccount, Option<Grant>)>> },
-    /// For the membership sweep, the same of the GitHub user `account` the live credentials of `name` are bound to.
+    /// For the membership sweep, of the GitHub user `account` the live credentials of `name` are bound to: the user as
+    /// the signer's token finds it now, and what of the policy grants it (none when no organization or team of it
+    /// does); none when GitHub has no such user any more. Fails when GitHub cannot tell.
     Swept { name: String, account: GithubAccount, found: Result<Option<(GithubAccount, Option<Grant>)>> },
 }
 
@@ -95,16 +93,8 @@ struct Sweep {
     off: Option<String>,
 }
 
-/// What the task of the registration (or renewal) of a key found out, for [`Registrar::progressed`].
+/// What the task of the registration of a key, or the membership sweep, found out, for [`Registrar::progressed`].
 pub struct Update(String, Progress);
-
-/// A renewal of credentials a registration granted, by name and new key.
-enum Renewal {
-    /// The signer checks the memberships of the GitHub user of the credentials, in `_task`.
-    Checking { request: RenewRequest, account: GithubAccount, _task: AbortOnDrop },
-    /// The answer, which a repeat of the request gets again.
-    Answered(RenewReply),
-}
 
 /// One registration, by the key of the device asking.
 struct Flow {
@@ -166,8 +156,9 @@ pub struct Registrar<'a> {
     /// The signer's key sealing the answers.
     xkey: XKey,
     flows: HashMap<String, Flow>,
-    /// The renewals by name and new key, since when.
-    renewals: HashMap<(String, String), (Instant, Renewal)>,
+    /// The answers to the renewals of credentials a registration granted, by name, new key and current JWT, since when:
+    /// a repeat of a request gets its answer again unless a key was revoked since.
+    renewals: HashMap<(String, String, String), (Instant, RenewReply)>,
     progress: (mpsc::UnboundedSender<Update>, mpsc::UnboundedReceiver<Update>),
     sweep: Sweep,
     report: fn(&LoginRequest, &Event),
@@ -197,7 +188,6 @@ impl<'a> Registrar<'a> {
     /// Act on what the task of the registration of `key` found out, and answer.
     pub async fn progressed(&mut self, approver: &Approver, Update(key, progress): Update) -> Result<()> {
         let progress = match progress {
-            Progress::Member { name, found } => return self.member(approver, (name, key), found).await,
             Progress::Swept { name, account, found } => {
                 self.swept(&name, &account, found).await;
                 return Ok(());
@@ -211,7 +201,7 @@ impl<'a> Registrar<'a> {
                 return self.answer(approver, &key).await;
             }
             Progress::SignedIn(user) => user,
-            Progress::Member { .. } | Progress::Swept { .. } => unreachable!("handled above"),
+            Progress::Swept { .. } => unreachable!("handled above"),
         };
         flow.task = None;
         let request = flow.request.clone();
@@ -228,7 +218,7 @@ impl<'a> Registrar<'a> {
     }
 
     /// Drop the registrations whose requests expired, stopping their device flows, and the renewals older than
-    /// [`RENEWAL_KEPT`], stopping their membership checks.
+    /// [`RENEWAL_KEPT`].
     pub fn expire(&mut self) {
         let now = Utc::now();
         self.flows.retain(|_, flow| flow.request.expires_at > now);

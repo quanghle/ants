@@ -270,7 +270,8 @@ Replaces per-directory `issued.jsonl` and `revoked.json` for hosted colonies:
    - Admin-order enrollments (`ALL_ENROLL_REQUESTS`, `ordered::Ordered`). An admin order alone cannot grant admin.
      The signer requires the explicit grant and fresh authentication below even from an admin terminal.
    - **Credential renewals (`ALL_RENEW_REQUESTS`)** use local standing in every colony (ants-292.18).
-     Hosted renewals never contact a provider or call `ants host accounts` synchronously.
+     As in self-hosted `signing/registrar/renewal.rs`, hosted renewals never contact a provider or call
+     `ants host accounts` synchronously.
      For a human device renewal, the signer verifies:
      (a) the current JWT is validly signed by this colony's `bus_pub`, unexpired, and unrevoked in `signer.db`; and
      (b) its `directory_cache` (maintained from `accounts-bus` via its own read-only `directory-reader` credentials with
@@ -1438,7 +1439,9 @@ Apple has no device flow and rejects `http://localhost` redirect URIs (`docs/spe
   refuse even when B operates the signer or holds admin. B can start a separate decision if authorized.
   Test changed target keys and revocation of A between challenge and confirmation.
 - **Renewals (ants-292.18).** Check the live local grant and revocation state at issuance. Move GitHub membership
-  checks to the sweep. Ordinary renewal requires no provider round trip or fresh email-domain sign-in.
+  checks to the sweep. Self-hosted GitHub org/team grants renew from the signer's records and keep the 6 h sweep;
+  Google, Apple, and human-approved grants renew via standing approval over NATS without calling the provider.
+  Ordinary renewal requires no provider round trip; email-domain grants require re-signing in.
 
 ---
 

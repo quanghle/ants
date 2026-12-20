@@ -1,23 +1,23 @@
-//! Renewals of the credentials a registration granted: renewed while their grant holds, checked again on GitHub for
-//! an organization or team grant, else refused, revoking the name.
+//! Renewals of the credentials a registration granted, answered from the signer's own records alone: renewed while
+//! their grant holds, else refused. GitHub is never asked, so a renewal works while GitHub is unreachable; a member
+//! who left an organization or team loses access through revocation (the membership sweep or `ants auth revoke`).
 
-use ants_daemon::config::registration::{GithubAccount, Grant, signer_registration};
-use ants_proto::{MAX_REGISTRATIONS, RenewReply, RenewRequest};
-use anyhow::{Context as _, Result};
+use ants_daemon::config::registration::{GithubAccount, Grant};
+use ants_proto::{RenewReply, RenewRequest};
+use anyhow::Result;
 use tokio::time::Instant;
 
-use super::offboard::{Offboarder, gone};
-use super::{Progress, Registrar, Renewal, Update};
+use super::Registrar;
 use crate::auth;
 use crate::credentials::approver::Approver;
-use crate::credentials::issued;
-use crate::signing::github::Github;
-use crate::signing::signer::AbortOnDrop;
+use crate::credentials::{issued, revoke};
 
 impl Registrar<'_> {
     /// Answer the renewal request `msg` if it is one of credentials a registration granted ([`issued::registered`]):
-    /// a repeat with the answer it had, a new one by renewing them while their grant holds, else refusing. An
-    /// organization or team grant is checked again on GitHub first, by a task reporting [`Progress::Member`].
+    /// a repeat with the answer it had, a new one from the latest record of the credentials in the auth directory,
+    /// renewing them under the GitHub user and grant recorded while the grant holds, else refusing. An organization or
+    /// team grant holds until the credentials are revoked, which the revocations, read again for each request, show:
+    /// those the signer's connection read may be older than a revocation by the sweep.
     pub async fn renewal(&mut self, approver: &Approver, msg: &async_nats::Message) -> Result<()> {
         let (request, current) = match approver.checked_renewal(msg) {
             Ok(checked) => checked,
@@ -26,16 +26,26 @@ impl Registrar<'_> {
                 return Ok(());
             }
         };
-        let key = (request.name.clone(), request.public_key.clone());
-        match self.renewals.get(&key) {
-            Some((_, Renewal::Answered(reply))) => return approver.answer_renewal(reply).await,
-            Some((_, Renewal::Checking { .. })) => return Ok(()),
-            None => {}
+        let name = request.name.as_str();
+        let revoked = revoke::revoked(self.dir)?;
+        let revoked = revoked.iter().find(|r| r.key == current.sub || r.key == request.public_key);
+        let key = (request.name.clone(), request.public_key.clone(), request.current.clone());
+        if let Some(revoked) = revoked {
+            let reason = if revoked.key == current.sub {
+                format!("the credentials of {name} were revoked: register again with `ants login`")
+            } else {
+                format!("the new key {} is revoked: generate a new one", request.public_key)
+            };
+            let reply = self.refused(&request, reason);
+            self.renewals.insert(key, (Instant::now(), reply.clone()));
+            return approver.answer_renewal(&reply).await;
+        }
+        if let Some((_, reply)) = self.renewals.get(&key) {
+            return approver.answer_renewal(reply).await;
         }
         let issued = issued::issued(self.dir)?;
         let Some(record) = issued::registered(&issued, &current.sub) else { return Ok(()) };
         let (Some(account), Some(grant)) = (record.github.clone(), record.grant.clone()) else { return Ok(()) };
-        let name = request.name.as_str();
         let reply = match grant {
             Grant::Approval(_) => match issued::standing_approval(&issued, name, account.id) {
                 Some(grant) => self.renewed(&request, account, grant),
@@ -47,84 +57,14 @@ impl Registrar<'_> {
             Grant::EmailDomain(domain) => self.refused(
                 &request,
                 format!(
-                    "a verified email address in {domain} registered the device, which only signing in again shows: \
-                     register it again with `ants login`"
+                    "a verified email address in {domain} registered the device, which only signing in again \
+                         shows: register it again with `ants login`"
                 ),
             ),
-            Grant::Org(_) | Grant::Team(_) => {
-                let checking = self.renewals.values().filter(|(_, r)| matches!(r, Renewal::Checking { .. })).count();
-                if checking >= MAX_REGISTRATIONS {
-                    // The holder asks again.
-                    return Ok(());
-                }
-                match self.check_member(&request, &account) {
-                    Ok(task) => {
-                        print_renewal(&request, &format!("checking the memberships of GitHub user {}", account.login));
-                        let checking = Renewal::Checking { request, account, _task: task };
-                        self.renewals.insert(key, (Instant::now(), checking));
-                        return Ok(());
-                    }
-                    Err(e) => self.refused(&request, format!("{e:#}: try again later")),
-                }
-            }
+            Grant::Org(_) | Grant::Team(_) => self.renewed(&request, account, grant),
         };
-        self.renewals.insert(key, (Instant::now(), Renewal::Answered(reply.clone())));
+        self.renewals.insert(key, (Instant::now(), reply.clone()));
         approver.answer_renewal(&reply).await
-    }
-
-    /// Begin checking on GitHub, with the signer's token, whether the GitHub user `account` is still a member under
-    /// the policy, for the renewal `request`: a task reporting [`Progress::Member`].
-    fn check_member(&self, request: &RenewRequest, account: &GithubAccount) -> Result<AbortOnDrop> {
-        let registration =
-            signer_registration(self.config).context("the signer's registration policy does not load")?.with_context(
-                || format!("registration is no longer enabled on this bus to check GitHub user {}", account.login),
-            )?;
-        let github = Github::new(Some(&registration))?;
-        let (id, tx) = (account.id, self.progress.0.clone());
-        let (key, name) = (request.public_key.clone(), request.name.clone());
-        Ok(AbortOnDrop(tokio::spawn(async move {
-            let found = github.member(id, &registration).await.map(|user| {
-                user.map(|user| {
-                    let grant = registration.grant(&user);
-                    (user.account(), grant)
-                })
-            });
-            let _ = tx.send(Update(key, Progress::Member { name, found }));
-        })))
-    }
-
-    /// Act on what the membership check of the renewal `key` found, and answer: renew the credentials under the
-    /// policy's grant; refuse, then revoke every key of the name and push the account, when the user is no member, or
-    /// no GitHub user any more; refuse alone when GitHub could not tell. The refusal goes first, as the push closes
-    /// the asking connection.
-    pub(super) async fn member(
-        &mut self,
-        approver: &Approver,
-        key: (String, String),
-        found: Result<Option<(GithubAccount, Option<Grant>)>>,
-    ) -> Result<()> {
-        let Some((since, Renewal::Checking { request, account, .. })) = self.renewals.remove(&key) else {
-            return Ok(());
-        };
-        let left = |why: &str| format!("{why}: every key of {} is revoked", request.name);
-        let (reply, revoking) = match found {
-            Ok(Some((now, Some(grant)))) => (self.renewed(&request, now, grant), None),
-            Ok(found) => {
-                let why = gone(&account, found.as_ref().map(|(now, _)| now));
-                (self.refused(&request, left(&why)), Some(why))
-            }
-            Err(e) => {
-                let why = format!("the memberships of GitHub user {} could not be checked ({e:#})", account.login);
-                (self.refused(&request, format!("{why}: try again later")), None)
-            }
-        };
-        self.renewals.insert(key, (since, Renewal::Answered(reply.clone())));
-        approver.answer_renewal(&reply).await?;
-        if let Some(why) = revoking {
-            let what = self.offboard(&request.name, &account, &why, Offboarder::Renewal).await;
-            print_renewal(&request, &what);
-        }
-        Ok(())
     }
 
     /// The answer renewing the credentials of `request` for the GitHub user `account` under `grant`

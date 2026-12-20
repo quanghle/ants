@@ -1,5 +1,5 @@
 //! Offboarding: revoking every key of a name whose GitHub user left the registration policy, recorded in
-//! [`OFFBOARDED`], and the membership sweep finding such users between renewals.
+//! [`OFFBOARDED`], and the membership sweep finding such users.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write as _;
@@ -188,8 +188,6 @@ impl Registrar<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Offboarder {
-    /// A renewal refused.
-    Renewal,
     /// The membership sweep.
     Sweep,
 }

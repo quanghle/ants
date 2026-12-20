@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use ants_daemon::bus;
 use ants_daemon::secrets::creds::{Finding, Kind as CredsKind};
 use ants_daemon::secrets::keystore;
-use ants_proto::{AntRequest, DeviceKey, LoginReply, Role, UserId, Verdict, subject};
+use ants_proto::{AntRequest, DeviceKey, LoginReply, RenewRequest, Role, UserId, Verdict, subject};
 use ants_test_support::{eventually_within, user as p};
 use async_nats::jetstream::stream::Stream;
 use data_encoding::BASE64URL_NOPAD;
@@ -231,8 +231,13 @@ async fn renewing(server: &Server, path: &Path) -> (KeyPair, Result<String>) {
 
 /// The renewal request of the credentials at `path`, as the signer and `ants enroll renew` hear it.
 fn renewal_msg(path: &Path) -> async_nats::Message {
+    renewal_msg_for(path, &KeyPair::new_user().public_key())
+}
+
+/// The renewal request of the credentials at `path` for `public_key`.
+fn renewal_msg_for(path: &Path, public_key: &str) -> async_nats::Message {
     let (jwt, key) = auth::read_creds(path).unwrap();
-    let mut request = RenewRequest::new(&auth::verified(&jwt).unwrap().name, KeyPair::new_user().public_key(), "h");
+    let mut request = RenewRequest::new(&auth::verified(&jwt).unwrap().name, public_key.to_owned(), "h");
     request.current = jwt;
     request.signature = auth::sign(&key, &request.signed()).unwrap();
     let payload = hyper::body::Bytes::from(serde_json::to_vec(&request).unwrap());
@@ -329,21 +334,49 @@ async fn outside_the_policy_a_human_decides_and_an_approval_stands_until_the_nam
 }
 
 #[tokio::test]
-async fn the_signer_renews_a_registered_device_while_its_grant_holds_and_revokes_a_member_who_left() {
+async fn the_signer_renews_a_registered_device_from_its_records_and_refuses_it_once_revoked() {
+    const USERS: Users = &[
+        (1, "octocat", "o@example.com", true),
+        (4, "grace", "g@example.com", true),
+        (3, "erin", "e@acme.example", false),
+    ];
     let Some(server) = Server::start() else { return };
     let team = server.dir().join("auth");
-    let still = Arc::new(AtomicBool::new(true));
-    let url =
-        github_checking(&[(1, "octocat", "o@example.com", true), (3, "erin", "e@acme.example", false)], still.clone())
-            .await;
+    let (member, answering) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)));
+    let signing_in = signing_in(USERS);
+    let url = fake(Arc::new({
+        let (member, answering) = (member.clone(), answering.clone());
+        move |what: &str, auth: Option<&str>, body: &str| {
+            if auth != Some("Bearer signer") {
+                return signing_in(what, auth, body);
+            }
+            if !answering.load(Ordering::SeqCst) {
+                return (502, "Bad Gateway".to_owned());
+            }
+            match what {
+                "GET /orgs/acme" => (200, r#"{"login":"acme"}"#.to_owned()),
+                "GET /orgs/acme/teams/crew" => (200, r#"{"slug":"crew"}"#.to_owned()),
+                "GET /user/1" => (200, r#"{"id":1,"login":"octocat"}"#.to_owned()),
+                "GET /user/4" => (200, r#"{"id":4,"login":"grace"}"#.to_owned()),
+                "GET /orgs/acme/members/octocat" if member.load(Ordering::SeqCst) => (204, String::new()),
+                "GET /orgs/acme/teams/crew/memberships/grace" => (200, r#"{"state":"active"}"#.to_owned()),
+                _ => (404, r#"{"message":"Not Found"}"#.to_owned()),
+            }
+        }
+    }))
+    .await;
     let token = server.dir().join("github-token");
     std::fs::write(&token, "signer").unwrap();
     #[cfg(unix)]
     std::fs::set_permissions(&token, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
     let config = server.dir().join("config.toml");
-    let table = format!("{}email_domains = [\"acme.example\"]\ntoken_file = \"github-token\"\n", policy(&url));
+    let table = format!(
+        "{}teams = [\"acme/crew\"]\nemail_domains = [\"acme.example\"]\ntoken_file = \"github-token\"\nsweep = \"1s\"\n",
+        policy(&url)
+    );
     std::fs::write(&config, table).unwrap();
     let client = bootstrap(&server, &team).await;
+    let revoked = |key: &KeyPair| revoke::revoked(&team).unwrap().iter().any(|r| r.key == key.public_key());
 
     let asking = async {
         let alice = Device::new("alice");
@@ -351,35 +384,120 @@ async fn the_signer_renews_a_registered_device_while_its_grant_holds_and_revokes
         let approver = Approver::connect(&server.url, &team, None, REPEAT).await.unwrap();
         let err = approver.renewal(&renewal_msg(&path)).unwrap_err().to_string();
         assert!(err.contains("ants signer renews"), "`ants enroll renew` leaves it to the signer: {err}");
+        let bob = Device::new("bob");
+        let bob_path = creds(&server, &bob, &bob.ask(&client, WAIT).await);
+        let erin = Device::new("erin");
+        let erin_path = creds(&server, &erin, &erin.ask(&client, WAIT).await);
 
-        let (key, renewed) = renewing(&server, &path).await;
-        let renewed = renewed.unwrap();
-        assert_eq!(auth::verified(&renewed).unwrap().sub, key.public_key());
-        assert!(Finding::from_jwt(&renewed).unwrap().registered, "still marked");
-        let record = issued::issued(&team).unwrap().pop().unwrap();
-        assert_eq!(record.renewed_from, Some(alice.key.public_key()));
-        assert_eq!((record.github.map(|g| g.id), record.grant), (Some(1), Some(Grant::Org("acme".into()))));
+        // GitHub stops answering, then drops octocat from acme: renewals come from the signer's records alone.
+        answering.store(false, Ordering::SeqCst);
+        let mut paths = vec![path];
+        let mut keys = vec![alice.key];
+        for left in [false, true] {
+            member.store(!left, Ordering::SeqCst);
+            let (key, renewed) = renewing(&server, paths.last().unwrap()).await;
+            let renewed = renewed.unwrap();
+            assert_eq!(auth::verified(&renewed).unwrap().sub, key.public_key());
+            assert!(Finding::from_jwt(&renewed).unwrap().registered, "still marked");
+            let record = issued::issued(&team).unwrap().pop().unwrap();
+            assert_eq!(record.renewed_from, Some(keys.last().unwrap().public_key()));
+            assert_eq!((record.github.map(|g| g.id), record.grant), (Some(1), Some(Grant::Org("acme".into()))));
+            let path = server.dir().join(format!("alice-{}.creds", keys.len()));
+            auth::write_creds(&path, &renewed, &key).unwrap();
+            (paths, keys) = ([paths, vec![path]].concat(), [keys, vec![key]].concat());
+        }
+        assert!(revoke::revoked(&team).unwrap().is_empty(), "a renewal revokes nothing");
+        assert!(offboarded(&team).is_empty(), "a renewal offboards nobody");
 
-        still.store(false, Ordering::SeqCst);
-        let path = server.dir().join("alice-renewed.creds");
-        auth::write_creds(&path, &renewed, &key).unwrap();
-        let err = format!("{:#}", renewing(&server, &path).await.1.unwrap_err());
-        assert!(err.contains("octocat is no member") && err.contains("every key of alice is revoked"), "{err}");
-        let revoked = revoke::revoked(&team).unwrap();
-        for key in [alice.key.public_key(), key.public_key()] {
-            assert!(revoked.iter().any(|r| r.key == key), "{key} not revoked: {revoked:?}");
+        let err = format!("{:#}", renewing(&server, &erin_path).await.1.unwrap_err());
+        assert!(err.contains("email address in acme.example") && err.contains("`ants login`"), "{err}");
+        assert!(!revoked(&erin.key));
+
+        let (bob_key, bob_renewed) = renewing(&server, &bob_path).await;
+        assert_eq!(auth::verified(&bob_renewed.unwrap()).unwrap().sub, bob_key.public_key());
+
+        // GitHub answers again: the sweep finds octocat gone and revokes every key of alice, renewed ones included.
+        answering.store(true, Ordering::SeqCst);
+        eventually_within(WAIT * 2, "the sweep revokes alice", async || keys.iter().all(&revoked)).await;
+        let offboarded = offboarded(&team);
+        let [line] = offboarded.as_slice() else { panic!("{offboarded:?}") };
+        assert_eq!((line.name.as_str(), line.by, line.github.id), ("alice", Offboarder::Sweep, 1));
+        answering.store(false, Ordering::SeqCst);
+        // The sweep records the revocations before it pushes the account, which closes a connection asking meanwhile.
+        for path in &paths {
+            eventually_within(WAIT, "a revoked key's renewal fails", async || {
+                match timeout(REPEAT * 10, renewing(&server, path)).await {
+                    Ok((_, Ok(jwt))) => panic!("{} renewed once revoked: {jwt}", path.display()),
+                    Ok((_, Err(_))) => true,
+                    Err(_) => false,
+                }
+            })
+            .await;
         }
 
-        let erin = Device::new("erin");
-        let path = creds(&server, &erin, &erin.ask(&client, WAIT).await);
-        let err = format!("{:#}", renewing(&server, &path).await.1.unwrap_err());
-        assert!(err.contains("email address in acme.example") && err.contains("`ants login`"), "{err}");
-        assert!(!revoke::revoked(&team).unwrap().iter().any(|r| r.key == erin.key.public_key()));
-        let offboarded = offboarded(&team);
-        assert_eq!(offboarded.len(), 1, "{offboarded:?}");
-        assert_eq!((offboarded[0].name.as_str(), offboarded[0].by), ("alice", Offboarder::Renewal));
+        // A renewal request carried by other credentials reaches the signer, whose revocations, read at connection,
+        // may be older than the sweep's: the registrar refuses it from the revocations it reads again.
+        assert!(!approver.revoked.contains(&keys[2].public_key()), "read before the sweep");
+        let mut registrar = Registrar::new(&server.url, &team, &config, None, WAIT, print);
+        registrar.renewal(&approver, &renewal_msg(&paths[2])).await.unwrap();
+        let [(_, reply)] = registrar.renewals.values().collect::<Vec<_>>()[..] else { panic!("no answer") };
+        assert!(reply.jwt.is_empty(), "{reply:?}");
+        assert!(reply.refused.as_deref().is_some_and(|why| why.contains("revoked")), "{reply:?}");
+
+        cached_renewals_refuse_revoked_keys(&team, &approver, &mut registrar, &bob, &bob_path, &bob_key).await;
     };
     registering(&server, &team, &config, asking).await;
+}
+
+/// Repeats cannot return an earlier signed answer once either the current or the new key is explicitly revoked.
+async fn cached_renewals_refuse_revoked_keys(
+    team: &Path,
+    approver: &Approver,
+    registrar: &mut Registrar<'_>,
+    bob: &Device,
+    bob_path: &Path,
+    bob_key: &KeyPair,
+) {
+    let grant = Grant::Team("acme/crew".to_owned().try_into().unwrap());
+    let issued = issued::issued(team).unwrap();
+    for key in [bob.key.public_key(), bob_key.public_key()] {
+        assert_eq!(issued::registered(&issued, &key).unwrap().grant, Some(grant.clone()));
+    }
+    let key = KeyPair::new_user().public_key();
+    let msg = renewal_msg_for(bob_path, &key);
+    let current = auth::read_creds(bob_path).unwrap().0;
+    registrar.renewal(approver, &msg).await.unwrap();
+    let cache_key = (bob.request.name.to_string(), key.clone(), current.clone());
+    let reply = &registrar.renewals.get(&cache_key).unwrap().1;
+    assert_eq!(auth::verified(&reply.jwt).unwrap().sub, key, "the outage does not stop renewal");
+    revoke::revoke(team, None, std::slice::from_ref(&key)).unwrap();
+    registrar.renewal(approver, &msg).await.unwrap();
+    let reply = &registrar.renewals.get(&cache_key).unwrap().1;
+    assert!(
+        reply.jwt.is_empty() && reply.refused.as_deref().is_some_and(|why| why.contains("revoked")),
+        "{:?}",
+        reply.refused
+    );
+
+    let key = KeyPair::new_user().public_key();
+    let msg = renewal_msg_for(bob_path, &key);
+    registrar.renewal(approver, &msg).await.unwrap();
+    let cache_key = (bob.request.name.to_string(), key.clone(), current);
+    let reply = &registrar.renewals.get(&cache_key).unwrap().1;
+    assert_eq!(auth::verified(&reply.jwt).unwrap().sub, key);
+    revoke::revoke(team, Some("bob"), &[]).unwrap();
+    registrar.renewal(approver, &msg).await.unwrap();
+    let reply = &registrar.renewals.get(&cache_key).unwrap().1;
+    assert!(
+        reply.jwt.is_empty() && reply.refused.as_deref().is_some_and(|why| why.contains("revoked")),
+        "{:?}",
+        reply.refused
+    );
+    let revoked = revoke::revoked(team).unwrap();
+    assert!(
+        revoked.iter().any(|r| r.key == bob.key.public_key()) && revoked.iter().any(|r| r.key == bob_key.public_key()),
+        "explicit revocation includes the earlier renewal"
+    );
 }
 
 #[tokio::test]
