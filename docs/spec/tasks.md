@@ -194,11 +194,12 @@ no release goes from planning to active and complete (quang, 2026-12-14, ants-nu
 - **Active.** The board's focus: its dispatch follows [the order below](#starting-work-with-a-focus). The scope at the
   first activation is the milestone's original commitment, never reset. Activation cancels no attempt and starts nothing
   twice (quang, 2026-12-14, ants-nu3).
-- **Feature freeze.** New starts narrow to the milestone's bugs (its scoped tasks of kind `bug`), reviews of its tasks
-  and tasks a freeze exception names; P0 work, reviews of P0 work, fired waits and attempts under way go on. An
-  exception is explicit, recorded with who granted it and why. Everything else is held, whatever the board's spillover
-  and backlog say, and on every board, focused on it or not: a board's spillover never starts what its milestone's
-  freeze holds (quang, 2026-12-14, ants-nu3, ants-nu3.1).
+- **Feature freeze.** Bugs can start in any milestone or none, including during the release candidate stage
+  (quang, 2026-12-20, ants-x6s). Reviews of the milestone's tasks, P0 work, reviews of P0 work, fired waits and
+  attempts under way continue as [below](#starting-work-with-a-focus). Other new starts need a recorded exception
+  naming the task, who granted it and why. The freeze holds even with spillover and backlog on. A milestone's
+  freeze protects its scope on every board, including boards focused elsewhere (quang, 2026-12-14, ants-nu3,
+  ants-nu3.1).
 - **Release candidate.** Each board with a release version records its candidate, a version and a commit; the
   freeze's rules hold on, a fix found on the candidate being a bug of the milestone (quang, 2026-12-14, ants-nu3,
   ants-nu3.1). Verification and sign-off name the candidate they are of, its version and commit: recording another
@@ -225,12 +226,17 @@ tasks come by priority, then age, then id (quang, 2026-12-14, ants-nu3).
 | An attempt under way | Goes on: activation, switching focus, freeze, removal, carryover and completion cancel none and start none twice | The same | — |
 | A review | After fired waits, ahead of new tasks, in its review slots, in or out of the milestone ([Reviews](#reviews-and-rulings)) | Reviews of the milestone's tasks, of P0 work, of tasks an exception names and of attempts started before the freeze, at the same place | `frozen`, naming the milestone |
 | A P0 task | First among new tasks, in any milestone or none | The same | — |
-| 1. A milestone blocker, or an open prerequisite of one, on any board | Next. A prerequisite on a participating board that has switched to the milestone ranks so on its home board; on a pending board, or one not taking part, it keeps that board's own order, and its dependent names what it waits on | Only a bug of the milestone, or an exception | names the open prerequisite it waits on and its board; `frozen` |
-| 2. Another task in the milestone's scope | Next | Only a bug of the milestone, or an exception | `frozen`, naming the milestone |
-| 3. A task of another milestone this board does not focus on, planned or pending (spillover) | Only with the board's spillover on, and only what that milestone's own state lets start: of a frozen milestone or one in candidate, its bugs, reviews and exceptions alone | Held | `spillover off`, or `frozen`, naming the milestone that holds it |
-| 4. A task in no milestone (backlog) | Only with the board's backlog on | Held | `backlog off`, or `frozen` |
+| 1. A milestone blocker, or an open prerequisite of one, on any board | Next. A prerequisite on a participating board that has switched to the milestone ranks so on its home board; on a pending board, or one not taking part, it keeps that board's own order, and its dependent names what it waits on | Only a bug or an exception | names the open prerequisite it waits on and its board; `frozen` |
+| 2. Another task in the milestone's scope | Next | Only a bug or an exception | `frozen`, naming the milestone |
+| 3. A task of another milestone this board does not focus on, planned or pending (spillover) | Bugs always pass focus. Other tasks need spillover on and permission under their own milestone's rules | Bugs only | `spillover off`, or `frozen`, naming the milestone that holds it |
+| 4. A task in no milestone (backlog) | Bugs always pass focus. Other tasks need backlog on | Bugs only | `backlog off`, or `frozen` |
 | Anything, with no active milestone | Today's order, unchanged | — | as today |
 
+- **Bugs pass focus at their usual rank.** A task of kind `bug` can start with both settings off, even after a
+  focus switch, at feature freeze or during a release candidate. The fix keeps its priority and scope. Do not
+  relabel features as bugs. Dependencies, deferrals, triage, access and capacity still apply. The board and
+  `ants task why` show the same rank or remaining obstacle as dispatch, never a focus hold for a bug (quang,
+  2026-12-20, ants-x6s).
 - **Blockers.** A milestone's blockers are the scoped tasks marked as its must-haves; they and their open
   prerequisites, transitively and on any board, rank first after P0. A task's prerequisites are what keeps it from
   being [ready](#tasks): its open blockers and its open children. Other scoped tasks may carry over (quang,
@@ -341,9 +347,13 @@ hub's blocker "pair a terminal over HTTPS" is blocked by ants's task "publish th
 ants, that prerequisite ranks first after P0; once it closes, hub's task is ready and hub's ants take it. The shared
 view shows each task once, on its board: ants 7 of 9 done, hub 4 of 6, web 2 of 5, and 13 of 20 overall.
 
-At feature freeze only the milestone's bugs, its reviews, P0 and two recorded exceptions start. web's lead removes a
-task whose pull request already merged: warned that it may ship, the lead removes it from the scope only, approved and
-recorded, and the view shows it as removed, the original commitment unchanged. Each board records its candidate and, its
+With spillover and backlog off, web can still start a P2 bug in "Messages first" at rank 3 and a P2 backlog bug
+at rank 4. Unrelated P2 features in both places stay held. The same applies at feature freeze and during the release
+candidate. Neither fix joins "Sign-up on the host" (quang, 2026-12-20, ants-x6s).
+
+At feature freeze web has two recorded exceptions. web's lead removes a task whose pull request already merged.
+Warned that it may ship, the lead removes it from the scope only, approved and recorded, and the view shows it as
+removed, the original commitment unchanged. Each board records its candidate and, its
 scope settled, verifies and signs it off: web first carries its two unfinished tasks to the planned "Sign-up, part two",
 their history kept, none marked done, then verifies and signs off its candidate, and the milestone completes. Publishing
 each release stays its project's own act.
