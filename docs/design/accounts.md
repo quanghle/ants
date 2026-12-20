@@ -229,11 +229,10 @@ Replaces per-directory `issued.jsonl` and `revoked.json` for hosted colonies:
 - `revoked(colony_id TEXT NOT NULL, key TEXT NOT NULL, revoked_at INTEGER NOT NULL, expires_at INTEGER,
   PRIMARY KEY (colony_id, key))` — automatically prunes rows where `expires_at <= now` before pushing to
   `ants host operator`.
-- `directory_cache(bus_pub TEXT PRIMARY KEY, colony_state TEXT NOT NULL, members_json TEXT NOT NULL,
-  last_seq INTEGER NOT NULL, updated_at INTEGER NOT NULL)` — verified snapshot
-  materialized from `accounts-bus` via `ants host signer`'s read-only `directory-reader` connection (`last_seq` tracks
-  the shared `colony:<bus_pub>` entity counter; enables renewals without any `signer -> accounts` RPC and across
-  `ants host accounts` outages).
+- `directory_cache(bus_pub TEXT PRIMARY KEY, colony_state TEXT, state_seq INTEGER NOT NULL DEFAULT 0,
+  members_json TEXT, members_seq INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)` holds the verified
+  snapshot from the signer's read-only directory connection. State and membership can arrive in either order.
+  Each has its own sequence check. The signer can check renewals locally during an accounts outage.
 
 ### Responsibilities and runtime behavior
 
@@ -871,9 +870,13 @@ directly to JetStream on `accounts-store`.
        `ants_directory_creds/<service_id>.<A>` and `ants.accounts.service.<service_id>.<A>`.
 
      Each mutation increments its entity counter once and stamps that **same `seq`** on its KV write(s) and on its
-     stream event(s). Counters **never restart**, including across a record-signing key rotation. A reader tracks
-     `last_seq` per entity counter and ignores (and logs) any KV record or stream event with `seq <= last_seq` — so
-     after a KV resync, older stream events still within the 7-day retention window can never overwrite newer KV state.
+     stream event(s). Counters **never restart**, including across a record-signing key rotation.
+     Readers compare signed `seq` per destination across KV and events. Keep separate high-water marks for colony
+     state by bus key, membership by bus key, handle by person id and credentials by service and bus key. Apply
+     only a strictly newer value for that destination. For example, `MembershipChanged` and `ColonyMembership`
+     update the same membership row. Neither advances the state row used by `ColonyCreated` and `ColonyEntry`.
+     Replace the entire membership and keep its mark even when empty. A terminal colony or deleted person
+     stays terminal regardless of sequence.
    - **Zero PII invariant:** No payload struct carries an email address, provider name, provider `sub`, OAuth token, or
      private key. Enforced by `insta` wire snapshot tests in `crates/ants-proto/tests/`.
 3. **Published KV buckets and event stream:**
@@ -931,8 +934,8 @@ directly to JetStream on `accounts-store`.
    - anthub connects to `accounts-bus` using its `directory-reader` credentials (`service_id = "anthub"`), pinning the
      accounts service's `U…` record-signing public key(s) in `anthub.toml`, and reads its single durable consumer
      `dir-anthub` with `filter_subjects = ["ants.accounts.colony.>", "ants.accounts.person.>",
-     "ants.accounts.service.anthub.>"]`, tracking one stream `host_position` and per-entity `last_seq`
-     (`colony:<A>`, `person:<id>`, `service:anthub:<A>`).
+     "ants.accounts.service.anthub.>"]`, tracking one stream `host_position` and per-destination marks
+     (`colony:<A>`, `members:<A>`, `handle:<person_id>`, `creds:<A>` for this service).
    - On `ColonyCreated` followed by `ServiceCredsIssued`, anthub verifies `SignedRecord`, validates `ServiceCreds.jwt`
      against `colony` (`AB…`) and its own local `U_anthub` seed (no private key traveled), activates the account with no
      operator step, and opens that colony's bus connection. On subsequent `ServiceCredsIssued` (15d refresh,
