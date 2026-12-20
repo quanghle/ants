@@ -778,6 +778,11 @@ settings.
   credential_id }` and `Action::PasskeyRemoved { credential_id }`; `AccountsErrorKind::UnknownPasskey` and
   `PasskeyRejected`. No new signing bytes: the redeem and signup proofs are unchanged. It stays `wasm32`-clean with no
   WebAuthn dependency.
+- **Pairing in `ants_client::accounts`.** `lookup_pair` returns `PairDetails` with
+  `pending_check: Option<PendingCheck>`. Both fields of `PendingCheck { purpose: String, bus_pub: String }`
+  are required. Provider and passkey redeem both decode `{ "status": "fresh_recorded" }` as
+  `Redeem::Action(Action::FreshRecorded)`. Only a successful approval returns `Action::Approved` and
+  only `Poll::Approved` carries the new terminal's credentials.
 - **Test mode (`ants-404`):** nothing is stubbed; `ants-web`'s headless runs use Chromium's virtual authenticator
   (CDP `WebAuthn.addVirtualAuthenticator`). An IP address is never a valid `rp.id`, so passkey tests need
   `public_origin` on `http://localhost:<port>` (`rp_id = "localhost"`), which test mode already allows; `/__test/clock`
@@ -1116,9 +1121,23 @@ preconditions, the invitation and pairing answers, `LastOwner`'s colonies, the A
      explicitly selects admin for this terminal. The signed request binds the colony, immutable target keys,
      pair id, approver person and device, and grant. Freeze these on the pending row and return
      `202 { status: "needs_fresh_check", purpose: "fresh:pair:<pair_id>" }`. Reject conflicting changes.
-     The approver authenticates afresh using a linked provider or passkey. The page can display the pending
-     fingerprint and perform this check with its existing device key. Redeem must match the pending person and
-     live purpose and records only `fresh_checked_at`. The original terminal repeats the decision with a new
+   - **Page handoff.** After the 202 the approving terminal tells the human to reopen or refresh `/pair`
+     with the same user code. The page signs a new lookup with its existing device key. For a live pending
+     grant, only the person in `pending_by_person_id` receives `pending_check: { purpose: "fresh:pair:<pair_id>",
+     bus_pub: <pending_colony_bus_pub> }`. A different person gets `403 IdentityMismatch` without details.
+     An expired pairing returns `410 Expired`. A live request without a pending grant returns
+     `pending_check: null`. For an admin request in that state, direct the human to the approving terminal
+     and offer a refresh. Never derive a check from `requested_admin` or `colony_hint`, or automatically
+     submit a non-admin approval. Reject even an explicit non-admin approval racing a frozen grant
+     with `409 Conflict`.
+   - **Freshness only.** Show the target fingerprint and frozen colony. On confirmation use the returned
+     purpose for a linked provider or passkey with the existing page key. Both paths require a live pending
+     decision at start and redeem. Reject a missing decision with `409 Conflict`, expiry with `410 Expired`
+     and a different person at redeem with `403 IdentityMismatch`. Atomically match the purpose and person,
+     consume the redeem code and store the authentication time as `fresh_checked_at`. Return
+     `200 { "status": "fresh_recorded" }`. The page directs the human back to the original approving
+     terminal. It never reports approval or issuance here. The target still polls as `pending`.
+   - **Final approval.** The original terminal repeats the decision with a new
      signature and nonce. Recheck its authority and the entire binding, expiry and freshness (at most 300 s),
      consume the grant once and have the signer issue the credential. No NATS or first-device exemption.
      Test web initiation and completion refusals, mismatched person, expired proof, target substitution and replay.
@@ -1171,7 +1190,7 @@ All `{colony}` path parameters are `bus_pub` (`A…`).
 | --- | --- | --- |
 | `GET /v1/auth/start?provider=&device_key=&purpose=&colony=&return_path=/auth/done` | Public (top-level nav; validates `device_key` is `U…`, optional `colony` is `A…`, `return_path` is exactly `/auth/done` — no open redirects) | Generates PKCE + signed `state` (`purpose ∈ {signin, link, invite:<token>, fresh:pair:<id>, fresh:export:<id>, fresh:delete-colony:<bus_pub>, fresh:delete-person, fresh:unlink-provider:<p>}`) and `302` redirects to provider |
 | `GET\|POST /auth/<provider>/callback` *(shared origin, forwarded by Worker)* | Signed `state` | Exchanges code + PKCE, verifies ID token / GitHub `/user`, discards tokens, issues 120 s `redeem_code`, `303` redirects to `/auth/done#code=…`, or to `/auth/error#reason=<AuthCallbackError>` without a code |
-| `POST /v1/auth/redeem` | `U_new` PoP (`signin`/`invite:`); existing `device_key` PoP + device-signed headers (`link`/`fresh:*`) | Redeems `redeem_code` once (body takes optional `label`); returns `ColonyCredentials` (or `{ status: "no_colonies", accounts_jwt, ... }`), `{ status: "needs_handle", signup_token, invite_token? }`, or executes bound `link`/`fresh:*` action atomically |
+| `POST /v1/auth/redeem` | `U_new` PoP (`signin`/`invite:`); existing `device_key` PoP + device-signed headers (`link`/`fresh:*`) | Redeems `redeem_code` once (body takes optional `label`); returns `ColonyCredentials` (or `{ status: "no_colonies", accounts_jwt, ... }`), `{ status: "needs_handle", signup_token, invite_token? }`, or executes bound `link`/`fresh:*` action atomically (`fresh:pair:<pair_id>` returns `200 { status: "fresh_recorded" }` for provider and passkey) |
 | `POST /v1/auth/signup` | `U_new` PoP (`signup_token`, `handle`, optional `label`) | Validates handle + reserved list + namespace, provisions personal colony (and joins `invite_token` if present), returns `{ person_id, handle, personal: ColonyCredentials, joined_colony? }` |
 | `GET /v1/me` | Device-signed (colony or `accounts_jwt`) | Returns `person_id`, `handle`, linked providers (names + linked timestamps only; no emails/subs), and colonies (`{ colony, name, kind, role }`) |
 | `DELETE /v1/me` | Device-signed (colony or `accounts_jwt`) | Deletes the person after preconditions (`409 LastOwner { colonies }`, `409 Conflict` while an owned colony is exporting): `202 { status: "needs_fresh_check", purpose: "fresh:delete-person" }` when a fresh check is required, else `200` |
@@ -1187,8 +1206,8 @@ All `{colony}` path parameters are `bus_pub` (`A…`).
 | `GET /v1/invites/{token}` | Public (rate-limited) | Non-PII invite preview `{ colony, name, inviter_handle, expires_at, status }` |
 | `POST /v1/invites/{token}/accept` | Device-signed (colony or `accounts_jwt`) + `U_new` PoP | Joins caller's `person_id` to the team colony, returns `ColonyCredentials` |
 | `POST /v1/pair` | `terminal_pub` PoP (`ants-pair-v1`) | `ants login` starts pairing session -> `{ pair_id, user_code, verification_url, expires_at, poll_interval_secs }`, `verification_url` being `https://<public_origin>/pair#code=XXXX-XXXX` |
-| `GET /v1/pair/{user_code}` | Device-signed | `/pair` looks up pairing details (`pair_id`, key fingerprint, label, `requested_admin`, `colony_hint`, `expires_at`) |
-| `POST /v1/pair/{pair_id}/approve` | Device-signed | Body `{ colony: <bus_pub>, admin: bool }`: approves immediately when `admin == false`; rejects web admin grants (403), otherwise records a pending admin grant and returns `202 { status: "needs_fresh_check", purpose: "fresh:pair:<pair_id>" }` until the original non-web approver signs again after fresh authentication |
+| `GET /v1/pair/{user_code}` | Device-signed | `/pair` looks up pairing details (`pair_id`, key fingerprint, label, `requested_admin`, `colony_hint`, `expires_at`, `pending_check` null or `{ purpose, bus_pub }` for the pending approver only). Mismatch 403, expiry 410 |
+| `POST /v1/pair/{pair_id}/approve` | Device-signed | Body `{ colony: <bus_pub>, admin: bool }`: approves immediately when `admin == false` unless a grant is pending (409); rejects web admin grants (403), otherwise records a pending admin grant and returns `202 { status: "needs_fresh_check", purpose: "fresh:pair:<pair_id>" }` until the original non-web approver signs again after fresh authentication |
 | `POST /v1/pair/{pair_id}/deny` | Device-signed | Denies pairing session |
 | `POST /v1/pair/{pair_id}/poll` | `terminal_pub` PoP (`ants-pair-poll-v1`) | `ants login` polls until `pending \| expired \| denied \| approved { handle, credentials: ColonyCredentials }` |
 | `GET /v1/devices` / `DELETE /v1/devices/{colony}/{public_key}` | Device-signed (colony or `accounts_jwt`) | Lists all of `person_id`'s devices across colonies / revokes one device immediately |
@@ -1641,14 +1660,20 @@ land under the single `PERMISSIONS_VERSION` `3 -> 4` bump, signed off by `quang`
       replayed or expired ceremony, a wrong origin or `rp.id`, missing user verification, an unknown credential, a
       missing or mismatched `userHandle`, a backwards counter, and a handle taken between `options` and signup (the
       retry keeps the passkey and its user id), a first passkey added by `link`, two concurrent first links (one binds,
-      the other is rejected), and the sweep.
+      the other is rejected), and the sweep. Test signed lookup before and after a pending grant, wrong
+      person, expiry between lookup and redeem, missing grant, and a concurrent downgrade. For both provider
+      and passkey, verify `fresh_recorded` leaves polling pending until the original terminal confirms.
 
 15. **Task 13 — Passkeys in `ants_client::accounts`** *(area: `wire`)*
-    - *Scope:* `crates/ants-client/src/accounts/{auth,person,error}.rs`.
+    - *Scope:* `crates/ants-client/src/accounts/{auth,pair,person,error}.rs`.
     - *Depends on:* none beyond the merged client (`ants-292.7`); ships with the next client release for `ants-web`.
     - *Acceptance:* `passkey_options`, `passkey_verify`, `remove_passkey`, `Me::passkeys` (with `aaguid`),
       `Me::passkey_user`, `Action::PasskeyAdded` and `PasskeyRemoved`, `AccountsErrorKind::UnknownPasskey` and
       `PasskeyRejected`, with WebAuthn JSON as `serde_json::Value`; still `wasm32`-clean.
+      Test `lookup_pair` decoding a null check despite admin intent and a populated check whose frozen colony
+      differs from the hint. Reject incomplete checks. Decode 403/410/409 as `IdentityMismatch`, `Expired`
+      and `Conflict`. Test both redeem paths returning `Action::FreshRecorded` separately from
+      `Action::Approved` and `Poll::Approved`.
 
 16. **Task 14 — Passkey checks in `ants doctor` and test mode (`ants-404`)** *(area: `accounts`)*
     - *Scope:* `crates/ants/src/doctor/web.rs`, `crates/ants/src/host/accounts/test_mode.rs`.
