@@ -267,11 +267,11 @@ Replaces per-directory `issued.jsonl` and `revoked.json` for hosted colonies:
    synchronized reconnect storm. It serves:
    - Manager ant requests & retirements (`ALL_ANT_REQUESTS`), reading templates from the colony's settings or refusing
      to human approval as today.
-   - Admin-order enrollments (`ALL_ENROLL_REQUESTS`, `ordered::Ordered`), including an existing admin terminal approving
-     another admin terminal without an identity check (`docs/spec/accounts.md#devices-and-terminals`).
-   - **Credential renewals (`ALL_RENEW_REQUESTS`) without any identity check or `signer -> accounts` RPC:** Unlike
-     self-hosted `signing/registrar/renewal.rs`, hosted renewals **never** contact Google, Apple, or GitHub and **never**
-     call `ants host accounts` synchronously. For a human device renewal, the signer verifies:
+   - Admin-order enrollments (`ALL_ENROLL_REQUESTS`, `ordered::Ordered`). An admin order alone cannot grant admin.
+     The signer requires the explicit grant and fresh authentication below even from an admin terminal.
+   - **Credential renewals (`ALL_RENEW_REQUESTS`)** use local standing in every colony (ants-292.18).
+     Hosted renewals never contact a provider or call `ants host accounts` synchronously.
+     For a human device renewal, the signer verifies:
      (a) the current JWT is validly signed by this colony's `bus_pub`, unexpired, and unrevoked in `signer.db`; and
      (b) its `directory_cache` (maintained from `accounts-bus` via its own read-only `directory-reader` credentials with
      pinned key verification and monotonic `seq` checking) shows `colony_state == Active` and `(person_id, jwt.name)` is
@@ -445,8 +445,23 @@ implements all three providers using workspace `hyper`, `tokio-rustls`, and `rin
    configured provider whose ID token was verified (`https://accounts.google.com` for either form Google signs as,
    `https://appleid.apple.com`); its subject is the `sub`. GitHub OAuth, which has no ID token, stays its own kind:
    issuer `github`, which never collides with an OIDC issuer (always an `https` URL), and the numeric user id.
-   `crates/ants/src/oidc` yields it as `Link` (`Link::key`). Which enterprise issuers a colony accepts is not settled
-   (waiting on `quang`).
+   `crates/ants/src/oidc` yields it as `Link` (`Link::key`).
+
+### Enterprise membership (ants-f5w, 2026-12-20)
+
+A hosted team owner configures the optional issuer in accounts for one colony. A self-hosted operator configures
+it at that colony's signer. Bind the selected colony and issuer to sign-in state and check both on return.
+Resolve the verified link separately from the colony grant. An enterprise sign-in requires that colony as target,
+with no personal-colony fallback. Neither a new link nor passkey recovery restores a removed membership.
+
+Authenticate removal notices against that configuration. Apply enterprise account deletion and membership loss
+to that grant alone, even when the person belongs to two teams. Only the person's request or a host-wide
+provider's account deletion enters global deletion. Periodically reconcile membership independently of sign-in
+and renewal. An unreachable provider leaves standing unchanged. On confirmed removal, serialize grant withdrawal
+with issuance and rotation, revoke every device there (including a key rotated just before removal), publish
+the membership change and end access and streams across services. Duplicate notices are idempotent.
+Test a missed notice followed by reconciliation and a removal racing renewal during an outage. Check that the
+personal colony and a second team remain accessible.
 
 ### Data model (`accounts.db`) and unified namespace
 
@@ -486,7 +501,8 @@ SQLite WAL (`synchronous = FULL`, `foreign_keys = ON`):
   consumed INTEGER NOT NULL)` — 10-minute TTL, bound to `device_pub`.
 - `pairing_sessions(pair_id TEXT PRIMARY KEY, user_code TEXT UNIQUE NOT NULL, terminal_pub TEXT NOT NULL,
   terminal_xkey TEXT NOT NULL, label TEXT, requested_admin INTEGER NOT NULL, colony_hint TEXT, state TEXT NOT NULL,
-  pending_colony_bus_pub TEXT, pending_admin INTEGER, pending_by_person_id TEXT, approved_colony_id TEXT,
+  pending_colony_bus_pub TEXT, pending_admin INTEGER, pending_by_person_id TEXT,
+  pending_by_device_pub TEXT, fresh_checked_at INTEGER, approved_colony_id TEXT,
   approved_admin INTEGER, issued_jwt TEXT, denied_reason TEXT, failed_lookups INTEGER NOT NULL,
   expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL)` — 10-minute TTL (`PAIRING_TTL = 600s`), single-use.
 - `export_sessions(export_id TEXT PRIMARY KEY, colony_id TEXT NOT NULL, owner_person_id TEXT NOT NULL,
@@ -712,7 +728,9 @@ standard JSON through untouched (`PublicKeyCredential.parseCreationOptionsFromJS
      adding a method takes a fresh check is put under Open Question 11, and until then `GET /v1/me` shows every
      method so the person removes one not theirs.
    - **`fresh:*`:** the passkey's person must be the caller's (`403 IdentityMismatch`), and `now - checked_at <= 300s`
-     as for providers, so a passkey completes an admin pairing's fresh check without leaving the page.
+     as for providers. For `fresh:pair:<pair_id>`, record only proof of authentication for the pending
+     non-web approver. Neither registering a passkey nor redeeming an assertion grants admin or issues the terminal
+     credential. The approving terminal must finish the decision below.
 
 **Recovery** is `signin` with a passkey on a new browser, as with a provider
 (`docs/spec/accounts.md#devices-and-terminals`): it revokes nothing; the person pairs devices and revokes the lost ones
@@ -1061,7 +1079,7 @@ preconditions, the invitation and pairing answers, `LastOwner`'s colonies, the A
      `device_key` redeem PoP (made by that same key):
      - **`fresh:*`:** The verified link `(issuer, subject)` MUST resolve to the **exact same `person_id`** as
        the authenticating JWT; otherwise return `403 IdentityMismatch`. Must satisfy `now - checked_at <= 300s`;
-       executes the bound action atomically.
+       executes the bound action atomically. For `fresh:pair:` the action only records freshness.
      - **`link`:** If `(issuer, subject)` is already linked to a **different** `person_id`, return
        `409 ProviderAlreadyLinked`. If already linked to the caller's `person_id`, succeed idempotently.
    - **`invite:<token>`:**
@@ -1089,21 +1107,22 @@ preconditions, the invitation and pairing answers, `LastOwner`'s colonies, the A
    - **Lifetime & lockouts:** `PAIRING_TTL = 10m` (600 s), single-use. **5 failed/denied attempts against a pairing
      code lock that code (`state = 'locked'`)**, and **per-IP + per-`person_id` rate limiting (10 lookups/min)** caps
      unknown-code guesses so an attacker cannot brute-force active codes across users.
-   - **Two-step admin binding before the fresh check:** The terminal sends `requested_admin: bool` (`ants login
-     --admin`, default `false`) and optional `colony_hint` (colony name or `bus_pub`). **The approving human on `/pair`
-     is the final decider:**
-     1. Page calls `POST /v1/pair/{pair_id}/approve { "colony": "<bus_pub>", "admin": bool }` (device-signed).
-     2. When `admin == false`: approves immediately and returns `200 { "status": "approved" }`.
-     3. When `admin == true`: verifies the caller may approve an admin terminal in `colony` (whether personal colony's
-        first terminal or any later one), records `{ pending_colony_bus_pub: colony, pending_admin: true,
-        pending_by_person_id: person_id }` on the pairing row, and returns `202 Accepted` with
-        `{ "status": "needs_fresh_check", "purpose": "fresh:pair:<pair_id>" }`.
-     4. Page runs `GET /v1/auth/start?purpose=fresh:pair:<pair_id>&device_key=<existing_key>&...` and redeems at
-        `POST /v1/auth/redeem` (with device-signed headers + PoP): server verifies `now - checked_at <= 300s`
-        (`FRESH_CHECK_WINDOW = 5m`) and `verified_person_id == pending_by_person_id`, then atomically approves the
-        recorded `(pending_colony_bus_pub, admin = true)` pairing. No reusable `fresh_until` privilege token is ever
-        minted (`checked_at` is returned for display/diagnostics only).
-     - An existing admin terminal can still enroll another admin terminal over NATS without an identity check.
+   - **First admin.** Pair a non-admin terminal first. Where colony policy authorizes the owner to grant admin,
+     that terminal can start a separate grant for a new terminal. Ownership alone never tags the signing device.
+   - **Non-admin pairing.** The approver checks the fingerprint, label and colony. A signed
+     `POST /v1/pair/{pair_id}/approve` with `{ colony, admin: false }` issues a non-admin credential after
+     checking membership. The page offers only this grant. Reject web or accounts-only callers asking for
+     `admin: true` with 403, even after a passkey check. Never issue admin to a web key.
+   - **Admin pairing (ants-f5w).** `requested_admin` expresses intent only. An authorized non-web approver
+     explicitly selects admin for this terminal. The signed request binds the colony, immutable target keys,
+     pair id, approver person and device, and grant. Freeze these on the pending row and return
+     `202 { status: "needs_fresh_check", purpose: "fresh:pair:<pair_id>" }`. Reject conflicting changes.
+     The approver authenticates afresh using a linked provider or passkey. The page can display the pending
+     fingerprint and perform this check with its existing device key. Redeem must match the pending person and
+     live purpose and records only `fresh_checked_at`. The original terminal repeats the decision with a new
+     signature and nonce. Recheck its authority and the entire binding, expiry and freshness (at most 300 s),
+     consume the grant once and have the signer issue the credential. No NATS or first-device exemption.
+     Test web initiation and completion refusals, mismatched person, expired proof, target substitution and replay.
 8. **Invitation preview before sign-in:** `GET /v1/invites/{token}` (unauthenticated, rate-limited) returns non-PII
    preview metadata `{ colony, name, inviter_handle, expires_at, status: "valid"|"expired"|"revoked"|"used" }` (and
    opaque `404` for unknown tokens).
@@ -1170,7 +1189,7 @@ All `{colony}` path parameters are `bus_pub` (`A…`).
 | `POST /v1/invites/{token}/accept` | Device-signed (colony or `accounts_jwt`) + `U_new` PoP | Joins caller's `person_id` to the team colony, returns `ColonyCredentials` |
 | `POST /v1/pair` | `terminal_pub` PoP (`ants-pair-v1`) | `ants login` starts pairing session -> `{ pair_id, user_code, verification_url, expires_at, poll_interval_secs }`, `verification_url` being `https://<public_origin>/pair#code=XXXX-XXXX` |
 | `GET /v1/pair/{user_code}` | Device-signed | `/pair` looks up pairing details (`pair_id`, key fingerprint, label, `requested_admin`, `colony_hint`, `expires_at`) |
-| `POST /v1/pair/{pair_id}/approve` | Device-signed | Body `{ colony: <bus_pub>, admin: bool }`: approves immediately when `admin == false`; records pending approval and returns `202 { status: "needs_fresh_check", purpose: "fresh:pair:<pair_id>" }` when `admin == true` |
+| `POST /v1/pair/{pair_id}/approve` | Device-signed | Body `{ colony: <bus_pub>, admin: bool }`: approves immediately when `admin == false`; rejects web admin grants (403), otherwise records a pending admin grant and returns `202 { status: "needs_fresh_check", purpose: "fresh:pair:<pair_id>" }` until the original non-web approver signs again after fresh authentication |
 | `POST /v1/pair/{pair_id}/deny` | Device-signed | Denies pairing session |
 | `POST /v1/pair/{pair_id}/poll` | `terminal_pub` PoP (`ants-pair-poll-v1`) | `ants login` polls until `pending \| expired \| denied \| approved { handle, credentials: ColonyCredentials }` |
 | `GET /v1/devices` / `DELETE /v1/devices/{colony}/{public_key}` | Device-signed (colony or `accounts_jwt`) | Lists all of `person_id`'s devices across colonies / revokes one device immediately |
@@ -1245,8 +1264,8 @@ Clean pre-1.0 split in `crates/ants/src/cmd/login.rs`:
   3. **Anti-phishing check:** Verify `verification_url` is the trusted `--host` origin's `/pair#code=<user_code>` before
      displaying `XXXX-XXXX`, URL, and local expiry.
   4. Human opens `/pair#code=XXXX-XXXX` (or `/pair` and types the code), confirms key fingerprint, label, target
-     colony, and admin toggle (completing `POST /v1/pair/{pair_id}/approve` + `purpose = fresh:pair:<pair_id>` if
-     approving admin).
+     colony and non-admin grant. For admin, show the fingerprint to the authorized approving terminal and use
+     the fresh authentication and signed confirmation flow above. A page alone cannot complete that request.
   5. CLI polls `POST /v1/pair/{pair_id}/poll` (signed by `U…`, respecting `poll_interval_secs`, `429` backoff,
      `expires_at`, Ctrl-C).
   6. On `approved { handle, credentials: ColonyCredentials }`, verify `user_jwt` with `auth::verified` +
@@ -1385,9 +1404,13 @@ Apple has no device flow and rejects `http://localhost` redirect URIs (`docs/spe
 - `ants login --hub URL --name HUMAN --provider apple` (or `google` with web callback) reuses the **same HTTPS pairing
   protocol** (`POST /v1/pair` -> browser signs in at `public_url` -> `POST /v1/pair/{id}/poll`) against `--auth-url`
   (or `public_url` advertised in the colony's `site.json`), avoiding a second pairing implementation.
-- **Renewals:** Self-hosted GitHub org/team grants keep their existing membership check and 6 h sweep; Google, Apple,
-  and human-approved grants renew via standing approval over NATS without calling the provider; email-domain grants
-  require re-signing in (unchanged, subject to Open Question 6).
+- **Local issuance.** Keep `ants auth user NAME --human`. Provider-free `ants login` needs an existing human
+  member to approve each new device. Bind the decision to the requested name, keys and colony. Membership alone
+  never authorizes an admin grant. For a local admin grant the signer issues a
+  single-use challenge bound to the same decision. Require fresh operator confirmation at the signer after
+  local OS reauthentication, in addition to the authorized terminal signature. Refuse if unavailable.
+- **Renewals (ants-292.18).** Check the live local grant and revocation state at issuance. Move GitHub membership
+  checks to the sweep. Ordinary renewal requires no provider round trip or fresh email-domain sign-in.
 
 ---
 
@@ -1395,7 +1418,7 @@ Apple has no device flow and rejects `http://localhost` redirect URIs (`docs/spe
 
 | Surface | Changes |
 | --- | --- |
-| **CLI** | `ants login` default hosted HTTPS pairing (`--host`, `--colony`, `--label`, `--admin`, `--store-key`, `--use`) without bootstrap creds; self-hosted `--provider github\|google\|apple` + `--auth-url`; `ants colony export` (two-phase X25519-sealed takeout with empty-start warning); `ants auth init-operator`; `ants auth keeper` + `ants auth leaf --keeper`; `ants keeper`; `ants host operator\|signer\|keeper\|accounts` (behind Cargo feature `host`, including `--test-mode` for `ants-404`); optional `host` field on `[colonies.<name>]`. `ants auth` and `ants signer` remain for self-hosted colonies. |
+| **CLI** | `ants login` default hosted HTTPS pairing (`--host`, `--colony`, `--label`, `--admin`, `--store-key`, `--use`) without bootstrap creds; self-hosted provider-free member approval or `--provider github\|google\|apple` + `--auth-url`; `ants colony export` (two-phase X25519-sealed takeout with empty-start warning); `ants auth init-operator`; `ants auth keeper` + `ants auth leaf --keeper`; `ants keeper`; `ants host operator\|signer\|keeper\|accounts` (behind Cargo feature `host`, including `--test-mode` for `ants-404`); optional `host` field on `[colonies.<name>]`. `ants auth` and `ants signer` remain for self-hosted colonies. |
 | **`ants chat`** | Nothing new: already opens and switches `[colonies.<name>]` profiles written by `ants login` (`7e6c4023`). |
 | **Web client (`ants-web`)** | Owned by `ants-web` (`web-idv`). `ants` provides the shared-origin `/auth/<provider>/callback` contract, stateless device-signed HTTP API (`ants host accounts`, `bus_pub` everywhere, `ColonyCredentials`, `accounts_jwt` for zero-colony users, `ClockSkew`), exact shared-origin CORS and hub `allowed_origins` (`ants-9lt`), sans-IO `wasm32` client + canonical reserved names in `ants_client::accounts` (`ants-k4m`), and loopback `--test-mode` with stub providers & clock control (`ants-404`); passkeys: `POST /v1/auth/passkey/options` and `verify` passing WebAuthn's standard JSON through, `DELETE /v1/passkeys/{credential_id}`, `Me::passkeys`, with sign-up, conditional-UI sign-in, adding and removing passkeys on the page owned by `ants-web`. |
 | **MCP tools** | None: signing up, pairing, and human membership are human-only (`docs/spec/accounts.md#where-it-shows`). |
@@ -1436,7 +1459,7 @@ what each blocks and the forward-compatible default this design prepares:
 | # | Question | Sections blocked | Design default / forward-compatible preparation |
 | --- | --- | --- | --- |
 | 1 | **Handle renames** (`roadmap.md`): (a) never; (b) rename with old handle reserved/redirected; (c) rename freeing old handle at once. | Handle-rename API/UI and whether colony `UserId` decouples from handle. | Design defaults to immutable handles (a) while keying every internal table, HTTP path (`bus_pub`), JWT tag (`ants-person:<uuid>`), and directory record on immutable `PersonId` and `bus_pub`, so (b)/(c) remain cleanly addable later. |
-| 2 | **Team colony roles** (`roadmap.md`): (a) multi-owner, any member may pair `--admin`; (b) owners alone hold admin devices; (c) single owner only. | Final policy check on `PUT .../members/.../role` and `/pair` admin approval in team colonies. | Implements (a) with `ColonyRole::{Owner, Member}` stored in `colony_members` and published in `ColonyMembership`; switching to (b) or (c) is a single policy predicate. |
+| 2 | **Team colony roles** (`roadmap.md`): (a) multi-owner, any member may request `--admin`; (b) owners alone hold admin devices; (c) single owner only. | Final policy check on `PUT .../members/.../role` and `/pair` admin approval in team colonies. | Implements (a) with `ColonyRole::{Owner, Member}` stored in `colony_members` and published in `ColonyMembership`; switching to (b) or (c) is a single policy predicate. |
 | 3 | **Invitation links** (`roadmap.md`): (a) single-use, 7-day expiry, withdrawable; (b) multi-use until expiry. | Invite creation flags and UI copy. | Schema stores `max_uses INTEGER` (default `1`) and `expires_at` (default `7d`), so (b) needs no schema migration. |
 | 4 | **Deleting a colony or a person** (`roadmap.md`): (a) immediate; (b) 30-day soft delete with undo while stopped. | Final deletion saga path & undo endpoint. | Implements (a) with `state = 'suspended'` reserved in the `colonies`/`persons` state machine so (b) inserts a `suspended` hold (`revoke "*"` + detach keeper + `purge_after`) cleanly before `deleting`. |
 | 5 | **A person with no provider left** (`roadmap.md`): (a) unrecoverable once all devices + providers are lost (signed-in device can link a new one); (b) host operator can manually bind a new provider. | Whether to add `ants host accounts bind-provider` operator CLI. | Passkeys count as sign-in methods. Refuses unlinking the last provider or passkey; existing signed-in devices can link a new provider or passkey via `purpose=link`. Operator CLI is an additive command if (b) is chosen. |
