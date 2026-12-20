@@ -345,11 +345,157 @@ fn a_spilled_task_of_a_frozen_milestone_starts_only_as_its_bug_or_exception() {
         ],
     );
     c.settings("ants", false, true);
-    let ScheduleDecision::Held(FocusHold::SpilloverOff { .. }) =
-        MilestonePolicy::new(&c.set(), c.milestones.values(), &c.focus).evaluate(&c.tasks[&t("ants-bug")])
-    else {
-        panic!("a frozen milestone's bug still needs the board's spillover");
+    decisions(&c, &[("ants-bug", eligible(DispatchRank::Spillover))]);
+}
+
+#[test]
+fn bugs_keep_their_ordinary_ranks_beside_held_features_across_focus_switch_freeze_and_candidate() {
+    let mut c = Colony::default();
+    for (id, priority) in [
+        ("ants-p0", 0),
+        ("ants-pre", 4),
+        ("ants-scope", 2),
+        ("ants-spill", 1),
+        ("ants-back", 1),
+        ("ants-feature", 1),
+        ("ants-loose", 1),
+        ("ants-blocker", 1),
+        ("ants-other", 3),
+    ] {
+        c.task(id, priority, 1);
+    }
+    for id in ["ants-pre", "ants-scope", "ants-spill", "ants-back", "ants-other"] {
+        c.kind(id, TaskKind::Bug);
+    }
+    c.blocked_by("ants-blocker", "ants-pre");
+    let rel = c.milestone("rel", "ants", &[]);
+    let other = c.milestone("other", "ants", &[]);
+    c.scope(&rel, &["ants-blocker"], true)
+        .scope(&rel, &["ants-scope"], false)
+        .scope(&other, &["ants-spill", "ants-feature"], false)
+        .activate(&rel)
+        .activate(&other);
+    c.focus_on("ants", Some(&rel)).settings("ants", false, false);
+    use DispatchRank::*;
+    use PlanSlot::*;
+    let expect = |c: &Colony, expected: &[(&str, DispatchRank)]| {
+        let order: Vec<_> = due(c, "ants", false);
+        let expected: Vec<_> = expected.iter().map(|(id, rank)| (id.to_string(), New, Some(*rank))).collect();
+        assert_eq!(order, expected);
+        let holds: Vec<_> = held(c, "ants").into_iter().map(|(id, _)| id).collect();
+        assert_eq!(holds, ["ants-feature", "ants-loose"], "features, not bugs, stay held");
     };
+    expect(
+        &c,
+        &[
+            ("ants-p0", P0),
+            ("ants-pre", BlockerOrPrereq),
+            ("ants-scope", FocusedScope),
+            ("ants-spill", Spillover),
+            ("ants-back", Backlog),
+            ("ants-other", Backlog),
+        ],
+    );
+
+    c.focus_on("ants", Some(&other));
+    decisions(
+        &c,
+        &[
+            ("ants-spill", eligible(FocusedScope)),
+            ("ants-pre", eligible(Backlog)),
+            ("ants-scope", eligible(Spillover)),
+            ("ants-back", eligible(Backlog)),
+        ],
+    );
+    c.focus_on("ants", Some(&rel));
+    c.freeze(&rel);
+    let frozen = held_frozen(&c, &rel);
+    decisions(
+        &c,
+        &[
+            ("ants-spill", eligible(Spillover)),
+            ("ants-back", eligible(Backlog)),
+            ("ants-other", eligible(Backlog)),
+            ("ants-feature", frozen.clone()),
+            ("ants-loose", frozen),
+        ],
+    );
+    c.record(
+        &rel,
+        MilestoneChange::CandidateRecorded { board: b("ants"), version: "1.0".into(), commit: "a".repeat(40) },
+    );
+    decisions(
+        &c,
+        &[
+            ("ants-pre", eligible(BlockerOrPrereq)),
+            ("ants-scope", eligible(FocusedScope)),
+            ("ants-spill", eligible(Spillover)),
+            ("ants-back", eligible(Backlog)),
+        ],
+    );
+    let set = c.set();
+    let policy = MilestonePolicy::new(&set, c.milestones.values(), &c.focus);
+    assert_eq!(
+        policy.schedule(set.get(&t("ants-back")).unwrap(), now()),
+        TaskSchedule { dispatch_rank: Some(Backlog), focus_hold: None }
+    );
+    assert!(matches!(
+        policy.schedule(set.get(&t("ants-loose")).unwrap(), now()).focus_hold,
+        Some(FocusHold::Frozen { .. })
+    ));
+    c.focus_on("ants", None);
+    decisions(
+        &c,
+        &[("ants-back", eligible(Unfocused)), ("ants-spill", eligible(Unfocused)), ("ants-p0", eligible(P0))],
+    );
+}
+
+#[test]
+fn bugs_never_get_a_focus_hold_even_when_blocked_deferred_or_in_triage() {
+    let mut c = Colony::default();
+    c.task("ants-blocked", 2, 1).kind("ants-blocked", TaskKind::Bug);
+    c.task("ants-deferred", 2, 2).kind("ants-deferred", TaskKind::Bug);
+    c.task("ants-triage", 2, 3).kind("ants-triage", TaskKind::Bug);
+    c.task("ants-feature", 2, 4).blocked_by("ants-blocked", "ants-feature");
+    c.state("ants-deferred", TaskState::Deferred).get("ants-deferred").defer_until = Some(at(900));
+    c.get("ants-triage").untrusted = true;
+    let m = c.milestone("rel", "ants", &[]);
+    c.activate(&m).focus_on("ants", Some(&m));
+    c.settings("ants", false, false);
+    let set = c.set();
+    let policy = MilestonePolicy::new(&set, c.milestones.values(), &c.focus);
+    for id in ["ants-blocked", "ants-deferred", "ants-triage"] {
+        assert_eq!(policy.schedule(set.get(&t(id)).unwrap(), now()), TaskSchedule::default(), "{id}");
+    }
+    assert!(due(&c, "ants", false).is_empty());
+    assert_eq!(held(&c, "ants").len(), 1);
+}
+
+#[test]
+fn bugs_interleave_with_features_only_within_their_ordinary_rank() {
+    let (mut c, rel, next) = focused();
+    c.task("ants-earlybug", 4, 0).kind("ants-earlybug", TaskKind::Bug);
+    c.task("ants-oldbug", 2, 1).kind("ants-oldbug", TaskKind::Bug);
+    c.task("ants-youngbug", 2, 8).kind("ants-youngbug", TaskKind::Bug);
+    c.scope(&rel, &["ants-earlybug"], false).scope(&next, &["ants-oldbug", "ants-youngbug"], false);
+    let order: Vec<_> = due(&c, "ants", false)
+        .into_iter()
+        .filter(|(id, _, _)| id != "ants-wait" && id != "ants-rev.1")
+        .map(|(id, _, _)| id)
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "ants-p0",
+            "ants-pre",
+            "ants-scope",
+            "ants-earlybug",
+            "ants-other",
+            "ants-oldbug",
+            "ants-youngbug",
+            "ants-back"
+        ]
+    );
 }
 
 #[test]
@@ -386,12 +532,19 @@ fn under_a_frozen_focus_reviews_go_on_for_its_tasks_p0_exceptions_and_earlier_at
     // Attempts started before the freeze (fence below it) and after; each parent waits on its review.
     c.task("ants-old", 2, 11).attempt("ants-old", 3, false).review("ants-old.1", 2, 12);
     c.task("ants-new", 2, 13).review("ants-new.1", 2, 14);
+    c.task("ants-outbug", 2, 21).kind("ants-outbug", TaskKind::Bug).review("ants-outbug.1", 2, 22);
+    c.task("ants-oldbug", 2, 23).kind("ants-oldbug", TaskKind::Bug).attempt("ants-oldbug", 7, false).review(
+        "ants-oldbug.1",
+        2,
+        24,
+    );
     c.task("ants-urgent", 0, 15).attempt("ants-urgent", 4, false).review("ants-urgent.1", 2, 16);
     c.task("ants-exc", 2, 17).attempt("ants-exc", 5, false).review("ants-exc.1", 2, 18);
     c.task("ants-p0rev", 2, 19).attempt("ants-p0rev", 6, false).review("ants-p0rev.1", 0, 20);
     c.except(&rel, "ants-exc");
     let freeze = c.freeze(&rel);
     c.attempt("ants-new", freeze + 1, false);
+    c.attempt("ants-outbug", freeze + 1, false);
     use DispatchRank::*;
     decisions(
         &c,
@@ -402,6 +555,8 @@ fn under_a_frozen_focus_reviews_go_on_for_its_tasks_p0_exceptions_and_earlier_at
             ("ants-p0rev.1", eligible(P0)),
             ("ants-exc.1", eligible(Backlog)),
             ("ants-new.1", held_frozen(&c, &rel)),
+            ("ants-outbug.1", held_frozen(&c, &rel)),
+            ("ants-oldbug.1", eligible(Backlog)),
         ],
     );
 }

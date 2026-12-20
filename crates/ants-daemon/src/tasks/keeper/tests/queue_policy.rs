@@ -42,6 +42,181 @@ pub(super) fn backlog(on: bool) -> TaskRequest {
 }
 
 #[tokio::test]
+async fn bug_entries_in_backlog_and_another_milestone_survive_both_flags_off_freeze_and_rebuild() {
+    let Some(server) = NatsServer::start() else { return };
+    let (_client, js) = bus_with_board(&server).await;
+    let keeper = keeper(&js).await;
+    let stores = keeper.stores();
+    let lead = ant("dev-a");
+    let make = async |title: &str, kind, assigned: bool| {
+        let request = create(&human(), title, |d| {
+            d.kind = kind;
+            d.assignee = assigned.then(|| Assignee::Ant { ant: p("dev-b") });
+        });
+        applied(Some(answer(&keeper, &request).await)).0
+    };
+    let bug = ants_proto::TaskKind::Bug;
+    let feature = ants_proto::TaskKind::Task;
+    let back = make("Backlog bug", bug, true).await;
+    let spill = make("Spillover bug", bug, false).await;
+    let feature_back = make("Backlog feature", feature, true).await;
+    let feature_spill = make("Spillover feature", feature, false).await;
+    let scoped = make("Scoped feature", feature, false).await;
+    let (rel, _) = milestone_applied(answer(&keeper, &ms(&lead, create_ms("Release", "sq", Some("1.0")))).await);
+    let (other, _) = milestone_applied(answer(&keeper, &ms(&lead, create_ms("Other", "sq", None))).await);
+    for (m, tasks) in [(&rel, vec![scoped.clone()]), (&other, vec![spill.clone(), feature_spill.clone()])] {
+        let scope = MilestoneOp::ScopeAdd { milestone: m.clone(), tasks, blocker: false, reason: None };
+        milestone_applied(answer(&keeper, &ms(&lead, scope)).await);
+    }
+    milestone_applied(
+        answer(&keeper, &ms(&lead, MilestoneOp::Activate { milestone: rel.clone(), reason: None })).await,
+    );
+    focus_applied(answer(&keeper, &backlog(false)).await);
+    let ranks = async || {
+        let entries = [
+            entry_of(stores, "dev-b", &back).await,
+            pooled(stores, &spill).await,
+            entry_of(stores, "dev-b", &feature_back).await,
+            pooled(stores, &feature_spill).await,
+            pooled(stores, &scoped).await,
+        ];
+        entries.map(|e| e.map(|e| (e.dispatch_rank, e.reason)))
+    };
+    let back_rank = Some((DispatchRank::Backlog.as_u8(), DueReason::Ready));
+    let spill_rank = Some((DispatchRank::Spillover.as_u8(), DueReason::Pool));
+    assert_eq!(
+        ranks().await,
+        [back_rank, spill_rank, None, None, Some((DispatchRank::FocusedScope.as_u8(), DueReason::Pool))]
+    );
+    let shown = async || {
+        let request = ants_proto::TaskReadRequest {
+            id: ants_proto::Uuid::now_v7(),
+            by: ants_test_support::human(),
+            route: ants_proto::TaskReadRoute::Person,
+            op: ants_proto::TaskReadOp::ShowMilestone(ants_proto::ShowMilestoneQuery {
+                milestone: other.clone(),
+                board: None,
+                task_scope: Default::default(),
+                cursor: None,
+                limit: None,
+            }),
+            requested_at: Utc::now(),
+            expires_at: Utc::now() + chrono::TimeDelta::seconds(10),
+        };
+        let ants_proto::TaskReadOutcome::Milestone(shown) = keeper.answer_read(&request).await.unwrap().unwrap() else {
+            panic!()
+        };
+        shown
+    };
+    let snapshot = shown().await;
+    assert_eq!(snapshot.overall.counts.remaining_open, 2);
+    assert_eq!(snapshot.boards[0].tasks.len(), 2);
+    let rows = &snapshot.boards[0].tasks;
+    let row = |task: &TaskId| rows.iter().find(|r| &r.id == task).unwrap();
+    assert_eq!((row(&spill).dispatch_rank, &row(&spill).focus_hold), (Some(DispatchRank::Spillover), &None));
+    assert!(matches!(row(&feature_spill).focus_hold, Some(ants_proto::FocusHold::SpilloverOff { .. })));
+    let read = [entry_of(stores, "dev-b", &back).await.unwrap(), pooled(stores, &spill).await.unwrap()];
+    as_whole(&keeper, "bugs beside held features").await;
+
+    milestone_applied(
+        answer(&keeper, &ms(&lead, MilestoneOp::Freeze { milestone: rel.clone(), reason: "cut".into() })).await,
+    );
+    assert_eq!(ranks().await, [back_rank, spill_rank, None, None, None]);
+    let candidate = MilestoneOp::RecordCandidate {
+        milestone: rel,
+        board: "sq".parse().unwrap(),
+        version: "1.0".into(),
+        commit: "0123456789abcdef0123456789abcdef01234567".into(),
+    };
+    milestone_applied(answer(&keeper, &ms(&lead, candidate)).await);
+    assert_eq!(ranks().await, [back_rank, spill_rank, None, None, None]);
+    assert_eq!(shown().await.overall.counts.remaining_open, 2);
+    for old in &read {
+        let current =
+            if old.task == back { entry_of(stores, "dev-b", &back).await } else { pooled(stores, &spill).await };
+        assert!(current.unwrap().focus_seq > old.focus_seq);
+    }
+    as_whole(&keeper, "bugs in candidate").await;
+    let restarted = super::milestones::keeper(&js).await;
+    as_whole(&restarted, "a restarted keeper").await;
+    assert_eq!(ranks().await, [back_rank, spill_rank, None, None, None]);
+}
+
+#[tokio::test]
+async fn bug_prerequisite_queue_sync_repair_and_restart_keep_their_clocks() {
+    let Some(server) = NatsServer::start() else { return };
+    let (_client, js) = bus_with_board(&server).await;
+    let keeper = keeper(&js).await;
+    let stores = keeper.stores();
+    let lead = ant("dev-a");
+    let blocker = task_on(&keeper, "sq", "Blocker").await;
+    let (bug, _) = applied(Some(
+        answer(
+            &keeper,
+            &create(&human(), "Prerequisite bug", |d| {
+                d.kind = ants_proto::TaskKind::Bug;
+            }),
+        )
+        .await,
+    ));
+    let (assigned, _) = applied(Some(
+        answer(
+            &keeper,
+            &create(&human(), "Assigned backlog bug", |d| {
+                d.kind = ants_proto::TaskKind::Bug;
+                d.assignee = Some(Assignee::Ant { ant: p("dev-b") });
+            }),
+        )
+        .await,
+    ));
+    let (m, _) = milestone_applied(answer(&keeper, &ms(&lead, create_ms("Now", "sq", Some("1.0")))).await);
+    let (n, _) = milestone_applied(answer(&keeper, &ms(&lead, create_ms("Next", "sq", None))).await);
+    for (m, tasks) in [(&m, vec![blocker.clone()]), (&n, vec![bug.clone()])] {
+        let scope = MilestoneOp::ScopeAdd { milestone: m.clone(), tasks, blocker: false, reason: None };
+        milestone_applied(answer(&keeper, &ms(&lead, scope)).await);
+    }
+    milestone_applied(answer(&keeper, &ms(&lead, MilestoneOp::Activate { milestone: m.clone(), reason: None })).await);
+    let untouched = entry_of(stores, "dev-b", &assigned).await.unwrap();
+    depend(&keeper, &blocker, &bug, true).await;
+    assert_eq!(rank(&pooled(stores, &bug).await), Some(DispatchRank::Spillover.as_u8()));
+    let mark =
+        MilestoneOp::SetBlocker { milestone: m.clone(), task: blocker.clone(), blocker: true, reason: "must".into() };
+    milestone_applied(answer(&keeper, &ms(&lead, mark)).await);
+    let prerequisite = pooled(stores, &bug).await.unwrap();
+    assert_eq!(prerequisite.dispatch_rank, DispatchRank::BlockerOrPrereq.as_u8());
+    assert_eq!(entry_of(stores, "dev-b", &assigned).await, Some(untouched.clone()));
+    as_whole(&keeper, "prerequisite bug").await;
+    let restarted = super::milestones::keeper(&js).await;
+    as_whole(&restarted, "restart keeps the bug entries").await;
+    assert_eq!(pooled(stores, &bug).await, Some(prerequisite.clone()));
+    stores.queue.delete(prerequisite.key()).await.unwrap();
+    assert_eq!(keeper.repair().await.unwrap(), 1);
+    let fresh = pooled(stores, &bug).await.unwrap();
+    assert_eq!((fresh.dispatch_rank, fresh.focus_seq), (prerequisite.dispatch_rank, prerequisite.focus_seq));
+    assert!(fresh.since > prerequisite.since);
+    as_whole(&restarted, "repair preserves the fresh clock").await;
+    assert_eq!(pooled(stores, &bug).await, Some(fresh));
+    milestone_applied(
+        answer(&keeper, &ms(&lead, MilestoneOp::Freeze { milestone: m.clone(), reason: "cut".into() })).await,
+    );
+    let frozen = entry_of(stores, "dev-b", &assigned).await.unwrap();
+    assert_eq!(frozen.dispatch_rank, DispatchRank::Backlog.as_u8());
+    assert!(frozen.focus_seq > untouched.focus_seq && frozen.since > untouched.since);
+    assert_eq!(rank(&pooled(stores, &bug).await), Some(DispatchRank::BlockerOrPrereq.as_u8()));
+    as_whole(&keeper, "frozen bugs remain due").await;
+    let candidate = MilestoneOp::RecordCandidate {
+        milestone: m,
+        board: "sq".parse().unwrap(),
+        version: "1.0".into(),
+        commit: "0123456789abcdef0123456789abcdef01234567".into(),
+    };
+    milestone_applied(answer(&keeper, &ms(&lead, candidate)).await);
+    assert_eq!(rank(&entry_of(stores, "dev-b", &assigned).await), Some(DispatchRank::Backlog.as_u8()));
+    assert_eq!(rank(&pooled(stores, &bug).await), Some(DispatchRank::BlockerOrPrereq.as_u8()));
+    as_whole(&keeper, "candidate bugs remain due").await;
+}
+
+#[tokio::test]
 async fn a_focus_ranks_the_queue_holds_its_held_tasks_out_and_a_lifted_hold_restarts_the_clock() {
     let Some(server) = NatsServer::start() else { return };
     let (_client, js) = bus_with_board(&server).await;

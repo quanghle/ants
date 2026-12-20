@@ -192,8 +192,8 @@ Non-release path (all participating boards have release_version = None):
     (stream sequence of the freeze record in `TASKS_BUCKET`), `frozen_by`, `reason`.
   - `MilestoneOp::GrantException { task, reason }` / `RevokeException { task, reason }` records explicit per-task freeze
     exceptions with actor, server time, and reason.
-  - Under `FeatureFreeze` and `ReleaseCandidate`, new starts narrow to: (a) scoped `TaskKind::Bug` tasks of the
-    milestone, (b) **all reviews of the milestone's scoped tasks** (ordinary tasks, bugs, epics, decisions), (c) P0 work
+  - Under `FeatureFreeze` and `ReleaseCandidate`, new starts narrow to: (a) `TaskKind::Bug` tasks in any
+    milestone or none, (b) **all reviews of the milestone's scoped tasks** (ordinary tasks, bugs, epics, decisions), (c) P0 work
     and reviews of P0 work, (d) tasks named in `exceptions` and their reviews, and (e) reviews of attempts started
     before the freeze (`attempt.fence < frozen_seq`). Live attempts and fired waits always continue
     (`docs/spec/tasks.md:170-174, 199`).
@@ -296,9 +296,9 @@ pub enum DispatchRank {
     FocusedScope = 2,
     /// Task on a board with no active focus (keeps 100% no-focus parity).
     Unfocused = 3,
-    /// Eligible task in another milestone while spillover is on (active focus only).
+    /// Task in another milestone, including a bug even with spillover off.
     Spillover = 4,
-    /// Eligible task in no milestone while backlog is on (active focus only).
+    /// Task in no milestone, including a bug even with backlog off.
     Backlog = 5,
 }
 
@@ -356,16 +356,20 @@ pub enum ScheduleDecision {
      - All eligible reviews enter `TASK_QUEUE_BUCKET` (in `dispatch::next`, every eligible review runs in the review
        slot after fired waits and ahead of new tasks, `docs/spec/tasks.md:199`). Their `dispatch_rank` matches `M_p`'s
        rank so reviews of P0/milestone blockers sort first among eligible reviews.
-2. **Non-review P0 (`T.priority == 0`):** Always `Eligible { rank: P0 }`.
+2. **P0 and bugs** (ants-x6s, [Starting work with a focus](../spec/tasks.md#starting-work-with-a-focus)).
+   Compute `rank(T)` once. If `T.priority == 0` or `T.kind == TaskKind::Bug`, return `Eligible { rank }`.
+   P0 stays first. A bug keeps its ordinary rank, including an external prerequisite's rank during freeze or
+   candidate. Neither the board's settings nor a freeze holds it. Scope, priority and readiness stay unchanged.
+   A review still takes step 1, so a post-freeze start of an outside bug grants its review no exception.
 3. **Own milestone freeze check (`M_t = Some(M)` where `M.phase` is `FeatureFreeze | ReleaseCandidate`):**
    - Binds `T` on **every board, focused on `M` or not** (`docs/spec/tasks.md:173-174`).
-   - If `T.kind != TaskKind::Bug && !M.exceptions.contains_key(&T.id)`: return `Held(Frozen { milestone: M })`.
+   - If `!M.exceptions.contains_key(&T.id)`: return `Held(Frozen { milestone: M })`.
 4. **No active focus on `B` (`F == None`):**
    - Return `Eligible { rank: Unfocused }`. (For any board with no active focus and no frozen-milestone task, every P0
      has `rank = 0` and every P1–P4 has `rank = 3`, preserving exact existing `(priority, created_at, id)` order.)
 5. **Active focus `F = Some(M_f)` on `B`:**
    - **If `M_f.phase` is `FeatureFreeze | ReleaseCandidate`:**
-     - If `M_t == Some(M_f)` (already passed bug/exception check in step 3):
+     - If `M_t == Some(M_f)` (already passed the exception check in step 3):
        `rank = if prereqs(M_f).contains(&T.id) { BlockerOrPrereq } else { FocusedScope }`; return `Eligible { rank }`.
      - If `prereqs(M_f).contains(&T.id)` AND `M_f.exceptions.contains_key(&T.id)`:
        return `Eligible { rank: BlockerOrPrereq }`.

@@ -9,7 +9,8 @@
 //! refused, as is a dependency cycle. Its activation focuses `ants` and `hub`, `web` keeping its own focus (the
 //! conflict), so the shared milestone is pending there. Once the workers' daemon is up: a P0 task first, the fired wait
 //! of a task outside the milestone taken up during the focus, the backlog and another milestone's tasks held until the
-//! board opts in, a prerequisite on `web` of a blocker on `hub` that two blockers on `ants` and `web` need started
+//! board opts in; assigned and pool bugs outside the focus start with both off, and a backlog bug at freeze; a
+//! prerequisite on `web` of a blocker on `hub` that two blockers on `ants` and `web` need started
 //! exactly once ahead of a competing higher-priority task. A task waiting on a person is carried over to the next
 //! milestone with its attempt and its wait unchanged; with a review of a done blocker and a prerequisite of a scoped
 //! task open, the signer and the workers' daemon are killed and restarted, the milestone, its pending review and the
@@ -71,7 +72,7 @@ pub fn a_shared_milestone_orders_dispatch_across_three_boards_and_survives_resta
     let leads: Vec<&str> = BOARDS.iter().map(|b| b.2).collect();
     let workers: Vec<&str> = BOARDS.iter().map(|b| b.3).collect();
     let tools = std::ffi::OsString::from("1");
-    let _leads = c.colony.serve("leads", &leads, (stub::TOOLS_ENV, &tools), 1);
+    let _leads = c.colony.serve_with("leads", &leads, (stub::TOOLS_ENV, &tools), 1, "");
     let journal = c.colony.dir.clone().into_os_string();
     let serve = |name, ants: &[&str], run| c.colony.serve(name, ants, (stub::TASKS_ENV, &journal), run);
     // The worker of `hub` has a daemon of its own, served throughout: idle as wp closes, it starts h1 and hc as they
@@ -190,6 +191,27 @@ pub fn a_shared_milestone_orders_dispatch_across_three_boards_and_survives_resta
     // The fired wait of a task in no milestone is taken up during the focus, the backlog held all the same.
     c.answer(&fw);
     c.reaches(&fw, "done");
+    drop(workers_daemon);
+    let back_bug = c.task("back-bug: done", "ants", 2, &["--kind", "bug"]);
+    let spill_bug =
+        c.task_for("spill-bug: done", "ants", 2, None, &["--kind", "bug", "--milestone", &mn, "--area", "work"]);
+    let back_why = c.why(&back_bug);
+    let spill_why = c.why(&spill_bug);
+    assert_eq!(back_why["dispatch_rank"], "backlog", "{back_why}");
+    assert_eq!(
+        spill_why["dispatch_rank"],
+        "spillover",
+        "why {spill_why}; task {}; scope {}",
+        c.task_json(&spill_bug),
+        c.show(&mn)
+    );
+    assert_eq!(c.hold(&ab)["hold"], "backlog_off");
+    assert_eq!(c.hold(&an)["hold"], "spillover_off");
+    workers_daemon = serve_workers(4);
+    for id in [&back_bug, &spill_bug] {
+        c.reaches(id, "done");
+        assert_eq!(c.task_json(id)["task"]["attempts"], 1);
+    }
     // `web` focuses on the shared milestone, then completes its own: its prerequisite starts, ahead of no other.
     c.tool("l-web", json!({ "action": "focus", "board": "web", "milestone": ms, "reason": "the release" })).unwrap();
     c.milestone(&["complete", &m1, "--reason", "delivered"]);
@@ -215,6 +237,30 @@ pub fn a_shared_milestone_orders_dispatch_across_three_boards_and_survives_resta
     assert!(!c.started_on("w-ants").contains(&an));
     c.alice(&["milestone", "policy", "ants", "--spillover", "on", "--backlog", "off"]);
     c.reaches(&an, "done");
+
+    // The opposite assignments of the earlier outside bugs: pooled backlog and assigned spillover, both flags off.
+    drop(workers_daemon);
+    c.alice(&["milestone", "policy", "ants", "--spillover", "off", "--backlog", "off"]);
+    let pool_back = c.task_for("pool-back: done", "ants", 2, None, &["--kind", "bug", "--area", "work"]);
+    let assigned_spill = c.task("assigned-spill: done", "ants", 4, &["--kind", "bug", "--milestone", &mn]);
+    let held_spill = c.task("held-spill: done", "ants", 1, &["--milestone", &mn]);
+    for (id, rank) in [(&pool_back, "backlog"), (&assigned_spill, "spillover")] {
+        let why = c.why(id);
+        assert_eq!((&why["dispatch_rank"], &why["focus_hold"]), (&json!(rank), &Value::Null), "{why}");
+    }
+    assert_eq!(c.hold(&held_spill)["hold"], "spillover_off");
+    workers_daemon = serve_workers(5);
+    for id in [&pool_back, &assigned_spill] {
+        c.reaches(id, "done");
+    }
+    let on_ants = c.started_on("w-ants");
+    assert!(
+        on_ants.iter().position(|t| t == &assigned_spill).unwrap()
+            < on_ants.iter().position(|t| t == &pool_back).unwrap()
+    );
+    assert!(!on_ants.contains(&held_spill));
+    c.alice(&["milestone", "policy", "ants", "--spillover", "on", "--backlog", "off"]);
+    c.reaches(&held_spill, "done");
 
     // Open across the restart: a review of the blocker a1, done, and fp, a prerequisite of ft in the next milestone,
     // in no one's hands.
@@ -246,7 +292,7 @@ pub fn a_shared_milestone_orders_dispatch_across_three_boards_and_survives_resta
     drop(workers_daemon);
     drop(signer);
     signer = c.colony.signer(2);
-    workers_daemon = serve_workers(4);
+    workers_daemon = serve_workers(6);
     let again = wait_until(LONG, LOOK, || c.try_show(&ms));
     assert_eq!(without(&again, &["as_of"]), without(&read, &["as_of"]), "the milestone replays as it was");
     assert_eq!(c.hold(&ab), why_ab);
@@ -277,6 +323,12 @@ pub fn a_shared_milestone_orders_dispatch_across_three_boards_and_survives_resta
     c.reaches(&fx, "done");
     assert_eq!(c.hold(&ft)["hold"], "frozen");
     assert!(!c.started_on("w-ants").contains(&ft));
+    c.alice(&["milestone", "policy", "ants", "--spillover", "off", "--backlog", "off"]);
+    drop(workers_daemon);
+    let frozen_bug = c.task("frozen-bug: done", "ants", 2, &["--kind", "bug"]);
+    assert_eq!(c.why(&frozen_bug)["dispatch_rank"], "backlog");
+    workers_daemon = serve_workers(7);
+    c.reaches(&frozen_bug, "done");
     c.tool("l-ants", json!({ "action": "grant_exception", "milestone": ms, "task": ft, "reason": "small" })).unwrap();
     c.reaches(&ft, "done");
 
@@ -308,6 +360,13 @@ pub fn a_shared_milestone_orders_dispatch_across_three_boards_and_survives_resta
         }
     }
     assert_eq!(c.show(&ms)["milestone"]["phase"], "release_candidate");
+    drop(workers_daemon);
+    let candidate_bug = c.task_for("candidate-bug: done", "ants", 3, None, &["--kind", "bug", "--area", "work"]);
+    assert_eq!(c.why(&candidate_bug)["dispatch_rank"], "backlog");
+    assert_eq!(c.hold(&candidate_bug), Value::Null);
+    workers_daemon = serve_workers(8);
+    c.reaches(&candidate_bug, "done");
+    assert_eq!(c.task_json(&candidate_bug)["task"]["attempts"], 1);
 
     // Completion clears every focus: the backlog held so far starts.
     let before_complete = stub::now_ms();
@@ -330,7 +389,33 @@ pub fn a_shared_milestone_orders_dispatch_across_three_boards_and_survives_resta
     assert_eq!(counts["remaining_open"], 0, "{counts}");
 
     // Every task started once, its one attempt the first; ar still waits on alice, as carried over.
-    let all = [&control[..], &[fw, wm1, wp, h1, hc, a1, w1, ar.clone(), p0, ab, an, ft, fx, fp]].concat();
+    let all = [
+        &control[..],
+        &[
+            fw,
+            wm1,
+            wp,
+            h1,
+            hc,
+            a1,
+            w1,
+            ar.clone(),
+            p0,
+            ab,
+            an,
+            ft,
+            fx,
+            fp,
+            back_bug,
+            spill_bug,
+            frozen_bug,
+            pool_back,
+            assigned_spill,
+            held_spill,
+            candidate_bug,
+        ],
+    ]
+    .concat();
     let mut starts: BTreeMap<String, usize> = BTreeMap::new();
     for (_, task, _) in c.starts() {
         *starts.entry(task).or_default() += 1;

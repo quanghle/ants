@@ -234,6 +234,34 @@ fn own_and_pool_tasks_share_one_order() {
 }
 
 #[test]
+fn bugs_and_features_share_rank_then_priority_with_reviews_and_fired_waits_ahead() {
+    let mut bug = pooled("bug", Some("rust"), 8);
+    bug.kind = TaskKind::Bug;
+    bug.priority = 3;
+    bug.dispatch_rank = 4;
+    let mut feature = entry("feature", DueReason::Ready, 0);
+    feature.priority = 1;
+    feature.dispatch_rank = 5;
+    assert_eq!(started(decide(&settings(), std::slice::from_ref(&feature), std::slice::from_ref(&bug))), id("bug"));
+    feature.dispatch_rank = 4;
+    assert_eq!(started(decide(&settings(), std::slice::from_ref(&feature), std::slice::from_ref(&bug))), id("feature"));
+    let mut review = entry("review", DueReason::Ready, 9);
+    review.kind = TaskKind::Review;
+    review.dispatch_rank = 5;
+    assert_eq!(started(decide(&settings(), &[feature.clone(), review], std::slice::from_ref(&bug))), id("review"));
+    let fired = entry("fired", DueReason::WaitFired, 9);
+    assert!(
+        matches!(decide(&settings(), &[feature, fired], std::slice::from_ref(&bug)), Next::Resume(d) if d.task == id("fired"))
+    );
+    let off = Settings { on: false, ..settings() };
+    assert_eq!(decide(&off, &[], std::slice::from_ref(&bug)), Next::Nothing(Idle::Off));
+    let paused = next(&settings(), Some(Held::Paused), &[], std::slice::from_ref(&bug), none, none);
+    assert_eq!(paused, Next::Nothing(Idle::Held(Held::Paused)));
+    let no_area = TaskDue { area: None, ..bug };
+    assert_eq!(decide(&settings(), &[], &[no_area]), Next::Nothing(Idle::Empty));
+}
+
+#[test]
 fn a_passed_entry_gives_way_to_the_next() {
     let own = [entry("refused", DueReason::Ready, 0)];
     let pool = [pooled("next", Some("rust"), 1)];

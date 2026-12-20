@@ -206,13 +206,12 @@ impl<'a> MilestonePolicy<'a> {
             return self.evaluate_review(task);
         }
         let rank = self.rank(task);
-        if rank == DispatchRank::P0 {
+        if rank == DispatchRank::P0 || task.kind == TaskKind::Bug {
             return ScheduleDecision::Eligible { rank };
         }
         // A frozen milestone holds its own tasks on every board, focused on it or not.
         if let Some(m) = self.milestone_of(&task.id)
             && m.phase.is_frozen()
-            && task.kind != TaskKind::Bug
             && !m.exceptions.contains_key(&task.id)
         {
             return ScheduleDecision::Held(frozen(m));

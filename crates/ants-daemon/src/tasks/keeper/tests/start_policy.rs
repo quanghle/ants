@@ -48,6 +48,106 @@ async fn leave(stores: &Stores, entry: &TaskDue) {
 }
 
 #[tokio::test]
+async fn assigned_and_pool_bugs_start_with_both_flags_off_while_features_stay_held() {
+    let Some(server) = NatsServer::start() else { return };
+    let (_client, js) = bus_with_board(&server).await;
+    let (keeper, other) = (keeper(&js).await, keeper(&js).await);
+    let stores = keeper.stores();
+    let lead = ant("dev-a");
+    let make = async |title: &str, kind, assigned: bool| {
+        let request = create(&human(), title, |d| {
+            d.kind = kind;
+            d.assignee = assigned.then(|| Assignee::Ant { ant: p("dev-b") });
+        });
+        applied(Some(answer(&keeper, &request).await)).0
+    };
+    let bug = ants_proto::TaskKind::Bug;
+    let feature = ants_proto::TaskKind::Task;
+    let back = make("Assigned backlog bug", bug, true).await;
+    let spill = make("Pool spillover bug", bug, false).await;
+    let feature_back = make("Assigned backlog feature", feature, true).await;
+    let feature_spill = make("Pool spillover feature", feature, false).await;
+    let (rel, _) = milestone_applied(answer(&keeper, &ms(&lead, create_ms("Release", "sq", Some("1.0")))).await);
+    let (next, _) = milestone_applied(answer(&keeper, &ms(&lead, create_ms("Other", "sq", None))).await);
+    let scope = MilestoneOp::ScopeAdd {
+        milestone: next,
+        tasks: vec![spill.clone(), feature_spill.clone()],
+        blocker: false,
+        reason: None,
+    };
+    milestone_applied(answer(&keeper, &ms(&lead, scope)).await);
+    milestone_applied(
+        answer(&keeper, &ms(&lead, MilestoneOp::Activate { milestone: rel.clone(), reason: None })).await,
+    );
+    focus_applied(answer(&keeper, &backlog(false)).await);
+    let read = async |task: &TaskId| {
+        let op = ants_proto::TaskReadOp::TaskWhy { task: task.clone() };
+        let request = ants_proto::TaskReadRequest {
+            id: ants_proto::Uuid::now_v7(),
+            by: ants_test_support::human(),
+            route: ants_proto::TaskReadRoute::Person,
+            op,
+            requested_at: Utc::now(),
+            expires_at: Utc::now() + chrono::TimeDelta::seconds(10),
+        };
+        let ants_proto::TaskReadOutcome::TaskWhy(why) = keeper.answer_read(&request).await.unwrap().unwrap() else {
+            panic!()
+        };
+        why
+    };
+    let old = pooled(stores, &spill).await.unwrap();
+    let assigned = entry_of(stores, "dev-b", &back).await.unwrap();
+    assert_eq!((read(&back).await.dispatch_rank, read(&back).await.focus_hold), (Some(DispatchRank::Backlog), None));
+    assert_eq!(
+        (read(&spill).await.dispatch_rank, read(&spill).await.focus_hold),
+        (Some(DispatchRank::Spillover), None)
+    );
+    assert!(matches!(read(&feature_back).await.focus_hold, Some(FocusHold::BacklogOff { .. })));
+    assert!(matches!(read(&feature_spill).await.focus_hold, Some(FocusHold::SpilloverOff { .. })));
+    assert!(entry_of(stores, "dev-b", &feature_back).await.is_none());
+    assert!(pooled(stores, &feature_spill).await.is_none());
+    {
+        let state = keeper.state.lock().await;
+        let plan = state.view.policy().plan(&"sq".parse().unwrap(), false, Utc::now());
+        assert_eq!(
+            plan.due.iter().map(|p| (&p.task, p.rank)).collect::<Vec<_>>(),
+            [(&spill, Some(DispatchRank::Spillover)), (&back, Some(DispatchRank::Backlog))]
+        );
+        assert_eq!(plan.held.len(), 2);
+        assert!(plan.held.iter().any(|(task, _)| task == &feature_back));
+        assert!(plan.held.iter().any(|(task, _)| task == &feature_spill));
+    }
+    assert!(matches!(
+        refused(start(&keeper, &feature_back, Some(assigned.focus_seq)).await),
+        TaskRefusal::MilestoneHeld { .. }
+    ));
+
+    let freeze = MilestoneOp::Freeze { milestone: rel.clone(), reason: "cut".into() };
+    milestone_applied(answer(&other, &ms(&lead, freeze)).await);
+    assert_eq!(
+        refused(start(&keeper, &spill, Some(old.focus_seq)).await),
+        TaskRefusal::QueueStale { task: spill.clone() }
+    );
+    let fresh = pooled(stores, &spill).await.unwrap();
+    assert!(fresh.focus_seq > old.focus_seq);
+    assert_eq!(
+        refused(stall(&keeper, &spill, Some(old.focus_seq)).await),
+        TaskRefusal::QueueStale { task: spill.clone() }
+    );
+    let assigned = entry_of(stores, "dev-b", &back).await.unwrap();
+    applied(Some(start(&keeper, &back, Some(assigned.focus_seq)).await));
+    let live = entry_of(stores, "dev-b", &back).await.unwrap();
+    assert_eq!(live.reason, DueReason::Running);
+    ok(&keeper, &ant("dev-b"), &back, stalled_at(Some(0)), live.fence).await;
+    assert_eq!(history(stores, &back).await.task.attempts, 1);
+    applied(Some(start(&keeper, &spill, Some(fresh.focus_seq)).await));
+    assert_eq!(history(stores, &spill).await.task.attempts, 1);
+    assert_eq!(history(stores, &feature_back).await.task.attempts, 0);
+    assert_eq!(history(stores, &feature_spill).await.task.attempts, 0);
+    as_whole(&keeper, "after bug starts").await;
+}
+
+#[tokio::test]
 async fn a_start_or_stall_is_refused_while_held_or_stale_and_its_entry_written_again() {
     let Some(server) = NatsServer::start() else { return };
     let (_client, js) = bus_with_board(&server).await;
@@ -143,15 +243,18 @@ async fn of_two_pulls_of_one_pool_entry_one_starts() {
     let (_client, js) = bus_with_board(&server).await;
     let (one, other) = (keeper(&js).await, keeper(&js).await);
     let scoped = task_on(&one, "sq", "Scoped").await;
-    focused_on(&one, vec![scoped.clone()]).await;
-    let seq = pooled(one.stores(), &scoped).await.unwrap().focus_seq;
-    let pull = |by: &str| change(&ant(by), &scoped, started_at(by, Some(seq)));
-    let (by_a, by_b) = (pull("dev-a"), pull("dev-b"));
-    let (a, b) = tokio::join!(answer(&one, &by_a), answer(&other, &by_b));
-    let starts = [&a, &b].into_iter().filter(|o| matches!(o, TaskOutcome::Applied { .. })).count();
-    assert_eq!(starts, 1, "{a:?} {b:?}");
-    let attempts = history(one.stores(), &scoped).await.task.attempts;
-    assert_eq!(attempts, 1);
+    let (bug, _) =
+        applied(Some(answer(&one, &create(&human(), "Scoped bug", |d| d.kind = ants_proto::TaskKind::Bug)).await));
+    focused_on(&one, vec![scoped.clone(), bug.clone()]).await;
+    for task in [scoped, bug] {
+        let seq = pooled(one.stores(), &task).await.unwrap().focus_seq;
+        let pull = |by: &str| change(&ant(by), &task, started_at(by, Some(seq)));
+        let (by_a, by_b) = (pull("dev-a"), pull("dev-b"));
+        let (a, b) = tokio::join!(answer(&one, &by_a), answer(&other, &by_b));
+        let starts = [&a, &b].into_iter().filter(|o| matches!(o, TaskOutcome::Applied { .. })).count();
+        assert_eq!(starts, 1, "{a:?} {b:?}");
+        assert_eq!(history(one.stores(), &task).await.task.attempts, 1);
+    }
 }
 
 #[tokio::test]

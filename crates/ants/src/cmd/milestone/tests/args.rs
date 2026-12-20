@@ -168,6 +168,17 @@ fn reads_name_their_filters_and_pages() {
 }
 
 #[test]
+fn policy_and_freeze_help_distinguish_bugs_from_features() {
+    let policy = parse(&["policy", "--help"]).unwrap_err().to_string();
+    assert!(policy.contains("non-bug") && policy.contains("Bugs pass either way"), "{policy}");
+    let freeze = parse(&["freeze", "--help"]).unwrap_err().to_string();
+    assert!(
+        freeze.contains("bugs start at their usual rank") && freeze.contains("P0 and eligible reviews"),
+        "{freeze}"
+    );
+}
+
+#[test]
 fn changes_take_the_requester_and_the_time_where_the_command_line_names_none() {
     let now = at("2026-12-16T10:00:00Z");
     let op = change(&["target", "tip", "ms-k4p", "ants", "1111111111111111111111111111111111111111"], "ganondorf", now);

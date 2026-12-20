@@ -65,7 +65,7 @@ ants                                                # full-screen chat with mous
 
 `ants setup --managed-nats` instead has `ants daemon` start, supervise and stop that `nats-server` itself, with no separate NATS service ([docs/operations.md](docs/operations.md#managed-nats-server)). ants serves no page of the web client: ants-web is released and hosted on its own ([docs/operations.md](docs/operations.md#the-web-clients-page)).
 
-Boards plan milestones, a release with a version per board or an initiative with none, and a board's focus decides what its ants start first; [docs/tasks.md](docs/tasks.md#milestones) runs one across three boards, and no milestone action publishes a release.
+Boards plan milestones, a release with a version per board or an initiative with none, and a board's focus decides what its ants start first; bugs can start in any milestone or none at their usual rank, even with spillover and backlog off. [docs/tasks.md](docs/tasks.md#milestones) runs one across three boards, and no milestone action publishes a release.
 
 Join an existing hub as a human using shared bootstrap credentials ([docs/auth.md](docs/auth.md#registering-humans)):
 

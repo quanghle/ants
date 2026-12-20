@@ -214,17 +214,18 @@ pub(crate) enum MilestoneCommand {
         #[arg(long)]
         reason: String,
     },
-    /// Set whether a focused board starts tasks of other milestones (spillover) and of none (backlog).
+    /// Set whether a focused board starts non-bug tasks of other milestones (spillover) and of none (backlog).
     Policy {
         board: BoardPrefix,
-        /// Start ready tasks of other milestones: on or off.
+        /// Start ready non-bug tasks of other milestones: on or off. Bugs pass either way.
         #[arg(long, value_name = "on|off", value_parser = parse_switch, action = clap::ArgAction::Set)]
         spillover: bool,
-        /// Start ready tasks of no milestone: on or off.
+        /// Start ready non-bug tasks of no milestone: on or off. Bugs pass either way.
         #[arg(long, value_name = "on|off", value_parser = parse_switch, action = clap::ArgAction::Set)]
         backlog: bool,
     },
-    /// Freeze a milestone's features: its scoped tasks not started start only with an exception.
+    /// Freeze a milestone's features: bugs start at their usual rank in any milestone or none; other new starts
+    /// need an exception. P0 and eligible reviews go on.
     Freeze {
         milestone: MilestoneId,
         /// Why, up to 2000 characters.

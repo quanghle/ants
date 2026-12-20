@@ -338,6 +338,18 @@ impl Colony {
 
     /// A daemon serving `ants`, its stub harnesses told by `env` what to do, its log `NAME.RUN.log`.
     pub(super) fn serve(&self, name: &str, ants: &[&str], env: (&str, &std::ffi::OsStr), run: usize) -> Daemon {
+        self.serve_with(name, ants, env, run, "work")
+    }
+
+    /// A daemon serving `ants` with `capability`, or no pool work when it is empty.
+    pub(super) fn serve_with(
+        &self,
+        name: &str,
+        ants: &[&str],
+        env: (&str, &std::ffi::OsStr),
+        run: usize,
+        capability: &str,
+    ) -> Daemon {
         let mut config = "messenger = false\nsage = \"none\"\nharness = \"copilot\"\nhuman = \"alice\"\n\
                           provider = \"none\"\n"
             .to_owned();
@@ -345,11 +357,12 @@ impl Colony {
             let (workdir, home) = (self.dir.join("work").join(ant), self.dir.join("homes").join(ant));
             std::fs::create_dir_all(&workdir).unwrap();
             std::fs::create_dir_all(&home).unwrap();
+            let capabilities = if capability.is_empty() { String::new() } else { format!("\"{capability}\"") };
             let _ = write!(
                 config,
                 "\n[[ant]]\nname = \"{ant}\"\nworkdir = {workdir:?}\nhome = {home:?}\ncreds = {:?}\n\
-                 capabilities = [\"work\"]\ntrails = \"optional\"\nworktrees = false\nmax_harnesses = 4\n",
-                self.creds(ant)
+                 capabilities = [{capabilities}]\ntrails = \"optional\"\nworktrees = false\nmax_harnesses = 4\n",
+                self.creds(ant),
             );
         }
         let path = self.dir.join(format!("{name}.toml"));

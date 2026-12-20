@@ -201,9 +201,9 @@ pub enum DispatchRank {
     FocusedScope = 2,
     /// A task on a board with no active focus.
     Unfocused = 3,
-    /// A task of another milestone, the board's spillover on.
+    /// A task of another milestone, including a bug even when the board's spillover is off.
     Spillover = 4,
-    /// A task in no milestone, the board's backlog on.
+    /// A task in no milestone, including a bug even when the board's backlog is off.
     Backlog = 5,
 }
 

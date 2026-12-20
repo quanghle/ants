@@ -417,8 +417,8 @@ pub struct TaskDue {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<WaitSpec>,
     /// Where it ranks on its board ([`crate::DispatchRank::as_u8`]): 0 for a live attempt, a fired wait, P0 work or
-    /// the review of P0 work. On a board with no focused milestone, any other task ranks
-    /// [`crate::DispatchRank::Unfocused`] (3).
+    /// the review of P0 work. Bugs keep their ordinary rank even when spillover or backlog is off, or a milestone is
+    /// frozen. On a board with no focused milestone, any other task ranks [`crate::DispatchRank::Unfocused`] (3).
     #[serde(default, skip_serializing_if = "is_zero_rank")]
     pub dispatch_rank: u8,
     /// Its board's policy sequence when the entry was projected, which an attempt started or a stall from it names

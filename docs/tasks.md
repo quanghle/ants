@@ -153,11 +153,12 @@ remote, so nothing is tagged, published or deployed. A human uses `ants mileston
 - A lead of another board is refused a change to the scope and an activation, and a dependency cycle is refused.
 - An activation meets a board focused elsewhere: that board keeps its focus and the shared milestone is pending there.
 - A P0 task starts first, and a fired wait outside the milestone is taken up during the focus.
-- The backlog and another milestone's task are held until their board turns backlog or spillover on.
+- Bugs in the backlog and another milestone start at their usual ranks even with both settings off; other tasks there
+  are held until their board turns backlog or spillover on.
 - A prerequisite reached through two blockers starts once, ahead of a higher-priority backlog task.
 - A task waiting on a person is carried over with its attempt and wait unchanged.
 - After the signer and a daemon restart, the CLI and the tool read the same milestone as before.
-- The freeze holds a task but not a bug, until an exception.
+- The freeze holds a feature until an exception, but not a bug in any milestone or none.
 - Each board's candidate is recorded, verified and signed off, and completion clears every focus.
 - The counts are exact, and every task is started exactly once.
 
@@ -308,10 +309,12 @@ lead above it, or a human.
   milestone keeps that focus and shows the new one `pending (focused on ID)` until its lead switches (`milestone focus
   BOARD MILESTONE --reason WHY`) or declines: the focus never changes silently, and switching leaves the old milestone
   active on its other boards, its work under way untouched. `milestone policy BOARD --spillover on|off --backlog on|off`
-  says whether a focused board also starts tasks of other milestones and of none; both are off until turned on.
-- **Freeze and exceptions.** `freeze MILESTONE --reason WHY` narrows new starts to the milestone's bugs (kind `bug`),
-  reviews of its tasks and the tasks an exception names (`exception grant MILESTONE TASK --reason WHY`, `revoke` to
-  take it back), on every board, focused on it or not; P0 work, fired waits and attempts under way go on.
+  says whether a focused board also starts non-bug tasks of other milestones and of none; both are off until turned on.
+  Bugs pass focus in either place at their usual rank even with both off.
+- **Freeze and exceptions.** `freeze MILESTONE --reason WHY` narrows new non-bug starts to the milestone's scoped
+  work with an exception (`exception grant MILESTONE TASK --reason WHY`, `revoke` to take it back), on every board,
+  focused on it or not. Bugs in any milestone or none still start at their usual ranks; reviews of the milestone's
+  tasks, P0 work, fired waits and attempts under way go on.
 - **Candidates.** On each board with a release version, `candidate record MILESTONE BOARD VERSION COMMIT`, then
   `candidate verify … --task TASK...` naming the work the candidate holds, then `candidate sign-off`. A newer
   candidate voids the verification and sign-off of the old; a board with no release version records none (the keeper
@@ -337,14 +340,17 @@ tasks come by priority, then age, then id. `ants task why ID` (the tool's `why`)
 | Task | Active focus | Feature freeze or candidate | `why` says |
 | ---- | ------------ | --------------------------- | ---------- |
 | P0 | first among new tasks | the same | `due: priority 0 first` |
-| A blocker of the focus, or an open prerequisite of one on any board | next | only a bug of the milestone or an exception | `due: a blocker of the focus, or its prerequisite`; `held: frozen: …` |
-| Another task in the focus's scope | next | only a bug of the milestone or an exception | `due: in the focus's scope`; `held: frozen: milestone M (NAME) is in feature_freeze` |
-| A task of another milestone (spillover) | with spillover on, as that milestone's own state lets | held | `due: spillover from another milestone`; `held: spillover off: board B focuses on M (NAME), and the task is in M2` |
-| A task in no milestone (backlog) | with backlog on | held | `due: backlog, in no milestone`; `held: backlog off: …` |
+| A blocker of the focus, or an open prerequisite of one on any board | next | only a bug or an exception | `due: a blocker of the focus, or its prerequisite`; `held: frozen: …` |
+| Another task in the focus's scope | next | only a bug or an exception | `due: in the focus's scope`; `held: frozen: milestone M (NAME) is in feature_freeze` |
+| A task of another milestone (spillover) | bugs always; other tasks need spillover on and permission under their own milestone | bugs only | `due: spillover from another milestone`; `held: spillover off: board B focuses on M (NAME), and the task is in M2` |
+| A task in no milestone (backlog) | bugs always; other tasks need backlog on | bugs only | `due: backlog, in no milestone`; `held: backlog off: …` |
 | Anything, on a board with no focus | as without milestones | — | `due: the board focuses on none` |
 
 A held task is not yet due: its clocks do not run, it never stalls or climbs to a lead, and they start afresh once the
-hold lifts. An ant idle beside held work is explained by `why` on the held tasks.
+hold lifts. An ant idle beside held work is explained by `why` on the held tasks. Bugs keep their priority and scope;
+dependencies, deferrals, triage, access and capacity still apply. A bug never has a focus hold, even when another
+obstacle keeps it from being ready. Reviews still follow their task: a post-freeze start of an outside bug grants its
+review no exception.
 
 ### Conflicts, refusals and recovery
 

@@ -166,10 +166,10 @@ pub(crate) struct MilestoneArgs {
     /// carry_over: the planned milestone the tasks go to; none carries them to the backlog.
     #[serde(default)]
     pub to: Option<String>,
-    /// policy: whether a focused board starts ready tasks of other milestones.
+    /// policy: whether a focused board starts ready non-bug tasks of other milestones.
     #[serde(default)]
     pub spillover: Option<bool>,
-    /// policy: whether a focused board starts ready tasks of no milestone.
+    /// policy: whether a focused board starts ready non-bug tasks of no milestone.
     #[serde(default)]
     pub backlog: Option<bool>,
     /// list: only those in this phase, `planning`, `active`, `feature_freeze`, `release_candidate` or `complete`.

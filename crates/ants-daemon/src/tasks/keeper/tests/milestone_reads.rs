@@ -10,6 +10,7 @@ use ants_proto::{
 };
 
 use super::milestones::{answer, keeper, merged_in_scope, milestone_applied, ms, preview_digest, refused, removal};
+use super::queue_policy::{focus_applied, pooled};
 use super::*;
 
 fn ask(op: TaskReadOp) -> TaskReadRequest {
@@ -145,4 +146,55 @@ async fn an_apply_its_preview_no_longer_matches_is_refused_naming_what_moved() {
         panic!()
     };
     assert_eq!(reasons, [PreviewInvalidationReason::MilestoneChanged]);
+}
+
+#[tokio::test]
+async fn bugs_have_the_same_rank_in_why_scoped_rows_and_queue_and_never_a_focus_hold() {
+    let Some(server) = NatsServer::start() else { return };
+    let (_client, js) = bus_with_board(&server).await;
+    let keeper = keeper(&js).await;
+    let stores = keeper.stores();
+    let lead = ant("dev-a");
+    let feature = super::milestones::task_on(&keeper, "sq", "Feature").await;
+    let loose = super::milestones::task_on(&keeper, "sq", "Loose").await;
+    let bug = |title| create(&human(), title, |d| d.kind = ants_proto::TaskKind::Bug);
+    let (back, _) = applied(Some(answer(&keeper, &bug("Back bug")).await));
+    let (other, _) = applied(Some(answer(&keeper, &bug("Other bug")).await));
+    let (m, _) =
+        milestone_applied(answer(&keeper, &ms(&lead, super::milestones::create_ms("Now", "sq", Some("1.0")))).await);
+    let (n, _) = milestone_applied(answer(&keeper, &ms(&lead, super::milestones::create_ms("Next", "sq", None))).await);
+    for (m, tasks) in [(&m, vec![feature.clone()]), (&n, vec![other.clone()])] {
+        let scope = MilestoneOp::ScopeAdd { milestone: m.clone(), tasks, blocker: false, reason: None };
+        milestone_applied(answer(&keeper, &ms(&lead, scope)).await);
+    }
+    milestone_applied(answer(&keeper, &ms(&lead, MilestoneOp::Activate { milestone: m.clone(), reason: None })).await);
+    let policy = ants_proto::FocusOp::SetPolicy { board: "sq".parse().unwrap(), spillover: false, backlog: false };
+    focus_applied(answer(&keeper, &TaskRequest::new(&lead, TaskOp::BoardFocus(policy))).await);
+    for (id, rank) in [(&back, ants_proto::DispatchRank::Backlog), (&other, ants_proto::DispatchRank::Spillover)] {
+        let TaskReadOutcome::TaskWhy(why) = read(&keeper, TaskReadOp::TaskWhy { task: id.clone() }).await else {
+            panic!()
+        };
+        assert_eq!((why.dispatch_rank, why.focus_hold), (Some(rank), None));
+        assert_eq!(pooled(stores, id).await.unwrap().dispatch_rank, rank.as_u8());
+    }
+    let TaskReadOutcome::Milestone(next) = read(&keeper, show(&n)).await else { panic!() };
+    let row = next.boards[0].tasks.iter().find(|t| t.id == other).unwrap();
+    assert_eq!((row.dispatch_rank, row.focus_hold.clone()), (Some(ants_proto::DispatchRank::Spillover), None));
+    assert_eq!(next.overall.counts.remaining_open, 1);
+    let TaskReadOutcome::TaskWhy(held) = read(&keeper, TaskReadOp::TaskWhy { task: loose.clone() }).await else {
+        panic!()
+    };
+    assert!(matches!(held.focus_hold, Some(ants_proto::FocusHold::BacklogOff { .. })));
+    assert_eq!(pooled(stores, &loose).await, None);
+    milestone_applied(answer(&keeper, &ms(&lead, MilestoneOp::Freeze { milestone: m, reason: "cut".into() })).await);
+    for (id, rank) in [(&back, ants_proto::DispatchRank::Backlog), (&other, ants_proto::DispatchRank::Spillover)] {
+        let TaskReadOutcome::TaskWhy(why) = read(&keeper, TaskReadOp::TaskWhy { task: id.clone() }).await else {
+            panic!()
+        };
+        assert_eq!((why.dispatch_rank, why.focus_hold), (Some(rank), None));
+        assert_eq!(pooled(stores, id).await.unwrap().dispatch_rank, rank.as_u8());
+    }
+    let TaskReadOutcome::Milestone(now) = read(&keeper, show(&n)).await else { panic!() };
+    let row = now.boards[0].tasks.iter().find(|t| t.id == other).unwrap();
+    assert_eq!((row.dispatch_rank, row.focus_hold.clone()), (Some(ants_proto::DispatchRank::Spillover), None));
 }
