@@ -489,12 +489,17 @@ pub fn render(e: &Envelope, acting: &Acting, reactions: &[Reacted], faces: Optio
 
 #[cfg(test)]
 mod tests {
+    //! Inbox rendering, shared read markers and isolated delivery to each human's devices.
+
     use ants_proto::{Role, STREAM, inbox_consumer};
 
     use tokio::time::timeout;
 
     use super::*;
     use crate::test_support::{PATIENT, Server, denied};
+
+    const DELIVERY: Duration = Duration::from_secs(10);
+    const ABSENCE: Duration = Duration::from_millis(500);
 
     fn texts(envelopes: &[Envelope]) -> Vec<&str> {
         envelopes.iter().map(|e| e.text.as_str()).collect()
@@ -506,6 +511,45 @@ mod tests {
 
     async fn read_as(js: &jetstream::Context, human: &UserId, select: Select) -> Vec<Envelope> {
         Inbox::open(js, human).await.unwrap().unread(&select).await.unwrap()
+    }
+
+    /// async-nats flushes only the socket write, not a server acknowledgement. This allowed request on the same
+    /// connection returns once the server has registered earlier subscriptions, before another connection publishes.
+    async fn subscribed(client: &async_nats::Client, user: &UserId) {
+        let js = bus::jetstream(client.clone(), None);
+        bus::open_stream(&js, user).await.unwrap();
+    }
+
+    async fn announcement(subscription: &mut async_nats::Subscriber, envelope: &Envelope) {
+        let message = timeout(DELIVERY, subscription.next())
+            .await
+            .unwrap_or_else(|_| panic!("no stored announcement for {}: {}", envelope.to, envelope.text))
+            .expect("stored inbox subscription closed");
+        let heard: Envelope = serde_json::from_slice(&message.payload).unwrap();
+        assert_eq!(&heard, envelope);
+    }
+
+    async fn subscription_denied(
+        client: &async_nats::Client,
+        errors: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+        user: &UserId,
+        human: &UserId,
+    ) -> async_nats::Subscriber {
+        let subject = subject::stored_inbox(human);
+        let subscription = client.subscribe(subject.clone()).await.unwrap();
+        subscribed(client, user).await;
+        let violation = timeout(DELIVERY, errors.recv()).await.expect("no inbox subscription denial").unwrap();
+        assert!(violation.contains(&format!("Subscription to \"{subject}\"")), "{violation}");
+        subscription
+    }
+
+    async fn no_announcement(client: &async_nats::Client, user: &UserId, subscription: &mut async_nats::Subscriber) {
+        subscribed(client, user).await;
+        match timeout(ABSENCE, subscription.next()).await {
+            Err(_) => {}
+            Ok(Some(message)) => panic!("denied inbox heard {}", message.subject),
+            Ok(None) => panic!("denied inbox subscription closed instead of staying pending"),
+        }
     }
 
     #[tokio::test]
@@ -753,7 +797,7 @@ mod tests {
         let Some(server) = Server::start() else { return };
         let (alice, bob, dev_a): (UserId, UserId, UserId) =
             ("alice".parse().unwrap(), "bob".parse().unwrap(), "dev-a".parse().unwrap());
-        let (_, laptop) = device(&server, &alice, "laptop").await;
+        let (a_client, laptop) = device(&server, &alice, "laptop").await;
         let (_, phone) = device(&server, &alice, "phone").await;
         let (b_client, b_js) = device(&server, &bob, "laptop").await;
         bus::ensure_stream(&laptop).await.unwrap();
@@ -779,7 +823,7 @@ mod tests {
                 |_| Ok(()),
                 std::future::pending(),
             );
-            timeout(Duration::from_secs(10), follow).await.expect("no reply followed").unwrap();
+            timeout(DELIVERY, follow).await.expect("no reply followed").unwrap();
             shown
         };
         let send = async {
@@ -805,10 +849,14 @@ mod tests {
         assert!(marker.read.is_empty(), "every read message is below the marker: {marker:?}");
 
         // Bob has an inbox and a marker of his own, and reaches neither of Alice's.
-        bus::publish(&ant_js, &Envelope::new(dev_a.clone(), bob.clone(), "for bob")).await.unwrap();
+        let mut own = b_client.subscribe(subject::stored_inbox(&bob)).await.unwrap();
+        subscribed(&b_client, &bob).await;
+        let first_bob = Envelope::new(dev_a.clone(), bob.clone(), "for bob");
+        bus::publish(&ant_js, &first_bob).await.unwrap();
+        announcement(&mut own, &first_bob).await;
         assert_eq!(texts(&read_as(&b_js, &bob, Select::default()).await), ["for bob"]);
-        let alices = async { Inbox::open(&b_js, &alice).await?.unread(&Select::default()).await };
-        assert!(Box::pin(denied(alices)).await, "bob reads alice's read marker");
+        let alices_inbox = async { Inbox::open(&b_js, &alice).await?.unread(&Select::default()).await };
+        assert!(Box::pin(denied(alices_inbox)).await, "bob reads alice's read marker");
         let b_kv = ensure_bucket(&b_js).await.unwrap();
         assert!(denied(b_kv.get("alice")).await);
         assert!(denied(b_kv.put("alice", "{}".into())).await, "bob moves alice's read marker");
@@ -820,14 +868,55 @@ mod tests {
             ..Default::default()
         };
         assert!(denied(b_js.create_consumer_on_stream(consumer, STREAM)).await, "bob reads alice's inbox");
-        let mut announced = b_client.subscribe(subject::stored_inbox(&alice)).await.unwrap();
-        let mut own = b_client.subscribe(subject::stored_inbox(&bob)).await.unwrap();
-        b_client.flush().await.unwrap();
-        bus::publish(&ant_js, &asks[0].reply(dev_a.clone(), "five", Role::Human).unwrap()).await.unwrap();
-        // What the hub announced of alice's reply came before this announcement of bob's own.
-        bus::publish(&ant_js, &Envelope::new(dev_a.clone(), bob.clone(), "for bob again")).await.unwrap();
-        timeout(Duration::from_secs(10), own.next()).await.expect("bob hears what is his own").unwrap();
-        assert!(timeout(Duration::ZERO, announced.next()).await.is_err(), "bob hears alice's replies");
+        let mut alice_announcements = a_client.subscribe(subject::stored_inbox(&alice)).await.unwrap();
+        subscribed(&a_client, &alice).await;
+        // A denied subscription reports a server error; use another Bob connection so it cannot affect his own.
+        let creds = server.creds_as(&bob, Role::Human);
+        let (denied_client, mut errors) = server.watched_with(&bob, &creds).await;
+        let mut announced = subscription_denied(&denied_client, &mut errors, &bob, &alice).await;
+
+        let reply = asks[0].reply(dev_a.clone(), "five", Role::Human).unwrap();
+        let bobs = Envelope::new(dev_a.clone(), bob.clone(), "for bob again");
+        bus::publish(&ant_js, &reply).await.unwrap();
+        bus::publish(&ant_js, &bobs).await.unwrap();
+        announcement(&mut own, &bobs).await;
+        announcement(&mut alice_announcements, &reply).await;
+        no_announcement(&denied_client, &bob, &mut announced).await;
+    }
+
+    #[tokio::test]
+    async fn a_denied_subscription_does_not_suppress_bobs_own_announcements_on_the_same_connection() {
+        let Some(server) = Server::start() else { return };
+        let (alice, bob, dev_a): (UserId, UserId, UserId) =
+            ("alice".parse().unwrap(), "bob".parse().unwrap(), "dev-a".parse().unwrap());
+        let (isolated, js) = server.connect_as(&bob, Role::Human).await;
+        bus::ensure_stream(&js).await.unwrap();
+        let creds = server.creds_as(&bob, Role::Human);
+        let (client, mut errors) = server.watched_with(&bob, &creds).await;
+        let (_, ant_js) = server.connect(&dev_a).await;
+
+        let mut before = client.subscribe(subject::stored_inbox(&bob)).await.unwrap();
+        let mut separate = isolated.subscribe(subject::stored_inbox(&bob)).await.unwrap();
+        subscribed(&client, &bob).await;
+        subscribed(&isolated, &bob).await;
+        let first = Envelope::new(dev_a.clone(), bob.clone(), "before denial");
+        bus::publish(&ant_js, &first).await.unwrap();
+        tokio::join!(announcement(&mut before, &first), announcement(&mut separate, &first));
+
+        // The original order: subscribe to Alice (denied), then subscribe to Bob on that same connection.
+        let mut denied = subscription_denied(&client, &mut errors, &bob, &alice).await;
+        let mut after = client.subscribe(subject::stored_inbox(&bob)).await.unwrap();
+        subscribed(&client, &bob).await;
+        let alice = Envelope::new(dev_a.clone(), alice.clone(), "for alice");
+        let second = Envelope::new(dev_a.clone(), bob.clone(), "after denial");
+        bus::publish(&ant_js, &alice).await.unwrap();
+        bus::publish(&ant_js, &second).await.unwrap();
+        tokio::join!(
+            announcement(&mut before, &second),
+            announcement(&mut after, &second),
+            announcement(&mut separate, &second),
+        );
+        no_announcement(&client, &bob, &mut denied).await;
     }
 
     #[tokio::test]
