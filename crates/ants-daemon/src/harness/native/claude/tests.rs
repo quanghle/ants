@@ -1006,7 +1006,7 @@ async fn a_claude_session_starts_without_an_mcp_server_that_fails_to_connect_but
         .with_max_level(tracing::Level::WARN)
         .with_writer(std::fs::File::create(&log).unwrap())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = ants_test_support::capture_logs(subscriber);
     let session = Session::start(&launch, None).await.expect("one failing server leaves the session open");
     assert_eq!(session.prompt("go").await.unwrap(), "Fine");
     session.close().await;

@@ -453,7 +453,7 @@ async fn heartbeats_unanswered_behind_a_leaf_whose_hub_is_down_get_one_error_the
     })
     .unwrap();
     let logged = Logged::default();
-    let _logging = tracing::subscriber::set_default(logged.clone());
+    let _logging = ants_test_support::capture_logs(logged.clone());
     let runs = |_: &str, of: bus::outage::Of| (of == bus::outage::Of::JetStream).then(|| "the uplink, here".to_owned());
     let _watching = bus::outage::watch(Duration::from_millis(500), runs);
     let (human, domain) = (ants_test_support::human(), "hub".parse().unwrap());

@@ -22,7 +22,7 @@ impl TaskWatch {
     }
 
     pub fn capture(&self) -> tracing::subscriber::DefaultGuard {
-        tracing::subscriber::set_default(self.clone())
+        crate::capture_logs(self.clone())
     }
 
     /// The checker has subscribed and reread this task as still open.

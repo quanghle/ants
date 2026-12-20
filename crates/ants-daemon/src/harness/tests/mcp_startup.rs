@@ -24,7 +24,7 @@ async fn optional_mcp_refusal_keeps_the_session_usable_and_the_next_session_retr
         .with_ansi(false)
         .without_time()
         .finish();
-    let log_guard = tracing::subscriber::set_default(subscriber);
+    let log_guard = ants_test_support::capture_logs(subscriber);
     let attempted = Arc::new(Mutex::new(Vec::new()));
     let launch = launch(&attempted, false);
     let session = Session::start(&launch, None).await.unwrap();

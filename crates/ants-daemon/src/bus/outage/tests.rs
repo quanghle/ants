@@ -76,7 +76,7 @@ async fn settle(wait: Duration) {
 #[tokio::test(start_paused = true)]
 async fn a_server_out_of_reach_past_the_threshold_gets_one_error_naming_what_runs_it_then_an_info() {
     let logged = Logged::default();
-    let _logging = tracing::subscriber::set_default(logged.clone());
+    let _logging = ants_test_support::capture_logs(logged.clone());
     let (reports, rx) = unbounded_channel();
     let asked = Arc::new(Mutex::new(Vec::new()));
     let runs = {
@@ -119,7 +119,7 @@ async fn a_server_out_of_reach_past_the_threshold_gets_one_error_naming_what_run
 #[tokio::test(start_paused = true)]
 async fn a_shorter_outage_or_one_whose_connections_are_gone_logs_nothing() {
     let logged = Logged::default();
-    let _logging = tracing::subscriber::set_default(logged.clone());
+    let _logging = ants_test_support::capture_logs(logged.clone());
     let (reports, rx) = unbounded_channel();
     let _watch = tokio::spawn(run(AFTER, Arc::new(|_: &str, _| None), rx));
     report(&reports, 1, Change::Down);
@@ -140,7 +140,7 @@ async fn a_shorter_outage_or_one_whose_connections_are_gone_logs_nothing() {
 #[tokio::test(start_paused = true)]
 async fn a_server_nothing_is_known_to_run_is_named_by_its_address_alone() {
     let logged = Logged::default();
-    let _logging = tracing::subscriber::set_default(logged.clone());
+    let _logging = ants_test_support::capture_logs(logged.clone());
     let (reports, rx) = unbounded_channel();
     let _watch = tokio::spawn(run(AFTER, Arc::new(|_: &str, _| None), rx));
     report(&reports, 1, Change::Down);
@@ -160,7 +160,7 @@ async fn a_server_nothing_is_known_to_run_is_named_by_its_address_alone() {
 #[tokio::test(start_paused = true)]
 async fn jetstream_unanswered_through_a_server_that_answers_gets_its_own_error_held_while_the_server_is_out() {
     let logged = Logged::default();
-    let _logging = tracing::subscriber::set_default(logged.clone());
+    let _logging = ants_test_support::capture_logs(logged.clone());
     let (reports, rx) = unbounded_channel();
     let runs = |_: &str, of: Of| match of {
         Of::Server => None,

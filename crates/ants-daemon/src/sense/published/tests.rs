@@ -59,7 +59,7 @@ impl tracing::Subscriber for Warnings {
 #[tokio::test]
 async fn why_sense_keeps_none_of_the_data_shows_in_the_entry_and_warns_once_each() {
     let warnings = Arc::new(AtomicUsize::new(0));
-    let _logged = tracing::subscriber::set_default(Warnings(warnings.clone()));
+    let _logged = ants_test_support::capture_logs(Warnings(warnings.clone()));
     let off = || Some("no host credentials on m1".to_owned());
     let (why, followed) = watch::channel(off());
     let (dev, workload) = (ant(), Workload::default());

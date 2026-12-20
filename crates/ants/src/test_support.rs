@@ -364,7 +364,7 @@ impl Logged {
             .with_writer(move || writer.clone())
             .with_max_level(tracing::Level::INFO)
             .finish();
-        (logged, tracing::subscriber::set_default(subscriber))
+        (logged, ants_test_support::capture_logs(subscriber))
     }
 
     /// The lines at `level` naming `what`.

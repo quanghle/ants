@@ -568,7 +568,7 @@ async fn an_unreadable_card_holds_up_only_a_record_naming_no_sense_id() {
     drop(hosting);
 
     let warnings = Arc::new(AtomicUsize::new(0));
-    let _logged = tracing::subscriber::set_default(NamingWarnings(warnings.clone()));
+    let _logged = ants_test_support::capture_logs(NamingWarnings(warnings.clone()));
     let warned = || warnings.load(Ordering::Relaxed);
     let (stores, hosting) = serving().await;
     stores.items(&ants[0]).await.unwrap();

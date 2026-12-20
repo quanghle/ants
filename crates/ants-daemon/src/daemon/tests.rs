@@ -123,7 +123,7 @@ fn observe_retry(
 
     let seen = Arc::new(tokio::sync::Notify::new());
     let subscriber = tracing_subscriber::registry().with(Retry { target, message, error_prefix, seen: seen.clone() });
-    (tracing::subscriber::set_default(subscriber), seen)
+    (ants_test_support::capture_logs(subscriber), seen)
 }
 
 /// dev-a's side of a server: it serves its inbox, and the human sends to it.

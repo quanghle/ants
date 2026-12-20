@@ -2,7 +2,7 @@
 //! stub CLI ([`StubCli`]), the `ants` command free of the caller's `ANTS_*` variables ([`ants_command`]), waits for a
 //! condition ([`eventually`], [`holds_within`] and [`wait_until`] without a runtime) or for nothing to happen
 //! ([`quiet_for`]), a client's transport over async-nats ([`NatsTransport`]) and sample records ([`user`], [`human`],
-//! [`colony_entry`], [`trail_run`]).
+//! [`colony_entry`], [`trail_run`]) and a test's capture of what it logs ([`capture_logs`]).
 //!
 //! A test that needs `nats-server` skips when the tool is not on PATH, unless [`REQUIRE_TOOLS`] is set to `1`
 //! (CI sets it), where it fails instead, so a broken install cannot pass as skipped tests. Every test nats-server uses
@@ -17,7 +17,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 pub use colony::{colony_entry, human, user};
@@ -37,6 +37,19 @@ pub fn have(tool: &str) -> bool {
     assert!(std::env::var(REQUIRE_TOOLS).as_deref() != Ok("1"), "{tool} is not on PATH and {REQUIRE_TOOLS}=1");
     eprintln!("{tool} not on PATH; skipping");
     false
+}
+
+/// Makes `subscriber` this thread's default until the guard drops, for a test reading what the code it runs logs.
+///
+/// Use it instead of `tracing::subscriber::set_default`: while that test's subscriber is the only one registered,
+/// another test's thread without a subscriber that first reaches a callsite caches it as disabled for every thread
+/// (tokio-rs/tracing#3611), and the test misses the event. A second subscriber registered for good, enabling nothing,
+/// keeps tracing from taking that shortcut.
+pub fn capture_logs(subscriber: impl tracing::Subscriber + Send + Sync + 'static) -> tracing::subscriber::DefaultGuard {
+    static BYSTANDER: LazyLock<tracing::Dispatch> =
+        LazyLock::new(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+    LazyLock::force(&BYSTANDER);
+    tracing::subscriber::set_default(subscriber)
 }
 
 /// The directory under `target/` holding the files of tests.
