@@ -601,9 +601,8 @@ dedicated test build published with the `ants` release for `ants-web`'s headless
 accounts service keeping only its public key (quang, 2026-12-16, `ants-f5w`). A passkey is one more way through the
 same identity check: its ceremony ends in the same one-time redeem code a provider's callback ends in, and everything
 after it (`POST /v1/auth/redeem`, the purposes, the proof of possession, `needs_handle`, `no_colonies`, fresh checks)
-is unchanged. Passkeys are the host's only: a self-hosted colony's passkeys are an open question
-([roadmap](../spec/roadmap.md#open-questions-for-quang), local credentials, option c), and nothing here reaches
-`ants signer`.
+is unchanged. This ceremony belongs to hosted accounts. Provider-free approval uses local credentials
+(ants-f5w, 2026-12-20) and requires no passkey at `ants signer`.
 
 ### What a passkey is to the service
 
@@ -1406,9 +1405,19 @@ Apple has no device flow and rejects `http://localhost` redirect URIs (`docs/spe
   (or `public_url` advertised in the colony's `site.json`), avoiding a second pairing implementation.
 - **Local issuance.** Keep `ants auth user NAME --human`. Provider-free `ants login` needs an existing human
   member to approve each new device. Bind the decision to the requested name, keys and colony. Membership alone
-  never authorizes an admin grant. For a local admin grant the signer issues a
-  single-use challenge bound to the same decision. Require fresh operator confirmation at the signer after
-  local OS reauthentication, in addition to the authorized terminal signature. Refuse if unavailable.
+  never authorizes an admin grant.
+- **Local admin approval.** The signer derives the approver from the verified non-web device credential.
+  It binds a single-use challenge to the colony, approver's local human identity and device key, registration
+  id, target name and keys, explicit admin grant and expiry. The approver reauthenticates from that terminal.
+  Verify a fresh response to this challenge against a local authentication credential already bound to that
+  human. A normal device signature, an unlocked keyring or a client's claim of a recent OS login cannot
+  establish freshness. The original device signs the decision including the challenge and response.
+  The signer checks both proofs against the same pending decision, rechecks authority and consumes it once
+  before issuance. Reject missing, expired, replayed or mismatched proof. The local verification mechanism
+  remains a design choice and must work remotely without a provider.
+  Test A approving remotely alone with the signer unattended. If B authenticates for A's pending decision,
+  refuse even when B operates the signer or holds admin. B can start a separate decision if authorized.
+  Test changed target keys and revocation of A between challenge and confirmation.
 - **Renewals (ants-292.18).** Check the live local grant and revocation state at issuance. Move GitHub membership
   checks to the sweep. Ordinary renewal requires no provider round trip or fresh email-domain sign-in.
 
