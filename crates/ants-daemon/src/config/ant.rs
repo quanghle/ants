@@ -73,6 +73,10 @@ pub struct Ant {
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
     pub fusion_tier: Option<harness::FusionTier>,
+    /// The template's virtual-model policy for this worker, kept across shared model changes.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub template_model_policy: Option<crate::profile::template::ModelPolicy>,
     pub context: Option<String>,
     /// Bytes of the thread's history a rebuilt session is seeded with, over the harness's and its context's.
     pub history_budget: Option<usize>,
@@ -301,6 +305,7 @@ impl Ant {
             model: None,
             reasoning_effort: None,
             fusion_tier: None,
+            template_model_policy: None,
             context: None,
             history_budget: None,
             fallback: Vec::new(),
@@ -364,6 +369,36 @@ impl Ant {
         }
     }
 
+    /// The effective model settings, including a template's exact Fusion grant for virtual models and SDK switches.
+    fn model_settings(&self, harness: &Harness) -> Result<ModelSettings> {
+        let fusion_tier = if self.template_model_policy.is_some() && self.model.is_none() {
+            None
+        } else {
+            self.fusion_tier.or_else(|| {
+                let policy = self.template_model_policy.as_ref()?;
+                if self.model.is_some() && harness.protocol() == crate::harness::Protocol::CopilotSdk {
+                    policy.tier()
+                } else {
+                    policy.tier_for(self.model.as_deref())
+                }
+            })
+        };
+        let settings = ModelSettings {
+            model: self.model.clone(),
+            reasoning_effort: self.reasoning_effort.clone(),
+            fusion_tier,
+            context: self.context.clone(),
+            history_budget: self.history_budget,
+        };
+        if let Some(policy) = &self.template_model_policy {
+            policy
+                .check(settings.model.as_deref(), settings.reasoning_effort.as_deref())
+                .with_context(|| format!("ant {}", self.name))?;
+        }
+        settings.validate(harness).with_context(|| format!("ant {}", self.name))?;
+        Ok(settings)
+    }
+
     /// The daemon config, with `default_nats` as the server when none is set and the harness from `harnesses`.
     pub fn into_config(self, default_nats: &str, harnesses: &Harnesses) -> Result<Config> {
         let limits = self.prompt_limits();
@@ -377,14 +412,7 @@ impl Ant {
         let sage = self.reviewed_by();
         let named = harnesses.named(self.harness.as_deref()).with_context(|| format!("ant {}", self.name))?;
         let harness = Arc::new(named.with_tools(self.tools).with_context(|| format!("ant {}", self.name))?);
-        let model_settings = ModelSettings {
-            model: self.model,
-            reasoning_effort: self.reasoning_effort,
-            fusion_tier: self.fusion_tier,
-            context: self.context,
-            history_budget: self.history_budget,
-        };
-        model_settings.validate(&harness).with_context(|| format!("ant {}", self.name))?;
+        let model_settings = self.model_settings(&harness)?;
         let fallbacks =
             fallbacks(self.template.is_some(), &self.fallback, &named, &model_settings, harnesses, self.tools)
                 .with_context(|| format!("ant {}", self.name))?;

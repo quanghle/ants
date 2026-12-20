@@ -2,6 +2,7 @@
 //! template's, the checks on every load, and the requests the signer checks against its copy.
 
 use super::*;
+use crate::harness::FusionTier;
 
 const TEMPLATE: &str = r#"
         nats = "nats://hub:4222"
@@ -24,8 +25,46 @@ const TEMPLATE: &str = r#"
         workdir = "."
     "#;
 
+const FUSION_TEMPLATE: &str = r#"
+        human = "human"
+        harness = "sdk"
+        [harnesses.sdk]
+        protocol = "copilot-sdk"
+        command = "copilot"
+        [[ant_template]]
+        name = "worker"
+        managers = ["lead"]
+        max_ants = 3
+        workdirs = ["."]
+        harnesses = ["sdk"]
+        models = { "gpt-5" = "high" }
+        fusion_tiers = { "lead-a" = "high" }
+        [[ant]]
+        name = "lead"
+        workdir = "."
+        [[ant]]
+        name = "lead-a"
+        template = "worker"
+        added_by = "lead"
+        model = "auto"
+        fusion_tier = "high"
+        [[ant]]
+        name = "lead-b"
+        template = "worker"
+        added_by = "lead"
+        model = "gpt-5"
+    "#;
+
 fn with_ants(entries: &str) -> String {
     format!("{TEMPLATE}\n{entries}")
+}
+
+fn fusion_ant(loaded: &Loaded, name: &str) -> Ant {
+    loaded.ants.iter().find(|a| a.name.as_str() == name).unwrap().clone()
+}
+
+fn fusion_settings(ant: Ant, loaded: &Loaded) -> ModelSettings {
+    ant.into_config("nats://unused", &loaded.harnesses).unwrap().harness.model_settings
 }
 
 #[test]
@@ -110,6 +149,233 @@ fn an_ant_added_from_a_template_is_checked_against_it_on_every_load() {
     assert!(err.contains("ant template worker: 1 ants are added from it, more than its max_ants of 0"), "{err}");
     let err = format!("{:#}", parse_here("[[ant]]\nname = \"dev-a\"\n").unwrap_err());
     assert!(err.contains("ant dev-a: workdir is missing"), "{err}");
+}
+
+#[test]
+fn copilot_fusion_is_approved_for_one_exact_worker() {
+    let text = FUSION_TEMPLATE;
+    let (ant, settings) = (fusion_ant, fusion_settings);
+    let loaded = parse_all(text).unwrap();
+    assert_eq!(settings(ant(&loaded, "lead-a"), &loaded).fusion_tier, Some(FusionTier::High));
+    assert_eq!(
+        settings(ant(&loaded, "lead-b"), &loaded),
+        ModelSettings { model: Some("gpt-5".into()), ..Default::default() }
+    );
+
+    let loaded = parse_all(&text.replace(r#"model = "auto""#, r#"model = "fusion""#)).unwrap();
+    let a = settings(ant(&loaded, "lead-a"), &loaded);
+    assert_eq!((a.model.as_deref(), a.fusion_tier), (Some("fusion"), Some(FusionTier::High)));
+    let e = format!("{:#}", parse_all(&text.replace(r#"model = "auto""#, "")).unwrap_err());
+    assert!(e.contains("ant lead-a: pick a model of template worker"), "{e}");
+    let empty = text
+        .replace(r#"models = { "gpt-5" = "high" }"#, "")
+        .replace(r#"model = "auto""#, "")
+        .replace(r#"fusion_tier = "high""#, "")
+        .replace(r#"model = "gpt-5""#, "");
+    let loaded = parse_all(&empty).unwrap();
+    assert_eq!(
+        settings(ant(&loaded, "lead-a"), &loaded),
+        ModelSettings::default(),
+        "the grant alone keeps the harness default, without activating auto"
+    );
+    let with_tier = empty.replacen(r#"added_by = "lead""#, "added_by = \"lead\"\nfusion_tier = \"high\"", 1);
+    let loaded = parse_all(&with_tier).unwrap();
+    let local = ant(&loaded, "lead-a");
+    assert_eq!(local.fusion_tier, Some(FusionTier::High));
+    assert_eq!(
+        settings(local.clone(), &loaded),
+        ModelSettings::default(),
+        "a matching local tier alone is not a model"
+    );
+    let shared = crate::profile::shared::Roles::default().overlay(local);
+    assert_eq!(settings(shared, &loaded), ModelSettings::default());
+    let loaded =
+        parse_all(&empty.replacen(r#"added_by = "lead""#, "added_by = \"lead\"\nmodel = \"auto\"", 1)).unwrap();
+    assert_eq!(
+        settings(ant(&loaded, "lead-a"), &loaded),
+        ModelSettings { model: Some("auto".into()), fusion_tier: Some(FusionTier::High), ..Default::default() }
+    );
+    let e = format!(
+        "{:#}",
+        parse_all(&text.replace(r#"model = "auto""#, "").replace(r#"fusion_tier = "high""#, "")).unwrap_err()
+    );
+    assert!(e.contains("ant lead-a: pick a model of template worker"), "{e}");
+    let named = text.replace(r#"model = "auto""#, r#"model = "gpt-5""#).replace(r#"fusion_tier = "high""#, "");
+    let loaded = parse_all(&named).unwrap();
+    assert_eq!(
+        settings(ant(&loaded, "lead-a"), &loaded),
+        ModelSettings { model: Some("gpt-5".into()), fusion_tier: Some(FusionTier::High), ..Default::default() }
+    );
+    for tier in ["max", "standard"] {
+        let e = format!(
+            "{:#}",
+            parse_all(&text.replace(r#"fusion_tier = "high""#, &format!("fusion_tier = \"{tier}\""))).unwrap_err()
+        );
+        assert!(e.contains("ant lead-a") && e.contains("approved: high"), "{e}");
+    }
+    let effort = text.replace(r#"fusion_tier = "high""#, "fusion_tier = \"high\"\nreasoning_effort = \"high\"");
+    let e = format!("{:#}", parse_all(&effort).unwrap_err());
+    assert!(e.contains("does not list reasoning_effort for model auto"), "{e}");
+    let sibling = text.replace("model = \"gpt-5\"\n    ", "model = \"auto\"\n    ");
+    let e = format!("{:#}", parse_all(&sibling).unwrap_err());
+    assert!(e.contains("ant lead-b: model auto is not in the models"), "{e}");
+    let revoked = text.replace(r#"fusion_tiers = { "lead-a" = "high" }"#, "");
+    let e = format!("{:#}", parse_all(&revoked).unwrap_err());
+    assert!(e.contains("ant lead-a: model auto is not in the models"), "{e}");
+    let tier = text.replace("model = \"gpt-5\"\n    ", "model = \"gpt-5\"\n        fusion_tier = \"high\"\n    ");
+    let e = format!("{:#}", parse_all(&tier).unwrap_err());
+    assert!(e.contains("ant lead-b: fusion_tier high is not approved") && e.contains("approved: none"), "{e}");
+    let acp = text
+        .replace(r#"harness = "sdk""#, r#"harness = "copilot""#)
+        .replace(r#"harnesses = ["sdk"]"#, r#"harnesses = ["copilot"]"#);
+    let e = format!("{:#}", parse_all(&acp).unwrap_err());
+    assert!(e.contains("fusion_tier requires protocol copilot-sdk"), "{e}");
+}
+
+#[test]
+fn copilot_fusion_bounds_manager_requests_and_fallbacks() {
+    let text = FUSION_TEMPLATE;
+    let (ant, settings) = (fusion_ant, fusion_settings);
+    let fallback = text.replace(
+        r#"fusion_tiers = { "lead-a" = "high" }"#,
+        "fusion_tiers = { \"lead-a\" = \"high\" }\nfallback = [\":gpt-5\"]",
+    );
+    let loaded = parse_all(&fallback).unwrap();
+    let config = ant(&loaded, "lead-a").into_config("nats://unused", &loaded.harnesses).unwrap();
+    assert_eq!(config.harness.model_settings.fusion_tier, Some(FusionTier::High));
+    assert_eq!(
+        config.harness.fallbacks[0].settings,
+        ModelSettings { model: Some("gpt-5".into()), ..Default::default() }
+    );
+
+    let rollback = text
+        .replace("fusion_tiers = { \"lead-a\" = \"high\" }", "")
+        .replace("model = \"auto\"", "model = \"gpt-5\"")
+        .replace("fusion_tier = \"high\"", "");
+    let loaded = parse_all(&rollback).unwrap();
+    for name in ["lead-a", "lead-b"] {
+        assert_eq!(
+            settings(ant(&loaded, name), &loaded),
+            ModelSettings { model: Some("gpt-5".into()), ..Default::default() }
+        );
+    }
+
+    let loaded = parse_all(text).unwrap();
+    let manager = "lead".parse().unwrap();
+    for (name, model, expected) in
+        [("lead-a", "auto", true), ("lead-a", "fusion", true), ("lead-b", "auto", false), ("lead-b", "fusion", false)]
+    {
+        let name = name.parse().unwrap();
+        let request = Request { model: Some(model.into()), ..Request::default() };
+        assert_eq!(loaded.templates[0].resolve(&manager, &name, &request).is_ok(), expected, "{name}: {model}");
+    }
+    let new = "lead-c".parse().unwrap();
+    let request = Request { model: Some("auto".into()), ..Request::default() };
+    assert!(
+        loaded
+            .check_request(&manager, &new, "worker", &request)
+            .unwrap_err()
+            .to_string()
+            .contains("model auto is not in")
+    );
+    assert!(
+        loaded
+            .check_request(&manager, &new, "worker", &Request { model: Some("gpt-5".into()), ..Request::default() })
+            .is_ok()
+    );
+    let unknown = serde_json::from_value::<Request>(serde_json::json!({ "model": "auto", "fusion_tier": "high" }));
+    assert!(unknown.unwrap_err().to_string().contains("unknown field `fusion_tier`"));
+}
+
+#[test]
+fn copilot_fusion_revokes_reload_and_stale_shared_models() {
+    let text = FUSION_TEMPLATE;
+    let (ant, settings) = (fusion_ant, fusion_settings);
+    let manager = "lead".parse().unwrap();
+    let named = text.replace(r#"model = "auto""#, r#"model = "gpt-5""#).replace(r#"fusion_tier = "high""#, "");
+    let loaded = parse_all(&named).unwrap();
+    let roles = crate::profile::shared::Roles { model: Some("auto".into()), ..Default::default() };
+    let approved = roles.clone().overlay(ant(&loaded, "lead-a"));
+    assert_eq!(settings(approved, &loaded).fusion_tier, Some(FusionTier::High));
+    let sibling = roles.clone().overlay(ant(&loaded, "lead-b"));
+    let e = format!("{:#}", sibling.into_config("nats://unused", &loaded.harnesses).unwrap_err());
+    assert!(e.contains("model auto is not in the models of template worker"), "{e}");
+    let revoked = named.replace(r#"fusion_tiers = { "lead-a" = "high" }"#, "");
+    let loaded = parse_all(&revoked).unwrap();
+    let stale = roles.overlay(ant(&loaded, "lead-a"));
+    let e = format!("{:#}", stale.into_config("nats://unused", &loaded.harnesses).unwrap_err());
+    assert!(e.contains("model auto is not in the models of template worker"), "{e}");
+    assert_eq!(
+        settings(ant(&loaded, "lead-a"), &loaded),
+        ModelSettings { model: Some("gpt-5".into()), ..Default::default() }
+    );
+
+    let dir = ants_test_support::scratch_dir("config-signer-fusion").canonicalize().unwrap();
+    let path = dir.join("config.toml");
+    let file = text.replace("workdirs = [\".\"]", &format!("workdirs = [{}]", toml_string(&dir.to_string_lossy())));
+    std::fs::write(&path, &file).unwrap();
+    let loaded = load(&path).unwrap();
+    assert_eq!(settings(ant(&loaded, "lead-a"), &loaded).fusion_tier, Some(FusionTier::High));
+    let templates = signer_templates(&path).unwrap();
+    let own = "lead-a".parse().unwrap();
+    let sibling = "lead-b".parse().unwrap();
+    let request = Request { model: Some("auto".into()), ..Request::default() };
+    assert_eq!(templates[0].resolve(&manager, &own, &request).unwrap().fusion_tier, Some(FusionTier::High));
+    assert!(templates[0].resolve(&manager, &sibling, &request).is_err());
+    std::fs::write(&path, file.replace(r#"fusion_tiers = { "lead-a" = "high" }"#, "")).unwrap();
+    let e = format!("{:#}", load(&path).unwrap_err());
+    assert!(e.contains("ant lead-a: model auto is not in the models"), "{e}");
+    assert_eq!(
+        settings(ant(&loaded, "lead-a"), &loaded).fusion_tier,
+        Some(FusionTier::High),
+        "a rejected reload keeps the previous grant live"
+    );
+    let rollback = file
+        .replace(r#"fusion_tiers = { "lead-a" = "high" }"#, "")
+        .replace(r#"model = "auto""#, r#"model = "gpt-5""#)
+        .replace(r#"fusion_tier = "high""#, "");
+    std::fs::write(&path, rollback).unwrap();
+    let loaded = load(&path).unwrap();
+    for name in ["lead-a", "lead-b"] {
+        assert_eq!(
+            settings(ant(&loaded, name), &loaded),
+            ModelSettings { model: Some("gpt-5".into()), ..Default::default() }
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn copilot_fusion_rejects_stale_shared_models_and_effort_without_disabling_local_config() {
+    let named = FUSION_TEMPLATE.replace(r#"model = "auto""#, r#"model = "gpt-5""#);
+    let loaded = parse_all(&named).unwrap();
+    let local = fusion_ant(&loaded, "lead-a");
+    assert_eq!(fusion_settings(local.clone(), &loaded).model.as_deref(), Some("gpt-5"));
+    assert_eq!(fusion_settings(local.clone(), &loaded).fusion_tier, Some(FusionTier::High));
+    let default = crate::profile::shared::Roles::default().overlay(local.clone());
+    let e = format!("{:#}", default.into_config("nats://unused", &loaded.harnesses).unwrap_err());
+    assert!(e.contains("ant lead-a: pick a model of template worker"), "{e}");
+    assert_eq!(fusion_settings(local, &loaded).model.as_deref(), Some("gpt-5"));
+
+    let listed = named.replace(r#""gpt-5" = "high""#, r#""gpt-5" = "high", "auto" = "high""#);
+    let loaded = parse_all(&listed).unwrap();
+    let old = crate::profile::shared::Roles {
+        model: Some("auto".into()),
+        reasoning_effort: Some("high".into()),
+        ..Default::default()
+    };
+    let effective = old.clone().overlay(fusion_ant(&loaded, "lead-a"));
+    assert_eq!(fusion_settings(effective, &loaded).reasoning_effort.as_deref(), Some("high"));
+    let lowered = listed.replace(r#""auto" = "high""#, r#""auto" = "medium""#);
+    let loaded = parse_all(&lowered).unwrap();
+    let effective = old.clone().overlay(fusion_ant(&loaded, "lead-a"));
+    let e = format!("{:#}", effective.into_config("nats://unused", &loaded.harnesses).unwrap_err());
+    assert!(e.contains("reasoning_effort high is above medium"), "{e}");
+    let loaded = parse_all(&named).unwrap();
+    let effective = old.overlay(fusion_ant(&loaded, "lead-a"));
+    let e = format!("{:#}", effective.into_config("nats://unused", &loaded.harnesses).unwrap_err());
+    assert!(e.contains("does not list reasoning_effort for model auto"), "{e}");
+    assert_eq!(fusion_settings(fusion_ant(&loaded, "lead-a"), &loaded).model.as_deref(), Some("gpt-5"));
 }
 
 #[test]

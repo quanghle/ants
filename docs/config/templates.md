@@ -11,6 +11,7 @@ max_ants = 3                               # required; max templated ants listed
 workdirs = ["~/src/repo-a", "~/src/repo-b"] # required; first is default
 harnesses = ["claude"]                     # first is default; default: top-level harness only (else required)
 models = { "claude-sonnet-4-5" = "high", "claude-haiku-4-5" = "max" } # model ID = max reasoning_effort
+fusion_tiers = { "lead-a" = "high" }        # optional operator approval: exact ant name = Copilot SDK Fusion tier
 contexts = ["1m"]                          # default: harness default only
 max_thread_cost = 2.0                      # ceilings + defaults: max_thread_tokens/cost, max_daily_tokens/cost
 max_daily_cost = 10.0
@@ -41,7 +42,8 @@ signing_key = { register = ["anthub", "key", "add", "<key>"], retire = ["anthub"
 Allowed per-ant overrides within template bounds:
 
 - `workdir` (in `workdirs`), `harness` (in `harnesses`), `context` (in `contexts`), `allow_sets` (keys of `allow_sets`, appended to `allow`).
-- `model` (required when `models` is non-empty, forbidden when empty) and `reasoning_effort` (`low` < `medium` < `high` < `xhigh` < `max`, at most the model's ceiling).
+- `model` (required when `models` is non-empty, including with an exact Fusion approval; forbidden when empty except for an approved virtual model) and `reasoning_effort` (`low` < `medium` < `high` < `xhigh` < `max`, at most the model's ceiling).
+- `fusion_tiers` is template-only operator policy, not a request override: see [Copilot Fusion](#operator-approved-copilot-fusion).
 - `whoami`, `memory`, `tasks`, `capabilities`, `paused`, `dispatch`, `trails`, `max_building`, `max_parked_on_review`, `max_held` (set in the added ant's `[[ant]]` table, as `paused`; without them, `dispatch`, `trails`, `max_building`, `max_parked_on_review` and `max_held` are the template's).
 - `max_thread_tokens`, `max_thread_cost`, `max_daily_tokens`, `max_daily_cost`, `max_harnesses`, `prompt_timeout`, `stall_report`, `stall_cancel`, `max_tool_calls` — each at most the template ceiling (unset caps have no ceiling; `0` for `prompt_timeout`, `stall_report`, `stall_cancel` or `max_tool_calls` is allowed only when the template's is `0`).
 
@@ -60,6 +62,36 @@ For private Git origins, append the [unattended Git helper entries](worktrees.md
 The credentials `ants signer` signs for an ant added from the template expire after its `ttl`, and the ant's daemon renews them while the ant is served ([Added ants' credentials](../auth.md#added-ants-credentials)): at half of their lifetime it asks the signer, which gives new credentials valid for the template's `ttl` at that time, so a changed `ttl` reaches an ant at its next renewal. `ttl` is fixed on the template: a request cannot set it, and it is not an `[[ant]]` key. Retiring an ant revokes its keys, whose revocations the account drops once the keys' credentials have expired, so a short `ttl` (`7d`, `1d`) keeps a template whose workers come and go from filling the account's revocation list; a long one outlasts more days without a running signer. Zero and anything under `1h` fail config loading.
 
 Removing a manager from `managers` blocks new additions and the renewal of the credentials of the workers it added, which keep running until their credentials expire; removing the template does the same for its workers.
+
+## Operator-approved Copilot Fusion
+
+An operator may approve `standard`, `high` or `max` for one exact worker name in its template's `fusion_tiers`. The key is a full ant name, not a glob or a manager name; each value is an exact tier, not a ceiling. An unlisted sibling keeps the ordinary `models` policy: if it lists named models only, `auto` and `fusion` are refused. The approval does not grant `fusion_tier` to a manager's `request_ant` overrides: managers may select `auto` or `fusion` only for the exact name approved in their template, and the signer checks its own template copy. A manager cannot widen the policy: an out-of-policy request reaching the signer goes to a human as usual, but human approval does not amend the template or make the resulting ant entry load outside it. The template's harnesses, contexts, tool rules, fallback and spending bounds still apply; selecting a tier requires a `copilot-sdk` harness, not the built-in ACP `copilot`.
+
+```toml
+[[ant_template]]
+name = "forge-worker"
+managers = ["daruk"]
+max_ants = 3
+workdirs = ["~/src/ants"]
+harnesses = ["sdk"]
+models = { "gpt-5" = "high" }
+fusion_tiers = { "daruk-pulls" = "high" }
+
+[[ant]]
+name = "daruk-pulls"
+template = "forge-worker"
+added_by = "daruk"
+model = "auto"                             # or "fusion"; explicit when the template lists named models
+fusion_tier = "high"                       # optional: must equal the approved tier if written
+```
+
+With a named model explicitly selected, routing stays with that model and no tier is sent, even for an approved worker; a later SDK model switch back to `auto` or `fusion` uses the approved tier. The virtual models are not named models in `models`: they need no reasoning-effort entry and refuse `reasoning_effort` unless explicitly listed in `models`. An explicitly listed virtual model remains selectable as before, but setting a tier still needs exact operator approval. The local `fusion_tier` may be set by an admin only to the approved value; it cannot add, widen or revoke template policy. Revocation is an operator edit of `fusion_tiers`, not removal of the worker's local tier alone.
+
+A grant or matching local tier alone never activates `auto`: named-only templates require an explicit model, and a template with no `models` keeps its harness default without applying either unless a model is explicitly selected. The grant is still available when an approved SDK worker explicitly running a named model later switches to `auto` or `fusion`; it never passes to a fallback.
+
+To activate an existing worker, first load the template grant while leaving its named model unchanged. A seeded shared named model wins over a local edit: after the grant loads, select `auto` or `fusion` in shared settings as well. If shared `reasoning_effort` is incompatible (the virtual model has no explicit ceiling in `models`), change both fields in one order: `ants ant set daruk-pulls model=auto reasoning_effort=`. Selecting `auto` alone fails while the old effort is still present. Verify the effective model and effort with `ants ant show daruk-pulls`; a named-only template rejects a stale shared record that omits the model, and the daemon serves the machine's local named selection instead.
+
+To roll back, replace `model = "auto"` or `"fusion"` with a named model from `models`, remove the worker's explicit `fusion_tier` if present, and remove its exact `fusion_tiers` entry, in the same config edit. Removing only the policy while the entry still selects a virtual model fails validation if that model is not explicitly listed in `models`; leaving an explicit `fusion_tier` also fails regardless of the model list. A rejected reload keeps the last valid config: the previous grant remains active. Reload the corrected file to apply revocation. If an admin previously selected `auto` in shared settings, restore a named model there too; a stale shared virtual model is refused after revocation when it is not explicitly listed and the daemon serves the machine's named config instead. An explicitly listed virtual model remains selectable without a Fusion tier. No template policy or tier is changed for siblings.
 
 ## Commit signing keys
 

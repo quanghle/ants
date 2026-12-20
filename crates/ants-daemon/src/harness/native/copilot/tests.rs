@@ -466,6 +466,75 @@ async fn copilot_fusion_tier_reaches_create_resume_fork_and_model_switches() {
 }
 
 #[tokio::test]
+async fn template_approved_fusion_reaches_the_sdk_without_changing_named_models() {
+    for (name, model, explicit_tier, empty, tier) in [
+        ("lead-a", Some("auto"), false, false, Some("high")),
+        ("lead-a", Some("gpt-5"), false, false, None),
+        ("lead-b", Some("gpt-5"), false, false, None),
+        ("lead-a", None, true, true, None),
+    ] {
+        let played = Played::new("copilot-template-fusion", "", |method, _| {
+            (method == "models.list").then(|| Answer::ok(fusion_catalog(true, true)))
+        });
+        let models = if empty { "" } else { r#"models = { "gpt-5" = "high" }"# };
+        let model_field = model.map_or_else(String::new, |model| format!("model = \"{model}\""));
+        let tier_field = if explicit_tier { r#"fusion_tier = "high""# } else { "" };
+        let text = format!(
+            r#"
+                harness = "sdk"
+                human = "human"
+                [harnesses.sdk]
+                protocol = "copilot-sdk"
+                command = "copilot"
+                [[ant_template]]
+                name = "worker"
+                managers = ["lead"]
+                max_ants = 2
+                workdirs = ["."]
+                harnesses = ["sdk"]
+                {models}
+                fusion_tiers = {{ "lead-a" = "high" }}
+                [[ant]]
+                name = "lead"
+                workdir = "."
+                [[ant]]
+                name = "{name}"
+                template = "worker"
+                added_by = "lead"
+                {model_field}
+                {tier_field}
+            "#
+        );
+        let loaded = crate::config::parse(&text, &played.dir.join("config.toml"), &played.dir).unwrap();
+        let ant = loaded.ants.iter().find(|a| a.name.as_str() == name).unwrap().clone();
+        let config = ant.into_config("nats://unused", &loaded.harnesses).unwrap();
+        let settings = config.harness.model_settings;
+        assert_eq!(settings.model.as_deref(), model);
+        let cli = Cli::new(&played.harness, &[], &settings);
+        let copilot = Copilot::start(cli).await.unwrap();
+        let open =
+            Open { cwd: played.dir.clone(), mcp_servers: Vec::new(), sign_ins: None, own_turns: None, skills: None };
+        let session = copilot.new_session(open).await.unwrap();
+        if model == Some("gpt-5") {
+            session.configure(Setting::Model, "auto").await.unwrap();
+        }
+        session.close().await;
+        let created = played.requests("session.create");
+        assert_eq!(created[0].get("model").and_then(Value::as_str), model);
+        assert_eq!(created[0].pointer("/github/capi/fusionTier").and_then(Value::as_str), tier);
+        if model == Some("gpt-5") {
+            let switched = played.requests("session.model.switchTo");
+            assert_eq!(switched[0]["modelId"], "auto");
+            assert_eq!(switched[0]["fusionTier"].as_str(), (name == "lead-a").then_some("high"));
+        }
+        assert_eq!(
+            played.requests("models.list").len(),
+            usize::from(tier.is_some() || model == Some("gpt-5") && name == "lead-a")
+        );
+    }
+}
+
+#[tokio::test]
 async fn copilot_refuses_a_fusion_tier_disabled_or_missing_in_the_catalog() {
     for (catalog, detail) in [
         (fusion_catalog(false, false), "Account requires an upgrade"),

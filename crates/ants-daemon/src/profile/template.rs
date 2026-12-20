@@ -9,6 +9,7 @@
 //! workdirs = ["~/src/repo"]              # allowlist; the first is the default
 //! harnesses = ["claude"]                 # allowlist; the first is the default; none: the file's default harness
 //! models = { "claude-sonnet-4-5" = "high", "claude-haiku-4-5" = "max" }   # model ID -> highest reasoning effort
+//! fusion_tiers = { "lead-a" = "high" }   # operator approval: exact ant name -> Copilot SDK Fusion tier
 //! contexts = ["default"]                 # allowlist; none: the harness default only
 //! max_daily_cost = 10.0                  # ceilings, also the defaults: max_thread_tokens/cost, max_daily_tokens/cost,
 //! max_harnesses = 2                      # max_harnesses, prompt_timeout, stall_report, stall_cancel, max_tool_calls
@@ -43,6 +44,7 @@ use crate::config::{
     Ant, DEFAULT_APPROVAL_TIMEOUT, DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_HARNESSES, DEFAULT_MAX_TOOL_CALLS,
     DEFAULT_PROMPT_TIMEOUT, DEFAULT_SPEND_WARN_PERCENT, DEFAULT_STALL_CANCEL, DEFAULT_STALL_REPORT,
 };
+use crate::harness::FusionTier;
 use crate::publish::Publish;
 use crate::worktrees::Base;
 
@@ -121,6 +123,9 @@ pub struct AntTemplate {
     /// The models its ants may run, each with the highest reasoning effort allowed; empty: the harness default only.
     #[serde(default)]
     pub models: BTreeMap<String, Effort>,
+    /// Operator-approved Copilot SDK Fusion tiers, keyed by exact ant name, never a pattern or a manager override.
+    #[serde(default)]
+    pub fusion_tiers: BTreeMap<UserId, FusionTier>,
     /// The contexts its ants may select; empty: the harness default only.
     #[serde(default)]
     pub contexts: Vec<String>,
@@ -192,6 +197,71 @@ pub struct AntTemplate {
     /// The fallbacks of its ants ([`crate::limits::fallback::inherit`]), whichever harness and model a request picks.
     #[serde(default)]
     pub(crate) fallback: Vec<String>,
+}
+
+/// The template's model policy as it applies to a particular worker, retained after shared model settings overlay it.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelPolicy {
+    template: String,
+    models: BTreeMap<String, Effort>,
+    fusion_tier: Option<FusionTier>,
+}
+
+impl ModelPolicy {
+    pub(crate) fn tier_for(&self, model: Option<&str>) -> Option<FusionTier> {
+        if matches!(model, Some("auto" | "fusion")) { self.fusion_tier } else { None }
+    }
+
+    pub(crate) fn tier(&self) -> Option<FusionTier> {
+        self.fusion_tier
+    }
+
+    /// An effective model from shared settings may not bypass the template's virtual-model policy.
+    pub(crate) fn check(&self, model: Option<&str>, reasoning_effort: Option<&str>) -> Result<()> {
+        select_model(&self.template, &self.models, self.fusion_tier, model, reasoning_effort).map(|_| ())
+    }
+}
+
+fn model_list(models: &BTreeMap<String, Effort>) -> String {
+    let models: Vec<_> = models.iter().map(|(m, e)| format!("{m} up to {e}")).collect();
+    models.join(", ")
+}
+
+fn select_model(
+    template: &str,
+    models: &BTreeMap<String, Effort>,
+    tier: Option<FusionTier>,
+    model: Option<&str>,
+    reasoning_effort: Option<&str>,
+) -> Result<Option<String>> {
+    let model = match model {
+        Some(m @ ("auto" | "fusion")) if tier.is_some() && !models.contains_key(m) => Some(m.to_owned()),
+        Some(m) if !models.contains_key(m) => {
+            if models.is_empty() {
+                bail!("template {template} lists no models: its ants run the harness default model, not {m}");
+            }
+            bail!("model {m} is not in the models of template {template} ({})", model_list(models));
+        }
+        Some(m) => Some(m.to_owned()),
+        None if models.is_empty() => None,
+        None => bail!("pick a model of template {template}: {}", model_list(models)),
+    };
+    if let Some(effort) = reasoning_effort {
+        let Some(model) = &model else {
+            bail!("template {template} lists no models, so its ants keep the harness default reasoning effort");
+        };
+        if matches!(model.as_str(), "auto" | "fusion") && !models.contains_key(model) && tier.is_some() {
+            bail!("template {template} does not list reasoning_effort for model {model}");
+        }
+        let ceiling = models[model];
+        if effort.parse::<Effort>()? > ceiling {
+            bail!(
+                "reasoning_effort {effort} is above {ceiling}, the highest template {template} allows for model {model}"
+            );
+        }
+    }
+    Ok(model)
 }
 
 /// A template's `signing_key`: the commands, each a program and its arguments, run with an ant's `env` once its commit
@@ -424,6 +494,11 @@ impl AntTemplate {
         for (set, rules) in &self.allow_sets {
             crate::permission::Allowlist::parse(rules).with_context(|| format!("{}: allow_sets.{set}", at()))?;
         }
+        for ant in self.fusion_tiers.keys() {
+            if ants_proto::BuiltinAnt::from_id(ant.as_str()).is_some() {
+                bail!("{}: fusion_tiers names reserved ant {ant}", at());
+            }
+        }
         let mut seen = BTreeSet::new();
         if let Some(twice) = self.managers.iter().find(|m| !seen.insert(*m)) {
             bail!("{}: managers lists {twice} twice", at());
@@ -487,8 +562,17 @@ impl AntTemplate {
             Some(h) => Some(h.clone()),
             None => self.harnesses.first().cloned(),
         };
-        let model =
-            self.model_for(request.model.as_deref(), request.reasoning_effort.as_deref(), request.context.as_deref())?;
+        let model = self.model_for(
+            name,
+            request.model.as_deref(),
+            request.reasoning_effort.as_deref(),
+            request.context.as_deref(),
+        )?;
+        let policy = ModelPolicy {
+            template: t.clone(),
+            models: self.models.clone(),
+            fusion_tier: self.fusion_tiers.get(name).copied(),
+        };
         let allow = self.allow_for(request)?;
         let ceiling = Ceiling(t);
         let max_harnesses = ceiling.count("max_harnesses", request.max_harnesses, self.max_harnesses)?;
@@ -511,6 +595,8 @@ impl AntTemplate {
             model,
             fallback: self.fallback.clone(),
             reasoning_effort: request.reasoning_effort.clone(),
+            fusion_tier: policy.tier_for(request.model.as_deref()),
+            template_model_policy: Some(policy),
             context: request.context.clone(),
             allow,
             approval_timeout: self.approval_timeout,
@@ -540,33 +626,13 @@ impl AntTemplate {
     /// `reasoning_effort` and `context` checked against the template's bounds; refused with the bound one breaks.
     pub fn model_for(
         &self,
+        name: &UserId,
         model: Option<&str>,
         reasoning_effort: Option<&str>,
         context: Option<&str>,
     ) -> Result<Option<String>> {
         let t = &self.name;
-        let model = match model {
-            Some(m) if !self.models.contains_key(m) => {
-                if self.models.is_empty() {
-                    bail!("template {t} lists no models: its ants run the harness default model, not {m}");
-                }
-                bail!("model {m} is not in the models of template {t} ({})", self.model_list());
-            }
-            Some(m) => Some(m.to_owned()),
-            None if self.models.is_empty() => None,
-            None => bail!("pick a model of template {t}: {}", self.model_list()),
-        };
-        if let Some(effort) = reasoning_effort {
-            let Some(model) = &model else {
-                bail!("template {t} lists no models, so its ants keep the harness default reasoning effort");
-            };
-            let ceiling = self.models[model];
-            if effort.parse::<Effort>()? > ceiling {
-                bail!(
-                    "reasoning_effort {effort} is above {ceiling}, the highest template {t} allows for model {model}"
-                );
-            }
-        }
+        let model = select_model(t, &self.models, self.fusion_tiers.get(name).copied(), model, reasoning_effort)?;
         if let Some(context) = context
             && !self.contexts.iter().any(|c| c == context)
         {
@@ -590,11 +656,6 @@ impl AntTemplate {
             allow.extend(rules.iter().filter(|r| !allow.contains(r)).cloned().collect::<Vec<_>>());
         }
         Ok(allow)
-    }
-
-    fn model_list(&self) -> String {
-        let models: Vec<_> = self.models.iter().map(|(m, e)| format!("{m} up to {e}")).collect();
-        models.join(", ")
     }
 
     /// Whether it bounds what its ants spend together.

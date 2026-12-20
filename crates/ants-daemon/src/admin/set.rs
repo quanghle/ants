@@ -164,7 +164,7 @@ fn prepare(
     if let Some(template) = &listed.template {
         let t = loaded.templates.iter().find(|t| t.name == *template);
         let t = t.with_context(|| format!("ant {ant}: no [[ant_template]] named {template}"))?;
-        within_template(t, &start, &fields)?;
+        within_template(t, ant, &start, &fields)?;
     }
     let roles = Roles::of(&fields)?;
     let names_sage = matches!(roles.sage, Some(Sage::Ant(_))) && start.get("sage") != fields.get("sage");
@@ -185,7 +185,12 @@ fn prepare(
 /// Check the shared settings of an ant added from `template`, changed from `before` to `after`, against the template's
 /// bounds: a changed field must be one the template lets the ant choose, and a changed model, reasoning effort or
 /// context must be within the template's.
-fn within_template(template: &AntTemplate, before: &Map<String, Value>, after: &Map<String, Value>) -> Result<()> {
+fn within_template(
+    template: &AntTemplate,
+    ant: &ants_proto::UserId,
+    before: &Map<String, Value>,
+    after: &Map<String, Value>,
+) -> Result<()> {
     let t = &template.name;
     let changed = |key: &str| before.get(key) != after.get(key);
     let keys = before.keys().chain(after.keys());
@@ -199,7 +204,7 @@ fn within_template(template: &AntTemplate, before: &Map<String, Value>, after: &
     }
     if ["model", "reasoning_effort", "context"].into_iter().any(changed) {
         let text = |key: &str| after.get(key).and_then(Value::as_str);
-        template.model_for(text("model"), text("reasoning_effort"), text("context"))?;
+        template.model_for(ant, text("model"), text("reasoning_effort"), text("context"))?;
     }
     Ok(())
 }
@@ -229,10 +234,11 @@ mod tests {
         )
         .unwrap();
         let before = fields(json!({ "model": "sonnet", "allow": ["read"], "escalate_to": ["lead"] }));
+        let ant = "lead-a".parse().unwrap();
         let with = |change: Value| {
             let mut after = before.clone();
             after.extend(fields(change));
-            within_template(&template, &before, &after).map_err(|e| e.to_string())
+            within_template(&template, &ant, &before, &after).map_err(|e| e.to_string())
         };
         assert_eq!(with(json!({ "memory": "notes", "capabilities": ["rust"] })), Ok(()));
         assert_eq!(with(json!({ "model": "haiku", "reasoning_effort": "max", "context": "default" })), Ok(()));
@@ -246,12 +252,47 @@ mod tests {
         assert!(err.starts_with("allow comes from template worker"), "{err}");
         let mut removed = before.clone();
         removed.remove("escalate_to");
-        let err = within_template(&template, &before, &removed).unwrap_err().to_string();
+        let err = within_template(&template, &ant, &before, &removed).unwrap_err().to_string();
         assert!(err.starts_with("escalate_to comes from template worker"), "{err}");
 
         let out_of_bounds = fields(json!({ "model": "gpt-5" }));
         let mut after = out_of_bounds.clone();
         after.insert("whoami".to_owned(), json!("a tester"));
-        assert!(within_template(&template, &out_of_bounds, &after).is_ok(), "only the fields changed are checked");
+        assert!(
+            within_template(&template, &ant, &out_of_bounds, &after).is_ok(),
+            "only the fields changed are checked"
+        );
+
+        let approved: AntTemplate = toml::from_str(
+            r#"
+                name = "worker"
+                max_ants = 2
+                managers = ["lead"]
+                workdirs = ["."]
+                models = { "sonnet" = "high" }
+                fusion_tiers = { "lead-a" = "high" }
+            "#,
+        )
+        .unwrap();
+        for (name, model, allowed) in [("lead-a", "auto", true), ("lead-a", "fusion", true), ("lead-b", "auto", false)]
+        {
+            let name = name.parse().unwrap();
+            let mut after = before.clone();
+            after.insert("model".to_owned(), json!(model));
+            assert_eq!(within_template(&approved, &name, &before, &after).is_ok(), allowed, "{name}: {model}");
+        }
+        let mut after = before.clone();
+        after.remove("model");
+        let e = within_template(&approved, &ant, &before, &after).unwrap_err().to_string();
+        assert!(e.contains("pick a model of template worker"), "{e}");
+
+        let mut seeded = before.clone();
+        seeded.insert("reasoning_effort".to_owned(), json!("high"));
+        let mut after = seeded.clone();
+        after.insert("model".to_owned(), json!("auto"));
+        let e = within_template(&approved, &ant, &seeded, &after).unwrap_err().to_string();
+        assert!(e.contains("does not list reasoning_effort for model auto"), "{e}");
+        after.remove("reasoning_effort");
+        assert!(within_template(&approved, &ant, &seeded, &after).is_ok());
     }
 }

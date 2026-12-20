@@ -174,6 +174,9 @@ fn check_machine(machine: &str) -> Result<()> {
 fn check_harnesses(ant: &Ant, harnesses: &Harnesses) -> Result<()> {
     let own = harnesses.named(ant.harness.as_deref())?;
     own.with_tools(ant.tools)?;
+    if ant.template.is_some() && ant.fusion_tier.is_some() {
+        ModelSettings { fusion_tier: ant.fusion_tier, ..ModelSettings::default() }.validate(&own)?;
+    }
     let settings = ModelSettings { model: ant.model.clone(), ..ModelSettings::default() };
     fallbacks(ant.template.is_some(), &ant.fallback, &own, &settings, harnesses, ant.tools).map(drop)
 }

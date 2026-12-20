@@ -7,6 +7,8 @@ An ant listed in `managers` (when `ants daemon` serves the whole config file, no
 3. Publishes signed `AntRequest`s on `ants.antreq.<manager>` every 5 s until `ants signer` answers or `timeout` elapses (default `15m`, max `30m`).
 4. Writes `<name>.creds`, deletes `<name>.nk`, gives the ant its commit signing key when its template's `env` has Git sign with an SSH key ([Commit signing keys](templates.md#commit-signing-keys)), appends `[[ant]]` to `config.toml`, and returns once `<name>` appears in `ants_colony` (or after 60 s noting it is not yet listed).
 
+`overrides` cannot set `fusion_tier`. An operator may approve `auto` or `fusion` for an exact worker name in the template's `fusion_tiers`; only that name may select them when `models` is otherwise named-only. The signer checks the same policy ([Operator-approved Copilot Fusion](templates.md#operator-approved-copilot-fusion)).
+
 Behind a leaf node, `ants signer` also renews the leaf uplink JWT and admits the ant to the outbox (refusing up front if the uplink JWT would exceed 252 KiB; see [transport.md](../transport.md#enrollment-behind-a-leaf-node)). The daemon writes the renewed uplink credentials and toggles `./` (`.\` after a Windows directory) on the `credentials` path in `leaf.conf` before reloading `ants.nats` / `ants-nats`, or the nats-server an `ants daemon` runs from that file ([Managed nats-server](../config.md#managed-nats-server)), with `SIGHUP`, reconnecting only the uplink while local clients stay connected.
 
 `ants signer` runs on the account-key machine (`scripts/install-units.sh --signer`):

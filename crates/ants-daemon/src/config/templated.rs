@@ -15,7 +15,7 @@ use crate::limits::caps::{Members, Pool};
 use crate::profile::template::{AntTemplate, REQUEST_KEYS, Request};
 
 /// The keys of an `[[ant]]` entry added from a template besides those of a [`Request`].
-const TEMPLATED_KEYS: [&str; 12] = [
+const TEMPLATED_KEYS: [&str; 13] = [
     "name",
     "template",
     "added_by",
@@ -28,6 +28,7 @@ const TEMPLATED_KEYS: [&str; 12] = [
     "max_building",
     "max_parked_on_review",
     "max_held",
+    "fusion_tier",
 ];
 
 impl Loaded {
@@ -144,11 +145,21 @@ pub(super) fn from_template(
     let mut request: Request = toml::Value::Table(chosen).try_into().with_context(|| format!("ant {name}"))?;
     request.workdir = request.workdir.map(|dir| resolve(&dir, base, home));
     let resolved = t.resolve(manager, name, &request).with_context(|| format!("ant {name}"))?;
+    if let Some(tier) = ant.fusion_tier
+        && t.fusion_tiers.get(name) != Some(&tier)
+    {
+        let approved = t.fusion_tiers.get(name).map_or_else(|| "none".to_owned(), |tier| tier.as_str().to_owned());
+        bail!(
+            "ant {name}: fusion_tier {} is not approved by template {template} for this ant (approved: {approved})",
+            tier.as_str()
+        );
+    }
     Ok(Ant {
         creds: ant.creds,
         nats: ant.nats,
         js_domain: ant.js_domain,
         paused: ant.paused,
+        fusion_tier: ant.fusion_tier.or(resolved.fusion_tier),
         dispatch: if table.contains_key("dispatch") { ant.dispatch } else { t.dispatch.unwrap_or(true) },
         trails: if table.contains_key("trails") { ant.trails } else { t.trails.unwrap_or_default() },
         max_building: if table.contains_key("max_building") {
