@@ -49,18 +49,45 @@ async fn the_socket_serves_the_tools_after_the_token() {
         panic!("stdio")
     };
     assert_eq!(server.args[..2], ["mcp", "--socket"]);
+    assert_eq!(server.command, std::env::current_exe().unwrap());
+    let socket = Path::new(&server.args[2]);
+    #[cfg(unix)]
+    assert_eq!(socket, home.join("mcp.sock"));
     let token = &server.env.iter().find(|e| e.name == TOKEN_ENV).unwrap().value;
 
-    let mut stream = ipc::connect(Path::new(&server.args[2])).await.unwrap();
+    let mut stream = ipc::connect(socket).await.unwrap();
     stream.write_all(format!("{token}\n").as_bytes()).await.unwrap();
     let client = mcp_client(stream).await.unwrap();
     let (ok, text) = call(&client, "send_message", serde_json::json!({"to": "human", "text": "done"})).await;
     assert!(ok, "{text}");
     assert!(sent.recv().await.unwrap().to == ants_test_support::human());
 
-    let mut stranger = ipc::connect(Path::new(&server.args[2])).await.unwrap();
+    let mut stranger = ipc::connect(socket).await.unwrap();
     stranger.write_all(b"nope\n").await.unwrap();
     assert!(mcp_client(stranger).await.is_err());
+}
+
+#[test]
+fn socket_homes_are_short_unique_and_removed() {
+    let one = home("short");
+    let two = home("short");
+    let (one_path, two_path) = (one.to_path_buf(), two.to_path_buf());
+    assert!(one.is_dir());
+    assert!(two.is_dir());
+    assert_ne!(one_path, two_path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let socket = one_path.join("mcp.sock");
+        assert!(socket.as_os_str().as_bytes().len() <= ipc::MAX_PATH, "{}", socket.display());
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(Path::parent).unwrap();
+        assert!(!one_path.starts_with(checkout), "{}", one_path.display());
+    }
+    drop(one);
+    assert!(!one_path.exists());
+    assert!(two_path.exists());
+    drop(two);
+    assert!(!two_path.exists());
 }
 
 #[cfg(unix)]

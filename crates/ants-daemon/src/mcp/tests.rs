@@ -47,8 +47,8 @@ mod teams;
 
 type Client = RunningService<RoleClient, ClientConfig>;
 
-/// A daemon home under the target directory, removed on drop. Unique to this process and call, so concurrent test
-/// processes keep apart, and short enough for a socket path.
+/// A temporary daemon home, removed on drop. Unique to this process and call, so concurrent test processes keep
+/// apart, and short enough for a socket path.
 struct Home(PathBuf);
 
 impl std::ops::Deref for Home {
@@ -68,8 +68,9 @@ impl Drop for Home {
 fn home(name: &str) -> Home {
     static HOMES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = HOMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let target = Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(Path::parent).unwrap().join("target");
-    let dir = target.join("mcp-t").join(format!("{name}-{}-{n}", std::process::id()));
+    // The checkout and TMPDIR can be too long for a Unix socket. Windows uses a named pipe instead.
+    let temp = if cfg!(unix) { PathBuf::from("/tmp") } else { std::env::temp_dir() };
+    let dir = temp.join(format!("mcp-t-{name}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     Home(dir)
