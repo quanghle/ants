@@ -221,6 +221,16 @@ const CLI: &[(&str, Chat)] = &[
     ("hook", Exempt(SERVICE)),
 ];
 
+const HOST_CLI: &[(&str, Chat)] = if cfg!(all(unix, feature = "host")) {
+    &[("host", Exempt("the shared host's operator and signer, run on that host with its own config and keys"))]
+} else {
+    &[]
+};
+
+fn cli() -> impl Iterator<Item = &'static (&'static str, Chat)> {
+    CLI.iter().chain(HOST_CLI)
+}
+
 /// Each MCP tool of ants' own, and where a human does or sees in ants chat what it does for an ant.
 const MCP: &[(&str, Chat)] = &[
     ("send_message", Shown(SEND)),
@@ -322,7 +332,7 @@ fn commands() -> Vec<String> {
 /// The row of [`CLI`] `command` takes: that of the most words it starts with.
 fn row(command: &str) -> Option<&'static str> {
     let starts = |words: &str| command.strip_prefix(words).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
-    CLI.iter().map(|(words, _)| *words).filter(|words| starts(words)).max_by_key(|words| words.len())
+    cli().map(|(words, _)| *words).filter(|words| starts(words)).max_by_key(|words| words.len())
 }
 
 /// Fail listing the `problems` found, if any, with how to write a row.
@@ -352,9 +362,10 @@ fn every_command_has_a_row() {
 #[test]
 fn every_row_is_taken_by_a_command() {
     let commands = commands();
+    let rows: Vec<_> = cli().collect();
     let mut problems = Vec::new();
-    for (at, (words, _)) in CLI.iter().enumerate() {
-        if CLI[..at].iter().any(|(earlier, _)| earlier == words) {
+    for (at, (words, _)) in rows.iter().enumerate() {
+        if rows[..at].iter().any(|(earlier, _)| earlier == words) {
             problems.push(format!("two rows for \"{words}\" in CLI: remove one"));
         } else if !commands.iter().any(|c| row(c) == Some(*words)) {
             problems.push(format!(
@@ -395,7 +406,7 @@ fn every_tool_has_a_row_and_every_row_a_tool() {
 
 #[test]
 fn every_place_named_is_in_ants_chat() {
-    let rows = CLI.iter().map(|(words, chat)| ("CLI", words, chat)).chain(MCP.iter().map(|(n, c)| ("MCP", n, c)));
+    let rows = cli().map(|(words, chat)| ("CLI", words, chat)).chain(MCP.iter().map(|(n, c)| ("MCP", n, c)));
     let mut problems = Vec::new();
     for (table, name, chat) in rows {
         let at = format!("the row \"{name}\" of {table}");

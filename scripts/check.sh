@@ -65,6 +65,7 @@ footprint_unmeasurable() {
 run scripts/test-release-notes.sh
 run scripts/test-check-slot.sh
 run scripts/test-ci-workspace.sh
+run scripts/test-ci-test.sh
 run scripts/test-nats-server.sh
 run cargo fmt --all --check
 

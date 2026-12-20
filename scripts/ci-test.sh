@@ -1,7 +1,7 @@
 #!/bin/sh
 # One shard of the Linux test check of CI (.anthub/ci.toml), run from the root of the workspace that
 # scripts/ci-workspace.sh gives it, or of the checkout: the pinned nats-server on PATH, every tool required, one shard of
-# the tests (ANTHUB_SHARD, I/N) run by scripts/test-shard.sh.
+# the tests (ANTHUB_SHARD, I/N) run by scripts/test-shard.sh, with the host feature in the same build.
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -12,8 +12,6 @@ NATS_SERVER_CACHE=${ANTS_CI_CACHE:-${HOME:-/nonexistent}/.cache/ants-ci}/nats-se
 export PATH="$PWD/target/ci-bin:$PATH"
 export ANTS_REQUIRE_TOOLS=1 CARGO_BUILD_JOBS=3 CARGO_BUILD_WARNINGS=deny
 export CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 RUST_TEST_THREADS=4
-scripts/test-shard.sh "${ANTHUB_SHARD:-1/1}"
-case "${ANTHUB_SHARD:-1/1}" in
-    1/*) cargo test --locked -p ants --features host -- host:: cli::tests:: ;;
-esac
+# The host tests and CLI use the same ants build as the other tests, not a second build in shard 1.
+scripts/test-shard.sh "${ANTHUB_SHARD:-1/1}" -- --features ants/host
 date -u "+Linux test check ${ANTHUB_SHARD:-1/1} finished at %Y-%m-%dT%H:%M:%SZ"

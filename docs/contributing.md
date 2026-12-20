@@ -28,10 +28,12 @@ test lands in one with no list to update (`--plan` prints the assignment; `anthu
 a shard). Every test binary answers libtest's `--list` and `--exact`, the e2e binary's own main too; one listing no
 tests, or a built test binary the script does not parse, fails the check. `I/N` takes exactly one slash (`2` or
 `1/2/3` exit 2), and `-- -p PKG` limits the doc tests, which run in shard 1, to that package. Start and finish
-timestamps in each job's log show its elapsed time. The check installs the pinned `nats-server` and fails if a test
-dependency is missing. Its archive is kept in `~/.cache/ants-ci/nats-server` (under `ANTS_CI_CACHE`) and used from there
-while its digest matches the pin, so a runner downloads it from GitHub once; a download gives up within four
-minutes rather than stalling the shard (`scripts/nats-server.sh`, tested by `scripts/test-nats-server.sh`).
+timestamps in each job's log show its elapsed time. Every shard builds with `ants/host` enabled, so shard 1 does not
+compile `ants` again for the host and CLI tests; the host tests are assigned like any other test. The check installs the
+pinned `nats-server` and fails if a test dependency is missing. Its archive is kept in `~/.cache/ants-ci/nats-server`
+(under `ANTS_CI_CACHE`) and used from there while its digest matches the pin, so a runner downloads it from GitHub once;
+a download gives up within four minutes rather than stalling the shard (`scripts/nats-server.sh`, tested by
+`scripts/test-nats-server.sh`).
 A shard builds in a persistent workspace of its runner rather than in its fresh checkout: `scripts/ci-workspace.sh`
 (`scripts/ci-test.sh` is the shard's own script) keeps a git clone with its `target` directory under
 `~/.cache/ants-ci` (`ANTS_CI_CACHE`), up to three slots named `test-1` to `test-3` (`ANTS_CI_SLOTS`), each held by one
