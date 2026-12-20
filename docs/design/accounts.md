@@ -593,8 +593,8 @@ is unchanged. Passkeys are the host's only: a self-hosted colony's passkeys are 
 
 - **A sign-in method of a person, like a provider link.** A person has zero or more provider links and zero or more
   passkeys, and needs at least one of either: `409 LastProvider` now means the last provider *or passkey*. A passkey
-  resolves to its person by its credential id, as a provider link does by `(provider, sub)`; it never carries or
-  needs an email.
+  resolves to its person by its credential id, as a provider link does by its link key `(issuer,
+  subject)`; it never carries or needs an email.
 - **Discoverable, user-verified, unattested.** Every passkey is created with `residentKey: "required"` and
   `userVerification: "required"`, so sign-in needs no handle typed and proves both the authenticator and its unlock
   (biometric or PIN). Attestation is `none`: the host accepts any authenticator, synced (iCloud Keychain, Google
@@ -652,17 +652,18 @@ names every identity crate:
   128 random bits. It plays the part `auth_states` plays for providers. Signed-out page loads write it, so a periodic
   sweep (`[passkeys] sweep`, default 10 min) deletes rows `WHERE expires_at <= now OR consumed`, and does the same for
   `auth_states`, `redeem_codes` and `signup_tokens`.
-- `redeem_codes` and `signup_tokens` take `provider = 'passkey'` and `provider_sub = <credential id, base64url>`, and
-  gain `pending_passkey BLOB` and `pending_user_id BLOB`: a passkey registered for `signup` or `link` is held there,
-  verified but bound to no one, with the ceremony's `user.id`, and inserted into `passkeys` only by the redeem or signup
-  transaction that binds it. `verify` copies both from the consumed ceremony into the redeem code, the `signup` redeem
-  copies them into the signup token, and signup sets `persons.webauthn_user_id` from `pending_user_id`. `link` options
-  mint a new v4 UUID when the person has none; the `link` redeem sets it with `UPDATE persons SET webauthn_user_id = ?
-  WHERE person_id = ? AND webauthn_user_id IS NULL` in the binding transaction, then binds the passkey only if the
-  stored `webauthn_user_id` equals `pending_user_id`, so of two concurrent first links one wins and the other's redeem
-  answers `400 PasskeyRejected`. A signup token is consumed only by a signup that succeeds, so it carries both across a
-  `409 Taken` retry. An unredeemed one expires with its code; the orphan left in the password manager signs in to
-  nothing.
+- `redeem_codes` and `signup_tokens` take `provider = 'passkey'`, `issuer = 'passkey'` (never an `https` OIDC issuer nor
+  `github`) and `subject = <credential id, base64url>`, which the redeem resolves through `passkeys`, not
+  `provider_links`, and gain `pending_passkey BLOB` and `pending_user_id BLOB`: a passkey registered for `signup` or
+  `link` is held there, verified but bound to no one, with the ceremony's `user.id`, and inserted into `passkeys` only
+  by the redeem or signup transaction that binds it. `verify` copies both from the consumed ceremony into the redeem
+  code, the `signup` redeem copies them into the signup token, and signup sets `persons.webauthn_user_id` from
+  `pending_user_id`. `link` options mint a new v4 UUID when the person has none; the `link` redeem sets it with `UPDATE
+  persons SET webauthn_user_id = ? WHERE person_id = ? AND webauthn_user_id IS NULL` in the binding transaction, then
+  binds the passkey only if the stored `webauthn_user_id` equals `pending_user_id`, so of two concurrent first links one
+  wins and the other's redeem answers `400 PasskeyRejected`. A signup token is consumed only by a signup that succeeds,
+  so it carries both across a `409 Taken` retry. An unredeemed one expires with its code; the orphan left in the
+  password manager signs in to nothing.
 
 ### Ceremonies over the HTTP API
 
