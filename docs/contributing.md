@@ -14,7 +14,11 @@ ANTS_CHECK_SLOTS=0 scripts/check.sh  # without waiting for one of the machine's 
 ```
 
 Anthub pull requests run the Linux lint, test, and dependency checks and a Windows lint check in
-[`.anthub/ci.toml`](../.anthub/ci.toml). The Windows check runs `cargo clippy --all-targets` for
+[`.anthub/ci.toml`](../.anthub/ci.toml). Anthub skips all four checks in the trial and merge queue when every
+changed path is the root `README.md` or a Markdown file (`*.md`) under `docs/`. Review requirements still apply.
+For documentation-only changes, run `cargo test -p ants --test doc_links` locally to catch broken links and anchors.
+
+The Windows check runs `cargo clippy --all-targets` for
 `x86_64-pc-windows-gnu` on a Linux runner (no linking, so no Windows host), failing a change that uses unix-only code
 where Windows builds it; the runner needs `x86_64-w64-mingw32-gcc` (`gcc-mingw-w64-x86-64`) for the bundled SQLite, and
 `anthub ci run windows` reproduces it.
