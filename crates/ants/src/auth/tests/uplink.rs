@@ -72,7 +72,7 @@ async fn the_forge_watches_only_revocations_and_publishes_events_through_its_lea
         .await
         .unwrap();
     let mut js = async_nats::jetstream::with_domain(client, domain.as_str());
-    js.set_timeout(Duration::from_secs(2));
+    js.set_timeout(PATIENT);
     // The leaf node learns the hub's JetStream API through the uplink: it answers StreamNotFound until it has.
     let ack = answered("the leaf node's publish to the forge stream is acked", async || {
         let ack = js.publish("ants.forge.app.pull.1", b"{}".as_slice().into()).await.map_err(|e| e.to_string())?;
@@ -111,7 +111,7 @@ async fn the_forge_watches_only_revocations_and_publishes_events_through_its_lea
     stream.delete_consumer(FORGE_REVOCATIONS).await.unwrap();
     for filter_subject in [String::new(), subject::kv_all(DEVICES_BUCKET)] {
         let unfiltered = pull::Config { filter_subject, ..config.clone() };
-        assert!(stream.create_consumer(unfiltered).await.is_err(), "forge read outside the revocations");
+        assert!(denied(stream.create_consumer(unfiltered)).await, "forge read outside the revocations");
     }
 }
 use crate::test_support::uplink_for_most_ants;

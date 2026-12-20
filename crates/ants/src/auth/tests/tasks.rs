@@ -1111,7 +1111,7 @@ async fn a_credentialed_lead_uses_the_keeper_for_the_blocker_ledger() {
     let Some(server) = Server::start() else { return };
     let (human, lead) = (ants_test_support::human(), p("dev-a"));
     let (_, h_js) = server.connect(&human).await;
-    let (a_client, a_js) = server.connect_patient(&lead).await;
+    let (a_client, a_js) = server.connect(&lead).await;
     with_board(&h_js, &human, (&a_js, &lead), Team::new(p("backend"), lead.clone(), human.clone())).await;
     apply(&h_js, &Finding { object: Object::ForgeCursors, problem: Problem::Missing }).await.unwrap();
     let serving = signer_keeper(&server).await;

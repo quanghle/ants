@@ -860,7 +860,7 @@ mod tests {
     use super::asking::Signed;
     use super::*;
     use crate::credentials::enroll::Leaf;
-    use crate::test_support::Server;
+    use crate::test_support::{Server, denied};
 
     const WAIT: Duration = Duration::from_secs(20);
     const REPEAT: Duration = Duration::from_millis(200);
@@ -1132,7 +1132,7 @@ mod tests {
         assert_eq!((recorded.hostname, recorded.version), (colony::machine().await, ANTS_VERSION.to_owned()));
         assert_eq!(crate::ants::machines::list(&h_js).await.unwrap(), [], "the record is no machine's");
         let as_human = DirectKv::new(&h_js, None, MACHINES_BUCKET).await.unwrap();
-        assert!(as_human.put(ACCOUNT_HOLDER_KEY, b"{}".to_vec()).await.is_err(), "a human only reads it");
+        assert!(denied(as_human.put(ACCOUNT_HOLDER_KEY, b"{}".to_vec())).await, "a human only reads it");
     }
 
     /// The buckets held in memory, which a restart of nats-server drops, the signer creates again: a web page, whose

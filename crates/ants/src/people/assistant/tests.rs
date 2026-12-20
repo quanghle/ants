@@ -10,7 +10,7 @@ use ants_test_support::user as p;
 
 use super::*;
 use crate::connection::Nats;
-use crate::test_support::Server;
+use crate::test_support::{Server, denied};
 
 /// Wait for `check` to hold, which the registries and checkers watching the hub in the background make so: the
 /// deadline only bounds a failure.
@@ -127,12 +127,12 @@ async fn a_human_grants_and_withdraws_its_assistant() {
     assert!(err.contains("not a device of bob's"), "{err}");
     let (_, bob_js) = server.connect_as(&bob, Role::Human).await;
     let kv = bob_js.get_key_value(HUMANS_BUCKET).await.unwrap();
-    let denied = kv.put("alice.assistant", serde_json::to_vec(&stored).unwrap().into()).await;
-    assert!(denied.is_err(), "only alice's credentials write its grant");
+    let forged = kv.put("alice.assistant", serde_json::to_vec(&stored).unwrap().into());
+    assert!(denied(forged).await, "only alice's credentials write its grant");
     kv.put("bob", b"{\"human\":\"bob\"}".to_vec().into()).await.expect("every human's entry stays writable");
     let (_, ant_js) = server.connect_as(&p("pa"), Role::Ant).await;
     let kv = ant_js.get_key_value(HUMANS_BUCKET).await.unwrap();
-    assert!(kv.put("alice.assistant", b"{}".to_vec().into()).await.is_err(), "no ant writes a grant");
+    assert!(denied(kv.put("alice.assistant", b"{}".to_vec().into())).await, "no ant writes a grant");
 }
 
 /// Alice enrolls her assistant as one of her devices: Bob's CLI seals for it too, the assistant opens what Bob
@@ -261,7 +261,7 @@ async fn an_assistant_acts_for_its_human_only_while_grant_and_credentials_say_so
     let devices =
         ants_daemon::records::direct_kv::DirectKv::new(&ant_js, None, ants_proto::DEVICES_BUCKET).await.unwrap();
     let record = ants_proto::assistant_record_key(&dev_a);
-    assert!(devices.put(&record, b"{}".to_vec()).await.is_err(), "an ant keeps no record");
+    assert!(denied(devices.put(&record, b"{}".to_vec())).await, "an ant keeps no record");
     let nats = Nats::new(&server.url, Some(&creds), None, None).unwrap();
     let acting = async |by: &UserId, claim: Option<&UserId>| {
         crate::people::behalf::Checker::new(&nats, &js).check(by, claim).await
@@ -379,7 +379,7 @@ async fn an_assistant_s_marks_and_snoozes_count_for_its_human_while_granted() {
         marks_key(&pa),
         reminders_key(&pa),
     ] {
-        assert!(kv.put(&key, "{}").await.is_err(), "pa puts {key}");
+        assert!(denied(kv.put(&key, "{}")).await, "pa puts {key}");
     }
 
     let read = meta.marks().await.unwrap();
@@ -582,7 +582,7 @@ async fn a_human_confirms_denies_or_pre_allows_its_assistant_s_decisions() {
     let _watching = reader.watch(js.clone(), ants_daemon::people::humans::RETRY);
 
     let (_, ant_js) = server.connect(&dev_a).await;
-    let (_, pa_js) = server.connect_patient(&pa).await;
+    let (_, pa_js) = server.connect(&pa).await;
     let [push, rm, test] = ["git push", "rm -rf build", "cargo test"].map(|command| {
         let input = Some(serde_json::json!({ "command": command }).to_string());
         let tool = ToolCall { kind: "execute".into(), title: command.into(), input, ..Default::default() };

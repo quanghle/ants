@@ -54,8 +54,8 @@ async fn thread_notes_are_read_back_through_each_reader_own_consumer() {
     let batch = format!(r#"{{"batch":2,"next_by_subj":"{}"}}"#, subject::notes_of(&thread));
     let got = h.request(format!("$JS.API.DIRECT.GET.{STREAM}"), batch.clone().into()).await.unwrap();
     assert!(got.headers.unwrap().get("Nats-Num-Pending").is_some(), "a batch");
-    let denied = b.request(format!("$JS.API.DIRECT.GET.{STREAM}"), batch.into());
-    assert!(!matches!(timeout(Duration::from_secs(1), denied).await, Ok(Ok(_))), "an ant gets no batch");
+    let batch = b.request(format!("$JS.API.DIRECT.GET.{STREAM}"), batch.into());
+    assert!(!matches!(timeout(Duration::from_secs(1), batch).await, Ok(Ok(_))), "an ant gets no batch");
 
     // dev-a's notes consumer filters thread notes only, and dev-b's is not dev-a's to use.
     let consumer = |name: String, filter: String| jetstream::consumer::pull::Config {
@@ -64,16 +64,16 @@ async fn thread_notes_are_read_back_through_each_reader_own_consumer() {
         ..Default::default()
     };
     let into_inbox = consumer(notes_consumer(&dev_a), subject::inbox_of(&dev_b));
-    assert!(a_js.create_consumer_on_stream(into_inbox, STREAM).await.is_err());
+    assert!(denied(a_js.create_consumer_on_stream(into_inbox, STREAM)).await);
     let not_its_own = consumer(notes_consumer(&dev_b), subject::notes_of(&thread));
-    assert!(a_js.create_consumer_on_stream(not_its_own, STREAM).await.is_err());
+    assert!(denied(a_js.create_consumer_on_stream(not_its_own, STREAM)).await);
     assert!(notes::read(&a_js, &dev_a, Reading::Consumer, &thread).await.is_ok(), "its own works");
     let spare = |name: String| consumer(name, subject::notes_of(&thread));
     let not_its_spare = spare(ants_proto::spare_readers(&notes_consumer(&dev_b)).next().unwrap());
-    assert!(a_js.create_consumer_on_stream(not_its_spare, STREAM).await.is_err());
+    assert!(denied(a_js.create_consumer_on_stream(not_its_spare, STREAM)).await);
     let into_inbox =
         consumer(ants_proto::spare_readers(&notes_consumer(&dev_a)).next().unwrap(), subject::inbox_of(&dev_b));
-    assert!(a_js.create_consumer_on_stream(into_inbox, STREAM).await.is_err());
+    assert!(denied(a_js.create_consumer_on_stream(into_inbox, STREAM)).await);
 }
 
 #[tokio::test]
@@ -124,7 +124,7 @@ async fn an_ant_cli_reads_back_only_its_own_inbox_through_spares_of_its_inbox_co
         (&dev_b, subject::inbox_of(&dev_b)),
     ] {
         let config = spare(of, filter.clone());
-        assert!(a_js.create_consumer_on_stream(config, STREAM).await.is_err(), "{of}'s spare on {filter}");
+        assert!(denied(a_js.create_consumer_on_stream(config, STREAM)).await, "{of}'s spare on {filter}");
     }
 }
 
@@ -167,8 +167,8 @@ async fn an_ant_reads_back_its_thread_both_ways_and_only_its_own_sent_messages()
         ..Default::default()
     };
     let sent = ants_proto::sent_reader(&dev_a);
-    assert!(a_js.create_consumer_on_stream(reader(sent.clone(), subject::inbox_of(&dev_b)), STREAM).await.is_err());
-    assert!(b_js.create_consumer_on_stream(reader(sent, subject::inbox_from(&dev_a)), STREAM).await.is_err());
+    assert!(denied(a_js.create_consumer_on_stream(reader(sent.clone(), subject::inbox_of(&dev_b)), STREAM)).await);
+    assert!(denied(b_js.create_consumer_on_stream(reader(sent, subject::inbox_from(&dev_a)), STREAM)).await);
 }
 
 #[tokio::test]
@@ -201,9 +201,9 @@ async fn an_ants_daemon_reads_back_its_own_timeline_only() {
     assert_eq!(of_one, [subject::timeline(&one, &dev_a)]);
     // Not dev-b's timeline, of any thread or of one they share, nor every ant's, nor through dev-b's reader.
     for filter in [subject::timeline_from(&dev_b), subject::timeline(&one, &dev_b), subject::ALL_TIMELINE.to_owned()] {
-        assert!(read(&a_js, &dev_a, filter.clone()).await.is_err(), "{filter}");
+        assert!(denied(read(&a_js, &dev_a, filter.clone())).await, "{filter}");
     }
-    assert!(read(&a_js, &dev_b, subject::timeline_from(&dev_b)).await.is_err());
+    assert!(denied(read(&a_js, &dev_b, subject::timeline_from(&dev_b))).await);
     // Nor does its reader read anything but timelines.
-    assert!(read(&a_js, &dev_a, subject::inbox_of(&dev_b)).await.is_err());
+    assert!(denied(read(&a_js, &dev_a, subject::inbox_of(&dev_b))).await);
 }

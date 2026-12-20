@@ -10,14 +10,14 @@ async fn ants_write_their_own_colony_entry_and_everyone_reads_the_colony() {
     let ttl = ants_proto::COLONY_TTL;
 
     let (_a, a_js) = server.connect(&dev_a).await;
-    assert!(bus::ensure_colony(&a_js, ttl).await.is_err(), "only the human creates the bucket");
+    assert!(denied(bus::ensure_colony(&a_js, ttl)).await, "only the human creates the bucket");
     let (_h, h_js) = server.connect(&human).await;
     let h_kv = bus::ensure_colony(&h_js, ttl).await.unwrap();
 
     let a_kv = bus::ensure_colony(&a_js, ttl).await.unwrap();
     let entry = ColonyEntry { capabilities: vec!["rust".to_owned()], ..ants_test_support::colony_entry("dev-a", "m1") };
     let registration = Registration::start(a_kv.clone(), entry.clone(), ants_proto::COLONY_HEARTBEAT).await.unwrap();
-    assert!(a_kv.put("dev-b", "spoof".into()).await.is_err(), "dev-a cannot list dev-b");
+    assert!(denied(a_kv.put("dev-b", "spoof".into())).await, "dev-a cannot list dev-b");
     // Ants read the colony, to route requests by capability.
     let (_b, b_js) = server.connect(&p("dev-b")).await;
     let b_kv = bus::ensure_colony(&b_js, ttl).await.unwrap();
@@ -36,7 +36,7 @@ async fn ants_write_their_own_colony_entry_and_everyone_reads_the_colony() {
     let mut watch = h_kv.watch_with_history(">").await.unwrap();
     let seen = timeout(WAIT, watch.next()).await.unwrap().unwrap().unwrap();
     assert_eq!(seen.key, "dev-a");
-    assert!(h_kv.put("dev-a", "spoof".into()).await.is_err(), "the human does not write the colony");
+    assert!(denied(h_kv.put("dev-a", "spoof".into())).await, "the human does not write the colony");
 
     registration.deregister().await;
     assert!(h_kv.get("dev-a").await.unwrap().is_none());
@@ -90,7 +90,7 @@ async fn ants_keep_their_own_escalation_chain_and_read_everyone_s() {
     let Some(server) = Server::start() else { return };
     let (human, dev_a, lead) = (ants_test_support::human(), p("dev-a"), p("lead"));
     let (_a, a_js) = server.connect(&dev_a).await;
-    assert!(bus::ensure_chains(&a_js).await.is_err(), "only the human creates the bucket");
+    assert!(denied(bus::ensure_chains(&a_js)).await, "only the human creates the bucket");
     let (_h, h_js) = server.connect(&human).await;
     let h_kv = bus::ensure_chains(&h_js).await.unwrap();
 
@@ -101,11 +101,11 @@ async fn ants_keep_their_own_escalation_chain_and_read_everyone_s() {
     assert_eq!(ants_daemon::records::chains::read(&h_kv, &lead).await.unwrap(), Some(vec![dev_a.clone()]));
 
     // dev-a writes its own key only, and an entry there naming lead is skipped.
-    assert!(a_kv.put("lead", "spoof".into()).await.is_err(), "dev-a cannot rewrite lead's chain");
+    assert!(denied(a_kv.put("lead", "spoof".into())).await, "dev-a cannot rewrite lead's chain");
     let forged = ants_proto::ChainEntry::new(lead.clone(), vec![human.clone()]);
     a_kv.put("dev-a", serde_json::to_vec(&forged).unwrap().into()).await.unwrap();
     assert_eq!(ants_daemon::records::chains::read(&h_kv, &dev_a).await.unwrap(), None);
-    assert!(h_kv.put("lead", "spoof".into()).await.is_err(), "the human does not write chains");
+    assert!(denied(h_kv.put("lead", "spoof".into())).await, "the human does not write chains");
 }
 
 #[tokio::test]
@@ -113,7 +113,7 @@ async fn ants_record_the_links_they_pass_on_and_read_everyone_s() {
     let Some(server) = Server::start() else { return };
     let (dev_a, dev_b, lead) = (p("dev-a"), p("dev-b"), p("lead"));
     let (_a, a_js) = server.connect(&dev_a).await;
-    assert!(bus::ensure_links(&a_js).await.is_err(), "only the human creates the bucket");
+    assert!(denied(bus::ensure_links(&a_js)).await, "only the human creates the bucket");
     let (_h, h_js) = server.connect(&ants_test_support::human()).await;
     let h_kv = bus::ensure_links(&h_js).await.unwrap();
 
@@ -127,9 +127,9 @@ async fn ants_record_the_links_they_pass_on_and_read_everyone_s() {
     ants_daemon::records::links::pass_on(&a_js, &spun).await.unwrap();
     let a_kv = a_js.get_key_value(ants_proto::LINKS_BUCKET).await.unwrap();
     for forged in [link_key(&lead, &origin, &dev_b), link_key(&dev_b, &origin, &dev_a)] {
-        assert!(a_kv.put(forged, "spoof".into()).await.is_err(), "dev-a records its own links only");
+        assert!(denied(a_kv.put(forged, "spoof".into())).await, "dev-a records its own links only");
     }
-    assert!(h_kv.put(link_key(&lead, &origin, &dev_a), "spoof".into()).await.is_err(), "the human records none");
+    assert!(denied(h_kv.put(link_key(&lead, &origin, &dev_a), "spoof".into())).await, "the human records none");
 
     let (_b, b_js) = server.connect(&dev_b).await;
     for js in [&a_js, &b_js, &h_js] {
@@ -155,7 +155,7 @@ async fn senders_store_their_own_attachments_and_ants_read_those_of_the_messages
     let Some(server) = Server::start() else { return };
     let (human, dev_a, dev_b, dev_c) = (ants_test_support::human(), p("dev-a"), p("dev-b"), p("dev-c"));
     let (_a, a_js) = server.connect(&dev_a).await;
-    assert!(a_js.create_stream(ants_daemon::hub::files_config()).await.is_err(), "only a human creates it");
+    assert!(denied(a_js.create_stream(ants_daemon::hub::files_config())).await, "only a human creates it");
     let (_h, h_js) = server.connect(&human).await;
     h_js.create_stream(ants_daemon::hub::files_config()).await.unwrap();
     let (_b, b_js) = server.connect(&dev_b).await;
@@ -176,7 +176,7 @@ async fn senders_store_their_own_attachments_and_ants_read_those_of_the_messages
         assert_eq!(files::get(js, handle, None).await.unwrap().1, b"findings", "{handle}");
     }
     assert_eq!(files::get(&a_js, &from_human, None).await.unwrap().1, b"findings");
-    assert!(files::get(&c_js, &to_b, None).await.is_err(), "dev-c reads no messages between dev-a and dev-b");
+    assert!(denied(files::get(&c_js, &to_b, None)).await, "dev-c reads no messages between dev-a and dev-b");
 
     let (raw, mut errors) = server.watched(&dev_c).await;
     let theirs = format!("$JS.API.DIRECT.GET.{}.{}", ants_proto::FILES_STREAM, to_b.chunk_subject(0));
@@ -197,7 +197,7 @@ async fn humans_write_only_their_own_reactions_and_ants_change_theirs_through_an
     let (eyes, check): (ants_proto::Reaction, ants_proto::Reaction) =
         ("eyes".parse().unwrap(), "check".parse().unwrap());
     let (a_client, a_js) = server.connect(&dev_a).await;
-    assert!(a_js.create_stream(ants_daemon::hub::reactions_config()).await.is_err(), "only a human creates it");
+    assert!(denied(a_js.create_stream(ants_daemon::hub::reactions_config())).await, "only a human creates it");
     let (h_client, h_js) = server.connect(&human).await;
     bus::ensure_stream(&h_js).await.unwrap();
     h_js.create_stream(ants_daemon::hub::reactions_config()).await.unwrap();
@@ -213,10 +213,10 @@ async fn humans_write_only_their_own_reactions_and_ants_change_theirs_through_an
     h_client.flush().await.unwrap();
 
     assert!(reactions::add(&h_js, None, &human, &message, &eyes).await.unwrap());
-    assert!(reactions::add(&h_js, None, &dev_a, &message, &check).await.is_err(), "a human reacts as nobody else");
+    assert!(denied(reactions::add(&h_js, None, &dev_a, &message, &check)).await, "a human reacts as nobody else");
     // dev-a neither writes reactions, not even its own, nor reads them.
-    assert!(reactions::add(&a_js, None, &dev_a, &message, &eyes).await.is_err());
-    assert!(reactions::load(&a_js, &[message]).await.is_err(), "an ant reads no reactions");
+    assert!(denied(reactions::add(&a_js, None, &dev_a, &message, &eyes)).await);
+    assert!(denied(reactions::load(&a_js, &[message])).await, "an ant reads no reactions");
     let (raw, mut errors) = server.watched(&dev_a).await;
     for key in [format!("dev-a.{message}.x"), format!("dev-b.{message}.x")] {
         let forged = format!("$KV.ants_reactions.{key}");
@@ -363,7 +363,7 @@ async fn ants_signer_reads_the_runs_ants_save_trails_from() {
             .unwrap();
     let keeper = DirectKv::whole(approver.hub(), None, TRAIL_RUNS_BUCKET).await.unwrap().past_relays();
     assert_eq!(keeper.get(&key).await.unwrap().as_deref(), Some(&b"{}"[..]));
-    assert!(keeper.put(&key, b"{}".to_vec()).await.is_err(), "the signer writes no run");
+    assert!(denied(keeper.put(&key, b"{}".to_vec())).await, "the signer writes no run");
 }
 
 /// Revoking the last key of a conductor no daemon serves ends its unfinished runs, each owner told why on the run's
@@ -456,7 +456,7 @@ async fn humans_save_the_trails_and_each_ant_keeps_only_the_runs_it_conducts() {
         ants_daemon::hub::trail_ratings_config(),
     ];
     for config in configs {
-        assert!(a_js.create_stream(config.clone()).await.is_err(), "only a human creates {}", config.name);
+        assert!(denied(a_js.create_stream(config.clone())).await, "only a human creates {}", config.name);
         h_js.create_stream(config).await.unwrap();
     }
 
@@ -476,8 +476,8 @@ async fn humans_save_the_trails_and_each_ant_keeps_only_the_runs_it_conducts() {
     let got: SavedTrail = serde_json::from_slice(&read.get("deploy").await.unwrap().unwrap()).unwrap();
     assert_eq!(got, trail);
     let theirs = SavedTrail { saved_by: Saver::Ant { user: dev_a.clone() }, ..trail.clone() };
-    assert!(read.put("release", serde_json::to_vec(&theirs).unwrap()).await.is_err(), "an ant's credentials save none");
-    assert!(read.delete("deploy").await.is_err(), "an ant's credentials delete none");
+    assert!(denied(read.put("release", serde_json::to_vec(&theirs).unwrap())).await, "an ant's credentials save none");
+    assert!(denied(read.delete("deploy")).await, "an ant's credentials delete none");
     saved.delete("deploy").await.unwrap();
     assert!(read.get("deploy").await.unwrap().is_none(), "a human deletes any");
 
@@ -485,13 +485,13 @@ async fn humans_save_the_trails_and_each_ant_keeps_only_the_runs_it_conducts() {
     let runs = DirectKv::new(&a_js, None, TRAIL_RUNS_BUCKET).await.unwrap();
     runs.put(trail_session_key(&dev_a, &run), b"{}".to_vec()).await.unwrap();
     assert_eq!(runs.get(trail_session_key(&dev_a, &run)).await.unwrap().as_deref(), Some(&b"{}"[..]));
-    assert!(runs.put(trail_run_key(&dev_b, &run), b"{}".to_vec()).await.is_err(), "dev-a writes no run of dev-b's");
+    assert!(denied(runs.put(trail_run_key(&dev_b, &run), b"{}".to_vec())).await, "dev-a writes no run of dev-b's");
     let (_b, b_js) = server.connect(&dev_b).await;
     let theirs = DirectKv::new(&b_js, None, TRAIL_RUNS_BUCKET).await.unwrap();
-    assert!(theirs.get(trail_session_key(&dev_a, &run)).await.is_err(), "dev-b reads none of dev-a's");
+    assert!(denied(theirs.get(trail_session_key(&dev_a, &run))).await, "dev-b reads none of dev-a's");
     let all = DirectKv::whole(&h_js, None, TRAIL_RUNS_BUCKET).await.unwrap();
     assert_eq!(all.get(trail_session_key(&dev_a, &run)).await.unwrap().as_deref(), Some(&b"{}"[..]));
-    assert!(all.put(trail_session_key(&dev_a, &run), b"{}".to_vec()).await.is_err(), "a human writes no run");
+    assert!(denied(all.put(trail_session_key(&dev_a, &run), b"{}".to_vec())).await, "a human writes no run");
 
     let (thread, other, step) = (ThreadId::generate(), ThreadId::generate(), ThreadId::generate());
     let marker = |run_thread: &ThreadId| {
@@ -502,12 +502,12 @@ async fn humans_save_the_trails_and_each_ant_keeps_only_the_runs_it_conducts() {
     runs.put(&key, marker(&thread)).await.unwrap();
     runs.put(trail_thread_step_key(&dev_a, &other, &ThreadId::generate()), marker(&other)).await.unwrap();
     let foreign = trail_thread_step_key(&dev_b, &thread, &step);
-    assert!(runs.put(&foreign, marker(&thread)).await.is_err(), "dev-a keeps no step under dev-b's runs");
-    assert!(theirs.get(&key).await.is_err(), "dev-b reads none of dev-a's steps");
+    assert!(denied(runs.put(&foreign, marker(&thread))).await, "dev-a keeps no step under dev-b's runs");
+    assert!(denied(theirs.get(&key)).await, "dev-b reads none of dev-a's steps");
     let filter = format!("$KV.{TRAIL_RUNS_BUCKET}.{}*", trail_thread_steps_prefix(&dev_a, &thread));
     let read = crate::buckets::latest_in(&h_js, TRAIL_RUNS_BUCKET, &filter).await.unwrap();
     assert_eq!(read, [(key.clone(), marker(&thread))], "a human reads the steps on one thread alone");
-    assert!(all.put(&key, marker(&thread)).await.is_err(), "a human keeps no step");
+    assert!(denied(all.put(&key, marker(&thread))).await, "a human keeps no step");
 
     let (deploy, tip) = ("deploy".parse().unwrap(), ants_proto::TipId::generate());
     let tips = DirectKv::whole(&a_js, None, TRAIL_TIPS_BUCKET).await.unwrap();
@@ -519,7 +519,7 @@ async fn humans_save_the_trails_and_each_ant_keeps_only_the_runs_it_conducts() {
         trail_tip_retired_key(&deploy, &dev_a, &tip),
     ];
     for key in forged {
-        assert!(tips.put(&key, b"{}".to_vec()).await.is_err(), "dev-a writes no tip or vote of dev-b's: {key}");
+        assert!(denied(tips.put(&key, b"{}".to_vec())).await, "dev-a writes no tip or vote of dev-b's: {key}");
     }
     let filter = format!("$KV.{TRAIL_TIPS_BUCKET}.deploy.>");
     assert_eq!(crate::buckets::latest_in(&b_js, TRAIL_TIPS_BUCKET, &filter).await.unwrap().len(), 2, "ants read all");
@@ -530,9 +530,9 @@ async fn humans_save_the_trails_and_each_ant_keeps_only_the_runs_it_conducts() {
     let ratings = DirectKv::whole(&a_js, None, TRAIL_RATINGS_BUCKET).await.unwrap();
     ratings.put(trail_rating_key(&deploy, &dev_a, &run), b"{}".to_vec()).await.unwrap();
     let forged = trail_rating_key(&deploy, &dev_b, &run);
-    assert!(ratings.put(&forged, b"{}".to_vec()).await.is_err(), "dev-a rates no run of dev-b's");
+    assert!(denied(ratings.put(&forged, b"{}".to_vec())).await, "dev-a rates no run of dev-b's");
     let as_human = DirectKv::whole(&h_js, None, TRAIL_RATINGS_BUCKET).await.unwrap();
-    assert!(as_human.put(&forged, b"{}".to_vec()).await.is_err(), "a human writes no rating");
+    assert!(denied(as_human.put(&forged, b"{}".to_vec())).await, "a human writes no rating");
     let filter = format!("$KV.{TRAIL_RATINGS_BUCKET}.deploy.>");
     assert_eq!(
         crate::buckets::latest_in(&b_js, TRAIL_RATINGS_BUCKET, &filter).await.unwrap().len(),
@@ -561,7 +561,7 @@ async fn each_ant_maps_its_own_runs_and_only_humans_credit_any_run_or_pin_an_edg
     let (_b, b_js) = server.connect(&dev_b).await;
     let (_h, h_js) = server.connect(&human).await;
     let config = ants_daemon::hub::trail_map_config();
-    assert!(a_js.create_stream(config.clone()).await.is_err(), "only a human creates {}", config.name);
+    assert!(denied(a_js.create_stream(config.clone())).await, "only a human creates {}", config.name);
     h_js.create_stream(config).await.unwrap();
 
     let run = RunId::generate();
@@ -575,13 +575,13 @@ async fn each_ant_maps_its_own_runs_and_only_humans_credit_any_run_or_pin_an_edg
         (trail_map_human_credit_key(&dev_a, &run), "nor credits a run as a human"),
         (trail_map_mark_key(&edge), "nor pins an edge"),
     ] {
-        assert!(as_a.put(&forged, b"{}".to_vec()).await.is_err(), "{why}");
+        assert!(denied(as_a.put(&forged, b"{}".to_vec())).await, "{why}");
     }
     let as_human = DirectKv::whole(&h_js, None, TRAIL_MAP_BUCKET).await.unwrap();
     as_human.put(trail_map_human_credit_key(&dev_a, &run), b"{}".to_vec()).await.unwrap();
     as_human.put(trail_map_mark_key(&edge), b"{}".to_vec()).await.unwrap();
     assert!(as_human.delete(trail_map_mark_key(&edge)).await.is_ok(), "a human lifts a mark");
-    assert!(as_human.put(trail_map_move_key(&dev_a, &run, 1), b"{}".to_vec()).await.is_err(), "a human moves no run");
+    assert!(denied(as_human.put(trail_map_move_key(&dev_a, &run, 1), b"{}".to_vec())).await, "a human moves no run");
     let mut keys = Vec::new();
     let read = DirectKv::whole(&b_js, None, TRAIL_MAP_BUCKET).await.unwrap();
     read.scan(">", |key, _| keys.push(key.to_owned())).await.unwrap();
@@ -628,14 +628,14 @@ async fn a_rollup_under_an_ant_s_rights_leaves_the_trail_entries_of_others() {
     for (bucket, own, others) in keys {
         js_put(&b_js, bucket, &others).await;
         js_put(&a_js, bucket, &own).await;
-        assert!(rollup(&a_js, format!("$KV.{bucket}.{own}")).await.is_err(), "{bucket} refuses dev-a's rollup");
+        assert!(denied(rollup(&a_js, format!("$KV.{bucket}.{own}"))).await, "{bucket} refuses dev-a's rollup");
         let stream = h_js.get_stream(format!("KV_{bucket}")).await.unwrap();
         assert_eq!(stream.cached_info().state.messages, 2, "{bucket} keeps dev-b's entry and dev-a's");
     }
     let saved = DirectKv::whole(&h_js, None, TRAILS_BUCKET).await.unwrap();
     saved.put("deploy", b"{}".to_vec()).await.unwrap();
     saved.put("release", b"{}".to_vec()).await.unwrap();
-    assert!(rollup(&h_js, format!("$KV.{TRAILS_BUCKET}.deploy")).await.is_err(), "a saved trail's rollup is refused");
+    assert!(denied(rollup(&h_js, format!("$KV.{TRAILS_BUCKET}.deploy"))).await, "a saved trail's rollup is refused");
     assert!(saved.get("release").await.unwrap().is_some(), "the other saved trail stays");
 }
 
@@ -653,7 +653,7 @@ async fn humans_and_the_signer_write_the_team_directory_and_ants_read_it() {
     let (_a, a_js) = server.connect(&dev_a).await;
     let (_h, h_js) = server.connect(&human).await;
     let config = ants_daemon::hub::teams_config();
-    assert!(a_js.create_stream(config.clone()).await.is_err(), "only a human creates {}", config.name);
+    assert!(denied(a_js.create_stream(config.clone())).await, "only a human creates {}", config.name);
     h_js.create_stream(config).await.unwrap();
 
     let mut directory = TeamDirectory::default();
@@ -664,8 +664,8 @@ async fn humans_and_the_signer_write_the_team_directory_and_ants_read_it() {
     let (found, last) = read.lookup_last(TEAM_DIRECTORY_KEY).await.unwrap();
     let Lookup::Value(bytes) = found else { panic!("the directory reads") };
     assert_eq!(TeamDirectory::read(&bytes).unwrap(), directory);
-    assert!(read.update(TEAM_DIRECTORY_KEY, b"{}".to_vec(), last).await.is_err(), "an ant's credentials write none");
-    assert!(read.put("other", b"{}".to_vec()).await.is_err(), "nor another key");
+    assert!(denied(read.update(TEAM_DIRECTORY_KEY, b"{}".to_vec(), last)).await, "an ant's credentials write none");
+    assert!(denied(read.put("other", b"{}".to_vec())).await, "nor another key");
 
     let approver =
         crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, WAIT)

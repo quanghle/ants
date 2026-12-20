@@ -10,9 +10,9 @@ async fn credentials_confine_each_user_to_its_role() {
 
     assert!(bus::connect(&server.url, None, None, &human, "anonymous").await.is_err(), "credentials are required");
 
-    let (_, a_js) = server.connect_patient(&dev_a).await;
+    let (_, a_js) = server.connect(&dev_a).await;
     assert!(denied(bus::open_stream(&a_js, &dev_a)).await, "only the human creates the stream");
-    let (h_client, h_js) = server.connect_patient(&human).await;
+    let (h_client, h_js) = server.connect(&human).await;
     bus::ensure_stream(&h_js).await.unwrap();
     // dev-a finds JetStream on connecting as the daemon does, without the stream's info.
     let a_creds = server.creds(&dev_a);
@@ -237,8 +237,8 @@ async fn every_human_has_the_same_rights_and_reads_only_its_own_inbox() {
     let (_, carol_js) = server.connect_as(&p("carol"), role(false)).await;
 
     // Either human creates the stream and the buckets; a name issued without --human does not.
-    assert!(bus::ensure_stream(&carol_js).await.is_err(), "carol is no human");
-    assert!(crate::people::humans::ensure(&d_js).await.is_err(), "only a human creates the humans bucket");
+    assert!(denied(bus::ensure_stream(&carol_js)).await, "carol is no human");
+    assert!(denied(crate::people::humans::ensure(&d_js)).await, "only a human creates the humans bucket");
     bus::ensure_stream(&a_js).await.unwrap();
     let b_stream = bus::ensure_stream(&b_js).await.unwrap();
     bus::ensure_colony(&b_js, ants_proto::COLONY_TTL).await.unwrap();
@@ -259,8 +259,8 @@ async fn every_human_has_the_same_rights_and_reads_only_its_own_inbox() {
     let keys: Vec<String> = d_humans.keys().await.unwrap().try_collect().await.unwrap();
     assert_eq!(keys, ["alice", "bob"]);
     let forged = serde_json::to_vec(&ants_proto::HumanEntry::new(dev_a.clone())).unwrap();
-    assert!(d_humans.put("dev-a", forged.into()).await.is_err(), "an ant cannot list itself");
-    assert!(d_humans.delete("alice").await.is_err());
+    assert!(denied(d_humans.put("dev-a", forged.into())).await, "an ant cannot list itself");
+    assert!(denied(d_humans.delete("alice")).await);
 
     // Both watch all traffic and read dead letters.
     let mut a_all = a_client.subscribe(subject::ALL).await.unwrap();
@@ -280,7 +280,7 @@ async fn every_human_has_the_same_rights_and_reads_only_its_own_inbox() {
     }
     for (js, human, other, sent) in [(&a_js, &alice, &bob, &to_alice), (&b_js, &bob, &alice, &to_bob)] {
         let theirs = async { crate::messages::inbox::Inbox::open(js, other).await?.unread(&Default::default()).await };
-        assert!(theirs.await.is_err(), "{human} reads {other}'s inbox");
+        assert!(denied(Box::pin(theirs)).await, "{human} reads {other}'s inbox");
         let mut inbox = crate::messages::inbox::Inbox::open(js, human).await.unwrap();
         let unread = inbox.unread(&crate::messages::inbox::Select::default()).await.unwrap();
         assert_eq!(unread.as_slice(), std::slice::from_ref(sent));
@@ -457,9 +457,9 @@ async fn only_a_human_creates_and_reads_its_own_notification_consumer() {
 
     let (_, b_js) = server.connect_as(&bob, Role::Human).await;
     let b_stream = b_js.get_stream(STREAM).await.unwrap();
-    assert!(b_stream.create_consumer::<jetstream::consumer::pull::Config>(config(&alice)).await.is_err());
+    assert!(denied(b_stream.create_consumer::<jetstream::consumer::pull::Config>(config(&alice))).await);
     let d_stream = d_js.get_stream_no_info(STREAM).await.unwrap();
-    assert!(d_stream.create_consumer::<jetstream::consumer::pull::Config>(config(&dev_a)).await.is_err());
+    assert!(denied(d_stream.create_consumer::<jetstream::consumer::pull::Config>(config(&dev_a))).await);
 }
 
 /// On a hub with a JetStream domain, the domain wildcards of a human's credentials (`$JS.hub.API.STREAM.CREATE.*`)
@@ -563,7 +563,7 @@ async fn buckets_made_on_first_use_are_made_as_ants_init_makes_them() {
 
     let creds = server.creds_as(&alice, Role::Human);
     let (_, js) = bus::connect(&server.url, Some(&creds), None, &alice, "test").await.unwrap();
-    assert!(js.get_stream(Object::Devices.stream_name()).await.is_err(), "the revoker created no bucket");
+    assert!(denied(js.get_stream(Object::Devices.stream_name())).await, "the revoker created no bucket");
     crate::people::quiet::ensure_bucket(&js).await.unwrap();
     crate::people::humans::ensure(&js).await.unwrap();
     let own = crate::people::devices::Own::from_creds(Some(&creds)).unwrap().unwrap();

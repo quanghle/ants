@@ -139,22 +139,10 @@ impl Server {
         out
     }
 
+    /// A connection whose JetStream requests and acks wait as long as a loaded runner may take to answer
+    /// ([`PATIENT`]): assert a denial on it with [`denied`], as a denied request only goes unanswered.
     pub(crate) async fn connect(&self, user: &UserId) -> (Client, jetstream::Context) {
         self.connect_as(user, role_of(user)).await
-    }
-
-    /// A connection whose JetStream requests and acks wait as long as a loaded runner may take to answer, for a user
-    /// no JetStream request of the test is denied (a human's, say) and for tests asserting no denial by timeout:
-    /// [`Server::connect`]'s wait is as short as a denied request's.
-    pub(crate) async fn connect_patient(&self, user: &UserId) -> (Client, jetstream::Context) {
-        self.connect_patient_as(user, role_of(user)).await
-    }
-
-    /// [`Server::connect_patient`] with credentials of `user` issued in `role`: assert a denial on it with [`denied`].
-    pub(crate) async fn connect_patient_as(&self, user: &UserId, role: Role) -> (Client, jetstream::Context) {
-        let (client, mut js) = self.connect_as(user, role).await;
-        js.set_timeout(PATIENT);
-        (client, js)
     }
 
     /// Credentials of `user` issued in `role`.
@@ -164,12 +152,11 @@ impl Server {
         creds
     }
 
-    /// A connection with credentials of `user` issued in `role`.
+    /// [`Server::connect`] with credentials of `user` issued in `role`.
     pub(crate) async fn connect_as(&self, user: &UserId, role: Role) -> (Client, jetstream::Context) {
         let creds = self.creds_as(user, role);
         let (client, mut js) = bus::connect(&self.url, Some(&creds), None, user, "test").await.unwrap();
-        // Denied JetStream requests only time out.
-        js.set_timeout(DENIAL);
+        js.set_timeout(PATIENT);
         (client, js)
     }
 

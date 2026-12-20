@@ -317,9 +317,9 @@ mod tests {
             b_js.publish_with_headers(onto, headers, "{}".into()).await.unwrap().await.unwrap();
             assert_eq!(online(&phone).await.unwrap(), HashSet::from([alice.clone()]), "a relayed presence");
             let (_, ant) = server.connect_as(&p("dev-a"), Role::Ant).await;
-            assert!(online(&ant).await.is_err(), "an ant reads the presences");
+            assert!(denied(online(&ant)).await, "an ant reads the presences");
             let ant_kv = DirectKv::new(&ant, None, PRESENCE_BUCKET).await.unwrap();
-            assert!(ant_kv.get(presence_key(&alice, &laptop_id, Following::Inbox)).await.is_err());
+            assert!(denied(ant_kv.get(presence_key(&alice, &laptop_id, Following::Inbox))).await);
             stop_tx.send(()).unwrap();
         };
         let (out, ()) = tokio::join!(follow, check);

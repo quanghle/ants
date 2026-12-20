@@ -7,7 +7,7 @@ use ants_proto::{ChannelNotify, ChannelReadMarkers, STREAM, chan_reader};
 use ants_test_support::user as p;
 
 use super::*;
-use crate::test_support::Server;
+use crate::test_support::{Server, denied};
 
 fn ops() -> ChannelId {
     "ops".parse().unwrap()
@@ -203,7 +203,7 @@ async fn the_human_manages_channels_and_reads_them_back() {
     assert!(added);
     assert_eq!(stored.members, [dev_a.clone(), p("dev-b")]);
     assert_eq!(get(&kv, &ops()).await.unwrap(), Some(stored));
-    assert!(update(&kv, &"dev".parse().unwrap(), |_| ()).await.is_err(), "no such channel");
+    assert!(denied(update(&kv, &"dev".parse().unwrap(), |_| ())).await, "no such channel");
 
     // An entry naming another channel is skipped, and replaced on the next update.
     let foreign = ChannelEntry::new("dev".parse().unwrap());
@@ -236,7 +236,7 @@ async fn the_human_manages_channels_and_reads_them_back() {
     assert!(read(&js, &me, &"dev".parse().unwrap()).await.unwrap().is_empty());
 
     delete(&kv, &ops()).await.unwrap();
-    assert!(delete(&kv, &ops()).await.is_err());
+    assert!(denied(delete(&kv, &ops())).await);
     assert_eq!(get(&kv, &ops()).await.unwrap(), None);
     create(&kv, &entry).await.unwrap();
 }
@@ -363,7 +363,7 @@ async fn a_post_on_a_webhook_s_thread_keeps_its_owner_and_no_ant_posts_as_a_webh
     bus::publish_json(&h_js, real.subject(), &real, None).await.unwrap();
     let forged = ChannelPost::new(ops(), dev_a.clone(), "look").with_owner(owner.clone()).from_webhook(Vec::new());
     assert_eq!(forged.subject(), ants_proto::subject::webhook_chan(&ops(), &dev_a));
-    assert!(bus::publish_json(&d_js, forged.subject(), &forged, None).await.is_err(), "dev-a posts as a webhook");
+    assert!(denied(bus::publish_json(&d_js, forged.subject(), &forged, None)).await, "dev-a posts as a webhook");
 
     let as_bob = me(&bob);
     let on = |thread: &ThreadId| compose(&b_js, &as_bob, &humans, ops(), Some(thread.clone()), "ok".to_owned());
@@ -510,8 +510,8 @@ async fn a_human_marks_channel_posts_read_for_itself_only() {
     assert_eq!(unread(marked).await, reads::Unread::default());
 
     let theirs = reads::ChannelReads::open(&b_js, &alice).await.unwrap();
-    assert!(theirs.markers().await.is_err(), "bob reads alice's channel read markers");
-    assert!(theirs.change(|m| m.mark_through(&ops(), ants_proto::LogSeq::of_stream(9))).await.is_err());
+    assert!(denied(theirs.markers()).await, "bob reads alice's channel read markers");
+    assert!(denied(theirs.change(|m| m.mark_through(&ops(), ants_proto::LogSeq::of_stream(9)))).await);
     let ants = async { reads::ChannelReads::open(&d_js, &dev_a).await?.markers().await };
-    assert!(ants.await.is_err(), "an ant has channel read markers");
+    assert!(denied(ants).await, "an ant has channel read markers");
 }

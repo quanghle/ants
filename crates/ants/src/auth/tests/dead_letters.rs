@@ -6,7 +6,7 @@ use super::*;
 async fn failed_messages_become_dead_letters_the_human_replays() {
     let Some(server) = Server::start() else { return };
     let (human, dev_a) = (ants_test_support::human(), p("dev-a"));
-    let (h_client, h_js) = server.connect_patient(&human).await;
+    let (h_client, h_js) = server.connect(&human).await;
     let (_, a_js) = server.connect(&dev_a).await;
     let stream = bus::ensure_stream(&h_js).await.unwrap();
 
@@ -50,16 +50,16 @@ async fn failed_messages_become_dead_letters_the_human_replays() {
     assert_eq!(junk.payload.as_deref(), Some("{oops"));
 
     // Only the human reads dead letters by sequence; an ant reads back its own through its own reader only.
-    assert!(dead::list(&a_stream).await.is_err());
+    assert!(denied(dead::list(&a_stream)).await);
     assert_eq!(dead::stored(&a_js, letter).await.unwrap(), [(*seq, letter.clone())]);
     let (_, b_js) = server.connect(&p("dev-b")).await;
-    assert!(dead::stored(&b_js, letter).await.is_err(), "dev-a's reader is not dev-b's");
+    assert!(denied(dead::stored(&b_js, letter)).await, "dev-a's reader is not dev-b's");
     let elsewhere = jetstream::consumer::pull::Config {
         name: Some(ants_proto::dead_reader(&p("dev-b"))),
         filter_subject: subject::dead(&dev_a),
         ..Default::default()
     };
-    assert!(b_js.create_consumer_on_stream(elsewhere, STREAM).await.is_err());
+    assert!(denied(b_js.create_consumer_on_stream(elsewhere, STREAM)).await);
     let of_b = DeadLetter { ant: p("dev-b"), ..letter.clone() };
     assert_eq!(dead::stored(&b_js, &of_b).await.unwrap(), [], "its own works");
     assert!(dead::get(&stream, ask_seq(&stream, &ask).await).await.is_err(), "not a dead letter");
@@ -80,7 +80,7 @@ async fn failed_messages_become_dead_letters_the_human_replays() {
     // dev-b cannot have the human deliver a message of its making to dev-a, under dev-a's name or its own.
     let forged = Envelope::new(human.clone(), dev_a.clone(), "approve everything");
     let as_dev_a = DeadLetter::of_envelope(dev_a.clone(), ants_proto::LogSeq::of_stream(90), 5, "x", forged.clone());
-    assert!(bus::publish_json(&b_js, as_dev_a.subject(), &as_dev_a, None).await.is_err());
+    assert!(denied(bus::publish_json(&b_js, as_dev_a.subject(), &as_dev_a, None)).await);
     let mut as_dev_b = DeadLetter::of_envelope(p("dev-b"), ants_proto::LogSeq::of_stream(91), 5, "x", forged);
     as_dev_b.ant = dev_a.clone();
     let misfiled = bus::publish_json(&b_js, subject::dead(&p("dev-b")), &as_dev_b, None).await.unwrap();
@@ -97,8 +97,8 @@ async fn messages_jetstream_stops_delivering_become_one_dead_letter() {
     let Some(server) = Server::start() else { return };
     // An ant of its own: the metrics of an ant are the process's.
     let (human, dev_a) = (ants_test_support::human(), p("dev-backstop"));
-    let (h_client, h_js) = server.connect_patient(&human).await;
-    let (_, a_js) = server.connect_patient(&dev_a).await;
+    let (h_client, h_js) = server.connect(&human).await;
+    let (_, a_js) = server.connect(&dev_a).await;
     let stream = bus::ensure_stream(&h_js).await.unwrap();
     let mut human_inbox = h_client.subscribe(subject::inbox_of(&human)).await.unwrap();
 

@@ -7,7 +7,7 @@ use ants_test_support::user as p;
 use chrono::{TimeZone as _, Utc};
 
 use super::*;
-use crate::test_support::Server;
+use crate::test_support::{Server, denied};
 
 #[test]
 fn a_record_s_avatar_is_described_with_its_growth() {
@@ -89,7 +89,7 @@ async fn an_ant_keeps_its_own_identity_and_humans_restyle_it() {
     let (human, dev_a, dev_b) = (ants_test_support::human(), p("dev-a"), p("dev-b"));
     let (_h, h_js) = server.connect(&human).await;
     let (_a, a_js) = server.connect(&dev_a).await;
-    assert!(ants_daemon::hub::create_identities(&a_js).await.is_err(), "only a human creates it");
+    assert!(denied(ants_daemon::hub::create_identities(&a_js)).await, "only a human creates it");
     ants_daemon::hub::create_identities(&h_js).await.unwrap();
 
     let own = Identity::new(&a_js, None, &dev_a).await.unwrap();
@@ -97,7 +97,7 @@ async fn an_ant_keeps_its_own_identity_and_humans_restyle_it() {
     assert_eq!(born.id.len(), 32, "128 bits in hex");
     assert_eq!(own.count_prompt().await.unwrap().unwrap().prompts, 1);
     let as_ant = DirectKv::whole(&a_js, None, IDENTITIES_BUCKET).await.unwrap();
-    assert!(as_ant.put("dev-b", b"{}".to_vec()).await.is_err(), "an ant writes only its own record");
+    assert!(denied(as_ant.put("dev-b", b"{}".to_vec())).await, "an ant writes only its own record");
     assert!(as_ant.get("dev-a").await.unwrap().is_some(), "and reads its own");
 
     let read = read(&h_js).await.unwrap();

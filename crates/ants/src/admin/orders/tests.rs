@@ -86,9 +86,9 @@ async fn a_machine_s_daemon_decides_each_order_to_its_ants_once_and_records_why(
     // Only humans send orders; only m1's host credentials record outcomes, of m1's orders.
     let (_, a_js) = server.connect_as(&dev_a, Role::Ant).await;
     let by_ant = AdminOrder { id: Uuid::now_v7(), ..pause.clone() };
-    assert!(publish(&a_js, &by_ant).await.is_err(), "an ant sends no order");
+    assert!(denied(publish(&a_js, &by_ant)).await, "an ant sends no order");
     let as_human = DirectKv::new(&h_js, None, MACHINES_BUCKET).await.unwrap();
-    assert!(as_human.put(by_ant.outcome_key(), b"{}".to_vec()).await.is_err(), "a human records no outcome");
+    assert!(denied(as_human.put(by_ant.outcome_key(), b"{}".to_vec())).await, "a human records no outcome");
     drop(ants);
     tokio::time::timeout(WAIT, task).await.unwrap().unwrap().unwrap();
 

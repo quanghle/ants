@@ -17,8 +17,12 @@ use super::*;
 use crate::node::leaf;
 use crate::node::members::EnrollApprover;
 use crate::people::humans::Me;
-use crate::test_support::{eventually, spawn_hub};
+use crate::test_support::{PATIENT, eventually, spawn_hub};
 use crate::{auth, channel};
+
+/// How long a request through a leaf node whose uplink is down waits for the hub, which never answers it: a probe
+/// that the uplink is down fails after it, and a store goes to the leaf's outbox.
+const WHILE_DOWN: Duration = Duration::from_secs(2);
 
 /// The next message a waiter takes.
 async fn next(replies: &mut bus::LiveInbox) -> Envelope {
@@ -54,7 +58,7 @@ async fn the_hub_takes_what_a_leaf_kept_while_its_uplink_was_down() {
     };
     let connect = async |url: &str, p: &UserId| {
         let (client, mut js) = bus::connect(url, Some(&creds(p)), Some(&domain), p, "test").await.unwrap();
-        js.set_timeout(Duration::from_secs(2));
+        js.set_timeout(PATIENT);
         (client, js)
     };
     let (h, h_js) = connect(&hub.url, &human).await;
@@ -156,8 +160,11 @@ async fn the_hub_takes_what_a_leaf_kept_while_its_uplink_was_down() {
         assert_eq!(next(replies).await, direct);
     }
 
+    // What dev-a asks of the hub while the uplink is down goes unanswered.
+    let mut a_down = a_js.clone();
+    a_down.set_timeout(WHILE_DOWN);
     reload(dead_port);
-    eventually("the uplink is down", async || bus::open_stream(&a_js, &dev_a).await.is_err()).await;
+    eventually("the uplink is down", async || bus::open_stream(&a_down, &dev_a).await.is_err()).await;
     // The chunks of an attachment wait in the outbox ahead of the message carrying it.
     let shot_bytes: Vec<u8> = (0..ATTACHMENT_CHUNK + 10).map(|i| i as u8).collect();
     let shot = files::reference("shot.png", "image/png", &shot_bytes).unwrap();
@@ -166,7 +173,7 @@ async fn the_hub_takes_what_a_leaf_kept_while_its_uplink_was_down() {
     let shot_handle = kept.attachment_handle(shot.id);
     assert_eq!(files::put(&a_js, &shot_handle, &shot, &shot_bytes).await.unwrap(), bus::Stored::Outbox);
     assert_eq!(files::put(&a_js, &shot_handle, &shot, &shot_bytes).await.unwrap(), bus::Stored::Outbox, "again");
-    assert_eq!(bus::publish(&a_js, &kept).await.unwrap(), bus::Stored::Outbox);
+    assert_eq!(bus::publish(&a_down, &kept).await.unwrap(), bus::Stored::Outbox);
     // A waiter that never reads back, as a daemon's, gets it only as the hub's stream republishes it.
     let mut live = bus::live_inbox(&h, &human).await.unwrap();
     h.flush().await.unwrap();
@@ -257,7 +264,7 @@ async fn the_hub_takes_what_a_leaf_kept_while_its_uplink_was_down() {
 
     // What the hub stores while the uplink is down never comes live on the leaf; its waiter reads it back.
     reload(dead_port);
-    eventually("the uplink is down again", async || bus::open_stream(&a_js, &dev_a).await.is_err()).await;
+    eventually("the uplink is down again", async || bus::open_stream(&a_down, &dev_a).await.is_err()).await;
     let (_b_hub, b_hub_js) = connect(&hub.url, &dev_b).await;
     let away = Envelope::new(dev_b.clone(), human.clone(), "away");
     assert_eq!(bus::publish(&b_hub_js, &away).await.unwrap(), bus::Stored::Hub);
@@ -304,7 +311,7 @@ async fn a_post_waiter_reads_back_what_never_comes_live() {
         let creds = hub.dir().join(format!("{p}.creds"));
         crate::test_support::issue(&team, p, crate::test_support::role_of(p), Some(&domain), &creds).unwrap();
         let (client, mut js) = bus::connect(url, Some(&creds), Some(&domain), p, "test").await.unwrap();
-        js.set_timeout(Duration::from_secs(2));
+        js.set_timeout(PATIENT);
         (client, js)
     };
     let (h, h_js) = connect(&hub.url, &human).await;
@@ -341,7 +348,11 @@ async fn a_post_waiter_reads_back_what_never_comes_live() {
         configure(leaf_node.dir(), port);
         let status = Command::new("kill").arg("-HUP").arg(leaf_node.pid().to_string()).status().unwrap();
         assert!(status.success());
-        let (_, js) = connect(&leaf_node.url, &dev_a).await;
+        let (_, mut js) = connect(&leaf_node.url, &dev_a).await;
+        if !up {
+            // A probe of a going uplink may go unanswered.
+            js.set_timeout(WHILE_DOWN);
+        }
         eventually("the uplink goes up or down", async || bus::open_stream(&js, &dev_a).await.is_ok() == up).await;
     };
     let (h_leaf, h_leaf_js) = connect(&leaf_node.url, &human).await;
@@ -353,10 +364,16 @@ async fn a_post_waiter_reads_back_what_never_comes_live() {
 
     // Each poster waits as `ants post --wait` does: subscribed before it posts, reading back after its post.
     let ops: ChannelId = "ops".parse().unwrap();
-    let wait = async |client: &async_nats::Client, js: &Context, post: &ChannelPost| {
+    // A post stored while the uplink is down (`down`) goes unanswered by the hub and then to the outbox; reading back
+    // waits patiently all the same.
+    let wait = async |client: &async_nats::Client, js: &Context, post: &ChannelPost, down: bool| {
         let room = client.subscribe(subject::chan_room(&ops)).await.unwrap();
         client.flush().await.unwrap();
-        let stored = bus::store_acked(js, post.subject(), post, &post.id.to_string()).await.unwrap();
+        let mut store_js = js.clone();
+        if down {
+            store_js.set_timeout(WHILE_DOWN);
+        }
+        let stored = bus::store_acked(&store_js, post.subject(), post, &post.id.to_string()).await.unwrap();
         let me = Me { id: post.from.clone(), role: crate::test_support::role_of(&post.from), assistant_of: None };
         let posts = channel::caught_up_posts(room.into(), js, &me, post, stored.as_ref().map(|ack| ack.sequence));
         (stored.is_some(), Box::pin(channel::thread_posts(posts, post, true)))
@@ -365,13 +382,13 @@ async fn a_post_waiter_reads_back_what_never_comes_live() {
         tokio::time::timeout(Duration::from_secs(60), waiter.next()).await.expect("no post").unwrap()
     };
     let top = ChannelPost::new(ops.clone(), human.clone(), "on the leaf");
-    let (stored, mut on_leaf) = wait(&h_leaf, &h_leaf_js, &top).await;
+    let (stored, mut on_leaf) = wait(&h_leaf, &h_leaf_js, &top, false).await;
     assert!(stored);
     let ant_top = ChannelPost::new(ops.clone(), dev_a.clone(), "an ant on the leaf");
-    let (stored, mut ant_on_leaf) = wait(&a_leaf, &a_leaf_js, &ant_top).await;
+    let (stored, mut ant_on_leaf) = wait(&a_leaf, &a_leaf_js, &ant_top, false).await;
     assert!(stored);
     let hub_top = ChannelPost::new(ops.clone(), human.clone(), "on the hub");
-    let (stored, mut on_hub) = wait(&h, &h_js, &hub_top).await;
+    let (stored, mut on_hub) = wait(&h, &h_js, &hub_top, false).await;
     assert!(stored);
 
     reload(dead_port, false).await;
@@ -384,10 +401,12 @@ async fn a_post_waiter_reads_back_what_never_comes_live() {
     }
     // Kept in the outbox, so never published on its subject.
     let outboxed = reply(&hub_top, &dev_a, "from the outbox");
-    let stored = bus::store(&a_leaf_js, outboxed.subject(), &outboxed, &outboxed.id.to_string()).await.unwrap();
+    let mut a_down = a_leaf_js.clone();
+    a_down.set_timeout(WHILE_DOWN);
+    let stored = bus::store(&a_down, outboxed.subject(), &outboxed, &outboxed.id.to_string()).await.unwrap();
     assert_eq!(stored, bus::Stored::Outbox);
     let kept = ChannelPost::new(ops.clone(), human.clone(), "kept");
-    let (stored, mut on_kept) = wait(&h_leaf, &h_leaf_js, &kept).await;
+    let (stored, mut on_kept) = wait(&h_leaf, &h_leaf_js, &kept, true).await;
     assert!(!stored);
     let early = reply(&kept, &dev_b, "before the post reaches the hub");
     bus::store(&b_js, early.subject(), &early, &early.id.to_string()).await.unwrap();
@@ -628,7 +647,7 @@ async fn an_outbox_goes_on_after_a_restart_at_once_through_its_durable_consumer(
     let (human_creds, a_creds) = (creds(&human), creds(&dev_a));
     let connect = async |url: &str, p: &UserId, c: &Path| {
         let (client, mut js) = bus::connect(url, Some(c), Some(&domain), p, "test").await.unwrap();
-        js.set_timeout(Duration::from_secs(2));
+        js.set_timeout(PATIENT);
         (client, js)
     };
     let (_h, h_js) = connect(&hub.url, &human, &human_creds).await;
@@ -745,7 +764,7 @@ async fn each_put_of_a_leaf_client_is_stored_once() {
     };
     let connect = async |url: &str, p: &UserId| {
         let (client, mut js) = bus::connect(url, Some(&creds(p)), Some(&domain), p, "test").await.unwrap();
-        js.set_timeout(Duration::from_secs(2));
+        js.set_timeout(PATIENT);
         (client, js)
     };
     let (_h, h_js) = connect(&hub.url, &human).await;

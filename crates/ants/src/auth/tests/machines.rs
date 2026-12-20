@@ -60,7 +60,7 @@ async fn a_host_records_only_its_own_machine_s_ants_and_humans_read_where_each_a
     let m1: Machine = "m1".parse().unwrap();
     let (_h, h_js) = server.connect(&human).await;
     let (_a, a_js) = server.connect(&dev_a).await;
-    assert!(a_js.create_key_value(ants_daemon::hub::machines_config()).await.is_err(), "only a human creates it");
+    assert!(denied(a_js.create_key_value(ants_daemon::hub::machines_config())).await, "only a human creates it");
     h_js.create_key_value(ants_daemon::hub::machines_config()).await.unwrap();
 
     let creds = server.dir().join("host-m1.creds");
@@ -109,14 +109,14 @@ async fn a_host_records_only_its_own_machine_s_ants_and_humans_read_where_each_a
     assert!(as_host.get(holder).await.is_ok(), "a host reads the version the bus runs from the record");
     assert!(denied(as_host.get("m2")).await, "and no other machine's record");
     let as_ant = DirectKv::new(&a_js, None, ants_proto::MACHINES_BUCKET).await.unwrap();
-    assert!(as_ant.put("m1", b"{}".to_vec()).await.is_err(), "an ant has no host powers");
+    assert!(denied(as_ant.put("m1", b"{}".to_vec())).await, "an ant has no host powers");
 
     ants_daemon::hub::create_identities(&h_js).await.unwrap();
     let identities = |js| DirectKv::new(js, None, ants_proto::IDENTITIES_BUCKET);
     let settings = ants_proto::SharedSettings::key_of(&dev_a);
     assert!(identities(&m_js).await.unwrap().put(&settings, b"{}".to_vec()).await.is_ok(), "a host writes them");
-    assert!(identities(&h_js).await.unwrap().put(&settings, b"{}".to_vec()).await.is_err(), "a human orders changes");
-    assert!(identities(&a_js).await.unwrap().put(&settings, b"{}".to_vec()).await.is_err(), "an ant only reads them");
+    assert!(denied(identities(&h_js).await.unwrap().put(&settings, b"{}".to_vec())).await, "a human orders changes");
+    assert!(denied(identities(&a_js).await.unwrap().put(&settings, b"{}".to_vec())).await, "an ant only reads them");
     let read = DirectKv::whole(&a_js, None, ants_proto::IDENTITIES_BUCKET).await.unwrap();
     assert_eq!(read.get(&settings).await.unwrap(), Some(b"{}".to_vec()), "an ant reads them");
     drop(ants);
@@ -134,8 +134,8 @@ async fn only_a_host_reaches_the_sense_event_logs() {
     let (_h, h_js) = server.connect(&human).await;
     let (_a, a_js) = server.connect(&dev_a).await;
     h_js.create_key_value(ants_daemon::hub::devices_config()).await.unwrap();
-    assert!(JetStreamLog::open(&a_js).await.is_err(), "an ant may not create the stream");
-    assert!(JetStreamLog::open(&h_js).await.is_err(), "nor a human");
+    assert!(denied(JetStreamLog::open(&a_js)).await, "an ant may not create the stream");
+    assert!(denied(JetStreamLog::open(&h_js)).await, "nor a human");
 
     let host_creds = server.dir().join("host-m1.creds");
     issue_host(&server.dir().join("auth"), &m1, None, &host_creds).unwrap();
@@ -164,10 +164,10 @@ async fn only_a_host_reaches_the_sense_event_logs() {
 
     for (who, js) in [("an ant", &a_js), ("a human", &h_js)] {
         let ack = js.publish(subject::sense(&sense), "forged".into()).await;
-        assert!(ack.is_err() || ack.unwrap().await.is_err(), "{who} may not append");
+        assert!(ack.is_err() || denied(ack.unwrap().into_future()).await, "{who} may not append");
         let stream = js.get_stream_no_info(ants_proto::SENSE_STREAM).await.unwrap();
-        assert!(stream.direct_get_last_for_subject(subject::sense(&sense)).await.is_err(), "{who} may not read");
-        assert!(js.get_stream(ants_proto::SENSE_STREAM).await.is_err(), "{who} may not look it up");
+        assert!(denied(stream.direct_get_last_for_subject(subject::sense(&sense))).await, "{who} may not read");
+        assert!(denied(js.get_stream(ants_proto::SENSE_STREAM)).await, "{who} may not look it up");
     }
     assert_eq!(log.last_sequence(&sense).await.unwrap(), appended.stored.sequence);
 }

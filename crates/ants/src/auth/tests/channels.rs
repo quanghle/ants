@@ -13,7 +13,7 @@ async fn ants_post_to_channels_as_themselves_and_read_but_never_write_the_channe
     let (_a, a_js) = server.connect(&dev_a).await;
 
     // Only the human creates and writes the bucket; ants read and watch it.
-    assert!(bus::ensure_channels(&a_js).await.is_err(), "only the human creates the bucket");
+    assert!(denied(bus::ensure_channels(&a_js)).await, "only the human creates the bucket");
     let h_kv = bus::ensure_channels(&h_js).await.unwrap();
     let mut entry = ChannelEntry::new(ops.clone());
     entry.add_member(dev_a.clone());
@@ -25,8 +25,8 @@ async fn ants_post_to_channels_as_themselves_and_read_but_never_write_the_channe
     let mut watch = a_kv.watch_with_history(">").await.unwrap();
     assert_eq!(timeout(WAIT, watch.next()).await.unwrap().unwrap().unwrap().key, "ops");
     entry.add_member(dev_b.clone());
-    assert!(a_kv.put("ops", serde_json::to_vec(&entry).unwrap().into()).await.is_err(), "ants never write");
-    assert!(a_kv.delete("ops").await.is_err());
+    assert!(denied(a_kv.put("ops", serde_json::to_vec(&entry).unwrap().into())).await, "ants never write");
+    assert!(denied(a_kv.delete("ops")).await);
     h_kv.delete("ops").await.unwrap();
 
     // Posts go on the poster's own subject only, in the hub's stream or its outbox form.
@@ -58,15 +58,15 @@ async fn ants_post_to_channels_as_themselves_and_read_but_never_write_the_channe
     a_js.create_consumer_on_stream(room, STREAM).await.unwrap();
     a_js.delete_consumer_from_stream(chan_reader(&dev_a), STREAM).await.unwrap();
     for name in [chan_consumer(&dev_a), chan_reader(&dev_a)] {
-        assert!(a_stream.create_consumer(consumer(name.clone(), &subject::inbox_of(&dev_b))).await.is_err());
+        assert!(denied(a_stream.create_consumer(consumer(name.clone(), &subject::inbox_of(&dev_b)))).await);
         let several = jetstream::consumer::pull::Config {
             durable_name: Some(name),
             filter_subjects: vec![subject::chan_room(&ops), subject::inbox_of(&dev_b)],
             ..Default::default()
         };
-        assert!(a_stream.create_consumer(several).await.is_err());
+        assert!(denied(a_stream.create_consumer(several)).await);
     }
-    assert!(a_stream.create_consumer(consumer(chan_consumer(&dev_b), subject::ALL_CHANNELS)).await.is_err());
+    assert!(denied(a_stream.create_consumer(consumer(chan_consumer(&dev_b), subject::ALL_CHANNELS))).await);
 
     // What dev-a's daemon reads: the channels, and the thread of a post back for its prompt.
     h_kv.put(entry.key(), serde_json::to_vec(&entry).unwrap().into()).await.unwrap();

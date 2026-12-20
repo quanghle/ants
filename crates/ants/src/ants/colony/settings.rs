@@ -112,8 +112,9 @@ mod tests {
         assert_eq!(reader.current().await, stored, "the ant's daemon reads what the human set");
         assert_eq!(read(&h_js, None).await.unwrap(), stored);
 
-        let denied = set(&a_js, None, &p("dev-a"), Some(TrailRule::Required), None).await;
-        assert!(denied.is_err(), "an ant writes none of them");
+        let dev_a = p("dev-a");
+        let forged = set(&a_js, None, &dev_a, Some(TrailRule::Required), None);
+        assert!(crate::test_support::denied(forged).await, "an ant writes none of them");
         assert_eq!(read(&h_js, None).await.unwrap().trails, TrailRule::Optional);
         let unchanged = set(&h_js, None, &human, None, None).await.unwrap();
         assert_eq!(unchanged.trails, TrailRule::Optional, "a change of nothing keeps what holds");

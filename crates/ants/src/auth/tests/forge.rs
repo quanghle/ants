@@ -116,18 +116,18 @@ async fn the_signer_reads_and_watches_the_forge_state_and_an_ant_writes_none_of_
     written.purge("pull.2").await.unwrap();
     let purged = timeout(WAIT, watch.next()).await.unwrap().unwrap().unwrap();
     assert_eq!((purged.key.as_str(), purged.operation), ("pull.2", Operation::Purge));
-    assert!(kv.put("pull.3", "x".into()).await.is_err(), "the signer writes none");
-    assert!(kv.purge("pull.1").await.is_err(), "nor purges any");
+    assert!(denied(kv.put("pull.3", "x".into())).await, "the signer writes none");
+    assert!(denied(kv.purge("pull.1")).await, "nor purges any");
     assert_eq!(written.entry("pull.1").await.unwrap().unwrap().value, "open");
 
     let (_a, a_js) = server.connect(&dev_a).await;
-    assert!(a_js.get_key_value(FORGE_STATE_BUCKET).await.is_err(), "an ant gets no stream info of it");
+    assert!(denied(a_js.get_key_value(FORGE_STATE_BUCKET)).await, "an ant gets no stream info of it");
     let publish = a_js.publish(format!("$KV.{FORGE_STATE_BUCKET}.pull.9"), "x".into()).await;
-    assert!(publish.unwrap().await.is_err(), "an ant writes none");
+    assert!(denied(publish.unwrap().into_future()).await, "an ant writes none");
     let direct = DirectKv::whole(&a_js, None, FORGE_STATE_BUCKET).await.unwrap();
-    assert!(direct.get("pull.1").await.is_err(), "an ant reads none");
+    assert!(denied(direct.get("pull.1")).await, "an ant reads none");
     let as_human = DirectKv::whole(&h_js, None, FORGE_STATE_BUCKET).await.unwrap();
-    assert!(as_human.put("pull.9", "x").await.is_err(), "a human writes none");
+    assert!(denied(as_human.put("pull.9", "x")).await, "a human writes none");
     assert!(h_js.get_stream(format!("KV_{FORGE_STATE_BUCKET}")).await.is_ok(), "a human sets it up and looks it up");
 }
 

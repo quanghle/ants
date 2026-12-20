@@ -10,7 +10,7 @@ use nkeys::KeyPair;
 use serde_json::Value;
 
 use super::*;
-use crate::test_support::Server;
+use crate::test_support::{Server, denied};
 
 /// Issue credentials of `user` in `role` from the bus in `team`, as `ants auth user` does, returning their file's
 /// text.
@@ -152,9 +152,9 @@ async fn humans_publish_their_devices_and_readers_take_only_verified_unrevoked_k
     let (_, alice_raw) = server.connect_as(&alice, Role::Human).await;
     let kv = alice_raw.get_key_value(DEVICES_BUCKET).await.unwrap();
     let bob_entry = device_entry_key(&bob, &bob_own.device);
-    assert!(kv.put(&bob_entry, alice_own.jwt.clone().into()).await.is_err(), "alice put an entry of bob's");
+    assert!(denied(kv.put(&bob_entry, alice_own.jwt.clone().into())).await, "alice put an entry of bob's");
     let bob_key = auth::verified(&bob_own.jwt).unwrap().sub;
-    assert!(kv.put(revoked_device_key(&bob_key), "{}".into()).await.is_err(), "alice revoked bob's key");
+    assert!(denied(kv.put(revoked_device_key(&bob_key), "{}".into())).await, "alice revoked bob's key");
     // What she puts under her own name that is not her device's JWT is skipped.
     let decoy = DeviceId::generate();
     kv.put(device_entry_key(&alice, &decoy), bob_own.jwt.clone().into()).await.unwrap();
@@ -175,8 +175,8 @@ async fn humans_publish_their_devices_and_readers_take_only_verified_unrevoked_k
 
     // An ant reads none of it.
     let (_, ant_js) = server.connect_as(&p("dev-a"), Role::Ant).await;
-    assert!(ant_js.get_key_value(DEVICES_BUCKET).await.is_err());
-    assert!(Directory::open(&ant_js, &account).await.is_err());
+    assert!(denied(ant_js.get_key_value(DEVICES_BUCKET)).await);
+    assert!(denied(Directory::open(&ant_js, &account)).await);
 
     // Revoking bob's credentials and pushing records the revocation, once, and deletes his device's entry.
     revoke::revoke(&team, Some("bob"), &[]).unwrap();

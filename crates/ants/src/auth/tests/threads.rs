@@ -14,7 +14,7 @@ async fn any_human_titles_a_thread_and_keeps_its_tldr_but_each_marks_only_its_ow
     let (_, d_js) = server.connect(&dev_a).await;
     let missing = Meta::open(&a_js, None, &alice).await.unwrap().title(&thread).await.unwrap_err();
     assert_eq!(missing.to_string(), MISSING, "no bucket before `ants init`");
-    assert!(d_js.create_stream(ants_daemon::hub::threads_config()).await.is_err(), "only a human creates it");
+    assert!(denied(d_js.create_stream(ants_daemon::hub::threads_config())).await, "only a human creates it");
     a_js.create_stream(ants_daemon::hub::threads_config()).await.unwrap();
     let (alice_meta, bob_meta) =
         (Meta::open(&a_js, None, &alice).await.unwrap(), Meta::open(&b_js, None, &bob).await.unwrap());
@@ -28,7 +28,7 @@ async fn any_human_titles_a_thread_and_keeps_its_tldr_but_each_marks_only_its_ow
     let ant = Meta::open(&d_js, None, &dev_a).await.unwrap();
     let read = ant.title(&thread).await.unwrap().unwrap();
     assert_eq!((read.title.as_str(), &read.by), ("Release 1.2.1", &bob), "an ant reads a title by its key");
-    assert!(ant.set_title(&thread, "mine").await.is_err(), "but sets none");
+    assert!(denied(ant.set_title(&thread, "mine")).await, "but sets none");
     let tldr = ants_proto::ThreadSummary {
         thread_id: thread.clone(),
         text: "Release 1.2.1 is out.".to_owned(),
@@ -40,13 +40,13 @@ async fn any_human_titles_a_thread_and_keeps_its_tldr_but_each_marks_only_its_ow
     };
     alice_meta.put_summary(&tldr).await.unwrap();
     assert_eq!(bob_meta.summary(&thread).await.unwrap(), Some(tldr), "every human reads the TL;DR");
-    assert!(ant.summary(&thread).await.is_err(), "an ant reads no TL;DR");
+    assert!(denied(ant.summary(&thread)).await, "an ant reads no TL;DR");
     assert!(alice_meta.set_done(&thread, 1).await.unwrap());
     assert!(bob_meta.clear_done(&thread).await.unwrap().is_some_and(|d| d.by == alice), "bob clears alice's done");
     assert!(alice_meta.set_done(&thread, 2).await.unwrap());
     assert_eq!(ant.done(&thread).await.unwrap().map(|d| d.by), Some(alice.clone()), "an ant reads a done state");
-    assert!(ant.set_done(&thread, 3).await.is_err(), "but marks no thread done");
-    assert!(ant.clear_done(&thread).await.is_err(), "nor clears one");
+    assert!(denied(ant.set_done(&thread, 3)).await, "but marks no thread done");
+    assert!(denied(ant.clear_done(&thread)).await, "nor clears one");
 
     assert!(alice_meta.change_marks(|m| m.pin(&thread)).await.unwrap());
     assert!(!alice_meta.change_marks(|m| m.pin(&thread)).await.unwrap(), "pinned already");
@@ -55,8 +55,8 @@ async fn any_human_titles_a_thread_and_keeps_its_tldr_but_each_marks_only_its_ow
     assert!(bob_meta.change_marks(|m| m.unarchive(&thread)).await.unwrap());
     assert!(alice_meta.change_marks(|m| m.unpin(&thread)).await.unwrap());
     assert_eq!(alice_meta.marks().await.unwrap(), ants_proto::ThreadMarks::default());
-    assert!(Meta::open(&a_js, None, &bob).await.unwrap().marks().await.is_err(), "alice reads no marks of bob's");
-    assert!(Meta::open(&d_js, None, &dev_a).await.unwrap().marks().await.is_err(), "an ant keeps none");
+    assert!(denied(Meta::open(&a_js, None, &bob).await.unwrap().marks()).await, "alice reads no marks of bob's");
+    assert!(denied(Meta::open(&d_js, None, &dev_a).await.unwrap().marks()).await, "an ant keeps none");
 
     let (raw, mut errors) = server.watched_with(&alice, &server.creds_as(&alice, Role::Human)).await;
     let forged = format!("$KV.{}.{}", ants_proto::THREADS_BUCKET, ants_proto::marks_key(&bob));
@@ -134,12 +134,12 @@ async fn an_ant_s_daemon_hears_the_threads_marked_done_through_its_own_consumer_
         ..Default::default()
     };
     let marks = reader(ants_proto::done_reader(&dev_a), format!("$KV.{}.>", ants_proto::THREADS_BUCKET));
-    assert!(stream.create_consumer(marks).await.is_err(), "an ant's consumer reads no other key");
+    assert!(denied(stream.create_consumer(marks)).await, "an ant's consumer reads no other key");
     let states = reader(ants_proto::done_reader(&dev_a), format!("$KV.{}.done.*", ants_proto::THREADS_BUCKET));
-    assert!(stream.create_consumer(states).await.is_err(), "nor the done states");
+    assert!(denied(stream.create_consumer(states)).await, "nor the done states");
     let filter = format!("$KV.{}.done.*.*", ants_proto::THREADS_BUCKET);
     let not_its_own = reader(ants_proto::done_reader(&dev_b), filter);
-    assert!(stream.create_consumer(not_its_own).await.is_err(), "nor is dev-b's dev-a's to use");
+    assert!(denied(stream.create_consumer(not_its_own)).await, "nor is dev-b's dev-a's to use");
 
     let mut dones = done::consumer(&d_js, &dev_a, None).await.unwrap();
     let thread = ThreadId::generate();
@@ -185,7 +185,7 @@ async fn an_ant_s_daemon_deletes_its_own_done_and_channel_consumers_on_its_retir
         );
     }
     for (name, stream) in [(chan_consumer(&dev_b), STREAM), (ants_proto::done_reader(&dev_b), threads.as_str())] {
-        assert!(d_js.delete_consumer_from_stream(&name, stream).await.is_err(), "{name} is not dev-a's to delete");
+        assert!(denied(d_js.delete_consumer_from_stream(&name, stream)).await, "{name} is not dev-a's to delete");
         b_js.delete_consumer_from_stream(&name, stream).await.expect("dev-b's own stays");
     }
 
@@ -296,7 +296,7 @@ async fn a_human_adopts_an_ant_s_title_only_on_a_thread_never_titled() {
     assert_eq!(meta.title(&cleared).await.unwrap(), None, "a cleared title stays cleared");
 
     let ant = Meta::open(&d_js, None, &dev_a).await.unwrap();
-    assert!(ant.adopt_title(&ThreadId::generate(), "mine", &dev_a).await.is_err(), "an ant adopts none");
+    assert!(denied(ant.adopt_title(&ThreadId::generate(), "mine", &dev_a)).await, "an ant adopts none");
 }
 
 #[tokio::test]
@@ -305,7 +305,7 @@ async fn only_humans_and_webhooks_to_ants_record_a_thread_s_owner_and_the_first_
     let (human, alice, dev_a, hook, alerts) =
         (ants_test_support::human(), p("alice"), p("dev-a"), p("github"), p("alerts"));
     let (_a, a_js) = server.connect(&dev_a).await;
-    assert!(bus::ensure_owners(&a_js).await.is_err(), "only the human creates the bucket");
+    assert!(denied(bus::ensure_owners(&a_js)).await, "only the human creates the bucket");
     let (_h, h_js) = server.connect(&human).await;
     bus::ensure_owners(&h_js).await.unwrap();
     let issue = |webhook: &UserId, to: Destination| {
@@ -334,7 +334,7 @@ async fn only_humans_and_webhooks_to_ants_record_a_thread_s_owner_and_the_first_
         denied(owners::record(&hook_js, None, &forged, &dev_b, &alice)).await,
         "a webhook records for its ants only"
     );
-    assert!(owners::record(&a_js, None, &forged, &dev_a, &alice).await.is_err(), "an ant records no owner");
+    assert!(denied(owners::record(&a_js, None, &forged, &dev_a, &alice)).await, "an ant records no owner");
     let alerts_js = connect_to(&server.url, &alerts_creds, None, &alerts).await;
     assert!(denied(owners::record(&alerts_js, None, &forged, &dev_a, &alice)).await, "nor a webhook to channels");
 

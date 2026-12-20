@@ -83,9 +83,9 @@ fn trail(script: &str, saved_by: Saver) -> SavedTrail {
 async fn a_message_a_stream_relayed_onto_a_subject_an_ant_may_not_publish_is_refused_by_its_reader() {
     let Some(server) = Server::start() else { return };
     let (human, dev_a, dev_b) = (ants_test_support::human(), p("dev-a"), p("dev-b"));
-    let (h, h_js) = server.connect_patient(&human).await;
+    let (h, h_js) = server.connect(&human).await;
     let (a, _) = server.connect(&dev_a).await;
-    let (b, b_js) = server.connect_patient(&dev_b).await;
+    let (b, b_js) = server.connect(&dev_b).await;
     h_js.create_stream(ants_daemon::hub::trails_config()).await.unwrap();
     h_js.create_stream(ants_daemon::hub::trail_runs_config()).await.unwrap();
     bus::ensure_stream(&h_js).await.unwrap();
@@ -184,9 +184,9 @@ async fn a_message_a_stream_relayed_onto_a_subject_an_ant_may_not_publish_is_ref
 async fn an_entry_put_before_messages_a_stream_relayed_onto_its_key_is_still_read() {
     let Some(server) = Server::start() else { return };
     let (human, dev_a, dev_b) = (ants_test_support::human(), p("dev-a"), p("dev-b"));
-    let (h, h_js) = server.connect_patient(&human).await;
+    let (h, h_js) = server.connect(&human).await;
     let (a, _) = server.connect(&dev_a).await;
-    let (_b, b_js) = server.connect_patient(&dev_b).await;
+    let (_b, b_js) = server.connect(&dev_b).await;
     for config in
         [hub::trails_config(), hub::trail_runs_config(), hub::trail_tips_config(), hub::trail_ratings_config()]
     {
@@ -293,9 +293,9 @@ async fn ack_onto(client: &Client, own: &str, onto: &str) {
 async fn an_answer_the_server_sent_onto_a_subject_an_ant_or_a_webhook_may_not_publish_is_refused_by_its_reader() {
     let Some(server) = Server::start() else { return };
     let (human, dev_a, dev_b, hook) = (ants_test_support::human(), p("dev-a"), p("dev-b"), p("github"));
-    let (h, h_js) = server.connect_patient(&human).await;
+    let (h, h_js) = server.connect(&human).await;
     let (a, _) = server.connect(&dev_a).await;
-    let (_, b_js) = server.connect_patient(&dev_b).await;
+    let (_, b_js) = server.connect(&dev_b).await;
     h_js.create_stream(ants_daemon::hub::trails_config()).await.unwrap();
     h_js.create_stream(ants_daemon::hub::trail_runs_config()).await.unwrap();
     crate::test_support::webhook::ensure_bucket(&h_js).await.unwrap();
@@ -345,9 +345,9 @@ async fn an_answer_the_server_sent_onto_a_subject_an_ant_or_a_webhook_may_not_pu
 async fn a_message_a_stream_relayed_onto_a_human_an_approval_or_a_channel_is_refused_by_its_reader() {
     let Some(server) = Server::start() else { return };
     let (human, alice, dev_a, dev_b) = (ants_test_support::human(), p("alice"), p("dev-a"), p("dev-b"));
-    let (h, h_js) = server.connect_patient(&human).await;
+    let (h, h_js) = server.connect(&human).await;
     let (a, _) = server.connect(&dev_a).await;
-    let (b, b_js) = server.connect_patient(&dev_b).await;
+    let (b, b_js) = server.connect(&dev_b).await;
     h_js.create_stream(hub::trail_runs_config()).await.unwrap();
     bus::ensure_stream(&h_js).await.unwrap();
     bus::open_stream(&b_js, &dev_b).await.unwrap();

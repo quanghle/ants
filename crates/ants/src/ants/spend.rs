@@ -358,7 +358,7 @@ mod tests {
     use ants_test_support::user as p;
 
     use super::*;
-    use crate::test_support::Server;
+    use crate::test_support::{Server, denied};
 
     fn date(s: &str) -> NaiveDate {
         NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
@@ -506,6 +506,6 @@ mod tests {
         assert_eq!(thread(&h_js, &kv, Some(&dev_b), &t1, &caps).await.unwrap().len(), 1);
 
         // The human reads spend, not the ants' sessions.
-        assert!(kv.get(session_key(&dev_a, &t1)).await.is_err());
+        assert!(denied(kv.get(session_key(&dev_a, &t1))).await);
     }
 }
