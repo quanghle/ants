@@ -93,7 +93,7 @@ impl Bus {
     }
 
     async fn revoke(&self, device: &Device) {
-        let record = DeviceRevocation { key: device.key.public_key(), revoked_at: 1 };
+        let record = DeviceRevocation { key: device.key.public_key(), revoked_at: 1, ..Default::default() };
         let key = revoked_device_key(&device.key.public_key());
         self.devices.put(key, serde_json::to_vec(&record).unwrap().into()).await.unwrap();
     }

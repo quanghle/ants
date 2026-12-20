@@ -124,6 +124,18 @@ pub(crate) enum AuthCommand {
         #[arg(long)]
         store_key: bool,
     },
+    /// Issue the HTTP service's internal bus credentials (server.creds).
+    Server {
+        /// Auth directory holding the signing keys (default: ~/.config/ants/auth).
+        #[arg(long, env = "ANTS_AUTH_DIR")]
+        dir: Option<PathBuf>,
+        /// Where to write the credentials (default: <dir>/server.creds).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Keep the NKey seed in the OS credential store, never in a file.
+        #[arg(long)]
+        store_key: bool,
+    },
     /// Issue the credentials of the channel manager, `ants channel serve`: it hears channel management requests and
     /// answers each once, reads the colony and the humans, writes the channels and posts in them.
     ChannelManager {
@@ -467,6 +479,19 @@ pub(crate) async fn run(conn: &Connection<'_>, command: AuthCommand) -> Result<(
                 keys::issue_stored(&out, &jwt, &key, None, conn.nats).await?;
             } else {
                 auth::issue_keeper(&dir, domain, &out)?;
+            }
+            println!("{}", out.display());
+            Ok(())
+        }
+        AuthCommand::Server { dir, out, store_key } => {
+            let dir = team_dir(dir)?;
+            let out = out.unwrap_or_else(|| dir.join("server.creds"));
+            let key = nkeys::KeyPair::new_user();
+            let jwt = auth::sign_server(&dir, domain, &key.public_key())?;
+            if store_key {
+                keys::issue_stored(&out, &jwt, &key, None, conn.nats).await?;
+            } else {
+                auth::write_creds(&out, &jwt, &key)?;
             }
             println!("{}", out.display());
             Ok(())

@@ -189,12 +189,24 @@ pub fn revoked_device_key(key: &str) -> String {
 /// That the credentials of a user key are revoked, put in [`DEVICES_BUCKET`] under [`revoked_device_key`] by `ants
 /// auth revoke` and `ants auth push`, so senders stop sealing for the device those credentials are for. The record
 /// being there is what counts: a reader takes no key from a JWT of a key with one, whatever it holds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DeviceRevocation {
     /// The revoked user key, `U...`.
     pub key: String,
     /// When it was revoked, in seconds since the epoch, as the account JWT's revocation says.
     pub revoked_at: u64,
+    /// A name whose keys are revoked, if the reporter knows it; `device` and `role` narrow it when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<UserId>,
+    /// The device revoked, narrowing `name` or, without a name, `key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceId>,
+    /// The role lost, narrowing `name` or, without a name, `key`, and `device` when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// The service's authorization epoch, returned after durable recording and fencing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
 }
 
 #[cfg(test)]

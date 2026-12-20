@@ -103,11 +103,11 @@ impl Permissions {
 /// [`Permissions::for_enroll_approver`], [`Permissions::for_reactions_responder`], [`Permissions::for_trail_keeper`],
 /// [`Permissions::for_team_keeper`], [`Permissions::for_task_keeper`], [`Permissions::for_forge`],
 /// [`Permissions::for_directory_reader`], [`Permissions::for_account_holder`],
-/// [`Permissions::for_device_revoker`]
+/// [`Permissions::for_device_revoker`], [`Permissions::for_server`]
 /// or [`Permissions::with_js_domain`], or
 /// the other claims `ants auth` puts in a
 /// user JWT.
-pub const PERMISSIONS_VERSION: PermissionsVersion = PermissionsVersion(5);
+pub const PERMISSIONS_VERSION: PermissionsVersion = PermissionsVersion(6);
 
 /// A version of the permissions `ants auth` gives ([`PERMISSIONS_VERSION`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema)]

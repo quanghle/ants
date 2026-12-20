@@ -181,8 +181,8 @@ pub use reactions::{
     Reacted, ReactionChange, ReactionEntry, ReactionsOutcome, ReactionsReply, ReactionsRequest, ReactionsResponder,
 };
 pub use roles::{
-    ADMIN_TAG, AdminRole, AssistantOf, JwtClaims, JwtError, VerifiedUser, is_admin, verified_jwt, verify_admin,
-    verify_assistant_of, verify_user_jwt,
+    ADMIN_TAG, AdminRole, AssistantOf, JwtClaims, JwtError, SERVER_TAG, SIGNER_TAG, VerifiedUser, is_admin,
+    verified_jwt, verify_admin, verify_assistant_of, verify_user_jwt,
 };
 pub use schedules::{ListedSchedule, SCHEDULES_CAP, SCHEDULES_FRESH, Schedules};
 pub use sealed::{SEALED_VERSION, Sealed, SealedBody, SealedKey};

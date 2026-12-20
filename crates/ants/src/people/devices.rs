@@ -117,7 +117,16 @@ fn device_revocations(dir: &Path) -> Result<Vec<DeviceRevocation>> {
             || known.any(|i| matches!(i.kind, issued::Kind::Human | issued::Kind::Assistant | issued::Kind::Ant))
     };
     let revoked = revoke::revoked(dir)?.into_iter().filter(|r| human_or_unknown(&r.key));
-    Ok(revoked.map(|r| DeviceRevocation { key: r.key, revoked_at: r.revoked_at }).collect())
+    Ok(revoked
+        .map(|r| DeviceRevocation {
+            key: r.key,
+            revoked_at: r.revoked_at,
+            name: None,
+            device: None,
+            role: None,
+            epoch: None,
+        })
+        .collect())
 }
 
 /// What [`record_revocations`] did: the revoked keys it recorded now, and the device entries of revoked keys it

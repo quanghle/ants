@@ -73,7 +73,7 @@ pub fn signer_creds(dir: &Path, js_domain: Option<&JsDomain>) -> Result<String> 
     // them.
     merge(&mut permissions, Permissions::for_registrar());
     merge(&mut permissions, Permissions::for_bucket_keeper());
-    short_lived_creds(dir, js_domain, permissions)
+    short_lived_creds_tagged(dir, js_domain, permissions, Some(ants_proto::SIGNER_TAG))
 }
 
 /// What `ants enroll` and `ants signer` need: [`Permissions::for_enroll_approver`],
@@ -93,6 +93,19 @@ pub(super) fn signer_permissions() -> Permissions {
 /// one, that put the revocation records of humans' keys ([`Permissions::for_device_revoker`]).
 pub fn revoker_creds(dir: &Path, js_domain: Option<&JsDomain>) -> Result<String> {
     short_lived_creds(dir, js_domain, Permissions::for_device_revoker())
+}
+
+pub(crate) fn server_report_jwt(dir: &Path, key: &KeyPair) -> Result<String> {
+    let account = load(&dir.join(ACCOUNT_SEED))?;
+    let exp = now()? + APPROVER_TTL.as_secs();
+    user_jwt(
+        &account,
+        &key.public_key(),
+        "server",
+        Permissions::for_server(),
+        json!({"tags":[ants_proto::SERVER_TAG]}),
+        Some(exp),
+    )
 }
 
 /// Short-lived credentials deleting the device entries `entries` of revoked keys from the directory of encryption keys
@@ -123,11 +136,21 @@ pub(crate) fn retired_consumer_creds(dir: &Path, js_domain: Option<&JsDomain>, a
 }
 
 fn short_lived_creds(dir: &Path, js_domain: Option<&JsDomain>, permissions: Permissions) -> Result<String> {
+    short_lived_creds_tagged(dir, js_domain, permissions, None)
+}
+
+fn short_lived_creds_tagged(
+    dir: &Path,
+    js_domain: Option<&JsDomain>,
+    permissions: Permissions,
+    tag: Option<&str>,
+) -> Result<String> {
     let account = load(&dir.join(ACCOUNT_SEED))?;
     let user = KeyPair::new_user();
     let exp = now()? + APPROVER_TTL.as_secs();
     let permissions = permissions.with_js_domain(js_domain);
-    let jwt = user_jwt(&account, &user.public_key(), "enroll", permissions, json!({}), Some(exp))?;
+    let extra = tag.map_or_else(|| json!({}), |tag| json!({"tags": [tag]}));
+    let jwt = user_jwt(&account, &user.public_key(), "enroll", permissions, extra, Some(exp))?;
     Ok(creds(&jwt, &seed(&user)?))
 }
 

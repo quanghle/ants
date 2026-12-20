@@ -14,6 +14,10 @@ use crate::{DEVICES_BUCKET, HUMANS_BUCKET, Permissions};
 
 /// The user JWT tag of a human who may administer every ant of the bus ([`AdminRole`]).
 pub const ADMIN_TAG: &str = "ants-admin";
+/// Credential kind of the HTTP service, which alone may publish as authenticated senders.
+pub const SERVER_TAG: &str = "ants-server";
+/// Credential kind of the colony signer, which may report revocations to the HTTP service.
+pub const SIGNER_TAG: &str = "ants-signer";
 
 /// The role of a human whose user JWT carries [`ADMIN_TAG`], put there by `ants auth user NAME --human --admin`: it may
 /// order any ant's daemon to change the ant. Withdrawn by revoking the credentials carrying it.

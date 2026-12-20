@@ -13,4 +13,5 @@ pub(crate) mod keys;
 pub(crate) mod listing;
 pub(crate) mod push;
 pub(crate) mod renew;
+pub(crate) mod report;
 pub(crate) mod revoke;

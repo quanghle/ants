@@ -28,6 +28,23 @@ pub const FORGE_INBOX: &str = "_INBOX.forge.service";
 pub const FORGE_REVOCATIONS: &str = "anthub-revocations";
 
 impl Permissions {
+    /// The HTTP service's internal bus rights: it publishes as each authenticated sender and reads the colony's
+    /// stores. The service is trusted to apply the API policy before acting on these subjects.
+    pub fn for_server() -> Self {
+        Self {
+            publish: vec![
+                "ants.>".to_owned(),
+                "$KV.>".to_owned(),
+                "$JS.API.STREAM.INFO.*".to_owned(),
+                "$JS.API.DIRECT.GET.>".to_owned(),
+                "$JS.API.CONSUMER.>".to_owned(),
+                "$JS.ACK.>".to_owned(),
+                "$JS.FC.>".to_owned(),
+            ],
+            subscribe: vec!["ants.>".to_owned(), "_INBOX.server.>".to_owned()],
+        }
+    }
+
     /// What `ants auth user --forge` allows: publish forge events, read boards, tasks and identities, and read and
     /// watch device revocations without reading other records of the devices bucket; and, on [`FORGE_STATE_BUCKET`],
     /// which only the forge writes: putting, deleting and purging any key (`$KV.ants_forge_state.>`, a purge being a

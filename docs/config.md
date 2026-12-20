@@ -73,6 +73,17 @@ unassigned = "1h"                          # default; ready in a team's pool
 creds = "~/.config/ants/auth/host.creds"   # default: that file, else host-<machine>.creds beside it, if either exists
 machine = "dev-vm1"                        # default: the credentials' name, else the top-level machine, else the host name
 
+[server]                                   # ants-server serve (docs/auth.md, Issuing and revoking credentials)
+listen = "127.0.0.1:8425"                   # default; plain HTTP is allowed only on loopback
+tls_cert = "/etc/ants/server.crt"           # optional pair: enables TLS and HTTP/2 ALPN (h2, then http/1.1)
+tls_key = "/etc/ants/server.key"
+allowed_origins = ["https://web.example"]  # exact page origins; none allowed by default, never "*"
+colony = "A..."                            # required: the bus account's public key; [server.colonies] for a hosted listener
+creds = "~/.config/ants/auth/server.creds" # optional: watches bus revocations when paired with nats; its JWT issuer must equal colony
+nats = "wss://hub.example/nats"             # default: top-level nats when creds is set; no watcher without either
+js_domain = "hub"                          # default: top-level js_domain
+state_dir = "~/.ants/server"               # default; per-colony durable revocations and authorization epochs
+
 [admin]                                    # admin orders to this machine's ants (docs/auth.md, Admin orders)
 remote = false                             # refuse every order and humans' memories reads (default true: take the orders an admin signed)
 

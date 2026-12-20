@@ -3585,15 +3585,53 @@
       "DeviceRevocation": {
         "description": "That the credentials of a user key are revoked, put in [`DEVICES_BUCKET`] under [`revoked_device_key`] by `ants\nauth revoke` and `ants auth push`, so senders stop sealing for the device those credentials are for. The record\nbeing there is what counts: a reader takes no key from a JWT of a key with one, whatever it holds.",
         "properties": {
+          "device": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeviceId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The device revoked, narrowing `name` or, without a name, `key`."
+          },
+          "epoch": {
+            "description": "The service's authorization epoch, returned after durable recording and fencing.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "key": {
             "description": "The revoked user key, `U...`.",
             "type": "string"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UserId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A name whose keys are revoked, if the reporter knows it; `device` and `role` narrow it when present."
           },
           "revoked_at": {
             "description": "When it was revoked, in seconds since the epoch, as the account JWT's revocation says.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "role": {
+            "description": "The role lost, narrowing `name` or, without a name, `key`, and `device` when present.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

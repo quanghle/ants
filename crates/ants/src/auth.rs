@@ -41,12 +41,12 @@ pub(crate) use self::files::{replace_secret, seed, write_secret, xseed};
 pub(crate) use self::issuing::device_key;
 pub use self::issuing::{
     Issue, Registered, issue_builtin, issue_channel_manager, issue_host, issue_keeper, sign_added, sign_builtin,
-    sign_channel_manager, sign_host, sign_keeper, sign_ordered, sign_user, sign_with,
+    sign_channel_manager, sign_host, sign_keeper, sign_ordered, sign_server, sign_user, sign_with,
 };
 pub use self::renewal::{Renewed, renew, renew_registered, renew_templated};
 pub use self::short_lived::{approver_creds, issue_bootstrap, issue_enrollment, revoker_creds, signer_creds};
 pub(crate) use self::short_lived::{
-    device_entry_remover_creds, human_offboarder_creds, retired_consumer_creds, team_keeper_creds,
+    device_entry_remover_creds, human_offboarder_creds, retired_consumer_creds, server_report_jwt, team_keeper_creds,
 };
 #[cfg(all(unix, feature = "host"))]
 pub(crate) use self::spec::host_spec_for;
@@ -399,6 +399,9 @@ pub fn check_not_reserved(user: &UserId) -> Result<()> {
     }
     if *user == UserId::keeper() {
         bail!("{user} is reserved for the keeper (`ants auth keeper`); choose another name");
+    }
+    if *user == UserId::server() {
+        bail!("{user} is reserved for the HTTP service (`ants auth server`); choose another name");
     }
     if user.as_str() == REVOKED_DEVICES {
         bail!("{user} is reserved for the revocation records of {DEVICES_BUCKET}; choose another name");

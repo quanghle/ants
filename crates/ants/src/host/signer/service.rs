@@ -220,7 +220,14 @@ impl Signer {
         let js = jetstream::new(self.connect(id, permissions).await?);
         let devices = DirectKv::new(&js, None, DEVICES_BUCKET).await?;
         for entry in &revocations.revoked {
-            let value = DeviceRevocation { key: entry.key.clone(), revoked_at: entry.revoked_at };
+            let value = DeviceRevocation {
+                key: entry.key.clone(),
+                revoked_at: entry.revoked_at,
+                name: None,
+                device: None,
+                role: None,
+                epoch: None,
+            };
             devices.put(revoked_device_key(&value.key), serde_json::to_vec(&value)?).await?;
         }
         self.clear_device_entries(id, &devices, revocations).await?;

@@ -229,7 +229,7 @@ async fn humans_publish_their_devices_and_readers_take_only_verified_unrevoked_k
     // Reissuing with the same NKey leaves the old cutoff in place until the key is revoked again.
     let revoker = connect(&server.url, None, &auth::revoker_creds(&team, None).unwrap()).await.unwrap();
     let revoker = revoker.get_key_value(DEVICES_BUCKET).await.unwrap();
-    let newer = DeviceRevocation { key: record.key.clone(), revoked_at: record.revoked_at + 1 };
+    let newer = DeviceRevocation { key: record.key.clone(), revoked_at: record.revoked_at + 1, ..record.clone() };
     assert!(record_revocation(&revoker, &newer).await.unwrap());
     assert!(!record_revocation(&revoker, &record).await.unwrap());
     let stored: DeviceRevocation =

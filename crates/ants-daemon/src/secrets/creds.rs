@@ -51,6 +51,8 @@ pub enum Kind {
     ChannelManager,
     /// The keeper's credentials ([`ants_proto::Permissions::for_keeper`]).
     Keeper,
+    /// The HTTP service's internal credentials.
+    Server,
     /// Read-only credentials of a hook observing the bus's events ([`ants_proto::Permissions::for_observer`]).
     Observer,
     /// The forge's service credentials ([`ants_proto::Permissions::for_forge`]).
@@ -251,6 +253,7 @@ impl Finding {
             Kind::Webhook { .. } => format!("webhook {}", self.name),
             Kind::ChannelManager => "the channel manager".to_owned(),
             Kind::Keeper => "the keeper".to_owned(),
+            Kind::Server => "the HTTP service".to_owned(),
             Kind::Observer => format!("observer {}", self.name),
             Kind::Forge => format!("forge {}", self.name),
             Kind::Leaf { machine, .. } => format!("the leaf node uplink of {machine}"),
@@ -286,6 +289,7 @@ impl Finding {
             }
             Kind::ChannelManager => vec![format!("ants auth channel-manager{domain}")],
             Kind::Keeper => vec![format!("ants auth keeper{domain}")],
+            Kind::Server => vec![format!("ants auth server{domain}")],
             Kind::Observer => vec![format!("ants auth user {} --observer{domain}", self.name)],
             Kind::Forge => vec![format!("ants auth user {} --forge{domain}", self.name)],
             Kind::Leaf { machine, ants, humans, webhooks, enroll_approver, forge, keeper } => {
@@ -613,6 +617,9 @@ fn kind(name: &str, publish: &[String], subscribe: &[String], leaf_only: bool) -
     }
     if user == UserId::keeper() {
         return Ok(Kind::Keeper);
+    }
+    if user == UserId::server() && has(publish, "ants.>") && has(subscribe, "_INBOX.server.>") {
+        return Ok(Kind::Server);
     }
     if name == ants_proto::BOOTSTRAP_USER && publish == [subject::ALL_LOGIN_REQUESTS] {
         return Ok(Kind::Bootstrap);

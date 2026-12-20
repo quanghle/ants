@@ -44,6 +44,27 @@ pub async fn connect(
     connect_with(url, creds, keystore::os(), js_domain, user, name).await
 }
 
+/// [`connect`] for a watcher whose credentials must belong to `account`. The JWT checked here is the same one
+/// passed to NATS, so a credentials-file replacement cannot switch the watched colony between checking and connecting.
+pub async fn connect_for_account(
+    url: &str,
+    creds: &Path,
+    js_domain: Option<&JsDomain>,
+    user: &UserId,
+    name: &str,
+    account: &str,
+) -> Result<(async_nats::Client, jetstream::Context)> {
+    check_url(url)?;
+    let options = options(None, keystore::os(), user, name)?;
+    crate::secrets::creds::warn(creds);
+    let (jwt, key) = crate::secrets::creds::load_current(creds, keystore::os())?;
+    let (claims, _) = ants_proto::verified_jwt(&jwt).with_context(|| format!("verifying {}", creds.display()))?;
+    if claims.iss != account {
+        bail!("{} are issued by bus account {}, not configured colony {account}", creds.display(), claims.iss);
+    }
+    connect_options(url, signing(options, jwt, key), js_domain).await
+}
+
 /// [`connect`], reading a seed the credentials file keeps in `store` rather than in itself.
 pub async fn connect_with(
     url: &str,

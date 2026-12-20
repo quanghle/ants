@@ -175,7 +175,8 @@ pub(crate) async fn push_and_report_to(
         }
     }
     let enforced = enforce(url, dir, revocation_url, say).await;
-    both(recorded.map(drop), enforced)
+    let service = if recorded.is_ok() { super::report::to_service(dir).await } else { Ok(()) };
+    both(both(recorded.map(drop), enforced), service)
 }
 
 /// Record the revoked keys not recorded yet ([`devices::record_revocations`]) and enforce the revocations in the
@@ -185,7 +186,8 @@ pub(crate) async fn push_revocations(url: &str, domain: Option<&JsDomain>, dir: 
     auth::require_colony(dir)?;
     let recorded = record_pushed(url, domain, dir).await;
     let enforced = enforce(url, dir, None, &mut Say::Gather(Vec::new())).await;
-    both(recorded.map(drop), enforced)
+    let service = if recorded.is_ok() { super::report::to_service(dir).await } else { Ok(()) };
+    both(both(recorded.map(drop), enforced), service)
 }
 
 /// The outcome of recording and enforcing: an error of either, of both together.

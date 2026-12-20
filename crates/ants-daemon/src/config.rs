@@ -301,6 +301,9 @@ struct File {
     /// Read by `ants signer` only ([`registration::signer_registration`]).
     #[serde(default, rename = "registration")]
     _registration: Option<serde::de::IgnoredAny>,
+    /// Read by `ants-server serve`; a shared config file also serves the daemon.
+    #[serde(default, rename = "server")]
+    _server: Option<serde::de::IgnoredAny>,
 }
 
 /// The `[trails]` table.

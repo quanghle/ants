@@ -133,6 +133,11 @@ impl UserId {
         Self("keeper".to_owned())
     }
 
+    /// The HTTP service, which publishes as the authenticated sender.
+    pub fn server() -> Self {
+        Self("server".to_owned())
+    }
+
     /// Whether the name is one no ant, human or team may take: a [`BuiltinAnt`]'s, [`UserId::channel_manager`],
     /// [`UserId::signer`], [`UserId::keeper`], [`crate::REVOKED_DEVICES`] (the revocation records of the devices bucket) or
     /// [`crate::BOOTSTRAP_USER`] (the public bootstrap credentials).
@@ -141,6 +146,7 @@ impl UserId {
             || *self == Self::channel_manager()
             || *self == Self::signer()
             || *self == Self::keeper()
+            || *self == Self::server()
             || self.0 == crate::REVOKED_DEVICES
             || self.0 == crate::BOOTSTRAP_USER
     }

@@ -1,0 +1,474 @@
+//! The authenticated listener and revocation fences of ants-server.
+
+mod auth;
+mod config;
+mod state;
+#[cfg(test)]
+mod tests;
+
+pub use config::Config;
+
+use std::convert::Infallible;
+use std::sync::Arc;
+
+use ants_daemon::bus::relayed::GuardedKv as _;
+use ants_proto::api::{self, Auth, ErrorCode, Problem, Route};
+use ants_proto::{DeviceRevocation, verified_jwt};
+use anyhow::{Context as _, Result};
+use chrono::Utc;
+use futures::StreamExt as _;
+use http_body_util::{BodyExt as _, Full, StreamBody, combinators::BoxBody};
+use hyper::body::{Bytes, Frame};
+use hyper::header::{HeaderMap, HeaderValue};
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode, header};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
+use uuid::Uuid;
+
+use self::auth::Principal;
+use self::state::{Colony, State};
+
+type Body = BoxBody<Bytes, Infallible>;
+type ApiResult<T> = std::result::Result<T, Box<Problem>>;
+
+fn failure(code: ErrorCode) -> Box<Problem> {
+    Box::new(Problem::new(code))
+}
+
+/// The listener and all colonies served by it.
+#[derive(Clone)]
+pub struct Service {
+    state: Arc<State>,
+    tls: Option<TlsAcceptor>,
+}
+
+impl Service {
+    pub fn new(config: Config) -> Result<Self> {
+        let tls = config.tls()?;
+        let state = State::new(config)?;
+        Ok(Self { state: Arc::new(state), tls })
+    }
+
+    /// Bind the configured listener before accepting connections.
+    pub async fn bind(&self) -> Result<TcpListener> {
+        TcpListener::bind(self.state.listen).await.context("binding ants-server")
+    }
+
+    pub async fn run(self) -> Result<()> {
+        let listener = self.bind().await?;
+        tracing::info!(listen = %listener.local_addr()?, "ants-server listening");
+        if let Some(watcher) = self.state.bus.as_ref() {
+            let (_client, js) = ants_daemon::bus::connect_for_account(
+                &watcher.url,
+                &watcher.creds,
+                watcher.js_domain.as_ref(),
+                &ants_proto::UserId::server(),
+                "ants-server",
+                &watcher.colony,
+            )
+            .await?;
+            let kv = js
+                .get_key_value(ants_proto::DEVICES_BUCKET)
+                .await
+                .context("opening the devices bucket for revocations")?;
+            let mut entries = kv.guarded_watch("revoked.*").await.context("watching bus revocations")?;
+            let mut keys = kv.keys().await.context("listing bus revocations")?;
+            while let Some(key) = keys.next().await {
+                let key = key.context("listing a bus revocation")?;
+                if !key.starts_with("revoked.") {
+                    continue;
+                }
+                let Some(entry) = kv.guarded_entry(&key).await.context("reading a bus revocation")? else {
+                    continue;
+                };
+                if entry.operation != async_nats::jetstream::kv::Operation::Put {
+                    continue;
+                }
+                let revocation: DeviceRevocation =
+                    serde_json::from_slice(&entry.value).context("decoding a bus revocation")?;
+                if ants_proto::revoked_device_key(&revocation.key) != entry.key {
+                    anyhow::bail!("bus revocation key does not match its value");
+                }
+                self.observe(&watcher.colony, revocation)?;
+            }
+            let state = self.clone();
+            let watch_colony = watcher.colony.clone();
+            let watch = async move {
+                while let Some(entry) = entries.next().await {
+                    let entry = entry.context("reading a bus revocation")?;
+                    if entry.operation != async_nats::jetstream::kv::Operation::Put {
+                        continue;
+                    }
+                    let revocation: DeviceRevocation =
+                        serde_json::from_slice(&entry.value).context("decoding a bus revocation")?;
+                    if ants_proto::revoked_device_key(&revocation.key) != entry.key {
+                        anyhow::bail!("bus revocation key does not match its value");
+                    }
+                    state.observe(&watch_colony, revocation)?;
+                }
+                anyhow::bail!("bus revocation watch ended");
+            };
+            let accept = self.accept(listener);
+            tokio::select! { result = accept => result, result = watch => result }
+        } else {
+            self.accept(listener).await
+        }
+    }
+
+    pub async fn accept(&self, listener: TcpListener) -> Result<()> {
+        loop {
+            let (tcp, peer) = listener.accept().await.context("accepting ants-server connection")?;
+            let service = self.clone();
+            tokio::spawn(async move {
+                if let Err(error) = service.connection(tcp).await {
+                    tracing::debug!(%peer, "ants-server connection: {error:#}");
+                }
+            });
+        }
+    }
+
+    async fn connection(&self, tcp: TcpStream) -> Result<()> {
+        let service = self.clone();
+        let handler = service_fn(move |request| {
+            let service = service.clone();
+            async move { Ok::<_, Infallible>(service.request(request).await) }
+        });
+        let builder = Builder::new(TokioExecutor::new());
+        if let Some(tls) = &self.tls {
+            let stream = tls.accept(tcp).await.context("TLS handshake")?;
+            builder.serve_connection(TokioIo::new(stream), handler).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        } else {
+            builder.serve_connection(TokioIo::new(tcp), handler).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+        Ok(())
+    }
+
+    /// The configured local colony; hosted configurations resolve by each JWT issuer.
+    pub fn colony(&self, key: &str) -> Option<Arc<Colony>> {
+        self.state.colonies.get(key).cloned()
+    }
+
+    fn observe(&self, key: &str, revocation: DeviceRevocation) -> Result<()> {
+        self.colony(key).context("revocation bus colony is not configured")?.revoke(revocation)
+    }
+
+    async fn request(&self, request: Request<hyper::body::Incoming>) -> Response<Body> {
+        let origin = request.headers().get(header::ORIGIN).cloned();
+        let mut response = self.handle(request).await.unwrap_or_else(problem);
+        response.headers_mut().insert("ants-version", HeaderValue::from_static(env!("CARGO_PKG_VERSION")));
+        if let Ok(value) = HeaderValue::from_str(&api::PROTOCOL.to_string()) {
+            response.headers_mut().insert("ants-protocol", value);
+        }
+        if let Some(origin) = origin.as_ref().and_then(|v| v.to_str().ok())
+            && self.state.origins.contains(origin)
+        {
+            cors(response.headers_mut(), origin);
+        }
+        response
+    }
+
+    async fn handle(&self, request: Request<hyper::body::Incoming>) -> ApiResult<Response<Body>> {
+        let (head, body) = request.into_parts();
+        let path = head.uri.path_and_query().map_or(head.uri.path(), |value| value.as_str());
+        if head.method == Method::OPTIONS {
+            return Ok(empty(StatusCode::NO_CONTENT));
+        }
+        if !api::canonical_path(path) {
+            return Err(failure(ErrorCode::InvalidRequest));
+        }
+        let route = api::route(head.method.as_str(), path).ok_or_else(|| failure(ErrorCode::NotFound))?;
+        let colony = colony_path(path);
+        if route.policy.auth == Auth::None && route.path == "/v1/version" {
+            return json(api::Version {
+                release: env!("CARGO_PKG_VERSION").into(),
+                protocol: api::PROTOCOL,
+                min_protocol: api::MIN_PROTOCOL,
+                server: "ants-server".into(),
+            });
+        }
+        if let Some(version) = head.headers.get("ants-protocol") {
+            let version = version
+                .to_str()
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .ok_or_else(|| failure(ErrorCode::InvalidRequest))?;
+            if version > api::PROTOCOL || version < api::MIN_PROTOCOL {
+                return Err(Box::new(Problem::version(version, api::PROTOCOL, api::MIN_PROTOCOL)));
+            }
+        }
+        let known = colony.and_then(|key| self.colony(key));
+        if colony.is_some() && known.is_none() {
+            return Err(failure(ErrorCode::NotFound));
+        }
+        if route.policy.auth == Auth::Device {
+            let body = body.collect().await.map_err(|_| failure(ErrorCode::InvalidRequest))?.to_bytes();
+            let (principal, colony) = self.authenticate(&head, path, &body, route)?;
+            if let Some(path_colony) = colony_path(path)
+                && path_colony != colony.key
+            {
+                return Err(failure(ErrorCode::NotFound));
+            }
+            if !route.allows(Some(principal.role)) {
+                return Err(failure(ErrorCode::Forbidden));
+            }
+            let idempotency = if matches!(head.method, Method::POST | Method::PUT | Method::DELETE) {
+                let key = idempotency(&head.headers)?;
+                colony.idempotency(&principal, key, &body)?;
+                Some(key)
+            } else {
+                None
+            };
+            if let Some(path_human) = path_human(path)
+                && route.policy.row == Some(api::RowRule::Human)
+                && !principal.owns(path_human)
+            {
+                return Err(failure(ErrorCode::NotYours));
+            }
+            if let Some(capability) = route.policy.capability
+                && !principal.capabilities().contains(&capability)
+            {
+                return Err(failure(ErrorCode::CapabilityMissing));
+            }
+            if let Some(sender) = sender(&body, route)
+                && sender != principal.user.id.as_str()
+            {
+                return Err(failure(ErrorCode::NotYours));
+            }
+            let epoch = colony.epoch();
+            let mut result = self.authorized(route, path, &head.headers, &body, &principal, &colony)?;
+            colony.fence(&principal, epoch)?;
+            if let Some(key) = idempotency {
+                colony.remember_idempotency(&principal, key, &body).map_err(|error| {
+                    tracing::error!(%error, "persisting service idempotency");
+                    failure(ErrorCode::Unavailable)
+                })?;
+            }
+            if let Ok(value) = HeaderValue::from_str(&colony.epoch().to_string()) {
+                result.headers_mut().insert("ants-authz-epoch", value);
+            }
+            return Ok(result);
+        } else if route.policy.auth == Auth::Directory {
+            return Err(failure(ErrorCode::Unavailable));
+        }
+        Err(failure(ErrorCode::Unavailable))
+    }
+
+    fn authenticate(
+        &self,
+        head: &hyper::http::request::Parts,
+        path: &str,
+        body: &[u8],
+        route: &Route,
+    ) -> ApiResult<(Principal, Arc<Colony>)> {
+        let headers = &head.headers;
+        let jwt = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Ants-Device "))
+            .ok_or_else(|| failure(ErrorCode::Unauthenticated))?;
+        let (claims, _) = verified_jwt(jwt).map_err(|_| failure(ErrorCode::BadSignature))?;
+        let colony = self.colony(&claims.iss).ok_or_else(|| failure(ErrorCode::NotFound))?;
+        let principal = Principal::verify(jwt, &colony.key, headers, head.method.as_str(), path, body, Utc::now())?;
+        colony.check(&principal)?;
+        colony.nonce(&principal, headers.get("x-ants-nonce").and_then(|v| v.to_str().ok()).unwrap_or_default())?;
+        if route.policy.auth != Auth::Device {
+            return Err(failure(ErrorCode::Forbidden));
+        }
+        Ok((principal, colony))
+    }
+
+    fn authorized(
+        &self,
+        route: &Route,
+        path: &str,
+        headers: &HeaderMap,
+        body: &[u8],
+        principal: &Principal,
+        colony: &Colony,
+    ) -> ApiResult<Response<Body>> {
+        match (route.method, route.path) {
+            ("GET", "/v1/colonies/{c}/session") => json(api::Session {
+                principal: principal.cursor(),
+                roles: vec![principal.role],
+                capabilities: principal.capabilities(),
+                server_time: Utc::now(),
+            }),
+            ("GET", "/v1/colonies/{c}/health") => json(api::Health {
+                stores: serde_json::json!({}),
+                outbox: serde_json::json!({}),
+                ingester: serde_json::json!({}),
+                daemons: Vec::new(),
+                revocations: Vec::new(),
+            }),
+            ("POST", "/v1/colonies/{c}/revocations") => {
+                let revocation: DeviceRevocation =
+                    serde_json::from_slice(body).map_err(|_| failure(ErrorCode::InvalidRequest))?;
+                let key =
+                    nkeys::KeyPair::from_public_key(&revocation.key).map_err(|_| failure(ErrorCode::InvalidRequest))?;
+                if key.key_pair_type() != nkeys::KeyPairType::User || revocation.revoked_at == 0 {
+                    return Err(failure(ErrorCode::InvalidRequest));
+                }
+                if let Some(epoch) = colony.answer(idempotency(headers)?) {
+                    return json(DeviceRevocation { epoch: Some(epoch), ..revocation });
+                }
+                colony.revoke(revocation.clone()).map_err(|error| {
+                    tracing::error!(%error, "persisting a revocation report");
+                    failure(ErrorCode::Unavailable)
+                })?;
+                json(DeviceRevocation { epoch: Some(colony.epoch()), ..revocation })
+            }
+            ("GET", "/v1/colonies/{c}/events") => {
+                let values = query(path, "scope");
+                let scopes = values.iter().map(|v| decode(v)).collect::<Vec<_>>();
+                let scopes = api::scopes(&scopes.iter().map(String::as_str).collect::<Vec<_>>()).map_err(failure)?;
+                if scopes.is_empty()
+                    || scopes.iter().any(|scope| {
+                        !route.allows_scope_for(
+                            principal.role,
+                            scope.as_str(),
+                            principal.user.id.as_str(),
+                            principal.assistant_of.as_ref().map(ants_proto::UserId::as_str),
+                        )
+                    })
+                {
+                    return Err(failure(ErrorCode::Forbidden));
+                }
+                let stream = query(path, "stream")
+                    .into_iter()
+                    .next()
+                    .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                    .ok_or_else(|| failure(ErrorCode::InvalidRequest))?;
+                if headers.contains_key("last-event-id") {
+                    return Err(failure(ErrorCode::InvalidCursor));
+                }
+                let receiver =
+                    colony.stream(principal, stream, scopes.iter().any(|scope| scope.as_str() == "revocations"))?;
+                let stream = futures::stream::unfold(receiver, |mut receiver| async move {
+                    loop {
+                        match receiver.recv().await {
+                            Ok(Some(value)) => return Some((Ok(Frame::data(Bytes::from(value))), receiver)),
+                            Ok(None) => return None,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                });
+                let body = Body::new(StreamBody::new(stream));
+                let mut response = Response::new(body);
+                *response.status_mut() = StatusCode::OK;
+                response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+                response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                Ok(response)
+            }
+            _ => Err(failure(ErrorCode::Unavailable)),
+        }
+    }
+}
+
+fn idempotency(headers: &HeaderMap) -> ApiResult<Uuid> {
+    let value = headers.get("idempotency-key").and_then(|v| v.to_str().ok());
+    value
+        .and_then(|key| Uuid::parse_str(key).ok())
+        .filter(|key| Some(key.to_string().as_str()) == value)
+        .ok_or_else(|| failure(ErrorCode::InvalidRequest))
+}
+
+fn colony_path(path: &str) -> Option<&str> {
+    let mut parts = path.split('/');
+    (parts.nth(1) == Some("v1") && parts.next() == Some("colonies")).then(|| parts.next()).flatten()
+}
+
+fn path_human(path: &str) -> Option<&str> {
+    let parts: Vec<_> = path.split('/').collect();
+    if parts.get(3) == Some(&"home") || parts.get(3) == Some(&"thread-states") { parts.get(4).copied() } else { None }
+}
+
+fn sender(body: &[u8], route: &Route) -> Option<String> {
+    if body.is_empty() || route.request.is_none() {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    if route.request == Some("AdminOrder") {
+        return value.get("admin")?.as_str().map(str::to_owned);
+    }
+    let field = match route.request? {
+        "Envelope" => "from",
+        "TaskRequest" | "QueueRequest" | "MemoriesRequest" | "TrailRequest" => "by",
+        "ChannelAdminRequest" | "TeamAdminRequest" | "SaveTrailRequest" | "ReactionsRequest" => "ant",
+        _ => return None,
+    };
+    value.get(field).and_then(serde_json::Value::as_str).map(str::to_owned)
+}
+
+fn decode(value: &str) -> String {
+    let mut out = Vec::new();
+    let mut bytes = value.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            if let (Some(hi), Some(lo)) = (bytes.next(), bytes.next())
+                && let (Some(hi), Some(lo)) = (char::from(hi).to_digit(16), char::from(lo).to_digit(16))
+                && let Ok(byte) = u8::try_from(hi * 16 + lo)
+            {
+                out.push(byte);
+            }
+        } else {
+            out.push(byte);
+        }
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+fn query<'a>(path: &'a str, key: &str) -> Vec<&'a str> {
+    path.split_once('?').map_or_default(|(_, query)| {
+        query
+            .split('&')
+            .filter_map(|part| {
+                let (name, value) = part.split_once('=')?;
+                (name == key).then_some(value)
+            })
+            .collect()
+    })
+}
+
+fn json<T: serde::Serialize>(value: T) -> ApiResult<Response<Body>> {
+    let bytes = serde_json::to_vec(&value).map_err(|_| failure(ErrorCode::Unavailable))?;
+    let mut response = Response::new(Body::new(Full::new(Bytes::from(bytes))));
+    response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+fn empty(status: StatusCode) -> Response<Body> {
+    let mut response = Response::new(Body::new(Full::new(Bytes::new())));
+    *response.status_mut() = status;
+    response
+}
+
+fn problem(problem: Box<Problem>) -> Response<Body> {
+    let status = StatusCode::from_u16(problem.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let retry = problem.code.retry();
+    let mut response = json(*problem).unwrap_or_else(|_| empty(StatusCode::INTERNAL_SERVER_ERROR));
+    *response.status_mut() = status;
+    response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/problem+json"));
+    if retry {
+        response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    }
+    response
+}
+
+fn cors(headers: &mut HeaderMap, origin: &str) {
+    if let Ok(value) = HeaderValue::from_str(origin) {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+    }
+    headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+    headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("Authorization, Content-Type, X-Ants-Timestamp, X-Ants-Nonce, X-Ants-Signature, Idempotency-Key, If-Match, Last-Event-ID, Ants-Protocol, Ants-Version"));
+    headers.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, PUT, DELETE"));
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("ETag, Ants-Version, Ants-Protocol, Retry-After"),
+    );
+    headers.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+}

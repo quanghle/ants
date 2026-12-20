@@ -284,6 +284,18 @@ pub fn sign_keeper(dir: &Path, js_domain: Option<&JsDomain>, public_key: &str) -
     Ok(jwt)
 }
 
+/// Issue the HTTP service's internal credentials for a public key; its role is signed, never inferred from a name.
+pub fn sign_server(dir: &Path, js_domain: Option<&JsDomain>, public_key: &str) -> Result<String> {
+    check_user_key(public_key)?;
+    let account = load(&dir.join(ACCOUNT_SEED))?;
+    let name = UserId::server();
+    let permissions = Permissions::for_server().with_js_domain(js_domain);
+    let jwt =
+        user_jwt(&account, public_key, name.as_str(), permissions, json!({"tags": [ants_proto::SERVER_TAG]}), None)?;
+    issued::record(dir, &Issued::new(public_key, name.as_str(), Kind::Server, None)?)?;
+    Ok(jwt)
+}
+
 /// Issue the host credentials of `machine`, for the hub's JetStream domain if it has one, and write their `.creds`
 /// file to `out`: with them the daemon serving the machine's ants records them in [`ants_proto::MACHINES_BUCKET`] and
 /// takes their admin orders ([`Permissions::for_host`]). They never expire.

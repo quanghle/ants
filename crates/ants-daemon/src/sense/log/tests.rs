@@ -164,7 +164,7 @@ async fn revocations_are_read_from_the_devices_bucket() {
     let js = connect(&server).await;
     let devices = js.create_key_value(crate::hub::devices_config()).await.unwrap();
     let (revoked, kept) = (KeyPair::new_user().public_key(), KeyPair::new_user().public_key());
-    let record = DeviceRevocation { key: revoked.clone(), revoked_at: 1_700_000_100 };
+    let record = DeviceRevocation { key: revoked.clone(), revoked_at: 1_700_000_100, ..Default::default() };
     devices.put(revoked_device_key(&revoked), serde_json::to_vec(&record).unwrap().into()).await.unwrap();
     let revocations = DeviceRevocations::new(&js, None).await.unwrap();
     assert_eq!(revocations.revoked_at(&revoked).await.unwrap(), Some(1_700_000_100));

@@ -36,6 +36,8 @@ pub enum Kind {
     ChannelManager,
     /// The keeper's credentials, `keeper`.
     Keeper,
+    /// The HTTP service's credentials, `server`.
+    Server,
     /// A machine's host credentials, `host-<machine>`.
     Host,
     Enrollment,

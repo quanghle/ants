@@ -20,6 +20,7 @@ ants auth user nightly --webhook --to dev-a --js-domain hub  # schedules use web
 ants auth user ci --webhook --board sq --js-domain hub  # creates tasks of untrusted origin on board sq
 ants auth channel-manager --js-domain hub               # channel-manager.creds
 ants auth keeper --js-domain hub                        # keeper.creds (tasks, teams, trails, reactions)
+ants auth server --js-domain hub                        # server.creds (internal HTTP service)
 ants auth host worker-1 --js-domain hub                 # host-worker-1.creds (the machine's daemon)
 ants auth user audit --observer --js-domain hub         # audit.creds (read-only, for hooks)
 ants auth user anthub --forge --js-domain hub            # anthub.creds (the forge service)
@@ -35,6 +36,32 @@ the hub's own or `server.conf`'s, replaces the other whole: leave the hub's own 
 feature flags: restart the hub, not reload it, the first time its `server.conf` carries them.
 
 ## Issuing and revoking credentials
+
+Permissions version 6 adds the HTTP service's reserved `server` credential kind. `ants auth server [--dir DIR]
+[--out FILE] [--store-key]` issues `server.creds` (never expiring); `--js-domain` supplies the hub's JetStream domain
+when it has one. The JWT is tagged `ants-server`; `ants auth user` and enrollment cannot take the reserved name.
+These credentials are internal: the service uses them to read and watch `ants_devices` revocations and, for later
+SQL-backed routes, to publish as the authenticated sender. They never belong to a browser, human or ant. Renew or
+reissue server credentials with `ants auth server` on the machine holding the account key. The colony signer's
+short-lived JWT is tagged `ants-signer`; it may report revocations but is not a server credential.
+
+An HTTP caller sends `Authorization: Ants-Device <JWT>` and signs each request with the JWT's device NKey: method,
+exact canonical path and query, body hash, UTC timestamp and a fresh UUIDv4 nonce. The service verifies the JWT's
+account, user key, permissions version and expiry, then checks its principal and route policy on every request.
+`GET /v1/version` is unsigned and never refuses a client; the session route gives the authenticated principal,
+capabilities and server time without issuing a session. Revocations reported to `POST /v1/colonies/{c}/revocations`
+by the signer or server apply to the next request and fence late output; the POST answer returns the colony's
+current revocation epoch, or the original answer's epoch for an idempotent retry. The route has no `GET`. The
+`revocations` SSE scope is for the forge and server only. In a revocation report, `name` selects all keys of that
+name; without it, `key` selects that key alone. Optional `device` and `role` narrow either target; a key-only report
+revokes JWTs issued at or before `revoked_at`.
+Set `ANTS_SERVER` to the service base URL when running `ants auth revoke` or `ants auth push` to report the
+revocations over HTTP. A failed report fails the command; recorded revocations can be retried.
+An acknowledged report is written to the colony's durable service state before its answer. Configure a shared
+`[server] state_dir` only for a single service instance per colony; preserve it across restarts. An optional bus
+watcher reads existing revocations and is bound to exactly one configured colony: its credentials' JWT issuer must
+equal that colony's bus account, checked before connecting or reading any records. A listener serving several bus
+colonies must use separate service instances, not one shared watcher.
 
 Forge credentials publish on `ants.forge.>`, read boards, tasks, the task queue and identities, and read and watch only `revoked.*` in
 `ants_devices`. These credentials are not a member's credentials and cannot sign in to Anthub as a member. For Anthub

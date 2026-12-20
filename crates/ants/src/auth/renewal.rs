@@ -194,6 +194,7 @@ fn renewed_rights(
         CredsKind::Forge => (Permissions::for_forge(), json!({})),
         CredsKind::Host { machine } => (Permissions::for_host(machine), json!({})),
         CredsKind::Keeper => (Permissions::for_keeper(true), json!({})),
+        CredsKind::Server => (Permissions::for_server(), json!({"tags": [ants_proto::SERVER_TAG]})),
         CredsKind::ChannelManager => {
             let ttl = u64::try_from(ants_proto::CHANADM_TTL.as_nanos())?;
             (Permissions::for_channel_manager(), json!({ "resp": { "max": 1, "ttl": ttl } }))
@@ -247,6 +248,7 @@ fn registry_kind(kind: &CredsKind) -> Option<Kind> {
         CredsKind::Webhook { .. } => Some(Kind::Webhook),
         CredsKind::ChannelManager => Some(Kind::ChannelManager),
         CredsKind::Keeper => Some(Kind::Keeper),
+        CredsKind::Server => Some(Kind::Server),
         CredsKind::Host { .. } => Some(Kind::Host),
         CredsKind::Observer => Some(Kind::Observer),
         CredsKind::Forge => Some(Kind::Forge),

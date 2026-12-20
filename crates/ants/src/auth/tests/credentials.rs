@@ -27,7 +27,9 @@ fn no_user_device_or_enrollment_takes_a_reserved_name() {
     init(&team).unwrap();
     issue_bootstrap(&team, Duration::ZERO, &dir.join("bootstrap.creds")).unwrap();
     let key = KeyPair::new_user().public_key();
-    for name in ["bootstrap", "signer", "keeper", "channel-manager", "revoked", "system-messenger", "system-sage"] {
+    for name in
+        ["bootstrap", "signer", "keeper", "server", "channel-manager", "revoked", "system-messenger", "system-sage"]
+    {
         let (user, out) = (p(name), dir.join(format!("{name}.creds")));
         for role in [Role::Human, Role::Ant] {
             let err = issue(&team, &user, role, None, &out).unwrap_err().to_string();
@@ -46,6 +48,38 @@ fn no_user_device_or_enrollment_takes_a_reserved_name() {
     }
     let issued = issued::issued(&team).unwrap();
     assert_eq!(issued.iter().map(|i| i.kind).collect::<Vec<_>>(), [Kind::Bootstrap], "only the bootstrap credentials");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn server_credentials_and_signer_reports_are_distinct_and_renewable() {
+    let dir = ants_test_support::scratch_dir("server-creds");
+    let team = dir.join("auth");
+    init(&team).unwrap();
+    let key = KeyPair::new_user();
+    let jwt = sign_server(&team, None, &key.public_key()).unwrap();
+    let finding = Finding::from_jwt(&jwt).unwrap();
+    assert_eq!(finding.kind, CredsKind::Server);
+    assert_eq!(finding.renew(), ["ants auth server"]);
+    assert!(
+        verified_body(&jwt).unwrap().1["nats"]["tags"].as_array().unwrap().contains(&json!(ants_proto::SERVER_TAG))
+    );
+    let renewed = renew(&team, &jwt, &KeyPair::new_user().public_key(), None).unwrap();
+    assert_eq!(renewed.finding.kind, CredsKind::Server);
+    assert!(
+        verified_body(&renewed.jwt).unwrap().1["nats"]["tags"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(ants_proto::SERVER_TAG))
+    );
+    assert_eq!(issued::issued(&team).unwrap().pop().unwrap().kind, Kind::Server);
+    let signer = signer_creds(&team, None).unwrap();
+    assert!(
+        verified_body(creds_jwt(&signer).unwrap()).unwrap().1["nats"]["tags"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(ants_proto::SIGNER_TAG))
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 
