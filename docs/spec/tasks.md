@@ -490,6 +490,18 @@ prompt (docs/tasks.md#waits). A new `task_wait` replaces the armed one.
 - **Approvals are reviews, not persons.** An ant waiting on an approval of its anthub pull request waits on the review,
   never on a person (quang, 2026-12-10, ants-gt0; hub-p95.5), and an ant's `whoami` and the task docs say so.
 
+**Repeated timers** (planned, quang, 2026-12-20, ants-ynm). A timer wakes the author and requests no review.
+On the first qualifying pair in a [missing review episode](#reviews-and-rulings), recheck after
+automatic dispatch. If still missing, prompt the author once for that episode, naming the pull request and head,
+how to wait on review or who can fix the dispatch obstacle. Keep the timer and the author's other work intact.
+
+A timer records no purpose. Count a pair only if the first timer actually fired and the same attempt sets the
+next one without an intervening wait or replacement. At each setting, the same pull request must be the only
+open result, with approval the sole forge blocker and review still missing. Keep the evidence from each setting
+and the firing across restart. Never infer the earlier state from the later one. Exclude separately identified
+schedules and uncertain evidence. An unrelated pair indistinguishable from review polling can still prompt once
+(quang, 2026-12-20, ants-d4i.1).
+
 ## Reviews and rulings
 
 **Reviews.** A board's review policy names who reviews each aspect: an ant, a human, or a team, whose member with the
@@ -501,6 +513,43 @@ review of the round closes, or at the first asking for changes or failing (docs/
 
 The board itself decides no merge policy (ants-r0ilb.31). A review recorded on anthub will close the reviewer's review
 task with the same verdict, at the commit approved (planned; quang, 2026-12-09, hub-p95.5).
+
+**Missing first review** (planned, quang, 2026-12-20, ants-d4i). Check an open task's result pull request
+while open, whatever the author's wait, even without one, with automatic merge armed or disarmed. Use the latest
+result link, as for completion. An older link or a reference alone never qualifies. The forge must report that
+approval blocks the current head. Dispatch immediately even while CI runs (quang, 2026-12-20, ants-d4i.1).
+
+- A named forge reviewer alone leaves the review missing. An open Ants review task in the round covers its
+  aspect. A proven older head covers none. An earlier approval lost on a push calls for re-review. An effective
+  request for changes sends the work back to the author (quang, 2026-12-20, ants-d4i, ants-lls).
+- Require fresh evidence from a forge covering that result, establishing the exact head, draft status, blockers
+  and effective verdicts. A missing or ambiguous commit on a potentially matching review proves neither coverage
+  nor absence. Missing, stale or ambiguous evidence means unknown for the affected decision (ants-d4i.1).
+- Drafts and explicit holds that prevent review, including a board pause or an applicable milestone freeze,
+  suppress dispatch, prompts and alerts. Require a recorded state for a hold. Never infer one from prose,
+  reviewer ineligibility, disarmed merge or the author's wait (ants-d4i.1).
+- A gap exists when the first approval is due and a required aspect has no current review, or no policy
+  supplies a review. An episode starts at the first verified gap for the task, pull request and head. It ends
+  on observed coverage of all missing aspects, the first effective approval of that head, an effective request
+  for changes, draft or hold, removal of the approval blocker, replacement or loss of the result, closure of
+  the task or pull request, or a push. Reassess after a push or release from draft or hold. The first approval
+  ends these prompts and alerts even if another aspect failed. Remaining review obligations stand (ants-d4i.1).
+- While evidence is unknown, suspend action and the clock. Across uncertainty and restart, retain the episode,
+  verified duration, obstacles by aspect even without a review task, and which prompts and alerts went out.
+  Resume the same episode unless an ending was observed. Never count unverified downtime (ants-d4i.1).
+
+**Dispatch** (planned, quang, 2026-12-20, ants-lls). Request missing aspects immediately through the board's
+review policy. Automatic dispatch and an explicit review wait share one round per task, pull request and exact
+head, with one review per required aspect even on concurrent requests, repeated events and restart. Different
+links to the same pull request identify the same result. Separate tasks retain separate rounds under their own
+policies (ants-d4i.1). Preserve unrelated author waits, reviewer eligibility, independence, capacity and milestone
+rules. Recheck the head and verdicts before acting. Never approve, arm, merge or waive checks through dispatch.
+
+A missing policy, no eligible reviewer, insufficient evidence of independence or a failed review leaves a reason
+for the author and lead. If eligibility depends on who pushed, an unknown pusher prevents assignment. A failed
+review gives no verdict. Keep the gap visible even while another aspect is under review. Reconsider an unassigned
+aspect only when its obstacle changes. A failed review needs an authorized reopening of that review task.
+Replanning or repeating a wait cannot retry it (ants-d4i.1).
 
 **Rulings.** A task of kind `decision` asks for a ruling that only its assignee or a human makes, recorded as its close
 reason. A question needing no record is a message (docs/tasks.md#reviews-and-rulings).
@@ -515,6 +564,13 @@ past the top lead reaches the board's owner. A lead hears of stalls in one diges
 tasks, tasks whose assignee is held, and pool tasks no idle member pulled (ants-r0ilb.21). A recoverable task moved
 back to the pool is no stall: its pool clock starts with the move, and only a stall there reaches the lead
 ([Assignment and pools](#assignment-and-pools); planned; quang, 2026-12-15, ants-r5l).
+
+**Prolonged missing review** (planned, quang, 2026-12-20, ants-m5m). After more than ten minutes of verified
+missing review, including unresolved dispatch failures, show one blocker in both the board and the lead's digest
+(quang, 2026-12-20, ants-d4i.1). Name the task, owner, pull request, head, elapsed time, cause and safe next
+action. Update the same entry as causes change, alert once across restarts and clear on resolution. Show
+uncertainty as unknown and deliberate holds as held, outside the blocker count. A pull request still needing
+approval cannot also be reported as eligible to merge and idle.
 
 The digest also names work blocked without stalling, across boards (planned; quang, 2026-12-14, ants-w62): waits that
 close a cycle across tasks, pull requests and reviews; workers that report health but take no work; wakes that never
@@ -584,6 +640,10 @@ ants-ck040, C4); it is the one attempt that may give a reason in place of a run 
   an admin planned), and that `task_done` done waits on a result pull request not landed yet (quang, 2026-12-10, ants-tcs;
   ants #74). `ants chat`, admin orders and `ants doctor` need nothing new for it: the close goes through the keeper's
   rules wherever it is asked, and a waiting task is no fault of the colony.
+
+Missing reviews use the blocked-work views above and the existing review policy. The author receives the prompt
+on the attempt's thread. No new admin order or tool is needed. docs/tasks.md and `contrib/skills/ants-tasks`
+explain when to wait on review and how to resolve a failed request (planned, ants-d4i.1).
 
 A recoverable assignment reaches the surfaces that assign and show tasks ([above](#assignment-and-pools); planned;
 quang, 2026-12-15, ants-r5l):
