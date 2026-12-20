@@ -14,7 +14,7 @@ pub const MAX_WATCH_OUTPUT: usize = 4096;
 
 /// A watcher's wake, as its provider asks for it ([`WakeRequest::watcher`]) and the wake message carries it
 /// ([`Envelope::watcher`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WatchWake {
     /// The watcher's id, the same on each of its wakes.
     pub id: String,

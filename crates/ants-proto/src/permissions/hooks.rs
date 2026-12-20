@@ -11,7 +11,7 @@ use crate::{
 };
 
 /// Where a webhook delivers its events: an ant's inbox, a channel, or a board, as tasks of untrusted origin.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Destination {
     Ant(UserId),

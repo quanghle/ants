@@ -20,7 +20,7 @@ use super::{
 use crate::{BoardPrefix, FreezeException, TaskId, TaskState, UserId};
 
 /// Who made a change, when, at which stream sequence of the milestone's key, and why.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ChangeMark {
     pub seq: u64,
     pub by: UserId,
@@ -30,7 +30,7 @@ pub struct ChangeMark {
 }
 
 /// A board's part in a milestone.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct BoardParticipation {
     pub state: BoardParticipationState,
     /// The board's local owner, once it accepted.
@@ -61,7 +61,7 @@ impl BoardParticipation {
 }
 
 /// A board's release candidate, with its verification and sign-off, which name it exactly.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CandidateRecord {
     pub version: String,
     pub commit: String,
@@ -83,7 +83,7 @@ impl CandidateRecord {
 }
 
 /// That a candidate holds the work of `tasks`, as verified at `observed_at`: contents, apart from history.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CandidateVerification {
     pub tasks: BTreeSet<TaskId>,
     pub observed_at: DateTime<Utc>,
@@ -93,7 +93,7 @@ pub struct CandidateVerification {
 }
 
 /// A task in a milestone's scope.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ScopeEntry {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_blocker: bool,
@@ -105,7 +105,7 @@ pub struct ScopeEntry {
 }
 
 /// A task carried out of a milestone, to another or to the backlog: it stays open and on its board.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CarriedOut {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<MilestoneId>,
@@ -114,7 +114,7 @@ pub struct CarriedOut {
 }
 
 /// A task that left the scope closed as a duplicate of `original`, which took its place.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DuplicateResolution {
     pub original: TaskId,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -126,7 +126,7 @@ pub struct DuplicateResolution {
 }
 
 /// A milestone as its key's records leave it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Milestone {
     pub id: MilestoneId,
     pub name: String,
@@ -879,7 +879,7 @@ pub struct TaskFacts {
 }
 
 /// One board's focus and its settings.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct BoardFocus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_focus: Option<MilestoneId>,
@@ -893,7 +893,7 @@ pub struct BoardFocus {
 
 /// Every board's focus, as [`super::FOCUS_KEY`]'s records leave it: a board not named focuses on none, spillover and
 /// backlog off.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FocusTable {
     pub boards: BTreeMap<BoardPrefix, BoardFocus>,
     /// The stream sequence of the record that last changed each board's focus, or its spillover or backlog while it

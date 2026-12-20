@@ -18,7 +18,7 @@ use crate::TASKS_BUCKET;
 use crate::{ChannelId, Machine, RunId, ThreadId, UserId};
 
 /// How a task is closed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Resolution {
     Done,
@@ -54,7 +54,7 @@ pub const UNTRUSTED_CREATE: &str = "a task of untrusted origin names no assignee
                                     dependency: it waits in the board lead's triage, which assigns it";
 
 /// A new task as its creator writes it; the keeper picks its id.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TaskDraft {
     pub title: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -179,7 +179,7 @@ impl TaskDraft {
 }
 
 /// One change of a task, as a [`TaskEvent`] carries it and a [`crate::TaskRequest`] asks for it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum TaskChange {
     /// The task is created as `draft` says, under the id the event names.
@@ -452,7 +452,7 @@ impl TaskChange {
 /// What a close as a duplicate carries ([`TaskChange::Closed`]): the original, and, when the duplicate leaves a
 /// milestone the original is not in, the removal's preview, approval and candidate decision. Nothing of it on a
 /// close of no duplicate.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CloseDuplicate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duplicate_of: Option<TaskId>,
@@ -504,7 +504,7 @@ impl CloseDuplicate {
 }
 
 /// One change of task `task`, made by `by` at `at`, under the attempt of fence `fence` when it names one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TaskEvent {
     pub task: TaskId,
     /// Who asked for the change: the ant, or the human, the keeper checked.
@@ -545,7 +545,7 @@ impl AnsweredFor {
 
 /// One message of a task's key in [`TASKS_BUCKET`]: an event, and the task as it left it. The last record of a key
 /// is the task's state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TaskRecord {
     pub event: TaskEvent,
     pub task: Task,

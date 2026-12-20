@@ -11,7 +11,7 @@ use crate::{Error, HUMANS_BUCKET, Role, UserId, subject};
 ///
 /// Readers should treat unknown fields as additions, not errors, and skip an entry naming another human than its key
 /// ([`HumanEntry::check_key`], [`Humans::add`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct HumanEntry {
     pub human: UserId,
     /// When the human was registered.

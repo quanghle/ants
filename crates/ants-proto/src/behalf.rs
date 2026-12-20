@@ -26,7 +26,7 @@ pub fn assistant_record_key(assistant: &UserId) -> String {
 
 /// The user JWT of an assistant's credentials, which carries its assistant_of tag, put by its daemon on start under
 /// [`assistant_record_key`] so readers of its acts can check the tag.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AssistantRecord {
     pub jwt: String,
 }
@@ -59,7 +59,7 @@ pub enum RecordError {
 
 /// For whom a publisher acted, as a reader verified the `on_behalf_of` its act claims: in JSON `"own"`,
 /// `{"for":"alice"}` or `{"forged":"alice"}`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Acting {
     /// For itself: no claim.

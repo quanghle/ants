@@ -1,0 +1,52 @@
+{
+  "events": [
+    {"name":"snapshot","id":false,"data":{"event":"snapshot","data":{"scope":"messages","part":0,"last":false,"watermark":41,"entities":[]}}},
+    {"name":"snapshot","id":true,"data":{"event":"snapshot","data":{"scope":"messages","part":1,"last":true,"watermark":41,"entities":[{"kind":"message","key":"m","rev":41,"body":{"id":"019a7d2e-0000-7000-8000-000000000001","thread_id":"019a7d2c-0000-7000-8000-000000000001","from":"alice","to":"dev-a","text":"hello","turn_budget":8,"sent_at":"2025-01-01T12:00:00Z"}}],"history":"opaque-history"}}},
+    {"name":"change","id":true,"data":{"event":"change","data":{"scope":"messages","kind":"message","key":"m","rev":42,"op":"put","body":{"id":"019a7d2e-0000-7000-8000-000000000001","thread_id":"019a7d2c-0000-7000-8000-000000000001","from":"alice","to":"dev-a","text":"hello again","turn_budget":8,"sent_at":"2025-01-01T12:00:00Z"}}}},
+    {"name":"change","id":true,"data":{"event":"change","data":{"scope":"messages","kind":"message","key":"m","rev":43,"op":"delete"}}},
+    {"name":"change","id":true,"data":{"event":"change","data":{"scope":"messages","kind":"message","key":"large","rev":44,"op":"put"}}},
+    {"name":"snapshot","id":true,"data":{"event":"snapshot","data":{"scope":"messages","part":0,"last":true,"watermark":45,"entities":[{"kind":"message","key":"large","rev":45}]}}},
+    {"name":"resync_required","id":false,"data":{"event":"resync_required","data":{"scope":"messages","reason":"epoch"}}},
+    {"name":"resync_required","id":false,"data":{"event":"resync_required","data":{"scope":"messages","reason":"scope_revoked"}}},
+    {"name":"revoked","id":false,"data":{"event":"revoked","data":{"reason":"device revoked"}}},
+    {"name":"status","id":false,"data":{"event":"status","data":{"ant":"dev-a","thread_id":"t-1","type":"state","state":"idle","at":"2026-12-20T15:32:13Z"}}},
+    {"name":"presence","id":false,"data":{"event":"presence","data":{"human":"alice","device":"00000000-0000-0000-0000-000000000001","following":"inbox","since":"2026-12-20T15:32:13Z"}}}
+  ],
+  "transcript": [
+    {"send":{"header":"Last-Event-ID","value":"opaque-old"},"receive":{"event":"resync_required","data":{"scope":"messages","reason":"stale_cursor"}}},
+    {"receive":{"event":"snapshot","data":{"scope":"messages","part":0,"last":false,"watermark":90,"entities":[]}}},
+    {"receive":{"event":"snapshot","data":{"scope":"messages","part":1,"last":true,"watermark":90,"entities":[],"history":"opaque-new"}},"id":"opaque-replacement"},
+    {"receive":{"event":"change","data":{"scope":"messages","kind":"message","key":"m","rev":91,"op":"delete"}},"id":"opaque-next"}
+  ],
+  "transcripts": [
+    {"name":"reconnect","open":{"stream":"stream-1","scope":["messages"],"last_event_id":"opaque-1"},"frames":[{"name":"change","id":"opaque-2","data":{"event":"change","data":{"scope":"messages","kind":"message","key":"m","rev":42,"op":"put","body":{"id":"019a7d2e-0000-7000-8000-000000000001","thread_id":"019a7d2c-0000-7000-8000-000000000001","from":"alice","to":"dev-a","text":"hello again","turn_budget":8,"sent_at":"2025-01-01T12:00:00Z"}}}},{"name":"change","id":"opaque-2","data":{"event":"change","data":{"scope":"messages","kind":"message","key":"m","rev":42,"op":"put","body":{"id":"019a7d2e-0000-7000-8000-000000000001","thread_id":"019a7d2c-0000-7000-8000-000000000001","from":"alice","to":"dev-a","text":"hello again","turn_budget":8,"sent_at":"2025-01-01T12:00:00Z"}}}}],"expect":"dedupe same kind, key and revision"},
+    {"name":"resync","open":{"stream":"stream-1","scope":["messages"],"last_event_id":"opaque-2"},"frames":[{"name":"resync_required","id":null,"data":{"event":"resync_required","data":{"scope":"messages","reason":"epoch"}}},{"name":"snapshot","id":null,"data":{"event":"snapshot","data":{"scope":"messages","part":0,"last":false,"watermark":50,"entities":[]}}},{"name":"snapshot","id":"opaque-3","data":{"event":"snapshot","data":{"scope":"messages","part":1,"last":true,"watermark":50,"entities":[]}}}],"expect":"discard scope and revision memory before replacement"},
+    {"name":"revocation","open":{"stream":"stream-1","scope":["messages","revocations"],"last_event_id":"opaque-3"},"frames":[{"name":"revoked","id":null,"data":{"event":"revoked","data":{"reason":"device revoked"}}}],"expect":"close stream and fence pending answers"}
+  ],
+  "queue": {
+    "due":{"task":"ants-abc","holder":{"kind":"ant","ant":"dev-a"},"reason":"ready","priority":2,"created_at":"2026-12-20T15:32:13Z","since":"2026-12-20T15:32:13Z","fence":7,"dispatch_rank":1},
+    "page":{"items":[{"task":"ants-abc","holder":{"kind":"ant","ant":"dev-a"},"reason":"ready","priority":2,"created_at":"2026-12-20T15:32:13Z","since":"2026-12-20T15:32:13Z","fence":7,"dispatch_rank":1}],"next_cursor":"opaque"},
+    "event":{"event":"change","data":{"scope":"queue:dev-a","kind":"queue","key":"dev-a.ants.abc","rev":2,"op":"put","body":{"task":"ants-abc","holder":{"kind":"ant","ant":"dev-a"},"reason":"ready","priority":2,"created_at":"2026-12-20T15:32:13Z","since":"2026-12-20T15:32:13Z","fence":7,"dispatch_rank":1}}}
+  },
+  "errors": {
+    "invalid_request":400,"invalid_cursor":400,"unauthenticated":401,"bad_signature":401,"clock_skew":401,"replayed":401,"expired":401,"revoked":401,"forbidden":403,"capability_missing":403,"not_yours":403,"not_found":404,"conflict":409,"idempotency_conflict":409,"fenced":409,"refused":409,"gone":410,"payload_too_large":413,"invalid":422,"version_mismatch":426,"rate_limited":429,"unavailable":503
+  },
+  "directory": {
+    "key":"UAKF5AM7KWYWY2BPHGO4Z4CRC7GCRQDMOKA3ZRNMPCQ2573EXSBEGNLL",
+    "record":{"issued_at":"2026-12-20T15:32:13Z","payload":{"colony":"A_BUS","kind":"team","name":"studio","state":"active"},"seq":2,"signature":"WMBaO0lNj--EnxYe95wZbzRLOi1PM8mcEqhst1xKIFE5mwSwekEOeMCSzQhbLyEfJCLKAljFOwwfe6m2JHCYAw","signer":"UAKF5AM7KWYWY2BPHGO4Z4CRC7GCRQDMOKA3ZRNMPCQ2573EXSBEGNLL","version":1},
+    "event":{"issued_at":"2026-12-20T15:32:13Z","payload":{"colony":"A_BUS","kind":"team","name":"studio","type":"colony_created"},"seq":3,"signature":"izMJ1wjxqMYSJBmvSOXNlUg7SSSFjt4IKzpymOxvGQG9O0d6tJVf3IJcngFDHlzx_UW-6i5vjGwfxqjYThXxAg","signer":"UAKF5AM7KWYWY2BPHGO4Z4CRC7GCRQDMOKA3ZRNMPCQ2573EXSBEGNLL","version":1}
+  },
+  "home_account": "AAXEXIVBAQGS6YVKZSYHQY2QOSNWGWBG3HZS2UVXLOWOHCJ5NQAKFDGF",
+  "home_cases": [
+    {"name":"early_exclusion","basis":"excluded","count":7,"grant":{"kind":"absent","key":"alice.assistant","revision":1},"record":{"kind":"not_queried"},"key_status":{"kind":"not_queried"}},
+    {"name":"unavailable","basis":"unavailable","count":null,"grant":{"kind":"unavailable","key":"alice.assistant"},"record":{"kind":"not_queried"},"key_status":{"kind":"not_queried"}},
+    {"name":"zero","basis":"included","count":0},
+    {"name":"mismatched_key","basis":"included","count":0,"key_status":{"kind":"unrevoked","key":"Uwrong","revision":3,"epoch":3},"valid":false},
+    {"name":"mismatched_epoch","basis":"included","count":0,"key_status":{"kind":"unrevoked","key":"UBCPLU73VJ2UX34QRUXPBAT4DUDMRNOASLXBPEJAAJWYSSDXBS4L3POE","revision":3,"epoch":4},"valid":false},
+    {"name":"revoked","basis":"excluded","count":7,"key_status":{"kind":"revoked","key":"UBCPLU73VJ2UX34QRUXPBAT4DUDMRNOASLXBPEJAAJWYSSDXBS4L3POE","revision":3,"epoch":3}},
+    {"name":"reconnect","basis":"included","count":0,"revision":6,"fresh_snapshot":true},
+    {"name":"late_response","basis":"included","count":0,"revision":4,"discard":true},
+    {"name":"evidence_only_revision","basis":"included","count":0,"revision":6,"key_status":{"kind":"unrevoked","key":"UBCPLU73VJ2UX34QRUXPBAT4DUDMRNOASLXBPEJAAJWYSSDXBS4L3POE","revision":4,"epoch":3}}
+  ],
+  "home": {"colony":"A","human":"alice","epoch":2,"revision":5,"authorization_epoch":3,"observed_at":"2026-12-20T15:32:13Z","basis":{"kind":"included","ant":"dev-a","key":"UBCPLU73VJ2UX34QRUXPBAT4DUDMRNOASLXBPEJAAJWYSSDXBS4L3POE"},"count":0,"items":[],"evidence":{"grant":{"kind":"present","key":"alice.assistant","revision":1,"value":"eyJodW1hbiI6ImFsaWNlIiwiYXNzaXN0YW50IjoiZGV2LWEiLCJpc3N1ZWRfYXQiOiIyMDI2LTEyLTIwVDE1OjMyOjEzWiIsImp3dCI6ImV5SjBlWEFpT2lKS1YxUWlMQ0poYkdjaU9pSmxaREkxTlRFNUxXNXJaWGtpZlEuZXlKcGMzTWlPaUpCUVZoRldFbFdRa0ZSUjFNMldWWkxXbE5aU0ZGWk1sRlBVMDVYUjFkQ1J6TklXbE15VlZaWVRFOVhUMGhEU2pWT1VVRkxSa1JIUmlJc0ltNWhiV1VpT2lKaGJHbGpaU0lzSW01aGRITWlPbnNpZEdGbmN5STZXeUpoYm5SekxXUmxkbWxqWlRvd01XRXlPVFF6WWkwd05XVmlMVGN4TVdRdFlUQXhNaTFsT1RJME56UmhObUU0WkdVaVhTd2lkSGx3WlNJNkluVnpaWElpZlN3aWMzVmlJam9pVlVKTlNVaEhTRm8wUjA0MlJFWlJVa05LUlZWQlQxVklSMDFOVGxvek56SkJNelZDUjFoYVNFNUVURmN6UlRKSFYxQmFXRmhLUVZnaWZRLnpTTEJpNU5YaXNZa2ZGMTBLVktITTFYTlpOTG5vZlVIQ2ptTmRTdFFocGpydjc1V3BoODB4ZkY3ZVAxbFdIeGh4VEM4RGswcnl0dG9yM2c4LXJMaUJnIiwic2lnbmF0dXJlIjoiN1FIWFhOdHNoUWdKWVJ2UndfLVFobXloekNqZVlzdi1jb2h6b196WEg1RUxjOUFCNmVhdm03Q2ZlaWpBSk1TVEo2dVpvX0Q2LWRWU1NmTWdsbzBFQ0EifQ"},"record":{"kind":"present","key":"dev-a.assistant","revision":2,"value":"eyJqd3QiOiJleUowZVhBaU9pSktWMVFpTENKaGJHY2lPaUpsWkRJMU5URTVMVzVyWlhraWZRLmV5SnBjM01pT2lKQlFWaEZXRWxXUWtGUlIxTTJXVlpMV2xOWlNGRlpNbEZQVTA1WFIxZENSek5JV2xNeVZWWllURTlYVDBoRFNqVk9VVUZMUmtSSFJpSXNJbTVoYldVaU9pSmtaWFl0WVNJc0ltNWhkSE1pT25zaWRHRm5jeUk2V3lKaGJuUnpMV0Z6YzJsemRHRnVkQzF2WmpwaGJHbGpaU0pkTENKMGVYQmxJam9pZFhObGNpSjlMQ0p6ZFdJaU9pSlZRa05RVEZVM00xWktNbFZZTXpSUlVsVllVRUpCVkRSRVZVUk5VazVQUVZOTVdFSlFSVXBCUVVwWFdWTlRSRmhDVXpSTU0xQlBSU0o5Lm52WU82eGdwUU4zeERwdzRRemEwcHhYaEpzUVhuZ2VMUHNIak96a1N3UUJxSVp2cFJmTkFpaGU1eGd2cExBMmlOMkZtMUZ0ekplYnc5ZnBaOFM0YUNBIn0"},"key_status":{"kind":"unrevoked","key":"UBCPLU73VJ2UX34QRUXPBAT4DUDMRNOASLXBPEJAAJWYSSDXBS4L3POE","revision":3,"epoch":3},"authorization_epoch":3}}
+}

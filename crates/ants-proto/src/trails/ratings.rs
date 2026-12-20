@@ -43,7 +43,7 @@ pub const MAX_FIND_TRAILS: usize = 20;
 pub const LATEST_RATINGS: usize = 3;
 
 /// Whether a run served the task it was run for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum RatingOutcome {
     Worked,
@@ -84,7 +84,7 @@ impl FromStr for RatingOutcome {
 
 /// A conductor's rating in [`TRAIL_RATINGS_BUCKET`], under [`TrailRating::key`], of a saved trail its run took: one
 /// per run and trail, rating the run again replacing it. Readers should treat unknown fields as additions, not errors.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TrailRating {
     pub trail: TrailName,
     /// The ant whose run it rates.
@@ -244,7 +244,7 @@ fn stemmed(text: &str) -> BTreeSet<String> {
 }
 
 /// Ratings by outcome.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Counts {
     pub worked: u32,
     pub partly: u32,
@@ -284,7 +284,7 @@ pub fn serves(description_matches: bool, counts: &Counts) -> bool {
 }
 
 /// A trail's ratings counted by outcome, with its [`LATEST_RATINGS`] latest.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RatingSummary {
     #[serde(flatten)]
     pub counts: Counts,

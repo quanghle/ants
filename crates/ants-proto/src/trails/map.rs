@@ -61,7 +61,7 @@ pub const PROVEN_RUNS: u32 = 3;
 /// An edge of the map: from a place, or a run's start (`from` none), and the outcome that place ended with (none when
 /// the move named none), to a place. Shown as `start -> fix`, `triage@classify -> fix` or
 /// `triage@classify -[bug]-> fix`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MapEdge {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<Place>,
@@ -179,7 +179,7 @@ pub fn leg_place(leg: &TrailLeg) -> Option<Place> {
 
 /// A move of a run in [`TRAIL_MAP_BUCKET`], under [`MapMove::key`]: how leg `leg` of the run was entered, put by the
 /// run's conductor as the leg starts. Readers should treat unknown fields as additions, not errors.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MapMove {
     pub conductor: UserId,
     pub run: RunId,
@@ -256,7 +256,7 @@ impl MapMove {
 }
 
 /// Where a run's credit came from, weakest first: the source of the strongest credit given counts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CreditSource {
     /// The conductor's own rating of the run (`rate_trail`).
@@ -295,7 +295,7 @@ impl fmt::Display for CreditSource {
 /// How a run served what it was for, crediting each of its moves on the map: in [`TRAIL_MAP_BUCKET`] under
 /// [`MapCredit::key`], the conductor's beside its run's moves, a human's under a key only humans write. Crediting the
 /// run again from the same place replaces it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MapCredit {
     pub conductor: UserId,
     pub run: RunId,
@@ -351,7 +351,7 @@ impl MapCredit {
 }
 
 /// A human's mark on an edge ([`MapMark`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EdgeMark {
     /// To be taken: it ranks first.
@@ -362,7 +362,7 @@ pub enum EdgeMark {
 
 /// A human's pin or ban of an edge in [`TRAIL_MAP_BUCKET`], under [`MapMark::key`]: one per edge, a later mark
 /// replacing it, a delete lifting it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MapMark {
     #[serde(flatten)]
     pub edge: MapEdge,
@@ -396,7 +396,7 @@ impl MapMark {
 /// later one replacing it, a delete restoring the place. A retired place is no longer offered: the edges into it show,
 /// marked, but no search ranks them, nor a search for a goal's start the place itself. Runs whose scripts go there
 /// still do.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PlaceRetired {
     pub place: Place,
     pub by: UserId,
@@ -459,7 +459,7 @@ impl MapRecord {
 }
 
 /// The credits of the runs that took an edge, each weighing its source's weight ([`CreditSource::weight`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Credits {
     pub worked: f64,
     pub partly: f64,
@@ -500,7 +500,7 @@ impl fmt::Display for Credits {
 }
 
 /// One of an edge's latest reasons: why a run took it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct EdgeReason {
     pub reason: String,
     pub kind: MoveKind,
@@ -512,7 +512,7 @@ pub struct EdgeReason {
 
 /// What the map knows of an edge: the runs that took it within [`TRAIL_MAP_FADE`], trusted ones only, and how they
 /// were credited.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct EdgeSummary {
     #[serde(flatten)]
     pub edge: MapEdge,
@@ -610,7 +610,7 @@ impl EdgeSummary {
 }
 
 /// An edge as [`TrailMap::ranked`] ranks it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RankedEdge {
     #[serde(flatten)]
     pub summary: EdgeSummary,

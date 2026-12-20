@@ -15,7 +15,7 @@ use crate::{Envelope, REACTIONS_BUCKET, REACTIONS_REPEAT};
 /// A reaction in [`REACTIONS_BUCKET`], under its [`reaction_key`]: `by` reacted `reaction` to message `message`
 /// ([`Envelope::id`]). Readers take the reactor, message and reaction from the key, which credentials pin to the
 /// reactor, not from the entry, which says when as well.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ReactionEntry {
     pub message: Uuid,
     pub by: UserId,
@@ -45,7 +45,7 @@ impl ReactionEntry {
 }
 
 /// One reaction to a message and who reacted so, in order of name.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Reacted {
     pub reaction: Reaction,
     pub by: Vec<UserId>,
@@ -74,7 +74,7 @@ impl Reacted {
 /// reads the message: its first copy in the stream is on a subject the ant's credentials read
 /// ([`subject::readable_by`]). The ant repeats the request with the same id while no answer arrives
 /// ([`REACTIONS_REPEAT`]); the answer goes to [`subject::reactions_reply`], which only the ant reads.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ReactionsRequest {
     pub id: Uuid,
     /// The ant asking.
@@ -88,7 +88,7 @@ pub struct ReactionsRequest {
 }
 
 /// A reaction an ant adds to a message, or removes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ReactionChange {
     pub reaction: Reaction,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -146,7 +146,7 @@ impl ReactionsRequest {
 }
 
 /// The answer to a [`ReactionsRequest`], on [`subject::reactions_reply`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ReactionsReply {
     pub request_id: Uuid,
     pub ant: UserId,
@@ -157,7 +157,7 @@ pub struct ReactionsReply {
 }
 
 /// The kind of process answering a [`ReactionsRequest`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ReactionsResponder {
     /// `ants keeper`, which answers changes as well.
@@ -180,7 +180,7 @@ impl ReactionsReply {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum ReactionsOutcome {
     /// The reactions to the message, in order of reaction; none when nobody reacted.

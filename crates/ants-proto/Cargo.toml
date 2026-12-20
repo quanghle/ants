@@ -11,7 +11,10 @@ description = "The ants wire contract: message envelope, subjects, stream and bu
 [dependencies]
 chrono = { workspace = true, features = ["clock", "std", "serde"] }
 data-encoding.workspace = true
+hmac.workspace = true
+minicbor-serde.workspace = true
 nkeys.workspace = true
+schemars.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
@@ -27,7 +30,9 @@ getrandom = { version = "0.2.17", features = ["js"] }
 uuid = { workspace = true, features = ["js"] }
 
 [dev-dependencies]
+crypto_secretbox.workspace = true
 insta = { version = "1.49.0", default-features = false, features = ["json"] }
+jsonschema = { version = "0.66.1", default-features = false }
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 
 [lints]

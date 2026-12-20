@@ -20,7 +20,7 @@ pub const MAX_ADMIN_PAYLOAD: u64 = 64 * 1024 * 1024;
 /// `$O.ants_files.C._admin.<id>.<machine>.<n>`, where `machine` is the machine of the order: its daemon stores an
 /// export for the admin and reads an import the admin stored for it. Humans store and read any, a daemon only those of
 /// its own machine, no ant any; like attachments, they expire with the stream.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AdminPayload {
     pub id: Uuid,
     /// The machine of the order it goes with, whose daemon alone of all reads or stores it.
@@ -48,7 +48,7 @@ impl AdminPayload {
 }
 
 /// The `result` of an applied [`AdminOp::ExportProvider`].
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ProviderExport {
     /// The name of the ant's provider; none when the ant has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]

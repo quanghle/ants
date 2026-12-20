@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::Envelope;
 
 /// What a daemon's notice ([`Envelope::notice`]) tells of.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NoticeKind {
     /// The ant's spend passed the warning share of a cap.

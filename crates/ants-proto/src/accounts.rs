@@ -16,7 +16,7 @@ pub const ACCOUNTS_RECORD_VERSION: u32 = 1;
 pub const ACCOUNTS_RECORD_CONTEXT: &str = "ants-accounts-record-v1";
 
 /// Immutable UUIDv7 in lowercase hyphenated form.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(transparent)]
 pub struct PersonId(#[serde(deserialize_with = "parse_id")] Uuid);
 
@@ -69,21 +69,21 @@ impl PersonTag {
     }
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ColonyKind {
     Personal,
     Team,
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ColonyRole {
     Owner,
     Member,
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ColonyState {
     Active,
@@ -91,21 +91,21 @@ pub enum ColonyState {
     Departed,
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DepartureReason {
     Deleted,
     Departed,
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum HandleState {
     Active,
     Deleted,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ColonyEvent {
     ColonyCreated { colony: String, name: String, kind: ColonyKind },
@@ -113,19 +113,19 @@ pub enum ColonyEvent {
     MembershipChanged { colony: String, name: String, members: Vec<ColonyMember> },
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PersonEvent {
     PersonDeleted { person_id: PersonId, handle: String },
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServiceEvent {
     ServiceCredsIssued(ServiceCreds),
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ColonyCredentials {
     pub colony: String,
     pub name: String,
@@ -138,21 +138,21 @@ pub struct ColonyCredentials {
     pub expires_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct HandleEntry {
     pub handle: String,
     pub person_id: PersonId,
     pub state: HandleState,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ColonyMember {
     pub person_id: PersonId,
     pub name: UserId,
     pub role: ColonyRole,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ColonyMembership {
     pub colony: String,
     pub name: String,
@@ -160,7 +160,8 @@ pub struct ColonyMembership {
     pub members: Vec<ColonyMember>,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(rename = "AccountColonyEntry")]
 pub struct ColonyEntry {
     pub colony: String,
     pub name: String,
@@ -168,7 +169,8 @@ pub struct ColonyEntry {
     pub state: ColonyState,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(rename = "ServiceCredentials")]
 pub struct ServiceCreds {
     pub service_id: String,
     pub colony: String,
@@ -179,7 +181,7 @@ pub struct ServiceCreds {
     pub expires_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SignedRecord<T> {
     pub version: u32,
     pub signer: String,

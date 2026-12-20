@@ -17,7 +17,7 @@ use crate::{Error, ThreadId, UserId, subject};
 pub const MAX_LABEL: usize = 200;
 
 /// What the human may answer to an approval request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
     /// Let the tool run this once.
@@ -40,7 +40,7 @@ impl Verdict {
 }
 
 /// The tool call a harness asks permission for, as the human gets to see it.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ToolCall {
     /// ACP tool kind ([`tool_kind`](crate::tool_kind)): read, edit, delete, move, search, execute, think, fetch,
     /// switch_mode or other.
@@ -59,7 +59,7 @@ pub struct ToolCall {
 /// rejects it. A prompt cancelled while it waits settles it too: the ant publishes the request again on the same
 /// subject, the same but for its `cancelled_at` ([`ApprovalRequest::cancelled`]), and readers take the request as
 /// that copy says.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ApprovalRequest {
     pub id: Uuid,
     pub ant: UserId,
@@ -210,7 +210,7 @@ fn valid_labels<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<V
 
 /// The answer to an [`ApprovalRequest`]: a human's, published to `ants.approvals.<ant>.<request id>`, or an ant's
 /// of the ant's chain, on [`Envelope::approval`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ApprovalDecision {
     pub request_id: Uuid,
     pub ant: UserId,

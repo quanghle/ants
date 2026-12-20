@@ -28,7 +28,7 @@ pub const MCP_TEXT_CAP: usize = 1024;
 pub const MCP_SIGN_IN_FOR: TimeDelta = TimeDelta::minutes(10);
 
 /// The MCP servers of an ant's harness. Readers should treat unknown fields as additions, not errors.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct McpReport {
     /// The harness read, and the protocol it speaks.
     pub harness: String,
@@ -44,7 +44,7 @@ pub struct McpReport {
 }
 
 /// One MCP server of a harness's session, as the harness reports it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct McpServerState {
     pub name: String,
     pub status: McpStatus,
@@ -82,7 +82,7 @@ fn capped(text: &str) -> String {
 }
 
 /// How an MCP server stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum McpStatus {
     /// Connected, its tools offered.
@@ -113,7 +113,7 @@ impl McpStatus {
 }
 
 /// What a sign-in order did ([`AdminOp::McpSignIn`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct McpSignIn {
     /// The server, as it stands after the order.
     pub server: McpServerState,

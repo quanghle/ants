@@ -13,7 +13,7 @@ use crate::{CHAINS_BUCKET, Envelope, storage_warning_key};
 /// An ant's escalation chain in the [`CHAINS_BUCKET`], under the key of its id: its `escalate_to`, as the
 /// colony entry publishes it, kept after the entry expires. Its daemon puts it on start; readers skip an entry naming
 /// another ant than its key ([`ChainEntry::check_key`]) and treat unknown fields as additions, not errors.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ChainEntry {
     pub ant: UserId,
     /// The ant's escalation chain, in order, the first leading; empty for none.
@@ -45,7 +45,7 @@ impl ChainEntry {
 }
 
 /// Why an ant escalates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EscalationReason {
     /// The thread's turn budget is spent.
@@ -98,7 +98,7 @@ impl EscalationReason {
 /// Level 0 is the stuck ant itself ([`Escalation::new`]); each [`Escalation::up`] goes to the escalate_to of the
 /// current leader, one level higher, and every member of that chain gets it. Only the leader resolves or escalates
 /// further. The details travel in the envelope's text.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Escalation {
     /// The ant that got stuck.
     pub stuck: UserId,
@@ -127,7 +127,7 @@ pub struct Escalation {
 }
 
 /// Whose escalation or tool request a stand-in got, relayed while that human was away ([`Escalation::away`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Away {
     /// The human away, who relayed it: the relay's sender.
     pub human: UserId,

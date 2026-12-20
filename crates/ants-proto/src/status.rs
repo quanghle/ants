@@ -18,7 +18,7 @@ use crate::{
 pub const MAX_TOOL_PATHS: usize = 8;
 
 /// Where an ant stands on a thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
     /// A prompt is running.
@@ -47,7 +47,7 @@ impl State {
 }
 
 /// Who settled a tool request ([`StatusUpdate::Decided`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DecidedBy {
     /// A human, with the decision stored on the request's decision subject.
@@ -73,7 +73,7 @@ impl DecidedBy {
 }
 
 /// Where a trail run's step stands ([`StatusUpdate::Step`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum StepStage {
     /// The step's message is stored: the step started.
@@ -103,7 +103,7 @@ impl StepStage {
 }
 
 /// How a trail run ended ([`StatusUpdate::RunEnded`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RunEnd {
     /// The script returned.
@@ -127,7 +127,7 @@ impl RunEnd {
 
 /// What makes a message the end of a trail run ([`crate::Envelope::trail_end`]): the run, the saved trail it started
 /// on, and how it ended.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TrailEnd {
     pub run: RunId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -149,7 +149,7 @@ impl TrailEnd {
 }
 
 /// What befell a team ([`StatusUpdate::TeamChanged`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TeamChange {
     Created,
@@ -173,7 +173,7 @@ impl TeamChange {
 pub const MAX_RUN_ERROR: usize = 500;
 
 /// One step of a harness's plan, as of its last [`StatusUpdate::Plan`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PlanStep {
     pub content: String,
     /// ACP plan entry status ([`call_status`](crate::call_status)): pending, in_progress or completed.
@@ -181,7 +181,7 @@ pub struct PlanStep {
 }
 
 /// What changed on a thread while an ant works on it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StatusUpdate {
     State {
@@ -407,7 +407,7 @@ impl StatusUpdate {
 /// Live progress of an ant on a thread, published on [`subject::status`] with core NATS: never stored, so a
 /// subscriber sees only what happens while it listens, and an update may be dropped. Readers should treat unknown
 /// update types as additions, not errors.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct StatusEvent {
     pub ant: UserId,
     pub thread_id: ThreadId,

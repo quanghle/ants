@@ -13,7 +13,7 @@ use crate::{Error, RunId, ThreadId, TrailName, UserId, subject};
 
 /// A human asking `ant`'s daemon, the conductor of the run, to start, stop or resume one, on [`subject::trail`] with core
 /// NATS. The daemon answers with a [`TrailReply`] on [`subject::trailed`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TrailRequest {
     pub id: Uuid,
     pub ant: UserId,
@@ -25,7 +25,7 @@ pub struct TrailRequest {
 }
 
 /// What a [`TrailRequest`] asks of a run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum TrailAction {
     /// Start a run of `trail`, or for its goal, with `args`, reporting on `thread`, which the asking human owns: its owner record names
@@ -52,7 +52,7 @@ pub enum TrailAction {
 /// The run a schedule's message asks its recipient to start, as the run's conductor ([`Envelope::trail_start`]): the
 /// saved trail `trail`, or a run for the goal `goal`, whose navigator chooses its first place, with `args`, under
 /// `limits`, which the conductor refuses over [`TrailLimits::MAX`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TrailStart {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trail: Option<TrailName>,
@@ -92,7 +92,7 @@ impl TrailStart {
 
 /// What a run starts: a saved trail's script, by name, one given inline, or a goal, for which its navigator chooses
 /// the run's first place among the saved trails ([`crate::NavigationKind::Start`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TrailSource {
     Saved(TrailName),
@@ -143,7 +143,7 @@ impl TrailRequest {
 }
 
 /// The answer of the conductor's daemon to a [`TrailRequest`], on [`subject::trailed`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TrailReply {
     pub request_id: Uuid,
     pub ant: UserId,
@@ -166,7 +166,7 @@ impl TrailReply {
 }
 
 /// What came of a [`TrailRequest`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum TrailOutcome {
     Started {
@@ -193,7 +193,7 @@ pub enum TrailOutcome {
 }
 
 /// A step a stopped run waited on: its message, to `to`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WaitingStep {
     pub to: UserId,
     pub message: Uuid,

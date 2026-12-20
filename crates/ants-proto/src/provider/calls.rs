@@ -11,7 +11,7 @@ use crate::{ChannelId, ThreadId, UserId};
 
 /// One tool of a provider. ants serves it under [`super::served_name`], with the [`super::JSON_ARGUMENT`] added to its
 /// schema.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Tool {
     /// Its name without the provider's prefix ([`super::valid_tool_name`]).
     pub name: String,
@@ -21,13 +21,13 @@ pub struct Tool {
 }
 
 /// The result of [`super::method::TOOLS_LIST`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ToolList {
     pub tools: Vec<Tool>,
 }
 
 /// The params of [`super::method::TOOLS_CALL`]: a call of one of the provider's tools by an ant's session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ToolCall {
     /// The tool's name without the provider's prefix.
     pub name: String,
@@ -41,7 +41,7 @@ pub struct ToolCall {
 }
 
 /// Who calls, where and when, as ants knows it: never taken from the ant's text.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CallContext {
     pub ant: UserId,
     /// The id of the ant's identity record ([`crate::AntIdentity::id`]), which stays across renames.
@@ -120,7 +120,7 @@ pub fn remote_url(config: &str) -> Option<&str> {
 }
 
 /// Where a thread came from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Origin {
     pub by: Starter,
     /// The channel whose post started the thread, when one did.
@@ -138,7 +138,7 @@ impl Origin {
 }
 
 /// Who started a thread.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Starter {
     Human {
@@ -167,7 +167,7 @@ pub enum Starter {
 /// The result of [`super::method::TOOLS_CALL`]: the answer the ant reads, in the format it asked for, and whether the
 /// call failed. A call the tool refuses is a result with `is_error`; an error response is for calls that never reached
 /// the tool, such as one naming no tool of the provider.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ToolResult {
     #[serde(flatten)]
     pub output: Output,
@@ -176,7 +176,7 @@ pub struct ToolResult {
 }
 
 /// A tool's answer: `{"text": ...}` or `{"json": ...}`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Output {
     Text(String),
@@ -184,7 +184,7 @@ pub enum Output {
 }
 
 /// The params of [`super::method::BRIEF`]: the ant's brief for a session of a thread.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct BriefRequest {
     /// The session's ant and thread, as a tool call of it would carry them.
     pub context: CallContext,
@@ -194,7 +194,7 @@ pub struct BriefRequest {
 }
 
 /// Why the session needs a brief.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum BriefReason {
     /// A new session.
@@ -206,14 +206,14 @@ pub enum BriefReason {
 }
 
 /// The result of [`super::method::BRIEF`]: text ants puts after the `[ants memory]` instructions; empty for none.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Brief {
     pub text: String,
 }
 
 /// The params of [`super::method::EVENT`]: something that happened to an ant. Sent in order per ant and at least once,
 /// a repeat carrying the same `id`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Event {
     pub id: Uuid,
     pub ant: UserId,
@@ -227,7 +227,7 @@ pub struct Event {
 }
 
 /// What happened, with what each kind needs to say. A provider acks a kind it does not know.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EventKind {
     AntAdded,
@@ -270,7 +270,7 @@ pub enum EventKind {
 }
 
 /// Why a session was rebuilt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Rebuilt {
     /// The harness lost it.
@@ -280,11 +280,11 @@ pub enum Rebuilt {
 }
 
 /// The result of a call that returns nothing: `{}`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Ack {}
 
 /// The params of [`super::method::WAKE`], a provider's request to wake an ant with a message.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WakeRequest {
     pub ant: UserId,
     /// The thread to wake the ant on; none for a new one.
@@ -305,14 +305,14 @@ pub struct WakeRequest {
 }
 
 /// The result of [`super::method::WAKE`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Woken {
     /// The thread the message went on.
     pub thread: ThreadId,
 }
 
 /// An ant, by name and identity id: the params of [`super::method::MEMORIES`] and [`super::method::EXPORT`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AntRef {
     pub ant: UserId,
     pub identity: String,
@@ -320,7 +320,7 @@ pub struct AntRef {
 
 /// The result of [`super::method::MEMORIES`]: what `ants ant memories` shows of the provider's memories of the ant,
 /// cut to the caps of a memories read ([`crate::MEMORY_FILE_CAP`], [`crate::MEMORIES_CAP`]).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MemoriesView {
     pub memories: Vec<MemoryEntry>,
 }
@@ -328,7 +328,7 @@ pub struct MemoriesView {
 /// One entry of a memories view: its `key`, a line naming what it is, and its `content`, the text shown under it,
 /// with what it is in typed fields ([`MemoryFields`]) for a client to show without reading them out of the key. A
 /// provider may leave any of those out.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MemoryEntry {
     pub key: String,
     pub content: String,
@@ -344,7 +344,7 @@ impl MemoryEntry {
 }
 
 /// What an entry of a memories view is, beside its key and content, each left out when unknown or not applying.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MemoryFields {
     /// The part of the view it belongs to, as the provider names its parts (sense: `identity`, `report`, `persona`,
     /// `self_model`, `relationships`, `skills`, `dream`, `work`, `memories`, `left_out`).
@@ -389,7 +389,7 @@ impl MemoryFields {
 }
 
 /// A reminder or watcher an entry of a memories view lists.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TriggerRow {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -422,7 +422,7 @@ pub struct TriggerRow {
 }
 
 /// The result of [`super::method::EXPORT`]: the provider's data of an ant, which `ants ant export` carries as it is.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Export {
     /// The provider that made it, the only one that imports it.
     pub provider: String,
@@ -430,7 +430,7 @@ pub struct Export {
 }
 
 /// The params of [`super::method::IMPORT`]: an export to take in for an ant, on `ants ant import`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ImportRequest {
     pub ant: UserId,
     pub identity: String,

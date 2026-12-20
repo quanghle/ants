@@ -13,6 +13,7 @@ mod acp;
 mod admin;
 mod admin_proof;
 mod ant_request;
+pub mod api;
 mod approvals;
 mod attachments;
 mod behalf;

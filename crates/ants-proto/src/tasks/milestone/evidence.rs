@@ -10,7 +10,7 @@ use crate::forge::ForgeUnarmedReason;
 use crate::{BoardPrefix, TaskId, UserId};
 
 /// A board's repository and branch target, set by one who acts for the board.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct BoardTarget {
     /// The repository's canonical URL, `https://<host>/<account>/<repo>`: the same branch name in two repositories
     /// never collides.
@@ -26,7 +26,7 @@ pub struct BoardTarget {
 }
 
 /// A target branch's tip, resolved outside ants and recorded by one who acts for the board.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ResolvedBranchTip {
     /// The full commit ([`super::is_full_commit`]).
     pub sha: String,
@@ -38,7 +38,7 @@ pub struct ResolvedBranchTip {
 }
 
 /// The target evidence is evaluated against on a board: its candidate once one is recorded, else its branch target.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EvidenceTarget {
     /// The board's recorded candidate, matched on version and commit exactly.
@@ -90,7 +90,7 @@ impl EvidenceTarget {
 }
 
 /// One piece of evidence: known, or unknown with why.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum EvidenceSlot<T> {
     Known(T),
@@ -114,7 +114,7 @@ impl<T> EvidenceSlot<T> {
 }
 
 /// Why a piece of evidence is unknown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceUnknownReason {
     NoForgeOnBus,
@@ -137,7 +137,7 @@ pub enum EvidenceUnknownReason {
 }
 
 /// A pull request's state as observed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ObservedPrState {
     Open,
@@ -147,7 +147,7 @@ pub enum ObservedPrState {
 }
 
 /// Where a landing was learned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LandedSource {
     /// Fresh forge state on the bus.
@@ -158,7 +158,7 @@ pub enum LandedSource {
 
 /// Whether an open pull request's automatic merge is armed, as the forge's fresh bus state tells it
 /// ([`crate::forge::ForgePull::readiness`]). What cannot be observed is unknown: never left to do, never unarmed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ObservableArmState {
     Unknown,
@@ -187,7 +187,7 @@ impl ObservableArmState {
 }
 
 /// Evidence 1: the pull request landed, making `landing_commit`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct LandedEvidence {
     pub pr_url: String,
     /// The canonical URL of the repository it landed in.
@@ -208,7 +208,7 @@ pub struct LandedEvidence {
 
 /// Evidence 2: the landing commit is in the history of the board's current target, as one who acts for the board
 /// attested. History only: a later revert can undo it, a cherry-pick carry code without it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ContainedEvidence {
     pub landing_commit: String,
     pub target: EvidenceTarget,
@@ -220,7 +220,7 @@ pub struct ContainedEvidence {
 }
 
 /// Evidence 3: the board's current candidate's verification names the task.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct VerifiedCandidateEvidence {
     /// Always [`EvidenceTarget::Candidate`].
     pub target: EvidenceTarget,
@@ -232,7 +232,7 @@ pub struct VerifiedCandidateEvidence {
 }
 
 /// What is known of one pull request of a task being removed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PrRemovalEvidence {
     pub pr_url: String,
     pub pr_state: ObservedPrState,
@@ -246,7 +246,7 @@ pub struct PrRemovalEvidence {
 }
 
 /// The evidence on a task being removed, against its board's target.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TaskRemovalEvidence {
     pub board_target: EvidenceTarget,
     /// By pull request URL; empty while the task has none linked.
@@ -255,7 +255,7 @@ pub struct TaskRemovalEvidence {
 }
 
 /// What changed since a removal's preview, refusing its apply ([`crate::TaskRefusal::RemovalPreviewInvalidated`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum PreviewInvalidationReason {
     MilestoneChanged,

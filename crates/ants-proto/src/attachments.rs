@@ -42,7 +42,7 @@ pub const IMAGE_MIMES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "ima
 ///
 /// `size` and `sha256` describe the bytes as stored. Readers ignore fields they do not know, so later ones, such as how
 /// the bytes of an attachment on a sealed message are sealed ([`Attachment::sealed`]), leave them working.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Attachment {
     /// A UUIDv7, unique among the attachments of the message.
     pub id: Uuid,
@@ -65,7 +65,7 @@ pub struct Attachment {
 /// [`Attachment::size`] and [`Attachment::sha256`] of its reference are those of the ciphertext. The first chunk's
 /// [`ATTACHMENT_HEADER`] names it [`SealedAttachment::STORED_NAME`], of media type [`Attachment::UNKNOWN_MIME`],
 /// without this.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SealedAttachment {
     /// The 24-byte nonce, in standard padded base64.
     pub nonce: String,

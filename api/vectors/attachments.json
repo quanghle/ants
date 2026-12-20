@@ -1,0 +1,22 @@
+{
+  "id": "019a7d2e-0000-7000-8000-000000000001",
+  "message": "ants.inbox.dev-a.alice",
+  "upload": "/v1/colonies/A/attachments?id=019a7d2e-0000-7000-8000-000000000001&message=ants.inbox.dev-a.alice&name=a.txt&mime=text%2Fplain",
+  "download": "/v1/colonies/A/attachments/019a7d2e-0000-7000-8000-000000000001?message=ants.inbox.dev-a.alice",
+  "bytes_hex": "68656c6c6f",
+  "digest": "sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:",
+  "reference": {"id":"019a7d2e-0000-7000-8000-000000000001","name":"a.txt","mime":"text/plain","size":5,"sha256":"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"},
+  "bindings": [
+    {"message":"ants.inbox.dev-a.alice","handle":"alice.inbox.dev-a.019a7d2e-0000-7000-8000-000000000001"},
+    {"message":"ants.notes.t-1.alice","handle":"alice.notes.t-1.019a7d2e-0000-7000-8000-000000000001"},
+    {"message":"ants.chan.ops.alice","handle":"alice.chan.ops.019a7d2e-0000-7000-8000-000000000001"}
+  ],
+  "sealed": {
+    "message": "ants.inbox.bob.alice",
+    "upload": "/v1/colonies/A/attachments?id=019a7d2e-0000-7000-8000-000000000001&message=ants.inbox.bob.alice&name=sealed&mime=application%2Foctet-stream",
+    "key_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+    "ciphertext_hex": "c769f9d535dc338e99ac93440502c7ceae5bd79391",
+    "stored": {"id":"019a7d2e-0000-7000-8000-000000000001","name":"sealed","mime":"application/octet-stream","size":21,"sha256":"9d7b3fbcb3eb93dfc867f1b1f77061ae44c99cbe24d1fecb871c2282e642afdf"},
+    "reference": {"id":"019a7d2e-0000-7000-8000-000000000001","name":"a.txt","mime":"text/plain","size":21,"sha256":"9d7b3fbcb3eb93dfc867f1b1f77061ae44c99cbe24d1fecb871c2282e642afdf","sealed":{"nonce":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+  }
+}

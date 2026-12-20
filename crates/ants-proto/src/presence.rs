@@ -16,7 +16,7 @@ use crate::{DEVICES_BUCKET, PRESENCE_BUCKET};
 /// The id of one device of a human: each `ants auth user NAME --human` issues credentials for a new device, whose user
 /// JWT carries its id as the tag [`DeviceId::tag`]. Generated (a UUIDv7), never chosen and never reused; a label
 /// for display is kept beside it where the credentials were issued.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(transparent)]
 pub struct DeviceId(Uuid);
 
@@ -57,7 +57,7 @@ impl FromStr for DeviceId {
 /// the device beside its NKey and carried in its user JWT as the tag [`DeviceKey::tag`], so the account's signature
 /// binds it to that human and device. Messages sealed for the device are opened with its seed, which never leaves the
 /// device. Only the form is checked here; the key's checksum is checked where it is used.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(try_from = "String", into = "String")]
 pub struct DeviceKey(String);
 
@@ -115,7 +115,7 @@ impl From<DeviceKey> for String {
 }
 
 /// What a device of a human follows as it comes, so it needs no push of it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Following {
     /// Every message to the human (`ants inbox --follow`), escalations among them.
@@ -142,7 +142,7 @@ pub fn presence_key(human: &UserId, device: &DeviceId, what: Following) -> Strin
 
 /// That a device of a human follows something ([`Following`]) right now, kept in [`PRESENCE_BUCKET`] under
 /// [`presence_key`] while it does.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Presence {
     pub human: UserId,
     pub device: DeviceId,
@@ -189,7 +189,7 @@ pub fn revoked_device_key(key: &str) -> String {
 /// That the credentials of a user key are revoked, put in [`DEVICES_BUCKET`] under [`revoked_device_key`] by `ants
 /// auth revoke` and `ants auth push`, so senders stop sealing for the device those credentials are for. The record
 /// being there is what counts: a reader takes no key from a JWT of a key with one, whatever it holds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DeviceRevocation {
     /// The revoked user key, `U...`.
     pub key: String,

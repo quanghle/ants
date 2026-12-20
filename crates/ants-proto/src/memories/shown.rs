@@ -14,7 +14,7 @@ use crate::{Error, UserId, subject};
 
 /// A human asking the daemon serving `ant` for its memories, on [`subject::memories`] with core NATS. The daemon
 /// answers with a [`MemoriesReply`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MemoriesRequest {
     pub id: Uuid,
     pub ant: UserId,
@@ -50,7 +50,7 @@ impl MemoriesRequest {
 }
 
 /// The answer of the daemon serving `ant` to a [`MemoriesRequest`], on [`subject::memoried`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MemoriesReply {
     pub request_id: Uuid,
     pub ant: UserId,
@@ -73,7 +73,7 @@ impl MemoriesReply {
 }
 
 /// What came of a [`MemoriesRequest`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum MemoriesOutcome {
     Read(MemoriesShown),
@@ -82,7 +82,7 @@ pub enum MemoriesOutcome {
 
 /// The memories of an ant that any human reads: its core memories and its provider's memories view, with what was
 /// left out or cut short. Readers should treat unknown fields as additions, not errors.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MemoriesShown {
     pub core: CoreMemories,
     /// The memories view of the ant's provider, when it serves one.

@@ -15,7 +15,7 @@ use crate::{Machine, UserId};
 /// it with the machine's host credentials ([`host_user`]) on start and whenever the ants it serves change, and never
 /// deletes it, so an ant whose daemon stopped, gone from the [`COLONY_BUCKET`], still has a machine. Readers should
 /// treat unknown fields as additions, not errors.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MachineRecord {
     pub machine: Machine,
     /// The ants the daemon serves, sorted, the built-in messenger and sage left out.
@@ -46,7 +46,7 @@ pub const ACCOUNT_HOLDER_KEY: &str = "_account";
 /// credentials it signs with that key, each time it connects, so that machines without the key can name the one that
 /// answers enrollment and renewal requests. Only credentials signed there write it ([`crate::Permissions::for_account_holder`]);
 /// humans read it. Readers should treat unknown fields as additions, not errors.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AccountHolder {
     /// The machine's name, as its `[host]` table names it, else its config's top-level `machine` if that is a machine
     /// name, else the first label of its host name.

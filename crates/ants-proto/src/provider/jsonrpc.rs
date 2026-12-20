@@ -10,7 +10,8 @@ use serde_json::Value;
 use super::Capability;
 
 /// The `jsonrpc` member of every message: `"2.0"`, and nothing else.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, schemars::JsonSchema)]
+#[schemars(inline)]
 pub struct Version;
 
 impl Serialize for Version {
@@ -30,7 +31,7 @@ impl<'de> Deserialize<'de> for Version {
 }
 
 /// A request's id, which its response repeats.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum RequestId {
     Number(i64),
@@ -47,7 +48,7 @@ impl fmt::Display for RequestId {
 }
 
 /// A call that expects a [`Response`] with its id.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Request {
     pub jsonrpc: Version,
     pub id: RequestId,
@@ -68,7 +69,7 @@ impl Request {
 }
 
 /// A call that expects no response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Notification {
     pub jsonrpc: Version,
     pub method: String,
@@ -97,7 +98,7 @@ fn params<T: DeserializeOwned>(params: Option<&Value>) -> Result<T, RpcError> {
 }
 
 /// The answer to a [`Request`]: its result or an error. The id is null only when the request's could not be read.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Response {
     pub jsonrpc: Version,
     pub id: Option<RequestId>,
@@ -105,7 +106,7 @@ pub struct Response {
     pub outcome: Outcome,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     Result(Value),
@@ -175,7 +176,7 @@ impl Message {
 }
 
 /// The JSON-RPC error object, which every provider method fails with.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error, schemars::JsonSchema)]
 #[error("{message} (code {code})")]
 pub struct RpcError {
     pub code: i64,

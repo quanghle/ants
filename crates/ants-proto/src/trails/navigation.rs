@@ -17,7 +17,7 @@ use crate::{RunId, TrailName, TrailRun, UserId};
 /// Most bytes of a run's compact journey summary, which waking its navigator carries.
 pub const MAX_JOURNEY_SUMMARY: usize = 4096;
 /// Why a run waits on its navigator ([`Navigation::kind`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NavigationKind {
     /// A fork() ended the leg at an outcome its place declares: the navigator chooses where the run goes next.
@@ -48,7 +48,7 @@ impl NavigationKind {
 /// The turn a run waits on its navigator for ([`TrailRun::navigation`]): the conductor's daemon wakes the navigator
 /// once on the run's thread, the message's id derived from the run and [`Navigation::since`], so a restarted daemon
 /// sending it again sends the same message, which the bus keeps once.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Navigation {
     pub kind: NavigationKind,
     /// The ant choosing: the run's conductor, or the colony's navigator when its settings name one.
@@ -71,7 +71,7 @@ pub struct Navigation {
 /// A run's wait on its navigator as humans see it: what its record holds ([`TrailRun::navigation`]), with the outcome
 /// its leg forked at and the route change put to the navigator, from the run's session ([`TrailSession::changes`]).
 /// Its conductor's daemon tells each change of it on the run's thread ([`StatusUpdate::Navigation`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct NavigationWait {
     #[serde(flatten)]
     pub navigation: Navigation,
@@ -106,7 +106,7 @@ impl NavigationWait {
 }
 
 /// A route change an ant asked answering a step, put to the run's navigator ([`NavigationWait::change`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AskedChange {
     pub kind: ChangeKind,
     /// The saved trail it goes to; none for a run the ant started with an inline script.
@@ -131,7 +131,7 @@ impl AskedChange {
 
 /// What a message waking a run's navigator names ([`Envelope::navigates`]): the run and where it waits, so that the
 /// navigator's `navigate`, `leave_tip` and `trail_tips` know them. Only the run's conductor's daemon sets it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct NavigatorWake {
     pub run: RunId,
     pub kind: NavigationKind,
@@ -144,7 +144,7 @@ pub struct NavigatorWake {
 }
 
 /// What a navigator does with `navigate` ([`Navigate::action`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NavigateAction {
     /// Enter a place: a saved trail at a waypoint, or the leg's own trail at another.
@@ -191,7 +191,7 @@ impl fmt::Display for NavigateAction {
 
 /// A navigator's answer to a run waiting on it, as `navigate` gives it ([`Envelope::navigate`] on its notice to the
 /// run's conductor when the navigator is another ant).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Navigate {
     pub run: RunId,
     /// When the navigator was asked, as the wake it answers says ([`NavigatorWake::since`]): an answer to a navigation

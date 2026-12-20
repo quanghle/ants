@@ -21,7 +21,7 @@ pub const SCHEDULES_FRESH: TimeDelta = TimeDelta::minutes(2);
 pub const SCHEDULES_CAP: usize = 256;
 
 /// The schedules of a machine's config file. Readers should treat unknown fields as additions, not errors.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Schedules {
     /// The first [`SCHEDULES_CAP`] schedules, in the config file's order.
     pub schedules: Vec<ListedSchedule>,
@@ -30,7 +30,7 @@ pub struct Schedules {
 }
 
 /// One schedule of a config file, listed at the time of the read.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ListedSchedule {
     pub name: UserId,
     /// Its timetable, as `cron "0 3 * * 1-5" in Europe/London` or `every 4h`.

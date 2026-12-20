@@ -74,7 +74,7 @@ impl ConsentKey {
 }
 
 /// An act an assistant made for its human, which takes effect only once the human consents.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Act {
     /// A decision on the tool request `request_id` of `ant`.
@@ -94,7 +94,7 @@ impl Act {
 }
 
 /// The human's answer to an act.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ActAnswer {
     /// The act takes effect, as the human's own.
@@ -104,7 +104,7 @@ pub enum ActAnswer {
 }
 
 /// The human's answer to one act of `assistant`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ConfirmedAct {
     pub assistant: UserId,
     pub act: Act,
@@ -165,7 +165,7 @@ impl Record<'_> {
 
 /// The answers of `human` to its assistant's recent acts, signed by a device of the human. See the
 /// docs of the `consent` module.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Confirmations {
     pub human: UserId,
     /// Oldest first, at most [`MAX_CONFIRMED`].
@@ -235,7 +235,7 @@ impl Confirmations {
 
 /// The rules under which what `assistant` does for `human` takes effect unconfirmed, signed by a device of the human.
 /// An empty list allows nothing. See [`pre_allow_rule`] for the rules.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PreAllow {
     pub human: UserId,
     /// The assistant the rules are for: none other's acts take effect under them.

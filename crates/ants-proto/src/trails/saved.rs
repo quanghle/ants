@@ -11,7 +11,7 @@ use crate::{Error, MAX_TITLE, RunId, TrailName, TrailPlace, UserId};
 use crate::{SaveTrailRequest, TRAIL_RUNS_BUCKET, TRAILS_BUCKET};
 
 /// Who saved a trail: a human, with `ants trail save`, or an ant, with its `save_trail` tool.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Saver {
     Human { user: UserId },
@@ -39,7 +39,7 @@ impl std::fmt::Display for Saver {
 /// replaces or removes only those it saved ([`Saver`]), through `ants signer` ([`SaveTrailRequest`]), as ant
 /// credentials write none. Every ant and human reads them. Readers should treat unknown fields as additions, not
 /// errors.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SavedTrail {
     pub name: TrailName,
     pub description: String,

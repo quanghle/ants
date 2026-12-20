@@ -32,7 +32,7 @@ pub const MAX_FREEHAND: usize = 4000;
 
 /// A place on the map: a saved trail, entered at one of its waypoints, or at its start for a trail without waypoints.
 /// Shown as `trail@waypoint`, or `trail`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Place {
     pub trail: TrailName,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -50,7 +50,7 @@ impl fmt::Display for Place {
 
 /// What a trail's meta says of one of its places: what it is for, what state it takes, the outcomes it ends with,
 /// and, for a freehand place, the instructions its navigator follows in its own turns in place of a script.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PlaceSpec {
     pub description: String,
     /// What the state entering the place holds.
@@ -121,7 +121,7 @@ impl PlaceSpec {
 /// One of a trail's places as its meta declares it: the waypoint a run enters the trail at, and what the place is.
 /// A trail without waypoints has one place, its start, described by the trail's description, with the outcomes its meta
 /// gives beside it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TrailPlace {
     /// The waypoint; none for the start of a trail without waypoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -145,7 +145,7 @@ pub fn is_outcome_name(name: &str) -> bool {
 }
 
 /// How a leg of a run was entered: the move that led to it ([`crate::TrailLeg::via`]).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct LegVia {
     pub kind: MoveKind,
     #[serde(default, skip_serializing_if = "Mover::is_script")]
@@ -159,7 +159,7 @@ pub struct LegVia {
 }
 
 /// The kind of a move ([`LegVia::kind`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MoveKind {
     /// The run's first leg.
@@ -178,7 +178,7 @@ pub enum MoveKind {
 }
 
 /// Who made a move ([`LegVia::by`]).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "who", rename_all = "snake_case")]
 pub enum Mover {
     /// The trail's script, by its own code.
@@ -265,7 +265,7 @@ pub fn move_reason(reason: Option<&str>) -> Result<Option<String>, String> {
 /// What an ant answering a trail step asks of the step's run with change_route, or tells it of, the run it started
 /// with run_trail answering the step ([`RouteChange::run`]): its [`crate::NoticeKind::RouteChange`] notice on the
 /// step's thread carries it to the step's conductor ([`crate::Envelope::route_change`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RouteChange {
     pub kind: ChangeKind,
     /// The saved trail to go to; none only for a run told of that runs a script given inline.
@@ -288,7 +288,7 @@ pub struct RouteChange {
 }
 
 /// The kind of a route change ([`RouteChange::kind`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ChangeKind {
     /// A child run of the trail, after which the script goes on where it was with the step's answer unchanged.
@@ -353,7 +353,7 @@ impl RouteChange {
 /// A route change an ant asked while answering a step of a run, held in the run's session ([`TrailSession::changes`])
 /// until the step is answered, then with the step's answer, held from the script until the change is applied or
 /// refused.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct HeldChange {
     /// The step's call.
     pub call: u32,
@@ -369,7 +369,7 @@ pub struct HeldChange {
 
 /// A detour a run took while answering one of its steps ([`TrailRun::detours`]): a child run a change_route started,
 /// or a run the step's ant started with run_trail.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RunDetour {
     /// The leg of the route it was taken on, counted from 0.
     pub leg: u32,
@@ -402,7 +402,7 @@ impl RunDetour {
 
 /// Where a switch and return left its run to come back to ([`TrailRun::returns`]): when the route it switched to ends
 /// with a result, the run enters the trail and script of leg `leg` again, at `at`, the result its state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ReturnPoint {
     /// The leg of the route whose trail, pinned script included, the run comes back to, counted from 0.
     pub leg: u32,
@@ -413,7 +413,7 @@ pub struct ReturnPoint {
 }
 
 /// How a trail takes the route changes ants answering its steps ask for (its meta's `route_changes`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteChanges {
     /// Applied when the step is answered.

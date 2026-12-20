@@ -13,7 +13,7 @@ use crate::{ChannelId, UserId};
 /// A short quote of the message or post a human's reply answers ([`Envelope::quote`], [`ChannelPost::quote`]): its
 /// author and an excerpt of its text, so the recipient sees what is answered even when it never held that message.
 /// It is the sender's word only.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Quote {
     pub from: UserId,
     /// The excerpt, none when the quoted message was sealed and the reply is not ([`Quote::withheld`]).
@@ -52,7 +52,7 @@ impl Quote {
 }
 
 /// Where the channel post a mention notice tells of is ([`Envelope::mention`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Mention {
     pub channel: ChannelId,
     /// The post's id.

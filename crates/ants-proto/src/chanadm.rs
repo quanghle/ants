@@ -14,7 +14,7 @@ use crate::{
 };
 
 /// One change an owner asks for in a [`ChannelAdminRequest`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ChannelOp {
     /// Make `ant`, an ant or a human despite the field's name, a member.
@@ -57,7 +57,7 @@ impl ChannelOp {
 /// ([`ChannelAdminRequest::for_task`]), on [`subject::chanadm`]: core NATS, not
 /// stored. The ant repeats it with the same id while no answer arrives ([`CHANADM_REPEAT`]); the manager answers a
 /// repeat with its first answer. Only the requester's reply inboxes get the answer ([`ChannelAdminRequest::answers_on`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ChannelAdminRequest {
     pub id: Uuid,
     pub channel: ChannelId,
@@ -138,13 +138,13 @@ impl ChannelAdminRequest {
 }
 
 /// The channel manager's answer to a [`ChannelAdminRequest`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ChannelAdminReply {
     pub request_id: Uuid,
     pub outcome: ChannelAdminOutcome,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum ChannelAdminOutcome {
     /// The entry as stored at KV `revision` after the request, and what it changed; nothing changed and nothing was
@@ -161,8 +161,9 @@ pub enum ChannelAdminOutcome {
 }
 
 /// Why the channel manager did not apply a [`ChannelAdminRequest`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error, schemars::JsonSchema)]
 #[serde(tag = "refusal", content = "detail", rename_all = "snake_case")]
+#[schemars(rename = "ChannelRefusal")]
 pub enum Refusal {
     #[error("only the channel's owner may change it; {}", match owner {
         Some(owner) => format!("its owner is {owner}"),

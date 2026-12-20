@@ -12,7 +12,7 @@ use crate::UserId;
 pub const MAX_BLOCKER_BATCH_ITEMS: usize = 20;
 
 /// An episode as routed to one lead at one tier of a board's current lead chain.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct BlockerReceiptKey {
     pub board: BoardPrefix,
     pub recipient: UserId,
@@ -44,7 +44,7 @@ impl BlockerReceiptKey {
 }
 
 /// The receipt for a route represented in a successfully handled lead digest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct BlockerReceipt {
     pub key: BlockerReceiptKey,
     pub first_alerted_at: DateTime<Utc>,
@@ -54,7 +54,7 @@ pub struct BlockerReceipt {
 }
 
 /// A represented route and its bounded, redacted line.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct BlockerBatchItem {
     pub key: BlockerReceiptKey,
     pub line: String,
@@ -66,14 +66,14 @@ impl BlockerBatchItem {
 }
 
 /// The routes proposed for a digest in prompt order. All delivery identity and state come from the keeper.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct BlockerBatchDraft {
     pub items: Vec<BlockerBatchItem>,
     pub overflow_count: u32,
 }
 
 /// The durable stage of a digest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "stage", rename_all = "snake_case")]
 pub enum BlockerBatchState {
     Prepared,
@@ -82,7 +82,7 @@ pub enum BlockerBatchState {
 }
 
 /// The one digest the keeper is preparing, dispatching or waiting to settle for this recipient.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PendingBlockerBatch {
     pub batch_id: String,
     pub created_at: DateTime<Utc>,
@@ -94,7 +94,7 @@ pub struct PendingBlockerBatch {
 }
 
 /// A recipient's delivery state as viewed through the current board-lead scope.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct BlockerLedger {
     /// Advances on each preparation, including replacements. Fences a stale prepare after an empty ledger recurs.
     pub generation: u64,

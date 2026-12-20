@@ -21,7 +21,7 @@ use crate::{EnrollLeaf, Error, ThreadId, UserId, subject};
 ///
 /// The request carries the manager's user JWT (`credentials`) and its key's `signature` of [`AntRequest::signed`], so
 /// the signer takes only requests the manager made, whatever connection carried them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AntRequest {
     pub manager: UserId,
     /// The ant asked for.
@@ -135,7 +135,7 @@ impl AntRequest {
 }
 
 /// The answer to an [`AntRequest`], on [`subject::antreq_reply`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum AntReply {
     /// The user JWT of `public_key` for ant `name`, which completes its credentials with the seed kept on the

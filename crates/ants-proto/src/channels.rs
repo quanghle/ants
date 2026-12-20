@@ -18,7 +18,7 @@ use crate::{CHANNELS_BUCKET, HUMANS_BUCKET, WEBHOOK_ALLOW};
 /// manager on its owner's requests ([`ChannelEntry::apply`]).
 ///
 /// Readers should treat unknown fields as additions, not errors.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ChannelEntry {
     pub channel: ChannelId,
     /// The users in the channel, ants and humans, in the order they were added.
@@ -226,7 +226,7 @@ impl ChannelEntry {
 }
 
 /// A team a [`ChannelPost`] @mentions, which mentions the team's `lead` in its stead ([`ChannelPost::through_teams`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TeamMention {
     pub team: UserId,
     pub lead: UserId,
@@ -269,7 +269,7 @@ impl TeamPostRefusal {
 /// has left after it, the thread's owner when known, and the ant that created the thread when an ant did.
 ///
 /// Who is a human is the caller's to say, from the [`HUMANS_BUCKET`], as [`Humans`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ChannelPost {
     pub id: Uuid,
     pub channel: ChannelId,

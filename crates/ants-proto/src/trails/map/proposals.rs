@@ -21,7 +21,7 @@ pub const MAX_PROPOSAL_PLACES: usize = 20;
 pub const MAX_PROPOSAL_TEXT: usize = 500;
 
 /// What a proposal on the map asks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ProposalKind {
     /// Script a freehand place, or code a route as a scripted trail.
@@ -49,7 +49,7 @@ impl fmt::Display for ProposalKind {
 }
 
 /// Where a proposal stands with the ant that dreamed it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ProposalState {
     /// Offered by its last dream, not answered yet.
@@ -78,7 +78,7 @@ impl fmt::Display for ProposalState {
 }
 
 /// A finding of an ant's dream on the map, as humans see it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MapProposal {
     /// The finding's id, `<dream>.<n>`, which the ant answers it by.
     pub finding: String,
@@ -124,7 +124,7 @@ impl MapProposal {
 
 /// The proposals on the map of an ant's dreams in [`TRAIL_MAP_BUCKET`], under [`MapProposals::key`]: put anew by its
 /// daemon as they change, an empty list once none is left.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MapProposals {
     pub ant: UserId,
     /// The number of the ant's last dream.

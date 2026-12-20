@@ -11,6 +11,7 @@
 | [docs/config.md](config.md) | `config.toml`, shared settings, harnesses, fallbacks, templates, manager ants, spend caps, permissions, redaction, schedules |
 | [docs/auth.md](auth.md) | NKey/JWT credentials, revocations, backups, device encryption and sealed messages, admin orders, assistants, GitHub login, OS keystores, ACLs |
 | [docs/transport.md](transport.md) | Hub configuration, reverse proxy, leaf nodes, store-and-forward outboxes, HTTPS fallback bridge, Dev Tunnels |
+| [docs/api.md](api.md) | The generated authenticated HTTP and SSE contract, cursor and event vectors |
 | [docs/webhooks.md](webhooks.md) | HTTP webhook ingress, provider presets, human push notification sinks, quiet hours, digests, stand-ins |
 | [docs/hooks.md](hooks.md) | Read-only observer credentials, event feeds, JSON schemas, wire versioning |
 | [docs/operations.md](operations.md) | Platform specifics, upgrades, service units, managed `nats-server`, Prometheus monitoring for ants and services, daemon footprint |

@@ -98,7 +98,7 @@ impl std::str::FromStr for ForgeSubject {
 }
 
 /// One edge event of a forge, the payload of a message of [`FORGE_EVENTS`](crate::FORGE_EVENTS).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ForgeEvent {
     /// The event's id, also the `Nats-Msg-Id` of its message: no whitespace, no control character.
     pub id: String,
@@ -129,7 +129,7 @@ pub struct ForgeEvent {
 }
 
 /// What changed, tagged by `kind`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ForgeChange {
     Opened {
@@ -183,7 +183,7 @@ pub enum ForgeChange {
 }
 
 /// One check run of a `checks` change.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ForgeCheck {
     pub name: String,
     /// How the run stands, a [`ForgeRunState`](super::ForgeRunState) word: a reader ignores a state it does not know.

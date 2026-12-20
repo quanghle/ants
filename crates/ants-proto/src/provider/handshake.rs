@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::{PROTOCOL_VERSION, RpcError, valid_provider_name};
 
 /// A program's name and version: ants' or the provider's.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Info {
     pub name: String,
     pub version: String,
@@ -16,7 +16,7 @@ pub struct Info {
 
 /// What a side of the protocol serves or uses. A capability missing from a document reads as not declared, and one
 /// unknown is ignored.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct Capabilities {
     /// [`super::method::TOOLS_LIST`] and [`super::method::TOOLS_CALL`]: tools served to the ant's sessions.
@@ -88,7 +88,7 @@ impl fmt::Display for Capability {
 }
 
 /// The params of [`super::method::INITIALIZE`], ants' first request to a provider.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct InitializeParams {
     /// The protocol versions ants speaks.
     pub protocol_versions: Vec<u32>,
@@ -118,7 +118,7 @@ impl InitializeParams {
 }
 
 /// The result of [`super::method::INITIALIZE`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct InitializeResult {
     /// The version chosen, one of [`InitializeParams::protocol_versions`].
     pub protocol_version: u32,

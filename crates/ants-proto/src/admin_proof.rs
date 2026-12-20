@@ -31,7 +31,7 @@ pub const ENVELOPE_ADMIN_SIGNING_CONTEXT: &str = "ants-envelope-admin-v1";
 pub const CHANNEL_POST_ADMIN_SIGNING_CONTEXT: &str = "ants-channel-post-admin-v1";
 
 /// Proof that a request or message was signed by a human device carrying [`ADMIN_TAG`], never [`WEB_TAG`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AdminProof {
     /// The device's user JWT, signed by the bus's account.
     pub credentials: String,
@@ -272,7 +272,7 @@ impl ChannelPost {
 }
 
 /// What carried an admin's answer to a person wait, with the target its signature binds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AnswerCarrier {
     /// A message to `to`, the ant of the waiting attempt.
@@ -285,7 +285,7 @@ pub enum AnswerCarrier {
 /// [`TaskChange::WaitFired`] it ends ([`TaskRequest::answer_evidence`]): the fields of the message or post the admin's
 /// signature covers, its text and the rest hashed, so the keeper checks that signature itself, whatever the size of
 /// the message.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PersonAnswerEvidence {
     pub carrier: AnswerCarrier,
     pub message_id: Uuid,

@@ -142,6 +142,7 @@ jobs:
           dir=ants-$NAME-$TARGET
           mkdir -p "dist/$dir"
           cp "target/$TARGET/release/$exe" LICENSE README.md "dist/$dir/"
+          cp -R api "dist/$dir/"
           scripts/nats-server.sh "$NATS" "dist/$dir"
           "dist/$dir/$nats" --version
           cd dist
@@ -151,6 +152,10 @@ jobs:
             tar -czf "$dir.tar.gz" "$dir"
           fi
           rm -r "$dir"
+          if [ "$TARGET" = x86_64-unknown-linux-gnu ]; then
+            cp ../api/openapi.json openapi.json
+            tar -czf api-vectors.tar.gz -C ../api vectors
+          fi
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

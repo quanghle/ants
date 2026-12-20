@@ -1,0 +1,18 @@
+{
+  "colony": "A",
+  "registration": "reg",
+  "human": "alice",
+  "key": "UAB2CB576PHBBPQ5ODORRZ2LYCMWPZGWGCN2KDK7DXOIMZASKUY3RLKK",
+  "challenge": "challenge",
+  "expiry": "2026-12-20T15:32:13Z",
+  "signed": "ants-web-registration-v1\nA\nreg\nalice\nweb\nUAB2CB576PHBBPQ5ODORRZ2LYCMWPZGWGCN2KDK7DXOIMZASKUY3RLKK\nchallenge\n1797780733",
+  "signature": "5Ze4xrjXJlajUju07ilLddKx-THlL1tA86EFMOITk_ms8UvolQS5dFO8FiMLbIFlITHuthCEk03_yqMcXqbNBw",
+  "created": {"id":"reg","state":"pending"},
+  "pending": {"id":"reg","colony":"A","name":"alice","public_key":"UAB2CB576PHBBPQ5ODORRZ2LYCMWPZGWGCN2KDK7DXOIMZASKUY3RLKK","fingerprint":"3732ad6cca9e928b97b6665689cca29e65df9a17ff61a02ab9c36686c2be02cf","privilege":"web"},
+  "approved": {"state":"approved","challenge":"challenge","expires_at":1797780733},
+  "redemption": {"challenge":"challenge","signature":"5Ze4xrjXJlajUju07ilLddKx-THlL1tA86EFMOITk_ms8UvolQS5dFO8FiMLbIFlITHuthCEk03_yqMcXqbNBw"},
+  "native_created": {"id":"native-reg","state":"pending"},
+  "native_pending": {"id":"native-reg","colony":"A","name":"alice","public_key":"UKEY","fingerprint":"4ab2c1734b4d1a7fc1e6b5b873a6777d2320e85de055ded5b4f7e3209b7662e9","privilege":"device"},
+  "admin_pending": {"id":"admin-reg","colony":"A","name":"alice","public_key":"UKEY","fingerprint":"4ab2c1734b4d1a7fc1e6b5b873a6777d2320e85de055ded5b4f7e3209b7662e9","privilege":"admin"},
+  "decision": {"id":"admin-reg","decision":"confirm_admin","grant":"admin","challenge":"fresh","proof":{"response":"fresh-local-authentication"}}
+}

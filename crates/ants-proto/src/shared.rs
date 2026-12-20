@@ -70,7 +70,7 @@ pub fn is_shared_field(key: &str) -> bool {
 /// one before, the record is signed for the bucket's incarnation too ([`SharedSettings::incarnation`]), and readers
 /// refuse every record in a bucket without one. A record signed with a key revoked since (a revocation record in
 /// [`crate::DEVICES_BUCKET`]) counts no more, whenever it was stored.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SharedSettings {
     pub ant: UserId,
     /// The settings, by key of the ant's table, valued as admin orders carry them; a key left out stands for the

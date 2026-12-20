@@ -8,7 +8,7 @@ use crate::{Envelope, LogSeq, UserId, subject};
 
 /// A message an ant gave up on: it failed on every allowed delivery, or was not an envelope. Kept on
 /// [`subject::dead`] until the human replays or drops it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DeadLetter {
     /// The ant whose inbox held the message.
     pub ant: UserId,

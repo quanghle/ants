@@ -406,7 +406,7 @@ pub const SERVING_EVERY: Duration = Duration::from_hours(1);
 /// webhook serve` and each schedule as the value of their marker ([`webhook_marker_key`]), `ants channel serve` under
 /// [`channel_manager_serving_key`] and `ants keeper` under [`keeper_serving_key`]. Daemons publish the same in their [`ColonyEntry`]. Readers should treat unknown
 /// fields as additions.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Serving {
     /// Host name of the machine the process runs on.
     pub machine: String,

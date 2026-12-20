@@ -33,7 +33,7 @@ pub use review::{
 pub use watcher::{MAX_WATCH_OUTPUT, WatchWake};
 
 /// One message between ants, or between an ant and a human.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Envelope {
     pub id: Uuid,
     pub thread_id: ThreadId,
@@ -253,7 +253,7 @@ pub struct Envelope {
 /// What a summary request ([`Envelope::summary`]) asks to summarise: the entries of one thread, a TL;DR stored under
 /// the thread's [`summary_key`] in [`THREADS_BUCKET`] ([`ThreadSummary`]), or of every thread with entries since a
 /// time, a digest nobody stores. Either covers the entries up to [`LogSeq`] `upto`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SummaryRequest {
     #[serde(flatten)]
     pub of: SummaryOf,
@@ -265,7 +265,7 @@ pub struct SummaryRequest {
 }
 
 /// The entries a [`SummaryRequest`] covers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SummaryOf {
     /// A TL;DR of one thread.

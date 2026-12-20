@@ -1,0 +1,1172 @@
+//! The HTTP/SSE wire, cursor codec and generated document stay in sync with shared vectors.
+
+use std::collections::BTreeSet;
+
+use ants_proto::api::*;
+use serde_json::{Value, json};
+
+fn principal() -> CursorPrincipal {
+    CursorPrincipal { kind: "human".into(), name: "alice".into(), device: Some("dev-1".into()) }
+}
+fn source(kind: &str) -> Position {
+    Position { pos: 42, source: CursorSource { kind: kind.into(), incarnation: "source-1".into() } }
+}
+fn key() -> &'static [u8] {
+    b"0123456789abcdef0123456789abcdef"
+}
+
+fn validate(name: &str, instance: &Value) -> Vec<String> {
+    let document = openapi();
+    let schema = json!({"$schema":"https://json-schema.org/draft/2020-12/schema","$ref":format!("#/components/schemas/{name}"),"components":{"schemas":document["components"]["schemas"]}});
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    validator.iter_errors(instance).map(|e| e.to_string()).collect()
+}
+
+fn snapshot(name: &str) -> Value {
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/snapshots")
+        .join(format!("wire_snapshots__{name}.snap"));
+    let text = std::fs::read_to_string(file).unwrap();
+    serde_json::from_str(text.split_once("\n---\n").unwrap().1).unwrap()
+}
+
+#[test]
+fn emitted_schemas_validate_owning_wire_snapshots_and_reject_ambiguous_events() {
+    for (name, snapshots) in [
+        ("Envelope", &["envelope_message", "envelope_full"][..]),
+        ("TaskRequest", &["task_request", "task_request_answer_evidence", "task_request_webhook"][..]),
+        ("Task", &["task"][..]),
+        ("ColonyEntry", &["colony_entry"][..]),
+        ("ReadMarker", &["read_marker"][..]),
+        ("ChannelAdminRequest", &["channel_admin_request"][..]),
+        ("TeamAdminRequest", &["team_admin_request"][..]),
+        ("ReactionsRequest", &["reactions_request"][..]),
+        ("QueueRequest", &["queue_request"][..]),
+        ("MemoriesRequest", &["memories_request"][..]),
+        ("AdminOrder", &[][..]),
+        ("TrailRequest", &["trail_requests"][..]),
+        ("SaveTrailRequest", &[][..]),
+    ] {
+        for file in snapshots {
+            let value = snapshot(file);
+            if value.is_array() {
+                for value in value.as_array().unwrap() {
+                    assert!(validate(name, value).is_empty(), "{name}/{file}: {:?}", validate(name, value));
+                }
+            } else {
+                assert!(validate(name, &value).is_empty(), "{name}/{file}: {:?}", validate(name, &value));
+            }
+        }
+    }
+    let vectors: Value = serde_json::from_str(include_str!("../../../api/vectors/events.json")).unwrap();
+    for vector in vectors["events"].as_array().unwrap() {
+        assert!(validate("Event", &vector["data"]).is_empty(), "{vector}: {:?}", validate("Event", &vector["data"]));
+    }
+    for row in vectors["transcript"].as_array().unwrap() {
+        assert!(validate("Event", &row["receive"]).is_empty(), "{row}: {:?}", validate("Event", &row["receive"]));
+    }
+    let home_event = json!({"event":"snapshot","data":{"scope":"home:alice","part":0,"last":true,"watermark":5,"entities":[{"kind":"home","key":"alice","rev":5,"body":vectors["home"]}]}});
+    assert!(validate("Event", &home_event).is_empty(), "{:?}", validate("Event", &home_event));
+    let mut bad = vectors["events"][2]["data"].clone();
+    bad["data"]["body"] = json!({"kind":"message","id":"fake"});
+    assert!(!validate("Event", &bad).is_empty());
+    bad["data"].as_object_mut().unwrap().remove("body");
+    assert!(validate("Event", &bad).is_empty());
+    bad["data"]["op"] = json!("delete");
+    assert!(validate("Event", &bad).is_empty());
+    bad["data"]["body"] = json!({"anything":true});
+    assert!(!validate("Event", &bad).is_empty());
+    let task = openapi()["components"]["schemas"]["TaskRequest"].clone();
+    assert!(!task["required"].as_array().unwrap().contains(&json!("last")));
+    assert!(task["properties"].get("last").is_some());
+    assert!(!openapi()["components"]["schemas"]["Task"]["properties"].as_object().unwrap().is_empty());
+}
+
+fn signed_home() -> (String, Home) {
+    signed_home_with_tags(&[ants_proto::AssistantOf::tag(&"alice".parse().unwrap())])
+}
+
+fn signed_home_with_tags(tags: &[String]) -> (String, Home) {
+    use data_encoding::BASE64URL_NOPAD;
+    use nkeys::KeyPair;
+    let account = KeyPair::new_account();
+    let device = KeyPair::new_user();
+    let assistant = KeyPair::new_user();
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-20T15:32:13Z").unwrap().to_utc();
+    let jwt = |key: &KeyPair, name: &str, tags: &[String]| {
+        let header = BASE64URL_NOPAD.encode(br#"{"typ":"JWT","alg":"ed25519-nkey"}"#);
+        let body = BASE64URL_NOPAD.encode(
+            json!({"sub":key.public_key(),"iss":account.public_key(),"name":name,"nats":{"type":"user","tags":tags}})
+                .to_string()
+                .as_bytes(),
+        );
+        let signed = format!("{header}.{body}");
+        format!("{signed}.{}", BASE64URL_NOPAD.encode(&account.sign(signed.as_bytes()).unwrap()))
+    };
+    let device_id = ants_proto::DeviceId::generate();
+    let mut grant = ants_proto::AssistantGrant::new(
+        "alice".parse().unwrap(),
+        Some("dev-a".parse().unwrap()),
+        now,
+        jwt(&device, "alice", &[device_id.tag()]),
+    );
+    grant.signature = BASE64URL_NOPAD.encode(&device.sign(&grant.signed()).unwrap());
+    let record = ants_proto::AssistantRecord { jwt: jwt(&assistant, "dev-a", tags) };
+    let evidence = HomeEvidence {
+        grant: Lookup::Present {
+            key: "alice.assistant".into(),
+            revision: 1,
+            value: BASE64URL_NOPAD.encode(&serde_json::to_vec(&grant).unwrap()),
+        },
+        record: Lookup::Present {
+            key: "dev-a.assistant".into(),
+            revision: 2,
+            value: BASE64URL_NOPAD.encode(&serde_json::to_vec(&record).unwrap()),
+        },
+        key_status: KeyStatus::Unrevoked { key: assistant.public_key(), revision: 3, epoch: 3 },
+        authorization_epoch: 3,
+    };
+    (
+        account.public_key(),
+        Home {
+            colony: "A".into(),
+            human: "alice".into(),
+            epoch: 2,
+            revision: 5,
+            authorization_epoch: 3,
+            observed_at: now,
+            basis: AssistantBasis::Included { ant: "dev-a".into(), key: assistant.public_key() },
+            count: Some(0),
+            items: vec![],
+            evidence,
+        },
+    )
+}
+
+#[test]
+fn signed_directory_vectors_validate_and_verify() {
+    use ants_proto::accounts::{ColonyEntry, ColonyEvent, ColonyKind, ColonyState, SignedRecord};
+    let key = nkeys::KeyPair::new_user();
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-20T15:32:13Z").unwrap().to_utc();
+    let colony = ColonyEntry {
+        colony: "A_BUS".into(),
+        name: "studio".into(),
+        kind: ColonyKind::Team,
+        state: ColonyState::Active,
+    };
+    let record = SignedRecord::sign(&key, 2, now, colony).unwrap();
+    let value = serde_json::to_value(&record).unwrap();
+    assert!(validate("AccountColony", &value).is_empty(), "{:?}", validate("AccountColony", &value));
+    assert!(
+        SignedRecord::<ColonyEntry>::verify_slice(&serde_json::to_vec(&value).unwrap(), &[&key.public_key()]).is_ok()
+    );
+    assert!(!validate("ColonyEntry", &value).is_empty());
+    assert!(validate("ColonyEntry", &snapshot("colony_entry")).is_empty());
+    let event = Lifecycle(
+        SignedRecord::sign(
+            &key,
+            3,
+            now,
+            LifecycleEvent::Colony(ColonyEvent::ColonyCreated {
+                colony: "A_BUS".into(),
+                name: "studio".into(),
+                kind: ColonyKind::Team,
+            }),
+        )
+        .unwrap(),
+    );
+    let value = serde_json::to_value(&event).unwrap();
+    assert!(validate("Lifecycle", &value).is_empty(), "{:?}", validate("Lifecycle", &value));
+    let wire = serde_json::to_vec(&value).unwrap();
+    assert_eq!(SignedRecord::<LifecycleEvent>::verify_slice(&wire, &[&key.public_key()]).unwrap(), event.0);
+    let stream = json!({"event":"change","data":{"scope":"accounts-directory","kind":"lifecycle","key":"event","rev":3,"op":"put","body":value}});
+    assert!(validate("Event", &stream).is_empty(), "{:?}", validate("Event", &stream));
+    let vectors: Value = serde_json::from_str(include_str!("../../../api/vectors/events.json")).unwrap();
+    let directory = &vectors["directory"];
+    let pinned = directory["key"].as_str().unwrap();
+    assert!(
+        SignedRecord::<ColonyEntry>::verify_slice(&serde_json::to_vec(&directory["record"]).unwrap(), &[pinned])
+            .is_ok()
+    );
+    assert!(
+        SignedRecord::<LifecycleEvent>::verify_slice(&serde_json::to_vec(&directory["event"]).unwrap(), &[pinned])
+            .is_ok()
+    );
+    assert!(validate("AccountColony", &directory["record"]).is_empty());
+    assert!(validate("Lifecycle", &directory["event"]).is_empty());
+    let stream = json!({"event":"change","data":{"scope":"accounts-directory","kind":"lifecycle","key":"event","rev":3,"op":"put","body":directory["event"]}});
+    assert!(validate("Event", &stream).is_empty());
+}
+
+#[test]
+fn home_evidence_fences_exclusion_unavailability_and_independent_verification() {
+    let (account, home) = signed_home();
+    let now = home.observed_at;
+    assert_eq!(home.available_count(&account, now), Ok(Some(0)));
+    assert!(validate("Home", &serde_json::to_value(&home).unwrap()).is_empty());
+    let mut bad = home.clone();
+    bad.evidence.key_status = KeyStatus::Unrevoked { key: "Uwrong".into(), revision: 3, epoch: 3 };
+    assert!(bad.verify(&account, now).is_err());
+    assert!(bad.available_count(&account, now).is_err());
+    bad = home.clone();
+    bad.evidence.key_status = KeyStatus::Unrevoked {
+        key: match &home.basis {
+            AssistantBasis::Included { key, .. } => key.clone(),
+            _ => unreachable!(),
+        },
+        revision: 3,
+        epoch: 4,
+    };
+    assert!(bad.verify(&account, now).is_err());
+    bad = home.clone();
+    bad.authorization_epoch = 4;
+    assert!(bad.verify(&account, now).is_err());
+    bad = home.clone();
+    bad.evidence.key_status = KeyStatus::Revoked {
+        key: match &home.basis {
+            AssistantBasis::Included { key, .. } => key.clone(),
+            _ => unreachable!(),
+        },
+        revision: 3,
+        epoch: 3,
+    };
+    assert_eq!(bad.verify(&account, now), Ok(AssistantBasis::Excluded));
+    assert_eq!(bad.available_count(&account, now), Ok(None));
+    bad.basis = AssistantBasis::Excluded;
+    bad.count = Some(7);
+    assert_eq!(bad.available_count(&account, now), Ok(Some(7)));
+    bad = home.clone();
+    bad.evidence.grant = Lookup::Absent { key: "alice.assistant".into(), revision: 1 };
+    bad.evidence.record = Lookup::NotQueried;
+    bad.evidence.key_status = KeyStatus::NotQueried;
+    bad.basis = AssistantBasis::Excluded;
+    bad.count = None;
+    assert_eq!(bad.verify(&account, now), Ok(AssistantBasis::Excluded));
+    assert_eq!(bad.available_count(&account, now), Ok(None));
+    bad.count = Some(7);
+    assert_eq!(bad.available_count(&account, now), Ok(Some(7)));
+    bad.evidence.grant = Lookup::Unavailable { key: "alice.assistant".into() };
+    bad.basis = AssistantBasis::Unavailable;
+    assert_eq!(bad.verify(&account, now), Ok(AssistantBasis::Unavailable));
+    assert!(validate("Home", &serde_json::to_value(&bad).unwrap()).is_empty());
+    for tags in [vec![], vec![ants_proto::AssistantOf::tag(&"bob".parse().unwrap())]] {
+        let (divergent_account, mut divergent) = signed_home_with_tags(&tags);
+        let included = divergent.basis.clone();
+        divergent.basis = AssistantBasis::Excluded;
+        divergent.count = Some(7);
+        divergent.evidence.key_status = KeyStatus::NotQueried;
+        assert_eq!(divergent.verify(&divergent_account, now), Ok(AssistantBasis::Excluded));
+        assert_eq!(divergent.available_count(&divergent_account, now), Ok(Some(7)));
+        divergent.basis = included;
+        assert_eq!(divergent.available_count(&divergent_account, now), Ok(None));
+        divergent.basis = AssistantBasis::Unavailable;
+        assert_eq!(divergent.available_count(&divergent_account, now), Ok(None));
+    }
+    let mut changed = home.clone();
+    changed.revision += 1;
+    assert_eq!(changed.evidence, home.evidence);
+    assert_eq!(changed.available_count(&account, now), Ok(Some(0)));
+}
+
+#[test]
+fn generated_openapi_matches_checked_in_document_and_all_references_resolve() {
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../api/openapi.json");
+    let document = openapi();
+    let mut sorted = document.clone();
+    sorted.sort_all_objects();
+    assert_eq!(serde_json::to_string(&document).unwrap(), serde_json::to_string(&sorted).unwrap());
+    let rendered = format!("{}\n", serde_json::to_string_pretty(&document).unwrap());
+    if std::env::var_os("ANTS_WRITE_API").is_some() {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, &rendered).unwrap();
+    }
+    let checked = std::fs::read_to_string(file)
+        .expect("run ANTS_WRITE_API=1 cargo test -p ants-proto --test api to generate the document");
+    assert_eq!(checked, rendered, "OpenAPI drift: run ANTS_WRITE_API=1 cargo test -p ants-proto --test api");
+    assert_eq!(document["info"]["x-ants-protocol"], PROTOCOL);
+    assert!(document["paths"]["/v1/version"]["get"]["responses"].get("426").is_none());
+    assert_eq!(document["paths"]["/v1/colonies/{c}/events"]["get"]["x-ants-scopes"]["home:<human>"], json!(["home"]));
+    assert_eq!(document["paths"]["/v1/host/directory/events"]["get"]["security"], json!([{"directory":[]}]));
+    let colony = &document["paths"]["/v1/colonies/{c}/events"]["get"];
+    assert!(colony["parameters"].as_array().unwrap().iter().any(|v| v["name"] == "c" && v["required"] == true));
+    assert!(colony["responses"]["400"]["x-ants-codes"].as_array().unwrap().contains(&json!("invalid_cursor")));
+    assert!(colony["responses"]["429"]["headers"].get("Retry-After").is_some());
+    assert!(colony["responses"]["503"]["headers"].get("Retry-After").is_some());
+    let host = &document["paths"]["/v1/host/directory/events"]["get"];
+    assert!(!host["parameters"].as_array().unwrap().iter().any(|v| v["name"] == "scope"));
+    let forge = &document["paths"]["/v1/colonies/{c}/forge/events"]["post"];
+    assert!(forge["responses"]["200"]["content"].get("application/json").is_some());
+    assert!(forge["responses"]["200"]["content"].get("text/event-stream").is_none());
+    assert!(!forge["parameters"].as_array().unwrap().iter().any(|v| v["name"] == "stream"));
+    let redemption = &document["paths"]["/v1/colonies/{c}/registrations/{id}/redeem"]["post"];
+    assert!(redemption.get("security").is_none());
+    let boards = &document["paths"]["/v1/colonies/{c}/boards"]["get"];
+    assert!(boards["parameters"].as_array().unwrap().iter().any(|v| v["name"] == "cursor"));
+    assert!(boards["parameters"].as_array().unwrap().iter().any(|v| v["name"] == "limit"));
+    assert!(document["paths"]["/v1/colonies/{c}/messages/{id}"]["get"]["responses"].get("410").is_some());
+    assert!(document["paths"]["/v1/colonies/{c}/attachments"]["post"]["responses"].get("413").is_some());
+    assert!(document["paths"]["/v1/colonies/{c}/attachments/{id}"]["get"]["responses"].get("410").is_some());
+    assert!(
+        document["paths"]["/v1/colonies/{c}/ants/{name}"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+            ["$ref"]
+            == "#/components/schemas/ColonyEntry"
+    );
+    assert!(
+        document["components"]["schemas"]["AccountColony"]["properties"]["payload"]["$ref"]
+            == "#/components/schemas/AccountColonyEntry"
+    );
+    for (name, component) in document["components"]["schemas"].as_object().unwrap() {
+        assert!(!name.is_empty(), "{component}");
+    }
+    fn refs(value: &Value, document: &Value) {
+        match value {
+            Value::Object(map) => {
+                for (key, value) in map {
+                    if key == "$ref" {
+                        let path = value.as_str().unwrap();
+                        assert!(document.pointer(path.strip_prefix('#').unwrap()).is_some(), "{path}");
+                    }
+                    refs(value, document);
+                }
+            }
+            Value::Array(array) => {
+                for value in array {
+                    refs(value, document);
+                }
+            }
+            _ => {}
+        }
+    }
+    refs(&document, &document);
+    let mut unique = BTreeSet::new();
+    for route in ROUTES {
+        assert!(unique.insert((route.method, route.path)), "{route:?}");
+        assert!(document["paths"][route.path][route.method.to_ascii_lowercase()].is_object(), "{route:?}");
+        assert!(route.errors.iter().all(|code| ErrorCode::ALL.contains(code)));
+        let operation = &document["paths"][route.path][route.method.to_ascii_lowercase()];
+        if let Some(params) = operation.get("parameters").and_then(Value::as_array) {
+            let mut names = BTreeSet::new();
+            for param in params {
+                assert!(
+                    names.insert((param["in"].as_str().unwrap(), param["name"].as_str().unwrap())),
+                    "{route:?}: {param}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn routes_and_policy_match_the_v5_surfaces() {
+    let alice: ants_proto::UserId = "alice".parse().unwrap();
+    let web = ants_proto::Permissions::for_web(&alice);
+    assert_eq!(
+        route("PUT", "/v1/colonies/A/read-marks/alice").unwrap().allows(Some(Role::Web)),
+        web.publishes(&ants_proto::subject::read_marker(&alice))
+    );
+    assert_eq!(
+        route("POST", "/v1/colonies/A/reactions").unwrap().allows(Some(Role::Web)),
+        web.publishes(&ants_proto::subject::react(&alice))
+    );
+    assert_eq!(
+        route("POST", "/v1/colonies/A/teams").unwrap().allows(Some(Role::Web)),
+        web.publishes(&ants_proto::subject::kv(ants_proto::TEAMS_BUCKET, ants_proto::TEAM_DIRECTORY_KEY))
+    );
+    assert!(web.publishes(&ants_proto::subject::taskread_web(&alice)));
+    assert!(route("GET", "/v1/version").unwrap().allows(None));
+    assert!(route("GET", "/v1/colonies/A/events?stream=1").unwrap().allows(Some(Role::Web)));
+    assert!(route("GET", "/v1/colonies/A/tasks/t-1").unwrap().allows(Some(Role::Web)));
+    assert!(!route("POST", "/v1/colonies/A/tasks/requests").unwrap().allows(Some(Role::Web)));
+    assert!(!route("POST", "/v1/colonies/A/reactions").unwrap().allows(Some(Role::Web)));
+    assert!(route("POST", "/v1/colonies/A/teams").unwrap().allows(Some(Role::Web)));
+    assert!(route("PUT", "/v1/colonies/A/read-marks/alice").unwrap().allows(Some(Role::Web)));
+    assert!(!route("PUT", "/v1/colonies/A/read-marks/alice").unwrap().allows(Some(Role::Forge)));
+    assert!(route("POST", "/v1/colonies/A/admin-orders").unwrap().allows(Some(Role::Admin)));
+    assert!(!route("POST", "/v1/colonies/A/admin-orders").unwrap().allows(Some(Role::Web)));
+    assert!(!route("GET", "/v1/host/directory/events").unwrap().allows(Some(Role::Forge)));
+    assert!(route("GET", "/v1/host/directory/events").unwrap().allows(Some(Role::DirectoryReader)));
+    assert!(!route("GET", "/v1/colonies/A/events").unwrap().allows(Some(Role::DirectoryReader)));
+    let stream = route("GET", "/v1/colonies/A/events").unwrap();
+    assert!(stream.allows(Some(Role::Forge)));
+    assert!(stream.allows_scope(Some(Role::Forge), "revocations"));
+    assert!(!stream.allows_scope(Some(Role::Forge), "messages"));
+    assert!(!stream.allows_scope(Some(Role::Human), "revocations"));
+    assert!(stream.allows_scope(Some(Role::Server), "revocations"));
+    assert!(stream.allows_scope(Some(Role::Web), "home:alice"));
+    assert!(!stream.allows_scope(Some(Role::Web), "home:"));
+    assert!(route("POST", "/v1/colonies/A/registrations").unwrap().allows(None));
+    assert!(route("POST", "/v1/colonies/A/registrations/1/redeem").unwrap().allows(None));
+    assert_eq!(
+        route("GET", "/v1/colonies/{c}/home/{human}").unwrap().path(&[("c", "A"), ("human", "alice")]),
+        "/v1/colonies/A/home/alice"
+    );
+}
+
+#[test]
+fn cursor_vectors_and_binding_fences() {
+    let vectors: Value = serde_json::from_str(include_str!("../../../api/vectors/cursors.json")).unwrap();
+    let codec = CursorCodec::new(&[key(), b"11111111111111111111111111111111"]).unwrap();
+    let cursor = Cursor {
+        v: 1,
+        epoch: 2,
+        colony: "A".into(),
+        scopes: [("messages".into(), source("js")), ("home:alice".into(), source("sql"))].into(),
+        server: "S".into(),
+        principal: principal(),
+    };
+    let token = codec.colony(&cursor).unwrap();
+    assert_eq!(token, vectors["colony"]);
+    assert_eq!(codec.decode_colony(&token, "S", "A", &principal()).unwrap(), cursor);
+    assert!(codec.decode_colony(&token, "S", "B", &principal()).is_err());
+    assert!(codec.decode_colony(&token, "T", "A", &principal()).is_err());
+    assert!(
+        codec
+            .decode_colony(&token, "S", "A", &CursorPrincipal { device: Some("dev-2".into()), ..principal() })
+            .is_err()
+    );
+    assert!(codec.decode_colony(&format!("{token}="), "S", "A", &principal()).is_err());
+    let mut bytes = data_encoding::BASE64URL_NOPAD.decode(token.as_bytes()).unwrap();
+    bytes[0] ^= 1;
+    assert!(codec.decode_colony(&data_encoding::BASE64URL_NOPAD.encode(&bytes), "S", "A", &principal()).is_err());
+    let host = HostCursor {
+        v: 1,
+        host: "H".into(),
+        epoch: 3,
+        reader: "R".into(),
+        scopes: [("accounts-directory".into(), source("host"))].into(),
+        server: "S".into(),
+        service: "F".into(),
+        namespace: "host".into(),
+    };
+    let token = codec.host(&host).unwrap();
+    assert_eq!(token, vectors["host"]);
+    assert_eq!(codec.decode_host(&token, "S", "H", "F", "R").unwrap(), host);
+    assert!(codec.decode_host(&token, "S", "H", "G", "R").is_err());
+    assert!(codec.decode_host(&token, "S", "H", "F", "Q").is_err());
+    assert!(codec.decode_colony(&token, "S", "H", &principal()).is_err());
+    assert!(CursorCodec::new(&[]).is_err());
+    assert!(CursorCodec::new(&[b"short"]).is_err());
+    let old = CursorCodec::new(&[b"11111111111111111111111111111111"]).unwrap();
+    let old_token = old.colony(&cursor).unwrap();
+    assert_eq!(codec.decode_colony(&old_token, "S", "A", &principal()).unwrap(), cursor);
+}
+
+#[test]
+fn signing_vectors_are_canonical_and_ordered() {
+    let vectors: Value = serde_json::from_str(include_str!("../../../api/vectors/signing.json")).unwrap();
+    for vector in vectors.as_array().unwrap() {
+        let path = vector["path"].as_str().unwrap();
+        assert!(canonical_path(path), "{path}");
+        assert_eq!(
+            data_encoding::HEXLOWER.encode(&signing_bytes(
+                vector["method"].as_str().unwrap(),
+                path,
+                vector["body"].as_str().unwrap().as_bytes(),
+                vector["timestamp"].as_str().unwrap(),
+                vector["nonce"].as_str().unwrap()
+            )),
+            vector["signed_hex"]
+        );
+    }
+    assert_eq!(encode_query("task:a-1"), "task%3Aa-1");
+    assert!(!canonical_path("/v1/events?scope=task:a-1"));
+    assert!(!canonical_path("/v1/events?scope=task%3aa-1"));
+    assert!(canonical_path("/v1/colonies/A/forge/state/key%3Avalue"));
+    assert!(!canonical_path("/v1/events?scope=%FF"));
+    assert!(!canonical_path("/v1/events?scope=task%3Aa-1&scope"));
+}
+
+#[test]
+fn event_errors_and_home_vectors_keep_their_wire_shape() {
+    let vectors: Value = serde_json::from_str(include_str!("../../../api/vectors/events.json")).unwrap();
+    for vector in vectors["events"].as_array().unwrap() {
+        let event: Event = serde_json::from_value(vector["data"].clone()).unwrap();
+        assert_eq!(event.name(), vector["name"]);
+        assert_eq!(event.carries_id(), vector["id"]);
+        assert_eq!(serde_json::to_value(&event).unwrap(), vector["data"]);
+        let frame = event.frame(Some("opaque")).unwrap();
+        assert!(frame.starts_with(&format!("event: {}\ndata: ", event.name())));
+        assert_eq!(frame.contains("id: opaque\n"), event.carries_id());
+    }
+    for (code, status) in vectors["errors"].as_object().unwrap() {
+        let parsed: ErrorCode = serde_json::from_value(json!(code)).unwrap();
+        assert_eq!(parsed.name(), code);
+        assert_eq!(u64::from(parsed.status()), status.as_u64().unwrap());
+        let problem = Problem::new(parsed);
+        assert_eq!(problem.status, parsed.status());
+        assert_eq!(serde_json::to_value(problem).unwrap()["code"], *code);
+    }
+    assert!(Scope::new("home:alice").unwrap().home_human() == Some("alice"));
+    assert!(Scope::new("status").unwrap().ephemeral());
+    assert!(Scope::new("home:").is_err());
+    assert!(scopes(&["messages"; MAX_SCOPES + 1]).is_err());
+    assert!(serde_json::from_value::<Scope>(json!("invalid")).is_err());
+    assert_eq!(Problem::version(0, 2, 1).fix.as_deref(), Some("ants update (or reload the page)"));
+    assert_eq!(Problem::version(3, 2, 1).fix.as_deref(), Some("ants-server update (hub first)"));
+    let home: Home = serde_json::from_value(vectors["home"].clone()).unwrap();
+    assert_eq!(serde_json::to_value(&home).unwrap(), vectors["home"]);
+    assert_eq!(home.available_count(vectors["home_account"].as_str().unwrap(), home.observed_at), Ok(Some(0)));
+    for case in vectors["home_cases"].as_array().unwrap() {
+        let mut value = serde_json::to_value(&home).unwrap();
+        if case["basis"] == "excluded" {
+            value["basis"] = json!({"kind":"excluded"});
+        }
+        if case["basis"] == "unavailable" {
+            value["basis"] = json!({"kind":"unavailable"});
+        }
+        if case.get("count").is_some() {
+            value["count"] = case["count"].clone();
+        }
+        if value["count"].is_null() {
+            value.as_object_mut().unwrap().remove("count");
+        }
+        for field in ["grant", "record", "key_status"] {
+            if case.get(field).is_some() {
+                value["evidence"][field] = case[field].clone();
+            }
+        }
+        if let Some(revision) = case.get("revision") {
+            value["revision"] = revision.clone();
+        }
+        assert!(validate("Home", &value).is_empty(), "{case}: {:?}", validate("Home", &value));
+        let changed: Home = serde_json::from_value(value).unwrap();
+        if case.get("valid") == Some(&json!(false)) {
+            assert!(changed.verify(vectors["home_account"].as_str().unwrap(), home.observed_at).is_err());
+            assert!(changed.available_count(vectors["home_account"].as_str().unwrap(), home.observed_at).is_err());
+        } else if case["name"] == "zero" || case["name"] == "reconnect" || case["name"] == "evidence_only_revision" {
+            assert_eq!(
+                changed.available_count(vectors["home_account"].as_str().unwrap(), home.observed_at),
+                Ok(Some(0))
+            );
+        } else if case["name"] == "early_exclusion" || case["name"] == "revoked" {
+            assert_eq!(
+                changed.verify(vectors["home_account"].as_str().unwrap(), home.observed_at),
+                Ok(AssistantBasis::Excluded)
+            );
+            assert_eq!(
+                changed.available_count(vectors["home_account"].as_str().unwrap(), home.observed_at),
+                Ok(Some(7))
+            );
+        } else if case["name"] == "unavailable" {
+            assert_eq!(
+                changed.verify(vectors["home_account"].as_str().unwrap(), home.observed_at),
+                Ok(AssistantBasis::Unavailable)
+            );
+        } else if case["name"] == "late_response" {
+            assert!(changed.revision < home.revision);
+        }
+    }
+    assert_eq!(
+        Home { basis: AssistantBasis::Unavailable, ..home }
+            .available_count(vectors["home_account"].as_str().unwrap(), home.observed_at),
+        Ok(None)
+    );
+    let refusal = Refusal::Task { reason: ants_proto::TaskRefusal::NoLog };
+    let value = serde_json::to_value(&refusal).unwrap();
+    assert_eq!(value["reason"]["refusal"], "no_log");
+    assert_eq!(serde_json::from_value::<Refusal>(value).unwrap(), refusal);
+}
+
+#[test]
+fn stream_policy_and_operation_contracts_are_explicit() {
+    let doc = openapi();
+    let colony = &doc["paths"]["/v1/colonies/{c}/events"]["get"];
+    let host = &doc["paths"]["/v1/host/directory/events"]["get"];
+    let forge = &doc["paths"]["/v1/colonies/{c}/forge/events"]["post"];
+    for op in [colony, host] {
+        assert!(op["parameters"].as_array().unwrap().iter().any(|v| v["name"] == "stream"));
+        assert!(op["responses"]["400"]["x-ants-codes"].as_array().unwrap().contains(&json!("invalid_cursor")));
+    }
+    assert!(colony["parameters"].as_array().unwrap().iter().any(|v| v["name"] == "c" && v["required"] == true));
+    assert!(host["parameters"].as_array().unwrap().iter().all(|v| v["name"] != "scope" && v["name"] != "c"));
+    assert!(forge["responses"]["200"]["content"].get("application/json").is_some());
+    assert!(forge["responses"]["200"]["content"].get("text/event-stream").is_none());
+    assert!(forge.get("parameters").is_none_or(|v| v.as_array().unwrap().iter().all(|v| v["name"] != "stream")));
+    assert!(forge["responses"]["429"]["headers"].get("Retry-After").is_some());
+    assert!(forge["responses"]["503"]["headers"].get("Retry-After").is_some());
+    for (name, component) in [
+        ("TaskRequest", "TaskRequest"),
+        ("TaskDraft", "TaskDraft"),
+        ("TaskChange", "TaskChange"),
+        ("Attachment", "Attachment"),
+    ] {
+        assert!(
+            doc["components"]["schemas"][component].get("properties").is_some()
+                || doc["components"]["schemas"][component].get("oneOf").is_some(),
+            "{name}"
+        );
+    }
+    let task = &doc["components"]["schemas"]["TaskRequest"];
+    assert!(task["required"].as_array().unwrap().contains(&json!("id")));
+    assert!(task["required"].as_array().unwrap().contains(&json!("by")));
+    assert!(task["required"].as_array().unwrap().contains(&json!("op")));
+    assert!(task["properties"].get("last").is_some());
+    assert!(doc["components"]["schemas"]["TaskOp"].get("oneOf").is_some());
+    assert!(doc["components"]["schemas"]["Attachment"]["required"].as_array().unwrap().contains(&json!("sha256")));
+    assert!(doc["components"]["schemas"]["Envelope"]["required"].as_array().unwrap().contains(&json!("sent_at")));
+    assert!(doc["components"]["schemas"]["ForgeEvent"]["properties"].get("source").is_some());
+    assert!(doc["components"]["schemas"]["ForgeChange"].get("oneOf").is_some());
+    let web = &doc["paths"]["/v1/colonies/{c}/registrations"]["post"];
+    assert_eq!(
+        web["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/RegistrationRequest"
+    );
+    let redeem = &doc["paths"]["/v1/colonies/{c}/registrations/{id}/redeem"]["post"];
+    assert!(redeem.get("security").is_none());
+    assert_eq!(
+        redeem["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/WebRedemption"
+    );
+    assert_eq!(
+        redeem["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/WebCredentials"
+    );
+    let registration = &doc["components"]["schemas"]["RegistrationRequest"];
+    assert!(registration["properties"].get("reply_xkey").is_none());
+    let web_redemption = &doc["components"]["schemas"]["WebRedemption"];
+    assert!(web_redemption["required"].as_array().unwrap().contains(&json!("signature")));
+    assert!(web_redemption["required"].as_array().unwrap().contains(&json!("challenge")));
+    assert!(doc["components"]["schemas"]["Change"]["properties"]["body"].get("oneOf").is_none());
+    assert!(doc["components"]["schemas"]["Entity"]["properties"]["body"].get("oneOf").is_none());
+}
+
+#[test]
+fn policy_matches_independent_v5_rights_and_scope_restrictions() {
+    let alice: ants_proto::UserId = "alice".parse().unwrap();
+    let web = ants_proto::Permissions::for_web(&alice);
+    let human = ants_proto::Permissions::for_user(&alice, ants_proto::Role::Human);
+    let ant = ants_proto::Permissions::for_user(&alice, ants_proto::Role::Ant);
+    let forge = ants_proto::Permissions::for_forge();
+    for (method, path, subject) in [
+        ("PUT", "/v1/colonies/A/read-marks/alice", ants_proto::subject::read_marker(&alice)),
+        ("POST", "/v1/colonies/A/reactions", ants_proto::subject::react(&alice)),
+        (
+            "POST",
+            "/v1/colonies/A/teams",
+            ants_proto::subject::kv(ants_proto::TEAMS_BUCKET, ants_proto::TEAM_DIRECTORY_KEY),
+        ),
+        ("PUT", "/v1/colonies/A/trails/example", ants_proto::subject::kv(ants_proto::TRAILS_BUCKET, "example")),
+        ("GET", "/v1/colonies/A/tasks/t-1", "$JS.API.DIRECT.GET.KV_ants_tasks".into()),
+        (
+            "GET",
+            "/v1/colonies/A/home/alice",
+            ants_proto::subject::kv_get(ants_proto::THREADS_BUCKET, ants_proto::reminders_key(&alice)),
+        ),
+    ] {
+        let route = route(method, path).unwrap();
+        for (role, permissions) in [(Role::Web, &web), (Role::Human, &human), (Role::Ant, &ant), (Role::Forge, &forge)]
+        {
+            if role == Role::Ant && path.ends_with("alice") && path.contains("home") {
+                continue;
+            }
+            let allowed = if role == Role::Ant && path.ends_with("example") {
+                permissions.publishes(&ants_proto::subject::save_trail(&alice))
+            } else if role == Role::Ant && path.ends_with("teams") {
+                permissions.publishes(&ants_proto::subject::teamadm(&alice))
+            } else if role == Role::Human && path.ends_with("reactions") {
+                permissions.publishes(&ants_proto::subject::kv(ants_proto::REACTIONS_BUCKET, "alice.>"))
+            } else {
+                permissions.publishes(&subject)
+            };
+            if role == Role::Forge && path.contains("read-marks") {
+                continue;
+            }
+            if role == Role::Forge && path.contains("home") {
+                continue;
+            }
+            assert_eq!(route.allows(Some(role)), allowed, "{method} {path}: {role:?}");
+        }
+    }
+    assert!(!route("GET", "/v1/colonies/A/events").unwrap().allows(Some(Role::DirectoryReader)));
+    let events = route("GET", "/v1/colonies/A/events").unwrap();
+    assert!(events.allows(Some(Role::Forge)));
+    assert!(events.allows_scope(Role::Forge, "revocations"));
+    assert!(events.allows_scope(Role::Server, "revocations"));
+    assert!(!events.allows_scope(Role::Signer, "revocations"));
+    assert!(!events.allows_scope(Role::Web, "presence"));
+    assert!(events.allows_scope(Role::Web, "thread-states:alice"));
+    assert!(!events.allows_scope(Role::Web, "accounts-directory"));
+    assert!(events.allows_scope_for(Role::Web, "home:alice", "alice", None));
+    assert!(!events.allows_scope_for(Role::Web, "home:bob", "alice", None));
+    for role in Role::ALL {
+        assert_eq!(events.allows_scope(role, "revocations"), matches!(role, Role::Forge | Role::Server), "{role:?}");
+    }
+    assert!(route("GET", "/v1/colonies/A/registrations").unwrap().allows(Some(Role::Web)));
+    assert!(route("POST", "/v1/colonies/A/registrations/reg/decision").unwrap().allows(Some(Role::Web)));
+}
+
+#[test]
+fn sse_requires_cursors_and_home_evidence_never_implies_zero() {
+    let vectors: Value = serde_json::from_str(include_str!("../../../api/vectors/events.json")).unwrap();
+    let mut home: Home = serde_json::from_value(vectors["home"].clone()).unwrap();
+    let account = vectors["home_account"].as_str().unwrap();
+    let now = home.observed_at;
+    for event in &vectors["events"].as_array().unwrap()[..4] {
+        let event: Event = serde_json::from_value(event["data"].clone()).unwrap();
+        if event.carries_id() {
+            assert!(event.frame(None).is_err());
+        } else {
+            assert!(event.frame(None).is_ok());
+        }
+    }
+    assert_eq!(home.available_count(account, now), Ok(Some(0)));
+    let key = match &home.basis {
+        AssistantBasis::Included { key, .. } => key.clone(),
+        _ => unreachable!(),
+    };
+    home.evidence.key_status = KeyStatus::Revoked { key: key.clone(), revision: 3, epoch: 3 };
+    assert_eq!(home.available_count(account, now), Ok(None));
+    home.evidence.key_status = KeyStatus::Unavailable { key: key.clone() };
+    assert_eq!(home.available_count(account, now), Ok(None));
+    home.evidence.key_status = KeyStatus::Unrevoked { key: "UOTHER".into(), revision: 3, epoch: 3 };
+    assert!(home.available_count(account, now).is_err());
+    home.evidence.key_status = KeyStatus::Unrevoked { key: key.clone(), revision: 3, epoch: 4 };
+    assert!(home.available_count(account, now).is_err());
+    home.evidence.key_status = KeyStatus::Unrevoked { key, revision: 4, epoch: 3 };
+    assert_eq!(home.available_count(account, now), Ok(Some(0)));
+    home.evidence.grant = Lookup::Absent { key: "alice.assistant".into(), revision: 1 };
+    assert!(home.available_count(account, now).is_err());
+    home.evidence.record = Lookup::NotQueried;
+    home.evidence.key_status = KeyStatus::NotQueried;
+    let home = Home { basis: AssistantBasis::Excluded, count: Some(0), ..home };
+    assert_eq!(home.available_count(account, now), Ok(Some(0)));
+    assert_eq!(
+        Home { basis: AssistantBasis::Unavailable, count: Some(0), ..home }.available_count(account, now),
+        Ok(None)
+    );
+}
+
+#[test]
+fn sse_transcripts_and_web_registration_proofs_replay() {
+    let vectors: Value = serde_json::from_str(include_str!("../../../api/vectors/events.json")).unwrap();
+    let transcript = vectors["transcripts"].as_array().unwrap();
+    assert!(transcript.iter().any(|v| v["name"] == "reconnect"));
+    assert!(transcript.iter().any(|v| v["name"] == "resync"));
+    assert!(transcript.iter().any(|v| v["name"] == "revocation"));
+    for transcript in transcript {
+        for frame in transcript["frames"].as_array().unwrap() {
+            let event: Event = serde_json::from_value(frame["data"].clone()).unwrap();
+            assert_eq!(event.name(), frame["name"]);
+            assert_eq!(event.frame(frame["id"].as_str()).is_ok(), !event.carries_id() || frame["id"].is_string());
+        }
+    }
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-20T15:32:13Z").unwrap().to_utc();
+    assert_eq!(
+        registration_signing_bytes("A", "reg", "alice", "UKEY", "challenge", now).unwrap(),
+        b"ants-web-registration-v1\nA\nreg\nalice\nweb\nUKEY\nchallenge\n1797780733"
+    );
+    assert!(registration_signing_bytes("A\nB", "reg", "alice", "UKEY", "challenge", now).is_none());
+    assert!(RegistrationDecision::allows(true, false));
+    assert!(!RegistrationDecision::allows(true, true));
+    assert!(RegistrationDecision::allows(false, true));
+    let web = json!({"name":"alice","public_key":"UKEY","web":true});
+    assert!(matches!(serde_json::from_value::<RegistrationRequest>(web).unwrap(), RegistrationRequest::Web(_)));
+    let mut native =
+        serde_json::to_value(ants_proto::LoginRequest::new("alice".parse().unwrap(), "UKEY", "XKEY")).unwrap();
+    native["web"] = json!(true);
+    assert!(!validate("RegistrationRequest", &native).is_empty());
+    assert!(serde_json::from_value::<RegistrationRequest>(native).is_err());
+    assert!(
+        serde_json::from_value::<WebRegistration>(
+            json!({"name":"alice","public_key":"UKEY","web":true,"reply_xkey":"XKEY"})
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<WebRegistration>(json!({"name":"alice","public_key":"UKEY","web":false})).is_err()
+    );
+    assert!(matches!(
+        serde_json::from_value::<RegistrationPoll>(json!({"id":"reg","state":"pending"})).unwrap().state,
+        RegistrationState::Pending
+    ));
+    let proof: Value = serde_json::from_str(include_str!("../../../api/vectors/registration.json")).unwrap();
+    let now = chrono::DateTime::parse_from_rfc3339(proof["expiry"].as_str().unwrap()).unwrap().to_utc();
+    let signed = registration_signing_bytes(
+        proof["colony"].as_str().unwrap(),
+        proof["registration"].as_str().unwrap(),
+        proof["human"].as_str().unwrap(),
+        proof["key"].as_str().unwrap(),
+        proof["challenge"].as_str().unwrap(),
+        now,
+    )
+    .unwrap();
+    assert_eq!(signed, proof["signed"].as_str().unwrap().as_bytes());
+    let key = nkeys::KeyPair::from_public_key(proof["key"].as_str().unwrap()).unwrap();
+    let signature = data_encoding::BASE64URL_NOPAD.decode(proof["signature"].as_str().unwrap().as_bytes()).unwrap();
+    assert!(key.verify(&signed, &signature).is_ok());
+    assert!(key.verify(b"another proof", &signature).is_err());
+}
+
+#[test]
+fn registration_receipts_polling_and_decisions_are_usable_from_openapi() {
+    let document = openapi();
+    let operation = |method: &str, path: &str| &document["paths"][path][method];
+    let schema = |operation: &Value, response: bool| {
+        let location = if response {
+            &operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
+        } else {
+            &operation["requestBody"]["content"]["application/json"]["schema"]["$ref"]
+        };
+        location.as_str().unwrap().rsplit('/').next().unwrap().to_owned()
+    };
+    let check = |schema: &str, value: &Value| {
+        assert!(validate(schema, value).is_empty(), "{schema}: {value}: {:?}", validate(schema, value));
+    };
+    let reject = |schema: &str, value: &Value| {
+        assert!(!validate(schema, value).is_empty(), "{schema}: {value}");
+    };
+    let create = operation("post", "/v1/colonies/{c}/registrations");
+    let poll = operation("get", "/v1/colonies/{c}/registrations/{id}");
+    let list = operation("get", "/v1/colonies/{c}/registrations");
+    let decide = operation("post", "/v1/colonies/{c}/registrations/{id}/decision");
+    assert!(create["responses"]["200"]["headers"].get("Location").is_some());
+    assert_eq!(schema(create, true), "RegistrationCreated");
+    assert_eq!(schema(poll, true), "RegistrationPoll");
+    assert!(
+        poll["parameters"].as_array().unwrap().iter().any(|param| param["name"] == "id" && param["required"] == true)
+    );
+    assert!(
+        decide["parameters"].as_array().unwrap().iter().any(|param| param["name"] == "id" && param["required"] == true)
+    );
+    assert!(
+        list["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|param| param["name"] == "state" && param["schema"]["enum"] == json!(["pending"]))
+    );
+    let proof: Value = serde_json::from_str(include_str!("../../../api/vectors/registration.json")).unwrap();
+    let id = proof["registration"].as_str().unwrap();
+    for request in [
+        json!({"name":"alice","public_key":proof["key"],"web":true}),
+        serde_json::to_value(ants_proto::LoginRequest::new(
+            "alice".parse().unwrap(),
+            proof["key"].as_str().unwrap(),
+            "XKEY",
+        ))
+        .unwrap(),
+    ] {
+        check(&schema(create, false), &request);
+        let receipt = json!({"id":id,"state":"pending"});
+        check(&schema(create, true), &receipt);
+        let receipt: RegistrationCreated = serde_json::from_value(receipt).unwrap();
+        assert_eq!(receipt.state, RegistrationPendingState::Pending);
+        let status = json!({"id":receipt.id,"state":"pending"});
+        let receipt: RegistrationPoll = serde_json::from_value(status).unwrap();
+        assert_eq!(receipt.state, RegistrationState::Pending);
+        let status = serde_json::to_value(&receipt).unwrap();
+        check(&schema(poll, true), &status);
+        assert_eq!(
+            route("GET", "/v1/colonies/A/registrations/reg").unwrap().path(&[("c", "A"), ("id", &receipt.id)]),
+            "/v1/colonies/A/registrations/reg"
+        );
+        reject(&schema(poll, true), &json!({"state":"pending"}));
+    }
+    for (privilege, grant) in [("device", "device"), ("web", "web"), ("admin", "admin")] {
+        let summary = json!({"id":id,"colony":"A","name":"alice","public_key":proof["key"],"privilege":privilege});
+        let page = json!({"items":[summary]});
+        check(&schema(list, true), &page);
+        let page: Page<RegistrationPending> = serde_json::from_value(page).unwrap();
+        let listed = &page.items[0];
+        assert_eq!(listed.id, id);
+        assert_eq!(listed.colony, "A");
+        assert_eq!(listed.public_key, proof["key"]);
+        let mut decision = if grant == "admin" {
+            json!({"id":listed.id,"decision":"request_admin","grant":"admin"})
+        } else {
+            json!({"id":listed.id,"decision":"approve","grant":grant})
+        };
+        check(&schema(decide, false), &decision);
+        let parsed: RegistrationDecision = serde_json::from_value(decision.clone()).unwrap();
+        assert_eq!(parsed.id, listed.id);
+        let accepted = json!({"id":listed.id,"state":"accepted"});
+        check(&schema(decide, true), &accepted);
+        if grant == "admin" {
+            let challenge = json!({"colony":"A","human":"alice","device":"dev-1","id":listed.id,"name":"alice","public_key":proof["key"],"grant":"admin","challenge":"fresh","expires_at":proof["expiry"]});
+            let reply = json!({"state":"challenge","challenge":challenge});
+            check(&schema(decide, true), &reply);
+            let reply: RegistrationDecisionReply = serde_json::from_value(reply).unwrap();
+            let RegistrationDecisionReply::Challenge { challenge } = reply else { panic!("not a challenge") };
+            decision = json!({"id":challenge.id,"decision":"confirm_admin","grant":challenge.grant,"challenge":challenge.challenge,"proof":{"fresh":true}});
+            check(&schema(decide, false), &decision);
+            let mut missing = decision;
+            missing.as_object_mut().unwrap().remove("proof");
+            reject(&schema(decide, false), &missing);
+        } else {
+            let mut wrong = decision;
+            wrong["grant"] = json!("admin");
+            reject(&schema(decide, false), &wrong);
+        }
+    }
+    registration_polling_and_redemption_share_the_receipt(&document, &proof, id);
+}
+
+fn registration_polling_and_redemption_share_the_receipt(document: &Value, proof: &Value, id: &str) {
+    let operation = |method: &str, path: &str| &document["paths"][path][method];
+    let schema = |operation: &Value, response: bool| {
+        let location = if response {
+            &operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
+        } else {
+            &operation["requestBody"]["content"]["application/json"]["schema"]["$ref"]
+        };
+        location.as_str().unwrap().rsplit('/').next().unwrap().to_owned()
+    };
+    let check = |schema: &str, value: &Value| {
+        assert!(validate(schema, value).is_empty(), "{schema}: {value}: {:?}", validate(schema, value));
+    };
+    let reject = |schema: &str, value: &Value| {
+        assert!(!validate(schema, value).is_empty(), "{schema}: {value}");
+    };
+    let poll = operation("get", "/v1/colonies/{c}/registrations/{id}");
+    let list = operation("get", "/v1/colonies/{c}/registrations");
+    let decide = operation("post", "/v1/colonies/{c}/registrations/{id}/decision");
+    let redeem = operation("post", "/v1/colonies/{c}/registrations/{id}/redeem");
+    let page = json!({"items":[{"id":id,"colony":"A","name":"alice","public_key":proof["key"]}]});
+    reject(&schema(list, true), &page);
+    let refusal = json!({"id":id,"decision":"refuse","reason":"not a member"});
+    check(&schema(decide, false), &refusal);
+    let native = json!({"id":id,"state":"native","reply":{"name":"alice","public_key":proof["key"],"sender":"XSIGNER","sealed":"sealed"}});
+    check(&schema(poll, true), &native);
+    assert!(matches!(
+        serde_json::from_value::<RegistrationPoll>(native).unwrap().state,
+        RegistrationState::Native { .. }
+    ));
+    let web = json!({"id":id,"state":"approved","challenge":proof["challenge"],"expires_at":1797780733});
+    check(&schema(poll, true), &web);
+    let web: RegistrationPoll = serde_json::from_value(web).unwrap();
+    let RegistrationState::Approved { challenge, expires_at } = web.state else { panic!("not approved") };
+    let expiry = chrono::DateTime::from_timestamp(expires_at, 0).unwrap();
+    assert_eq!(
+        registration_signing_bytes("A", &web.id, "alice", proof["key"].as_str().unwrap(), &challenge, expiry).unwrap(),
+        proof["signed"].as_str().unwrap().as_bytes()
+    );
+    let redemption = json!({"challenge":challenge,"signature":proof["signature"]});
+    check(&schema(redeem, false), &redemption);
+    let redemption: WebRedemption = serde_json::from_value(redemption).unwrap();
+    assert_eq!(redemption.challenge, challenge);
+    reject(&schema(redeem, false), &json!({"id":web.id,"challenge":challenge}));
+}
+
+#[test]
+fn owning_wire_fixtures_match_the_generated_schemas() {
+    let fixture: Value = serde_json::from_str(include_str!("../../../api/vectors/events.json")).unwrap();
+    for event in fixture["events"].as_array().unwrap() {
+        let event: Event = serde_json::from_value(event["data"].clone()).unwrap();
+        let data = serde_json::to_value(&event).unwrap();
+        assert!(validate("Event", &data).is_empty(), "{data}");
+    }
+    let attachment = ants_proto::Attachment::new("a.txt", "text/plain", 1, "a".repeat(64)).unwrap();
+    assert!(validate("Attachment", &serde_json::to_value(attachment).unwrap()).is_empty());
+    let draft = ants_proto::TaskDraft::new("task", 2);
+    assert!(validate("TaskDraft", &serde_json::to_value(draft).unwrap()).is_empty());
+    let change = ants_proto::TaskChange::Prioritized { priority: 1 };
+    assert!(validate("TaskChange", &serde_json::to_value(change).unwrap()).is_empty());
+}
+
+#[test]
+fn registration_creation_and_pending_list_expose_the_immutable_approval_flow() {
+    let doc = openapi();
+    let create = &doc["paths"]["/v1/colonies/{c}/registrations"]["post"]["responses"]["200"]["content"]["application/json"]
+        ["schema"]["$ref"];
+    assert_eq!(create, "#/components/schemas/RegistrationCreated");
+    let list = &doc["paths"]["/v1/colonies/{c}/registrations"]["get"]["responses"]["200"]["content"]["application/json"]
+        ["schema"]["$ref"];
+    assert_eq!(list, "#/components/schemas/RegistrationPage");
+    let pending = json!({"id":"opaque","colony":"A","name":"alice","public_key":"UKEY","privilege":"web"});
+    assert!(validate("RegistrationPending", &pending).is_empty(), "{:?}", validate("RegistrationPending", &pending));
+    assert!(validate("RegistrationPage", &json!({"items":[pending]})).is_empty());
+    assert!(!validate("RegistrationPending", &json!({"id":"opaque","name":"alice","public_key":"UKEY"})).is_empty());
+    assert!(
+        !validate(
+            "RegistrationPending",
+            &json!({"id":"opaque","colony":"A","name":"alice","public_key":"UKEY","privilege":"unknown"})
+        )
+        .is_empty()
+    );
+    assert!(validate("RegistrationCreated", &json!({"id":"opaque","state":"pending"})).is_empty());
+    for invalid in [
+        json!({"id":"opaque"}),
+        json!({"state":"pending"}),
+        json!({"id":"opaque","state":"unknown"}),
+        json!({"id":"opaque","state":"approved"}),
+        json!({"id":"opaque","name":"alice","public_key":"UKEY","sender":"XKEY","sealed":"sealed"}),
+    ] {
+        assert!(!validate("RegistrationCreated", &invalid).is_empty(), "{invalid}");
+        assert!(serde_json::from_value::<RegistrationCreated>(invalid).is_err());
+    }
+    assert!(!validate("RegistrationPoll", &json!({"id":"opaque","state":"approved"})).is_empty());
+    assert!(!validate("RegistrationPoll", &json!({"id":"opaque","state":"unknown"})).is_empty());
+    let native = serde_json::to_value(ants_proto::LoginRequest::new("alice".parse().unwrap(), "UKEY", "XKEY")).unwrap();
+    let mut admin = native.clone();
+    admin["admin"] = json!(true);
+    assert!(validate("RegistrationRequest", &admin).is_empty());
+    assert!(validate("RegistrationRequest", &native).is_empty());
+    let mut invalid = json!({"name":"alice","public_key":"UKEY","web":true,"admin":true});
+    assert!(!validate("RegistrationRequest", &invalid).is_empty());
+    invalid["admin"] = json!(false);
+    assert!(!validate("RegistrationRequest", &invalid).is_empty());
+    let vectors: Value = serde_json::from_str(include_str!("../../../api/vectors/registration.json")).unwrap();
+    for (name, component) in [
+        ("created", "RegistrationCreated"),
+        ("pending", "RegistrationPending"),
+        ("approved", "RegistrationState"),
+        ("redemption", "WebRedemption"),
+        ("native_created", "RegistrationCreated"),
+        ("native_pending", "RegistrationPending"),
+        ("admin_pending", "RegistrationPending"),
+        ("decision", "RegistrationDecision"),
+    ] {
+        assert!(validate(component, &vectors[name]).is_empty(), "{name}: {:?}", validate(component, &vectors[name]));
+    }
+    let web = serde_json::from_value::<RegistrationCreated>(vectors["created"].clone()).unwrap();
+    assert_eq!(web.id, "reg");
+    assert_eq!(web.state, RegistrationPendingState::Pending);
+    let native = serde_json::from_value::<RegistrationCreated>(vectors["native_created"].clone()).unwrap();
+    assert_eq!(native.id, "native-reg");
+    assert_eq!(native.state, RegistrationPendingState::Pending);
+    let native = ants_proto::LoginRequest::new("alice".parse().unwrap(), "UKEY", "XKEY");
+    let ordinary = NativeRegistration { request: native.clone(), admin: false };
+    assert_eq!(ordinary.signed(), native.signed());
+    let admin = NativeRegistration { request: native.clone(), admin: true };
+    assert_eq!(admin.signed(), [b"ants-api-registration-admin-v1\n".as_slice(), &native.signed()].concat());
+    assert_ne!(admin.signed(), native.signed());
+    let request = serde_json::to_value(&admin).unwrap();
+    let back: RegistrationRequest = serde_json::from_value(request).unwrap();
+    let pending = RegistrationPending::new("opaque".into(), "A".into(), back);
+    assert_eq!(pending.id, "opaque");
+    assert_eq!(pending.colony, "A");
+    assert_eq!(pending.privilege, RegistrationPrivilege::Admin);
+    assert_eq!(
+        pending.fingerprint.as_deref(),
+        Some("4ab2c1734b4d1a7fc1e6b5b873a6777d2320e85de055ded5b4f7e3209b7662e9")
+    );
+    let web =
+        serde_json::from_value::<RegistrationRequest>(json!({"name":"alice","public_key":"UKEY","web":true})).unwrap();
+    assert_eq!(RegistrationPending::new("opaque".into(), "A".into(), web).privilege, RegistrationPrivilege::Web);
+    assert_eq!(
+        RegistrationPending::key_fingerprint(vectors["key"].as_str().unwrap()),
+        vectors["pending"]["fingerprint"]
+    );
+}
+
+#[test]
+fn queue_http_and_sse_share_the_keeper_task_due_record() {
+    let doc = openapi();
+    let queue = &doc["paths"]["/v1/colonies/{c}/queue/{holder}"]["get"];
+    assert_eq!(
+        queue["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/QueuePage"
+    );
+    assert_eq!(doc["paths"]["/v1/colonies/{c}/events"]["get"]["x-ants-scopes"]["queue:<holder>"], json!(["queue"]));
+    let due = json!({"task":"ants-abc","holder":{"kind":"ant","ant":"dev-a"},"reason":"ready","priority":2,"created_at":"2026-12-20T15:32:13Z","since":"2026-12-20T15:32:13Z"});
+    assert!(validate("TaskDue", &due).is_empty(), "{:?}", validate("TaskDue", &due));
+    assert!(validate("QueuePage", &json!({"items":[due]})).is_empty());
+    let event = json!({"event":"change","data":{"scope":"queue:dev-a","kind":"queue","key":"dev-a.ants.abc","rev":2,"op":"put","body":due}});
+    assert!(validate("Event", &event).is_empty(), "{:?}", validate("Event", &event));
+    assert!(!validate("QueuePage", &json!({"items":[{"id":"message","kind":"message"}]})).is_empty());
+    let vectors: Value = serde_json::from_str(include_str!("../../../api/vectors/events.json")).unwrap();
+    assert!(validate("TaskDue", &vectors["queue"]["due"]).is_empty());
+    assert!(validate("QueuePage", &vectors["queue"]["page"]).is_empty());
+    assert!(validate("Event", &vectors["queue"]["event"]).is_empty());
+    let due: ants_proto::TaskDue = serde_json::from_value(vectors["queue"]["due"].clone()).unwrap();
+    assert_eq!(due.key(), "dev-a.ants.abc");
+    assert!(due.is_due());
+    let event: Event = serde_json::from_value(vectors["queue"]["event"].clone()).unwrap();
+    assert!(event.carries_id());
+}
+
+#[test]
+fn attachments_bind_signed_message_subject_and_transfer_raw_bytes() {
+    let doc = openapi();
+    let upload = &doc["paths"]["/v1/colonies/{c}/attachments"]["post"];
+    let download = &doc["paths"]["/v1/colonies/{c}/attachments/{id}"]["get"];
+    assert_eq!(
+        upload["requestBody"]["content"]["application/octet-stream"]["schema"]["$ref"],
+        "#/components/schemas/AttachmentBytes"
+    );
+    assert_eq!(
+        upload["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/Attachment"
+    );
+    assert_eq!(
+        download["responses"]["200"]["content"]["application/octet-stream"]["schema"]["$ref"],
+        "#/components/schemas/AttachmentBytes"
+    );
+    assert_eq!(
+        download["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/Attachment"
+    );
+    for op in [upload, download] {
+        let params = op["parameters"].as_array().unwrap();
+        assert!(params.iter().any(|v| v["name"] == "message" && v["in"] == "query" && v["required"] == true));
+    }
+    for name in ["id", "name", "mime"] {
+        assert!(
+            upload["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["name"] == name && v["in"] == "query" && v["required"] == true),
+            "{name}"
+        );
+    }
+    assert!(download["responses"]["200"]["headers"].get("Content-Type").is_some());
+    assert!(download["responses"]["200"]["headers"].get("Ants-Attachment-Name").is_some());
+    assert!(download["responses"]["200"]["headers"].get("Ants-Attachment-Type").is_some());
+    assert!(download["responses"]["200"]["headers"].get("Content-Digest").is_some());
+    assert!(download["responses"]["200"]["headers"].get("Digest").is_none());
+    assert!(download["responses"]["200"]["headers"].get("Content-Length").is_some());
+    let binary = &doc["components"]["schemas"]["AttachmentBytes"];
+    assert_eq!(binary["type"], "string");
+    assert_eq!(binary["format"], "binary");
+    let vector: Value = serde_json::from_str(include_str!("../../../api/vectors/attachments.json")).unwrap();
+    let id = vector["id"].as_str().unwrap().parse().unwrap();
+    for binding in vector["bindings"].as_array().unwrap() {
+        let message = binding["message"].as_str().unwrap();
+        let handle = attachment_handle(message, id).unwrap();
+        assert_eq!(handle.to_string(), binding["handle"]);
+        assert_eq!(handle.message_subject(), message);
+    }
+    assert!(attachment_handle("ants.dead.alice", id).is_none());
+    assert!(attachment_handle("ants.inbox.dev-a.alice.webhook", id).is_none());
+    assert!(attachment_handle("ants.inbox.dev-a.alice.extra", id).is_none());
+    for name in ["upload", "download"] {
+        assert!(canonical_path(vector[name].as_str().unwrap()), "{name}");
+    }
+    assert_eq!(
+        format!(
+            "{}?id={id}&message={}&name={}&mime={}",
+            route("POST", "/v1/colonies/A/attachments").unwrap().path(&[("c", "A")]),
+            encode_query("ants.inbox.dev-a.alice"),
+            encode_query("a.txt"),
+            encode_query("text/plain")
+        ),
+        vector["upload"]
+    );
+    let reference: ants_proto::Attachment = serde_json::from_value(vector["reference"].clone()).unwrap();
+    assert!(reference.check().is_ok());
+    assert!(validate("Attachment", &vector["reference"]).is_empty());
+    let bytes = data_encoding::HEXLOWER.decode(vector["bytes_hex"].as_str().unwrap().as_bytes()).unwrap();
+    use sha2::{Digest, Sha256};
+    assert_eq!(data_encoding::HEXLOWER.encode(&Sha256::digest(&bytes)), reference.sha256);
+    assert_eq!(format!("sha-256=:{}:", data_encoding::BASE64.encode(&Sha256::digest(&bytes))), vector["digest"]);
+    let sealed = &vector["sealed"];
+    let stored: ants_proto::Attachment = serde_json::from_value(sealed["stored"].clone()).unwrap();
+    let reference: ants_proto::Attachment = serde_json::from_value(sealed["reference"].clone()).unwrap();
+    assert_eq!(stored.sha256, reference.sha256);
+    assert_eq!(stored.name, "sealed");
+    assert_eq!(stored.mime, "application/octet-stream");
+    assert!(stored.sealed.is_none());
+    assert!(reference.sealed.is_some());
+    assert!(validate("Attachment", &sealed["stored"]).is_empty());
+    assert!(validate("Attachment", &sealed["reference"]).is_empty());
+    use crypto_secretbox::{KeyInit, XSalsa20Poly1305, aead::Aead};
+    let key = data_encoding::HEXLOWER.decode(sealed["key_hex"].as_str().unwrap().as_bytes()).unwrap();
+    let nonce = data_encoding::BASE64.decode(reference.sealed.as_ref().unwrap().nonce.as_bytes()).unwrap();
+    let cipher = XSalsa20Poly1305::new(key.as_slice().into());
+    let ciphertext = cipher.encrypt(nonce.as_slice().into(), bytes.as_slice()).unwrap();
+    assert_eq!(data_encoding::HEXLOWER.encode(&ciphertext), sealed["ciphertext_hex"]);
+    assert_eq!(data_encoding::HEXLOWER.encode(&Sha256::digest(&ciphertext)), stored.sha256);
+    assert_eq!(ciphertext.len() as u64, stored.size);
+    assert_eq!(cipher.decrypt(nonce.as_slice().into(), ciphertext.as_slice()).unwrap(), bytes);
+}

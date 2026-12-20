@@ -12,7 +12,7 @@ use super::{MAX_FOLLOW_UPS, MilestoneId, check_draft, check_full_commit, check_r
 use crate::{BoardPrefix, MergedPull, TaskDraft, TaskId, UserId};
 
 /// The explicit after-freeze approval of a scope reduction on a board, by one who acts for it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ScopeApproval {
     pub by: UserId,
     pub at: DateTime<Utc>,
@@ -20,7 +20,7 @@ pub struct ScopeApproval {
 
 /// The decision recorded for a scope reduction on a board with a pinned candidate: it names that candidate, which the
 /// removal voids until one is recorded and verified again.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CandidateDecision {
     pub version: String,
     pub commit: String,
@@ -39,7 +39,7 @@ impl CandidateDecision {
 
 /// What a removal does of merged work, beside leaving the scope. Nothing reverts by itself, and disabling a feature is
 /// never said to remove its code.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RemovalAction {
     /// Remove from the scope only.
@@ -60,7 +60,7 @@ impl RemovalAction {
 }
 
 /// What a removal preview offers for a task: a [`RemovalAction`], or cancelling the removal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RemovalChoice {
     ScopeOnly,
@@ -70,7 +70,7 @@ pub enum RemovalChoice {
 }
 
 /// What a resolution of a late merge does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LateMergeAction {
     /// Acknowledge it, leaving the scope as it is.
@@ -98,7 +98,7 @@ pub(super) enum FollowUps {
 }
 
 /// A follow-up task a removal or a late merge's resolution creates, a revert or a feature's disabling, on any board.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FollowUpDraft {
     pub board: BoardPrefix,
     pub draft: TaskDraft,
@@ -123,7 +123,7 @@ pub(super) fn check_follow_ups(wanted: FollowUps, follow_ups: &[FollowUpDraft]) 
 
 /// That the landing commit of pull request `pr_url` of task `task` is in the history of `target`, board `board`'s
 /// target, as `attested_by` observed at `observed_at`: history only, never contents.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ContainmentAttestation {
     pub board: BoardPrefix,
     pub task: TaskId,
@@ -138,7 +138,7 @@ pub struct ContainmentAttestation {
 }
 
 /// What voided a board's candidate: a removal, carryover, scope addition or late merge recorded after it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CandidateInvalidation {
     pub at: DateTime<Utc>,
     pub by: UserId,
@@ -148,7 +148,7 @@ pub struct CandidateInvalidation {
 }
 
 /// What made a disarm left to do.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DisarmTrigger {
     /// The removal asked for exclusion.
@@ -166,7 +166,7 @@ pub enum DisarmTrigger {
 }
 
 /// The pull request at `head` was seen disarmed on the forge: no proof of exclusion, and no hold on the forge.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DisarmObservation {
     pub pr_url: String,
     pub head: String,
@@ -177,7 +177,7 @@ pub struct DisarmObservation {
 }
 
 /// The disarm's risk accepted without an observed disarm: shown apart from an observation, no proof of exclusion.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DisarmAcceptedRisk {
     pub pr_url: String,
     /// Its head when decided, if known: a later head makes the disarm left to do again.
@@ -191,14 +191,14 @@ pub struct DisarmAcceptedRisk {
 
 /// The arm state last known since a disarm's resolution, unknown and stale observations leaving it be: an edge from
 /// unarmed to armed reopens the disarm.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum KnownArmBaseline {
     Unarmed,
     ArmedOrQueued,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DisarmResolution {
     ObservedDisarmed(DisarmObservation),
@@ -206,7 +206,7 @@ pub enum DisarmResolution {
 }
 
 /// A disarm: left to do since `since`, or resolved; never merged into one done state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DisarmStatus {
     Pending { since: DateTime<Utc>, trigger: DisarmTrigger },
@@ -214,7 +214,7 @@ pub enum DisarmStatus {
 }
 
 /// A disarm a removal left, as an apply answers it ([`crate::TaskOutcome::MilestoneApplied`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct OutstandingDisarm {
     pub removal_seq: u64,
     pub task: TaskId,
@@ -230,7 +230,7 @@ pub struct OutstandingDisarm {
 }
 
 /// How a pull request joined a removal's watch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WatchOrigin {
     /// Linked to the task when it was removed.
@@ -240,7 +240,7 @@ pub enum WatchOrigin {
 }
 
 /// Whether a watched pull request is still watched: until it closes or lands.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum WatchedPrState {
     Active,
@@ -257,7 +257,7 @@ pub enum WatchedPrState {
 }
 
 /// A pull request of a removed task, watched until it closes or lands.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WatchedPr {
     pub pr_url: String,
     pub origin: WatchOrigin,
@@ -280,7 +280,7 @@ pub struct WatchedPr {
 
 /// A pull request linked to a removed task before its milestone completed, waiting to join the removal's watch: kept
 /// on the task ([`crate::Task::pending_removal_watches`]) until the keeper records it on the milestone.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PendingRemovalWatch {
     pub milestone: MilestoneId,
     pub removal_seq: u64,
@@ -292,7 +292,7 @@ pub struct PendingRemovalWatch {
 }
 
 /// A watched pull request that landed after its removal applied, before or after the milestone completed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct LateMergeObserved {
     pub pr_url: String,
     pub repo: String,
@@ -308,7 +308,7 @@ pub struct LateMergeObserved {
 }
 
 /// What one who acts for the board decided of a late merge.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct LateMergeResolution {
     pub by: UserId,
     pub at: DateTime<Utc>,
@@ -320,7 +320,7 @@ pub struct LateMergeResolution {
 }
 
 /// How a task left a milestone.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RemovalKind {
     RemoveTasks,
@@ -333,7 +333,7 @@ pub enum RemovalKind {
 }
 
 /// Where a task's work stood when removed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RemovalWorkState {
     NotStarted,
@@ -347,7 +347,7 @@ pub enum RemovalWorkState {
 
 /// The record of one task's removal, kept with the evidence the keeper evaluated for the preview it applied: later
 /// forge or attestation changes never rewrite it, and show in the task's [`RemovalExposure`] instead.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RemovalRecord {
     /// The stream sequence of the milestone's record of the removal: 0 in the event that records it, until settled.
     pub removal_seq: u64,
@@ -373,7 +373,7 @@ pub struct RemovalRecord {
 
 /// What a removed task still exposes: its pull requests watched until each closes or lands, its disarms and late merges.
 /// A task removed before any pull request is tracked all the same.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RemovalExposure {
     pub removal_seq: u64,
     pub task: TaskId,
@@ -389,7 +389,7 @@ pub struct RemovalExposure {
 }
 
 /// A late landing of a removed task's pull request, as a milestone's views show it, before or after it completed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct LateMergeWarning {
     pub board: BoardPrefix,
     pub removal_seq: u64,

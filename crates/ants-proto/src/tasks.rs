@@ -144,7 +144,7 @@ fn child_number(s: &str) -> Option<u32> {
 
 /// The prefix of a [`Board`] and of the ids of its tasks, such as `sq`: 1-16 of `a-z` and `0-9`, starting with a
 /// letter, so it holds no `-` and a task id's first `-` ends it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(try_from = "String", into = "String")]
 pub struct BoardPrefix(String);
 
@@ -185,7 +185,7 @@ impl fmt::Display for BoardPrefix {
 /// child of the id without its last number, which waits for it ([`TaskSet::why`]).
 ///
 /// Ids order by board, then base, then child numbers compared as numbers, so `sq-a.2` comes before `sq-a.10`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(try_from = "String", into = "String")]
 pub struct TaskId(String);
 
@@ -305,7 +305,7 @@ impl PartialOrd for TaskId {
 }
 
 /// What kind of work a task is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskKind {
     #[default]
@@ -337,7 +337,7 @@ impl TaskKind {
 }
 
 /// Where a task stands, each state naming who acts next.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskState {
     /// Waiting to be started: ready once nothing blocks it ([`TaskSet::why`]).
@@ -374,7 +374,7 @@ impl TaskState {
 }
 
 /// Who a task is assigned to.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Assignee {
     Ant {
@@ -416,7 +416,7 @@ impl fmt::Display for Assignee {
 }
 
 /// How a task depends on another.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DepKind {
     /// The other task blocks this one: this one is not ready while the other is open.
@@ -465,14 +465,14 @@ impl DepKind {
 }
 
 /// A typed dependency of a task on the task `on`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Dependency {
     pub kind: DepKind,
     pub on: TaskId,
 }
 
 /// Where a task's work or its references are.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Link {
     Branch {
@@ -501,7 +501,7 @@ pub enum Link {
 }
 
 /// The commits of a pull request the forge reported merged, as far as it told them.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MergedPull {
     /// The pull request's head commit when it merged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -595,7 +595,7 @@ impl Link {
 }
 
 /// The thread a task's work goes to for one assignee: every attempt, wake and notice of the task for that assignee.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TaskThread {
     pub assignee: Assignee,
     pub thread: ThreadId,
@@ -607,7 +607,7 @@ pub struct TaskThread {
 }
 
 /// How an attempt ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AttemptEnd {
     /// The task was closed as done.
@@ -640,14 +640,14 @@ impl AttemptEnd {
 }
 
 /// When and how an attempt ended.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Ending {
     pub end: AttemptEnd,
     pub at: DateTime<Utc>,
 }
 
 /// A branch an attempt works on, and whether it holds commits its remote lacks, as the daemon saw at a turn's end.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Branch {
     pub name: String,
     pub unpushed: bool,
@@ -655,7 +655,7 @@ pub struct Branch {
 
 /// Whether an attempt needs trail evidence before development and `task_done` done, as the daemon starting it
 /// decided ([`Attempt::trails`]): required, or exempt by one of the switches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "rule", rename_all = "snake_case")]
 pub enum AttemptTrails {
     /// Development and a fenced close as done need a linked trail run or a recorded `no_trail` reason.
@@ -673,7 +673,7 @@ impl AttemptTrails {
 }
 
 /// What exempts an attempt from using a trail.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TrailExemption {
     /// The task's kind: a decision's turn is a ruling.
@@ -698,7 +698,7 @@ impl TrailExemption {
 }
 
 /// Why an attempt used no trail, as its `task_done` gave it ([`TaskChange::Closed`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct NoTrail {
     /// 1 to [`MAX_NO_TRAIL`] characters.
     pub reason: String,
@@ -712,7 +712,7 @@ pub struct NoTrail {
 /// the stream sequence of its start in the log, which the record of the start cannot hold itself: a reader settles it
 /// ([`TaskRecord::settle`]). A change made under an attempt names its fence; one naming an attempt no longer live is
 /// refused ([`Task::check_fence`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Attempt {
     /// The stream sequence of the attempt's start in [`TASKS_BUCKET`]; 0 only in the record of the start itself.
     pub fence: u64,
@@ -751,7 +751,7 @@ impl Attempt {
 }
 
 /// What a task waits on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WaitKind {
     /// Another task closing; the reference is its id.
@@ -792,7 +792,7 @@ impl WaitKind {
 }
 
 /// How a wait fired.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WaitOutcome {
     /// What it waited on happened.
@@ -808,7 +808,7 @@ pub enum WaitOutcome {
 }
 
 /// A wait as the ant names it: what it waits on and until when.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WaitSpec {
     pub kind: WaitKind,
     /// What it waits on, as [`WaitKind`] says; None only for a time, or the task's own pull request.
@@ -833,7 +833,7 @@ impl WaitSpec {
 }
 
 /// The wait a task's live attempt is parked on, kept once fired until the next one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Wait {
     pub kind: WaitKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -870,7 +870,7 @@ impl Wait {
 }
 
 /// When and how a wait fired.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WaitFiring {
     pub outcome: WaitOutcome,
     pub at: DateTime<Utc>,
@@ -890,7 +890,7 @@ pub struct WaitFiring {
 /// [`TaskEvent`]s.
 ///
 /// Readers should treat unknown fields as additions, not errors.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Task {
     pub id: TaskId,
     /// One line of 1 to [`MAX_TASK_TITLE`] characters.
@@ -990,7 +990,7 @@ fn is_zero(n: &u64) -> bool {
 
 /// What a review task reviews of its parent, the task waiting on review ([`WaitKind::Review`]): the aspect a rule of the
 /// board's review policy names, the head and pull request under review, and the wait it answers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ReviewOf {
     /// The aspect of the work it reviews, as the rule names it, such as `architecture` or `code`.
     pub aspect: String,
@@ -1008,7 +1008,7 @@ pub struct ReviewOf {
 }
 
 /// The verdict of a review closed as done ([`TaskChange::Closed`]): the work approved, or changes asked for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewVerdict {
     Approve,
@@ -1025,7 +1025,7 @@ impl ReviewVerdict {
 }
 
 /// One rule of a board's review policy: who reviews `aspect` of a task waiting on review.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ReviewRule {
     /// What is reviewed: 1-64 of `a-z`, `0-9` and `-`, such as `architecture` or `code`.
     pub aspect: String,
@@ -1039,7 +1039,7 @@ pub struct ReviewRule {
 }
 
 /// Who took a task of untrusted origin out of triage, and when.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Acceptance {
     pub by: UserId,
     pub at: DateTime<Utc>,
@@ -1176,7 +1176,7 @@ impl Task {
 /// owner. The entry of its prefix in [`BOARDS_BUCKET`], which humans write by compare-and-set.
 ///
 /// Readers should treat unknown fields as additions, not errors.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Board {
     pub prefix: BoardPrefix,
     /// One line of 1 to [`MAX_TASK_TITLE`] characters.
@@ -1204,7 +1204,7 @@ pub struct Board {
 }
 
 /// Who paused a board, and since when.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct BoardPause {
     pub by: UserId,
     pub at: DateTime<Utc>,
@@ -1249,7 +1249,7 @@ pub fn check_reviews(rules: &[ReviewRule]) -> Result<(), String> {
 }
 
 /// Why a change of a task is refused, or a record read is broken.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error, schemars::JsonSchema)]
 #[serde(tag = "refusal", rename_all = "snake_case")]
 pub enum TaskRefusal {
     #[error("no task {task}")]

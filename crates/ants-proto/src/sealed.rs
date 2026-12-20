@@ -18,7 +18,7 @@ pub const SEALED_VERSION: u32 = 1;
 /// padded base64. `keys` holds the content key for each device that may open it, sealed with `crypto_box` (nkeys
 /// `XKey::seal`) from the encryption key of the sending device `device` to the key of that device, as
 /// [`DEVICES_BUCKET`] holds them verified ([`DeviceKey`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Sealed {
     /// [`SEALED_VERSION`]; a reader opens no other.
     pub v: u32,
@@ -29,7 +29,7 @@ pub struct Sealed {
 }
 
 /// The content key of a [`Sealed`] for one device.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SealedKey {
     pub device: DeviceId,
     /// What nkeys `XKey::seal` makes of the 32-byte key, in standard padded base64.
@@ -51,7 +51,7 @@ impl Sealed {
 
 /// What the [`Sealed::body`] of a message holds: the envelope's text, and its suggested title, quote and attachments if
 /// any, with what names the message, which a reader checks against the envelope it came in.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SealedBody {
     pub from: UserId,
     pub to: UserId,

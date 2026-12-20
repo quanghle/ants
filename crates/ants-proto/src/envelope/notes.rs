@@ -14,7 +14,7 @@ use crate::{Attachment, DEFAULT_TURN_BUDGET, Error, ThreadId, UserId, subject};
 /// Posts spend the thread's turn budget like messages between ants do, and each carries what is left. The post that
 /// spends the last turn hands the thread to the human, and the notes take no more ant posts until the human posts
 /// there with a fresh budget.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct NotesPost {
     pub id: Uuid,
     pub thread_id: ThreadId,

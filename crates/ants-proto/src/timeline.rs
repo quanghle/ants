@@ -35,7 +35,7 @@ pub const TIMELINE_EVERY: Duration = Duration::from_secs(30);
 /// of a prompt that ended with no reply sent ([`TimelineEntry::NoReply`]), which no message carries. Calls are merged
 /// by message and call id, later records replacing earlier ones ([`Timelines`]). Readers ignore unknown entry kinds
 /// and fields.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Timeline {
     pub ant: UserId,
     pub thread_id: ThreadId,
@@ -54,7 +54,7 @@ fn is_default<T: Default + PartialEq>(value: &T) -> bool {
 }
 
 /// One entry of a [`Timeline`] record, tagged by `type`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TimelineEntry {
     Tool(TimelineCall),
@@ -82,7 +82,7 @@ pub enum TimelineEntry {
 }
 
 /// Why a prompt ended with no reply sent ([`TimelineEntry::NoReply`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NoReplyWhy {
     /// The message was another ant's reply to a message this ant sent, so the answer is not sent back.
@@ -100,7 +100,7 @@ pub enum NoReplyWhy {
 }
 
 /// How a prompt ended ([`TimelineEntry::Ended`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptEnd {
     /// Its answer went out as a reply, a steering message's or a restart's interruption told in it.
@@ -133,7 +133,7 @@ impl PromptEnd {
 }
 
 /// How a prompt ended and what it took ([`TimelineEntry::Ended`]): the measures of the ant's work the daemon keeps.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TimelineEnd {
     pub how: PromptEnd,
     /// How long the prompt ran, from when it got its thread's harness: a wait for a free one is not counted.
@@ -160,7 +160,7 @@ pub struct TimelineEnd {
 }
 
 /// Tool calls of a kind, and how many of them failed ([`TimelineEnd::calls`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CallCount {
     pub calls: u32,
     #[serde(default, skip_serializing_if = "is_default")]
@@ -168,7 +168,7 @@ pub struct CallCount {
 }
 
 /// A tool request rejected ([`TimelineEntry::Rejected`]), as the ant's approver settled it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TimelineRejection {
     /// The approval request's id.
     pub request: Uuid,
@@ -197,7 +197,7 @@ impl TimelineRejection {
 }
 
 /// A tool call as a [`Timeline`] record holds it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TimelineCall {
     /// The ACP tool call id, unique within the prompt.
     pub id: String,

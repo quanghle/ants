@@ -13,7 +13,9 @@ use crate::STREAM;
 /// mention keys, dead letters, summaries and the queue name a message by. The backfill keeps each [`STREAM`] sequence
 /// as the message's `log_seq` ([`LogSeq::of_stream`]), so a marker or key written before stays valid. On the wire it
 /// is a bare number.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(transparent)]
 pub struct LogSeq(u64);
 

@@ -18,7 +18,7 @@ use crate::{AdminProof, CloseDuplicate, Error, PersonAnswerEvidence, TASKADM_TTL
 use crate::{TASK_QUEUE_BUCKET, TASKADM_REPEAT, TASKS_BUCKET};
 
 /// What a [`TaskRequest`] asks for.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TaskOp {
     /// Create `draft` on board `board`, as the next child of `parent` when given, else under a base the keeper picks.
@@ -99,7 +99,7 @@ impl TaskOp {
 /// change; when `last` is given, only while the task's last record is still at that stream sequence, else it answers
 /// [`TaskOutcome::Changed`]. The requester repeats the request with the same id while no answer arrives
 /// ([`TASKADM_REPEAT`]); the keeper answers a repeat with its first answer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TaskRequest {
     pub id: Uuid,
     /// The ant or human asking.
@@ -271,7 +271,7 @@ impl TaskRequest {
 }
 
 /// The answer to a [`TaskRequest`], on [`subject::taskadm_reply`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TaskReply {
     pub request_id: Uuid,
     pub by: UserId,
@@ -292,7 +292,7 @@ impl TaskReply {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum TaskOutcome {
     /// The change is stored as task `task`'s record at stream sequence `last`: an attempt started has that fence.
@@ -351,7 +351,7 @@ pub enum TaskOutcome {
 
 /// Why a task is under its holder in [`TASK_QUEUE_BUCKET`]: due to it ([`DueReason::is_due`]: ready, in a pool, its
 /// wait fired), or held by its ant's live attempt (running, parked), which is not due.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DueReason {
     /// Assigned to the ant, or the human, and ready.
@@ -391,7 +391,7 @@ impl DueReason {
 /// can write it again from the log.
 ///
 /// Readers should treat unknown fields as additions, not errors.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TaskDue {
     pub task: TaskId,
     pub holder: Assignee,

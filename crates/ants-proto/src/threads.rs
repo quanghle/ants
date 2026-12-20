@@ -18,7 +18,7 @@ use crate::{Error, LogSeq, MAX_TITLE, Sealed, ThreadId, UserId, Uuid};
 ///
 /// On a thread between two humans whose messages are sealed, the title is sealed like a message for the devices of
 /// both: `title` is then empty and `sealed` holds a [`SealedTitle`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ThreadTitle {
     pub thread_id: ThreadId,
     pub title: String,
@@ -33,7 +33,7 @@ pub struct ThreadTitle {
 
 /// What the [`Sealed::body`] of a sealed [`ThreadTitle`] holds: its title, with the thread and the human that set
 /// it, which a reader checks against the title it came in.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SealedTitle {
     pub thread_id: ThreadId,
     pub by: UserId,
@@ -63,7 +63,7 @@ impl ThreadTitle {
 /// request ([`Envelope::summary`]) of `asker` (`for` on the wire), covering the thread's entries up to the [`LogSeq`]
 /// `upto`, and the tokens the prompt spent. Any human's CLI puts or deletes it, for every human; no ant reads
 /// or writes it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ThreadSummary {
     pub thread_id: ThreadId,
     pub text: String,
@@ -95,7 +95,7 @@ fn breaks_title(c: char) -> bool {
 /// ([`ThreadDone::holds`]) without a write, as new activity shows on an archived thread. Being done changes no ant's
 /// work, reply or notification, but ends the reminders of an escalation it came after, which an ant's daemon reads it
 /// for.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ThreadDone {
     pub thread_id: ThreadId,
     pub by: UserId,
@@ -136,12 +136,12 @@ pub const SNOOZE_MAX: chrono::TimeDelta = chrono::TimeDelta::days(7);
 /// until it ends, which an ant's daemon reads the human's own reminders entry for. The human's assistant snoozes
 /// threads for it under its own key ([`assisted_reminders_key`]), which readers take in only while the human's grant names it
 /// ([`ThreadSnoozes::with_assisted`]).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(transparent)]
 pub struct ThreadSnoozes(pub std::collections::BTreeMap<ThreadId, Snooze>);
 
 /// When a thread was snoozed, and until when.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Snooze {
     pub at: DateTime<Utc>,
     pub until: DateTime<Utc>,
@@ -199,7 +199,7 @@ impl ThreadSnoozes {
 /// ([`ThreadSnoozes`]). A reminder is due from `due` on: then its devices show it on home and a notifier pushes it
 /// once, until the human clears it (done or cancelled). A reminder changes no ant's work, reply or notification, nor
 /// what the human read.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Reminders {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub remind: std::collections::BTreeMap<ThreadId, Reminder>,
@@ -208,7 +208,7 @@ pub struct Reminders {
 }
 
 /// What to be reminded of on a thread, and when.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Reminder {
     /// When it was set.
     pub at: DateTime<Utc>,
@@ -263,7 +263,7 @@ impl Reminders {
 /// ([`ThreadMarks::idle`]), unless the human kept it since. The human's assistant marks threads for it under its own
 /// key ([`assisted_marks_key`]), which readers take in only while the human's grant names it
 /// ([`ThreadMarks::with_assisted`]).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ThreadMarks {
     /// When each pinned thread was pinned.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -277,7 +277,7 @@ pub struct ThreadMarks {
 
 /// When a thread was archived, and the last [`LogSeq`] then: a message on the thread stored after it is new
 /// activity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Archived {
     pub at: DateTime<Utc>,
     pub after: LogSeq,

@@ -1,0 +1,527 @@
+//! The generated OpenAPI document, checked against `api/openapi.json`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use schemars::{JsonSchema, schema_for};
+use serde_json::{Value, json};
+
+use super::{EntityKind, ErrorCode, Event, Home, HomeEvidence, Problem, ROUTES, Refusal, Scope, Session, Version};
+
+/// Render OpenAPI 3.1 with JSON Schema 2020-12 schemas and the SSE scope extension.
+pub fn openapi() -> Value {
+    let mut components = initial_components();
+    let mut paths = BTreeMap::new();
+    for route in ROUTES {
+        let mut operation = json!({
+            "operationId": operation_id(route.method, route.path),
+            "responses": responses(route.answer, route.errors),
+        });
+        if route.events() {
+            operation["x-ants-scopes"] =
+                json!(route.scopes.iter().map(|scope| (scope, kinds(scope))).collect::<BTreeMap<_, _>>());
+            if route.path.starts_with("/v1/colonies/") {
+                operation["x-ants-scope-roles"] = json!({
+                    "default":route.policy.roles.iter().filter(|role| **role != super::Role::Forge).collect::<Vec<_>>(),
+                    "presence":route.policy.roles.iter().filter(|role| !matches!(**role, super::Role::Forge | super::Role::Web)).collect::<Vec<_>>(),
+                    "revocations":["forge","server"]
+                });
+            }
+            operation["responses"]["200"] = json!({"description":"SSE events", "content":{"text/event-stream":{"schema":{"$ref":"#/components/schemas/Event"}}}});
+            let mut params = path_parameters(route.path);
+            params.extend([
+                json!({"name":"Ants-Protocol","in":"header","schema":{"type":"integer"}}),
+                json!({"name":"Ants-Version","in":"header","schema":{"type":"string"}}),
+                json!({"name":"stream","in":"query","required":true,"schema":{"type":"string"}}),
+                json!({"name":"Last-Event-ID","in":"header","schema":{"type":"string"}}),
+            ]);
+            if route.path.starts_with("/v1/colonies/") {
+                params.push(json!(
+                    {"name":"scope","in":"query","required":true,"style":"form","explode":true,"schema":{"type":"array","maxItems":32,"items":{"$ref":"#/components/schemas/Scope"}}}
+                ));
+            }
+            operation["parameters"] = json!(params);
+        } else {
+            let mut params = path_parameters(route.path);
+            if route.answer.ends_with("Page") {
+                params.push(json!({"name":"cursor","in":"query","schema":{"type":"string"}}));
+                params.push(json!({"name":"limit","in":"query","schema":{"type":"integer","minimum":1}}));
+            }
+            if route.path.ends_with("/threads/{t}/messages") {
+                params.push(json!({"name":"after","in":"query","schema":{"type":"string"}}));
+            }
+            if route.path.ends_with("/milestones/{id}") {
+                params.push(json!({"name":"cursor","in":"query","schema":{"type":"string"}}));
+            }
+            if route.path.ends_with("/registrations") && route.method == "GET" {
+                params.push(json!({"name":"state","in":"query","schema":{"type":"string","enum":["pending"]}}));
+            }
+            if route.path.ends_with("/device-keys") {
+                params.push(json!({"name":"human","in":"query","schema":{"type":"string"}}));
+            }
+            if route.path.ends_with("/ants/{name}/memories") {
+                params.push(json!({"name":"cursor","in":"query","schema":{"type":"string"}}));
+            }
+            if !params.is_empty() {
+                operation["parameters"] = json!(params);
+            }
+        }
+        if matches!(route.policy.auth, super::Auth::Device | super::Auth::Directory) {
+            let scheme = match route.policy.auth {
+                super::Auth::Directory => "directory",
+                _ => "device",
+            };
+            operation["security"] = json!([{scheme:[]}]);
+        }
+        operation["x-ants-policy"] = json!({"auth":route.policy.auth,"roles":route.policy.roles,"row":route.policy.row,"capability":route.policy.capability});
+        operation_metadata(route, &mut operation);
+        if matches!(route.method, "POST" | "PUT" | "DELETE") {
+            operation["parameters"] = {
+                let mut params = operation["parameters"].as_array().cloned().unwrap_or_default();
+                params.push(json!({"name":"Idempotency-Key","in":"header","required":true,"schema":{"type":"string","format":"uuid"}}));
+                if route.method == "PUT" {
+                    params.push(json!({"name":"If-Match","in":"header","schema":{"type":"string"}}));
+                }
+                params.into()
+            };
+        }
+        if let Some(name) = route.request {
+            legacy(name, &mut components);
+            let media = if attachment_upload(route) { "application/octet-stream" } else { "application/json" };
+            operation["requestBody"] =
+                json!({"required":true,"content":{(media):{"schema":{"$ref":format!("#/components/schemas/{name}")}}}});
+        }
+        attachment_operation(route, &mut operation);
+        legacy(route.answer, &mut components);
+        unique_parameters(route, &operation);
+        let item = paths.entry(route.path).or_insert_with(|| json!({}));
+        item[route.method.to_ascii_lowercase()] = operation;
+    }
+    event_bodies(&mut components);
+    let mut document = json!({
+        "openapi":"3.1.1",
+        "info":{"title":"ants API","version":crate::ANTS_VERSION,"x-ants-protocol":super::PROTOCOL,"x-ants-min-protocol":super::MIN_PROTOCOL},
+        "paths":paths,
+        "components":{"schemas":components,"securitySchemes":{
+            "device":{"type":"apiKey","in":"header","name":"Authorization","description":"Ants-Device <user JWT>, plus signed timestamp, nonce and signature"},
+            "directory":{"type":"apiKey","in":"header","name":"Authorization","description":"Ants-Directory <reader JWT>, plus signed timestamp, nonce and signature"}
+        }}
+    });
+    document.sort_all_objects();
+    document
+}
+
+fn attachment_upload(route: &super::Route) -> bool {
+    route.method == "POST" && route.path == "/v1/colonies/{c}/attachments"
+}
+
+fn attachment_download(route: &super::Route) -> bool {
+    route.method == "GET" && route.path == "/v1/colonies/{c}/attachments/{id}"
+}
+
+fn attachment_operation(route: &super::Route, operation: &mut Value) {
+    if !attachment_upload(route) && !attachment_download(route) {
+        return;
+    }
+    let mut params = operation["parameters"].as_array().cloned().unwrap_or_default();
+    params.push(json!({"name":"message","in":"query","required":true,"description":"The full owning wire subject: ants.inbox.<to>.<from>, ants.notes.<thread>.<from> or ants.chan.<channel>.<from>.","schema":{"type":"string"}}));
+    if attachment_upload(route) {
+        params.extend([
+            json!({"name":"id","in":"query","required":true,"description":"The UUIDv7 attachment id, also supplied as Idempotency-Key.","schema":{"type":"string","format":"uuid"}}),
+            json!({"name":"name","in":"query","required":true,"description":"The stored file name, sealed for sealed messages.","schema":{"type":"string","minLength":1,"maxLength":255}}),
+            json!({"name":"mime","in":"query","required":true,"description":"The lowercase stored media type, application/octet-stream for sealed messages.","schema":{"type":"string","maxLength":127}}),
+        ]);
+    } else {
+        operation["responses"]["200"]["content"]["application/octet-stream"] =
+            json!({"schema":{"$ref":"#/components/schemas/AttachmentBytes"}});
+        operation["responses"]["200"]["headers"] = json!({
+            "Content-Type":{"schema":{"type":"string","const":"application/octet-stream"}},
+            "Content-Disposition":{"schema":{"type":"string","const":"attachment"}},
+            "X-Content-Type-Options":{"schema":{"type":"string","const":"nosniff"}},
+            "Ants-Attachment-Name":{"schema":{"type":"string"},"description":"The stored name, percent-encoded when not ASCII; never a directory."},
+            "Ants-Attachment-Type":{"schema":{"type":"string"},"description":"The stored lowercase MIME, application/octet-stream when sealed."},
+            "Content-Digest":{"schema":{"type":"string"},"description":"RFC 9530 sha-256=:<standard padded base64 digest>:"},
+            "Content-Length":{"schema":{"type":"integer","minimum":0,"maximum":crate::MAX_ATTACHMENT_SIZE}},
+            "ETag":{"schema":{"type":"string"}}
+        });
+    }
+    operation["parameters"] = json!(params);
+}
+
+fn operation_metadata(route: &super::Route, operation: &mut Value) {
+    if !route.events() && !route.scopes.is_empty() {
+        operation["x-ants-scopes"] = json!(route.scopes);
+    }
+    if route.method == "GET" && !route.events() && !route.answer.ends_with("Page") && route.path != "/v1/version" {
+        operation["responses"]["200"]["headers"] = json!({"ETag":{"schema":{"type":"string"}}});
+    }
+    if route.method == "POST" && route.path == "/v1/colonies/{c}/registrations" {
+        operation["responses"]["200"]["headers"] = json!({
+            "Location":{"schema":{"type":"string"},"description":"The polling path for the opaque registration id in the body"}
+        });
+    }
+}
+
+fn unique_parameters(route: &super::Route, operation: &Value) {
+    if let Some(params) = operation.get("parameters").and_then(Value::as_array) {
+        let mut names = BTreeSet::new();
+        for param in params {
+            assert!(
+                names.insert((param["in"].as_str().unwrap(), param["name"].as_str().unwrap())),
+                "{route:?}: {param}"
+            );
+        }
+    }
+}
+
+fn initial_components() -> BTreeMap<String, Value> {
+    let mut components = BTreeMap::new();
+    add::<Version>(&mut components);
+    add::<Session>(&mut components);
+    add::<Problem>(&mut components);
+    add::<ErrorCode>(&mut components);
+    add::<Refusal>(&mut components);
+    add::<Event>(&mut components);
+    add::<super::Snapshot>(&mut components);
+    add::<super::Change>(&mut components);
+    add::<super::ResyncRequired>(&mut components);
+    add::<super::Revoked>(&mut components);
+    add::<super::Entity>(&mut components);
+    add::<EntityKind>(&mut components);
+    add::<Scope>(&mut components);
+    add::<Home>(&mut components);
+    add::<HomeEvidence>(&mut components);
+    add::<super::HomeItem>(&mut components);
+    add::<super::HomeReason>(&mut components);
+    add::<super::AssistantBasis>(&mut components);
+    add::<super::KeyStatus>(&mut components);
+    add::<super::Lookup<String>>(&mut components);
+    add::<crate::AssistantGrant>(&mut components);
+    add::<crate::AssistantRecord>(&mut components);
+    add::<super::CursorPrincipal>(&mut components);
+    add::<super::Role>(&mut components);
+    add::<super::Capability>(&mut components);
+    add::<super::Decision>(&mut components);
+    components.insert("AttachmentBytes".into(), json!({"type":"string","format":"binary"}));
+    add::<super::RegistrationRequest>(&mut components);
+    if let Some(native) = components.get_mut("RegistrationRequest").unwrap()["anyOf"].get_mut(1) {
+        native["allOf"] = json!([{"not":{"required":["web"],"properties":{"web":{"const":true}}}}]);
+    }
+    add::<super::RegistrationCreated>(&mut components);
+    add::<super::RegistrationPendingState>(&mut components);
+    add::<super::RegistrationPending>(&mut components);
+    add::<super::RegistrationPoll>(&mut components);
+    add::<super::RegistrationState>(&mut components);
+    add::<super::WebRegistration>(&mut components);
+    add::<super::WebRedemption>(&mut components);
+    add::<super::WebCredentials>(&mut components);
+    add::<super::RegistrationPrivilege>(&mut components);
+    add::<super::RegistrationDecision>(&mut components);
+    add::<super::RegistrationDecisionKind>(&mut components);
+    add::<super::NonAdminGrant>(&mut components);
+    add::<super::AdminGrant>(&mut components);
+    add::<super::RegistrationDecisionReply>(&mut components);
+    add::<super::RegistrationChallenge>(&mut components);
+    add::<crate::forge::ForgeChange>(&mut components);
+    legacy_components(&mut components);
+    components
+}
+
+fn event_bodies(components: &mut BTreeMap<String, Value>) {
+    for kind in EntityKind::ALL {
+        legacy(kind.schema(), components);
+    }
+    for (name, component) in components {
+        if name == "Entity" || name == "Change" {
+            component["oneOf"] = json!(EntityKind::ALL.iter().map(|kind| json!({
+                "properties":{"kind":{"const":kind},"body":{"$ref":format!("#/components/schemas/{}", kind.schema())}},
+                "required": ["kind"]
+            })).collect::<Vec<_>>());
+            if name == "Change" {
+                component["allOf"] =
+                    json!([{"if":{"properties":{"op":{"const":"delete"}}},"then":{"not":{"required":["body"]}}}]);
+            }
+        }
+    }
+}
+
+fn legacy_components(components: &mut BTreeMap<String, Value>) {
+    add::<crate::Envelope>(components);
+    add::<crate::TaskRequest>(components);
+    add::<crate::TaskReadRequest>(components);
+    add::<crate::AdminOrder>(components);
+    add::<crate::ChannelAdminRequest>(components);
+    add::<crate::TeamAdminRequest>(components);
+    add::<crate::TrailRequest>(components);
+    add::<crate::SaveTrailRequest>(components);
+    add::<crate::ReactionsRequest>(components);
+    add::<crate::QueueRequest>(components);
+    add::<crate::MemoriesRequest>(components);
+    add::<crate::LoginRequest>(components);
+    add::<crate::RenewRequest>(components);
+    add::<crate::StatusEvent>(components);
+    add::<crate::Presence>(components);
+    add::<crate::TaskRefusal>(components);
+    add::<crate::Refusal>(components);
+    add::<crate::TeamRefusal>(components);
+}
+
+fn add<T: JsonSchema>(components: &mut BTreeMap<String, Value>) {
+    add_named::<T>(&T::schema_name(), components);
+}
+
+fn add_named<T: JsonSchema>(name: &str, components: &mut BTreeMap<String, Value>) {
+    let schema = schema_for!(T);
+    let value = serde_json::to_value(schema).expect("schema is JSON");
+    if let Some(defs) = value.get("$defs").and_then(Value::as_object) {
+        for (key, value) in defs {
+            let mut value = value.clone();
+            rewrite_refs(&mut value);
+            insert_component(components, key, value);
+        }
+    }
+    let mut root = value;
+    root.as_object_mut().expect("schema is an object").remove("$defs");
+    root.as_object_mut().expect("schema is an object").remove("$schema");
+    rewrite_refs(&mut root);
+    insert_component(components, name, root);
+}
+
+fn insert_component(components: &mut BTreeMap<String, Value>, name: &str, value: Value) {
+    if let Some(existing) = components.get(name) {
+        let mut left = existing.clone();
+        let mut right = value.clone();
+        for schema in [&mut left, &mut right] {
+            if schema.get("title").and_then(Value::as_str) == Some(name) {
+                schema.as_object_mut().unwrap().remove("title");
+            }
+        }
+        assert_eq!(left, right, "conflicting schema definitions for {name}");
+        if existing.get("title").is_none() && value.get("title").and_then(Value::as_str) == Some(name) {
+            components.insert(name.to_owned(), value);
+        }
+    } else {
+        components.insert(name.to_owned(), value);
+    }
+}
+
+fn rewrite_refs(value: &mut Value) {
+    match value {
+        Value::String(text) if text.starts_with("#/$defs/") => {
+            *text = text.replacen("#/$defs/", "#/components/schemas/", 1);
+        }
+        Value::Object(object) => {
+            for value in object.values_mut() {
+                rewrite_refs(value);
+            }
+        }
+        Value::Array(array) => {
+            for value in array {
+                rewrite_refs(value);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
+    if components.contains_key(name) {
+        return;
+    }
+    macro_rules! wire { ($($name:literal => $ty:ty),* $(,)?) => { match name { $($name => add::<$ty>(components),)* _ => panic!("unregistered wire schema {name}"), } }; }
+    macro_rules! page {
+        ($item:ty) => {
+            add_named::<super::Page<$item>>(name, components)
+        };
+    }
+    match name {
+        "MessagePage" => page!(crate::Envelope),
+        "BoardPage" => page!(crate::Board),
+        "TaskPage" => page!(crate::Task),
+        "QueuePage" => page!(crate::TaskDue),
+        "TrailPage" => page!(crate::SavedTrail),
+        "TrailTipPage" => page!(crate::TrailTip),
+        "TrailRunPage" => page!(crate::TrailRun),
+        "ColonyPage" => page!(crate::ColonyEntry),
+        "MachinePage" => page!(crate::MachineRecord),
+        "RegistrationPage" => page!(super::RegistrationPending),
+        "DeviceKeyPage" => page!(super::DeviceEntry),
+        "AccountHandle" => add_named::<crate::accounts::SignedRecord<crate::accounts::HandleEntry>>(name, components),
+        "AccountColony" => add_named::<crate::accounts::SignedRecord<crate::accounts::ColonyEntry>>(name, components),
+        "AccountMembership" => {
+            add_named::<crate::accounts::SignedRecord<crate::accounts::ColonyMembership>>(name, components);
+        }
+        "ServiceCreds" => add_named::<crate::accounts::SignedRecord<crate::accounts::ServiceCreds>>(name, components),
+        _ => wire! {
+            "Envelope" => crate::Envelope, "TaskRequest" => crate::TaskRequest, "TaskReadRequest" => crate::TaskReadRequest,
+            "TaskReadReply" => crate::TaskReadReply, "TaskReply" => crate::TaskReply, "Task" => crate::Task,
+            "Board" => crate::Board, "ReadMarker" => crate::ReadMarker, "AdminOrder" => crate::AdminOrder,
+            "AdminOutcome" => crate::AdminOutcome, "ChannelAdminRequest" => crate::ChannelAdminRequest,
+            "ChannelAdminReply" => crate::ChannelAdminReply, "TeamAdminRequest" => crate::TeamAdminRequest,
+            "TeamAdminReply" => crate::TeamAdminReply, "ReactionsRequest" => crate::ReactionsRequest,
+            "ReactionsReply" => crate::ReactionsReply, "QueueRequest" => crate::QueueRequest,
+            "QueueReply" => crate::QueueReply, "QueuedMessage" => crate::QueuedMessage,
+            "MemoriesRequest" => crate::MemoriesRequest, "MemoriesReply" => crate::MemoriesReply,
+            "LoginRequest" => crate::LoginRequest, "LoginReply" => crate::LoginReply,
+            "RenewRequest" => crate::RenewRequest, "RenewReply" => crate::RenewReply,
+            "TrailRequest" => crate::TrailRequest, "TrailReply" => crate::TrailReply,
+            "SaveTrailRequest" => crate::SaveTrailRequest, "SaveTrailReply" => crate::SaveTrailReply,
+            "SavedTrail" => crate::SavedTrail, "TrailRun" => crate::TrailRun, "TrailTip" => crate::TrailTip,
+            "ColonyEntry" => crate::ColonyEntry, "HumanEntry" => crate::HumanEntry, "TeamDirectory" => crate::TeamDirectory,
+            "ChannelEntry" => crate::ChannelEntry, "MachineRecord" => crate::MachineRecord,
+            "ColonySettings" => crate::ColonySettings, "Attachment" => crate::Attachment,
+            "Reminders" => crate::Reminders, "ThreadSnoozes" => crate::ThreadSnoozes,
+            "ThreadMarks" => crate::ThreadMarks, "ThreadDone" => crate::ThreadDone, "ThreadState" => super::ThreadState,
+            "MilestoneSnapshot" => crate::MilestoneSnapshot, "MilestoneListSnapshot" => crate::MilestoneListSnapshot,
+            "DeviceRevocation" => crate::DeviceRevocation, "ForgeEvent" => crate::forge::ForgeEvent,
+            "ForgeState" => super::ForgeState, "WebRedemption" => super::WebRedemption,
+            "WebCredentials" => super::WebCredentials, "Health" => super::Health, "DeviceEntry" => super::DeviceEntry,
+            "RegistrationDecision" => super::RegistrationDecision, "Decision" => super::Decision,
+            "Lifecycle" => super::Lifecycle,
+        },
+    }
+}
+
+fn path_parameters(path: &str) -> Vec<Value> {
+    path.split('/')
+        .filter_map(|part| part.strip_prefix('{')?.strip_suffix('}'))
+        .map(|name| json!({"name":name,"in":"path","required":true,"schema":{"type":"string"}}))
+        .collect()
+}
+
+fn operation_id(method: &str, path: &str) -> String {
+    let mut id = method.to_ascii_lowercase();
+    for part in path.split('/').skip(2) {
+        if part.is_empty() {
+            continue;
+        }
+        id.push('_');
+        let part = part.trim_matches(['{', '}']).replace('-', "_");
+        id.push_str(&part);
+    }
+    id
+}
+
+fn responses(answer: &str, errors: &[ErrorCode]) -> Value {
+    let mut responses = json!({"200":{"description":"Success","content":{"application/json":{"schema":{"$ref":format!("#/components/schemas/{answer}")}}}}});
+    for code in ErrorCode::ALL.iter().filter(|code| errors.contains(code)) {
+        let status = code.status().to_string();
+        if let Some(existing) = responses.get_mut(&status) {
+            let mut codes =
+                existing["x-ants-codes"].as_array().cloned().unwrap_or_else(|| vec![existing["x-ants-code"].clone()]);
+            codes.push(json!(code.name()));
+            existing["x-ants-codes"] = json!(codes);
+        } else {
+            responses[&status] = json!({"description":"Problem","content":{"application/problem+json":{"schema":{"$ref":"#/components/schemas/Problem"}}},"x-ants-code":code.name()});
+        }
+    }
+    for status in ["429", "503"] {
+        if let Some(response) = responses.get_mut(status) {
+            response["headers"] = json!({"Retry-After":{"schema":{"type":"integer","minimum":0},"description":"Seconds before retrying"}});
+        }
+    }
+    responses
+}
+
+impl EntityKind {
+    const ALL: &[Self] = &[
+        Self::Message,
+        Self::ReadMarker,
+        Self::ThreadState,
+        Self::Home,
+        Self::Task,
+        Self::Board,
+        Self::Queue,
+        Self::Milestone,
+        Self::Trail,
+        Self::TrailRun,
+        Self::TrailTip,
+        Self::Ant,
+        Self::Human,
+        Self::Team,
+        Self::Channel,
+        Self::Machine,
+        Self::Settings,
+        Self::AdminOrder,
+        Self::Revocation,
+        Self::Forge,
+        Self::Device,
+        Self::AccountHandle,
+        Self::AccountColony,
+        Self::AccountMembership,
+        Self::ServiceCreds,
+        Self::Lifecycle,
+    ];
+
+    fn schema(self) -> &'static str {
+        match self {
+            Self::Message => "Envelope",
+            Self::ReadMarker => "ReadMarker",
+            Self::ThreadState => "ThreadState",
+            Self::Home => "Home",
+            Self::Task => "Task",
+            Self::Board => "Board",
+            Self::Queue => "TaskDue",
+            Self::Milestone => "MilestoneSnapshot",
+            Self::Trail => "SavedTrail",
+            Self::TrailRun => "TrailRun",
+            Self::TrailTip => "TrailTip",
+            Self::Ant => "ColonyEntry",
+            Self::Human => "HumanEntry",
+            Self::Team => "TeamDirectory",
+            Self::Channel => "ChannelEntry",
+            Self::Machine => "MachineRecord",
+            Self::Settings => "ColonySettings",
+            Self::AdminOrder => "AdminOutcome",
+            Self::Revocation => "DeviceRevocation",
+            Self::Forge => "ForgeEvent",
+            Self::Device => "DeviceEntry",
+            Self::AccountHandle => "AccountHandle",
+            Self::AccountColony => "AccountColony",
+            Self::AccountMembership => "AccountMembership",
+            Self::ServiceCreds => "ServiceCreds",
+            Self::Lifecycle => "Lifecycle",
+        }
+    }
+}
+
+fn kinds(scope: &str) -> Vec<EntityKind> {
+    use EntityKind::*;
+    match scope.split(':').next().unwrap_or(scope) {
+        "messages" | "thread" | "channel" | "inbox" => vec![Message, ReadMarker],
+        "thread-states" => vec![ThreadState],
+        "board" | "task" => vec![Task],
+        "boards" => vec![Board],
+        "queue" => vec![Queue],
+        "milestones" | "milestone" => vec![Milestone],
+        "trail-runs" | "trail-run" => vec![TrailRun],
+        "colony" => vec![Ant, Human, Machine, Settings],
+        "teams" => vec![Team],
+        "channels" => vec![Channel],
+        "admin" => vec![AdminOrder],
+        "revocations" => vec![Revocation],
+        "home" => vec![Home],
+        "accounts-directory" => vec![AccountHandle, AccountColony, AccountMembership, ServiceCreds, Lifecycle],
+        _ => vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_identical_components_are_allowed() {
+        let mut components = BTreeMap::new();
+        insert_component(&mut components, "Type", json!({"type":"string"}));
+        insert_component(&mut components, "Type", json!({"type":"string"}));
+        assert_eq!(components.len(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "conflicting schema definitions for Type")]
+    fn distinct_components_with_the_same_name_are_rejected() {
+        let mut components = BTreeMap::new();
+        insert_component(&mut components, "Type", json!({"type":"string"}));
+        insert_component(&mut components, "Type", json!({"type":"integer"}));
+    }
+}

@@ -28,7 +28,7 @@ pub use palette::{Palette, Rgb, Theme};
 /// name gets a new record, which names the sense identity of the home again. Its daemon keeps `heard`, which a retirement
 /// clears and no export carries. Readers should treat unknown fields as
 /// additions, not errors.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AntIdentity {
     pub ant: UserId,
     /// 128 random bits in lowercase hex, set at birth; the avatar's seed unless `avatar` or `sense` sets one.
@@ -66,7 +66,7 @@ pub struct AntIdentity {
 
 /// Up to when, by the hub's clock, an ant took the messages of a consumer that starts with new ones
 /// ([`AntIdentity::heard`]): about, as it is written at times, not with each message.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Heard {
     /// The channel posts ([`crate::chan_consumer`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -83,7 +83,7 @@ impl Heard {
 }
 
 /// When and by whom an ant was moved off its bus, or off its machine ([`AntIdentity::moved`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MovedMark {
     pub at: DateTime<Utc>,
     pub by: UserId,
@@ -101,7 +101,7 @@ impl MovedMark {
 }
 
 /// The move order an ant is moving on ([`MovedMark::moving`]) and the machine it moves to.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Moving {
     pub to: Machine,
     pub order: Uuid,
@@ -111,7 +111,7 @@ pub struct Moving {
 pub const MAX_ARRIVALS: usize = 16;
 
 /// The machine that adopted a moved ant ([`AntIdentity::arrived`]), on which order and when.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Arrived {
     pub machine: Machine,
     pub order: Uuid,
@@ -119,7 +119,7 @@ pub struct Arrived {
 }
 
 /// The ant a clone was made from ([`AntIdentity::cloned_from`]): its name and id then, and when.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ClonedFrom {
     pub ant: UserId,
     pub id: String,

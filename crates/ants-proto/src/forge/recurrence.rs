@@ -14,7 +14,7 @@ pub const CI_RECURRENCE_MAX_GROUPS: usize = 128;
 pub const CI_RECURRENCE_MAX_REPRESENTATIVES: usize = 4;
 
 /// The collector generation is a positive counter, durable per source and advanced at reset or cutover.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ForgeCiCapability {
     pub schema_version: u32,
     pub generation: u64,
@@ -38,7 +38,7 @@ pub(super) fn capability<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Forge
         .filter(|cap| cap.supported()))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ForgeCiRecurrence {
     pub schema_version: u32,
     pub generation: u64,
@@ -58,7 +58,7 @@ pub struct ForgeCiRecurrence {
     pub groups: Vec<ForgeCiGroup>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ForgeCiCompleteness {
     Complete,
@@ -66,7 +66,7 @@ pub enum ForgeCiCompleteness {
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ForgeCiGroupId {
     pub check: String,
     pub test_id: String,
@@ -78,20 +78,20 @@ pub struct ForgeCiGroupId {
     pub budget: Option<ForgeCiBudget>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ForgeCiSignal {
     TestFailure,
     BudgetOverrun,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ForgeCiBudget {
     pub limit_us: u64,
     pub comparison: ForgeCiComparison,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ForgeCiComparison {
     Lt,
@@ -107,7 +107,7 @@ impl ForgeCiBudget {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ForgeCiGroup {
     #[serde(flatten)]
     pub id: ForgeCiGroupId,
@@ -127,7 +127,7 @@ pub struct ForgeCiGroup {
     pub independent_failure_witnesses: Option<[u8; 2]>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ForgeCiExclusions {
     pub infrastructure: u32,
     pub manual_retry: u32,
@@ -137,7 +137,7 @@ pub struct ForgeCiExclusions {
     pub unknown: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ForgeCiPosition {
     /// The forge-assigned order within this generation. End times remain observational.
     pub execution_order: u64,
@@ -146,7 +146,7 @@ pub struct ForgeCiPosition {
 }
 
 /// One canonical initial execution. Excluded rows are represented solely in the exclusion counts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ForgeCiRepresentative {
     pub run_id: String,
     pub attempt: u32,
@@ -167,7 +167,7 @@ pub struct ForgeCiRepresentative {
     pub run_url: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ForgeCiOrigin {
     Trial,
@@ -175,7 +175,7 @@ pub enum ForgeCiOrigin {
     Main,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ForgeCiLineage {
     /// A known independent, nonstacked pull. The tested SHA belongs exclusively to it in the full cohort.
@@ -184,21 +184,21 @@ pub enum ForgeCiLineage {
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ForgeCiOutcome {
     Pass,
     Fail,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ForgeCiMeasurement {
     Duration { elapsed_us: u64 },
 }
 
 /// The accepted snapshot watermark scoped to one repository and source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ForgeCiWatermark {
     pub generation: u64,
     pub entry_put_at: DateTime<Utc>,

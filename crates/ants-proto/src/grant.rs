@@ -49,7 +49,7 @@ pub fn assistant_grant_of(key: &str) -> Option<UserId> {
 
 /// That `human` designates `assistant` as its assistant, or none any more, signed by a device of the human. See the
 /// docs of the `grant` module.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AssistantGrant {
     pub human: UserId,
     /// The ant designated; none in a withdrawal.
@@ -71,7 +71,7 @@ pub struct AssistantGrant {
 /// the public key of an encryption key whose seed the assistant's machine holds. Senders seal the human's sealed
 /// messages for it as for the human's other devices, and readers take it as the sending device of a sealed message
 /// from the assistant.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SealingDevice {
     pub device: DeviceId,
     pub xkey: DeviceKey,

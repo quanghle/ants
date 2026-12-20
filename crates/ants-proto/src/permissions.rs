@@ -110,7 +110,7 @@ impl Permissions {
 pub const PERMISSIONS_VERSION: PermissionsVersion = PermissionsVersion(5);
 
 /// A version of the permissions `ants auth` gives ([`PERMISSIONS_VERSION`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(transparent)]
 pub struct PermissionsVersion(pub u32);
 

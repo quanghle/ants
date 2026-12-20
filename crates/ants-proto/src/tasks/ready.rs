@@ -15,7 +15,7 @@ mod evidence;
 pub use evidence::{WaitCycle, WaitCycleEvidence, WaitEdgeEvidence, WaitEdgeKind};
 
 /// One reason a task is not ready.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum NotReady {
     /// The task is not open: active, waiting or closed.

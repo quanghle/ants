@@ -28,7 +28,7 @@ pub const MAX_MILESTONE_LIST_LIMIT: u32 = 200;
 
 /// Which credentials a read comes from, which sets its subjects: an ant's (an assistant asks as its ant), a human's
 /// CLI or `ants chat`, or a human's web device. A web device never hears a human CLI's replies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskReadRoute {
     Ant,
@@ -40,7 +40,7 @@ pub enum TaskReadRoute {
 /// on [`TaskReadRequest::reply_subject`], which it derives from `by` and `route` alone, echoing `id`: a reader
 /// subscribes there before publishing, and takes the reply echoing its own id, as several tabs of one human share the
 /// subject.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TaskReadRequest {
     pub id: Uuid,
     pub by: UserId,
@@ -86,7 +86,7 @@ fn reply_subject(by: &UserId, route: TaskReadRoute) -> String {
 }
 
 /// The keeper's answer to a [`TaskReadRequest`], on its reply subject.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TaskReadReply {
     pub request_id: Uuid,
     pub by: UserId,
@@ -110,7 +110,7 @@ impl TaskReadReply {
 }
 
 /// What a [`TaskReadRequest`] asks for.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TaskReadOp {
     ListMilestones(ListMilestonesQuery),
@@ -162,7 +162,7 @@ impl TaskReadOp {
 }
 
 /// The milestones taking part on a board, or on any, by phase ([`TaskReadOp::ListMilestones`]).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ListMilestonesQuery {
     /// Only those board `board` accepted or is invited to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,7 +180,7 @@ pub struct ListMilestonesQuery {
 }
 
 /// Which tasks of a milestone's boards a detail shows as rows.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MilestoneTaskScope {
     /// Those not closed: open, active, waiting, stalled or deferred.
@@ -191,7 +191,7 @@ pub enum MilestoneTaskScope {
 }
 
 /// One milestone in detail ([`TaskReadOp::ShowMilestone`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ShowMilestoneQuery {
     pub milestone: MilestoneId,
     /// Only board `board`'s entry; the overall counts stay the whole milestone's.
@@ -220,7 +220,7 @@ pub fn parse_task_cursor(cursor: &str) -> Option<(BoardPrefix, TaskId)> {
 }
 
 /// What the keeper answers a read.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum TaskReadOutcome {
     Milestones(Box<MilestoneListSnapshot>),
@@ -232,7 +232,7 @@ pub enum TaskReadOutcome {
 }
 
 /// Why the keeper answers a read with nothing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error, schemars::JsonSchema)]
 #[serde(tag = "denial", rename_all = "snake_case")]
 pub enum TaskReadDenial {
     /// The milestone, task or board named is not found, or the board takes no part in the milestone.
@@ -244,7 +244,7 @@ pub enum TaskReadDenial {
 }
 
 /// Who a snapshot was projected for.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Viewer {
     pub by: UserId,
     /// Whether it reads from a web device.
@@ -252,7 +252,7 @@ pub struct Viewer {
 }
 
 /// A milestone as a list or a detail heads it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MilestoneSummary {
     pub id: MilestoneId,
     pub name: String,
@@ -266,7 +266,7 @@ pub struct MilestoneSummary {
 }
 
 /// A milestone as its detail heads it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MilestoneHeader {
     #[serde(flatten)]
     pub summary: MilestoneSummary,
@@ -276,7 +276,7 @@ pub struct MilestoneHeader {
 
 /// What a milestone's scope holds and became, on a board or overall, the original commitment apart from what was added.
 /// The overall counts are the boards' added.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MilestoneCounts {
     pub original_committed: u32,
     pub added_after_activation: u32,
@@ -296,7 +296,7 @@ pub struct MilestoneCounts {
 }
 
 /// A whole milestone's readiness and counts, across every board that accepted it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MilestoneOverall {
     pub ready: bool,
     pub not_ready_boards: Vec<BoardPrefix>,
@@ -308,7 +308,7 @@ pub struct MilestoneOverall {
 }
 
 /// A board's focus as a milestone sees it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct BoardFocusView {
     #[serde(flatten)]
     pub status: FocusStatus,
@@ -317,7 +317,7 @@ pub struct BoardFocusView {
 }
 
 /// Whether a board focuses on the milestone viewed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum FocusStatus {
     /// It focuses on it.
@@ -329,7 +329,7 @@ pub enum FocusStatus {
 }
 
 /// A board's candidate, as views show it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CandidateView {
     pub version: String,
     pub commit: String,
@@ -339,7 +339,7 @@ pub struct CandidateView {
 }
 
 /// A board's part in a milestone, as a list shows it and a detail heads it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MilestoneBoardSummary {
     pub board: BoardPrefix,
     /// Whether the viewer reads the board: always in v1, which restricts none.
@@ -357,7 +357,7 @@ pub struct MilestoneBoardSummary {
 }
 
 /// A board's part in a milestone in detail: its task rows, one page of them, and its removals whole on every page.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MilestoneBoardSnapshot {
     #[serde(flatten)]
     pub summary: MilestoneBoardSummary,
@@ -375,7 +375,7 @@ pub struct MilestoneBoardSnapshot {
 }
 
 /// A freeze exception granted to a task.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FreezeException {
     pub by: UserId,
     pub at: DateTime<Utc>,
@@ -383,7 +383,7 @@ pub struct FreezeException {
 }
 
 /// Another task a milestone's view names: a blocker, a prerequisite, a dependency or a dependent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BlockerRef {
     Visible { task: TaskId, board: BoardPrefix, state: TaskState },
@@ -396,14 +396,14 @@ impl BlockerRef {
 }
 
 /// A direct dependency of a task row: blocked by, or a parent-child edge.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TaskDepView {
     pub kind: DepKind,
     pub target: BlockerRef,
 }
 
 /// An open review of a task row.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PendingReviewRef {
     pub id: TaskId,
     pub title: String,
@@ -412,7 +412,7 @@ pub struct PendingReviewRef {
 }
 
 /// A scoped task, as a milestone's detail shows it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MilestoneTaskView {
     pub id: TaskId,
     pub title: String,
@@ -435,14 +435,14 @@ pub struct MilestoneTaskView {
 }
 
 /// The filter a milestone's detail answered.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ShowMilestoneFilter {
     pub board: Option<BoardPrefix>,
     pub task_scope: MilestoneTaskScope,
 }
 
 /// One milestone in detail, at `log_seq` of [`crate::TASKS_BUCKET`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MilestoneSnapshot {
     pub schema_version: u32,
     pub log_seq: u64,
@@ -457,7 +457,7 @@ pub struct MilestoneSnapshot {
 }
 
 /// The filter a list answered.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ListMilestonesFilter {
     pub board: Option<BoardPrefix>,
     pub phase: Option<MilestonePhase>,
@@ -465,7 +465,7 @@ pub struct ListMilestonesFilter {
 }
 
 /// A board's focus and settings, as a list heads them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct BoardFocusEntry {
     pub board: BoardPrefix,
     pub readable: bool,
@@ -476,7 +476,7 @@ pub struct BoardFocusEntry {
 }
 
 /// One milestone of a list: each board's entry equals its entry in the milestone's detail at the same `log_seq`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MilestoneListItem {
     pub milestone: MilestoneSummary,
     pub overall: MilestoneOverall,
@@ -484,7 +484,7 @@ pub struct MilestoneListItem {
 }
 
 /// Milestones, one page of them ([`TaskReadOp::ListMilestones`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MilestoneListSnapshot {
     pub schema_version: u32,
     pub log_seq: u64,
@@ -500,7 +500,7 @@ pub struct MilestoneListSnapshot {
 }
 
 /// What removing one task would do.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RemovalPreviewItem {
     pub task: TaskId,
     pub board: BoardPrefix,
@@ -518,7 +518,7 @@ pub struct RemovalPreviewItem {
 
 /// What removing `tasks` from a milestone would do ([`TaskReadOp::RemovalPreview`]): an apply names its
 /// `preview_digest`, and is refused when anything bound to it changed meanwhile.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RemovalPreview {
     pub schema_version: u32,
     pub log_seq: u64,
@@ -540,7 +540,7 @@ pub struct RemovalPreview {
 }
 
 /// Why a task is not ready, naming the other tasks by [`BlockerRef`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum ProjectedNotReady {
     State {
@@ -581,7 +581,7 @@ impl From<&NotReady> for ProjectedNotReady {
 }
 
 /// Why a task is not ready, or ready and held, or where it ranks ([`TaskReadOp::TaskWhy`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TaskWhySnapshot {
     pub schema_version: u32,
     pub log_seq: u64,

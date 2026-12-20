@@ -22,7 +22,7 @@ use crate::{Error, RunId, ThreadId, TrailName, UserId};
 /// What a run may spend, as its start asks and its [`TrailRun`] keeps. Missing fields take their defaults
 /// ([`TrailLimits::DEFAULT`]); none may exceed [`TrailLimits::MAX`] ([`TrailLimits::check`]). Each step also counts
 /// against its ant's own spending caps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct TrailLimits {
     /// Steps the run sends in all, re-asks for an answer matching a step's schema not counted.
@@ -124,7 +124,7 @@ impl std::fmt::Display for TrailLimits {
 /// A run's header in [`TRAIL_RUNS_BUCKET`], under [`trail_run_key`]: what it runs, for whom and where, and how far it
 /// got. Its conductor's daemon puts it at the start, as a leg starts and whenever its state or counters change; humans
 /// read it. Readers should treat unknown fields as additions, not errors.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TrailRun {
     pub run: RunId,
     /// The ant running the script, under whose keys the run is kept.
@@ -201,7 +201,7 @@ fn is_zero(n: &u32) -> bool {
 /// A branch an agent() step's reply told its work is on: with worktrees, the recipient's daemon names the branch of
 /// the step's thread when it holds commits the repository's `HEAD` lacks. Each step works in a checkout of its own, so
 /// a later step merges it to build on that work.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WorkBranch {
     /// The branch, such as `ants/dev-a/<thread>`.
     pub name: String,
@@ -278,7 +278,7 @@ impl TrailRun {
 /// A leg of a run ([`TrailRun::route`]): its trail, entered at a waypoint with an input, its script pinned as the leg
 /// started, so a saved trail changed or removed since changes no leg already started. A run enters each (trail,
 /// waypoint) once.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TrailLeg {
     /// The saved trail; none for a script given inline, which only a run's first leg is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -331,7 +331,7 @@ pub fn leg_entry(trail: Option<&TrailName>, at: Option<&str>) -> String {
 
 /// The run a child run answers a trail() call of ([`TrailRun::parent`]). A child run has its parent's conductor, owner
 /// and origin; its steps and turns count against its root run's limits, and it ends within its root's wall time.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TrailParent {
     pub run: RunId,
     /// The parent's call the child's result answers.
@@ -341,7 +341,7 @@ pub struct TrailParent {
 }
 
 /// How far a run got ([`TrailRun::state`]), with its result or error once over.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum RunState {
     /// The script computes, or waits for steps an ant answers.
@@ -436,7 +436,7 @@ impl Unresumable<'_> {
 /// Who answers a call of the script: an ant, by a step sent to it, a human, by a question on a step, or a child run of
 /// a saved trail ([`TrailParent`]); or, for a goto(), the conductor, only with an error when it refuses to start the
 /// leg the call asks for ([`TrailLeg`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TrailFunction {
     /// `agent(prompt, ant=, capability=, team=, schema=, label=, tips=)`: args `{"prompt", "ant"?, "capability"?,
@@ -504,7 +504,7 @@ impl TrailFunction {
 /// The dumped state is put apart, once for each state, under [`trail_dump_key`](crate::trail_dump_key) of its
 /// [`TrailSession::digest`], before the first record naming it ([`TrailSession::dump`]): a record put as only the calls
 /// changed repeats no state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TrailSession {
     /// The dumped session, opaque JSON of at most the run's [`TrailLimits::session_bytes`]; empty as stored when
     /// [`TrailSession::dump`] names it, and always stored, as readers of the calls alone require it.
@@ -544,7 +544,7 @@ impl TrailSession {
 }
 
 /// A call of the script sent as a step, waiting for its answer ([`TrailSession::pending`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PendingCall {
     pub call: u32,
     pub function: TrailFunction,
@@ -583,7 +583,7 @@ impl PendingCall {
 }
 
 /// A call of the script waiting for room to be sent ([`TrailSession::queued`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct QueuedCall {
     pub call: u32,
     pub function: TrailFunction,
@@ -595,7 +595,7 @@ pub struct QueuedCall {
 
 /// An answered call in [`TRAIL_RUNS_BUCKET`], under [`trail_call_key`], put by the conductor's daemon before it acks
 /// the answer: replaying the journal in call order rebuilds a session its dump no longer restores.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct JournalEntry {
     pub call: u32,
     pub function: TrailFunction,
@@ -604,7 +604,7 @@ pub struct JournalEntry {
 }
 
 /// What a call returned to the script: `{"ok": <JSON>}`, or `{"error": "<message>"}`, which it raises.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CallAnswer {
     Ok(Value),
@@ -614,7 +614,7 @@ pub enum CallAnswer {
 /// The runs of a conductor not yet finished, in [`TRAIL_RUNS_BUCKET`] under [`trail_runs_index_key`], so its restarted
 /// daemon finds them by reading its own keys alone. Its daemon adds a run before the run's first step and removes it
 /// once finished.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TrailRunIndex {
     pub runs: Vec<RunId>,
 }
@@ -624,7 +624,7 @@ pub struct TrailRunIndex {
 /// run's thread rather than prompting the conductor; and under [`trail_thread_step_key`], so a human reads the steps
 /// of the runs on one thread by its keys alone. A trail() step, whose thread is its child run's, is kept under the
 /// latter alone.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TrailStepThread {
     pub run: RunId,
     pub call: u32,
@@ -642,7 +642,7 @@ pub struct TrailStepThread {
 }
 
 /// The limit a failed run broke ([`RunState::Failed`]): those of [`TrailLimits`], and the memory of its script.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RunLimit {
     /// A call past [`TrailLimits::steps`] raised in the script, which then failed.

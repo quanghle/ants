@@ -50,7 +50,7 @@ pub const TIP_RELEVANT_WORDS: usize = 2;
 /// A tip in [`TRAIL_TIPS_BUCKET`], under [`TrailTip::key`]: what an ant answering a step of a saved trail learnt, for
 /// the ants answering the trail's later steps. Its writer creates it once; a human retires it under another key
 /// ([`TrailTip::retired_key`]). Readers should treat unknown fields as additions, not errors.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TrailTip {
     pub trail: TrailName,
     pub id: TipId,
@@ -74,7 +74,7 @@ pub struct TrailTip {
 
 /// A human's retiring of a tip, under the tip's [`TrailTip::retired_key`]. Readers should treat unknown fields as
 /// additions, not errors.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TipRetired {
     /// The human who retired it; none for a retirement read from an entry that does not read as one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -132,7 +132,7 @@ pub fn check_tip_key(key: &str) -> Result<(), Error> {
 }
 
 /// What an ant that used a tip says of it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum TipVerdict {
     Helpful,
@@ -174,7 +174,7 @@ impl FromStr for TipVerdict {
 /// An ant's vote on a tip in [`TRAIL_TIPS_BUCKET`], under the tip's [`TrailTip::vote_key`] for the voter: voting
 /// again replaces it. It counts only for the text it judged ([`TipVote::text`]). Readers should treat unknown fields
 /// as additions, not errors.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TipVote {
     pub voter: UserId,
     pub verdict: TipVerdict,

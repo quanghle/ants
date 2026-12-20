@@ -50,7 +50,7 @@ const MILESTONE_PREFIX: &str = "ms-";
 /// A milestone's stable colony-wide identity: `ms-` and a base of 3-16 of `a-z` and `0-9`, which the keeper allots
 /// from the creating request's id as it does a task's base. It never names a board or a release version, so a
 /// single-board milestone can invite other boards later and release versions can change under it.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(try_from = "String", into = "String")]
 pub struct MilestoneId(String);
 
@@ -118,7 +118,7 @@ impl fmt::Display for MilestoneId {
 /// Where a milestone is in its lifecycle. A milestone some board of which names a release version takes the release
 /// path, planning to active, feature freeze, release candidate and complete; one naming none goes from active to
 /// complete.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MilestonePhase {
     Planning,
@@ -157,7 +157,7 @@ impl fmt::Display for MilestonePhase {
 }
 
 /// Where a board stands in a milestone it was asked to take part in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum BoardParticipationState {
     Invited,
@@ -178,7 +178,7 @@ impl BoardParticipationState {
 }
 
 /// A board's answer to an invitation ([`MilestoneOp::Respond`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum InviteResponse {
     Accept,
@@ -189,7 +189,7 @@ pub enum InviteResponse {
 /// snake_case (`"p0"`, `"blocker_or_prereq"`, ...), in [`crate::TaskDue::dispatch_rank`] as [`DispatchRank::as_u8`]. A
 /// board with no active focus ranks every task [`DispatchRank::P0`] or [`DispatchRank::Unfocused`], keeping its order
 /// by priority, age and id.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[repr(u8)]
 pub enum DispatchRank {
@@ -215,7 +215,7 @@ impl DispatchRank {
 }
 
 /// Why a ready task is held rather than due: `why` names the focus and what holds it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "hold", rename_all = "snake_case")]
 pub enum FocusHold {
     /// Milestone `milestone` is in feature freeze or release candidate.
@@ -257,7 +257,7 @@ pub enum ScheduleDecision {
 }
 
 /// One reason a board is not ready for a milestone (`docs/spec/tasks.md`, Readiness).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum NotReadyReason {
     /// `count` of its blockers are open.
@@ -295,7 +295,7 @@ impl fmt::Display for NotReadyReason {
 
 /// What a lead or a human asks the keeper of a milestone, inside [`TaskOp::Milestone`]. Who acts for a board is the
 /// keeper's to check (`docs/design/milestones.md` §3.2); [`MilestoneOp::check`] checks only the request's own shape.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum MilestoneOp {
     /// Create a milestone named `name` on board `board`, which takes part in it from the start, accepted, under
@@ -481,7 +481,7 @@ pub enum MilestoneOp {
 }
 
 /// A branch tip observed outside ants ([`MilestoneOp::RecordBranchTip`]): the keeper records who and when.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct BranchTip {
     /// The full commit, 40 lowercase hex ([`is_full_commit`]).
     pub sha: String,
@@ -489,7 +489,7 @@ pub struct BranchTip {
 }
 
 /// How a disarm left to do is resolved ([`MilestoneOp::ResolveDisarm`]): the keeper records who and when.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DisarmDraft {
     /// The pull request at full commit `head` was seen disarmed on the forge at `observed_at`.
@@ -500,7 +500,7 @@ pub enum DisarmDraft {
 
 /// What a removal of scoped tasks carries, at each entry point (`RemoveTasks`, `Leave` with scoped tasks): the
 /// approval and the candidate decision of each board that needs them, keyed by board, and the preview it applies.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RemovalTerms {
     pub reason: String,
     /// The digest of the removal preview approved ([`crate::RemovalPreview::preview_digest`]): `sha256:` and 64
@@ -683,7 +683,7 @@ impl MilestoneOp {
 }
 
 /// What a lead or a human asks the keeper of a board's focus, inside [`TaskOp::BoardFocus`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum FocusOp {
     /// Focus board `board` on `milestone`, or on none.
@@ -715,7 +715,7 @@ impl FocusOp {
 
 /// One change of milestone `milestone`, made by `by` at `at` (the NATS server's clock): a message of its key
 /// ([`MilestoneId::key`]) in [`crate::TASKS_BUCKET`], beside the milestone as it left it. Its log never expires.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MilestoneEvent {
     pub milestone: MilestoneId,
     pub by: UserId,
@@ -728,7 +728,7 @@ pub struct MilestoneEvent {
 
 /// What a [`MilestoneEvent`] records. A change the keeper makes on its own, observing a forge or settling what a
 /// request left pending, is by [`UserId::keeper`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MilestoneChange {
     Created {
@@ -1015,7 +1015,7 @@ impl MilestoneChange {
 }
 
 /// One change of the boards' focus, made by `by` at `at`: a message of [`FOCUS_KEY`] in [`crate::TASKS_BUCKET`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FocusEvent {
     pub by: UserId,
     pub at: DateTime<Utc>,
@@ -1025,7 +1025,7 @@ pub struct FocusEvent {
 }
 
 /// What a [`FocusEvent`] records.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FocusChange {
     /// Board `board` focuses on `milestone`, or on none.

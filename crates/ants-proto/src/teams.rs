@@ -26,7 +26,7 @@ pub const TEAM_DIRECTORY_KEY: &str = "directory";
 /// A team: a named group of ants and teams, with a lead or none, as the [`TeamDirectory`] holds it.
 ///
 /// Readers should treat unknown fields as additions, not errors.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Team {
     /// The team's id, of user id syntax, in the namespace of ants and humans.
     pub team: UserId,
@@ -106,7 +106,7 @@ impl Team {
 }
 
 /// Why a change of the teams is refused, or a directory read is broken.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error, schemars::JsonSchema)]
 #[serde(tag = "refusal", rename_all = "snake_case")]
 pub enum TeamRefusal {
     #[error("no team {team}")]
@@ -153,7 +153,7 @@ pub enum TeamRefusal {
 /// check it again, and take a directory breaking it as unreadable.
 ///
 /// Readers should treat unknown fields as additions, not errors.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TeamDirectory {
     pub teams: Vec<Team>,
 }

@@ -23,7 +23,7 @@ pub const SAVE_TRAIL_WAIT: Duration = Duration::from_secs(10);
 /// [`TRAILS_BUCKET`] for the ant only when the entry is still the one the ant checked and is absent or saved by the
 /// ant. The ant repeats the request with the same id while no answer arrives ([`SAVE_TRAIL_REPEAT`]); a repeat of a
 /// change made already is answered [`SaveTrailOutcome::Done`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SaveTrailRequest {
     pub id: Uuid,
     /// The ant asking.
@@ -33,7 +33,7 @@ pub struct SaveTrailRequest {
 }
 
 /// What a [`SaveTrailRequest`] changes in [`TRAILS_BUCKET`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum TrailChange {
     /// Store `trail`, whose saver is the ant: as a new trail with no `last`, else over the ant's own trail of its name
@@ -81,7 +81,7 @@ impl SaveTrailRequest {
 }
 
 /// The answer to a [`SaveTrailRequest`], on [`subject::save_trail_reply`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SaveTrailReply {
     pub request_id: Uuid,
     pub ant: UserId,
@@ -102,7 +102,7 @@ impl SaveTrailReply {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum SaveTrailOutcome {
     /// The trail is saved, or removed.

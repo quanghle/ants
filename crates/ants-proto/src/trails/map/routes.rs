@@ -11,7 +11,7 @@ use crate::{Mover, Place, RunId, UserId};
 
 /// A route of the map: the edges a run's counted moves took, in the order of its legs, and what the runs that took
 /// that very route say.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RouteSummary {
     /// Its edges, in the order of the legs that took them.
     pub edges: Vec<MapEdge>,

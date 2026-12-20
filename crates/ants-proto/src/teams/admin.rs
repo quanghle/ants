@@ -11,7 +11,7 @@ use crate::{Error, MAX_TEAM_OPS, TEAMADM_TTL, TeamRefusal, ThreadId, UserId, sub
 use crate::{TEAMADM_REPEAT, TEAMS_BUCKET, TeamDirectory};
 
 /// One change an ant asks for in a [`TeamAdminRequest`], of the request's team.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum TeamOp {
     /// Make `member`, an ant of the bus or a team, on no team either, a member.
@@ -78,7 +78,7 @@ impl TeamOp {
 /// the directory is still the one the ant read (at stream sequence `last`), else answers
 /// [`TeamAdminOutcome::Changed`]. The ant repeats the request with the same id while no answer arrives
 /// ([`TEAMADM_REPEAT`]); the signer answers a repeat with its first answer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TeamAdminRequest {
     pub id: Uuid,
     /// The ant asking, which must manage `team`.
@@ -136,7 +136,7 @@ impl TeamAdminRequest {
 }
 
 /// The answer to a [`TeamAdminRequest`], on [`subject::teamadm_reply`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TeamAdminReply {
     pub request_id: Uuid,
     pub ant: UserId,
@@ -157,7 +157,7 @@ impl TeamAdminReply {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum TeamAdminOutcome {
     /// The directory as stored at stream sequence `last` after the request, and what it changed; nothing was written

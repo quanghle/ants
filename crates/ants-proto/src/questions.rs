@@ -27,7 +27,7 @@ pub const MAX_TYPED: usize = 1000;
 /// The questions an ant asks a human in one message ([`Envelope::question`]), answered together by one message: its
 /// id is that of the envelope carrying them, whose text repeats them with their options numbered
 /// ([`Questions::render`]), so a reader that does not know the field still shows them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Questions {
     /// 1 to [`MAX_QUESTIONS`] questions, in the order they are answered.
     #[serde(default)]
@@ -35,7 +35,7 @@ pub struct Questions {
 }
 
 /// One question of [`Questions`], with options to pick from by number.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Question {
     /// 1 to [`MAX_QUESTION`] characters.
     pub text: String,
@@ -57,7 +57,7 @@ fn typed_by_default() -> bool {
 }
 
 /// An option of a [`Question`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct QuestionOption {
     /// One line of 1 to [`MAX_OPTION`] characters.
     pub label: String,
@@ -67,7 +67,7 @@ pub struct QuestionOption {
 }
 
 /// What an envelope answers questions with ([`Envelope::answer`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Answer {
     /// The id of the questions' envelope.
     pub question: Uuid,
@@ -78,7 +78,7 @@ pub struct Answer {
 
 /// How one question is answered: options by their numbers, from 1, several only where the question takes several, or
 /// a typed text, one line of 1 to [`MAX_TYPED`] characters, where it takes one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Pick {
     Options(Vec<u32>),

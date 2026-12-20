@@ -62,7 +62,7 @@ pub const ORDER_SIGNING_CONTEXT: &str = "ants-admin-order";
 
 /// An admin's order to the daemon of `machine` about `ant`, signed by the admin's credentials. See the
 /// docs of the `admin` module.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AdminOrder {
     /// A version 7 UUID, the key of the order's outcome and its `Nats-Msg-Id` ([`AdminOrder::message_id`]).
     pub id: Uuid,
@@ -84,7 +84,7 @@ pub struct AdminOrder {
 }
 
 /// What an [`AdminOrder`] asks for.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AdminOp {
     /// Change fields of the ant's settings, each only if it holds the value expected, all or none.
@@ -256,7 +256,7 @@ impl AdminOp {
 }
 
 /// A change of one field of the ant's settings in an [`AdminOp::Set`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FieldChange {
     /// The keys leading to the field from the ant's `[[ant]]` table: `["model"]`, `["caps", "daily"]`; or, first
     /// [`HARNESSES_FIELD`], from the config file's top level: `["harnesses", "copilot", "command"]`.
@@ -423,7 +423,7 @@ pub enum OrderError {
 }
 
 /// Where an order stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OrderState {
     /// Waiting in the stream for its machine's daemon, which has recorded no outcome yet.
@@ -452,7 +452,7 @@ impl OrderState {
 /// What came of an order, which its machine's daemon records once, under [`admin_outcome_key`] in
 /// [`MACHINES_BUCKET`]: who ordered what, when, and whether it was applied. What it names of the order, the daemon
 /// verified only when it applied it. Readers should treat unknown fields as additions, not errors.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AdminOutcome {
     pub id: Uuid,
     pub machine: Machine,
@@ -527,7 +527,7 @@ pub const HARNESSES_FIELD: &str = "harnesses";
 
 /// An ant's settings as its machine's config file has them: what the outcome of an [`AdminOp::ReadSettings`] order
 /// carries as its `result`, and what an admin's changes expect ([`Settings::change`]).
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Settings {
     /// The keys of the ant's `[[ant]]` table and, under [`HARNESSES_FIELD`], the file's `[harnesses]` table, if any.
     /// A string holding a secret reads `[redacted]` where the secret is.
@@ -538,7 +538,7 @@ pub struct Settings {
 }
 
 /// A field of [`Settings`] whose value holds a secret, so reads otherwise than it is.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Hidden {
     pub field: Vec<String>,
     /// What a change expecting the value the field holds carries as its `expected_digest`.

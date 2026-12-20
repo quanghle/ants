@@ -1,0 +1,66 @@
+# HTTP and SSE API
+
+The Rust source of truth is `ants_proto::api`. The checked-in [OpenAPI 3.1 document](../api/openapi.json) is
+generated from it; `cargo test -p ants-proto --test api` fails on drift. To regenerate deliberately, use
+`ANTS_WRITE_API=1 cargo test -p ants-proto --test api`. The [shared vectors](../api/vectors/signing.json) cover
+request signing, [cursor authentication](../api/vectors/cursors.json), and [SSE, errors and Home](../api/vectors/events.json).
+The [web registration proof](../api/vectors/registration.json) includes a fixed NKey and signature.
+The [attachment transfer vector](../api/vectors/attachments.json) binds the stored bytes to inbox, notes and channel
+messages and distinguishes sealed references from stored metadata.
+The cursor codec is service-only; a browser treats cursors as opaque.
+Each release includes `api/` in its archives and publishes `openapi.json` and `api-vectors.tar.gz` as standalone
+assets.
+
+All colony paths start at `/v1/colonies/{c}`, where `{c}` is the public account key. The separate host directory
+stream is `/v1/host/directory/events`. `GET /v1/version` is unsigned and never refuses a client. Other requests are
+device-signed, except registration creation and polling; web redemption uses its distinct signing proof. A request
+signs its method, canonical API path and query, SHA-256 of the body, timestamp and nonce under `ants-api-req-v1`.
+The canonical query preserves repeated parameter order, percent-encodes everything except unreserved ASCII and uses
+uppercase escapes. The gateway prefix is not signed. `GET …/session` returns capabilities without issuing a session.
+Registration creation returns an opaque `id` and a pending state for native and web requests; the same id binds
+polling and decisions. Native polling returns a sealed `LoginReply` only when it is available; web polling returns
+only a status or a short-lived challenge, never a JWT. Web creation names only the human, public key and web
+privilege. Redemption sends that challenge and the pending key's signature in a separate proof. The pending list
+identifies the colony, human, target key and requested privilege. Decisions name the id and explicit grant:
+ordinary approval grants device or web privilege; admin requests return a signer challenge and admin confirmation
+requires that challenge and fresh proof. A web approver can approve only a non-admin device. The forge's event
+publication is JSON, not SSE.
+The signed pending list returns the colony, human, public key, optional device encryption key, label and requested
+`privilege` (`device`, `web` or `admin`), not sealed replies. The target fingerprint is SHA-256 of the public NKey's
+UTF-8 spelling, lowercase hex. Native creation retains `LoginRequest` and may request
+`admin: true`: its signature then covers `ants-api-registration-admin-v1` and a newline followed by the ordinary
+login signing bytes. Web creation names only the human, public key and `web: true`. The forge's event publication is
+JSON, not SSE.
+
+`POST …/attachments` takes raw bytes as `application/octet-stream`, with the `id` (UUIDv7), owning wire subject
+`message` (`ants.inbox.<to>.<from>`, `ants.notes.<thread>.<from>` or `ants.chan.<channel>.<from>`), stored `name`
+and lowercase `mime` as required signed query parameters. The id also goes in `Idempotency-Key`; the service refuses
+a mismatch. The authenticated sender must match the subject's `from`. The answer is the `Attachment` metadata;
+`size` and lowercase-hex `sha256` describe the stored bytes. `GET …/attachments/{id}?message=…` returns raw bytes
+as `application/octet-stream` by default; `Accept: application/json` returns the metadata instead. Raw downloads
+carry `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, the stored MIME and percent-encoded
+name in `Ants-Attachment-Type` and `Ants-Attachment-Name`, and RFC 9530 `Content-Digest`. The `message` subject is signed
+and confines the read to its owning message. For sealed attachments, store the ciphertext under `name=sealed`,
+`mime=application/octet-stream`; only the reference inside the sealed message carries the original name, MIME and
+nonce. The service never opens it.
+
+Operations reuse the existing ants wire types. The policy names roles and row rules but does not replace transaction
+authorization. The service rechecks rights on request, replay and live delivery. An unknown or foreign colony answers
+`404 not_found`; revocation fences pending answers and ends the affected streams. Errors use RFC 9457
+`application/problem+json`, stable `code` and `Retry-After` on 429 and 503. The current protocol and minimum supported
+protocol are advertised by the version route; a mismatch names the appropriate upgrade.
+`GET …/queue/{holder}` and `queue:<holder>` SSE both carry keeper `TaskDue` records, including the holder, task,
+reason, priority and optional attempt fence and wait. The messaging `POST …/queue` remains the separate cancel and
+withdraw operation.
+
+The one colony SSE connection is `GET …/events?stream=ID&scope=…`. It carries `snapshot`, `change`, `resync_required`,
+`revoked`, and the ephemeral `status` and `presence` events. Only a change and the last part of a snapshot carry an
+`id`: a cursor authenticated by the service. Dedupe each `(kind,key,rev)` per scope; a resync discards the scope and
+its revision memory. `scope_revoked` has no replacement snapshot. Home is a separately fresh scoped snapshot on
+reconnect, even when the cursor is valid. `Home` binds its result to independently verifiable authority evidence;
+it never asks Web to recompute the count. An included or conclusively excluded basis can provide a count, including
+a verified zero; uncertainty never supplies a count.
+The grant, designated assistant record and exact key revocation stop at the first conclusive exclusion; a failed
+lookup is unavailable, not absence. The `Home::available_count` helper independently verifies the evidence and its
+authorization epoch before returning the service's count. The detailed [service split design](design/service-split.md#the-contract)
+defines replay, source generations, restore epochs and the migration order.

@@ -99,7 +99,7 @@ fn segment(what: &'static str, text: &str, ok: fn(&str) -> bool) -> Result<Strin
 /// A member of an account of the bus, as a forge names who made a change: `<account>/<member>`, the account a name as
 /// [`is_name`] has it and the member a [`UserId`]. There is no bare form: a forge leaves out the actor of what a server
 /// did, rather than name one.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(try_from = "String", into = "String")]
 pub struct ForgeMember {
     account: String,
@@ -306,7 +306,7 @@ impl ForgeValue {
 }
 
 /// A change of account handle under `rename.<old>`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ForgeRename {
     pub source: String,
     pub old: String,
@@ -330,7 +330,7 @@ impl ForgeRename {
 
 /// The forge's announcement of itself under `meta.<source>`, put at each start and each time it covers more of its
 /// database.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ForgeMeta {
     /// The origin of the forge's URLs: no trailing slash, `https` or `http`.
     pub base_url: String,
@@ -361,7 +361,7 @@ impl ForgeMeta {
 }
 
 /// How a pull request stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ForgePullState {
     Open,
@@ -392,7 +392,7 @@ pub const BLOCKER_CHECK: &str = "check";
 pub const BLOCKER_CHECKING: &str = "checking mergeability";
 
 /// One thing that blocks a pull request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ForgeBlocker {
     /// What kind of thing it is, in the forge's words.
     pub kind: String,
@@ -410,7 +410,7 @@ impl ForgeBlocker {
 }
 
 /// What a review says of a pull request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ForgeReviewVerdict {
     Approve,
@@ -421,7 +421,7 @@ pub enum ForgeReviewVerdict {
 }
 
 /// One review posted on a pull request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ForgeReview {
     pub reviewer: ForgeMember,
     pub verdict: ForgeReviewVerdict,
@@ -436,7 +436,7 @@ pub struct ForgeReview {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ForgeEligibility {
     Eligible,
@@ -445,7 +445,7 @@ pub enum ForgeEligibility {
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ForgeArm {
     Queued,
@@ -455,7 +455,7 @@ pub enum ForgeArm {
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ForgeUnarmedReason {
     Cancelled,
@@ -468,7 +468,7 @@ pub enum ForgeUnarmedReason {
 }
 
 /// Current merge gates and queue status, independent of review and wait judgments.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ForgeMergeReadiness {
     pub eligibility: ForgeEligibility,
     pub arm: ForgeArm,
@@ -478,7 +478,7 @@ pub struct ForgeMergeReadiness {
     pub episode: Option<ForgeEpisode>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ForgeEpisode {
     pub id: String,
     pub head: String,
@@ -512,7 +512,7 @@ fn decode_readiness<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Box
 }
 
 /// A pull request, under `pull.<account>.<repo>.<n>`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ForgePull {
     /// The forge's database that wrote it: the `source` of the `meta` it was written under.
     pub source: String,
@@ -600,7 +600,7 @@ impl ForgePull {
 }
 
 /// How a check run stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ForgeRunState {
     Queued,
@@ -630,7 +630,7 @@ impl ForgeRunState {
 }
 
 /// A check run, under `run.<account>.<repo>.<run_id>`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ForgeRun {
     /// The forge's database that wrote it: the `source` of the `meta` it was written under.
     pub source: String,

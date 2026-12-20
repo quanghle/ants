@@ -31,7 +31,7 @@ pub const MEMORY_FILE_CAP: usize = 32 * 1024;
 pub const MEMORIES_CAP: usize = 192 * 1024;
 
 /// The memories of an ant. Readers should treat unknown fields as additions, not errors.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Memories {
     pub core: CoreMemories,
     /// The harness whose memory files these are.
@@ -54,7 +54,7 @@ pub struct Memories {
 }
 
 /// An ant's role, memory and task instructions, which every prompt starts with.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CoreMemories {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub whoami: Option<String>,
@@ -65,7 +65,7 @@ pub struct CoreMemories {
 }
 
 /// A memory file of the ant's harness.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MemoryFile {
     /// Its path, symbolic links resolved.
     pub path: String,
@@ -78,7 +78,7 @@ pub struct MemoryFile {
 }
 
 /// The bd memories of the database `BD_DB` names.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct BdMemories {
     /// `BD_DB`, as the ant's environment sets it.
     pub db: String,
@@ -90,7 +90,7 @@ pub struct BdMemories {
 }
 
 /// A memory of bd, by its key.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct BdMemory {
     pub key: String,
     pub content: String,
@@ -99,7 +99,7 @@ pub struct BdMemory {
 }
 
 /// The memories view of an ant's provider.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ProviderMemories {
     /// The provider's name.
     pub provider: String,
@@ -112,7 +112,7 @@ pub struct ProviderMemories {
 
 /// An entry of the memories view of an ant's provider ([`crate::provider::MemoryEntry`]), with what it is as the
 /// provider types it, its typed fields counted within the caps.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ProviderMemory {
     pub key: String,
     pub content: String,
@@ -124,7 +124,7 @@ pub struct ProviderMemory {
 }
 
 /// A memory found but left out, or cut short: its path, key or name, and why.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Skipped {
     pub what: String,
     pub why: String,

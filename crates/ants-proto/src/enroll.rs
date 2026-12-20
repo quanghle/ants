@@ -42,7 +42,7 @@ pub const ENROLL_REPEAT: Duration = Duration::from_secs(5);
 ///
 /// A machine without host credentials also asks for its own ([`EnrollRequest::host_creds`]), granted only with a
 /// human's approval of the ant ([`EnrollHost`]).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct EnrollRequest {
     pub ant: UserId,
     /// The user's public NKey, `U...`.
@@ -75,7 +75,7 @@ pub struct EnrollRequest {
 /// leaf node it must be the leaf's machine, which the uplink key's signature proves; a machine with a leaf node gets
 /// its host credentials only through that leaf; and the approver grants none while the team holds live host
 /// credentials of the machine for another key. A human approving the ant sees the machine named.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct EnrollHost {
     pub machine: Machine,
     /// The host's public NKey, `U...`.
@@ -84,7 +84,7 @@ pub struct EnrollHost {
 
 /// The leaf node of an asking machine ([`EnrollRequest::leaf`]): its machine name, the user JWT of its uplink
 /// credentials, and their key's signature of [`EnrollRequest::signed`], base64url without padding.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct EnrollLeaf {
     pub machine: Machine,
     pub jwt: String,
@@ -147,7 +147,7 @@ impl EnrollRequest {
 }
 
 /// The answer to an [`EnrollRequest`], on [`subject::enroll_reply`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum EnrollReply {
     /// The user JWT of `public_key`, which completes the ant's credentials with the seed kept on its machine, and
@@ -217,7 +217,7 @@ impl EnrollReply {
 /// The request carries the user JWT of the credentials renewed (`current`) and their key's `signature` of
 /// [`RenewRequest::signed`], so the approver renews only credentials whose holder asks, whatever connection carried the
 /// request: a human's carries the uplink credentials of its machine's leaf node, which connect as no client.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RenewRequest {
     /// The name the credentials carry ([`subject::renewable_name`]).
     pub name: String,
@@ -275,7 +275,7 @@ impl RenewRequest {
 /// The answer to a [`RenewRequest`], on [`subject::renew_reply`]: the user JWT of `public_key`, which completes the
 /// renewed credentials with the seed kept by the asking holder, or, from `ants signer` for credentials a registration
 /// granted, why it refuses them (`refused`, with no JWT). A request `ants enroll renew` refuses gets no answer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RenewReply {
     pub name: String,
     pub public_key: String,

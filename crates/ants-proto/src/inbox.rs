@@ -12,7 +12,7 @@ use crate::{NOTIFY_BUCKET, READ_BUCKET, channel_reads_key, held_key};
 /// Which of a human's inbox messages, by [`LogSeq`], the human has read: every one up to `below` but those
 /// in `unread`, marked unread again, and those in `read` above it. Kept under the human's key in [`READ_BUCKET`] and shared by all its devices, which update it
 /// with compare-and-set, so reading on one device marks read on all of them without consuming the message.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ReadMarker {
     /// Every inbox message of the human at or below this `log_seq` is read.
     #[serde(default)]
@@ -75,7 +75,7 @@ impl ReadMarker {
 /// that channel's posts. Kept under [`channel_reads_key`] in [`READ_BUCKET`], apart from the human's inbox
 /// [`ReadMarker`], so a CLI that knows only the inbox marker keeps both; shared by all the human's devices, which
 /// update it with compare-and-set.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ChannelReadMarkers {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub channels: std::collections::BTreeMap<ChannelId, ReadMarker>,
@@ -118,7 +118,7 @@ impl ChannelReadMarkers {
 /// `ants channel notify`, and read by `ants webhook serve` before each notice and by `ants chat` and `ants channel
 /// list` to count unread channel posts. Each hold ends at its deadline, with no one there to lift it; a channel's
 /// notify level stays until changed.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct NotifyPrefs {
     /// Until when every notice the human's config does not let through (`bypass`) is held back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -133,7 +133,9 @@ pub struct NotifyPrefs {
 
 /// Which unread posts of a channel count for a human, shown bold with their number, rather than apart and dim.
 /// Posts @mentioning the human always count.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ChannelNotify {
     /// Every post.
@@ -230,7 +232,7 @@ impl NotifyPrefs {
 /// What `ants webhook serve` held back from a human, with `digest = true`, while a snooze or quiet hours held its
 /// notices back: kept under [`held_key`] in [`NOTIFY_BUCKET`], counted with compare-and-set by every instance notifying
 /// the human, and deleted with compare-and-set by the one instance sending the digest once the hold ended.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct HeldNotices {
     /// When the first of them was held back.
     pub since: DateTime<Utc>,

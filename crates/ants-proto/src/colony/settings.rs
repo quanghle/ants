@@ -16,7 +16,7 @@ use crate::{COLONY_SETTINGS_BUCKET, COLONY_SETTINGS_KEY};
 /// Whether the task attempts of ants need a trail: the colony's setting ([`ColonySettings::trails`]) and each ant's own
 /// `trails` key. An attempt needs one only while every switch says [`TrailRule::Required`], the default; any one saying
 /// [`TrailRule::Optional`] exempts it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum TrailRule {
     #[default]
@@ -58,7 +58,7 @@ impl FromStr for TrailRule {
 /// The colony's settings, under [`COLONY_SETTINGS_KEY`] of [`COLONY_SETTINGS_BUCKET`]: written only by humans, read by
 /// every ant's daemon. A bus without the record, or without the bucket, has every setting at its default. Readers
 /// should treat unknown fields as additions, not errors.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ColonySettings {
     /// Whether the task attempts of every ant need a trail: [`TrailRule::Optional`] exempts them all, whatever each
     /// ant's own key says.

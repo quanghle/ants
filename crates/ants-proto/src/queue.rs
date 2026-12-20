@@ -15,7 +15,7 @@ use crate::{ChannelId, Error, LogSeq, ThreadId, UserId, subject};
 /// core NATS: never stored, so only daemons connected at the time hear it. Each one answers with a [`CancelReply`].
 /// An assistant asks for its human on [`subject::cancel_by`], which names it, and may ask to withdraw a message
 /// waiting on the thread instead.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CancelRequest {
     pub id: Uuid,
     pub ant: UserId,
@@ -91,7 +91,7 @@ impl CancelRequest {
 }
 
 /// The answer of one daemon of `ant` to a [`CancelRequest`], on [`subject::cancelled`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CancelReply {
     pub request_id: Uuid,
     pub ant: UserId,
@@ -124,7 +124,7 @@ impl CancelReply {
 
 /// A human asking the daemons of `ant` which messages they hold, on [`subject::queue`] with core NATS. Each one answers
 /// with a [`QueueReply`]. An assistant asks for its human on [`subject::queue_by`], which names it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct QueueRequest {
     pub id: Uuid,
     pub ant: UserId,
@@ -180,7 +180,7 @@ impl QueueRequest {
 }
 
 /// The answer of one daemon of `ant` to a [`QueueRequest`], on [`subject::queued`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct QueueReply {
     pub request_id: Uuid,
     pub ant: UserId,
@@ -196,7 +196,7 @@ pub struct QueueReply {
 }
 
 /// Where one of an ant's consumers stands, by [`LogSeq`], as a [`QueueReply`] tells.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ConsumerPlace {
     /// Every message up to this one is acked.
     pub acked: LogSeq,
@@ -224,7 +224,7 @@ impl QueueReply {
 }
 
 /// A message to an ant waiting to be answered, as [`QueueReply`] lists it and `ants queue` shows it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct QueuedMessage {
     /// The message's [`Envelope::id`], or a channel post's id.
     pub id: Uuid,
@@ -254,7 +254,7 @@ pub struct QueuedMessage {
 /// and a withdrawal for `withdrawn`, each by compare-and-set on the `retrying` mark, so again exactly one wins. A
 /// daemon acks a withdrawn message without prompting with it, and puts [`MessageMark::Finished`] once it acked a
 /// message it started. Marks expire with the stream's messages.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum MessageMark {
     Started {
@@ -287,7 +287,7 @@ pub enum MessageMark {
 }
 
 /// What a daemon holds a message for, after its tools may have run, in a [`MessageMark::Retrying`] mark.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Hold {
     /// Its harness is not signed in.

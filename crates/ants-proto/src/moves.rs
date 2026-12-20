@@ -35,13 +35,13 @@ pub fn moves_key(machine: &Machine) -> String {
 }
 
 /// The moves a machine takes part in, in progress or ended lately, under [`moves_key`].
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Moves {
     pub moves: Vec<MoveRecord>,
 }
 
 /// Where a move stands on one of its two machines. Readers should treat unknown fields as additions, not errors.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MoveRecord {
     /// The order, as its admin signed it: the source is its machine, the target the one its op names.
     pub order: AdminOrder,
@@ -97,7 +97,7 @@ impl MoveRecord {
 }
 
 /// How far a move is on one machine, in order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MoveStep {
     /// The target checks that it can take the ant, which the source still serves.
@@ -135,7 +135,7 @@ impl MoveStep {
 }
 
 /// A moving ant's package: its home without its work, as one file on the source.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MovePackage {
     pub size: u64,
     /// SHA-256 of the whole, in lowercase hex.
@@ -143,7 +143,7 @@ pub struct MovePackage {
 }
 
 /// What the target asks the source of a move, on [`subject::move_asks`], signed with its host credentials.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MoveRequest {
     /// The request, which its answer names; a repeat carries the same id.
     pub id: Uuid,
@@ -161,7 +161,7 @@ pub struct MoveRequest {
     pub signature: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MoveAsk {
     /// What the ant is, for the target to check that it can take it: answered with [`MoveAnswer::Offer`].
@@ -180,7 +180,7 @@ pub enum MoveAsk {
 }
 
 /// The source's answer to a [`MoveRequest`], on [`subject::move_replies`], signed with its host credentials.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MoveReply {
     /// The request answered.
     pub id: Uuid,
@@ -201,7 +201,7 @@ pub struct MoveReply {
 }
 
 /// What a [`MoveReply`] says.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MoveAnswer {
     Offer(Box<MoveOffer>),
@@ -222,7 +222,7 @@ pub enum MoveAnswer {
 }
 
 /// A moving ant as its source machine knows it, for the target to check that it can take it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MoveOffer {
     /// Its settings as a plain `[[ant]]` table holds them, a template's written out, with its shared settings over
     /// them: without its name, credentials and home, and with `workdir` absolute.
@@ -247,7 +247,7 @@ pub struct MoveOffer {
 }
 
 /// A path the settings of a moving ant name.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct NamedPath {
     pub path: PathBuf,
     /// What names it: `env.SSH_KEY`, `harness args`, `.mcp.json`.
@@ -255,7 +255,7 @@ pub struct NamedPath {
 }
 
 /// A worktree a moved ant leaves on its source with work no remote holds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct LeftWork {
     /// The worktree's path, or after the move the one it has in the old home.
     pub path: PathBuf,
@@ -268,7 +268,7 @@ pub struct LeftWork {
 
 /// What the outcome of a move order carries as its `result`, from the target the whole and from the source what it left:
 /// what `--check` found, and what the move did.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MoveReport {
     /// Where the ant works on the target.
     #[serde(default, skip_serializing_if = "Option::is_none")]

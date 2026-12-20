@@ -9,7 +9,7 @@ use crate::ThreadId;
 
 /// The dream a review message asks a review of and what is new in the outcomes of the reviewer's earlier findings
 /// ([`Envelope::review_outcomes`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ReviewOutcomes {
     /// The number of the sender's dream under review.
     pub dream: u64,
@@ -24,7 +24,7 @@ pub struct ReviewOutcomes {
 }
 
 /// Where one of a reviewer's earlier findings stands with the ant it reviewed ([`ReviewOutcomes::findings`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FindingOutcome {
     /// The finding's id, `<dream>.<n>`: the n-th finding of the reviewer's answer to the review of that dream.
     pub finding: String,
@@ -44,7 +44,7 @@ pub const MAX_OUTCOME_REASON: usize = 200;
 pub const MAX_REVIEW_FINDINGS_BYTES: usize = 64 * 1024;
 
 /// An ant's verdict on a reviewer's finding ([`FindingOutcome::verdict`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingVerdict {
     Applied,
@@ -53,7 +53,7 @@ pub enum FindingVerdict {
 }
 
 /// A commit a dream's review packet names ([`Envelope::review_commits`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ReviewCommit {
     /// The repository's normalized git remote, such as `github.com/owner/repo`.
     pub repo: String,

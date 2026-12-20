@@ -21,7 +21,7 @@ pub use settings::{ColonySettings, TrailRule};
 /// bucket's max age is [`COLONY_TTL`], so the entry of a daemon that died expires on its own. A daemon that defers to
 /// others, as the built-in messenger's does, puts it only over its own entry or none, and stops serving once another
 /// daemon puts it. Readers should treat unknown fields as additions, not errors.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ColonyEntry {
     pub ant: UserId,
     /// The machine the daemon runs on: its config file's `machine`, else its host name.
@@ -147,7 +147,7 @@ pub struct ColonyEntry {
 pub const MAX_WAKE_RECORDS: usize = 32;
 
 /// Bounded wake lifecycle evidence, including receipts for current wakes that started.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WakeTelemetry {
     pub version: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -157,7 +157,7 @@ pub struct WakeTelemetry {
 }
 
 /// The earliest observed times for one task wake.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WakeRecord {
     pub task: crate::TaskId,
     pub fence: u64,
@@ -180,7 +180,7 @@ pub struct WakeRecord {
 }
 
 /// Why the pool could not admit a delivered task wake.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WakeCapacityHold {
     /// No harness slot was available to the wake.
@@ -198,7 +198,7 @@ fn is_default_turn_budget(turns: &u32) -> bool {
 }
 
 /// An ant's pause, as its colony entry reports it ([`ColonyEntry::paused`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Paused {
     /// When the daemon serving the ant found it paused: the order's or the config's change, or the daemon's start.
     pub since: DateTime<Utc>,
@@ -209,7 +209,7 @@ pub struct Paused {
 }
 
 /// Public harness and model settings of a worker waiting to replace a draining inbox.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RequestedWorker {
     pub harness: String,
     pub model: Option<String>,
@@ -218,7 +218,7 @@ pub struct RequestedWorker {
 
 /// The model settings of an ant's config, as its colony entry reports them ([`ColonyEntry::model`]). A missing
 /// setting keeps the harness's default.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AntModel {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -250,7 +250,7 @@ impl fmt::Display for AntModel {
 }
 
 /// A fallback answering an ant's messages, as its colony entry reports it ([`ColonyEntry::fallback`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ServingFallback {
     /// The fallback as the ant's config names it: `<harness>`, or `<harness>:<model>`.
     pub name: String,
@@ -259,7 +259,7 @@ pub struct ServingFallback {
 }
 
 /// Low memory on an ant's machine, as its colony entry reports it ([`ColonyEntry::memory_low`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MemoryLow {
     /// When the available memory fell below the daemon's threshold.
     pub since: DateTime<Utc>,
@@ -270,7 +270,7 @@ pub struct MemoryLow {
 }
 
 /// An ant's harness that keeps failing to start, as its colony entry reports it ([`ColonyEntry::failing`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct HarnessFailing {
     /// When the failures held the messages first since a message last got past the harness's start.
     pub since: DateTime<Utc>,
@@ -280,7 +280,7 @@ pub struct HarnessFailing {
 
 /// A prompt of an ant showing no progress past its report limit, as its colony entry reports it
 /// ([`ColonyEntry::silent`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SilentPrompt {
     /// When the prompt last showed progress, or started.
     pub since: DateTime<Utc>,
@@ -289,7 +289,7 @@ pub struct SilentPrompt {
 }
 
 /// An ant its daemon cannot serve for now, as its colony entry reports it ([`ColonyEntry::unserved`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Unserved {
     /// When serving first failed since the ant was last served.
     pub since: DateTime<Utc>,
@@ -303,14 +303,14 @@ pub struct Unserved {
 }
 
 /// What the daemon is draining for. The start and deadline are in the enclosing status.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ReloadDrain {
     /// Missing when the ant was removed from config.
     pub requested: Option<RequestedWorker>,
 }
 
 /// A provider limit an ant's harness ran into, as its colony entry reports it ([`ColonyEntry::limited`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct HarnessLimit {
     pub kind: LimitKind,
     /// When the harness first reported a limit since it last answered a message.
@@ -320,7 +320,7 @@ pub struct HarnessLimit {
 }
 
 /// Which provider limit a harness ran into.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LimitKind {
     /// A rate limit or an overloaded provider, passing within minutes.
@@ -351,7 +351,7 @@ impl LimitKind {
 }
 
 /// The agent behind an ant's harness, as it names itself in ACP `initialize` ([`ColonyEntry::agent`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct HarnessAgent {
     pub name: String,
     pub version: String,
@@ -364,7 +364,7 @@ impl fmt::Display for HarnessAgent {
 }
 
 /// An ant's harness that is signed out, as its colony entry reports it ([`ColonyEntry::signed_out`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SignInNeeded {
     /// When the harness first said it is signed out.
     pub since: DateTime<Utc>,
@@ -374,7 +374,7 @@ pub struct SignInNeeded {
 }
 
 /// What an ant is doing, as its colony entry reports it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Activity {
     /// No message in hand.

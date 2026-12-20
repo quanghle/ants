@@ -39,7 +39,7 @@ pub const MAX_REGISTRATIONS: usize = 10;
 /// ([`LoginRequest::signed`]), so whoever else holds the bootstrap credentials cannot change it, and names
 /// `reply_xkey`, a one-off X25519 key the answers are sealed to ([`LoginReply`]). One asking for a web device
 /// ([`LoginRequest::web`]) names no encryption key of the device's.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct LoginRequest {
     pub name: UserId,
     /// The device's user NKey, `U...`.
@@ -124,7 +124,7 @@ impl LoginRequest {
 /// An answer to a [`LoginRequest`], on [`subject::login_reply`]: the request's `public_key` in the clear, so a machine
 /// skips answers to others, and a [`LoginAnswer`] sealed by the signer's X25519 key `sender` to the request's
 /// `reply_xkey` (nkeys xkeys, base64url without padding).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct LoginReply {
     pub name: UserId,
     pub public_key: String,
@@ -146,7 +146,7 @@ impl LoginReply {
 
 /// What the signer says to a [`LoginRequest`], sealed in its [`LoginReply`]. A JWT or a refusal settles the request;
 /// the others say what it waits for.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "outcome", rename_all = "kebab-case")]
 pub enum LoginAnswer {
     /// Sign in to GitHub at `url` and enter `user_code` there, before `expires_at`.

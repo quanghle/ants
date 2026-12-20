@@ -10,7 +10,7 @@ use crate::{RunId, ThreadId, TrailName, UserId};
 
 /// What makes a message a trail's step: the run and call it serves ([`Envelope::trail_step`]). Its recipient answers
 /// it with an ordinary reply on the step's thread.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TrailStep {
     pub run: RunId,
     /// The script's call the step answers, unique within the run.
@@ -43,7 +43,7 @@ pub struct TrailStep {
 /// run to what the grant leaves after the runs it already started answering the step: the limits of those still
 /// running, the spending of the others. What they spend goes back to the conductor ([`TrailSpent`]), charged to the
 /// step's run and its ancestors.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct StepBounds {
     /// Steps granted.
     pub steps: u32,
@@ -61,7 +61,7 @@ pub struct StepBounds {
 /// ([`Envelope::trail_spent`]): carried by the recipient's replies on the step's thread and by its
 /// [`NoticeKind::RunSpent`] notice there as each such run ends or stops. The step's conductor charges the part it has
 /// not charged yet to the step's run and its ancestors ([`StepGrant::spent`]), so a message told twice charges once.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TrailSpent {
     pub steps: u32,
     pub turns: u32,
@@ -72,7 +72,7 @@ pub struct TrailSpent {
 /// A step's grant, as its conductor holds it in the header of the step's run ([`TrailRun::grants`]): what the runs
 /// started answering the step may spend ([`StepBounds`]), and what they told they spent. It is held, less what was
 /// spent, while the run waits on the step or while such runs still run, and given back otherwise.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct StepGrant {
     pub call: u32,
     /// The step's thread: a step sent anew, on resuming its run, goes on a new thread with a new grant.
@@ -87,7 +87,7 @@ pub struct StepGrant {
 
 /// The step a run started with `run_trail` while answering it spends from ([`TrailRun::spends_from`]): the run is
 /// started, and resumed, within the step's grant ([`StepBounds`]), and what it spends goes back to the step's conductor.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SpendsFrom {
     /// The step's conductor, under whose keys the step's run is kept.
     pub conductor: UserId,
@@ -102,7 +102,7 @@ pub struct SpendsFrom {
 /// The runs a recipient started with `run_trail` while answering one step, kept by the recipient's daemon in
 /// [`TRAIL_RUNS_BUCKET`] under [`crate::trail_answering_key`] of the step's thread, so a restart still tells all they
 /// spent. Readers should treat unknown fields as additions, not errors.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TrailAnswering {
     /// The step's conductor.
     pub conductor: UserId,
