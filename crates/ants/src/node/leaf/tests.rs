@@ -533,15 +533,22 @@ impl Revocable {
         .unwrap()
     }
 
-    /// The leaf nodes that applied a push, once one has: their system account uplink is up.
+    /// The leaf nodes that answered a push, once one has applied it: their system account uplink is up. nats-server
+    /// loads an account only once it is used, and answers an update of one it has not loaded with "jwt update
+    /// skipped": the hub until the leaf's uplinks connect in the bus and store accounts, the leaf until its own uplink
+    /// in the bus account does. Both are a push heard too early, tried again.
     async fn pushed_to_leaf(&self) -> Vec<(String, Option<String>)> {
-        for _ in 0..50 {
-            let pushed = crate::credentials::push::push(&self.hub.url, &self.team).await.unwrap();
-            if !pushed.others.is_empty() {
-                return pushed.others;
-            }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let last = match crate::credentials::push::push(&self.hub.url, &self.team).await {
+                Ok(pushed) if pushed.others.iter().any(|(_, error)| error.is_none()) => return pushed.others,
+                Ok(pushed) => format!("answers {:?}", pushed.others),
+                Err(e) if format!("{e:#}").contains("jwt update skipped") => format!("{e:#}"),
+                Err(e) => panic!("pushing to the hub: {e:#}"),
+            };
+            assert!(tokio::time::Instant::now() < deadline, "the leaf never applied a push: {last}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        panic!("the leaf never heard a push");
     }
 }
 
