@@ -989,6 +989,7 @@ async fn the_wake_of_an_attempt_no_longer_live_is_acked_unprompted() {
     for envelope in [wake(lost, "the lost attempt starts"), wake(live, "the live attempt starts")] {
         bus::publish_json(&bus.js, envelope.subject(), &envelope, None).await.unwrap();
     }
+
     let last = bus.stream.get_info().await.unwrap().state.last_sequence;
     let (launch, log, _) = fake::launch();
     let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
@@ -1003,6 +1004,170 @@ async fn the_wake_of_an_attempt_no_longer_live_is_acked_unprompted() {
     assert_eq!(prompts.len(), 1, "the live attempt's wake alone: {prompts:?}");
     assert!(prompts[0].contains("the live attempt starts"), "{prompts:?}");
     assert_eq!(bus.unacked().await, 0);
+}
+
+#[tokio::test]
+async fn slow_task_wakes_recover_without_duplicate_work_or_fresh_dead_letters() {
+    use ants_proto::{Requester, TaskChange, TaskOp, TaskRequest};
+
+    use crate::tasks::keeper::tests::applied;
+    use crate::tasks::tests::ReadKind;
+
+    let Some((mut bus, _)) = Bus::start().await else { return };
+    let SlowWake { keeping, stores, task, fence, wake, last } = slow_wake_fixture(&mut bus).await;
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(gated_fake(launch), SessionStore::memory(), 2, IDLE);
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        bus.until_acked(last).await;
+        let wake_seq = bus::publish_json(&bus.js, wake.subject(), &wake, None).await.unwrap();
+        bus.until_acked(wake_seq).await;
+        let request = |change| {
+            let mut request =
+                TaskRequest::new(&Requester::Ant(bus.dev.clone()), TaskOp::Change { task: task.clone(), change });
+            request.fence = Some(fence);
+            request.thread_id = Some(wake.thread_id.clone());
+            request
+        };
+        applied(
+            keeping
+                .ask(&request(TaskChange::WaitSet {
+                    wait: ants_proto::WaitSpec {
+                        kind: ants_proto::WaitKind::Time,
+                        on: None,
+                        deadline: chrono::Utc::now() + chrono::TimeDelta::hours(1),
+                    },
+                }))
+                .await
+                .unwrap(),
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        applied(
+            keeping
+                .ask(&request(TaskChange::Noted { note: crate::tasks::attempts::REMINDED.to_owned() }))
+                .await
+                .unwrap(),
+        );
+        stores.slow_reads(ReadKind::History, Duration::from_secs(4), 1);
+        let remind =
+            Envelope::on_thread(wake.thread_id.clone(), bus.dev.clone(), bus.dev.clone(), "the reminder notice")
+                .woken_by(crate::provider::ANTS)
+                .waking(crate::tasks::dispatch::remind_wake_id(&task, fence));
+        let remind_seq = bus::publish_json(&bus.js, remind.subject(), &remind, None).await.unwrap();
+        bus.until_acked(remind_seq).await;
+        let before = stores.read_calls(ReadKind::History);
+        applied(
+            keeping
+                .ask(&request(TaskChange::WaitSet {
+                    wait: ants_proto::WaitSpec {
+                        kind: ants_proto::WaitKind::Time,
+                        on: None,
+                        deadline: chrono::Utc::now() + chrono::TimeDelta::hours(2),
+                    },
+                }))
+                .await
+                .unwrap(),
+        );
+        stores.slow_reads(ReadKind::History, Duration::from_secs(4), 2);
+        let stale = Envelope::on_thread(wake.thread_id.clone(), bus.dev.clone(), bus.dev.clone(), "the stale reminder")
+            .woken_by(crate::provider::ANTS)
+            .waking(crate::tasks::dispatch::remind_wake_id(&task, fence));
+        let stale_seq = bus::publish_json(&bus.js, stale.subject(), &stale, None).await.unwrap();
+        bus.until_acked(stale_seq).await;
+        assert!(
+            stores.read_calls(ReadKind::History) >= before + 3,
+            "the scoped reminder evidence recovered after two timeouts"
+        );
+        let before = stores.read_calls(ReadKind::History);
+        stores.fail_reads(ReadKind::History, "no answer reading", 2);
+        let stale =
+            Envelope::on_thread(wake.thread_id.clone(), bus.dev.clone(), bus.dev.clone(), "the stale raw reminder")
+                .woken_by(crate::provider::ANTS)
+                .waking(crate::tasks::dispatch::remind_wake_id(&task, fence));
+        let stale_seq = bus::publish_json(&bus.js, stale.subject(), &stale, None).await.unwrap();
+        bus.until_acked(stale_seq).await;
+        assert!(
+            stores.read_calls(ReadKind::History) >= before + 3,
+            "the scoped reminder evidence recovered after two transient direct-KV errors"
+        );
+        assert!(dead::list(&bus.stream).await.unwrap().is_empty(), "no fresh dead letters for slow reads");
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    let prompts = log.locked().prompts.clone();
+    assert_eq!(prompts.iter().filter(|p| p.contains("the ordinary lead digest")).count(), 1, "{prompts:?}");
+    assert_eq!(prompts.iter().filter(|p| p.contains("the current wake")).count(), 1, "{prompts:?}");
+    assert_eq!(prompts.iter().filter(|p| p.contains("the reminder notice")).count(), 1, "{prompts:?}");
+    assert!(!prompts.iter().any(|p| p.contains("the stale reminder")), "{prompts:?}");
+    assert!(!prompts.iter().any(|p| p.contains("the stale raw reminder")), "{prompts:?}");
+}
+
+struct SlowWake {
+    keeping: crate::tasks::keeper::Keeping,
+    stores: crate::tasks::Stores,
+    task: ants_proto::TaskId,
+    fence: u64,
+    wake: Envelope,
+    last: u64,
+}
+
+async fn slow_wake_fixture(bus: &mut Bus) -> SlowWake {
+    use ants_proto::{Assignee, Requester, TaskChange, TaskOp, TaskRequest};
+
+    use crate::tasks::keeper::tests::{applied, create, human, with_board};
+    use crate::tasks::tests::ReadKind;
+
+    with_board(&bus.js).await;
+    let keeping = crate::tasks::keeper::Keeping::local(bus.client.clone(), bus.js.clone(), None);
+    let stores = crate::tasks::Stores::served(&bus.js, None, &bus.dev).await.unwrap();
+    let assigned = create(&human(), "Slow wake", |draft| draft.assignee = Some(Assignee::Ant { ant: bus.dev.clone() }));
+    let (task, _) = applied(keeping.ask(&assigned).await.unwrap());
+    let thread = ThreadId::generate();
+    let start = TaskChange::AttemptStarted {
+        ant: bus.dev.clone(),
+        thread: thread.clone(),
+        machine: "m".parse().unwrap(),
+        trails: Default::default(),
+        channel: None,
+        focus_seq: None,
+    };
+    let (_, fence) = applied(
+        keeping
+            .ask(&TaskRequest::new(
+                &Requester::Ant(bus.dev.clone()),
+                TaskOp::Change { task: task.clone(), change: start },
+            ))
+            .await
+            .unwrap(),
+    );
+    let wake = Envelope::on_thread(thread, bus.dev.clone(), bus.dev.clone(), "the current wake")
+        .woken_by(crate::provider::ANTS)
+        .waking(crate::tasks::dispatch::start_wake_id(&task, fence));
+    let digest = Envelope::on_thread(
+        crate::tasks::leads::digest_thread(&bus.dev),
+        bus.dev.clone(),
+        bus.dev.clone(),
+        "the ordinary lead digest",
+    );
+    let last = bus::publish_json(&bus.js, digest.subject(), &digest, None).await.unwrap();
+    stores.slow_reads(ReadKind::Queue, Duration::from_secs(4), 1);
+    stores.slow_reads(ReadKind::Task, Duration::from_secs(4), 1);
+    bus.tasks = Some(stores.clone());
+    let home = ants_test_support::scratch_dir("handling-slow-task-wake");
+    let mcp = Mcp::start(
+        bus.dev.clone(),
+        &home,
+        crate::mcp::jetstream_outbox(bus.js.clone()),
+        crate::mcp::jetstream_colony(bus.js.clone()),
+        Arc::new(crate::stream::notes::JetStreamNotes::new(bus.js.clone(), bus.dev.clone())),
+        bus.humans.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    mcp.with_tasks(crate::mcp::TaskAccess::new(stores.clone(), keeping.clone()));
+    bus.mcp = Some(mcp);
+    SlowWake { keeping, stores, task, fence, wake, last }
 }
 
 /// A start wake of an attempt the daemon before held, redelivered to this one before its takeover ended that attempt

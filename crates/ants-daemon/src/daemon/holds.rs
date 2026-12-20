@@ -191,6 +191,8 @@ pub(super) enum Stalled {
     OutOfReach,
     /// Blocker delivery must wait for the keeper to finish a batch operation.
     BlockerKeeper,
+    /// The task board could not resolve a turn's attempt in time: never prompt without knowing its trail gate.
+    TaskAttempt,
 }
 
 impl std::fmt::Display for Stalled {
@@ -199,6 +201,7 @@ impl std::fmt::Display for Stalled {
             Self::StoreFull => "the hub's JetStream store is full",
             Self::OutOfReach => "the hub is out of reach",
             Self::BlockerKeeper => "the task keeper could not complete blocker digest delivery",
+            Self::TaskAttempt => "the task board could not read the live attempt in time",
         })
     }
 }
@@ -239,12 +242,18 @@ impl Stall {
         settles: Duration,
         in_reach: impl AsyncFnOnce() -> bool,
     ) -> Option<Stalled> {
+        if e.is::<crate::tasks::gate::ReadTimedOut>() {
+            return Some(Stalled::TaskAttempt);
+        }
         if bus::store_refused(e) {
             return Some(Stalled::StoreFull);
         }
         if bus::hub_out_of_reach(e) || bus::unanswered(e) && !in_reach().await {
             *self.1.locked() = Some(tokio::time::Instant::now());
             return Some(Stalled::OutOfReach);
+        }
+        if crate::tasks::transient(e) {
+            return Some(Stalled::TaskAttempt);
         }
         // A publish that finds no responders on the stream while JetStream answers: a stream missing, or the uplink,
         // back since a handling found the hub out of reach, not yet carrying the publish.
@@ -343,21 +352,23 @@ impl Inbox<'_> {
         self.holds.failover.pick(self.pool.fallback_count(), now, suits)
     }
 
-    /// Whether the messages of `thread` wait in hand: the ant's own harness cannot answer, a fallback is up but none
-    /// that enforces the trail gate, and `thread` is a task attempt needing a trail, which a fallback without the
-    /// gate would turn away as unsupported and stall the task. With no fallback up the messages are held already
-    /// ([`Inbox::holds_messages`]), and the own harness is tried with every fallback passed over.
-    pub(super) async fn gate_held(&self, thread: &ants_proto::ThreadId) -> bool {
+    /// Whether the message waits in hand: the ant's own harness cannot answer, a fallback is up but none that enforces
+    /// the trail gate, and its thread is a task attempt needing a trail, which a fallback without the gate would turn
+    /// away as unsupported and stall the task. A task wake names its attempt even when its queue row is missing. With
+    /// no fallback up the messages are held already ([`Inbox::holds_messages`]), and the own harness is tried with
+    /// every fallback passed over.
+    pub(super) async fn gate_held(&self, envelope: &ants_proto::Envelope) -> anyhow::Result<bool> {
         let now = tokio::time::Instant::now();
         if self.fallback(now).is_none() || self.fallback_for(now, true).is_some() {
-            return false;
+            return Ok(false);
         }
-        let Some(mcp) = self.mcp else { return false };
-        let held = mcp.requires_trail(thread).await;
+        let Some(mcp) = self.mcp else { return Ok(false) };
+        let thread = &envelope.thread_id;
+        let held = mcp.requires_trail(envelope).await?;
         if held {
             tracing::info!(%thread, "the attempt needs a trail and no fallback up enforces its gate; its messages wait");
         }
-        held
+        Ok(held)
     }
 
     /// How long the fallback `e` came from is passed over, when it turned the prompt away: signed out, limited or

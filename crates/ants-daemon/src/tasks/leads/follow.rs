@@ -290,7 +290,7 @@ impl Leads<'_> {
         let mut snapshot = QueueSnapshot::default();
         let mut reads = futures::stream::iter(holders)
             .map(|holder| async move {
-                let due = self.stores.due_checked(&holder).await;
+                let due = crate::tasks::read_again("a holder's queue", || self.stores.due_checked(&holder)).await;
                 (holder, due)
             })
             .buffer_unordered(QUEUE_READS_AT_ONCE);
@@ -597,6 +597,38 @@ mod tests {
             () = Box::pin(lead.run()) => panic!("lead loop stopped"),
             result = tokio::time::timeout(Duration::from_secs(20), count) => result.unwrap(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_slow_holder_read_recovers_before_the_leads_digest_loses_an_entry() {
+        use crate::tasks::tests::ReadKind;
+
+        let Some(fixture) = Fixture::start().await else { return };
+        let lead = fixture.lead();
+        let mut directory = TeamDirectory::default();
+        let mut team = ants_proto::Team::new(p("squid"), fixture.me.clone(), p("alice"));
+        team.members.push(p("dev-a"));
+        directory.create(team, None).unwrap();
+        let board: Board = serde_json::from_value(serde_json::json!({
+            "prefix": "sq", "title": "Squid", "team": "squid", "owner": "alice",
+            "created_by": "alice", "created_at": chrono::Utc::now(),
+        }))
+        .unwrap();
+        let id: TaskId = "sq-a".parse().unwrap();
+        let mut task = ants_proto::TaskDraft::new("Build", 2).task(id, &p("alice"), chrono::Utc::now()).unwrap();
+        task.assignee = Some(ants_proto::Assignee::Ant { ant: p("dev-a") });
+        let stored = ants_client::tasks::StoredTask { task: task.clone(), last: 1 };
+        let watched = [Watched { board, tasks: vec![stored] }];
+        let of = crate::tasks::queue::OfBoard { team: Some(p("squid")), paused: false };
+        let row = crate::tasks::queue::candidate(&task, &of, chrono::Utc::now()).unwrap();
+        fixture.stores.queue.put(&row.key(), serde_json::to_vec(&row).unwrap()).await.unwrap();
+        fixture.stores.slow_reads(ReadKind::Queue, Duration::from_secs(4), 1);
+        let started = Instant::now();
+        let snapshot = lead.entries(&directory, &watched).await;
+        assert!(started.elapsed() < Duration::from_millis(3800), "a slow holder recovers before its full delay");
+        assert!(snapshot.failed_holders.is_empty(), "{:?}", snapshot.failed_holders);
+        assert_eq!(snapshot.entries, [row]);
+        assert_eq!(lead.entries(&directory, &watched).await.entries, snapshot.entries);
     }
 
     /// Wait until `fixture` sent `count` wakes while `lead` runs; how long it took.

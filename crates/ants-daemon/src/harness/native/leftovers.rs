@@ -364,6 +364,12 @@ pub(crate) fn runs(pid: i32, start: u64) -> bool {
     }
 }
 
+#[cfg(all(test, unix))]
+pub(crate) fn current_process() -> Background {
+    let daemon = &*unix::DAEMON;
+    Background { pid: daemon.pid, start: daemon.start, command: "test process".to_owned(), lineage: None }
+}
+
 /// The whole command line of process `pid`, empty where it is not read.
 pub(crate) fn command_line(pid: i32) -> String {
     #[cfg(unix)]

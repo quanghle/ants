@@ -1,6 +1,7 @@
 //! The trail prerequisite of a turn, bound to the task log's live attempt rather than the prompt's text.
 
 use std::fmt;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,6 +11,45 @@ use anyhow::{Context as _, Result};
 use super::{Stores, dispatch};
 
 const READ_TIMEOUT: Duration = crate::teams::READ_TIMEOUT;
+const READ_TRIES: usize = 2;
+const READ_RETRY: Duration = Duration::from_millis(100);
+
+/// The task board could not answer the lookup in time; the inbox retries without spending a delivery attempt.
+#[derive(Debug)]
+pub(crate) struct ReadTimedOut(pub(crate) &'static str);
+
+impl fmt::Display for ReadTimedOut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} took too long", self.0)
+    }
+}
+
+impl std::error::Error for ReadTimedOut {}
+
+async fn read_within<T, F: Future<Output = Result<T>>>(
+    mut read: impl FnMut() -> F,
+    what: &'static str,
+    timeout: Duration,
+    tries: usize,
+) -> Result<T> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match tokio::time::timeout(timeout, read()).await {
+            Ok(Ok(value)) => return Ok(value),
+            Ok(Err(error)) if attempt < tries && super::transient(&error) => {
+                tracing::debug!(%what, attempt, error = format!("{error:#}"), "task attempt lookup failed transiently; reading again");
+                tokio::time::sleep(READ_RETRY).await;
+            }
+            Ok(Err(error)) => return Err(error),
+            Err(_) if attempt < tries => {
+                tracing::debug!(%what, attempt, ?timeout, "task attempt lookup timed out; reading again");
+                tokio::time::sleep(READ_RETRY).await;
+            }
+            Err(_) => return Err(ReadTimedOut(what).into()),
+        }
+    }
+}
 
 /// The attempt a turn took up. A fresh read before a development tool lets neither an earlier attempt's evidence
 /// nor an ended attempt authorize more work.
@@ -46,9 +86,11 @@ impl AttemptGate {
     }
 
     pub(crate) async fn on_thread(stores: &Stores, ant: &UserId, thread: &ThreadId) -> Result<Option<Arc<Self>>> {
-        let due = tokio::time::timeout(READ_TIMEOUT, stores.due(ant))
-            .await
-            .context("reading this ant's live task attempts took too long")??;
+        // The queue keeps earlier writes of each key, but only its latest snapshot can identify an attempt. Reading
+        // from sequence 1 scans unrelated history too, and can time out before this thread is even filtered.
+        let due =
+            read_within(|| stores.due_checked(ant), "reading this ant's live task attempts", READ_TIMEOUT, READ_TRIES)
+                .await?;
         let mut held =
             due.into_iter().filter(|d| d.thread.as_ref() == Some(thread)).filter_map(|d| Some((d.task, d.fence?)));
         let Some((task, fence)) = held.next() else {
@@ -76,9 +118,8 @@ impl AttemptGate {
     }
 
     async fn read(&self) -> Result<Task> {
-        let task = tokio::time::timeout(READ_TIMEOUT, self.stores.last(&self.task))
-            .await
-            .context("reading the task took too long")??
+        let task = read_within(|| self.stores.last(&self.task), "reading the task", READ_TIMEOUT, READ_TRIES)
+            .await?
             .context("the task is missing")?;
         anyhow::ensure!(
             task.attempt
@@ -141,3 +182,6 @@ impl fmt::Display for UnsupportedGate {
 }
 
 impl std::error::Error for UnsupportedGate {}
+
+#[cfg(test)]
+mod tests;

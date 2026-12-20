@@ -234,6 +234,286 @@ async fn a_turn_ending_with_nothing_declared_prompts_once_more_then_stalls_even_
 }
 
 #[tokio::test]
+async fn a_slow_queue_and_attempt_history_recover_without_repeating_the_reminder_or_crossing_fences() {
+    use crate::tasks::tests::ReadKind;
+
+    let Some(fx) = Fixture::start().await else { return };
+    let (task, fence, thread) = fx.started("Port the slider", "m1").await;
+    let (other, other_fence, other_thread) = fx.started("Another", "m1").await;
+    fx.stores.slow_reads(ReadKind::Queue, Duration::from_secs(4), 1);
+    fx.stores.slow_reads(ReadKind::History, Duration::from_secs(4), 1);
+    let attempts = fx.attempts();
+    let started = std::time::Instant::now();
+    attempts.turn_ended(&thread, SystemTime::now(), None, TurnEnd::Ended, &[], 0).await;
+    assert!(started.elapsed() < Duration::from_millis(7500), "both slow lookups recover within their bounds");
+    assert_eq!(fx.sent().len(), 1);
+    assert_eq!(fx.sent()[0].thread_id, thread);
+    let history = fx.task(&task).await;
+    assert_eq!(history.task.state, TaskState::Active);
+    assert_eq!(
+        history
+            .events
+            .iter()
+            .filter(
+                |(_, e)| e.fence == Some(fence) && matches!(&e.change, TaskChange::Noted { note } if note == REMINDED)
+            )
+            .count(),
+        1
+    );
+    assert_eq!(attempts.held_on(&other_thread).await.unwrap().fence, other_fence);
+    assert_eq!(fx.task(&other).await.task.state, TaskState::Active);
+    attempts.turn_ended(&thread, SystemTime::now(), None, TurnEnd::Ended, &[], 0).await;
+    assert_eq!(fx.sent().len(), 1, "the second turn stalls, rather than repeating the reminder");
+    assert_eq!(fx.task(&task).await.task.state, TaskState::Stalled);
+}
+
+#[tokio::test]
+async fn exhausted_history_reads_retry_the_turn_end_without_losing_it_or_its_watch() {
+    crate::sync::boxed(|| turn_ends_recover_after_exhausted_reads(crate::tasks::tests::ReadKind::History, false)).await;
+}
+
+#[tokio::test]
+async fn exhausted_queue_reads_retry_the_turn_end_without_losing_it_or_its_watch() {
+    crate::sync::boxed(|| turn_ends_recover_after_exhausted_reads(crate::tasks::tests::ReadKind::Queue, false)).await;
+}
+
+#[tokio::test]
+async fn exhausted_history_timeouts_retry_the_turn_end_without_losing_it_or_its_watch() {
+    crate::sync::boxed(|| turn_ends_recover_after_exhausted_reads(crate::tasks::tests::ReadKind::History, true)).await;
+}
+
+#[tokio::test]
+async fn exhausted_queue_timeouts_retry_the_turn_end_without_losing_it_or_its_watch() {
+    crate::sync::boxed(|| turn_ends_recover_after_exhausted_reads(crate::tasks::tests::ReadKind::Queue, true)).await;
+}
+
+async fn turn_ends_recover_after_exhausted_reads(kind: crate::tasks::tests::ReadKind, timeouts: bool) {
+    let Some(fx) = Fixture::start().await else { return };
+    let attempts = fx.attempts();
+    let (events, incoming) = Events::channel();
+    let check = async {
+        assert!(fx.before.settled().wait(BOUND).await);
+        let (task, fence, thread) = fx.started("Recover the turn end", "m1").await;
+        let (other, _, other_thread) = fx.started("Another turn still goes on", "m1").await;
+        #[cfg(unix)]
+        let harness = {
+            let harness = fx.pool.run(&thread, crate::harness::Prompt::new("ready")).await.unwrap().harness;
+            let process = crate::harness::native::current_process();
+            let selected = fx.pool.watch_background_from(
+                &thread,
+                harness,
+                Some((std::slice::from_ref(&process), Some(fence))),
+                |left| left,
+                Arc::new(|_| {}),
+            );
+            assert_eq!(selected, Some(vec![process]));
+            harness
+        };
+        #[cfg(not(unix))]
+        let harness = 0;
+        let before = fx.stores.read_calls(kind);
+        if timeouts {
+            fx.stores.slow_reads(kind, Duration::from_secs(4), 4);
+        } else {
+            fx.stores.fail_reads(kind, "503", 4);
+        }
+        let end = || Event::TurnEnded {
+            thread: thread.clone(),
+            started: SystemTime::now(),
+            wake: None,
+            end: TurnEnd::Ended,
+            background: Vec::new(),
+            harness,
+        };
+        events.send(end());
+        ants_test_support::eventually_every(
+            Duration::from_millis(10),
+            Duration::from_secs(20),
+            "the first two reads failed",
+            async || fx.stores.read_calls(kind) >= before + 2,
+        )
+        .await;
+        assert!(fx.sent().is_empty(), "an exhausted read must not become no attempt");
+        assert_eq!(fx.stores.last(&task).await.unwrap().unwrap().state, TaskState::Active);
+        #[cfg(unix)]
+        assert!(fx.pool.keep_background_watch(&thread, harness, Some(fence)));
+        ants_test_support::eventually_every(
+            Duration::from_millis(10),
+            Duration::from_secs(20),
+            "the retry failed twice too",
+            async || fx.stores.read_calls(kind) >= before + 4,
+        )
+        .await;
+        assert!(fx.sent().is_empty(), "the attempt is not lost when the retry is exhausted");
+        assert_eq!(fx.stores.last(&task).await.unwrap().unwrap().state, TaskState::Active);
+        #[cfg(unix)]
+        assert!(fx.pool.keep_background_watch(&thread, harness, Some(fence)));
+        events.send(Event::TurnEnded {
+            thread: other_thread.clone(),
+            started: SystemTime::now(),
+            wake: None,
+            end: TurnEnd::Ended,
+            background: Vec::new(),
+            harness: 0,
+        });
+        ants_test_support::eventually_every(
+            Duration::from_millis(10),
+            Duration::from_secs(20),
+            "both turn ends recover",
+            async || fx.sent().len() >= 2,
+        )
+        .await;
+        let sent = fx.sent();
+        assert_eq!(sent.iter().filter(|wake| wake.thread_id == thread).count(), 1, "{sent:?}");
+        assert_eq!(sent.iter().filter(|wake| wake.thread_id == other_thread).count(), 1, "{sent:?}");
+        let history = fx.stores.task(&task).await.unwrap().unwrap();
+        assert_eq!(history.task.state, TaskState::Active);
+        assert_eq!(
+            history
+                .events
+                .iter()
+                .filter(|(_, e)| e.fence == Some(fence)
+                    && matches!(&e.change, TaskChange::Noted { note } if note == REMINDED))
+                .count(),
+            1
+        );
+        assert_eq!(fx.stores.last(&other).await.unwrap().unwrap().state, TaskState::Active);
+    };
+    tokio::select! {
+        () = attempts.run(incoming) => unreachable!("the attempts run until dropped"),
+        () = check => {}
+    }
+}
+
+#[tokio::test]
+async fn slow_turn_ends_do_not_block_reception_or_recovery_of_other_threads() {
+    crate::sync::boxed(slow_turn_ends_are_independent).await;
+}
+
+async fn slow_turn_ends_are_independent() {
+    let Some(fx) = Fixture::start().await else { return };
+    let attempts = fx.attempts();
+    let (events, incoming) = Events::channel();
+    let check = async {
+        assert!(fx.before.settled().wait(BOUND).await);
+        let (one, _, thread_one) = fx.started("A slow turn", "m1").await;
+        let (two, _, thread_two) = fx.started("Another slow turn", "m1").await;
+        let (healthy, _, healthy_thread) = fx.started("A healthy turn", "m1").await;
+        fx.stores.slow_history(&one, Duration::from_secs(4), 2);
+        fx.stores.slow_history(&two, Duration::from_secs(4), 2);
+        let end = |thread: &ThreadId| Event::TurnEnded {
+            thread: thread.clone(),
+            started: SystemTime::now(),
+            wake: None,
+            end: TurnEnd::Ended,
+            background: Vec::new(),
+            harness: 0,
+        };
+        events.send(end(&thread_one));
+        events.send(end(&thread_two));
+        ants_test_support::eventually_every(Duration::from_millis(10), BOUND, "both reads started", async || {
+            fx.stores.history_calls(&one) >= 1 && fx.stores.history_calls(&two) >= 1
+        })
+        .await;
+        events.send(end(&thread_one));
+        events.send(end(&healthy_thread));
+        ants_test_support::eventually_every(
+            Duration::from_millis(10),
+            Duration::from_secs(2),
+            "the healthy turn is received while two others are reading",
+            async || fx.sent().iter().any(|wake| wake.thread_id == healthy_thread),
+        )
+        .await;
+        assert_eq!(fx.task(&healthy).await.task.state, TaskState::Active);
+        assert_eq!(fx.stores.history_calls(&one), 1);
+        assert_eq!(fx.stores.history_calls(&two), 1);
+        ants_test_support::eventually_every(
+            Duration::from_millis(10),
+            Duration::from_secs(20),
+            "all threads recover in order",
+            async || {
+                fx.sent().len() >= 3
+                    && fx.stores.history_calls(&one) >= 4
+                    && fx.stores.history_calls(&two) >= 3
+                    && fx.stores.last(&one).await.unwrap().unwrap().state == TaskState::Stalled
+            },
+        )
+        .await;
+        let sent = fx.sent();
+        assert_eq!(sent.iter().filter(|wake| wake.thread_id == healthy_thread).count(), 1);
+        assert_eq!(sent.iter().filter(|wake| wake.thread_id == thread_one).count(), 1);
+        assert_eq!(sent.iter().filter(|wake| wake.thread_id == thread_two).count(), 1);
+        assert_eq!(fx.task(&one).await.task.state, TaskState::Stalled);
+        assert_eq!(fx.task(&two).await.task.state, TaskState::Active);
+    };
+    tokio::select! {
+        () = attempts.run(incoming) => unreachable!("the attempts run until dropped"),
+        () = check => {}
+    }
+}
+
+#[tokio::test]
+async fn a_fresh_turn_end_cannot_overtake_one_in_backoff_on_its_thread() {
+    crate::sync::boxed(fresh_turn_ends_wait_behind_failed_ones).await;
+}
+
+async fn fresh_turn_ends_wait_behind_failed_ones() {
+    let Some(fx) = Fixture::start().await else { return };
+    let attempts = fx.attempts();
+    let (events, incoming) = Events::channel();
+    let check = async {
+        assert!(fx.before.settled().wait(BOUND).await);
+        let (task, fence, thread) = fx.started("The earlier capped turn", "m1").await;
+        let (_, _, healthy) = fx.started("Another thread still goes on", "m1").await;
+        fx.stores.fail_history(&task, "503", 4);
+        let end = |thread: &ThreadId, end| Event::TurnEnded {
+            thread: thread.clone(),
+            started: SystemTime::now(),
+            wake: None,
+            end,
+            background: Vec::new(),
+            harness: 0,
+        };
+        events.send(end(&thread, TurnEnd::Capped("earlier cap".to_owned())));
+        ants_test_support::eventually_every(
+            Duration::from_millis(10),
+            BOUND,
+            "the earlier event exhausted its two reads",
+            async || fx.stores.history_calls(&task) >= 2,
+        )
+        .await;
+        events.send(end(&thread, TurnEnd::Ended));
+        events.send(end(&healthy, TurnEnd::Ended));
+        ants_test_support::eventually_every(
+            Duration::from_millis(10),
+            BOUND,
+            "the healthy event is received while the capped event backs off",
+            async || fx.sent().iter().any(|wake| wake.thread_id == healthy),
+        )
+        .await;
+        ants_test_support::eventually_every(
+            Duration::from_millis(10),
+            BOUND,
+            "the earlier capped event settles before the fresh event",
+            async || fx.stores.last(&task).await.unwrap().unwrap().state == TaskState::Stalled,
+        )
+        .await;
+        let history = fx.task(&task).await;
+        assert_eq!(history.task.reason.as_deref(), Some("the turn was cut: earlier cap"));
+        assert!(history.events.iter().any(|(_, e)| e.fence == Some(fence)
+            && matches!(&e.change, TaskChange::Stalled { reason, .. } if reason == "the turn was cut: earlier cap")));
+        assert!(!history.events.iter().any(
+            |(_, e)| e.fence == Some(fence) && matches!(&e.change, TaskChange::Noted { note } if note == REMINDED)
+        ));
+        assert!(!fx.sent().iter().any(|wake| wake.thread_id == thread), "{:?}", fx.sent());
+    };
+    tokio::select! {
+        () = attempts.run(incoming) => unreachable!("the attempts run until dropped"),
+        () = check => {}
+    }
+}
+
+#[tokio::test]
 async fn a_turn_that_declared_or_that_a_human_or_a_steering_message_cut_needs_nothing_more() {
     let Some(fx) = Fixture::start().await else { return };
     let (parked, fence, on_parked) = fx.started("Parked", "m1").await;
@@ -410,7 +690,7 @@ async fn a_message_never_answered_ends_the_attempt_on_its_thread_lost() {
     let (task, _, thread) = fx.started("Port the slider", "m1").await;
     let (_, other_fence, other) = fx.started("Another", "m1").await;
 
-    fx.attempts().handle(Event::Gone { thread }).await;
+    fx.attempts().handle(&Event::Gone { thread }).await;
 
     assert_eq!(fx.task(&task).await.task.attempt.unwrap().ended.unwrap().end, AttemptEnd::Lost);
     let attempts = fx.attempts();

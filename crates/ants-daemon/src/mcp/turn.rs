@@ -95,7 +95,7 @@ impl Mcp {
     pub(crate) async fn can_join_attempt(&self, envelope: &Envelope) -> anyhow::Result<bool> {
         let joining = self.resolve_attempt(envelope).await?;
         let running = self.task_attempt(&envelope.thread_id);
-        Ok(joining.as_ref().map(|a| a.fence) == running.as_ref().map(|a| a.fence))
+        Ok(joining.as_ref().map(|a| (&a.task, a.fence)) == running.as_ref().map(|a| (&a.task, a.fence)))
     }
 
     fn begin_with(&self, envelope: &Envelope, attempt: Option<Arc<AttemptGate>>) -> Turn {
@@ -116,14 +116,22 @@ impl Mcp {
         self.hub.task_attempt(thread)
     }
 
-    /// Whether `thread` is a live task attempt needing a trail before development, read from the turn the thread
-    /// has, else from the task's log.
-    pub(crate) async fn requires_trail(&self, thread: &ThreadId) -> bool {
-        if let Some(attempt) = self.hub.task_attempt(thread) {
-            return attempt.required;
+    /// Whether `envelope` is a live task attempt needing a trail before development: a task wake names its attempt
+    /// directly; otherwise read from the turn the thread has, else from the task's log.
+    pub(crate) async fn requires_trail(&self, envelope: &Envelope) -> anyhow::Result<bool> {
+        let named = envelope
+            .wake_id()
+            .filter(|_| envelope.wake_provider() == Some(crate::provider::ANTS))
+            .is_some_and(|id| crate::tasks::dispatch::wake_attempt(id).is_some());
+        if named {
+            return Ok(self.resolve_attempt(envelope).await?.is_some_and(|attempt| attempt.required));
         }
-        let Some(access) = self.hub.tasks.get() else { return false };
-        matches!(AttemptGate::on_thread(access.stores(), &self.hub.ant, thread).await, Ok(Some(attempt)) if attempt.required)
+        let thread = &envelope.thread_id;
+        if let Some(attempt) = self.hub.task_attempt(thread) {
+            return Ok(attempt.required);
+        }
+        let Some(access) = self.hub.tasks.get() else { return Ok(false) };
+        Ok(AttemptGate::on_thread(access.stores(), &self.hub.ant, thread).await?.is_some_and(|a| a.required))
     }
 
     /// Make `envelope`, a message that joined the prompt running on its thread, the message the thread handles, as

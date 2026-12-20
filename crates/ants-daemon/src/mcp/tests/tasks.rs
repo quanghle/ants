@@ -36,8 +36,10 @@ mod milestones;
 async fn serving(home: &Path, ant: &str, server: &NatsServer) -> (Mcp, Asker, Stores) {
     let (client, js) = bus_with_board(server).await;
     let outbox: Outbox = Arc::new(|_| Box::pin(async { Ok(()) }));
-    let mcp = task_tools(home, ant, &client, &js, outbox).await;
     let stores = Stores::open(&js, None).await.unwrap();
+    let mcp =
+        task_tools_with_access(home, ant, TaskAccess::local(stores.clone(), client.clone(), js.clone(), None), outbox)
+            .await;
     let asker = Asker::local(client, &js, None).await.unwrap();
     (mcp, asker, stores)
 }
@@ -80,6 +82,63 @@ async fn start_attempt(asker: &Asker, ant: &str, task: &TaskId, thread: &ThreadI
     };
     let request = TaskRequest::new(&Requester::Ant(user(ant)), TaskOp::Change { task: task.clone(), change: started });
     applied(asker.ask(&request).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_slow_ordinary_digest_and_live_required_attempt_recover_without_losing_ownership_or_the_gate() {
+    use std::time::Duration;
+
+    use crate::tasks::tests::ReadKind;
+
+    let Some(server) = NatsServer::start() else { return };
+    let (mcp, asker, stores) = serving(&home("tasks-slow-gate"), "dev-a", &server).await;
+    let digest = crate::tasks::leads::Digest {
+        items: vec![crate::tasks::leads::Item {
+            concern: crate::tasks::leads::Concern::Held,
+            task: "sq-a".parse().unwrap(),
+            priority: 2,
+            episode: None,
+            line: "held".to_owned(),
+        }],
+    };
+    let digest = Envelope::on_thread(
+        crate::tasks::leads::digest_thread(&user("dev-a")),
+        user("dev-a"),
+        user("dev-a"),
+        digest.text(),
+    )
+    .woken_by(crate::provider::ANTS)
+    .waking(digest.wake_id(&user("dev-a")));
+    stores.slow_reads(ReadKind::Queue, Duration::from_secs(4), 1);
+    let turn = mcp.begin_checked(&digest).await.unwrap();
+    assert!(mcp.task_attempt(&digest.thread_id).is_none());
+    drop(turn);
+
+    let current = from_human();
+    let assigned = create_on("sq", &crate::tasks::keeper::tests::human(), "Build", |draft| {
+        draft.assignee = Some(Assignee::Ant { ant: user("dev-a") });
+    });
+    let (task, _) = applied(asker.ask(&assigned).await.unwrap());
+    start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
+    let fence = entry(&stores, "dev-a", &task).await.unwrap().fence.unwrap();
+    stores.slow_reads(ReadKind::Queue, Duration::from_secs(4), 1);
+    stores.slow_reads(ReadKind::Task, Duration::from_secs(4), 1);
+    let turn = mcp.begin_checked(&current).await.unwrap();
+    let gate = mcp.task_attempt(&current.thread_id).unwrap();
+    assert_eq!((gate.task.clone(), gate.fence, gate.required), (task.clone(), fence, true));
+    assert!(mcp.can_join_attempt(&current).await.unwrap());
+    assert!(gate.refusal(true).await.unwrap().contains("requires a trail before development"));
+    assert!(
+        mcp.can_join_attempt(&Envelope::on_thread(ThreadId::generate(), user("dev-a"), user("dev-a"), "other"))
+            .await
+            .unwrap()
+    );
+    let wake = Envelope::on_thread(ThreadId::generate(), user("dev-a"), user("dev-a"), "wrong thread")
+        .woken_by(crate::provider::ANTS)
+        .waking(crate::tasks::dispatch::start_wake_id(&task, fence));
+    assert!(mcp.begin_checked(&wake).await.is_err(), "the wake cannot take the same fence on another thread");
+    assert_eq!(mcp.task_attempt(&current.thread_id).unwrap().fence, fence);
+    drop(turn);
 }
 
 /// Links a trail run to the live attempt of dev-a at `task`, as `run_trail` does from the attempt's `thread`.

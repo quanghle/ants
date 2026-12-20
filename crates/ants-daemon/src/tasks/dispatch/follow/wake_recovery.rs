@@ -28,7 +28,7 @@ impl Dispatcher<'_> {
                 hold.held = Some(Held::Paused);
             }
             let result = crate::sync::boxed(|| async {
-                let due = self.stores.due(self.ant).await?;
+                let due = crate::tasks::read_again("the ant's task queue", || self.stores.due(self.ant)).await?;
                 self.observe_wakes(&due, hold, workload).await
             })
             .await;
@@ -57,7 +57,9 @@ impl Dispatcher<'_> {
         let mut records = Vec::new();
         let mut handled_overdue = false;
         for entry in due.iter().filter(|entry| entry.fence.is_some()) {
-            let Some(task) = self.stores.last(&entry.task).await? else { continue };
+            let Some(task) = crate::tasks::read_again("a wake's task", || self.stores.last(&entry.task)).await? else {
+                continue;
+            };
             let Some(fence) =
                 entry.fence.filter(|fence| task.live_attempt().is_some_and(|attempt| attempt.fence == *fence))
             else {
@@ -85,10 +87,11 @@ impl Dispatcher<'_> {
                 let Some((_, found_fence, what)) = wake_attempt(&id) else { continue };
                 let current = found_fence == fence
                     && if what == AttemptWake::Remind && wait.is_some() {
-                        self.stores
-                            .task(&entry.task)
-                            .await?
-                            .is_some_and(|history| wake_is_current(&history, fence, what))
+                        crate::tasks::read_again("a wake's reminder history", || {
+                            self.stores.attempt_history(&entry.task, fence)
+                        })
+                        .await?
+                        .is_some_and(|history| wake_is_current(&history, fence, what))
                     } else {
                         wake_is_current_at(&task, fence, what, None)
                     };
@@ -153,7 +156,10 @@ impl Dispatcher<'_> {
             if due.iter().any(|entry| entry.task == task && entry.fence == Some(fence)) {
                 continue;
             }
-            if self.stores.last(&task).await?.is_none_or(|task| !wake_is_current_at(&task, fence, what, None)) {
+            if crate::tasks::read_again("an obsolete wake's task", || self.stores.last(&task))
+                .await?
+                .is_none_or(|task| !wake_is_current_at(&task, fence, what, None))
+            {
                 obsolete.push(id);
             }
         }
@@ -174,7 +180,9 @@ impl Dispatcher<'_> {
         let fence = record.fence;
         let id = &record.wake_id;
         let current = async || -> Result<bool> {
-            Ok(self.stores.last(&entry.task).await?.is_some_and(|task| wake_is_current_at(&task, fence, what, None))
+            Ok(crate::tasks::read_again("a wake to reconcile", || self.stores.last(&entry.task))
+                .await?
+                .is_some_and(|task| wake_is_current_at(&task, fence, what, None))
                 && self.pause.get().is_none()
                 && !progress.start_pending(id))
         };
@@ -188,7 +196,9 @@ impl Dispatcher<'_> {
         let Some(first_probe_at) = progress.begin_probe(id, now).await? else { return Ok((false, Some(fresh))) };
         let mut conclusive = fresh.delivered_at.is_some() || fresh.admitted_at.is_some();
         if !conclusive
-            && let Some(history) = self.stores.task(&entry.task).await?
+            && let Some(history) =
+                crate::tasks::read_again("a wake's attempt history", || self.stores.attempt_history(&entry.task, fence))
+                    .await?
             && wake_is_current(&history, fence, what)
             && let Some(thread) = entry.thread.clone().or_else(|| self.thread_of(&history.task))
         {

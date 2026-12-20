@@ -25,6 +25,7 @@
 //! Every change is asked of the keeper as the ant through [`Keeping`], under the attempt's fence: a refusal (`Stale`,
 //! `NoLiveAttempt`) or a change meanwhile means the attempt ended elsewhere, and is dropped quietly, never asked again.
 
+use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, SystemTime};
 
 use ants_client::tasks::TaskHistory;
@@ -32,6 +33,7 @@ use ants_proto::{
     DueReason, MAX_TASK_FIELD, Machine, Requester, Task, TaskChange, TaskDue, TaskEvent, TaskOp, TaskOutcome,
     TaskRefusal, TaskRequest, ThreadId, UserId, Wait, WaitKind,
 };
+use futures::{future::BoxFuture, stream::FuturesUnordered};
 use tokio::sync::mpsc;
 
 use super::Stores;
@@ -59,6 +61,9 @@ pub const COMMAND_WAIT: Duration = Duration::from_hours(24);
 /// How often a change of a task's wait is asked while other changes of the task come between
 /// ([`Attempts::ask_of_wait`]).
 const WAIT_TRIES: usize = 10;
+
+/// How often turn-end events whose task evidence remains transiently unavailable are tried again.
+const EVENT_RETRY: Duration = Duration::from_secs(1);
 
 /// How long after a review wait fired an earlier turn's end may leave the attempt to the wait's wake
 /// ([`Attempts::review_wake_pending`]): past it, the turn-end rule applies as if no wake were coming.
@@ -95,6 +100,16 @@ pub enum Event {
 }
 
 impl Event {
+    fn thread(&self) -> &ThreadId {
+        match self {
+            Self::TurnEnded { thread, .. }
+            | Self::Gone { thread }
+            | Self::Prompted { thread, .. }
+            | Self::Background { thread, .. }
+            | Self::Published { thread, .. } => thread,
+        }
+    }
+
     /// A message by `from`, sent for the human `on_behalf_of` by an honoured assistant, prompts the ant on `thread` now.
     pub fn prompted(thread: &ThreadId, from: &UserId, on_behalf_of: Option<&UserId>, published: SystemTime) -> Self {
         Self::Prompted {
@@ -166,6 +181,14 @@ pub(super) struct Held {
     pub(super) thread: ThreadId,
 }
 
+struct Turn<'a> {
+    started: SystemTime,
+    wake: Option<&'a str>,
+    end: TurnEnd,
+    background: &'a [Background],
+    harness: u64,
+}
+
 impl Held {
     pub(super) fn task(&self) -> &Task {
         &self.history.task
@@ -186,35 +209,91 @@ impl Attempts<'_> {
     /// End as lost the attempts no daemon holds any more ([`lost`]), then follow `events` until dropped.
     pub async fn run(&self, mut events: mpsc::UnboundedReceiver<Event>) {
         let follow = async {
-            while let Some(event) = events.recv().await {
-                self.handle(event).await;
+            let mut pending = VecDeque::new();
+            let mut running = HashSet::new();
+            let mut work = FuturesUnordered::<BoxFuture<'_, (Event, bool)>>::new();
+            let mut closed = false;
+            let mut retry = tokio::time::interval_at(tokio::time::Instant::now() + EVENT_RETRY, EVENT_RETRY);
+            retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let start = |event: Event| {
+                crate::sync::boxed(|| async move {
+                    let settled = self.handle(&event).await;
+                    (event, settled)
+                })
+            };
+            loop {
+                tokio::select! {
+                    event = events.recv(), if !closed => match event {
+                        Some(event) => {
+                            if running.contains(event.thread())
+                                || pending.iter().any(|waiting: &Event| waiting.thread() == event.thread())
+                            {
+                                pending.push_back(event);
+                            } else {
+                                running.insert(event.thread().clone());
+                                work.push(start(event));
+                            }
+                        }
+                        None => closed = true,
+                    },
+                    Some((event, settled)) = futures::StreamExt::next(&mut work), if !work.is_empty() => {
+                        let thread = event.thread().clone();
+                        running.remove(&thread);
+                        if !settled {
+                            pending.push_front(event);
+                        } else if let Some(index) = pending.iter().position(|waiting| waiting.thread() == &thread) {
+                            let event = pending.remove(index).unwrap();
+                            running.insert(thread);
+                            work.push(start(event));
+                        }
+                    },
+                    _ = retry.tick(), if !pending.is_empty() => {
+                        for _ in 0..pending.len() {
+                            let Some(event) = pending.pop_front() else { break };
+                            if running.contains(event.thread()) {
+                                pending.push_back(event);
+                            } else {
+                                running.insert(event.thread().clone());
+                                work.push(start(event));
+                            }
+                        }
+                    }
+                }
+                if closed && pending.is_empty() && work.is_empty() {
+                    break;
+                }
             }
             std::future::pending::<()>().await;
         };
         tokio::join!(self.settle_held(), follow);
     }
 
-    async fn handle(&self, event: Event) {
+    /// Whether `event` is settled; a turn end whose task evidence remains transiently unavailable stays queued.
+    async fn handle(&self, event: &Event) -> bool {
         tracing::debug!(?event, "an event of the ant's attempts");
         match event {
             Event::TurnEnded { thread, started, wake, end, background, harness } => {
-                self.turn_ended(&thread, started, wake.as_deref(), end, &background, harness).await;
+                return self.turn_ended(thread, *started, wake.as_deref(), end.clone(), background, *harness).await;
             }
             Event::Gone { thread } => {
-                if let Some(held) = self.held_on(&thread).await {
+                if let Some(held) = self.held_on(thread).await {
                     self.end_lost(&held).await;
                 }
             }
             Event::Prompted { thread, from, assisted, at, published } => {
-                super::waits::prompted(self, &thread, &from, assisted, at, published).await;
+                super::waits::prompted(self, thread, from, *assisted, *at, *published).await;
             }
-            Event::Background { thread, token, end } => super::waits::background_ended(self, &thread, token, end).await,
-            Event::Published { thread, url } => super::waits::published(self, &thread, &url).await,
+            Event::Background { thread, token, end } => {
+                super::waits::background_ended(self, thread, *token, *end).await;
+            }
+            Event::Published { thread, url } => super::waits::published(self, thread, url).await,
         }
+        true
     }
 
     /// Apply the turn-end rule to the live attempt on `thread`, if any, the turn prompted at `started` having ended as
-    /// `end` says, leaving `background` running as it ended in the harness numbered `harness`.
+    /// `end` says, leaving `background` running as it ended in the harness numbered `harness`. False when transient
+    /// task evidence was unavailable: the event stays queued and its matching background watch stays as it was.
     pub(super) async fn turn_ended(
         &self,
         thread: &ThreadId,
@@ -223,13 +302,28 @@ impl Attempts<'_> {
         end: TurnEnd,
         background: &[Background],
         harness: u64,
-    ) {
-        let Some(held) = self.held_on(thread).await else {
-            self.pool.keep_background_watch(thread, harness, None);
-            return;
+    ) -> bool {
+        let held = match self.held_on_checked(thread).await {
+            Ok(Some(held)) => held,
+            Ok(None) => {
+                self.pool.keep_background_watch(thread, harness, None);
+                return true;
+            }
+            Err(e) => {
+                tracing::warn!(%thread, error = format!("{e:#}"), "reading the attempt of a turn that ended");
+                return !super::transient(&e);
+            }
         };
         let token = super::waits::armed_on_commands(&held);
         let watch_kept = self.pool.keep_background_watch(thread, harness, token);
+        self.turn_of_held(&held, Turn { started, wake, end, background, harness }, watch_kept).await;
+        true
+    }
+
+    /// Apply the turn-end rule once its live attempt was read, without changing another attempt's watch.
+    async fn turn_of_held(&self, held: &Held, turn: Turn<'_>, watch_kept: bool) {
+        let Turn { started, wake, end, background, harness } = turn;
+        let (thread, token) = (&held.thread, super::waits::armed_on_commands(held));
         // The turn was prompted before the attempt started: it was of an attempt before, which it ended (released,
         // closed, or one a human closed and reopened), and the new attempt's own turns decide.
         let since = |seq: u64, event: &TaskEvent| seq >= held.fence && asked_since(event, started);
@@ -239,7 +333,7 @@ impl Attempts<'_> {
         let wait = held.task().wait.as_ref().filter(|w| w.fence == held.fence);
         // The current wait in the log, which may be ahead of the queue.
         if let Some(wait) = wait.filter(|w| !w.is_armed() && w.kind == WaitKind::Review)
-            && self.review_wake_pending(&held, wait, wake, started).await
+            && self.review_wake_pending(held, wait, wake, started).await
         {
             return;
         }
@@ -264,39 +358,39 @@ impl Attempts<'_> {
                 && !watch_kept
                 && let Some(token) = token
             {
-                super::waits::declared(self, &held, background, harness, token).await;
+                super::waits::declared(self, held, background, harness, token).await;
             }
             return;
         }
         match end {
             TurnEnd::Steered | TurnEnd::Cancelled => return,
             TurnEnd::Capped(why) => {
-                self.record_branch(&held).await;
+                self.record_branch(held).await;
                 let reason = fit(&format!("the turn was cut: {why}"));
-                self.ask_of_wait(&held, TaskChange::Stalled { reason, focus_seq: None }).await;
+                self.ask_of_wait(held, TaskChange::Stalled { reason, focus_seq: None }).await;
                 return;
             }
             TurnEnd::Ended | TurnEnd::HarnessNotice => {}
         }
         // Watched before anything else is awaited, so a stop of the harness from here on is seen as one.
         let left = super::waits::watch(self, thread, background, harness, None, None);
-        self.record_branch(&held).await;
+        self.record_branch(held).await;
         match left {
             Left::Running(background, watching) => {
-                super::waits::park(self, &held, &background, harness, watching).await;
+                super::waits::park(self, held, &background, harness, watching).await;
             }
             // The harness was stopped since the turn ended, killing what it left running: the wait on it fails.
             Left::Killed(background) => {
                 let watching = super::waits::Watching::told(BackgroundEnd::Stopped);
-                super::waits::park(self, &held, &background, harness, watching).await;
+                super::waits::park(self, held, &background, harness, watching).await;
             }
-            Left::Nothing if reminded(&held) => {
+            Left::Nothing if reminded(held) => {
                 let change = TaskChange::Stalled { reason: STALLED.to_owned(), focus_seq: None };
-                if self.ask_of_wait(&held, change).await.is_some() {
+                if self.ask_of_wait(held, change).await.is_some() {
                     tracing::info!(task = %held.task().id, %thread, "a second turn ended with nothing declared; stalled");
                 }
             }
-            Left::Nothing => self.remind(&held).await,
+            Left::Nothing => self.remind(held).await,
         }
     }
 
@@ -413,9 +507,21 @@ impl Attempts<'_> {
 
     /// The live attempt of the ant on `thread`, if any.
     pub(super) async fn held_on(&self, thread: &ThreadId) -> Option<Held> {
-        let due = self.read_due().await?;
-        let entry = due.into_iter().find(|d| d.fence.is_some() && d.thread.as_ref() == Some(thread))?;
-        self.held(entry).await
+        match self.held_on_checked(thread).await {
+            Ok(held) => held,
+            Err(e) => {
+                tracing::warn!(%thread, error = format!("{e:#}"), "reading the attempt of a thread");
+                None
+            }
+        }
+    }
+
+    async fn held_on_checked(&self, thread: &ThreadId) -> anyhow::Result<Option<Held>> {
+        let due = super::read_again("the ant's tasks", || self.stores.due_checked(self.ant)).await?;
+        let Some(entry) = due.into_iter().find(|d| d.fence.is_some() && d.thread.as_ref() == Some(thread)) else {
+            return Ok(None);
+        };
+        self.held_checked(entry).await
     }
 
     /// The live attempts of the ant.
@@ -428,7 +534,7 @@ impl Attempts<'_> {
     }
 
     pub(super) async fn read_due(&self) -> Option<Vec<TaskDue>> {
-        match self.stores.due(self.ant).await {
+        match super::read_again("the ant's tasks", || self.stores.due(self.ant)).await {
             Ok(due) => Some(due),
             Err(e) => {
                 tracing::warn!(error = format!("{e:#}"), "reading the ant's tasks");
@@ -439,19 +545,35 @@ impl Attempts<'_> {
 
     /// The attempt `due` holds, when the log has it live, of the ant, under the entry's fence.
     pub(super) async fn held(&self, due: TaskDue) -> Option<Held> {
-        let history = match self.stores.task(&due.task).await {
-            Ok(history) => history?,
+        match self.held_checked(due).await {
+            Ok(held) => held,
             Err(e) => {
-                tracing::warn!(task = %due.task, error = format!("{e:#}"), "reading the task");
-                return None;
+                tracing::warn!(error = format!("{e:#}"), "reading the task");
+                None
             }
+        }
+    }
+
+    async fn held_checked(&self, due: TaskDue) -> anyhow::Result<Option<Held>> {
+        let Some(history) = super::read_again("the task's attempt", || async {
+            match due.fence {
+                Some(fence) => self.stores.attempt_history(&due.task, fence).await,
+                None => self.stores.task(&due.task).await,
+            }
+        })
+        .await?
+        else {
+            return Ok(None);
         };
-        let attempt = history.task.live_attempt()?;
-        if Some(attempt.fence) != due.fence || attempt.ant != *self.ant {
-            return None;
+        let Some(attempt) = history.task.live_attempt() else { return Ok(None) };
+        if Some(attempt.fence) != due.fence
+            || attempt.ant != *self.ant
+            || due.thread.as_ref().is_some_and(|thread| *thread != attempt.thread)
+        {
+            return Ok(None);
         }
         let (fence, thread) = (attempt.fence, attempt.thread.clone());
-        Some(Held { due, history, fence, thread })
+        Ok(Some(Held { due, history, fence, thread }))
     }
 }
 

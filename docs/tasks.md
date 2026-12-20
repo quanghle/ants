@@ -55,8 +55,11 @@ an ant works its tasks, and how a lead triages, is the skill
   attempt before storing it. On an open server, without credentials, each daemon and CLI keeps the log itself through
   the same checks.
 - **The queue** (KV `ants_task_queue`): what is due to each ant and team and what each ant holds, derived from the log
-  alone by the keeper. A daemon reads its ant's entries and nothing else, so a restart, a lost wake or a dead letter
-  loses no task.
+  alone by the keeper. A daemon reads the latest entry per key for its ant and nothing else, so a restart, a lost
+  wake or a dead letter loses no task; old queue entries do not have to be scanned to find an attempt by thread.
+  Transient lookup failures are retried without spending a delivery attempt, including an ordinary lead digest when
+  only a fallback without the trail gate is up. A reminder with a current wait reads only its attempt's history; if
+  that evidence is still unavailable transiently, the reminder waits rather than prompting stale work.
 
 ## States
 
@@ -539,7 +542,8 @@ A `command` wait must be set on the attempt's thread. A turn ending otherwise is
   better: it is watched the same way, and says what the turn waits on.
 - **Nothing running:** the daemon prompts the ant once more on the thread, noting it in the task's log, so the one
   reminder outlasts a restart; a second such turn marks the task `stalled`, which the board's lead hears in its next
-  digest.
+  digest. A reminder is a notice for the same attempt, not a fresh dead letter; a transient slow lookup is retried
+  without sending a second reminder or stalling for a failed read.
 - **Cut by a turn, token or spend cap:** stalled at once (`the turn was cut: …`).
 - **Steered or cancelled:** nothing; the next turn's end decides.
 

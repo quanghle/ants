@@ -392,6 +392,11 @@ reviews are included (quang, 2026-12-03, ants-ck040, C5).
   from either find_trail, or create its own trail, before attempting the task" (quang, 2026-12-08, ants-gloqx).
   Meanwhile the ant can still inspect the task, discover read-only, find and create trails, and call the task tools
   (ants-r0ilb.50).
+- **A turn's attempt.** A task wake names its task and fence; any other turn, including a lead's digest, finds its live
+  attempt by thread from the latest queue entries, not their history. A slow lookup is retried and, if still unanswered,
+  waits without spending a delivery attempt or prompting without the trail gate. A named wake still checks the task's
+  latest record when its queue row is missing, including before using a fallback. That record verifies that the attempt
+  belongs to the ant and thread at that fence.
 - **What counts.** A run started from the attempt's own thread while the attempt is live, saved or inline or from a
   goal, however it ends, as the rule asks for a trail, not a successful one (quang, 2026-12-03, ants-ck040, C6).
 - **No skip by the ant.** An ant cannot exempt its own work: under a required rule its attempt links a run of a saved

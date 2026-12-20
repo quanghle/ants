@@ -181,6 +181,167 @@ impl Attempted {
 }
 
 #[tokio::test]
+async fn a_task_attempt_read_timeout_waits_without_spending_a_delivery_attempt() {
+    let stall = super::super::holds::Stall::default();
+    let timeout = anyhow::Error::new(crate::tasks::gate::ReadTimedOut("reading the live attempts"));
+    let why = stall.of(&timeout, Duration::ZERO, async || panic!("no hub probe for a gate read timeout")).await;
+    assert_eq!(why, Some(super::super::holds::Stalled::TaskAttempt));
+    assert_eq!(stall.of(&timeout, Duration::ZERO, async || panic!("no hub probe")).await, why);
+    for message in ["503", "429", "no answer reading"] {
+        let transient = anyhow::anyhow!("{message}");
+        assert_eq!(
+            stall.of(&transient, Duration::ZERO, async || panic!("no hub probe for a task read")).await,
+            Some(super::super::holds::Stalled::TaskAttempt),
+            "{message}"
+        );
+    }
+    let hard = anyhow::anyhow!("invalid queue entry");
+    assert_eq!(stall.of(&hard, Duration::ZERO, async || true).await, None);
+    let hard = anyhow::anyhow!("invalid queue entry for dev-503");
+    assert_eq!(stall.of(&hard, Duration::ZERO, async || true).await, None);
+    for id in ["sq-a.503", "sq-a.429"] {
+        let hard = anyhow::anyhow!("invalid task {id}");
+        assert_eq!(stall.of(&hard, Duration::ZERO, async || true).await, None);
+    }
+}
+
+#[tokio::test]
+async fn an_ordinary_lead_digest_recovers_from_a_slow_queue_without_reprompting_or_dead_lettering() {
+    crate::sync::boxed(|| ordinary_digest_recovers(false, None)).await;
+}
+
+#[tokio::test]
+async fn an_ordinary_lead_digest_recovers_from_a_slow_queue_with_only_a_plain_fallback() {
+    crate::sync::boxed(|| ordinary_digest_recovers(true, None)).await;
+}
+
+#[tokio::test]
+async fn an_ordinary_lead_digest_recovers_from_direct_kv_errors_with_only_a_plain_fallback() {
+    crate::sync::boxed(|| ordinary_digest_recovers(true, Some("503"))).await;
+}
+
+async fn ordinary_digest_recovers(plain_fallback: bool, failure: Option<&'static str>) {
+    use crate::tasks::tests::ReadKind;
+
+    let Some((mut bus, _replies)) = Bus::start().await else { return };
+    let (attempted, _events) = Attempted::on(&mut bus).await;
+    let stores = &attempted.stores;
+    let home = bus._server.dir().join("digest-gate");
+    std::fs::create_dir_all(&home).unwrap();
+    let outbox = crate::mcp::jetstream_outbox(bus.js.clone());
+    let colony = crate::mcp::jetstream_colony(bus.js.clone());
+    let notes = Arc::new(crate::stream::notes::JetStreamNotes::new(bus.js.clone(), bus.dev.clone()));
+    let mcp = Mcp::start(bus.dev.clone(), &home, outbox, colony, notes, bus.humans.clone(), None).await.unwrap();
+    mcp.with_tasks(crate::mcp::TaskAccess::new(stores.clone(), attempted.keeping.clone()));
+    bus.mcp = Some(mcp);
+    bus.store_every = Duration::from_millis(100);
+
+    let digest = crate::tasks::leads::Digest {
+        items: vec![crate::tasks::leads::Item {
+            concern: crate::tasks::leads::Concern::Held,
+            task: attempted.task.clone(),
+            priority: 2,
+            episode: None,
+            line: "waiting for its assignee".to_owned(),
+        }],
+    };
+    let wake = Envelope::on_thread(
+        crate::tasks::leads::digest_thread(&bus.dev),
+        bus.dev.clone(),
+        bus.dev.clone(),
+        digest.text(),
+    )
+    .woken_by(crate::provider::ANTS)
+    .waking(digest.wake_id(&bus.dev));
+    let (launch, log, _) = fake::launch();
+    let (spare, spare_log, _) = fake::launch();
+    let pool = if plain_fallback {
+        log.locked().knobs.signed_out = true;
+        Pool::new(launch, SessionStore::memory(), 2, IDLE)
+            .with_fallbacks(vec![("spare".to_owned(), spare.named("spare"))])
+    } else {
+        Pool::new(launch, SessionStore::memory(), 2, IDLE)
+    };
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        if plain_fallback {
+            bus.send(&ThreadId::generate(), "establish the outage").await;
+            until("the fallback answered", || !spare_log.locked().answered.is_empty()).await;
+        }
+        let before = stores.read_calls(ReadKind::Queue);
+        let own_prompts = log.locked().prompted;
+        let spare_prompts = spare_log.locked().prompts.len();
+        if let Some(failure) = failure {
+            stores.fail_reads(ReadKind::Queue, failure, 2);
+        } else {
+            stores.slow_reads(ReadKind::Queue, Duration::from_secs(4), 2);
+        }
+        let seq = bus::publish_json(&bus.js, wake.subject(), &wake, None).await.unwrap();
+        until("the gate's retry began", || stores.read_calls(ReadKind::Queue) >= before + 2).await;
+        assert_eq!(log.locked().prompted, own_prompts);
+        assert_eq!(spare_log.locked().prompts.len(), spare_prompts);
+        bus.until_acked(seq).await;
+        assert_eq!(
+            stores.read_calls(ReadKind::Queue) - before,
+            if plain_fallback { 4 } else { 3 },
+            "the inbox retried once after the gate's own retry, then a plain fallback's turn also resolved the gate"
+        );
+        assert_eq!(log.locked().prompted - own_prompts, usize::from(!plain_fallback), "recovery never prompts twice");
+        assert_eq!(spare_log.locked().prompts.len() - spare_prompts, usize::from(plain_fallback));
+        assert_eq!(bus.metrics.dead_letters(), 0);
+        assert!(dead::list(&bus.stream).await.unwrap().is_empty());
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+}
+
+#[tokio::test]
+async fn a_definitive_gate_failure_stays_closed_on_a_plain_fallback() {
+    let Some((mut bus, _)) = Bus::start().await else { return };
+    let (attempted, _) = Attempted::on(&mut bus).await;
+    let home = bus._server.dir().join("digest-gate-definitive");
+    std::fs::create_dir_all(&home).unwrap();
+    let mcp = Mcp::start(
+        bus.dev.clone(),
+        &home,
+        crate::mcp::jetstream_outbox(bus.js.clone()),
+        crate::mcp::jetstream_colony(bus.js.clone()),
+        Arc::new(crate::stream::notes::JetStreamNotes::new(bus.js.clone(), bus.dev.clone())),
+        bus.humans.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    mcp.with_tasks(crate::mcp::TaskAccess::new(attempted.stores.clone(), attempted.keeping.clone()));
+    bus.mcp = Some(mcp);
+    let (launch, log, _) = fake::launch();
+    let (spare, spare_log, _) = fake::launch();
+    log.locked().knobs.signed_out = true;
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE)
+        .with_fallbacks(vec![("spare".to_owned(), spare.named("spare"))]);
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        bus.send(&ThreadId::generate(), "establish the outage").await;
+        until("the fallback answered", || !spare_log.locked().answered.is_empty()).await;
+        let row = attempted.stores.due(&bus.dev).await.unwrap().pop().unwrap();
+        attempted.stores.queue.put(&row.key(), b"invalid queue row".to_vec()).await.unwrap();
+        let digest = Envelope::on_thread(
+            crate::tasks::leads::digest_thread(&bus.dev),
+            bus.dev.clone(),
+            bus.dev.clone(),
+            "an ordinary digest",
+        );
+        let seq = bus::publish_json(&bus.js, digest.subject(), &digest, None).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(spare_log.locked().prompts.len(), 1, "the plain fallback cannot run without gate evidence");
+        assert_eq!(bus.unacked().await, 1, "the digest waits without a delivery attempt: {seq}");
+        assert_eq!(bus.metrics.dead_letters(), 0);
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+}
+
+#[tokio::test]
 async fn an_unsupported_harness_stalls_a_required_attempt_and_acks_its_wake_without_running() {
     let Some((mut bus, _)) = Bus::start().await else { return };
     let (attempted, _events) = Attempted::on(&mut bus).await;
@@ -220,10 +381,25 @@ async fn an_unsupported_harness_stalls_a_required_attempt_and_acks_its_wake_with
 
 #[tokio::test]
 async fn a_required_attempt_waits_unprompted_while_only_a_fallback_without_the_gate_answers() {
+    crate::sync::boxed(|| required_attempt_waits_on_plain_fallback(false)).await;
+}
+
+#[tokio::test]
+async fn a_required_wake_waits_and_recovers_when_its_queue_row_is_missing_and_only_a_plain_fallback_answers() {
+    crate::sync::boxed(|| required_attempt_waits_on_plain_fallback(true)).await;
+}
+
+async fn required_attempt_waits_on_plain_fallback(missing_queue: bool) {
     let Some((mut bus, _replies)) = Bus::start().await else { return };
     let (attempted, _events) = Attempted::on(&mut bus).await;
     attempted.start(&bus.dev).await;
     let fence = attempted.task().await.live_attempt().unwrap().fence;
+    if missing_queue {
+        let row =
+            attempted.stores.due(&bus.dev).await.unwrap().into_iter().find(|row| row.task == attempted.task).unwrap();
+        attempted.stores.queue.delete(row.key()).await.unwrap();
+        assert!(attempted.stores.due(&bus.dev).await.unwrap().iter().all(|row| row.task != attempted.task));
+    }
     let home = bus._server.dir().join("trail-gate-held");
     std::fs::create_dir_all(&home).unwrap();
     let outbox = crate::mcp::jetstream_outbox(bus.js.clone());
@@ -238,13 +414,14 @@ async fn a_required_attempt_waits_unprompted_while_only_a_fallback_without_the_g
     let (launch, log, _) = fake::launch();
     let (spare, spare_log, _) = fake::launch();
     log.locked().knobs.signed_out = true;
-    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE)
+    let pool = Pool::new(gated_fake(launch), SessionStore::memory(), 2, IDLE)
         .with_fallbacks(vec![("spare".to_owned(), spare.named("spare"))]);
     let ctrl_c = Arc::new(Semaphore::new(0));
     let check = async {
         // A message of another thread shows the outage: the fallback answers it.
         bus.send(&ThreadId::generate(), "a").await;
         until("the fallback answered", || !spare_log.locked().answered.is_empty()).await;
+        until("the own harness is signed out", || bus.workload.signed_out().is_some()).await;
         let seq = bus::publish_json(&bus.js, wake.subject(), &wake, None).await.unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
         let history = attempted.stores.task(&attempted.task).await.unwrap().unwrap();
@@ -261,6 +438,17 @@ async fn a_required_attempt_waits_unprompted_while_only_a_fallback_without_the_g
             "the fallback that cannot enforce the gate answered only the message of the other thread"
         );
         assert_eq!(bus.unacked().await, 1, "the wake waits in hand, as {seq} unacked");
+        assert_eq!(log.locked().prompted, 0, "the signed-out own harness never prompted the wake");
+        log.locked().knobs.signed_out = false;
+        bus.until_acked(seq).await;
+        assert_eq!(spare_log.locked().answered.len(), 1, "the plain fallback never prompts the wake");
+        assert_eq!(log.locked().prompts.len(), 1, "the own harness prompts the wake exactly once");
+        assert!(log.locked().prompts[0].contains("Start the task."), "{:?}", log.locked().prompts);
+        let history = attempted.stores.task(&attempted.task).await.unwrap().unwrap();
+        assert_eq!(history.task.state, TaskState::Active);
+        assert!(history.task.live_attempt().is_some());
+        assert!(!history.events.iter().any(|(_, event)| matches!(event.change, TaskChange::Stalled { .. })));
+        assert_eq!(bus.metrics.dead_letters(), 0);
         ctrl_c.add_permits(1);
     };
     tokio::join!(bus.serve(&pool, &ctrl_c), check);

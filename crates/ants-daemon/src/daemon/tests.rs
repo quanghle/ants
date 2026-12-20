@@ -62,6 +62,15 @@ const IDLE: Duration = Duration::from_secs(60);
 /// The window of each consumer the inbox serves ([`Window`]), before it widens.
 const IN_HAND: i64 = 4;
 
+/// A fake ACP launch that can enforce a trail gate without requiring a session mode the fake does not advertise.
+fn gated_fake(launch: crate::harness::Launch) -> crate::harness::Launch {
+    let table = "[harnesses.wake-test]\ncommand = \"fake\"\ngate = { args = [\"--ask\"] }";
+    let definitions = crate::harness::parse_definitions(table).unwrap();
+    let harness = crate::harness::Harnesses::builtin().define(definitions).unwrap().get("wake-test").unwrap();
+    assert!(harness.enforces_trail_gate());
+    launch.with_harness(harness)
+}
+
 async fn until_wake_started(progress: &crate::tasks::wake_progress::Progress, id: &str) -> ants_proto::WakeRecord {
     eventually_every(Duration::from_millis(10), WAIT, "the wake has a durable start receipt", async || {
         progress.get(id).await.unwrap().is_some_and(|wake| wake.started_at.is_some())
@@ -174,6 +183,7 @@ struct Bus {
     own_turns: super::own_turn::OwnTurns,
     /// Where the ends of dev-a's turns and sessions are told, for its attempts; none: dropped.
     attempts: crate::tasks::attempts::Events,
+    tasks: Option<crate::tasks::Stores>,
     /// Whether the attempts held as dev-a's daemon started are settled; settled from the start by default.
     takeover: crate::tasks::attempts::lost::Settled,
 }
@@ -242,6 +252,7 @@ impl Bus {
             trails: None,
             own_turns: super::own_turn::OwnTurns::default(),
             attempts: crate::tasks::attempts::Events::default(),
+            tasks: None,
             takeover: crate::tasks::attempts::lost::Settled::default(),
         };
         (bus, replies)
@@ -440,7 +451,10 @@ impl Bus {
             },
             trails: self.trails.clone(),
             teams: crate::teams::open(&self.js, None).await.ok(),
-            tasks: crate::tasks::Stores::served(&self.js, None, &self.dev).await,
+            tasks: match &self.tasks {
+                Some(stores) => Some(stores.clone()),
+                None => crate::tasks::Stores::served(&self.js, None, &self.dev).await,
+            },
             keeping: Some(crate::tasks::keeper::Keeping::local(self.client.clone(), self.js.clone(), None)),
             attempts: self.attempts.clone(),
             takeover: self.takeover.clone(),
