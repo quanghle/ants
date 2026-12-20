@@ -9,6 +9,7 @@ use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::Link;
 use super::jwt::{self, Expect, Jwks};
 use super::openid::APPLE_ISSUER;
 
@@ -55,7 +56,7 @@ impl AppleKey {
     }
 }
 
-/// What a notification says happened to the person's account, by Apple's `sub`.
+/// What a notification says happened to the person's account, by its Apple link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Event {
     /// `account-delete`: the person deleted the Apple account: the person is deleted here too.
@@ -72,7 +73,8 @@ pub(crate) enum Event {
 pub(crate) struct Notification {
     /// The notification's `jti`, which makes a retry recognisable.
     pub id: Option<String>,
-    pub sub: String,
+    /// Apple's `sub` within Apple's issuer.
+    pub link: Link,
     pub event: Event,
 }
 
@@ -99,12 +101,12 @@ fn parse(claims: &Value) -> Result<Notification> {
         _ => bail!("a notification with no events"),
     };
     let text = |name: &str| events.get(name).and_then(Value::as_str).filter(|s| !s.is_empty());
-    let sub = text("sub").context("a notification with no subject")?.to_owned();
+    let subject = text("sub").context("a notification with no subject")?.to_owned();
     let event = match text("type").context("a notification with no type")? {
         "account-delete" => Event::AccountDelete,
         "consent-revoked" => Event::ConsentRevoked,
         other => Event::Other(other.chars().take(64).collect()),
     };
     let id = claims.get("jti").and_then(Value::as_str).map(str::to_owned);
-    Ok(Notification { id, sub, event })
+    Ok(Notification { id, link: Link::Oidc { issuer: APPLE_ISSUER.to_owned(), subject }, event })
 }

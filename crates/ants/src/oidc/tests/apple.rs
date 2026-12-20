@@ -79,7 +79,8 @@ async fn apple_signs_a_person_in_by_form_post_with_its_client_secret() {
 
     let identity = oidc.identity("c", "v", "n1", NOW).await.unwrap();
     assert_eq!(identity.hosted_domain, None);
-    assert_eq!((identity.provider, identity.sub.as_str()), (crate::oidc::Provider::Apple, "001234.abcdef.0123"));
+    assert_eq!(identity.provider, crate::oidc::Provider::Apple);
+    assert_eq!(identity.link.key(), (APPLE_ISSUER, "001234.abcdef.0123"));
     let body = seen.lock().unwrap().iter().find(|(what, ..)| what == "POST /token").unwrap().2.clone();
     let secret = field(&body, "client_secret").unwrap();
     let jwk = serde_json::from_value(signer.jwk("KEY1234567")).unwrap();
@@ -108,7 +109,10 @@ async fn account_delete_and_consent_revoked_are_read_from_a_signed_notification(
         let events = json!({"type": kind, "sub": "001.abc", "event_time": 1_599_000_000_000_u64}).to_string();
         // Apple writes `events` as a string holding JSON.
         let got = verify_notification(&jwks, CLIENT, &notification(&apple, CLIENT, &json!(events)), NOW).await.unwrap();
-        assert_eq!((got.sub.as_str(), got.event, got.id.as_deref()), ("001.abc", event.clone(), Some("evt-1")));
+        assert_eq!(
+            (got.link.key(), got.event, got.id.as_deref()),
+            ((APPLE_ISSUER, "001.abc"), event.clone(), Some("evt-1"))
+        );
         let events = json!({"type": kind, "sub": "001.abc"});
         let got = verify_notification(&jwks, CLIENT, &notification(&apple, CLIENT, &events), NOW).await.unwrap();
         assert_eq!(got.event, event);

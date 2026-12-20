@@ -7,7 +7,7 @@ use hyper::http::Method;
 use serde_json::Value;
 
 use super::state::Pkce;
-use super::{Identity, MAX_ANSWER, Provider, answer};
+use super::{Identity, Link, MAX_ANSWER, Provider, answer};
 use crate::http::form_encode;
 
 const GITHUB_URL: &str = "https://github.com";
@@ -93,6 +93,7 @@ impl Github {
         let user: Value = serde_json::from_slice(&body).context("GitHub's answer to asking who signed in")?;
         let id = user.get("id").and_then(Value::as_u64).filter(|id| *id > 0).context("GitHub's user has no id")?;
         let hint = user.get("login").and_then(Value::as_str).map(str::to_owned);
-        Ok(Identity { provider: Provider::Github, sub: id.to_string(), hint, email: None, hosted_domain: None })
+        let link = Link::Github { id: id.to_string() };
+        Ok(Identity { provider: Provider::Github, link, hint, email: None, hosted_domain: None })
     }
 }

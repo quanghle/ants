@@ -1,9 +1,9 @@
 //! Tests of the GitHub sign-in against a stub GitHub: the redirect, the exchange of the code and the read of the user.
 
 use super::*;
-use crate::oidc::Provider;
 use crate::oidc::github::Github;
 use crate::oidc::state::Pkce;
+use crate::oidc::{Link, Provider};
 
 const REDIRECT: &str = "https://app.example/auth/github/callback";
 
@@ -44,7 +44,8 @@ async fn github_signs_a_person_in_by_the_numeric_id_not_the_login() {
     .await;
     let identity = github(&url).identity("the-code", "the-verifier").await.unwrap();
     assert_eq!(identity.provider, Provider::Github);
-    assert_eq!(identity.sub, "583231");
+    assert_eq!(identity.link, Link::Github { id: "583231".to_owned() });
+    assert_eq!(identity.link.key(), ("github", "583231"));
     assert_eq!(identity.hint.as_deref(), Some("octocat"));
     assert_eq!((identity.email, identity.hosted_domain), (None, None));
 

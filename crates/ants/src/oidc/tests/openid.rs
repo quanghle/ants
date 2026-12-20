@@ -2,9 +2,9 @@
 //! code, and what an ID token must be to be accepted.
 
 use super::*;
-use crate::oidc::Provider;
 use crate::oidc::openid::Oidc;
 use crate::oidc::state::Pkce;
+use crate::oidc::{Link, Provider};
 
 const ISS: &str = "https://accounts.google.com";
 const REDIRECT: &str = "https://app.example/auth/google/callback";
@@ -65,7 +65,7 @@ async fn google_signs_a_person_in_by_the_subject() {
     let (url, seen) = provider(&key, Some(id_token)).await;
     let identity = google(&url, false).identity("the-code", "the-verifier", "n1", NOW).await.unwrap();
     assert_eq!(identity.provider, Provider::Google);
-    assert_eq!(identity.sub, "1234567890");
+    assert_eq!(identity.link.key(), (ISS, "1234567890"));
     assert_eq!((identity.email, identity.hosted_domain, identity.hint), (None, None, None));
 
     let seen = seen.lock().unwrap();
@@ -81,6 +81,34 @@ async fn google_signs_a_person_in_by_the_subject() {
     ] {
         assert_eq!(field(body, name).as_deref(), Some(want), "{name} in {body}");
     }
+}
+
+#[tokio::test]
+async fn the_same_subject_from_another_issuer_is_another_link() {
+    const OTHER: &str = "https://sso.acme.example";
+    let key = es_key();
+    let (google_url, _) = provider(&key, Some(key.token("k1", &claims(ISS, "client-1", "n1", "42")))).await;
+    let (other_url, _) = provider(&key, Some(key.token("k1", &claims(OTHER, "client-1", "n1", "42")))).await;
+    let other = Oidc::google("client-1", "s3cret".to_owned(), REDIRECT, false).at(
+        &format!("{other_url}/authorize"),
+        &format!("{other_url}/token"),
+        &format!("{other_url}/keys"),
+        OTHER,
+    );
+    let from_google = google(&google_url, false).identity("c", "v", "n1", NOW).await.unwrap();
+    let from_other = other.identity("c", "v", "n1", NOW).await.unwrap();
+    assert_eq!(from_google.link, Link::Oidc { issuer: ISS.to_owned(), subject: "42".to_owned() });
+    assert_eq!(from_other.link, Link::Oidc { issuer: OTHER.to_owned(), subject: "42".to_owned() });
+    assert_ne!(from_google.link.key(), from_other.link.key());
+    // The other issuer's token does not pass as Google's.
+    let (url, _) = provider(&key, Some(key.token("k1", &claims(OTHER, "client-1", "n1", "42")))).await;
+    assert!(google(&url, false).identity("c", "v", "n1", NOW).await.is_err());
+}
+
+#[test]
+fn google_keys_its_links_by_its_canonical_issuer() {
+    let google = Oidc::google("client-1", "s3cret".to_owned(), REDIRECT, false);
+    assert_eq!(google.issuer(), "https://accounts.google.com");
 }
 
 #[tokio::test]

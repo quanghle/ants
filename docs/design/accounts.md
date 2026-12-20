@@ -49,7 +49,7 @@ Apple, and GitHub — governed by nine invariants:
    acceptance, recovery, and fresh-check gates for privileged actions *(admin pairing is spec; fresh checks on key
    export, deletion, and unlinking are pending `quang`'s confirmation — see [Open questions](#open-questions-for-quang))*.
    Renewals and all colony runtime traffic never call any identity provider. Provider tokens are used once to read
-   `(provider, sub)` and discarded immediately — never stored and never sent over NATS.
+   the link key `(issuer, subject)` and discarded immediately — never stored and never sent over NATS.
 4. **Stateless accounts API; zero sessions or cookies.** Following `docs/spec/clients.md`, neither the CDN Worker nor
    the accounts service keeps bearer sessions or cookies. Authenticated API calls carry an unrevoked hosted-colony
    device JWT (or, for a person with zero active hosted colonies, a short-lived person-only `ants-accounts-only` JWT
@@ -424,18 +424,27 @@ implements all three providers using workspace `hyper`, `tokio-rustls`, and `rin
      from the `.p8` key (`kid`, `iss = team_id`, `sub = client_id`, `aud = https://appleid.apple.com`).
    - **Apple Server-to-Server Notifications (`POST /v1/webhooks/apple`):** Verifies the signed `payload` JWT against
      Apple's JWKS (`iss == https://appleid.apple.com`, `aud == client_id`), parses `events` JSON (`sub`, `type`), and:
-     - On `account-delete`: triggers person deletion for `(apple, sub)` (idempotent if already deleted).
-     - On `consent-revoked`: unlinks `(apple, sub)` if another provider remains; if Apple was the person's sole provider,
+     - On `account-delete`: triggers person deletion for the link `(https://appleid.apple.com, sub)` (idempotent if
+       already deleted).
+     - On `consent-revoked`: unlinks that link if another provider remains; if Apple was the person's sole provider,
        marks the Apple link revoked without deleting the person (any existing signed-in device can link another
        provider; see Open Question 5).
 2. **GitHub OAuth verifier:**
    - Standard Authorization Code + PKCE (`S256`) + signed `state` against `github.com/login/oauth/authorize` and
      `login/oauth/access_token`, then `GET /user` with the one-shot access token to read the stable numeric `id` (stored
-     as `("github", id.to_string())`). Requests zero scopes on the hosted service (`scope=""` — public profile/numeric
-     `id` only).
+     as the link `("github", id.to_string())`). Requests zero scopes on the hosted service (`scope=""` — public
+     profile/numeric `id` only).
 3. **Zero token retention:** The authorization code, access token, refresh token, and raw ID token live strictly as
-   local variables inside the callback handler and are dropped before returning. Only `(provider, provider_sub)` is
-   persisted.
+   local variables inside the callback handler and are dropped before returning. Only the link key
+   `(issuer, subject)` is persisted.
+4. **Link key (`ants-292.15`, quang's identity decision of 2026-12-16 in `ants-f5w`):** a provider link is keyed by
+   `(issuer, subject)`, not by a closed provider name, so an enterprise OIDC issuer has a place beside Google and
+   Apple and the same `sub` from two issuers is two links. An OIDC link's issuer is the canonical issuer of the
+   configured provider whose ID token was verified (`https://accounts.google.com` for either form Google signs as,
+   `https://appleid.apple.com`); its subject is the `sub`. GitHub OAuth, which has no ID token, stays its own kind:
+   issuer `github`, which never collides with an OIDC issuer (always an `https` URL), and the numeric user id.
+   `crates/ants/src/oidc` yields it as `Link` (`Link::key`). Which enterprise issuers a colony accepts is not settled
+   (waiting on `quang`).
 
 ### Data model (`accounts.db`) and unified namespace
 
@@ -450,8 +459,10 @@ SQLite WAL (`synchronous = FULL`, `foreign_keys = ON`):
     (`a-z`, `0-9`, `-`) and `anthub`'s 39-byte account name rule (`anthub` `docs/design/accounts.md`).
   - Checked against the sole canonical reserved-names list in `ants_proto::accounts::reserved` (no host-only config
     extension, so the accounts service, `ants-web`, and `anthub` always honor the exact same list).
-- `provider_links(provider TEXT NOT NULL, provider_sub TEXT NOT NULL, person_id TEXT NOT NULL, linked_at INTEGER NOT
-  NULL, PRIMARY KEY (provider, provider_sub))` — never keyed on email.
+- `provider_links(issuer TEXT NOT NULL, subject TEXT NOT NULL, provider TEXT NOT NULL, person_id TEXT NOT NULL,
+  linked_at INTEGER NOT NULL, PRIMARY KEY (issuer, subject))` — keyed by the link key, never by email; `provider` is
+  the configured provider's name (`google`, `apple`, `github`), which `GET /v1/me` lists and `DELETE
+  /v1/providers/{provider}` names.
 - `colonies(colony_id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, kind TEXT NOT NULL, bus_pub TEXT UNIQUE,
   store_pub TEXT UNIQUE, creator_person_id TEXT NOT NULL, state TEXT NOT NULL, saga_step TEXT NOT NULL,
   created_at INTEGER NOT NULL, deleted_at INTEGER)` — `kind ∈ {'personal', 'team'}`; `state ∈ {'provisioning',
@@ -465,12 +476,12 @@ SQLite WAL (`synchronous = FULL`, `foreign_keys = ON`):
 - `auth_states(state_id TEXT PRIMARY KEY, provider TEXT NOT NULL, device_pub TEXT NOT NULL, purpose TEXT NOT NULL,
   colony_bus_pub TEXT, pkce_verifier TEXT NOT NULL, nonce TEXT, expires_at INTEGER NOT NULL,
   consumed INTEGER NOT NULL)` — 10-minute TTL, single-use. No return path is stored: it is always `/auth/done`.
-- `redeem_codes(code_hash BLOB PRIMARY KEY, device_pub TEXT NOT NULL, provider TEXT NOT NULL, provider_sub TEXT NOT
-  NULL, purpose TEXT NOT NULL, colony_bus_pub TEXT, checked_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
-  consumed INTEGER NOT NULL)` — 120-second TTL, single-use.
-- `signup_tokens(token_hash BLOB PRIMARY KEY, device_pub TEXT NOT NULL, provider TEXT NOT NULL, provider_sub TEXT NOT
-  NULL, invite_token_hash BLOB, checked_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, consumed INTEGER NOT NULL)` —
-  10-minute TTL, bound to `device_pub`.
+- `redeem_codes(code_hash BLOB PRIMARY KEY, device_pub TEXT NOT NULL, provider TEXT NOT NULL, issuer TEXT NOT NULL,
+  subject TEXT NOT NULL, purpose TEXT NOT NULL, colony_bus_pub TEXT, checked_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL, consumed INTEGER NOT NULL)` — 120-second TTL, single-use.
+- `signup_tokens(token_hash BLOB PRIMARY KEY, device_pub TEXT NOT NULL, provider TEXT NOT NULL, issuer TEXT NOT NULL,
+  subject TEXT NOT NULL, invite_token_hash BLOB, checked_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+  consumed INTEGER NOT NULL)` — 10-minute TTL, bound to `device_pub`.
 - `pairing_sessions(pair_id TEXT PRIMARY KEY, user_code TEXT UNIQUE NOT NULL, terminal_pub TEXT NOT NULL,
   terminal_xkey TEXT NOT NULL, label TEXT, requested_admin INTEGER NOT NULL, colony_hint TEXT, state TEXT NOT NULL,
   pending_colony_bus_pub TEXT, pending_admin INTEGER, pending_by_person_id TEXT, approved_colony_id TEXT,
@@ -855,10 +866,10 @@ preconditions, the invitation and pairing answers, `LastOwner`'s colonies, the A
      `POST /v1/auth/redeem` MUST carry **both** the standard device-signed request headers
      (`Authorization: Ants-Device <jwt>`, `X-Ants-Timestamp`, `X-Ants-Nonce`, `X-Ants-Signature`) **and** the
      `device_key` redeem PoP (made by that same key):
-     - **`fresh:*`:** The verified provider identity `(provider, sub)` MUST resolve to the **exact same `person_id`** as
+     - **`fresh:*`:** The verified link `(issuer, subject)` MUST resolve to the **exact same `person_id`** as
        the authenticating JWT; otherwise return `403 IdentityMismatch`. Must satisfy `now - checked_at <= 300s`;
        executes the bound action atomically.
-     - **`link`:** If `(provider, sub)` is already linked to a **different** `person_id`, return
+     - **`link`:** If `(issuer, subject)` is already linked to a **different** `person_id`, return
        `409 ProviderAlreadyLinked`. If already linked to the caller's `person_id`, succeed idempotently.
    - **`invite:<token>`:**
      - If already signed in: page calls `POST /v1/invites/{token}/accept` directly (device-signed + `U_new` PoP for the
@@ -1123,15 +1134,17 @@ Replace `Issued::github: Option<GithubAccount>` with:
 pub enum IdentityProvider { Google, Apple, Github }
 
 pub struct ExternalIdentity {
+    /// The configured provider that checked; not part of the binding's key.
     pub provider: IdentityProvider,
-    /// Stable provider subject: OIDC `sub` for Google/Apple; numeric user id string for GitHub. Never email.
-    pub subject: String,
+    /// The binding's key, as for the accounts service's `provider_links`: an OIDC `sub` within its issuer, or a
+    /// GitHub OAuth numeric user id (issuer `github`). Never email.
+    pub link: oidc::Link,
     /// Optional human-readable hint for logs/approval prompts (e.g., GitHub login); never used for matching.
     pub display: Option<String>,
 }
 ```
-`signing/binding.rs` binds a colony `UserId` to `(provider, subject)` for good: no other external identity can claim
-that name, and the same `(provider, subject)` registering again adds a device.
+`signing/binding.rs` binds a colony `UserId` to the link's `(issuer, subject)` for good: no other external identity
+can claim that name, and the same `(issuer, subject)` registering again adds a device.
 
 ### Config schema (`[registration]` in signer config)
 

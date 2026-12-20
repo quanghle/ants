@@ -9,7 +9,7 @@ use serde_json::Value;
 use super::apple::AppleKey;
 use super::jwt::{self, Expect, Jwks};
 use super::state::Pkce;
-use super::{Identity, MAX_ANSWER, Provider, answer};
+use super::{Identity, Link, MAX_ANSWER, Provider, answer};
 use crate::http::form_encode;
 
 const GOOGLE_AUTHORIZE: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -38,6 +38,8 @@ pub(crate) struct Oidc {
     redirect_uri: String,
     authorize_url: String,
     token_url: String,
+    /// The issuers an ID token may name, the first the canonical one its links are keyed by: Google signs as either
+    /// `https://accounts.google.com` or `accounts.google.com`, one issuer.
     issuers: Vec<String>,
     jwks: Jwks,
     scope: &'static str,
@@ -86,6 +88,11 @@ impl Oidc {
         self.jwks = Jwks::new(keys_url);
         self.issuers = vec![issuer.to_owned()];
         self
+    }
+
+    /// The canonical issuer this provider's links are keyed by.
+    pub(crate) fn issuer(&self) -> &str {
+        &self.issuers[0]
     }
 
     pub(crate) fn provider(&self) -> Provider {
@@ -162,7 +169,7 @@ impl Oidc {
         let asked_email = self.scope.contains("email");
         Ok(Identity {
             provider: self.provider,
-            sub,
+            link: Link::Oidc { issuer: self.issuer().to_owned(), subject: sub },
             hint: None,
             email: text("email").filter(|_| asked_email && verified),
             hosted_domain: text("hd").filter(|_| self.provider == Provider::Google && asked_email && verified),

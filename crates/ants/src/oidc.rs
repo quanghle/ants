@@ -68,13 +68,35 @@ impl Provider {
     }
 }
 
+/// What a provider link is keyed by: the stable id a provider gives the user, never an email address, which changes
+/// hands. An OIDC subject is unique only within its issuer, so the same `sub` from two issuers is two links.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Link {
+    /// An OpenID Connect `sub` within the `issuer` that signed the ID token, in its canonical form.
+    Oidc { issuer: String, subject: String },
+    /// A GitHub OAuth numeric user id, as GitHub has no ID token and no issuer.
+    Github { id: String },
+}
+
+/// The issuer column of a GitHub OAuth link: an OIDC issuer is an `https` URL, so this never collides with one.
+pub(crate) const GITHUB_ISSUER: &str = "github";
+
+impl Link {
+    /// The `(issuer, subject)` the accounts store keys the link by.
+    pub(crate) fn key(&self) -> (&str, &str) {
+        match self {
+            Self::Oidc { issuer, subject } => (issuer, subject),
+            Self::Github { id } => (GITHUB_ISSUER, id),
+        }
+    }
+}
+
 /// Who a provider says signed in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Identity {
+    /// The configured provider that checked: its callback route and state binding, not the link's key.
     pub provider: Provider,
-    /// The provider's stable id for the user: the OIDC `sub` of Google and Apple, the numeric user id of GitHub. Never
-    /// an email address, which changes hands.
-    pub sub: String,
+    pub link: Link,
     /// Only for a log line or an approval prompt, never for matching: GitHub's login.
     pub hint: Option<String>,
     /// A verified email address, only where the check asked for it (Google and Apple with `email` scope).
