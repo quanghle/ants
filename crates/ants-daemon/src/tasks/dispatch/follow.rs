@@ -276,7 +276,14 @@ impl Dispatcher<'_> {
     /// attempt's wait before while it still waits in the ant's queue; none for a wait the person answered, whose
     /// answer is the ant's prompt.
     async fn resume(&self, due: &TaskDue, hold: Hold, memory: &mut Memory) -> Result<Step> {
-        let Some(history) = self.stores.task(&due.task).await? else {
+        let history = crate::tasks::read_again("a wait's attempt history", || async {
+            match due.fence {
+                Some(fence) => self.stores.attempt_history(&due.task, fence).await,
+                None => self.stores.task(&due.task).await,
+            }
+        })
+        .await?;
+        let Some(history) = history else {
             memory.passed.push(due.clone());
             return Ok(Step::Again);
         };
@@ -336,20 +343,20 @@ impl Dispatcher<'_> {
             tracing::info!(task = %due.task, "the ant was woken as often as an hour allows; starting the task later");
             return Ok(Step::Later);
         }
-        let Some(history) = self.stores.task(&due.task).await? else {
+        let Some(task) = crate::tasks::read_again("the task to start", || self.stores.last(&due.task)).await? else {
             memory.passed.push(due.clone());
             return Ok(Step::Again);
         };
         let colony = self.trails.colony().await;
-        let trails = super::trail_rule(&history.task, colony, self.trails.ant);
+        let trails = super::trail_rule(&task, colony, self.trails.ant);
         if let Some(why) = hold.for_attempt(trails) {
             tracing::debug!(task = %due.task, ?why, "no fallback up enforces the trail gate the attempt needs; starting it later");
             memory.ungated.push(due.clone());
             return Ok(Step::Skipped);
         }
-        let opening = match self.thread_of(&history.task) {
+        let opening = match self.thread_of(&task) {
             Some(thread) => Opening { thread, root: None, outside: None },
-            None => self.open(&due.task, &history.task).await?,
+            None => self.open(&due.task, &task).await?,
         };
         let change = TaskChange::AttemptStarted {
             ant: self.ant.clone(),
@@ -362,7 +369,7 @@ impl Dispatcher<'_> {
         let request =
             TaskRequest::new(&Requester::Ant(self.ant.clone()), TaskOp::Change { task: due.task.clone(), change });
         let outcome = self.keeping.ask(&request).await;
-        let pending = PendingStart { due: due.clone(), request, opening, trails, task: history.task };
+        let pending = PendingStart { due: due.clone(), request, opening, trails, task };
         match self.decide(&pending.due, outcome, memory) {
             Started::At(fence) => {
                 self.queue_wake(pending, fence, memory).await;

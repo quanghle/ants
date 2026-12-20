@@ -9,6 +9,9 @@
 //! tasks as they become due ([`dispatch`]), and keeps their attempts alive and ends them ([`attempts`]), watching their
 //! waits ([`waits`]).
 
+use std::future::Future;
+use std::time::Duration;
+
 use ants_client::tasks::{self as reading, BoardTasks, KeyMessage, StoredTask, TaskHistory};
 use ants_proto::{
     BOARDS_BUCKET, Board, BoardPrefix, HUMANS_BUCKET, IDENTITIES_BUCKET, JsDomain, TASK_QUEUE_BUCKET, TASKS_BUCKET,
@@ -29,10 +32,45 @@ pub mod note;
 mod queue;
 pub mod reviews;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod view;
 pub mod waits;
 pub(crate) mod wake_progress;
+
+/// A task lookup gets two bounded chances, without treating a timeout as an empty queue or a changed attempt.
+pub(super) async fn read_again<T, F, R>(what: &'static str, mut read: F) -> Result<T>
+where
+    F: FnMut() -> R,
+    R: Future<Output = Result<T>>,
+{
+    for try_number in 0..2 {
+        let result = tokio::time::timeout(Duration::from_secs(3), read()).await;
+        match result {
+            Ok(Ok(value)) => return Ok(value),
+            Ok(Err(error)) if try_number == 0 && transient(&error) => {
+                tracing::debug!(what, error = format!("{error:#}"), "retrying a task lookup");
+            }
+            Ok(Err(error)) => return Err(error),
+            Err(_) if try_number == 0 => {
+                tracing::debug!(what, "retrying a timed-out task lookup");
+            }
+            Err(_) => return Err(gate::ReadTimedOut(what).into()),
+        }
+    }
+    unreachable!()
+}
+
+pub(crate) fn transient(error: &anyhow::Error) -> bool {
+    if error.is::<gate::ReadTimedOut>() || error.is::<crate::bus::OutOfReach>() {
+        return true;
+    }
+    let text = format!("{error:#}").to_ascii_lowercase();
+    text.contains("no answer reading")
+        || text.contains("timed out")
+        || text
+            .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '.'))
+            .any(|part| matches!(part.trim_matches('.'), "503" | "429"))
+}
 
 /// The stores of the tasks, and those the keeper checks a change against: the team directory, the ants' identity
 /// records and the humans' entries.
@@ -44,6 +82,8 @@ pub struct Stores {
     pub teams: DirectKv,
     pub identities: DirectKv,
     pub humans: DirectKv,
+    #[cfg(test)]
+    faults: tests::ReadFaults,
 }
 
 impl Stores {
@@ -57,6 +97,8 @@ impl Stores {
             teams: crate::teams::open(js, js_domain).await?,
             identities: DirectKv::whole(js, js_domain, IDENTITIES_BUCKET).await?,
             humans: DirectKv::new(js, js_domain, HUMANS_BUCKET).await?,
+            #[cfg(test)]
+            faults: tests::ReadFaults::default(),
         })
     }
 
@@ -79,7 +121,22 @@ impl Stores {
 
     /// Task `id` with its history, None when the log holds no such task; a last record that cannot be read fails.
     pub async fn task(&self, id: &TaskId) -> Result<Option<TaskHistory>> {
+        #[cfg(test)]
+        self.faults.read(tests::ReadKind::History).await?;
         let messages = messages(&self.tasks, &id.key()).await.context("reading the task")?;
+        Ok(reading::history_of(id, messages)?)
+    }
+
+    /// The task and all records of its attempt, including its start at `fence`.
+    pub async fn attempt_history(&self, id: &TaskId, fence: u64) -> Result<Option<TaskHistory>> {
+        #[cfg(test)]
+        self.faults.history(id).await?;
+        let entries =
+            self.tasks.entries_after(&id.key(), fence.saturating_sub(1)).await.context("reading the attempt")?;
+        let messages = entries.into_iter().filter_map(|entry| match entry {
+            Entry::Put { seq, key, value, .. } => Some(KeyMessage { seq, key, value }),
+            Entry::Relayed { .. } => None,
+        });
         Ok(reading::history_of(id, messages)?)
     }
 
@@ -100,6 +157,8 @@ impl Stores {
 
     /// Task `id` as its last record holds it, None when the log holds no such task.
     pub async fn last(&self, id: &TaskId) -> Result<Option<ants_proto::Task>> {
+        #[cfg(test)]
+        self.faults.read(tests::ReadKind::Task).await?;
         let lasts = self.tasks.lasts(&id.key()).await.context("reading the task")?;
         let mut read = reading::board_tasks_of(lasts.messages);
         if let Some(refusal) = read.unreadable.pop() {
@@ -138,12 +197,16 @@ impl Stores {
     /// What is due to `holder`, an ant, a team or a human, in the order a daemon takes it up, then what it holds, an
     /// ant's live attempts running or parked ([`TaskDue::is_due`] tells them apart).
     pub async fn due(&self, holder: &UserId) -> Result<Vec<TaskDue>> {
-        let messages = messages(&self.queue, &format!("{holder}.>")).await.context("reading what is due")?;
-        Ok(reading::due_of(messages))
+        #[cfg(test)]
+        self.faults.read(tests::ReadKind::Queue).await?;
+        let latest = self.queue.lasts(&format!("{holder}.>")).await.context("reading what is due")?;
+        Ok(reading::due_of(latest.messages))
     }
 
     /// Queue entries for decisions that require complete coverage of the holder.
     pub async fn due_checked(&self, holder: &UserId) -> Result<Vec<TaskDue>> {
+        #[cfg(test)]
+        self.faults.read(tests::ReadKind::Queue).await?;
         let latest = self.queue.lasts(&format!("{holder}.>")).await.context("reading what is due")?;
         let (entries, unreadable) = reading::due_snapshot(latest.messages);
         anyhow::ensure!(unreadable.is_empty(), "{} unreadable queue records", unreadable.len());

@@ -91,7 +91,7 @@ pub(super) async fn checked_by<T>(
     // Subscribed before the first read, so that no change of the queue after it goes unheard.
     let mut queued = relayed::subscribe(&fx.client, subject::kv_all(TASK_QUEUE_BUCKET)).await.unwrap();
     fx.client.flush().await.unwrap();
-    let feed = async {
+    let feed = crate::sync::boxed(|| async {
         loop {
             let due = fx.stores.due(&p("dev-b")).await.unwrap();
             entries.send_if_modified(|was| {
@@ -101,7 +101,7 @@ pub(super) async fn checked_by<T>(
             });
             queued.next().await;
         }
-    };
+    });
     tokio::select! {
         () = Box::pin(checker.run()) => unreachable!("the checker runs until dropped"),
         () = feed => unreachable!("fed until dropped"),

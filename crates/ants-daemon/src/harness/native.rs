@@ -51,6 +51,8 @@ pub(crate) use failure::{
 };
 pub(crate) use io::is_loopback;
 pub(crate) use io::{JsonLines, JsonWriter, Process};
+#[cfg(all(test, unix))]
+pub(crate) use leftovers::current_process;
 pub(crate) use leftovers::{ProcessWatch, Runs, command_line, runs, sweep_at_start};
 #[cfg(test)]
 pub(crate) use rpc::RpcError;

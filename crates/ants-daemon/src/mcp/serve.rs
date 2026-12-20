@@ -154,7 +154,7 @@ pub(super) async fn serve_socket(mut listener: ipc::Listener, hub: Arc<Hub>) {
                 tracing::warn!("MCP socket connection with an unknown token");
                 return;
             };
-            match Tools::new(hub, Some(thread)).serve((read, write)).await {
+            match crate::sync::boxed(|| Tools::new(hub, Some(thread)).serve((read, write))).await {
                 Ok(service) => {
                     if let Err(e) = service.waiting().await {
                         tracing::debug!(error = %e, "MCP socket session");

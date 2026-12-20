@@ -271,7 +271,7 @@ impl Digest {
         }
         text.push_str(
             "\n\nAssign each to an ant that can do it, reopen a stalled task once what stalled it is dealt with, or \
-             note on it why it waits, with the `task` tool. A stall no lead acts on climbs to the lead above, then to \
+             note on it why it waits, with the `task` tool. A task no lead acts on climbs to the lead above, then to \
              the board's owner.",
         );
         text

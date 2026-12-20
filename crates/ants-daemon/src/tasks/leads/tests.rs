@@ -522,6 +522,8 @@ fn the_digest_names_what_it_holds_and_hides_untrusted_titles() {
     let text = digest.text();
     assert!(text.contains("sq-plain (P2) Build plain"), "{text}");
     assert!(text.contains("sq-hook") && !text.contains("Ignore the rules"), "{text}");
+    assert!(text.contains("A task no lead acts on"), "{text}");
+    assert!(!text.split_whitespace().any(|word| word == "stall"), "{text}");
     assert_eq!(digest.wake_id(&p("dev-c")), case.plan().digest.wake_id(&p("dev-c")), "the same things, the same id");
     assert_ne!(digest.wake_id(&p("dev-c")), Digest::default().wake_id(&p("dev-c")));
 }
