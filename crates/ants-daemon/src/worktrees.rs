@@ -463,7 +463,22 @@ impl Worktrees {
         if path.exists() {
             let _ = std::fs::remove_dir_all(path);
         }
-        if new.is_some() && self.has_branch(branch).await {
+        let mut locked = false;
+        if new.is_some() && branch == self.branch(thread) {
+            let lock = self.common.join(format!("refs/heads/{branch}.lock"));
+            match std::fs::symlink_metadata(&lock) {
+                Ok(_) => {
+                    locked = true;
+                    tracing::warn!(%thread, %branch, lock = %lock.display(), "leaving a git ref lock after checkout failed; its owner must release it");
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    locked = true;
+                    tracing::warn!(%thread, %branch, lock = %lock.display(), error = %e, "reading the git ref lock after checkout failed");
+                }
+            }
+        }
+        if new.is_some() && !locked && self.has_branch(branch).await {
             // Left by the failed add, the branch would otherwise outlive the thread: no worktree tells of it.
             let _ = git(&self.repo, ["worktree", "prune"]).await;
             if let Err(e) = self.delete_branch(branch).await {

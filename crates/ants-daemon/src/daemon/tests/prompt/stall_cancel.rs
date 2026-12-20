@@ -60,6 +60,57 @@ async fn a_prompt_waiting_for_pool_capacity_starts_its_stall_clock_at_admission(
 }
 
 #[tokio::test]
+async fn cancelled_prompts_are_not_retried_and_a_later_prompt_waits_for_capacity_before_resuming() {
+    let Some((mut bus, mut to_human)) = Bus::start().await else { return };
+    bus.limits.stall_cancel = Some(Duration::from_secs(1));
+    let (launch, log, gate) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 1, IDLE);
+    let (thread, peer) = (ThreadId::generate(), ThreadId::generate());
+    let stop = Arc::new(Semaphore::new(0));
+    let check = async {
+        for text in ["stall first", "stall second"] {
+            let (sent, seq) = bus.send(&thread, text).await;
+            let reply = next_envelope(&mut to_human).await;
+            assert_eq!((reply.thread_id.clone(), reply.in_reply_to), (thread.clone(), Some(sent.id)));
+            assert!(reply.text.ends_with("[ants] No progress for 1s; the prompt was cancelled."), "{}", reply.text);
+            bus.until_acked(seq).await;
+            bus.until_unmarked(seq).await;
+        }
+        assert_eq!(log.locked().prompted, 2, "neither cancellation retried its own message");
+        bus.send(&peer, "hold peer").await;
+        until("the peer to take the only slot", || log.locked().prompted == 3).await;
+        let (sent, seq) = bus.send(&thread, "after").await;
+        eventually_every(Duration::from_millis(10), WAIT, "the follow-up to wait for capacity", async || {
+            bus.marked(seq).await
+        })
+        .await;
+        assert!(
+            timeout(Duration::from_secs(2), to_human.next()).await.is_err(),
+            "the wait before admission does not cancel or retry the follow-up"
+        );
+        assert_eq!(log.locked().prompted, 3);
+        gate.add_permits(1);
+        let (on, text) = next_reply(&mut to_human).await;
+        assert_eq!(on, peer);
+        assert!(text.starts_with("hold peer"), "{text}");
+        let reply = next_envelope(&mut to_human).await;
+        assert_eq!((reply.thread_id, reply.in_reply_to), (thread.clone(), Some(sent.id)));
+        assert_eq!(reply.text, "s1: after");
+        bus.until_acked(seq).await;
+        let ends = ends_on(&bus, &thread, 3).await;
+        assert_eq!(
+            ends.iter().map(|(_, end)| end.how).collect::<Vec<_>>(),
+            [PromptEnd::Capped, PromptEnd::Capped, PromptEnd::Replied]
+        );
+        assert_eq!(log.locked().loaded, ["s1"], "the follow-up resumed the stored session");
+        assert_eq!(log.locked().starts, 3, "the cancelled harness was evicted, then resumed once");
+        stop.add_permits(1);
+    };
+    timeout(WAIT, async { tokio::join!(bus.serve(&pool, &stop), check) }).await.unwrap();
+    assert_eq!(bus.unacked().await, 0);
+}
+
+#[tokio::test]
 async fn a_steer_reaches_a_prompt_waiting_for_the_full_pool() {
     let Some((mut bus, mut to_human)) = Bus::start().await else { return };
     bus.limits.stall_report = Some(Duration::from_secs(1));

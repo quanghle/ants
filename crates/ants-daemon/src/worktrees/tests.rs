@@ -192,6 +192,237 @@ async fn a_failed_checkout_leaves_no_branch() {
     std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
 }
 
+#[tokio::test]
+async fn a_ref_lock_held_before_checkout_is_never_forgotten_even_when_stale() {
+    let Some(repo) = repo("worktrees-stale-ref-lock") else { return };
+    let home = repo.parent().unwrap().join("home");
+    let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap();
+    if !worktrees.common.join("refs/heads").is_dir() {
+        return;
+    }
+    let own = thread("own");
+    let other = thread("other");
+    let lock = |branch: &str| {
+        let lock = worktrees.common.join(format!("refs/heads/{branch}.lock"));
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, "held").unwrap();
+        lock
+    };
+    let stale = |lock: &std::path::Path| {
+        let file = std::fs::File::options().write(true).open(lock).unwrap();
+        let at = std::time::SystemTime::now() - ADD_TIMEOUT - std::time::Duration::from_secs(10);
+        file.set_times(std::fs::FileTimes::new().set_modified(at)).unwrap();
+    };
+    let other_lock = lock(&worktrees.branch(&other));
+    stale(&other_lock);
+    let own_lock = lock(&worktrees.branch(&own));
+    let e = worktrees.checkout(&own).await.unwrap_err();
+    let error = format!("{e:#}");
+    assert!(error.contains("cannot lock ref") || error.contains("File exists"), "{error}");
+    assert_eq!(std::fs::read_to_string(&own_lock).unwrap(), "held", "a fresh lock belongs to another Git");
+    stale(&own_lock);
+    let e = worktrees.checkout(&own).await.unwrap_err();
+    let error = format!("{e:#}");
+    assert!(error.contains("cannot lock ref") || error.contains("File exists"), "{error}");
+    assert_eq!(std::fs::read_to_string(&own_lock).unwrap(), "held", "age does not establish ownership");
+    std::fs::remove_file(&own_lock).unwrap();
+    let path = worktrees.checkout(&own).await.unwrap().cwd;
+    assert!(path.join(".git").is_file());
+    assert!(other_lock.exists(), "another thread's stale lock stays untouched");
+    std::fs::write(&own_lock, "held again").unwrap();
+    stale(&own_lock);
+    assert_eq!(worktrees.checkout(&own).await.unwrap().cwd, path, "an existing worktree is reused");
+    assert!(own_lock.exists(), "an existing branch is never cleared");
+    {
+        let _alone = worktrees.repository.changes.alone().await;
+        worktrees.unlink(&own, &path).await.unwrap();
+    }
+    let alternate = home.join("worktrees/alternate");
+    let e = worktrees.add_on(&own, &alternate, &worktrees.branch(&own), Some("HEAD")).await.unwrap_err();
+    let error = format!("{e:#}");
+    assert!(
+        error.contains("already exists") || error.contains("cannot lock ref") || error.contains("File exists"),
+        "{error}"
+    );
+    assert!(worktrees.has_branch(&worktrees.branch(&own)).await);
+    assert_eq!(std::fs::read_to_string(&own_lock).unwrap(), "held again");
+    assert!(!alternate.exists(), "the existing branch's retry did not reuse an early checkout return");
+    assert!(
+        worktrees.add_on(&own, &alternate, &worktrees.branch(&other), Some("HEAD")).await.is_err(),
+        "the other thread's stale lock remains a Git failure"
+    );
+    assert!(other_lock.exists(), "even a checkout requested by another thread cannot clear it");
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+fn reference_hook(repo: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let hook = repo.join(".git/hooks/reference-transaction");
+    std::fs::write(&hook, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+async fn appears(path: &Path) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_live_external_git_keeps_its_old_ref_lock_until_it_finishes() {
+    let Some(repo) = repo("worktrees-live-ref-lock") else { return };
+    let home = repo.parent().unwrap().join("home");
+    let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap();
+    if !worktrees.by_hand {
+        return;
+    }
+    let own = thread("own");
+    let branch = worktrees.branch(&own);
+    let lock = worktrees.common.join(format!("refs/heads/{branch}.lock"));
+    let marker = repo.parent().unwrap().join("held");
+    let release = repo.parent().unwrap().join("release");
+    reference_hook(
+        &repo,
+        &format!(
+            "if [ \"$1\" = prepared ] && [ ! -f '{}' ]; then\n touch '{}'\n i=0; while [ ! -f '{}' ] && [ \"$i\" -lt 100 ]; do sleep 0.05; i=$((i+1)); done\nfi",
+            marker.display(),
+            marker.display(),
+            release.display()
+        ),
+    );
+    let mut external = tokio::process::Command::new("git")
+        .args(["update-ref", &format!("refs/heads/{branch}"), "HEAD"])
+        .current_dir(&repo)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    appears(&marker).await;
+    assert!(lock.is_file());
+    let file = std::fs::File::options().write(true).open(&lock).unwrap();
+    file.set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now() - ADD_TIMEOUT)).unwrap();
+    drop(file);
+    let e = worktrees.checkout(&own).await;
+    assert!(e.is_err(), "another Git must keep checkout from acquiring its ref");
+    let error = format!("{:#}", e.unwrap_err());
+    assert!(error.contains("cannot lock ref") || error.contains("File exists"), "{error}");
+    assert!(lock.is_file(), "another live Git still owns the lock even after two minutes");
+    assert!(external.try_wait().unwrap().is_none());
+    std::fs::write(&release, "").unwrap();
+    assert!(external.wait().await.unwrap().success(), "removing the lock would break Git's live transaction");
+    assert!(!lock.exists());
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_timed_out_checkout_leaves_its_ref_lock_for_the_owner_to_release() {
+    let Some(repo) = repo("worktrees-own-timed-out-ref-lock") else { return };
+    let home = repo.parent().unwrap().join("home");
+    let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap();
+    if !worktrees.by_hand {
+        return;
+    }
+    let own = thread("own");
+    let branch = worktrees.branch(&own);
+    let lock = worktrees.common.join(format!("refs/heads/{branch}.lock"));
+    let marker = repo.parent().unwrap().join("held");
+    reference_hook(
+        &repo,
+        &format!(
+            "if [ \"$1\" = prepared ] && [ ! -f '{}' ]; then\n touch '{}'\n sleep 3\nfi",
+            marker.display(),
+            marker.display()
+        ),
+    );
+    let hurried = Worktrees { add_timeout: Duration::from_secs(1), ..worktrees };
+    let e = hurried.checkout(&own).await.unwrap_err();
+    let error = format!("{e:#}");
+    assert!(error.contains("cannot lock ref") || error.contains("File exists"), "{error}");
+    assert!(marker.is_file(), "the checkout's own Git held the ref lock in its hook");
+    assert!(lock.is_file(), "a timeout alone does not prove which process owns the lock");
+    assert!(!hurried.has_branch(&branch).await);
+    std::fs::remove_file(&lock).unwrap();
+    let path = hurried.checkout(&own).await.unwrap().cwd;
+    assert!(path.join(".git").is_file(), "the next delivery works once the owner releases the lock");
+    assert!(!lock.exists());
+    assert!(hurried.has_branch(&branch).await);
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_external_git_acquiring_the_ref_after_add_is_queued_keeps_it_through_our_timeouts() {
+    use std::os::unix::fs::MetadataExt as _;
+    let Some(repo) = repo("worktrees-external-after-add-queued") else { return };
+    let home = repo.parent().unwrap().join("home");
+    let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap();
+    if !worktrees.by_hand {
+        return;
+    }
+    let own = thread("own");
+    let branch = worktrees.branch(&own);
+    let lock = worktrees.common.join(format!("refs/heads/{branch}.lock"));
+    assert!(!lock.exists(), "the ref lock starts absent");
+    run(&repo, &["config", "core.filesRefLockTimeout", "10000"]);
+    let marker = repo.parent().unwrap().join("held");
+    let release = repo.parent().unwrap().join("release");
+    let log = repo.parent().unwrap().join("checkout.log");
+    let subscriber =
+        tracing_subscriber::fmt().with_writer(Arc::new(std::fs::File::create(&log).unwrap())).without_time().finish();
+    let _logs = ants_test_support::capture_logs(subscriber);
+    reference_hook(
+        &repo,
+        &format!(
+            "if [ \"$1\" = prepared ] && [ ! -f '{}' ]; then\n touch '{}'\n i=0; while [ ! -f '{}' ] && [ \"$i\" -lt 100 ]; do sleep 0.05; i=$((i+1)); done\nfi",
+            marker.display(),
+            marker.display(),
+            release.display()
+        ),
+    );
+    let hurried = Worktrees { add_timeout: Duration::from_secs(1), ..worktrees };
+    let gate = hurried.repository.changes.alone().await.unwrap();
+    let path = hurried.path(&own);
+    let mut adding = std::pin::pin!(hurried.add_on(&own, &path, &branch, Some("HEAD")));
+    assert!(futures::poll!(&mut adding).is_pending(), "the first add is queued after observing the absent lock");
+    let mut external = tokio::process::Command::new("git")
+        .args(["update-ref", &format!("refs/heads/{branch}"), "HEAD"])
+        .current_dir(&repo)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    appears(&marker).await;
+    let inode = std::fs::metadata(&lock).unwrap().ino();
+    drop(gate);
+    let e = adding.await;
+    assert!(e.is_err(), "our queued checkout must time out; an external Git must keep it from acquiring its ref");
+    let error = format!("{:#}", e.unwrap_err());
+    assert!(error.contains("no answer within"), "Git must time out before reporting lock contention: {error}");
+    assert!(!error.contains("cannot lock ref") && !error.contains("File exists"), "{error}");
+    assert!(!hurried.has_branch(&branch).await, "the external transaction has not committed");
+    assert_eq!(std::fs::metadata(&lock).unwrap().ino(), inode, "a queued external Git owns this same lock");
+    assert!(external.try_wait().unwrap().is_none(), "the external Git is still holding the ref");
+    assert!(
+        std::fs::read_to_string(&log).unwrap().contains("leaving a git ref lock after checkout failed"),
+        "the daemon warns when a ref lock is left in place"
+    );
+    std::fs::write(&release, "").unwrap();
+    assert!(external.wait().await.unwrap().success(), "our checkout must not break the live external transaction");
+    assert!(!lock.exists());
+    assert!(hurried.has_branch(&branch).await);
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn an_add_git_does_not_end_in_time_fails_and_leaves_nothing() {
