@@ -1,20 +1,21 @@
 #!/usr/bin/env bash
 # Tests of scripts/check-slot.sh, the machine-wide check slots: at most N runs hold a slot, the next waits and starts
-# when one frees, waiters are served in arrival order, a killed holder's slot is reclaimed, a signal releases a slot and
-# a queue entry, also a signal to the process group while it takes the lock, and ends a waiter at once while a live
-# process holds the lock, a waiter with another TZ and locale sees a live holder alive, the gate stops where ps cannot
-# run, a nested run takes no second slot, and ANTS_CHECK_SLOTS=0 skips the gate. The slot directory's lock: an older
-# gate's owner-less lock directory is broken within seconds, a waiter that finds a holder dead after its lock changed
-# hands leaves the new holder's lock alone, the lock of a dead or reused PID is broken, a waiter on a live holder stuck
-# with the lock names it once, a taker whose link of the lock fails leaves none, a taker whose link went into an older
-# gate's lock directory replaced by a live lock file meanwhile neither takes that lock nor ends, a stale owner file of a
-# taker's PID is replaced, dead processes' owner files are removed and live ones kept, --status marks a dead waiter, and
-# an incomplete queue entry is reclaimed. With ANTS_STRESS set, also the contention cases: 20 waiters with a slow ps and
-# a planted owner-less lock break it within seconds, none gives up and each takes a ticket; 15 waiters polling while the
-# lock changes hands neither give up nor print a shell error; lockers taking and releasing it in a tight loop never hold
-# it together, also while they are killed holding it and the others race to break it; 30 waiters behind three held slots
-# each retry a live holder's lock 600 times, one breaks it once the holder is killed, none gives up and all start in
-# ticket order. Runs in under two minutes, and in several more with ANTS_STRESS, in a throwaway slot directory.
+# when one frees, waiters are served in arrival order, waiters behind a held slot take the lock only to queue, a killed
+# holder's slot is reclaimed, a signal releases a slot and a queue entry, also a signal to the process group while it
+# takes the lock, and ends a waiter at once while a live process holds the lock, a waiter with another TZ and locale sees
+# a live holder alive, the gate stops where ps cannot run, a nested run takes no second slot, and ANTS_CHECK_SLOTS=0
+# skips the gate. The slot directory's lock: an older gate's owner-less lock directory is broken within seconds, a
+# waiter that finds a holder dead after its lock changed hands leaves the new holder's lock alone, the lock of a dead or
+# reused PID is broken, a waiter on a live holder stuck with the lock names it once, a taker whose link of the lock
+# fails leaves none, a taker whose link went into an older gate's lock directory replaced by a live lock file meanwhile
+# neither takes that lock nor ends, a stale owner file of a taker's PID is replaced, dead processes' owner files are
+# removed and live ones kept, --status marks a dead waiter, and an incomplete queue entry is reclaimed. With ANTS_STRESS
+# set, also the contention cases: 20 waiters with a slow ps and a planted owner-less lock break it within seconds, none
+# gives up and each takes a ticket; 15 waiters polling behind three held slots neither give up nor print a shell error;
+# lockers taking and releasing it in a tight loop never hold it together, also while they are killed holding it and the
+# others race to break it; of 30 waiters whose slots free while a live process holds the lock, the head alone retries
+# it, 600 times, and breaks it once the holder is killed, none gives up and all start in ticket order. Runs in under two
+# minutes, and in several more with ANTS_STRESS, in a throwaway slot directory.
 set -euo pipefail
 
 gate=$(cd "$(dirname "$0")" && pwd)/check-slot.sh
@@ -106,6 +107,25 @@ until_true started w2 || fail "w2 did not start after w1"
 finish w2
 until_true held 0 || fail "slots left behind after the queue ran"
 
+# Waiters behind a held slot take the lock only to queue while it is held, not on each poll, the head included.
+start p
+until_true started p || fail "the holder did not start"
+start p1
+until_true queued 1 || fail "p1 is not queued"
+start p2
+until_true queued 2 || fail "p2 is not queued"
+sleep 1
+for p in "${pids[@]: -2}"; do
+    n=$(grep -c "^$p took\$" "$work/events" || true)
+    [ "$n" -eq 1 ] || fail "a waiter behind a held slot took the lock $n times in a second, not once"
+done
+finish p
+until_true started p1 || fail "p1 did not start after the holder"
+finish p1
+until_true started p2 || fail "p2 did not start after p1"
+finish p2
+until_true held 0 || fail "slots left behind after the waiters behind a held slot"
+
 # A holder killed with SIGKILL leaves its slot, which the next waiter reclaims.
 "$gate" sh -c "echo \$\$ > '$work/orphan'; exec sleep 600" >"$work/k.log" 2>&1 &
 killed=$!
@@ -154,8 +174,8 @@ done
 locking() { [ -f "$work/locking" ] && [ "$(wc -l <"$work/locking")" -ge "$1" ]; }
 gone() { ! kill -0 "$1" 2>/dev/null; }
 nolock() { [ ! -e "$ANTS_CHECK_SLOT_DIR/lock" ]; }
-# $1: before or after, $2: the stall to signal at (1 takes the queue entry, 2 the first look at the slots), $3: the
-# signal, $4: pid or group.
+# $1: before or after, $2: the stall to signal at (1 takes the queue entry, 2 takes the free slot), $3: the signal, $4:
+# pid or group.
 signal_while_locking() {
     local name="lock-$1-$2-$3-$4" pid
     rm -f "$work/locking"
@@ -174,8 +194,6 @@ signal_while_locking() {
     queued 0 || fail "$name: the waiter left its queue entry"
     [ ! -f "$work/$name.ran" ] || fail "$name: the waiter ran its command"
 }
-start s
-until_true started s || fail "s did not start"
 for when in before after; do
     for nth in 1 2; do
         signal_while_locking $when $nth INT group
@@ -187,6 +205,8 @@ done
 
 # A signal ends a waiter at once even while a live process holds the lock: its release removes its own queue entry
 # without taking the lock.
+start s
+until_true started s || fail "s did not start"
 sleep 600 &
 locker=$!
 pids+=($locker)
@@ -304,8 +324,8 @@ until_true nolock || fail "the many waiters left the lock"
 leftover=$(ls -A "$ANTS_CHECK_SLOT_DIR" | grep '^lock' || true)
 [ -z "$leftover" ] || fail "lock or owner files left behind: $leftover"
 
-# While three slots are held, 15 waiters polling every 0.1 s pass the lock between them for seconds: none gives up or
-# prints a shell error, each stays queued, and all run once the slots free.
+# While three slots are held, 15 waiters polling every 0.1 s wait behind them for seconds: none gives up or prints a
+# shell error, each stays queued, and all run once the slots free.
 start ha; start hb; start hc
 until_true started ha && until_true started hb && until_true started hc || fail "three holders did not all start"
 for i in $(seq 15); do start "hands$i"; done
@@ -321,10 +341,10 @@ until_true held 0 || fail "the waiters left slots behind"
 queued 0 || fail "the waiters left queue entries behind"
 
 # A deep queue under a long hold: 30 waiters queue behind three held slots, then a live process holds the slot
-# directory's lock until each waiter has failed to take it 600 times (the cap an older gate gave up at), counted by a
-# sleep that shortens and counts each retry's jittered pause. Killed with SIGKILL, its lock is broken by one waiter. None
-# gives up, all stay queued, and once the slots free each starts in ticket order: when one starts, no lower ticket is
-# still queued.
+# directory's lock while the slots free, until the head of the queue has failed to take it 600 times (the cap an older
+# gate gave up at), counted by a sleep that shortens and counts each retry's jittered pause; the other waiters, not at
+# the head, never try it. Killed with SIGKILL, its lock is broken by one waiter. None gives up, all stay queued, and
+# then each starts in ticket order: when one starts, no lower ticket is still queued.
 mkdir "$work/fastsleep"
 printf '#!/bin/sh\ncase $1 in 0.0[5-9] | 0.1[0-9] | 0.20) echo >>"%s/tries.$PPID"; exec %s 0.01 ;; esac\nexec %s "$@"\n' \
     "$work" "$(command -v sleep)" "$(command -v sleep)" >"$work/fastsleep/sleep"
@@ -349,15 +369,25 @@ bash -c '. "$1"; slot_lock; echo $$ >"$2/fifo.locked"; exec sleep 600' holder "$
 fifo_holder=$!
 pids+=($fifo_holder)
 until_true test -s "$work/fifo.locked" || fail "the holder of the lock for the deep queue did not take it"
+finish fa; finish fb; finish fc
+until_true held 0 || fail "the three holders of the deep queue's slots did not release them"
 rm -f "$work"/tries.*
+# The waiters that tried the held lock $1 times or more, and those that tried it at all.
 tried() {
-    local p n
-    for p in "${fifo[@]}"; do
-        n=$(wc -l 2>/dev/null <"$work/tries.$p") || return 1
-        [ $((n)) -ge "$1" ] || return 1
+    local f n
+    tried_enough=0 tried_any=0
+    for f in "$work"/tries.*; do
+        [ -f "$f" ] || continue
+        n=$(wc -l <"$f")
+        tried_any=$((tried_any + 1))
+        [ $((n)) -lt "$1" ] || tried_enough=$((tried_enough + 1))
     done
+    [ $tried_enough -ge 1 ]
 }
-wait_tenths=3000 until_true tried 600 || fail "the 30 waiters did not each retry the held lock 600 times within 300 s"
+wait_tenths=3000 until_true tried 600 || fail "the head of the deep queue did not retry the held lock 600 times within 300 s"
+[ $tried_any -eq 1 ] || fail "$tried_any waiters, not the head alone, tried the held lock"
+queued 30 || fail "a waiter left the deep queue"
+[ ! -s "$work/fifo-started" ] || fail "a waiter started while a live process held the lock"
 kill -9 "$fifo_holder"
 wait "$fifo_holder" 2>/dev/null || true
 until_true eval '[ "$(cat "$ANTS_CHECK_SLOT_DIR/lock" 2>/dev/null | head -n 1)" != "$fifo_holder" ]' ||
@@ -366,10 +396,6 @@ sleep 2
 breakers=$(grep -l "broke the lock of dead pid $fifo_holder\$" "$work"/fifo*.log | wc -l || true)
 [ $((breakers)) -eq 1 ] || fail "$((breakers)) waiters, not one, reported breaking the killed holder's lock"
 grep -l 'cannot take' "$work"/fifo*.log && fail "a waiter in the deep queue gave up on the lock"
-queued 30 || fail "a waiter left the deep queue"
-held 3 || fail "the slots changed while their holders ran"
-[ ! -s "$work/fifo-started" ] || fail "a waiter started while the three slots were held"
-finish fa; finish fb; finish fc
 wait_tenths=600 until_true eval '[ "$(wc -l <"$work/fifo-started")" -ge 30 ]' ||
     fail "only $(wc -l <"$work/fifo-started") of the 30 waiters in the deep queue started"
 gave_up=0

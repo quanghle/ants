@@ -463,7 +463,9 @@ cannot run (a sandbox refusing it), the gate stops with an error rather than rec
 `ANTS_CHECK_SLOTS=0` runs without it. A command run holding a slot (`ANTS_CHECK_SLOT_HELD` set), such as
 `scripts/check-slot.sh scripts/check.sh`, takes no second one. Waiters check the slots every `ANTS_CHECK_SLOT_POLL`
 seconds (default `2`), and every fifth poll look for dead processes' slots and queue entries, which the next waiter
-reclaims and `--status` marks `(dead)` without counting them.
+reclaims and `--status` marks `(dead)` without counting them. A waiter reads the queue and the slots without the lock,
+and takes the lock only to reclaim what it found dead or, at the head of the queue, to take a slot that looks free, so
+a long queue does not keep the lock busy and starve its head.
 
 The slot directory's internal lock (`lock`, a file naming its holder's PID and start time, the holder's owner file
 hard-linked into place whole, so it never exists without its owner) is held for milliseconds at a time, and a waiter

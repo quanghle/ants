@@ -340,22 +340,33 @@ slot_acquire() {
     printf '%s\n%s\n%s\n%s\n' "$$" "$slot_me_lstart" "$(date +%s)" "$what" >"$slot_dir/queue/$slot_ticket"
     slot_unlock
 
+    # The lock is taken only to reclaim what the sweep found dead, or by the head of the queue when a slot looks free:
+    # with a long queue, every waiter taking it on each poll keeps it busy and starves the head. Read without the lock,
+    # the head and the slots can only be stale in the waiter's disfavour: tickets only grow, so no entry ever goes
+    # ahead of a waiter's, and a slot is freed by its holder without the lock. The head checks again under the lock.
     while :; do
         [ $((polls % slot_sweep_every)) -ne 0 ] || slot_sweep
         polls=$((polls + 1))
-        slot_lock
-        slot_reclaim
         head=
         for f in "$slot_dir"/queue/*; do
             [ -f "$f" ] && { head=${f##*/}; break; }
         done
         taken=$(slot_count slots)
-        if [ "$head" = "$slot_ticket" ] && [ "$taken" -lt "$slot_n" ]; then
-            mv "$slot_dir/queue/$slot_ticket" "$slot_dir/slots/$slot_ticket"
+        if [ ${#slot_dead_files[@]} -gt 0 ] || { [ "$head" = "$slot_ticket" ] && [ "$taken" -lt "$slot_n" ]; }; then
+            slot_lock
+            slot_reclaim
+            head=
+            for f in "$slot_dir"/queue/*; do
+                [ -f "$f" ] && { head=${f##*/}; break; }
+            done
+            taken=$(slot_count slots)
+            if [ "$head" = "$slot_ticket" ] && [ "$taken" -lt "$slot_n" ]; then
+                mv "$slot_dir/queue/$slot_ticket" "$slot_dir/slots/$slot_ticket"
+                slot_unlock
+                break
+            fi
             slot_unlock
-            break
         fi
-        slot_unlock
         view=$(slot_list slots; printf 'ahead in the queue: %s\n' "$(($(ls "$slot_dir/queue" | sed -n "/^$slot_ticket\$/q;p" | wc -l)))")
         if [ "$view" != "$shown" ]; then
             slot_say "waiting for a check slot ($taken of $slot_n taken), held by:"
@@ -366,7 +377,11 @@ slot_acquire() {
             fi
             shown=$view
         fi
-        sleep "$slot_poll"
+        # Jittered, half to one and a half polls: waiters that queued together, no longer spread by taking the lock,
+        # would poll in step, each next head having looked just before the slot freed, a whole poll late. The head,
+        # the only waiter a freed slot is for, looks four times as often, without the lock while the slots are full.
+        sleep "$(LC_ALL=C awk -v p="$slot_poll" -v r=$RANDOM -v h=$([ "$head" = "$slot_ticket" ] && echo 4 || echo 1) \
+            'BEGIN { printf "%.3f", p * (0.5 + r / 32768) / h }')"
     done
     [ -z "$shown" ] || slot_say "took a check slot"
     export ANTS_CHECK_SLOT_HELD="$slot_dir/slots/$slot_ticket"
