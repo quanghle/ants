@@ -36,8 +36,9 @@ What the current build does not yet do, so no area promises it:
   back, and sense keeps working on the machine's own data (docs/transport.md). Tasks, trails, channels, teams, admin
   orders and revocations wait for the hub.
 - **Revocation across a partition.** A machine cut off from the hub hears of a revocation only once it reconnects
-  (docs/transport.md#revocation), and a member's offboarding takes effect within the membership sweep and the renewal
-  of credentials, not at once (docs/auth.md#offboarding).
+  (docs/transport.md#revocation). With enterprise OIDC, a removal notice triggers immediate revocation and periodic
+  membership checks cover missed notices ([colony](colony.md#humans-joining-and-leaving))
+  (quang, 2026-12-20, ants-f5w) (planned, ants-f5w).
 - **One forge on the bus.** A colony's waits read the state of one bus forge: a second anthub, or another forge
   keeping state on the same colony's bus, is not supported. GitHub and Forgejo waits are unaffected, as they go through
   trails (quang, 2026-12-10, ants-y7z).
@@ -73,12 +74,13 @@ A rule nobody decided goes here, as a question with its options, until quang ans
   it expires.
 - **Deleting a colony or a person** ([accounts](accounts.md#trust-and-limits), ants-7yv). Options: (a) at once; (b)
   after 30 days, during which the owner can undo it and the colony is stopped.
-- **A person with no provider left** ([accounts](accounts.md#devices-and-terminals), ants-7yv). A person who loses
-  every linked provider account can no longer sign in. Options: (a) the person is lost, and a device still signed in
-  can link a new provider; (b) the host can bind a new provider by hand after its own checks.
+- **A person with no sign-in left** ([accounts](accounts.md#devices-and-terminals), ants-7yv). A person who loses
+  every linked provider account and every passkey can no longer sign in. Can only a device still signed in link a
+  new provider, or can the host bind one by hand after its own checks?
 - **The self-hosted registration policy** ([colony](colony.md#humans-joining-and-leaving), ants-7yv). Team colonies on
   the host admit no email domain. Does a self-hosted colony keep its grants by GitHub organization or team and by
   email domain, and does a Google Workspace domain count as one? Options: (a) all kept, Google Workspace domains
   included; (b) GitHub grants kept, email domains dropped; (c) only approval by a human of the colony.
 - **The shared origin's domain** ([accounts](accounts.md#signing-up), ants-7yv). Which domain serves the host's page,
-  and so is registered with Google, Apple and GitHub?
+  and so is registered with Google, Apple and GitHub? Passkeys are bound to it too: changing the domain later voids
+  every passkey, and a person who signed up with a passkey alone loses access (ants-f5w).

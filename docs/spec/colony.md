@@ -91,31 +91,46 @@ Team names share one namespace with the names of ants and humans: no team takes 
 
 - **On the host, through the accounts service.** A person signs up into a personal colony, joins a team colony by an
   owner's invitation link, and leaves when removed; [accounts.md](accounts.md) says how (quang, 2026-12-11, ants-7yv).
-- **Google, Apple or GitHub**, on the host and in a self-hosted colony alike (quang, 2026-12-11, ants-7yv).
+- **Google, Apple or GitHub**, on the host and in a self-hosted colony alike (quang, 2026-12-11, ants-7yv); passkeys on
+  the host ([accounts.md](accounts.md#identity)), and an enterprise's own OIDC provider where the enterprise configures
+  one (quang, 2026-12-16, ants-f5w; planned, ants-f5w).
+- **Local credentials alone.** A colony on a hub of its own needs no provider: its humans' devices hold credentials
+  its own account key signs (quang, 2026-12-16, ants-f5w).
+- **Loss of enterprise membership.** In a self-hosted or hosted team colony, a removal notice from the provider
+  immediately revokes all of the departing member's devices in that colony. Periodic membership checks provide
+  a fallback. Both paths end access and close streams as in [Revocation](#revocation) (quang, 2026-12-20, ants-f5w)
+  (planned, ants-f5w).
+- **Ordinary renewal** works while a provider is unreachable. A device can renew only while the grant holds and
+  the device remains unrevoked. Renewal cannot reinstate revoked access (quang, 2026-12-20, ants-f5w)
+  (planned for self-hosted colonies, ants-292.18).
 
 In a self-hosted colony:
 
-- **Issued by hand** where the account key is, with `ants auth user NAME --human` (docs/auth.md).
+- **Without a provider.** The operator can still issue credentials by hand with `ants auth user NAME --human`.
+  Alternatively, `ants login` works without a provider when an existing colony member approves each device under
+  the [device privilege rules](#admins-and-admin-orders) (quang, 2026-12-20, ants-f5w) (login planned, ants-f5w).
 - **Self-registration.** A person joins with `ants login`, signs in with a provider, and gets the device's credentials
   signed when the person meets the bus's registration policy (quang, 2026-11-15, ants-c0jr0; quang, 2026-12-11,
   ants-7yv).
 - **Registration policy.** Members of listed GitHub organizations or teams, or of a listed email domain, are signed at
   once; anyone else waits for a human of the bus to allow it (docs/auth.md, Registration policy).
-- **A name belongs to one provider's user for good.** The first registration binds the name to the provider's stable
-  id of the user, never an email: a renamed account keeps it, no other user takes it, and the same user registering
-  again adds a device (quang, 2026-11-15, ants-c0jr0; ants-7yv).
+- **Registration through a provider.** The first such registration binds the name to the identity the
+  provider verified, the issuer and subject for OIDC, never an email alone: a renamed account keeps it, no other user
+  takes it, and the same user registering again adds a device (quang, 2026-11-15, ants-c0jr0; ants-7yv; quang,
+  2026-12-16, ants-f5w).
 - **No token kept.** The person's provider tokens are never sent over the bus or stored (quang, 2026-11-15,
   ants-c0jr0).
-- **Short-lived, renewed only while entitled.** Registered credentials expire and renew only while the grant still
-  holds; an email-domain grant needs a fresh sign-in (docs/auth.md, Lifetime and renewal).
-- **Offboarding is bounded.** A person who leaves a listed organization or team loses every device at the next
-  membership sweep or renewal, whichever comes first; `ants auth revoke NAME` cuts a human off at once (docs/auth.md,
-  Offboarding, Membership sweep).
+- **Registered credentials expire.** Membership sweeps detect departures from listed organizations and teams.
+  `ants auth revoke NAME` cuts a human off at once (docs/auth.md, Offboarding, Membership sweep).
 
 ## Admins and admin orders
 
 - **The admin role belongs to a device**, not a person: a device issued as admin carries it, the human's other devices
   do not, it can be withdrawn, and web devices never carry it (quang, 2026-11-15, ants-5ggma; docs/auth.md, Admins).
+- **Device approval.** An admin can approve a new device over HTTP from an authenticated device. Only the signer
+  holds the account key and signs the credentials (quang, 2026-12-16, ants-jbg, option A). Admin enrollment requires
+  an explicit grant for that device and fresh authentication by the approver. A web device may approve only
+  non-admin devices (quang, 2026-12-20, ants-f5w) (planned, ants-jbg).
 - **What admins may do.** An admin manages any ant on any machine from anywhere, online or offline: change its
   settings (tool rules, environment and harness commands included, so an admin can run code on every machine), pause,
   resume and restart it, read its memories, add and retire it (quang, 2026-11-15, ants-5ggma), move it (quang,
@@ -237,7 +252,9 @@ page (quang, 2026-11-23, ants-2txhn); sealed messages in the web client are plan
 
 - **Immediate.** Revoking a name, a device or one key closes its connections at once on the hub; leaf nodes catch up
   on reconnecting when the hub keeps the full revocation list, and otherwise by hand (docs/auth.md, Issuing and
-  revoking credentials).
+  revoking credentials). Every service honors it at once: it ends the device's access, anthub's sessions included,
+  and closes the event streams the device holds open (ants-f5w; planned, ants-jbg, hub-f6r). Removing a person from a
+  colony revokes every device of the person there ([accounts.md](accounts.md#team-colonies)).
 - **Readers check it.** Every reader of signed claims (grants, orders, device keys) checks the revocations itself
   (docs/auth.md, Roles).
 - **Consequences follow.** A revoked human loses its assistant and pre-allow rules, and its threads fall to the

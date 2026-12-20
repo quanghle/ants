@@ -100,9 +100,11 @@ ants-e6n5e).
   quang, 2026-12-11, ants-7yv). The browser talks to the hub's WebSocket, to anthub's API and, on the host, to the
   accounts service directly, with nothing between them, and the CDN that serves the page is one more server that holds
   no credentials and keeps no session (quang, 2026-12-10, web-c8k; ants-9tty7.1, .22; ants-7yv).
-- **Signing up.** On the host, the page signs a person up or in with Google, Apple or GitHub, shows the person's
-  colonies, creates team colonies and their invitation links, approves a terminal's pairing, and lists the person's
-  devices and linked providers ([accounts.md](accounts.md)) (quang, 2026-12-11, ants-7yv).
+- **Signing up.** The hosted page offers Google, Apple, GitHub and passkeys, lists colonies, devices and linked
+  providers, and creates team colonies and invitation links ([accounts.md](accounts.md)) (quang, 2026-12-11,
+  ants-7yv) (quang, 2026-12-16, ants-f5w). A hosted team colony can also offer sign-in through the enterprise
+  issuer configured by its owner. A web device never has admin rights and may approve only non-admin devices
+  (quang, 2026-12-20, ants-f5w) (planned, web-idv.14).
 - **Its key stays in the browser.** The browser's key cannot be copied out of it, and a browser that cannot keep one so
   is refused (quang, 2026-11-23, ants-e6n5e, C5 b).
 - **Same logic.** The page runs the client logic the CLI and `ants chat` share (quang, 2026-11-23, ants-e6n5e, C2 b).
@@ -206,9 +208,11 @@ running trails, working the task board, and watching a pull request with a trail
 ## Out of scope, and why
 
 - **A hosted service holding humans' credentials.** The web page is a device of its human, and no server, the CDN
-  serving the page included, signs in for anyone or keeps a session; the host's accounts service checks who a person
-  is when the person signs in, and keeps no session or token of it (quang, 2026-11-23, ants-9tty7.22; quang,
-  2026-12-10, web-c8k; ants-7yv).
+  serving the page included, signs in for anyone or holds a human's credentials; the host's accounts service checks
+  who a person is when the person signs in, and keeps no session or token of it (quang, 2026-11-23, ants-9tty7.22;
+  quang, 2026-12-10, web-c8k; ants-7yv). Access one service grants a device is that service's alone and authorizes
+  nothing at another; a device's credentials reach another colony's resources only through a service's own grants
+  ([accounts.md](accounts.md#identity)) (quang, 2026-12-16, ants-f5w).
 - **A page served by ants.** ants serves no page of the web client, not even on a single machine; ants-web's own
   hosting serves it (quang, 2026-12-10, ants-vxe).
 - **Everything in the web client's first version.** It leaves out tool requests, questions, home, channels, reactions,
