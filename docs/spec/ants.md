@@ -99,9 +99,13 @@ an `escalate_to` ant, within `approval_timeout` ([docs/config.md](../config.md))
 ## Workdir and worktrees
 
 An ant works in its `workdir`. With `worktrees`, each thread works in a git worktree and branch of its own under the
-ant's home, made from HEAD on the thread's first prompt. Worktrees are on by default when the workdir is a git
-repository and `max_harnesses` is above 1, so threads working at once never edit the same checkout (quang, 2026-11-23,
-ants-0mi.197). An ant running several harnesses on a git workdir without worktrees gets a warning (quang, 2026-11-15,
+ant's home, made on the thread's first prompt. Worktrees are on by default when the workdir is a git repository and
+`max_harnesses` is above 1, so threads working at once never edit the same checkout (quang, 2026-11-23, ants-0mi.197). A
+thread's branch starts from the ant's `worktree_base`: by default the default branch of the default remote, fetched
+first, else `HEAD` with a warning when there is no remote, the fetch fails or the remote's default branch is unknown;
+`worktree_base = "head"` starts it from `HEAD`. Starting from a local `HEAD` left threads on code 806 commits behind
+main, where two bugs already fixed on main were reproduced and triaged again (quang, 2026-12-15, ants-vlr; planned,
+ants-vlr). An ant running several harnesses on a git workdir without worktrees gets a warning (quang, 2026-11-15,
 ants-0mi.104).
 
 With `publish = "draft-pr"` (default `"off"`) and worktrees, a prompt that ends with commits the remote lacks, and that
