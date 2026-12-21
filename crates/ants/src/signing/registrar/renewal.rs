@@ -45,10 +45,19 @@ impl Registrar<'_> {
         }
         let issued = issued::issued(self.dir)?;
         let Some(record) = issued::registered(&issued, &current.sub) else { return Ok(()) };
-        let (Some(account), Some(grant)) = (record.github.clone(), record.grant.clone()) else { return Ok(()) };
+        let Some(grant) = record.grant.clone() else { return Ok(()) };
+        let account = record.github.clone();
         let reply = match grant {
-            Grant::Approval(_) => match issued::standing_approval(&issued, name, account.id) {
-                Some(grant) => self.renewed(&request, account, grant),
+            Grant::Approval(_) => match account {
+                Some(account) => match issued::standing_approval(&issued, name, account.id) {
+                    Some(grant) => self.renewed(&request, Some(account), grant),
+                    None => self.refused(
+                        &request,
+                        "the approval that registered the device was withdrawn: register it again with `ants login`"
+                            .into(),
+                    ),
+                },
+                None if record.withdrawn.is_none() => self.renewed(&request, None, grant),
                 None => self.refused(
                     &request,
                     "the approval that registered the device was withdrawn: register it again with `ants login`".into(),
@@ -69,16 +78,26 @@ impl Registrar<'_> {
 
     /// The answer renewing the credentials of `request` for the GitHub user `account` under `grant`
     /// ([`auth::renew_registered`]), or refusing it.
-    fn renewed(&self, request: &RenewRequest, account: GithubAccount, grant: Grant) -> RenewReply {
-        let (login, why) = (account.login.clone(), grant.to_string());
-        let renewed = auth::renew_registered(
-            self.dir,
-            &request.current,
-            &request.public_key,
-            request.xkey.as_ref(),
-            account,
-            grant,
-        );
+    fn renewed(&self, request: &RenewRequest, account: Option<GithubAccount>, grant: Grant) -> RenewReply {
+        let (login, why) =
+            (account.as_ref().map_or("provider-free", |a| a.login.as_str()).to_owned(), grant.to_string());
+        let renewed = match account {
+            Some(account) => auth::renew_registered(
+                self.dir,
+                &request.current,
+                &request.public_key,
+                request.xkey.as_ref(),
+                account,
+                grant,
+            ),
+            None => auth::renew_local_registered(
+                self.dir,
+                &request.current,
+                &request.public_key,
+                request.xkey.as_ref(),
+                grant,
+            ),
+        };
         match renewed {
             Ok(renewed) => {
                 print_renewal(request, &format!("renewed: GitHub user {login}, {why}"));

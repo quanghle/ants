@@ -67,10 +67,10 @@ ants                                                # full-screen chat with mous
 
 Boards plan milestones, a release with a version per board or an initiative with none, and a board's focus decides what its ants start first; bugs can start in any milestone or none at their usual rank, even with spillover and backlog off. [docs/tasks.md](docs/tasks.md#milestones) runs one across three boards, and no milestone action publishes a release.
 
-Join an existing hub as a human using shared bootstrap credentials ([docs/auth.md](docs/auth.md#registering-humans)):
+Join an existing hub as a human over HTTP ([docs/auth.md](docs/auth.md#registering-humans)):
 
 ```sh
-ants login --hub wss://hub.example/nats --name alice --bootstrap bootstrap.creds
+ants login --server https://hub.example/ants --name alice
 ants inbox
 ```
 

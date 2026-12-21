@@ -151,7 +151,7 @@ pub(crate) fn web_refused(path: &Path, human: &UserId) -> String {
     format!(
         "{} holds web credentials of {human} (user JWT tag ants-web), for a page of the web client, allowing only what \
          its views do and not what ants commands need: give --creds (or `creds` of [cli]) a human's credentials of a \
-         device of its own, from `ants login --hub URL` here, or `ants auth user {human} --human` on the machine \
+         device of its own, from `ants login --server URL` here, or `ants auth user {human} --human` on the machine \
          holding the account keys, and paste these into the page",
         path.display()
     )

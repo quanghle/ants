@@ -21,6 +21,50 @@ const REPEAT: Duration = Duration::from_millis(100);
 const LISTEN: Duration = Duration::from_millis(400);
 
 #[tokio::test]
+async fn http_renewal_rotates_the_device_key_without_a_nats_connection() {
+    use std::sync::{Arc, Mutex};
+    let dir = ants_test_support::scratch_dir("renew-http");
+    let team = dir.join("auth");
+    auth::init(&team).unwrap();
+    let account = auth::account_key(&team).unwrap();
+    let old = KeyPair::new_user();
+    let xkey = nkeys::XKey::new();
+    let bound = auth::device_key(&xkey).unwrap();
+    let name = p("alice");
+    let (jwt, _) = auth::Issue::new(&team, &name, issued::Kind::Human, Permissions::for_human_device(&name, false))
+        .for_key(&old.public_key(), Some(&bound))
+        .unwrap();
+    let creds = dir.join("alice.creds");
+    auth::replace_creds(&creds, &jwt, &old, Some(&xkey)).unwrap();
+    let team = Arc::new(Mutex::new(team));
+    let server = crate::test_support::github::api(Arc::new(move |method, path, headers, body| {
+        assert_eq!(method, "POST");
+        assert_eq!(path, format!("/v1/colonies/{account}/renewals"));
+        assert_eq!(headers.get("authorization").unwrap(), format!("Ants-Device {jwt}").as_str());
+        assert!(headers.contains_key("x-ants-signature"));
+        let request: RenewRequest = serde_json::from_slice(body).unwrap();
+        assert_eq!(request.current, jwt);
+        assert!(auth::check_signature(&old.public_key(), &request.signed(), &request.signature).is_ok());
+        let renewed = auth::renew(&team.lock().unwrap(), &request.current, &request.public_key, request.xkey.as_ref())
+            .unwrap()
+            .jwt;
+        (200, serde_json::to_vec(&RenewReply::signed("alice", &request.public_key, renewed)).unwrap())
+    }))
+    .await;
+    let key = KeyPair::new_user();
+    let renewed = request_http(
+        &server,
+        Renewal { creds: &creds, user: &key, xkey: None },
+        &keystore::Memory::default(),
+        pending(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(auth::verified(&renewed).unwrap().sub, key.public_key());
+    assert_eq!(Finding::from_jwt(&renewed).unwrap().xkey, Some(bound));
+}
+
+#[tokio::test]
 async fn an_approved_renewal_gives_working_credentials_of_the_same_kind() {
     let Some(server) = Server::start() else { return };
     let team = server.dir().join("auth");
@@ -313,7 +357,12 @@ async fn an_uplink_widened_while_its_renewal_waits_is_renewed_as_it_is_then() {
 
     let conn = crate::connection::Connection { nats: &server.url, creds: Some(&alice), js_domain: None, human: None };
     let none = server.dir().join("leaf.conf");
-    let args = crate::cmd::renew::RenewArgs { file: Some(path.clone()), config: Some(config), leaf_config: Some(none) };
+    let args = crate::cmd::renew::RenewArgs {
+        file: Some(path.clone()),
+        config: Some(config),
+        leaf_config: Some(none),
+        server: None,
+    };
     let renewing = crate::cmd::renew::run(&conn, args);
     let connect = async || Approver::connect(&server.url, &team, None, LISTEN).await;
     let approving = async {

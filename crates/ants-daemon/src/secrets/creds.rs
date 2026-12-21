@@ -429,7 +429,7 @@ impl Finding {
                 quoted.join(" and ")
             ),
             _ if self.registered => format!(
-                "register the device again with `ants login --hub URL --name {}`, or renew them on the machine holding \
+                "register the device again with `ants login --server URL --name {}`, or renew them on the machine holding \
                  the account keys with {} and put the new file in their place",
                 self.name,
                 quoted.join(" and ")
@@ -804,7 +804,7 @@ mod tests {
         assert!(warning.contains("`ants renew /home/a/alice.creds`, which `ants signer` answers"), "{warning}");
         assert!(!warning.contains("ants enroll renew"), "{warning}");
         let expired = &at(true, now).warnings(Some(path), now)[0];
-        assert!(expired.contains("`ants login --hub URL --name alice`"), "{expired}");
+        assert!(expired.contains("`ants login --server URL --name alice`"), "{expired}");
 
         let issued = at(false, now + 60);
         assert!(!issued.registered, "issued with `ants auth user`");

@@ -49,6 +49,7 @@ use tokio::time::Instant;
 use crate::credentials::approver::Approver;
 use crate::signing::signer::AbortOnDrop;
 
+pub(crate) mod http;
 mod login;
 mod offboard;
 mod renewal;

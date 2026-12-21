@@ -17,6 +17,8 @@ device-signed, except registration creation and polling; web redemption uses its
 signs its method, canonical API path and query, SHA-256 of the body, timestamp and nonce under `ants-api-req-v1`.
 The canonical query preserves repeated parameter order, percent-encodes everything except unreserved ASCII and uses
 uppercase escapes. The gateway prefix is not signed. `GET …/session` returns capabilities without issuing a session.
+When the service has one colony, `/v1/version` includes its account public key as `colony`; multi-colony clients
+select it explicitly.
 Registration creation returns an opaque `id` and a pending state for native and web requests; the same id binds
 polling and decisions. Native polling returns a sealed `LoginReply` only when it is available; web polling returns
 only a status or a short-lived challenge, never a JWT. Web creation names only the human, public key and web
@@ -25,12 +27,21 @@ identifies the colony, human, target key and requested privilege. Decisions name
 ordinary approval grants device or web privilege; admin requests return a signer challenge and admin confirmation
 requires that challenge and fresh proof. A web approver can approve only a non-admin device. The forge's event
 publication is JSON, not SSE.
+Creation and decisions require a stable UUID `Idempotency-Key`: an identical retry returns the first response;
+different request bytes under that key return `409 idempotency_conflict`. Web redemption is the explicit one-shot
+exception: it accepts no replay, including when the first result was lost.
 The signed pending list returns the colony, human, public key, optional device encryption key, label and requested
 `privilege` (`device`, `web` or `admin`), not sealed replies. The target fingerprint is SHA-256 of the public NKey's
 UTF-8 spelling, lowercase hex. Native creation retains `LoginRequest` and may request
 `admin: true`: its signature then covers `ants-api-registration-admin-v1` and a newline followed by the ordinary
 login signing bytes. Web creation names only the human, public key and `web: true`. The forge's event publication is
 JSON, not SSE.
+
+`POST …/renewals` accepts `RenewRequest` from a signed human device. The name and current JWT must be the
+authenticated principal's; the signer checks the rotation proof and grants, and returns `RenewReply`.
+`PUT …/device-keys/{human}/{device}` publishes a `DeviceEntry` holding the caller's verified device JWT; it cannot
+write another human's or device's entry. `GET …/device-keys?human=NAME` lists verified, unrevoked device JWTs;
+readers must still verify each JWT before sealing to its key.
 
 `POST …/attachments` takes raw bytes as `application/octet-stream`, with the `id` (UUIDv7), owning wire subject
 `message` (`ants.inbox.<to>.<from>`, `ants.notes.<thread>.<from>` or `ants.chan.<channel>.<from>`), stored `name`

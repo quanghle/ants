@@ -14242,6 +14242,26 @@
         ],
         "title": "RegistrationDecisionReply"
       },
+      "RegistrationGithub": {
+        "additionalProperties": false,
+        "description": "The GitHub identity verified for an outside-policy registration.",
+        "properties": {
+          "id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "login": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "login"
+        ],
+        "title": "RegistrationGithub",
+        "type": "object"
+      },
       "RegistrationPage": {
         "description": "An opaque continuation token for a list or a bounded message snapshot.",
         "properties": {
@@ -14275,6 +14295,16 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "github": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RegistrationGithub"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "id": {
@@ -22478,6 +22508,12 @@
       "Version": {
         "description": "Unsigned discovery; never refuses an older or newer client.",
         "properties": {
+          "colony": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "min_protocol": {
             "format": "uint32",
             "minimum": 0,
@@ -29934,15 +29970,6 @@
             "name": "id",
             "required": true,
             "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "in": "header",
-            "name": "Idempotency-Key",
-            "required": true,
-            "schema": {
-              "format": "uuid",
               "type": "string"
             }
           }

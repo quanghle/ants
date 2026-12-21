@@ -183,6 +183,7 @@ pub async fn serve(
     let mut signer =
         Signer { url, dir, options, answered: HashMap::new(), renewals: HashMap::new(), waiting: Vec::new() };
     let mut registrar = Registrar::new(url, dir, options.config, js_domain, options.approval_timeout, registrar::print);
+    let http_registrations = registrar::http::Registrations::new(dir, options.config, js_domain)?;
     let mut ordered = ordered::Ordered::default();
     let holder = holder(options.config).await;
     tokio::pin!(stop);
@@ -193,45 +194,9 @@ pub async fn serve(
         let mut requests = relayed::subscribe(&approver.client, subject::ALL_ANT_REQUESTS).await?;
         let mut logins = relayed::subscribe(&approver.client, subject::ALL_LOGIN_REQUESTS).await?;
         let mut renewals = relayed::subscribe(&approver.client, subject::ALL_RENEW_REQUESTS).await?;
+        let mut registrations = relayed::subscribe(&approver.client, subject::REGISTRATION_API).await?;
         let mut enrollments = relayed::subscribe(&approver.client, subject::ALL_ENROLL_REQUESTS).await?;
-        let answering = reactions::serve(
-            approver.client.clone(),
-            approver.hub().clone(),
-            js_domain.cloned(),
-            reactions::Answering::ListsAndChanges,
-        );
-        let _answering = AbortOnDrop(tokio::spawn(async move {
-            if let Err(e) = answering.await {
-                tracing::warn!("answering reactions requests until the next reconnect: {e:#}");
-            }
-        }));
-        let keeping = keeper::serve(approver.client.clone(), approver.hub().clone(), js_domain.cloned());
-        let _keeping = AbortOnDrop(tokio::spawn(async move {
-            if let Err(e) = keeping.await {
-                tracing::warn!("answering trail saves until the next reconnect: {e:#}");
-            }
-        }));
-        let teams = teams::keeper::serve(approver.client.clone(), approver.hub().clone(), js_domain.cloned());
-        let _teams = AbortOnDrop(tokio::spawn(async move {
-            if let Err(e) = teams.await {
-                tracing::warn!("answering team changes until the next reconnect: {e:#}");
-            }
-        }));
-        let admins = ants_daemon::tasks::keeper::AdminVerifier {
-            accounts: vec![approver.account.clone()],
-            devices: DirectKv::new(approver.hub(), js_domain, DEVICES_BUCKET).await?,
-        };
-        let tasks = ants_daemon::tasks::keeper::serve(
-            approver.client.clone(),
-            approver.hub().clone(),
-            js_domain.cloned(),
-            Some(admins),
-        );
-        let _tasks = AbortOnDrop(tokio::spawn(async move {
-            if let Err(e) = tasks.await {
-                tracing::warn!("answering task changes until the next reconnect: {e:#}");
-            }
-        }));
+        let _services = signer_services(&approver, js_domain).await?;
         let _buckets = AbortOnDrop(tokio::spawn(keep_in_memory(approver.hub().clone(), options.tick * BUCKET_TICKS)));
         approver.client.flush().await?;
         let until = tokio::time::sleep(options.reconnect);
@@ -252,6 +217,10 @@ pub async fn serve(
                     registrar.renewal(&approver, &msg).await?;
                     signer.renewal(&approver, &msg).await?;
                 }
+                msg = registrations.next() => {
+                    let msg = msg.context("the NATS connection closed")?;
+                    registration_relay(&approver, &http_registrations, &msg).await?;
+                }
                 msg = enrollments.next() => {
                     let msg = msg.context("the NATS connection closed")?;
                     unanswered(ordered.heard(&approver, url, &msg).await)?;
@@ -268,6 +237,65 @@ pub async fn serve(
             }
         }
     }
+}
+
+async fn signer_services(approver: &Approver, js_domain: Option<&JsDomain>) -> Result<Vec<AbortOnDrop>> {
+    let client = approver.client.clone();
+    let hub = approver.hub().clone();
+    let answering =
+        reactions::serve(client.clone(), hub.clone(), js_domain.cloned(), reactions::Answering::ListsAndChanges);
+    let keeping = keeper::serve(client.clone(), hub.clone(), js_domain.cloned());
+    let teams = teams::keeper::serve(client.clone(), hub.clone(), js_domain.cloned());
+    let admins = ants_daemon::tasks::keeper::AdminVerifier {
+        accounts: vec![approver.account.clone()],
+        devices: DirectKv::new(approver.hub(), js_domain, DEVICES_BUCKET).await?,
+    };
+    let tasks = ants_daemon::tasks::keeper::serve(client, hub, js_domain.cloned(), Some(admins));
+    Ok(vec![
+        AbortOnDrop(tokio::spawn(async move {
+            if let Err(e) = answering.await {
+                tracing::warn!("answering reactions requests until the next reconnect: {e:#}");
+            }
+        })),
+        AbortOnDrop(tokio::spawn(async move {
+            if let Err(e) = keeping.await {
+                tracing::warn!("answering trail saves until the next reconnect: {e:#}");
+            }
+        })),
+        AbortOnDrop(tokio::spawn(async move {
+            if let Err(e) = teams.await {
+                tracing::warn!("answering team changes until the next reconnect: {e:#}");
+            }
+        })),
+        AbortOnDrop(tokio::spawn(async move {
+            if let Err(e) = tasks.await {
+                tracing::warn!("answering task changes until the next reconnect: {e:#}");
+            }
+        })),
+    ])
+}
+
+async fn registration_relay(
+    approver: &Approver,
+    registrations: &registrar::http::Registrations,
+    message: &async_nats::Message,
+) -> Result<()> {
+    let Some(reply) = message.reply.as_ref() else { return Ok(()) };
+    let (prefix, id) = reply.rsplit_once('.').context("invalid HTTP registration reply subject")?;
+    if prefix != "ants.registration.api.reply" || uuid::Uuid::parse_str(id).is_err() {
+        return Ok(());
+    }
+    let call = match serde_json::from_slice(&message.payload) {
+        Ok(call) => call,
+        Err(error) => {
+            tracing::warn!(%error, "invalid HTTP registration relay");
+            return Ok(());
+        }
+    };
+    let answer = registrations.call(&call).await;
+    approver.client.publish(reply.clone(), serde_json::to_vec(&answer)?.into()).await?;
+    approver.client.flush().await?;
+    Ok(())
 }
 
 /// How long the credentials of an ant added from `template` are valid, as the signer's own config file says: the

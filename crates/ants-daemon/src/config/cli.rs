@@ -16,6 +16,7 @@ use super::{home_dir, resolve};
 #[serde(deny_unknown_fields)]
 pub(super) struct CliSection {
     pub(super) nats: Option<String>,
+    server: Option<String>,
     creds: Option<PathBuf>,
     js_domain: Option<JsDomain>,
     forge: Option<String>,
@@ -112,6 +113,7 @@ impl Default for SummaryConfig {
 #[derive(Debug, PartialEq)]
 pub struct CliDefaults {
     pub nats: Option<String>,
+    pub server: Option<String>,
     pub creds: Option<PathBuf>,
     pub js_domain: Option<JsDomain>,
     /// The origin of the anthub whose pull requests and merge queue `ants chat` shows: the selected colony's, else
@@ -141,6 +143,7 @@ impl Default for CliDefaults {
     fn default() -> Self {
         Self {
             nats: None,
+            server: None,
             creds: None,
             js_domain: None,
             forge: None,
@@ -195,9 +198,10 @@ impl CliDefaults {
         let colony = profiles.select(explicit).with_context(|| format!("config {}", path.display()))?.cloned();
         super::colonies::check_forge(view.cli.forge.as_deref())
             .with_context(|| format!("config {}: [cli]", path.display()))?;
-        let (nats, creds, js_domain, forge, human) = match &colony {
+        let (nats, server, creds, js_domain, forge, human) = match &colony {
             Some(colony) => (
-                Some(colony.nats.clone()),
+                (!colony.nats.is_empty()).then(|| colony.nats.clone()),
+                colony.server.clone(),
                 Some(colony.creds.clone()),
                 colony.js_domain.clone(),
                 colony.forge.clone(),
@@ -205,6 +209,7 @@ impl CliDefaults {
             ),
             None => (
                 view.cli.nats.or(view.nats),
+                view.cli.server,
                 view.cli.creds.map(|c| resolve(&c, base, home)),
                 view.cli.js_domain.or(view.js_domain),
                 view.cli.forge,
@@ -214,6 +219,9 @@ impl CliDefaults {
         if let Some(url) = &nats {
             crate::bus::check_url(url).with_context(|| format!("config {}", path.display()))?;
         }
+        if let Some(url) = &server {
+            check_http_server(url).with_context(|| format!("config {}", path.display()))?;
+        }
         let auto_archive = Some(view.cli.auto_archive).filter(|d| !d.is_zero());
         let (inline_images, theme, animate) =
             (view.cli.inline_images, view.cli.theme, view.cli.animate.unwrap_or(true));
@@ -221,6 +229,7 @@ impl CliDefaults {
         let notify = view.cli.notify;
         Ok(Self {
             nats,
+            server,
             creds,
             js_domain,
             forge,
@@ -249,6 +258,46 @@ pub fn with_cli_login(path: &Path, nats: &str, creds: &Path) -> Result<Option<(S
         Err(e) => return Err(e).with_context(|| format!("reading config {}", path.display())),
     };
     cli_login_text(&text, &std::path::absolute(path)?, &home_dir()?, nats, creds)
+}
+
+pub(super) fn check_http_server(url: &str) -> Result<()> {
+    let parsed = url::Url::parse(url)?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        bail!("server = {url:?} is not an HTTP(S) service URL");
+    }
+    Ok(())
+}
+
+/// Set HTTP credentials without putting an HTTP URL in the NATS field.
+pub fn with_cli_http_login(path: &Path, server: &str, creds: &Path) -> Result<Option<String>> {
+    check_http_server(server)?;
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error).with_context(|| format!("reading config {}", path.display())),
+    };
+    let path = std::path::absolute(path)?;
+    let home = home_dir()?;
+    CliDefaults::parse(&text, &path, &home)?;
+    let mut doc: toml_edit::DocumentMut = text.parse()?;
+    if !doc.contains_key("cli") {
+        doc.insert("cli", toml_edit::Item::Table(toml_edit::Table::new()));
+    }
+    let cli = doc["cli"].as_table_mut().context("[cli] is not a table")?;
+    if cli.contains_key("creds") {
+        return Ok(None);
+    }
+    cli.insert("creds", toml_edit::value(creds.to_str().context("credentials path is not UTF-8")?));
+    if !cli.contains_key("server") {
+        cli.insert("server", toml_edit::value(server));
+    }
+    let text = doc.to_string();
+    CliDefaults::parse(&text, &path, &home)?;
+    Ok(Some(text))
 }
 
 pub(super) fn cli_login_text(

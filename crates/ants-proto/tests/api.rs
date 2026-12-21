@@ -629,6 +629,16 @@ fn stream_policy_and_operation_contracts_are_explicit() {
     );
     let redeem = &doc["paths"]["/v1/colonies/{c}/registrations/{id}/redeem"]["post"];
     assert!(redeem.get("security").is_none());
+    assert!(!redeem["parameters"].as_array().unwrap().iter().any(|v| v["name"] == "Idempotency-Key"));
+    for route in [web, &doc["paths"]["/v1/colonies/{c}/registrations/{id}/decision"]["post"]] {
+        assert!(
+            route["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["name"] == "Idempotency-Key" && v["required"] == true)
+        );
+    }
     assert_eq!(
         redeem["requestBody"]["content"]["application/json"]["schema"]["$ref"],
         "#/components/schemas/WebRedemption"

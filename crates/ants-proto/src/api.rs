@@ -16,10 +16,11 @@ pub use errors::{ErrorCode, Problem, Refusal};
 pub use events::{Change, ChangeOp, Entity, EntityKind, Event, ResyncReason, ResyncRequired, Revoked, Scope, Snapshot};
 pub use home::{AssistantBasis, Home, HomeEvidence, HomeItem, HomeReason, KeyStatus, Lookup};
 pub use registration::{
-    AdminGrant, NativeRegistration, NonAdminGrant, RegistrationChallenge, RegistrationCreated, RegistrationDecision,
-    RegistrationDecisionKind, RegistrationDecisionReply, RegistrationPending, RegistrationPendingState,
-    RegistrationPoll, RegistrationPrivilege, RegistrationRequest, RegistrationState, WebCredentials, WebRedemption,
-    WebRegistration, registration_signing_bytes,
+    AdminGrant, NativeRegistration, NonAdminGrant, RegistrationCall, RegistrationChallenge, RegistrationCreated,
+    RegistrationDecision, RegistrationDecisionKind, RegistrationDecisionReply, RegistrationGithub, RegistrationPage,
+    RegistrationPending, RegistrationPendingState, RegistrationPoll, RegistrationPrivilege, RegistrationRequest,
+    RegistrationResponse, RegistrationState, WebCredentials, WebRedemption, WebRegistration,
+    registration_signing_bytes,
 };
 pub use routes::{Auth, Capability, Policy, ROUTES, Role, Route, RowRule, find as route};
 pub use schema::openapi;
@@ -44,6 +45,8 @@ pub struct Version {
     pub protocol: u32,
     pub min_protocol: u32,
     pub server: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colony: Option<String>,
 }
 
 /// The principal and capabilities returned without issuing a session.

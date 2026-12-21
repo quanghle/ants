@@ -26,6 +26,44 @@ fn account(team: &Path) -> KeyPair {
     KeyPair::from_seed(seed.trim()).unwrap()
 }
 
+#[tokio::test]
+async fn http_publication_sends_the_own_device_jwt_with_a_signed_request() {
+    use std::sync::{Arc, Mutex};
+    let dir = ants_test_support::scratch_dir("devices-http");
+    let team = dir.join("auth");
+    auth::init(&team).unwrap();
+    let account = auth::account_key(&team).unwrap();
+    let key = KeyPair::new_user();
+    let xkey = nkeys::XKey::new();
+    let human = p("alice");
+    let (jwt, _) = auth::Issue::new(&team, &human, issued::Kind::Human, Permissions::for_human_device(&human, false))
+        .for_key(&key.public_key(), Some(&auth::device_key(&xkey).unwrap()))
+        .unwrap();
+    let creds = dir.join("alice.creds");
+    auth::replace_creds(&creds, &jwt, &key, Some(&xkey)).unwrap();
+    let own = Own::from_creds(Some(&creds)).unwrap().unwrap();
+    let seen = Arc::new(Mutex::new(false));
+    let captured = seen.clone();
+    let expected = own.clone();
+    let server = crate::test_support::github::api(Arc::new(move |method, path, headers, body| {
+        assert_eq!(method, "PUT");
+        assert_eq!(path, format!("/v1/colonies/{account}/device-keys/alice/{}", expected.device));
+        assert_eq!(headers.get("authorization").unwrap(), format!("Ants-Device {}", expected.jwt).as_str());
+        let at = headers.get("x-ants-timestamp").unwrap().to_str().unwrap();
+        let nonce = headers.get("x-ants-nonce").unwrap().to_str().unwrap();
+        let signature = headers.get("x-ants-signature").unwrap().to_str().unwrap();
+        let signed = ants_proto::api::signing_bytes(method, path, body, at, nonce);
+        auth::check_signature(&key.public_key(), &signed, signature).unwrap();
+        let entry: ants_proto::api::DeviceEntry = serde_json::from_slice(body).unwrap();
+        assert_eq!(entry.jwt, expected.jwt);
+        *captured.lock().unwrap() = true;
+        (200, body.to_vec())
+    }))
+    .await;
+    publish_http(&server, &creds, &own, &ants_daemon::secrets::keystore::Memory::default()).await.unwrap();
+    assert!(*seen.lock().unwrap());
+}
+
 /// `claims` as a JWT signed by `issuer`, whatever they say of their issuer.
 fn signed(issuer: &KeyPair, claims: &Value) -> String {
     let header = BASE64URL_NOPAD.encode(br#"{"typ":"JWT","alg":"ed25519-nkey"}"#);

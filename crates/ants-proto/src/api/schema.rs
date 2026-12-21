@@ -74,7 +74,7 @@ pub fn openapi() -> Value {
         }
         operation["x-ants-policy"] = json!({"auth":route.policy.auth,"roles":route.policy.roles,"row":route.policy.row,"capability":route.policy.capability});
         operation_metadata(route, &mut operation);
-        if matches!(route.method, "POST" | "PUT" | "DELETE") {
+        if matches!(route.method, "POST" | "PUT" | "DELETE") && !route.path.ends_with("/registrations/{id}/redeem") {
             operation["parameters"] = {
                 let mut params = operation["parameters"].as_array().cloned().unwrap_or_default();
                 params.push(json!({"name":"Idempotency-Key","in":"header","required":true,"schema":{"type":"string","format":"uuid"}}));
@@ -209,6 +209,7 @@ fn initial_components() -> BTreeMap<String, Value> {
     add::<super::RegistrationCreated>(&mut components);
     add::<super::RegistrationPendingState>(&mut components);
     add::<super::RegistrationPending>(&mut components);
+    add::<super::RegistrationGithub>(&mut components);
     add::<super::RegistrationPoll>(&mut components);
     add::<super::RegistrationState>(&mut components);
     add::<super::WebRegistration>(&mut components);

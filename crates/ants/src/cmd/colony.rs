@@ -181,7 +181,12 @@ pub(crate) fn list_lines(profiles: &Profiles, explicit: Option<&str>, json: bool
     let active = explicit.or(profiles.default.as_deref());
     let mut rows = Vec::new();
     let name_width = profiles.colonies.keys().map(String::len).max().unwrap_or(0);
-    let nats_width = profiles.colonies.values().map(|colony| colony.nats.len()).max().unwrap_or(0);
+    let nats_width = profiles
+        .colonies
+        .values()
+        .map(|colony| colony.server.as_deref().unwrap_or(&colony.nats).len())
+        .max()
+        .unwrap_or(0);
     for colony in profiles.colonies.values() {
         let me = crate::people::humans::Me::from_creds(Some(&colony.creds), None).ok();
         let account = crate::people::devices::account_of(Some(&colony.creds)).ok().flatten();
@@ -190,7 +195,8 @@ pub(crate) fn list_lines(profiles: &Profiles, explicit: Option<&str>, json: bool
             rows.push(serde_json::to_string(&serde_json::json!({
                 "name": colony.name,
                 "active": is_active,
-                "nats": colony.nats,
+                "nats": if colony.nats.is_empty() { None } else { Some(&colony.nats) },
+                "server": colony.server,
                 "creds": colony.creds,
                 "js_domain": colony.js_domain.as_ref().map(JsDomain::as_str),
                 "human": me.as_ref().map(|me| me.id.as_str()),
@@ -205,7 +211,7 @@ pub(crate) fn list_lines(profiles: &Profiles, explicit: Option<&str>, json: bool
                 |me| format!("{} ({})", me.id, if me.role.is_human() { "human" } else { "ant" }),
             );
             let account = account.map_or_else(String::new, |a| format!("  {}", a.chars().take(8).collect::<String>()));
-            let (name, nats) = (colony.name.as_str(), colony.nats.as_str());
+            let (name, nats) = (colony.name.as_str(), colony.server.as_deref().unwrap_or(&colony.nats));
             let mark = if is_active { '*' } else { ' ' };
             rows.push(format!("{mark} {name:<name_width$}  {nats:<nats_width$}  {who}{account}"));
         }

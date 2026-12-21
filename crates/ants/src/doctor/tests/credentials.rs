@@ -205,6 +205,6 @@ fn web_credentials_are_a_web_device_s_which_other_commands_refuse() {
             out.display()
         )
     );
-    assert!(web.fix[0].starts_with("`ants login --hub URL` here, or `ants auth user alice --human`"), "{web}");
+    assert!(web.fix[0].starts_with("`ants login --server URL` here, or `ants auth user alice --human`"), "{web}");
     std::fs::remove_dir_all(&dir).unwrap();
 }

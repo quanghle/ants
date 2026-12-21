@@ -36,6 +36,8 @@ impl Permissions {
                 "ants.>".to_owned(),
                 "$KV.>".to_owned(),
                 "$JS.API.STREAM.INFO.*".to_owned(),
+                format!("$JS.API.STREAM.CREATE.{}", kv_stream(DEVICES_BUCKET)),
+                format!("$JS.API.STREAM.UPDATE.{}", kv_stream(DEVICES_BUCKET)),
                 "$JS.API.DIRECT.GET.>".to_owned(),
                 "$JS.API.CONSUMER.>".to_owned(),
                 "$JS.API.STREAM.MSG.GET.ANTS".to_owned(),
@@ -418,8 +420,8 @@ impl Permissions {
     /// request and answering it. Leaf uplinks never carry these, as registration happens on the hub only.
     pub fn for_registrar() -> Self {
         Self {
-            publish: vec![subject::ALL_LOGIN_REPLIES.to_owned()],
-            subscribe: vec![subject::ALL_LOGIN_REQUESTS.to_owned()],
+            publish: vec![subject::ALL_LOGIN_REPLIES.to_owned(), subject::REGISTRATION_REPLIES.to_owned()],
+            subscribe: vec![subject::ALL_LOGIN_REQUESTS.to_owned(), subject::REGISTRATION_API.to_owned()],
         }
     }
 }

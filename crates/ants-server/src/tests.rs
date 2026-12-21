@@ -1,6 +1,7 @@
 //! Listener, HTTP authorization, CORS and revocation-fence tests against real signed requests.
 
 use super::*;
+use ants_daemon::bus::relayed::GuardedKv as _;
 use data_encoding::BASE64URL_NOPAD;
 use http_body_util::Empty;
 use hyper::client::conn::http1;
@@ -98,6 +99,26 @@ impl Fixture {
     ) -> (StatusCode, HeaderMap, Value) {
         self.call(signed(method, path, jwt, key, body)).await
     }
+
+    async fn with_bus(&mut self, nats: &ants_test_support::NatsServer) {
+        let key = KeyPair::new_user();
+        let jwt = self.jwt(&key, "server", "server");
+        let creds = self.state.join("bus.creds");
+        credentials(&creds, &jwt, &key);
+        self.service = Service::new(
+            Config::parse(&format!(
+                "[server]\nlisten = \"127.0.0.1:0\"\ncolony = \"{}\"\nstate_dir = \"{}\"\nnats = \"{}\"\ncreds = \"{}\"",
+                self.account.public_key(), self.state.display(), nats.url, creds.display()
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        self.listener.abort();
+        let listener = self.service.bind().await.unwrap();
+        self.address = listener.local_addr().unwrap();
+        let service = self.service.clone();
+        self.listener = tokio::spawn(async move { service.accept(listener).await.unwrap() });
+    }
 }
 
 impl Drop for Fixture {
@@ -126,6 +147,188 @@ fn signed(method: &str, path: &str, jwt: &str, key: &KeyPair, body: &[u8]) -> Re
 
 fn unsigned(path: &str) -> Request<Body> {
     Request::builder().uri(path).body(Body::new(Empty::new())).unwrap()
+}
+
+#[tokio::test]
+async fn registration_http_relays_unsigned_creation_and_signed_decisions() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    f.with_bus(&nats).await;
+    let client = async_nats::connect(&nats.url).await.unwrap();
+    let mut calls = ants_daemon::bus::relayed::subscribe(&client, ants_proto::subject::REGISTRATION_API).await.unwrap();
+    client.flush().await.unwrap();
+    let relay = tokio::spawn(async move {
+        for _ in 0..4 {
+            let message = calls.next().await.unwrap();
+            let call: api::RegistrationCall = serde_json::from_slice(&message.payload).unwrap();
+            assert!(call.path.starts_with("/v1/colonies/"));
+            if call.method == "POST" && call.path.ends_with("/decision") {
+                assert_eq!(call.headers.len(), 5);
+                assert!(call.headers.contains_key("idempotency-key"));
+            } else if call.method == "POST" {
+                assert!(call.headers.contains_key("idempotency-key"));
+            } else {
+                assert!(call.headers.is_empty());
+            }
+            let response = api::RegistrationResponse::json(200, json!({"method":call.method,"path":call.path}));
+            client.publish(message.reply.unwrap(), serde_json::to_vec(&response).unwrap().into()).await.unwrap();
+            client.flush().await.unwrap();
+        }
+    });
+    let path = f.path("/registrations");
+    let (status, _, value) = f
+        .call(
+            Request::post(&path)
+                .header("idempotency-key", Uuid::now_v7().to_string())
+                .body(Body::new(Full::new(Bytes::from("{}"))))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["method"], "POST");
+    let poll = format!("{path}/id");
+    assert_eq!(f.call(unsigned(&poll)).await.2["path"], poll);
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let decision = format!("{poll}/decision");
+    let request = signed("POST", &decision, &jwt, &key, b"{}");
+    let headers = request.headers().clone();
+    assert_eq!(f.call(request).await.2["path"], decision);
+    let mut retry = Request::post(&decision).body(Body::new(Full::new(Bytes::from_static(b"{}")))).unwrap();
+    *retry.headers_mut() = headers.clone();
+    assert_eq!(f.call(retry).await.2["code"], "replayed");
+    let mut fresh = signed("POST", &decision, &jwt, &key, b"{}");
+    fresh.headers_mut().insert("idempotency-key", headers["idempotency-key"].clone());
+    assert_eq!(f.call(fresh).await.2["path"], decision);
+    relay.await.unwrap();
+}
+
+#[tokio::test]
+async fn renewal_http_rejects_another_human_and_relays_its_signed_rotation() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    f.with_bus(&nats).await;
+    let client = async_nats::connect(&nats.url).await.unwrap();
+    let mut calls = ants_daemon::bus::relayed::subscribe(&client, ants_proto::subject::renew("alice")).await.unwrap();
+    client.flush().await.unwrap();
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let next = KeyPair::new_user().public_key();
+    let mut renewal = ants_proto::RenewRequest::new("alice", &next, "test");
+    renewal.current = jwt.clone();
+    renewal.signature = BASE64URL_NOPAD.encode(&key.sign(&renewal.signed()).unwrap());
+    let path = f.path("/renewals");
+    let mut foreign = renewal.clone();
+    foreign.name = "bob".into();
+    let wrong = serde_json::to_vec(&foreign).unwrap();
+    assert_eq!(f.signed("POST", &path, &jwt, &key, &wrong).await.2["code"], "not_yours");
+    let mut foreign = renewal.clone();
+    foreign.current = "another credential".into();
+    let wrong = serde_json::to_vec(&foreign).unwrap();
+    assert_eq!(f.signed("POST", &path, &jwt, &key, &wrong).await.2["code"], "not_yours");
+    let bytes = serde_json::to_vec(&renewal).unwrap();
+    let relay = tokio::spawn(async move {
+        let message = calls.next().await.unwrap();
+        let request: ants_proto::RenewRequest = serde_json::from_slice(&message.payload).unwrap();
+        assert_eq!(request, renewal);
+        let answer = ants_proto::RenewReply::signed("alice", &next, "renewed".into());
+        client.publish(answer.subject(), serde_json::to_vec(&answer).unwrap().into()).await.unwrap();
+        client.flush().await.unwrap();
+    });
+    let (status, _, value) = f.signed("POST", &path, &jwt, &key, &bytes).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["jwt"], "renewed");
+    relay.await.unwrap();
+}
+
+#[tokio::test]
+async fn device_keys_http_verifies_ownership_and_hides_revoked_entries() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    f.with_bus(&nats).await;
+    let client = async_nats::connect(&nats.url).await.unwrap();
+    let js = async_nats::jetstream::new(client);
+    let key = KeyPair::new_user();
+    let device = ants_proto::DeviceId::generate();
+    let encryption = nkeys::XKey::new().public_key();
+    let jwt = |key: &KeyPair, name: &str, device: ants_proto::DeviceId, encryption: &str| {
+        let jwt = f.jwt_device(key, name, "human", u64::try_from(Utc::now().timestamp()).unwrap() - 10, device);
+        let (header, rest) = jwt.split_once('.').unwrap();
+        let (claims, _) = rest.split_once('.').unwrap();
+        let mut claims: Value = serde_json::from_slice(&BASE64URL_NOPAD.decode(claims.as_bytes()).unwrap()).unwrap();
+        claims["nats"]["tags"]
+            .as_array_mut()
+            .unwrap()
+            .push(format!("{}{encryption}", ants_proto::DeviceKey::TAG).into());
+        let signed = format!("{header}.{}", BASE64URL_NOPAD.encode(&serde_json::to_vec(&claims).unwrap()));
+        let signature = BASE64URL_NOPAD.encode(&f.account.sign(signed.as_bytes()).unwrap());
+        format!("{signed}.{signature}")
+    };
+    let alice = jwt(&key, "alice", device, &encryption);
+    let own = f.path(&format!("/device-keys/alice/{device}"));
+    let entry = api::DeviceEntry { jwt: alice.clone() };
+    let body = serde_json::to_vec(&entry).unwrap();
+    let list = f.path("/device-keys?human=alice");
+    assert_eq!(f.signed("GET", &list, &alice, &key, b"").await.2["items"], json!([]));
+    assert_eq!(f.signed("PUT", &own, &alice, &key, &body).await.0, StatusCode::OK);
+    let kv = js.get_key_value(ants_proto::DEVICES_BUCKET).await.unwrap();
+    let bob = KeyPair::new_user();
+    let bob_jwt = jwt(&bob, "bob", device, &encryption);
+    assert_eq!(f.signed("PUT", &own, &bob_jwt, &bob, &body).await.2["code"], "not_yours");
+    let other = ants_proto::DeviceId::generate();
+    let elsewhere = f.path(&format!("/device-keys/alice/{other}"));
+    assert_eq!(f.signed("PUT", &elsewhere, &alice, &key, &body).await.2["code"], "not_yours");
+    let (status, _, value) = f.signed("GET", &list, &bob_jwt, &bob, b"").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["items"].as_array().unwrap().len(), 1);
+    assert_eq!(value["items"][0]["jwt"], alice);
+    let bad_device = ants_proto::DeviceId::generate();
+    kv.put(ants_proto::device_entry_key(&"alice".parse().unwrap(), &bad_device), bob_jwt.clone().into()).await.unwrap();
+    assert_eq!(f.signed("GET", &list, &bob_jwt, &bob, b"").await.2["items"].as_array().unwrap().len(), 1);
+    kv.put(ants_proto::revoked_device_key(&key.public_key()), b"{}".to_vec().into()).await.unwrap();
+    assert_eq!(f.signed("GET", &list, &bob_jwt, &bob, b"").await.2["items"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn device_keys_http_publishes_only_the_principals_verified_jwt_and_filters_revocations() {
+    use ants_daemon::hub;
+    use ants_proto::{DeviceId, DeviceKey, device_entry_key, revoked_device_key};
+
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    f.with_bus(&nats).await;
+    let client = async_nats::connect(&nats.url).await.unwrap();
+    let js = async_nats::jetstream::new(client);
+    let bucket = hub::ensure_bucket(&js, hub::Object::Devices).await.unwrap();
+    let key = KeyPair::new_user();
+    let device = DeviceId::generate();
+    let raw = f.jwt_device(&key, "alice", "human", u64::try_from(Utc::now().timestamp()).unwrap() - 10, device);
+    let mut parts = raw.split('.');
+    let header = parts.next().unwrap();
+    let mut claims: Value =
+        serde_json::from_slice(&BASE64URL_NOPAD.decode(parts.next().unwrap().as_bytes()).unwrap()).unwrap();
+    let xkey = nkeys::XKey::new();
+    let xkey: DeviceKey = xkey.public_key().parse().unwrap();
+    claims["nats"]["tags"].as_array_mut().unwrap().push(json!(xkey.tag()));
+    let signed = format!("{header}.{}", BASE64URL_NOPAD.encode(&serde_json::to_vec(&claims).unwrap()));
+    let jwt = format!("{signed}.{}", BASE64URL_NOPAD.encode(&f.account.sign(signed.as_bytes()).unwrap()));
+    let path = f.path(&format!("/device-keys/alice/{device}"));
+    let body = serde_json::to_vec(&api::DeviceEntry { jwt: jwt.clone() }).unwrap();
+    assert_eq!(f.signed("PUT", &path, &jwt, &key, &body).await.0, StatusCode::OK);
+    assert_eq!(
+        bucket.guarded_get(&device_entry_key(&"alice".parse().unwrap(), &device)).await.unwrap().unwrap().as_ref(),
+        jwt.as_bytes()
+    );
+    assert_eq!(
+        f.signed("GET", &f.path("/device-keys?human=alice"), &jwt, &key, b"").await.2["items"],
+        json!([{"jwt":jwt}])
+    );
+    let other = f.path(&format!("/device-keys/bob/{device}"));
+    assert_eq!(f.signed("PUT", &other, &jwt, &key, &body).await.0, StatusCode::FORBIDDEN);
+    let forged = serde_json::to_vec(&api::DeviceEntry { jwt: f.jwt(&key, "alice", "human") }).unwrap();
+    assert_eq!(f.signed("PUT", &path, &jwt, &key, &forged).await.0, StatusCode::BAD_REQUEST);
+    bucket.put(&revoked_device_key(&key.public_key()), b"revoked".to_vec().into()).await.unwrap();
+    assert_eq!(f.signed("GET", &f.path("/device-keys?human=alice"), &jwt, &key, b"").await.2["items"], json!([]));
 }
 
 fn credentials(path: &std::path::Path, jwt: &str, key: &KeyPair) {

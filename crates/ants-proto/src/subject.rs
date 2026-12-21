@@ -374,6 +374,11 @@ pub const ALL_LOGIN_REQUESTS: &str = "ants.login.*";
 /// Every answer to a registration request.
 pub const ALL_LOGIN_REPLIES: &str = "ants.login.*.reply";
 
+/// Registration API operations, relayed by the HTTP service to the account-key signer.
+pub const REGISTRATION_API: &str = "ants.registration.api";
+/// The service-only core NATS replies to registration API operations.
+pub const REGISTRATION_REPLIES: &str = "ants.registration.api.reply.*";
+
 /// Where a manager ant asks for an ant added from a template (`request_ant`;
 /// [`AntRequest`](super::AntRequest); core NATS, not stored). Only the manager publishes here.
 pub fn antreq(manager: &UserId) -> String {

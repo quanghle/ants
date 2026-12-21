@@ -14,6 +14,10 @@ through the shell.
 The CLI reads `ANTS_NATS_URL` (default `nats://127.0.0.1:4222`), `ANTS_CREDS` and `ANTS_JS_DOMAIN` from the
 environment, else from `~/.ants/config.toml` (`[cli]`, then top-level `nats` and `js_domain`). Leave them unchanged;
 if connection fails, report the error rather than guessing a server.
+For a CLI-only install, `ants login --server URL --name NAME` pairs a human device without NATS bootstrap
+credentials; a service with several colonies also takes `--account A...`. A human device renews with
+`ants renew --server URL`. These commands use HTTP; messaging commands still use the configured NATS connection
+until their HTTP migration lands.
 
 ## Find a recipient
 

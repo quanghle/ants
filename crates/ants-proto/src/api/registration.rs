@@ -4,6 +4,29 @@ use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// The HTTP registration operation relayed intact from ants-server to the account-key signer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistrationCall {
+    pub colony: String,
+    pub method: String,
+    pub path: String,
+    pub headers: std::collections::BTreeMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+/// The signer owns registration state and answers on a service-only reply subject.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistrationResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+impl RegistrationResponse {
+    pub fn json(status: u16, value: impl Serialize) -> Self {
+        Self { status, body: serde_json::to_vec(&value).expect("registration response serializes") }
+    }
+}
+
 /// A web registration names no recipient or device encryption key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -119,7 +142,20 @@ pub struct RegistrationPending {
     pub privilege: RegistrationPrivilege,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<RegistrationGithub>,
 }
+
+/// The GitHub identity verified for an outside-policy registration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RegistrationGithub {
+    pub id: u64,
+    pub login: String,
+}
+
+/// The pending registrations visible to an authenticated member.
+pub type RegistrationPage = super::Page<RegistrationPending>;
 
 impl RegistrationPending {
     /// The display fingerprint of a target public NKey.
@@ -140,6 +176,7 @@ impl RegistrationPending {
                 xkey: None,
                 privilege: RegistrationPrivilege::Web,
                 label: None,
+                github: None,
             },
             RegistrationRequest::Native(NativeRegistration { request, admin }) => Self {
                 id,
@@ -150,6 +187,7 @@ impl RegistrationPending {
                 xkey: request.xkey,
                 privilege: if admin { RegistrationPrivilege::Admin } else { RegistrationPrivilege::Device },
                 label: request.label,
+                github: None,
             },
         }
     }

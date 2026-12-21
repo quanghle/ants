@@ -88,7 +88,18 @@ fn only_bootstrap_credentials_ask_to_register_and_only_the_signer_hears_them() {
     assert_eq!(bootstrap.publish, [subject::ALL_LOGIN_REQUESTS]);
     assert_eq!(bootstrap.subscribe, [subject::ALL_LOGIN_REPLIES]);
     let registrar = Permissions::for_registrar();
-    assert_eq!((registrar.publish, registrar.subscribe), (bootstrap.subscribe, bootstrap.publish));
+    assert_eq!(
+        (registrar.publish, registrar.subscribe),
+        (
+            vec![subject::ALL_LOGIN_REPLIES.to_owned(), subject::REGISTRATION_REPLIES.to_owned()],
+            vec![subject::ALL_LOGIN_REQUESTS.to_owned(), subject::REGISTRATION_API.to_owned()]
+        )
+    );
+    let service = Permissions::for_server();
+    assert!(service.publishes(subject::REGISTRATION_API));
+    assert!(service.hears("ants.registration.api.reply.test"));
+    assert!(service.publishes("$JS.API.STREAM.CREATE.KV_ants_devices"));
+    assert!(!service.publishes("$JS.API.STREAM.CREATE.KV_ants_humans"));
     let (dev_a, alice): (UserId, UserId) = ("dev-a".parse().unwrap(), "alice".parse().unwrap());
     let m1: Machine = "m1".parse().unwrap();
     let mut leaf = Permissions::for_leaf(&m1, [(&dev_a, Role::Ant), (&alice, Role::Human)]);

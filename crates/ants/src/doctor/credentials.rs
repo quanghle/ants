@@ -58,7 +58,7 @@ fn web_creds(check: &str, path: &Path, finding: &creds::Finding, config: &Path) 
         path.display()
     );
     let fix = format!(
-        "`ants login --hub URL` here, or `ants auth user {} --human` on the machine holding the account keys, then \
+        "`ants login --server URL` here, or `ants auth user {} --human` on the machine holding the account keys, then \
          name the file in `creds` of [cli] in {}",
         finding.name,
         config.display()

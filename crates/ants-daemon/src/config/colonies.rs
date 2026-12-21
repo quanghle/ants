@@ -20,7 +20,8 @@ pub const MAX_NAME: usize = 63;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Section {
-    nats: String,
+    nats: Option<String>,
+    server: Option<String>,
     creds: PathBuf,
     js_domain: Option<JsDomain>,
     forge: Option<String>,
@@ -34,6 +35,7 @@ pub struct Colony {
     /// The local name, which no JWT carries.
     pub name: String,
     pub nats: String,
+    pub server: Option<String>,
     /// The credentials of the person in this colony.
     pub creds: PathBuf,
     pub js_domain: Option<JsDomain>,
@@ -84,8 +86,15 @@ impl Profiles {
             check_name(&name).with_context(|| format!("config {}: [colonies.{name}]", path.display()))?;
             check_forge(section.forge.as_deref())
                 .with_context(|| format!("config {}: [colonies.{name}]", path.display()))?;
+            if section.nats.is_none() && section.server.is_none() {
+                bail!("config {}: [colonies.{name}] needs nats or server", path.display());
+            }
+            if let Some(server) = section.server.as_deref() {
+                super::cli::check_http_server(server)?;
+            }
             let colony = Colony {
-                nats: section.nats,
+                nats: section.nats.unwrap_or_default(),
+                server: section.server,
                 creds: resolve(&section.creds, base, home),
                 js_domain: section.js_domain,
                 forge: section.forge,
@@ -228,6 +237,47 @@ pub fn add(path: &Path, colony: &New<'_>, update: bool, activate: Activate) -> R
             let active = doc.get("cli").and_then(Item::as_table_like).and_then(|cli| cli.get("colony"));
             added.active = active.and_then(Item::as_str) == Some(colony.name);
         }
+        Ok(())
+    })?;
+    Ok(added)
+}
+
+/// Define or update an HTTP-only colony without inventing a NATS address.
+pub fn add_http(path: &Path, colony: &New<'_>, server: &str, activate: Activate) -> Result<Added> {
+    super::cli::check_http_server(server)?;
+    check_name(colony.name)?;
+    let mut added = Added { updated: false, active: false };
+    rewrite(path, |doc| {
+        let known = doc.get("colonies").and_then(Item::as_table_like).is_some_and(|t| t.contains_key(colony.name));
+        let empty = doc.as_table().is_empty();
+        if !doc.contains_key("colonies") {
+            let mut colonies = Table::new();
+            colonies.set_implicit(true);
+            doc.insert("colonies", Item::Table(colonies));
+        }
+        let colonies = table(doc, "colonies")?;
+        if !known {
+            let mut fresh = Table::new();
+            if !empty {
+                fresh.decor_mut().set_prefix("\n");
+            }
+            colonies.insert(colony.name, Item::Table(fresh));
+        }
+        let keys = colonies.get_mut(colony.name).and_then(Item::as_table_like_mut).context("colony is not a table")?;
+        keys.insert("creds", value(path_text(colony.creds)?));
+        keys.insert("server", value(server));
+        if let Some(domain) = colony.js_domain {
+            keys.insert("js_domain", value(domain.as_str()));
+        }
+        let unset = !doc
+            .get("cli")
+            .and_then(Item::as_table_like)
+            .is_some_and(|cli| cli.contains_key("colony") || cli.contains_key("creds"));
+        if activate == Activate::Yes || (activate == Activate::IfUnset && unset) {
+            table(doc, "cli")?.insert("colony", value(colony.name));
+            added.active = true;
+        }
+        added.updated = known;
         Ok(())
     })?;
     Ok(added)

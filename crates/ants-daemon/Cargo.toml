@@ -39,6 +39,7 @@ toml_edit = { version = "0.25.21", default-features = false, features = ["parse"
 tower-service = "0.3.3"
 tracing.workspace = true
 uuid = { workspace = true, features = ["v4"] }
+url.workspace = true
 
 # Stopping a harness with the processes it started (crate::harness::native); the free space of a disk (crate::worktrees::disk).
 [target.'cfg(unix)'.dependencies]

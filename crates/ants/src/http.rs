@@ -110,6 +110,37 @@ pub(crate) async fn fetch(
     Ok((status, answer))
 }
 
+/// The device-signed headers of an HTTP API request. The idempotency key is stable across retries of a mutation.
+pub(crate) fn signed_headers(
+    method: &Method,
+    path: &str,
+    body: &[u8],
+    jwt: &str,
+    key: &nkeys::KeyPair,
+    idempotency: Option<&str>,
+) -> Result<Vec<(&'static str, String)>> {
+    use data_encoding::BASE64URL_NOPAD;
+    let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let signature = BASE64URL_NOPAD.encode(&key.sign(&ants_proto::api::signing_bytes(
+        method.as_str(),
+        path,
+        body,
+        &timestamp,
+        &nonce,
+    ))?);
+    let mut headers = vec![
+        ("authorization", format!("Ants-Device {jwt}")),
+        ("x-ants-timestamp", timestamp),
+        ("x-ants-nonce", nonce),
+        ("x-ants-signature", signature),
+    ];
+    if let Some(id) = idempotency {
+        headers.push(("idempotency-key", id.to_owned()));
+    }
+    Ok(headers)
+}
+
 /// [`fetch`], with the headers of the answer.
 pub(crate) async fn fetch_with_headers(
     method: Method,

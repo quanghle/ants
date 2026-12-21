@@ -4,6 +4,28 @@
 use super::*;
 
 #[test]
+fn http_login_keeps_the_service_separate_from_nats() {
+    let (path, home) = (Path::new("/team/config.toml"), Path::new("/home/alice"));
+    let config = "[cli]\nserver = \"https://ants.example\"\ncreds = \"alice.creds\"\n";
+    let defaults = CliDefaults::parse(config, path, home).unwrap();
+    assert_eq!(defaults.server.as_deref(), Some("https://ants.example"));
+    assert_eq!(defaults.nats, None);
+    assert!(CliDefaults::parse("[cli]\nserver = \"nats://hub:4222\"", path, home).is_err());
+}
+
+#[test]
+fn an_http_only_colony_profile_does_not_invent_a_nats_address() {
+    let (path, home) = (Path::new("/team/config.toml"), Path::new("/home/alice"));
+    let text =
+        "[cli]\ncolony = \"work\"\n[colonies.work]\nserver = \"https://ants.example\"\ncreds = \"alice.creds\"\n";
+    let defaults = CliDefaults::parse(text, path, home).unwrap();
+    assert_eq!(defaults.server.as_deref(), Some("https://ants.example"));
+    assert_eq!(defaults.creds.as_deref(), Some(Path::new("/team/alice.creds")));
+    assert!(defaults.nats.is_none());
+    assert!(CliDefaults::parse("[colonies.work]\ncreds = \"alice.creds\"", path, home).is_err());
+}
+
+#[test]
 fn ants_login_sets_the_cli_connection_where_cli_names_no_credentials() {
     let (path, home) = (Path::new("/team/config.toml"), Path::new("/home/alice"));
     let creds = Path::new("/home/alice/.config/ants/auth/alice.creds");

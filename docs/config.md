@@ -25,6 +25,7 @@ provider = "sense"                         # default provider of every ant: "sen
 colony = "work"                            # default colony of [colonies.NAME] below, which gives the connection in place of the keys here (`ants colony use`)
 creds = "~/.config/ants/auth/alice.creds"  # human credentials (ant credentials are not used here)
 nats = "nats://127.0.0.1:4222"             # default: top-level nats
+server = "https://hub.example/ants"        # HTTP service for CLI-only login and renewal; not a NATS URL
 js_domain = "hub"                          # default: top-level js_domain
 forge = "https://anthub.example"           # the colony's forge, whose pull requests and merge queue `/pr` and `/queue` show in ants chat (default none; config/forge.md)
 human = "alice"                            # whom the CLI acts as without credentials (ANTS_HUMAN first; default: top-level human)
@@ -39,7 +40,8 @@ mouse = true                               # mouse wheel and clicks in ants chat
 notify = "bell"                            # new home items while chat is unfocused: "bell" (default), "terminal" or "off"
 
 [colonies.work]                            # a colony this person belongs to, for the CLI only (see Colonies of the CLI)
-nats = "wss://hub.work.example/nats"       # required: the colony's server
+nats = "wss://hub.work.example/nats"       # the NATS hub, or omit for an HTTP-only colony with server
+server = "https://hub.work.example/ants"   # HTTP service; at least one of nats and server is required
 creds = "~/.config/ants/colonies/work/alice.creds"  # required: the person's credentials in the colony
 js_domain = "hub"                          # the colony's JetStream domain, if its hub runs one
 forge = "https://anthub.work.example"      # the colony's forge, if it runs one (config/forge.md)
@@ -199,7 +201,7 @@ limits = { explore = 1, autopilot = true }
 A person in several colonies keeps one `[colonies.NAME]` table for each, and the CLI acts in one at a time. `ants colony add`, `use` and `remove` and `ants login --colony` edit the tables in place, comments kept ([docs/cli.md](cli.md#several-colonies)).
 
 - `NAME`: lowercase letters, digits, `-` and `_`, at most 63 bytes; local to this file, never in a JWT.
-- Keys: `nats` and `creds` are required; `js_domain`, `forge` ([The colony's forge in `ants chat`](config/forge.md)), `auth_dir` and `config` are optional. Relative paths resolve against the config file's directory, `~` to the home directory. Any other key fails loading, as in `[cli]`.
+- Keys: `creds` and at least one of `nats` or `server` are required; `js_domain`, `forge` ([The colony's forge in `ants chat`](config/forge.md)), `auth_dir` and `config` are optional. `server` is an HTTP(S) service URL without a query or fragment; it is separate from `nats`. Relative paths resolve against the config file's directory, `~` to the home directory. Any other key fails loading, as in `[cli]`.
 - `[cli]` `colony = "NAME"` makes a colony the default; `--colony NAME` or `ANTS_COLONY` selects one for a command. A name the file does not define fails the command, listing those it does. A selected colony gives `nats`, `creds`, `js_domain` and `forge` where no flag or environment variable does, in place of `[cli]`'s and the top level's. Without `[colonies]`, nothing changes.
 - `auth_dir` and `config` are the defaults of `--dir` and `--config` for the commands that take them, of `ants auth` and `ants doctor` among them. Neither is read by the daemon, which ignores the `[colonies]` tables and refuses `--colony`: a machine serving a colony runs its daemon on that colony's file (`ants daemon --config FILE`), whose own top-level `auth_dir`, `homes` and `leaf_config` name that colony's files ([Several colonies on one machine](#several-colonies-on-one-machine)); set `auth_dir` to the same directory in both.
 

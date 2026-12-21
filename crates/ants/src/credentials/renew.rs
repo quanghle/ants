@@ -187,6 +187,50 @@ pub async fn request(
     }
 }
 
+/// Renew a human's own device over HTTP, without NATS or a carrier's bootstrap credentials.
+pub async fn request_http(
+    server: &str,
+    renewal: Renewal<'_>,
+    store: &dyn Store,
+    stop: impl Future<Output = ()>,
+) -> Result<String> {
+    use hyper::Method;
+    let Renewal { creds, user, xkey } = renewal;
+    let (jwt, key) = creds::load(creds, store)?;
+    let (current, finding) = renewable(creds, &jwt)?;
+    if finding.kind != Kind::Human {
+        bail!("{} is not a human device: renew it on the machine holding the account keys", finding.holder());
+    }
+    let account = &current.iss;
+    let path = format!("/v1/colonies/{account}/renewals");
+    let mut request = RenewRequest::new(&finding.name, user.public_key(), colony::machine().await);
+    request.current = jwt.clone();
+    request.xkey = xkey.cloned();
+    request.signature = auth::sign(&key, &request.signed())?;
+    let body = serde_json::to_vec(&request)?;
+    let id = uuid::Uuid::now_v7().to_string();
+    let headers = crate::http::signed_headers(&Method::POST, &path, &body, &jwt, &key, Some(&id))?;
+    let url = format!("{}{path}", server.trim_end_matches('/'));
+    let asking = crate::http::fetch(Method::POST, &url, &headers, Some(("application/json", body)), 64 * 1024);
+    tokio::pin!(stop);
+    let (status, body) = tokio::select! {
+        result = asking => result?,
+        () = &mut stop => bail!("stopped before an answer came"),
+    };
+    if !status.is_success() {
+        bail!("ants-server at {server} refused renewal: {status} {}", String::from_utf8_lossy(&body));
+    }
+    let reply: RenewReply = serde_json::from_slice(&body)?;
+    if reply.name != finding.name || reply.public_key != user.public_key() {
+        bail!("ants-server returned a renewal for another device");
+    }
+    if let Some(reason) = reply.refused {
+        bail!("ants signer refused to renew {}: {reason}", finding.holder());
+    }
+    check_renewed(&reply.jwt, &current, &finding, &user.public_key(), finding.xkey.as_ref().or(xkey))?;
+    Ok(reply.jwt)
+}
+
 /// Check that `jwt` renews the credentials of `current` and `finding` for `public_key`: signed by the same account,
 /// with the same name, kind, device and JetStream domain, binding the encryption key `xkey`.
 fn check_renewed(

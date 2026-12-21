@@ -133,6 +133,16 @@ pub async fn replace(
     let Some(Seed::Stored(earlier)) = creds::seed_of(&text) else {
         return auth::replace_creds(path, jwt, user, xkey);
     };
+    if url.starts_with("http://") || url.starts_with("https://") {
+        let xkey = xkey.context("HTTP renewal needs the human device's encryption key")?;
+        write_http_stored(path, jwt, user, xkey, store)?;
+        if earlier != user.public_key()
+            && let Err(error) = store.delete(earlier)
+        {
+            eprintln!("warning: the earlier seed of {earlier} stays in the OS credential store: {error:#}");
+        }
+        return Ok(());
+    }
     let key = user.public_key();
     let seed = auth::seed(user)?;
     write_stored(path, NewCreds { jwt, key: &key, seed: &seed, xkey }, store, url, Proof::Required)
@@ -168,6 +178,43 @@ pub async fn write_new_stored(
     write_stored(path, NewCreds { jwt, key: &key, seed: &seed, xkey }, store, url, Proof::Optional)
         .await
         .with_context(|| format!("{} not written", path.display()))
+}
+
+/// Store credentials whose HTTP registration already proved the device key; no NATS hub is required.
+pub fn write_http_stored(path: &Path, jwt: &str, user: &KeyPair, xkey: &XKey, store: &dyn Store) -> Result<()> {
+    let (key, seed) = (user.public_key(), auth::seed(user)?);
+    let mut text = creds::stored_text(jwt, &key);
+    let public = xkey.public_key();
+    let xseed = auth::xseed(xkey)?;
+    let mut created = Vec::new();
+    if store_new_seed(&key, &seed, store)? {
+        created.push(key);
+    }
+    match store_new_seed(&public, &xseed, store) {
+        Ok(true) => created.push(public.clone()),
+        Ok(false) => {}
+        Err(error) => {
+            for key in created {
+                if let Err(error) = store.delete(&key) {
+                    eprintln!("warning: the seed of {key} stays in the OS credential store: {error:#}");
+                }
+            }
+            return Err(error);
+        }
+    }
+    text += &creds::xkey_block(Seed::Stored(&public));
+    let temporary = beside(path)?;
+    let result = auth::write_secret(&temporary, &text)
+        .and_then(|()| fs::rename(&temporary, path).with_context(|| format!("replacing {}", path.display())));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+        for key in created {
+            if let Err(error) = store.delete(&key) {
+                eprintln!("warning: the seed of {key} stays in the OS credential store: {error:#}");
+            }
+        }
+    }
+    result
 }
 
 /// Write the new credentials of `jwt` for `user`, and a human's encryption key `xkey`, that `ants auth --store-key`

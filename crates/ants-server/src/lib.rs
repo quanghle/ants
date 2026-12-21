@@ -3,6 +3,7 @@
 mod auth;
 mod config;
 mod messaging;
+mod registrations;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -180,6 +181,7 @@ impl Service {
                 protocol: api::PROTOCOL,
                 min_protocol: api::MIN_PROTOCOL,
                 server: "ants-server".into(),
+                colony: (self.state.colonies.len() == 1).then(|| self.state.colonies.keys().next().cloned()).flatten(),
             });
         }
         if let Some(version) = head.headers.get("ants-protocol") {
@@ -195,6 +197,14 @@ impl Service {
         let known = colony.and_then(|key| self.colony(key));
         if colony.is_some() && known.is_none() {
             return Err(failure(ErrorCode::NotFound));
+        }
+        if route.path.contains("/registrations") {
+            if head.method == Method::POST
+                && (route.path.ends_with("/registrations") || route.path.ends_with("/decision"))
+            {
+                idempotency(&head.headers)?;
+            }
+            return self.registration_route(route, &head, path, body, colony).await;
         }
         if route.policy.auth == Auth::Device {
             let body = body.collect().await.map_err(|_| failure(ErrorCode::InvalidRequest))?.to_bytes();
@@ -323,6 +333,24 @@ impl Service {
         colony: &Colony,
     ) -> ApiResult<Response<Body>> {
         match (route.method, route.path) {
+            ("POST", "/v1/colonies/{c}/renewals") => {
+                let request: ants_proto::RenewRequest =
+                    serde_json::from_slice(body).map_err(|_| failure(ErrorCode::InvalidRequest))?;
+                if request.name != principal.user.id.as_str()
+                    || request.current
+                        != headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|v| v.strip_prefix("Ants-Device "))
+                            .unwrap_or_default()
+                {
+                    return Err(failure(ErrorCode::NotYours));
+                }
+                json(self.renewal(&request).await?)
+            }
+            ("GET" | "PUT", "/v1/colonies/{c}/device-keys" | "/v1/colonies/{c}/device-keys/{human}/{device}") => {
+                self.device_keys(route, path, body, principal, colony).await
+            }
             ("GET", "/v1/colonies/{c}/session") => json(api::Session {
                 principal: principal.cursor(),
                 roles: vec![principal.role],

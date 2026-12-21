@@ -139,7 +139,9 @@ pub(crate) async fn run(cli: Cli) -> Result<()> {
         Command::Auth(command) => auth::run(&conn, command).await,
         Command::Add(args) => Box::pin(add::add(&conn, *args)).await,
         Command::Retire(args) => retire::run(&conn, *args).await,
-        Command::Login(args) => login::run(args, cli.colony.as_deref(), cli.js_domain.as_ref()).await,
+        Command::Login(args) => {
+            login::run(args, cli.colony.as_deref(), cli.js_domain.as_ref(), cli.creds.as_deref()).await
+        }
         Command::Renew(args) => renew::run(&conn, args).await,
         Command::Keys(command) => keys::run(&conn, command).await,
         Command::Signer(args) => signer::run(&conn, args).await,

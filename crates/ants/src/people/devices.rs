@@ -105,6 +105,32 @@ pub async fn publish_or_warn(js: &jetstream::Context, own: &Own) {
     }
 }
 
+/// Publish this human device's own JWT through the HTTP directory without connecting to NATS.
+pub async fn publish_http(
+    server: &str,
+    creds: &Path,
+    own: &Own,
+    store: &dyn ants_daemon::secrets::keystore::Store,
+) -> Result<()> {
+    use hyper::Method;
+    let (jwt, key) = ants_daemon::secrets::creds::load(creds, store)?;
+    let claims = ants_proto::verified_jwt(&jwt)?.0;
+    let path = format!("/v1/colonies/{}/device-keys/{}/{}", claims.iss, own.human, own.device);
+    let body = serde_json::to_vec(&ants_proto::api::DeviceEntry { jwt: own.jwt.clone() })?;
+    let headers =
+        crate::http::signed_headers(&Method::PUT, &path, &body, &jwt, &key, Some(&uuid::Uuid::now_v7().to_string()))?;
+    let url = format!("{}{path}", server.trim_end_matches('/'));
+    let (status, reply) =
+        crate::http::fetch(Method::PUT, &url, &headers, Some(("application/json", body)), 64 * 1024).await?;
+    if !status.is_success() {
+        anyhow::bail!(
+            "ants-server at {server} refused device publication: {status} {}",
+            String::from_utf8_lossy(&reply)
+        );
+    }
+    Ok(())
+}
+
 /// The revocations of the bus in `dir` that the devices bucket keeps a record of: those of every key of a human's
 /// credentials (an admin's among them) and of an assistant's, whose roles readers honour only from a key without one,
 /// of an ant's, whose shared settings readers take only signed with a key without one, and of every key the registry

@@ -67,7 +67,18 @@ pub fn renew_registered(
     github: GithubAccount,
     grant: Grant,
 ) -> Result<Renewed> {
-    renew_as(dir, current, public_key, xkey, Some((github, grant)), None)
+    renew_as(dir, current, public_key, xkey, Some((Some(github), grant)), None)
+}
+
+/// Renew a provider-free registration while its local standing grant holds.
+pub fn renew_local_registered(
+    dir: &Path,
+    current: &str,
+    public_key: &str,
+    xkey: Option<&DeviceKey>,
+    grant: Grant,
+) -> Result<Renewed> {
+    renew_as(dir, current, public_key, xkey, Some((None, grant)), None)
 }
 
 fn renew_as(
@@ -75,7 +86,7 @@ fn renew_as(
     current: &str,
     public_key: &str,
     xkey: Option<&DeviceKey>,
-    registered: Option<(GithubAccount, Grant)>,
+    registered: Option<(Option<GithubAccount>, Grant)>,
     ttl: Option<Duration>,
 ) -> Result<Renewed> {
     check_user_key(public_key)?;
@@ -229,11 +240,11 @@ fn renewed_rights(
 /// `record` of renewed credentials, with what the registry recorded of the `previous` ones beyond their key: the
 /// template and manager of an added ant, and the GitHub binding and grant of a registered device, unless `registered`
 /// gives them anew.
-fn inherited(record: Issued, previous: Option<&Issued>, registered: Option<(GithubAccount, Grant)>) -> Issued {
+fn inherited(record: Issued, previous: Option<&Issued>, registered: Option<(Option<GithubAccount>, Grant)>) -> Issued {
     let Some(p) = previous else { return record };
     let (template, added_by) = (p.template.clone(), p.added_by.clone());
     let (github, grant) = match registered {
-        Some((github, grant)) => (Some(github), Some(grant)),
+        Some((github, grant)) => (github, Some(grant)),
         None => (p.github.clone(), p.grant.clone()),
     };
     Issued { template, added_by, github, grant, ..record }

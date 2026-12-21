@@ -72,6 +72,18 @@ impl<'a> Issue<'a> {
     /// ([`issued::record`]), binding the encryption key `xkey` generated on the device, if given; only a human's bind
     /// one. The seed stays where it was generated. Returns the JWT and the device id, for a human's.
     pub fn for_key(self, public_key: &str, xkey: Option<&DeviceKey>) -> Result<(String, Option<DeviceId>)> {
+        let dir = self.dir;
+        let (jwt, device, issued) = self.for_key_unrecorded(public_key, xkey)?;
+        issued::record(dir, &issued)?;
+        Ok((jwt, device))
+    }
+
+    /// Prepare a credential and its registry record without committing either to disk.
+    pub fn for_key_unrecorded(
+        self,
+        public_key: &str,
+        xkey: Option<&DeviceKey>,
+    ) -> Result<(String, Option<DeviceId>, Issued)> {
         let Self { dir, user, kind, permissions, new } = self;
         check_user_key(public_key)?;
         check_not_reserved(user)?;
@@ -79,8 +91,7 @@ impl<'a> Issue<'a> {
         let (device, extra) = device_claims(kind, &new, xkey)?;
         let jwt = user_jwt(&account, public_key, user.as_str(), permissions, extra, new.expires_at)?;
         let issued = Issued::new(public_key, user.as_str(), kind, new.expires_at)?;
-        issued::record(dir, &new.record(issued, device, xkey.cloned()))?;
-        Ok((jwt, device))
+        Ok((jwt, device, new.record(issued, device, xkey.cloned())))
     }
 }
 

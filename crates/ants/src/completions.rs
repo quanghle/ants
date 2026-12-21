@@ -235,7 +235,7 @@ pub fn colonies() -> Vec<CompletionCandidate> {
     profiles
         .colonies
         .into_values()
-        .map(|colony| CompletionCandidate::new(colony.name).help(Some(colony.nats.into())))
+        .map(|colony| CompletionCandidate::new(colony.name).help(Some(colony.server.unwrap_or(colony.nats).into())))
         .collect()
 }
 

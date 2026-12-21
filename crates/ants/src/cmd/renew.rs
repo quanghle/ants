@@ -11,7 +11,7 @@ use nkeys::KeyPair;
 use crate::auth;
 use crate::connection::Connection;
 use crate::credentials::keys;
-use crate::credentials::renew::{Renewal, device_xkey, may_carry, reload, renewable, request, same_file};
+use crate::credentials::renew::{Renewal, device_xkey, may_carry, reload, renewable, request, request_http, same_file};
 use crate::node::leaf::uplink;
 
 #[derive(clap::Args, Debug)]
@@ -26,6 +26,9 @@ pub(crate) struct RenewArgs {
     /// the renewed file supplies its credentials.
     #[arg(long, value_name = "FILE")]
     pub(crate) leaf_config: Option<PathBuf>,
+    /// The HTTP(S) service URL for a human device; defaults to the configured colony or CLI server.
+    #[arg(long, value_name = "URL")]
+    pub(crate) server: Option<String>,
 }
 
 /// Run `ants renew` with the global `--nats` and `--creds`: ask for the credentials of the file renewed, wait for
@@ -39,6 +42,13 @@ pub(crate) async fn run(conn: &Connection<'_>, args: RenewArgs) -> Result<()> {
     };
     let (jwt, _) = auth::read_creds(&path)?;
     let (_, finding) = renewable(&path, &jwt)?;
+    let config = crate::defaults::path()?;
+    let selected =
+        ants_daemon::config::CliDefaults::load_in(&config, crate::defaults::active().map(|v| v.name.as_str()))?;
+    let server = args.server.as_deref().or(selected.server.as_deref());
+    if let Some(server) = server.filter(|_| finding.kind == Kind::Human) {
+        return renew_http(&path, &finding, server, args.config.as_deref(), args.leaf_config.as_deref()).await;
+    }
     let carrier = match &finding.kind {
         Kind::Leaf { .. } => {
             let carrier = cli_creds.filter(|c| args.file.is_some() && !same_file(c, &path)).with_context(|| {
@@ -91,4 +101,30 @@ pub(crate) async fn run(conn: &Connection<'_>, args: RenewArgs) -> Result<()> {
     }
     println!("{} renewed: {}, key {}", path.display(), finding.holder(), user.public_key());
     reload(&path, args.config.as_deref(), args.leaf_config.as_deref())
+}
+
+async fn renew_http(
+    path: &std::path::Path,
+    finding: &ants_daemon::secrets::creds::Finding,
+    server: &str,
+    config: Option<&std::path::Path>,
+    leaf_config: Option<&std::path::Path>,
+) -> Result<()> {
+    let store = keystore::os();
+    let xkey = device_xkey(path, finding, store)?;
+    let ask = match (&finding.xkey, &xkey) {
+        (None, Some(xkey)) => Some(auth::device_key(xkey)?),
+        _ => None,
+    };
+    let user = KeyPair::new_user();
+    let stop = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    let jwt = request_http(server, Renewal { creds: path, user: &user, xkey: ask.as_ref() }, store, stop).await?;
+    keys::replace(path, &jwt, &user, xkey.as_ref(), store, server).await?;
+    println!("{} renewed: {}, key {}", path.display(), finding.holder(), user.public_key());
+    if let Some(own) = crate::people::devices::Own::from_creds(Some(path))? {
+        crate::people::devices::publish_http(server, path, &own, store).await?;
+    }
+    reload(path, config, leaf_config)
 }

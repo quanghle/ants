@@ -121,7 +121,7 @@ pub fn config_file() -> Result<PathBuf> {
 fn is_local(command: &Option<Command>) -> bool {
     match command {
         Some(Command::Colony { command: Some(command), .. }) => command.is_local(),
-        Some(Command::Login(_)) => true,
+        Some(Command::Login(args)) => args.operation.is_none(),
         #[cfg(all(unix, feature = "host"))]
         Some(Command::Host(_)) => true,
         _ => false,
@@ -245,6 +245,8 @@ mod tests {
         let creds = dir.join("alice.creds");
         let from_file = resolved("colony", &file).unwrap();
         assert_eq!(connection(&from_file), ("nats://leaf:4222", creds.to_str(), Some("hub")));
+        let listing = resolved("login --server https://hub.example/ants list", &file).unwrap();
+        assert_eq!(listing.creds, Some(creds.clone()), "an approver takes configured member credentials");
         let flags = resolved("colony --nats nats://hub:4222 --creds bob.creds --js-domain own", &file).unwrap();
         assert_eq!(connection(&flags), ("nats://hub:4222", Some("bob.creds"), Some("own")));
         let before = resolved("--js-domain own thread list", &file).unwrap();
@@ -315,7 +317,9 @@ mod tests {
 
         std::fs::write(&file, text.replace("colony = \"work\"", "colony = \"gone\"")).unwrap();
         assert!(resolved("thread list", &file).is_err(), "[cli] colony names no colony");
-        for repair in ["colony use work", "colony list", "colony remove home", "login --hub nats://h:1 --name alice"] {
+        for repair in
+            ["colony use work", "colony list", "colony remove home", "login --server https://h/ants --name alice"]
+        {
             assert!(resolved(repair, &file).is_ok(), "{repair} works on the file, so it reads no connection from it");
         }
         std::fs::remove_dir_all(&dir).unwrap();

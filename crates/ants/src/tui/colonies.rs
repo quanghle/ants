@@ -154,6 +154,7 @@ mod tests {
         let colony = |name: &str| ants_daemon::config::colonies::Colony {
             name: name.to_owned(),
             nats: "nats://hub:4222".to_owned(),
+            server: None,
             creds: "alice.creds".into(),
             js_domain: None,
             forge: None,
