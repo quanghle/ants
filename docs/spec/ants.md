@@ -137,9 +137,18 @@ them, 255 GB with their build outputs, and its disk was 93% full (quang, 2026-12
 - **A cap on an ant's worktrees.** Past a size of disk set per ant, 100 GB unless set, the worktrees with nothing to
   lose of the threads idle longest go first, before their 7 days pass or their sessions expire (quang, 2026-12-10,
   ants-app).
-- **A floor for the machine.** With less than 15% of its disk free, the daemon removes worktrees with nothing to lose
-  across its ants, of the threads idle longest first, as many ants each under its cap can still fill a disk together
-  (quang, 2026-12-10, ants-app).
+- **A floor for the machine.** With less of its disk free than its floor, the daemon removes worktrees with nothing to
+  lose across its ants, of the threads idle longest first, as many ants each under its cap can still fill a disk
+  together (quang, 2026-12-10, ants-app). Each machine sets its floor in `[worktree_sweep]`: `disk_floor_percent`, 15
+  unless set, and `disk_floor`, a size such as `50GB`, unset unless set; with both, the stricter holds. Parallel checks
+  each building into a `target/` of its own took one machine from 106 GiB free to 22 GiB in half an hour, which 15% of
+  its disk did not prevent (quang, 2026-12-15, ants-28a).
+- **Build outputs go before worktrees.** Below the floor, the daemon first deletes the ignored cargo `target/` of the
+  worktrees that live work does not keep, nor an ended attempt whose task is still the ant's, of the threads idle
+  longest first, before it removes any worktree. A worktree kept only for its unsaved work loses its `target/` too, as
+  nothing in it is lost; source, commits and branches stay (quang, 2026-12-15, ants-28a). A write in a `target/` within
+  `target_idle` in the same table, 1 hour unless set, keeps it. Nothing goes while the board cannot be read (quang,
+  2026-12-15, ants-28a).
 - **Neither cap nor floor removes unsaved or live work**: when that alone passes them, the worktrees stay and
   `ants doctor` warns.
 - **A message after the worktree went** gets the thread a new worktree on the branch the removed one was on, from the
@@ -153,8 +162,10 @@ The rule offers, on each surface: in `ants doctor`, the kept worktrees above and
 the CLI, in admin orders and in the MCP tool `retire_ant`, the kept worktrees a retirement names; in `contrib/skills/`,
 the `pr-blocked` trail reporting the head commit a pull request merged, which tells what it included; in the docs,
 `docs/config/worktrees.md` saying when a worktree goes, when it is kept, the cap's setting and the floor (quang,
-2026-12-10, ants-app). `ants chat` and the web client offer nothing for it: removal needs no one's action, and the next
-attempt's wake already names a branch left unpushed ([tasks.md](tasks.md#attempts)).
+2026-12-10, ants-app). `ants doctor`'s `worktree disk floor` check names the floor in effect, and the docs give the
+floor's settings, `target_idle` and when build outputs go (quang, 2026-12-15, ants-28a). `ants chat` and the web client
+offer nothing for it: removal needs no one's action, and the next attempt's wake already names a branch left unpushed
+([tasks.md](tasks.md#attempts)).
 
 ## Threads and prompts
 
