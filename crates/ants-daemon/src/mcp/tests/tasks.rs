@@ -730,6 +730,74 @@ async fn an_untrusted_thread_reads_the_tasks_and_creates_only_into_triage() {
 }
 
 #[tokio::test]
+async fn a_fresh_turn_after_automatic_attempt_loss_links_a_run_on_the_same_thread() {
+    let Some(server) = NatsServer::start() else { return };
+    let (mcp, asker, stores) = serving(&home("tasks-restarted-trail"), "dev-a", &server).await;
+    let (trails, _) = super::saving::conducting(&server).await;
+    mcp.with_trails(trails);
+    let current = from_human();
+    let old_turn = mcp.begin(&current);
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+    let create = create_on("sq", &crate::tasks::keeper::tests::human(), "Build after restart", |draft| {
+        draft.assignee = Some(Assignee::Ant { ant: user("dev-a") });
+    });
+    let (task, _) = applied(asker.ask(&create).await.unwrap());
+    start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
+    drop(old_turn);
+    let old_turn = mcp.begin_checked(&current).await.unwrap();
+    let old_fence = mcp.task_attempt(&current.thread_id).unwrap().fence;
+    let script =
+        serde_json::json!({"script": "meta = {\"name\": \"t\", \"description\": \"a test\", \"phases\": []}\n1\n"});
+    let run = |text: &str| {
+        text.strip_prefix("Started run ").unwrap().split_once(' ').unwrap().0.parse::<ants_proto::RunId>().unwrap()
+    };
+    let (ok, text) = call(&client, "run_trail", script.clone()).await;
+    assert!(ok && text.contains("It is linked"), "{text}");
+    let old_run = run(&text);
+
+    let op = TaskOp::Change { task: task.clone(), change: TaskChange::AttemptLost };
+    let lost = TaskRequest { fence: Some(old_fence), ..TaskRequest::new(&Requester::Ant(user("dev-a")), op) };
+    applied(asker.ask(&lost).await.unwrap());
+    start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
+    let fresh = stores.last(&task).await.unwrap().unwrap().attempt.unwrap();
+    assert_ne!(fresh.fence, old_fence);
+    assert_eq!(fresh.thread, current.thread_id);
+    assert!(fresh.lacks_trail());
+    assert!(!mcp.can_join_attempt(&current).await.unwrap());
+    let (ok, text) = call(&client, "run_trail", script.clone()).await;
+    assert!(
+        ok && text.contains("The run is not linked") && text.contains(&format!("attempt of fence {old_fence}")),
+        "{text}"
+    );
+    let stale_run = run(&text);
+    assert_ne!(stale_run, old_run);
+    assert!(stores.last(&task).await.unwrap().unwrap().attempt.unwrap().lacks_trail());
+
+    drop(old_turn);
+    let _fresh_turn = mcp.begin_checked(&current).await.unwrap();
+    assert_eq!(mcp.task_attempt(&current.thread_id).unwrap().fence, fresh.fence);
+    assert!(mcp.can_join_attempt(&current).await.unwrap());
+    let (ok, text) = call(&client, "run_trail", script).await;
+    assert!(ok && text.contains("It is linked"), "{text}");
+    let fresh_run = run(&text);
+    assert_ne!(fresh_run, stale_run);
+    let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "finished after restart"})).await;
+    assert!(ok && text.contains("closed as done"), "{text}");
+    let history = stores.task(&task).await.unwrap().unwrap();
+    assert_eq!(history.task.attempt.as_ref().unwrap().trail_runs.as_slice(), std::slice::from_ref(&fresh_run));
+    let links = history
+        .events
+        .iter()
+        .filter_map(|(_, e)| match &e.change {
+            TaskChange::AttemptTrailRun { run } => Some((e.fence, run.clone())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(links, [(Some(old_fence), old_run), (Some(fresh.fence), fresh_run)]);
+}
+
+#[tokio::test]
 async fn a_run_started_from_the_attempt_s_thread_is_linked_to_it_and_one_from_another_thread_is_not() {
     let Some(server) = NatsServer::start() else { return };
     let home = home("tasks-trail-run");

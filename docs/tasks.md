@@ -587,6 +587,9 @@ meanwhile; nothing to retry").
   attempt no longer live, such as the start wake of the attempt that daemon held, ended lost as the daemon after it
   starts (such wakes wait for that), or one the ant already acted on, such as a start wake once it set a wait, or the
   wake of a wait it set again since.
+  The replacement starts with no linked trail. Let a turn that was running under the lost attempt finish; `run_trail`
+  from a fresh turn on the same thread links to the replacement and opens its gate. The task's start wake names the
+  replacement fence; an ordinary message binds to it once the latest queue entry shows it.
 - **Misses:** attempts ending lost or stalled count; the third stalls the task.
 - **One thread per assignee:** every attempt, wake and wait of the task for that ant goes to its thread, with its
   session and worktree.

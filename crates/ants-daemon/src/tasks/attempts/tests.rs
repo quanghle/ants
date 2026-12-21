@@ -606,6 +606,14 @@ async fn an_attempt_whose_daemon_is_gone_ends_lost_and_starts_again_on_its_threa
     let (task, fence, thread) = fx.started("Port the slider", "m2").await;
     let branch = Branch { name: "ants/dev-b/slider".to_owned(), unpushed: true };
     applied(fx.ask(&task, fence, TaskChange::AttemptBranch { branch }).await);
+    let old_run = "run-old".parse().unwrap();
+    let mut link = TaskRequest::new(
+        &Requester::Ant(p("dev-b")),
+        TaskOp::Change { task: task.clone(), change: TaskChange::AttemptTrailRun { run: old_run } },
+    );
+    link.fence = Some(fence);
+    link.thread_id = Some(thread.clone());
+    applied(fx.keeping.ask(&link).await.unwrap());
 
     // dev-b taken over on m1, no daemon in the colony: the attempt is lost at once.
     fx.attempts().settle_held().await;
@@ -644,9 +652,25 @@ async fn an_attempt_whose_daemon_is_gone_ends_lost_and_starts_again_on_its_threa
     let wake = &fx.sent()[0];
     assert_eq!(wake.thread_id, thread, "on the same thread");
     assert!(wake.text.contains("branch ants/dev-b/slider, which holds commits its remote lacks"), "{}", wake.text);
-    let attempt = fx.task(&task).await.task.attempt.unwrap();
-    assert!(attempt.is_live() && attempt.fence > fence);
-    assert_eq!((attempt.thread, attempt.machine.as_str()), (thread, "m1"));
+    let history = fx.task(&task).await;
+    let attempt = history.task.live_attempt().unwrap();
+    assert!(attempt.fence > fence);
+    assert_eq!((&attempt.thread, attempt.machine.as_str()), (&thread, "m1"));
+    assert!(attempt.lacks_trail(), "the replacement has no trail evidence");
+    assert!(history.events.iter().any(|(_, e)| {
+        e.fence == Some(fence)
+            && matches!(&e.change, TaskChange::AttemptTrailRun { run } if run.to_string() == "run-old")
+    }));
+    let named = crate::tasks::gate::AttemptGate::of(Some(&fx.stores), dev_b(), wake).await.unwrap().unwrap();
+    let ordinary = Envelope::on_thread(thread.clone(), p("dev-b"), p("dev-b"), "fresh turn");
+    let fresh = crate::tasks::gate::AttemptGate::of(Some(&fx.stores), dev_b(), &ordinary).await.unwrap().unwrap();
+    assert_eq!((named.fence, fresh.fence), (attempt.fence, attempt.fence));
+    assert!(fresh.refusal(true).await.unwrap().contains("requires a trail"));
+    link.id = ants_proto::Uuid::now_v7();
+    assert!(matches!(
+        fx.keeping.ask(&link).await.unwrap(),
+        Some(TaskOutcome::Refused { refusal: TaskRefusal::Stale { live: Some(live), .. } }) if live == attempt.fence
+    ));
 }
 
 #[tokio::test]
