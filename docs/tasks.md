@@ -961,9 +961,9 @@ colony entry as queued, delivered or admitted but not started, after one try of 
 (`wake_not_queued`, `wake_queued_undelivered`, `wake_waiting_capacity`, `wake_delivered_not_admitted`,
 `wake_admitted_not_started`), how long and `ants queue <ant>` to look closer. A wake is told once, whatever stage it
 moves to, and a new wake of the task once more; a started turn, however long, an armed wait and a wake whose turn
-passed are never named, nor is a wake of an ant held as above, whose held line comes first. A daemon putting no wake
-records, a cut list, a wake not yet recorded or not yet recovered supplies no evidence either way. A failed colony read
-supplies no evidence of an offline or idle ant. A failed queue read supplies no evidence
+passed are never named, nor is a wake of an ant held as above, whose held line comes first. Even when the list is cut,
+the digest checks each wake on the list. A missing record or a record with no recovery attempt supplies no evidence
+either way. A failed colony read supplies no evidence of an offline or idle ant. A failed queue read supplies no evidence
 that the holder has spare capacity. A contradictory queue entry pauses queue-based judgments for that task. An
 incomplete task snapshot pauses judgments for that board, and an unavailable server clock pauses timed judgments.
 An unread digest stays queued if an incomplete read prevents a safe replacement. A board whose team has no lead, its
