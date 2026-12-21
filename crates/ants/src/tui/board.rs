@@ -11,7 +11,8 @@ use std::fmt::Write as _;
 
 use ants_client::questions::Open;
 use ants_proto::{
-    Assignee, Board, BoardPrefix, ColonyEntry, Task, TaskId, TaskSet, TaskState, TeamDirectory, UserId, Wait, WaitKind,
+    Assignee, Board, BoardPrefix, ColonyEntry, Task, TaskDue, TaskId, TaskSet, TaskState, TeamDirectory, UserId, Wait,
+    WaitKind,
 };
 use chrono::{DateTime, Utc};
 use ratatui::Frame;
@@ -69,6 +70,7 @@ pub(super) async fn board(ctx: &Ctx, command: BoardCommand) -> anyhow::Result<Do
 pub struct Boards {
     pub boards: Vec<Board>,
     pub set: TaskSet,
+    pub queue: Vec<TaskDue>,
 }
 
 impl Boards {
@@ -88,7 +90,12 @@ impl Boards {
         now: DateTime<Utc>,
     ) -> Option<BoardView> {
         let view = BoardView::of(self.board(prefix)?, &self.set, directory, now);
-        Some(view.with_questions(&self.set, asked).with_caps(colony, now).with_resumes(&self.set, colony, now))
+        Some(
+            view.with_questions(&self.set, asked)
+                .with_queue(&self.queue)
+                .with_caps(colony, now)
+                .with_resumes(&self.set, colony, now),
+        )
     }
 
     /// How many tasks of the board `prefix` are open, and how many stalled.
@@ -309,7 +316,9 @@ pub fn home_line(data: &Data, now: DateTime<Utc>) -> Option<Line<'static>> {
     let none = TeamDirectory::default();
     let directory = data.teams.as_ref().unwrap_or(&none);
     for board in boards.boards.iter().filter(|b| b.owner == *me) {
-        let view = BoardView::of(board, &boards.set, directory, now).with_caps(&data.live.colony, now);
+        let view = BoardView::of(board, &boards.set, directory, now)
+            .with_queue(&boards.queue)
+            .with_caps(&data.live.colony, now);
         let mut wrong = Vec::new();
         if !view.stalled.is_empty() {
             let ids: Vec<&str> = view.stalled.iter().map(|b| b.task.as_str()).collect();

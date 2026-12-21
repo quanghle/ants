@@ -7,7 +7,7 @@
 //! The slots ([`Settings`]): at most [`Settings::max_building`] tasks being built (running), fired waits and review
 //! tasks beside them within `max_harnesses`, a parked task holding none; and no new attempt but a review while
 //! [`Settings::max_parked_on_review`] tasks are parked on review, nor while [`Settings::max_held`] tasks, parked on
-//! any wait or running, are held. A pause, a provider rate limit or
+//! any wait or running, are held, except an own ready task a parked entry waits on. A pause, a provider rate limit or
 //! `dispatch = false` blocks dispatch. During a harness outage ([`Held`]),
 //! a fallback can take any task if it enforces the trail gate, otherwise only tasks needing no trail
 //! ([`Hold`]). Pool tasks stay open to other ants.
@@ -38,7 +38,7 @@ pub struct Settings {
     /// No new attempt starts while this many tasks or more are parked on review ([`parked_on_review`]).
     pub max_parked_on_review: usize,
     /// No new attempt starts while the ant holds this many tasks or more, not closed, whatever they wait on
-    /// ([`held_tasks`]); none: no such cap.
+    /// ([`held_tasks`]), except an own ready task a parked entry waits on; none: no such cap.
     pub max_held: Option<usize>,
     /// The ant's capabilities: a pool task is pulled only when one names its area ([`pulls`]).
     pub capabilities: Vec<String>,
@@ -150,8 +150,9 @@ pub enum Idle {
 ///
 /// Fired waits come first, each taking a slot within `max_harnesses`; then the review due first, assigned to the ant,
 /// beside the tasks built within `max_harnesses` too; then, below `max_building` tasks running and
-/// `max_parked_on_review` parked on review and `max_held` held, the entry due first ([`due_order`]): ready for the ant, or in a pool, its
-/// area named by the ant's capabilities. A review being reviewed counts against `max_harnesses`, not `max_building`.
+/// `max_parked_on_review` parked on review and `max_held` held, the entry due first ([`due_order`]): ready for the ant,
+/// or in a pool, its area named by the ant's capabilities. At `max_held`, only an own ready task a parked entry waits
+/// on still starts. A review being reviewed counts against `max_harnesses`, not `max_building`.
 pub fn next<'a>(
     settings: &Settings,
     held: Option<Held>,
@@ -187,10 +188,13 @@ pub fn next<'a>(
     if parked_on_review(own) >= settings.max_parked_on_review {
         return Next::Nothing(Idle::Reviews);
     }
-    if settings.max_held.is_some_and(|max| held_tasks(own) >= max) {
-        return Next::Nothing(Idle::Holding);
-    }
     let ready = own.iter().filter(|d| d.reason == DueReason::Ready);
+    if settings.max_held.is_some_and(|max| held_tasks(own) >= max) {
+        return match first(ready.filter(|d| !passed(d) && ants_client::readiness::ready_dependency(own, d))) {
+            Some(due) => Next::Start(due),
+            None => Next::Nothing(Idle::Holding),
+        };
+    }
     let pulled = pool.iter().filter(|d| d.reason == DueReason::Pool && pulls(&settings.capabilities, d));
     match first(ready.chain(pulled).filter(|d| !passed(d))) {
         Some(due) => Next::Start(due),

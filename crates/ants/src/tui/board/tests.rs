@@ -58,7 +58,7 @@ fn boards(paused: bool) -> Boards {
     let triage = draft.task("sq-t".parse().unwrap(), &user("ci"), at(-300)).unwrap();
     let mut done = task("sq-z", "Done long ago");
     done.state = TaskState::Done;
-    Boards { boards: vec![board], set: TaskSet::new([pool, stalled, mine, triage, done]) }
+    Boards { boards: vec![board], set: TaskSet::new([pool, stalled, mine, triage, done]), queue: Vec::new() }
 }
 
 /// Alice's model with the teams and the boards read, showing board sq.
@@ -169,14 +169,17 @@ fn task_board_reply_opens_the_attempt_thread_and_supply_input_pins_its_wait() {
         fired: None,
     });
     let mut page = Page::new(board.prefix.clone());
-    m.read(Read::Boards(Boards { boards: vec![board.clone()], set: TaskSet::new([task.clone()]) }), at(1));
+    m.read(
+        Read::Boards(Boards { boards: vec![board.clone()], set: TaskSet::new([task.clone()]), queue: Vec::new() }),
+        at(1),
+    );
     assert_eq!(page.key(Key::Char('r'), &m.data, at(1)), Some(To::Reply(thread.clone())));
     assert!(matches!(page.key(Key::Char('i'), &m.data, at(1)), Some(To::Refused(_))));
 
     let wait = task.wait.as_mut().unwrap();
     wait.kind = WaitKind::Input;
     wait.revision = Some(12);
-    m.read(Read::Boards(Boards { boards: vec![board], set: TaskSet::new([task]) }), at(1));
+    m.read(Read::Boards(Boards { boards: vec![board], set: TaskSet::new([task]), queue: Vec::new() }), at(1));
     assert_eq!(page.key(Key::Char('r'), &m.data, at(1)), Some(To::Thread(thread)));
     assert_eq!(
         page.key(Key::Char('i'), &m.data, at(1)),
@@ -216,7 +219,7 @@ fn the_boards_owner_replies_and_supplies_input_on_a_wait_naming_another() {
     });
     let mut page = Page::new(board.prefix.clone());
     let read = |m: &mut Model, board: &Board, task: &Task| {
-        let boards = Boards { boards: vec![board.clone()], set: TaskSet::new([task.clone()]) };
+        let boards = Boards { boards: vec![board.clone()], set: TaskSet::new([task.clone()]), queue: Vec::new() };
         m.read(Read::Boards(boards), at(1));
     };
     // alice owns sq: a person wait on bob is hers to reply to.

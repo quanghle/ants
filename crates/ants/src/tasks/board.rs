@@ -11,8 +11,8 @@ use ants_client::blockers::{Blocker, Blockers, UnknownDetector};
 use ants_client::questions::{Open, on_task};
 use ants_client::tasks::{Resume, TrailMark, trail_mark};
 use ants_proto::{
-    Assignee, Board, Branch, ColonyEntry, Task, TaskId, TaskKind, TaskSet, TaskState, TeamDirectory, UserId, Uuid,
-    WaitKind,
+    Assignee, Board, Branch, ColonyEntry, Task, TaskDue, TaskId, TaskKind, TaskSet, TaskState, TeamDirectory, UserId,
+    Uuid, WaitKind,
 };
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -64,12 +64,16 @@ pub struct MemberView {
     /// or the colony's entry is unread.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_held: Option<u32>,
+    /// An own ready task a parked entry waits on, whether on this board or another.
+    #[serde(skip)]
+    ready_dependency: bool,
 }
 
 impl MemberView {
-    /// Whether the member holds as many tasks as its `max_held` allows, so that it starts no new one.
+    /// Whether the member holds as many tasks as its `max_held` allows and no own ready task a parked one waits on
+    /// is due.
     pub fn at_cap(&self) -> bool {
-        self.max_held.is_some_and(|max| self.held >= max as usize)
+        self.max_held.is_some_and(|max| self.held >= max as usize) && !self.ready_dependency
     }
 }
 
@@ -172,7 +176,8 @@ impl BoardView {
     /// `directory`.
     pub fn of(board: &Board, set: &TaskSet, directory: &TeamDirectory, now: DateTime<Utc>) -> Self {
         let tasks: Vec<&Task> = set.tasks().filter(|t| t.id.board() == board.prefix).collect();
-        let ready: Vec<&Task> = set.ready(now).into_iter().filter(|t| t.id.board() == board.prefix).collect();
+        let all_ready = set.ready(now);
+        let ready: Vec<&Task> = all_ready.iter().copied().filter(|t| t.id.board() == board.prefix).collect();
         let lead = directory.lead_of(&board.team).ok().cloned();
         let mut ants = directory.ants_under(&board.team);
         let team_size = ants.len();
@@ -202,6 +207,19 @@ impl BoardView {
                     .tasks()
                     .filter(|t| t.kind != TaskKind::Review && t.live_attempt().is_some_and(|a| a.ant == ant))
                     .count();
+                let ready_dependency = board.paused.is_none()
+                    && all_ready.iter().any(|target| {
+                        target.id.board() == board.prefix
+                            && target.assignee.as_ref().is_some_and(|a| a.is_ant(&ant))
+                            && set.tasks().any(|t| {
+                                t.live_attempt()
+                                    .filter(|a| a.ant == ant)
+                                    .and_then(|a| t.wait.as_ref().filter(|w| w.fence == a.fence && w.is_armed()))
+                                    .is_some_and(|w| {
+                                        ants_client::readiness::task_waits_on(w.kind, w.on.as_deref(), &target.id)
+                                    })
+                            })
+                    });
                 MemberView {
                     lead: lead.as_ref() == Some(&ant),
                     on_team: at < team_size,
@@ -210,6 +228,7 @@ impl BoardView {
                     ready,
                     held,
                     max_held: None,
+                    ready_dependency,
                 }
             })
             .collect();
@@ -247,6 +266,20 @@ impl BoardView {
         self.blockers = of_board.blockers;
         self.unknown_detectors = of_board.unknown_detectors;
         self.blockers_read = true;
+        self
+    }
+
+    /// The queue as the keeper holds it: it alone says whether an own ready dependency on another board is due
+    /// rather than held by a milestone focus or a board pause. An empty or missing entry is not due.
+    #[must_use]
+    pub fn with_queue(mut self, queue: &[TaskDue]) -> Self {
+        for member in &mut self.members {
+            member.ready_dependency = queue.iter().any(|d| {
+                d.holder.is_ant(&member.ant)
+                    && !(d.task.board() == self.board.prefix && self.board.paused.is_some())
+                    && ants_client::readiness::ready_dependency(queue, d)
+            });
+        }
         self
     }
 

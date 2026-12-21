@@ -405,6 +405,43 @@ fn the_boards_lead_hears_of_a_ready_task_of_an_assignee_at_its_cap() {
 }
 
 #[test]
+fn the_lead_does_not_call_an_ant_at_its_cap_when_its_parked_task_waits_on_its_ready_task() {
+    let mut waiting = due("waiting", ant("dev-d"), DueReason::Parked, 1);
+    waiting.wait = Some(WaitSpec { kind: WaitKind::Task, on: Some(id("ready").to_string()), deadline: ago(-60) });
+    let mut case = Case::new(
+        "dev-c",
+        "web",
+        vec![task("ready"), task("waiting"), task("other"), task("poll")],
+        vec![
+            waiting,
+            due("other", ant("dev-d"), DueReason::Ready, 1),
+            due("poll", ant("dev-d"), DueReason::Parked, 1),
+            due("ready", ant("dev-d"), DueReason::Ready, 1),
+        ],
+    );
+    case.colony.iter_mut().filter(|e| e.ant == p("dev-d")).for_each(|e| e.max_held = Some(2));
+    idle(&mut case.colony, "dev-d");
+    assert_eq!(at_cap(&p("dev-d"), &case.colony, &case.entries, Utc::now()), None);
+    assert!(is_idle(&p("dev-d"), &case.colony, &case.entries, Utc::now()));
+    assert!(case.plan().digest.items.is_empty(), "the ant is not reported at its cap for the other ready task either");
+    case.entries[0].wait.as_mut().unwrap().on = Some(id("other").to_string());
+    case.boards[0].tasks[1].task.wait.as_mut().unwrap().on = Some(id("other").to_string());
+    assert_eq!(
+        at_cap(&p("dev-d"), &case.colony, &case.entries, Utc::now()),
+        None,
+        "the other task is now the dependency"
+    );
+    case.entries[0].wait.as_mut().unwrap().kind = WaitKind::CiRun;
+    case.boards[0].tasks[1].task.wait.as_mut().unwrap().kind = WaitKind::CiRun;
+    assert!(at_cap(&p("dev-d"), &case.colony, &case.entries, Utc::now()).is_some());
+    assert!(!is_idle(&p("dev-d"), &case.colony, &case.entries, Utc::now()));
+    assert_eq!(
+        concerns(&case.plan()),
+        [(Concern::Held, "sq-other".to_owned()), (Concern::Held, "sq-ready".to_owned())]
+    );
+}
+
+#[test]
 fn a_ready_review_of_an_assignee_at_its_cap_is_not_held_and_an_ant_at_its_cap_is_not_idle() {
     let mut review = due("review", ant("dev-d"), DueReason::Ready, 1);
     review.kind = ants_proto::TaskKind::Review;

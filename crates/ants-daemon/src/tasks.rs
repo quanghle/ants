@@ -213,6 +213,17 @@ impl Stores {
         Ok(entries)
     }
 
+    /// Every queue entry, so a board can tell whether an own ready task on any board is actually due, as the
+    /// dispatcher and the lead see it. A malformed live entry fails the read rather than hiding a dependency.
+    pub async fn all_due(&self) -> Result<Vec<TaskDue>> {
+        #[cfg(test)]
+        self.faults.read(tests::ReadKind::Queue).await?;
+        let latest = self.queue.lasts(">").await.context("reading what is due across holders")?;
+        let (entries, unreadable) = reading::due_snapshot(latest.messages);
+        anyhow::ensure!(unreadable.is_empty(), "{} unreadable queue records", unreadable.len());
+        Ok(entries)
+    }
+
     /// The server's time, as the task log's stream tells it: the clock every reader of the tasks shares.
     pub async fn server_now(&self) -> Result<chrono::DateTime<chrono::Utc>> {
         self.tasks.server_now().await

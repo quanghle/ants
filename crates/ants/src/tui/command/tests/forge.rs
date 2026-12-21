@@ -34,7 +34,7 @@ fn linked(urls: &[&str]) -> (Model, ThreadId) {
     }
     let mut m = model();
     m.data.forge = Some(FORGE.to_owned());
-    m.data.boards = Some(Boards { boards: Vec::new(), set: TaskSet::new([task]) });
+    m.data.boards = Some(Boards { boards: Vec::new(), set: TaskSet::new([task]), queue: Vec::new() });
     let mut page = thread::Page::new(thread.clone());
     page.history.loaded(&thread, Ok(vec![message(1, &thread, "alice", "dev-a", "deploy")])).unwrap();
     m.pages.push(Page::Thread(page));

@@ -57,6 +57,12 @@ fn parked(base: &str, kind: WaitKind) -> TaskDue {
     TaskDue { wait: Some(WaitSpec { kind, on, deadline: at(500) }), ..entry(base, DueReason::Parked, 0) }
 }
 
+fn waiting_on(base: &str, target: &str) -> TaskDue {
+    let mut due = parked(base, WaitKind::Task);
+    due.wait.as_mut().unwrap().on = Some(id(target).to_string());
+    due
+}
+
 fn settings() -> Settings {
     Settings { capabilities: vec!["rust".to_owned()], ..Settings::default() }
 }
@@ -163,6 +169,62 @@ fn max_held_stops_new_starts_whatever_the_held_tasks_wait_on() {
     own.push(entry("fired", DueReason::WaitFired, 2));
     assert_eq!(held_tasks(&own), 3, "a task whose wait fired is still held");
     assert!(matches!(decide(&capped, &own, &[]), Next::Resume(d) if d.task == id("fired")), "a fired wait is taken up");
+}
+
+#[test]
+fn at_max_held_only_an_own_ready_task_a_parked_entry_waits_on_starts() {
+    let capped = Settings { max_held: Some(2), ..settings() };
+    let mut first = waiting_on("first", "target");
+    let mut second = parked("second", WaitKind::Time);
+    let mut target = entry("target", DueReason::Ready, 4);
+    target.priority = 3;
+    let mut other = entry("other", DueReason::Ready, 1);
+    other.priority = 0;
+    let pool = [pooled("pool", Some("rust"), 0)];
+    let own = [first.clone(), second.clone(), other.clone(), target.clone()];
+    assert_eq!(started(decide(&capped, &own, &pool)), id("target"), "the dependency passes, not a higher priority");
+    assert_eq!(held_tasks(&own), 2, "both parked tasks still count");
+    assert_eq!(started(decide(&capped, &own, &pool)), id("target"), "a pool task never passes");
+
+    let passed = |d: &TaskDue| d.task == id("target");
+    assert_eq!(next(&capped, None, &own, &pool, none, passed), Next::Nothing(Idle::Holding), "passed, no other start");
+    assert_eq!(decide(&capped, &own[..3], &pool), Next::Nothing(Idle::Holding), "no other ready or pool task");
+    assert_eq!(decide(&capped, &[first.clone(), second.clone(), other.clone()], &[]), Next::Nothing(Idle::Holding));
+    assert_eq!(
+        decide(&capped, &own[..3], &[pooled("target", Some("rust"), 0)]),
+        Next::Nothing(Idle::Holding),
+        "the waited-on task in a pool never passes"
+    );
+    let mut other_ant = target.clone();
+    other_ant.holder = Assignee::Ant { ant: p("dev-b") };
+    assert_eq!(decide(&capped, &[first.clone(), second.clone(), other_ant], &pool), Next::Nothing(Idle::Holding));
+
+    second = waiting_on("second", "other");
+    assert_eq!(
+        started(decide(&capped, &[first.clone(), second.clone(), target.clone(), other], &pool)),
+        id("other"),
+        "among dependencies, normal dispatch order"
+    );
+    second = parked("second", WaitKind::Time);
+    first.wait.as_mut().unwrap().kind = WaitKind::CiRun;
+    assert_eq!(decide(&capped, &[first.clone(), second.clone(), target.clone()], &[]), Next::Nothing(Idle::Holding));
+    first = waiting_on("first", "target");
+    first.reason = DueReason::WaitFired;
+    assert!(
+        matches!(decide(&capped, &[first.clone(), second.clone(), target.clone()], &[]), Next::Resume(d) if d.task == id("first"))
+    );
+    first.reason = DueReason::Running;
+    assert_eq!(decide(&capped, &[first.clone(), second.clone(), target.clone()], &[]), Next::Nothing(Idle::Building));
+
+    first = waiting_on("first", "target");
+    first.kind = TaskKind::Review;
+    assert_eq!(held_tasks(&[first.clone(), second.clone()]), 1);
+    let third = entry("third", DueReason::Parked, 0);
+    assert_eq!(
+        started(decide(&capped, &[first, second, third, target], &pool)),
+        id("target"),
+        "a parked review is still a held queue entry"
+    );
 }
 
 #[test]

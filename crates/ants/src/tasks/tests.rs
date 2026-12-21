@@ -7,9 +7,9 @@
 mod commands;
 
 use ants_proto::{
-    Assignee, Attempt, AttemptTrails, Board, Branch, ColonyEntry, DepKind, Dependency, Humans, NotReady, Task,
-    TaskDraft, TaskId, TaskKind, TaskOutcome, TaskRefusal, TaskSet, TaskState, Team, TeamDirectory, TrailExemption,
-    UserId, Wait, WaitKind,
+    Assignee, Attempt, AttemptTrails, Board, Branch, ColonyEntry, DepKind, Dependency, DueReason, Humans, NotReady,
+    Task, TaskDraft, TaskDue, TaskId, TaskKind, TaskOutcome, TaskRefusal, TaskSet, TaskState, Team, TeamDirectory,
+    TrailExemption, UserId, Wait, WaitKind, WaitSpec,
 };
 use chrono::{DateTime, TimeDelta, Utc};
 
@@ -100,6 +100,36 @@ fn started(mut task: Task, ant: &str, minutes: i64) -> Task {
     });
     task.attempts = 1;
     task
+}
+
+fn queued(task: &Task) -> TaskDue {
+    let (reason, wait) = match task.live_attempt() {
+        Some(attempt) => {
+            let wait = task.wait.as_ref().filter(|w| w.fence == attempt.fence);
+            let reason = match wait {
+                Some(w) if w.is_armed() => DueReason::Parked,
+                Some(_) => DueReason::WaitFired,
+                None => DueReason::Running,
+            };
+            (reason, wait.map(|w| WaitSpec { kind: w.kind, on: w.on.clone(), deadline: w.deadline }))
+        }
+        None => (DueReason::Ready, None),
+    };
+    TaskDue {
+        task: task.id.clone(),
+        holder: task.assignee.clone().unwrap(),
+        reason,
+        priority: task.priority,
+        created_at: task.created_at,
+        kind: task.kind,
+        area: None,
+        thread: None,
+        since: now(),
+        fence: task.live_attempt().map(|a| a.fence),
+        wait,
+        dispatch_rank: 0,
+        focus_seq: 0,
+    }
 }
 
 fn tasks() -> TaskSet {
@@ -594,6 +624,116 @@ fn a_member_counts_its_held_tasks_over_all_boards_and_at_its_cap_is_not_idle() {
     assert!(dev_b(&capped).at_cap());
     assert!(!capped.idle.contains(&p("dev-b")), "an ant at its cap starts nothing: not idle");
     assert!(capped.idle.contains(&p("dev-a")));
+}
+
+#[test]
+fn a_board_does_not_call_an_ant_at_its_cap_when_its_parked_task_waits_on_its_ready_task() {
+    let mut waiting = started(task("a", "Waiting", 2, 60), "dev-a", 5);
+    let mut other = started(task("b", "Other", 2, 60), "dev-a", 5);
+    let mut target = task("c", "Target", 2, 60);
+    target.assignee = Some(Assignee::Ant { ant: p("dev-a") });
+    for task in [&mut waiting, &mut other] {
+        task.state = TaskState::Waiting;
+        task.wait = Some(Wait {
+            kind: WaitKind::Time,
+            on: None,
+            deadline: now() + TimeDelta::hours(3),
+            fence: 7,
+            set_at: ago(2),
+            revision: None,
+            fired: None,
+        });
+    }
+    waiting.wait.as_mut().unwrap().kind = WaitKind::Task;
+    waiting.wait.as_mut().unwrap().on = Some(target.id.to_string());
+    let entry =
+        ColonyEntry { max_held: Some(2), heartbeat_at: now(), ..ants_test_support::colony_entry("dev-a", "mac") };
+    let member = |view: &BoardView| view.members.iter().find(|m| m.ant == p("dev-a")).unwrap().clone();
+    let set = TaskSet::new([waiting.clone(), other.clone(), target.clone()]);
+    let view = BoardView::of(&board(), &set, &directory(), now()).with_caps(std::slice::from_ref(&entry), now());
+    assert_eq!(member(&view).held, 2, "both parked tasks still count");
+    assert!(!member(&view).at_cap());
+    assert!(!view.text(now()).contains("at its cap"), "{}", view.text(now()));
+    assert!(view.text(now()).contains("held 2/2"), "{}", view.text(now()));
+
+    let mut elsewhere = target.clone();
+    elsewhere.id = id("ot-target");
+    let mut wait_elsewhere = waiting.clone();
+    wait_elsewhere.wait.as_mut().unwrap().on = Some(elsewhere.id.to_string());
+    let set = TaskSet::new([wait_elsewhere.clone(), other.clone(), elsewhere.clone()]);
+    let view = BoardView::of(&board(), &set, &directory(), now()).with_caps(std::slice::from_ref(&entry), now());
+    assert!(member(&view).at_cap(), "another board's readiness is unknown without its queue entry");
+    let queue = [queued(&wait_elsewhere), queued(&other), queued(&elsewhere)];
+    let view = view.with_queue(&queue);
+    assert!(!member(&view).at_cap(), "a queue entry says a task on another board is due");
+    assert_eq!(member(&view).ready, Vec::<TaskId>::new(), "only the board's ready tasks are listed");
+    let held = [queued(&wait_elsewhere), queued(&other)];
+    let view = view.with_queue(&held);
+    assert!(member(&view).at_cap(), "a target held by focus or a paused board has no ready queue entry");
+    assert!(view.text(now()).contains("at its cap"), "{}", view.text(now()));
+
+    elsewhere.assignee = Some(Assignee::Ant { ant: p("dev-b") });
+    let set = TaskSet::new([wait_elsewhere.clone(), other.clone(), elsewhere]);
+    let view = BoardView::of(&board(), &set, &directory(), now()).with_caps(std::slice::from_ref(&entry), now());
+    assert!(member(&view).at_cap(), "a task assigned to another ant is no exception");
+
+    let mut wrong_kind = waiting.clone();
+    wrong_kind.wait.as_mut().unwrap().kind = WaitKind::CiRun;
+    let set = TaskSet::new([wrong_kind, other.clone(), target.clone()]);
+    let view = BoardView::of(&board(), &set, &directory(), now()).with_caps(std::slice::from_ref(&entry), now());
+    assert!(member(&view).at_cap(), "another wait kind does not pass the cap");
+
+    waiting.wait.as_mut().unwrap().fired = Some(ants_proto::WaitFiring {
+        outcome: ants_proto::WaitOutcome::Deadline,
+        at: now(),
+        supplier: None,
+        output: None,
+    });
+    let set = TaskSet::new([waiting, other, target]);
+    let view = BoardView::of(&board(), &set, &directory(), now()).with_caps(std::slice::from_ref(&entry), now());
+    assert!(member(&view).at_cap(), "a fired wait does not pass the cap");
+}
+
+#[test]
+fn a_board_paused_or_a_target_board_focus_hold_keeps_the_cap_in_the_board_view() {
+    let mut waiting = started(task("a", "Waiting", 2, 60), "dev-a", 5);
+    waiting.state = TaskState::Waiting;
+    waiting.wait = Some(Wait {
+        kind: WaitKind::Task,
+        on: Some("sq-c".to_owned()),
+        deadline: now() + TimeDelta::hours(3),
+        fence: 7,
+        set_at: ago(2),
+        revision: None,
+        fired: None,
+    });
+    let other = started(task("b", "Other", 2, 60), "dev-a", 5);
+    let mut target = task("c", "Target", 2, 60);
+    target.assignee = Some(Assignee::Ant { ant: p("dev-a") });
+    let entry =
+        ColonyEntry { max_held: Some(2), heartbeat_at: now(), ..ants_test_support::colony_entry("dev-a", "mac") };
+    let member = |view: &BoardView| view.members.iter().find(|m| m.ant == p("dev-a")).unwrap().clone();
+    let set = TaskSet::new([waiting.clone(), other.clone(), target.clone()]);
+    let queue = [queued(&waiting), queued(&other), queued(&target)];
+    let mut paused_board = board();
+    paused_board.paused = Some(ants_proto::BoardPause { by: p("alice"), at: now() });
+    let view = BoardView::of(&paused_board, &set, &directory(), now())
+        .with_queue(&queue)
+        .with_caps(std::slice::from_ref(&entry), now());
+    assert!(member(&view).at_cap(), "even a stale queue entry cannot bypass this board's pause");
+    assert!(view.text(now()).contains("held 2/2, at its cap"), "{}", view.text(now()));
+
+    target.id = id("ot-target");
+    waiting.wait.as_mut().unwrap().on = Some(target.id.to_string());
+    let set = TaskSet::new([waiting.clone(), other.clone(), target.clone()]);
+    let view = BoardView::of(&board(), &set, &directory(), now()).with_caps(std::slice::from_ref(&entry), now());
+    assert!(member(&view).at_cap(), "without a queue entry the other board's raw readiness cannot lift the cap");
+    let held = [queued(&waiting), queued(&other)];
+    let view = view.with_queue(&held);
+    assert!(member(&view).at_cap(), "a target held by the other board's focus or freeze is absent from the queue");
+    let due = [queued(&waiting), queued(&other), queued(&target)];
+    let view = view.with_queue(&due);
+    assert!(!member(&view).at_cap(), "when that hold lifts the target's queue entry lifts the cap");
 }
 
 #[test]

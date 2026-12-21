@@ -1,7 +1,7 @@
 //! Public worker settings and ability to take work at the time a client reads a heartbeat, and what holds an ant from
 //! the tasks due to it ([`hold_of`], [`at_cap`]), as the leads' digests and the blocker views share it.
 
-use ants_proto::{ColonyEntry, DueReason, TaskDue, UserId};
+use ants_proto::{Assignee, ColonyEntry, DueReason, TaskDue, TaskId, UserId, WaitKind};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
 
@@ -255,14 +255,32 @@ pub fn held_tasks(own: &[TaskDue]) -> usize {
         .count()
 }
 
-/// The tasks `ant` holds and its `max_held`, when it holds as many as that allows and so starts no new task, as the
-/// colony's `entries` name the cap and the `queue` counts what it holds at `now`.
+/// Whether a parked entry of the same ant waits on `due`, a ready task of that ant. Pool tasks and any other wait
+/// never pass the cap; reviews still count as parked entries here, as in the queue.
+pub fn ready_dependency(own: &[TaskDue], due: &TaskDue) -> bool {
+    let Assignee::Ant { ant } = &due.holder else { return false };
+    due.reason == DueReason::Ready
+        && own.iter().any(|d| {
+            d.reason == DueReason::Parked
+                && d.holder.is_ant(ant)
+                && d.task != due.task
+                && d.wait.as_ref().is_some_and(|w| task_waits_on(w.kind, w.on.as_deref(), &due.task))
+        })
+}
+
+/// Whether a wait of `kind` names `task`, rather than a wait of another kind or on another task.
+pub fn task_waits_on(kind: WaitKind, on: Option<&str>, task: &TaskId) -> bool {
+    kind == WaitKind::Task && on == Some(task.as_str())
+}
+
+/// The tasks `ant` holds and its `max_held`, when it holds as many as that allows and no own ready task a parked
+/// entry waits on is due, as the colony's `entries` name the cap and the `queue` counts what it holds at `now`.
 pub fn at_cap(ant: &UserId, entries: &[ColonyEntry], queue: &[TaskDue], now: DateTime<Utc>) -> Option<(usize, u32)> {
     let live = entries.iter().filter(|e| e.ant == *ant && is_live(e, now));
     let max = live.max_by_key(|e| e.heartbeat_at)?.max_held?;
     let own: Vec<TaskDue> = queue.iter().filter(|d| d.holder.is_ant(ant)).cloned().collect();
     let held = held_tasks(&own);
-    (held >= max as usize).then_some((held, max))
+    (held >= max as usize && !own.iter().any(|d| ready_dependency(&own, d))).then_some((held, max))
 }
 
 #[cfg(test)]
@@ -270,6 +288,7 @@ mod tests {
     //! Tests of what holds an ant: the digest's words for each hold, a fallback lifting a sign-out, and a config drain
     //! told apart by its deadline and whether the ant is being removed.
 
+    use ants_proto::{Assignee, TaskKind, WaitSpec};
     use chrono::TimeDelta;
 
     use super::*;
@@ -282,6 +301,72 @@ mod tests {
             "capabilities": [], "escalate_to": [],
         });
         serde_json::from_value(entry).unwrap()
+    }
+
+    fn due(task: &str, ant: &str, reason: DueReason, wait: Option<(WaitKind, &str)>) -> TaskDue {
+        TaskDue {
+            task: task.parse().unwrap(),
+            holder: Assignee::Ant { ant: p(ant) },
+            reason,
+            priority: 2,
+            created_at: Utc::now(),
+            kind: TaskKind::Task,
+            area: None,
+            thread: None,
+            since: Utc::now(),
+            fence: None,
+            wait: wait.map(|(kind, on)| WaitSpec { kind, on: Some(on.to_owned()), deadline: Utc::now() }),
+            dispatch_rank: 0,
+            focus_seq: 0,
+        }
+    }
+
+    #[test]
+    fn an_own_ready_task_a_parked_entry_waits_on_lifts_the_cap_but_other_parked_tasks_still_count() {
+        let now = Utc::now();
+        let ant = p("dev-a");
+        let mut e = entry(now);
+        e.max_held = Some(2);
+        let entries = [e.clone()];
+        let first = due("sq-first", "dev-a", DueReason::Parked, Some((WaitKind::Task, "sq-ready")));
+        let second = due("sq-second", "dev-a", DueReason::Parked, Some((WaitKind::Time, "sq-other")));
+        let ready = due("sq-ready", "dev-a", DueReason::Ready, None);
+        let mut queue = vec![first.clone(), second.clone(), ready.clone()];
+        assert_eq!(held_tasks(&queue), 2);
+        assert_eq!(at_cap(&ant, &entries, &queue, now), None);
+        assert!(!ready_dependency(&queue, &second));
+
+        queue.push(due("sq-other", "dev-a", DueReason::Ready, None));
+        assert_eq!(at_cap(&ant, &entries, &queue, now), None, "another ready task does not hide the dependency");
+        assert!(!ready_dependency(&queue, &queue[3]));
+        queue[0] = TaskDue { holder: Assignee::Ant { ant: p("dev-b") }, ..first.clone() };
+        assert!(!ready_dependency(&queue, &ready), "another ant's wait does not pass the cap");
+        let at_one = ColonyEntry { max_held: Some(1), ..e.clone() };
+        assert_eq!(at_cap(&ant, &[at_one], &queue, now), Some((1, 1)));
+        queue[0] = first.clone();
+        queue[2] = TaskDue { reason: DueReason::Running, ..ready.clone() };
+        assert_eq!(held_tasks(&queue), 3);
+        assert_eq!(at_cap(&ant, &entries, &queue, now), Some((3, 2)), "only a ready task passes");
+        queue[2] = TaskDue { holder: Assignee::Ant { ant: p("dev-b") }, ..ready.clone() };
+        assert_eq!(at_cap(&ant, &entries, &queue, now), Some((2, 2)), "only the same ant's ready task passes");
+        queue[2] = TaskDue { holder: Assignee::Team { team: p("backend") }, reason: DueReason::Pool, ..ready.clone() };
+        assert_eq!(at_cap(&ant, &entries, &queue, now), Some((2, 2)), "a pool task never passes");
+        queue[2] = ready.clone();
+        queue[0] =
+            TaskDue { wait: Some(WaitSpec { kind: WaitKind::CiRun, ..first.wait.clone().unwrap() }), ..first.clone() };
+        assert_eq!(at_cap(&ant, &entries, &queue, now), Some((2, 2)), "a different wait kind does not pass");
+        queue[0] = TaskDue { reason: DueReason::WaitFired, ..first.clone() };
+        assert_eq!(at_cap(&ant, &entries, &queue, now), Some((2, 2)), "a fired wait does not pass");
+        queue[0] = TaskDue { kind: TaskKind::Review, ..first };
+        assert_eq!(held_tasks(&queue), 1, "a parked review is not held by the cap");
+        queue.push(due("sq-third", "dev-a", DueReason::Running, None));
+        assert_eq!(held_tasks(&queue), 2);
+        assert_eq!(at_cap(&ant, &entries, &queue, now), None, "a parked review can wait on the own ready task");
+        queue[2] = TaskDue { kind: TaskKind::Review, ..ready };
+        assert_eq!(at_cap(&ant, &entries, &queue, now), None, "a ready review may be the dependency");
+        assert_eq!(at_cap(&p("dev-b"), &entries, &queue, now), None, "no cap for another ant");
+        e.max_held = None;
+        assert_eq!(at_cap(&ant, &[e], &queue, now), None, "no cap set");
     }
 
     #[test]

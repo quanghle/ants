@@ -14,8 +14,8 @@ use ants_daemon::tasks::Stores;
 use ants_daemon::tasks::keeper::Asker;
 use ants_proto::{
     Assignee, Board, ColonyEntry, DepKind, Humans, Requester, TASKADM_WAIT, TEAM_DIRECTORY_KEY, Task, TaskChange,
-    TaskEvent, TaskId, TaskKind, TaskOp, TaskOutcome, TaskRefusal, TaskRequest, TaskSet, TaskState, TeamDirectory,
-    UserId, WaitKind,
+    TaskDue, TaskEvent, TaskId, TaskKind, TaskOp, TaskOutcome, TaskRefusal, TaskRequest, TaskSet, TaskState,
+    TeamDirectory, UserId, WaitKind,
 };
 use anyhow::{Context as _, Result, bail};
 use chrono::{DateTime, Utc};
@@ -40,13 +40,15 @@ pub struct Tasks {
     pub tasks: Vec<StoredTask>,
     pub set: TaskSet,
     pub unreadable: Vec<TaskRefusal>,
+    /// What is due or held across boards, as the keeper's queue says it.
+    pub queue: Vec<TaskDue>,
 }
 
 impl Tasks {
     /// The tasks of `stored`, and those `unreadable`.
     pub fn new(stored: Vec<StoredTask>, unreadable: Vec<TaskRefusal>) -> Self {
         let set = TaskSet::new(stored.iter().map(|s| s.task.clone()));
-        Self { tasks: stored, set, unreadable }
+        Self { tasks: stored, set, unreadable, queue: Vec::new() }
     }
 
     /// The task `id` with the stream sequence of its last record.
@@ -66,6 +68,13 @@ pub async fn read_all(stores: &Stores) -> Result<(Vec<Board>, Tasks)> {
         unreadable.extend(read.unreadable);
     }
     Ok((boards, Tasks::new(stored, unreadable)))
+}
+
+/// The boards and tasks plus what is due across their holders, for the board view's cap labels.
+pub async fn read_all_with_queue(stores: &Stores) -> Result<(Vec<Board>, Tasks)> {
+    let (boards, mut read) = read_all(stores).await?;
+    read.queue = stores.all_due().await?;
+    Ok((boards, read))
 }
 
 /// The blocked work of every board read (`boards`, `read`), derived as every client derives it

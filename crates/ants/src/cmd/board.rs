@@ -317,13 +317,14 @@ async fn view(
     let Some(board) = stores.board(prefix).await? else {
         bail!(tasks::refusal(&TaskRefusal::NoSuchBoard { board: prefix.clone() }))
     };
-    let (boards, read) = tasks::read_all(stores).await?;
+    let (boards, read) = tasks::read_all_with_queue(stores).await?;
     let view = BoardView::of(&board, &read.set, &directory(stores).await?, now);
     let asked = crate::messages::questions::open_for_humans(nats, js).await?.unwrap_or_default();
     let colony = crate::ants::colony::read(js).await.unwrap_or_default();
     let found = tasks::blockers(js, nats.domain, stores, &boards, &read).await;
     Ok(view
         .with_questions(&read.set, &asked)
+        .with_queue(&read.queue)
         .with_caps(&colony, now)
         .with_resumes(&read.set, &colony, now)
         .with_blockers(&found))

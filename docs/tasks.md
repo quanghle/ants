@@ -209,7 +209,9 @@ change reads them again. It starts an attempt when a slot is free and something 
    of its teams whose area one of its `capabilities` names (trimmed, ASCII case ignored). A pool task with no area is
    pulled by no one; the lead's digest names it while members are idle. With `max_held` set, a new task also needs the
    ant to hold fewer tasks than it: every task of its not closed, running or parked on any wait (a pull request
-   included, until it merges), but reviews; the pool tasks stay to the other ants at the cap.
+   included, until it merges), but reviews. At the cap, a ready task assigned to that ant still starts when one of its
+   parked tasks waits on it; every other parked task keeps counting, and no priority or pool task passes the cap.
+   The board and the lead's digest do not call the ant at its cap while such a task is due.
 
 A parked task frees its slot of `max_building`, not its place under `max_held`. Of two daemons pulling one pool task, the keeper takes the first `attempt_started` and
 refuses the other, whose daemon takes its next entry. A start no keeper answered in time may still have been stored:
