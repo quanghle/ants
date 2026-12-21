@@ -227,6 +227,14 @@ Budgets keep an ant from looping or spending without bound.
     watched background work, is held by the daemon too: its clock starts once a harness takes it, so queued work is
     neither reported nor cancelled as stalled, and `ants cancel` still stops it while it waits (quang, 2026-12-10,
     ants-c4u; ruling, ants-9jq).
+  - **Shown while it waits.** A prompt waiting for a harness shows that it waits and what holds it, the pool at
+    capacity or a slot kept for watched background work, wherever its progress shows (the status line of `ants ask`
+    and `ants post`, `ants watch`, `ants queue`, `ants chat`, the task board). The thread holding the slot, and the
+    command it watches with its secrets redacted, are named only to a viewer who may see that thread: `ants queue`,
+    which lists the ant's threads to whoever runs the ant, names them; the prompt's own status (the `ants ask` and
+    `ants post` line, `ants watch`, `ants chat`) and the task board show the kind of hold alone. The wait clears once
+    a harness takes the prompt, or once a cancel or a steer ends it while it waits (planned; quang, 2026-12-16,
+    ants-ywm).
   - **Recovery.** A reported prompt that makes progress again before `stall_cancel` says so with an `[ants]` line to
     whoever got the report, its escalation is closed, and a later silence in the same prompt is reported again.
   - **Where it is set.** An `[[ant_template]]` sets both as ceiling and default, as it does `prompt_timeout`, and
