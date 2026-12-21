@@ -1022,6 +1022,7 @@ async fn sse_stale_and_missing_cursor_positions_resync_only_the_affected_scope()
     tasks.put("a.a", serde_json::to_vec(&json!({"id":"a-a"})).unwrap().into()).await.unwrap();
     tasks.put("a.b", serde_json::to_vec(&json!({"id":"a-b"})).unwrap().into()).await.unwrap();
     let _ = f.service.state.js.set(js.clone());
+    tasks.put("a.fixture", serde_json::to_vec(&json!({"id":"a-fixture"})).unwrap().into()).await.unwrap();
     let key = KeyPair::new_user();
     let jwt = f.jwt(&key, "alice", "human");
     let id = Uuid::new_v4();
@@ -1041,8 +1042,11 @@ async fn sse_stale_and_missing_cursor_positions_resync_only_the_affected_scope()
     let mut response = sse(&f, &key, &jwt, "&scope=boards&scope=task:a-a", id, Some(&cursor)).await;
     response.body_mut().frame().await.unwrap().unwrap();
     assert!(tokio::time::timeout(std::time::Duration::from_millis(100), response.body_mut().frame()).await.is_err());
-    let stream = js.get_stream("KV_ants_tasks").await.unwrap();
-    stream.purge().filter("$KV.ants_tasks.a.a").await.unwrap();
+    let stream = js.get_stream("KV_ants_boards").await.unwrap();
+    stream.purge().filter("$KV.ants_boards.a").await.unwrap();
+    let task_stream = js.get_stream("KV_ants_tasks").await.unwrap();
+    task_stream.purge().filter("$KV.ants_tasks.a.fixture").await.unwrap();
+    task_stream.purge().filter("$KV.ants_tasks.a.a").await.unwrap();
     let mut decoded = f
         .service
         .state
@@ -1109,6 +1113,71 @@ async fn sse_revocation_closes_live_streams_and_sheds_the_oldest_of_sixteen() {
 }
 
 #[tokio::test]
+async fn task_sse_discards_queued_frames_on_revocation_and_refuses_malformed_scopes() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = Fixture::new().await;
+    let client = async_nats::connect(&nats.url).await.unwrap();
+    let js = async_nats::jetstream::new(client);
+    task_stores(&js).await;
+    let _ = f.service.state.js.set(js.clone());
+    let keeper = ants_daemon::tasks::keeper::Keeper::open(&js, None).await.unwrap();
+    let _ = f.service.state.keeper.set(std::sync::Arc::new(keeper));
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    for scope in ["task:bogus", "board:INVALID", "queue:INVALID", "milestone:wrong"] {
+        let encoded = scope.replace(':', "%3A");
+        let path = f.path(&format!("/events?stream={}&scope={encoded}", Uuid::new_v4()));
+        let (status, _, _) = f.signed("GET", &path, &jwt, &key, b"").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{scope}");
+    }
+    let mut response =
+        sse(&f, &key, &jwt, "&scope=boards&scope=board:demo&scope=queue:alice", Uuid::new_v4(), None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(task_event(response.body_mut()).await.0, "retry");
+    for scope in ["boards", "board:demo", "queue:alice"] {
+        let (frame, event) = task_frame(response.body_mut()).await;
+        assert!(frame.starts_with("event: snapshot\n"), "{frame}");
+        assert_eq!(event["scope"], scope);
+    }
+    f.service
+        .colony(&f.account.public_key())
+        .unwrap()
+        .revoke(DeviceRevocation {
+            key: key.public_key(),
+            revoked_at: u64::try_from(Utc::now().timestamp()).unwrap(),
+            ..Default::default()
+        })
+        .unwrap();
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(10), response.body_mut().frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap();
+    assert!(text.starts_with("event: revoked\n"), "{text}");
+    assert!(response.body_mut().frame().await.is_none());
+    let colony = f.service.colony(&f.account.public_key()).unwrap();
+    let principal = principal(&f, &key, &jwt);
+    let (output, input) = tokio::sync::mpsc::unbounded_channel();
+    let size = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for frame in ["event: change\nqueued-one\n\n", "event: change\nqueued-two\n\n"] {
+        size.fetch_add(frame.len(), std::sync::atomic::Ordering::Relaxed);
+        output.send(frame.to_owned()).unwrap();
+    }
+    let mut queued = Box::pin(super::fenced_event_stream(
+        input,
+        size.clone(),
+        Arc::new(tokio::sync::Notify::new()),
+        colony,
+        principal,
+    ));
+    let frame = queued.next().await.unwrap().unwrap().into_data().unwrap();
+    assert_eq!(frame.as_ref(), b"event: revoked\ndata: {\"reason\":\"revoked\"}\n\n");
+    assert!(queued.next().await.is_none());
+    assert_eq!(size.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
 async fn sse_status_is_live_only_and_never_carries_a_cursor() {
     let Some(nats) = ants_test_support::NatsServer::start() else { return };
     let f = Fixture::new().await;
@@ -1171,7 +1240,7 @@ async fn sse_tombstones_board_tasks_and_thread_state_keys() {
             .unwrap();
     assert_eq!(
         (tombstone.kind, tombstone.key.as_str(), tombstone.body),
-        (ants_proto::api::EntityKind::Task, "a.a", None)
+        (ants_proto::api::EntityKind::Task, "a-a", None)
     );
     assert!(
         super::events::entity(
@@ -1192,22 +1261,35 @@ async fn sse_tombstones_board_tasks_and_thread_state_keys() {
     let thread = Uuid::now_v7().to_string();
     assert!(super::events::thread_state_for(&format!("done.{thread}"), "alice"));
     assert!(super::events::thread_state_for(&format!("done.{thread}"), "bob"));
-    tasks.put("a.a", serde_json::to_vec(&json!({"id":"a-a"})).unwrap().into()).await.unwrap();
-    tasks.put("ab.a", serde_json::to_vec(&json!({"id":"ab-a"})).unwrap().into()).await.unwrap();
+    let record = |id: &str| {
+        let task = id.parse().unwrap();
+        let event = ants_proto::TaskEvent {
+            task,
+            by: "alice".parse().unwrap(),
+            at: Utc::now(),
+            fence: None,
+            request: None,
+            change: ants_proto::TaskChange::Created { draft: ants_proto::TaskDraft::new("fixture", 2) },
+        };
+        let task = ants_proto::Task::apply(None, &event).unwrap();
+        serde_json::to_vec(&ants_proto::TaskRecord { event, task }).unwrap()
+    };
+    tasks.put("a.a", record("a-a").into()).await.unwrap();
+    tasks.put("ab.a", record("ab-a").into()).await.unwrap();
     let mut response = sse(&f, &key, &jwt, "&scope=board:a", Uuid::new_v4(), None).await;
     response.body_mut().frame().await.unwrap().unwrap();
     let (cursor, _, snapshot) = event(response.body_mut()).await;
     assert_eq!(snapshot["entities"].as_array().unwrap().len(), 1);
-    assert_eq!(snapshot["entities"][0]["key"], "a.a");
-    tasks.put("a.b", serde_json::to_vec(&json!({"id":"a-b"})).unwrap().into()).await.unwrap();
+    assert_eq!(snapshot["entities"][0]["key"], "a-a");
+    tasks.put("a.b", record("a-b").into()).await.unwrap();
     let (id, name, value) = event(response.body_mut()).await;
     assert!(id.is_some());
-    assert_eq!((name.as_str(), value["key"].as_str()), ("change", Some("a.b")));
+    assert_eq!((name.as_str(), value["key"].as_str()), ("change", Some("a-b")));
     let cursor = cursor.unwrap();
     let mut response = sse(&f, &key, &jwt, "&scope=board:a", Uuid::new_v4(), Some(&cursor)).await;
     response.body_mut().frame().await.unwrap().unwrap();
     let (_, name, value) = event(response.body_mut()).await;
-    assert_eq!((name.as_str(), value["key"].as_str()), ("change", Some("a.b")));
+    assert_eq!((name.as_str(), value["key"].as_str()), ("change", Some("a-b")));
     threads.put("marks.alice", serde_json::to_vec(&json!({"pinned":{}})).unwrap().into()).await.unwrap();
     threads.put("marks.alice2", serde_json::to_vec(&json!({"pinned":{}})).unwrap().into()).await.unwrap();
     threads.put("reminders.alice", serde_json::to_vec(&json!({"reminders":{}})).unwrap().into()).await.unwrap();
@@ -2195,7 +2277,7 @@ async fn watcher_startup_rejects_credentials_from_another_account_before_connect
     credentials(&creds, &jwt, &key);
     let config = Config::parse(&format!("[server]\nlisten = \"127.0.0.1:0\"\ncolony = \"{}\"\nstate_dir = \"{}\"\nnats = \"nats://127.0.0.1:1\"\ncreds = \"{}\"", a.account.public_key(), a.state.display(), creds.display())).unwrap();
     let service = Service::new(config).unwrap();
-    let error = format!("{:#}", service.run().await.unwrap_err());
+    let error = format!("{:#}", Box::pin(service.run()).await.unwrap_err());
     assert!(error.contains(&b.account.public_key()), "{error}");
     assert!(error.contains(&a.account.public_key()), "{error}");
     assert!(error.contains("not configured colony"), "{error}");
@@ -3746,6 +3828,1142 @@ async fn messaging_http_round_trips_messages_and_thread_state() {
     connection.abort();
     task.abort();
     let _ = task.await;
+}
+
+#[tokio::test]
+async fn task_routes_keep_the_keeper_and_read_bus_snapshots() {
+    use ants_proto::{Requester, TaskDraft, TaskOp, TaskReadReply, TaskReply, TaskRequest};
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = Fixture::new().await;
+    let client = async_nats::connect(&nats.url).await.unwrap();
+    let js = async_nats::jetstream::new(client.clone());
+    let revision = task_stores(&js).await;
+    let (port, running) = task_service(&f, &nats.url).await;
+    let human_key = KeyPair::new_user();
+    let human_jwt = f.jwt(&human_key, "alice", "human");
+    let by = Requester::Human("alice".parse().unwrap());
+    let request = TaskRequest::new(
+        &by,
+        TaskOp::Create { board: "demo".parse().unwrap(), parent: None, draft: TaskDraft::new("first", 2) },
+    );
+    let path = f.path("/tasks/requests");
+    let body = serde_json::to_vec(&request).unwrap();
+    let call =
+        async |method: &str, path: &str, body: &[u8]| task_call(port, &human_jwt, &human_key, method, path, body).await;
+    let (status, _, value) = call("POST", &path, &body).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let reply: TaskReply = serde_json::from_value(value).unwrap();
+    let ants_proto::TaskOutcome::Applied { task, last } = &reply.outcome else { panic!("{reply:?}") };
+    assert_eq!(*last, 1);
+    assert_eq!(call("POST", &path, &body).await.2, serde_json::to_value(&reply).unwrap());
+    let (status, headers, value) = call("GET", &f.path(&format!("/tasks/{task}")), b"").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(headers["etag"], format!("\"{last}\""));
+    assert_eq!(value["title"], "first");
+    let (status, _, value) = call("GET", &f.path("/boards"), b"").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["items"][0]["prefix"], "demo");
+    let (status, headers, value) = call("GET", &f.path("/boards/demo"), b"").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(headers["etag"], format!("\"{revision}\""));
+    assert_eq!(value["title"], "Demo");
+    let (status, _, value) = call("GET", &f.path("/boards/demo/tasks"), b"").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["items"][0]["id"], task.to_string());
+    let (status, _, value) = call("GET", &f.path("/queue/alice"), b"").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["items"], json!([]));
+    let (status, _, value) = call("GET", &f.path(&format!("/tasks/{task}/why")), b"").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let reply: TaskReadReply = serde_json::from_value(value).unwrap();
+    assert!(matches!(reply.outcome, ants_proto::TaskReadOutcome::TaskWhy(_)));
+    let (status, _, value) = call("GET", &f.path("/milestones"), b"").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["milestones"], json!([]));
+    let (status, _, value) = call("GET", &f.path("/milestones/ms-demo"), b"").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
+    let (status, _, value) = call("GET", &f.path("/tasks/demo-zzz"), b"").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
+    let (status, _, value) = call("GET", &f.path("/boards/demo/tasks?limit=0"), b"").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    let (status, _, value) = call("GET", &f.path("/boards/demo/tasks?cursor=invalid"), b"").await;
+    assert_eq!((status, value["code"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_cursor")));
+    let change = TaskRequest::new(
+        &by,
+        TaskOp::Change { task: task.clone(), change: ants_proto::TaskChange::Noted { note: "bus".into() } },
+    );
+    let outcome = ants_daemon::tasks::keeper::request(&client, &change).await.unwrap().unwrap();
+    assert!(matches!(&outcome, ants_proto::TaskOutcome::Applied { last: 2, .. }));
+    let (status, _, value) = call("POST", &path, &serde_json::to_vec(&change).unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["outcome"], serde_json::to_value(outcome).unwrap());
+    let (status, headers, value) = call("GET", &f.path(&format!("/tasks/{task}")), b"").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(headers["etag"], "\"2\"");
+    assert_eq!(value["id"], task.to_string());
+    let kv = ants_daemon::records::direct_kv::DirectKv::whole(&js, None, ants_proto::TASKS_BUCKET).await.unwrap();
+    let (value, _) = kv.lookup_last(&task.key()).await.unwrap();
+    let ants_daemon::records::direct_kv::Lookup::Value(value) = value else { panic!("missing task") };
+    let stored = ants_proto::TaskRecord::read(&value, &task.key(), 2).unwrap();
+    assert!(matches!(&stored.event.change, ants_proto::TaskChange::Noted { note } if note == "bus"));
+    task_streams(&f, port, &human_jwt, &human_key, &by, task, &path).await;
+    running.abort();
+    let _ = running.await;
+}
+
+#[tokio::test]
+async fn task_milestone_and_queue_scopes_keep_populated_snapshots_and_live_changes() {
+    use ants_proto::{MilestoneOp, Requester, TaskDraft, TaskOp, TaskRequest};
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = Fixture::new().await;
+    let client = async_nats::connect(&nats.url).await.unwrap();
+    let js = async_nats::jetstream::new(client);
+    task_stores(&js).await;
+    let humans = js.get_key_value(ants_proto::HUMANS_BUCKET).await.unwrap();
+    let human = ants_proto::HumanEntry::new("alice".parse().unwrap());
+    humans.put(human.key(), serde_json::to_vec(&human).unwrap().into()).await.unwrap();
+    let (port, running) = task_service(&f, &nats.url).await;
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let by = Requester::Human("alice".parse().unwrap());
+    let path = f.path("/tasks/requests");
+    let call = async |method: &str, path: &str, body: &[u8]| task_call(port, &jwt, &key, method, path, body).await;
+    let write = async |op| {
+        let request = TaskRequest::new(&by, op);
+        let (status, _, value) = call("POST", &path, &serde_json::to_vec(&request).unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        serde_json::from_value::<ants_proto::TaskReply>(value).unwrap().outcome
+    };
+    let task =
+        match write(TaskOp::Create { board: "demo".parse().unwrap(), parent: None, draft: TaskDraft::new("first", 2) })
+            .await
+        {
+            ants_proto::TaskOutcome::Applied { task, .. } => task,
+            other => panic!("{other:?}"),
+        };
+    let milestone = match write(TaskOp::Milestone(MilestoneOp::Create {
+        name: "Release".into(),
+        board: "demo".parse().unwrap(),
+        release_version: None,
+        local_owner: None,
+    }))
+    .await
+    {
+        ants_proto::TaskOutcome::MilestoneApplied { milestone, .. } => milestone,
+        other => panic!("{other:?}"),
+    };
+    let detail = f.path(&format!("/milestones/{milestone}?board=demo&task_scope=all"));
+    task_milestone_detail(&f, port, &jwt, &key, &detail, &milestone).await;
+    let (mut sender, conn) =
+        http1::handshake(TokioIo::new(TcpStream::connect(("127.0.0.1", port)).await.unwrap())).await.unwrap();
+    let connection = tokio::spawn(conn);
+    let scopes = format!(
+        "{}?stream={}&scope=queue%3Aalice&scope=milestones&scope=milestone%3A{milestone}",
+        f.path("/events"),
+        Uuid::new_v4()
+    );
+    let mut response = sender.send_request(signed("GET", &scopes, &jwt, &key, b"")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let (name, _) = task_event(response.body_mut()).await;
+    assert_eq!(name, "retry");
+    let cursors = task_scope_snapshots(response.body_mut(), &milestone).await;
+    let scope =
+        MilestoneOp::ScopeAdd { milestone: milestone.clone(), tasks: vec![task.clone()], blocker: true, reason: None };
+    assert!(matches!(write(TaskOp::Milestone(scope)).await, ants_proto::TaskOutcome::MilestoneApplied { .. }));
+    let mut changed = std::collections::BTreeSet::new();
+    while changed.len() < 2 {
+        let (name, event) = task_event(response.body_mut()).await;
+        if name == "change"
+            && event["scope"].as_str().is_some_and(|scope| scope.starts_with("milestone"))
+            && event["body"]["boards"][0]["tasks"].as_array().is_some_and(Vec::is_empty)
+        {
+            continue;
+        }
+        assert_eq!(name, "change");
+        let scope = event["scope"].as_str().unwrap().to_owned();
+        assert!(scope == "milestones" || scope == format!("milestone:{milestone}"), "{scope}");
+        assert_eq!(event["key"], milestone.to_string());
+        assert_eq!(event["body"]["boards"][0]["tasks"][0]["id"], task.to_string());
+        assert_eq!(event["rev"], event["body"]["log_seq"]);
+        changed.insert(scope);
+    }
+    let (mut replay_sender, replay_conn) =
+        http1::handshake(TokioIo::new(TcpStream::connect(("127.0.0.1", port)).await.unwrap())).await.unwrap();
+    let replay_connection = tokio::spawn(replay_conn);
+    let scope = format!("{}?stream={}&scope=milestone%3A{milestone}", f.path("/events"), Uuid::new_v4());
+    let mut reconnect = signed("GET", &scope, &jwt, &key, b"");
+    reconnect.headers_mut().insert("last-event-id", cursors[&format!("milestone:{milestone}")].parse().unwrap());
+    let mut replay = replay_sender.send_request(reconnect).await.unwrap();
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(task_event(replay.body_mut()).await.0, "retry");
+    let (frame, event) = task_frame(replay.body_mut()).await;
+    assert!(frame.starts_with("event: change\n"), "{frame}");
+    assert_eq!(event["key"], milestone.to_string());
+    assert_eq!(event["rev"], event["body"]["log_seq"]);
+    assert_eq!(event["body"]["boards"][0]["tasks"][0]["id"], task.to_string());
+    replay_connection.abort();
+    let (status, headers, value) = call("GET", &detail, b"").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(headers["etag"], format!("\"{}\"", value["log_seq"]));
+    assert_eq!(value["boards"][0]["tasks"][0]["id"], task.to_string());
+    task_milestone_preview(&f, port, &jwt, &key, &milestone, &task).await;
+    task_queue_scope(&f, port, &jwt, &key, &by, &task, response.body_mut()).await;
+    connection.abort();
+    running.abort();
+    let _ = running.await;
+}
+
+async fn task_milestone_detail(
+    f: &Fixture,
+    port: u16,
+    jwt: &str,
+    key: &KeyPair,
+    detail: &str,
+    milestone: &ants_proto::MilestoneId,
+) {
+    let (status, headers, value) = task_call(port, jwt, key, "GET", detail, b"").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(headers["etag"], format!("\"{}\"", value["log_seq"]));
+    assert_eq!(value["milestone"]["name"], "Release");
+    let (status, _, value) = task_call(port, jwt, key, "GET", &f.path("/milestones?board=demo"), b"").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["milestones"][0]["milestone"]["id"], milestone.to_string());
+}
+
+async fn task_scope_snapshots(
+    body: &mut hyper::body::Incoming,
+    milestone: &ants_proto::MilestoneId,
+) -> std::collections::BTreeMap<String, String> {
+    let mut snapshots = std::collections::BTreeMap::new();
+    let mut cursors = std::collections::BTreeMap::new();
+    for _ in 0..3 {
+        let (frame, event) = task_frame(body).await;
+        assert!(frame.starts_with("event: snapshot\n"), "{frame}");
+        let scope = event["scope"].as_str().unwrap().to_owned();
+        cursors.insert(scope.clone(), frame.lines().find_map(|line| line.strip_prefix("id: ")).unwrap().to_owned());
+        snapshots.insert(scope, event);
+    }
+    assert_eq!(snapshots["queue:alice"]["entities"], json!([]));
+    for scope in ["milestones".to_owned(), format!("milestone:{milestone}")] {
+        let entity = &snapshots[&scope]["entities"][0];
+        assert_eq!(entity["key"], milestone.to_string());
+        assert_eq!(entity["kind"], "milestone");
+        assert_eq!(entity["body"]["milestone"]["name"], "Release");
+    }
+    cursors
+}
+
+#[tokio::test]
+async fn milestone_batch_reconnects_after_the_first_live_and_replayed_frame() {
+    use ants_proto::{MilestoneOp, Requester, TaskOp, TaskRequest};
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = Fixture::new().await;
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    task_stores(&js).await;
+    let (port, running) = task_service(&f, &nats.url).await;
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let by = Requester::Human("alice".parse().unwrap());
+    let path = f.path("/tasks/requests");
+    let write = async |op| {
+        let request = TaskRequest::new(&by, op);
+        let (status, _, value) =
+            task_call(port, &jwt, &key, "POST", &path, &serde_json::to_vec(&request).unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        match serde_json::from_value::<ants_proto::TaskReply>(value).unwrap().outcome {
+            ants_proto::TaskOutcome::MilestoneApplied { milestone, .. } => milestone,
+            other => panic!("{other:?}"),
+        }
+    };
+    let mut milestones = Vec::new();
+    for name in ["A", "B"] {
+        milestones.push(
+            write(TaskOp::Milestone(MilestoneOp::Create {
+                name: name.into(),
+                board: "demo".parse().unwrap(),
+                release_version: None,
+                local_owner: None,
+            }))
+            .await,
+        );
+    }
+    write(TaskOp::Milestone(MilestoneOp::Activate { milestone: milestones[1].clone(), reason: None })).await;
+    let open = async |cursor: Option<&str>| {
+        let (mut sender, conn) =
+            http1::handshake(TokioIo::new(TcpStream::connect(("127.0.0.1", port)).await.unwrap())).await.unwrap();
+        let connection = tokio::spawn(conn);
+        let path = format!("{}?stream={}&scope=milestones", f.path("/events"), Uuid::new_v4());
+        let mut request = signed("GET", &path, &jwt, &key, b"");
+        if let Some(cursor) = cursor {
+            request.headers_mut().insert("last-event-id", cursor.parse().unwrap());
+        }
+        let mut response = sender.send_request(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(task_event(response.body_mut()).await.0, "retry");
+        (response, connection)
+    };
+    let (mut live, live_connection) = open(None).await;
+    let (_, event) = task_frame(live.body_mut()).await;
+    assert_eq!(event["entities"].as_array().unwrap().len(), 2);
+    write(TaskOp::Milestone(MilestoneOp::Complete { milestone: milestones[1].clone(), reason: None })).await;
+    let (first, event) = task_frame(live.body_mut()).await;
+    assert_eq!(event["key"], milestones[0].to_string());
+    assert_eq!(event["op"], "put");
+    let cursor = first.lines().find_map(|line| line.strip_prefix("id: ")).unwrap().to_owned();
+    live_connection.abort();
+    let (mut replay, replay_connection) = open(Some(&cursor)).await;
+    let (first, event) = task_frame(replay.body_mut()).await;
+    assert_eq!(event["key"], milestones[0].to_string());
+    assert_eq!(event["op"], "put");
+    let cursor = first.lines().find_map(|line| line.strip_prefix("id: ")).unwrap().to_owned();
+    replay_connection.abort();
+    let (mut resumed, resumed_connection) = open(Some(&cursor)).await;
+    let mut deleted = false;
+    let mut after_delete = String::new();
+    for _ in 0..2 {
+        let (frame, event) = task_frame(resumed.body_mut()).await;
+        if event["key"] == milestones[1].to_string() && event["op"] == "delete" {
+            deleted = true;
+            after_delete = frame.lines().find_map(|line| line.strip_prefix("id: ")).unwrap().to_owned();
+            break;
+        }
+    }
+    assert!(deleted);
+    write(TaskOp::Milestone(MilestoneOp::Activate { milestone: milestones[0].clone(), reason: None })).await;
+    write(TaskOp::Milestone(MilestoneOp::Complete { milestone: milestones[0].clone(), reason: None })).await;
+    let (mut disconnected, disconnected_connection) = open(Some(&after_delete)).await;
+    let (_, activated) = task_frame(disconnected.body_mut()).await;
+    assert_eq!((activated["key"].as_str(), activated["op"].as_str()), (Some(milestones[0].as_str()), Some("put")));
+    let mut previous = activated["rev"].as_u64().unwrap();
+    assert_milestone_completion(&js, disconnected.body_mut(), &milestones[0], &mut previous).await;
+    disconnected_connection.abort();
+    resumed_connection.abort();
+    running.abort();
+    let _ = running.await;
+}
+
+async fn assert_milestone_completion(
+    js: &async_nats::jetstream::Context,
+    body: &mut hyper::body::Incoming,
+    id: &ants_proto::MilestoneId,
+    previous: &mut u64,
+) {
+    let head = js
+        .get_stream(ants_proto::subject::kv_stream(ants_proto::TASKS_BUCKET))
+        .await
+        .unwrap()
+        .get_info()
+        .await
+        .unwrap()
+        .state
+        .last_sequence;
+    let mut observed = Vec::new();
+    for _ in 0..head.saturating_sub(*previous).saturating_mul(2) {
+        let Ok((_, event)) = tokio::time::timeout(std::time::Duration::from_secs(2), task_frame(body)).await else {
+            break;
+        };
+        observed.push(event.clone());
+        assert_eq!(event["key"], id.to_string());
+        let rev = event["rev"].as_u64().unwrap();
+        assert!(rev > *previous);
+        *previous = rev;
+        if event["op"] == "delete" {
+            return;
+        }
+        assert_eq!(event["op"], "put");
+    }
+    panic!("head={head} previous={previous} events={observed:?}");
+}
+
+struct MilestoneFocusFixture {
+    fixture: Fixture,
+    service: Service,
+    port: u16,
+    running: JoinHandle<()>,
+    key: KeyPair,
+    jwt: String,
+    milestones: Vec<ants_proto::MilestoneId>,
+}
+
+impl MilestoneFocusFixture {
+    async fn new(nats: &ants_test_support::NatsServer) -> Self {
+        use ants_proto::{MilestoneOp, TaskOp};
+        let fixture = Fixture::new().await;
+        let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+        task_stores(&js).await;
+        let (port, running, service) = task_service_with_state(&fixture, &nats.url).await;
+        let key = KeyPair::new_user();
+        let jwt = fixture.jwt(&key, "alice", "human");
+        let mut f = Self { fixture, service, port, running, key, jwt, milestones: Vec::new() };
+        for name in ["A", "B"] {
+            let outcome = f
+                .write(TaskOp::Milestone(MilestoneOp::Create {
+                    name: name.into(),
+                    board: "demo".parse().unwrap(),
+                    release_version: None,
+                    local_owner: None,
+                }))
+                .await;
+            let ants_proto::TaskOutcome::MilestoneApplied { milestone, .. } = outcome else { panic!("{outcome:?}") };
+            f.milestones.push(milestone);
+        }
+        for milestone in &f.milestones {
+            assert!(matches!(
+                f.write(TaskOp::Milestone(MilestoneOp::Activate { milestone: milestone.clone(), reason: None })).await,
+                ants_proto::TaskOutcome::MilestoneApplied { .. }
+            ));
+        }
+        match f.write(Self::focus(Some(f.milestones[0].clone()))).await {
+            ants_proto::TaskOutcome::FocusApplied { .. } | ants_proto::TaskOutcome::FocusChanged { .. } => {}
+            ants_proto::TaskOutcome::Refused { refusal: ants_proto::TaskRefusal::Invalid { why } } => {
+                assert!(why.contains("focuses on that already"), "{why}");
+            }
+            other => panic!("{other:?}"),
+        }
+        f
+    }
+
+    async fn write(&self, op: ants_proto::TaskOp) -> ants_proto::TaskOutcome {
+        use ants_proto::{Requester, TaskRequest};
+        let by = Requester::Human("alice".parse().unwrap());
+        let request = TaskRequest::new(&by, op);
+        let (status, _, value) = task_call(
+            self.port,
+            &self.jwt,
+            &self.key,
+            "POST",
+            &self.fixture.path("/tasks/requests"),
+            &serde_json::to_vec(&request).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        serde_json::from_value::<ants_proto::TaskReply>(value).unwrap().outcome
+    }
+
+    fn focus(milestone: Option<ants_proto::MilestoneId>) -> ants_proto::TaskOp {
+        ants_proto::TaskOp::BoardFocus(ants_proto::FocusOp::SetFocus {
+            board: "demo".parse().unwrap(),
+            milestone,
+            reason: "switch".into(),
+        })
+    }
+
+    fn decoded(&self, token: &str) -> api::Cursor {
+        let colony = self.service.colony(&self.fixture.account.public_key()).unwrap();
+        self.service
+            .state
+            .cursor
+            .decode_colony(
+                token,
+                &self.service.state.server,
+                &colony.key,
+                &principal(&self.fixture, &self.key, &self.jwt).cursor(),
+            )
+            .unwrap()
+    }
+
+    async fn open(
+        &self,
+        cursor: Option<&str>,
+        scope: &str,
+    ) -> (hyper::Response<hyper::body::Incoming>, JoinHandle<()>) {
+        let (mut sender, conn) =
+            http1::handshake(TokioIo::new(TcpStream::connect(("127.0.0.1", self.port)).await.unwrap())).await.unwrap();
+        let connection = tokio::spawn(async move { conn.await.unwrap() });
+        let path = format!("{}?stream={}&scope={scope}", self.fixture.path("/events"), Uuid::new_v4());
+        let mut request = signed("GET", &path, &self.jwt, &self.key, b"");
+        if let Some(cursor) = cursor {
+            request.headers_mut().insert("last-event-id", cursor.parse().unwrap());
+        }
+        let mut response = sender.send_request(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(task_event(response.body_mut()).await.0, "retry");
+        (response, connection)
+    }
+}
+
+async fn milestone_reads(client: &async_nats::Client) -> ants_daemon::bus::relayed::Heard {
+    let reads = ants_daemon::bus::relayed::subscribe(client, ">").await.unwrap();
+    client.flush().await.unwrap();
+    reads
+}
+
+async fn milestone_replay_seeds(mut reads: ants_daemon::bus::relayed::Heard) -> usize {
+    use futures::StreamExt as _;
+    let mut observed = 0;
+    while let Ok(Some(message)) = tokio::time::timeout(std::time::Duration::from_millis(100), reads.next()).await {
+        if message.subject.ends_with("DIRECT.GET.KV_ants_tasks")
+            && let Ok(get) = serde_json::from_slice::<Value>(&message.payload)
+            && get["next_by_subj"] == "$KV.ants_tasks.>"
+            && get["seq"] == 1
+        {
+            observed += 1;
+        }
+    }
+    observed
+}
+
+#[tokio::test]
+async fn mixed_task_and_trail_sse_snapshots_and_replays_both_scopes() {
+    use ants_proto::{RunId, StatusEvent, StatusUpdate, TaskDraft, TaskOp, TaskOutcome};
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    js.create_stream(ants_daemon::hub::stream_config()).await.unwrap();
+    let f = MilestoneFocusFixture::new(&nats).await;
+    let kv = js
+        .create_key_value(async_nats::jetstream::kv::Config {
+            bucket: ants_proto::TRAIL_RUNS_BUCKET.into(),
+            history: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let task = match f
+        .write(TaskOp::Create { board: "demo".parse().unwrap(), parent: None, draft: TaskDraft::new("mixed", 2) })
+        .await
+    {
+        TaskOutcome::Applied { task, .. } => task,
+        other => panic!("{other:?}"),
+    };
+    let run = RunId::generate();
+    let thread = ants_proto::ThreadId::generate();
+    let progress = |phase: &str| {
+        StatusEvent::new(
+            "dev-a".parse().unwrap(),
+            thread.clone(),
+            StatusUpdate::Phase { run: run.clone(), phase: phase.into() },
+        )
+    };
+    let key = format!("server.progress.{run}.phase");
+    kv.put(&key, serde_json::to_vec(&progress("initial")).unwrap().into()).await.unwrap();
+    let scopes = format!("board%3Ademo&scope=trail-run%3A{run}");
+    let (mut live, connection) = f.open(None, &scopes).await;
+    let cursor = |frame: &str| frame.lines().find_map(|line| line.strip_prefix("id: ")).unwrap().to_owned();
+    let (frame, board) = task_frame(live.body_mut()).await;
+    assert_eq!(board["scope"], "board:demo");
+    assert_eq!(board["entities"][0]["key"], task.to_string());
+    let _board_cursor = cursor(&frame);
+    let (frame, trail) = task_frame(live.body_mut()).await;
+    assert_eq!(trail["scope"], format!("trail-run:{run}"));
+    assert_eq!(trail["entities"][0]["body"]["phase"], "initial");
+    let initial = cursor(&frame);
+    let decoded = f.decoded(&initial);
+    assert!(decoded.scopes.contains_key("board:demo"));
+    assert!(decoded.scopes.contains_key(&format!("trail-run:{run}")));
+    let stream = js.get_stream(ants_proto::subject::kv_stream(ants_proto::TRAIL_RUNS_BUCKET)).await.unwrap();
+    let created = chrono::DateTime::<Utc>::from(std::time::SystemTime::from(stream.cached_info().created));
+    assert_eq!(
+        decoded.scopes[&format!("trail-run:{run}")].source.incarnation,
+        created.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+    );
+    assert!(matches!(
+        f.write(TaskOp::Change { task: task.clone(), change: ants_proto::TaskChange::Noted { note: "live".into() } })
+            .await,
+        TaskOutcome::Applied { .. }
+    ));
+    let (frame, changed) = task_frame(live.body_mut()).await;
+    assert_eq!(changed["scope"], "board:demo");
+    assert_eq!(changed["key"], task.to_string());
+    assert_eq!(changed["op"], "put");
+    let live_cursor = cursor(&frame);
+    kv.put(&key, serde_json::to_vec(&progress("live")).unwrap().into()).await.unwrap();
+    let (frame, changed) = task_frame(live.body_mut()).await;
+    assert_eq!(changed["scope"], format!("trail-run:{run}"));
+    assert_eq!(changed["body"]["phase"], "live");
+    let latest = cursor(&frame);
+    for token in [&initial, &live_cursor, &latest] {
+        let decoded = f.decoded(token);
+        assert!(decoded.scopes.contains_key("board:demo"));
+        assert!(decoded.scopes.contains_key(&format!("trail-run:{run}")));
+    }
+    drop(live);
+    connection.abort();
+    assert!(matches!(
+        f.write(TaskOp::Change {
+            task: task.clone(),
+            change: ants_proto::TaskChange::Noted { note: "offline".into() }
+        })
+        .await,
+        TaskOutcome::Applied { .. }
+    ));
+    kv.put(&key, serde_json::to_vec(&progress("offline")).unwrap().into()).await.unwrap();
+    let (mut replay, connection) = f.open(Some(&latest), &scopes).await;
+    let (frame, changed) = task_frame(replay.body_mut()).await;
+    assert_eq!(changed["scope"], "board:demo");
+    assert_eq!(changed["key"], task.to_string());
+    let board_pos = f.decoded(&cursor(&frame)).scopes["board:demo"].pos;
+    assert!(board_pos > decoded.scopes["board:demo"].pos);
+    let (frame, changed) = task_frame(replay.body_mut()).await;
+    assert_eq!(changed["scope"], format!("trail-run:{run}"));
+    assert_eq!(changed["body"]["phase"], "offline");
+    let trail_pos = f.decoded(&cursor(&frame)).scopes[&format!("trail-run:{run}")].pos;
+    assert!(trail_pos > decoded.scopes[&format!("trail-run:{run}")].pos);
+    connection.abort();
+    f.running.abort();
+}
+
+#[tokio::test]
+async fn milestone_source_reset_replaces_focus_cache_before_later_changes() {
+    use crate::events::{Engine, Head, Source};
+    use std::sync::{Arc, atomic::AtomicUsize};
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = MilestoneFocusFixture::new(&nats).await;
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    let colony = f.service.colony(&f.fixture.account.public_key()).unwrap();
+    let auth = principal(&f.fixture, &f.key, &f.jwt);
+    let scope = api::Scope::new("milestones").unwrap();
+    let source = Source::Kv(ants_proto::TASKS_BUCKET);
+    let stream = Uuid::new_v4();
+    let (receiver, opened) = colony.open_stream(&auth, stream, false).unwrap();
+    let (initial, live) = crate::events::open(
+        &colony,
+        Some(&js),
+        f.service.state.keeper.get().map(AsRef::as_ref),
+        &auth,
+        None,
+        &f.service.state,
+        vec![scope.clone()],
+        opened,
+        stream,
+    )
+    .await
+    .unwrap();
+    let (output, mut input) = tokio::sync::mpsc::unbounded_channel();
+    let mut engine = Engine::new(
+        colony,
+        auth.clone(),
+        receiver,
+        live,
+        initial,
+        output,
+        (Arc::new(AtomicUsize::new(0)), Arc::new(tokio::sync::Notify::new())),
+        f.service.state.keeper.get().cloned(),
+    );
+    let initial_pos =
+        crate::tasks::projection_at(f.service.state.keeper.get().map(AsRef::as_ref), &auth, &scope).await.unwrap().0;
+    assert!(matches!(
+        f.write(MilestoneFocusFixture::focus(Some(f.milestones[1].clone()))).await,
+        ants_proto::TaskOutcome::FocusApplied { .. }
+    ));
+    let reset_pos =
+        crate::tasks::projection_at(f.service.state.keeper.get().map(AsRef::as_ref), &auth, &scope).await.unwrap().0;
+    let mut head = Head { incarnation: "reset".into(), pos: reset_pos };
+    assert!(engine.source_reset(&scope, source, &head, Some(&js)).await.unwrap());
+    let reset = input.recv().await.unwrap();
+    assert!(reset.contains("\"reason\":\"source\""), "{reset}");
+    let frame = input.recv().await.unwrap();
+    let snapshot: api::Snapshot =
+        serde_json::from_str(frame.lines().find_map(|line| line.strip_prefix("data: ")).unwrap()).unwrap();
+    assert_eq!(
+        snapshot
+            .entities
+            .iter()
+            .find(|entity| entity.key == f.milestones[1].to_string())
+            .unwrap()
+            .body
+            .as_ref()
+            .unwrap()["boards"][0]["focus"]["status"],
+        "focused"
+    );
+    assert!(matches!(
+        f.write(MilestoneFocusFixture::focus(Some(f.milestones[0].clone()))).await,
+        ants_proto::TaskOutcome::FocusApplied { .. }
+    ));
+    head.pos =
+        crate::tasks::projection_at(f.service.state.keeper.get().map(AsRef::as_ref), &auth, &scope).await.unwrap().0;
+    engine.task_milestones(&scope, source, &head, initial_pos.max(reset_pos)).await.unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..2 {
+        let frame = input.recv().await.unwrap();
+        let change: api::Change =
+            serde_json::from_str(frame.lines().find_map(|line| line.strip_prefix("data: ")).unwrap()).unwrap();
+        assert_eq!(change.op, api::ChangeOp::Put);
+        let focused = change.body.unwrap()["boards"][0]["focus"]["status"].as_str().unwrap() == "focused";
+        assert_eq!(focused, change.key == f.milestones[0].to_string());
+        seen.insert(change.key);
+    }
+    assert_eq!(seen.len(), 2);
+    assert!(input.try_recv().is_err());
+    f.running.abort();
+}
+
+#[tokio::test]
+async fn milestone_focus_only_live_and_replay_uses_bounded_log_reads() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let client = async_nats::connect(&nats.url).await.unwrap();
+    let f = MilestoneFocusFixture::new(&nats).await;
+    let milestones = &f.milestones;
+    let cursor = |frame: &str| frame.lines().find_map(|line| line.strip_prefix("id: ")).unwrap().to_owned();
+    let assert_focus = |event: &Value, id: &ants_proto::MilestoneId| {
+        assert_eq!(event["key"], id.to_string());
+        assert_eq!(event["op"], "put");
+        let focus = &event["body"]["boards"][0]["focus"];
+        if *id == milestones[0] {
+            assert_eq!(focus["status"], "pending");
+            assert_eq!(focus["active_focus"], milestones[1].to_string());
+        } else {
+            assert_eq!(focus["status"], "focused");
+        }
+        assert_eq!(event["rev"], event["body"]["log_seq"]);
+    };
+    let (mut live, live_connection) = f.open(None, "milestones").await;
+    let (frame, event) = task_frame(live.body_mut()).await;
+    assert_eq!(event["entities"].as_array().unwrap().len(), 2);
+    let initial_cursor = cursor(&frame);
+    match f.write(MilestoneFocusFixture::focus(Some(milestones[1].clone()))).await {
+        ants_proto::TaskOutcome::FocusApplied { .. } | ants_proto::TaskOutcome::FocusChanged { .. } => {}
+        other => panic!("{other:?}"),
+    }
+    let mut changed = std::collections::BTreeSet::new();
+    for _ in 0..2 {
+        let (_, event) = task_frame(live.body_mut()).await;
+        let id = milestones.iter().find(|id| event["key"] == id.as_str()).unwrap();
+        assert_focus(&event, id);
+        assert!(changed.insert(id.clone()));
+    }
+    assert_eq!(changed.len(), 2);
+    live_connection.abort();
+
+    let reads = milestone_reads(&client).await;
+    let (mut replay, replay_connection) = f.open(Some(&initial_cursor), "milestones").await;
+    let mut changed = std::collections::BTreeSet::new();
+    for _ in 0..2 {
+        let (_, event) = task_frame(replay.body_mut()).await;
+        let id = milestones.iter().find(|id| event["key"] == id.as_str()).unwrap();
+        assert_focus(&event, id);
+        assert!(changed.insert(id.clone()));
+    }
+    assert_eq!(changed.len(), 2);
+    replay_connection.abort();
+    let (status, _, detail) =
+        task_call(f.port, &f.jwt, &f.key, "GET", &f.fixture.path(&format!("/milestones/{}", milestones[0])), b"").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["boards"][0]["focus"]["status"], "pending");
+    assert_eq!(detail["boards"][0]["focus"]["active_focus"], milestones[1].to_string());
+
+    assert_eq!(milestone_replay_seeds(reads).await, 1, "a replay seeds its prior view once");
+
+    let (mut detail_live, detail_connection) = f.open(None, &format!("milestone%3A{}", milestones[0])).await;
+    let (frame, _) = task_frame(detail_live.body_mut()).await;
+    let detail_cursor = cursor(&frame);
+    assert!(matches!(
+        f.write(MilestoneFocusFixture::focus(None)).await,
+        ants_proto::TaskOutcome::FocusApplied { .. } | ants_proto::TaskOutcome::FocusChanged { .. }
+    ));
+    let (_, event) = task_frame(detail_live.body_mut()).await;
+    assert_eq!(event["key"], milestones[0].to_string());
+    assert_eq!(event["body"]["boards"][0]["focus"]["status"], "unfocused");
+    detail_connection.abort();
+    let (mut detail_replay, detail_replay_connection) =
+        f.open(Some(&detail_cursor), &format!("milestone%3A{}", milestones[0])).await;
+    let (_, event) = task_frame(detail_replay.body_mut()).await;
+    assert_eq!(event["key"], milestones[0].to_string());
+    assert_eq!(event["body"]["boards"][0]["focus"]["status"], "unfocused");
+    detail_replay_connection.abort();
+    let reads = milestone_reads(&client).await;
+    let (mut all, all_connection) = f.open(Some(&initial_cursor), "milestones").await;
+    let mut statuses = std::collections::BTreeMap::new();
+    for _ in 0..4 {
+        let (_, event) = task_frame(all.body_mut()).await;
+        let id = event["key"].as_str().unwrap().to_owned();
+        statuses.entry(id).or_insert_with(Vec::new).push(event["body"]["boards"][0]["focus"]["status"].clone());
+    }
+    assert_eq!(statuses[&milestones[0].to_string()], vec![json!("pending"), json!("unfocused")]);
+    assert_eq!(statuses[&milestones[1].to_string()], vec![json!("focused"), json!("unfocused")]);
+    all_connection.abort();
+    assert_eq!(milestone_replay_seeds(reads).await, 1, "a multi-revision replay seeds its prior view once");
+    f.running.abort();
+    let _ = f.running.await;
+}
+
+async fn task_milestone_preview(
+    f: &Fixture,
+    port: u16,
+    jwt: &str,
+    key: &KeyPair,
+    milestone: &ants_proto::MilestoneId,
+    task: &ants_proto::TaskId,
+) {
+    use ants_proto::{TaskReadOp, TaskReadRequest};
+    let call = async |method: &str, path: &str, body: &[u8]| task_call(port, jwt, key, method, path, body).await;
+    let now = Utc::now();
+    let preview = TaskReadRequest {
+        id: Uuid::now_v7(),
+        by: "alice".parse().unwrap(),
+        route: ants_proto::TaskReadRoute::Person,
+        op: TaskReadOp::RemovalPreview {
+            milestone: milestone.clone(),
+            tasks: vec![task.clone()],
+            request_exclusion: true,
+        },
+        requested_at: now,
+        expires_at: now + chrono::Duration::seconds(60),
+    };
+    let preview_path = f.path("/milestones/removal-preview");
+    let body = serde_json::to_vec(&preview).unwrap();
+    let (status, _, value) = call("POST", &preview_path, &body).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["request_id"], preview.id.to_string());
+    assert_eq!(value["milestone"], milestone.to_string());
+    assert_eq!(value["items"][0]["task"], task.to_string());
+    assert_eq!(value["items"][0]["was_blocker"], true);
+    assert!(value["preview_digest"].as_str().unwrap().starts_with("sha256:"));
+    let (status, _, repeated) = call("POST", &preview_path, &body).await;
+    assert_eq!(status, StatusCode::OK, "{repeated}");
+    for field in ["request_id", "log_seq", "milestone_seq", "milestone", "preview_digest", "items"] {
+        assert_eq!(repeated[field], value[field], "{field}");
+    }
+}
+
+async fn task_queue_scope(
+    f: &Fixture,
+    port: u16,
+    jwt: &str,
+    key: &KeyPair,
+    by: &ants_proto::Requester,
+    task: &ants_proto::TaskId,
+    body: &mut hyper::body::Incoming,
+) {
+    use ants_proto::{TaskChange, TaskOp, TaskRequest};
+    let call = async |method: &str, path: &str, body: &[u8]| task_call(port, jwt, key, method, path, body).await;
+    let assign = TaskOp::Change {
+        task: task.clone(),
+        change: TaskChange::Assigned {
+            to: Some(ants_proto::Assignee::Human { human: "alice".parse().unwrap() }),
+            recoverable: false,
+        },
+    };
+    let request = TaskRequest::new(by, assign);
+    let (status, _, value) = call("POST", &f.path("/tasks/requests"), &serde_json::to_vec(&request).unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["outcome"]["outcome"], "applied", "{value}");
+    let (status, _, value) = call("GET", &f.path("/queue/alice"), b"").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["items"][0]["task"], task.to_string());
+    let (frame, event) = loop {
+        let (frame, event) = task_frame(body).await;
+        if event["scope"] == "queue:alice" {
+            break (frame, event);
+        }
+        assert!(frame.starts_with("event: change\n"), "{frame}");
+    };
+    assert!(frame.starts_with("event: change\n"), "{frame}");
+    assert_eq!(event["scope"].as_str(), Some("queue:alice"));
+    assert_eq!(event["kind"], "queue");
+    assert_eq!(event["key"], format!("alice.{}", task.key()));
+    assert_eq!(event["body"], value["items"][0]);
+    let (mut sender, conn) =
+        http1::handshake(TokioIo::new(TcpStream::connect(("127.0.0.1", port)).await.unwrap())).await.unwrap();
+    let connection = tokio::spawn(conn);
+    let scopes = format!("{}?stream={}&scope=queue%3Aalice", f.path("/events"), Uuid::new_v4());
+    let mut response = sender.send_request(signed("GET", &scopes, jwt, key, b"")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(task_event(response.body_mut()).await.0, "retry");
+    let (name, snapshot) = task_event(response.body_mut()).await;
+    assert_eq!(name, "snapshot");
+    assert_eq!(snapshot["entities"][0]["key"], event["key"]);
+    assert_eq!(snapshot["entities"][0]["rev"], event["rev"]);
+    assert_eq!(snapshot["entities"][0]["body"], event["body"]);
+    let token = frame.lines().find_map(|line| line.strip_prefix("id: ")).unwrap().to_owned();
+    let unassign = TaskRequest::new(
+        by,
+        TaskOp::Change { task: task.clone(), change: TaskChange::Assigned { to: None, recoverable: false } },
+    );
+    let (status, _, value) = call("POST", &f.path("/tasks/requests"), &serde_json::to_vec(&unassign).unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let (_, deleted) = loop {
+        let (name, event) = task_event(body).await;
+        if event["scope"] == "queue:alice" {
+            break (name, event);
+        }
+    };
+    assert_eq!(deleted["op"], "delete");
+    assert_eq!(deleted["key"], event["key"]);
+    assert!(deleted.get("body").is_none());
+    let (mut replay_sender, replay_conn) =
+        http1::handshake(TokioIo::new(TcpStream::connect(("127.0.0.1", port)).await.unwrap())).await.unwrap();
+    let replay_connection = tokio::spawn(replay_conn);
+    let mut reconnect = signed("GET", &scopes, jwt, key, b"");
+    reconnect.headers_mut().insert("last-event-id", token.parse().unwrap());
+    let mut replay = replay_sender.send_request(reconnect).await.unwrap();
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(task_event(replay.body_mut()).await.0, "retry");
+    let (_, deleted) = task_event(replay.body_mut()).await;
+    assert_eq!(deleted["op"], "delete");
+    assert_eq!(deleted["key"], event["key"]);
+    replay_connection.abort();
+    connection.abort();
+}
+
+async fn task_service(f: &Fixture, url: &str) -> (u16, JoinHandle<()>) {
+    let (port, running, _) = task_service_with_state(f, url).await;
+    (port, running)
+}
+
+async fn task_service_with_state(f: &Fixture, url: &str) -> (u16, JoinHandle<()>, Service) {
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "server", "server");
+    let creds = f.state.join("task.creds");
+    credentials(&creds, &jwt, &key);
+    let port = ants_test_support::free_port();
+    let config = Config::parse(&format!(
+        "[server]\nlisten = \"127.0.0.1:{port}\"\ncolony = \"{}\"\nstate_dir = \"{}\"\nnats = \"{url}\"\ncreds = \"{}\"",
+        f.account.public_key(),
+        f.state.display(),
+        creds.display()
+    ))
+    .unwrap();
+    let service = Service::new(config).unwrap();
+    let clone = service.clone();
+    let running = tokio::spawn(async move { Box::pin(clone.run()).await.unwrap() });
+    ants_test_support::eventually("service task listener", async || {
+        TcpStream::connect(("127.0.0.1", port)).await.is_ok()
+    })
+    .await;
+    (port, running, service)
+}
+
+async fn task_event(body: &mut hyper::body::Incoming) -> (String, Value) {
+    let (_, value) = task_frame(body).await;
+    if value.is_null() {
+        return ("retry".to_owned(), value);
+    }
+    let name = if value.get("op").is_some() { "change" } else { "snapshot" };
+    (name.to_owned(), value)
+}
+
+async fn task_frame(body: &mut hyper::body::Incoming) -> (String, Value) {
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(10), body.frame()).await.unwrap().unwrap().unwrap();
+    let text = String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap();
+    if text.starts_with("retry: ") {
+        return (text, Value::Null);
+    }
+    assert!(text.contains("id: "), "{text}");
+    let event = text.lines().find_map(|line| line.strip_prefix("data: ")).unwrap();
+    let value = serde_json::from_str(event).unwrap();
+    (text, value)
+}
+
+async fn task_stores(js: &async_nats::jetstream::Context) -> u64 {
+    use ants_proto::Board;
+    for (bucket, history) in [
+        (ants_proto::DEVICES_BUCKET, 2),
+        (ants_proto::TASKS_BUCKET, 64),
+        (ants_proto::BOARDS_BUCKET, 2),
+        (ants_proto::TASK_QUEUE_BUCKET, 2),
+        (ants_proto::TEAMS_BUCKET, 2),
+        (ants_proto::IDENTITIES_BUCKET, 2),
+        (ants_proto::HUMANS_BUCKET, 2),
+    ] {
+        js.create_key_value(async_nats::jetstream::kv::Config { bucket: bucket.into(), history, ..Default::default() })
+            .await
+            .unwrap();
+    }
+    let board = Board {
+        prefix: "demo".parse().unwrap(),
+        title: "Demo".into(),
+        description: None,
+        team: "team".parse().unwrap(),
+        owner: "alice".parse().unwrap(),
+        created_by: "alice".parse().unwrap(),
+        created_at: Utc::now(),
+        paused: None,
+        reviews: Vec::new(),
+        channel: None,
+    };
+    let boards = js.get_key_value(ants_proto::BOARDS_BUCKET).await.unwrap();
+    boards.put("demo", serde_json::to_vec(&board).unwrap().into()).await.unwrap()
+}
+
+async fn task_call(
+    port: u16,
+    jwt: &str,
+    key: &KeyPair,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> (StatusCode, HeaderMap, Value) {
+    let (mut sender, conn) =
+        http1::handshake(TokioIo::new(TcpStream::connect(("127.0.0.1", port)).await.unwrap())).await.unwrap();
+    let connection = tokio::spawn(conn);
+    let mut request = signed(method, path, jwt, key, body);
+    if let Ok(value) = serde_json::from_slice::<Value>(body)
+        && let Some(id) = value["id"].as_str()
+    {
+        request.headers_mut().insert("idempotency-key", id.parse().unwrap());
+    }
+    let response = sender.send_request(request).await.unwrap();
+    let (status, headers) = (response.status(), response.headers().clone());
+    let body = response.collect().await.unwrap().to_bytes();
+    connection.abort();
+    (status, headers, serde_json::from_slice::<Value>(&body).unwrap())
+}
+
+async fn task_streams(
+    f: &Fixture,
+    port: u16,
+    jwt: &str,
+    key: &KeyPair,
+    by: &ants_proto::Requester,
+    task: &ants_proto::TaskId,
+    path: &str,
+) {
+    use ants_proto::{TaskOp, TaskRequest};
+    let call = async |method: &str, path: &str, body: &[u8]| task_call(port, jwt, key, method, path, body).await;
+    let (mut sender, conn) =
+        http1::handshake(TokioIo::new(TcpStream::connect(("127.0.0.1", port)).await.unwrap())).await.unwrap();
+    let connection = tokio::spawn(conn);
+    let scopes = format!(
+        "{}?stream={}&scope=boards&scope=board%3Ademo&scope=task%3A{task}&scope=queue%3Aalice&scope=milestones",
+        f.path("/events"),
+        Uuid::new_v4()
+    );
+    let mut response = sender.send_request(signed("GET", &scopes, jwt, key, b"")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(10), response.body_mut().frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap().starts_with("retry: "));
+    for _ in 0..5 {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(10), response.body_mut().frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap();
+        assert!(text.starts_with("event: snapshot\n"), "{text}");
+        assert!(text.contains("id: "), "{text}");
+    }
+    let note = TaskRequest::new(
+        by,
+        TaskOp::Change { task: task.clone(), change: ants_proto::TaskChange::Noted { note: "live".into() } },
+    );
+    let (status, _, value) = call("POST", path, &serde_json::to_vec(&note).unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let mut changes = Vec::new();
+    while changes.len() < 2 {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(10), response.body_mut().frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap();
+        if text.starts_with("event: change\n")
+            && (text.contains("board:demo") || text.contains(&format!("task:{task}")))
+        {
+            assert!(text.contains("id: "), "{text}");
+            changes.push(text);
+        }
+    }
+    assert!(changes.iter().any(|frame| frame.contains("board:demo")));
+    assert!(changes.iter().any(|frame| frame.contains(&format!("task:{task}"))));
+    connection.abort();
+    let task_change = changes.iter().find(|frame| frame.contains(&format!("task:{task}"))).unwrap();
+    let token = task_change.lines().find_map(|line| line.strip_prefix("id: ")).unwrap();
+    let (mut sender, conn) =
+        http1::handshake(TokioIo::new(TcpStream::connect(("127.0.0.1", port)).await.unwrap())).await.unwrap();
+    let connection = tokio::spawn(conn);
+    let scopes = format!("{}?stream={}&scope=task%3A{task}", f.path("/events"), Uuid::new_v4());
+    let mut reconnect = signed("GET", &scopes, jwt, key, b"");
+    reconnect.headers_mut().insert("last-event-id", token.parse().unwrap());
+    let mut response = sender.send_request(reconnect).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(10), response.body_mut().frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap().starts_with("retry: "));
+    let note = TaskRequest::new(
+        by,
+        TaskOp::Change {
+            task: task.clone(),
+            change: ants_proto::TaskChange::Edited {
+                title: Some("resumed".into()),
+                body: None,
+                acceptance: None,
+                kind: None,
+                no_trail: None,
+            },
+        },
+    );
+    let (status, _, value) = call("POST", path, &serde_json::to_vec(&note).unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(10), response.body_mut().frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap();
+    assert!(text.starts_with("event: change\n"), "{text}");
+    assert!(text.contains("resumed"), "{text}");
+    connection.abort();
+}
+
+#[tokio::test]
+async fn task_board_reconnect_replays_second_edit_without_another_write() {
+    use ants_proto::{TaskChange, TaskDraft, TaskOp, TaskRequest};
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = Fixture::new().await;
+    let client = async_nats::connect(&nats.url).await.unwrap();
+    let js = async_nats::jetstream::new(client);
+    task_stores(&js).await;
+    let (port, running) = task_service(&f, &nats.url).await;
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let by = ants_proto::Requester::Human("alice".parse().unwrap());
+    let path = f.path("/tasks/requests");
+    let call = async |method: &str, path: &str, body: &[u8]| task_call(port, &jwt, &key, method, path, body).await;
+    let mut tasks = Vec::new();
+    for title in ["first", "second"] {
+        let request = TaskRequest::new(
+            &by,
+            TaskOp::Create { board: "demo".parse().unwrap(), parent: None, draft: TaskDraft::new(title, 2) },
+        );
+        let (status, _, value) = call("POST", &path, &serde_json::to_vec(&request).unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        tasks.push(value["outcome"]["task"].as_str().unwrap().parse::<ants_proto::TaskId>().unwrap());
+    }
+    let (mut sender, conn) =
+        http1::handshake(TokioIo::new(TcpStream::connect(("127.0.0.1", port)).await.unwrap())).await.unwrap();
+    let connection = tokio::spawn(conn);
+    let scope = format!("{}?stream={}&scope=board%3Ademo", f.path("/events"), Uuid::new_v4());
+    let mut response = sender.send_request(signed("GET", &scope, &jwt, &key, b"")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(task_event(response.body_mut()).await.0, "retry");
+    let (_, initial) = task_event(response.body_mut()).await;
+    assert_eq!(initial["entities"].as_array().unwrap().len(), 2);
+    for task in &tasks {
+        let request = TaskRequest::new(
+            &by,
+            TaskOp::Change { task: task.clone(), change: TaskChange::Noted { note: "both".into() } },
+        );
+        let (status, _, value) = call("POST", &path, &serde_json::to_vec(&request).unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+    }
+    let (text, first) = task_frame(response.body_mut()).await;
+    assert_eq!(first["scope"], "board:demo");
+    let token = text.lines().find_map(|line| line.strip_prefix("id: ")).unwrap().to_owned();
+    let (_, second) = task_event(response.body_mut()).await;
+    assert_ne!(first["key"], second["key"]);
+    connection.abort();
+    let (mut sender, conn) =
+        http1::handshake(TokioIo::new(TcpStream::connect(("127.0.0.1", port)).await.unwrap())).await.unwrap();
+    let connection = tokio::spawn(conn);
+    let mut reconnect = signed("GET", &scope, &jwt, &key, b"");
+    reconnect.headers_mut().insert("last-event-id", token.parse().unwrap());
+    let mut response = sender.send_request(reconnect).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(task_event(response.body_mut()).await.0, "retry");
+    let (_, replayed) = task_event(response.body_mut()).await;
+    assert_eq!(replayed["scope"], "board:demo");
+    assert_eq!(replayed["key"], second["key"]);
+    assert!(tasks.iter().any(|task| replayed["key"] == task.to_string()));
+    connection.abort();
+    running.abort();
+    let _ = running.await;
 }
 
 #[tokio::test]

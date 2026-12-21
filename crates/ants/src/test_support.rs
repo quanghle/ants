@@ -152,6 +152,14 @@ impl Server {
         creds
     }
 
+    pub(crate) async fn keeper(&self) -> (Client, jetstream::Context) {
+        let creds = self.dir().join("keeper-test.creds");
+        crate::auth::issue_keeper(&self.dir().join("auth"), None, &creds).unwrap();
+        let (client, mut js) = bus::connect(&self.url, Some(&creds), None, &UserId::keeper(), "test").await.unwrap();
+        js.set_timeout(PATIENT);
+        (client, js)
+    }
+
     /// [`Server::connect`] with credentials of `user` issued in `role`.
     pub(crate) async fn connect_as(&self, user: &UserId, role: Role) -> (Client, jetstream::Context) {
         let creds = self.creds_as(user, role);

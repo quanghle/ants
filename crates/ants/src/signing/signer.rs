@@ -44,8 +44,8 @@ use ants_daemon::teams;
 use ants_daemon::trail::keeper;
 use ants_proto::{
     ACCOUNT_HOLDER_KEY, ANTS_VERSION, AccountHolder, AntReply, AntRequest, ApprovalDecision, ApprovalRequest,
-    DEVICES_BUCKET, ENROLL_REPEAT, EnrollLeaf, JsDomain, MACHINES_BUCKET, Permissions, STREAM, ThreadId, ToolCall,
-    UserId, Verdict, subject,
+    ENROLL_REPEAT, EnrollLeaf, JsDomain, MACHINES_BUCKET, Permissions, STREAM, ThreadId, ToolCall, UserId, Verdict,
+    subject,
 };
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream::stream::DirectGetErrorKind;
@@ -162,8 +162,7 @@ struct Waiting {
 
 /// `ants signer`: answer the ant requests of manager ants ([`AntRequest`]) over the server at `url`, signing with the
 /// account key in the auth directory `dir`, ants' reactions requests ([`reactions::serve`]), trail saves
-/// ([`keeper::serve`]), team changes ([`teams::keeper::serve`]) and task changes
-/// ([`ants_daemon::tasks::keeper::serve`]), until `stop` completes. Each run connects afresh every
+/// ([`keeper::serve`]) and team changes ([`teams::keeper::serve`]), until `stop` completes. Each run connects afresh every
 /// [`Options::reconnect`], with credentials it issues itself, and reads the revocations again; the templates are read
 /// for each request. Calls `report` with what it did with each request.
 pub async fn serve(
@@ -245,12 +244,7 @@ async fn signer_services(approver: &Approver, js_domain: Option<&JsDomain>) -> R
     let answering =
         reactions::serve(client.clone(), hub.clone(), js_domain.cloned(), reactions::Answering::ListsAndChanges);
     let keeping = keeper::serve(client.clone(), hub.clone(), js_domain.cloned());
-    let teams = teams::keeper::serve(client.clone(), hub.clone(), js_domain.cloned());
-    let admins = ants_daemon::tasks::keeper::AdminVerifier {
-        accounts: vec![approver.account.clone()],
-        devices: DirectKv::new(approver.hub(), js_domain, DEVICES_BUCKET).await?,
-    };
-    let tasks = ants_daemon::tasks::keeper::serve(client, hub, js_domain.cloned(), Some(admins));
+    let teams = teams::keeper::serve(client, hub, js_domain.cloned());
     Ok(vec![
         AbortOnDrop(tokio::spawn(async move {
             if let Err(e) = answering.await {
@@ -265,11 +259,6 @@ async fn signer_services(approver: &Approver, js_domain: Option<&JsDomain>) -> R
         AbortOnDrop(tokio::spawn(async move {
             if let Err(e) = teams.await {
                 tracing::warn!("answering team changes until the next reconnect: {e:#}");
-            }
-        })),
-        AbortOnDrop(tokio::spawn(async move {
-            if let Err(e) = tasks.await {
-                tracing::warn!("answering task changes until the next reconnect: {e:#}");
             }
         })),
     ])

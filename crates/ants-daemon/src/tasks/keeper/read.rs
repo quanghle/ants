@@ -26,7 +26,132 @@ mod preview;
 
 use milestones::Projection;
 
+/// An ordered milestone view seeded once and advanced through subsequent task-log revisions.
+pub struct MilestoneReplay {
+    view: View,
+    by: ants_proto::UserId,
+    route: TaskReadRoute,
+    id: Option<ants_proto::MilestoneId>,
+}
+
+impl MilestoneReplay {
+    /// The projected milestones at the current revision.
+    pub fn snapshots(&self) -> Result<Vec<ants_proto::MilestoneSnapshot>> {
+        let projection = Projection::new(
+            &self.view,
+            Viewer { by: self.by.clone(), web: self.route == TaskReadRoute::Web },
+            Utc::now(),
+        );
+        let ids = if let Some(id) = &self.id {
+            if !self.view.milestones.contains_key(id) {
+                return Ok(Vec::new());
+            }
+            vec![id.clone()]
+        } else {
+            self.view
+                .milestones
+                .values()
+                .filter(|record| record.milestone.phase != ants_proto::MilestonePhase::Complete)
+                .map(|record| record.milestone.id.clone())
+                .collect()
+        };
+        ids.into_iter()
+            .map(|id| {
+                let query = ants_proto::ShowMilestoneQuery {
+                    milestone: id,
+                    board: None,
+                    task_scope: ants_proto::MilestoneTaskScope::Open,
+                    cursor: None,
+                    limit: None,
+                };
+                projection.show(&query).map_err(|error| anyhow::anyhow!("{error}"))
+            })
+            .collect()
+    }
+
+    /// Fold one stored record in log order; unrelated rows only advance the revision.
+    pub fn take(&mut self, row: &ants_client::requests::Stored) {
+        self.view.upto = self.view.upto.max(row.seq);
+        if let Some(key) = ants_proto::subject::kv_key(ants_proto::TASKS_BUCKET, &row.subject)
+            && !row.headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("KV-Operation") && matches!(value.as_str(), "DEL" | "PURGE")
+            })
+        {
+            self.view.record_at(&ants_client::tasks::KeyMessage {
+                seq: row.seq,
+                key: key.to_owned(),
+                value: Some(row.payload.clone()),
+            });
+        }
+    }
+}
+
 impl Keeper {
+    /// Seed a milestone replay once at the cursor's prior revision.
+    pub async fn milestone_replay(
+        &self,
+        by: &ants_proto::UserId,
+        route: TaskReadRoute,
+        id: Option<ants_proto::MilestoneId>,
+        at: u64,
+    ) -> Result<MilestoneReplay> {
+        let mut replay = MilestoneReplay { view: View::default(), by: by.clone(), route, id };
+        if at > 0 {
+            self.stores
+                .tasks
+                .each_through(">", ants_client::requests::Position::from_seq(1), Some(at), |entry| {
+                    if let crate::records::direct_kv::Entry::Put { seq, key, value, .. } = entry
+                        && seq <= at
+                    {
+                        replay.view.upto = seq;
+                        replay.view.record_at(&ants_client::tasks::KeyMessage { seq, key, value });
+                    }
+                })
+                .await?;
+        }
+        replay.view.upto = at;
+        Ok(replay)
+    }
+
+    /// One consistent projection of the milestone scope, with every detail from the same task-log head.
+    pub async fn milestone_scope(
+        &self,
+        by: &ants_proto::UserId,
+        route: TaskReadRoute,
+        id: Option<ants_proto::MilestoneId>,
+    ) -> Result<(u64, Vec<ants_proto::MilestoneSnapshot>)> {
+        let mut state = self.state.lock().await;
+        if let Err(refusal) = self.catch_up(&mut state.view).await? {
+            anyhow::bail!("{refusal}");
+        }
+        let view = &state.view;
+        let projection = Projection::new(view, Viewer { by: by.clone(), web: route == TaskReadRoute::Web }, Utc::now());
+        let ids = if let Some(id) = id {
+            if !view.milestones.contains_key(&id) {
+                return Ok((view.upto, Vec::new()));
+            }
+            vec![id]
+        } else {
+            view.milestones
+                .values()
+                .filter(|record| record.milestone.phase != ants_proto::MilestonePhase::Complete)
+                .map(|record| record.milestone.id.clone())
+                .collect()
+        };
+        let mut snapshots = Vec::new();
+        for id in ids {
+            let query = ants_proto::ShowMilestoneQuery {
+                milestone: id,
+                board: None,
+                task_scope: ants_proto::MilestoneTaskScope::Open,
+                cursor: None,
+                limit: None,
+            };
+            snapshots.push(projection.show(&query).map_err(|error| anyhow::anyhow!("{error}"))?);
+        }
+        Ok((view.upto, snapshots))
+    }
+
     /// The answer to `request`, whose subject was checked ([`TaskReadRequest::check_subject`]), as the log stands
     /// once caught up; None for a request expired, whose reader stopped waiting. Fails only when a store is
     /// unreachable, for the reader to ask again.

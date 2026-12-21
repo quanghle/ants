@@ -1049,7 +1049,7 @@ pub(super) fn entity(key: &str, value: Option<&[u8]>) -> Option<(EntityKind, Str
     Some((EntityKind::TrailProgress, format!("{run}.{part}"), None))
 }
 
-fn matches_scope(scope: &Scope, key: &str, kind: EntityKind) -> bool {
+pub(super) fn matches_scope(scope: &Scope, key: &str, kind: EntityKind) -> bool {
     match scope.as_str() {
         "trail-runs" => true,
         value => value.strip_prefix("trail-run:").is_some_and(|id| match kind {
@@ -1076,7 +1076,7 @@ async fn head(js: &async_nats::jetstream::Context) -> Result<(u64, u64)> {
     Ok((info.state.first_sequence, info.state.last_sequence))
 }
 
-async fn snapshot(kv: &DirectKv, scope: &Scope) -> Result<(Snapshot, u64)> {
+pub(super) async fn snapshot(kv: &DirectKv, scope: &Scope) -> Result<(Snapshot, u64)> {
     let found = kv.lasts(">").await?;
     let mut entities = Vec::new();
     for message in found.messages {
@@ -1093,7 +1093,7 @@ async fn snapshot(kv: &DirectKv, scope: &Scope) -> Result<(Snapshot, u64)> {
     ))
 }
 
-fn bounded(body: Option<serde_json::Value>) -> Option<serde_json::Value> {
+pub(super) fn bounded(body: Option<serde_json::Value>) -> Option<serde_json::Value> {
     body.filter(|value| serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= 256 * 1024))
 }
 

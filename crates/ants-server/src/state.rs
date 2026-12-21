@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,7 @@ pub(crate) struct State {
     pub origins: HashSet<String>,
     pub colonies: HashMap<String, Arc<Colony>>,
     pub bus: Option<Bus>,
+    pub keeper: OnceLock<Arc<ants_daemon::tasks::keeper::Keeper>>,
     pub js: std::sync::OnceLock<async_nats::jetstream::Context>,
     pub cursor: ants_proto::api::CursorCodec,
     pub server: String,
@@ -144,6 +146,7 @@ impl State {
             origins: config.allowed_origins.into_iter().collect(),
             colonies,
             bus,
+            keeper: OnceLock::new(),
             js: std::sync::OnceLock::new(),
             cursor: codec,
             server: cursor.server,
@@ -167,7 +170,6 @@ struct CursorRecord {
 
 struct Revocations {
     epoch: u64,
-    restore_epoch: u64,
     keys: HashMap<String, u64>,
     targets: HashSet<Target>,
     roles: HashMap<String, RoleRecord>,
@@ -177,6 +179,7 @@ struct Revocations {
     answers: HashMap<Uuid, u64>,
     reports: std::collections::BTreeMap<u64, DeviceRevocation>,
     rates: HashMap<String, (Instant, u32)>,
+    restore_epoch: u64,
     responses: HashMap<Uuid, ResponseRecord>,
     cursor_key: Vec<u8>,
     home: HashMap<String, (u64, u64, chrono::DateTime<chrono::Utc>)>,
@@ -240,8 +243,6 @@ struct Stream {
 #[derive(Serialize, Deserialize)]
 struct Record {
     epoch: u64,
-    #[serde(default)]
-    restore_epoch: u64,
     keys: HashMap<String, u64>,
     targets: HashSet<Target>,
     roles: HashMap<String, RoleRecord>,
@@ -250,6 +251,9 @@ struct Record {
     answers: HashMap<Uuid, u64>,
     #[serde(default)]
     reports: std::collections::BTreeMap<u64, DeviceRevocation>,
+    #[serde(default)]
+    restore_epoch: u64,
+    #[serde(default)]
     responses: HashMap<Uuid, ResponseRecord>,
     #[serde(default)]
     cursor_key: Vec<u8>,
@@ -305,13 +309,13 @@ impl Colony {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Record {
                 epoch: 0,
-                restore_epoch: 0,
                 keys: HashMap::new(),
                 targets: HashSet::new(),
                 roles: HashMap::new(),
                 idempotency: HashMap::new(),
                 answers: HashMap::new(),
                 reports: Default::default(),
+                restore_epoch: 0,
                 responses: HashMap::new(),
                 cursor_key: Vec::new(),
                 trail_answers: HashMap::new(),
@@ -323,7 +327,6 @@ impl Colony {
             trail_cursor_key: cursor_key,
             inner: Mutex::new(Revocations {
                 epoch: record.epoch,
-                restore_epoch: record.restore_epoch,
                 keys: record.keys,
                 targets: record.targets,
                 roles: record.roles,
@@ -333,6 +336,7 @@ impl Colony {
                 answers: record.answers,
                 reports: record.reports,
                 rates: HashMap::new(),
+                restore_epoch: record.restore_epoch,
                 responses: record.responses,
                 cursor_key: record.cursor_key,
                 home: HashMap::new(),
@@ -403,25 +407,25 @@ impl Colony {
         self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).restore_epoch
     }
 
-    pub(crate) fn inflight(&self, id: Uuid) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    pub(crate) fn inflight(&self, id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
         let mut inflight = self.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(held) = inflight.get(&id).and_then(std::sync::Weak::upgrade) {
             return held;
         }
         inflight.retain(|_, held| held.strong_count() != 0);
-        let held = std::sync::Arc::new(tokio::sync::Mutex::new(()));
-        inflight.insert(id, std::sync::Arc::downgrade(&held));
+        let held = Arc::new(tokio::sync::Mutex::new(()));
+        inflight.insert(id, Arc::downgrade(&held));
         held
     }
 
-    pub(crate) fn home_guard(&self, human: &UserId) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    pub(crate) fn home_guard(&self, human: &UserId) -> Arc<tokio::sync::Mutex<()>> {
         let mut guards = self.homes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(held) = guards.get(human).and_then(std::sync::Weak::upgrade) {
             return held;
         }
         guards.retain(|_, held| held.strong_count() != 0);
-        let held = std::sync::Arc::new(tokio::sync::Mutex::new(()));
-        guards.insert(human.clone(), std::sync::Arc::downgrade(&held));
+        let held = Arc::new(tokio::sync::Mutex::new(()));
+        guards.insert(human.clone(), Arc::downgrade(&held));
         held
     }
 
@@ -499,7 +503,9 @@ impl Colony {
         (entry.1, entry.2)
     }
 
-    pub(crate) fn cursor_codec(&self) -> Result<ants_proto::api::CursorCodec, ants_proto::api::CursorError> {
+    pub(crate) fn cursor_codec(
+        &self,
+    ) -> std::result::Result<ants_proto::api::CursorCodec, ants_proto::api::CursorError> {
         let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if inner.cursor_key.is_empty() {
             let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
@@ -638,18 +644,18 @@ impl Colony {
             body,
         };
         let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let prior_request = inner.idempotency.insert(id, (principal.user.public_key.clone(), request.to_vec()));
+        let prior = inner.idempotency.insert(id, (principal.user.public_key.clone(), request.to_vec()));
         let epoch = inner.epoch;
-        let prior_answer = inner.answers.insert(id, epoch);
+        let answer = inner.answers.insert(id, epoch);
         let previous = inner.responses.insert(id, stored);
         if let Err(error) = self.persist(&inner) {
-            if let Some(previous) = prior_request {
-                inner.idempotency.insert(id, previous);
+            if let Some(prior) = prior {
+                inner.idempotency.insert(id, prior);
             } else {
                 inner.idempotency.remove(&id);
             }
-            if let Some(previous) = prior_answer {
-                inner.answers.insert(id, previous);
+            if let Some(answer) = answer {
+                inner.answers.insert(id, answer);
             } else {
                 inner.answers.remove(&id);
             }
@@ -658,6 +664,22 @@ impl Colony {
             } else {
                 inner.responses.remove(&id);
             }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remember_idempotency(&self, principal: &Principal, id: Uuid, body: &[u8]) -> Result<()> {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.idempotency.contains_key(&id) {
+            return Ok(());
+        }
+        inner.idempotency.insert(id, (principal.user.public_key.clone(), body.to_vec()));
+        let epoch = inner.epoch;
+        inner.answers.insert(id, epoch);
+        if let Err(error) = self.persist(&inner) {
+            inner.idempotency.remove(&id);
+            inner.answers.remove(&id);
             return Err(error);
         }
         Ok(())
@@ -872,13 +894,13 @@ impl Colony {
     fn persist(&self, inner: &Revocations) -> Result<()> {
         let record = Record {
             epoch: inner.epoch,
-            restore_epoch: inner.restore_epoch,
             keys: inner.keys.clone(),
             targets: inner.targets.clone(),
             roles: inner.roles.clone(),
             idempotency: inner.idempotency.clone(),
             answers: inner.answers.clone(),
             reports: inner.reports.clone(),
+            restore_epoch: inner.restore_epoch,
             responses: inner.responses.clone(),
             cursor_key: inner.cursor_key.clone(),
             trail_answers: inner.trail_answers.clone(),

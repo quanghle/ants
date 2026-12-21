@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -326,7 +326,22 @@ impl Colony {
         std::fs::write(&config, "").unwrap();
         let mut command = self.base(&["signer", "--config", config.to_str().unwrap()]);
         command.env("ANTS_NATS_URL", &self.url).env("RUST_LOG", "info");
-        Daemon::spawn(&mut command, self.dir.join(format!("signer.{run}.log")))
+        let signer = Daemon::spawn(&mut command, self.dir.join(format!("signer.{run}.log")));
+        self.ok(self.base(&["auth", "server"]));
+        let keys: serde_json::Value = serde_json::from_str(&self.ok(self.base(&["auth", "keys", "--json"]))).unwrap();
+        let account = keys["bus"].as_str().unwrap();
+        let service = self.dir.join("service.toml");
+        std::fs::write(&service, format!("[server]\nlisten = \"127.0.0.1:0\"\ncolony = \"{account}\"\nstate_dir = \"{}\"\nnats = \"{}\"\ncreds = \"{}\"", self.dir.join("service-state").display(), self.url, self.auth.join("server.creds").display())).unwrap();
+        let log = self.dir.join(format!("service.{run}.log"));
+        let child = Command::new(std::env::current_exe().unwrap())
+            .arg("service-for-test")
+            .arg(service)
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(log).unwrap())
+            .spawn()
+            .unwrap();
+        *signer.extra.borrow_mut() = Some(child);
+        signer
     }
 
     /// Daemon `d` of `count`, serving every `count`-th of `ants` from the `d`-th, its log `daemon-D.RUN.log`.

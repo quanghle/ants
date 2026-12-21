@@ -7,6 +7,7 @@ mod messaging;
 mod registrations;
 mod routes;
 mod state;
+mod tasks;
 #[cfg(test)]
 mod tests;
 mod trails;
@@ -72,7 +73,22 @@ impl Service {
             None
         };
         if let Some(watcher) = self.state.bus.as_ref() {
-            let js = watcher.connect().await?;
+            let (client, js) = watcher.connection().await?;
+            let (client, js) = (client.clone(), js.clone());
+            let keeper = Arc::new(
+                ants_daemon::tasks::keeper::Keeper::open(&js, watcher.js_domain.as_ref()).await?.with_admins(Some(
+                    ants_daemon::tasks::keeper::AdminVerifier {
+                        accounts: vec![watcher.colony.clone()],
+                        devices: ants_daemon::records::direct_kv::DirectKv::new(
+                            &js,
+                            watcher.js_domain.as_ref(),
+                            ants_proto::DEVICES_BUCKET,
+                        )
+                        .await?,
+                    },
+                )),
+            );
+            let _ = self.state.keeper.set(keeper.clone());
             let _ = self.state.js.set(js.clone());
             let kv = js
                 .get_key_value(ants_proto::DEVICES_BUCKET)
@@ -127,7 +143,14 @@ impl Service {
                 }
             };
             let accept = self.accept(listener);
-            tokio::select! { result = accept => result, result = watch => result, result = progress => result }
+            let tasks = ants_daemon::tasks::keeper::serve_keeper(
+                client,
+                &keeper,
+                &js,
+                watcher.js_domain.as_ref(),
+                std::time::Duration::from_secs(120),
+            );
+            tokio::select! { result = accept => result, result = watch => result, result = progress => result, result = tasks => result }
         } else {
             self.accept(listener).await
         }
@@ -173,6 +196,19 @@ impl Service {
 
     fn observe(&self, key: &str, revocation: DeviceRevocation) -> Result<()> {
         self.colony(key).context("revocation bus colony is not configured")?.revoke(revocation)
+    }
+
+    async fn js(&self) -> ApiResult<Option<&async_nats::jetstream::Context>> {
+        if let Some(js) = self.state.js.get() {
+            return Ok(Some(js));
+        }
+        if let Some(bus) = &self.state.bus {
+            return bus.connect().await.map(Some).map_err(|error| {
+                tracing::error!(%error, "connecting service JetStream");
+                failure(ErrorCode::Unavailable)
+            });
+        }
+        Ok(None)
     }
 
     async fn request(&self, request: Request<hyper::body::Incoming>) -> Response<Body> {
@@ -271,6 +307,16 @@ impl Service {
         if let Some(key) = idempotency {
             colony.idempotency(principal, key, body)?;
         }
+        if let Some(key) = idempotency
+            && !tasks::is_route(route)
+            && let Some(mut result) = colony.response(key)
+        {
+            colony.fence(principal, colony.epoch())?;
+            if let Ok(value) = HeaderValue::from_str(&colony.epoch().to_string()) {
+                result.headers_mut().insert("ants-authz-epoch", value);
+            }
+            return Ok(result);
+        }
         if let Some(path_human) = path_human(path)
             && route.policy.row == Some(api::RowRule::Human)
             && !principal.owns(&decode(path_human))
@@ -288,21 +334,12 @@ impl Service {
             return Err(failure(ErrorCode::NotYours));
         }
         let prior = prior_trail_answer(colony, principal, idempotency, path, body, trail_route(path))?;
-        if let Some(key) = idempotency
-            && let Some(mut result) = colony.response(key)
-        {
-            colony.fence(principal, colony.epoch())?;
-            if let Ok(value) = HeaderValue::from_str(&colony.epoch().to_string()) {
-                result.headers_mut().insert("ants-authz-epoch", value);
-            }
-            return Ok(result);
-        }
         if let Some(value) = prior {
             return json(value);
         }
 
         let epoch = colony.epoch();
-        let mut result = match Box::pin(self.authorized(route, path, &head.headers, body, principal, colony)).await {
+        let mut result = match self.authorized(route, path, &head.headers, body, principal, colony).await {
             Ok(result) => result,
             Err(value) if idempotency.is_some() && (400..500).contains(&value.status) && value.status != 429 => {
                 problem(value)
@@ -312,14 +349,25 @@ impl Service {
         colony.fence(principal, epoch)?;
         remember_idempotency(colony, principal, idempotency, path, body, &result, trail_route(path))?;
         if let Some(key) = idempotency {
-            let (parts, result_body) = result.into_parts();
-            let response_body = result_body.collect().await.map_err(|_| failure(ErrorCode::Unavailable))?.to_bytes();
-            result = Response::from_parts(parts, Body::new(Full::new(response_body.clone())));
-            if result.status().is_success()
-                || (400..500).contains(&result.status().as_u16()) && result.status() != StatusCode::TOO_MANY_REQUESTS
-            {
-                colony.remember_response(principal, key, &result, response_body.to_vec(), body).map_err(|error| {
-                    tracing::error!(%error, "persisting service response");
+            if !tasks::is_route(route) {
+                let (parts, result_body) = result.into_parts();
+                let response_body =
+                    result_body.collect().await.map_err(|_| failure(ErrorCode::Unavailable))?.to_bytes();
+                result = Response::from_parts(parts, Body::new(Full::new(response_body.clone())));
+                if result.status().is_success()
+                    || (400..500).contains(&result.status().as_u16())
+                        && result.status() != StatusCode::TOO_MANY_REQUESTS
+                {
+                    colony.remember_response(principal, key, &result, response_body.to_vec(), body).map_err(
+                        |error| {
+                            tracing::error!(%error, "persisting service response");
+                            failure(ErrorCode::Unavailable)
+                        },
+                    )?;
+                }
+            } else {
+                colony.remember_idempotency(principal, key, body).map_err(|error| {
+                    tracing::error!(%error, "persisting service idempotency");
                     failure(ErrorCode::Unavailable)
                 })?;
             }
@@ -412,6 +460,7 @@ impl Service {
                 })?;
                 json(DeviceRevocation { epoch: Some(colony.epoch()), ..revocation })
             }
+            _ if tasks::is_route(route) => tasks::route(self, route, path, headers, body, principal, colony).await,
             ("GET", "/v1/colonies/{c}/events") => self.events(route, path, headers, principal, colony).await,
             (
                 "GET",
@@ -566,6 +615,9 @@ impl Service {
         let values = query(path, "scope");
         let scopes = values.iter().map(|v| decode(v)).collect::<Vec<_>>();
         let scopes = api::scopes(&scopes.iter().map(String::as_str).collect::<Vec<_>>()).map_err(failure)?;
+        for scope in &scopes {
+            tasks::validate_scope(scope)?;
+        }
         if scopes.is_empty() || scopes.iter().collect::<std::collections::HashSet<_>>().len() != scopes.len() {
             return Err(failure(ErrorCode::InvalidRequest));
         }
@@ -582,7 +634,14 @@ impl Service {
             return Err(failure(ErrorCode::Forbidden));
         }
         if scopes.iter().any(|scope| trails::is_trail_scope(scope.as_str())) {
-            return self.trail_events(path, headers, principal, colony).await;
+            if scopes.iter().any(tasks::is_scope) {
+                self.start_progress().await.map_err(|error| {
+                    tracing::error!(%error, "starting durable trail progress for mixed SSE");
+                    failure(ErrorCode::Unavailable)
+                })?;
+            } else {
+                return self.trail_events(path, headers, principal, colony).await;
+            }
         }
         if self.state.js.get().is_none()
             && let Some(bus) = &self.state.bus
@@ -608,17 +667,14 @@ impl Service {
         }
         let result = events::open(
             colony,
-            self.state.js.get(),
-            &self.state.cursor,
-            &self.state.server,
+            self.js().await?,
+            self.state.keeper.get().map(AsRef::as_ref),
             principal,
-            scopes,
             cursor,
-            self.state.replay_window,
+            &self.state,
+            scopes,
             opened,
             stream,
-            self.state.metrics.clone(),
-            self.state.bus.as_ref().and_then(|bus| bus.js_domain.clone()),
         )
         .await;
         let (initial, live) = match result {
@@ -640,14 +696,10 @@ impl Service {
             initial,
             out,
             (size.clone(), drain.clone()),
+            self.state.keeper.get().cloned(),
         );
         tokio::spawn(engine.run());
-        let stream = futures::stream::unfold((input, size, drain), |(mut input, size, drain)| async move {
-            let value = input.recv().await?;
-            size.fetch_sub(value.len(), std::sync::atomic::Ordering::Relaxed);
-            drain.notify_one();
-            Some((Ok(Frame::data(Bytes::from(value))), (input, size, drain)))
-        });
+        let stream = fenced_event_stream(input, size, drain, colony.clone(), principal.clone());
         let body = Body::new(StreamBody::new(stream));
         let mut response = Response::new(body);
         *response.status_mut() = StatusCode::OK;
@@ -657,10 +709,12 @@ impl Service {
     }
 }
 
+type MessagingPrevious = std::collections::HashMap<String, std::collections::HashMap<String, api::Entity>>;
+
 #[derive(Default)]
 struct LiveState {
     cursor: Option<String>,
-    home: std::collections::HashMap<String, std::collections::HashMap<String, api::Entity>>,
+    home: MessagingPrevious,
     resets: std::collections::HashSet<String>,
 }
 
@@ -718,7 +772,7 @@ impl LiveState {
         }
         let mut forwarded = Vec::new();
         for entity in snapshot.entities {
-            if old.get(&entity.key).is_none_or(|previous| previous.rev != entity.rev || previous.body != entity.body) {
+            if old.get(&entity.key).is_none_or(|prior| prior.rev != entity.rev || prior.body != entity.body) {
                 let event = api::Event::Change(api::Change {
                     scope: snapshot.scope.clone(),
                     kind: entity.kind,
@@ -733,6 +787,35 @@ impl LiveState {
         }
         Ok(forwarded)
     }
+}
+
+fn fenced_event_stream(
+    input: tokio::sync::mpsc::UnboundedReceiver<String>,
+    size: Arc<std::sync::atomic::AtomicUsize>,
+    drain: Arc<tokio::sync::Notify>,
+    fence: Arc<Colony>,
+    fenced: Principal,
+) -> impl futures::Stream<Item = std::result::Result<Frame<Bytes>, Infallible>> {
+    futures::stream::unfold(
+        (input, size, drain, fence, fenced, false),
+        |(mut input, size, drain, fence, fenced, closed)| async move {
+            if closed {
+                return None;
+            }
+            let value = input.recv().await?;
+            size.fetch_sub(value.len(), std::sync::atomic::Ordering::Relaxed);
+            drain.notify_one();
+            if fence.check(&fenced).is_err() {
+                while let Ok(value) = input.try_recv() {
+                    size.fetch_sub(value.len(), std::sync::atomic::Ordering::Relaxed);
+                }
+                let event = ants_proto::api::Event::Revoked(ants_proto::api::Revoked { reason: "revoked".into() });
+                let value = event.frame(None).ok()?;
+                return Some((Ok(Frame::data(Bytes::from(value))), (input, size, drain, fence, fenced, true)));
+            }
+            Some((Ok(Frame::data(Bytes::from(value))), (input, size, drain, fence, fenced, false)))
+        },
+    )
 }
 
 fn event_stream(path: &str) -> ApiResult<uuid::Uuid> {
@@ -812,7 +895,7 @@ fn sender(body: &[u8], route: &Route) -> Option<String> {
         return value.get("admin")?.as_str().map(str::to_owned);
     }
     let field = match route.request? {
-        "Envelope" | "Message" => "from",
+        "Envelope" | "Message" | "WritableMessage" => "from",
         "TaskRequest" | "QueueRequest" | "QueueOperation" | "MemoriesRequest" | "TrailRequest" => "by",
         "ChannelAdminRequest" | "TeamAdminRequest" | "SaveTrailRequest" | "ReactionsRequest" => "ant",
         _ => return None,

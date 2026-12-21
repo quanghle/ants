@@ -1,5 +1,5 @@
 //! The forge's state bucket (`ants_forge_state`): the forge writes it per key, purging a key by a rollup of its subject
-//! without the right to purge the stream, `ants signer` reads and watches it, an ant neither; and what crosses a leaf
+//! without the right to purge the stream, the task keeper reads and watches it, an ant neither; and what crosses a leaf
 //! node's uplink.
 
 use std::time::SystemTime;
@@ -92,10 +92,10 @@ async fn the_forge_puts_reads_lists_and_purges_its_keys_but_not_the_stream() {
     assert!(kv.entry("clock.hub").await.unwrap().is_some(), "the entries stay");
 }
 
-/// `ants signer` reads the bucket by direct gets and watches it, and writes none; ants reach none of it, a human
+/// The task keeper reads the bucket by direct gets and watches it, and writes none; ants reach none of it, a human
 /// only sets it up.
 #[tokio::test]
-async fn the_signer_reads_and_watches_the_forge_state_and_an_ant_writes_none_of_it() {
+async fn the_keeper_reads_and_watches_the_forge_state_and_an_ant_writes_none_of_it() {
     let Some(server) = Server::start() else { return };
     let (human, dev_a, team) = (ants_test_support::human(), p("dev-a"), server.dir().join("auth"));
     let (_h, h_js) = server.connect(&human).await;
@@ -104,21 +104,25 @@ async fn the_signer_reads_and_watches_the_forge_state_and_an_ant_writes_none_of_
     let written = forge.get_key_value(FORGE_STATE_BUCKET).await.unwrap();
     written.put("pull.1", "open".into()).await.unwrap();
 
-    let signer = Approver::connect_signer(&server.url, &team, None, WAIT).await.unwrap();
-    let kv = signer.hub().get_key_value(FORGE_STATE_BUCKET).await.unwrap();
+    let creds = team.join("forge-keeper.creds");
+    issue_keeper(&team, None, &creds).unwrap();
+    let keeper = connect_to(&server.url, &creds, None, &UserId::keeper()).await;
+    let kv = keeper.get_key_value(FORGE_STATE_BUCKET).await.unwrap();
     assert_eq!(kv.entry("pull.1").await.unwrap().unwrap().value, "open");
     let mut watch = kv.watch_with_history(">").await.unwrap();
     let first = timeout(WAIT, watch.next()).await.unwrap().unwrap().unwrap();
     assert_eq!((first.key.as_str(), first.operation), ("pull.1", Operation::Put));
     written.put("pull.2", "open".into()).await.unwrap();
     let next = timeout(WAIT, watch.next()).await.unwrap().unwrap().unwrap();
-    assert_eq!(next.key, "pull.2", "the signer hears a put as it happens");
+    assert_eq!(next.key, "pull.2", "the keeper hears a put as it happens");
     written.purge("pull.2").await.unwrap();
     let purged = timeout(WAIT, watch.next()).await.unwrap().unwrap().unwrap();
     assert_eq!((purged.key.as_str(), purged.operation), ("pull.2", Operation::Purge));
-    assert!(denied(kv.put("pull.3", "x".into())).await, "the signer writes none");
+    assert!(denied(kv.put("pull.3", "x".into())).await, "the keeper writes none");
     assert!(denied(kv.purge("pull.1")).await, "nor purges any");
     assert_eq!(written.entry("pull.1").await.unwrap().unwrap().value, "open");
+    let signer = Approver::connect_signer(&server.url, &team, None, WAIT).await.unwrap();
+    assert!(denied(signer.hub().get_key_value(FORGE_STATE_BUCKET)).await, "the signer no longer owns task state");
 
     let (_a, a_js) = server.connect(&dev_a).await;
     assert!(denied(a_js.get_key_value(FORGE_STATE_BUCKET)).await, "an ant gets no stream info of it");
@@ -131,9 +135,9 @@ async fn the_signer_reads_and_watches_the_forge_state_and_an_ant_writes_none_of_
     assert!(h_js.get_stream(format!("KV_{FORGE_STATE_BUCKET}")).await.is_ok(), "a human sets it up and looks it up");
 }
 
-/// A forge and a signer on a leaf node, whose uplink carries their rights, reach the hub's bucket through its domain.
+/// A forge and a keeper on a leaf node, whose uplink carries their rights, reach the hub's bucket through its domain.
 #[tokio::test]
-async fn the_forge_and_the_signer_behind_a_leaf_node_reach_the_forge_state_on_the_hub() {
+async fn the_forge_and_the_keeper_behind_a_leaf_node_reach_the_forge_state_on_the_hub() {
     let leaf_port = free_port();
     let Some(hub) = crate::test_support::spawn_hub(leaf_port, "") else { return };
     let team = hub.dir().join("auth");
@@ -150,10 +154,53 @@ async fn the_forge_and_the_signer_behind_a_leaf_node_reach_the_forge_state_on_th
     issue_leaf_for(&team, &machine, &members, Some(&domain), &uplink).unwrap();
     let (jwt, _) = read_creds(&uplink).unwrap();
     let carried = allowed(&verified_body(&jwt).unwrap().1);
-    for rights in [Permissions::for_forge(), Permissions::for_task_keeper()] {
-        let rights = rights.with_uplink_js_domain(Some(&domain));
-        assert!(rights.publish.iter().all(|s| carried.publish.contains(s)), "the uplink carries {rights:?}");
+    let rights = Permissions::for_forge().with_uplink_js_domain(Some(&domain));
+    assert!(rights.publish.iter().all(|s| carried.publish.contains(s)), "the uplink carries {rights:?}");
+    let task_rights = Permissions::for_task_keeper().with_uplink_js_domain(Some(&domain));
+    let task_writes = [
+        format!("$JS.{domain}.API.$KV.{}.>", ants_proto::TASKS_BUCKET),
+        format!("$JS.{domain}.API.$KV.{}.>", ants_proto::TASK_QUEUE_BUCKET),
+    ];
+    let task_requests = [
+        "ants.taskadm.*",
+        "ants.taskadm.*.person",
+        "ants.taskadm.*.*.webhook",
+        "ants.taskread.*",
+        "ants.taskread.*.person",
+        "ants.taskread.*.web",
+    ];
+    for right in &task_writes {
+        assert!(task_rights.publish.iter().any(|item| item == right));
+        assert!(!carried.publish.iter().any(|item| item == right), "{right} belongs to the keeper");
     }
+    for right in task_requests {
+        assert!(task_rights.subscribe.iter().any(|item| item == right));
+        assert!(!carried.subscribe.iter().any(|item| item == right), "{right} belongs to the keeper");
+    }
+    let only = team.join("leaf-approver-only.creds");
+    let members = Members { humans: vec![human.clone()], enroll_approver: true, ..Default::default() };
+    issue_leaf_for(&team, &machine, &members, Some(&domain), &only).unwrap();
+    let (jwt, _) = read_creds(&only).unwrap();
+    let approver = allowed(&verified_body(&jwt).unwrap().1);
+    for right in &task_writes {
+        assert!(!approver.publish.iter().any(|item| item == right), "{right} belongs to the keeper");
+    }
+    for right in task_requests {
+        assert!(!approver.subscribe.iter().any(|item| item == right), "{right} belongs to the keeper");
+    }
+    let explicitly_kept = team.join("leaf-keeper.creds");
+    let members = Members { keeper: true, ..Default::default() };
+    issue_leaf_for(&team, &machine, &members, Some(&domain), &explicitly_kept).unwrap();
+    let (jwt, _) = read_creds(&explicitly_kept).unwrap();
+    let kept = allowed(&verified_body(&jwt).unwrap().1);
+    for right in &task_writes {
+        assert!(kept.publish.iter().any(|item| item == right), "{right} belongs to the keeper");
+    }
+    for right in task_requests {
+        assert!(kept.subscribe.iter().any(|item| item == right), "{right} belongs to the keeper");
+    }
+    let members = Members { forge: true, keeper: true, enroll_approver: true, ..Default::default() };
+    issue_leaf_for(&team, &machine, &members, Some(&domain), &uplink).unwrap();
 
     let account = load(&team.join(ACCOUNT_SEED)).unwrap().public_key();
     let leaf = NatsServer::spawn_with(|dir| {
@@ -180,8 +227,10 @@ async fn the_forge_and_the_signer_behind_a_leaf_node_reach_the_forge_state_on_th
     assert!(written.entry("clock.hub").await.unwrap().is_some());
     assert_eq!(keys(&written).await, ["clock.hub", "pull.1"]);
 
-    let signer = Approver::connect_signer(&leaf.url, &team, Some(&domain), WAIT).await.unwrap();
-    let kv = signer.hub().get_key_value(FORGE_STATE_BUCKET).await.unwrap();
+    let creds = team.join("forge-keeper.creds");
+    issue_keeper(&team, Some(&domain), &creds).unwrap();
+    let keeper = connect_to(&leaf.url, &creds, Some(&domain), &UserId::keeper()).await;
+    let kv = keeper.get_key_value(FORGE_STATE_BUCKET).await.unwrap();
     assert_eq!(kv.entry("pull.1").await.unwrap().unwrap().value, "open");
     let mut watch = kv.watch_with_history(">").await.unwrap();
     assert_eq!(timeout(WAIT, watch.next()).await.unwrap().unwrap().unwrap().key, "clock.hub");

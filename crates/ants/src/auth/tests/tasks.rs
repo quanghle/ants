@@ -1,11 +1,11 @@
 //! The task log under the credentials each holds: a human writes a board by compare-and-set and asks for tasks, an ant
-//! asks to start, park and close an attempt, and the keeper in `ants signer`, with the signer's own credentials, checks
+//! asks to start, park and close an attempt, and the keeper with its own credentials checks
 //! and appends each change, reading the team directory, the identities and the humans' entries, writes and deletes the
 //! queue's entries, and answers each on its requester's inbox; the ant and the human read the tasks and the queue with
 //! their own, a board of more tasks than one direct get of last messages may name among them, from the keys the log's
 //! stream info lists, as the keeper starts its view; and the dispatcher of an ant, on the ant's credentials, watches
 //! its queue and its team's, starts the attempt of a task a human assigns it and of a pool task of its area, by the
-//! signer's keeper, and wakes the ant in its inbox on each attempt's thread, a thread started in the channel the task's
+//! keeper, and wakes the ant in its inbox on each attempt's thread, a thread started in the channel the task's
 //! board names once the channel manager, on its own credentials, added the ant; and the daemon of an ant, on the ant's
 //! credentials, reads the colony entry of the daemon before it, ends as lost an attempt of a daemon gone and one whose
 //! message is never answered, prompts the ant once more and marks a task stalled, fires a wait on background commands,
@@ -83,24 +83,23 @@ pub(super) async fn with_board(
     assert!(boards.update("sq", serde_json::to_vec(&board).unwrap(), 0).await.unwrap());
 }
 
-/// The keeper of `server`'s signer, with the signer's own credentials, serving until aborted.
+/// The keeper of `server`, with its own credentials, serving until aborted.
 pub(super) async fn signer_keeper(server: &Server) -> tokio::task::JoinHandle<anyhow::Result<()>> {
-    let approver =
-        crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, WAIT)
-            .await
-            .unwrap();
-    tokio::spawn(async move { keeper::serve(approver.client.clone(), approver.hub().clone(), None, None).await })
+    let (client, js) = keeper_bus(server).await;
+    tokio::spawn(async move { keeper::serve(client, js, None, None).await })
+}
+
+async fn keeper_bus(server: &Server) -> (Client, jetstream::Context) {
+    let dir = server.dir().join("auth");
+    let creds = dir.join("task-test-keeper.creds");
+    issue_keeper(&dir, None, &creds).unwrap();
+    bus::connect(&server.url, Some(&creds), None, &UserId::keeper(), "test").await.unwrap()
 }
 
 /// [`signer_keeper`], reading the forge events of a source that announced no account after `grace`.
 async fn signer_keeper_graced(server: &Server, grace: Duration) -> tokio::task::JoinHandle<anyhow::Result<()>> {
-    let approver =
-        crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, WAIT)
-            .await
-            .unwrap();
-    tokio::spawn(async move {
-        keeper::serve_awaiting_announcements(approver.client.clone(), approver.hub().clone(), None, None, grace).await
-    })
+    let (client, js) = keeper_bus(server).await;
+    tokio::spawn(async move { keeper::serve_awaiting_announcements(client, js, None, None, grace).await })
 }
 
 /// The channel manager serving on its own credentials (`ants auth channel-manager`), the grants of `human` checked.
@@ -452,11 +451,8 @@ async fn forge_events_link_tasks_across_a_rename_without_duplicate_links_or_noti
     push["author"] = json!(format!("quang/{ant}"));
     push["actor"] = json!(format!("old/{ant}"));
     publish_forge(&js, &push).await;
-    let signer =
-        crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, WAIT)
-            .await
-            .unwrap();
-    read_forge(signer.hub(), FORGE_SOURCE, 101).await;
+    let (_, signer_js) = keeper_bus(&server).await;
+    read_forge(&signer_js, FORGE_SOURCE, 101).await;
     let pushed = links_of(&a_js, &task).await;
     let wait = WaitSpec {
         kind: WaitKind::PullRequest,
@@ -471,7 +467,7 @@ async fn forge_events_link_tasks_across_a_rename_without_duplicate_links_or_noti
     for event in [&checks, &review, &comment, &land] {
         publish_forge(&js, event).await;
     }
-    read_forge(signer.hub(), FORGE_SOURCE, 112).await;
+    read_forge(&signer_js, FORGE_SOURCE, 112).await;
     let recorded = links_of(&a_js, &task).await;
     let [Link::PullRequest { url: saved, merged: Some(merged), .. }] = &recorded[..] else { panic!("{recorded:?}") };
     assert_eq!(pushed, [link]);
@@ -495,12 +491,8 @@ async fn forge_events_link_tasks_only_for_the_buss_own_members_and_only_once_the
     bus::ensure_stream(&h_js).await.unwrap();
     let js = forge_publisher(&server, &h_js).await;
     let serving = signer_keeper(&server).await;
-    // The cursors are the signer's to read.
-    let signer =
-        crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, WAIT)
-            .await
-            .unwrap();
-    let signer_js = signer.hub().clone();
+    // The cursors are the keeper's to read.
+    let (_, signer_js) = keeper_bus(&server).await;
     let (announced, silent) = (FORGE_SOURCE, "src-without-announcement");
 
     let event = |source: &str, sequence: u64, task: &TaskId, thread: &ants_proto::ThreadId, who: &str| -> Value {
@@ -568,11 +560,7 @@ async fn an_event_of_a_source_that_never_announces_is_acked_unlinked_after_its_g
     bus::ensure_stream(&h_js).await.unwrap();
     let js = forge_publisher(&server, &h_js).await;
     let serving = signer_keeper_graced(&server, Duration::from_secs(2)).await;
-    let signer =
-        crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, WAIT)
-            .await
-            .unwrap();
-    let signer_js = signer.hub().clone();
+    let (_, signer_js) = keeper_bus(&server).await;
 
     let push = |source: &str, task: &TaskId, thread: &ants_proto::ThreadId| -> Value {
         json!({
@@ -755,12 +743,9 @@ async fn a_board_of_more_tasks_than_one_get_may_is_read_by_its_last_records_unde
     let (h_client, h_js) = server.connect(&human).await;
     let (a_client, a_js) = server.connect(&dev_a).await;
     with_board(&h_js, &human, (&a_js, &dev_a), Team::new(p("backend"), dev_a.clone(), human.clone())).await;
-    let approver =
-        crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, WAIT)
-            .await
-            .unwrap();
+    let (client, js) = keeper_bus(&server).await;
 
-    // Two records of each of more tasks than one get of last messages may name, stored with the signer's credentials,
+    // Two records of each of more tasks than one get of last messages may name, stored with the keeper's credentials,
     // which alone write the log.
     let tasks = ants_client::lasts::MULTI_LAST_MAX + 30;
     let by_human = Requester::Human(human.clone());
@@ -796,7 +781,7 @@ async fn a_board_of_more_tasks_than_one_get_may_is_read_by_its_last_records_unde
             let task = ants_proto::Task::apply(before.as_ref(), &event).unwrap();
             let payload = serde_json::to_vec(&ants_proto::TaskRecord { event, task }).unwrap();
             let subject = ants_proto::subject::kv(ants_proto::TASKS_BUCKET, id.key());
-            acks.push(approver.hub().publish(subject, payload.into()).await.unwrap());
+            acks.push(js.publish(subject, payload.into()).await.unwrap());
             last_request = Some((request, id));
         }
     }
@@ -815,14 +800,14 @@ async fn a_board_of_more_tasks_than_one_get_may_is_read_by_its_last_records_unde
         assert!(messages <= tasks as u64 + 10, "{messages} messages read for {tasks} tasks of 2 records");
     }
 
-    // The keeper, with the signer's credentials, starts its view the same way, and answers a repeat of a request a
+    // The keeper, with its own credentials, starts its view the same way, and answers a repeat of a request a
     // record of the second share names from it.
-    let keeper = keeper::Keeper::open(approver.hub(), None).await.unwrap();
+    let keeper = keeper::Keeper::open(&js, None).await.unwrap();
     let (request, id) = last_request.unwrap();
-    let before = received(&approver.client);
+    let before = received(&client);
     let outcome = keeper.answer(&request).await.unwrap();
     assert!(matches!(&outcome, TaskOutcome::Applied { task, .. } if *task == id), "{outcome:?}");
-    let messages = received(&approver.client) - before;
+    let messages = received(&client) - before;
     // One record of each task, then every record, all of them stored in the last minutes, for the requests they name.
     assert!(messages <= 3 * tasks as u64 + 20, "{messages} messages read to start");
 }

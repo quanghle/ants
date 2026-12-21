@@ -1,5 +1,5 @@
 //! Tests of `ants task` and `ants board` end to end on a server that enforces permissions: the keeper served with the
-//! signer's own credentials, the commands run with a human's real credentials (a board written by compare-and-set,
+//! keeper's own credentials, the commands run with a human's real credentials (a board written by compare-and-set,
 //! changes asked on `ants.taskadm.<human>.person`, the three buckets read), each refusal said as what to do, an ant's
 //! credentials reading but changing nothing, a board paused and resumed by a human with an ant's start refused
 //! meanwhile, a task an ant creates from an untrusted thread waiting in triage until the lead accepts it, and a task's
@@ -7,8 +7,6 @@
 //! to it, and cleared. The named human supplies input with the observed wait revision, and the task's history records
 //! the real supplier and changes to its labeled references; a dependency on a task of another board is added and removed
 //! after creation, each task showing it.
-
-use std::time::Duration;
 
 use ants_daemon::records::direct_kv::DirectKv;
 use ants_daemon::tasks::keeper;
@@ -100,13 +98,8 @@ async fn a_human_runs_a_board_and_its_tasks_through_the_keeper_of_the_signer() {
         description: None,
     };
     Box::pin(team(&nats, squid)).await.unwrap();
-    let wait = Duration::from_secs(5);
-    let approver =
-        crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, wait)
-            .await
-            .unwrap();
-    let signer =
-        tokio::spawn(ants_daemon::tasks::keeper::serve(approver.client.clone(), approver.hub().clone(), None, None));
+    let (client, keeper_js) = server.keeper().await;
+    let signer = tokio::spawn(ants_daemon::tasks::keeper::serve(client, keeper_js, None, None));
 
     // A board first: the keeper refuses a task of none, saying how to make it.
     let refused = run_task(&nats, "create 'Port the button' --board sq").await.unwrap_err();
@@ -406,12 +399,8 @@ async fn a_human_pauses_a_board_and_the_lead_accepts_what_an_untrusted_thread_cr
         description: None,
     };
     Box::pin(team(&nats, squid)).await.unwrap();
-    let wait = Duration::from_secs(5);
-    let approver =
-        crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, wait)
-            .await
-            .unwrap();
-    let signer = tokio::spawn(keeper::serve(approver.client.clone(), approver.hub().clone(), None, None));
+    let (client, keeper_js) = server.keeper().await;
+    let signer = tokio::spawn(keeper::serve(client, keeper_js, None, None));
     run_board(&nats, "create sq --title 'Solid squid' --team squid").await.unwrap();
     let button = created(&run_task(&nats, "create 'Port the button' --board sq --assign dev-a").await.unwrap());
     let (a_client, _) = server.connect(&p("dev-a")).await;
@@ -557,12 +546,8 @@ async fn blocked_work_is_named_on_boards_tasks_and_the_colony_s_blockers() {
     };
     Box::pin(team(&nats, create("squid", Some("zelda"), "dev-a"))).await.unwrap();
     Box::pin(team(&nats, create("loose", None, "dev-c"))).await.unwrap();
-    let wait = Duration::from_secs(5);
-    let approver =
-        crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, wait)
-            .await
-            .unwrap();
-    let signer = tokio::spawn(keeper::serve(approver.client.clone(), approver.hub().clone(), None, None));
+    let (client, keeper_js) = server.keeper().await;
+    let signer = tokio::spawn(keeper::serve(client, keeper_js, None, None));
     run_board(&nats, "create sq --title 'Solid squid' --team squid").await.unwrap();
     run_board(&nats, "create ot --title 'Odd tasks' --team loose").await.unwrap();
 
@@ -613,7 +598,7 @@ async fn blocked_work_is_named_on_boards_tasks_and_the_colony_s_blockers() {
     };
     let task = ants_proto::Task::apply(Some(&before), &event).unwrap();
     let record = serde_json::to_vec(&ants_proto::TaskRecord { event, task }).unwrap();
-    let keeper_js = jetstream::new(approver.client.clone());
+    let (_, keeper_js) = server.keeper().await;
     keeper_js
         .publish(ants_proto::subject::kv(ants_proto::TASKS_BUCKET, drop.key()), record.into())
         .await

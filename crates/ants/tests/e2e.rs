@@ -77,10 +77,8 @@ fn main() {
     if filters == ["soak"] {
         return soak::run_probe();
     }
-    match filters.as_slice() {
-        [probe] if probe == "lifecycle_burst" => return lifecycle_burst::measure(),
-        [mode, log] if mode == "lifecycle-probe-provider" => return lifecycle_burst::provider(Path::new(log)),
-        _ => {}
+    if special(&filters) {
+        return;
     }
     let tests: [(&str, fn()); _] = [
         ("ask_gets_the_reply_of_a_daemon_harness", ask_gets_the_reply_of_a_daemon_harness),
@@ -168,6 +166,22 @@ fn main() {
             println!("test {name} ... ok");
         }
     }
+}
+
+fn special(filters: &[String]) -> bool {
+    match filters {
+        [mode, config] if mode == "service-for-test" => service_for_test(Path::new(config)),
+        [probe] if probe == "lifecycle_burst" => lifecycle_burst::measure(),
+        [mode, log] if mode == "lifecycle-probe-provider" => lifecycle_burst::provider(Path::new(log)),
+        _ => return false,
+    }
+    true
+}
+
+fn service_for_test(config: &Path) {
+    let config = ants_server::Config::load(config).unwrap();
+    let service = ants_server::Service::new(config).unwrap();
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(service.run()).unwrap();
 }
 
 /// Make this test binary, the stub harness, available as `name` in `bin`.
@@ -1280,6 +1294,7 @@ fn read_log(path: &Path) -> String {
 struct Daemon {
     child: RefCell<Child>,
     log: PathBuf,
+    extra: RefCell<Option<Child>>,
 }
 
 impl Drop for Daemon {
@@ -1292,7 +1307,7 @@ impl Daemon {
     /// Start `command` with its standard error in the new file `log`.
     fn spawn(command: &mut Command, log: PathBuf) -> Self {
         let child = command.stdout(Stdio::null()).stderr(std::fs::File::create(&log).unwrap()).spawn().unwrap();
-        Self { child: RefCell::new(child), log }
+        Self { child: RefCell::new(child), log, extra: RefCell::new(None) }
     }
 
     fn pid(&self) -> u32 {
@@ -1336,6 +1351,10 @@ impl Daemon {
         let mut child = self.child.borrow_mut();
         let _ = child.kill();
         let _ = child.wait();
+        if let Some(child) = self.extra.borrow_mut().as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 

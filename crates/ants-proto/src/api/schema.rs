@@ -360,8 +360,9 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
         }
         "ServiceCreds" => add_named::<crate::accounts::SignedRecord<crate::accounts::ServiceCreds>>(name, components),
         _ => wire! {
-            "Message" => super::Message, "WritableMessage" => super::WritableMessage, "Envelope" => crate::Envelope, "TaskRequest" => crate::TaskRequest, "TaskReadRequest" => crate::TaskReadRequest,
+            "Message" => super::Message, "WritableMessage" => super::WritableMessage,
             "QueueOperation" => super::QueueOperation, "QueueOperationReply" => super::QueueOperationReply,
+            "Envelope" => crate::Envelope, "TaskRequest" => crate::TaskRequest, "TaskReadRequest" => crate::TaskReadRequest,
             "TaskReadReply" => crate::TaskReadReply, "TaskReply" => crate::TaskReply, "Task" => crate::Task,
             "Board" => crate::Board, "ReadMarker" => crate::ReadMarker, "AdminOrder" => crate::AdminOrder,
             "AdminOutcome" => crate::AdminOutcome, "ChannelAdminRequest" => crate::ChannelAdminRequest,

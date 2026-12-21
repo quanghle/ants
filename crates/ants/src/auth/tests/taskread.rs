@@ -19,6 +19,13 @@ async fn watched_creds(
     server.watched_prefix(prefix, &path).await
 }
 
+fn keeper_creds(server: &Server) -> String {
+    let team = server.dir().join("auth");
+    let path = team.join("taskread-keeper.creds");
+    issue_keeper(&team, None, &path).unwrap();
+    std::fs::read_to_string(path).unwrap()
+}
+
 /// No credentials of ants may publish it.
 const NOWHERE: &str = "nowhere.at.all";
 
@@ -120,8 +127,8 @@ async fn each_credential_asks_reads_of_the_tasks_and_hears_their_answers_only_on
     }
 
     // The keeper hears every read and asks none; it answers only on the replies' own subjects.
-    let signer = crate::auth::signer_creds(&team, None).unwrap();
-    let (keeper, mut errors) = watched_creds(&server, ants_proto::ENROLL_INBOX, &signer, "signer").await;
+    let creds = keeper_creds(&server);
+    let (keeper, mut errors) = watched_creds(&server, ants_proto::KEEPER_INBOX, &creds, "keeper").await;
     let heard = all(&[
         subject::ALL_TASKREAD_REQUESTS,
         subject::ALL_HUMAN_TASKREAD_REQUESTS,
@@ -146,8 +153,8 @@ async fn the_keeper_answers_a_human_s_cli_and_its_web_device_each_on_its_own_and
     let team = server.dir().join("auth");
     let (alice, dev_a) = (p("alice"), p("dev-a"));
 
-    let signer = crate::auth::signer_creds(&team, None).unwrap();
-    let (keeper, mut k_errors) = watched_creds(&server, ants_proto::ENROLL_INBOX, &signer, "signer").await;
+    let creds = keeper_creds(&server);
+    let (keeper, mut k_errors) = watched_creds(&server, ants_proto::KEEPER_INBOX, &creds, "keeper").await;
     let mut asked = keeper.subscribe(subject::ALL_TASKREAD_REQUESTS).await.unwrap();
     let mut asked_human = keeper.subscribe(subject::ALL_HUMAN_TASKREAD_REQUESTS).await.unwrap();
     let mut asked_web = keeper.subscribe(subject::ALL_WEB_TASKREAD_REQUESTS).await.unwrap();

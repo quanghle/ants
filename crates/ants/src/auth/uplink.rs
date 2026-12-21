@@ -43,7 +43,7 @@ pub fn issue_leaf(
 /// machine ([`webhook_permissions`]), what a forge on that leaf needs, what a keeper on it needs ([`Permissions::for_keeper`], without the buckets held in
 /// memory), and what `ants enroll` and `ants signer` on the machine
 /// need ([`Permissions::for_enroll_approver`], [`Permissions::for_reactions_responder`],
-/// [`Permissions::for_trail_keeper`], [`Permissions::for_team_keeper`], [`Permissions::for_task_keeper`]), and connect
+/// [`Permissions::for_trail_keeper`], [`Permissions::for_team_keeper`]), and connect
 /// only as a leaf node, not as a client. Also writes the store account credentials of the leaf's second uplink beside them
 /// ([`leaf_store_creds`]), and the system account credentials of its third ([`leaf_system_creds`]), both recorded and
 /// revoked with them under the same name and with the same lifetime. A colony on a shared cluster ([`holds_operator`]

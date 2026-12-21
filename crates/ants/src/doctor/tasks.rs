@@ -1,4 +1,4 @@
-//! Tasks: whether the keeper in `ants signer` answers each ant's task changes and the CLI's human's, whether the
+//! Tasks: whether the keeper in `ants-server serve` answers each ant's task changes and the CLI's human's, whether the
 //! credentials asking carry the task board's rights at all, what the boards hold that nothing moves: a board whose
 //! team has no lead (so no clocks) or that names a channel that does not exist, tasks assigned to ants no daemon
 //! serves, and the stalled and overdue tasks; and the
@@ -47,14 +47,14 @@ fn renewal(path: &Path) -> Vec<String> {
 }
 
 /// The warning of credentials at `path`, of `holder`, lacking the right to ask the keeper on `asks`: the server drops
-/// each task change they ask, whatever `ants signer` does.
+/// each task change they ask, whatever `ants-server serve` does.
 pub(super) fn lacking(check: String, holder: &str, path: &Path, asks: &str) -> Check {
     Check::warn(
         check,
         format!(
             "the credentials of {holder} ({}) lack the task board's rights (asking the keeper on {asks}, reading \
              {TASKS_BUCKET}, {BOARDS_BUCKET} and {TASK_QUEUE_BUCKET}), so the server drops each task change asked \
-             with them, whatever ants signer does; renew the credentials",
+             with them, whatever ants-server serve does; renew the credentials",
             path.display()
         ),
         renewal(path),
@@ -76,27 +76,23 @@ fn answered(check: String, answer: anyhow::Result<Option<TaskOutcome>>, wait: Du
     match answer {
         Ok(Some(TaskOutcome::Refused { refusal: TaskRefusal::NoLog })) => Check::warn(
             check,
-            format!("ants signer answers, but the bus keeps no {TASKS_BUCKET}: task changes fail"),
+            format!("ants-server answers, but the bus keeps no {TASKS_BUCKET}: task changes fail"),
             vec!["ants init".to_owned()],
         ),
         Ok(Some(TaskOutcome::Refused {
             refusal: refusal @ (TaskRefusal::Expired | TaskRefusal::Unreadable { .. } | TaskRefusal::Invalid { .. }),
-        })) => Check::warn(check, format!("ants signer refuses {asker} task changes: {refusal}"), Vec::new()),
-        Ok(Some(_)) => Check::ok(check, "ants signer answers task changes"),
+        })) => Check::warn(check, format!("ants-server refuses {asker} task changes: {refusal}"), Vec::new()),
+        Ok(Some(_)) => Check::ok(check, "ants-server answers task changes"),
         Ok(None) => Check::warn(
             check,
             format!("nothing answers {asker} task changes within {}s: task changes fail", wait.as_secs()),
-            vec![
-                "ants signer on the machine holding the account key (scripts/install-units.sh --signer runs it as a \
-                 service)"
-                    .to_owned(),
-            ],
+            vec!["ants-server serve with [server] colony, nats and creds (issue ants auth server)".to_owned()],
         ),
         Err(e) => Check::skip(check, format!("asking: {e:#}")),
     }
 }
 
-/// Whether the keeper in `ants signer` answers each ant's task changes: asked as the ant, where its daemon connects
+/// Whether the keeper in `ants-server serve` answers each ant's task changes: asked as the ant, where its daemon connects
 /// ([`probe`]). Credentials lacking the right to ask are told apart, naming their renewal, as the server drops what
 /// they ask whether a keeper runs or not. An ant without credentials, on an open server, asks no one: its daemon keeps
 /// the log itself.

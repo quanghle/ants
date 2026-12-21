@@ -380,13 +380,8 @@ async fn a_board_s_webhook_has_the_signer_s_keeper_create_one_untrusted_task_per
     };
     let boards = DirectKv::whole(&js, None, BOARDS_BUCKET).await.unwrap().past_relays();
     assert!(boards.update("sq", serde_json::to_vec(&board).unwrap(), 0).await.unwrap());
-    let auth = server.dir().join("auth");
-    let approver =
-        crate::credentials::approver::Approver::connect_signer(&server.url, &auth, None, Duration::from_secs(5))
-            .await
-            .unwrap();
-    let keeping =
-        tokio::spawn(async move { keeper::serve(approver.client.clone(), approver.hub().clone(), None, None).await });
+    let (client, keeper_js) = server.keeper().await;
+    let keeping = tokio::spawn(async move { keeper::serve(client, keeper_js, None, None).await });
 
     let ci = p("ci");
     let creds = creds(&server, &ci, Destination::Board("sq".parse().unwrap()));

@@ -1,7 +1,5 @@
-//! `ants milestone` end to end through the keeper served with the signer's credentials, run with a human's real
+//! `ants milestone` end to end through the keeper served with its own credentials, run with a human's real
 //! credentials.
-
-use std::time::Duration;
 
 use ants_daemon::records::direct_kv::DirectKv;
 use ants_proto::{AntIdentity, IDENTITIES_BUCKET, Link, MergedPull, Role, TaskChange, TaskId, TaskOp, UserId};
@@ -52,12 +50,8 @@ pub(super) async fn ants(nats: &Nats<'_>, args: &str) -> Result<String, String> 
 }
 
 pub(super) async fn keeper(server: &Server) -> tokio::task::JoinHandle<anyhow::Result<()>> {
-    let wait = Duration::from_secs(5);
-    let approver =
-        crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, wait)
-            .await
-            .unwrap();
-    tokio::spawn(ants_daemon::tasks::keeper::serve(approver.client.clone(), approver.hub().clone(), None, None))
+    let (client, js) = server.keeper().await;
+    tokio::spawn(ants_daemon::tasks::keeper::serve(client, js, None, None))
 }
 
 /// The id the first line of a `created …` or `milestone … changed` answer names.

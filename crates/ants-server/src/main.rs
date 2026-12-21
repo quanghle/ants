@@ -32,7 +32,7 @@ async fn main() -> Result<()> {
             let path = config_path(config)?;
             let config = Config::load(&path)?;
             let service = Service::new(config).context("configuring ants-server")?;
-            service.run().await
+            Box::pin(service.run()).await
         }
     }
 }

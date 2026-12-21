@@ -64,6 +64,17 @@ protocol are advertised by the version route; a mismatch names the appropriate u
 reason, priority and optional attempt fence and wait. The messaging `POST …/queue` remains the separate cancel and
 withdraw operation.
 
+`POST …/tasks/requests` takes a `TaskRequest` whose `id` equals `Idempotency-Key`; its `by` is the authenticated
+sender and `human` names a human or web device, not an ant. The answer is `TaskReply`, including the keeper's stored
+outcome for a repeat. `GET …/tasks/{id}`, `GET …/boards/{b}` and milestone detail carry the stored revision as
+`ETag`. Board, board-task and queue lists return `Page` with an opaque, principal-bound `next_cursor`; `limit` is
+100 by default and at most 500. Task `why` and removal preview return `TaskReadReply`; milestone list and detail return
+their keeper snapshots, and a missing milestone returns `404 not_found`. The task scopes are `boards`, `board:<b>`,
+`task:<id>`, `queue:<holder>`, `milestones` and `milestone:<id>`; each carries the owning wire type. Milestone detail
+can select `board` and `task_scope=all` (the default is `open`). Both milestone scopes carry detail snapshots, so
+their counts and task rows agree with default detail at the same log sequence. Focus and policy writes update affected
+milestones, including a milestone losing focus, without requiring another task write. The queue scope emits live
+changes when a task becomes due to or stops being due to that holder.
 Messaging reads use `GET …/messages/{id}`, `GET …/threads/{t}/messages?after=&limit=` and `GET …/inbox?cursor=&limit=`.
 An inbox is confined to its authenticated recipient; human, admin and web reads may traverse the colony. A message
 write pins its sender to the authenticated principal and its id to `Idempotency-Key`. The service keeps the first

@@ -12,12 +12,18 @@
   forge none of whose members is the colony's own: it links no task and silences no notice, and nothing replays it. Until
   then each such event holds the events of every other source. Waits on pull requests and check runs are judged from the
   state again once the forge has put its keys in the form `pull.<account>.<repo>.<n>`, `run.<account>.<repo>.<id>`.
-- **Milestones:** the keeper in `ants signer` answers the milestone reads on `ants.taskread.*`, rights of
+- **Milestones:** the keeper in `ants-server serve` answers the milestone reads on `ants.taskread.*`, rights of
   permissions version 5, which v0.16.0 and earlier releases lack: `ants auth push`, then credentials renewed into
   staged files installed with the new clients, then `ants init`, as
   [Credentials across upgrades](auth.md#credentials-across-upgrades) says. Nothing changes for a board until a
   milestone is active on it, and no milestone action tags, publishes or deploys a release
   ([tasks.md](tasks.md#rollout)).
+- **Task keeper cutover:** issue `ants auth server` for the bus and configure `[server] colony`, `nats`, `creds`
+  and `js_domain` (when the hub names one). Stop the old signer keeper before starting `ants-server serve`; a new
+  signer does not answer task requests and may run alongside the service only for its other work. Run exactly one task
+  keeper. Roll back by stopping the service keeper and starting the old signer; do not run both together. The task log
+  and queue stay on the bus. The service keeps its cursor key under `[server] state_dir`; preserve it across restarts
+  to resume streams.
 - **Dead letters' `log_seq`:** a dead letter names the message it buried by `log_seq`, formerly `stream_seq`, with no
   alias, so a release with `log_seq` cannot read the dead letters an earlier one stored: `ants dead list` skips them
   with a warning, and `ants dead replay` and `ants dead drop` refuse them. Nor can its daemon read those kept in an

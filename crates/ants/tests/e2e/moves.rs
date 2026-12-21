@@ -172,7 +172,23 @@ impl Team {
         std::fs::write(&config, text).unwrap();
         let mut signer = self.ants(&["signer", "--config", config.to_str().unwrap()]);
         signer.env_remove("ANTS_CREDS").env("RUST_LOG", "info");
-        Daemon::spawn(&mut signer, self.dir.join("signer.log"))
+        let signer = Daemon::spawn(&mut signer, self.dir.join("signer.log"));
+        self.ok(&["auth", "server"]);
+        let keys: serde_json::Value = serde_json::from_str(&self.ok(&["auth", "keys", "--json"])).unwrap();
+        let account = keys["bus"].as_str().unwrap();
+        let config = self.dir.join("service.toml");
+        let domain = self.domain.map_or_else(String::new, |domain| format!("js_domain = \"{domain}\"\n"));
+        std::fs::write(&config, format!("[server]\nlisten = \"127.0.0.1:0\"\ncolony = \"{account}\"\nstate_dir = \"{}\"\nnats = \"{}\"\ncreds = \"{}\"\n{domain}", self.dir.join("service-state").display(), self.url, self.dir.join("team/server.creds").display())).unwrap();
+        let log = self.dir.join("service.log");
+        let child = Command::new(std::env::current_exe().unwrap())
+            .arg("service-for-test")
+            .arg(config)
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(log).unwrap())
+            .spawn()
+            .unwrap();
+        *signer.extra.borrow_mut() = Some(child);
+        signer
     }
 
     /// Have `ant` answer, on `thread` or a new one: the thread.

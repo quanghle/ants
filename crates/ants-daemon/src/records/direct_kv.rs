@@ -638,8 +638,19 @@ impl DirectKv {
 
     /// Hand `each` the entries [`DirectKv::entries_from`] lists, one by one as they are read, keeping none.
     pub async fn each_from(&self, filter: &str, at: Position, mut each: impl FnMut(Entry)) -> Result<()> {
+        self.each_through(filter, at, None, &mut each).await
+    }
+
+    /// Read from `at` through `through`, stopping before handling a later entry.
+    pub async fn each_through(
+        &self,
+        filter: &str,
+        at: Position,
+        through: Option<u64>,
+        mut each: impl FnMut(Entry),
+    ) -> Result<()> {
         let prefix = self.subject("");
-        self.each_stored_from(filter, at, |got| match got {
+        self.each_stored_through(filter, at, through, |got| match got {
             Got::Stored(stored) => {
                 let Some(key) = stored.subject.strip_prefix(prefix.as_str()) else { return };
                 let operation = stored.headers.iter().find(|(name, _)| name == KV_OPERATION);
@@ -766,12 +777,24 @@ impl DirectKv {
 
     /// [`DirectKv::each_stored`] from `at` on.
     async fn each_stored_from(&self, filter: &str, at: Position, mut each: impl FnMut(Got)) -> Result<()> {
+        self.each_stored_through(filter, at, None, &mut each).await
+    }
+
+    async fn each_stored_through(
+        &self,
+        filter: &str,
+        at: Position,
+        through: Option<u64>,
+        mut each: impl FnMut(Got),
+    ) -> Result<()> {
         let bucket = &self.bucket;
         let mut gets = Gets::open(&self.js, &subject::kv_stream(bucket), self.subject(filter), at).await?;
         loop {
             match gets.next().await {
                 Ok(Got::End) => return Ok(()),
                 Ok(Got::More) => {}
+                Ok(Got::Stored(stored)) if through.is_some_and(|through| stored.seq > through) => return Ok(()),
+                Ok(Got::Relayed { seq, .. }) if through.is_some_and(|through| seq > through) => return Ok(()),
                 Ok(got) => each(got),
                 Err(GetsError::Send(e)) => return Err(e).with_context(|| format!("reading {filter} of {bucket}")),
                 Err(GetsError::OutOfReach(e)) => {

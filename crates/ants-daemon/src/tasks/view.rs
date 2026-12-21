@@ -127,6 +127,13 @@ pub(super) struct View {
 }
 
 impl View {
+    pub(super) fn record_at(&mut self, message: &KeyMessage) {
+        if message.seq > self.upto {
+            self.upto = message.seq;
+        }
+        self.take_task(message);
+    }
+
     /// Take every message the log stored after [`View::upto`]: the tasks it changed. The first time, start the view
     /// from the log as it stands ([`View::start`]).
     pub async fn catch_up(&mut self, tasks: &DirectKv) -> Result<Vec<Moved>> {

@@ -51,6 +51,7 @@ mod watches;
 pub use admins::AdminVerifier;
 pub(crate) use forge::canonical::forge_page;
 pub use forge::{Announcement, announcement, parked_on_forge};
+pub use read::MilestoneReplay;
 
 /// Queue group of the processes answering task changes: one of them takes each request.
 pub const QUEUE: &str = "taskadm";
@@ -1045,7 +1046,7 @@ pub async fn serve(
     js_domain: Option<JsDomain>,
     admins: Option<AdminVerifier>,
 ) -> Result<()> {
-    serve_awaiting_announcements(client, js, js_domain, admins, forge::ANNOUNCEMENT_GRACE).await
+    Box::pin(serve_awaiting_announcements(client, js, js_domain, admins, forge::ANNOUNCEMENT_GRACE)).await
 }
 
 /// [`serve`], with the forge events of a source that announced no account of its bus read after `grace` rather than the
@@ -1058,9 +1059,20 @@ pub async fn serve_awaiting_announcements(
     grace: std::time::Duration,
 ) -> Result<()> {
     let keeper = Keeper::open(&js, js_domain.as_ref()).await?.with_admins(admins);
+    serve_keeper(client, &keeper, &js, js_domain.as_ref(), grace).await
+}
+
+/// Serve bus requests and forge notices with the same keeper the HTTP service uses for direct calls.
+pub async fn serve_keeper(
+    client: async_nats::Client,
+    keeper: &Keeper,
+    js: &jetstream::Context,
+    js_domain: Option<&JsDomain>,
+    grace: Duration,
+) -> Result<()> {
     tokio::select! {
-        result = serve_requests(&client, &keeper) => result,
-        () = Box::pin(forge::serve(&keeper, &js, js_domain.as_ref(), grace)) => {
+        result = serve_requests(&client, keeper) => result,
+        () = Box::pin(forge::serve(keeper, js, js_domain, grace)) => {
             unreachable!("forge notices run until the keeper stops")
         },
     }

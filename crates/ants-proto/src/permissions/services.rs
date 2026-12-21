@@ -31,7 +31,7 @@ impl Permissions {
     /// The HTTP service's internal bus rights: it publishes as each authenticated sender and reads the colony's
     /// stores. The service is trusted to apply the API policy before acting on these subjects.
     pub fn for_server() -> Self {
-        Self {
+        let mut permissions = Self {
             publish: vec![
                 "ants.>".to_owned(),
                 "$KV.>".to_owned(),
@@ -47,7 +47,18 @@ impl Permissions {
                 "$JS.FC.>".to_owned(),
             ],
             subscribe: vec!["ants.>".to_owned(), "_INBOX.server.>".to_owned(), "_INBOX.>".to_owned()],
+        };
+        for right in Self::for_task_keeper().publish {
+            if !permissions.publish.contains(&right) {
+                permissions.publish.push(right);
+            }
         }
+        for right in Self::for_task_keeper().subscribe {
+            if !permissions.subscribe.contains(&right) {
+                permissions.subscribe.push(right);
+            }
+        }
+        permissions
     }
 
     /// What `ants auth user --forge` allows: publish forge events, read boards, tasks and identities, and read and

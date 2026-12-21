@@ -175,6 +175,7 @@ async fn the_task_changes_check_tells_whether_the_keeper_answers() {
     let none = named(&checks, "ant dev-a task changes")[0];
     assert_eq!(none.status, Status::Warn, "{none}");
     assert!(none.detail.starts_with("nothing answers the ant's task changes"), "{none}");
+    assert_eq!(none.fix, ["ants-server serve with [server] colony, nats and creds (issue ants auth server)"]);
 
     // Credentials that may not ask the keeper as the ant are told apart, renewing them the fix.
     let mut lacking = loaded.ants[0].clone();
@@ -186,12 +187,9 @@ async fn the_task_changes_check_tells_whether_the_keeper_answers() {
     assert!(old.detail.ends_with("renew the credentials"), "{old}");
     assert!(!old.fix.is_empty(), "{old}");
 
-    // The keeper answers with the signer's own credentials, telling a bus without the task log.
-    let approver =
-        crate::credentials::approver::Approver::connect_signer(&server.url, &server.dir().join("auth"), None, wait)
-            .await
-            .unwrap();
-    let keeping = ants_daemon::tasks::keeper::serve(approver.client.clone(), approver.hub().clone(), None, None);
+    // The keeper answers on the bus, telling a bus without the task log.
+    let (client, keeper_js) = server.keeper().await;
+    let keeping = ants_daemon::tasks::keeper::serve(client, keeper_js, None, None);
     let signer = tokio::spawn(keeping);
     let checks = check_task_changes(&loaded.ants, &setup, wait).await;
     let unlogged = named(&checks, "ant dev-a task changes")[0];
@@ -203,7 +201,7 @@ async fn the_task_changes_check_tells_whether_the_keeper_answers() {
     drop(human);
     let checks = check_task_changes(&loaded.ants, &setup, wait).await;
     let answered = named(&checks, "ant dev-a task changes")[0];
-    assert_eq!((answered.status, answered.detail.as_str()), (Status::Ok, "ants signer answers task changes"));
+    assert_eq!((answered.status, answered.detail.as_str()), (Status::Ok, "ants-server answers task changes"));
     signer.abort();
 }
 

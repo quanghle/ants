@@ -122,3 +122,18 @@ fn humans_read_the_version_the_keeper_runs() {
     assert!(!may(&ant, read) && !may(&ant, "$KV.ants_webhooks.keeper.serve"));
     assert!(!may(&Permissions::for_user(&crate::human(), Role::Human), "$KV.ants_webhooks.keeper.serve"));
 }
+
+#[test]
+fn the_http_service_has_the_task_keepers_explicit_bus_and_reply_rights() {
+    let server = Permissions::for_server();
+    let task = Permissions::for_task_keeper();
+    for subject in &task.publish {
+        assert!(server.publish.iter().any(|have| have == subject || covers(have, subject)), "{subject}");
+    }
+    for subject in &task.subscribe {
+        assert!(server.subscribe.iter().any(|have| have == subject || covers(have, subject)), "{subject}");
+    }
+    assert!(may(&server, "$KV.ants_tasks.demo.abc"));
+    assert!(may(&server, "$KV.ants_task_queue.alice.demo.abc"));
+    assert!(hears(&server, "ants.taskadm.alice.person"));
+}

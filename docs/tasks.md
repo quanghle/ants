@@ -51,7 +51,7 @@ an ant works its tasks, and how a lead triages, is the skill
   one is not ready.
 - **The log:** every change of a task is an event in its log on the hub (KV `ants_tasks`), kept without expiry; a task
   is the fold of its events, so `ants task history ID` shows how it got where it is. No one writes the log directly:
-  each change is asked of the task keeper in `ants signer`, which checks who asks, the dependencies, the state and the
+  each change is asked of the task keeper in `ants-server serve`, which checks who asks, the dependencies, the state and the
   attempt before storing it. On an open server, without credentials, each daemon and CLI keeps the log itself through
   the same checks.
 - **The queue** (KV `ants_task_queue`): what is due to each ant and team and what each ant holds, derived from the log
