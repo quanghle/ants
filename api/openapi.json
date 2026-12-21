@@ -7239,6 +7239,17 @@
             "description": "The repository: `ACCOUNT/REPO`.",
             "type": "string"
           },
+          "review_status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ForgeReviewStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Provider-owned approval evidence, isolated from the rest of the pull if malformed."
+          },
           "reviews": {
             "items": {
               "$ref": "#/components/schemas/ForgeReview"
@@ -7357,6 +7368,54 @@
           "reviewer",
           "verdict",
           "sha"
+        ],
+        "type": "object"
+      },
+      "ForgeReviewStatus": {
+        "description": "Provider-owned approval evidence at the current revision; omitted facts say nothing.",
+        "properties": {
+          "approval_blocked": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "approval_only": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "approved": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "changes_requested": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "draft": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "head": {
+            "type": "string"
+          },
+          "lost_approval": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "head"
         ],
         "type": "object"
       },

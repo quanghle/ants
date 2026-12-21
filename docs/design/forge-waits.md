@@ -117,6 +117,11 @@ All state types implement `Serialize` and `Deserialize` with JSON wire-snapshot 
 | `pull.<account>.<repo>.<n>` | `ForgePull` | `source: String`, `at: DateTime<Utc>`, `base_url: String`, `repo: String` (`ACCOUNT/REPO`), `pull: u64`, `url: String`, `head: String`, `author_member: Option<ForgeMember>`, `last_pusher: Option<ForgeMember>`, `task: Option<TaskId>`, `thread: Option<ThreadId>`, `state: ForgePullState` (`open` \| `closed` \| `landed`), `merge_sha: Option<String>`, `blockers: Vec<ForgeBlocker>` (`{kind, act, text}`), `merge_readiness: Option<ForgeMergeReadiness>`, `reviews: Vec<ForgeReview>` (`{reviewer: ForgeMember, verdict: ForgeReviewVerdict, sha, at?, body?, truncated?}`) |
 | `run.<account>.<repo>.<run_id>` | `ForgeRun` | `source: String`, `at: DateTime<Utc>`, `base_url: String`, `repo: String` (`ACCOUNT/REPO`), `run_id: String`, `url: String`, `pull: Option<u64>`, `name: String`, `sha: String`, `state: ForgeRunState` (`queued` \| `running` \| `success` \| `failure` \| `cancelled` \| `skipped`), `runner: Option<String>`, `summary: Option<String>`, `log_tail: Option<String>` |
 
+The optional `ForgePull.review_status` is provider-owned approval evidence at the full current head (`40` or `64`
+hex digits): `draft`, `approval_blocked`, `approved`, `changes_requested`, `lost_approval` and `approval_only`
+are optional booleans; a malformed projection is isolated from the rest of the pull. The [first-review design](first-review.md)
+uses it for live detection without changing the armed wait's existing lost-approval wake.
+
 The review keeper uses the qualified `author_member` and `last_pusher` on the current pull: setting a review wait
 needs it open, the keeper's follow-ups on a wait already set take it open or landed, as a pull request often merges
 once approved, the wait then firing with the verdicts, and a review closing with its verdict, by `task_done` or a

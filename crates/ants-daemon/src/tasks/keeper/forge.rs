@@ -28,6 +28,7 @@ use crate::tasks::waits::checker::pull_request::waited_on;
 mod blockers;
 pub(super) mod canonical;
 pub(super) mod evidence;
+pub(in crate::tasks::keeper) mod first_review;
 mod state;
 mod waits;
 

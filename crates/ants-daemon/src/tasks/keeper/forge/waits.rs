@@ -170,6 +170,7 @@ fn asked(state: &State, view: &crate::tasks::view::View, target: &Target, pull: 
 pub(super) struct Engine {
     kv: DirectKv,
     state: State,
+    session: String,
     /// What each pull request a wait followed stood at when last judged, held while the wait is armed.
     seen: BTreeMap<Round, Seen>,
     redactor: Redactor,
@@ -202,7 +203,7 @@ impl Clock<'_> {
 /// tried again quietly.
 pub(super) async fn serve(keeper: &Keeper, js: &jetstream::Context, domain: Option<&JsDomain>) {
     loop {
-        if let Err(e) = follow(keeper, js, domain).await {
+        if let Err(e) = Box::pin(follow(keeper, js, domain)).await {
             tracing::debug!(error = format!("{e:#}"), "judging the waits on the forge");
         }
         tokio::time::sleep(RETRY).await;
@@ -213,12 +214,16 @@ async fn follow(keeper: &Keeper, js: &jetstream::Context, domain: Option<&JsDoma
     let mut engine = Engine {
         kv: DirectKv::whole(js, domain, FORGE_STATE_BUCKET).await?,
         state: State::default(),
+        session: uuid::Uuid::now_v7().to_string(),
         seen: BTreeMap::new(),
         redactor: Redactor::off().with_process_env(),
     };
     let store = js.get_key_value(FORGE_STATE_BUCKET).await?;
     #[expect(clippy::disallowed_methods, reason = "a signal to read the state again by direct gets, its values unread")]
     let mut watch = store.watch(">").await?;
+    let boards = js.get_key_value(ants_proto::BOARDS_BUCKET).await?;
+    #[expect(clippy::disallowed_methods, reason = "board writes bypass the task log")]
+    let mut board_watch = boards.watch(">").await?;
     loop {
         for _ in 0..PASSES {
             if !engine.pass(keeper, js).await? {
@@ -233,6 +238,9 @@ async fn follow(keeper: &Keeper, js: &jetstream::Context, domain: Option<&JsDoma
                 while let Some(Some(Ok(_))) = watch.next().now_or_never() {}
             }
             () = keeper.forge_wake.notified() => {}
+            changed = board_watch.next() => {
+                if !matches!(changed, Some(Ok(_))) { bail!("the watch of boards ended"); }
+            }
             () = tokio::time::sleep(TICK) => {}
         }
     }
@@ -267,6 +275,10 @@ impl Engine {
             self.seen.retain(|round, _| armed.contains(round));
         }
         again |= self.reviews(keeper, view).await?;
+        if !again {
+            let now = clock.now().await?;
+            again |= super::first_review::store::reconcile(keeper, view, &self.state, now, &self.session).await?;
+        }
         // The removals' watched pull requests, in every phase of their milestones (docs/design/milestones.md §6.4).
         let forge = super::evidence::ForgeView::new(Some(&self.state), clock.now().await?);
         if let Err(e) = keeper.reconcile_watches(view, &forge).await {

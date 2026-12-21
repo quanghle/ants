@@ -511,6 +511,41 @@ fn decode_readiness<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Box
     Ok(serde_json::from_value(value).ok())
 }
 
+/// Provider-owned approval evidence at the current revision; omitted facts say nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ForgeReviewStatus {
+    pub head: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_blocked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes_requested: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_approval: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_only: Option<bool>,
+}
+
+fn decode_review_status<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ForgeReviewStatus>, D::Error> {
+    let raw = Box::<serde_json::value::RawValue>::deserialize(d)?;
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw.get()) else { return Ok(None) };
+    if value.is_null() {
+        return Ok(None);
+    }
+    if !value.is_object() || !value["head"].is_string() {
+        return Ok(None);
+    }
+    for key in ["draft", "approval_blocked", "approved", "changes_requested", "lost_approval", "approval_only"] {
+        if value.get(key).is_some_and(|v| !v.is_boolean() && !v.is_null()) {
+            return Ok(None);
+        }
+    }
+    Ok(serde_json::from_value(value).ok())
+}
+
 /// A pull request, under `pull.<account>.<repo>.<n>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ForgePull {
@@ -545,11 +580,21 @@ pub struct ForgePull {
     /// Raw projection. Use [Self::readiness] for evidence.
     #[serde(default, deserialize_with = "decode_readiness", skip_serializing_if = "Option::is_none")]
     pub merge_readiness: Option<Box<ForgeMergeReadiness>>,
+    /// Provider-owned approval evidence, isolated from the rest of the pull if malformed.
+    #[serde(default, deserialize_with = "decode_review_status", skip_serializing_if = "Option::is_none")]
+    pub review_status: Option<ForgeReviewStatus>,
     pub blockers: Vec<ForgeBlocker>,
     pub reviews: Vec<ForgeReview>,
 }
 
 impl ForgePull {
+    /// Approval evidence for this exact full head, independently of merge readiness.
+    pub fn review_status(&self) -> Option<&ForgeReviewStatus> {
+        let status = self.review_status.as_ref()?;
+        let full = |head: &str| matches!(head.len(), 40 | 64) && crate::is_commit_sha(head);
+        (full(&self.head) && full(&status.head) && self.head.eq_ignore_ascii_case(&status.head)).then_some(status)
+    }
+
     /// Structurally usable evidence for an open pull. Unknown values provide no evidence for their field.
     /// Source, visibility, freshness and coverage remain caller checks.
     pub fn readiness(&self) -> Option<&ForgeMergeReadiness> {
@@ -885,10 +930,58 @@ mod tests {
             thread: None,
             state: ForgePullState::Open,
             merge_readiness: None,
+            review_status: None,
             merge_sha: None,
             blockers: Vec::new(),
             reviews: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_review_projection_is_optional_and_isolated_from_the_rest_of_the_pull() {
+        let mut value = serde_json::to_value(pull("quang/ants", "https://hub.example/quang/ants#7")).unwrap();
+        let head = "abcdef1234567890abcdef1234567890abcdef12";
+        value["head"] = head.into();
+        assert!(value.get("review_status").is_none());
+        let status = serde_json::json!({
+            "head": head, "draft": false, "approval_blocked": true, "approved": false,
+            "changes_requested": false, "lost_approval": false, "approval_only": false
+        });
+        value["review_status"] = status.clone();
+        let decoded: ForgePull = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&decoded).unwrap()["review_status"], status);
+        assert_eq!(decoded.head, head);
+        value["review_status"] = serde_json::json!({"head": head, "draft": "false"});
+        let decoded: ForgePull = serde_json::from_value(value).unwrap();
+        assert!(serde_json::to_value(decoded).unwrap().get("review_status").is_none());
+    }
+
+    #[test]
+    fn review_status_requires_the_exact_full_head_and_keeps_other_fields_optional() {
+        let mut pull = pull("quang/ants", "https://hub.example/quang/ants#7");
+        let head = "abcdef1234567890abcdef1234567890abcdef12";
+        pull.head = head.to_owned();
+        let mut value = serde_json::to_value(&pull).unwrap();
+        value["review_status"] = serde_json::json!({"head": head.to_ascii_uppercase(), "approval_only": false});
+        let decoded: ForgePull = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(decoded.review_status().unwrap().approval_only, Some(false));
+        assert!(decoded.review_status().unwrap().draft.is_none());
+        value["review_status"]["head"] = "abcdef".into();
+        assert!(serde_json::from_value::<ForgePull>(value.clone()).unwrap().review_status().is_none());
+        value["review_status"]["head"] = head.into();
+        value["review_status"]["draft"] = "false".into();
+        assert!(serde_json::from_value::<ForgePull>(value).unwrap().review_status().is_none());
+        pull.head = "abcdef".into();
+        pull.review_status = Some(ForgeReviewStatus {
+            head: "abcdef".into(),
+            draft: None,
+            approval_blocked: None,
+            approved: None,
+            changes_requested: None,
+            lost_approval: None,
+            approval_only: None,
+        });
+        assert!(pull.review_status().is_none());
     }
 
     #[test]

@@ -22,6 +22,26 @@ fn now() -> DateTime<Utc> {
     at(600)
 }
 
+#[test]
+fn prospective_reviews_follow_the_parent_freeze_exceptions() {
+    let mut c = Colony::default();
+    c.task("ants-one", 2, 0);
+    c.task("ants-two", 0, 0);
+    let focus = c.milestone("focus", "ants", &[]);
+    c.scope(&focus, &["ants-one"], false);
+    c.activate(&focus);
+    c.focus_on("ants", Some(&focus));
+    c.freeze(&focus);
+    let set = c.set();
+    let policy = MilestonePolicy::new(&set, c.milestones.values(), &c.focus);
+    assert!(policy.review_hold(&b("ants"), Some(&c.tasks[&t("ants-one")])).is_none());
+    assert!(policy.review_hold(&b("ants"), Some(&c.tasks[&t("ants-two")])).is_none());
+    c.task("ants-three", 2, 0);
+    let set = c.set();
+    let policy = MilestonePolicy::new(&set, c.milestones.values(), &c.focus);
+    assert!(policy.review_hold(&b("ants"), Some(&c.tasks[&t("ants-three")])).is_some());
+}
+
 fn t(s: &str) -> TaskId {
     s.parse().unwrap()
 }

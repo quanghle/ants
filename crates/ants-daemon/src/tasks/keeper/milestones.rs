@@ -273,6 +273,7 @@ impl Keeper {
                 Err(refusal) => return refused(refusal),
             };
             if stored {
+                self.forge_wake.notify_one();
                 tracing::info!(by = %request.by, key = put.key, "stored a milestone change");
             }
             self.reconcile_pending(view).await?;

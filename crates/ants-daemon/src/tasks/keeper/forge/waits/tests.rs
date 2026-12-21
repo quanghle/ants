@@ -20,6 +20,7 @@ fn pull(blockers: &[(&str, bool)]) -> ForgePull {
         thread: None,
         state: ForgePullState::Open,
         merge_readiness: None,
+        review_status: None,
         merge_sha: None,
         blockers: blockers
             .iter()

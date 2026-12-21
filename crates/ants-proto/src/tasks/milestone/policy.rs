@@ -254,19 +254,28 @@ impl<'a> MilestonePolicy<'a> {
         if review.priority == 0 || parent.is_some_and(|p| p.priority == 0) {
             return ScheduleDecision::Eligible { rank: DispatchRank::P0 };
         }
-        if let Some(focus) = self.focus(&review.id.board())
-            && focus.phase.is_frozen()
-        {
-            let allowed = parent.is_some_and(|p| {
-                self.milestone_of(&p.id).is_some_and(|m| m.id == focus.id)
-                    || focus.exceptions.contains_key(&p.id)
-                    || started_before_freeze(p, focus)
-            });
-            if !allowed {
-                return ScheduleDecision::Held(frozen(focus));
-            }
+        if let Some(hold) = self.review_hold(&review.id.board(), parent) {
+            return ScheduleDecision::Held(hold);
         }
         ScheduleDecision::Eligible { rank: self.rank(parent.unwrap_or(review)) }
+    }
+
+    /// The recorded freeze that prevents a prospective review of `parent` on `board`; ordinary scheduling rank
+    /// does not apply. P0, the focused scope, a parent exception and an attempt started before freeze are allowed.
+    pub fn review_hold(&self, board: &BoardPrefix, parent: Option<&Task>) -> Option<FocusHold> {
+        if parent.is_some_and(|p| p.priority == 0) {
+            return None;
+        }
+        let focus = self.focus(board)?;
+        if !focus.phase.is_frozen() {
+            return None;
+        }
+        let allowed = parent.is_some_and(|p| {
+            self.milestone_of(&p.id).is_some_and(|m| m.id == focus.id)
+                || focus.exceptions.contains_key(&p.id)
+                || started_before_freeze(p, focus)
+        });
+        (!allowed).then(|| frozen(focus))
     }
 
     /// The stream sequence of the last record that could have changed what the policy makes of `task`, its rank or

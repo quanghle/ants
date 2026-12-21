@@ -52,6 +52,7 @@ fn pull(state: ForgePullState) -> ForgePull {
         thread: Some(thread()),
         state,
         merge_readiness: None,
+        review_status: None,
         merge_sha: Some("fedcba9876543210fedcba9876543210fedcba98".to_owned()),
         blockers: blockers(),
         reviews: reviews(),

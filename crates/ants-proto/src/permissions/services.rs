@@ -310,11 +310,13 @@ impl Permissions {
                 format!("$JS.API.CONSUMER.CREATE.{FORGE_STREAM}.{FORGE_CONSUMER}.{FORGE_EVENTS}"),
                 format!("$JS.API.CONSUMER.MSG.NEXT.{FORGE_STREAM}.{FORGE_CONSUMER}"),
                 ack_subject(FORGE_STREAM, FORGE_CONSUMER),
+                format!("$JS.API.DIRECT.GET.{cursors}"),
                 format!("$JS.API.DIRECT.GET.{cursors}.>"),
                 subject::kv_all(FORGE_CURSORS_BUCKET),
                 format!("$JS.API.DIRECT.GET.{STREAM}.{notices}"),
                 notices,
                 format!("$JS.API.STREAM.INFO.{state}"),
+                format!("$JS.API.STREAM.INFO.{}", kv_stream(BOARDS_BUCKET)),
                 format!("$JS.API.DIRECT.GET.{state}"),
                 format!("$JS.API.DIRECT.GET.{state}.>"),
             ],
@@ -329,6 +331,7 @@ impl Permissions {
             ],
         };
         permissions.publish.extend(ordered_consumer_subjects(&state));
+        permissions.publish.extend(ordered_consumer_subjects(&kv_stream(BOARDS_BUCKET)));
         permissions
     }
 

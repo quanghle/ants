@@ -55,7 +55,7 @@ pub(super) struct State {
     upto: u64,
     metas: BTreeMap<String, Meta>,
     renames: BTreeMap<String, ForgeRename>,
-    pulls: BTreeMap<(String, String, u64), ForgePull>,
+    pulls: BTreeMap<(String, String, u64), (ForgePull, u64)>,
     runs: BTreeMap<(String, String, String), ForgeRun>,
 }
 
@@ -67,8 +67,8 @@ impl State {
         let mut changed = false;
         for entry in entries {
             self.upto = self.upto.max(entry.seq());
-            if let Entry::Put { key, value, at, .. } = entry {
-                changed |= self.take(&key, value.as_deref(), at.into());
+            if let Entry::Put { seq, key, value, at } = entry {
+                changed |= self.take_at(&key, value.as_deref(), at.into(), seq);
             }
         }
         // TTL expiry leaves no delete marker. Reconcile cached aliases with the live keys.
@@ -90,6 +90,10 @@ impl State {
 
     /// Take the change of `key`; whether it changed what the state holds.
     pub(super) fn take(&mut self, key: &str, value: Option<&[u8]>, at: DateTime<Utc>) -> bool {
+        self.take_at(key, value, at, 0)
+    }
+
+    fn take_at(&mut self, key: &str, value: Option<&[u8]>, at: DateTime<Utc>, seq: u64) -> bool {
         let Ok(parsed) = ForgeKey::parse(key) else { return false };
         if matches!(parsed, ForgeKey::CiRecurrence { .. }) {
             return false;
@@ -120,7 +124,17 @@ impl State {
                     Some(ForgeValue::Pull(pull)) => Some(*pull),
                     _ => None,
                 };
-                replace(&mut self.pulls, (account, repo, number), pull)
+                if let Some(pull) = pull {
+                    let key = (account, repo, number);
+                    let old = self.pulls.get(&key);
+                    if old.is_some_and(|(old, _)| old == &pull) && seq == 0 {
+                        return false;
+                    }
+                    self.pulls.insert(key, (pull, seq));
+                    true
+                } else {
+                    self.pulls.remove(&(account, repo, number)).is_some()
+                }
             }
             (ForgeKey::Run { account, repo, run_id }, value) => {
                 let run = match value {
@@ -158,6 +172,11 @@ impl State {
         account
     }
 
+    pub(super) fn account_resolved<'a>(&'a self, account: &'a str) -> Option<&'a str> {
+        let resolved = self.resolve_account(account);
+        (resolved != account || !self.renames.contains_key(account)).then_some(resolved)
+    }
+
     pub(super) async fn refresh_renames(&mut self, kv: &DirectKv) -> Result<bool> {
         Ok(self.replace_renames(kv.entries_after("rename.*", 0).await?))
     }
@@ -188,8 +207,20 @@ impl State {
     /// Pull request `number` of `ACCOUNT/REPO`, if the active source has it.
     pub fn pull(&self, account: &str, repo: &str, number: u64) -> Option<&ForgePull> {
         let (source, _) = self.active()?;
-        let pull = self.pulls.get(&(self.resolve_account(account).to_owned(), repo.to_owned(), number))?;
+        let (pull, _) = self.pulls.get(&(self.resolve_account(account).to_owned(), repo.to_owned(), number))?;
         (pull.source == source).then_some(pull)
+    }
+
+    pub(super) fn pull_revision(&self, account: &str, repo: &str, number: u64) -> u64 {
+        self.pulls.get(&(self.resolve_account(account).to_owned(), repo.to_owned(), number)).map_or(0, |(_, seq)| *seq)
+    }
+
+    pub(super) fn alias_revision(&self) -> u64 {
+        self.upto
+    }
+
+    pub(super) fn revision(&self) -> u64 {
+        self.upto
     }
 
     /// Missing provenance blocks review. A known foreign member excludes no local user. What the read is `for_` decides

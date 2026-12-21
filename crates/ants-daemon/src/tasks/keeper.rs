@@ -94,6 +94,14 @@ pub struct Keeper {
     /// change.
     #[cfg(test)]
     rival_settling: std::sync::Mutex<Option<milestones::Put>>,
+    #[cfg(test)]
+    first_review_rival: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    first_review_race: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    first_review_before_commit: Notify,
+    #[cfg(test)]
+    first_review_continue: Notify,
 }
 
 #[derive(Default)]
@@ -144,6 +152,14 @@ impl Keeper {
             rival: std::sync::Mutex::default(),
             #[cfg(test)]
             rival_settling: std::sync::Mutex::default(),
+            #[cfg(test)]
+            first_review_rival: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            first_review_race: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            first_review_before_commit: Notify::new(),
+            #[cfg(test)]
+            first_review_continue: Notify::new(),
         }
     }
 
@@ -1071,7 +1087,7 @@ pub async fn serve_keeper(
     grace: Duration,
 ) -> Result<()> {
     tokio::select! {
-        result = serve_requests(&client, keeper) => result,
+        result = Box::pin(serve_requests(&client, keeper)) => result,
         () = Box::pin(forge::serve(keeper, js, js_domain, grace)) => {
             unreachable!("forge notices run until the keeper stops")
         },
