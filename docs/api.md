@@ -112,6 +112,10 @@ share a KV cut, so a concurrent write cannot be skipped by a later revision in a
 separately fresh scoped snapshot on reconnect, even when the cursor is valid. `Home` binds its result to independently verifiable authority evidence;
 it never asks Web to recompute the count. An included or conclusively excluded basis can provide a count, including
 a verified zero; uncertainty never supplies a count.
+An affected stream's final frame is `event: revoked` followed by EOF, even when the stream was slow; queued frames
+are discarded in that case. An unaffected revocation feed that falls behind receives `resync_required` with
+`reason: slow_consumer`, followed by EOF, and reconnects for a fresh snapshot. Role changes use `reason: role_changed`
+on the terminal event. Revoked devices are refused on reconnect and on later requests.
 The grant, designated assistant record and exact key revocation stop at the first conclusive exclusion; a failed
 lookup is unavailable, not absence. The `Home::available_count` helper independently verifies the evidence and its
 authorization epoch before returning the service's count. The detailed [service split design](design/service-split.md#the-contract)

@@ -9,6 +9,7 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use nkeys::KeyPair;
 use serde_json::{Value, json};
+use std::time::Duration;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -349,7 +350,7 @@ fn principal(f: &Fixture, key: &KeyPair, jwt: &str) -> Principal {
     Principal::verify(jwt, &f.account.public_key(), request.headers(), "GET", &path, b"", Utc::now()).unwrap()
 }
 
-fn stream_closed(stream: &mut tokio::sync::broadcast::Receiver<Option<String>>) {
+fn stream_closed(stream: &mut state::Receiver) {
     assert!(stream.try_recv().unwrap().unwrap().contains("revoked"));
     assert!(stream.try_recv().unwrap().is_none());
 }
@@ -758,7 +759,7 @@ async fn colony_routes_admin_move_prefers_source_outcome_over_target() {
     assert_eq!(headers["etag"], format!("\"{source_rev}\""));
 }
 
-fn stream_open(stream: &mut tokio::sync::broadcast::Receiver<Option<String>>) {
+fn stream_open(stream: &mut state::Receiver) {
     assert!(matches!(stream.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)));
 }
 
@@ -1139,6 +1140,10 @@ async fn task_sse_discards_queued_frames_on_revocation_and_refuses_malformed_sco
         assert!(frame.starts_with("event: snapshot\n"), "{frame}");
         assert_eq!(event["scope"], scope);
     }
+    let colony = f.service.colony(&f.account.public_key()).unwrap();
+    let principal = principal(&f, &key, &jwt);
+    let stream = Uuid::new_v4();
+    let (receiver, opened) = colony.open_stream(&principal, stream, false).unwrap();
     f.service
         .colony(&f.account.public_key())
         .unwrap()
@@ -1156,21 +1161,25 @@ async fn task_sse_discards_queued_frames_on_revocation_and_refuses_malformed_sco
     let text = String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap();
     assert!(text.starts_with("event: revoked\n"), "{text}");
     assert!(response.body_mut().frame().await.is_none());
-    let colony = f.service.colony(&f.account.public_key()).unwrap();
-    let principal = principal(&f, &key, &jwt);
     let (output, input) = tokio::sync::mpsc::unbounded_channel();
     let size = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for frame in ["event: change\nqueued-one\n\n", "event: change\nqueued-two\n\n"] {
         size.fetch_add(frame.len(), std::sync::atomic::Ordering::Relaxed);
         output.send(frame.to_owned()).unwrap();
     }
-    let mut queued = Box::pin(super::fenced_event_stream(
-        input,
-        size.clone(),
-        Arc::new(tokio::sync::Notify::new()),
-        colony,
-        principal,
-    ));
+    let mut queued = Box::pin(
+        super::EventBody {
+            input,
+            size: size.clone(),
+            drain: Arc::new(tokio::sync::Notify::new()),
+            colony,
+            principal,
+            stream,
+            opened,
+            receiver,
+        }
+        .stream(),
+    );
     let frame = queued.next().await.unwrap().unwrap().into_data().unwrap();
     assert_eq!(frame.as_ref(), b"event: revoked\ndata: {\"reason\":\"revoked\"}\n\n");
     assert!(queued.next().await.is_none());
@@ -1472,12 +1481,13 @@ async fn sse_large_snapshots_drain_for_prompt_readers_and_shed_stalled_readers()
     let p = principal(&f, &key, &jwt);
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let mut ticks = tokio::time::interval(std::time::Duration::from_millis(20));
-        while colony.has_stream(&p, stalled_id) {
+        while f.service.state.metrics.slow_count() == 0 {
             ticks.tick().await;
         }
     })
     .await
     .unwrap();
+    assert!(colony.has_stream(&p, stalled_id));
     stalled.body_mut().frame().await.unwrap().unwrap();
     let mut saw_slow = false;
     while let Some(data) = wire_frame(stalled.body_mut()).await {
@@ -1487,6 +1497,7 @@ async fn sse_large_snapshots_drain_for_prompt_readers_and_shed_stalled_readers()
         }
     }
     assert!(saw_slow);
+    assert!(!colony.has_stream(&p, stalled_id));
 }
 
 #[tokio::test]
@@ -1940,8 +1951,45 @@ async fn revocations_refuse_next_request_fence_late_answers_and_close_all_stream
     let unrelated = DeviceRevocation { key: KeyPair::new_user().public_key(), revoked_at: 1, ..Default::default() };
     colony.revoke(unrelated).unwrap();
     let mut retry = signed("POST", &path, &server_jwt, &server, &body);
-    retry.headers_mut().insert("idempotency-key", id);
+    retry.headers_mut().insert("idempotency-key", id.clone());
     assert_eq!(f.call(retry).await.2["epoch"], 1);
+    let other = KeyPair::new_user();
+    let other_jwt = f.jwt(&other, "server", "server");
+    let mut different_signer = signed("POST", &path, &other_jwt, &other, &body);
+    different_signer.headers_mut().insert("idempotency-key", id);
+    assert_eq!(f.call(different_signer).await.2["code"], "idempotency_conflict");
+}
+
+#[tokio::test]
+async fn dropping_a_replaced_receiver_unregisters_only_its_own_stream() {
+    let f = Fixture::new().await;
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let path = f.path("/session");
+    let request = signed("GET", &path, &jwt, &key, b"");
+    let principal =
+        Principal::verify(&jwt, &f.account.public_key(), request.headers(), "GET", &path, b"", Utc::now()).unwrap();
+    let colony = f.service.colony(&f.account.public_key()).unwrap();
+    let stream = Uuid::new_v4();
+    let mut old = colony.stream(&principal, stream, false).unwrap();
+    let mut replacement = colony.stream(&principal, stream, false).unwrap();
+    assert!(old.try_recv().unwrap().is_none());
+    assert_eq!(colony.stream_count(&principal), 1);
+    drop(old);
+    assert_eq!(colony.stream_count(&principal), 1);
+    let different = colony.stream(&principal, Uuid::new_v4(), false).unwrap();
+    assert_eq!(colony.stream_count(&principal), 2);
+    drop(different);
+    assert_eq!(colony.stream_count(&principal), 1);
+    colony
+        .revoke(DeviceRevocation {
+            key: key.public_key(),
+            revoked_at: u64::try_from(Utc::now().timestamp()).unwrap(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(replacement.try_recv().unwrap().unwrap().starts_with("event: revoked"));
+    assert_eq!(colony.stream_count(&principal), 0);
 }
 
 #[tokio::test]
@@ -1964,6 +2012,226 @@ async fn signer_and_forge_policy_and_sse_scope_are_distinct() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["content-type"], "text/event-stream");
     connection.abort();
+}
+
+#[tokio::test]
+async fn slow_http_streams_receive_terminal_revocation_and_eof_even_after_lag() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    let service_key = KeyPair::new_user();
+    let creds = f.state.join("messaging.creds");
+    credentials(&creds, &f.jwt(&service_key, "server", "server"), &service_key);
+    let (service, address, task) = messaging_service(&f, &nats, &creds).await;
+    f.service = service;
+    f.address = address;
+    let (forge, server, target) = (KeyPair::new_user(), KeyPair::new_user(), KeyPair::new_user());
+    let (forge_jwt, server_jwt, target_jwt) =
+        (f.jwt(&forge, "anthub", "forge"), f.jwt(&server, "server", "server"), f.jwt(&target, "alice", "human"));
+    let colony = f.service.colony(&f.account.public_key()).unwrap();
+    let open = |key: &KeyPair, jwt: &str, scope: &str| {
+        let path = format!("{}?stream={}&scope={scope}", f.path("/events"), Uuid::new_v4());
+        signed("GET", &path, jwt, key, b"")
+    };
+    let (mut sender, conn) =
+        http1::handshake(TokioIo::new(TcpStream::connect(f.address).await.unwrap())).await.unwrap();
+    let connection = tokio::spawn(conn);
+    let mut response = sender.send_request(open(&forge, &forge_jwt, "revocations")).await.unwrap();
+    let (mut target_sender, target_conn) =
+        http1::handshake(TokioIo::new(TcpStream::connect(f.address).await.unwrap())).await.unwrap();
+    let target_connection = tokio::spawn(target_conn);
+    let mut target_response = target_sender.send_request(open(&target, &target_jwt, "home%3Aalice")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(target_response.status(), StatusCode::OK);
+    let retry = response.body_mut().frame().await.unwrap().unwrap().into_data().unwrap();
+    assert_eq!(retry, "retry: 1000\n\n");
+    assert_eq!(initial_event(response.body_mut()).await.1, "snapshot");
+    let retry = target_response.body_mut().frame().await.unwrap().unwrap().into_data().unwrap();
+    assert_eq!(retry, "retry: 1000\n\n");
+    let snapshot = tokio::time::timeout(Duration::from_secs(2), target_response.body_mut().frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(std::str::from_utf8(&snapshot.into_data().unwrap()).unwrap().starts_with("event: snapshot"));
+    let report = |key: String| DeviceRevocation { key, revoked_at: 1, ..Default::default() };
+    for _ in 0..40 {
+        colony.revoke(report(KeyPair::new_user().public_key())).unwrap();
+    }
+    let revocation =
+        DeviceRevocation { revoked_at: u64::try_from(Utc::now().timestamp()).unwrap(), ..report(target.public_key()) };
+    colony.revoke(revocation.clone()).unwrap();
+    let body = serde_json::to_vec(&revocation).unwrap();
+    assert_eq!(f.signed("POST", &f.path("/revocations"), &server_jwt, &server, &body).await.0, StatusCode::OK);
+    loop {
+        let data = wire_frame(target_response.body_mut()).await.unwrap();
+        if data == "event: revoked\ndata: {\"reason\":\"revoked\"}\n\n" {
+            break;
+        }
+        assert!(std::str::from_utf8(&data).unwrap().starts_with("event: change"));
+    }
+    assert!(tokio::time::timeout(Duration::from_secs(2), target_response.body_mut().frame()).await.unwrap().is_none());
+    let mut saw_resync = false;
+    while let Some(data) = wire_frame(response.body_mut()).await {
+        let text = std::str::from_utf8(&data).unwrap();
+        assert!(!saw_resync, "frames followed slow_consumer");
+        if text.starts_with("event: resync_required\n") {
+            let event: Value =
+                serde_json::from_str(text.lines().find_map(|line| line.strip_prefix("data: ")).unwrap()).unwrap();
+            assert_eq!(event["scope"], "revocations");
+            assert_eq!(event["reason"], "slow_consumer");
+            saw_resync = true;
+        } else {
+            assert!(text.starts_with("event: change\n"), "{text}");
+        }
+    }
+    assert!(saw_resync);
+    let mut reconnected = sse(&f, &forge, &forge_jwt, "&scope=revocations", Uuid::new_v4(), None).await;
+    assert_eq!(reconnected.status(), StatusCode::OK);
+    let retry = wire_frame(reconnected.body_mut()).await.unwrap();
+    assert_eq!(retry, "retry: 1000\n\n");
+    let (_, event, value) = initial_event(reconnected.body_mut()).await;
+    assert_eq!(event, "snapshot");
+    assert_eq!(value["scope"], "revocations");
+    assert!(value["entities"].as_array().unwrap().iter().any(|entity| entity["key"] == revocation.key));
+    assert_eq!(f.signed("GET", &f.path("/session"), &target_jwt, &target, b"").await.2["code"], "revoked");
+    assert_eq!(
+        f.signed(
+            "GET",
+            &format!("{}?stream={}&scope=home%3Aalice", f.path("/events"), Uuid::new_v4()),
+            &target_jwt,
+            &target,
+            b""
+        )
+        .await
+        .2["code"],
+        "revoked"
+    );
+    connection.abort();
+    target_connection.abort();
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn a_slow_revocation_feed_receives_its_own_terminal_event() {
+    let f = Fixture::new().await;
+    let (forge, server) = (KeyPair::new_user(), KeyPair::new_user());
+    let (forge_jwt, server_jwt) = (f.jwt(&forge, "anthub", "forge"), f.jwt(&server, "server", "server"));
+    let colony = f.service.colony(&f.account.public_key()).unwrap();
+    let path = format!("{}?stream={}&scope=revocations", f.path("/events"), Uuid::new_v4());
+    let (mut sender, conn) =
+        http1::handshake(TokioIo::new(TcpStream::connect(f.address).await.unwrap())).await.unwrap();
+    let connection = tokio::spawn(conn);
+    let mut response = sender.send_request(signed("GET", &path, &forge_jwt, &forge, b"")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let local_principal = principal(&f, &forge, &forge_jwt);
+    let mut local = colony.stream(&local_principal, Uuid::new_v4(), true).unwrap();
+    for _ in 0..40 {
+        colony
+            .revoke(DeviceRevocation { key: KeyPair::new_user().public_key(), revoked_at: 1, ..Default::default() })
+            .unwrap();
+    }
+    let revocation = DeviceRevocation {
+        key: forge.public_key(),
+        revoked_at: u64::try_from(Utc::now().timestamp()).unwrap(),
+        ..Default::default()
+    };
+    let body = serde_json::to_vec(&revocation).unwrap();
+    assert_eq!(f.signed("POST", &f.path("/revocations"), &server_jwt, &server, &body).await.0, StatusCode::OK);
+    assert_eq!(local.try_recv().unwrap().unwrap(), "event: revoked\ndata: {\"reason\":\"revoked\"}\n\n");
+    assert!(local.try_recv().unwrap().is_none());
+    let mut saw_terminal = false;
+    while let Some(frame) = tokio::time::timeout(Duration::from_secs(2), response.body_mut().frame()).await.unwrap() {
+        assert!(!saw_terminal, "frames followed revoked");
+        if frame.unwrap().into_data().unwrap() == "event: revoked\ndata: {\"reason\":\"revoked\"}\n\n" {
+            saw_terminal = true;
+        }
+    }
+    assert!(saw_terminal);
+    connection.abort();
+}
+
+#[tokio::test]
+async fn revocation_supersedes_queued_frames_after_the_live_producer_exits() {
+    let f = Fixture::new().await;
+    let forge = KeyPair::new_user();
+    let jwt = f.jwt(&forge, "anthub", "forge");
+    let principal = principal(&f, &forge, &jwt);
+    let colony = f.service.colony(&f.account.public_key()).unwrap();
+    let stream = Uuid::new_v4();
+    let path = f.path(&format!("/events?stream={stream}&scope=revocations"));
+    let route = api::route("GET", &path).unwrap();
+    let request = signed("GET", &path, &jwt, &forge, b"");
+    let response = f.service.events(route, &path, request.headers(), &principal, &colony).await.unwrap();
+    assert!(colony.has_stream(&principal, stream));
+    let mut body = response.into_body();
+    for i in 0..4 {
+        colony
+            .revoke(DeviceRevocation {
+                key: format!("{i}{}", "x".repeat(260_000)),
+                revoked_at: 1,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    ants_test_support::eventually("live producer exits on overflow", async || f.service.state.metrics.active() == 0)
+        .await;
+    assert_eq!(f.service.state.metrics.slow_count(), 1);
+    assert!(colony.has_stream(&principal, stream), "registration must survive producer exit");
+    colony
+        .revoke(DeviceRevocation {
+            key: forge.public_key(),
+            revoked_at: u64::try_from(Utc::now().timestamp()).unwrap(),
+            ..Default::default()
+        })
+        .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(2), body.frame()).await.unwrap().unwrap().unwrap();
+    assert_eq!(frame.into_data().unwrap(), "event: revoked\ndata: {\"reason\":\"revoked\"}\n\n");
+    assert!(body.frame().await.is_none());
+    assert!(!colony.has_stream(&principal, stream));
+
+    let other = KeyPair::new_user();
+    let jwt = f.jwt(&other, "other", "forge");
+    let principal = self::principal(&f, &other, &jwt);
+    let stream = Uuid::new_v4();
+    let path = f.path(&format!("/events?stream={stream}&scope=revocations"));
+    let request = signed("GET", &path, &jwt, &other, b"");
+    let response = f.service.events(route, &path, request.headers(), &principal, &colony).await.unwrap();
+    assert!(colony.has_stream(&principal, stream));
+    drop(response);
+    assert!(!colony.has_stream(&principal, stream));
+}
+
+#[tokio::test]
+async fn role_change_terminal_supersedes_queued_frames_after_the_producer_consumes_it() {
+    let f = Fixture::new().await;
+    let key = KeyPair::new_user();
+    let renewed = KeyPair::new_user();
+    let issued = u64::try_from(Utc::now().timestamp()).unwrap();
+    let human = f.jwt_at(&key, "alice", "human", issued - 20);
+    let old = principal(&f, &key, &human);
+    let web = f.jwt_device(&renewed, "alice", "web", issued - 10, old.device.unwrap());
+    let current = principal(&f, &renewed, &web);
+    let colony = f.service.colony(&f.account.public_key()).unwrap();
+    let stream = Uuid::new_v4();
+    let path = f.path(&format!("/events?stream={stream}&scope=home%3Aalice"));
+    let route = api::route("GET", &path).unwrap();
+    let request = signed("GET", &path, &human, &key, b"");
+    let mut body = f.service.events(route, &path, request.headers(), &old, &colony).await.unwrap().into_body();
+    ants_test_support::eventually("initial frames are queued behind the paused body", async || {
+        f.service.state.metrics.frames() >= 2
+    })
+    .await;
+    colony.check(&current).unwrap();
+    assert_eq!(colony.check(&old).unwrap_err().code, ErrorCode::Fenced);
+    ants_test_support::eventually("producer consumes role change terminal", async || {
+        f.service.state.metrics.active() == 0
+    })
+    .await;
+    let frame = tokio::time::timeout(Duration::from_secs(2), body.frame()).await.unwrap().unwrap().unwrap();
+    assert_eq!(frame.into_data().unwrap(), "event: revoked\ndata: {\"reason\":\"role_changed\"}\n\n");
+    assert!(body.frame().await.is_none());
+    assert!(!colony.has_stream(&old, stream));
 }
 
 #[tokio::test]
@@ -2665,6 +2933,99 @@ async fn reconnect_replays_129_changes_through_http_without_blocking() {
     .await
     .unwrap();
     assert!(data.contains("m128"));
+    connection.abort();
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn oversized_initial_snapshot_completes_in_parts_and_advances_its_cursor() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = Fixture::new().await;
+    let service_key = KeyPair::new_user();
+    let creds = f.state.join("messaging.creds");
+    credentials(&creds, &f.jwt(&service_key, "server", "server"), &service_key);
+    let (service, address, task) = messaging_service(&f, &nats, &creds).await;
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let who = principal(&f, &key, &jwt);
+    let colony = service.colony(&f.account.public_key()).unwrap();
+    let js = service.state.bus.as_ref().unwrap().connect().await.unwrap();
+    let mut messages = Vec::new();
+    for n in 0..8 {
+        let len = if n == 7 { 300 * 1024 } else { 190 * 1024 };
+        let envelope = ants_proto::Envelope::new(
+            "bob".parse().unwrap(),
+            "alice".parse().unwrap(),
+            format!("m{n}{}", "x".repeat(len)),
+        );
+        js.publish(envelope.subject(), serde_json::to_vec(&envelope).unwrap().into()).await.unwrap().await.unwrap();
+        messages.push(envelope);
+    }
+    let path = f.path(&format!("/events?stream={}&scope=messages", Uuid::now_v7()));
+    let (mut sender, conn) = http1::handshake(TokioIo::new(TcpStream::connect(address).await.unwrap())).await.unwrap();
+    let connection = tokio::spawn(conn);
+    let response = sender.send_request(signed("GET", &path, &jwt, &key, b"")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let mut data = String::new();
+    let mut entities = Vec::new();
+    let mut cursor = None;
+    let mut parts = 0;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let frame = body.frame().await.unwrap().unwrap();
+            let Some(bytes) = frame.data_ref() else { continue };
+            data.push_str(std::str::from_utf8(bytes).unwrap());
+            while let Some(end) = data.find("\n\n") {
+                let event = data.drain(..end + 2).collect::<String>();
+                if event.starts_with("retry:") {
+                    continue;
+                }
+                assert!(event.starts_with("event: snapshot\n"), "{event}");
+                let value = event.lines().find_map(|line| line.strip_prefix("data: ")).unwrap();
+                let snapshot: api::Snapshot = serde_json::from_str(value).unwrap();
+                assert_eq!(snapshot.part, parts);
+                assert_eq!(snapshot.watermark, 8);
+                assert_eq!(snapshot.last, event.contains("\nid: "));
+                parts += 1;
+                entities.extend(snapshot.entities);
+                if snapshot.last {
+                    cursor = event.lines().find_map(|line| line.strip_prefix("id: ")).map(str::to_owned);
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(parts > 1);
+    assert_eq!(
+        entities.iter().map(|entity| entity.key.clone()).collect::<Vec<_>>(),
+        messages.iter().map(|message| message.id.to_string()).collect::<Vec<_>>()
+    );
+    assert!(entities[..7].iter().all(|entity| entity.body.is_some()));
+    assert!(entities.iter().map(|entity| serde_json::to_vec(entity).unwrap().len()).sum::<usize>() > 1024 * 1024);
+    assert!(entities[7].body.is_none());
+    let token = cursor.unwrap();
+    let decoded =
+        service.state.cursor.decode_colony(&token, &service.state.server, &colony.key, &who.cursor()).unwrap();
+    assert_eq!(decoded.scopes["messages"].pos, 8);
+    let next = ants_proto::Envelope::new("bob".parse().unwrap(), "alice".parse().unwrap(), "next");
+    js.publish(next.subject(), serde_json::to_vec(&next).unwrap().into()).await.unwrap().await.unwrap();
+    let path = f.path(&format!("/events?stream={}&scope=messages", Uuid::now_v7()));
+    let mut request = signed("GET", &path, &jwt, &key, b"");
+    request.headers_mut().insert("last-event-id", token.parse().unwrap());
+    let (mut replay_sender, replay_conn) =
+        http1::handshake(TokioIo::new(TcpStream::connect(address).await.unwrap())).await.unwrap();
+    let replay_connection = tokio::spawn(replay_conn);
+    let response = replay_sender.send_request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let (_, event, value) = initial_event(&mut body).await;
+    assert_eq!(event, "change");
+    assert_eq!(value["key"], next.id.to_string());
+    replay_connection.abort();
     connection.abort();
     task.abort();
     let _ = task.await;
@@ -4424,7 +4785,6 @@ async fn milestone_source_reset_replaces_focus_cache_before_later_changes() {
         &f.service.state,
         vec![scope.clone()],
         opened,
-        stream,
     )
     .await
     .unwrap();

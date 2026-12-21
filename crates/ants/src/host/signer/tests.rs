@@ -236,6 +236,369 @@ fn revoke_request_for(key: &str) -> lifecycle::Revoke {
 }
 
 #[tokio::test]
+async fn person_offboard_retry_keeps_other_saved_names_after_rejoining() {
+    let dir = Scratch::new();
+    let db = dir.db().await;
+    let (alice_key, legacy_key, elsewhere_key, unrelated_key) =
+        (KeyPair::new_user(), KeyPair::new_user(), KeyPair::new_user(), KeyPair::new_user());
+    let alice = human(&alice_key, true);
+    let mut legacy = human(&legacy_key, false);
+    legacy.person_id = alice.person_id;
+    legacy.name = "legacy".parse().unwrap();
+    let mut elsewhere = human(&elsewhere_key, false);
+    elsewhere.person_id = alice.person_id;
+    let mut unrelated = human(&unrelated_key, false);
+    unrelated.name = "stranger".parse().unwrap();
+    let person = alice.person_id;
+    let request = lifecycle::Revoke { keys: Vec::new(), person_id: Some(person), request_id: Some(Uuid::now_v7()) };
+    let retry = serde_json::to_value(&request).unwrap();
+    db.run(move |conn, kek| {
+        for colony in ["affected", "elsewhere"] {
+            db::create(conn, kek, colony)?;
+            db::activate(conn, colony)?;
+        }
+        for (colony, human) in
+            [("affected", &alice), ("affected", &legacy), ("elsewhere", &elsewhere), ("affected", &unrelated)]
+        {
+            issuing::human(conn, kek, colony, human, None)?;
+        }
+        let revoked = lifecycle::revoke(conn, "affected", request)?;
+        assert_eq!(revoked.offboard.iter().map(ToString::to_string).collect::<Vec<_>>(), ["alice", "legacy"]);
+        assert!(issuing::revoked(conn, "affected", &alice.public_key)?);
+        assert!(issuing::revoked(conn, "affected", &legacy.public_key)?);
+        assert!(!issuing::revoked(conn, "elsewhere", &elsewhere.public_key)?);
+        assert!(!issuing::revoked(conn, "affected", &unrelated.public_key)?);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    db.run(move |conn, kek| {
+        let mut bob = human(&KeyPair::new_user(), true);
+        bob.person_id = person;
+        bob.name = "bob".parse().unwrap();
+        issuing::human(conn, kek, "affected", &bob, None)?;
+        let request: lifecycle::Revoke = serde_json::from_value(retry.clone())?;
+        let retry_result = lifecycle::revoke(conn, "affected", request)?;
+        assert_eq!(retry_result.offboard.iter().map(ToString::to_string).collect::<Vec<_>>(), ["alice", "legacy"]);
+        assert!(!issuing::revoked(conn, "affected", &bob.public_key)?);
+        let mut fresh_alice = human(&KeyPair::new_user(), true);
+        fresh_alice.person_id = person;
+        issuing::human(conn, kek, "affected", &fresh_alice, None)?;
+        let request: lifecycle::Revoke = serde_json::from_value(retry)?;
+        let retry_result = lifecycle::revoke(conn, "affected", request)?;
+        assert_eq!(retry_result.offboard.iter().map(ToString::to_string).collect::<Vec<_>>(), ["legacy"]);
+        assert!(!issuing::revoked(conn, "affected", &fresh_alice.public_key)?);
+        assert!(!issuing::revoked(conn, "affected", &bob.public_key)?);
+        assert!(issuing::revoked(conn, "affected", &alice_key.public_key())?);
+        assert!(issuing::revoked(conn, "affected", &legacy_key.public_key())?);
+        assert!(!issuing::revoked(conn, "elsewhere", &elsewhere_key.public_key())?);
+        assert!(!issuing::revoked(conn, "affected", &unrelated_key.public_key())?);
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn global_person_revocation_revokes_devices_in_all_colonies_and_survives_retry() {
+    let dir = Scratch::new();
+    let db = dir.db().await;
+    let (first, second, rotated, bob) =
+        (KeyPair::new_user(), KeyPair::new_user(), KeyPair::new_user(), KeyPair::new_user());
+    let (first_key, second_key, bob_key) = (first.public_key(), second.public_key(), bob.public_key());
+    let (first_for_test, second_for_test) = (first.clone(), second.clone());
+    let (a, mut b, mut c) = (human(&first, false), human(&second, true), human(&bob, false));
+    b.person_id = a.person_id;
+    c.name = "bob".parse().unwrap();
+    let person = a.person_id;
+    let request = Uuid::now_v7();
+    let (a_jwt, b_jwt, bob_jwt) = db
+        .run(move |conn, kek| {
+            for id in ["a", "b"] {
+                db::create(conn, kek, id)?;
+                db::activate(conn, id)?;
+                let bus = db::colony(conn, id)?.bus;
+                let mut members =
+                    vec![ColonyMember { person_id: a.person_id, name: a.name.clone(), role: ColonyRole::Owner }];
+                if id == "a" {
+                    members.push(ColonyMember {
+                        person_id: c.person_id,
+                        name: c.name.clone(),
+                        role: ColonyRole::Member,
+                    });
+                }
+                let members = serde_json::to_string(&members)?;
+                conn.execute(
+                    "INSERT INTO directory_cache VALUES (?1,'active',1,?2,2,0)",
+                    rusqlite::params![bus, members],
+                )?;
+            }
+            let a_jwt = issuing::human(conn, kek, "a", &a, None)?.jwt;
+            let b_jwt = issuing::human(conn, kek, "b", &b, None)?.jwt;
+            let bob_jwt = issuing::human(conn, kek, "a", &c, None)?.jwt;
+            let mut rotate = renewal(&first_for_test, a_jwt.clone());
+            rotate.public_key = rotated.public_key();
+            rotate.signature = auth::sign(&first_for_test, &rotate.signed())?;
+            let rotated_jwt = signed_renewal(issuing::renew(conn, kek, "a", &rotate, None)?).jwt;
+            let revoked = lifecycle::revoke_person(conn, person, request)?;
+            assert_eq!(revoked.len(), 2);
+            assert_eq!(revoked["a"].revoked.len(), 2);
+            assert_eq!(revoked["b"].revoked.len(), 1);
+            for (id, key) in [("a", first_key.clone()), ("a", rotated.public_key()), ("b", second_key.clone())] {
+                assert!(issuing::revoked(conn, id, &key)?);
+            }
+            assert!(!issuing::revoked(conn, "a", &bob_key)?);
+            assert!(issuing::renew(conn, kek, "a", &renewal(&first_for_test, a_jwt.clone()), None).is_err());
+            assert!(issuing::renew(conn, kek, "a", &renewal(&rotated, rotated_jwt), None).is_err());
+            assert!(issuing::renew(conn, kek, "b", &renewal(&second_for_test, b_jwt.clone()), None).is_err());
+            assert!(
+                issuing::human(
+                    conn,
+                    kek,
+                    "b",
+                    &issuing::Human { public_key: KeyPair::new_user().public_key(), ..b },
+                    None
+                )
+                .is_err()
+            );
+            assert!(lifecycle::revoke_person(conn, person, Uuid::now_v7()).is_err());
+            let retry = lifecycle::revoke_person(conn, person, request)?;
+            assert_eq!(retry["a"].revoked.len(), 2);
+            assert_eq!(retry["b"].revoked.len(), 1);
+            assert!(issuing::renew(conn, kek, "b", &renewal(&second_for_test, b_jwt.clone()), None).is_err());
+            assert!(
+                issuing::human(
+                    conn,
+                    kek,
+                    "a",
+                    &issuing::Human { public_key: KeyPair::new_user().public_key(), ..a },
+                    None
+                )
+                .is_err()
+            );
+            Ok((a_jwt, b_jwt, bob_jwt))
+        })
+        .await
+        .unwrap();
+    drop(db);
+    let db = db::Store::open(&dir.0.join("signer.db"), dir.0.join("signer.kek")).await.unwrap();
+    db.run(move |conn, kek| {
+        assert!(issuing::renew(conn, kek, "a", &renewal(&first, a_jwt), None).is_err());
+        assert!(issuing::renew(conn, kek, "b", &renewal(&second, b_jwt), None).is_err());
+        let retry = lifecycle::revoke_person(conn, person, request)?;
+        assert_eq!(retry["a"].revoked.len(), 2);
+        assert_eq!(retry["b"].revoked.len(), 1);
+        let mut request = RenewRequest::new("bob", KeyPair::new_user().public_key(), "host");
+        request.current = bob_jwt;
+        request.signature = auth::sign(&bob, &request.signed())?;
+        assert!(matches!(issuing::renew(conn, kek, "a", &request, None)?, issuing::Renewal::Signed(_)));
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn global_delete_uses_a_separate_receipt_after_colony_rejoin() {
+    let dir = Scratch::new();
+    let db = dir.db().await;
+    let first = human(&KeyPair::new_user(), true);
+    let person = first.person_id;
+    let request = Uuid::now_v7();
+    db.run(move |conn, kek| {
+        for id in ["a", "b"] {
+            db::create(conn, kek, id)?;
+            db::activate(conn, id)?;
+        }
+        issuing::human(conn, kek, "a", &first, None)?;
+        let local = lifecycle::Revoke { keys: Vec::new(), person_id: Some(person), request_id: Some(request) };
+        let removed = lifecycle::revoke(conn, "a", local)?;
+        assert!(removed.offboard.contains(&first.name));
+        let mut fresh = human(&KeyPair::new_user(), true);
+        fresh.person_id = person;
+        let mut other = human(&KeyPair::new_user(), true);
+        other.person_id = person;
+        other.name = "other".parse()?;
+        issuing::human(conn, kek, "a", &fresh, None)?;
+        issuing::human(conn, kek, "b", &other, None)?;
+        let local = lifecycle::Revoke { keys: Vec::new(), person_id: Some(person), request_id: Some(request) };
+        let retry = lifecycle::revoke(conn, "a", local)?;
+        assert!(!retry.offboard.contains(&first.name));
+        assert!(!issuing::revoked(conn, "a", &fresh.public_key)?);
+        let global = lifecycle::revoke_person(conn, person, request)?;
+        assert_eq!(global.len(), 2);
+        assert!(global["a"].offboard.contains(&first.name));
+        assert!(global["b"].offboard.contains(&other.name));
+        assert!(issuing::revoked(conn, "a", &fresh.public_key)?);
+        assert!(issuing::revoked(conn, "b", &other.public_key)?);
+        let retry = lifecycle::revoke_person(conn, person, request)?;
+        assert_eq!(retry["a"].offboard, global["a"].offboard);
+        assert_eq!(retry["b"].offboard, global["b"].offboard);
+        assert!(issuing::human(conn, kek, "a", &human(&KeyPair::new_user(), true), None).is_ok());
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+struct RevocationHttp {
+    url: String,
+    failing: Arc<std::sync::atomic::AtomicBool>,
+    lost: Arc<std::sync::atomic::AtomicBool>,
+    requests: tokio::sync::mpsc::UnboundedReceiver<(String, hyper::HeaderMap, Value)>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl RevocationHttp {
+    async fn start() -> Self {
+        use http_body_util::{BodyExt as _, Full};
+        use hyper::{Request, Response, body::Bytes, service::service_fn};
+        use hyper_util::rt::TokioIo;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let committed = Arc::new(std::sync::Mutex::new(std::collections::HashMap::<String, (String, Value)>::new()));
+        let (requests_tx, requests) = tokio::sync::mpsc::unbounded_channel();
+        let (status, lost_status) = (failing.clone(), lost.clone());
+        let task = tokio::spawn(async move {
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let (requests_tx, status, lost, committed) =
+                    (requests_tx.clone(), status.clone(), lost_status.clone(), committed.clone());
+                tokio::spawn(async move {
+                    let service = service_fn(move |request: Request<hyper::body::Incoming>| {
+                        let (requests_tx, status, lost, committed) =
+                            (requests_tx.clone(), status.clone(), lost.clone(), committed.clone());
+                        async move {
+                            let (parts, body) = request.into_parts();
+                            let path = parts.uri.path().to_owned();
+                            let bytes = body.collect().await.unwrap().to_bytes();
+                            let value: Value = serde_json::from_slice(&bytes).unwrap();
+                            let jwt =
+                                parts.headers["authorization"].to_str().unwrap().strip_prefix("Ants-Device ").unwrap();
+                            let (claims, payload) = auth::verified_body(jwt).unwrap();
+                            assert!(
+                                payload["nats"]["tags"].as_array().unwrap().iter().any(|v| v == ants_proto::SIGNER_TAG)
+                            );
+                            let (timestamp, nonce, signature) = (
+                                parts.headers["x-ants-timestamp"].to_str().unwrap(),
+                                parts.headers["x-ants-nonce"].to_str().unwrap(),
+                                parts.headers["x-ants-signature"].to_str().unwrap(),
+                            );
+                            let id = parts.headers["idempotency-key"].to_str().unwrap().to_owned();
+                            auth::check_signature(
+                                &claims.sub,
+                                &ants_proto::api::signing_bytes("POST", &path, &bytes, timestamp, nonce),
+                                signature,
+                            )
+                            .unwrap();
+                            let mut committed = committed.lock().unwrap();
+                            let prior = committed.get(&id);
+                            if prior.is_some_and(|(key, body)| *key != claims.sub || *body != value) {
+                                return Ok::<_, std::convert::Infallible>(
+                                    Response::builder().status(409).body(Full::new(Bytes::from("{}"))).unwrap(),
+                                );
+                            }
+                            let (status, answer) = if status.load(std::sync::atomic::Ordering::Relaxed) {
+                                (503, json!({"code":"unavailable"}))
+                            } else {
+                                committed.insert(id, (claims.sub, value.clone()));
+                                if lost.load(std::sync::atomic::Ordering::Relaxed) {
+                                    requests_tx.send((path, parts.headers, value)).unwrap();
+                                    return Ok::<_, std::convert::Infallible>(
+                                        Response::builder().status(503).body(Full::new(Bytes::from("{}"))).unwrap(),
+                                    );
+                                }
+                                (200, json!({"key":value["key"],"epoch":1}))
+                            };
+                            requests_tx.send((path, parts.headers, value)).unwrap();
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(status)
+                                    .body(Full::new(Bytes::from(answer.to_string())))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(tcp), service)
+                        .await
+                        .unwrap();
+                });
+            }
+        });
+        Self { url, failing, lost, requests, task }
+    }
+}
+
+impl Drop for RevocationHttp {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn assert_global_acknowledgement_retry(http: &mut RevocationHttp, signer: &Signer, person: PersonId) {
+    http.failing.store(true, std::sync::atomic::Ordering::Relaxed);
+    let request = Uuid::now_v7();
+    assert!(signer.revoke_person(person, request).await.is_err());
+    let failed = http.requests.recv().await.unwrap();
+    assert!(
+        signer
+            .db
+            .run(move |conn, _| {
+                let key: String = conn.query_row(
+                    "SELECT key FROM issued WHERE colony_id='a' AND person_id=?1 AND json_extract(record,'$.web')=1",
+                    [person.to_string()],
+                    |row| row.get(0),
+                )?;
+                issuing::revoked(conn, "a", &key)
+            })
+            .await
+            .unwrap()
+    );
+    http.failing.store(false, std::sync::atomic::Ordering::Relaxed);
+    signer.revoke_person(person, request).await.unwrap();
+    let retried = http.requests.recv().await.unwrap();
+    assert_eq!(retried.1["idempotency-key"], failed.1["idempotency-key"]);
+    assert_eq!(retried.2, failed.2);
+    let jwt = |headers: &hyper::HeaderMap| {
+        auth::verified(headers["authorization"].to_str().unwrap().strip_prefix("Ants-Device ").unwrap()).unwrap().sub
+    };
+    assert_eq!(jwt(&retried.1), jwt(&failed.1));
+}
+
+async fn assert_key_acknowledgement_retry(
+    http: &mut RevocationHttp,
+    signer: &Signer,
+    socket: &Path,
+    terminal: &issuing::Human,
+    bus: &str,
+) {
+    let call = |operation: &'static str, body| async move {
+        rpc::post(socket, &format!("/internal/v1/colonies/a/{operation}"), &body).await
+    };
+    http.lost.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(call("revoke", json!({ "keys": [terminal.public_key] })).await.is_err());
+    let terminal_key = terminal.public_key.clone();
+    assert!(signer.db.run(move |conn, _| issuing::revoked(conn, "a", &terminal_key)).await.unwrap());
+    let failed = http.requests.recv().await.unwrap();
+    assert_eq!(failed.0, format!("/v1/colonies/{bus}/revocations"));
+    http.lost.store(false, std::sync::atomic::Ordering::Relaxed);
+    let revoked = call("revoke", json!({ "keys": [terminal.public_key] })).await.unwrap();
+    assert_eq!(revoked["revoked_count"]["bus"], 2);
+    let retried = http.requests.recv().await.unwrap();
+    assert_eq!(retried.1["idempotency-key"], failed.1["idempotency-key"]);
+    assert_eq!(retried.2, failed.2);
+    let jwt = |headers: &hyper::HeaderMap| {
+        auth::verified(headers["authorization"].to_str().unwrap().strip_prefix("Ants-Device ").unwrap()).unwrap().sub
+    };
+    assert_eq!(jwt(&retried.1), jwt(&failed.1));
+    let second = http.requests.recv().await.unwrap();
+    assert!([retried.2["key"].as_str(), second.2["key"].as_str()].contains(&Some(terminal.public_key.as_str())));
+}
+
+#[tokio::test]
 async fn verified_cached_membership_authorizes_renewal_across_restarts_until_revocation() {
     let dir = Scratch::new();
     let db = dir.db().await;
@@ -319,6 +682,7 @@ fn config(path: &Path, nats: &str, operator_socket: PathBuf) -> Config {
         accounts_uids: vec![uid],
         operator_socket: Some(operator_socket),
         operator_mtls: None,
+        server_url: None,
         nats: nats.into(),
         directory_nats: nats.into(),
         directory_credentials: path.join("directory.creds"),
@@ -359,7 +723,9 @@ async fn lifecycle_retries_over_a_private_socket_and_bootstraps_the_shared_hub()
         operator::bind(&operator_path).unwrap(),
         std::future::pending(),
     ));
-    let config = config(&dir.0, &server.url, operator_path.clone());
+    let mut http = RevocationHttp::start().await;
+    let mut config = config(&dir.0, &server.url, operator_path.clone());
+    config.server_url = Some(http.url.clone());
     let socket = config.socket.clone();
     envelope::init(&config.kek, 1).unwrap();
     let signer = Signer::open(config).await.unwrap();
@@ -420,12 +786,12 @@ async fn lifecycle_retries_over_a_private_socket_and_bootstraps_the_shared_hub()
     )
     .await;
 
-    let revoked = call("revoke", json!({ "keys": [terminal.public_key] })).await.unwrap();
-    assert_eq!(revoked["revoked_count"]["bus"], 2);
+    assert_key_acknowledgement_retry(&mut http, &signer, &socket, &terminal, a).await;
     let js = async_nats::jetstream::new(other_terminal);
     let devices = ants_daemon::records::direct_kv::DirectKv::new(&js, None, ants_proto::DEVICES_BUCKET).await.unwrap();
     assert!(devices.get(ants_proto::device_entry_key(&terminal.name, &terminal.device_id)).await.unwrap().is_none());
     assert!(call("sign-human", serde_json::to_value(&terminal).unwrap()).await.is_err());
+    assert_global_acknowledgement_retry(&mut http, &signer, browser.person_id).await;
     call("drain", json!({})).await.unwrap();
     call("drain", json!({})).await.unwrap();
     let recipient = XKey::new();

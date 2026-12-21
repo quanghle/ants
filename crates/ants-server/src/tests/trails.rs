@@ -262,7 +262,33 @@ async fn trail_run_snapshots_filter_progress_and_replay_after_reconnect() {
     assert!(frame.contains(&format!("\"rev\":{next}")), "{frame}");
     drop(body);
     connection.abort();
+    let colony = service.colony(&f.account.public_key()).unwrap();
+    let who = principal(&f, &key, &jwt);
+    ants_test_support::eventually("trail body drops its registration", async || !colony.has_stream(&who, stream)).await;
+    trail_revocation(&service, &f, &key, &jwt, &run).await;
     task.abort();
+}
+
+async fn trail_revocation(service: &Service, f: &Fixture, key: &KeyPair, jwt: &str, run: &RunId) {
+    let colony = service.colony(&f.account.public_key()).unwrap();
+    let who = principal(f, key, jwt);
+    let stream = Uuid::new_v4();
+    let path = f.path(&format!("/events?stream={stream}&scope=trail-run%3A{run}"));
+    let request = signed("GET", &path, jwt, key, b"");
+    let response = service.trail_events(&path, request.headers(), &who, &colony).await.unwrap();
+    assert!(colony.has_stream(&who, stream));
+    let mut body = response.into_body();
+    colony
+        .revoke(ants_proto::DeviceRevocation {
+            key: key.public_key(),
+            revoked_at: u64::try_from(Utc::now().timestamp()).unwrap(),
+            ..Default::default()
+        })
+        .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(3), body.frame()).await.unwrap().unwrap().unwrap();
+    assert_eq!(frame.into_data().unwrap(), "event: revoked\ndata: {\"reason\":\"revoked\"}\n\n");
+    assert!(body.frame().await.is_none());
+    assert!(!colony.has_stream(&who, stream));
 }
 
 #[tokio::test]

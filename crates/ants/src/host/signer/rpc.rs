@@ -73,6 +73,22 @@ async fn handle(signer: &Signer, peer: Peer, request: Request<Incoming>) -> Resp
     if !peer.accounts {
         return error(StatusCode::FORBIDDEN, "forbidden", "expected an accounts peer");
     }
+    if let Some(person) = path.strip_prefix("/internal/v1/persons/").and_then(|path| path.strip_suffix("/revoke")) {
+        let person = match person.parse::<ants_proto::accounts::PersonId>() {
+            Ok(person) => person,
+            Err(_) => return error(StatusCode::BAD_REQUEST, "invalid", "invalid person identifier"),
+        };
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RequestId {
+            request_id: ants_proto::Uuid,
+        }
+        let request: RequestId = match json_body(request).await {
+            Ok(request) => request,
+            Err(response) => return response,
+        };
+        return result(signer.revoke_person(person, request.request_id).await);
+    }
     let Some((id, operation)) = path.strip_prefix("/internal/v1/colonies/").and_then(|suffix| suffix.split_once('/'))
     else {
         return error(StatusCode::NOT_FOUND, "not_found", "unknown signer operation");

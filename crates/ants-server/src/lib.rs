@@ -40,6 +40,78 @@ use self::state::{Colony, State};
 type Body = BoxBody<Bytes, Infallible>;
 type ApiResult<T> = std::result::Result<T, Box<Problem>>;
 
+struct EventBody {
+    input: tokio::sync::mpsc::UnboundedReceiver<String>,
+    size: Arc<std::sync::atomic::AtomicUsize>,
+    drain: Arc<tokio::sync::Notify>,
+    colony: Arc<Colony>,
+    principal: Principal,
+    stream: Uuid,
+    opened: std::time::Instant,
+    receiver: state::Receiver,
+}
+
+impl Drop for EventBody {
+    fn drop(&mut self) {
+        self.colony.close_stream(&self.principal, self.stream, self.opened);
+    }
+}
+
+impl EventBody {
+    fn stream(self) -> impl futures::Stream<Item = Result<Frame<Bytes>, Infallible>> + Send {
+        futures::stream::unfold(Some(self), |body| async move {
+            let mut body = body?;
+            let value = body.frame().await?;
+            if value.starts_with("event: revoked\n") {
+                return Some((Ok(Frame::data(Bytes::from(value))), None));
+            }
+            Some((Ok(Frame::data(Bytes::from(value))), Some(body)))
+        })
+    }
+
+    fn terminal(&self) -> Option<String> {
+        (self.receiver.terminal())().or_else(|| match self.colony.check(&self.principal) {
+            Err(error) if error.code == ErrorCode::Revoked => Some(events::revoked("revoked")),
+            Err(error) if error.code == ErrorCode::Fenced => Some(events::revoked("role_changed")),
+            _ => None,
+        })
+    }
+
+    async fn frame(&mut self) -> Option<String> {
+        if let Some(frame) = self.terminal() {
+            self.discard();
+            return Some(frame);
+        }
+        let Some(frame) = self.input.recv().await else {
+            return self.terminal();
+        };
+        self.consumed(frame.len());
+        if frame.starts_with("event: revoked\n") {
+            return Some(frame);
+        }
+        if let Some(terminal) = self.terminal() {
+            self.discard();
+            return Some(terminal);
+        }
+        Some(frame)
+    }
+
+    fn consumed(&self, len: usize) {
+        self.size
+            .try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |size| {
+                size.checked_sub(len)
+            })
+            .expect("queued SSE frame was counted");
+        self.drain.notify_one();
+    }
+
+    fn discard(&mut self) {
+        while let Ok(frame) = self.input.try_recv() {
+            self.consumed(frame.len());
+        }
+    }
+}
+
 fn failure(code: ErrorCode) -> Box<Problem> {
     Box::new(Problem::new(code))
 }
@@ -633,25 +705,10 @@ impl Service {
         {
             return Err(failure(ErrorCode::Forbidden));
         }
-        if scopes.iter().any(|scope| trails::is_trail_scope(scope.as_str())) {
-            if scopes.iter().any(tasks::is_scope) {
-                self.start_progress().await.map_err(|error| {
-                    tracing::error!(%error, "starting durable trail progress for mixed SSE");
-                    failure(ErrorCode::Unavailable)
-                })?;
-            } else {
-                return self.trail_events(path, headers, principal, colony).await;
-            }
+        if scopes.iter().any(|scope| trails::is_trail_scope(scope.as_str())) && !scopes.iter().any(tasks::is_scope) {
+            return self.trail_events(path, headers, principal, colony).await;
         }
-        if self.state.js.get().is_none()
-            && let Some(bus) = &self.state.bus
-        {
-            let js = bus.connect().await.map_err(|error| {
-                tracing::error!(%error, "connecting service event sources");
-                failure(ErrorCode::Unavailable)
-            })?;
-            let _ = self.state.js.set(js.clone());
-        }
+        self.event_sources(&scopes).await?;
         let stream = event_stream(path)?;
         if query(path, "stream").len() != 1 {
             return Err(failure(ErrorCode::InvalidRequest));
@@ -674,7 +731,6 @@ impl Service {
             &self.state,
             scopes,
             opened,
-            stream,
         )
         .await;
         let (initial, live) = match result {
@@ -688,6 +744,16 @@ impl Service {
         let (out, input) = tokio::sync::mpsc::unbounded_channel();
         let size = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let drain = std::sync::Arc::new(tokio::sync::Notify::new());
+        let body = EventBody {
+            input,
+            size: size.clone(),
+            drain: drain.clone(),
+            colony: colony.clone(),
+            principal: principal.clone(),
+            stream,
+            opened,
+            receiver: receiver.clone(),
+        };
         let engine = events::Engine::new(
             colony.clone(),
             principal.clone(),
@@ -695,17 +761,35 @@ impl Service {
             live,
             initial,
             out,
-            (size.clone(), drain.clone()),
+            (size, drain),
             self.state.keeper.get().cloned(),
         );
         tokio::spawn(engine.run());
-        let stream = fenced_event_stream(input, size, drain, colony.clone(), principal.clone());
-        let body = Body::new(StreamBody::new(stream));
+        let body = Body::new(StreamBody::new(body.stream()));
         let mut response = Response::new(body);
         *response.status_mut() = StatusCode::OK;
         response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
         response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         Ok(response)
+    }
+
+    async fn event_sources(&self, scopes: &[api::Scope]) -> ApiResult<()> {
+        if scopes.iter().any(|scope| trails::is_trail_scope(scope.as_str())) && scopes.iter().any(tasks::is_scope) {
+            self.start_progress().await.map_err(|error| {
+                tracing::error!(%error, "starting durable trail progress for mixed SSE");
+                failure(ErrorCode::Unavailable)
+            })?;
+        }
+        if self.state.js.get().is_none()
+            && let Some(bus) = &self.state.bus
+        {
+            let js = bus.connect().await.map_err(|error| {
+                tracing::error!(%error, "connecting service event sources");
+                failure(ErrorCode::Unavailable)
+            })?;
+            let _ = self.state.js.set(js.clone());
+        }
+        Ok(())
     }
 }
 
@@ -787,35 +871,6 @@ impl LiveState {
         }
         Ok(forwarded)
     }
-}
-
-fn fenced_event_stream(
-    input: tokio::sync::mpsc::UnboundedReceiver<String>,
-    size: Arc<std::sync::atomic::AtomicUsize>,
-    drain: Arc<tokio::sync::Notify>,
-    fence: Arc<Colony>,
-    fenced: Principal,
-) -> impl futures::Stream<Item = std::result::Result<Frame<Bytes>, Infallible>> {
-    futures::stream::unfold(
-        (input, size, drain, fence, fenced, false),
-        |(mut input, size, drain, fence, fenced, closed)| async move {
-            if closed {
-                return None;
-            }
-            let value = input.recv().await?;
-            size.fetch_sub(value.len(), std::sync::atomic::Ordering::Relaxed);
-            drain.notify_one();
-            if fence.check(&fenced).is_err() {
-                while let Ok(value) = input.try_recv() {
-                    size.fetch_sub(value.len(), std::sync::atomic::Ordering::Relaxed);
-                }
-                let event = ants_proto::api::Event::Revoked(ants_proto::api::Revoked { reason: "revoked".into() });
-                let value = event.frame(None).ok()?;
-                return Some((Ok(Frame::data(Bytes::from(value))), (input, size, drain, fence, fenced, true)));
-            }
-            Some((Ok(Frame::data(Bytes::from(value))), (input, size, drain, fence, fenced, false)))
-        },
-    )
 }
 
 fn event_stream(path: &str) -> ApiResult<uuid::Uuid> {

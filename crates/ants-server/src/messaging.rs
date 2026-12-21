@@ -988,13 +988,14 @@ async fn snapshots_with_js(
                 );
                 delivered = pos;
                 let token = cursor_token(&codec, colony, principal, &positions)?;
+                let entity = event_entity(entity.clone())?;
                 let event = api::Event::Change(api::Change {
                     scope: scope.clone(),
                     kind: entity.kind,
                     key: entity.key.clone(),
                     rev: entity.rev,
                     op: api::ChangeOp::Put,
-                    body: entity.body.clone(),
+                    body: entity.body,
                 });
                 frames.push(event.frame(Some(&token)).map_err(unavailable)?);
             }
@@ -1011,15 +1012,59 @@ async fn snapshots_with_js(
             api::Position { pos: watermark, source: api::CursorSource { kind: kind_name(kind).into(), incarnation } },
         );
         let token = cursor_token(&codec, colony, principal, &positions)?;
+        frames.extend(snapshot_frames(scope.clone(), watermark, entities, history, &token)?);
+    }
+    Ok(frames)
+}
+
+const SNAPSHOT_PART_BYTES: usize = 256 * 1024;
+const ENTITY_BODY_BYTES: usize = 256 * 1024;
+
+fn event_entity(mut entity: api::Entity) -> ApiResult<api::Entity> {
+    if let Some(body) = &entity.body
+        && serde_json::to_vec(body).map_err(unavailable)?.len() > ENTITY_BODY_BYTES
+    {
+        entity.body = None;
+    }
+    Ok(entity)
+}
+
+fn snapshot_frames(
+    scope: api::Scope,
+    watermark: u64,
+    entities: Vec<api::Entity>,
+    history: Option<String>,
+    token: &str,
+) -> ApiResult<Vec<String>> {
+    let mut parts = Vec::new();
+    let mut current = Vec::new();
+    let mut size = 0;
+    for entity in entities {
+        let entity = event_entity(entity)?;
+        let length = serde_json::to_vec(&entity).map_err(unavailable)?.len();
+        if !current.is_empty() && size + length > SNAPSHOT_PART_BYTES {
+            parts.push(std::mem::take(&mut current));
+            size = 0;
+        }
+        size += length;
+        current.push(entity);
+    }
+    if !current.is_empty() || parts.is_empty() {
+        parts.push(current);
+    }
+    let mut frames = Vec::new();
+    let count = parts.len();
+    for (index, entities) in parts.into_iter().enumerate() {
+        let last = index + 1 == count;
         let event = api::Event::Snapshot(api::Snapshot {
             scope: scope.clone(),
-            part: 0,
-            last: true,
+            part: u32::try_from(index).map_err(unavailable)?,
+            last,
             watermark,
             entities,
-            history,
+            history: if last { history.clone() } else { None },
         });
-        frames.push(event.frame(Some(&token)).map_err(unavailable)?);
+        frames.push(event.frame(last.then_some(token)).map_err(unavailable)?);
     }
     Ok(frames)
 }

@@ -78,6 +78,10 @@ CREATE TABLE IF NOT EXISTS offboards (
     names TEXT NOT NULL,
     PRIMARY KEY (colony_id, request_id)
 );
+CREATE TABLE IF NOT EXISTS global_person_revocations (
+    person_id TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS revoked (
     colony_id TEXT NOT NULL REFERENCES colonies ON DELETE CASCADE,
     key TEXT NOT NULL,

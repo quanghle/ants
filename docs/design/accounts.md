@@ -256,6 +256,12 @@ Replaces per-directory `issued.jsonl` and `revoked.json` for hosted colonies:
      (used when removing a human from a team colony or revoking a single device): writes to `revoked`, records in
      `ants_devices` via short-lived `revoker_creds`, removes `HUMANS_BUCKET` entry if offboarding the human from the
      colony, and calls `ants host operator` to push the updated bus account JWT immediately.
+   - `POST /internal/v1/persons/{person_id}/revoke`: global deletion only. It takes a `request_id` (UUID) and
+     tombstones the person plus every currently indexed key across colonies in one signer transaction, then publishes
+     revocations and removes the affected entries and human records. The same request id retries all effects and
+     succeeds once the dependencies recover; a different id is refused. Propagation failure is `502 unavailable`,
+     distinct from an invalid or conflicting request. New issuance and renewal for the tombstoned person fail, even
+     when no colony still holds a key. Enterprise membership loss uses the colony route above, never this global route.
    - `POST /internal/v1/colonies/{id}/drain` / `export` / `delete`: freezes new signing (`state = 'draining'`), seals
      export bundle to an ephemeral X25519 recipient key (see [Taking the keys out](#taking-the-keys-out-ants-colony-export-and-self-hosted-adoption)), or wipes all
      rows for `colony_id`. Both `drain` and `delete` are **idempotent** (succeed on an already-drained or missing

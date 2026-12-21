@@ -1,6 +1,6 @@
 //! Per-colony revocation epochs, replay guards and stream fences.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -13,7 +13,7 @@ use ants_proto::{DeviceRevocation, UserId};
 use anyhow::{Context as _, Result};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
 use uuid::Uuid;
 
 use crate::auth::Principal;
@@ -236,8 +236,136 @@ struct Stream {
     device: Option<ants_proto::DeviceId>,
     role: ants_proto::api::Role,
     issued: Option<u64>,
-    tx: broadcast::Sender<Option<String>>,
+    tx: StreamSender,
     opened: Instant,
+}
+
+#[derive(Clone)]
+struct StreamSender(Arc<StreamQueue>);
+
+struct StreamQueue {
+    frames: Mutex<Frames>,
+    changed: Arc<Notify>,
+}
+
+struct Frames {
+    pending: VecDeque<Option<String>>,
+    closed: bool,
+    terminal: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Receiver(Arc<ReceiverHandle>);
+
+struct ReceiverHandle {
+    sender: StreamSender,
+    cleanup: Option<StreamCleanup>,
+}
+
+struct StreamCleanup {
+    colony: std::sync::Weak<Mutex<Revocations>>,
+    key: (String, Uuid),
+    opened: Instant,
+}
+
+impl StreamSender {
+    fn new() -> (Self, Receiver) {
+        let sender = Self(Arc::new(StreamQueue {
+            frames: Mutex::new(Frames { pending: VecDeque::new(), closed: false, terminal: None }),
+            changed: Arc::new(Notify::new()),
+        }));
+        let receiver = Receiver(Arc::new(ReceiverHandle { sender: sender.clone(), cleanup: None }));
+        (sender, receiver)
+    }
+
+    fn send(&self, frame: String) {
+        let mut frames = self.0.frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if frames.closed {
+            return;
+        }
+        if frames.pending.len() >= 32 {
+            if frames
+                .pending
+                .front()
+                .and_then(Option::as_ref)
+                .is_some_and(|frame| frame.starts_with("event: resync_required"))
+            {
+                frames.pending.remove(1);
+            } else {
+                frames.pending.pop_front();
+                let event = ants_proto::api::ResyncRequired {
+                    scope: Scope::new("revocations").expect("constant scope"),
+                    reason: ants_proto::api::ResyncReason::SlowConsumer,
+                };
+                frames.pending.push_front(Some(format!(
+                    "event: resync_required\ndata: {}\n\n",
+                    serde_json::to_string(&event).expect("resync event serializes")
+                )));
+                frames.pending.truncate(31);
+            }
+        }
+        frames.pending.push_back(Some(frame));
+        self.0.changed.notify_one();
+    }
+
+    fn close(&self, frame: Option<String>) {
+        let mut frames = self.0.frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if frames.closed {
+            return;
+        }
+        frames.pending.clear();
+        if frame.as_deref().is_some_and(|frame| frame.starts_with("event: revoked\n")) {
+            frames.terminal = frame.clone();
+        }
+        frames.pending.extend(frame.map(Some));
+        frames.pending.push_back(None);
+        frames.closed = true;
+        self.0.changed.notify_one();
+    }
+}
+
+impl Receiver {
+    pub(crate) fn terminal(&self) -> impl Fn() -> Option<String> + Send + Sync + 'static {
+        let sender = self.0.sender.clone();
+        move || {
+            let frames = sender.0.frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            frames.terminal.clone()
+        }
+    }
+
+    pub(crate) async fn recv(&mut self) -> Result<Option<String>, broadcast::error::RecvError> {
+        loop {
+            let changed = self.0.sender.0.changed.clone().notified_owned();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            match self.try_recv() {
+                Err(broadcast::error::TryRecvError::Empty) => changed.await,
+                result => return result.map_err(|_| broadcast::error::RecvError::Closed),
+            }
+        }
+    }
+
+    pub(crate) fn try_recv(&mut self) -> Result<Option<String>, broadcast::error::TryRecvError> {
+        let mut frames = self.0.sender.0.frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        frames.pending.pop_front().ok_or(if frames.closed {
+            broadcast::error::TryRecvError::Closed
+        } else {
+            broadcast::error::TryRecvError::Empty
+        })
+    }
+}
+
+impl Drop for ReceiverHandle {
+    fn drop(&mut self) {
+        if let Some(cleanup) = &self.cleanup
+            && let Some(colony) = cleanup.colony.upgrade()
+        {
+            let mut inner = colony.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if inner.streams.get(&cleanup.key).is_some_and(|stream| stream.opened == cleanup.opened) {
+                inner.streams.remove(&cleanup.key);
+            }
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -270,7 +398,7 @@ struct RoleRecord {
 pub struct Colony {
     pub(crate) key: String,
     pub(crate) trail_cursor_key: Vec<u8>,
-    inner: Mutex<Revocations>,
+    inner: Arc<Mutex<Revocations>>,
     path: PathBuf,
     inflight: Mutex<HashMap<Uuid, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     homes: Mutex<HashMap<UserId, std::sync::Weak<tokio::sync::Mutex<()>>>>,
@@ -325,7 +453,7 @@ impl Colony {
         let colony = Self {
             key,
             trail_cursor_key: cursor_key,
-            inner: Mutex::new(Revocations {
+            inner: Arc::new(Mutex::new(Revocations {
                 epoch: record.epoch,
                 keys: record.keys,
                 targets: record.targets,
@@ -341,7 +469,7 @@ impl Colony {
                 cursor_key: record.cursor_key,
                 home: HashMap::new(),
                 trail_answers: record.trail_answers,
-            }),
+            })),
             path,
             inflight: Mutex::new(HashMap::new()),
             homes: Mutex::new(HashMap::new()),
@@ -558,12 +686,11 @@ impl Colony {
                 .collect();
             for id in closed {
                 if let Some(stream) = inner.streams.remove(&id) {
-                    let _ = stream.tx.send(Some(format!(
+                    stream.tx.close(Some(format!(
                         "event: revoked\ndata: {}\n\n",
                         serde_json::to_string(&Revoked { reason: "role_changed".into() })
                             .expect("revoked event serializes")
                     )));
-                    let _ = stream.tx.send(None);
                 }
             }
         }
@@ -785,7 +912,7 @@ impl Colony {
             if stream.watches
                 && !matches_report(&revocation, &stream.key, &stream.name, stream.device, stream.role, stream.issued)
             {
-                let _ = stream.tx.send(Some(data.clone()));
+                stream.tx.send(data.clone());
             }
         }
         let closed: Vec<_> = inner
@@ -799,22 +926,15 @@ impl Colony {
         for id in closed {
             let Some(stream) = inner.streams.remove(&id) else { continue };
             let event = Revoked { reason: "revoked".into() };
-            let _ = stream
-                .tx
-                .send(Some(format!("event: revoked\ndata: {}\n\n", serde_json::to_string(&event).unwrap_or_default())));
-            let _ = stream.tx.send(None);
+            let frame = format!("event: revoked\ndata: {}\n\n", serde_json::to_string(&event).unwrap_or_default());
+            stream.tx.close(Some(frame));
         }
         self.invalidate_homes();
         Ok(())
     }
 
     #[cfg(test)]
-    pub(crate) fn stream(
-        &self,
-        principal: &Principal,
-        stream: Uuid,
-        watches: bool,
-    ) -> ApiResult<broadcast::Receiver<Option<String>>> {
+    pub(crate) fn stream(&self, principal: &Principal, stream: Uuid, watches: bool) -> ApiResult<Receiver> {
         self.register(principal, stream, watches, false).map(|(rx, _)| rx)
     }
 
@@ -823,7 +943,7 @@ impl Colony {
         principal: &Principal,
         stream: Uuid,
         watches: bool,
-    ) -> ApiResult<(broadcast::Receiver<Option<String>>, Instant)> {
+    ) -> ApiResult<(Receiver, Instant)> {
         self.register(principal, stream, watches, true)
     }
 
@@ -833,7 +953,7 @@ impl Colony {
         stream: Uuid,
         watches: bool,
         grace: bool,
-    ) -> ApiResult<(broadcast::Receiver<Option<String>>, Instant)> {
+    ) -> ApiResult<(Receiver, Instant)> {
         self.check(principal)?;
         let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let owner = principal.role_id();
@@ -851,7 +971,11 @@ impl Colony {
             }
             *tokens -= 1;
         }
-        let (tx, rx) = broadcast::channel(64);
+        let (tx, _) = StreamSender::new();
+        let rx = Receiver(Arc::new(ReceiverHandle {
+            sender: tx.clone(),
+            cleanup: Some(StreamCleanup { colony: Arc::downgrade(&self.inner), key: key.clone(), opened: now }),
+        }));
         let oldest = inner
             .streams
             .iter()
@@ -863,7 +987,7 @@ impl Colony {
             && let Some(oldest) = oldest
             && let Some(old) = inner.streams.remove(&oldest)
         {
-            let _ = old.tx.send(None);
+            old.tx.close(None);
         }
         if let Some(old) = inner.streams.insert(
             key,
@@ -882,10 +1006,10 @@ impl Colony {
             if grace {
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(5)).await;
-                    let _ = old.tx.send(None);
+                    old.tx.close(None);
                 });
             } else {
-                let _ = old.tx.send(None);
+                old.tx.close(None);
             }
         }
         Ok((rx, now))

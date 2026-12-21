@@ -322,8 +322,11 @@ When the page and service have different origins, each signed call needs CORS pr
   - `ants auth revoke`, enterprise removals, membership sweeps and revoking renewal refusals report each revocation to ants-server
     (`POST …/revocations`, `server` and signer roles only). They count it done only once ants-server answers, which it
     does after it has recorded the revocation and closed the principal's streams.
-  - A stream whose principal is revoked gets the event `revoked` and ends. A replay checks the epoch before each
-    batch, so nothing read after the revocation is delivered.
+  - A stream whose principal is revoked gets the event `revoked` and ends. A revocation supersedes queued frames
+    even if the producer has already ended for backpressure while the HTTP body is still draining. A replay checks the
+    epoch before each batch, so nothing read after the revocation is delivered. The terminal event supersedes queued
+    frames on a slow affected stream: it is delivered before EOF even after overflow. An unaffected revocation feed instead signals
+    `resync_required` with `slow_consumer`; it must not silently skip a gap.
   - A request remembers the epoch it was authorized at and compares it again before writing its answer. If the epoch
     has moved, the request is authorized again: a late answer to a revoked principal becomes `401 revoked`.
   - A revocation that ants-server learns only from the bus (an account push from elsewhere) applies when it is

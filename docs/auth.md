@@ -44,6 +44,10 @@ These credentials are internal: the service uses them to read and watch `ants_de
 SQL-backed routes, to publish as the authenticated sender. They never belong to a browser, human or ant. Renew or
 reissue server credentials with `ants auth server` on the machine holding the account key. The colony signer's
 short-lived JWT is tagged `ants-signer`; it may report revocations but is not a server credential.
+The hosted signer also accepts global person deletion from accounts over `POST /internal/v1/persons/{person_id}/revoke`
+with a stable `request_id`; it revokes all indexed devices and rotated keys across colonies. The same request retries
+after failure; `502 unavailable` is retryable, while an invalid or conflicting request is not. Enterprise membership
+loss uses the colony-scoped revocation and leaves other colonies untouched.
 
 An HTTP caller sends `Authorization: Ants-Device <JWT>` and signs each request with the JWT's device NKey: method,
 exact canonical path and query, body hash, UTC timestamp and a fresh UUIDv4 nonce. The service verifies the JWT's
@@ -331,6 +335,7 @@ for the operation that needs them. The separate `signer.kek` file holds the init
 socket = "/run/ants-hosted-signer/rpc.sock"
 accounts_uids = [1001]
 operator_socket = "/run/ants-operator/rpc.sock"
+server_url = "https://ants-server.internal"
 nats = "tls://hub.internal:4222"
 directory_nats = "tls://directory.internal:4222"
 directory_credentials = "/run/credentials/ants-hosted-signer.service/directory.creds"
@@ -345,6 +350,9 @@ Relative file paths resolve beside the configuration. Use a distinct read-only d
 for each signer shard. The signer consumes the signed directory feed and refreshes its per-colony cache from KV.
 A hosted human's renewal checks the current signed JWT, local revocation status and membership in the last
 verified directory snapshot. An accounts service or directory outage leaves that snapshot available for renewals.
+`server_url` is the ants-server origin for revocation acknowledgements. The signer waits for ants-server to record
+each revocation and close affected streams; an unavailable endpoint or unsuccessful acknowledgement makes revocation
+retryable. Operator and directory propagation still run; retry the same request after restoring the endpoint.
 
 The kernel supplies each Unix peer's UID. For accounts peers on separate hosts, add the same `[mtls]` and
 `[[mtls.peers]]` settings as for the operator, with each accounts peer assigned the `accounts` role. For an operator
@@ -361,7 +369,7 @@ letters, digits, hyphens and underscores, up to 128 characters.
 | `bootstrap` | Takes `owner` (a browser `sign-human` request) and `services` (a list of `sign-service` requests including one keeper and one channel manager). Sets up the hub objects, records the creator and returns the owner and service JWTs. Repeat the same request if interrupted. |
 | `sign-human` | Takes `name`, `person_id`, a fresh `public_key`, `device_id`, `web`, and optional `admin`, `xkey` and `label`. Returns `jwt` and `expires_at` as Unix seconds. Terminal credentials last 30 days and browser credentials last 7 days. Only terminal credentials can carry admin rights or an encryption key. |
 | `sign-service` | Takes `role` (`forge`, `keeper`, `channel_manager` or `host`), `public_key`, a UUID `request_id`, optional `ttl_seconds` (default 30 days), and `machine` for `host`. Returns `jwt` and `expires_at`. Use a new request ID to sign again with the same service key. |
-| `revoke` | Takes `keys`, or `person_id` with a UUID `request_id`. Revokes every key issued for a listed human device, stops renewals locally, pushes the live revocations through the operator, and clears stale device entries on the hub. A person revocation also removes the person's human entry. Retry an interrupted request. |
+| `revoke` | Takes `keys`, or `person_id` with a UUID `request_id`. Revokes every key issued for a listed human device, stops renewals locally, pushes the live revocations through the operator, and clears stale device entries on the hub. A person revocation also removes the person's human entry. Retry an interrupted request; a fresh issuance after rejoining protects only its own name from a retried removal. |
 | `drain` | Freezes signing and disconnects the colony's signing connection. Succeeds if the colony is already drained or missing. |
 | `export` | A drained colony takes `recipient_xkey`. Returns `sender_xkey`, `sealed_bundle` (base64url without padding of an NKey sealed box) and `confirm_challenge`. The decrypted JSON contains `account.nk`, `store.nk`, `issued.jsonl`, `revoked.json` and the challenge. The accounts service verifies possession before tearing down the colony. |
 | `delete` | Removes the drained colony's local rows, and succeeds if already missing. The accounts service coordinates deletion of the hub accounts and stored content. |

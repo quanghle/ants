@@ -111,6 +111,12 @@ pub(super) fn human(
     colony.require_live()?;
     let hash = digest(&(request, renewed_from))?;
     ensure!(!revoked(conn, id, &request.public_key)?, "credential key is revoked");
+    let global = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM global_person_revocations WHERE person_id=?1)",
+        [request.person_id.to_string()],
+        |row| row.get::<_, bool>(0),
+    )?;
+    ensure!(!global, "person is globally revoked");
     if let Some((record, jwt, prior_hash)) = previous(conn, id, &request.public_key)? {
         ensure!(prior_hash == hash.as_ref(), "credential key already issued for another request");
         return Ok(Signed { jwt, expires_at: record.expires_at.context("hosted credential has no expiry")? });

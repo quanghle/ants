@@ -538,6 +538,10 @@ fn resync(scope: &Scope, reason: ResyncReason) -> Event {
     Event::ResyncRequired(ResyncRequired { scope: scope.clone(), reason })
 }
 
+pub(crate) fn revoked(reason: &str) -> String {
+    Event::Revoked(ants_proto::api::Revoked { reason: reason.into() }).frame(None).expect("revoked event serializes")
+}
+
 fn reports(colony: &Colony) -> Vec<Entity> {
     colony
         .reports()
@@ -693,9 +697,7 @@ pub struct Initial {
     cursor: Cursor,
     scopes: Vec<Scope>,
     codec: CursorCodec,
-    opened: std::time::Instant,
     deadline: tokio::time::Instant,
-    stream: Uuid,
     metrics: Arc<Metrics>,
     task_milestones: BTreeMap<Scope, BTreeMap<String, Option<Value>>>,
     domain: Option<ants_proto::JsDomain>,
@@ -756,7 +758,6 @@ pub async fn open(
     state: &crate::state::State,
     scopes: Vec<Scope>,
     opened: std::time::Instant,
-    stream: Uuid,
 ) -> ApiResult<(Initial, Vec<Live>)> {
     let server = &state.server;
     let (codec, cursor_server) = cursor_codec(&state.cursor, colony, principal, server, token)?;
@@ -783,9 +784,7 @@ pub async fn open(
         cursor: cursor.clone(),
         scopes: scopes.clone(),
         codec: codec.clone(),
-        opened,
         deadline,
-        stream,
         metrics,
         task_milestones: BTreeMap::new(),
         domain: state.bus.as_ref().and_then(|bus| bus.js_domain.clone()),
@@ -1040,7 +1039,7 @@ fn unavailable(error: impl std::fmt::Display) -> Box<ants_proto::api::Problem> {
 pub struct Engine {
     colony: Arc<Colony>,
     principal: Principal,
-    revoked: broadcast::Receiver<Option<String>>,
+    revoked: crate::state::Receiver,
     live: Vec<Live>,
     initial: Initial,
     output: mpsc::UnboundedSender<String>,
@@ -1057,7 +1056,7 @@ impl Engine {
     pub fn new(
         colony: Arc<Colony>,
         principal: Principal,
-        revoked: broadcast::Receiver<Option<String>>,
+        revoked: crate::state::Receiver,
         live: Vec<Live>,
         initial: Initial,
         output: mpsc::UnboundedSender<String>,
@@ -1149,7 +1148,6 @@ impl Engine {
                 tracing::debug!(%error, "deleting SSE consumer");
             }
         }
-        self.colony.close_stream(&self.principal, self.initial.stream, self.initial.opened);
         self.initial.metrics.close();
     }
 
@@ -1278,9 +1276,16 @@ impl Engine {
                 }
             }
             true
+        } else if frame.starts_with("event: resync_required\n") {
+            let scope = frame
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .and_then(|data| serde_json::from_str::<ResyncRequired>(data).ok())
+                .map(|event| event.scope);
+            self.slow(scope.as_ref().map(Scope::as_str)).await
         } else {
             let revoked = frame.starts_with("event: revoked\n");
-            if self.output.send(frame).is_err() || revoked {
+            if !self.emit(frame) || revoked {
                 self.closed = true;
                 return false;
             }
@@ -1291,7 +1296,9 @@ impl Engine {
     async fn send(&mut self, frame: String) -> bool {
         let len = frame.len();
         if self.colony.check(&self.principal).is_err() {
-            self.revoke();
+            let terminal = (self.revoked.terminal())().unwrap_or_else(|| revoked("revoked"));
+            self.emit(terminal);
+            self.closed = true;
             return false;
         }
         let reserved = loop {
@@ -1318,7 +1325,7 @@ impl Engine {
                 _ = self.output.closed() => { self.closed = true; break false; }
                 notice = self.revoked.recv() => match notice {
                     Ok(Some(frame)) if frame.starts_with("event: revoked\n") => {
-                        let _ = self.output.send(frame);
+                        self.emit(frame);
                         self.closed = true;
                         break false;
                     }
@@ -1333,7 +1340,6 @@ impl Engine {
             if self.closed {
                 return false;
             }
-            self.initial.metrics.slow();
             let scope = frame
                 .lines()
                 .find_map(|line| line.strip_prefix("data: "))
@@ -1346,23 +1352,25 @@ impl Engine {
             self.closed = true;
             return false;
         }
+        #[cfg(test)]
+        self.initial.metrics.frame();
         true
     }
 
-    fn revoke(&mut self) {
-        let event = Event::Revoked(ants_proto::api::Revoked { reason: "revoked".into() });
-        if let Ok(frame) = event.frame(None) {
-            let len = frame.len();
-            self.size.fetch_add(len, Ordering::Relaxed);
-            if self.output.send(frame).is_err() {
-                self.size.fetch_sub(len, Ordering::Relaxed);
-            }
+    fn emit(&self, frame: String) -> bool {
+        let len = frame.len();
+        self.size.fetch_add(len, Ordering::Relaxed);
+        if self.output.send(frame).is_err() {
+            self.size.fetch_sub(len, Ordering::Relaxed);
+            return false;
         }
-        self.closed = true;
+        #[cfg(test)]
+        self.initial.metrics.frame();
+        true
     }
 
     async fn slow(&mut self, target: Option<&str>) -> bool {
-        let mut sent = false;
+        self.initial.metrics.slow();
         for scope in &self.initial.scopes {
             if matches!(Source::of(scope), Source::Status | Source::Presence)
                 || target.is_some_and(|target| scope.as_str() != target)
@@ -1371,13 +1379,17 @@ impl Engine {
             }
             let event = resync(scope, ResyncReason::SlowConsumer);
             if let Ok(frame) = frame(&event, &mut self.initial.cursor, &self.initial.codec, None) {
-                self.size.fetch_add(frame.len(), Ordering::Relaxed);
-                sent = self.output.send(frame).is_ok() || sent;
+                self.emit(frame);
             }
         }
-        let _ = sent;
         self.closed = true;
         false
+    }
+
+    fn revoke(&mut self) {
+        let terminal = (self.revoked.terminal())().unwrap_or_else(|| revoked("revoked"));
+        self.emit(terminal);
+        self.closed = true;
     }
 
     async fn home(&mut self, entity: Entity) -> Result<()> {
@@ -1656,6 +1668,8 @@ pub struct Metrics {
     active: AtomicU64,
     replays: AtomicU64,
     slow: AtomicU64,
+    #[cfg(test)]
+    frames: AtomicU64,
 }
 
 impl Metrics {
@@ -1671,6 +1685,22 @@ impl Metrics {
     }
     pub fn slow(&self) {
         self.slow.fetch_add(1, Ordering::Relaxed);
+    }
+    #[cfg(test)]
+    pub fn active(&self) -> u64 {
+        self.active.load(Ordering::Relaxed)
+    }
+    #[cfg(test)]
+    pub fn slow_count(&self) -> u64 {
+        self.slow.load(Ordering::Relaxed)
+    }
+    #[cfg(test)]
+    pub fn frame(&self) {
+        self.frames.fetch_add(1, Ordering::Relaxed);
+    }
+    #[cfg(test)]
+    pub fn frames(&self) -> u64 {
+        self.frames.load(Ordering::Relaxed)
     }
     pub fn render(&self, out: &mut ants_daemon::monitoring::metrics::Exposition) {
         use ants_daemon::monitoring::metrics::Kind;

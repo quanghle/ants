@@ -49,7 +49,7 @@ pub(super) fn revoke(conn: &mut Connection, id: &str, request: Revoke) -> Result
     let now = auth::now()?;
     let mut devices = BTreeMap::new();
     let offboard = if let Some(person) = request.person_id {
-        offboard_person(&tx, id, now, person, &request, &mut devices)?
+        offboard_person(&tx, id, now, person, &request, false, &mut devices)?
     } else {
         for key in request.keys {
             revoke_key(&tx, id, now, &key, &mut devices)?;
@@ -60,6 +60,56 @@ pub(super) fn revoke(conn: &mut Connection, id: &str, request: Revoke) -> Result
     let revoked = revoked(&tx, id, now)?;
     tx.commit()?;
     Ok(Revocations { bus: colony.bus, revoked, offboard, device_entries: devices })
+}
+
+pub(super) fn revoke_person(
+    conn: &mut Connection,
+    person: PersonId,
+    request_id: ants_proto::Uuid,
+) -> Result<BTreeMap<String, Revocations>> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let previous: Option<String> = tx
+        .query_row("SELECT request_id FROM global_person_revocations WHERE person_id=?1", [person.to_string()], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    if let Some(previous) = previous {
+        ensure!(previous == request_id.to_string(), "person revocation request identifier differs");
+    } else {
+        tx.execute(
+            "INSERT INTO global_person_revocations VALUES (?1,?2)",
+            params![person.to_string(), request_id.to_string()],
+        )?;
+    }
+    let mut statement = tx.prepare("SELECT DISTINCT colony_id FROM issued WHERE person_id=?1 ORDER BY colony_id")?;
+    let colonies =
+        statement.query_map([person.to_string()], |row| row.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+    drop(statement);
+    let mut results = BTreeMap::new();
+    let person_key = person.to_string();
+    for id in colonies {
+        let now = auth::now()?;
+        let request = Revoke { keys: Vec::new(), person_id: Some(person), request_id: Some(request_id) };
+        let mut devices = BTreeMap::new();
+        let offboard = offboard_person(&tx, &id, now, person, &request, true, &mut devices)?;
+        let colony = db::colony(&tx, &id)?;
+        let mut all = revoked(&tx, &id, now)?;
+        let mut selected = Vec::new();
+        for entry in all.drain(..) {
+            let owner: Option<String> = tx.query_row(
+                "SELECT person_id FROM issued WHERE colony_id=?1 AND key=?2",
+                params![id, entry.key],
+                |row| row.get(0),
+            )?;
+            if owner.as_deref() == Some(person_key.as_str()) {
+                selected.push(entry);
+            }
+        }
+        let revoked = selected;
+        results.insert(id, Revocations { bus: colony.bus, revoked, offboard, device_entries: devices });
+    }
+    tx.commit()?;
+    Ok(results)
 }
 
 fn revoke_key(
@@ -102,14 +152,16 @@ fn offboard_person(
     now: u64,
     person: PersonId,
     request: &Revoke,
+    global: bool,
     devices: &mut BTreeMap<String, BTreeSet<String>>,
 ) -> Result<BTreeSet<UserId>> {
     let request_id = request.request_id.context("person revocation needs a request identifier")?.to_string();
+    let receipt = if global { format!("global:{request_id}") } else { request_id };
     let hash = super::issuing::digest(request)?;
     let saved = conn
         .query_row(
             "SELECT request_hash,names FROM offboards WHERE colony_id=?1 AND request_id=?2",
-            params![id, request_id],
+            params![id, receipt],
             |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?)),
         )
         .optional()?;
@@ -118,6 +170,7 @@ fn offboard_person(
         ensure!(*previous == hash.as_ref(), "revocation request identifier reused with different fields");
         names = serde_json::from_str(recorded)?;
     }
+    let original = names.clone();
     let mut statement = conn.prepare(
         "SELECT i.record,v.key IS NOT NULL FROM issued i
          LEFT JOIN revoked v ON i.colony_id=v.colony_id AND i.key=v.key
@@ -133,7 +186,15 @@ fn offboard_person(
             add_revocation(conn, id, &record.key, now, record.expires_at)?;
         } else if !revoked {
             // A retried offboard is only for the earlier membership. A fresh issuance may follow a rejoin.
-            names.clear();
+            if global {
+                add_revocation(conn, id, &record.key, now, record.expires_at)?;
+                names.insert(record.name.parse()?);
+            } else {
+                names.remove(&record.name.parse()?);
+            }
+            if global {
+                mark_device(devices, &record)?;
+            }
             continue;
         }
         mark_device(devices, &record)?;
@@ -141,7 +202,12 @@ fn offboard_person(
     if saved.is_none() {
         conn.execute(
             "INSERT INTO offboards VALUES (?1,?2,?3,?4)",
-            params![id, request_id, hash.as_ref(), serde_json::to_string(&names)?],
+            params![id, receipt, hash.as_ref(), serde_json::to_string(&names)?],
+        )?;
+    } else if names != original {
+        conn.execute(
+            "UPDATE offboards SET names=?3 WHERE colony_id=?1 AND request_id=?2",
+            params![id, receipt, serde_json::to_string(&names)?],
         )?;
     }
     Ok(names)

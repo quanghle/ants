@@ -297,8 +297,6 @@ impl Service {
         frames.extend(messaging_initial.into_iter().rev());
         let state = Live {
             receiver,
-            opened,
-            stream,
             kv,
             source,
             codec,
@@ -307,6 +305,7 @@ impl Service {
             scopes,
             positions,
             pending: frames,
+            closed: false,
             messaging,
             messaging_live,
             state: self.state.clone(),
@@ -359,9 +358,7 @@ fn trail_cursor(
 }
 
 struct Live {
-    receiver: tokio::sync::broadcast::Receiver<Option<String>>,
-    opened: std::time::Instant,
-    stream: Uuid,
+    receiver: crate::state::Receiver,
     kv: DirectKv,
     source: api::CursorSource,
     codec: api::CursorCodec,
@@ -370,17 +367,12 @@ struct Live {
     scopes: Vec<Scope>,
     positions: BTreeMap<String, api::Position>,
     pending: Vec<String>,
+    closed: bool,
     messaging: Vec<Scope>,
     messaging_live: crate::LiveState,
     state: Arc<crate::state::State>,
     tick: tokio::time::Interval,
     heartbeat: tokio::time::Interval,
-}
-
-impl Drop for Live {
-    fn drop(&mut self) {
-        self.colony.close_stream(&self.principal, self.stream, self.opened);
-    }
 }
 
 pub(super) fn initial_frames(
@@ -563,6 +555,7 @@ impl Live {
         state.heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         state.heartbeat.reset_immediately();
         let (sender, updates) = tokio::sync::mpsc::channel(8);
+        let guard = (state.receiver.clone(), state.colony.clone(), state.principal.clone());
         tokio::spawn(async move {
             let mut state = state;
             state.heartbeat.tick().await;
@@ -579,22 +572,55 @@ impl Live {
                 }
             }
         });
-        futures::stream::unfold(
-            updates,
-            |mut updates| async move { updates.recv().await.map(|frame| (frame, updates)) },
-        )
+        futures::stream::unfold(Some((updates, guard)), |state| async move {
+            let (mut updates, guard) = state?;
+            let terminal = || {
+                (guard.0.terminal())().or_else(|| match guard.1.check(&guard.2) {
+                    Err(error) if error.code == ErrorCode::Revoked => Some(crate::events::revoked("revoked")),
+                    Err(error) if error.code == ErrorCode::Fenced => Some(crate::events::revoked("role_changed")),
+                    _ => None,
+                })
+            };
+            let emit = |frame: String| Ok(hyper::body::Frame::data(hyper::body::Bytes::from(frame)));
+            if let Some(frame) = terminal() {
+                return Some((emit(frame), None));
+            }
+            let Some(frame) = updates.recv().await else {
+                return terminal().map(|frame| (emit(frame), None));
+            };
+            if let Some(terminal) = terminal() {
+                return Some((emit(terminal), None));
+            }
+            if frame
+                .as_ref()
+                .ok()
+                .and_then(hyper::body::Frame::data_ref)
+                .is_some_and(|data| data.starts_with(b"event: revoked\n"))
+            {
+                return Some((frame, None));
+            }
+            Some((frame, Some((updates, guard))))
+        })
     }
 
     async fn next(
         mut self,
     ) -> Option<(Result<hyper::body::Frame<hyper::body::Bytes>, std::convert::Infallible>, Self)> {
         loop {
+            if self.closed {
+                return None;
+            }
             if let Some(frame) = self.pending.pop() {
                 return Some((Ok(hyper::body::Frame::data(hyper::body::Bytes::from(frame))), self));
             }
             tokio::select! {
                 value = self.receiver.recv() => match value {
-                    Ok(Some(frame)) => return Some((Ok(hyper::body::Frame::data(hyper::body::Bytes::from(frame))), self)),
+                    Ok(Some(frame)) => {
+                        if frame.starts_with("event: resync_required\n") {
+                            self.closed = true;
+                        }
+                        return Some((Ok(hyper::body::Frame::data(hyper::body::Bytes::from(frame))), self));
+                    }
                     Ok(None) | Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         self.pending.extend(self.scopes.iter().filter(|scope| scope_matches(scope)).filter_map(|scope| {

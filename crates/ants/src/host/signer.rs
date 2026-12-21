@@ -55,6 +55,7 @@ struct Config {
     accounts_uids: Vec<u32>,
     operator_socket: Option<PathBuf>,
     operator_mtls: Option<rpc::TlsConfig>,
+    server_url: Option<String>,
     nats: String,
     directory_nats: String,
     directory_credentials: PathBuf,
@@ -87,6 +88,9 @@ impl Config {
         config.operator_socket = config.operator_socket.map(|path| dir.join(path));
         if let Some(tls) = config.operator_mtls.as_mut() {
             tls.resolve(dir);
+        }
+        if let Some(url) = &config.server_url {
+            crate::credentials::host::check_url(url).context("ants-server revocation endpoint")?;
         }
         ants_daemon::bus::check_url(&config.nats)?;
         ants_daemon::bus::check_url(&config.directory_nats)?;

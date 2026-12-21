@@ -12,6 +12,7 @@ use ants_proto::{
 };
 use anyhow::{Context as _, Result, ensure};
 use async_nats::{ConnectOptions, jetstream};
+use data_encoding::BASE64URL_NOPAD;
 use futures::StreamExt as _;
 use nkeys::KeyPair;
 use rusqlite::{OptionalExtension as _, TransactionBehavior, params};
@@ -199,6 +200,33 @@ impl Signer {
     pub(super) async fn revoke(&self, id: &str, request: lifecycle::Revoke) -> Result<Value> {
         let colony_id = id.to_owned();
         let revocations = self.db.run(move |conn, _| lifecycle::revoke(conn, &colony_id, request)).await?;
+        self.publish_revocations(id, &revocations).await
+    }
+
+    pub(super) async fn revoke_person(
+        &self,
+        person: ants_proto::accounts::PersonId,
+        request: ants_proto::Uuid,
+    ) -> Result<Value> {
+        let colonies = self.db.run(move |conn, _| lifecycle::revoke_person(conn, person, request)).await?;
+        let mut failures = Vec::new();
+        let mut results = serde_json::Map::new();
+        for (id, revocations) in colonies {
+            match self.publish_revocations(&id, &revocations).await {
+                Ok(value) => {
+                    results.insert(id, value);
+                }
+                Err(error) => failures.push(format!("{id}: {error:#}")),
+            }
+        }
+        if !failures.is_empty() {
+            return Err(anyhow::anyhow!(rpc::Unavailable("person revocation propagation failed")))
+                .context(failures.join("; "));
+        }
+        Ok(Value::Object(results))
+    }
+
+    async fn publish_revocations(&self, id: &str, revocations: &lifecycle::Revocations) -> Result<Value> {
         let bus: Vec<_> = revocations
             .revoked
             .iter()
@@ -206,10 +234,93 @@ impl Signer {
             .collect();
         let path = format!("/internal/v1/accounts/{}/revocations", revocations.bus);
         let payload = json!({ "bus": bus });
-        let (operator, directory) =
-            tokio::join!(self.operator.post(&path, &payload), Box::pin(self.record_revocations(id, &revocations)),);
+        let (operator, directory, server) = tokio::join!(
+            self.operator.post(&path, &payload),
+            Box::pin(self.record_revocations(id, revocations)),
+            self.report_server(id, revocations),
+        );
         directory.context(rpc::Unavailable("recording device revocations on the colony hub"))?;
-        operator.context(rpc::Unavailable("pushing the colony revocations"))
+        operator.context(rpc::Unavailable("pushing the colony revocations")).and_then(|value| {
+            server.context(rpc::Unavailable("reporting device revocations to ants-server"))?;
+            Ok(value)
+        })
+    }
+
+    async fn report_server(&self, id: &str, revocations: &lifecycle::Revocations) -> Result<()> {
+        if revocations.revoked.is_empty() {
+            return Ok(());
+        }
+        let Some(base) = &self.config.server_url else {
+            anyhow::bail!("ants-server revocation endpoint is not configured");
+        };
+        let (id, bus) = (id.to_owned(), revocations.bus.clone());
+        let (key, jwt) = self
+            .db
+            .run(move |conn, kek| {
+                let colony = db::colony(conn, &id)?;
+                let bus = colony.bus.clone();
+                let account = colony.key(kek, Kind::Bus)?;
+                let seed = zeroize::Zeroizing::new(auth::seed(&account)?);
+                let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, seed.as_bytes());
+                let derived = ring::hmac::sign(&key, format!("ants-hosted-signer-revocation-v1\0{bus}").as_bytes());
+                let bytes: [u8; 32] = derived.as_ref().try_into().context("deriving signer request key")?;
+                let key = KeyPair::new_from_raw(nkeys::KeyPairType::User, bytes)?;
+                let jwt = auth::user_jwt(
+                    &account,
+                    &key.public_key(),
+                    "signer",
+                    Permissions::for_enroll_approver(),
+                    json!({ "tags": [ants_proto::SIGNER_TAG] }),
+                    Some(auth::now()? + 300),
+                )?;
+                Ok((key, jwt))
+            })
+            .await?;
+        let path = format!("/v1/colonies/{bus}/revocations");
+        let url = format!("{}{path}", base.trim_end_matches('/'));
+        for report in &revocations.revoked {
+            let body = serde_json::to_vec(&DeviceRevocation {
+                key: report.key.clone(),
+                revoked_at: report.revoked_at,
+                name: None,
+                device: None,
+                role: None,
+                epoch: None,
+            })?;
+            let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let nonce = ants_proto::Uuid::new_v4().to_string();
+            let signature = BASE64URL_NOPAD
+                .encode(&key.sign(&ants_proto::api::signing_bytes("POST", &path, &body, &timestamp, &nonce))?);
+            let id = ants_proto::Uuid::new_v5(
+                &ants_proto::Uuid::NAMESPACE_URL,
+                format!("{bus}:{}:{}", report.key, report.revoked_at).as_bytes(),
+            );
+            let (status, answer) = tokio::time::timeout(
+                Duration::from_secs(10),
+                crate::http::fetch(
+                    hyper::Method::POST,
+                    &url,
+                    &[
+                        ("authorization", format!("Ants-Device {jwt}")),
+                        ("x-ants-timestamp", timestamp),
+                        ("x-ants-nonce", nonce),
+                        ("x-ants-signature", signature),
+                        ("idempotency-key", id.to_string()),
+                    ],
+                    Some(("application/json", body)),
+                    64 * 1024,
+                ),
+            )
+            .await
+            .context("ants-server revocation acknowledgement timed out")??;
+            ensure!(status.is_success(), "ants-server revocation acknowledgement failed: {status}");
+            let answer: Value = serde_json::from_slice(&answer)?;
+            ensure!(
+                answer["key"] == report.key && answer["epoch"].as_u64().is_some_and(|epoch| epoch > 0),
+                "ants-server returned no revocation acknowledgement"
+            );
+        }
+        Ok(())
     }
 
     async fn record_revocations(&self, id: &str, revocations: &lifecycle::Revocations) -> Result<()> {
