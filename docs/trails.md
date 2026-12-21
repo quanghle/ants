@@ -19,6 +19,29 @@ is in the authoring guide,
 [architecture.md](architecture/trails.md#trail-workers) (workers) and [architecture.md](architecture/trails.md#trails) (the
 daemon's part), and every command and setting in [cli.md](cli.md#commands) and [config.md](config/trails.md#trails).
 
+## HTTP and live progress
+
+The CLI and Web use the same signed colony routes. `GET /v1/colonies/{c}/trails` lists saved trails,
+`PUT` and `DELETE /v1/colonies/{c}/trails/{name}` save or remove them, and `GET` at
+`/v1/colonies/{c}/trails/{name}/tips` lists live tips. `GET /v1/colonies/{c}/trail-runs` lists runs;
+`GET /v1/colonies/{c}/trail-runs/{id}` reads one and returns its JetStream revision as `ETag`.
+`POST /v1/colonies/{c}/trail-runs` starts a run; `/trail-runs/{id}/stop`, `/resume` and `/credit`
+take the corresponding `TrailRequest`. Mutations carry the request's UUID as `Idempotency-Key`; an
+identical repeat returns the stored answer, and different bytes under that key are refused.
+
+`GET /v1/colonies/{c}/events?stream=ID&scope=trail-runs&scope=trail-run%3AID` is a signed SSE
+stream. The first scope covers run records and progress; the second filters to one run. A fresh open
+sends snapshots, followed by changes. The service keeps the conductor's step, phase, leg, navigation
+and end updates as `trail_progress` entities alongside `trail_run` records; unrelated ant status is
+not forwarded. Conductors publish those updates to a durable JetStream subject; the service acknowledges
+each only after writing it to the runs bucket, so events emitted while the service is down are recovered
+and failed writes are retried. `ants init` adds the subject to an existing `ANTS` stream without dropping
+its other subjects; renew ant and leaf credentials to the current permissions version before using it.
+Reopening with `Last-Event-ID` replays changes after the scoped position within 24 hours.
+When a cursor is stale or its source changes, `resync_required` precedes a fresh snapshot. Reconnecting
+resumes the view and never starts another run. The Web follows read-only; it does not gain control
+rights from a stream.
+
 ## Trails, skills and sense
 
 - **A skill** tells one ant how to do something: instructions the ant follows turn by turn, its intermediate results in

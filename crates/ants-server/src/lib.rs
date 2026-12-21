@@ -8,6 +8,7 @@ mod registrations;
 mod state;
 #[cfg(test)]
 mod tests;
+mod trails;
 
 pub use config::Config;
 
@@ -46,13 +47,14 @@ fn failure(code: ErrorCode) -> Box<Problem> {
 pub struct Service {
     state: Arc<State>,
     tls: Option<TlsAcceptor>,
+    progress: Arc<tokio::sync::OnceCell<tokio::task::JoinHandle<()>>>,
 }
 
 impl Service {
     pub fn new(config: Config) -> Result<Self> {
         let tls = config.tls()?;
         let state = State::new(config)?;
-        Ok(Self { state: Arc::new(state), tls })
+        Ok(Self { state: Arc::new(state), tls, progress: Arc::default() })
     }
 
     /// Bind the configured listener before accepting connections.
@@ -112,8 +114,19 @@ impl Service {
                 }
                 anyhow::bail!("bus revocation watch ended");
             };
+            let progress = async {
+                loop {
+                    match self.start_progress().await {
+                        Ok(()) => return std::future::pending::<Result<()>>().await,
+                        Err(error) => {
+                            tracing::warn!(%error, "starting durable trail progress; retrying");
+                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        }
+                    }
+                }
+            };
             let accept = self.accept(listener);
-            tokio::select! { result = accept => result, result = watch => result }
+            tokio::select! { result = accept => result, result = watch => result, result = progress => result }
         } else {
             self.accept(listener).await
         }
@@ -273,6 +286,7 @@ impl Service {
         {
             return Err(failure(ErrorCode::NotYours));
         }
+        let prior = prior_trail_answer(colony, principal, idempotency, path, body, trail_route(path))?;
         if let Some(key) = idempotency
             && let Some(mut result) = colony.response(key)
         {
@@ -281,6 +295,9 @@ impl Service {
                 result.headers_mut().insert("ants-authz-epoch", value);
             }
             return Ok(result);
+        }
+        if let Some(value) = prior {
+            return json(value);
         }
 
         let epoch = colony.epoch();
@@ -292,6 +309,7 @@ impl Service {
             Err(value) => return Err(value),
         };
         colony.fence(principal, epoch)?;
+        remember_idempotency(colony, principal, idempotency, path, body, &result, trail_route(path))?;
         if let Some(key) = idempotency {
             let (parts, result_body) = result.into_parts();
             let response_body = result_body.collect().await.map_err(|_| failure(ErrorCode::Unavailable))?.to_bytes();
@@ -401,6 +419,7 @@ impl Service {
                 | "/v1/colonies/{c}/channels/{name}/messages"
                 | "/v1/colonies/{c}/inbox",
             ) => self.history(route, path, principal).await,
+            _ if trail_route(path) => self.trails(route, path, headers, body, principal, colony).await,
             _ => Box::pin(messaging::handle(route, path, headers, body, principal, &self.state)).await,
         }
     }
@@ -518,6 +537,9 @@ impl Service {
         {
             return Err(failure(ErrorCode::Forbidden));
         }
+        if scopes.iter().any(|scope| trails::is_trail_scope(scope.as_str())) {
+            return self.trail_events(path, headers, principal, colony).await;
+        }
         if self.state.js.get().is_none()
             && let Some(bus) = &self.state.bus
         {
@@ -527,11 +549,7 @@ impl Service {
             })?;
             let _ = self.state.js.set(js.clone());
         }
-        let stream = query(path, "stream")
-            .into_iter()
-            .next()
-            .and_then(|id| uuid::Uuid::parse_str(id).ok())
-            .ok_or_else(|| failure(ErrorCode::InvalidRequest))?;
+        let stream = event_stream(path)?;
         if query(path, "stream").len() != 1 {
             return Err(failure(ErrorCode::InvalidRequest));
         }
@@ -595,7 +613,6 @@ impl Service {
     }
 }
 
-#[cfg(test)]
 #[derive(Default)]
 struct LiveState {
     cursor: Option<String>,
@@ -603,13 +620,11 @@ struct LiveState {
     resets: std::collections::HashSet<String>,
 }
 
-#[cfg(test)]
 #[derive(serde::Deserialize)]
 struct FrameScope {
     scope: api::Scope,
 }
 
-#[cfg(test)]
 impl LiveState {
     fn new(cursor: Option<&str>, frames: &[String]) -> std::result::Result<Self, serde_json::Error> {
         let mut live = Self { cursor: cursor.map(str::to_owned), ..Self::default() };
@@ -676,12 +691,62 @@ impl LiveState {
     }
 }
 
+fn event_stream(path: &str) -> ApiResult<uuid::Uuid> {
+    query(path, "stream")
+        .into_iter()
+        .next()
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        .ok_or_else(|| failure(ErrorCode::InvalidRequest))
+}
+
 fn idempotency(headers: &HeaderMap) -> ApiResult<Uuid> {
     let value = headers.get("idempotency-key").and_then(|v| v.to_str().ok());
     value
         .and_then(|key| Uuid::parse_str(key).ok())
         .filter(|key| Some(key.to_string().as_str()) == value)
         .ok_or_else(|| failure(ErrorCode::InvalidRequest))
+}
+
+fn trail_route(path: &str) -> bool {
+    path.split('?').next().unwrap_or(path).split('/').nth(4).is_some_and(|area| matches!(area, "trails" | "trail-runs"))
+}
+
+fn prior_trail_answer(
+    colony: &Colony,
+    principal: &Principal,
+    id: Option<Uuid>,
+    path: &str,
+    body: &[u8],
+    trail_route: bool,
+) -> ApiResult<Option<serde_json::Value>> {
+    if trail_route && let Some(id) = id {
+        return colony.trail_answer(id, principal, path.split('?').next().unwrap_or(path), body);
+    }
+    Ok(None)
+}
+
+fn remember_idempotency(
+    colony: &Colony,
+    principal: &Principal,
+    id: Option<Uuid>,
+    path: &str,
+    body: &[u8],
+    result: &Response<Body>,
+    trail_route: bool,
+) -> ApiResult<()> {
+    if let Some(key) = id
+        && let Some(value) = result.extensions().get::<serde_json::Value>().cloned()
+        && trail_route
+        && result.status().is_success()
+    {
+        colony.remember_trail(key, principal, path.split('?').next().unwrap_or(path), body, value).map_err(
+            |error| {
+                tracing::error!(%error, "persisting a trail answer");
+                failure(ErrorCode::Unavailable)
+            },
+        )?;
+    }
+    Ok(())
 }
 
 fn colony_path(path: &str) -> Option<&str> {
@@ -743,7 +808,10 @@ fn query<'a>(path: &'a str, key: &str) -> Vec<&'a str> {
 
 fn json<T: serde::Serialize>(value: T) -> ApiResult<Response<Body>> {
     let bytes = serde_json::to_vec(&value).map_err(|_| failure(ErrorCode::Unavailable))?;
-    let mut response = Response::new(Body::new(Full::new(Bytes::from(bytes))));
+    let mut response = Response::new(Body::new(Full::new(Bytes::copy_from_slice(&bytes))));
+    response
+        .extensions_mut()
+        .insert(serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|_| failure(ErrorCode::Unavailable))?);
     response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
     response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(response)

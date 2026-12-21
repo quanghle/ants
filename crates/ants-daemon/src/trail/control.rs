@@ -60,7 +60,10 @@ impl Trails {
         };
         let by = &request.by;
         let outcome = match request.check_subject(message.subject.as_str()) {
-            Ok(()) if !self.inner.humans.is_human(by) => {
+            Ok(())
+                if !self.inner.humans.is_human(by)
+                    && (by != &self.inner.ant || !matches!(&request.action, TrailAction::Stop { .. })) =>
+            {
                 TrailOutcome::Refused { error: format!("{by} is no human of the colony") }
             }
             Ok(()) => match &request.action {
@@ -75,6 +78,9 @@ impl Trails {
                     self.act(by, &request.action).await
                 }
                 TrailAction::Resume { .. } => self.act(by, &request.action).await,
+                TrailAction::Credit { .. } => TrailOutcome::Refused {
+                    error: "credit is written on the trail map, not sent to the conductor".to_owned(),
+                },
             },
             Err(e) => TrailOutcome::Refused { error: e.to_string() },
         };
@@ -145,6 +151,9 @@ impl Trails {
             .map(|waiting| TrailOutcome::Stopped { run: run.clone(), waiting }),
             TrailAction::Resume { run, limits } => {
                 self.resume(run, by, *limits).await.map(|()| TrailOutcome::Resumed { run: run.clone() })
+            }
+            TrailAction::Credit { .. } => {
+                Err("credit is written on the trail map, not sent to the conductor".to_owned())
             }
         };
         done.unwrap_or_else(|error| TrailOutcome::Refused { error })

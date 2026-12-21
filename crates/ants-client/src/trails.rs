@@ -471,14 +471,7 @@ impl Trails {
 
     /// Take a status update: one of a trail run starts a step or run of its thread, or changes how it stands.
     pub fn status(&mut self, event: &StatusEvent) {
-        let run = match &event.update {
-            StatusUpdate::Step { run, .. }
-            | StatusUpdate::Leg { run, .. }
-            | StatusUpdate::Phase { run, .. }
-            | StatusUpdate::Navigation { run, .. }
-            | StatusUpdate::RunEnded { run, .. } => run,
-            _ => return,
-        };
+        let Some(run) = progress_run(event) else { return };
         let known = self.on(&event.thread_id, event.at);
         known.heard += 1;
         let OnThread { runs, steps, .. } = &mut known.on;
@@ -599,6 +592,18 @@ impl Trails {
             }
         }
         runs.sort_by_key(|run| run.started_at);
+    }
+}
+
+/// The run a live status update tells progress of; unrelated ant status is never trail progress.
+pub fn progress_run(event: &StatusEvent) -> Option<&RunId> {
+    match &event.update {
+        StatusUpdate::Step { run, .. }
+        | StatusUpdate::Leg { run, .. }
+        | StatusUpdate::Phase { run, .. }
+        | StatusUpdate::Navigation { run, .. }
+        | StatusUpdate::RunEnded { run, .. } => Some(run),
+        _ => None,
     }
 }
 

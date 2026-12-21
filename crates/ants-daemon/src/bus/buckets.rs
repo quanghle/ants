@@ -43,11 +43,20 @@ pub async fn open_stream(js: &jetstream::Context, user: &UserId) -> Result<strea
     Ok(stream)
 }
 
-/// Create the `ANTS` stream, or return it as it is, with its info: only the human's credentials allow both.
+/// Create the `ANTS` stream, or add subjects this version requires while keeping its other settings: only a human's
+/// credentials allow both its info and update.
 pub async fn ensure_stream(js: &jetstream::Context) -> Result<stream::Stream> {
-    js.get_or_create_stream(hub::stream_config())
+    let stream = js
+        .get_or_create_stream(hub::stream_config())
         .await
-        .context("creating the ANTS stream (with credentials, `ants init` as the human creates it)")
+        .context("creating the ANTS stream (with credentials, `ants init` as the human creates it)")?;
+    let missing = hub::Object::Stream.missing_subjects(&stream.cached_info().config.subjects);
+    if missing.is_empty() {
+        return Ok(stream);
+    }
+    hub::apply(js, &hub::Finding { object: hub::Object::Stream, problem: hub::Problem::MissingSubjects(missing) })
+        .await?;
+    js.get_stream(STREAM).await.context("reading the upgraded ANTS stream")
 }
 
 /// The KV bucket mapping threads to harness sessions, under `ant`'s own keys, created when missing and the credentials

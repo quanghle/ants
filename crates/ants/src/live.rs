@@ -296,7 +296,7 @@ pub(crate) async fn maybe<T>(work: &mut Option<LocalBoxFuture<'static, T>>) -> T
 /// What the live view hears: the status events, every subject the stream stores, and the leaf outboxes it sources from.
 /// Not all of `ants.>`: the buckets' republished changes ([`subject::ALL_KV_REPUBLISHED`]) are no traffic of its, and
 /// hearing each would read the stream's tail again.
-const TRAFFIC: [&str; 9] = [
+const TRAFFIC: [&str; 10] = [
     "ants.status.>",
     subject::ALL_INBOXES,
     subject::ALL_NOTES,
@@ -306,6 +306,7 @@ const TRAFFIC: [&str; 9] = [
     subject::ALL_TIMELINE,
     subject::ALL_ADMIN_ORDERS,
     ants_proto::OUTBOX_SUBJECTS,
+    subject::ALL_TRAIL_PROGRESS,
 ];
 
 /// The live view's connection and its reads in flight, at most one of each kind: the ants traffic heard, the stream

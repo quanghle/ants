@@ -145,6 +145,10 @@ fn the_hub_admits_from_a_machine_what_its_users_may_send() {
             ("ants.in.m1.ants.out.chan.*.dev-a".to_owned(), "ants.chan.{{wildcard(1)}}.dev-a".to_owned()),
             ("ants.in.m1.ants.out.dead.dev-a".to_owned(), "ants.dead.dev-a".to_owned()),
             ("ants.in.m1.ants.out.timeline.*.dev-a".to_owned(), "ants.timeline.{{wildcard(1)}}.dev-a".to_owned()),
+            (
+                "ants.in.m1.ants.out.trail_progress.dev-a.*".to_owned(),
+                "ants.trail_progress.dev-a.{{wildcard(1)}}".to_owned()
+            ),
         ]
     );
     let human = m1.admitted(&crate::human(), Role::Human, true);
@@ -159,6 +163,7 @@ fn the_hub_admits_from_a_machine_what_its_users_may_send() {
             "ants.in.m1.ants.out.chan.*.dev-a",
             "ants.in.m1.ants.out.dead.dev-a",
             "ants.in.m1.ants.out.timeline.*.dev-a",
+            "ants.in.m1.ants.out.trail_progress.dev-a.*",
         ],
         "no inbox subjects"
     );

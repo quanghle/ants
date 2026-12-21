@@ -1,7 +1,8 @@
 //! Live progress of an ant on a thread: the [`StatusEvent`] its daemon publishes on [`crate::subject::status`]
 //! (`ants.status.<ant>.<thread>`, core NATS, never stored), which the CLI follows (`ants watch`): its [`State`], text,
 //! tool calls, plan, tool requests and escalations ([`StatusUpdate`]); and what observers hear of the bus besides:
-//! a trail run's end, an admin order settled and a team changed.
+//! a trail run's end, an admin order settled and a team changed. Trail progress also has a durable copy on
+//! [`subject::trail_progress`].
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -404,9 +405,9 @@ impl StatusUpdate {
     }
 }
 
-/// Live progress of an ant on a thread, published on [`subject::status`] with core NATS: never stored, so a
-/// subscriber sees only what happens while it listens, and an update may be dropped. Readers should treat unknown
-/// update types as additions, not errors.
+/// Live progress of an ant on a thread, published on [`subject::status`] with core NATS: never stored there, so a
+/// subscriber sees only what happens while it listens, and an update may be dropped. Trail progress also has a durable
+/// copy. Readers should treat unknown update types as additions, not errors.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct StatusEvent {
     pub ant: UserId,
@@ -423,6 +424,18 @@ impl StatusEvent {
 
     pub fn subject(&self) -> String {
         subject::status(&self.ant, &self.thread_id)
+    }
+
+    /// The durable subject of a conductor's trail progress, never a general ant status.
+    pub fn trail_progress_subject(&self) -> Option<String> {
+        match &self.update {
+            StatusUpdate::Step { .. }
+            | StatusUpdate::Phase { .. }
+            | StatusUpdate::Leg { .. }
+            | StatusUpdate::Navigation { .. }
+            | StatusUpdate::RunEnded { .. } => Some(subject::trail_progress(&self.ant, &self.thread_id)),
+            _ => None,
+        }
     }
 
     /// Check that the update arrived on its own [`StatusEvent::subject`]. Credentials pin each ant to its own
@@ -443,6 +456,16 @@ impl StatusEvent {
 mod tests {
     use super::*;
     use crate::{EscalationReason, Permissions, Role, p};
+
+    #[test]
+    fn only_trail_progress_has_a_durable_status_subject() {
+        let (ant, thread, run) = (p("dev-a"), ThreadId::generate(), RunId::generate());
+        let event = StatusEvent::new(ant.clone(), thread.clone(), StatusUpdate::Phase { run, phase: "check".into() });
+        assert_eq!(event.trail_progress_subject(), Some(subject::trail_progress(&ant, &thread)));
+        assert_eq!(event.subject(), subject::status(&ant, &thread));
+        let event = StatusEvent::new(ant, thread, StatusUpdate::State { state: State::Working });
+        assert_eq!(event.trail_progress_subject(), None);
+    }
 
     #[test]
     fn status_events_round_trip_flat_and_name_their_subject() {

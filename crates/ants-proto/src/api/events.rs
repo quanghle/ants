@@ -98,6 +98,7 @@ pub enum EntityKind {
     Milestone,
     Trail,
     TrailRun,
+    TrailProgress,
     TrailTip,
     Ant,
     Human,

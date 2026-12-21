@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+mod trails;
+
 struct Fixture {
     account: KeyPair,
     service: Service,
@@ -1829,6 +1831,12 @@ async fn watcher_startup_accepts_its_account_and_loads_initial_and_live_records(
     let live = DeviceRevocation { key: KeyPair::new_user().public_key(), revoked_at: 2, ..Default::default() };
     kv.put(ants_proto::revoked_device_key(&live.key), serde_json::to_vec(&live).unwrap().into()).await.unwrap();
     ants_test_support::eventually("live bus revocation", async || colony.epoch() == 2).await;
+    js.create_stream(ants_daemon::hub::stream_config()).await.unwrap();
+    ants_test_support::eventually("durable progress after the ANTS stream appears", async || {
+        let Ok(stream) = js.get_stream(ants_proto::STREAM).await else { return false };
+        stream.consumer_info("trail-progress-service").await.is_ok()
+    })
+    .await;
     task.abort();
     let _ = task.await;
 }

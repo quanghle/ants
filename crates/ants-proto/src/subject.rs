@@ -285,12 +285,12 @@ pub fn sendable(user: &UserId, role: Role) -> [String; 3] {
     [inbox, notes_from(user), chan_from(user)]
 }
 
-/// Where a client on a leaf node puts an inbox, notes, channel, dead letter or timeline subject (or pattern) while the hub's
+/// Where a client on a leaf node puts an inbox, notes, channel, dead letter, timeline or trail progress subject (or pattern) while the hub's
 /// stream is out of reach: `ants.out.` and the rest of it, kept by the leaf's outbox ([`super::OUTBOX_STREAM`]).
 /// `None` for other subjects, which are not buffered: approvals wait for a human's answer through the hub.
 pub fn outbox(subject: &str) -> Option<String> {
     let rest = subject.strip_prefix("ants.")?;
-    ["inbox.", "notes.", "chan.", "dead.", "timeline."]
+    ["inbox.", "notes.", "chan.", "dead.", "timeline.", "trail_progress."]
         .iter()
         .any(|kind| rest.starts_with(kind))
         .then(|| format!("ants.out.{rest}"))
@@ -412,6 +412,19 @@ pub fn status_of(ant: &UserId) -> String {
 
 /// Live progress of every ant on every thread.
 pub const ALL_STATUS: &str = "ants.status.*.*";
+
+/// Durable copy of a conductor's trail progress, distinct from core [`status`].
+pub fn trail_progress(ant: &UserId, thread: &ThreadId) -> String {
+    format!("ants.trail_progress.{ant}.{thread}")
+}
+
+/// Durable trail progress of a conductor on every thread.
+pub fn trail_progress_of(ant: &UserId) -> String {
+    format!("ants.trail_progress.{ant}.*")
+}
+
+/// Every durable trail progress event.
+pub const ALL_TRAIL_PROGRESS: &str = "ants.trail_progress.>";
 
 /// Live progress of every ant on a thread.
 pub fn status_on(thread: &ThreadId) -> String {
@@ -966,6 +979,13 @@ mod tests {
         assert_eq!(subject::approvals(&p("dev-a")), "ants.approvals.dev-a");
         assert_eq!(subject::status(&p("dev-a"), &t), "ants.status.dev-a.t1");
         assert_eq!(subject::status_on(&t), "ants.status.*.t1");
+        assert_eq!(subject::trail_progress(&p("dev-a"), &t), "ants.trail_progress.dev-a.t1");
+        assert_eq!(
+            subject::outbox(&subject::trail_progress_of(&p("dev-a"))).unwrap(),
+            "ants.out.trail_progress.dev-a.*"
+        );
+        assert!(STREAM_SUBJECTS.contains(&subject::ALL_TRAIL_PROGRESS), "trail progress is durable");
+        assert!(!STREAM_SUBJECTS.contains(&subject::ALL_STATUS), "general ant status stays core only");
         assert_eq!(subject::dead(&p("dev-a")), "ants.dead.dev-a");
         assert!(STREAM_SUBJECTS.contains(&subject::DEAD_ALL), "dead letters are durable");
         assert_eq!(subject::timeline(&t, &p("dev-a")), "ants.timeline.t1.dev-a");

@@ -3,8 +3,8 @@
 //! each step starting and ending, each leg starting and each change of its wait on its navigator, as status events of
 //! the conductor on the run's thread ([`StatusUpdate::Phase`], [`StatusUpdate::Step`], [`StatusUpdate::Leg`],
 //! [`StatusUpdate::Navigation`]); and its end, as a status event there ([`StatusUpdate::RunEnded`])
-//! and as a message to its owner, or, for a child run, whose parent reports, as a note. Reports are best effort: one
-//! that fails is logged, never failing the run.
+//! and as a message to its owner, or, for a child run, whose parent reports, as a note. Notes and core status are
+//! best effort; trail progress also goes to JetStream, retried until stored.
 
 use std::fmt::Write as _;
 
@@ -84,20 +84,20 @@ impl Trails {
             waypoint: leg.at.clone(),
             via,
         };
-        crate::monitoring::status::publish(&self.inner.client, &self.inner.ant, &run.thread, update);
+        self.report_progress(run, update);
     }
 
     /// Tell `wait`, the wait of `run` on its navigator as its header was stored, none once it waits on none, on the
     /// run's thread.
     pub(super) fn report_navigation(&self, run: &TrailRun, wait: Option<NavigationWait>) {
         let update = StatusUpdate::Navigation { run: run.run.clone(), navigation: wait };
-        crate::monitoring::status::publish(&self.inner.client, &self.inner.ant, &run.thread, update);
+        self.report_progress(run, update);
     }
 
     /// Tell the end of `run`, done, failed or stopped, on the run's thread, once, as it ends.
     pub(super) fn report_ended(&self, run: &TrailRun) {
         if let Some(update) = StatusUpdate::run_ended(run) {
-            crate::monitoring::status::publish(&self.inner.client, &self.inner.ant, &run.thread, update);
+            self.report_progress(run, update);
         }
     }
 
@@ -122,7 +122,7 @@ impl Trails {
         });
         if let Some(phase) = reported {
             let update = StatusUpdate::Phase { run: run.run.clone(), phase };
-            crate::monitoring::status::publish(&self.inner.client, &self.inner.ant, &run.thread, update);
+            self.report_progress(run, update);
         }
         let mut text = String::new();
         for (at, event) in events.iter().enumerate() {
@@ -153,7 +153,15 @@ impl Trails {
             step_thread: step.thread.clone(),
             stage,
         };
-        crate::monitoring::status::publish(&self.inner.client, &self.inner.ant, &run.thread, update);
+        self.report_progress(run, update);
+    }
+
+    fn report_progress(&self, run: &TrailRun, update: StatusUpdate) {
+        let event = ants_proto::StatusEvent::new(self.inner.ant.clone(), run.thread.clone(), update);
+        crate::monitoring::status::publish_event(&self.inner.client, &event);
+        if let Err(error) = self.inner.progress.send(event) {
+            tracing::error!(run = %run.run, "the durable trail progress writer ended: {}", error);
+        }
     }
 
     /// Tell `step` answered with `answer`.

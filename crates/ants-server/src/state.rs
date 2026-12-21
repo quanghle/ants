@@ -45,20 +45,23 @@ pub(crate) struct Bus {
 
 impl Bus {
     pub async fn connect(&self) -> Result<&async_nats::jetstream::Context> {
-        let user = ants_proto::UserId::server();
+        self.connection().await.map(|(_, js)| js)
+    }
+
+    pub async fn connection(&self) -> Result<&(async_nats::Client, async_nats::jetstream::Context)> {
         self.connection
-            .get_or_try_init(|| {
+            .get_or_try_init(|| async {
                 ants_daemon::bus::connect_for_account(
                     &self.url,
                     &self.creds,
                     self.js_domain.as_ref(),
-                    &user,
+                    &UserId::server(),
                     "ants-server",
                     &self.colony,
                 )
+                .await
             })
             .await
-            .map(|(_, js)| js)
     }
 }
 
@@ -172,6 +175,7 @@ struct Revocations {
     responses: HashMap<Uuid, ResponseRecord>,
     cursor_key: Vec<u8>,
     home: HashMap<String, (u64, u64, chrono::DateTime<chrono::Utc>)>,
+    trail_answers: HashMap<Uuid, (String, String, Vec<u8>, serde_json::Value)>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -244,6 +248,8 @@ struct Record {
     responses: HashMap<Uuid, ResponseRecord>,
     #[serde(default)]
     cursor_key: Vec<u8>,
+    #[serde(default)]
+    trail_answers: HashMap<Uuid, (String, String, Vec<u8>, serde_json::Value)>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -254,6 +260,7 @@ struct RoleRecord {
 
 pub struct Colony {
     pub(crate) key: String,
+    pub(crate) trail_cursor_key: Vec<u8>,
     inner: Mutex<Revocations>,
     path: PathBuf,
     inflight: Mutex<HashMap<Uuid, std::sync::Weak<tokio::sync::Mutex<()>>>>,
@@ -269,6 +276,24 @@ impl Colony {
     fn new(key: String, dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let path = dir.join(format!("{key}.json"));
+        let cursor_path = dir.join(format!("{key}.cursor"));
+        let cursor_key = match std::fs::read(&cursor_path) {
+            Ok(key) if key.len() == 32 => key,
+            Ok(_) => anyhow::bail!("invalid cursor key {}", cursor_path.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let key: Vec<_> = [Uuid::new_v4().as_bytes().to_vec(), Uuid::new_v4().as_bytes().to_vec()].concat();
+                let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&cursor_path)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                }
+                file.write_all(&key)?;
+                file.sync_all()?;
+                key
+            }
+            Err(error) => return Err(error).with_context(|| format!("reading {}", cursor_path.display())),
+        };
         let record = match std::fs::read(&path) {
             Ok(bytes) => {
                 serde_json::from_slice::<Record>(&bytes).with_context(|| format!("reading {}", path.display()))?
@@ -284,11 +309,13 @@ impl Colony {
                 reports: Default::default(),
                 responses: HashMap::new(),
                 cursor_key: Vec::new(),
+                trail_answers: HashMap::new(),
             },
             Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
         };
         let colony = Self {
             key,
+            trail_cursor_key: cursor_key,
             inner: Mutex::new(Revocations {
                 epoch: record.epoch,
                 restore_epoch: record.restore_epoch,
@@ -304,6 +331,7 @@ impl Colony {
                 responses: record.responses,
                 cursor_key: record.cursor_key,
                 home: HashMap::new(),
+                trail_answers: record.trail_answers,
             }),
             path,
             inflight: Mutex::new(HashMap::new()),
@@ -630,6 +658,45 @@ impl Colony {
         Ok(())
     }
 
+    pub(crate) fn trail_answer(
+        &self,
+        id: Uuid,
+        principal: &Principal,
+        path: &str,
+        body: &[u8],
+    ) -> ApiResult<Option<serde_json::Value>> {
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match inner.trail_answers.get(&id) {
+            Some((key, prior_path, prior, value))
+                if key == &principal.user.public_key && prior_path == path && prior == body =>
+            {
+                Ok(Some(value.clone()))
+            }
+            Some(_) => Err(failure(ErrorCode::IdempotencyConflict)),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn remember_trail(
+        &self,
+        id: Uuid,
+        principal: &Principal,
+        path: &str,
+        body: &[u8],
+        value: serde_json::Value,
+    ) -> Result<()> {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.trail_answers.contains_key(&id) {
+            return Ok(());
+        }
+        inner.trail_answers.insert(id, (principal.user.public_key.clone(), path.to_owned(), body.to_vec(), value));
+        if let Err(error) = self.persist(&inner) {
+            inner.trail_answers.remove(&id);
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub(crate) fn revoke(&self, revocation: DeviceRevocation) -> Result<()> {
         let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let target = Target::from(&revocation);
@@ -791,6 +858,7 @@ impl Colony {
             reports: inner.reports.clone(),
             responses: inner.responses.clone(),
             cursor_key: inner.cursor_key.clone(),
+            trail_answers: inner.trail_answers.clone(),
         };
         let bytes = serde_json::to_vec(&record).context("encoding service revocations")?;
         let tmp = self.path.with_extension(format!("{}.tmp", Uuid::new_v4()));

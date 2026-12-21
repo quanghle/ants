@@ -44,6 +44,10 @@ fn each_ant_writes_only_its_own_identity_and_humans_read_all() {
 
 #[test]
 fn humans_save_trails_ants_ask_the_keeper_and_each_ant_writes_only_the_runs_it_conducts() {
+    let ant = Permissions::for_user(&p("dev-a"), Role::Ant);
+    assert!(ant.publish.contains(&subject::trail_progress_of(&p("dev-a"))));
+    assert!(ant.publish.contains(&subject::outbox(&subject::trail_progress_of(&p("dev-a"))).unwrap()));
+    assert!(!ant.publish.contains(&subject::trail_progress_of(&p("dev-b"))));
     let trails = |perms: &Permissions| -> Vec<String> {
         perms.publish.iter().chain(&perms.subscribe).filter(|s| s.contains("ants_trail")).cloned().collect()
     };
@@ -241,7 +245,13 @@ fn humans_ask_and_only_the_conductor_hears_and_answers_trail_requests() {
         (of(&perms.publish), of(&perms.subscribe))
     };
     let ant = Permissions::for_user(&p("dev-a"), Role::Ant);
-    assert_eq!(control(&ant), (vec!["ants.trailed.dev-a".to_owned()], vec!["ants.trail.dev-a".to_owned()]));
+    assert_eq!(
+        control(&ant),
+        (
+            vec![subject::trail_progress_of(&p("dev-a")), "ants.trailed.dev-a".to_owned()],
+            vec!["ants.trail.dev-a".to_owned()]
+        )
+    );
     let human = Permissions::for_user(&p("alice"), Role::Human);
     assert_eq!(control(&human).0, [subject::ALL_TRAIL_REQUESTS]);
     assert!(human.subscribe.iter().any(|s| s == subject::ALL), "the answers");

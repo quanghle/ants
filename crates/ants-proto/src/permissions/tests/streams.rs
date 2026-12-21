@@ -91,12 +91,23 @@ fn only_hosts_reach_sense_event_logs() {
     }
 }
 
-/// How nats-server's `ReverseMatch` sees `allowance` against `interest`, a subject ending in `>`: `None` when the
+/// How nats-server's `ReverseMatch` sees `allowance` against `interest`: `None` when the
 /// allowance publishes nothing under it, else whether it finds the allowance. Below the interest's tokens it descends
 /// only through literal ones, so a `*` before the allowance's last token hides it.
 fn reverse_matched(allowance: &str, interest: &str) -> Option<bool> {
-    let prefix: Vec<&str> = interest.strip_suffix(".>").expect("an interest ending in .>").split('.').collect();
     let tokens: Vec<&str> = allowance.split('.').collect();
+    let Some(prefix) = interest.strip_suffix(".>") else {
+        let interest: Vec<&str> = interest.split('.').collect();
+        for (index, want) in interest.iter().enumerate() {
+            match tokens.get(index) {
+                Some(&">") => return Some(true),
+                Some(token) if *want == "*" || *token == "*" || token == want => {}
+                _ => return None,
+            }
+        }
+        return (tokens.len() == interest.len()).then_some(true);
+    };
+    let prefix: Vec<&str> = prefix.split('.').collect();
     for (i, want) in prefix.iter().enumerate() {
         match tokens.get(i) {
             Some(&">") => return Some(true),
@@ -137,4 +148,8 @@ fn the_hub_s_streams_take_what_a_leaf_s_members_store() {
     assert_eq!(reverse_matched("ants.inbox.>", "ants.inbox.>"), Some(true));
     assert_eq!(reverse_matched("ants.notes.*.alice", "ants.inbox.>"), None);
     assert_eq!(reverse_matched("ants.approvals", "ants.approvals.>"), None);
+    assert_eq!(reverse_matched("ants.trail_progress.dev-a.*", "ants.trail_progress.*.*"), Some(true));
+    assert_eq!(reverse_matched("ants.trail_progress.dev-a", "ants.trail_progress.*.*"), None);
+    assert_eq!(reverse_matched("ants.trail_progress.dev-a.*.*", "ants.trail_progress.*.*"), None);
+    assert_eq!(reverse_matched("ants.>", "ants.trail_progress.*.*"), Some(true));
 }

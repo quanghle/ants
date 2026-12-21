@@ -391,6 +391,8 @@ impl Permissions {
             // Get of the mark of every message to an ant, to tell whether those it sent still wait.
             subject::kv_get(ATTEMPTS_BUCKET, "*.msg.*"),
             subject::status_of(user),
+            subject::trail_progress_of(user),
+            subject::outbox(&subject::trail_progress_of(user)).expect("trail progress can use the outbox"),
             subject::cancelled_of(user),
             subject::queued(user),
             subject::trailed(user),

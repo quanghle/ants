@@ -892,7 +892,6 @@ fn with_rev(mut response: Response<Body>, rev: u64) -> ApiResult<Response<Body>>
     Ok(response)
 }
 
-#[cfg(test)]
 pub(crate) async fn snapshots(
     state: &crate::state::State,
     principal: &Principal,

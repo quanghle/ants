@@ -47,6 +47,13 @@ pub enum TrailAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limits: Option<TrailLimits>,
     },
+    /// Credit the moves of `run` on the map, as a human.
+    Credit {
+        run: RunId,
+        outcome: super::RatingOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<String>,
+    },
 }
 
 /// The run a schedule's message asks its recipient to start, as the run's conductor ([`Envelope::trail_start`]): the
@@ -180,6 +187,9 @@ pub enum TrailOutcome {
         waiting: Vec<WaitingStep>,
     },
     Resumed {
+        run: RunId,
+    },
+    Credited {
         run: RunId,
     },
     /// The stop of a run whose script computes: it takes effect once that pass ends, and a [`TrailOutcome::Stopped`]

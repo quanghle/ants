@@ -293,8 +293,8 @@ pub use trails::{SAVE_TRAIL_REPEAT, SAVE_TRAIL_WAIT, SaveTrailOutcome, SaveTrail
 
 /// JetStream stream holding every durable ants message.
 pub const STREAM: &str = "ANTS";
-/// Subjects captured by [`STREAM`]. Status updates are core NATS only and stay out of it.
-pub const STREAM_SUBJECTS: [&str; 7] = [
+/// Subjects captured by [`STREAM`]. General status is core NATS only; trail progress also has a durable copy.
+pub const STREAM_SUBJECTS: [&str; 8] = [
     subject::ALL_INBOXES,
     subject::ALL_NOTES,
     subject::ALL_APPROVALS,
@@ -302,6 +302,7 @@ pub const STREAM_SUBJECTS: [&str; 7] = [
     subject::ALL_CHANNELS,
     subject::ALL_TIMELINE,
     subject::ALL_ADMIN_ORDERS,
+    subject::ALL_TRAIL_PROGRESS,
 ];
 /// The inbox subjects [`STREAM`] republishes each message it stores on, to [`STORED_INBOX_DESTINATION`]: what it
 /// sources from a leaf's outbox it stores without publishing it on its subject.

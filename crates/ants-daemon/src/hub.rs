@@ -238,6 +238,17 @@ impl Object {
         }
     }
 
+    pub(crate) fn missing_subjects(self, subjects: &[String]) -> Vec<String> {
+        if self != Self::Stream {
+            return Vec::new();
+        }
+        stream_config()
+            .subjects
+            .into_iter()
+            .filter(|required| !subjects.iter().any(|have| have == required || have == "ants.>" || have == ">"))
+            .collect()
+    }
+
     async fn check(self, js: &jetstream::Context) -> Option<Problem> {
         match js.get_stream(self.stream_name()).await {
             Ok(stream) if stream.cached_info().config.allow_rollup && !self.needs_rollups() => {
@@ -246,7 +257,10 @@ impl Object {
             Ok(stream) if self.republish().is_some_and(|r| stream.cached_info().config.republish != Some(r)) => {
                 Some(Problem::NotRepublishing)
             }
-            Ok(_) => None,
+            Ok(stream) => {
+                let missing = self.missing_subjects(&stream.cached_info().config.subjects);
+                (!missing.is_empty()).then_some(Problem::MissingSubjects(missing))
+            }
             Err(e) if not_found(&e) => Some(Problem::Missing),
             Err(e) => Some(Problem::Unchecked(e.to_string())),
         }
@@ -330,6 +344,12 @@ impl Object {
         if let Some(republish) = self.republish() {
             config.republish = Some(republish);
         }
+        for subject in self.missing_subjects(&config.subjects) {
+            if subject == subject::ALL_TRAIL_PROGRESS {
+                config.subjects.retain(|have| have != "ants.trail_progress.*.*");
+            }
+            config.subjects.push(subject);
+        }
         js.update_stream(&config).await.with_context(|| format!("updating {self}"))?;
         Ok(())
     }
@@ -374,6 +394,8 @@ pub enum Problem {
     /// Its stream does not republish what it stores as this version configures it ([`Object::republish`]): readers
     /// creating no consumer, as web devices, do not hear its changes.
     NotRepublishing,
+    /// Its stream does not capture every subject this version needs.
+    MissingSubjects(Vec<String>),
     /// Its stream info could not be had, for this reason.
     Unchecked(String),
 }
@@ -397,7 +419,7 @@ impl Finding {
                 format!("$JS.API.STREAM.CREATE.{name}"),
                 format!("$JS.API.STREAM.UPDATE.{name}"),
             ],
-            (Problem::AllowsRollups | Problem::NotRepublishing, _) => {
+            (Problem::AllowsRollups | Problem::NotRepublishing | Problem::MissingSubjects(_), _) => {
                 vec![format!("$JS.API.STREAM.INFO.{name}"), format!("$JS.API.STREAM.UPDATE.{name}")]
             }
             (Problem::Unchecked(_), _) => Vec::new(),
@@ -409,6 +431,7 @@ impl Finding {
         match self.problem {
             Problem::AllowsRollups => format!("denied the rollups of {}", self.object),
             Problem::NotRepublishing => format!("set the republish of {}", self.object),
+            Problem::MissingSubjects(_) => format!("added the missing subjects of {}", self.object),
             _ => format!("created {}", self.object),
         }
     }
@@ -429,6 +452,7 @@ impl fmt::Display for Finding {
                 "{object} does not republish what it stores: web devices, which create no consumer, do not hear its \
                  changes"
             ),
+            Problem::MissingSubjects(subjects) => write!(f, "{object} is missing subjects: {}", subjects.join(", ")),
             Problem::Unchecked(e) => write!(f, "{object} could not be checked: {e}"),
         }
     }
@@ -450,7 +474,9 @@ pub async fn apply(js: &jetstream::Context, finding: &Finding) -> Result<()> {
     let object = finding.object;
     match &finding.problem {
         Problem::Missing => Box::pin(object.create(js, true)).await,
-        Problem::AllowsRollups | Problem::NotRepublishing => Box::pin(object.update(js)).await,
+        Problem::AllowsRollups | Problem::NotRepublishing | Problem::MissingSubjects(_) => {
+            Box::pin(object.update(js)).await
+        }
         Problem::Unchecked(e) => bail!("{object} could not be checked: {e}"),
     }
 }
@@ -592,7 +618,7 @@ mod tests {
     fn problems(findings: &[Finding]) -> Vec<Object> {
         let missing = |f: &Finding| match &f.problem {
             Problem::Missing => f.object,
-            Problem::AllowsRollups | Problem::NotRepublishing => panic!("{f}"),
+            Problem::AllowsRollups | Problem::NotRepublishing | Problem::MissingSubjects(_) => panic!("{f}"),
             Problem::Unchecked(e) => panic!("{e}"),
         };
         findings.iter().map(missing).collect()
@@ -904,6 +930,44 @@ mod tests {
         assert_eq!(config.sources.unwrap()[0].name, "OUTBOX", "sources stay");
         let channels = js.get_stream(Object::Channels.stream_name()).await.unwrap().cached_info().config.clone();
         assert_ne!(channels.max_consumers, MAX_CONSUMERS, "not changed");
+    }
+
+    #[tokio::test]
+    async fn init_and_ensure_stream_add_durable_trail_progress_to_an_existing_stream() {
+        let Some(server) = NatsServer::start() else { return };
+        let (_, js) = bus::connect(&server.url, None, None, &ants_test_support::human(), "test").await.unwrap();
+        let mut old = stream_config();
+        old.subjects.retain(|subject| subject != subject::ALL_TRAIL_PROGRESS);
+        old.subjects.push("custom.>".into());
+        old.max_messages = 1234;
+        js.create_stream(old.clone()).await.unwrap();
+        js.publish("custom.kept", "kept".into()).await.unwrap().await.unwrap();
+        let finding = Object::Stream.check(&js).await.unwrap();
+        assert_eq!(finding, Problem::MissingSubjects(vec![subject::ALL_TRAIL_PROGRESS.into()]));
+        assert_eq!(
+            Finding { object: Object::Stream, problem: finding.clone() }.rights(),
+            ["$JS.API.STREAM.INFO.ANTS", "$JS.API.STREAM.UPDATE.ANTS"]
+        );
+        let fixed = init(&js, |_| true).await.unwrap();
+        assert!(fixed.iter().any(|found| found.object == Object::Stream && found.problem == finding));
+        let config = js.get_stream(STREAM).await.unwrap().cached_info().config.clone();
+        assert!(config.subjects.contains(&subject::ALL_TRAIL_PROGRESS.into()));
+        assert!(old.subjects.iter().all(|subject| config.subjects.contains(subject)));
+        assert_eq!(config.max_messages, 1234);
+        assert_eq!(js.get_stream(STREAM).await.unwrap().cached_info().state.messages, 1);
+        assert!(Object::Stream.check(&js).await.is_none());
+        js.update_stream(&old).await.unwrap();
+        let stream = bus::ensure_stream(&js).await.unwrap();
+        assert!(stream.cached_info().config.subjects.contains(&subject::ALL_TRAIL_PROGRESS.into()));
+        assert!(old.subjects.iter().all(|subject| stream.cached_info().config.subjects.contains(subject)));
+        let mut exact = old.clone();
+        exact.subjects.push("ants.trail_progress.*.*".into());
+        js.update_stream(&exact).await.unwrap();
+        assert!(Object::Stream.check(&js).await.is_some());
+        let stream = bus::ensure_stream(&js).await.unwrap();
+        assert!(stream.cached_info().config.subjects.contains(&subject::ALL_TRAIL_PROGRESS.into()));
+        assert!(!stream.cached_info().config.subjects.iter().any(|subject| subject == "ants.trail_progress.*.*"));
+        js.publish("ants.trail_progress.dev-a.thread", "{}".into()).await.unwrap().await.unwrap();
     }
 
     /// A copy kept in a leaf's outbox can land long after its twin stored directly: the stream drops it for a day.

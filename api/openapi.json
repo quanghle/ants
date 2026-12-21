@@ -2223,6 +2223,19 @@
           {
             "properties": {
               "body": {
+                "$ref": "#/components/schemas/StatusEvent"
+              },
+              "kind": {
+                "const": "trail_progress"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          {
+            "properties": {
+              "body": {
                 "$ref": "#/components/schemas/TrailTip"
               },
               "kind": {
@@ -4558,6 +4571,19 @@
           {
             "properties": {
               "body": {
+                "$ref": "#/components/schemas/StatusEvent"
+              },
+              "kind": {
+                "const": "trail_progress"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          {
+            "properties": {
+              "body": {
                 "$ref": "#/components/schemas/TrailTip"
               },
               "kind": {
@@ -4799,6 +4825,7 @@
           "milestone",
           "trail",
           "trail_run",
+          "trail_progress",
           "trail_tip",
           "ant",
           "human",
@@ -13667,6 +13694,23 @@
         ],
         "type": "object"
       },
+      "RatingOutcome": {
+        "description": "Whether a run served the task it was run for.",
+        "oneOf": [
+          {
+            "enum": [
+              "worked",
+              "failed"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "partly",
+            "description": "It served the task in part.",
+            "type": "string"
+          }
+        ]
+      },
       "Reacted": {
         "description": "One reaction to a message and who reacted so, in order of name.",
         "properties": {
@@ -16409,7 +16453,7 @@
         ]
       },
       "StatusEvent": {
-        "description": "Live progress of an ant on a thread, published on [`subject::status`] with core NATS: never stored, so a\nsubscriber sees only what happens while it listens, and an update may be dropped. Readers should treat unknown\nupdate types as additions, not errors.",
+        "description": "Live progress of an ant on a thread, published on [`subject::status`] with core NATS: never stored there, so a\nsubscriber sees only what happens while it listens, and an update may be dropped. Trail progress also has a durable\ncopy. Readers should treat unknown update types as additions, not errors.",
         "oneOf": [
           {
             "properties": {
@@ -21616,6 +21660,22 @@
             "type": "object"
           },
           {
+            "properties": {
+              "outcome": {
+                "const": "credited",
+                "type": "string"
+              },
+              "run": {
+                "$ref": "#/components/schemas/RunId"
+              }
+            },
+            "required": [
+              "outcome",
+              "run"
+            ],
+            "type": "object"
+          },
+          {
             "description": "The stop of a run whose script computes: it takes effect once that pass ends, and a [`TrailOutcome::Stopped`]\nanswers the same request then. A stop asked again of the stopped run lists the steps still to withdraw.",
             "properties": {
               "outcome": {
@@ -21746,6 +21806,33 @@
             "required": [
               "action",
               "run"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Credit the moves of `run` on the map, as a human.",
+            "properties": {
+              "action": {
+                "const": "credit",
+                "type": "string"
+              },
+              "outcome": {
+                "$ref": "#/components/schemas/RatingOutcome"
+              },
+              "run": {
+                "$ref": "#/components/schemas/RunId"
+              },
+              "why": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "action",
+              "run",
+              "outcome"
             ],
             "type": "object"
           }
@@ -26525,10 +26612,12 @@
             "read_marker"
           ],
           "trail-run:<id>": [
-            "trail_run"
+            "trail_run",
+            "trail_progress"
           ],
           "trail-runs": [
-            "trail_run"
+            "trail_run",
+            "trail_progress"
           ]
         }
       }

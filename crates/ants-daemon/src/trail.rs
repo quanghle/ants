@@ -186,6 +186,7 @@ struct Inner {
     client: async_nats::Client,
     worker: Worker,
     store: Store,
+    progress: mpsc::UnboundedSender<ants_proto::StatusEvent>,
     saved: Saved,
     tips: Tips,
     ratings: Ratings,
@@ -358,11 +359,25 @@ impl Trails {
         let settings = crate::colony::settings::Reader::open(&js, js_domain.as_ref()).await.ok();
         let teams = crate::teams::open(&js, js_domain.as_ref()).await.ok();
         let (wake, woken) = mpsc::unbounded_channel();
+        let (progress, mut progress_events) = mpsc::unbounded_channel::<ants_proto::StatusEvent>();
+        let progress_js = js.clone();
+        tokio::spawn(async move {
+            while let Some(event) = progress_events.recv().await {
+                let id = uuid::Uuid::new_v4().to_string();
+                if let Some(subject) = event.trail_progress_subject() {
+                    while let Err(error) = crate::bus::store(&progress_js, subject.clone(), &event, &id).await {
+                        tracing::warn!(%error, ant = %event.ant, thread = %event.thread_id, "storing durable trail progress");
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                }
+            }
+        });
         let inner = Inner {
             ant,
             client,
             worker: Worker::new(worker),
             store,
+            progress,
             saved,
             tips,
             ratings,

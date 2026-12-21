@@ -124,7 +124,9 @@ sequence. Check: `subject == "ants.dead." + ant`.
 ### `StatusEvent` on `ants.status.<ant>.<thread>`
 
 Live progress of an ant on a thread, from its daemon: `ant`, `thread_id`, `at`, and the fields of one update, named by
-`type`. A human's own status carries only what `ants team` changed (`team_changed`), so `ant` may name a human:
+`type`. The core subject is not stored. A conductor also publishes `step`, `phase`, `leg`, `navigation` and
+`run_ended` on durable `ants.trail_progress.<ant>.<thread>` for the HTTP service to collect; these still go on the
+core subject. A human's own status carries only what `ants team` changed (`team_changed`), so `ant` may name a human:
 
 | `type` | Fields | Meaning |
 |---|---|---|

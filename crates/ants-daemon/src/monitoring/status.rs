@@ -23,7 +23,11 @@ pub const BUFFER: usize = 256;
 /// Publish `update` for `ant` on `thread`, or drop it.
 pub fn publish(client: &async_nats::Client, ant: &UserId, thread: &ThreadId, update: StatusUpdate) {
     let event = StatusEvent::new(ant.clone(), thread.clone(), update);
-    let payload = match serde_json::to_vec(&event) {
+    publish_event(client, &event);
+}
+
+pub fn publish_event(client: &async_nats::Client, event: &StatusEvent) {
+    let payload = match serde_json::to_vec(event) {
         Ok(payload) => payload,
         Err(e) => return tracing::debug!(error = %e, "encoding a status update"),
     };

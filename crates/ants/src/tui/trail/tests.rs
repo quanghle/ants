@@ -273,6 +273,7 @@ async fn conductor(
                     TrailOutcome::Stopped { run: run.clone(), waiting }
                 }
                 TrailAction::Resume { run, .. } => TrailOutcome::Resumed { run: run.clone() },
+                TrailAction::Credit { run, .. } => TrailOutcome::Credited { run: run.clone() },
             };
             let reply = request.answer(outcome);
             client.publish(reply.subject(), serde_json::to_vec(&reply).unwrap().into()).await.unwrap();

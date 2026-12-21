@@ -487,6 +487,7 @@ async fn humans_stop_and_resume_runs_by_a_unique_start_of_their_id() {
         }
         TrailAction::Resume { run, .. } => TrailOutcome::Refused { error: format!("run {run} is not stopped") },
         TrailAction::Start { .. } => unreachable!("no run starts here"),
+        TrailAction::Credit { .. } => unreachable!("no credit is sent here"),
     })
     .await;
     let text = control::stop(&client, &alice, &waiting).await.unwrap().said(&waiting);
