@@ -456,8 +456,16 @@ prompt (docs/tasks.md#waits). A new `task_wait` replaces the armed one.
     ants #74).
   - A board lead's `task_done` done or a human's close may still close the task as done with a reason, recorded as an
     override that names the pull request not landed (quang, 2026-12-10, ants-tcs; ants #74).
-  - Tasks with no pull request as their result, such as decisions and reviews, and closes as failed are unaffected
-    (quang, 2026-12-10, ants-tcs; ants #74).
+  - **Keep an owner through an override** (planned, quang, 2026-12-21, ants-8ip). Before an override closes a task
+    with a required open result, record the handoff of that pull request to a live task with an owner responsible
+    for landing or explicitly abandoning it. Otherwise keep the original task open.
+    A successor may close only after each inherited result lands, its explicit abandonment is recorded, or
+    responsibility passes by the same recorded handoff to another live task with an owner. This applies to every
+    closure, including failure, even when the successor has no result pull request of its own.
+    Record explicit abandonment separately from landing. An intentional hold keeps its owner and says when to
+    resume. Expiry calls for attention and grants no permission to merge or skip review or checks.
+  - Outside that inherited responsibility (planned, quang, 2026-12-21, ants-8ip), closes as failed and tasks with
+    no result pull request, such as decisions and reviews, remain unaffected (quang, 2026-12-10, ants-tcs; ants #74).
 - **No forge in the board's waits.** Pull request and CI waits on GitHub and Forgejo are checked by the colony's saved
   trails `pr-blocked` and `ci-run`, so supporting another host means changing a trail, not ants (docs/tasks.md#waits).
   Waits on anthub's pull requests, check runs and reviews fire on anthub's events instead, with no trail and no polling
@@ -581,6 +589,13 @@ within existing authority. Checks follow events with a bounded periodic pass, al
 restarts, and report data stale or missing as unknown, never as a blocker. A colony without a forge loses only the
 forge's cases (quang, 2026-12-10, ants-lxj).
 
+**Blocked stacks** (planned, quang, 2026-12-21, ants-8ip). Board blockers and the lead's digest also find required
+open results left without an owner by earlier overrides. Follow stacked pull requests to the blocking parent and
+show the root cause, including conflicts, any missing owner and the affected tasks. A required parent can block
+the stack even when ineligible to merge. Respect active holds and flag expired ones. Report unavailable forge
+evidence as unknown. Clear each finding once resolved, including when the result lands or is explicitly abandoned.
+Reporting never merges a pull request.
+
 ## Tasks for a person
 
 A task assigned to a human enters no ant's queue: the human gets a notice, sees it on Home and in `ants status`, and
@@ -640,6 +655,10 @@ ants-ck040, C4); it is the one attempt that may give a reason in place of a run 
   an admin planned), and that `task_done` done waits on a result pull request not landed yet (quang, 2026-12-10, ants-tcs;
   ants #74). `ants chat`, admin orders and `ants doctor` need nothing new for it: the close goes through the keeper's
   rules wherever it is asked, and a waiting task is no fault of the colony.
+
+The handoff rule applies wherever a task closes. Board blockers and the lead's digest show blocked stacks.
+docs/tasks.md and `contrib/skills/ants-tasks` explain handoffs, holds and abandonment (planned, quang, 2026-12-21,
+ants-8ip).
 
 Missing reviews use the blocked-work views above and the existing review policy. The author receives the prompt
 on the attempt's thread. No new admin order or tool is needed. docs/tasks.md and `contrib/skills/ants-tasks`
