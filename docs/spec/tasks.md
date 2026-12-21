@@ -383,10 +383,13 @@ while that work runs, the wait fails (`cannot_fire`). The wait's deadline still 
 
 All attempts of one assignee at a task share one thread, session and worktree (docs/tasks.md#attempts).
 
-- **Ended means ended.** An ended attempt's late writes change nothing, and a lost one returns the task to `open`, its
-  assignee kept (docs/tasks.md#attempts).
+- **Ended means ended.** An ended attempt's late writes change nothing, and a lost or interrupted one returns the task
+  to `open`, its assignee kept (docs/tasks.md#attempts; quang, 2026-12-15, ants-ik7.8).
 - **Misses.** Each attempt ending lost or stalled is a miss, and the third stalls the task until its lead or a human
-  assigns or reopens it (ants-r0ilb.24).
+  assigns or reopens it (ants-r0ilb.24). A miss counts the ant's failures, not its daemon's stops: an attempt cut by its
+  daemon's orderly stop (a restart, an upgrade, a stop request, a config reload's drain past its grace) ends interrupted
+  and is no miss, while one whose daemon crashed or was killed before its stop began, whose message was dead-lettered or
+  whose session was lost still ends lost (quang, 2026-12-15, ants-ik7.8).
 - **Branches.** The next attempt's wake names a branch left unpushed (ants-r0ilb.23).
 - **Worktrees.** An ended attempt's worktree is removed once nothing in it would be lost, and kept and reported
   otherwise ([ants.md](ants.md#when-a-worktree-goes); quang, 2026-12-10, ants-app).
