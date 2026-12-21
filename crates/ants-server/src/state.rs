@@ -10,12 +10,14 @@ use std::time::{Duration, Instant};
 use ants_proto::api::{Change, ChangeOp, EntityKind, ErrorCode, Revoked, Scope};
 use ants_proto::{DeviceRevocation, UserId};
 use anyhow::{Context as _, Result};
+use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::auth::Principal;
 use crate::config::{Config, account_key};
+use crate::events::Metrics;
 use crate::{ApiResult, failure};
 
 type Streams = HashMap<(String, Uuid), Stream>;
@@ -25,6 +27,12 @@ pub(crate) struct State {
     pub origins: HashSet<String>,
     pub colonies: HashMap<String, Arc<Colony>>,
     pub bus: Option<Bus>,
+    pub js: std::sync::OnceLock<async_nats::jetstream::Context>,
+    pub cursor: ants_proto::api::CursorCodec,
+    pub server: String,
+    pub replay_window: Duration,
+    pub metrics: Arc<Metrics>,
+    pub metrics_listen: Option<SocketAddr>,
 }
 
 pub(crate) struct Bus {
@@ -82,6 +90,43 @@ impl State {
             Some(path) => path,
             None => ants_daemon::config::default_path()?.with_file_name("server"),
         };
+        let cursor_path = state_dir.join("cursor.json");
+        std::fs::create_dir_all(&state_dir).with_context(|| format!("creating {}", state_dir.display()))?;
+        let cursor: CursorRecord = match std::fs::read(&cursor_path) {
+            Ok(bytes) => {
+                serde_json::from_slice(&bytes).with_context(|| format!("reading {}", cursor_path.display()))?
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut key = [0; 32];
+                SystemRandom::new().fill(&mut key).map_err(|_| anyhow::anyhow!("generating SSE cursor key"))?;
+                let record = CursorRecord { server: Uuid::new_v4().to_string(), keys: vec![key.to_vec()] };
+                let tmp = state_dir.join(format!("cursor-{}.tmp", Uuid::new_v4()));
+                let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                }
+                let result = (|| -> Result<()> {
+                    file.write_all(&serde_json::to_vec(&record)?)?;
+                    file.sync_all()?;
+                    std::fs::rename(&tmp, &cursor_path)?;
+                    #[cfg(unix)]
+                    if let Some(parent) = cursor_path.parent() {
+                        std::fs::File::open(parent)?.sync_all()?;
+                    }
+                    Ok(())
+                })();
+                if result.is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+                result?;
+                record
+            }
+            Err(error) => return Err(error).with_context(|| format!("reading {}", cursor_path.display())),
+        };
+        let key_slices = cursor.keys.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let codec = ants_proto::api::CursorCodec::new(&key_slices).context("invalid SSE cursor keys")?;
         let colonies = keys
             .into_iter()
             .map(|key| Ok((key.clone(), Arc::new(Colony::new(key, &state_dir)?))))
@@ -91,8 +136,25 @@ impl State {
             origins: config.allowed_origins.into_iter().collect(),
             colonies,
             bus,
+            js: std::sync::OnceLock::new(),
+            cursor: codec,
+            server: cursor.server,
+            replay_window: config
+                .replay_window
+                .as_deref()
+                .map(crate::config::parse_window)
+                .transpose()?
+                .unwrap_or(ants_proto::api::REPLAY_WINDOW),
+            metrics: Arc::new(Metrics::default()),
+            metrics_listen: config.metrics,
         })
     }
+}
+
+#[derive(Serialize, Deserialize)]
+struct CursorRecord {
+    server: String,
+    keys: Vec<Vec<u8>>,
 }
 
 struct Revocations {
@@ -105,6 +167,8 @@ struct Revocations {
     streams: Streams,
     idempotency: HashMap<Uuid, (String, Vec<u8>)>,
     answers: HashMap<Uuid, u64>,
+    reports: std::collections::BTreeMap<u64, DeviceRevocation>,
+    rates: HashMap<String, (Instant, u32)>,
     responses: HashMap<Uuid, ResponseRecord>,
     cursor_key: Vec<u8>,
     home: HashMap<String, (u64, u64, chrono::DateTime<chrono::Utc>)>,
@@ -154,12 +218,14 @@ impl Target {
 
 struct Stream {
     owner: String,
+    key: String,
     watches: bool,
     name: UserId,
     device: Option<ants_proto::DeviceId>,
     role: ants_proto::api::Role,
     issued: Option<u64>,
     tx: broadcast::Sender<Option<String>>,
+    opened: Instant,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -174,6 +240,7 @@ struct Record {
     #[serde(default)]
     answers: HashMap<Uuid, u64>,
     #[serde(default)]
+    reports: std::collections::BTreeMap<u64, DeviceRevocation>,
     responses: HashMap<Uuid, ResponseRecord>,
     #[serde(default)]
     cursor_key: Vec<u8>,
@@ -191,6 +258,11 @@ pub struct Colony {
     path: PathBuf,
     inflight: Mutex<HashMap<Uuid, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     homes: Mutex<HashMap<UserId, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    home_watches: Mutex<HashMap<UserId, std::sync::Weak<crate::messaging::HomeWatch>>>,
+    #[cfg(test)]
+    home_scans: Mutex<HashMap<UserId, Arc<std::sync::atomic::AtomicUsize>>>,
+    #[cfg(test)]
+    home_lookup_failures: std::sync::atomic::AtomicUsize,
 }
 
 impl Colony {
@@ -209,6 +281,7 @@ impl Colony {
                 roles: HashMap::new(),
                 idempotency: HashMap::new(),
                 answers: HashMap::new(),
+                reports: Default::default(),
                 responses: HashMap::new(),
                 cursor_key: Vec::new(),
             },
@@ -226,6 +299,8 @@ impl Colony {
                 streams: HashMap::new(),
                 idempotency: record.idempotency,
                 answers: record.answers,
+                reports: record.reports,
+                rates: HashMap::new(),
                 responses: record.responses,
                 cursor_key: record.cursor_key,
                 home: HashMap::new(),
@@ -233,12 +308,62 @@ impl Colony {
             path,
             inflight: Mutex::new(HashMap::new()),
             homes: Mutex::new(HashMap::new()),
+            home_watches: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            home_scans: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            home_lookup_failures: std::sync::atomic::AtomicUsize::new(0),
         };
         Ok(colony)
     }
 
     pub fn epoch(&self) -> u64 {
         self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).epoch
+    }
+
+    pub(crate) fn stream_epoch(&self) -> u64 {
+        self.restore_epoch()
+    }
+
+    pub(crate) fn reports(&self) -> Vec<(u64, DeviceRevocation)> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reports
+            .iter()
+            .map(|(seq, report)| (*seq, report.clone()))
+            .collect()
+    }
+
+    pub(crate) fn restore(&self) -> Result<()> {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.restore_epoch += 1;
+        if let Err(error) = self.persist(&inner) {
+            inner.restore_epoch -= 1;
+            return Err(error);
+        }
+        self.invalidate_homes();
+        Ok(())
+    }
+
+    pub(crate) fn close_stream(&self, principal: &Principal, id: Uuid, opened: Instant) {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (principal.role_id(), id);
+        if inner.streams.get(&key).is_some_and(|stream| stream.opened == opened) {
+            inner.streams.remove(&key);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stream_count(&self, principal: &Principal) -> usize {
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.streams.keys().filter(|(id, _)| id == &principal.role_id()).count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_stream(&self, principal: &Principal, stream: Uuid) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.streams.contains_key(&(principal.role_id(), stream))
     }
 
     pub(crate) fn restore_epoch(&self) -> u64 {
@@ -265,6 +390,67 @@ impl Colony {
         let held = std::sync::Arc::new(tokio::sync::Mutex::new(()));
         guards.insert(human.clone(), std::sync::Arc::downgrade(&held));
         held
+    }
+
+    pub(crate) fn home_watch(
+        self: &Arc<Self>,
+        js: &async_nats::jetstream::Context,
+        domain: Option<&ants_proto::JsDomain>,
+        human: &UserId,
+    ) -> Arc<crate::messaging::HomeWatch> {
+        let mut watches = self.home_watches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(held) = watches.get(human).and_then(std::sync::Weak::upgrade).filter(|held| !held.ended()) {
+            return held;
+        }
+        watches.retain(|_, held| held.strong_count() != 0);
+        let held = Arc::new(crate::messaging::HomeWatch::new());
+        watches.insert(human.clone(), Arc::downgrade(&held));
+        #[cfg(test)]
+        self.home_scans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(human.clone(), held.scans.clone());
+        crate::messaging::watch_home(Arc::downgrade(self), js.clone(), domain.cloned(), human.clone(), &held);
+        held
+    }
+
+    #[cfg(test)]
+    pub(crate) fn home_scans(&self, human: &UserId) -> usize {
+        self.home_scans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(human)
+            .map_or(0, |scans| scans.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_home_lookups(&self, count: usize) {
+        self.home_lookup_failures.store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn home_lookup_failure(&self) -> bool {
+        self.home_lookup_failures
+            .try_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |count| {
+                count.checked_sub(1)
+            })
+            .is_ok()
+    }
+
+    pub(crate) fn home_watcher(&self, human: &UserId) -> Option<Arc<crate::messaging::HomeWatch>> {
+        self.home_watches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(human)?
+            .upgrade()
+            .filter(|held| !held.ended())
+    }
+
+    fn invalidate_homes(&self) {
+        let watches = self.home_watches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for watch in watches.values().filter_map(std::sync::Weak::upgrade) {
+            watch.wake();
+        }
     }
 
     pub(crate) fn home_revision(&self, human: &UserId, fingerprint: u64) -> (u64, chrono::DateTime<chrono::Utc>) {
@@ -457,6 +643,8 @@ impl Colony {
             return Ok(());
         }
         inner.epoch += 1;
+        let epoch = inner.epoch;
+        inner.reports.insert(epoch, revocation.clone());
         if let Err(error) = self.persist(&inner) {
             if key_changed {
                 if let Some(previous) = previous {
@@ -469,6 +657,7 @@ impl Colony {
                 inner.targets.remove(target);
             }
             inner.epoch -= 1;
+            inner.reports.remove(&epoch);
             return Err(error);
         }
         let event = Change {
@@ -480,9 +669,9 @@ impl Colony {
             body: serde_json::to_value(&revocation).ok(),
         };
         let data = format!("event: change\ndata: {}\n\n", serde_json::to_string(&event).unwrap_or_default());
-        for ((owner, _), stream) in &inner.streams {
+        for stream in inner.streams.values() {
             if stream.watches
-                && !matches_report(&revocation, owner, &stream.name, stream.device, stream.role, stream.issued)
+                && !matches_report(&revocation, &stream.key, &stream.name, stream.device, stream.role, stream.issued)
             {
                 let _ = stream.tx.send(Some(data.clone()));
             }
@@ -490,8 +679,8 @@ impl Colony {
         let closed: Vec<_> = inner
             .streams
             .iter()
-            .filter(|((owner, _), stream)| {
-                matches_report(&revocation, owner, &stream.name, stream.device, stream.role, stream.issued)
+            .filter(|(_, stream)| {
+                matches_report(&revocation, &stream.key, &stream.name, stream.device, stream.role, stream.issued)
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -503,35 +692,91 @@ impl Colony {
                 .send(Some(format!("event: revoked\ndata: {}\n\n", serde_json::to_string(&event).unwrap_or_default())));
             let _ = stream.tx.send(None);
         }
+        self.invalidate_homes();
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn stream(
         &self,
         principal: &Principal,
         stream: Uuid,
         watches: bool,
     ) -> ApiResult<broadcast::Receiver<Option<String>>> {
+        self.register(principal, stream, watches, false).map(|(rx, _)| rx)
+    }
+
+    pub(crate) fn open_stream(
+        &self,
+        principal: &Principal,
+        stream: Uuid,
+        watches: bool,
+    ) -> ApiResult<(broadcast::Receiver<Option<String>>, Instant)> {
+        self.register(principal, stream, watches, true)
+    }
+
+    fn register(
+        &self,
+        principal: &Principal,
+        stream: Uuid,
+        watches: bool,
+        grace: bool,
+    ) -> ApiResult<(broadcast::Receiver<Option<String>>, Instant)> {
         self.check(principal)?;
         let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = (principal.user.public_key.clone(), stream);
-        let (tx, rx) = broadcast::channel(32);
+        let owner = principal.role_id();
+        let key = (owner.clone(), stream);
+        let now = Instant::now();
+        if grace {
+            let (last, tokens) = inner.rates.entry(owner.clone()).or_insert((now, 10));
+            let refill = u32::try_from(now.duration_since(*last).as_secs()).unwrap_or(u32::MAX);
+            if refill > 0 {
+                *tokens = (*tokens + refill).min(10);
+                *last += Duration::from_secs(u64::from(refill));
+            }
+            if *tokens == 0 {
+                return Err(failure(ErrorCode::RateLimited));
+            }
+            *tokens -= 1;
+        }
+        let (tx, rx) = broadcast::channel(64);
+        let oldest = inner
+            .streams
+            .iter()
+            .filter(|((id, _), _)| id == &owner)
+            .min_by_key(|(_, stream)| stream.opened)
+            .map(|(key, _)| key.clone());
+        if inner.streams.keys().filter(|(id, _)| id == &owner).count() >= ants_proto::api::MAX_STREAMS
+            && !inner.streams.contains_key(&key)
+            && let Some(oldest) = oldest
+            && let Some(old) = inner.streams.remove(&oldest)
+        {
+            let _ = old.tx.send(None);
+        }
         if let Some(old) = inner.streams.insert(
             key,
             Stream {
-                owner: principal.role_id(),
+                owner,
+                key: principal.user.public_key.clone(),
                 watches,
                 name: principal.user.id.clone(),
                 device: principal.device,
                 role: principal.role,
                 issued: principal.user.issued_at,
                 tx,
+                opened: now,
             },
         ) {
-            let _ = old.tx.send(None);
+            if grace {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    let _ = old.tx.send(None);
+                });
+            } else {
+                let _ = old.tx.send(None);
+            }
         }
-
-        Ok(rx)
+        Ok((rx, now))
     }
 
     fn persist(&self, inner: &Revocations) -> Result<()> {
@@ -543,6 +788,7 @@ impl Colony {
             roles: inner.roles.clone(),
             idempotency: inner.idempotency.clone(),
             answers: inner.answers.clone(),
+            reports: inner.reports.clone(),
             responses: inner.responses.clone(),
             cursor_key: inner.cursor_key.clone(),
         };

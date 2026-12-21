@@ -84,7 +84,9 @@ colony = "A..."                            # required: the bus account's public 
 creds = "~/.config/ants/auth/server.creds" # optional: watches bus revocations when paired with nats; its JWT issuer must equal colony
 nats = "wss://hub.example/nats"             # default: top-level nats when creds is set; no watcher without either
 js_domain = "hub"                          # default: top-level js_domain
-state_dir = "~/.ants/server"               # default; per-colony durable revocations and authorization epochs
+state_dir = "~/.ants/server"               # default; per-colony durable revocations, restore epochs and cursor keys
+replay_window = "24h"                      # default; cursor replay limit (s, m, h, d); older cursors get a fresh snapshot
+metrics = "127.0.0.1:9464"                 # optional; /healthz and /metrics, including SSE opens, active, replays and shedding
 
 [admin]                                    # admin orders to this machine's ants (docs/auth.md, Admin orders)
 remote = false                             # refuse every order and humans' memories reads (default true: take the orders an admin signed)

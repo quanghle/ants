@@ -298,8 +298,10 @@ const fn route(
             Unavailable,
         ]
     } else if method.as_bytes()[0] == b'G'
-        && (same_path(path, "/v1/colonies/{c}/messages/{id}")
+        && (same_path(path, "/v1/colonies/{c}/messages")
+            || same_path(path, "/v1/colonies/{c}/messages/{id}")
             || same_path(path, "/v1/colonies/{c}/threads/{t}/messages")
+            || same_path(path, "/v1/colonies/{c}/channels/{name}/messages")
             || same_path(path, "/v1/colonies/{c}/inbox")
             || same_path(path, "/v1/colonies/{c}/attachments/{id}")
             || same_path(path, "/v1/colonies/{c}/tasks/{id}")
@@ -400,8 +402,10 @@ pub const ROUTES: &[Route] = &[
         &["accounts-directory"],
     ),
     route("POST", "/v1/colonies/{c}/messages", Some("WritableMessage"), "Message", wm(), &["messages"]),
+    route("GET", "/v1/colonies/{c}/messages", None, "MessagePage", d(), &["messages"]),
     route("GET", "/v1/colonies/{c}/messages/{id}", None, "Message", d(), &["messages"]),
     route("GET", "/v1/colonies/{c}/threads/{t}/messages", None, "MessagePage", d(), &["thread:<id>"]),
+    route("GET", "/v1/colonies/{c}/channels/{name}/messages", None, "MessagePage", d(), &["channel:<name>"]),
     route("GET", "/v1/colonies/{c}/inbox", None, "MessagePage", d(), &["inbox:<name>"]),
     route(
         "PUT",

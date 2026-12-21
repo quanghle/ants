@@ -45,9 +45,7 @@ pub fn openapi() -> Value {
             if route.answer.ends_with("Page") {
                 params.push(json!({"name":"cursor","in":"query","schema":{"type":"string"}}));
                 params.push(json!({"name":"limit","in":"query","schema":{"type":"integer","minimum":1}}));
-            }
-            if route.path.ends_with("/threads/{t}/messages") {
-                params.push(json!({"name":"after","in":"query","schema":{"type":"string"}}));
+                message_parameters(route.path, &mut params);
             }
             if route.path.ends_with("/milestones/{id}") {
                 params.push(json!({"name":"cursor","in":"query","schema":{"type":"string"}}));
@@ -108,6 +106,15 @@ pub fn openapi() -> Value {
     });
     document.sort_all_objects();
     document
+}
+
+fn message_parameters(path: &str, params: &mut Vec<Value>) {
+    if path.ends_with("/threads/{t}/messages") {
+        params.push(json!({"name":"after","in":"query","schema":{"type":"string"}}));
+    }
+    if path.ends_with("/messages") || path.ends_with("/inbox") {
+        params.push(json!({"name":"before","in":"query","schema":{"type":"string","format":"uuid"}}));
+    }
 }
 
 fn attachment_upload(route: &super::Route) -> bool {

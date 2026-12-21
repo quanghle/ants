@@ -22,6 +22,7 @@ http-body-util.workspace = true
 hyper = { workspace = true, features = ["server", "http1", "http2"] }
 hyper-util = { workspace = true, features = ["server", "server-auto", "tokio"] }
 nkeys.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "net", "io-util", "sync", "time", "signal"] }

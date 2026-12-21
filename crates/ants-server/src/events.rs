@@ -1,0 +1,1437 @@
+//! Resumable, scoped SSE; JetStream supplies positions and live commit notices.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+};
+use std::time::Duration;
+
+use ants_client::requests::{Position, Stored};
+use ants_daemon::bus::relayed::{Gets, Got};
+use ants_proto::UserId;
+use ants_proto::api::{
+    Change, ChangeOp, Cursor, CursorCodec, CursorSource, Entity, EntityKind, ErrorCode, Event, Message, ResyncReason,
+    ResyncRequired, Role, Scope, Snapshot,
+};
+use anyhow::{Context as _, Result};
+use async_nats::jetstream::{
+    self,
+    consumer::{AckPolicy, DeliverPolicy, pull},
+};
+use chrono::Utc;
+use futures::{StreamExt as _, stream::BoxStream};
+use serde_json::Value;
+use tokio::sync::{Notify, broadcast, mpsc};
+use uuid::Uuid;
+
+use crate::{ApiResult, auth::Principal, failure, state::Colony};
+
+const BUFFER: usize = 1 << 20;
+const SNAPSHOT: usize = 128;
+const BODY: usize = 256 << 10;
+pub const EVENTS: &str = "/v1/colonies/{c}/events";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Source {
+    Messages,
+    Kv(&'static str),
+    Revocations,
+    Home,
+    Status,
+    Presence,
+}
+
+impl Source {
+    fn of(scope: &Scope) -> Self {
+        match scope.as_str().split(':').next().unwrap_or_default() {
+            "messages" | "thread" | "channel" | "inbox" => Self::Messages,
+            "thread-states" => Self::Kv(ants_proto::THREADS_BUCKET),
+            "boards" => Self::Kv(ants_proto::BOARDS_BUCKET),
+            "board" | "task" => Self::Kv(ants_proto::TASKS_BUCKET),
+            "queue" => Self::Kv(ants_proto::TASK_QUEUE_BUCKET),
+            "milestones" | "milestone" => Self::Kv(ants_proto::TASKS_BUCKET),
+            "trail-runs" | "trail-run" => Self::Kv(ants_proto::TRAIL_RUNS_BUCKET),
+            "colony" => Self::Kv(ants_proto::COLONY_BUCKET),
+            "teams" => Self::Kv(ants_proto::TEAMS_BUCKET),
+            "channels" => Self::Kv(ants_proto::CHANNELS_BUCKET),
+            "admin" => Self::Kv(ants_proto::MACHINES_BUCKET),
+            "revocations" => Self::Revocations,
+            "home" => Self::Home,
+            "status" => Self::Status,
+            "presence" => Self::Presence,
+            _ => Self::Status,
+        }
+    }
+
+    fn stream(self) -> Option<&'static str> {
+        match self {
+            Self::Messages => Some(ants_proto::STREAM),
+            Self::Kv(bucket) => Some(match bucket {
+                ants_proto::THREADS_BUCKET => "KV_ants_threads",
+                ants_proto::BOARDS_BUCKET => "KV_ants_boards",
+                ants_proto::TASKS_BUCKET => "KV_ants_tasks",
+                ants_proto::TASK_QUEUE_BUCKET => "KV_ants_task_queue",
+                ants_proto::TRAIL_RUNS_BUCKET => "KV_ants_trail_runs",
+                ants_proto::COLONY_BUCKET => "KV_ants_colony",
+                ants_proto::TEAMS_BUCKET => "KV_ants_teams",
+                ants_proto::CHANNELS_BUCKET => "KV_ants_channels",
+                ants_proto::MACHINES_BUCKET => "KV_ants_machines",
+                _ => return None,
+            }),
+            _ => None,
+        }
+    }
+
+    fn filter(self) -> Option<String> {
+        match self {
+            Self::Messages => Some("ants.>".into()),
+            Self::Kv(bucket) => Some(format!("$KV.{bucket}.>")),
+            _ => None,
+        }
+    }
+
+    fn position(self, incarnation: String, pos: u64) -> ants_proto::api::Position {
+        ants_proto::api::Position { pos, source: CursorSource { kind: "js".into(), incarnation } }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Head {
+    pub(crate) incarnation: String,
+    pub(crate) pos: u64,
+}
+
+impl Head {
+    fn local() -> Self {
+        Self { incarnation: "service".into(), pos: 0 }
+    }
+}
+
+async fn head(js: Option<&jetstream::Context>, source: Source) -> Result<Head> {
+    let Some(name) = source.stream() else { return Ok(Head::local()) };
+    let Some(js) = js else { return Ok(Head::local()) };
+    let stream = js.get_stream(name).await.with_context(|| format!("opening {name}"))?;
+    let info = stream.get_info().await.with_context(|| format!("reading {name}"))?;
+    Ok(Head { incarnation: info.created.unix_timestamp_nanos().to_string(), pos: info.state.last_sequence })
+}
+
+async fn source_head(js: Option<&jetstream::Context>, source: Source, colony: &Colony) -> Result<Head> {
+    if source == Source::Revocations {
+        Ok(Head { incarnation: "service".into(), pos: colony.epoch() })
+    } else if source == Source::Home {
+        Ok(Head::local())
+    } else {
+        head(js, source).await
+    }
+}
+
+async fn exact(js: Option<&jetstream::Context>, source: Source, seq: u64) -> Result<Option<Stored>> {
+    if seq == 0 {
+        return Ok(None);
+    }
+    let Some(js) = js else { return Ok(None) };
+    let Some(name) = source.stream() else { return Ok(None) };
+    let stream = js.get_stream(name).await?;
+    match stream.get_raw_message(seq).await {
+        Ok(row) => Ok(Some(Stored {
+            seq: row.sequence,
+            stored_at: chrono::DateTime::from_timestamp(row.time.unix_timestamp(), row.time.nanosecond())
+                .context("invalid stream timestamp")?,
+            subject: row.subject.to_string(),
+            headers: Vec::new(),
+            payload: row.payload.to_vec(),
+        })),
+        Err(error) if error.kind() == async_nats::jetstream::stream::RawMessageErrorKind::NoMessageFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+struct Rows {
+    gets: Option<Gets>,
+    head: u64,
+}
+
+impl Rows {
+    async fn open(js: Option<&jetstream::Context>, source: Source, after: u64, head: u64) -> Result<Self> {
+        if after >= head {
+            return Ok(Self { gets: None, head });
+        }
+        let Some(js) = js else { return Ok(Self { gets: None, head }) };
+        let Some(name) = source.stream() else { return Ok(Self { gets: None, head }) };
+        let filter = source.filter().context("source has no filter")?;
+        Ok(Self { gets: Some(Gets::open(js, name, filter, Position::from_seq(after + 1)).await?), head })
+    }
+
+    async fn next(&mut self) -> Result<Option<Stored>> {
+        let Some(gets) = &mut self.gets else { return Ok(None) };
+        loop {
+            match gets.next().await.map_err(|e| anyhow::anyhow!("{e:?}"))? {
+                Got::Stored(stored) if stored.seq <= self.head => return Ok(Some(stored)),
+                Got::Stored(_) | Got::End => return Ok(None),
+                Got::Relayed { .. } | Got::More => continue,
+            }
+        }
+    }
+}
+
+pub(crate) fn entity(scope: &Scope, source: Source, row: &Stored, principal: &Principal) -> Option<Entity> {
+    let deleted = operation(row) == ChangeOp::Delete;
+    let value = if deleted { None } else { Some(serde_json::from_slice::<Value>(&row.payload).ok()?) };
+    let (kind, key) = match source {
+        Source::Messages => {
+            let (key, thread, to, channel) = message_key(&row.subject, value.as_ref(), row.seq)?;
+            if !message_readable(principal, &row.subject) {
+                return None;
+            }
+            if let Some((prefix, id)) = scope.as_str().split_once(':') {
+                match prefix {
+                    "thread"
+                        if thread.as_deref() != Some(id)
+                            && !matches!(ants_proto::subject::parse_approvals(&row.subject), Some((_, Some(_)))) =>
+                    {
+                        return None;
+                    }
+                    "channel" if channel.as_ref().is_none_or(|channel| channel.as_str() != id) => return None,
+                    "inbox" if to.as_ref().is_none_or(|to| to.as_str() != id) => return None,
+                    _ => {}
+                }
+            }
+            (EntityKind::Message, key)
+        }
+        Source::Kv(bucket) => {
+            let key = ants_proto::subject::kv_key(bucket, &row.subject)?;
+            let kind = kv_kind(bucket, key)?;
+            if let Some((prefix, id)) = scope.as_str().split_once(':') {
+                match prefix {
+                    "board" if kind != EntityKind::Task || !key.starts_with(&format!("{id}.")) => return None,
+                    "task" if key != id.parse::<ants_proto::TaskId>().ok()?.key() => return None,
+                    "queue" if !key.starts_with(&format!("{id}.")) => return None,
+                    "milestone"
+                        if kind != EntityKind::Milestone
+                            || key != id.parse::<ants_proto::MilestoneId>().ok()?.key() =>
+                    {
+                        return None;
+                    }
+                    "trail-run" if ants_proto::parse_trail_run_key(key)?.1.as_str() != id => return None,
+                    "admin"
+                        if ants_proto::admin_outcome_of(key).is_none_or(|(machine, _, _)| machine.as_str() != id) =>
+                    {
+                        return None;
+                    }
+                    "thread-states" if !thread_state_for(key, id) => return None,
+                    _ => {}
+                }
+            } else if scope.as_str() == "milestones" && kind != EntityKind::Milestone {
+                return None;
+            }
+            (kind, key.to_owned())
+        }
+        _ => return None,
+    };
+    let body = if row.payload.len() > BODY { None } else { value };
+    Some(Entity { kind, key, rev: row.seq, body })
+}
+
+type MessageKey = (String, Option<String>, Option<UserId>, Option<ants_proto::ChannelId>);
+
+fn message_key(subject: &str, value: Option<&Value>, seq: u64) -> Option<MessageKey> {
+    let field = |name| value?.get(name)?.as_str().map(str::to_owned);
+    let id = || field("id");
+    let thread = || field("thread_id");
+    if let Some((to, _)) = ants_proto::subject::parse_inbox(subject) {
+        Some((id()?, thread(), Some(to), None))
+    } else if let Some((thread, _)) = ants_proto::subject::parse_notes(subject) {
+        Some((id()?, Some(thread.to_string()), None, None))
+    } else if let Some((channel, _)) = ants_proto::subject::parse_chan(subject) {
+        Some((id()?, thread(), None, Some(channel)))
+    } else if let Some((_, request)) = ants_proto::subject::parse_approvals(subject) {
+        let key = if request.is_some() {
+            field("request_id")?;
+            message_sequence_key(0xdec1, seq)
+        } else {
+            id()?
+        };
+        Some((key, thread(), None, None))
+    } else if ants_proto::subject::parse_dead(subject).is_some() {
+        let thread = value
+            .and_then(|value| value.get("envelope"))
+            .and_then(|value| value.get("thread_id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        Some((message_sequence_key(0xdead, seq), thread, None, None))
+    } else if let Some((thread, _)) = ants_proto::subject::parse_timeline(subject) {
+        field("message")?;
+        Some((message_sequence_key(0xfeed, seq), Some(thread.to_string()), None, None))
+    } else if ants_proto::subject::parse_admin_order(subject).is_some() {
+        Some((id()?, None, None, None))
+    } else {
+        None
+    }
+}
+
+fn message_sequence_key(tag: u128, seq: u64) -> String {
+    Uuid::from_u128((tag << 112) | u128::from(seq)).to_string()
+}
+
+fn message_readable(principal: &Principal, subject: &str) -> bool {
+    if principal.role != Role::Ant {
+        return true;
+    }
+    if let Some((to, from)) = ants_proto::subject::parse_inbox(subject) {
+        return to == principal.user.id || from == principal.user.id;
+    }
+    if ants_proto::subject::parse_notes(subject).is_some() || ants_proto::subject::parse_chan(subject).is_some() {
+        return true;
+    }
+    if let Some((ant, _)) = ants_proto::subject::parse_approvals(subject) {
+        return ant == principal.user.id.as_str();
+    }
+    if let Some(ant) = ants_proto::subject::parse_dead(subject) {
+        return ant == principal.user.id.as_str();
+    }
+    if let Some((_, ant)) = ants_proto::subject::parse_timeline(subject) {
+        return ant == principal.user.id;
+    }
+    false
+}
+
+async fn scoped_entity(
+    js: Option<&jetstream::Context>,
+    scope: &Scope,
+    source: Source,
+    row: &Stored,
+    principal: &Principal,
+) -> Result<Option<Entity>> {
+    let entity = entity(scope, source, row, principal);
+    if source != Source::Messages || !scope.as_str().starts_with("thread:") {
+        return Ok(entity);
+    }
+    let Some((ant, Some(request))) = ants_proto::subject::parse_approvals(&row.subject) else { return Ok(entity) };
+    if entity.is_none() {
+        return Ok(None);
+    }
+    let mut rows = Rows::open(js, Source::Messages, 0, row.seq.saturating_sub(1)).await?;
+    while let Some(previous) = rows.next().await? {
+        if !matches!(ants_proto::subject::parse_approvals(&previous.subject), Some((owner, None)) if owner == ant) {
+            continue;
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(&previous.payload) else { continue };
+        if value["id"].as_str() == Some(request) {
+            return Ok(entity.filter(|_| value["thread_id"].as_str() == scope.as_str().strip_prefix("thread:")));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn thread_state_for(key: &str, human: &str) -> bool {
+    if let Some(rest) = key.strip_prefix("done.") {
+        return rest.parse::<ants_proto::ThreadId>().is_ok();
+    }
+    ["marks", "reminders"].iter().any(|prefix| {
+        key.strip_prefix(&format!("{prefix}.")).is_some_and(|rest| {
+            rest == human || rest.strip_prefix(&format!("{human}.")).is_some_and(|assistant| !assistant.contains('.'))
+        })
+    })
+}
+
+fn kv_kind(bucket: &str, key: &str) -> Option<EntityKind> {
+    match bucket {
+        ants_proto::THREADS_BUCKET
+            if key.starts_with("title.")
+                || key.starts_with("summary.")
+                || key.starts_with("done.")
+                || key.starts_with("marks.")
+                || key.starts_with("reminders.") =>
+        {
+            Some(EntityKind::ThreadState)
+        }
+        ants_proto::BOARDS_BUCKET => Some(EntityKind::Board),
+        ants_proto::TASKS_BUCKET if key.starts_with(ants_proto::MILESTONE_KEYS) => Some(EntityKind::Milestone),
+        ants_proto::TASKS_BUCKET if ants_proto::TaskId::from_key(key).is_ok() => Some(EntityKind::Task),
+        ants_proto::TASK_QUEUE_BUCKET => Some(EntityKind::Queue),
+        ants_proto::TRAIL_RUNS_BUCKET => ants_proto::parse_trail_run_key(key).map(|_| EntityKind::TrailRun),
+        ants_proto::COLONY_BUCKET => Some(EntityKind::Ant),
+        ants_proto::TEAMS_BUCKET => Some(EntityKind::Team),
+        ants_proto::CHANNELS_BUCKET => Some(EntityKind::Channel),
+        ants_proto::MACHINES_BUCKET if ants_proto::admin_outcome_of(key).is_some() => Some(EntityKind::AdminOrder),
+        _ => None,
+    }
+}
+
+fn operation(row: &Stored) -> ChangeOp {
+    if row
+        .headers
+        .iter()
+        .any(|(name, value)| name.eq_ignore_ascii_case("KV-Operation") && matches!(value.as_str(), "DEL" | "PURGE"))
+    {
+        ChangeOp::Delete
+    } else {
+        ChangeOp::Put
+    }
+}
+
+fn allowed(principal: &Principal, scope: &Scope) -> bool {
+    ants_proto::api::route("GET", EVENTS).is_some_and(|route| {
+        route.allows_scope_for(
+            principal.role,
+            scope.as_str(),
+            principal.user.id.as_str(),
+            principal.assistant_of.as_ref().map(UserId::as_str),
+        )
+    })
+}
+
+fn snapshot(colony: &str, scope: &Scope, entities: Vec<Entity>, watermark: u64) -> impl Iterator<Item = Event> + use<> {
+    let history = if Source::of(scope) == Source::Messages {
+        let path = match scope.as_str().split_once(':') {
+            Some(("thread", id)) => format!("/v1/colonies/{colony}/threads/{id}/messages"),
+            Some(("channel", id)) => format!("/v1/colonies/{colony}/channels/{id}/messages"),
+            Some(("inbox", _)) => format!("/v1/colonies/{colony}/inbox"),
+            _ => format!("/v1/colonies/{colony}/messages"),
+        };
+        entities.first().map(|entity| format!("{path}?before={}", entity.key))
+    } else {
+        None
+    };
+    let mut entities = entities.into_iter().peekable();
+    let mut part = 0;
+    let scope = scope.clone();
+    std::iter::from_fn(move || {
+        if part > 0 && entities.peek().is_none() {
+            return None;
+        }
+        let mut chunk = Vec::new();
+        let mut size = 0;
+        while let Some(entity) = entities.peek() {
+            let next = entity.body.as_ref().map_or(0, |body| body.to_string().len());
+            if !chunk.is_empty() && (chunk.len() >= SNAPSHOT || size + next > BUFFER / 2) {
+                break;
+            }
+            size += next;
+            if let Some(entity) = entities.next() {
+                chunk.push(entity);
+            }
+        }
+        let last = entities.peek().is_none();
+        let event = Event::Snapshot(Snapshot {
+            scope: scope.clone(),
+            part,
+            last,
+            watermark,
+            entities: chunk,
+            history: history.clone(),
+        });
+        part += 1;
+        Some(event)
+    })
+}
+
+pub(crate) async fn history(
+    js: Option<&jetstream::Context>,
+    scope: &Scope,
+    principal: &Principal,
+    before: Option<Uuid>,
+    after: Option<Uuid>,
+    limit: usize,
+) -> Result<ants_proto::api::Page<Message>> {
+    let head = head(js, Source::Messages).await?;
+    let mut rows = Rows::open(js, Source::Messages, 0, head.pos).await?;
+    let mut page = VecDeque::new();
+    let mut found = before.is_none() && after.is_none();
+    while let Some(row) = rows.next().await? {
+        let Some(entity) = scoped_entity(js, scope, Source::Messages, &row, principal).await? else { continue };
+        if before.is_some() && Uuid::parse_str(&entity.key).ok() == before {
+            found = true;
+            break;
+        }
+        if !found && after.is_some() {
+            if Uuid::parse_str(&entity.key).ok() == after {
+                found = true;
+            }
+            continue;
+        }
+        let Some(body) = serde_json::from_slice::<Message>(&row.payload).ok() else { continue };
+        page.push_back((entity.key, body));
+        if after.is_some() && page.len() > limit {
+            break;
+        }
+        if after.is_none() && page.len() > limit + 1 {
+            page.pop_front();
+        }
+    }
+    if !found {
+        return Ok(ants_proto::api::Page { items: Vec::new(), next_cursor: None });
+    }
+    let more = page.len() > limit;
+    if more {
+        if after.is_some() {
+            page.pop_back();
+        } else {
+            page.pop_front();
+        }
+    }
+    let next_cursor = if more {
+        if after.is_some() {
+            page.back().map(|(key, _)| format!("after:{key}"))
+        } else {
+            page.front().map(|(key, _)| key.clone())
+        }
+    } else {
+        None
+    };
+    Ok(ants_proto::api::Page { items: page.into_iter().map(|(_, body)| body).collect(), next_cursor })
+}
+
+fn frame(
+    event: &Event,
+    cursor: &mut Cursor,
+    codec: &CursorCodec,
+    pos: Option<ants_proto::api::Position>,
+) -> Result<String> {
+    if let Some(pos) = pos {
+        let scope = match event {
+            Event::Snapshot(event) => &event.scope,
+            Event::Change(event) => &event.scope,
+            _ => return Ok(event.frame(None)?),
+        };
+        cursor.scopes.insert(scope.to_string(), pos);
+    }
+    if let Event::ResyncRequired(ResyncRequired { scope, reason: ResyncReason::ScopeRevoked }) = event {
+        cursor.scopes.remove(scope.as_str());
+    }
+    if event.carries_id() {
+        event.frame(Some(&codec.colony(cursor)?)).map_err(Into::into)
+    } else {
+        event.frame(None).map_err(Into::into)
+    }
+}
+
+fn resync(scope: &Scope, reason: ResyncReason) -> Event {
+    Event::ResyncRequired(ResyncRequired { scope: scope.clone(), reason })
+}
+
+fn reports(colony: &Colony) -> Vec<Entity> {
+    colony
+        .reports()
+        .into_iter()
+        .map(|(rev, value)| Entity {
+            kind: EntityKind::Revocation,
+            key: value.key.clone(),
+            rev,
+            body: serde_json::to_value(value).ok(),
+        })
+        .collect()
+}
+
+pub struct Live {
+    source: Source,
+    js: Option<jetstream::Context>,
+    name: String,
+    head: u64,
+    notices: BoxStream<'static, Notice>,
+    _home: Option<Arc<crate::messaging::HomeWatch>>,
+}
+
+enum Notice {
+    Commit,
+    Frame(String),
+    Home(Entity),
+    Failed(String),
+    Ended,
+}
+
+async fn live(js: Option<&jetstream::Context>, source: Source, head: u64) -> Result<Option<Live>> {
+    let Some(js) = js else { return Ok(None) };
+    if source == Source::Status {
+        let messages = ants_daemon::bus::relayed::subscribe(&js.client(), ants_proto::subject::ALL_STATUS).await?;
+        let notices = messages
+            .filter_map(|message| async move {
+                let status = serde_json::from_slice::<ants_proto::StatusEvent>(&message.payload).ok()?;
+                status.check_subject(&message.subject).ok()?;
+                Event::Status(Box::new(status)).frame(None).ok().map(Notice::Frame)
+            })
+            .boxed();
+        return Ok(Some(Live { source, js: Some(js.clone()), name: String::new(), head, notices, _home: None }));
+    }
+    if source == Source::Presence {
+        let kv = js.get_key_value(ants_proto::PRESENCE_BUCKET).await?;
+        let info = js.get_stream("KV_ants_presence").await?.get_info().await?;
+        let head = info.state.last_sequence;
+        let entries = ants_daemon::bus::relayed::GuardedKv::guarded_watch(&kv, ">").await?;
+        let notices = entries
+            .filter_map(move |entry| async move {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => return Some(Notice::Failed(error.to_string())),
+                };
+                if entry.revision <= head || entry.operation != async_nats::jetstream::kv::Operation::Put {
+                    return None;
+                }
+                let presence = serde_json::from_slice::<ants_proto::Presence>(&entry.value).ok()?;
+                if presence.key() != entry.key {
+                    return None;
+                }
+                Event::Presence(presence).frame(None).ok().map(Notice::Frame)
+            })
+            .boxed();
+        return Ok(Some(Live { source, js: Some(js.clone()), name: String::new(), head, notices, _home: None }));
+    }
+    let Some(stream) = source.stream() else { return Ok(None) };
+    let name = format!("sse-{}", Uuid::new_v4());
+    let stream = js.get_stream(stream).await?;
+    let consumer = stream
+        .create_consumer(pull::Config {
+            name: Some(name.clone()),
+            durable_name: None,
+            deliver_policy: DeliverPolicy::ByStartSequence { start_sequence: head + 1 },
+            ack_policy: AckPolicy::None,
+            filter_subject: if source == Source::Messages {
+                String::new()
+            } else {
+                source.filter().context("live source has no filter")?
+            },
+            inactive_threshold: Duration::from_secs(10),
+            ..Default::default()
+        })
+        .await?;
+    let messages = consumer.messages().await?;
+    let notices = futures::stream::unfold(messages, |mut messages| async move {
+        loop {
+            match messages.next().await {
+                Some(Ok(_)) => return Some((Notice::Commit, messages)),
+                Some(Err(error))
+                    if error.kind() == async_nats::jetstream::consumer::pull::MessagesErrorKind::MissingHeartbeat =>
+                {
+                    tracing::debug!(%error, "SSE commit notice heartbeat");
+                }
+                Some(Err(error)) => {
+                    return Some((Notice::Failed(error.to_string()), messages));
+                }
+                None => return None,
+            }
+        }
+    })
+    .boxed();
+    Ok(Some(Live { source, js: Some(js.clone()), name, head, notices, _home: None }))
+}
+
+fn live_home(
+    home: Arc<crate::messaging::HomeWatch>,
+    receiver: tokio::sync::watch::Receiver<crate::messaging::HomeValue>,
+) -> Live {
+    let notices = futures::stream::unfold(receiver, |mut receiver| async move {
+        loop {
+            match receiver.changed().await {
+                Ok(()) => {
+                    let value = receiver.borrow_and_update().current().cloned();
+                    match value {
+                        Some(Ok(entity)) => return Some((Notice::Home(entity), receiver)),
+                        Some(Err(error)) => return Some((Notice::Failed(error), receiver)),
+                        None => {}
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+    })
+    .boxed();
+    Live { source: Source::Home, js: None, name: String::new(), head: 0, notices, _home: Some(home) }
+}
+
+async fn open_home(
+    colony: &Arc<Colony>,
+    js: &jetstream::Context,
+    domain: Option<&ants_proto::JsDomain>,
+    scope: &Scope,
+    initial: &mut Initial,
+    epoch: bool,
+) -> ApiResult<Live> {
+    let human = scope
+        .home_human()
+        .and_then(|human| human.parse::<UserId>().ok())
+        .ok_or_else(|| failure(ErrorCode::InvalidRequest))?;
+    let home = colony.home_watch(js, domain, &human);
+    let mut receiver = home.subscribe();
+    let entity = crate::messaging::HomeWatch::read(&mut receiver).await?;
+    if epoch {
+        initial.event(resync(scope, ResyncReason::Epoch), None);
+    }
+    initial.snapshot(Source::Home, scope, &Head::local(), vec![entity]);
+    Ok(live_home(home, receiver))
+}
+
+pub struct Initial {
+    frames: VecDeque<InitialFrame>,
+    cursor: Cursor,
+    scopes: Vec<Scope>,
+    codec: CursorCodec,
+    opened: std::time::Instant,
+    deadline: tokio::time::Instant,
+    stream: Uuid,
+    metrics: Arc<Metrics>,
+    domain: Option<ants_proto::JsDomain>,
+}
+
+enum InitialFrame {
+    Raw(String),
+    Event(Event, Option<ants_proto::api::Position>),
+    Advance(String, ants_proto::api::Position),
+    Snapshot { source: Source, scope: Scope, info: Head, entities: Vec<Entity> },
+    Replay { source: Source, scope: Scope, info: Head, pos: u64 },
+}
+
+impl Initial {
+    fn event(&mut self, event: Event, position: Option<ants_proto::api::Position>) {
+        self.frames.push_back(InitialFrame::Event(event, position));
+    }
+
+    fn snapshot(&mut self, source: Source, scope: &Scope, info: &Head, entities: Vec<Entity>) {
+        let info = if source == Source::Home {
+            Head { pos: entities.first().map_or(0, |entity| entity.rev), ..info.clone() }
+        } else {
+            info.clone()
+        };
+        self.frames.push_back(InitialFrame::Snapshot { source, scope: scope.clone(), info, entities });
+    }
+}
+
+fn cursor_codec(
+    codec: &CursorCodec,
+    colony: &Colony,
+    principal: &Principal,
+    server: &str,
+    token: Option<&str>,
+) -> ApiResult<(CursorCodec, String)> {
+    let Some(token) = token else { return Ok((codec.clone(), server.to_owned())) };
+    if codec.decode_colony(token, server, &colony.key, &principal.cursor()).is_ok() {
+        return Ok((codec.clone(), server.to_owned()));
+    }
+    let fallback = colony.cursor_codec().map_err(unavailable)?;
+    if fallback.decode_colony(token, "ants-server", &colony.key, &principal.cursor()).is_ok() {
+        return Ok((fallback, "ants-server".into()));
+    }
+    Ok((codec.clone(), server.to_owned()))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the authenticated open carries its cursor and source bindings separately"
+)]
+pub async fn open(
+    colony: &Arc<Colony>,
+    js: Option<&jetstream::Context>,
+    codec: &CursorCodec,
+    server: &str,
+    principal: &Principal,
+    scopes: Vec<Scope>,
+    token: Option<&str>,
+    window: Duration,
+    opened: std::time::Instant,
+    stream: Uuid,
+    metrics: Arc<Metrics>,
+    domain: Option<ants_proto::JsDomain>,
+) -> ApiResult<(Initial, Vec<Live>)> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3600).saturating_sub(opened.elapsed());
+    let (codec, cursor_server) = cursor_codec(codec, colony, principal, server, token)?;
+    let mut cursor = match token {
+        Some(token) => codec
+            .decode_colony(token, &cursor_server, &colony.key, &principal.cursor())
+            .map_err(|_| failure(ErrorCode::InvalidCursor))?,
+        None => Cursor {
+            v: 1,
+            epoch: colony.stream_epoch(),
+            colony: colony.key.clone(),
+            scopes: BTreeMap::new(),
+            server: server.into(),
+            principal: principal.cursor(),
+        },
+    };
+    cursor.scopes.retain(|scope, _| scopes.iter().any(|requested| requested.as_str() == scope));
+    let epoch_changed = token.is_some() && cursor.epoch != colony.stream_epoch();
+    if epoch_changed {
+        cursor.epoch = colony.stream_epoch();
+        cursor.scopes.clear();
+    }
+    let mut initial = Initial {
+        frames: VecDeque::new(),
+        cursor: cursor.clone(),
+        scopes: scopes.clone(),
+        codec: codec.clone(),
+        opened,
+        deadline,
+        stream,
+        metrics,
+        domain: domain.clone(),
+    };
+    initial.frames.push_back(InitialFrame::Raw("retry: 1000\n\n".into()));
+    let mut live_sources = HashMap::new();
+    let mut home_sources = Vec::new();
+    let mut current: HashMap<Source, Head> = HashMap::new();
+    for scope in &scopes {
+        if !allowed(principal, scope) {
+            return Err(failure(ErrorCode::Forbidden));
+        }
+        let source = Source::of(scope);
+        if source == Source::Status || source == Source::Presence {
+            if js.is_some() && !live_sources.contains_key(&source) {
+                live_sources.insert(source, 0);
+            }
+            continue;
+        }
+        if source == Source::Home {
+            if let Some(js) = js {
+                home_sources.push(open_home(colony, js, domain.as_ref(), scope, &mut initial, epoch_changed).await?);
+            } else {
+                initial.snapshot(source, scope, &Head::local(), Vec::new());
+            }
+            continue;
+        }
+        let info = match current.get(&source) {
+            Some(info) => info.clone(),
+            None => {
+                let info = source_head(js, source, colony).await.map_err(unavailable)?;
+                current.insert(source, info.clone());
+                info
+            }
+        };
+        let previous = if token.is_some() { cursor.scopes.get(scope.as_str()) } else { None };
+        let reason = reason(js, source, &info, previous, epoch_changed, window).await.map_err(unavailable)?;
+        if let Some(reason) = reason {
+            initial.event(resync(scope, reason), None);
+        }
+        if previous.is_none() || reason.is_some() {
+            let entities =
+                fresh(colony, js, domain.as_ref(), source, scope, principal, &info).await.map_err(unavailable)?;
+            initial.snapshot(source, scope, &info, entities);
+        } else if let Some(previous) = previous {
+            resume(colony, source, scope, &info, previous.pos, &mut initial).map_err(unavailable)?;
+        }
+        if source.stream().is_some() && js.is_some() && !live_sources.contains_key(&source) {
+            live_sources.insert(source, info.pos);
+        }
+    }
+    initial.cursor.epoch = colony.stream_epoch();
+    let mut live_sources_open = home_sources;
+    for (source, pos) in live_sources {
+        if let Some(source) = live(js, source, pos).await.map_err(unavailable)? {
+            live_sources_open.push(source);
+        }
+    }
+    Ok((initial, live_sources_open))
+}
+
+pub(crate) async fn reason(
+    js: Option<&jetstream::Context>,
+    source: Source,
+    info: &Head,
+    previous: Option<&ants_proto::api::Position>,
+    epoch: bool,
+    window: Duration,
+) -> Result<Option<ResyncReason>> {
+    if epoch {
+        return Ok(Some(ResyncReason::Epoch));
+    }
+    if let Some(previous) = previous {
+        if previous.source != source.position(info.incarnation.clone(), 0).source {
+            return Ok(Some(ResyncReason::Source));
+        }
+        if previous.pos > info.pos {
+            return Ok(Some(ResyncReason::Gap));
+        }
+        if previous.pos > 0 && source.stream().is_some() && js.is_some() {
+            return match exact(js, source, previous.pos).await? {
+                Some(row) if Utc::now().signed_duration_since(row.stored_at).to_std().unwrap_or_default() > window => {
+                    Ok(Some(ResyncReason::StaleCursor))
+                }
+                None => Ok(Some(ResyncReason::Gap)),
+                _ => Ok(None),
+            };
+        }
+    }
+    Ok(None)
+}
+
+async fn fresh(
+    colony: &Colony,
+    js: Option<&jetstream::Context>,
+    domain: Option<&ants_proto::JsDomain>,
+    source: Source,
+    scope: &Scope,
+    principal: &Principal,
+    info: &Head,
+) -> Result<Vec<Entity>> {
+    if source == Source::Revocations {
+        return Ok(reports(colony));
+    }
+    if source == Source::Home {
+        if let Some(js) = js
+            && scope.home_human().is_some()
+        {
+            let entity = crate::messaging::home_snapshot(js, domain, principal, colony, scope)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            return Ok(vec![entity]);
+        }
+        return Ok(Vec::new());
+    }
+    let mut latest = BTreeMap::new();
+    let mut messages = BTreeMap::new();
+    let mut rows = Rows::open(js, source, 0, info.pos).await?;
+    while let Some(row) = rows.next().await? {
+        if let Some(entity) = scoped_entity(js, scope, source, &row, principal).await? {
+            if source == Source::Messages {
+                messages.insert(row.seq, entity);
+                if messages.len() > 100 {
+                    messages.pop_first();
+                }
+            } else {
+                latest.insert(entity.key.clone(), (entity, operation(&row)));
+            }
+        }
+    }
+    if source == Source::Messages {
+        return Ok(messages.into_values().collect());
+    }
+    Ok(latest.into_values().filter_map(|(entity, op)| (op == ChangeOp::Put).then_some(entity)).collect())
+}
+
+fn replay(colony: &Colony, source: Source, scope: &Scope, info: &Head, pos: u64, initial: &mut Initial) -> Result<()> {
+    if source == Source::Revocations {
+        for (rev, value) in colony.reports().into_iter().filter(|(rev, _)| *rev > pos) {
+            let event = Event::Change(Change {
+                scope: scope.clone(),
+                kind: EntityKind::Revocation,
+                key: value.key.clone(),
+                rev,
+                op: ChangeOp::Put,
+                body: serde_json::to_value(value).ok(),
+            });
+            initial.event(event, Some(source.position(info.incarnation.clone(), rev)));
+        }
+    }
+    Ok(())
+}
+
+fn resume(colony: &Colony, source: Source, scope: &Scope, info: &Head, pos: u64, initial: &mut Initial) -> Result<()> {
+    if source == Source::Revocations {
+        replay(colony, source, scope, info, pos, initial)?;
+    } else {
+        initial.frames.push_back(InitialFrame::Replay { source, scope: scope.clone(), info: info.clone(), pos });
+    }
+    initial
+        .frames
+        .push_back(InitialFrame::Advance(scope.to_string(), source.position(info.incarnation.clone(), info.pos)));
+    Ok(())
+}
+
+fn unavailable(error: impl std::fmt::Display) -> Box<ants_proto::api::Problem> {
+    tracing::error!(%error, "reading service SSE sources");
+    failure(ErrorCode::Unavailable)
+}
+
+pub struct Engine {
+    colony: Arc<Colony>,
+    principal: Principal,
+    revoked: broadcast::Receiver<Option<String>>,
+    live: Vec<Live>,
+    initial: Initial,
+    output: mpsc::UnboundedSender<String>,
+    size: Arc<AtomicUsize>,
+    drain: Arc<Notify>,
+    pending: VecDeque<String>,
+    closed: bool,
+    homes: HashMap<String, Entity>,
+}
+
+impl Engine {
+    pub fn new(
+        colony: Arc<Colony>,
+        principal: Principal,
+        revoked: broadcast::Receiver<Option<String>>,
+        live: Vec<Live>,
+        initial: Initial,
+        output: mpsc::UnboundedSender<String>,
+        capacity: (Arc<AtomicUsize>, Arc<Notify>),
+    ) -> Self {
+        let (size, drain) = capacity;
+        Self {
+            colony,
+            principal,
+            revoked,
+            live,
+            initial,
+            output,
+            size,
+            drain,
+            pending: VecDeque::new(),
+            closed: false,
+            homes: HashMap::new(),
+        }
+    }
+
+    pub async fn run(mut self) {
+        let mut notices = Vec::new();
+        let mut cleanup = Vec::new();
+        for live in &mut self.live {
+            let source = live.source;
+            cleanup.push((live.js.clone(), live.source, live.name.clone()));
+            let stream = std::mem::replace(&mut live.notices, futures::stream::empty().boxed());
+            notices.push(
+                stream
+                    .map(move |notice| (source, notice))
+                    .chain(futures::stream::once(async move { (source, Notice::Ended) }))
+                    .boxed(),
+            );
+        }
+        let mut notices = futures::stream::select_all(notices);
+        let mut ticks = tokio::time::interval(Duration::from_secs(15));
+        ticks.tick().await;
+        self.initial_frames().await;
+        while !self.closed {
+            if let Some(frame) = self.pending.pop_front() {
+                if !self.notice(frame).await {
+                    break;
+                }
+                continue;
+            }
+            tokio::select! {
+                _ = self.output.closed() => break,
+                _ = tokio::time::sleep_until(self.initial.deadline) => break,
+                _ = ticks.tick() => { if !self.send(": keepalive\n\n".into()).await { break; } }
+                notice = self.revoked.recv() => match notice {
+                    Ok(Some(frame)) => { if !self.notice(frame).await { break; } }
+                    Ok(None) | Err(broadcast::error::RecvError::Closed) => break,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if !self.slow(None).await { break; } break;
+                    }
+                },
+                Some((source, notice)) = notices.next() => {
+                    match notice {
+                        Notice::Frame(frame) => if !self.send(frame).await { break; },
+                        Notice::Home(entity) => if let Err(error) = self.home(entity).await {
+                            tracing::error!(%error, "delivering Home SSE");
+                            break;
+                        },
+                        Notice::Commit => if let Err(error) = self.deliver(source).await {
+                            tracing::error!(%error, "delivering SSE");
+                            break;
+                        },
+                        Notice::Ended => {
+                            tracing::warn!(?source, "SSE source ended");
+                            break;
+                        }
+                        Notice::Failed(error) => {
+                            tracing::warn!(?source, %error, "SSE source failed");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        for (js, source, name) in cleanup {
+            if let Some(js) = js
+                && let Some(stream) = source.stream()
+                && let Ok(stream) = js.get_stream(stream).await
+                && let Err(error) = stream.delete_consumer(&name).await
+            {
+                tracing::debug!(%error, "deleting SSE consumer");
+            }
+        }
+        self.colony.close_stream(&self.principal, self.initial.stream, self.initial.opened);
+        self.initial.metrics.close();
+    }
+
+    async fn initial_frames(&mut self) {
+        for part in std::mem::take(&mut self.initial.frames) {
+            if tokio::time::Instant::now() >= self.initial.deadline {
+                self.closed = true;
+                return;
+            }
+            let frame = match part {
+                InitialFrame::Raw(frame) => frame,
+                InitialFrame::Snapshot { source, scope, info, entities } => {
+                    if source == Source::Home {
+                        for entity in &entities {
+                            self.homes.insert(scope.to_string(), entity.clone());
+                        }
+                    }
+                    for event in snapshot(&self.colony.key, &scope, entities, info.pos) {
+                        let pos = event.carries_id().then(|| source.position(info.incarnation.clone(), info.pos));
+                        match frame(&event, &mut self.initial.cursor, &self.initial.codec, pos) {
+                            Ok(frame) => {
+                                if !self.send(frame).await {
+                                    self.closed = true;
+                                    return;
+                                }
+                                tokio::task::yield_now().await;
+                            }
+                            Err(error) => {
+                                tracing::error!(%error, "framing initial SSE");
+                                self.closed = true;
+                                return;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                InitialFrame::Replay { source, scope, info, pos } => {
+                    if let Err(error) = self.replay(source, &scope, &info, pos).await {
+                        tracing::error!(%error, "replaying initial SSE");
+                        self.closed = true;
+                        return;
+                    }
+                    if self.closed {
+                        return;
+                    }
+                    continue;
+                }
+                InitialFrame::Event(event, pos) => {
+                    match frame(&event, &mut self.initial.cursor, &self.initial.codec, pos) {
+                        Ok(frame) => frame,
+                        Err(error) => {
+                            tracing::error!(%error, "framing initial SSE");
+                            self.closed = true;
+                            return;
+                        }
+                    }
+                }
+                InitialFrame::Advance(scope, pos) => {
+                    self.initial.cursor.scopes.insert(scope, pos);
+                    continue;
+                }
+            };
+            if !self.send(frame).await {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn replay(&mut self, source: Source, scope: &Scope, info: &Head, pos: u64) -> Result<()> {
+        let js = self.live.iter().find(|live| live.source == source).and_then(|live| live.js.clone());
+        let mut rows = Rows::open(js.as_ref(), source, pos, info.pos).await?;
+        while let Some(row) = rows.next().await? {
+            if self.colony.check(&self.principal).is_err() {
+                return Ok(());
+            }
+            let Some(entity) = scoped_entity(js.as_ref(), scope, source, &row, &self.principal).await? else {
+                continue;
+            };
+            let op = operation(&row);
+            let event = Event::Change(Change {
+                scope: scope.clone(),
+                kind: entity.kind,
+                key: entity.key,
+                rev: entity.rev,
+                op,
+                body: (op == ChangeOp::Put).then_some(entity.body).flatten(),
+            });
+            let frame = frame(
+                &event,
+                &mut self.initial.cursor,
+                &self.initial.codec,
+                Some(source.position(info.incarnation.clone(), row.seq)),
+            )?;
+            if !self.send(frame).await {
+                return Ok(());
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok(())
+    }
+
+    async fn notice(&mut self, frame: String) -> bool {
+        if frame.starts_with("event: change\n") {
+            if let Some(data) = frame.lines().find_map(|line| line.strip_prefix("data: "))
+                && let Ok(change) = serde_json::from_str::<Change>(data)
+                && let Some(scope) = self.initial.scopes.iter().find(|scope| scope.as_str() == "revocations")
+            {
+                let event = Event::Change(Change { scope: scope.clone(), ..change });
+                let pos = Source::Revocations.position("service".into(), change.rev);
+                if let Ok(frame) =
+                    crate::events::frame(&event, &mut self.initial.cursor, &self.initial.codec, Some(pos))
+                {
+                    return self.send(frame).await;
+                }
+            }
+            true
+        } else {
+            let revoked = frame.starts_with("event: revoked\n");
+            if self.output.send(frame).is_err() || revoked {
+                self.closed = true;
+                return false;
+            }
+            true
+        }
+    }
+
+    async fn send(&mut self, frame: String) -> bool {
+        let len = frame.len();
+        if self.colony.check(&self.principal).is_err() {
+            let event = Event::Revoked(ants_proto::api::Revoked { reason: "revoked".into() });
+            if let Ok(frame) = event.frame(None) {
+                let _ = self.output.send(frame);
+            }
+            self.closed = true;
+            return false;
+        }
+        let reserved = loop {
+            if tokio::time::Instant::now() >= self.initial.deadline {
+                self.closed = true;
+                return false;
+            }
+            let drain = self.drain.clone();
+            let notified = drain.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self
+                .size
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |size| {
+                    (size + len <= BUFFER - 8192).then_some(size + len)
+                })
+                .is_ok()
+            {
+                break true;
+            }
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep_until(self.initial.deadline) => { self.closed = true; return false; }
+                _ = self.output.closed() => { self.closed = true; break false; }
+                notice = self.revoked.recv() => match notice {
+                    Ok(Some(frame)) if frame.starts_with("event: revoked\n") => {
+                        let _ = self.output.send(frame);
+                        self.closed = true;
+                        break false;
+                    }
+                    Ok(Some(frame)) => self.pending.push_back(frame),
+                    Ok(None) | Err(broadcast::error::RecvError::Closed) => { self.closed = true; break false; }
+                    Err(broadcast::error::RecvError::Lagged(_)) => { self.slow(None).await; break false; }
+                },
+                _ = tokio::time::sleep(Duration::from_secs(5)) => break false,
+            }
+        };
+        if !reserved {
+            if self.closed {
+                return false;
+            }
+            self.initial.metrics.slow();
+            let scope = frame
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .and_then(|data| serde_json::from_str::<Value>(data).ok())
+                .and_then(|data| data.get("scope").and_then(Value::as_str).map(str::to_owned));
+            return self.slow(scope.as_deref()).await;
+        }
+        if self.output.send(frame).is_err() {
+            self.size.fetch_sub(len, Ordering::Relaxed);
+            self.closed = true;
+            return false;
+        }
+        true
+    }
+
+    async fn slow(&mut self, target: Option<&str>) -> bool {
+        let mut sent = false;
+        for scope in &self.initial.scopes {
+            if matches!(Source::of(scope), Source::Status | Source::Presence)
+                || target.is_some_and(|target| scope.as_str() != target)
+            {
+                continue;
+            }
+            let event = resync(scope, ResyncReason::SlowConsumer);
+            if let Ok(frame) = frame(&event, &mut self.initial.cursor, &self.initial.codec, None) {
+                self.size.fetch_add(frame.len(), Ordering::Relaxed);
+                sent = self.output.send(frame).is_ok() || sent;
+            }
+        }
+        let _ = sent;
+        self.closed = true;
+        false
+    }
+
+    async fn home(&mut self, entity: Entity) -> Result<()> {
+        for scope in self.initial.scopes.clone().iter().filter(|scope| Source::of(scope) == Source::Home) {
+            if self.colony.check(&self.principal).is_err() {
+                return Ok(());
+            }
+            if scope.home_human() != Some(entity.key.as_str()) {
+                continue;
+            }
+            if self.homes.get(scope.as_str()).is_some_and(|old| old.rev == entity.rev && old.body == entity.body) {
+                continue;
+            }
+            let event = Event::Change(Change {
+                scope: scope.clone(),
+                kind: entity.kind,
+                key: entity.key.clone(),
+                rev: entity.rev,
+                op: ChangeOp::Put,
+                body: entity.body.clone(),
+            });
+            let frame = frame(
+                &event,
+                &mut self.initial.cursor,
+                &self.initial.codec,
+                Some(Source::Home.position("service".into(), entity.rev)),
+            )?;
+            if !self.send(frame).await {
+                return Ok(());
+            }
+            self.homes.insert(scope.to_string(), entity.clone());
+        }
+        Ok(())
+    }
+
+    fn advance(&mut self, source: Source, pos: u64) {
+        if let Some(live) = self.live.iter_mut().find(|live| live.source == source) {
+            live.head = pos;
+        }
+    }
+
+    async fn deliver(&mut self, source: Source) -> Result<()> {
+        let Some(live) = self.live.iter().find(|live| live.source == source) else {
+            return Ok(());
+        };
+        let js = live.js.clone();
+        let old = live.head;
+        let current = head(js.as_ref(), source).await?;
+        if current.pos <= old {
+            return Ok(());
+        }
+        for scope in self.initial.scopes.clone() {
+            if Source::of(&scope) != source {
+                continue;
+            }
+            if !allowed(&self.principal, &scope) {
+                let event = resync(&scope, ResyncReason::ScopeRevoked);
+                let frame = frame(&event, &mut self.initial.cursor, &self.initial.codec, None)?;
+                if !self.send(frame).await {
+                    return Ok(());
+                }
+                continue;
+            }
+            if self.colony.check(&self.principal).is_err() {
+                return Ok(());
+            }
+            let Some(previous) = self.initial.cursor.scopes.get(scope.as_str()) else { continue };
+            if previous.source.incarnation != current.incarnation {
+                let event = resync(&scope, ResyncReason::Source);
+                let frame = frame(&event, &mut self.initial.cursor, &self.initial.codec, None)?;
+                if !self.send(frame).await {
+                    return Ok(());
+                }
+                let entities = fresh(
+                    &self.colony,
+                    js.as_ref(),
+                    self.initial.domain.as_ref(),
+                    source,
+                    &scope,
+                    &self.principal,
+                    &current,
+                )
+                .await?;
+                for event in snapshot(&self.colony.key, &scope, entities, current.pos) {
+                    let frame = crate::events::frame(
+                        &event,
+                        &mut self.initial.cursor,
+                        &self.initial.codec,
+                        if event.carries_id() {
+                            Some(source.position(current.incarnation.clone(), current.pos))
+                        } else {
+                            None
+                        },
+                    )?;
+                    if !self.send(frame).await {
+                        return Ok(());
+                    }
+                }
+                continue;
+            }
+            let previous = previous.pos;
+            let mut rows = Rows::open(js.as_ref(), source, previous, current.pos).await?;
+            while let Some(row) = rows.next().await? {
+                if self.colony.check(&self.principal).is_err() {
+                    return Ok(());
+                }
+                let Some(entity) = scoped_entity(js.as_ref(), &scope, source, &row, &self.principal).await? else {
+                    continue;
+                };
+                let op = operation(&row);
+                let event = Event::Change(Change {
+                    scope: scope.clone(),
+                    kind: entity.kind,
+                    key: entity.key,
+                    rev: entity.rev,
+                    op,
+                    body: (op == ChangeOp::Put).then_some(entity.body).flatten(),
+                });
+                let frame = frame(
+                    &event,
+                    &mut self.initial.cursor,
+                    &self.initial.codec,
+                    Some(source.position(current.incarnation.clone(), row.seq)),
+                )?;
+                if !self.send(frame).await {
+                    return Ok(());
+                }
+                tokio::task::yield_now().await;
+            }
+            self.initial
+                .cursor
+                .scopes
+                .insert(scope.to_string(), source.position(current.incarnation.clone(), current.pos));
+        }
+        self.advance(source, current.pos);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct Metrics {
+    opens: AtomicU64,
+    active: AtomicU64,
+    replays: AtomicU64,
+    slow: AtomicU64,
+}
+
+impl Metrics {
+    pub fn open(&self) {
+        self.opens.fetch_add(1, Ordering::Relaxed);
+        self.active.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn close(&self) {
+        self.active.fetch_sub(1, Ordering::Relaxed);
+    }
+    pub fn replay(&self) {
+        self.replays.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn slow(&self) {
+        self.slow.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn render(&self, out: &mut ants_daemon::monitoring::metrics::Exposition) {
+        use ants_daemon::monitoring::metrics::Kind;
+        for (name, kind, help, value) in [
+            ("ants_sse_opens_total", Kind::Counter, "SSE streams opened", self.opens.load(Ordering::Relaxed)),
+            ("ants_sse_active", Kind::Gauge, "SSE streams open", self.active.load(Ordering::Relaxed)),
+            ("ants_sse_replays_total", Kind::Counter, "SSE streams resumed", self.replays.load(Ordering::Relaxed)),
+            (
+                "ants_sse_slow_total",
+                Kind::Counter,
+                "SSE streams shed for backpressure",
+                self.slow.load(Ordering::Relaxed),
+            ),
+        ] {
+            out.single(name, kind, help, value as f64);
+        }
+    }
+}
+
+impl ants_daemon::monitoring::metrics::Source for Metrics {
+    fn healthy(&self) -> bool {
+        true
+    }
+    fn render(&self, out: &mut ants_daemon::monitoring::metrics::Exposition) {
+        Metrics::render(self, out);
+    }
+}

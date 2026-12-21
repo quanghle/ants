@@ -330,6 +330,7 @@ dependencies = [
  "hyper-util",
  "nkeys 0.6.0",
  "rcgen",
+ "ring",
  "serde",
  "serde_json",
  "tokio",

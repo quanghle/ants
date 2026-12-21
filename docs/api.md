@@ -86,3 +86,26 @@ The grant, designated assistant record and exact key revocation stop at the firs
 lookup is unavailable, not absence. The `Home::available_count` helper independently verifies the evidence and its
 authorization epoch before returning the service's count. The detailed [service split design](design/service-split.md#the-contract)
 defines replay, source generations, restore epochs and the migration order.
+
+The service uses JetStream sequence positions for durable scopes until their SQL logs are ready. A reconnect with
+an authenticated cursor replays later rows; a stale, missing or restored position gets `resync_required` followed by
+the affected scope's fresh snapshot. Reconnecting Home always starts fresh. Stream IDs are independent per device
+and colony, capped at 16; a duplicate ID replaces its older connection after five seconds. The default replay window
+is 24 hours and is configurable separately from message retention ([configuration](config.md)).
+An admitted stream ends after one hour, even when active; reopen it with the last delivered cursor and a new signed
+request. Message snapshots contain at most 100 messages and name a signed-read `history` URL for older messages.
+It uses `before` with the oldest included message ID, independently of whether that message's body was inline.
+The aggregate, thread, channel and inbox histories stay on their respective read routes and never widen the scope.
+Thread and inbox first pages descend from the newest message; continue thread pages with `after` and inbox pages
+with `cursor`, using the returned `next_cursor`. A snapshot's `before` URL is separate from those sequence cursors.
+Conflicting continuation parameters are invalid.
+Message history pages and message events preserve the stored record variants: inbox `Envelope`, thread `NotesPost`,
+channel `ChannelPost`, approvals and decisions, dead letters, timelines and admin orders (`Message`).
+Decisions, dead letters and timelines, which have no unique record ID of their own, use stable sequence-derived
+history keys; their bodies retain the original request or message IDs.
+Humans and web devices can read colony traffic; restricted ants receive only their own inbox traffic and other
+records their role can read. An inbox scope narrows to messages addressed to that inbox.
+Home streams share one live computation per colony and watched human. JetStream commits and authority changes
+invalidate it immediately; GET and reopen wait for current evidence. Expiry wakes it at the next deadline, and
+cached evidence is unreadable at that deadline even before recomputation. Unavailable authority is retried without a
+write. An ended input closes the stream for reconnect; no work continues after the last watcher detaches.

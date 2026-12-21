@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
@@ -25,6 +26,8 @@ pub struct Config {
     pub creds: Option<PathBuf>,
     pub js_domain: Option<ants_proto::JsDomain>,
     pub state_dir: Option<PathBuf>,
+    pub replay_window: Option<String>,
+    pub metrics: Option<SocketAddr>,
 }
 
 impl Config {
@@ -96,9 +99,13 @@ impl Config {
             bail!("[server] tls_cert and tls_key must be set together");
         }
         config.listen.get_or_insert(SocketAddr::from(([127, 0, 0, 1], 8425)));
+        if let Some(window) = &config.replay_window {
+            parse_window(window)?;
+        }
         if config.tls_cert.is_none() && !is_loopback(config.listen.context("missing listener")?) {
             bail!("[server] plain HTTP is allowed only on loopback; configure tls_cert and tls_key");
         }
+
         Ok(config)
     }
 
@@ -119,6 +126,22 @@ impl Config {
         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         Ok(Some(TlsAcceptor::from(Arc::new(config))))
     }
+}
+
+pub(crate) fn parse_window(value: &str) -> Result<Duration> {
+    let (number, unit) = value.split_at(value.find(|c: char| !c.is_ascii_digit()).unwrap_or(value.len()));
+    let number = number.parse::<u64>().context("[server] replay_window must be a positive duration")?;
+    if number == 0 {
+        bail!("[server] replay_window must be positive");
+    }
+    let seconds = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86400,
+        _ => bail!("[server] replay_window uses s, m, h or d"),
+    };
+    number.checked_mul(seconds).map(Duration::from_secs).context("[server] replay_window is too large")
 }
 
 pub(crate) fn account_key(key: &str) -> bool {

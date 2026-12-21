@@ -1,7 +1,8 @@
-//! The authenticated listener and revocation fences of ants-server.
+//! The authenticated listener, resumable events and revocation fences of ants-server.
 
 mod auth;
 mod config;
+mod events;
 mod messaging;
 mod registrations;
 mod state;
@@ -62,8 +63,14 @@ impl Service {
     pub async fn run(self) -> Result<()> {
         let listener = self.bind().await?;
         tracing::info!(listen = %listener.local_addr()?, "ants-server listening");
+        let _metrics = if let Some(address) = self.state.metrics_listen {
+            Some(ants_daemon::monitoring::metrics::start(address, self.state.metrics.clone()).await?)
+        } else {
+            None
+        };
         if let Some(watcher) = self.state.bus.as_ref() {
             let js = watcher.connect().await?;
+            let _ = self.state.js.set(js.clone());
             let kv = js
                 .get_key_value(ants_proto::DEVICES_BUCKET)
                 .await
@@ -122,6 +129,11 @@ impl Service {
                 }
             });
         }
+    }
+
+    /// Fence durable SSE cursors after restoring the service's recovery store.
+    pub fn restore(&self, colony: &str) -> Result<()> {
+        self.colony(colony).context("unknown colony")?.restore()
     }
 
     async fn connection(&self, tcp: TcpStream) -> Result<()> {
@@ -330,7 +342,7 @@ impl Service {
         headers: &HeaderMap,
         body: &[u8],
         principal: &Principal,
-        colony: &Colony,
+        colony: &Arc<Colony>,
     ) -> ApiResult<Response<Body>> {
         match (route.method, route.path) {
             ("POST", "/v1/colonies/{c}/renewals") => {
@@ -382,20 +394,118 @@ impl Service {
                 json(DeviceRevocation { epoch: Some(colony.epoch()), ..revocation })
             }
             ("GET", "/v1/colonies/{c}/events") => self.events(route, path, headers, principal, colony).await,
+            (
+                "GET",
+                "/v1/colonies/{c}/messages"
+                | "/v1/colonies/{c}/threads/{t}/messages"
+                | "/v1/colonies/{c}/channels/{name}/messages"
+                | "/v1/colonies/{c}/inbox",
+            ) => self.history(route, path, principal).await,
             _ => Box::pin(messaging::handle(route, path, headers, body, principal, &self.state)).await,
         }
     }
+
+    async fn history(&self, route: &Route, path: &str, principal: &Principal) -> ApiResult<Response<Body>> {
+        let parts = path.split('?').next().unwrap_or_default().split('/').collect::<Vec<_>>();
+        let scope = match route.path {
+            "/v1/colonies/{c}/threads/{t}/messages" => format!("thread:{}", parts[5]),
+            "/v1/colonies/{c}/channels/{name}/messages" => format!("channel:{}", parts[5]),
+            "/v1/colonies/{c}/inbox" => {
+                format!("inbox:{}", principal.assistant_of.as_ref().unwrap_or(&principal.user.id))
+            }
+            _ => "messages".into(),
+        };
+        let scope = api::Scope::new(scope).map_err(failure)?;
+        let before = query(path, "before");
+        let after = query(path, "after");
+        let cursor = query(path, "cursor");
+        if query(path, "limit").len() > 1
+            || before.len() > 1
+            || after.len() > 1
+            || cursor.len() > 1
+            || [!before.is_empty(), !after.is_empty(), !cursor.is_empty()].into_iter().filter(|v| *v).count() > 1
+        {
+            return Err(failure(ErrorCode::InvalidRequest));
+        }
+        let thread = route.path == "/v1/colonies/{c}/threads/{t}/messages";
+        let inbox = route.path == "/v1/colonies/{c}/inbox";
+        if (thread || inbox)
+            && before.is_empty()
+            && ((thread && cursor.is_empty() && after.iter().all(|value| value.parse::<u64>().is_ok()))
+                || (inbox && after.is_empty() && cursor.iter().all(|value| value.parse::<u64>().is_ok())))
+        {
+            let _ = messaging::limit(path)?;
+            return Box::pin(messaging::handle(route, path, &HeaderMap::new(), &[], principal, &self.state)).await;
+        }
+        let limit = match query(path, "limit").as_slice() {
+            [] => 100,
+            [value] => value
+                .parse::<usize>()
+                .ok()
+                .filter(|limit| (1..=100).contains(limit))
+                .ok_or_else(|| failure(ErrorCode::InvalidRequest))?,
+            _ => return Err(failure(ErrorCode::InvalidRequest)),
+        };
+        let before = match before.as_slice() {
+            [] => None,
+            [value] => Some(Uuid::parse_str(value).map_err(|_| failure(ErrorCode::InvalidRequest))?),
+            _ => return Err(failure(ErrorCode::InvalidRequest)),
+        };
+        let cursor = match cursor.as_slice() {
+            [] => None,
+            [value] => Some(decode(value)),
+            _ => return Err(failure(ErrorCode::InvalidRequest)),
+        };
+        let after = match after.as_slice() {
+            [] => None,
+            [value] if thread => Some(Uuid::parse_str(value).map_err(|_| failure(ErrorCode::InvalidRequest))?),
+            _ => return Err(failure(ErrorCode::InvalidRequest)),
+        };
+        let (cursor_before, cursor_after) = match cursor.as_deref() {
+            None => (None, None),
+            Some(value) => match value.strip_prefix("after:") {
+                Some(value) => (None, Some(Uuid::parse_str(value).map_err(|_| failure(ErrorCode::InvalidRequest))?)),
+                None => (Some(Uuid::parse_str(value).map_err(|_| failure(ErrorCode::InvalidRequest))?), None),
+            },
+        };
+        let connected = if self.state.js.get().is_none() {
+            match &self.state.bus {
+                Some(bus) => Some(bus.connect().await.map_err(|_| failure(ErrorCode::Unavailable))?),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let page = events::history(
+            self.state.js.get().or(connected),
+            &scope,
+            principal,
+            before.or(cursor_before),
+            after.or(cursor_after),
+            limit,
+        )
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "reading service message history");
+            failure(ErrorCode::Unavailable)
+        })?;
+        json(page)
+    }
+
     async fn events(
         &self,
         route: &Route,
         path: &str,
         headers: &HeaderMap,
         principal: &Principal,
-        colony: &Colony,
+        colony: &Arc<Colony>,
     ) -> ApiResult<Response<Body>> {
         let values = query(path, "scope");
         let scopes = values.iter().map(|v| decode(v)).collect::<Vec<_>>();
         let scopes = api::scopes(&scopes.iter().map(String::as_str).collect::<Vec<_>>()).map_err(failure)?;
+        if scopes.is_empty() || scopes.iter().collect::<std::collections::HashSet<_>>().len() != scopes.len() {
+            return Err(failure(ErrorCode::InvalidRequest));
+        }
         if scopes.is_empty()
             || scopes.iter().any(|scope| {
                 !route.allows_scope_for(
@@ -408,64 +518,73 @@ impl Service {
         {
             return Err(failure(ErrorCode::Forbidden));
         }
-        let stream = event_stream(path)?;
-        let cursor = headers.get("last-event-id").and_then(|v| v.to_str().ok());
-        let mut receiver =
-            colony.stream(principal, stream, scopes.iter().any(|scope| scope.as_str() == "revocations"))?;
-        let messaging = scopes.iter().any(|scope| scope.as_str() != "revocations");
-        let initial = if messaging {
-            messaging::snapshots(&self.state, principal, colony, &scopes, cursor).await?
-        } else if cursor.is_some() {
-            return Err(failure(ErrorCode::InvalidCursor));
-        } else {
-            Vec::new()
+        if self.state.js.get().is_none()
+            && let Some(bus) = &self.state.bus
+        {
+            let js = bus.connect().await.map_err(|error| {
+                tracing::error!(%error, "connecting service event sources");
+                failure(ErrorCode::Unavailable)
+            })?;
+            let _ = self.state.js.set(js.clone());
+        }
+        let stream = query(path, "stream")
+            .into_iter()
+            .next()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .ok_or_else(|| failure(ErrorCode::InvalidRequest))?;
+        if query(path, "stream").len() != 1 {
+            return Err(failure(ErrorCode::InvalidRequest));
+        }
+        let cursor = headers
+            .get("last-event-id")
+            .map(|id| id.to_str().map_err(|_| failure(ErrorCode::InvalidCursor)))
+            .transpose()?;
+        let (receiver, opened) =
+            colony.open_stream(principal, stream, scopes.iter().any(|scope| scope.as_str() == "revocations"))?;
+        if cursor.is_some() {
+            self.state.metrics.replay();
+        }
+        let result = events::open(
+            colony,
+            self.state.js.get(),
+            &self.state.cursor,
+            &self.state.server,
+            principal,
+            scopes,
+            cursor,
+            self.state.replay_window,
+            opened,
+            stream,
+            self.state.metrics.clone(),
+            self.state.bus.as_ref().and_then(|bus| bus.js_domain.clone()),
+        )
+        .await;
+        let (initial, live) = match result {
+            Ok(value) => value,
+            Err(error) => {
+                colony.close_stream(principal, stream, opened);
+                return Err(error);
+            }
         };
-        let (sender, updates) = tokio::sync::mpsc::channel(128);
-        let mut live = LiveState::new(cursor, &initial).map_err(|error| {
-            tracing::warn!(%error, "reading the initial live scope state");
-            failure(ErrorCode::Unavailable)
-        })?;
-        let (state, colony, principal) = (
-            self.state.clone(),
-            self.state.colonies.get(&colony.key).cloned().ok_or_else(|| failure(ErrorCode::NotFound))?,
+        self.state.metrics.open();
+        let (out, input) = tokio::sync::mpsc::unbounded_channel();
+        let size = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let drain = std::sync::Arc::new(tokio::sync::Notify::new());
+        let engine = events::Engine::new(
+            colony.clone(),
             principal.clone(),
+            receiver,
+            live,
+            initial,
+            out,
+            (size.clone(), drain.clone()),
         );
-        tokio::spawn(async move {
-            for frame in initial {
-                if sender.send(Some(frame)).await.is_err() {
-                    return;
-                }
-            }
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    value = receiver.recv() => match value {
-                        Ok(Some(value)) => { if sender.send(Some(value)).await.is_err() { break; } }
-                        Ok(None) | Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
-                    },
-                    _ = interval.tick(), if messaging => {
-                        let frames = match messaging::snapshots(&state, &principal, &colony, &scopes, live.cursor.as_deref()).await {
-                            Ok(frames) => frames,
-                            Err(_) => { break; }
-                        };
-                        for frame in frames {
-                            let forwarded = match live.forward(frame) {
-                                Ok(forwarded) => forwarded,
-                                Err(error) => { tracing::warn!(%error, "forwarding a live scope event"); return; }
-                            };
-                            for frame in forwarded {
-                                if sender.send(Some(frame)).await.is_err() { return; }
-                            }
-                        }
-                    }
-                    _ = sender.closed() => break,
-                }
-            }
-        });
-        let stream = futures::stream::unfold(updates, |mut updates| async move {
-            updates.recv().await.flatten().map(|value| (Ok(Frame::data(Bytes::from(value))), updates))
+        tokio::spawn(engine.run());
+        let stream = futures::stream::unfold((input, size, drain), |(mut input, size, drain)| async move {
+            let value = input.recv().await?;
+            size.fetch_sub(value.len(), std::sync::atomic::Ordering::Relaxed);
+            drain.notify_one();
+            Some((Ok(Frame::data(Bytes::from(value))), (input, size, drain)))
         });
         let body = Body::new(StreamBody::new(stream));
         let mut response = Response::new(body);
@@ -476,6 +595,7 @@ impl Service {
     }
 }
 
+#[cfg(test)]
 #[derive(Default)]
 struct LiveState {
     cursor: Option<String>,
@@ -483,11 +603,13 @@ struct LiveState {
     resets: std::collections::HashSet<String>,
 }
 
+#[cfg(test)]
 #[derive(serde::Deserialize)]
 struct FrameScope {
     scope: api::Scope,
 }
 
+#[cfg(test)]
 impl LiveState {
     fn new(cursor: Option<&str>, frames: &[String]) -> std::result::Result<Self, serde_json::Error> {
         let mut live = Self { cursor: cursor.map(str::to_owned), ..Self::default() };
@@ -552,14 +674,6 @@ impl LiveState {
         }
         Ok(forwarded)
     }
-}
-
-fn event_stream(path: &str) -> ApiResult<uuid::Uuid> {
-    query(path, "stream")
-        .into_iter()
-        .next()
-        .and_then(|id| uuid::Uuid::parse_str(id).ok())
-        .ok_or_else(|| failure(ErrorCode::InvalidRequest))
 }
 
 fn idempotency(headers: &HeaderMap) -> ApiResult<Uuid> {

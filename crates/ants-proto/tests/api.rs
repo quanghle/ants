@@ -98,6 +98,31 @@ fn emitted_schemas_validate_owning_wire_snapshots_and_reject_ambiguous_events() 
     assert!(!openapi()["components"]["schemas"]["Task"]["properties"].as_object().unwrap().is_empty());
 }
 
+#[test]
+fn message_pages_declare_and_decode_each_stored_record_shape() {
+    let document = openapi();
+    let page = &document["components"]["schemas"]["MessagePage"];
+    assert_eq!(page["properties"]["items"]["items"]["$ref"], "#/components/schemas/Message");
+    let variants = document["components"]["schemas"]["Message"]["anyOf"].as_array().unwrap();
+    for name in [
+        "Envelope",
+        "ChannelPost",
+        "NotesPost",
+        "ApprovalRequest",
+        "ApprovalDecision",
+        "DeadLetter",
+        "Timeline",
+        "AdminOrder",
+    ] {
+        assert!(variants.iter().any(|variant| variant["$ref"] == format!("#/components/schemas/{name}")), "{name}");
+    }
+    let post = ants_proto::ChannelPost::new("ops".parse().unwrap(), "dev-a".parse().unwrap(), "message");
+    let value = json!({"items":[post]});
+    assert!(validate("MessagePage", &value).is_empty());
+    let page: Page<Message> = serde_json::from_value(value).unwrap();
+    assert!(matches!(&page.items[0], Message::Channel(value) if value.as_ref() == &post));
+}
+
 fn signed_home() -> (String, Home) {
     signed_home_with_tags(&[ants_proto::AssistantOf::tag(&"alice".parse().unwrap())])
 }

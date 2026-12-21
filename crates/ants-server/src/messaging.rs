@@ -2,6 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 use std::time::Duration;
 
 use ants_client::{facts::Facts, home, parser::Parser};
@@ -22,6 +26,7 @@ use async_nats::jetstream::{self, consumer::DeliverPolicy};
 use chrono::{DateTime, Utc};
 use futures::StreamExt as _;
 use hyper::{HeaderMap, Response, header};
+use tokio::sync::{Notify, watch};
 
 use crate::{ApiResult, Body, auth::Principal, decode, failure, json, query, state::State};
 
@@ -33,7 +38,7 @@ pub(crate) async fn handle(
     principal: &Principal,
     state: &State,
 ) -> ApiResult<Response<Body>> {
-    let js = state.bus.as_ref().ok_or_else(|| failure(ErrorCode::Unavailable))?.connect().await.map_err(unavailable)?;
+    let js = connection(state).await?;
     let parts: Vec<_> = path.split('?').next().unwrap_or(path).split('/').collect();
     let part = |i| parts.get(i).copied().map(decode);
     let human = |i| part(i).and_then(|s| s.parse::<UserId>().ok()).ok_or_else(|| failure(ErrorCode::InvalidRequest));
@@ -112,7 +117,13 @@ pub(crate) async fn handle(
                 return Err(failure(ErrorCode::NotYours));
             }
             let colony = state.colonies.get(parts[3]).ok_or_else(|| failure(ErrorCode::NotFound))?;
-            let home = make_home(js, domain, colony, &human).await?;
+            let home = if let Some(watch) = colony.home_watcher(&human) {
+                let entity = watch.get().await?;
+                serde_json::from_value(entity.body.ok_or_else(|| failure(ErrorCode::Unavailable))?)
+                    .map_err(unavailable)?
+            } else {
+                make_home(js, domain, colony, &human).await?
+            };
             json(home)
         }
         ("POST", "/v1/colonies/{c}/tool-requests/{id}/decision") => decision(&request).await,
@@ -121,6 +132,13 @@ pub(crate) async fn handle(
         ("POST", "/v1/colonies/{c}/channels/{name}/admin") => channel_admin(&request).await,
         _ => Err(failure(ErrorCode::Unavailable)),
     }
+}
+
+async fn connection(state: &State) -> ApiResult<&jetstream::Context> {
+    if let Some(js) = state.js.get() {
+        return Ok(js);
+    }
+    state.bus.as_ref().ok_or_else(|| failure(ErrorCode::Unavailable))?.connect().await.map_err(unavailable)
 }
 
 struct MessagingRequest<'a> {
@@ -689,7 +707,7 @@ fn can_read(principal: &Principal, subject: &str) -> bool {
         || subject::parse_admin_order(subject).is_some_and(|(_, ant)| ant == principal.user.id)
 }
 
-fn limit(path: &str) -> ApiResult<usize> {
+pub(crate) fn limit(path: &str) -> ApiResult<usize> {
     query(path, "limit")
         .first()
         .map_or(Ok(100), |s| decode(s).parse::<usize>().map_err(|_| failure(ErrorCode::InvalidRequest)))
@@ -874,8 +892,37 @@ fn with_rev(mut response: Response<Body>, rev: u64) -> ApiResult<Response<Body>>
     Ok(response)
 }
 
+#[cfg(test)]
 pub(crate) async fn snapshots(
     state: &crate::state::State,
+    principal: &Principal,
+    colony: &crate::state::Colony,
+    scopes: &[api::Scope],
+    cursor: Option<&str>,
+) -> ApiResult<Vec<String>> {
+    let js = state.bus.as_ref().ok_or_else(|| failure(ErrorCode::Unavailable))?.connect().await.map_err(unavailable)?;
+    snapshots_with_js(js, state.bus.as_ref().and_then(|bus| bus.js_domain.as_ref()), principal, colony, scopes, cursor)
+        .await
+}
+
+pub(crate) async fn home_snapshot(
+    js: &jetstream::Context,
+    domain: Option<&JsDomain>,
+    principal: &Principal,
+    colony: &crate::state::Colony,
+    scope: &api::Scope,
+) -> ApiResult<api::Entity> {
+    let frames = snapshots_with_js(js, domain, principal, colony, std::slice::from_ref(scope), None).await?;
+    let frame = frames.first().ok_or_else(|| failure(ErrorCode::Unavailable))?;
+    let data =
+        frame.lines().find_map(|line| line.strip_prefix("data: ")).ok_or_else(|| failure(ErrorCode::Unavailable))?;
+    let snapshot: api::Snapshot = serde_json::from_str(data).map_err(unavailable)?;
+    snapshot.entities.into_iter().next().ok_or_else(|| failure(ErrorCode::Unavailable))
+}
+
+async fn snapshots_with_js(
+    js: &jetstream::Context,
+    domain: Option<&JsDomain>,
     principal: &Principal,
     colony: &crate::state::Colony,
     scopes: &[api::Scope],
@@ -889,7 +936,6 @@ pub(crate) async fn snapshots(
                 .map_err(|_| failure(ErrorCode::InvalidCursor))
         })
         .transpose()?;
-    let js = state.bus.as_ref().ok_or_else(|| failure(ErrorCode::Unavailable))?.connect().await.map_err(unavailable)?;
     let mut frames = Vec::new();
     let changed_epoch = prior.as_ref().is_some_and(|prior| prior.epoch != colony.restore_epoch());
     let mut positions =
@@ -922,7 +968,8 @@ pub(crate) async fn snapshots(
             );
         }
         let after = position.filter(|_| reason.is_none() && !name.starts_with("home:")).map(|position| position.pos);
-        let Some((kind, entities, cut)) = scope_snapshot(state, principal, colony, js, name, after, head).await? else {
+        let Some((kind, entities, cut)) = scope_snapshot(domain, principal, colony, js, name, after, head).await?
+        else {
             continue;
         };
         if after.is_some() {
@@ -1011,7 +1058,7 @@ fn cursor_token(
 }
 
 async fn scope_snapshot(
-    state: &crate::state::State,
+    domain: Option<&JsDomain>,
     principal: &Principal,
     colony: &crate::state::Colony,
     js: &jetstream::Context,
@@ -1025,7 +1072,7 @@ async fn scope_snapshot(
             if !principal.owns(human.as_str()) {
                 return Err(failure(ErrorCode::NotYours));
             }
-            let home = make_home(js, state.bus.as_ref().and_then(|bus| bus.js_domain.as_ref()), colony, &human).await?;
+            let home = make_home(js, domain, colony, &human).await?;
             (
                 api::EntityKind::Home,
                 vec![api::Entity {
@@ -1042,8 +1089,7 @@ async fn scope_snapshot(
             if !principal.owns(human.as_str()) {
                 return Err(failure(ErrorCode::NotYours));
             }
-            let (entities, cut) =
-                thread_state_entities(js, state.bus.as_ref().and_then(|bus| bus.js_domain.as_ref()), &human).await?;
+            let (entities, cut) = thread_state_entities(js, domain, &human).await?;
             let mut entities =
                 entities.into_iter().filter(|e| after.is_none_or(|after| e.rev > after)).collect::<Vec<_>>();
             entities.sort_by_key(|entity| entity.rev);
@@ -1336,20 +1382,373 @@ async fn make_home(
     colony: &crate::state::Colony,
     human: &UserId,
 ) -> ApiResult<api::Home> {
+    compute_home(js, domain, colony, human).await.map(|(home, _)| home)
+}
+
+async fn compute_home(
+    js: &jetstream::Context,
+    domain: Option<&JsDomain>,
+    colony: &crate::state::Colony,
+    human: &UserId,
+) -> ApiResult<(api::Home, Option<DateTime<Utc>>)> {
+    compute_home_at(js, domain, colony, human, Utc::now).await
+}
+
+pub(crate) async fn compute_home_at(
+    js: &jetstream::Context,
+    domain: Option<&JsDomain>,
+    colony: &crate::state::Colony,
+    human: &UserId,
+    now: impl Fn() -> DateTime<Utc>,
+) -> ApiResult<(api::Home, Option<DateTime<Utc>>)> {
     let guard = colony.home_guard(human);
     let _held = guard.lock().await;
     let mut prior = None;
     for _ in 0..4 {
-        let (mut home, fingerprint) = home_inputs_once(js, domain, colony, human).await?;
+        let epochs = (colony.epoch(), colony.restore_epoch());
+        let (mut home, fingerprint, expiry) = home_inputs_once(js, domain, colony, human, now()).await?;
+        if epochs != (colony.epoch(), colony.restore_epoch()) || expiry.is_some_and(|at| at <= now()) {
+            prior = None;
+            continue;
+        }
         if prior == Some(fingerprint) {
             let (revision, observed_at) = colony.home_revision(human, fingerprint);
             home.revision = revision;
             home.observed_at = observed_at;
-            return Ok(home);
+            if epochs != (colony.epoch(), colony.restore_epoch()) || expiry.is_some_and(|at| at <= now()) {
+                prior = None;
+                continue;
+            }
+            return Ok((home, expiry));
         }
         prior = Some(fingerprint);
     }
     Err(failure(ErrorCode::Unavailable))
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct HomeValue {
+    value: Option<Result<api::Entity, String>>,
+    expiry: Option<DateTime<Utc>>,
+}
+
+impl HomeValue {
+    fn of(value: Result<api::Entity, String>, expiry: Option<DateTime<Utc>>) -> Self {
+        Self { value: Some(value), expiry }
+    }
+
+    pub(crate) fn current(&self) -> Option<&Result<api::Entity, String>> {
+        if self.expiry.is_some_and(|expiry| expiry <= Utc::now()) {
+            return None;
+        }
+        self.value.as_ref()
+    }
+}
+
+pub(crate) struct HomeWatch {
+    value: watch::Sender<HomeValue>,
+    wake: Arc<Notify>,
+    generation: Arc<AtomicU64>,
+    ended: Arc<AtomicBool>,
+    #[cfg(test)]
+    pub(crate) scans: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+struct HomeEnd(Arc<AtomicBool>);
+
+impl Drop for HomeEnd {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+impl HomeWatch {
+    pub(crate) fn new() -> Self {
+        Self {
+            value: watch::Sender::new(HomeValue::default()),
+            wake: Arc::new(Notify::new()),
+            generation: Arc::new(AtomicU64::new(0)),
+            ended: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            scans: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    pub(crate) fn ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<HomeValue> {
+        self.value.subscribe()
+    }
+
+    pub(crate) async fn get(&self) -> ApiResult<api::Entity> {
+        let mut receiver = self.subscribe();
+        Self::read(&mut receiver).await
+    }
+
+    pub(crate) async fn read(receiver: &mut watch::Receiver<HomeValue>) -> ApiResult<api::Entity> {
+        receiver.wait_for(|value| value.current().is_some()).await.map_err(unavailable)?;
+        receiver.borrow_and_update().current().cloned().unwrap_or_else(|| Err("Home watch ended".into())).map_err(
+            |error| {
+                tracing::error!(%error, "reading shared Home");
+                failure(ErrorCode::Unavailable)
+            },
+        )
+    }
+
+    pub(crate) fn wake(&self) {
+        invalidate(&self.value, &self.generation, &self.wake);
+    }
+}
+
+fn invalidate(value: &watch::Sender<HomeValue>, generation: &AtomicU64, wake: &Notify) {
+    generation.fetch_add(1, Ordering::SeqCst);
+    value.send_replace(HomeValue::default());
+    wake.notify_one();
+}
+
+fn expire_home(
+    expiry: &mut Option<tokio::time::Instant>,
+    value: &watch::Sender<HomeValue>,
+    generation: &AtomicU64,
+    wake: &Notify,
+) {
+    if expiry.is_some_and(|at| tokio::time::Instant::now() >= at) {
+        *expiry = None;
+        invalidate(value, generation, wake);
+    }
+}
+
+fn publish_home(
+    value: &watch::Sender<HomeValue>,
+    human: &UserId,
+    home: api::Home,
+    next: Option<DateTime<Utc>>,
+) -> anyhow::Result<(Option<tokio::time::Instant>, bool)> {
+    let expiry = next.and_then(|at| {
+        at.signed_duration_since(Utc::now()).to_std().ok().map(|delay| tokio::time::Instant::now() + delay)
+    });
+    let recovery = matches!(home.basis, api::AssistantBasis::Unavailable);
+    let rev = home.revision;
+    let body = serde_json::to_value(home)?;
+    let entity = api::Entity { kind: api::EntityKind::Home, key: human.to_string(), rev, body: Some(body) };
+    if value.borrow().current().is_none_or(|old| old.as_ref().ok() != Some(&entity)) {
+        value.send_replace(HomeValue::of(Ok(entity), next));
+    }
+    Ok((expiry, recovery))
+}
+
+async fn home_timer(next: Option<tokio::time::Instant>) {
+    if let Some(next) = next {
+        tokio::time::sleep_until(next).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+pub(crate) fn watch_home(
+    colony: Weak<crate::state::Colony>,
+    js: jetstream::Context,
+    domain: Option<JsDomain>,
+    human: UserId,
+    watch: &Arc<HomeWatch>,
+) {
+    let value = watch.value.clone();
+    let wake = watch.wake.clone();
+    let generation = watch.generation.clone();
+    let ended = watch.ended.clone();
+    #[cfg(test)]
+    let scans = watch.scans.clone();
+    tokio::spawn(async move {
+        let _ended = HomeEnd(ended);
+        let (cleanup, sources) = match home_sources(&js).await {
+            Ok(sources) => sources,
+            Err(error) => {
+                tracing::error!(%error, %human, "opening Home invalidations");
+                value.send_replace(HomeValue::of(Err(error.to_string()), None));
+                return;
+            }
+        };
+        let mut notices = futures::stream::select_all(sources);
+        let mut expiry = None;
+        let mut recovery = false;
+        let mut last = None;
+        let mut invalidated = None;
+        loop {
+            if value.receiver_count() == 0 {
+                break;
+            }
+            let now = tokio::time::Instant::now();
+            if invalidated.is_some_and(|at| now >= at) || last.is_none() {
+                let Some(colony) = colony.upgrade() else { break };
+                let started = tokio::time::Instant::now();
+                let current = generation.load(Ordering::SeqCst);
+                #[cfg(test)]
+                scans.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                last = Some(started);
+                invalidated = None;
+                match compute_home(&js, domain.as_ref(), &colony, &human).await {
+                    Ok((home, next)) => {
+                        if generation.load(Ordering::SeqCst) != current {
+                            invalidated = Some(started + Duration::from_secs(1));
+                            continue;
+                        }
+                        if next.is_some_and(|at| at <= Utc::now()) {
+                            invalidated = Some(tokio::time::Instant::now());
+                            continue;
+                        }
+                        match publish_home(&value, &human, home, next) {
+                            Ok((next, retry)) => {
+                                expiry = next;
+                                recovery = retry;
+                            }
+                            Err(error) => {
+                                tracing::error!(%error, %human, "encoding shared Home");
+                                value.send_replace(HomeValue::of(Err(format!("{error:?}")), None));
+                                break;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::error!(?error, %human, "computing shared Home");
+                        value.send_replace(HomeValue::of(Err(format!("{error:?}")), None));
+                        break;
+                    }
+                }
+            }
+            let next = expiry
+                .into_iter()
+                .chain(invalidated)
+                .chain(
+                    recovery.then(|| last.map_or_else(tokio::time::Instant::now, |last| last + Duration::from_secs(1))),
+                )
+                .min();
+            let timer = home_timer(next);
+            tokio::select! {
+                _ = value.closed() => break,
+                _ = wake.notified() => {
+                    invalidated = Some(last.map_or_else(tokio::time::Instant::now, |last| last + Duration::from_secs(1)));
+                }
+                _ = timer => {
+                    expire_home(&mut expiry, &value, &generation, &wake);
+                    invalidated = Some(tokio::time::Instant::now());
+                }
+                notice = notices.next() => match notice {
+                    Some(Ok(())) => {
+                        invalidate(&value, &generation, &wake);
+                        invalidated = Some(last.map_or_else(tokio::time::Instant::now, |last| last + Duration::from_secs(1)));
+                    }
+                    Some(Err(error)) => {
+                        tracing::error!(%error, %human, "Home invalidation source failed");
+                        value.send_replace(HomeValue::of(Err(error), None));
+                        break;
+                    }
+                    None => {
+                        value.send_replace(HomeValue::of(Err("Home invalidation sources ended".into()), None));
+                        break;
+                    }
+                }
+            }
+        }
+        cleanup_home(&js, cleanup).await;
+    });
+}
+
+type HomeNotices = futures::stream::BoxStream<'static, Result<(), String>>;
+
+pub(crate) fn home_source_notices(name: String, source: HomeNotices) -> HomeNotices {
+    source.chain(futures::stream::once(async move { Err(format!("Home invalidation source {name} ended")) })).boxed()
+}
+
+async fn home_sources(js: &jetstream::Context) -> anyhow::Result<(Vec<(String, String)>, Vec<HomeNotices>)> {
+    let mut cleanup = Vec::new();
+    let mut sources = Vec::new();
+    for (stream, filter) in [
+        (STREAM.to_owned(), String::new()),
+        (format!("KV_{THREADS_BUCKET}"), format!("$KV.{THREADS_BUCKET}.>")),
+        (format!("KV_{READ_BUCKET}"), format!("$KV.{READ_BUCKET}.>")),
+        (format!("KV_{HUMANS_BUCKET}"), format!("$KV.{HUMANS_BUCKET}.>")),
+        (format!("KV_{DEVICES_BUCKET}"), format!("$KV.{DEVICES_BUCKET}.>")),
+        (format!("KV_{TASKS_BUCKET}"), format!("$KV.{TASKS_BUCKET}.>")),
+    ] {
+        match home_source(js, &stream, &filter).await {
+            Ok((name, source)) => {
+                let source = home_source_notices(stream.clone(), source);
+                cleanup.push((stream, name));
+                sources.push(source);
+            }
+            Err(error)
+                if stream == format!("KV_{TASKS_BUCKET}")
+                    && error.downcast_ref::<jetstream::context::GetStreamError>().is_some_and(|error| {
+                        matches!(error.kind(), jetstream::context::GetStreamErrorKind::JetStream(error)
+                            if error.error_code() == jetstream::ErrorCode::STREAM_NOT_FOUND)
+                    }) => {}
+            Err(error) => {
+                cleanup_home(js, cleanup).await;
+                return Err(error);
+            }
+        }
+    }
+    Ok((cleanup, sources))
+}
+
+async fn cleanup_home(js: &jetstream::Context, cleanup: Vec<(String, String)>) {
+    for (stream, name) in cleanup {
+        match js.get_stream(stream).await {
+            Ok(stream) => {
+                if let Err(error) = stream.delete_consumer(&name).await {
+                    tracing::debug!(%error, "deleting Home invalidation consumer");
+                }
+            }
+            Err(error) => tracing::debug!(%error, "opening Home invalidation stream for cleanup"),
+        }
+    }
+}
+
+async fn home_source(
+    js: &jetstream::Context,
+    stream: &str,
+    filter: &str,
+) -> anyhow::Result<(String, futures::stream::BoxStream<'static, Result<(), String>>)> {
+    use async_nats::jetstream::consumer::{AckPolicy, DeliverPolicy, pull};
+    let stream = js.get_stream(stream).await?;
+    let head = stream.get_info().await?.state.last_sequence;
+    let name = format!("home-{}", Uuid::new_v4());
+    let consumer = stream
+        .create_consumer(pull::Config {
+            name: Some(name.clone()),
+            durable_name: None,
+            deliver_policy: DeliverPolicy::ByStartSequence { start_sequence: head + 1 },
+            ack_policy: AckPolicy::None,
+            filter_subject: filter.to_owned(),
+            inactive_threshold: Duration::from_secs(10),
+            ..Default::default()
+        })
+        .await?;
+    let messages = match consumer.messages().await {
+        Ok(messages) => messages,
+        Err(error) => {
+            if let Err(cleanup) = stream.delete_consumer(&name).await {
+                tracing::debug!(%cleanup, "deleting Home invalidation consumer after failed subscription");
+            }
+            return Err(error.into());
+        }
+    };
+    let notices = futures::stream::unfold(messages, |mut messages| async move {
+        loop {
+            match messages.next().await {
+                Some(Ok(_)) => return Some((Ok(()), messages)),
+                Some(Err(error)) if error.kind() == pull::MessagesErrorKind::MissingHeartbeat => {
+                    tracing::debug!(%error, "Home invalidation heartbeat");
+                }
+                Some(Err(error)) => return Some((Err(error.to_string()), messages)),
+                None => return None,
+            }
+        }
+    })
+    .boxed();
+    Ok((name, notices))
 }
 
 async fn home_inputs_once(
@@ -1357,8 +1756,9 @@ async fn home_inputs_once(
     domain: Option<&JsDomain>,
     colony: &crate::state::Colony,
     human: &UserId,
-) -> ApiResult<(api::Home, u64)> {
-    let now = Utc::now();
+    now: DateTime<Utc>,
+) -> ApiResult<(api::Home, u64, Option<DateTime<Utc>>)> {
+    let mut expiry = None;
     let threads = DirectKv::new(js, domain, THREADS_BUCKET).await.map_err(unavailable)?;
     let reads = DirectKv::new(js, domain, READ_BUCKET).await.map_err(unavailable)?;
     let humans = DirectKv::new(js, domain, HUMANS_BUCKET).await.map_err(unavailable)?;
@@ -1368,6 +1768,7 @@ async fn home_inputs_once(
     let mut source = HomeSource::new(human, marker, reminders, marks)?;
     let mut revision = 0;
     let mut fingerprint = colony.epoch();
+    add(&mut fingerprint, "restore", colony.restore_epoch());
     add(&mut fingerprint, "marker", marker_rev);
     add(&mut fingerprint, "reminders", reminders_rev);
     add(&mut fingerprint, "marks", marks_rev);
@@ -1376,6 +1777,9 @@ async fn home_inputs_once(
         let stream = js.get_stream(STREAM).await.map_err(unavailable)?;
         add(&mut fingerprint, &request.id.to_string(), u64::from(request.is_expired(now)));
         add(&mut fingerprint, "expires", u64::try_from(request.expires_at.timestamp()).unwrap_or_default());
+        if request.expires_at > now {
+            expiry = Some(expiry.map_or(request.expires_at, |at: DateTime<Utc>| at.min(request.expires_at)));
+        }
         if let Some(cancelled) = request.cancelled_at {
             add(&mut fingerprint, "cancelled", u64::try_from(cancelled.timestamp()).unwrap_or_default());
         }
@@ -1393,7 +1797,10 @@ async fn home_inputs_once(
             Err(error) => return Err(unavailable(error)),
         }
     }
-    let (basis, evidence) = authority(js, domain, colony, human).await?;
+    let (basis, evidence, authority_expiry) = authority(js, domain, colony, human, now).await?;
+    if let Some(at) = authority_expiry {
+        expiry = Some(expiry.map_or(at, |prior: DateTime<Utc>| prior.min(at)));
+    }
     for byte in serde_json::to_vec(&evidence).map_err(unavailable)? {
         fingerprint = fingerprint.wrapping_mul(31).wrapping_add(u64::from(byte));
     }
@@ -1409,10 +1816,20 @@ async fn home_inputs_once(
         add(&mut fingerprint, &assisted_reminders_key(human, &ant), rev);
         if let Lookup::Value(value) = value {
             let reminders: Reminders = serde_json::from_slice(&value).map_err(unavailable)?;
-            source.reminders.snoozed = source.reminders.snoozed.with_assisted(&reminders.snoozed, Utc::now());
+            source.reminders.snoozed = source.reminders.snoozed.with_assisted(&reminders.snoozed, now);
         }
     }
     timed_inputs(&source.reminders, now, &mut fingerprint);
+    for at in source
+        .reminders
+        .remind
+        .values()
+        .map(|reminder| reminder.due)
+        .chain(source.reminders.snoozed.0.values().map(|snooze| snooze.until))
+        .filter(|at| *at > now)
+    {
+        expiry = Some(expiry.map_or(at, |prior: DateTime<Utc>| prior.min(at)));
+    }
     let items = home::waiting(&source, now);
     let count = if matches!(basis, api::AssistantBasis::Unavailable) { None } else { Some(items.len() as u64) };
     let items: Vec<_> = items.into_iter().map(home_item).collect();
@@ -1433,6 +1850,7 @@ async fn home_inputs_once(
             evidence,
         },
         fingerprint,
+        expiry,
     ))
 }
 
@@ -1527,69 +1945,75 @@ async fn authority(
     domain: Option<&JsDomain>,
     colony: &crate::state::Colony,
     human: &UserId,
-) -> ApiResult<(api::AssistantBasis, api::HomeEvidence)> {
+    now: DateTime<Utc>,
+) -> ApiResult<(api::AssistantBasis, api::HomeEvidence, Option<DateTime<Utc>>)> {
     let kv = DirectKv::new(js, domain, DEVICES_BUCKET).await.map_err(unavailable)?;
     let grant_key = assistant_grant_key(human);
-    let grant = lookup(&kv, &grant_key).await?;
+    let grant = lookup(&kv, &grant_key, colony).await?;
     let mut evidence = api::HomeEvidence {
         grant,
         record: api::Lookup::NotQueried,
         key_status: api::KeyStatus::NotQueried,
         authorization_epoch: colony.epoch(),
     };
-    let now = Utc::now();
     let grant = match &evidence.grant {
         api::Lookup::Present { value, .. } => {
             let bytes = data_encoding::BASE64URL_NOPAD.decode(value.as_bytes()).map_err(unavailable)?;
             let grant: AssistantGrant = serde_json::from_slice(&bytes).map_err(unavailable)?;
             match grant.verify(&grant_key, &colony.key, now) {
                 Ok(g) => g,
-                Err(_) => return Ok((api::AssistantBasis::Excluded, evidence)),
+                Err(_) => return Ok((api::AssistantBasis::Excluded, evidence, None)),
             }
         }
-        api::Lookup::Absent { .. } => return Ok((api::AssistantBasis::Excluded, evidence)),
-        _ => return Ok((api::AssistantBasis::Unavailable, evidence)),
+        api::Lookup::Absent { .. } => return Ok((api::AssistantBasis::Excluded, evidence, None)),
+        _ => return Ok((api::AssistantBasis::Unavailable, evidence, None)),
     };
     let Some(ant) = grant.assistant.clone() else {
-        return Ok((api::AssistantBasis::Excluded, evidence));
+        return Ok((api::AssistantBasis::Excluded, evidence, None));
     };
     let key = assistant_record_key(&ant);
-    evidence.record = lookup(&kv, &key).await?;
+    evidence.record = lookup(&kv, &key, colony).await?;
     let record = match &evidence.record {
         api::Lookup::Present { value, .. } => {
             let bytes = data_encoding::BASE64URL_NOPAD.decode(value.as_bytes()).map_err(unavailable)?;
             let record: AssistantRecord = serde_json::from_slice(&bytes).map_err(unavailable)?;
             record
         }
-        api::Lookup::Absent { .. } => return Ok((api::AssistantBasis::Excluded, evidence)),
-        _ => return Ok((api::AssistantBasis::Unavailable, evidence)),
+        api::Lookup::Absent { .. } => return Ok((api::AssistantBasis::Excluded, evidence, None)),
+        _ => return Ok((api::AssistantBasis::Unavailable, evidence, None)),
     };
     let Ok(user) = record.verify(&ant, [colony.key.as_str()], u64::try_from(now.timestamp()).unwrap_or_default())
     else {
-        return Ok((api::AssistantBasis::Excluded, evidence));
+        return Ok((api::AssistantBasis::Excluded, evidence, None));
     };
     if !grant.honours(&ant, AssistantOf::from_tags(user.tags.iter().map(String::as_str)).as_ref()) {
-        return Ok((api::AssistantBasis::Excluded, evidence));
+        return Ok((api::AssistantBasis::Excluded, evidence, None));
     }
+    let expiry = user.expires_at.and_then(|at| i64::try_from(at).ok()).and_then(|at| DateTime::from_timestamp(at, 0));
     let key = revoked_device_key(&user.public_key);
     match kv.lookup_last(&key).await {
         Ok((Lookup::Value(_), revision)) => {
             evidence.key_status = api::KeyStatus::Revoked { key: user.public_key, revision, epoch: colony.epoch() };
-            Ok((api::AssistantBasis::Excluded, evidence))
+            Ok((api::AssistantBasis::Excluded, evidence, None))
         }
         Ok((Lookup::NoValue, revision)) => {
             evidence.key_status =
                 api::KeyStatus::Unrevoked { key: user.public_key.clone(), revision, epoch: colony.epoch() };
-            Ok((api::AssistantBasis::Included { ant: ant.to_string(), key: user.public_key }, evidence))
+            Ok((api::AssistantBasis::Included { ant: ant.to_string(), key: user.public_key }, evidence, expiry))
         }
         _ => {
             evidence.key_status = api::KeyStatus::Unavailable { key: user.public_key };
-            Ok((api::AssistantBasis::Unavailable, evidence))
+            Ok((api::AssistantBasis::Unavailable, evidence, None))
         }
     }
 }
 
-async fn lookup(kv: &DirectKv, key: &str) -> ApiResult<api::Lookup<String>> {
+async fn lookup(kv: &DirectKv, key: &str, colony: &crate::state::Colony) -> ApiResult<api::Lookup<String>> {
+    #[cfg(test)]
+    if colony.home_lookup_failure() {
+        return Ok(api::Lookup::Unavailable { key: key.into() });
+    }
+    let _ = colony;
     Ok(match kv.lookup_last(key).await {
         Ok((Lookup::Value(value), revision)) => {
             api::Lookup::Present { key: key.into(), revision, value: data_encoding::BASE64URL_NOPAD.encode(&value) }
