@@ -49,6 +49,9 @@ Team names share one namespace with the names of ants and humans: no team takes 
   home starts afresh ([sense.md](sense.md#identity)).
 - **Everyone sees the colony.** `ants colony` shows each served ant, its machine and what holds it back
   (docs/architecture/colony.md).
+- **Presence.** An ant's presence changes are sent at once; a present ant renews its presence every 10 s and shows as
+  gone once 30 s pass without renewal. Presence is kept apart from the ant's profile, so editing a profile changes no
+  presence (quang, 2026-12-16, ants-l1m, decisions 2 and 6; planned, ants-wyc).
 - **Shared settings.** An ant's role settings and core memories (its `memory` setting) are the same on whichever machine
   serves it (docs/config/shared-settings.md).
 

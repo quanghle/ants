@@ -189,6 +189,9 @@ ants-e6n5e).
   ants-lxj). Threads and sending are planned (planned, ants-8u0.1), the rest after them (planned, ants-rix).
 - **Links, then push.** Notifications reach a human as links to the page first, Web Push later (quang, 2026-11-23,
   ants-e6n5e, C8 a; planned, ants-rix.4).
+- **Hidden tabs.** A hidden tab pauses its detailed views and keeps its lightweight notifications; visible again, it
+  checks its rights afresh and catches up before showing them (quang, 2026-12-16, ants-l1m, decision 5; planned,
+  web-os8).
 - **Code views where anthub runs.** In a colony running anthub, the page shows anthub's pull requests, checks, merge
   queue and sources beside the boards, threads and ants, read from anthub directly, and says so when anthub is out of
   reach (planned; quang, 2026-12-09, hub-p95.7). Its progress view puts on one page what waits on the human, the merge
