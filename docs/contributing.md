@@ -44,7 +44,12 @@ depend on one that did. A checkout cannot share its build: tests compile their p
 `target/.ants-ci-rustc`): cargo would rebuild every crate beside the old artifacts, about 3.7 GB more, which the
 smallest runners have no room for. A change of `Cargo.lock` keeps the target: cargo rebuilds only the packages that
 changed and the crates depending on them, and the size bound covers their growth. The log reports its size before and after the shard and
-the disk left free. Three slots of 6 GiB fit the smallest runners, some of which keep under 5 GiB free: raise the bound
+the disk left free. A failed shard also reports Linux cgroup v2 memory limits, usage and the `memory.events` counters
+before and after the command when available; `oom` and `oom_kill` increasing together indicate an OOM kill in that
+cgroup, not which process was killed. The files are read from the job's cgroup (`/proc/self/cgroup`, under
+`/sys/fs/cgroup`); when its path is unavailable the mounted root is used. `ANTS_CI_CGROUP_ROOT` and
+`ANTS_CI_CGROUP_FILE` override those paths. Missing counters are reported as unavailable; the disk report does not
+measure memory. Three slots of 6 GiB fit the smallest runners, some of which keep under 5 GiB free: raise the bound
 only on a runner whose logs show the room for three larger slots. With no `flock`, no git or no free slot the shard
 builds in the checkout, as it does with `anthub ci run test` on a machine without `flock`. The log's `ci-workspace:`
 line names the host, the slot and the commit of its last run.

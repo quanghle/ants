@@ -11,7 +11,8 @@
 # crates that changed or depend on one that did. Its target directory is removed first when it is above
 # $ANTS_CI_TARGET_MAX_MB (default 6144), or when the toolchain (`rustc -vV`) changed since its last build, which would
 # rebuild everything beside the old artifacts: this bounds the disk a slot takes. The log reports its size before and
-# after the command, and the space left on the cache's file system.
+# after the command, and the space left on the cache's file system. A failed command also reports the Linux cgroup v2
+# memory limits, usage and OOM counters before and after the command when available.
 #
 # Where this cannot be done (no flock or git, an unwritable cache, no free slot) the command runs in the checkout as it
 # is, as it would without this script.
@@ -78,6 +79,51 @@ target_mb() {
 free_mb() {
     df -Pk "$cache" | awk 'NR == 2 { print int($4 / 1024) }'
 }
+cgroup_root=${ANTS_CI_CGROUP_ROOT:-/sys/fs/cgroup}
+cgroup_file=${ANTS_CI_CGROUP_FILE:-/proc/self/cgroup}
+cgroup() {
+    if [ -r "$cgroup_file" ]; then
+        while read -r line; do
+            case $line in
+            0::*)
+                path=${line#0::}
+                case /$path/ in
+                */../*) continue ;;
+                esac
+                [ "$path" = / ] && break
+                if [ -d "$cgroup_root/${path#/}" ]; then
+                    echo "$cgroup_root/${path#/}"
+                    return
+                fi
+                ;;
+            esac
+        done <"$cgroup_file"
+    fi
+    echo "$cgroup_root"
+}
+memory_events() {
+    if [ -r "$1/memory.events" ]; then
+        awk '{ printf "%s%s=%s", sep, $1, $2; sep = "," } END { if (sep) print ""; else print "unavailable" }' "$1/memory.events"
+    else
+        echo unavailable
+    fi
+}
+memory_fail() {
+    group=$1
+    before=$2
+    if [ ! -d "$group" ]; then
+        echo "ci-workspace: cgroup v2 memory unavailable ($group)" >&2
+        return
+    fi
+    printf 'ci-workspace: cgroup v2 memory at %s:' "$group" >&2
+    for key in memory.current memory.peak memory.max memory.high memory.swap.current memory.swap.max; do
+        if [ -r "$group/$key" ]; then
+            value=$(cat "$group/$key")
+            printf ' %s=%s' "$key" "$value" >&2
+        fi
+    done
+    printf ' memory.events.before=%s memory.events.after=%s\n' "$before" "$(memory_events "$group")" >&2
+}
 # A new compiler makes every artifact stale: cargo rebuilds them all beside the old ones, which it keeps, doubling a
 # full target. A change of locked packages rebuilds only them and their dependents, which the size bound covers.
 rm -rf "$dir/target/tmp"
@@ -101,7 +147,10 @@ fi
 [ -z "$compiler" ] || { mkdir -p "$dir/target" && echo "$compiler" >"$stamp"; }
 echo "ci-workspace: $(hostname) $name-$slot at $(git -C "$dir" rev-parse --short HEAD), last at $prev, ready in $(($(date +%s) - start)) s, target $used_mb MB of $max_mb MB, $(free_mb) MB free" >&2
 cd "$dir" || exit 1
+group=$(cgroup)
+before=$(memory_events "$group")
 "$@" 9>&-
 status=$?
+[ "$status" -eq 0 ] || memory_fail "$group" "$before"
 echo "ci-workspace: $name-$slot target $(target_mb) MB after the command, $(free_mb) MB free" >&2
 exit "$status"

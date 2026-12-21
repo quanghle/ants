@@ -2,7 +2,8 @@
 # Tests of scripts/ci-workspace.sh, the persistent workspaces of CI's test shards: a slot keeps its target across runs
 # and across changes of Cargo.lock, removes it when the toolchain changes, keeps it while rustc cannot answer, adopts
 # a target built before the slot recorded its toolchain, and removes one over ANTS_CI_TARGET_MAX_MB, its ready line
-# then giving the size left. Runs in seconds in a throwaway directory, with a
+# then giving the size left; failed commands report cgroup v2 memory and the OOM counter change, without changing status.
+# Runs in seconds in a throwaway directory, with a
 # stand-in rustc, and a stand-in flock where the system has none (the locking is not under test).
 set -euo pipefail
 
@@ -91,5 +92,60 @@ export ANTS_CI_TARGET_MAX_MB=1
 expect built "a target over the bound"
 grep -q "target is 2 MB, over 1 MB" "$work/log" || fail "the log does not give the size removed"
 grep -q "ready in .*, target 0 MB of 1 MB" "$work/log" || fail "the ready line does not give the size left"
+
+export ANTS_CI_CGROUP_ROOT=$work/cgroup ANTS_CI_CGROUP_FILE=$work/cgroup-list
+mkdir -p "$work/cgroup/runner/job"
+printf '0::/runner/job\n' >"$work/cgroup-list"
+for key in current peak max high swap.current swap.max; do
+    case $key in
+    max | swap.max) value=max ;;
+    *) value=42 ;;
+    esac
+    printf '%s\n' "$value" >"$work/cgroup/runner/job/memory.$key"
+done
+printf 'oom 0\noom_kill 0\n' >"$work/cgroup/runner/job/memory.events"
+printf 'oom 9\noom_kill 9\n' >"$work/cgroup/memory.events"
+if (cd "$work/repo" && scripts/ci-workspace.sh t sh -c \
+    'printf "oom 1\noom_kill 1\n" >"$ANTS_CI_CGROUP_ROOT/runner/job/memory.events"; exit 137' \
+    >"$work/out" 2>"$work/log"); then
+    fail "a failed command was reported as successful"
+else
+    [ "$?" -eq 137 ] || fail "the command's failure status changed"
+fi
+grep -q 'cgroup v2 memory at .*/runner/job: memory.current=42 memory.peak=42 memory.max=max memory.high=42 memory.swap.current=42 memory.swap.max=max memory.events.before=oom=0,oom_kill=0 memory.events.after=oom=1,oom_kill=1' "$work/log" ||
+    fail "the command's cgroup memory and OOM counter change were not reported"
+
+if (cd "$work/repo" && scripts/ci-workspace.sh t sh -c 'exit 0' >"$work/out" 2>"$work/log"); then
+    if grep -q 'cgroup v2 memory' "$work/log"; then fail "successful commands reported memory diagnostics"; fi
+else
+    fail "a successful command was reported as failed"
+fi
+
+printf '0::/../../outside\n' >"$work/cgroup-list"
+if (cd "$work/repo" && scripts/ci-workspace.sh t sh -c 'exit 3' >"$work/out" 2>"$work/log"); then
+    fail "a failed command was reported as successful without a job cgroup"
+else
+    [ "$?" -eq 3 ] || fail "the command's failure status changed without a job cgroup"
+fi
+grep -q 'cgroup v2 memory at .*/cgroup: memory.events.before=oom=9,oom_kill=9 memory.events.after=oom=9,oom_kill=9' "$work/log" ||
+    fail "an unsafe cgroup did not fall back to the mounted root"
+
+printf '0::/missing\n' >"$work/cgroup-list"
+rm "$work/cgroup/memory.events"
+if (cd "$work/repo" && scripts/ci-workspace.sh t sh -c 'exit 3' >"$work/out" 2>"$work/log"); then
+    fail "a failed command was reported as successful without memory counters"
+else
+    [ "$?" -eq 3 ] || fail "the command's failure status changed without memory counters"
+fi
+grep -q 'memory.events.before=unavailable memory.events.after=unavailable' "$work/log" ||
+    fail "missing memory counters were not reported as unavailable"
+
+export ANTS_CI_CGROUP_ROOT=$work/missing
+if (cd "$work/repo" && scripts/ci-workspace.sh t sh -c 'exit 3' >"$work/out" 2>"$work/log"); then
+    fail "a failed command was reported as successful without cgroup v2"
+else
+    [ "$?" -eq 3 ] || fail "the command's failure status changed without cgroup v2"
+fi
+grep -q 'cgroup v2 memory unavailable' "$work/log" || fail "an absent cgroup was not reported"
 
 echo "test-ci-workspace: ok"
