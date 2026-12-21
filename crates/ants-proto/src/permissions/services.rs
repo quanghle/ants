@@ -38,10 +38,13 @@ impl Permissions {
                 "$JS.API.STREAM.INFO.*".to_owned(),
                 "$JS.API.DIRECT.GET.>".to_owned(),
                 "$JS.API.CONSUMER.>".to_owned(),
+                "$JS.API.STREAM.MSG.GET.ANTS".to_owned(),
+                "$JS.API.STREAM.MSG.DELETE.ANTS".to_owned(),
+                "$O.ants_files.>".to_owned(),
                 "$JS.ACK.>".to_owned(),
                 "$JS.FC.>".to_owned(),
             ],
-            subscribe: vec!["ants.>".to_owned(), "_INBOX.server.>".to_owned()],
+            subscribe: vec!["ants.>".to_owned(), "_INBOX.server.>".to_owned(), "_INBOX.>".to_owned()],
         }
     }
 

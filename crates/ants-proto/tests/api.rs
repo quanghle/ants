@@ -15,6 +15,22 @@ fn key() -> &'static [u8] {
     b"0123456789abcdef0123456789abcdef"
 }
 
+#[test]
+fn queue_union_keeps_withdrawal_distinct_from_inspection() {
+    use ants_proto::{CancelRequest, QueueRequest, ThreadId, UserId, Uuid};
+    let ant: UserId = "dev-a".parse().unwrap();
+    let by: UserId = "alice".parse().unwrap();
+    let thread: ThreadId = "thread".parse().unwrap();
+    let withdrawal = CancelRequest::new(ant.clone(), thread, by.clone()).withdrawing(Uuid::now_v7());
+    let value = serde_json::to_value(&withdrawal).unwrap();
+    let operation: QueueOperation = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(operation, QueueOperation::Cancel(withdrawal));
+    assert_eq!(serde_json::to_value(operation).unwrap(), value);
+    let inspection = QueueRequest::new(ant, by);
+    let operation: QueueOperation = serde_json::from_value(serde_json::to_value(&inspection).unwrap()).unwrap();
+    assert_eq!(operation, QueueOperation::Queue(inspection));
+}
+
 fn validate(name: &str, instance: &Value) -> Vec<String> {
     let document = openapi();
     let schema = json!({"$schema":"https://json-schema.org/draft/2020-12/schema","$ref":format!("#/components/schemas/{name}"),"components":{"schemas":document["components"]["schemas"]}});

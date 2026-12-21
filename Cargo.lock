@@ -314,6 +314,7 @@ dependencies = [
 name = "ants-server"
 version = "0.17.0"
 dependencies = [
+ "ants-client",
  "ants-daemon",
  "ants-proto",
  "ants-test-support",

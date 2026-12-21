@@ -334,7 +334,7 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
         };
     }
     match name {
-        "MessagePage" => page!(crate::Envelope),
+        "MessagePage" => page!(super::Message),
         "BoardPage" => page!(crate::Board),
         "TaskPage" => page!(crate::Task),
         "QueuePage" => page!(crate::TaskDue),
@@ -352,7 +352,8 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
         }
         "ServiceCreds" => add_named::<crate::accounts::SignedRecord<crate::accounts::ServiceCreds>>(name, components),
         _ => wire! {
-            "Envelope" => crate::Envelope, "TaskRequest" => crate::TaskRequest, "TaskReadRequest" => crate::TaskReadRequest,
+            "Message" => super::Message, "WritableMessage" => super::WritableMessage, "Envelope" => crate::Envelope, "TaskRequest" => crate::TaskRequest, "TaskReadRequest" => crate::TaskReadRequest,
+            "QueueOperation" => super::QueueOperation, "QueueOperationReply" => super::QueueOperationReply,
             "TaskReadReply" => crate::TaskReadReply, "TaskReply" => crate::TaskReply, "Task" => crate::Task,
             "Board" => crate::Board, "ReadMarker" => crate::ReadMarker, "AdminOrder" => crate::AdminOrder,
             "AdminOutcome" => crate::AdminOutcome, "ChannelAdminRequest" => crate::ChannelAdminRequest,
@@ -454,7 +455,7 @@ impl EntityKind {
 
     fn schema(self) -> &'static str {
         match self {
-            Self::Message => "Envelope",
+            Self::Message => "Message",
             Self::ReadMarker => "ReadMarker",
             Self::ThreadState => "ThreadState",
             Self::Home => "Home",

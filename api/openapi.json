@@ -861,6 +861,86 @@
         ],
         "type": "object"
       },
+      "ApprovalRequest": {
+        "description": "A tool request outside an ant's allowlist, published to `ants.approvals.<ant>`. It is pending until a\n[`ApprovalDecision`] arrives on [`ApprovalRequest::decision_subject`] or `expires_at` passes; then the ant\nrejects it. A prompt cancelled while it waits settles it too: the ant publishes the request again on the same\nsubject, the same but for its `cancelled_at` ([`ApprovalRequest::cancelled`]), and readers take the request as\nthat copy says.",
+        "properties": {
+          "ant": {
+            "$ref": "#/components/schemas/UserId"
+          },
+          "cancelled_at": {
+            "description": "When the prompt that asked was cancelled while the request waited, the harness answered so and the request\nneeds no decision: set only on the copy the ant publishes then.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "human": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UserId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The human the request waits for: the owner of the thread the ant answers on, else the ant's default human."
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "What the harness names the verdicts it offers, for showing only: a decision gives a verdict, never a label.\nEach is one line of 1 to [`MAX_LABEL`] characters; a reader drops any other.",
+            "type": "object"
+          },
+          "options": {
+            "description": "The verdicts the harness offers. [`Verdict::Reject`] is always among them.",
+            "items": {
+              "$ref": "#/components/schemas/Verdict"
+            },
+            "type": "array"
+          },
+          "requested_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "stand_in": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UserId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The ant's stand-in, who also gets the request while that human is away, in place of the human's own."
+          },
+          "thread_id": {
+            "$ref": "#/components/schemas/ThreadId"
+          },
+          "tool": {
+            "$ref": "#/components/schemas/ToolCall"
+          }
+        },
+        "required": [
+          "id",
+          "ant",
+          "thread_id",
+          "tool",
+          "options",
+          "requested_at",
+          "expires_at"
+        ],
+        "type": "object"
+      },
       "Archived": {
         "description": "When a thread was archived, and the last [`LogSeq`] then: a message on the thread stored after it is new\nactivity.",
         "properties": {
@@ -1772,6 +1852,112 @@
         ],
         "type": "object"
       },
+      "CallCount": {
+        "description": "Tool calls of a kind, and how many of them failed ([`TimelineEnd::calls`]).",
+        "properties": {
+          "calls": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "failed": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "calls"
+        ],
+        "type": "object"
+      },
+      "CancelReply": {
+        "description": "The answer of one daemon of `ant` to a [`CancelRequest`], on [`subject::cancelled`].",
+        "properties": {
+          "ant": {
+            "$ref": "#/components/schemas/UserId"
+          },
+          "cancelled": {
+            "description": "Whether a prompt was running on the thread and is now cancelled, its partial reply following on the thread;\nfor a withdrawal, whether the message is withdrawn.",
+            "type": "boolean"
+          },
+          "mark": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MessageMark"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For a withdrawal not made, the mark the message had already."
+          },
+          "request_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "thread_id": {
+            "$ref": "#/components/schemas/ThreadId"
+          }
+        },
+        "required": [
+          "request_id",
+          "ant",
+          "thread_id",
+          "cancelled"
+        ],
+        "type": "object"
+      },
+      "CancelRequest": {
+        "description": "A human asking the daemons of `ant` to cancel the prompt running on `thread_id`, on [`subject::cancel`] with\ncore NATS: never stored, so only daemons connected at the time hear it. Each one answers with a [`CancelReply`].\nAn assistant asks for its human on [`subject::cancel_by`], which names it, and may ask to withdraw a message\nwaiting on the thread instead.",
+        "properties": {
+          "ant": {
+            "$ref": "#/components/schemas/UserId"
+          },
+          "by": {
+            "$ref": "#/components/schemas/UserId",
+            "description": "Who asks: a human on [`subject::cancel`], which only human credentials publish to; on [`subject::cancel_by`],\nthe sender it names."
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "on_behalf_of": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UserId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The human that `by`, its assistant, asks for. A daemon honours the request only while the human's grant names\n`by` (as for an [`Envelope::on_behalf_of`]), and tells the human of what it did."
+          },
+          "sent_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "thread_id": {
+            "$ref": "#/components/schemas/ThreadId"
+          },
+          "withdraw": {
+            "description": "A message waiting on the thread to withdraw ([`MessageMark::Withdrawn`]), rather than cancel the prompt running.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "ant",
+          "thread_id",
+          "by",
+          "sent_at"
+        ],
+        "type": "object"
+      },
       "CandidateDecision": {
         "description": "The decision recorded for a scope reduction on a board with a pinned candidate: it names that candidate, which the\nremoval voids until one is recorded and verified again.",
         "properties": {
@@ -1907,7 +2093,7 @@
           {
             "properties": {
               "body": {
-                "$ref": "#/components/schemas/Envelope"
+                "$ref": "#/components/schemas/Message"
               },
               "kind": {
                 "const": "message"
@@ -2586,6 +2772,167 @@
             "type": "object"
           }
         ]
+      },
+      "ChannelPost": {
+        "description": "A post to a channel, on [`subject::chan`]: like a Slack message, either a top-level post that starts a thread or a\npost on an existing thread.\n\nPosts spend the thread's turn budget like messages between ants do: every ant's post spends a turn of what the\nthread has left ([`ChannelPost::turns_left`]), and at zero the thread goes to its owner, the human whose post started\nit, else the default human; any human's post gives the thread a fresh budget. Each post carries the turns the thread\nhas left after it, the thread's owner when known, and the ant that created the thread when an ant did.\n\nWho is a human is the caller's to say, from the [`HUMANS_BUCKET`], as [`Humans`].",
+        "properties": {
+          "admin_proof": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AdminProof"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Proof that `from` posted from a device carrying the admin role ([`AdminProof`]), signed over\n[`ChannelPost::admin_signed`], as [`Envelope::admin_proof`]. Never copied by [`ChannelPost::reply`]."
+          },
+          "allow": {
+            "description": "The tool rules the thread is narrowed to, as [`Envelope::allow`]: a webhook's post without them stands for\n[`WEBHOOK_ALLOW`], an ant's reply keeps those of the post it answers ([`ChannelPost::reply`]) and a human's has\nnone.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "attachments": {
+            "description": "The files attached to the post, stored before it under its [`ChannelPost::attachment_handle`]s. Never copied\nby [`ChannelPost::reply`].",
+            "items": {
+              "$ref": "#/components/schemas/Attachment"
+            },
+            "type": "array"
+          },
+          "channel": {
+            "$ref": "#/components/schemas/ChannelId"
+          },
+          "creator": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UserId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The ant whose top-level post started the thread, never a human. Replies keep it ([`ChannelPost::reply`]); a\nreader takes it from a top-level post's author only ([`ChannelPost::thread_creator`])."
+          },
+          "from": {
+            "$ref": "#/components/schemas/UserId"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "in_reply_to": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mentions": {
+            "description": "The users the post @mentions, in order ([`parse_mentions`] of the text, when built here); a team's lead in the\nteam's stead ([`ChannelPost::through_teams`]).",
+            "items": {
+              "$ref": "#/components/schemas/UserId"
+            },
+            "type": "array"
+          },
+          "on_behalf_of": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UserId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The human the author, its assistant, posts for, as [`Envelope::on_behalf_of`]: a reader honours it only as\n[`crate::Acting`] tells. Never copied by [`ChannelPost::reply`]."
+          },
+          "owner": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UserId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The human who started the thread. Replies keep it ([`ChannelPost::reply`])."
+          },
+          "queue": {
+            "description": "A reply that waits its turn behind the prompt running on its thread, as [`Envelope::queue`]. Never\ncopied by [`ChannelPost::reply`].",
+            "type": "boolean"
+          },
+          "quote": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Quote"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The quote of the post or message `in_reply_to` names, as a human's quoted reply carries it\n([`ChannelPost::quoting`], [`Envelope::quote`]). Never copied by [`ChannelPost::reply`]."
+          },
+          "sent_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "task": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The task whose thread the post starts, on the top-level post of a task's thread started in its board's channel\n([`ChannelPost::task_root`]). A reader takes it from a top-level post an ant wrote only\n([`ThreadOrigin::task`]). Never copied by [`ChannelPost::reply`]."
+          },
+          "teams": {
+            "description": "The teams the post @mentions, each with the lead mentioned for it ([`ChannelPost::through_teams`]): the lead's\nprompt names the team. The poster sets it; a reader takes it as a claim of the poster's, as\n[`Envelope::team`]. Never copied by [`ChannelPost::reply`].",
+            "items": {
+              "$ref": "#/components/schemas/TeamMention"
+            },
+            "type": "array"
+          },
+          "text": {
+            "type": "string"
+          },
+          "thread_id": {
+            "$ref": "#/components/schemas/ThreadId",
+            "description": "The thread the post is on. A top-level post starts a thread with its own id ([`ChannelPost::starts_thread`])."
+          },
+          "title": {
+            "description": "The title the posting ant suggests for the thread, as [`Envelope::title`]: an ant's reply on the thread\ncarries the one its MCP tool suggest_thread_title took. Never copied by [`ChannelPost::reply`].",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "turn_budget": {
+            "description": "Ant-to-ant turns left on the thread after this post.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "webhook": {
+            "description": "A webhook's post, as `ants webhook serve` and schedules send it: one that mentions nobody goes to the channel's\nmessenger, as a human's does ([`ChannelPost::to_triage`]). It goes on [`subject::webhook_chan`], which no ant's\ncredentials publish on, and any other post on [`subject::chan`], which no webhook's do: a reader takes a post\nwhose flag disagrees with its subject as forged ([`ChannelPost::check_subject`]), so no ant names a thread's\nowner with it, and no webhook passes for an ant.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "channel",
+          "thread_id",
+          "from",
+          "text",
+          "turn_budget",
+          "sent_at"
+        ],
+        "type": "object"
       },
       "ChannelRefusal": {
         "description": "Why the channel manager did not apply a [`ChannelAdminRequest`].",
@@ -3451,6 +3798,59 @@
         "title": "CursorPrincipal",
         "type": "object"
       },
+      "DeadLetter": {
+        "description": "A message an ant gave up on: it failed on every allowed delivery, or was not an envelope. Kept on\n[`subject::dead`] until the human replays or drops it.",
+        "properties": {
+          "ant": {
+            "$ref": "#/components/schemas/UserId",
+            "description": "The ant whose inbox held the message."
+          },
+          "deliveries": {
+            "description": "Deliveries the message got.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "died_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "envelope": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Envelope"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The original message, ready to replay; `None` when the payload was not an envelope."
+          },
+          "error": {
+            "description": "Why it was given up on.",
+            "type": "string"
+          },
+          "log_seq": {
+            "$ref": "#/components/schemas/LogSeq",
+            "description": "The original message's place in the messaging log."
+          },
+          "payload": {
+            "description": "The start of a payload that was not an envelope, for inspection.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "ant",
+          "log_seq",
+          "deliveries",
+          "error",
+          "died_at"
+        ],
+        "type": "object"
+      },
       "DecidedBy": {
         "description": "Who settled a tool request ([`StatusUpdate::Decided`]).",
         "oneOf": [
@@ -4028,7 +4428,7 @@
           {
             "properties": {
               "body": {
-                "$ref": "#/components/schemas/Envelope"
+                "$ref": "#/components/schemas/Message"
               },
               "kind": {
                 "const": "message"
@@ -7205,6 +7605,21 @@
         "title": "Health",
         "type": "object"
       },
+      "Hold": {
+        "description": "What a daemon holds a message for, after its tools may have run, in a [`MessageMark::Retrying`] mark.",
+        "oneOf": [
+          {
+            "const": "sign_in",
+            "description": "Its harness is not signed in.",
+            "type": "string"
+          },
+          {
+            "const": "provider_limit",
+            "description": "Its provider's usage limit.",
+            "type": "string"
+          }
+        ]
+      },
       "Home": {
         "description": "One atomic result for GET and every SSE Home snapshot/change. `count` is unavailable when its basis is uncertain.",
         "properties": {
@@ -8447,12 +8862,165 @@
         },
         "type": "object"
       },
+      "Message": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/Envelope"
+          },
+          {
+            "$ref": "#/components/schemas/ChannelPost"
+          },
+          {
+            "$ref": "#/components/schemas/NotesPost"
+          },
+          {
+            "$ref": "#/components/schemas/ApprovalRequest"
+          },
+          {
+            "$ref": "#/components/schemas/ApprovalDecision"
+          },
+          {
+            "$ref": "#/components/schemas/DeadLetter"
+          },
+          {
+            "$ref": "#/components/schemas/Timeline"
+          },
+          {
+            "$ref": "#/components/schemas/AdminOrder"
+          }
+        ],
+        "description": "A stored message, preserving the wire type of channels and thread notes.",
+        "title": "Message"
+      },
+      "MessageMark": {
+        "description": "What became of a message to an ant, in [`ATTEMPTS_BUCKET`] under its [`message_mark_key`]. The daemon creates the\nmark [`MessageMark::Started`] right before handling the message, and a human creates it\n[`MessageMark::Withdrawn`] (`ants withdraw`), or the daemon for an assistant's [`CancelRequest::withdraw`]: both\ncreate the key only if it has no value, so the first wins and the other sees what it found. After a failed attempt\nthe daemon swaps its `started` mark for [`MessageMark::Retrying`] before handing the message back for a retry, or\nholding it for a sign-in or a provider limit; taking it up again the daemon swaps that mark for `started` again,\nand a withdrawal for `withdrawn`, each by compare-and-set on the `retrying` mark, so again exactly one wins. A\ndaemon acks a withdrawn message without prompting with it, and puts [`MessageMark::Finished`] once it acked a\nmessage it started. Marks expire with the stream's messages.",
+        "oneOf": [
+          {
+            "properties": {
+              "at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "state": {
+                "const": "started",
+                "type": "string"
+              },
+              "thread_id": {
+                "$ref": "#/components/schemas/ThreadId"
+              }
+            },
+            "required": [
+              "state",
+              "thread_id",
+              "at"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "An attempt at the message failed, or met a sign-out or a provider limit after tools may have run, and it awaits\na retry: it can still be withdrawn.",
+            "properties": {
+              "at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "held": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Hold"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What the daemon holds it for, when it met a sign-out or a provider limit rather than failed."
+              },
+              "state": {
+                "const": "retrying",
+                "type": "string"
+              },
+              "thread_id": {
+                "$ref": "#/components/schemas/ThreadId"
+              }
+            },
+            "required": [
+              "state",
+              "thread_id",
+              "at"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "state": {
+                "const": "finished",
+                "type": "string"
+              },
+              "thread_id": {
+                "$ref": "#/components/schemas/ThreadId"
+              }
+            },
+            "required": [
+              "state",
+              "thread_id",
+              "at"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "by": {
+                "$ref": "#/components/schemas/UserId"
+              },
+              "held": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Hold"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What the daemon held the message for when it was withdrawn, from a [`MessageMark::Retrying`] mark."
+              },
+              "on_behalf_of": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/UserId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The human `by`, its assistant, withdrew the message for."
+              },
+              "state": {
+                "const": "withdrawn",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "by",
+              "at"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "MessagePage": {
         "description": "An opaque continuation token for a list or a bounded message snapshot.",
         "properties": {
           "items": {
             "items": {
-              "$ref": "#/components/schemas/Envelope"
+              "$ref": "#/components/schemas/Message"
             },
             "type": "array"
           },
@@ -11247,6 +11815,36 @@
         ],
         "type": "object"
       },
+      "NoReplyWhy": {
+        "description": "Why a prompt ended with no reply sent ([`TimelineEntry::NoReply`]).",
+        "oneOf": [
+          {
+            "const": "reply_to_own",
+            "description": "The message was another ant's reply to a message this ant sent, so the answer is not sent back.",
+            "type": "string"
+          },
+          {
+            "const": "completed",
+            "description": "The ant ended the turn with the `complete` tool.",
+            "type": "string"
+          },
+          {
+            "const": "steered",
+            "description": "A later message steered the prompt, whose answer went to that one; `reason` names it.",
+            "type": "string"
+          },
+          {
+            "const": "asked",
+            "description": "The ant asked a human with ask_human while answering a trail step: its answer once the human answered is the\nstep's reply.",
+            "type": "string"
+          },
+          {
+            "const": "unowned",
+            "description": "The message was a provider's wake ([`crate::Envelope::wake_provider`]) on a thread no human owns, such as a\ndream's or a reminder's on a new thread: its answer stays on the thread, sent to nobody.",
+            "type": "string"
+          }
+        ]
+      },
       "NoTrail": {
         "description": "Why an attempt used no trail, as its `task_done` gave it ([`TaskChange::Closed`]).",
         "properties": {
@@ -11535,6 +12133,68 @@
             "type": "object"
           }
         ]
+      },
+      "NotesPost": {
+        "description": "A post to the notes of a thread, on [`subject::notes`]: one shared board per thread, where the ants on it coordinate\ntogether; a post wakes nobody, and each of them can read the whole board.\n\nPosts spend the thread's turn budget like messages between ants do, and each carries what is left. The post that\nspends the last turn hands the thread to the human, and the notes take no more ant posts until the human posts\nthere with a fresh budget.",
+        "properties": {
+          "attachments": {
+            "description": "The files attached to the post, stored before it under its [`NotesPost::attachment_handle`]s.",
+            "items": {
+              "$ref": "#/components/schemas/Attachment"
+            },
+            "type": "array"
+          },
+          "from": {
+            "$ref": "#/components/schemas/UserId"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "on_behalf_of": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UserId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The human the author, its assistant, posts for, as [`Envelope::on_behalf_of`]: a reader honours it only as\n[`crate::Acting`] tells."
+          },
+          "sent_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "thread_id": {
+            "$ref": "#/components/schemas/ThreadId"
+          },
+          "title": {
+            "description": "The title the posting ant suggests for the thread, as [`Envelope::title`]: an ant's reply posted to the notes\ncarries the one its MCP tool suggest_thread_title took.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "turn_budget": {
+            "description": "Turns left in the notes after this post.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "thread_id",
+          "from",
+          "text",
+          "turn_budget",
+          "sent_at"
+        ],
+        "type": "object"
       },
       "NoticeKind": {
         "description": "What a daemon's notice ([`Envelope::notice`]) tells of.",
@@ -12584,6 +13244,41 @@
           }
         ]
       },
+      "PromptEnd": {
+        "description": "How a prompt ended ([`TimelineEntry::Ended`]).",
+        "oneOf": [
+          {
+            "const": "replied",
+            "description": "Its answer went out as a reply, a steering message's or a restart's interruption told in it.",
+            "type": "string"
+          },
+          {
+            "const": "no_reply",
+            "description": "It ended with no reply sent ([`TimelineEntry::NoReply`] tells why).",
+            "type": "string"
+          },
+          {
+            "const": "cancelled",
+            "description": "A human, or an assistant for its human, cancelled it.",
+            "type": "string"
+          },
+          {
+            "const": "capped",
+            "description": "A prompt limit or spending cap cut it, or its spend reached a cap.",
+            "type": "string"
+          },
+          {
+            "const": "failed",
+            "description": "The harness failed it after it began.",
+            "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "A value from a newer daemon.",
+            "type": "string"
+          }
+        ]
+      },
       "ProviderMemories": {
         "description": "The memories view of an ant's provider.",
         "properties": {
@@ -12763,6 +13458,29 @@
         },
         "type": "object"
       },
+      "QueueOperation": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/CancelRequest"
+          },
+          {
+            "$ref": "#/components/schemas/QueueRequest"
+          }
+        ],
+        "description": "Inspect an ant's queue, cancel its running prompt, or withdraw a waiting message.",
+        "title": "QueueOperation"
+      },
+      "QueueOperationReply": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/QueueReply"
+          },
+          {
+            "$ref": "#/components/schemas/CancelReply"
+          }
+        ],
+        "title": "QueueOperationReply"
+      },
       "QueuePage": {
         "description": "An opaque continuation token for a list or a bounded message snapshot.",
         "properties": {
@@ -12830,7 +13548,6 @@
           "ant",
           "messages"
         ],
-        "title": "QueueReply",
         "type": "object"
       },
       "QueueRequest": {
@@ -19522,6 +20239,22 @@
         "title": "TeamDirectory",
         "type": "object"
       },
+      "TeamMention": {
+        "description": "A team a [`ChannelPost`] @mentions, which mentions the team's `lead` in its stead ([`ChannelPost::through_teams`]).",
+        "properties": {
+          "lead": {
+            "$ref": "#/components/schemas/UserId"
+          },
+          "team": {
+            "$ref": "#/components/schemas/UserId"
+          }
+        },
+        "required": [
+          "team",
+          "lead"
+        ],
+        "type": "object"
+      },
       "TeamOp": {
         "description": "One change an ant asks for in a [`TeamAdminRequest`], of the request's team.",
         "oneOf": [
@@ -20102,6 +20835,308 @@
         "title": "ThreadState",
         "type": "object"
       },
+      "Timeline": {
+        "description": "Part of the tool-call timeline of `ant` on a thread: the calls of the prompt that handled `message` that changed\nsince the last record, the prompt's plan as last reported, its tool requests rejected, whether it ended with no\nreply sent, and how it ended ([`TimelineEntry::Ended`]), stored on [`subject::timeline`]. A record holds 1 to\n[`MAX_TIMELINE_ENTRIES`] entries, never a tool's input or output, message text or thoughts, but for the final text\nof a prompt that ended with no reply sent ([`TimelineEntry::NoReply`]), which no message carries. Calls are merged\nby message and call id, later records replacing earlier ones ([`Timelines`]). Readers ignore unknown entry kinds\nand fields.",
+        "properties": {
+          "ant": {
+            "$ref": "#/components/schemas/UserId"
+          },
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/TimelineEntry"
+            },
+            "type": "array"
+          },
+          "message": {
+            "description": "The message whose prompt the record covers.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "omitted": {
+            "description": "How many tool calls of the prompt were left out so far, past [`MAX_TIMELINE_CALLS`].",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_id": {
+            "$ref": "#/components/schemas/ThreadId"
+          }
+        },
+        "required": [
+          "ant",
+          "thread_id",
+          "message",
+          "entries",
+          "at"
+        ],
+        "type": "object"
+      },
+      "TimelineCall": {
+        "description": "A tool call as a [`Timeline`] record holds it.",
+        "properties": {
+          "duration_ms": {
+            "description": "How long the call ran, once it completed or failed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "The ACP tool call id, unique within the prompt.",
+            "type": "string"
+          },
+          "paths": {
+            "description": "The paths of the call's ACP locations, at most [`MAX_TOOL_PATHS`] of at most [`MAX_TIMELINE_PATH`] characters,\nredacted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "started": {
+            "description": "When the daemon first heard of the call.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "status": {
+            "description": "ACP tool call status ([`call_status`](crate::call_status)): pending, in_progress, completed or failed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "description": "At most [`MAX_TIMELINE_TITLE`] characters, redacted.",
+            "type": "string"
+          },
+          "tool_kind": {
+            "description": "ACP tool kind ([`tool_kind`](crate::tool_kind)): read, edit, execute and so on.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "started"
+        ],
+        "type": "object"
+      },
+      "TimelineEnd": {
+        "description": "How a prompt ended and what it took ([`TimelineEntry::Ended`]): the measures of the ant's work the daemon keeps.",
+        "properties": {
+          "asked": {
+            "description": "How many tool requests the prompt asked of humans or the ant's chain.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "calls": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/CallCount"
+            },
+            "description": "The prompt's tool calls by ACP kind, `other` for those without one: all of them, those past\n[`MAX_TIMELINE_CALLS`] that the timeline only counts included.",
+            "type": "object"
+          },
+          "cost": {
+            "description": "The cost in US dollars the harness reported the prompt spent.",
+            "format": "double",
+            "type": "number"
+          },
+          "duration_ms": {
+            "description": "How long the prompt ran, from when it got its thread's harness: a wait for a free one is not counted.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "how": {
+            "$ref": "#/components/schemas/PromptEnd"
+          },
+          "rebuilt": {
+            "description": "Whether the thread's session was rebuilt for the prompt: lost, or outgrown and started anew.",
+            "type": "boolean"
+          },
+          "sense_calls": {
+            "description": "How many of the prompt's tool calls called the built-in sense's own tools (`sense_<tool>`).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tokens": {
+            "description": "The tokens the harness reported the prompt spent.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "how",
+          "duration_ms"
+        ],
+        "type": "object"
+      },
+      "TimelineEntry": {
+        "description": "One entry of a [`Timeline`] record, tagged by `type`.",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/TimelineCall",
+            "properties": {
+              "type": {
+                "const": "tool",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The prompt's plan as last reported, replacing any earlier one.",
+            "properties": {
+              "steps": {
+                "items": {
+                  "$ref": "#/components/schemas/PlanStep"
+                },
+                "type": "array"
+              },
+              "type": {
+                "const": "plan",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "steps"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The prompt ended with no reply sent: why, the reason the ant gave to `complete` if any, and the turn's final text,\nwhich went to nobody.",
+            "properties": {
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "text": {
+                "type": "string"
+              },
+              "type": {
+                "const": "no_reply",
+                "type": "string"
+              },
+              "why": {
+                "$ref": "#/components/schemas/NoReplyWhy"
+              }
+            },
+            "required": [
+              "type",
+              "why"
+            ],
+            "type": "object"
+          },
+          {
+            "$ref": "#/components/schemas/TimelineRejection",
+            "description": "A tool request of the prompt was rejected: by whoever decided it, or as it expired unanswered.",
+            "properties": {
+              "type": {
+                "const": "rejected",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "$ref": "#/components/schemas/TimelineEnd",
+            "description": "How the prompt ended, in a record of its own once it did: one per run of the prompt.",
+            "properties": {
+              "type": {
+                "const": "ended",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "An entry of a kind this version does not know, read as this and ignored: a reader older than a kind skips it\n(one before [`TimelineEntry::NoReply`] skips that). Stays the last variant.",
+            "properties": {
+              "type": {
+                "const": "unknown",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "TimelineRejection": {
+        "description": "A tool request rejected ([`TimelineEntry::Rejected`]), as the ant's approver settled it.",
+        "properties": {
+          "by": {
+            "$ref": "#/components/schemas/DecidedBy",
+            "description": "Who rejected it: a human, an ant of the chain, or its expiry."
+          },
+          "decider": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UserId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The human or ant of the chain that rejected it; none for an expiry."
+          },
+          "kind": {
+            "description": "ACP tool kind of the call asked for ([`tool_kind`](crate::tool_kind)).",
+            "type": "string"
+          },
+          "request": {
+            "description": "The approval request's id.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "title": {
+            "description": "The call's title as the request showed it: redacted, at most [`MAX_TIMELINE_TITLE`] characters.",
+            "type": "string"
+          },
+          "via": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UserId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The assistant that rejected it for that human."
+          }
+        },
+        "required": [
+          "request",
+          "title",
+          "by"
+        ],
+        "type": "object"
+      },
       "TipId": {
         "description": "A trail tip's id, unique within its trail's tips: 8 of `a-z` and `2-7` (lowercase base32), one key token in\n[`crate::TRAIL_TIPS_BUCKET`], short enough to name a tip by.",
         "type": "string"
@@ -20127,6 +21162,37 @@
         },
         "required": [
           "at"
+        ],
+        "type": "object"
+      },
+      "ToolCall": {
+        "description": "The tool call a harness asks permission for, as the human gets to see it.",
+        "properties": {
+          "input": {
+            "description": "The harness's raw input for the tool (JSON), shortened if long.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "description": "ACP tool kind ([`tool_kind`](crate::tool_kind)): read, edit, delete, move, search, execute, think, fetch,\nswitch_mode or other.",
+            "type": "string"
+          },
+          "locations": {
+            "description": "Files the call touches.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "title"
         ],
         "type": "object"
       },
@@ -22029,6 +23095,21 @@
           "by"
         ],
         "type": "object"
+      },
+      "WritableMessage": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/Envelope"
+          },
+          {
+            "$ref": "#/components/schemas/ChannelPost"
+          },
+          {
+            "$ref": "#/components/schemas/NotesPost"
+          }
+        ],
+        "description": "The writable message types; read-only message classes are never accepted by POST.",
+        "title": "WritableMessage"
       }
     },
     "securitySchemes": {
@@ -26496,7 +27577,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/Envelope"
+                "$ref": "#/components/schemas/WritableMessage"
               }
             }
           },
@@ -26507,7 +27588,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Envelope"
+                  "$ref": "#/components/schemas/Message"
                 }
               }
             },
@@ -26710,7 +27791,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Envelope"
+                  "$ref": "#/components/schemas/Message"
                 }
               }
             },
@@ -27427,7 +28508,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/QueueRequest"
+                "$ref": "#/components/schemas/QueueOperation"
               }
             }
           },
@@ -27438,7 +28519,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/QueueReply"
+                  "$ref": "#/components/schemas/QueueOperationReply"
                 }
               }
             },
@@ -27591,10 +28672,11 @@
           "roles": [
             "human",
             "admin",
+            "assistant_of",
             "keeper",
             "server"
           ],
-          "row": "human"
+          "row": "self_only"
         },
         "x-ants-scopes": [
           "messages"

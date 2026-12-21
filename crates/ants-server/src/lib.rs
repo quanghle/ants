@@ -2,6 +2,7 @@
 
 mod auth;
 mod config;
+mod messaging;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -61,15 +62,7 @@ impl Service {
         let listener = self.bind().await?;
         tracing::info!(listen = %listener.local_addr()?, "ants-server listening");
         if let Some(watcher) = self.state.bus.as_ref() {
-            let (_client, js) = ants_daemon::bus::connect_for_account(
-                &watcher.url,
-                &watcher.creds,
-                watcher.js_domain.as_ref(),
-                &ants_proto::UserId::server(),
-                "ants-server",
-                &watcher.colony,
-            )
-            .await?;
+            let js = watcher.connect().await?;
             let kv = js
                 .get_key_value(ants_proto::DEVICES_BUCKET)
                 .await
@@ -134,7 +127,7 @@ impl Service {
         let service = self.clone();
         let handler = service_fn(move |request| {
             let service = service.clone();
-            async move { Ok::<_, Infallible>(service.request(request).await) }
+            async move { Ok::<_, Infallible>(Box::pin(service.request(request)).await) }
         });
         let builder = Builder::new(TokioExecutor::new());
         if let Some(tls) = &self.tls {
@@ -157,7 +150,7 @@ impl Service {
 
     async fn request(&self, request: Request<hyper::body::Incoming>) -> Response<Body> {
         let origin = request.headers().get(header::ORIGIN).cloned();
-        let mut response = self.handle(request).await.unwrap_or_else(problem);
+        let mut response = Box::pin(self.handle(request)).await.unwrap_or_else(problem);
         response.headers_mut().insert("ants-version", HeaderValue::from_static(env!("CARGO_PKG_VERSION")));
         if let Ok(value) = HeaderValue::from_str(&api::PROTOCOL.to_string()) {
             response.headers_mut().insert("ants-protocol", value);
@@ -214,46 +207,86 @@ impl Service {
             if !route.allows(Some(principal.role)) {
                 return Err(failure(ErrorCode::Forbidden));
             }
-            let idempotency = if matches!(head.method, Method::POST | Method::PUT | Method::DELETE) {
-                let key = idempotency(&head.headers)?;
-                colony.idempotency(&principal, key, &body)?;
-                Some(key)
-            } else {
-                None
-            };
-            if let Some(path_human) = path_human(path)
-                && route.policy.row == Some(api::RowRule::Human)
-                && !principal.owns(path_human)
-            {
-                return Err(failure(ErrorCode::NotYours));
-            }
-            if let Some(capability) = route.policy.capability
-                && !principal.capabilities().contains(&capability)
-            {
-                return Err(failure(ErrorCode::CapabilityMissing));
-            }
-            if let Some(sender) = sender(&body, route)
-                && sender != principal.user.id.as_str()
-            {
-                return Err(failure(ErrorCode::NotYours));
-            }
-            let epoch = colony.epoch();
-            let mut result = self.authorized(route, path, &head.headers, &body, &principal, &colony)?;
-            colony.fence(&principal, epoch)?;
-            if let Some(key) = idempotency {
-                colony.remember_idempotency(&principal, key, &body).map_err(|error| {
-                    tracing::error!(%error, "persisting service idempotency");
-                    failure(ErrorCode::Unavailable)
-                })?;
-            }
-            if let Ok(value) = HeaderValue::from_str(&colony.epoch().to_string()) {
-                result.headers_mut().insert("ants-authz-epoch", value);
-            }
-            return Ok(result);
+            return self.dispatch(route, path, &head, &body, &principal, &colony).await;
         } else if route.policy.auth == Auth::Directory {
             return Err(failure(ErrorCode::Unavailable));
         }
         Err(failure(ErrorCode::Unavailable))
+    }
+
+    async fn dispatch(
+        &self,
+        route: &Route,
+        path: &str,
+        head: &hyper::http::request::Parts,
+        body: &[u8],
+        principal: &Principal,
+        colony: &Arc<Colony>,
+    ) -> ApiResult<Response<Body>> {
+        let idempotency = if matches!(head.method, Method::POST | Method::PUT | Method::DELETE) {
+            let key = idempotency(&head.headers)?;
+            colony.idempotency(principal, key, body)?;
+            Some(key)
+        } else {
+            None
+        };
+        let held = idempotency.map(|key| colony.inflight(key));
+        let _held = if let Some(held) = held { Some(held.lock_owned().await) } else { None };
+        if let Some(key) = idempotency {
+            colony.idempotency(principal, key, body)?;
+        }
+        if let Some(path_human) = path_human(path)
+            && route.policy.row == Some(api::RowRule::Human)
+            && !principal.owns(&decode(path_human))
+        {
+            return Err(failure(ErrorCode::NotYours));
+        }
+        if let Some(capability) = route.policy.capability
+            && !principal.capabilities().contains(&capability)
+        {
+            return Err(failure(ErrorCode::CapabilityMissing));
+        }
+        if let Some(sender) = sender(body, route)
+            && sender != principal.user.id.as_str()
+        {
+            return Err(failure(ErrorCode::NotYours));
+        }
+        if let Some(key) = idempotency
+            && let Some(mut result) = colony.response(key)
+        {
+            colony.fence(principal, colony.epoch())?;
+            if let Ok(value) = HeaderValue::from_str(&colony.epoch().to_string()) {
+                result.headers_mut().insert("ants-authz-epoch", value);
+            }
+            return Ok(result);
+        }
+
+        let epoch = colony.epoch();
+        let mut result = match Box::pin(self.authorized(route, path, &head.headers, body, principal, colony)).await {
+            Ok(result) => result,
+            Err(value) if idempotency.is_some() && (400..500).contains(&value.status) && value.status != 429 => {
+                problem(value)
+            }
+            Err(value) => return Err(value),
+        };
+        colony.fence(principal, epoch)?;
+        if let Some(key) = idempotency {
+            let (parts, result_body) = result.into_parts();
+            let response_body = result_body.collect().await.map_err(|_| failure(ErrorCode::Unavailable))?.to_bytes();
+            result = Response::from_parts(parts, Body::new(Full::new(response_body.clone())));
+            if result.status().is_success()
+                || (400..500).contains(&result.status().as_u16()) && result.status() != StatusCode::TOO_MANY_REQUESTS
+            {
+                colony.remember_response(principal, key, &result, response_body.to_vec(), body).map_err(|error| {
+                    tracing::error!(%error, "persisting service response");
+                    failure(ErrorCode::Unavailable)
+                })?;
+            }
+        }
+        if let Ok(value) = HeaderValue::from_str(&colony.epoch().to_string()) {
+            result.headers_mut().insert("ants-authz-epoch", value);
+        }
+        Ok(result)
     }
 
     fn authenticate(
@@ -280,7 +313,7 @@ impl Service {
         Ok((principal, colony))
     }
 
-    fn authorized(
+    async fn authorized(
         &self,
         route: &Route,
         path: &str,
@@ -320,52 +353,185 @@ impl Service {
                 })?;
                 json(DeviceRevocation { epoch: Some(colony.epoch()), ..revocation })
             }
-            ("GET", "/v1/colonies/{c}/events") => {
-                let values = query(path, "scope");
-                let scopes = values.iter().map(|v| decode(v)).collect::<Vec<_>>();
-                let scopes = api::scopes(&scopes.iter().map(String::as_str).collect::<Vec<_>>()).map_err(failure)?;
-                if scopes.is_empty()
-                    || scopes.iter().any(|scope| {
-                        !route.allows_scope_for(
-                            principal.role,
-                            scope.as_str(),
-                            principal.user.id.as_str(),
-                            principal.assistant_of.as_ref().map(ants_proto::UserId::as_str),
-                        )
-                    })
-                {
-                    return Err(failure(ErrorCode::Forbidden));
-                }
-                let stream = query(path, "stream")
-                    .into_iter()
-                    .next()
-                    .and_then(|id| uuid::Uuid::parse_str(id).ok())
-                    .ok_or_else(|| failure(ErrorCode::InvalidRequest))?;
-                if headers.contains_key("last-event-id") {
-                    return Err(failure(ErrorCode::InvalidCursor));
-                }
-                let receiver =
-                    colony.stream(principal, stream, scopes.iter().any(|scope| scope.as_str() == "revocations"))?;
-                let stream = futures::stream::unfold(receiver, |mut receiver| async move {
-                    loop {
-                        match receiver.recv().await {
-                            Ok(Some(value)) => return Some((Ok(Frame::data(Bytes::from(value))), receiver)),
-                            Ok(None) => return None,
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
-                        }
-                    }
-                });
-                let body = Body::new(StreamBody::new(stream));
-                let mut response = Response::new(body);
-                *response.status_mut() = StatusCode::OK;
-                response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
-                response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-                Ok(response)
-            }
-            _ => Err(failure(ErrorCode::Unavailable)),
+            ("GET", "/v1/colonies/{c}/events") => self.events(route, path, headers, principal, colony).await,
+            _ => Box::pin(messaging::handle(route, path, headers, body, principal, &self.state)).await,
         }
     }
+    async fn events(
+        &self,
+        route: &Route,
+        path: &str,
+        headers: &HeaderMap,
+        principal: &Principal,
+        colony: &Colony,
+    ) -> ApiResult<Response<Body>> {
+        let values = query(path, "scope");
+        let scopes = values.iter().map(|v| decode(v)).collect::<Vec<_>>();
+        let scopes = api::scopes(&scopes.iter().map(String::as_str).collect::<Vec<_>>()).map_err(failure)?;
+        if scopes.is_empty()
+            || scopes.iter().any(|scope| {
+                !route.allows_scope_for(
+                    principal.role,
+                    scope.as_str(),
+                    principal.user.id.as_str(),
+                    principal.assistant_of.as_ref().map(ants_proto::UserId::as_str),
+                )
+            })
+        {
+            return Err(failure(ErrorCode::Forbidden));
+        }
+        let stream = event_stream(path)?;
+        let cursor = headers.get("last-event-id").and_then(|v| v.to_str().ok());
+        let mut receiver =
+            colony.stream(principal, stream, scopes.iter().any(|scope| scope.as_str() == "revocations"))?;
+        let messaging = scopes.iter().any(|scope| scope.as_str() != "revocations");
+        let initial = if messaging {
+            messaging::snapshots(&self.state, principal, colony, &scopes, cursor).await?
+        } else if cursor.is_some() {
+            return Err(failure(ErrorCode::InvalidCursor));
+        } else {
+            Vec::new()
+        };
+        let (sender, updates) = tokio::sync::mpsc::channel(128);
+        let mut live = LiveState::new(cursor, &initial).map_err(|error| {
+            tracing::warn!(%error, "reading the initial live scope state");
+            failure(ErrorCode::Unavailable)
+        })?;
+        let (state, colony, principal) = (
+            self.state.clone(),
+            self.state.colonies.get(&colony.key).cloned().ok_or_else(|| failure(ErrorCode::NotFound))?,
+            principal.clone(),
+        );
+        tokio::spawn(async move {
+            for frame in initial {
+                if sender.send(Some(frame)).await.is_err() {
+                    return;
+                }
+            }
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    value = receiver.recv() => match value {
+                        Ok(Some(value)) => { if sender.send(Some(value)).await.is_err() { break; } }
+                        Ok(None) | Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
+                    },
+                    _ = interval.tick(), if messaging => {
+                        let frames = match messaging::snapshots(&state, &principal, &colony, &scopes, live.cursor.as_deref()).await {
+                            Ok(frames) => frames,
+                            Err(_) => { break; }
+                        };
+                        for frame in frames {
+                            let forwarded = match live.forward(frame) {
+                                Ok(forwarded) => forwarded,
+                                Err(error) => { tracing::warn!(%error, "forwarding a live scope event"); return; }
+                            };
+                            for frame in forwarded {
+                                if sender.send(Some(frame)).await.is_err() { return; }
+                            }
+                        }
+                    }
+                    _ = sender.closed() => break,
+                }
+            }
+        });
+        let stream = futures::stream::unfold(updates, |mut updates| async move {
+            updates.recv().await.flatten().map(|value| (Ok(Frame::data(Bytes::from(value))), updates))
+        });
+        let body = Body::new(StreamBody::new(stream));
+        let mut response = Response::new(body);
+        *response.status_mut() = StatusCode::OK;
+        response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+        response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        Ok(response)
+    }
+}
+
+#[derive(Default)]
+struct LiveState {
+    cursor: Option<String>,
+    home: std::collections::HashMap<String, std::collections::HashMap<String, api::Entity>>,
+    resets: std::collections::HashSet<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct FrameScope {
+    scope: api::Scope,
+}
+
+impl LiveState {
+    fn new(cursor: Option<&str>, frames: &[String]) -> std::result::Result<Self, serde_json::Error> {
+        let mut live = Self { cursor: cursor.map(str::to_owned), ..Self::default() };
+        for frame in frames {
+            if let Some(id) = frame.lines().find_map(|line| line.strip_prefix("id: ")) {
+                live.cursor = Some(id.to_owned());
+            }
+            if frame.lines().any(|line| line == "event: snapshot") {
+                let data = frame.lines().find_map(|line| line.strip_prefix("data: ")).unwrap_or_default();
+                if serde_json::from_str::<FrameScope>(data)?.scope.as_str().starts_with("home:") {
+                    let snapshot: api::Snapshot = serde_json::from_str(data)?;
+                    live.home.insert(
+                        snapshot.scope.to_string(),
+                        snapshot.entities.into_iter().map(|e| (e.key.clone(), e)).collect(),
+                    );
+                }
+            }
+        }
+        Ok(live)
+    }
+
+    fn forward(&mut self, frame: String) -> std::result::Result<Vec<String>, serde_json::Error> {
+        if let Some(id) = frame.lines().find_map(|line| line.strip_prefix("id: ")) {
+            self.cursor = Some(id.to_owned());
+        }
+        let event = frame.lines().find_map(|line| line.strip_prefix("event: "));
+        if !matches!(event, Some("resync_required" | "snapshot")) {
+            return Ok(vec![frame]);
+        }
+        let data = frame.lines().find_map(|line| line.strip_prefix("data: ")).unwrap_or_default();
+        if event == Some("resync_required") {
+            let resync: api::ResyncRequired = serde_json::from_str(data)?;
+            if resync.scope.as_str().starts_with("home:") {
+                self.home.remove(resync.scope.as_str());
+                self.resets.insert(resync.scope.to_string());
+            }
+            return Ok(vec![frame]);
+        }
+        if !serde_json::from_str::<FrameScope>(data)?.scope.as_str().starts_with("home:") {
+            return Ok(vec![frame]);
+        }
+        let snapshot: api::Snapshot = serde_json::from_str(data)?;
+        let old = self.home.entry(snapshot.scope.to_string()).or_default();
+        if self.resets.remove(snapshot.scope.as_str()) || snapshot.entities.is_empty() {
+            *old = snapshot.entities.into_iter().map(|e| (e.key.clone(), e)).collect();
+            return Ok(vec![frame]);
+        }
+        let mut forwarded = Vec::new();
+        for entity in snapshot.entities {
+            if old.get(&entity.key).is_none_or(|previous| previous.rev != entity.rev || previous.body != entity.body) {
+                let event = api::Event::Change(api::Change {
+                    scope: snapshot.scope.clone(),
+                    kind: entity.kind,
+                    key: entity.key.clone(),
+                    rev: entity.rev,
+                    op: api::ChangeOp::Put,
+                    body: entity.body.clone(),
+                });
+                forwarded.push(event.frame(self.cursor.as_deref())?);
+            }
+            old.insert(entity.key.clone(), entity);
+        }
+        Ok(forwarded)
+    }
+}
+
+fn event_stream(path: &str) -> ApiResult<uuid::Uuid> {
+    query(path, "stream")
+        .into_iter()
+        .next()
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        .ok_or_else(|| failure(ErrorCode::InvalidRequest))
 }
 
 fn idempotency(headers: &HeaderMap) -> ApiResult<Uuid> {
@@ -383,7 +549,7 @@ fn colony_path(path: &str) -> Option<&str> {
 
 fn path_human(path: &str) -> Option<&str> {
     let parts: Vec<_> = path.split('/').collect();
-    if parts.get(3) == Some(&"home") || parts.get(3) == Some(&"thread-states") { parts.get(4).copied() } else { None }
+    if parts.get(4) == Some(&"home") || parts.get(4) == Some(&"thread-states") { parts.get(5).copied() } else { None }
 }
 
 fn sender(body: &[u8], route: &Route) -> Option<String> {
@@ -395,8 +561,8 @@ fn sender(body: &[u8], route: &Route) -> Option<String> {
         return value.get("admin")?.as_str().map(str::to_owned);
     }
     let field = match route.request? {
-        "Envelope" => "from",
-        "TaskRequest" | "QueueRequest" | "MemoriesRequest" | "TrailRequest" => "by",
+        "Envelope" | "Message" => "from",
+        "TaskRequest" | "QueueRequest" | "QueueOperation" | "MemoriesRequest" | "TrailRequest" => "by",
         "ChannelAdminRequest" | "TeamAdminRequest" | "SaveTrailRequest" | "ReactionsRequest" => "ant",
         _ => return None,
     };

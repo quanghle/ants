@@ -1,0 +1,1600 @@
+//! Messaging HTTP operations over the internal JetStream stores.
+
+use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
+use std::time::Duration;
+
+use ants_client::{facts::Facts, home, parser::Parser};
+use ants_daemon::{
+    bus,
+    delivery::dead,
+    records::{
+        direct_kv::{DirectKv, Lookup},
+        reactions,
+    },
+    stream::reading::{self, Reading},
+};
+use ants_proto::{
+    api::{self, ErrorCode, Route},
+    *,
+};
+use async_nats::jetstream::{self, consumer::DeliverPolicy};
+use chrono::{DateTime, Utc};
+use futures::StreamExt as _;
+use hyper::{HeaderMap, Response, header};
+
+use crate::{ApiResult, Body, auth::Principal, decode, failure, json, query, state::State};
+
+pub(crate) async fn handle(
+    route: &Route,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: &Principal,
+    state: &State,
+) -> ApiResult<Response<Body>> {
+    let js = state.bus.as_ref().ok_or_else(|| failure(ErrorCode::Unavailable))?.connect().await.map_err(unavailable)?;
+    let parts: Vec<_> = path.split('?').next().unwrap_or(path).split('/').collect();
+    let part = |i| parts.get(i).copied().map(decode);
+    let human = |i| part(i).and_then(|s| s.parse::<UserId>().ok()).ok_or_else(|| failure(ErrorCode::InvalidRequest));
+    let uuid = |i| {
+        part(i)
+            .and_then(|s| Uuid::parse_str(&s).ok())
+            .filter(|id| id.get_version_num() == 7)
+            .ok_or_else(|| failure(ErrorCode::InvalidRequest))
+    };
+    let domain = state.bus.as_ref().and_then(|bus| bus.js_domain.as_ref());
+    let (method, route_path) = (route.method, route.path);
+    let request = MessagingRequest { js, domain, path, headers, body, principal, route };
+    match (method, route_path) {
+        ("POST", "/v1/colonies/{c}/messages") => message_write(&request).await,
+        ("GET", "/v1/colonies/{c}/messages/{id}") => {
+            let id = uuid(5)?;
+            let message =
+                find_message(js, principal, Some(id), None, MessageRange::default(), 1, MessageMode::Messages).await?;
+            let (rev, value) = message.into_iter().next().ok_or_else(|| failure(ErrorCode::NotFound))?;
+            with_rev(json(value)?, rev)
+        }
+        ("GET", "/v1/colonies/{c}/threads/{t}/messages") => {
+            let thread =
+                part(5).and_then(|s| s.parse::<ThreadId>().ok()).ok_or_else(|| failure(ErrorCode::InvalidRequest))?;
+            let limit = limit(path)?;
+            let after = query(path, "after")
+                .first()
+                .map(|s| decode(s).parse::<u64>())
+                .transpose()
+                .map_err(|_| failure(ErrorCode::InvalidRequest))?;
+            let messages = find_message(
+                js,
+                principal,
+                None,
+                Some(&thread),
+                MessageRange { after, through: None },
+                limit,
+                MessageMode::Messages,
+            )
+            .await?;
+            page(messages)
+        }
+        ("GET", "/v1/colonies/{c}/inbox") => {
+            let limit = limit(path)?;
+            let after = query(path, "cursor")
+                .first()
+                .map(|s| decode(s).parse::<u64>())
+                .transpose()
+                .map_err(|_| failure(ErrorCode::InvalidRequest))?;
+            let messages = find_message(
+                js,
+                principal,
+                None,
+                None,
+                MessageRange { after, through: None },
+                limit,
+                MessageMode::Inbox,
+            )
+            .await?;
+            page(messages)
+        }
+        ("PUT", "/v1/colonies/{c}/read-marks/{name}") => read_mark(&request).await,
+        ("POST", "/v1/colonies/{c}/reactions") => reaction(&request).await,
+        ("POST", "/v1/colonies/{c}/attachments") => attachment_write(&request).await,
+        ("GET", "/v1/colonies/{c}/attachments/{id}") => attachment_read(&request).await,
+        (
+            "GET" | "PUT",
+            "/v1/colonies/{c}/thread-states/{human}/reminders"
+            | "/v1/colonies/{c}/thread-states/{human}/snoozes"
+            | "/v1/colonies/{c}/thread-states/{human}/marks"
+            | "/v1/colonies/{c}/thread-states/{human}/done",
+        ) => thread_state(&request).await,
+        ("GET", "/v1/colonies/{c}/home/{human}") => {
+            let human = human(5)?;
+            if !principal.owns(human.as_str()) {
+                return Err(failure(ErrorCode::NotYours));
+            }
+            let colony = state.colonies.get(parts[3]).ok_or_else(|| failure(ErrorCode::NotFound))?;
+            let home = make_home(js, domain, colony, &human).await?;
+            json(home)
+        }
+        ("POST", "/v1/colonies/{c}/tool-requests/{id}/decision") => decision(&request).await,
+        ("POST", "/v1/colonies/{c}/dead/{id}/replay" | "/v1/colonies/{c}/dead/{id}/drop") => dead(&request).await,
+        ("POST", "/v1/colonies/{c}/queue") => queue(&request).await,
+        ("POST", "/v1/colonies/{c}/channels/{name}/admin") => channel_admin(&request).await,
+        _ => Err(failure(ErrorCode::Unavailable)),
+    }
+}
+
+struct MessagingRequest<'a> {
+    js: &'a jetstream::Context,
+    domain: Option<&'a JsDomain>,
+    path: &'a str,
+    headers: &'a HeaderMap,
+    body: &'a [u8],
+    principal: &'a Principal,
+    route: &'a Route,
+}
+
+async fn message_write(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
+    let (js, domain, headers, body, principal) = (r.js, r.domain, r.headers, r.body, r.principal);
+
+    if let Ok(envelope) = serde_json::from_slice::<Envelope>(body) {
+        if envelope.from != principal.user.id
+            || envelope.id.get_version_num() != 7
+            || envelope.check_subject(&envelope.subject()).is_err()
+        {
+            return Err(failure(ErrorCode::InvalidRequest));
+        }
+        if let Some(on_behalf) = &envelope.on_behalf_of
+            && principal.assistant_of.as_ref() != Some(on_behalf)
+        {
+            return Err(failure(ErrorCode::NotYours));
+        }
+        if let Some(owner) = &envelope.owner
+            && matches!(principal.role, api::Role::Human | api::Role::Admin)
+            && owner != &principal.user.id
+        {
+            return Err(failure(ErrorCode::NotYours));
+        }
+        if envelope.id != crate::idempotency(headers)? {
+            return Err(failure(ErrorCode::InvalidRequest));
+        }
+        if let Some(owner) = &envelope.owner
+            && matches!(principal.role, api::Role::Human | api::Role::Admin)
+        {
+            ants_daemon::records::owners::record(js, domain, &envelope.thread_id, &envelope.to, owner)
+                .await
+                .map_err(unavailable)?;
+        }
+        stored(js, &envelope.subject(), &envelope, &envelope.id.to_string()).await?;
+        return json(envelope);
+    }
+    let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| failure(ErrorCode::InvalidRequest))?;
+    if value.get("channel").is_some() {
+        let post: ChannelPost = serde_json::from_value(value).map_err(|_| failure(ErrorCode::InvalidRequest))?;
+        if post.on_behalf_of.as_ref().is_some_and(|h| principal.assistant_of.as_ref() != Some(h)) {
+            return Err(failure(ErrorCode::NotYours));
+        }
+        if post.from != principal.user.id || post.id != crate::idempotency(headers)? {
+            return Err(failure(ErrorCode::NotYours));
+        }
+        stored(js, &post.subject(), &post, &post.id.to_string()).await?;
+        json(post)
+    } else {
+        let post: NotesPost = serde_json::from_value(value).map_err(|_| failure(ErrorCode::InvalidRequest))?;
+        if post.on_behalf_of.as_ref().is_some_and(|h| principal.assistant_of.as_ref() != Some(h)) {
+            return Err(failure(ErrorCode::NotYours));
+        }
+        if post.from != principal.user.id || post.id != crate::idempotency(headers)? {
+            return Err(failure(ErrorCode::NotYours));
+        }
+        stored(js, &post.subject(), &post, &post.id.to_string()).await?;
+        json(post)
+    }
+}
+
+async fn reaction(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
+    let (js, domain, headers, body, principal) = (r.js, r.domain, r.headers, r.body, r.principal);
+
+    let request: ReactionsRequest = serde_json::from_slice(body).map_err(|_| failure(ErrorCode::InvalidRequest))?;
+    if request.ant != principal.user.id || request.id != crate::idempotency(headers)? {
+        return Err(failure(ErrorCode::NotYours));
+    }
+    if request
+        .change
+        .as_ref()
+        .and_then(|c| c.on_behalf_of.as_ref())
+        .is_some_and(|h| principal.assistant_of.as_ref() != Some(h))
+    {
+        return Err(failure(ErrorCode::NotYours));
+    }
+    let outcome = reactions::answer(js, domain, &request).await.map_err(unavailable)?;
+    json(ReactionsReply {
+        request_id: request.id,
+        ant: request.ant,
+        message: request.message,
+        outcome,
+        responder: ReactionsResponder::Keeper,
+    })
+}
+
+async fn attachment_write(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
+    let (js, path, headers, body, principal) = (r.js, r.path, r.headers, r.body, r.principal);
+    let parts: Vec<_> = path.split('?').next().unwrap_or(path).split('/').collect();
+    let part = |i| parts.get(i).copied().map(decode);
+    let uuid = |i| {
+        part(i)
+            .and_then(|s| Uuid::parse_str(&s).ok())
+            .filter(|id| id.get_version_num() == 7)
+            .ok_or_else(|| failure(ErrorCode::InvalidRequest))
+    };
+
+    let id = uuid(5).or_else(|_| {
+        query(path, "id")
+            .first()
+            .and_then(|s| Uuid::parse_str(&decode(s)).ok())
+            .filter(|id| id.get_version_num() == 7)
+            .ok_or_else(|| failure(ErrorCode::InvalidRequest))
+    })?;
+    if id != crate::idempotency(headers)? {
+        return Err(failure(ErrorCode::InvalidRequest));
+    }
+    let message =
+        query(path, "message").first().map(|s| decode(s)).ok_or_else(|| failure(ErrorCode::InvalidRequest))?;
+    let handle = api::attachment_handle(&message, id).ok_or_else(|| failure(ErrorCode::InvalidRequest))?;
+    if handle.from != principal.user.id {
+        return Err(failure(ErrorCode::NotYours));
+    }
+    let name = query(path, "name").first().map(|s| decode(s)).ok_or_else(|| failure(ErrorCode::InvalidRequest))?;
+    let mime = query(path, "mime").first().map(|s| decode(s)).ok_or_else(|| failure(ErrorCode::InvalidRequest))?;
+    if body.len() as u64 > MAX_ATTACHMENT_SIZE {
+        return Err(failure(ErrorCode::PayloadTooLarge));
+    }
+    let mut attachment =
+        ants_daemon::files::reference(&name, &mime, body).map_err(|_| failure(ErrorCode::InvalidRequest))?;
+    attachment.id = id;
+    if ants_daemon::files::put(js, &handle, &attachment, body).await.map_err(unavailable)? != bus::Stored::Hub {
+        return Err(failure(ErrorCode::Unavailable));
+    }
+    json(attachment)
+}
+
+async fn attachment_read(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
+    let (js, path, headers, principal) = (r.js, r.path, r.headers, r.principal);
+    let parts: Vec<_> = path.split('?').next().unwrap_or(path).split('/').collect();
+    let part = |i| parts.get(i).copied().map(decode);
+    let uuid = |i| {
+        part(i)
+            .and_then(|s| Uuid::parse_str(&s).ok())
+            .filter(|id| id.get_version_num() == 7)
+            .ok_or_else(|| failure(ErrorCode::InvalidRequest))
+    };
+
+    let id = uuid(5)?;
+    let message =
+        query(path, "message").first().map(|s| decode(s)).ok_or_else(|| failure(ErrorCode::InvalidRequest))?;
+    let handle = api::attachment_handle(&message, id).ok_or_else(|| failure(ErrorCode::InvalidRequest))?;
+    if !can_read(principal, &message) {
+        return Err(failure(ErrorCode::NotFound));
+    }
+    let (attachment, bytes) = ants_daemon::files::get_within(js, &handle, None, Duration::ZERO)
+        .await
+        .map_err(|e| if ants_daemon::files::missing(&e) { failure(ErrorCode::NotFound) } else { unavailable(e) })?;
+    if headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|v| v.trim() == "application/json"))
+    {
+        return json(attachment);
+    }
+    let mut response = Response::new(Body::new(http_body_util::Full::new(hyper::body::Bytes::from(bytes))));
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, hyper::header::HeaderValue::from_static("application/octet-stream"));
+    response.headers_mut().insert(header::CONTENT_DISPOSITION, hyper::header::HeaderValue::from_static("attachment"));
+    response.headers_mut().insert("x-content-type-options", hyper::header::HeaderValue::from_static("nosniff"));
+    let digest = data_encoding::BASE64
+        .encode(&data_encoding::HEXLOWER.decode(attachment.sha256.as_bytes()).map_err(unavailable)?);
+    for (key, value) in [
+        ("ants-attachment-type", api::encode_query(&attachment.mime)),
+        ("ants-attachment-name", api::encode_query(&attachment.name)),
+        ("content-digest", format!("sha-256=:{digest}:")),
+    ] {
+        if let Ok(value) = hyper::header::HeaderValue::from_str(&value) {
+            response.headers_mut().insert(key, value);
+        }
+    }
+    Ok(response)
+}
+
+async fn decision(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
+    let (js, body, principal, path) = (r.js, r.body, r.principal, r.path);
+    let parts: Vec<_> = path.split('?').next().unwrap_or(path).split('/').collect();
+    let part = |i| parts.get(i).copied().map(decode);
+    let uuid = |i| {
+        part(i)
+            .and_then(|s| Uuid::parse_str(&s).ok())
+            .filter(|id| id.get_version_num() == 7)
+            .ok_or_else(|| failure(ErrorCode::InvalidRequest))
+    };
+
+    let id = uuid(5)?;
+    let decision: api::Decision = serde_json::from_slice(body).map_err(|_| failure(ErrorCode::InvalidRequest))?;
+    if decision.id != id.to_string() {
+        return Err(failure(ErrorCode::InvalidRequest));
+    }
+    if decision.decision.get("request_id").and_then(serde_json::Value::as_str) != Some(decision.id.as_str()) {
+        return Err(failure(ErrorCode::InvalidRequest));
+    }
+    let verdict: Verdict = serde_json::from_value(
+        decision.decision.get("verdict").cloned().ok_or_else(|| failure(ErrorCode::InvalidRequest))?,
+    )
+    .map_err(|_| failure(ErrorCode::InvalidRequest))?;
+    let mut found = None;
+    reading::read_back(
+        js,
+        "",
+        Reading::Gets,
+        subject::ALL_APPROVAL_REQUESTS,
+        DeliverPolicy::All,
+        |_, _, subject, payload| {
+            if let Ok(request) = serde_json::from_slice::<ApprovalRequest>(payload)
+                && request.id == id
+                && request.check_subject(subject).is_ok()
+            {
+                found = Some(request);
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        },
+    )
+    .await
+    .map_err(unavailable)?;
+    let request = found.ok_or_else(|| failure(ErrorCode::NotFound))?;
+    if !matches!(principal.role, api::Role::Human | api::Role::Admin | api::Role::Web | api::Role::Server) {
+        return Err(failure(ErrorCode::Forbidden));
+    }
+    if request.cancelled_at.is_some() || request.is_expired(Utc::now()) {
+        return Err(failure(ErrorCode::Gone));
+    }
+    if !request.options.contains(&verdict) {
+        return Err(failure(ErrorCode::Invalid));
+    }
+    let stream = js.get_stream(STREAM).await.map_err(unavailable)?;
+    match stream.get_last_raw_message_by_subject(&request.decision_subject()).await {
+        Ok(message) => {
+            let prior: ApprovalDecision = serde_json::from_slice(&message.payload).map_err(unavailable)?;
+            return json(api::Decision {
+                id: id.to_string(),
+                decision: serde_json::to_value(prior).map_err(unavailable)?,
+            });
+        }
+        Err(e) if e.kind() == jetstream::stream::LastRawMessageErrorKind::NoMessageFound => {}
+        Err(e) => return Err(unavailable(e)),
+    }
+    let mut decision = request.decide(verdict);
+    decision.by = Some(principal.user.id.clone());
+    let message = jetstream::message::PublishMessage::build()
+        .payload(serde_json::to_vec(&decision).map_err(unavailable)?.into())
+        .expected_last_subject_sequence(0);
+    match js.send_publish(decision.subject(), message).await {
+        Ok(ack) => match ack.await {
+            Ok(_) => {}
+            Err(e) if e.kind() == jetstream::context::PublishErrorKind::WrongLastSequence => {
+                return Err(failure(ErrorCode::Conflict));
+            }
+            Err(e) => return Err(unavailable(e)),
+        },
+        Err(e) => return Err(unavailable(e)),
+    }
+    json(api::Decision { id: id.to_string(), decision: serde_json::to_value(decision).map_err(unavailable)? })
+}
+
+async fn queue(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
+    let (js, headers, body, principal) = (r.js, r.headers, r.body, r.principal);
+
+    let operation: api::QueueOperation =
+        serde_json::from_slice(body).map_err(|_| failure(ErrorCode::InvalidRequest))?;
+    if let api::QueueOperation::Cancel(request) = operation {
+        if request.by != principal.user.id || request.id != crate::idempotency(headers)? {
+            return Err(failure(ErrorCode::NotYours));
+        }
+        if request.on_behalf_of.as_ref().is_some_and(|h| principal.assistant_of.as_ref() != Some(h))
+            || (request.on_behalf_of.is_none() && principal.role == api::Role::AssistantOf)
+        {
+            return Err(failure(ErrorCode::NotYours));
+        }
+        let client = js.client();
+        let mut replies = bus::relayed::subscribe(&client, request.reply_subject()).await.map_err(unavailable)?;
+        client
+            .publish(request.subject(), serde_json::to_vec(&request).map_err(unavailable)?.into())
+            .await
+            .map_err(unavailable)?;
+        client.flush().await.map_err(unavailable)?;
+        let reply = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(message) = replies.next().await {
+                if let Ok(reply) = serde_json::from_slice::<CancelReply>(&message.payload)
+                    && reply.request_id == request.id
+                    && reply.check_subject(&message.subject).is_ok()
+                {
+                    return Some(reply);
+                }
+            }
+            None
+        })
+        .await
+        .unwrap_or(None)
+        .ok_or_else(|| failure(ErrorCode::Unavailable))?;
+        return json(reply);
+    }
+    let api::QueueOperation::Queue(request) = operation else {
+        return Err(failure(ErrorCode::InvalidRequest));
+    };
+    if request.by != principal.user.id || request.id != crate::idempotency(headers)? {
+        return Err(failure(ErrorCode::NotYours));
+    }
+    if request.on_behalf_of.as_ref().is_some_and(|h| principal.assistant_of.as_ref() != Some(h)) {
+        return Err(failure(ErrorCode::NotYours));
+    }
+    let client = js.client();
+    let mut replies = bus::relayed::subscribe(&client, request.reply_subject()).await.map_err(unavailable)?;
+    client
+        .publish(request.subject(), serde_json::to_vec(&request).map_err(unavailable)?.into())
+        .await
+        .map_err(unavailable)?;
+    client.flush().await.map_err(unavailable)?;
+    let reply = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(message) = replies.next().await {
+            if let Ok(reply) = serde_json::from_slice::<QueueReply>(&message.payload)
+                && reply.request_id == request.id
+                && reply.check_subject(&message.subject).is_ok()
+            {
+                return Some(reply);
+            }
+        }
+        None
+    })
+    .await
+    .unwrap_or(None)
+    .ok_or_else(|| failure(ErrorCode::Unavailable))?;
+    json(reply)
+}
+
+async fn channel_admin(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
+    let (js, headers, body, principal, path) = (r.js, r.headers, r.body, r.principal, r.path);
+    let parts: Vec<_> = path.split('?').next().unwrap_or(path).split('/').collect();
+    let part = |i| parts.get(i).copied().map(decode);
+
+    let request: ChannelAdminRequest = serde_json::from_slice(body).map_err(|_| failure(ErrorCode::InvalidRequest))?;
+    if request.ant != principal.user.id
+        || request.id != crate::idempotency(headers)?
+        || request.channel.as_str() != part(5).as_deref().unwrap_or_default()
+    {
+        return Err(failure(ErrorCode::NotYours));
+    }
+    if request.on_behalf_of.as_ref().is_some_and(|h| principal.assistant_of.as_ref() != Some(h)) {
+        return Err(failure(ErrorCode::NotYours));
+    }
+    let client = js.client();
+    let reply = format!("{}.{}", inbox_prefix(&request.ant), Uuid::now_v7());
+    let mut replies = bus::relayed::subscribe(&client, reply.clone()).await.map_err(unavailable)?;
+    client
+        .publish_with_reply(request.subject(), reply, serde_json::to_vec(&request).map_err(unavailable)?.into())
+        .await
+        .map_err(unavailable)?;
+    client.flush().await.map_err(unavailable)?;
+    let reply = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(message) = replies.next().await {
+            if let Ok(reply) = serde_json::from_slice::<ChannelAdminReply>(&message.payload)
+                && reply.request_id == request.id
+            {
+                return Some(reply);
+            }
+        }
+        None
+    })
+    .await
+    .unwrap_or(None)
+    .ok_or_else(|| failure(ErrorCode::Unavailable))?;
+    json(reply)
+}
+
+async fn read_mark(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
+    let (js, domain, headers, body, principal, path) = (r.js, r.domain, r.headers, r.body, r.principal, r.path);
+    let parts: Vec<_> = path.split('?').next().unwrap_or(path).split('/').collect();
+    let part = |i| parts.get(i).copied().map(decode);
+    let human = |i| part(i).and_then(|s| s.parse::<UserId>().ok()).ok_or_else(|| failure(ErrorCode::InvalidRequest));
+
+    let user = human(5)?;
+    if !principal.owns(user.as_str()) {
+        return Err(failure(ErrorCode::NotYours));
+    }
+    let value: ReadMarker = serde_json::from_slice(body).map_err(|_| failure(ErrorCode::InvalidRequest))?;
+    let kv = DirectKv::new(js, domain, READ_BUCKET).await.map_err(unavailable)?;
+    let (current, rev) = kv.lookup_last(user.as_str()).await.map_err(unavailable)?;
+    let previous = match current {
+        Lookup::Value(bytes) => serde_json::from_slice(&bytes).map_err(unavailable)?,
+        _ => ReadMarker::default(),
+    };
+    if rev != 0 && value == previous {
+        return with_rev(json(value)?, rev);
+    }
+    let expected = headers
+        .get(header::IF_MATCH)
+        .map(|v| v.to_str().ok().and_then(|s| s.parse::<u64>().ok()).ok_or_else(|| failure(ErrorCode::InvalidRequest)))
+        .transpose()?;
+    if expected.is_some_and(|e| e != rev) {
+        return Err(failure(ErrorCode::Conflict));
+    }
+    let rev = update(&kv, user.as_str(), body, rev).await?.ok_or_else(|| failure(ErrorCode::Conflict))?;
+    with_rev(json(value)?, rev)
+}
+
+async fn thread_state(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
+    let (js, domain, path, headers, body, principal, method) =
+        (r.js, r.domain, r.path, r.headers, r.body, r.principal, r.route.method);
+    let parts: Vec<_> = path.split('?').next().unwrap_or(path).split('/').collect();
+    let part = |i| parts.get(i).copied().map(decode);
+    let human = |i| part(i).and_then(|s| s.parse::<UserId>().ok()).ok_or_else(|| failure(ErrorCode::InvalidRequest));
+
+    let human = human(5)?;
+    if !principal.owns(human.as_str()) {
+        return Err(failure(ErrorCode::NotYours));
+    }
+    let selector = query(path, "thread");
+    if selector.len() > 1
+        || path.split_once('?').is_some_and(|(_, query)| {
+            query.split('&').any(|pair| decode(pair.split('=').next().unwrap_or_default()) != "thread")
+        })
+    {
+        return Err(failure(ErrorCode::InvalidRequest));
+    }
+    let state_key = if let Some(thread) = selector.first() {
+        if parts.get(6) != Some(&"done") {
+            return Err(failure(ErrorCode::InvalidRequest));
+        }
+        let thread = decode(thread).parse::<ThreadId>().map_err(|_| failure(ErrorCode::InvalidRequest))?;
+        done_key(&thread)
+    } else {
+        match parts.get(6).copied() {
+            Some("reminders") => reminders_key(&human),
+            Some("snoozes") => reminders_key(&human),
+            Some("marks") => marks_key(&human),
+            Some("done") => return Err(failure(ErrorCode::InvalidRequest)),
+            _ => return Err(failure(ErrorCode::NotFound)),
+        }
+    };
+    let kv = DirectKv::new(js, domain, THREADS_BUCKET).await.map_err(unavailable)?;
+    if method == "GET" {
+        let (value, rev) = kv.lookup_last(&state_key).await.map_err(unavailable)?;
+        let value = match value {
+            Lookup::Value(value) => serde_json::from_slice::<serde_json::Value>(&value).map_err(unavailable)?,
+            _ => match parts.get(6).copied() {
+                Some("reminders") => serde_json::to_value(Reminders::default()).map_err(unavailable)?,
+                Some("marks") => serde_json::to_value(ThreadMarks::default()).map_err(unavailable)?,
+                Some("snoozes") => serde_json::json!({}),
+                Some("done") => return Err(failure(ErrorCode::NotFound)),
+                _ => return Err(failure(ErrorCode::NotFound)),
+            },
+        };
+        let value = if parts.get(6) == Some(&"snoozes") && value.is_object() {
+            value.get("snoozed").cloned().unwrap_or_else(|| serde_json::json!({}))
+        } else if value.is_null() && parts.get(6) == Some(&"snoozes") {
+            serde_json::json!({})
+        } else {
+            value
+        };
+        return with_rev(json(value)?, rev);
+    }
+    let (_, rev) = kv.lookup_last(&state_key).await.map_err(unavailable)?;
+    let expected = headers
+        .get(header::IF_MATCH)
+        .map(|v| v.to_str().ok().and_then(|s| s.parse::<u64>().ok()).ok_or_else(|| failure(ErrorCode::InvalidRequest)))
+        .transpose()?;
+    if expected.is_some_and(|e| e != rev) {
+        return Err(failure(ErrorCode::Conflict));
+    }
+    let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| failure(ErrorCode::InvalidRequest))?;
+    let value = match parts.get(6).copied() {
+        Some("reminders") => {
+            let _: Reminders = serde_json::from_value(value.clone()).map_err(|_| failure(ErrorCode::InvalidRequest))?;
+            value
+        }
+        Some("snoozes") => {
+            let snoozed: ThreadSnoozes =
+                serde_json::from_value(value).map_err(|_| failure(ErrorCode::InvalidRequest))?;
+            let mut reminders = state_value::<Reminders>(&kv, &state_key).await?.unwrap_or_default();
+            reminders.snoozed = snoozed;
+            serde_json::to_value(reminders).map_err(unavailable)?
+        }
+        Some("marks") => {
+            let _: ThreadMarks =
+                serde_json::from_value(value.clone()).map_err(|_| failure(ErrorCode::InvalidRequest))?;
+            value
+        }
+        Some("done") => {
+            let done: ThreadDone = serde_json::from_value(value).map_err(|_| failure(ErrorCode::InvalidRequest))?;
+            if done.by != principal.user.id || done_key(&done.thread_id) != state_key {
+                return Err(failure(ErrorCode::NotYours));
+            }
+            serde_json::to_value(done).map_err(unavailable)?
+        }
+        _ => return Err(failure(ErrorCode::NotFound)),
+    };
+    let rev = update(&kv, &state_key, &serde_json::to_vec(&value).map_err(unavailable)?, rev)
+        .await?
+        .ok_or_else(|| failure(ErrorCode::Conflict))?;
+    let answer = if parts.get(6) == Some(&"snoozes") {
+        value.get("snoozed").cloned().unwrap_or_else(|| serde_json::json!({}))
+    } else {
+        value
+    };
+    with_rev(json(answer)?, rev)
+}
+
+async fn update(kv: &DirectKv, key: &str, bytes: &[u8], last: u64) -> ApiResult<Option<u64>> {
+    let mut sequence = 0;
+    let stored = kv
+        .put_sequenced(key, Some(last), |seq| {
+            sequence = seq;
+            Ok(bytes.to_vec())
+        })
+        .await
+        .map_err(unavailable)?;
+    Ok(stored.then_some(sequence))
+}
+
+async fn dead(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
+    let (js, route_path, path) = (r.js, r.route.path, r.path);
+    let parts: Vec<_> = path.split('?').next().unwrap_or(path).split('/').collect();
+    let part = |i| parts.get(i).copied().map(decode);
+
+    let id = part(5)
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|seq| *seq != 0)
+        .ok_or_else(|| failure(ErrorCode::InvalidRequest))?;
+    let stream = js.get_stream(STREAM).await.map_err(unavailable)?;
+    if route_path.ends_with("/replay") {
+        json(dead::replay(js, &stream, id).await.map_err(unavailable)?)
+    } else {
+        let dead = dead::discard(&stream, id).await.map_err(unavailable)?;
+        match dead.envelope {
+            Some(envelope) => json(envelope),
+            None => Ok(crate::empty(hyper::StatusCode::NO_CONTENT)),
+        }
+    }
+}
+
+fn unavailable(error: impl std::fmt::Display) -> Box<api::Problem> {
+    tracing::error!(%error, "messaging store operation failed");
+    failure(ErrorCode::Unavailable)
+}
+
+async fn stored<T: serde::Serialize>(js: &jetstream::Context, subject: &str, value: &T, id: &str) -> ApiResult<()> {
+    match bus::store_in_hub(js, subject.to_owned(), value, id).await.map_err(unavailable)? {
+        Some(_) => Ok(()),
+        None => Err(failure(ErrorCode::Unavailable)),
+    }
+}
+
+fn can_read(principal: &Principal, subject: &str) -> bool {
+    if matches!(
+        principal.role,
+        api::Role::Human | api::Role::Admin | api::Role::Web | api::Role::Server | api::Role::Keeper
+    ) {
+        return true;
+    }
+    subject::readable_by(&principal.user.id, subject)
+        || subject::parse_approvals(subject).is_some_and(|(ant, _)| ant == principal.user.id.as_str())
+        || subject::parse_dead(subject).is_some_and(|ant| ant == principal.user.id.as_str())
+        || subject::parse_timeline(subject).is_some_and(|(_, ant)| ant == principal.user.id)
+        || subject::parse_admin_order(subject).is_some_and(|(_, ant)| ant == principal.user.id)
+}
+
+fn limit(path: &str) -> ApiResult<usize> {
+    query(path, "limit")
+        .first()
+        .map_or(Ok(100), |s| decode(s).parse::<usize>().map_err(|_| failure(ErrorCode::InvalidRequest)))
+        .and_then(|n| if n == 0 || n > 1000 { Err(failure(ErrorCode::InvalidRequest)) } else { Ok(n) })
+}
+
+#[derive(Clone, Copy)]
+enum MessageMode {
+    Inbox,
+    InboxReplay,
+    Messages,
+    ThreadReplay,
+    LatestThread,
+    LatestInbox,
+    LatestMessages,
+}
+
+fn message_filters(
+    principal: &Principal,
+    id: Option<Uuid>,
+    thread: Option<&ThreadId>,
+    mode: MessageMode,
+) -> Vec<String> {
+    if let Some(thread) = thread {
+        vec![
+            subject::notes_of(thread),
+            subject::ALL_INBOXES.to_owned(),
+            subject::ALL_CHANNELS.to_owned(),
+            format!("ants.timeline.{thread}.*"),
+            subject::ALL_APPROVALS.to_owned(),
+            subject::DEAD_ALL.to_owned(),
+        ]
+    } else if id.is_some()
+        || principal.role == api::Role::Human
+        || principal.role == api::Role::Admin
+        || principal.role == api::Role::Web
+        || principal.role == api::Role::Server
+    {
+        let mut filters =
+            vec![subject::ALL_INBOXES.to_owned(), subject::ALL_NOTES.to_owned(), subject::ALL_CHANNELS.to_owned()];
+        if !matches!(mode, MessageMode::Inbox | MessageMode::InboxReplay | MessageMode::LatestInbox) {
+            filters.extend([
+                subject::ALL_APPROVALS.to_owned(),
+                subject::DEAD_ALL.to_owned(),
+                subject::ALL_TIMELINE.to_owned(),
+                subject::ALL_ADMIN_ORDERS.to_owned(),
+            ]);
+        }
+        filters
+    } else {
+        let mut filters = vec![subject::inbox_of(&principal.user.id), subject::inbox_from(&principal.user.id)];
+        if !matches!(mode, MessageMode::Inbox | MessageMode::InboxReplay | MessageMode::LatestInbox) {
+            filters.extend([
+                subject::ALL_NOTES.to_owned(),
+                subject::ALL_CHANNELS.to_owned(),
+                subject::approvals(&principal.user.id),
+                subject::approval_decisions_of(Some(&principal.user.id)),
+                subject::dead(&principal.user.id),
+                subject::timeline_from(&principal.user.id),
+                subject::admin_orders_to(&principal.user.id),
+            ]);
+        }
+        filters
+    }
+}
+
+#[derive(Default)]
+struct MessageRange {
+    after: Option<u64>,
+    through: Option<u64>,
+}
+
+impl MessageRange {
+    fn through(after: Option<u64>, head: u64) -> Self {
+        Self { after, through: Some(head) }
+    }
+}
+
+async fn find_message(
+    js: &jetstream::Context,
+    principal: &Principal,
+    id: Option<Uuid>,
+    thread: Option<&ThreadId>,
+    range: MessageRange,
+    limit: usize,
+    mode: MessageMode,
+) -> ApiResult<Vec<(u64, serde_json::Value)>> {
+    let MessageRange { after, through } = range;
+    let last = if let Some(last) = through {
+        last
+    } else {
+        reading::last_sequence(js, "", Reading::Gets, STREAM).await.map_err(unavailable)?
+    };
+    let mut found = Vec::new();
+    for filter in message_filters(principal, id, thread, mode) {
+        reading::read_back_until(
+            js,
+            &filter,
+            if (thread.is_some() && !matches!(mode, MessageMode::ThreadReplay)) || matches!(mode, MessageMode::Inbox) {
+                DeliverPolicy::All
+            } else {
+                after.map_or(DeliverPolicy::All, |seq| DeliverPolicy::ByStartSequence {
+                    start_sequence: seq.saturating_add(1),
+                })
+            },
+            last,
+            |seq, _, subject, payload| {
+                if ((thread.is_some() && !matches!(mode, MessageMode::ThreadReplay))
+                    || matches!(mode, MessageMode::Inbox))
+                    && after.is_some_and(|after| seq >= after)
+                {
+                    return ControlFlow::Continue(());
+                }
+                if !can_read(principal, subject) || found.iter().any(|(s, _)| *s == seq) {
+                    return ControlFlow::Continue(());
+                }
+                let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload) else {
+                    return ControlFlow::Continue(());
+                };
+                if let Some(id) = id
+                    && value.get("id").and_then(serde_json::Value::as_str).and_then(|s| Uuid::parse_str(s).ok())
+                        != Some(id)
+                {
+                    return ControlFlow::Continue(());
+                }
+                if let Some(thread) = thread {
+                    let thread_id = value.get("thread_id").and_then(serde_json::Value::as_str).or_else(|| {
+                        value.get("envelope").and_then(|e| e.get("thread_id")).and_then(serde_json::Value::as_str)
+                    });
+                    if thread_id != Some(thread.as_str()) {
+                        return ControlFlow::Continue(());
+                    }
+                }
+                if matches!(mode, MessageMode::Inbox | MessageMode::InboxReplay | MessageMode::LatestInbox)
+                    && subject::parse_inbox(subject).is_none_or(|(to, _)| to != principal.user.id)
+                {
+                    return ControlFlow::Continue(());
+                }
+                if let Ok(e) = serde_json::from_value::<Envelope>(value.clone())
+                    && (subject::parse_inbox(subject).is_some() || subject::parse_notes(subject).is_some())
+                    && e.check_subject(subject).is_err()
+                {
+                    return ControlFlow::Continue(());
+                }
+                found.push((seq, value));
+                if id.is_some() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+            },
+        )
+        .await
+        .map_err(unavailable)?;
+        if id.is_some() && !found.is_empty() {
+            break;
+        }
+    }
+    found.sort_by_key(|(seq, _)| *seq);
+    if (thread.is_some() && !matches!(mode, MessageMode::ThreadReplay))
+        || matches!(
+            mode,
+            MessageMode::Inbox | MessageMode::LatestThread | MessageMode::LatestInbox | MessageMode::LatestMessages
+        )
+    {
+        found.reverse();
+    }
+    if found.len() > limit {
+        found.truncate(limit);
+    }
+    if matches!(mode, MessageMode::LatestThread | MessageMode::LatestInbox | MessageMode::LatestMessages) {
+        found.reverse();
+    }
+    Ok(found)
+}
+
+fn page(messages: Vec<(u64, serde_json::Value)>) -> ApiResult<Response<Body>> {
+    let next_cursor = messages.last().map(|(seq, _)| seq.to_string());
+    json(api::Page { items: messages.into_iter().map(|(_, e)| e).collect::<Vec<_>>(), next_cursor })
+}
+
+fn with_rev(mut response: Response<Body>, rev: u64) -> ApiResult<Response<Body>> {
+    if let Ok(value) = hyper::header::HeaderValue::from_str(&rev.to_string()) {
+        response.headers_mut().insert(header::ETAG, value);
+    }
+    Ok(response)
+}
+
+pub(crate) async fn snapshots(
+    state: &crate::state::State,
+    principal: &Principal,
+    colony: &crate::state::Colony,
+    scopes: &[api::Scope],
+    cursor: Option<&str>,
+) -> ApiResult<Vec<String>> {
+    let codec = colony.cursor_codec().map_err(unavailable)?;
+    let prior = cursor
+        .map(|token| {
+            codec
+                .decode_colony(token, "ants-server", &colony.key, &principal.cursor())
+                .map_err(|_| failure(ErrorCode::InvalidCursor))
+        })
+        .transpose()?;
+    let js = state.bus.as_ref().ok_or_else(|| failure(ErrorCode::Unavailable))?.connect().await.map_err(unavailable)?;
+    let mut frames = Vec::new();
+    let changed_epoch = prior.as_ref().is_some_and(|prior| prior.epoch != colony.restore_epoch());
+    let mut positions =
+        prior.as_ref().filter(|_| !changed_epoch).map_or_else(Default::default, |cursor| cursor.scopes.clone());
+    for scope in scopes {
+        let name = scope.as_str();
+        if name == "revocations" {
+            continue;
+        }
+        let position = prior.as_ref().filter(|_| !changed_epoch).and_then(|cursor| cursor.scopes.get(name));
+        let kind = scope_kind(name);
+        let stream =
+            if kind == api::EntityKind::ThreadState { subject::kv_stream(THREADS_BUCKET) } else { STREAM.into() };
+        let (incarnation, head) = source_info(js, &stream).await?;
+        let reason = if changed_epoch {
+            Some(api::ResyncReason::Epoch)
+        } else if position.is_some_and(|position| {
+            position.source.kind != kind_name(kind) || position.source.incarnation != incarnation
+        }) {
+            Some(api::ResyncReason::Source)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            positions.remove(name);
+            frames.push(
+                api::Event::ResyncRequired(api::ResyncRequired { scope: scope.clone(), reason })
+                    .frame(None)
+                    .map_err(unavailable)?,
+            );
+        }
+        let after = position.filter(|_| reason.is_none() && !name.starts_with("home:")).map(|position| position.pos);
+        let Some((kind, entities, cut)) = scope_snapshot(state, principal, colony, js, name, after, head).await? else {
+            continue;
+        };
+        if after.is_some() {
+            let mut delivered = after.unwrap_or_default();
+            for (index, entity) in entities.iter().enumerate() {
+                let pos = if entities.get(index + 1).is_some_and(|next| next.rev == entity.rev) {
+                    delivered
+                } else {
+                    entity.rev
+                };
+                positions.insert(
+                    name.to_string(),
+                    api::Position {
+                        pos,
+                        source: api::CursorSource { kind: kind_name(kind).into(), incarnation: incarnation.clone() },
+                    },
+                );
+                delivered = pos;
+                let token = cursor_token(&codec, colony, principal, &positions)?;
+                let event = api::Event::Change(api::Change {
+                    scope: scope.clone(),
+                    kind: entity.kind,
+                    key: entity.key.clone(),
+                    rev: entity.rev,
+                    op: api::ChangeOp::Put,
+                    body: entity.body.clone(),
+                });
+                frames.push(event.frame(Some(&token)).map_err(unavailable)?);
+            }
+            continue;
+        }
+        let watermark = if kind == api::EntityKind::Home {
+            entities.iter().map(|entity| entity.rev).max().unwrap_or_default()
+        } else {
+            cut
+        };
+        let history = message_history(kind, &entities);
+        positions.insert(
+            name.to_string(),
+            api::Position { pos: watermark, source: api::CursorSource { kind: kind_name(kind).into(), incarnation } },
+        );
+        let token = cursor_token(&codec, colony, principal, &positions)?;
+        let event = api::Event::Snapshot(api::Snapshot {
+            scope: scope.clone(),
+            part: 0,
+            last: true,
+            watermark,
+            entities,
+            history,
+        });
+        frames.push(event.frame(Some(&token)).map_err(unavailable)?);
+    }
+    Ok(frames)
+}
+
+fn message_history(kind: api::EntityKind, entities: &[api::Entity]) -> Option<String> {
+    (kind == api::EntityKind::Message)
+        .then(|| entities.iter().map(|entity| entity.rev).min().filter(|seq| *seq > 1).map(|seq| seq.to_string()))
+        .flatten()
+}
+
+fn scope_kind(name: &str) -> api::EntityKind {
+    match name.split_once(':') {
+        Some(("thread-states", _)) => api::EntityKind::ThreadState,
+        Some(("home", _)) => api::EntityKind::Home,
+        _ => api::EntityKind::Message,
+    }
+}
+
+fn cursor_token(
+    codec: &api::CursorCodec,
+    colony: &crate::state::Colony,
+    principal: &Principal,
+    positions: &std::collections::BTreeMap<String, api::Position>,
+) -> ApiResult<String> {
+    codec
+        .colony(&api::Cursor {
+            v: api::CursorCodec::VERSION,
+            epoch: colony.restore_epoch(),
+            colony: colony.key.clone(),
+            scopes: positions.clone(),
+            server: "ants-server".into(),
+            principal: principal.cursor(),
+        })
+        .map_err(unavailable)
+}
+
+async fn scope_snapshot(
+    state: &crate::state::State,
+    principal: &Principal,
+    colony: &crate::state::Colony,
+    js: &jetstream::Context,
+    name: &str,
+    after: Option<u64>,
+    head: u64,
+) -> ApiResult<Option<(api::EntityKind, Vec<api::Entity>, u64)>> {
+    Ok(Some(match name.split_once(':') {
+        Some(("home", human)) => {
+            let human = human.parse::<UserId>().map_err(|_| failure(ErrorCode::InvalidRequest))?;
+            if !principal.owns(human.as_str()) {
+                return Err(failure(ErrorCode::NotYours));
+            }
+            let home = make_home(js, state.bus.as_ref().and_then(|bus| bus.js_domain.as_ref()), colony, &human).await?;
+            (
+                api::EntityKind::Home,
+                vec![api::Entity {
+                    kind: api::EntityKind::Home,
+                    key: human.to_string(),
+                    rev: home.revision,
+                    body: Some(serde_json::to_value(home).map_err(unavailable)?),
+                }],
+                head,
+            )
+        }
+        Some(("thread-states", human)) => {
+            let human = human.parse::<UserId>().map_err(|_| failure(ErrorCode::InvalidRequest))?;
+            if !principal.owns(human.as_str()) {
+                return Err(failure(ErrorCode::NotYours));
+            }
+            let (entities, cut) =
+                thread_state_entities(js, state.bus.as_ref().and_then(|bus| bus.js_domain.as_ref()), &human).await?;
+            let mut entities =
+                entities.into_iter().filter(|e| after.is_none_or(|after| e.rev > after)).collect::<Vec<_>>();
+            entities.sort_by_key(|entity| entity.rev);
+            (api::EntityKind::ThreadState, entities, cut)
+        }
+        Some(("thread", thread)) => {
+            let thread = thread.parse::<ThreadId>().map_err(|_| failure(ErrorCode::InvalidRequest))?;
+            let (mode, limit) = if after.is_some() {
+                (MessageMode::ThreadReplay, usize::MAX)
+            } else {
+                (MessageMode::LatestThread, 100)
+            };
+            let entries =
+                find_message(js, principal, None, Some(&thread), MessageRange::through(after, head), limit, mode)
+                    .await?;
+            (api::EntityKind::Message, entries.into_iter().map(|(rev, body)| message_entity(rev, body)).collect(), head)
+        }
+        Some(("inbox", human)) => {
+            let human = human.parse::<UserId>().map_err(|_| failure(ErrorCode::InvalidRequest))?;
+            if !principal.owns(human.as_str()) {
+                return Err(failure(ErrorCode::NotYours));
+            }
+            let (mode, limit) =
+                if after.is_some() { (MessageMode::InboxReplay, usize::MAX) } else { (MessageMode::LatestInbox, 100) };
+            let entries =
+                find_message(js, principal, None, None, MessageRange::through(after, head), limit, mode).await?;
+            (api::EntityKind::Message, entries.into_iter().map(|(rev, body)| message_entity(rev, body)).collect(), head)
+        }
+        Some(("channel", channel)) => {
+            let channel = channel.parse::<ChannelId>().map_err(|_| failure(ErrorCode::InvalidRequest))?;
+            let mut entries = Vec::new();
+            reading::read_back_until(
+                js,
+                subject::ALL_CHANNELS,
+                after.map_or(DeliverPolicy::All, |seq| DeliverPolicy::ByStartSequence {
+                    start_sequence: seq.saturating_add(1),
+                }),
+                head,
+                |rev, _, subject, payload| {
+                    if subject::parse_chan(subject).is_some_and(|(id, _)| id == channel)
+                        && can_read(principal, subject)
+                        && let Ok(body) = serde_json::from_slice::<serde_json::Value>(payload)
+                    {
+                        entries.push(message_entity(rev, body));
+                    }
+                    ControlFlow::Continue(())
+                },
+            )
+            .await
+            .map_err(unavailable)?;
+            entries.sort_by_key(|entity| entity.rev);
+            if after.is_none() && entries.len() > 100 {
+                entries.drain(..entries.len() - 100);
+            }
+            (api::EntityKind::Message, entries, head)
+        }
+        _ if name == "messages" => {
+            let (mode, limit) =
+                if after.is_some() { (MessageMode::Messages, usize::MAX) } else { (MessageMode::LatestMessages, 100) };
+            let entries =
+                find_message(js, principal, None, None, MessageRange::through(after, head), limit, mode).await?;
+            (api::EntityKind::Message, entries.into_iter().map(|(rev, body)| message_entity(rev, body)).collect(), head)
+        }
+        _ => return Ok(None),
+    }))
+}
+
+async fn thread_state_entities(
+    js: &jetstream::Context,
+    domain: Option<&JsDomain>,
+    human: &UserId,
+) -> ApiResult<(Vec<api::Entity>, u64)> {
+    let kv = DirectKv::whole(js, domain, THREADS_BUCKET).await.map_err(unavailable)?;
+    let latest = kv.lasts(">").await.map_err(unavailable)?;
+    let mut entities = Vec::new();
+    for entry in latest.messages {
+        let (key, rev) = (entry.key, entry.seq);
+        let kind = if key == reminders_key(human) {
+            "reminders"
+        } else if key == marks_key(human) {
+            "marks"
+        } else {
+            "done"
+        };
+        if kind == "done" {
+            if !key.starts_with("done.") {
+                continue;
+            }
+            let Some(value) = entry.value else { continue };
+            let done: ThreadDone = serde_json::from_slice(&value).map_err(unavailable)?;
+            if &done.by == human {
+                entities.push(api::Entity {
+                    kind: api::EntityKind::ThreadState,
+                    key,
+                    rev,
+                    body: Some(serde_json::to_value(done).map_err(unavailable)?),
+                });
+            }
+            continue;
+        }
+        if let Some(value) = entry.value {
+            let body: serde_json::Value = serde_json::from_slice(&value).map_err(unavailable)?;
+            if kind == "reminders"
+                && let Some(snoozes) = body.get("snoozed")
+            {
+                entities.push(api::Entity {
+                    kind: api::EntityKind::ThreadState,
+                    key: "snoozes".to_owned(),
+                    rev,
+                    body: Some(snoozes.clone()),
+                });
+            }
+            entities.push(api::Entity {
+                kind: api::EntityKind::ThreadState,
+                key: kind.to_string(),
+                rev,
+                body: Some(body),
+            });
+        }
+    }
+    Ok((entities, latest.upto))
+}
+
+fn message_entity(rev: u64, body: serde_json::Value) -> api::Entity {
+    let key = ["id", "request_id", "message"]
+        .into_iter()
+        .find_map(|field| body.get(field).and_then(serde_json::Value::as_str))
+        .map(str::to_owned)
+        .or_else(|| {
+            body.get("envelope").and_then(|e| e.get("id")).and_then(serde_json::Value::as_str).map(str::to_owned)
+        })
+        .or_else(|| body.get("log_seq").and_then(serde_json::Value::as_u64).map(|seq| format!("dead:{seq}")))
+        .unwrap_or_else(|| rev.to_string());
+    api::Entity { kind: api::EntityKind::Message, key, rev, body: Some(body) }
+}
+
+fn kind_name(_: api::EntityKind) -> &'static str {
+    "js"
+}
+
+async fn source_info(js: &jetstream::Context, stream: &str) -> ApiResult<(String, u64)> {
+    let stream = js.get_stream(stream).await.map_err(unavailable)?;
+    let info = stream.cached_info();
+    Ok((info.created.unix_timestamp_nanos().to_string(), info.state.last_sequence))
+}
+
+async fn state_value<T: serde::de::DeserializeOwned>(kv: &DirectKv, key: &str) -> ApiResult<Option<T>> {
+    match kv.lookup(key).await.map_err(unavailable)? {
+        Lookup::Value(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(unavailable),
+        _ => Ok(None),
+    }
+}
+
+struct HomeSource {
+    human: UserId,
+    facts: Facts,
+    threads: Vec<ThreadId>,
+    humans: HashSet<UserId>,
+    marker: ReadMarker,
+    reminders: Reminders,
+    marks: ThreadMarks,
+    done: HashMap<ThreadId, ThreadDone>,
+    requests: Vec<ApprovalRequest>,
+    decisions: HashSet<Uuid>,
+}
+
+impl home::Source for HomeSource {
+    type Settled = ();
+    fn me(&self) -> &UserId {
+        &self.human
+    }
+    fn facts(&self) -> &Facts {
+        &self.facts
+    }
+    fn threads(&self) -> impl Iterator<Item = &ThreadId> {
+        self.threads.iter()
+    }
+    fn is_human(&self, user: &UserId) -> bool {
+        self.humans.contains(user) || user == &self.human
+    }
+    fn unread(&self, seq: u64) -> bool {
+        !self.marker.is_read(LogSeq::of_stream(seq))
+    }
+    fn done(&self, thread: &ThreadId) -> bool {
+        self.done.get(thread).is_some_and(|done| {
+            self.facts.get(thread).is_some_and(|fact| done.holds(LogSeq::of_stream(fact.last_reopening)))
+        })
+    }
+    fn requests(&self, now: DateTime<Utc>) -> Vec<(ApprovalRequest, Option<()>)> {
+        self.requests
+            .iter()
+            .filter(|request| !request.is_expired(now) && request.cancelled_at.is_none())
+            .filter(|request| !self.decisions.contains(&request.id))
+            .cloned()
+            .map(|request| (request, None))
+            .collect()
+    }
+    fn reminders(&self) -> &Reminders {
+        &self.reminders
+    }
+    fn snoozes(&self) -> &ThreadSnoozes {
+        &self.reminders.snoozed
+    }
+}
+
+fn add(fingerprint: &mut u64, key: &str, rev: u64) {
+    for byte in key.bytes() {
+        *fingerprint = fingerprint.wrapping_mul(31).wrapping_add(u64::from(byte));
+    }
+    *fingerprint = fingerprint.wrapping_mul(31).wrapping_add(rev);
+}
+
+async fn home_inputs(
+    js: &jetstream::Context,
+    threads: &DirectKv,
+    humans: &DirectKv,
+    human: &UserId,
+    source: &mut HomeSource,
+    revision: &mut u64,
+    fingerprint: &mut u64,
+) -> ApiResult<()> {
+    let mut keys = humans.keys(">").await.map_err(unavailable)?;
+    keys.sort();
+    for key in keys {
+        let (value, rev) = humans.lookup_last(&key).await.map_err(unavailable)?;
+        add(fingerprint, &key, rev);
+        if let Lookup::Value(value) = value {
+            let entry: HumanEntry = serde_json::from_slice(&value).map_err(unavailable)?;
+            if entry.check_key(&key).is_ok() {
+                source.humans.insert(entry.human);
+            }
+        }
+    }
+    let mut parser = Parser::default();
+    for filter in [subject::inbox_of(human), subject::ALL_CHANNELS.to_owned(), subject::ALL_NOTES.to_owned()] {
+        reading::read_back(js, "", Reading::Gets, &filter, DeliverPolicy::All, |seq, at, subject, payload| {
+            *revision = (*revision).max(seq);
+            add(fingerprint, subject, seq);
+            for byte in payload {
+                *fingerprint = fingerprint.wrapping_mul(31).wrapping_add(u64::from(*byte));
+            }
+            if let Some(entry) = parser.entry(seq, DateTime::<Utc>::from(at), subject, payload) {
+                if !source.threads.contains(&entry.thread_id) {
+                    source.threads.push(entry.thread_id.clone());
+                }
+                source.facts.add(&entry, human);
+            }
+            ControlFlow::Continue(())
+        })
+        .await
+        .map_err(unavailable)?;
+    }
+    add(fingerprint, "messages", *revision);
+    for thread in &source.threads {
+        let (value, rev) = threads.lookup_last(&done_key(thread)).await.map_err(unavailable)?;
+        add(fingerprint, &done_key(thread), rev);
+        if let Lookup::Value(value) = value {
+            let done = serde_json::from_slice(&value).map_err(unavailable)?;
+            source.done.insert(thread.clone(), done);
+        }
+    }
+    reading::read_back(
+        js,
+        "",
+        Reading::Gets,
+        subject::ALL_APPROVAL_REQUESTS,
+        DeliverPolicy::All,
+        |seq, _, subject, payload| {
+            if let Ok(request) = serde_json::from_slice::<ApprovalRequest>(payload)
+                && request.check_subject(subject).is_ok()
+            {
+                add(fingerprint, &request.id.to_string(), seq);
+                if let Some(prior) = source.requests.iter_mut().find(|prior| prior.id == request.id) {
+                    *prior = request;
+                } else {
+                    source.requests.push(request);
+                }
+            }
+            ControlFlow::Continue(())
+        },
+    )
+    .await
+    .map_err(unavailable)?;
+    Ok(())
+}
+
+async fn make_home(
+    js: &jetstream::Context,
+    domain: Option<&JsDomain>,
+    colony: &crate::state::Colony,
+    human: &UserId,
+) -> ApiResult<api::Home> {
+    let guard = colony.home_guard(human);
+    let _held = guard.lock().await;
+    let mut prior = None;
+    for _ in 0..4 {
+        let (mut home, fingerprint) = home_inputs_once(js, domain, colony, human).await?;
+        if prior == Some(fingerprint) {
+            let (revision, observed_at) = colony.home_revision(human, fingerprint);
+            home.revision = revision;
+            home.observed_at = observed_at;
+            return Ok(home);
+        }
+        prior = Some(fingerprint);
+    }
+    Err(failure(ErrorCode::Unavailable))
+}
+
+async fn home_inputs_once(
+    js: &jetstream::Context,
+    domain: Option<&JsDomain>,
+    colony: &crate::state::Colony,
+    human: &UserId,
+) -> ApiResult<(api::Home, u64)> {
+    let now = Utc::now();
+    let threads = DirectKv::new(js, domain, THREADS_BUCKET).await.map_err(unavailable)?;
+    let reads = DirectKv::new(js, domain, READ_BUCKET).await.map_err(unavailable)?;
+    let humans = DirectKv::new(js, domain, HUMANS_BUCKET).await.map_err(unavailable)?;
+    let (marker, marker_rev) = reads.lookup_last(human.as_str()).await.map_err(unavailable)?;
+    let (reminders, reminders_rev) = threads.lookup_last(&reminders_key(human)).await.map_err(unavailable)?;
+    let (marks, marks_rev) = threads.lookup_last(&marks_key(human)).await.map_err(unavailable)?;
+    let mut source = HomeSource::new(human, marker, reminders, marks)?;
+    let mut revision = 0;
+    let mut fingerprint = colony.epoch();
+    add(&mut fingerprint, "marker", marker_rev);
+    add(&mut fingerprint, "reminders", reminders_rev);
+    add(&mut fingerprint, "marks", marks_rev);
+    home_inputs(js, &threads, &humans, human, &mut source, &mut revision, &mut fingerprint).await?;
+    for request in &source.requests {
+        let stream = js.get_stream(STREAM).await.map_err(unavailable)?;
+        add(&mut fingerprint, &request.id.to_string(), u64::from(request.is_expired(now)));
+        add(&mut fingerprint, "expires", u64::try_from(request.expires_at.timestamp()).unwrap_or_default());
+        if let Some(cancelled) = request.cancelled_at {
+            add(&mut fingerprint, "cancelled", u64::try_from(cancelled.timestamp()).unwrap_or_default());
+        }
+        match stream.get_last_raw_message_by_subject(&request.decision_subject()).await {
+            Ok(message) => {
+                let decision: ApprovalDecision = serde_json::from_slice(&message.payload).map_err(unavailable)?;
+                if decision.request_id == request.id && decision.ant == request.ant {
+                    source.decisions.insert(request.id);
+                    add(&mut fingerprint, "decision", message.sequence);
+                }
+            }
+            Err(error) if error.kind() == jetstream::stream::LastRawMessageErrorKind::NoMessageFound => {
+                add(&mut fingerprint, "decision", 0);
+            }
+            Err(error) => return Err(unavailable(error)),
+        }
+    }
+    let (basis, evidence) = authority(js, domain, colony, human).await?;
+    for byte in serde_json::to_vec(&evidence).map_err(unavailable)? {
+        fingerprint = fingerprint.wrapping_mul(31).wrapping_add(u64::from(byte));
+    }
+    if let api::AssistantBasis::Included { ant, .. } = &basis {
+        let ant = ant.parse::<UserId>().map_err(|_| failure(ErrorCode::Unavailable))?;
+        let (value, rev) = threads.lookup_last(&assisted_marks_key(human, &ant)).await.map_err(unavailable)?;
+        add(&mut fingerprint, &assisted_marks_key(human, &ant), rev);
+        if let Lookup::Value(value) = value {
+            let marks: ThreadMarks = serde_json::from_slice(&value).map_err(unavailable)?;
+            source.marks = source.marks.with_assisted(&marks);
+        }
+        let (value, rev) = threads.lookup_last(&assisted_reminders_key(human, &ant)).await.map_err(unavailable)?;
+        add(&mut fingerprint, &assisted_reminders_key(human, &ant), rev);
+        if let Lookup::Value(value) = value {
+            let reminders: Reminders = serde_json::from_slice(&value).map_err(unavailable)?;
+            source.reminders.snoozed = source.reminders.snoozed.with_assisted(&reminders.snoozed, Utc::now());
+        }
+    }
+    timed_inputs(&source.reminders, now, &mut fingerprint);
+    let items = home::waiting(&source, now);
+    let count = if matches!(basis, api::AssistantBasis::Unavailable) { None } else { Some(items.len() as u64) };
+    let items: Vec<_> = items.into_iter().map(home_item).collect();
+    for byte in serde_json::to_vec(&(&basis, count, &items)).map_err(unavailable)? {
+        fingerprint = fingerprint.wrapping_mul(31).wrapping_add(u64::from(byte));
+    }
+    Ok((
+        api::Home {
+            colony: colony.key.clone(),
+            human: human.to_string(),
+            epoch: colony.restore_epoch(),
+            revision: 0,
+            authorization_epoch: colony.epoch(),
+            observed_at: now,
+            basis,
+            count,
+            items,
+            evidence,
+        },
+        fingerprint,
+    ))
+}
+
+impl HomeSource {
+    fn new(human: &UserId, marker: Lookup, reminders: Lookup, marks: Lookup) -> ApiResult<Self> {
+        let marker = if let Lookup::Value(bytes) = marker {
+            serde_json::from_slice(&bytes).map_err(unavailable)?
+        } else {
+            ReadMarker::default()
+        };
+        let reminders = if let Lookup::Value(bytes) = reminders {
+            serde_json::from_slice(&bytes).map_err(unavailable)?
+        } else {
+            Reminders::default()
+        };
+        let marks = if let Lookup::Value(bytes) = marks {
+            serde_json::from_slice(&bytes).map_err(unavailable)?
+        } else {
+            ThreadMarks::default()
+        };
+        Ok(Self {
+            human: human.clone(),
+            facts: Facts::default(),
+            threads: Vec::new(),
+            humans: HashSet::new(),
+            marker,
+            reminders,
+            marks,
+            done: HashMap::new(),
+            requests: Vec::new(),
+            decisions: HashSet::new(),
+        })
+    }
+}
+
+fn timed_inputs(reminders: &Reminders, now: DateTime<Utc>, fingerprint: &mut u64) {
+    for reminder in reminders.remind.values() {
+        if reminder.due > now {
+            add(fingerprint, "reminder", u64::try_from(reminder.due.timestamp()).unwrap_or_default());
+        }
+    }
+    for snooze in reminders.snoozed.0.values() {
+        if snooze.until > now {
+            add(fingerprint, "snooze", u64::try_from(snooze.until.timestamp()).unwrap_or_default());
+        }
+    }
+}
+
+fn home_item(i: home::Item<()>) -> api::HomeItem {
+    api::HomeItem {
+        why: match i.why {
+            home::Why::Approval => api::HomeReason::Approval,
+            home::Why::Question => api::HomeReason::Question,
+            home::Why::Stuck => api::HomeReason::Stuck,
+            home::Why::Task => api::HomeReason::Task,
+            home::Why::Message => api::HomeReason::Message,
+            home::Why::Mention => api::HomeReason::Mention,
+            home::Why::Reminder => api::HomeReason::Reminder,
+            home::Why::Finished => api::HomeReason::Finished,
+        },
+        thread: i.thread.to_string(),
+        at: i.at,
+        latest: i.latest,
+        text: i.text,
+        who: i.who.map(|u| u.to_string()),
+        seq: i.seq,
+        count: i.count as u64,
+        also: i
+            .also
+            .into_iter()
+            .map(|(why, n)| {
+                (
+                    match why {
+                        home::Why::Approval => api::HomeReason::Approval,
+                        home::Why::Question => api::HomeReason::Question,
+                        home::Why::Stuck => api::HomeReason::Stuck,
+                        home::Why::Task => api::HomeReason::Task,
+                        home::Why::Message => api::HomeReason::Message,
+                        home::Why::Mention => api::HomeReason::Mention,
+                        home::Why::Reminder => api::HomeReason::Reminder,
+                        home::Why::Finished => api::HomeReason::Finished,
+                    },
+                    n as u64,
+                )
+            })
+            .collect(),
+    }
+}
+
+async fn authority(
+    js: &jetstream::Context,
+    domain: Option<&JsDomain>,
+    colony: &crate::state::Colony,
+    human: &UserId,
+) -> ApiResult<(api::AssistantBasis, api::HomeEvidence)> {
+    let kv = DirectKv::new(js, domain, DEVICES_BUCKET).await.map_err(unavailable)?;
+    let grant_key = assistant_grant_key(human);
+    let grant = lookup(&kv, &grant_key).await?;
+    let mut evidence = api::HomeEvidence {
+        grant,
+        record: api::Lookup::NotQueried,
+        key_status: api::KeyStatus::NotQueried,
+        authorization_epoch: colony.epoch(),
+    };
+    let now = Utc::now();
+    let grant = match &evidence.grant {
+        api::Lookup::Present { value, .. } => {
+            let bytes = data_encoding::BASE64URL_NOPAD.decode(value.as_bytes()).map_err(unavailable)?;
+            let grant: AssistantGrant = serde_json::from_slice(&bytes).map_err(unavailable)?;
+            match grant.verify(&grant_key, &colony.key, now) {
+                Ok(g) => g,
+                Err(_) => return Ok((api::AssistantBasis::Excluded, evidence)),
+            }
+        }
+        api::Lookup::Absent { .. } => return Ok((api::AssistantBasis::Excluded, evidence)),
+        _ => return Ok((api::AssistantBasis::Unavailable, evidence)),
+    };
+    let Some(ant) = grant.assistant.clone() else {
+        return Ok((api::AssistantBasis::Excluded, evidence));
+    };
+    let key = assistant_record_key(&ant);
+    evidence.record = lookup(&kv, &key).await?;
+    let record = match &evidence.record {
+        api::Lookup::Present { value, .. } => {
+            let bytes = data_encoding::BASE64URL_NOPAD.decode(value.as_bytes()).map_err(unavailable)?;
+            let record: AssistantRecord = serde_json::from_slice(&bytes).map_err(unavailable)?;
+            record
+        }
+        api::Lookup::Absent { .. } => return Ok((api::AssistantBasis::Excluded, evidence)),
+        _ => return Ok((api::AssistantBasis::Unavailable, evidence)),
+    };
+    let Ok(user) = record.verify(&ant, [colony.key.as_str()], u64::try_from(now.timestamp()).unwrap_or_default())
+    else {
+        return Ok((api::AssistantBasis::Excluded, evidence));
+    };
+    if !grant.honours(&ant, AssistantOf::from_tags(user.tags.iter().map(String::as_str)).as_ref()) {
+        return Ok((api::AssistantBasis::Excluded, evidence));
+    }
+    let key = revoked_device_key(&user.public_key);
+    match kv.lookup_last(&key).await {
+        Ok((Lookup::Value(_), revision)) => {
+            evidence.key_status = api::KeyStatus::Revoked { key: user.public_key, revision, epoch: colony.epoch() };
+            Ok((api::AssistantBasis::Excluded, evidence))
+        }
+        Ok((Lookup::NoValue, revision)) => {
+            evidence.key_status =
+                api::KeyStatus::Unrevoked { key: user.public_key.clone(), revision, epoch: colony.epoch() };
+            Ok((api::AssistantBasis::Included { ant: ant.to_string(), key: user.public_key }, evidence))
+        }
+        _ => {
+            evidence.key_status = api::KeyStatus::Unavailable { key: user.public_key };
+            Ok((api::AssistantBasis::Unavailable, evidence))
+        }
+    }
+}
+
+async fn lookup(kv: &DirectKv, key: &str) -> ApiResult<api::Lookup<String>> {
+    Ok(match kv.lookup_last(key).await {
+        Ok((Lookup::Value(value), revision)) => {
+            api::Lookup::Present { key: key.into(), revision, value: data_encoding::BASE64URL_NOPAD.encode(&value) }
+        }
+        Ok((Lookup::NoValue, revision)) => api::Lookup::Absent { key: key.into(), revision },
+        _ => api::Lookup::Unavailable { key: key.into() },
+    })
+}

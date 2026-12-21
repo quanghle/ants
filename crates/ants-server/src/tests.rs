@@ -656,6 +656,953 @@ async fn watcher_startup_accepts_its_account_and_loads_initial_and_live_records(
     let _ = task.await;
 }
 
+async fn messaging_service(
+    f: &Fixture,
+    nats: &ants_test_support::NatsServer,
+    creds: &std::path::Path,
+) -> (Service, std::net::SocketAddr, tokio::task::JoinHandle<Result<(), anyhow::Error>>) {
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    js.create_stream(async_nats::jetstream::stream::Config {
+        name: ants_proto::STREAM.to_owned(),
+        subjects: vec!["ants.>".to_owned()],
+        allow_direct: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    js.create_stream(ants_daemon::hub::files_config()).await.unwrap();
+    for bucket in
+        [ants_proto::THREADS_BUCKET, ants_proto::READ_BUCKET, ants_proto::HUMANS_BUCKET, ants_proto::DEVICES_BUCKET]
+    {
+        js.create_key_value(async_nats::jetstream::kv::Config {
+            bucket: bucket.to_owned(),
+            history: 5,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+    let service = Service::new(
+        Config::parse(&format!(
+            "[server]\nlisten = \"127.0.0.1:0\"\ncolony = \"{}\"\nstate_dir = \"{}\"\nnats = \"{}\"\ncreds = \"{}\"",
+            f.account.public_key(),
+            f.state.display(),
+            nats.url,
+            creds.display()
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let listener = service.bind().await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let running = service.clone();
+    let task = tokio::spawn(async move { running.accept(listener).await });
+    (service, address, task)
+}
+
+fn assert_message_snapshots(snapshots: &[String], envelope: &ants_proto::Envelope) {
+    assert_eq!(snapshots.len(), 2);
+    assert!(snapshots.iter().all(|frame| frame.contains("event: snapshot\n") && frame.contains("\nid: ")));
+    assert!(snapshots[0].contains("\"human\":\"alice\""));
+    assert!(snapshots[1].contains(envelope.id.to_string().as_str()));
+}
+
+#[tokio::test]
+async fn thread_state_keys_reject_wrong_selectors_and_return_acknowledged_revisions() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = Fixture::new().await;
+    let service_key = KeyPair::new_user();
+    let creds = f.state.join("messaging.creds");
+    credentials(&creds, &f.jwt(&service_key, "server", "server"), &service_key);
+    let (service, _, task) = messaging_service(&f, &nats, &creds).await;
+    let human = KeyPair::new_user();
+    let jwt = f.jwt(&human, "alice", "human");
+    let who = principal(&f, &human, &jwt);
+    let state = &service.state;
+    let js = state.bus.as_ref().unwrap().connect().await.unwrap();
+    let route = api::route("PUT", "/v1/colonies/account/thread-states/alice/marks").unwrap();
+    let marks = serde_json::to_vec(&ants_proto::ThreadMarks::default()).unwrap();
+    let result = messaging::handle(
+        route,
+        "/v1/colonies/account/thread-states/alice/marks?thread=wrong",
+        &HeaderMap::new(),
+        &marks,
+        &who,
+        state,
+    )
+    .await;
+    assert_eq!(result.unwrap_err().status, 400);
+    let result = messaging::handle(
+        route,
+        "/v1/colonies/account/thread-states/alice/marks",
+        &HeaderMap::new(),
+        &marks,
+        &who,
+        state,
+    )
+    .await
+    .unwrap();
+    let first = result.headers()["etag"].to_str().unwrap().parse::<u64>().unwrap();
+    assert!(first > 0);
+    let kv = ants_daemon::records::direct_kv::DirectKv::new(js, None, ants_proto::THREADS_BUCKET).await.unwrap();
+    kv.put("other", b"{}").await.unwrap();
+    let marks =
+        ants_proto::ThreadMarks { kept: [(ants_proto::ThreadId::generate(), Utc::now())].into(), ..Default::default() };
+    let result = messaging::handle(
+        route,
+        "/v1/colonies/account/thread-states/alice/marks",
+        &HeaderMap::new(),
+        &serde_json::to_vec(&marks).unwrap(),
+        &who,
+        state,
+    )
+    .await
+    .unwrap();
+    let second = result.headers()["etag"].to_str().unwrap().parse::<u64>().unwrap();
+    assert!(second > first + 1);
+    let mut headers = HeaderMap::new();
+    headers.insert(header::IF_MATCH, second.to_string().parse().unwrap());
+    let result = messaging::handle(
+        route,
+        "/v1/colonies/account/thread-states/alice/marks",
+        &headers,
+        &serde_json::to_vec(&marks).unwrap(),
+        &who,
+        state,
+    )
+    .await
+    .unwrap();
+    assert!(result.headers()["etag"].to_str().unwrap().parse::<u64>().unwrap() > second);
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn read_marker_returns_acknowledged_revision_for_if_match() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = Fixture::new().await;
+    let service_key = KeyPair::new_user();
+    let creds = f.state.join("messaging.creds");
+    credentials(&creds, &f.jwt(&service_key, "server", "server"), &service_key);
+    let (service, _, task) = messaging_service(&f, &nats, &creds).await;
+    let human = KeyPair::new_user();
+    let jwt = f.jwt(&human, "alice", "human");
+    let who = principal(&f, &human, &jwt);
+    let state = &service.state;
+    let js = state.bus.as_ref().unwrap().connect().await.unwrap();
+    let marker = api::route("PUT", "/v1/colonies/account/read-marks/{name}").unwrap();
+    let mark = serde_json::to_vec(&ants_proto::ReadMarker::default()).unwrap();
+    let result =
+        messaging::handle(marker, "/v1/colonies/account/read-marks/alice", &HeaderMap::new(), &mark, &who, state)
+            .await
+            .unwrap();
+    let first = result.headers()["etag"].to_str().unwrap().parse::<u64>().unwrap();
+    let reads = ants_daemon::records::direct_kv::DirectKv::new(js, None, ants_proto::READ_BUCKET).await.unwrap();
+    reads.put("other-again", b"{}").await.unwrap();
+    let mut next = ants_proto::ReadMarker::default();
+    next.mark(ants_proto::LogSeq::of_stream(1));
+    let result = messaging::handle(
+        marker,
+        "/v1/colonies/account/read-marks/alice",
+        &HeaderMap::new(),
+        &serde_json::to_vec(&next).unwrap(),
+        &who,
+        state,
+    )
+    .await
+    .unwrap();
+    let second = result.headers()["etag"].to_str().unwrap().parse::<u64>().unwrap();
+    assert!(second > first + 1);
+    let mut headers = HeaderMap::new();
+    headers.insert(header::IF_MATCH, second.to_string().parse().unwrap());
+    let result = messaging::handle(
+        marker,
+        "/v1/colonies/account/read-marks/alice",
+        &headers,
+        &serde_json::to_vec(&next).unwrap(),
+        &who,
+        state,
+    )
+    .await
+    .unwrap();
+    assert!(result.headers()["etag"].to_str().unwrap().parse::<u64>().unwrap() >= second);
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn messaging_snapshots_replay_101_messages_and_cumulative_cursors() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = Fixture::new().await;
+    let service_key = KeyPair::new_user();
+    let creds = f.state.join("messaging.creds");
+    credentials(&creds, &f.jwt(&service_key, "server", "server"), &service_key);
+    let (service, _, task) = messaging_service(&f, &nats, &creds).await;
+    let human = KeyPair::new_user();
+    let jwt = f.jwt(&human, "alice", "human");
+    let who = principal(&f, &human, &jwt);
+    let colony = service.colony(&f.account.public_key()).unwrap();
+    let js = service.state.bus.as_ref().unwrap().connect().await.unwrap();
+    let scopes = [api::Scope::new("messages").unwrap(), api::Scope::new("inbox:alice").unwrap()];
+    let mut messages = Vec::new();
+    for n in 0..101 {
+        let envelope =
+            ants_proto::Envelope::new("bob".parse().unwrap(), "alice".parse().unwrap(), format!("message-{n}"));
+        let ack = js.publish(envelope.subject(), serde_json::to_vec(&envelope).unwrap().into()).await.unwrap();
+        ack.await.unwrap();
+        messages.push(envelope);
+    }
+    let frames = messaging::snapshots(&service.state, &who, &colony, &scopes, None).await.unwrap();
+    assert_eq!(frames.len(), 2);
+    for frame in &frames {
+        let data = frame.lines().find_map(|line| line.strip_prefix("data: ")).unwrap();
+        let snapshot: api::Snapshot = serde_json::from_str(data).unwrap();
+        assert_eq!(snapshot.entities.len(), 100);
+        assert_eq!(snapshot.entities[0].key, messages[1].id.to_string());
+        assert_eq!(snapshot.entities[99].key, messages[100].id.to_string());
+        assert_eq!(snapshot.history.as_deref(), Some("2"));
+    }
+    let route = api::route("GET", "/v1/colonies/account/inbox").unwrap();
+    let page =
+        messaging::handle(route, "/v1/colonies/account/inbox?cursor=2", &HeaderMap::new(), &[], &who, &service.state)
+            .await
+            .unwrap();
+    let page: api::Page<api::Message> =
+        serde_json::from_slice(&page.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert!(matches!(&page.items[0], api::Message::Envelope(e) if e.id == messages[0].id));
+    let cursor = frames[0].lines().find_map(|line| line.strip_prefix("id: ")).unwrap();
+    let codec = colony.cursor_codec().unwrap();
+    let decoded = codec.decode_colony(cursor, "ants-server", &colony.key, &who.cursor()).unwrap();
+    assert!(decoded.scopes.contains_key("messages"));
+    assert!(!decoded.scopes.contains_key("inbox:alice"));
+    let cursor = frames[1].lines().find_map(|line| line.strip_prefix("id: ")).unwrap();
+    let decoded = codec.decode_colony(cursor, "ants-server", &colony.key, &who.cursor()).unwrap();
+    assert!(decoded.scopes.contains_key("messages") && decoded.scopes.contains_key("inbox:alice"));
+    let next = ants_proto::Envelope::new("bob".parse().unwrap(), "alice".parse().unwrap(), "next");
+    js.publish(next.subject(), serde_json::to_vec(&next).unwrap().into()).await.unwrap().await.unwrap();
+    let replay = messaging::snapshots(&service.state, &who, &colony, &scopes, Some(cursor)).await.unwrap();
+    assert_eq!(replay.len(), 2);
+    for frame in &replay {
+        assert!(frame.contains("event: change"));
+        assert!(frame.contains(next.id.to_string().as_str()));
+    }
+    let partial = replay[0].lines().find_map(|line| line.strip_prefix("id: ")).unwrap();
+    let decoded = codec.decode_colony(partial, "ants-server", &colony.key, &who.cursor()).unwrap();
+    assert!(decoded.scopes["messages"].pos > decoded.scopes["inbox:alice"].pos);
+    let resumed = messaging::snapshots(&service.state, &who, &colony, &scopes, Some(partial)).await.unwrap();
+    assert_eq!(resumed.len(), 1);
+    assert!(resumed[0].contains("\"scope\":\"inbox:alice\""));
+    assert!(resumed[0].contains(next.id.to_string().as_str()));
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn reconnect_replays_129_changes_through_http_without_blocking() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = Fixture::new().await;
+    let service_key = KeyPair::new_user();
+    let creds = f.state.join("messaging.creds");
+    credentials(&creds, &f.jwt(&service_key, "server", "server"), &service_key);
+    let (service, address, task) = messaging_service(&f, &nats, &creds).await;
+    let human = KeyPair::new_user();
+    let jwt = f.jwt(&human, "alice", "human");
+    let who = principal(&f, &human, &jwt);
+    let colony = service.colony(&f.account.public_key()).unwrap();
+    let scopes = [api::Scope::new("messages").unwrap()];
+    let initial = messaging::snapshots(&service.state, &who, &colony, &scopes, None).await.unwrap();
+    let cursor = initial[0].lines().find_map(|line| line.strip_prefix("id: ")).unwrap();
+    let js = service.state.bus.as_ref().unwrap().connect().await.unwrap();
+    for n in 0..129 {
+        let e = ants_proto::Envelope::new("bob".parse().unwrap(), "alice".parse().unwrap(), format!("m{n}"));
+        js.publish(e.subject(), serde_json::to_vec(&e).unwrap().into()).await.unwrap().await.unwrap();
+    }
+    let path = f.path(&format!("/events?stream={}&scope=messages", Uuid::now_v7()));
+    let mut request = signed("GET", &path, &jwt, &human, b"");
+    request.headers_mut().insert("last-event-id", cursor.parse().unwrap());
+    let (mut sender, conn) = http1::handshake(TokioIo::new(TcpStream::connect(address).await.unwrap())).await.unwrap();
+    let connection = tokio::spawn(conn);
+    let response =
+        tokio::time::timeout(std::time::Duration::from_secs(5), sender.send_request(request)).await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let mut data = String::new();
+    let mut pending = String::new();
+    let mut count = 0;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while count < 129 {
+            let frame = body.frame().await.unwrap().unwrap();
+            let Some(bytes) = frame.data_ref() else { continue };
+            let frame = std::str::from_utf8(bytes).unwrap();
+            pending.push_str(frame);
+            while let Some(end) = pending.find("\n\n") {
+                let event = pending.drain(..end + 2).collect::<String>();
+                assert!(event.contains("event: change"));
+                assert!(event.contains("id: "));
+                data.push_str(&event);
+                count += 1;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(data.contains("m128"));
+    connection.abort();
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn message_filters_share_a_cut_and_live_source_reset_replaces_http_cache() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = Fixture::new().await;
+    let service_key = KeyPair::new_user();
+    let creds = f.state.join("messaging.creds");
+    credentials(&creds, &f.jwt(&service_key, "server", "server"), &service_key);
+    let (service, address, task) = messaging_service(&f, &nats, &creds).await;
+    let human = KeyPair::new_user();
+    let jwt = f.jwt(&human, "alice", "human");
+    let js = service.state.bus.as_ref().unwrap().connect().await.unwrap();
+    let message = ants_proto::Envelope::new("bob".parse().unwrap(), "alice".parse().unwrap(), "first");
+    let first =
+        js.publish(message.subject(), serde_json::to_vec(&message).unwrap().into()).await.unwrap().await.unwrap();
+    let cut = first.sequence;
+    let path = f.path(&format!("/events?stream={}&scope=messages", Uuid::now_v7()));
+    let request = signed("GET", &path, &jwt, &human, b"");
+    let (mut sender, conn) = http1::handshake(TokioIo::new(TcpStream::connect(address).await.unwrap())).await.unwrap();
+    let connection = tokio::spawn(conn);
+    let response = sender.send_request(request).await.unwrap();
+    let mut body = response.into_body();
+    let mut pending = String::new();
+    let mut read = |frame: &str| event_frames(&mut pending, frame);
+    let mut events = Vec::new();
+    while events.is_empty() {
+        let frame = body.frame().await.unwrap().unwrap();
+        if let Some(bytes) = frame.data_ref() {
+            events.extend(read(std::str::from_utf8(bytes).unwrap()));
+        }
+    }
+    assert!(events[0].contains("event: snapshot"));
+    assert!(events[0].contains(message.id.to_string().as_str()));
+    let later = ants_proto::Envelope::new("bob".parse().unwrap(), "alice".parse().unwrap(), "later");
+    js.publish(later.subject(), serde_json::to_vec(&later).unwrap().into()).await.unwrap().await.unwrap();
+    let channel = ants_proto::ChannelPost::new("ops".parse().unwrap(), "bob".parse().unwrap(), "after cut");
+    js.publish(channel.subject(), serde_json::to_vec(&channel).unwrap().into()).await.unwrap().await.unwrap();
+    let mut seen = Vec::new();
+    for filter in [ants_proto::subject::ALL_INBOXES, ants_proto::subject::ALL_CHANNELS] {
+        ants_daemon::stream::reading::read_back_until(
+            js,
+            filter,
+            async_nats::jetstream::consumer::DeliverPolicy::All,
+            cut,
+            |seq, _, _, _| {
+                seen.push(seq);
+                std::ops::ControlFlow::Continue(())
+            },
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(seen, vec![cut]);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut changed = false;
+        while !changed {
+            let frame = body.frame().await.unwrap().unwrap();
+            let Some(bytes) = frame.data_ref() else { continue };
+            for event in read(std::str::from_utf8(bytes).unwrap()) {
+                changed |= event.contains("event: change");
+            }
+        }
+    })
+    .await
+    .unwrap();
+    js.delete_stream(ants_proto::STREAM).await.unwrap();
+    js.create_stream(async_nats::jetstream::stream::Config {
+        name: ants_proto::STREAM.into(),
+        subjects: vec!["ants.>".into()],
+        allow_direct: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let mut reset = false;
+    let mut empty = false;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !reset || !empty {
+            let frame = body.frame().await.unwrap().unwrap();
+            let Some(bytes) = frame.data_ref() else { continue };
+            for event in read(std::str::from_utf8(bytes).unwrap()) {
+                if event.contains("event: resync_required") {
+                    reset = true;
+                }
+                if event.contains("event: snapshot") && event.contains("\"entities\":[]") {
+                    empty = true;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(reset && empty);
+    connection.abort();
+    task.abort();
+    let _ = task.await;
+}
+
+fn event_frames(pending: &mut String, frame: &str) -> Vec<String> {
+    pending.push_str(frame);
+    let mut events = Vec::new();
+    while let Some(end) = pending.find("\n\n") {
+        events.push(pending.drain(..end + 2).collect());
+    }
+    events
+}
+
+#[test]
+fn live_forwarding_keeps_only_home_comparison_state() {
+    fn entity(kind: api::EntityKind, key: &str, rev: u64) -> api::Entity {
+        api::Entity { kind, key: key.into(), rev, body: Some(json!({"key": key})) }
+    }
+    fn snapshot(scope: &str, entities: Vec<api::Entity>) -> String {
+        api::Event::Snapshot(api::Snapshot {
+            scope: api::Scope::new(scope).unwrap(),
+            part: 0,
+            last: true,
+            watermark: entities.iter().map(|e| e.rev).max().unwrap_or_default(),
+            entities,
+            history: None,
+        })
+        .frame(Some("cursor"))
+        .unwrap()
+    }
+    fn reset(scope: &str) -> String {
+        api::Event::ResyncRequired(api::ResyncRequired {
+            scope: api::Scope::new(scope).unwrap(),
+            reason: api::ResyncReason::Source,
+        })
+        .frame(None)
+        .unwrap()
+    }
+    let home = "home:alice";
+    let message = "messages";
+    let home_entity = entity(api::EntityKind::Home, "alice", 10);
+    let message_entity = entity(api::EntityKind::Message, "initial", 1);
+    let initial = [snapshot(message, vec![message_entity]), snapshot(home, vec![home_entity.clone()])];
+    let mut live = LiveState::new(None, &initial).unwrap();
+    assert_eq!(live.home.len(), 1);
+    assert_eq!(live.home[home]["alice"], home_entity);
+    for n in 0..300 {
+        let key = format!("message-{n}");
+        let frame = api::Event::Change(api::Change {
+            scope: api::Scope::new(message).unwrap(),
+            kind: api::EntityKind::Message,
+            key,
+            rev: n + 2,
+            op: api::ChangeOp::Put,
+            body: Some(json!({"text": "forwarded"})),
+        })
+        .frame(Some("cursor"))
+        .unwrap();
+        assert_eq!(live.forward(frame.clone()).unwrap(), vec![frame]);
+        assert_eq!(live.home.len(), 1);
+        assert_eq!(live.home[home].len(), 1);
+    }
+    let nonhome = snapshot(message, vec![entity(api::EntityKind::Message, "replacement", 2)]);
+    assert_eq!(live.forward(nonhome.clone()).unwrap(), vec![nonhome]);
+    assert_eq!(live.home.len(), 1);
+    assert!(live.forward(snapshot(home, vec![home_entity.clone()])).unwrap().is_empty());
+    let updated = entity(api::EntityKind::Home, "alice", 11);
+    let changes = live.forward(snapshot(home, vec![updated.clone()])).unwrap();
+    assert_eq!(changes.len(), 1);
+    assert!(changes[0].contains("event: change"));
+    assert_eq!(live.home[home]["alice"], updated);
+    let reset_message = reset(message);
+    assert_eq!(live.forward(reset_message.clone()).unwrap(), vec![reset_message]);
+    assert!(live.resets.is_empty());
+    let empty = snapshot(message, Vec::new());
+    assert_eq!(live.forward(empty.clone()).unwrap(), vec![empty]);
+    let reset_home = reset(home);
+    assert_eq!(live.forward(reset_home.clone()).unwrap(), vec![reset_home]);
+    assert!(live.home.is_empty());
+    assert!(live.resets.contains(home));
+    let empty_home = snapshot(home, Vec::new());
+    assert_eq!(live.forward(empty_home.clone()).unwrap(), vec![empty_home]);
+    assert!(live.home[home].is_empty());
+    assert!(live.resets.is_empty());
+    assert_eq!(live.forward(reset(home)).unwrap().len(), 1);
+    let lower = snapshot(home, vec![home_entity.clone()]);
+    assert_eq!(live.forward(lower.clone()).unwrap(), vec![lower]);
+    assert_eq!(live.home[home]["alice"], home_entity);
+}
+
+#[tokio::test]
+async fn thread_state_resume_keeps_a_shared_revision_until_all_entities_are_delivered() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = Fixture::new().await;
+    let service_key = KeyPair::new_user();
+    let creds = f.state.join("messaging.creds");
+    credentials(&creds, &f.jwt(&service_key, "server", "server"), &service_key);
+    let (service, _, task) = messaging_service(&f, &nats, &creds).await;
+    let human = KeyPair::new_user();
+    let jwt = f.jwt(&human, "alice", "human");
+    let who = principal(&f, &human, &jwt);
+    let colony = service.colony(&f.account.public_key()).unwrap();
+    let js = service.state.bus.as_ref().unwrap().connect().await.unwrap();
+    let kv = ants_daemon::records::direct_kv::DirectKv::new(js, None, ants_proto::THREADS_BUCKET).await.unwrap();
+    let scopes = [api::Scope::new("thread-states:alice").unwrap()];
+    let reminders = ants_proto::Reminders::default();
+    kv.put(ants_proto::reminders_key(&who.user.id), serde_json::to_vec(&reminders).unwrap()).await.unwrap();
+    kv.put(ants_proto::marks_key(&who.user.id), serde_json::to_vec(&ants_proto::ThreadMarks::default()).unwrap())
+        .await
+        .unwrap();
+    let snapshot = messaging::snapshots(&service.state, &who, &colony, &scopes, None).await.unwrap();
+    let cursor = snapshot[0].lines().find_map(|line| line.strip_prefix("id: ")).unwrap();
+    let mut reminders = reminders;
+    reminders.snoozed.snooze(&ants_proto::ThreadId::generate(), Utc::now(), Utc::now() + chrono::Duration::hours(1));
+    kv.put(ants_proto::reminders_key(&who.user.id), serde_json::to_vec(&reminders).unwrap()).await.unwrap();
+    let changes = messaging::snapshots(&service.state, &who, &colony, &scopes, Some(cursor)).await.unwrap();
+    assert_eq!(changes.len(), 2);
+    assert!(changes[0].contains("\"key\":\"snoozes\""));
+    assert!(changes[1].contains("\"key\":\"reminders\""));
+    let partial = changes[0].lines().find_map(|line| line.strip_prefix("id: ")).unwrap();
+    let codec = colony.cursor_codec().unwrap();
+    let position = codec.decode_colony(partial, "ants-server", &colony.key, &who.cursor()).unwrap();
+    assert_eq!(position.scopes["thread-states:alice"].pos, 2);
+    let resumed = messaging::snapshots(&service.state, &who, &colony, &scopes, Some(partial)).await.unwrap();
+    assert_eq!(resumed.len(), 2);
+    assert!(resumed[1].contains("\"key\":\"reminders\""));
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn thread_state_cuts_include_interleaved_keys_in_revision_order() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = Fixture::new().await;
+    let service_key = KeyPair::new_user();
+    let creds = f.state.join("messaging.creds");
+    credentials(&creds, &f.jwt(&service_key, "server", "server"), &service_key);
+    let (service, _, task) = messaging_service(&f, &nats, &creds).await;
+    let human = KeyPair::new_user();
+    let jwt = f.jwt(&human, "alice", "human");
+    let who = principal(&f, &human, &jwt);
+    let colony = service.colony(&f.account.public_key()).unwrap();
+    let js = service.state.bus.as_ref().unwrap().connect().await.unwrap();
+    let kv = ants_daemon::records::direct_kv::DirectKv::whole(js, None, ants_proto::THREADS_BUCKET).await.unwrap();
+    let scopes = [api::Scope::new("thread-states:alice").unwrap()];
+    let initial = messaging::snapshots(&service.state, &who, &colony, &scopes, None).await.unwrap();
+    let cursor = initial[0].lines().find_map(|line| line.strip_prefix("id: ")).unwrap();
+    let initial: api::Snapshot =
+        serde_json::from_str(initial[0].lines().find_map(|line| line.strip_prefix("data: ")).unwrap()).unwrap();
+    assert!(initial.entities.is_empty());
+    let mut reminders = ants_proto::Reminders::default();
+    reminders.snoozed.snooze(&ants_proto::ThreadId::generate(), Utc::now(), Utc::now() + chrono::Duration::hours(1));
+    kv.put(ants_proto::reminders_key(&who.user.id), serde_json::to_vec(&reminders).unwrap()).await.unwrap();
+    let reminder_rev = kv.lookup_last(&ants_proto::reminders_key(&who.user.id)).await.unwrap().1;
+    let stable = kv.lasts(">").await.unwrap();
+    kv.put(ants_proto::marks_key(&who.user.id), serde_json::to_vec(&ants_proto::ThreadMarks::default()).unwrap())
+        .await
+        .unwrap();
+    let mark_rev = kv.lookup_last(&ants_proto::marks_key(&who.user.id)).await.unwrap().1;
+    assert!(mark_rev > reminder_rev);
+    assert_eq!(stable.upto, reminder_rev);
+    assert_eq!(stable.messages.len(), 1);
+    assert_eq!(stable.messages[0].key, ants_proto::reminders_key(&who.user.id));
+    let replay = messaging::snapshots(&service.state, &who, &colony, &scopes, Some(cursor)).await.unwrap();
+    let replay = replay
+        .iter()
+        .map(|frame| {
+            let data = frame.lines().find_map(|line| line.strip_prefix("data: ")).unwrap();
+            serde_json::from_str::<api::Change>(data).unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        replay.iter().map(|e| (e.key.as_str(), e.rev)).collect::<Vec<_>>(),
+        vec![("snoozes", reminder_rev), ("reminders", reminder_rev), ("marks", mark_rev)]
+    );
+    let after = messaging::snapshots(&service.state, &who, &colony, &scopes, None).await.unwrap();
+    let data = after[0].lines().find_map(|line| line.strip_prefix("data: ")).unwrap();
+    let snapshot: api::Snapshot = serde_json::from_str(data).unwrap();
+    assert_eq!(snapshot.watermark, mark_rev);
+    assert_eq!(
+        snapshot.entities.iter().map(|e| (e.key.as_str(), e.rev)).collect::<Vec<_>>(),
+        vec![("snoozes", reminder_rev), ("reminders", reminder_rev), ("marks", mark_rev)]
+    );
+    let frames = messaging::snapshots(
+        &service.state,
+        &who,
+        &colony,
+        &scopes,
+        Some(after[0].lines().find_map(|line| line.strip_prefix("id: ")).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert!(frames.is_empty());
+    task.abort();
+    let _ = task.await;
+}
+
+fn test_approval(thread: &ants_proto::ThreadId) -> ants_proto::ApprovalRequest {
+    ants_proto::ApprovalRequest::new(
+        "dev-a".parse().unwrap(),
+        thread.clone(),
+        ants_proto::ToolCall::default(),
+        vec![ants_proto::Verdict::AllowOnce],
+        std::time::Duration::from_secs(60),
+    )
+}
+
+#[tokio::test]
+async fn messaging_pages_descend_and_general_scope_covers_all_message_classes() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = Fixture::new().await;
+    let service_key = KeyPair::new_user();
+    let creds = f.state.join("messaging.creds");
+    credentials(&creds, &f.jwt(&service_key, "server", "server"), &service_key);
+    let (service, _, task) = messaging_service(&f, &nats, &creds).await;
+    let human = KeyPair::new_user();
+    let jwt = f.jwt(&human, "alice", "human");
+    let who = principal(&f, &human, &jwt);
+    let colony = service.colony(&f.account.public_key()).unwrap();
+    let js = service.state.bus.as_ref().unwrap().connect().await.unwrap();
+    let thread = ants_proto::ThreadId::generate();
+    let mut messages = Vec::new();
+    for n in 0..3 {
+        let envelope = ants_proto::Envelope::on_thread(
+            thread.clone(),
+            "bob".parse().unwrap(),
+            "alice".parse().unwrap(),
+            format!("m{n}"),
+        );
+        let ack =
+            js.publish(envelope.subject(), serde_json::to_vec(&envelope).unwrap().into()).await.unwrap().await.unwrap();
+        messages.push((ack.sequence, envelope));
+    }
+    let route = api::route("GET", "/v1/colonies/account/threads/{t}/messages").unwrap();
+    let path = format!("/v1/colonies/account/threads/{thread}/messages?limit=2");
+    let page = messaging::handle(route, &path, &HeaderMap::new(), &[], &who, &service.state).await.unwrap();
+    let first: api::Page<api::Message> =
+        serde_json::from_slice(&page.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(first.items.len(), 2);
+    assert!(matches!(&first.items[0], api::Message::Envelope(e) if e.id == messages[2].1.id));
+    assert!(matches!(&first.items[1], api::Message::Envelope(e) if e.id == messages[1].1.id));
+    assert_eq!(first.next_cursor, Some(messages[1].0.to_string()));
+    let path = format!("{path}&after={}", first.next_cursor.unwrap());
+    let page = messaging::handle(route, &path, &HeaderMap::new(), &[], &who, &service.state).await.unwrap();
+    let second: api::Page<api::Message> =
+        serde_json::from_slice(&page.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(second.items.len(), 1);
+    assert!(matches!(&second.items[0], api::Message::Envelope(e) if e.id == messages[0].1.id));
+    let notes = ants_proto::NotesPost::new(thread.clone(), "bob".parse().unwrap(), "notes");
+    let channel =
+        ants_proto::ChannelPost::on_thread("ops".parse().unwrap(), thread.clone(), "bob".parse().unwrap(), "channel");
+    let request = test_approval(&thread);
+    let decision = request.decide(ants_proto::Verdict::AllowOnce);
+    let dead = ants_proto::DeadLetter::of_envelope(
+        "dev-a".parse().unwrap(),
+        ants_proto::LogSeq::of_stream(1),
+        1,
+        "failed",
+        messages[0].1.clone(),
+    );
+    let timeline = ants_proto::Timeline::new("dev-a".parse().unwrap(), thread.clone(), messages[0].1.id, Vec::new(), 0);
+    let admin = ants_proto::AdminOrder {
+        id: Uuid::now_v7(),
+        admin: "alice".parse().unwrap(),
+        on_behalf_of: None,
+        machine: "mac".parse().unwrap(),
+        ant: "dev-a".parse().unwrap(),
+        op: ants_proto::AdminOp::Pause,
+        sent_at: Utc::now(),
+        credentials: "jwt".into(),
+        signature: "signature".into(),
+    };
+    let records = [
+        (notes.subject(), serde_json::to_value(&notes).unwrap()),
+        (channel.subject(), serde_json::to_value(&channel).unwrap()),
+        (request.subject(), serde_json::to_value(&request).unwrap()),
+        (decision.subject(), serde_json::to_value(&decision).unwrap()),
+        (ants_proto::subject::dead(&dead.ant), serde_json::to_value(&dead).unwrap()),
+        (timeline.subject(), serde_json::to_value(&timeline).unwrap()),
+        (ants_proto::subject::admin_order(&admin.machine, &admin.ant), serde_json::to_value(&admin).unwrap()),
+    ];
+    for (subject, body) in &records {
+        js.publish(subject.clone(), serde_json::to_vec(body).unwrap().into()).await.unwrap().await.unwrap();
+    }
+    let scopes = [api::Scope::new("messages").unwrap()];
+    let frames = messaging::snapshots(&service.state, &who, &colony, &scopes, None).await.unwrap();
+    let data = frames[0].lines().find_map(|line| line.strip_prefix("data: ")).unwrap();
+    let snapshot: api::Snapshot = serde_json::from_str(data).unwrap();
+    assert_eq!(snapshot.entities.len(), 10);
+    for (_, body) in &records {
+        assert!(snapshot.entities.iter().any(|entity| entity.body.as_ref() == Some(body)));
+        let _: api::Message = serde_json::from_value(body.clone()).unwrap();
+    }
+    let path = format!("/v1/colonies/account/threads/{thread}/messages?limit=100");
+    let page = messaging::handle(route, &path, &HeaderMap::new(), &[], &who, &service.state).await.unwrap();
+    let page: api::Page<api::Message> =
+        serde_json::from_slice(&page.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(page.items.iter().any(|i| matches!(i, api::Message::Notes(_))));
+    assert!(page.items.iter().any(|i| matches!(i, api::Message::Channel(_))));
+    assert!(page.items.iter().any(|i| matches!(i, api::Message::ApprovalRequest(_))));
+    assert!(page.items.iter().any(|i| matches!(i, api::Message::Dead(_))));
+    assert!(page.items.iter().any(|i| matches!(i, api::Message::Timeline(_))));
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn home_revisions_change_for_decisions_and_expiry() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = Fixture::new().await;
+    let service_key = KeyPair::new_user();
+    let creds = f.state.join("messaging.creds");
+    credentials(&creds, &f.jwt(&service_key, "server", "server"), &service_key);
+    let (service, _, task) = messaging_service(&f, &nats, &creds).await;
+    let human = KeyPair::new_user();
+    let jwt = f.jwt(&human, "alice", "human");
+    let who = principal(&f, &human, &jwt);
+    let colony = service.colony(&f.account.public_key()).unwrap();
+    let js = service.state.bus.as_ref().unwrap().connect().await.unwrap();
+    let scopes = [api::Scope::new("home:alice").unwrap()];
+    let mut request = ants_proto::ApprovalRequest::new(
+        "dev-a".parse().unwrap(),
+        ants_proto::ThreadId::generate(),
+        ants_proto::ToolCall { kind: "execute".into(), title: "ls".into(), ..Default::default() },
+        vec![ants_proto::Verdict::AllowOnce],
+        std::time::Duration::from_secs(60),
+    );
+    request.human = Some("alice".parse().unwrap());
+    let publish = |request: &ants_proto::ApprovalRequest| {
+        let bytes = serde_json::to_vec(request).unwrap();
+        let subject = request.subject();
+        async move {
+            js.publish(subject, bytes.into()).await.unwrap().await.unwrap();
+        }
+    };
+    publish(&request).await;
+    let first = messaging::snapshots(&service.state, &who, &colony, &scopes, None).await.unwrap();
+    let value = |frame: &str| {
+        let data = frame.lines().find_map(|line| line.strip_prefix("data: ")).unwrap();
+        let snapshot: api::Snapshot = serde_json::from_str(data).unwrap();
+        serde_json::from_value::<api::Home>(snapshot.entities[0].body.clone().unwrap()).unwrap()
+    };
+    let initial = value(&first[0]);
+    assert_eq!(initial.count, Some(1));
+    let decision = request.decide(ants_proto::Verdict::AllowOnce);
+    js.publish(decision.subject(), serde_json::to_vec(&decision).unwrap().into()).await.unwrap().await.unwrap();
+    let second = messaging::snapshots(&service.state, &who, &colony, &scopes, None).await.unwrap();
+    let decided = value(&second[0]);
+    assert_eq!(decided.count, Some(0));
+    assert!(decided.revision > initial.revision);
+    let mut expiring = ants_proto::ApprovalRequest::new(
+        "dev-b".parse().unwrap(),
+        ants_proto::ThreadId::generate(),
+        ants_proto::ToolCall { kind: "execute".into(), title: "pwd".into(), ..Default::default() },
+        vec![ants_proto::Verdict::AllowOnce],
+        std::time::Duration::from_secs(60),
+    );
+    expiring.human = Some("alice".parse().unwrap());
+    publish(&expiring).await;
+    let third = messaging::snapshots(&service.state, &who, &colony, &scopes, None).await.unwrap();
+    let pending = value(&third[0]);
+    assert_eq!(pending.count, Some(1));
+    expiring.expires_at = Utc::now() - chrono::Duration::seconds(1);
+    publish(&expiring).await;
+    let fourth = messaging::snapshots(&service.state, &who, &colony, &scopes, None).await.unwrap();
+    let expired = value(&fourth[0]);
+    assert_eq!(expired.count, Some(0));
+    assert!(expired.revision > pending.revision);
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn home_tracks_message_sequences_independently_from_kv_and_human_changes() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = Fixture::new().await;
+    let service_key = KeyPair::new_user();
+    let creds = f.state.join("messaging.creds");
+    credentials(&creds, &f.jwt(&service_key, "server", "server"), &service_key);
+    let (service, _, task) = messaging_service(&f, &nats, &creds).await;
+    let human = KeyPair::new_user();
+    let jwt = f.jwt(&human, "alice", "human");
+    let who = principal(&f, &human, &jwt);
+    let colony = service.colony(&f.account.public_key()).unwrap();
+    let js = service.state.bus.as_ref().unwrap().connect().await.unwrap();
+    let scope = [api::Scope::new("home:alice").unwrap()];
+    let get = || async {
+        let frames = messaging::snapshots(&service.state, &who, &colony, &scope, None).await.unwrap();
+        let data = frames[0].lines().find_map(|line| line.strip_prefix("data: ")).unwrap();
+        let snapshot: api::Snapshot = serde_json::from_str(data).unwrap();
+        serde_json::from_value::<api::Home>(snapshot.entities[0].body.clone().unwrap()).unwrap()
+    };
+    let e = ants_proto::Envelope::new("bob".parse().unwrap(), "alice".parse().unwrap(), "first");
+    js.publish(e.subject(), serde_json::to_vec(&e).unwrap().into()).await.unwrap().await.unwrap();
+    let reads = ants_daemon::records::direct_kv::DirectKv::new(js, None, ants_proto::READ_BUCKET).await.unwrap();
+    for n in 0..20 {
+        reads.put("padding", n.to_string().into_bytes()).await.unwrap();
+    }
+    reads.put("alice", serde_json::to_vec(&ants_proto::ReadMarker::default()).unwrap()).await.unwrap();
+    let first = get().await;
+    let humans = ants_daemon::records::direct_kv::DirectKv::new(js, None, ants_proto::HUMANS_BUCKET).await.unwrap();
+    let bob = ants_proto::HumanEntry::new("bob".parse().unwrap());
+    humans.put(bob.key(), serde_json::to_vec(&bob).unwrap()).await.unwrap();
+    let classified = get().await;
+    assert!(classified.revision > first.revision);
+    assert_eq!(classified.count, Some(1));
+    let next = ants_proto::Envelope::on_thread(
+        e.thread_id.clone(),
+        "bob".parse().unwrap(),
+        "alice".parse().unwrap(),
+        "second",
+    );
+    js.publish(next.subject(), serde_json::to_vec(&next).unwrap().into()).await.unwrap().await.unwrap();
+    let second = get().await;
+    assert!(second.revision > classified.revision);
+    assert_eq!(second.items[0].count, 2);
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn delayed_home_get_does_not_supersede_a_new_grant() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = Fixture::new().await;
+    let service_key = KeyPair::new_user();
+    let creds = f.state.join("messaging.creds");
+    credentials(&creds, &f.jwt(&service_key, "server", "server"), &service_key);
+    let (service, _, task) = messaging_service(&f, &nats, &creds).await;
+    let human = KeyPair::new_user();
+    let jwt = f.jwt(&human, "alice", "human");
+    let who = principal(&f, &human, &jwt);
+    let colony = service.colony(&f.account.public_key()).unwrap();
+    let scope = [api::Scope::new("home:alice").unwrap()];
+    let home = |frame: &str| {
+        let data = frame.lines().find_map(|line| line.strip_prefix("data: ")).unwrap();
+        let snapshot: api::Snapshot = serde_json::from_str(data).unwrap();
+        serde_json::from_value::<api::Home>(snapshot.entities[0].body.clone().unwrap()).unwrap()
+    };
+    let first = messaging::snapshots(&service.state, &who, &colony, &scope, None).await.unwrap();
+    let first = home(&first[0]);
+    assert!(matches!(first.evidence.grant, api::Lookup::Absent { .. }));
+    let held = colony.home_guard(&"alice".parse().unwrap()).lock_owned().await;
+    let state = service.state.clone();
+    let path = f.path("/home/alice");
+    let get = tokio::spawn(async move {
+        let route = api::route("GET", "/v1/colonies/account/home/{human}").unwrap();
+        messaging::handle(route, &path, &HeaderMap::new(), &[], &who, &state).await.unwrap()
+    });
+    let js = service.state.bus.as_ref().unwrap().connect().await.unwrap();
+    let devices = ants_daemon::records::direct_kv::DirectKv::new(js, None, ants_proto::DEVICES_BUCKET).await.unwrap();
+    let mut grant = ants_proto::AssistantGrant::new("alice".parse().unwrap(), None, Utc::now(), jwt.clone());
+    grant.signature = BASE64URL_NOPAD.encode(&human.sign(&grant.signed()).unwrap());
+    devices.put(&grant.key(), serde_json::to_vec(&grant).unwrap()).await.unwrap();
+    drop(held);
+    let response = get.await.unwrap();
+    let fresh: api::Home = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(fresh.revision > first.revision);
+    assert!(matches!(fresh.evidence.grant, api::Lookup::Present { .. }));
+    let who = principal(&f, &human, &jwt);
+    let second = messaging::snapshots(&service.state, &who, &colony, &scope, None).await.unwrap();
+    let second = home(&second[0]);
+    assert_eq!(second.revision, fresh.revision);
+    assert_eq!(second.evidence, fresh.evidence);
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn messaging_http_round_trips_messages_and_thread_state() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = Fixture::new().await;
+    let service_key = KeyPair::new_user();
+    let creds = f.state.join("messaging.creds");
+    credentials(&creds, &f.jwt(&service_key, "server", "server"), &service_key);
+    let (service, address, task) = messaging_service(&f, &nats, &creds).await;
+    let human = KeyPair::new_user();
+    let jwt = f.jwt(&human, "alice", "human");
+    let send = |method: &'static str, path: String, body: Vec<u8>, id: Uuid| {
+        let jwt = jwt.clone();
+        let human = &human;
+        async move {
+            let mut request = signed(method, &path, &jwt, human, &body);
+            request.headers_mut().insert("idempotency-key", id.to_string().parse().unwrap());
+            let (mut sender, conn) =
+                http1::handshake(TokioIo::new(TcpStream::connect(address).await.unwrap())).await.unwrap();
+            let connection = tokio::spawn(conn);
+            let response = sender.send_request(request).await.unwrap();
+            let status = response.status();
+            let body = response.collect().await.unwrap().to_bytes();
+            connection.abort();
+            (status, serde_json::from_slice::<Value>(&body).unwrap())
+        }
+    };
+    let envelope = ants_proto::Envelope::new("alice".parse().unwrap(), "bob".parse().unwrap(), "sealed-canary");
+    let body = serde_json::to_vec(&envelope).unwrap();
+    let (status, value) = send("POST", f.path("/messages"), body.clone(), envelope.id).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value, serde_json::to_value(&envelope).unwrap());
+    let (status, value) = send("POST", f.path("/messages"), body, envelope.id).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let (status, value) = send("GET", f.path(&format!("/messages/{}", envelope.id)), Vec::new(), Uuid::now_v7()).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value, serde_json::to_value(&envelope).unwrap());
+    let (status, value) = send("GET", f.path("/home/alice"), Vec::new(), Uuid::now_v7()).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["human"], "alice");
+    let (status, value) = send("GET", f.path("/home/bob"), Vec::new(), Uuid::now_v7()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+    let who = principal(&f, &human, &jwt);
+    let colony = service.colony(&f.account.public_key()).unwrap();
+    let snapshots = messaging::snapshots(
+        &service.state,
+        &who,
+        &colony,
+        &[api::Scope::new("home:alice").unwrap(), api::Scope::new("messages").unwrap()],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_message_snapshots(&snapshots, &envelope);
+    let marker = ants_proto::ReadMarker::default();
+    let (status, value) =
+        send("PUT", f.path("/read-marks/alice"), serde_json::to_vec(&marker).unwrap(), Uuid::now_v7()).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let marks = ants_proto::ThreadMarks::default();
+    let (status, value) =
+        send("PUT", f.path("/thread-states/alice/marks"), serde_json::to_vec(&marks).unwrap(), Uuid::now_v7()).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let attachment_id = Uuid::now_v7();
+    let message = api::encode_query(&envelope.subject());
+    let upload = f.path(&format!("/attachments?id={attachment_id}&message={message}&name=file.txt&mime=text%2Fplain"));
+    let raw = b"{}";
+    let mut request = signed("POST", &upload, &jwt, &human, raw);
+    request.headers_mut().insert("idempotency-key", attachment_id.to_string().parse().unwrap());
+    let (mut sender, conn) = http1::handshake(TokioIo::new(TcpStream::connect(address).await.unwrap())).await.unwrap();
+    let connection = tokio::spawn(conn);
+    let response = sender.send_request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value = response.collect().await.unwrap().to_bytes();
+    let attachment: ants_proto::Attachment = serde_json::from_slice(&value).unwrap();
+    assert_eq!(attachment.sha256, ants_daemon::files::sha256(raw));
+    let download = f.path(&format!("/attachments/{attachment_id}?message={message}"));
+    let response = sender.send_request(signed("GET", &download, &jwt, &human, b"")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-digest"],
+        format!(
+            "sha-256=:{}:",
+            data_encoding::BASE64.encode(&data_encoding::HEXLOWER.decode(attachment.sha256.as_bytes()).unwrap())
+        )
+    );
+    assert_eq!(response.collect().await.unwrap().to_bytes().as_ref(), raw);
+    connection.abort();
+    task.abort();
+    let _ = task.await;
+}
+
 #[tokio::test]
 async fn tls_negotiates_http2_and_http1() {
     use rustls::pki_types::pem::PemObject as _;

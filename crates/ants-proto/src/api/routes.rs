@@ -399,8 +399,8 @@ pub const ROUTES: &[Route] = &[
         policy(Auth::Directory, &[DirectoryReader], Some(HostRow), Some(DirectoryRead)),
         &["accounts-directory"],
     ),
-    route("POST", "/v1/colonies/{c}/messages", Some("Envelope"), "Envelope", wm(), &["messages"]),
-    route("GET", "/v1/colonies/{c}/messages/{id}", None, "Envelope", d(), &["messages"]),
+    route("POST", "/v1/colonies/{c}/messages", Some("WritableMessage"), "Message", wm(), &["messages"]),
+    route("GET", "/v1/colonies/{c}/messages/{id}", None, "Message", d(), &["messages"]),
     route("GET", "/v1/colonies/{c}/threads/{t}/messages", None, "MessagePage", d(), &["thread:<id>"]),
     route("GET", "/v1/colonies/{c}/inbox", None, "MessagePage", d(), &["inbox:<name>"]),
     route(
@@ -482,7 +482,14 @@ pub const ROUTES: &[Route] = &[
     ),
     route("POST", "/v1/colonies/{c}/dead/{id}/replay", None, "Envelope", w(), &["messages"]),
     route("POST", "/v1/colonies/{c}/dead/{id}/drop", None, "Envelope", w(), &["messages"]),
-    route("POST", "/v1/colonies/{c}/queue", Some("QueueRequest"), "QueueReply", w(), &["messages"]),
+    route(
+        "POST",
+        "/v1/colonies/{c}/queue",
+        Some("QueueOperation"),
+        "QueueOperationReply",
+        policy(Auth::Device, &[Human, Admin, AssistantOf, Keeper, Server], Some(SelfOnly), None),
+        &["messages"],
+    ),
     route(
         "POST",
         "/v1/colonies/{c}/channels/{name}/admin",

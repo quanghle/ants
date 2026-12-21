@@ -53,11 +53,22 @@ protocol are advertised by the version route; a mismatch names the appropriate u
 reason, priority and optional attempt fence and wait. The messaging `POST …/queue` remains the separate cancel and
 withdraw operation.
 
+Messaging reads use `GET …/messages/{id}`, `GET …/threads/{t}/messages?after=&limit=` and `GET …/inbox?cursor=&limit=`.
+An inbox is confined to its authenticated recipient; human, admin and web reads may traverse the colony. A message
+write pins its sender to the authenticated principal and its id to `Idempotency-Key`. The service keeps the first
+successful response for repeated writes with the same key and bytes; a changed body returns `409 idempotency_conflict`.
+Thread-state reads and writes use `If-Match` for compare-and-set. Missing reminders and marks return their typed
+defaults, missing snoozes return an empty object, and missing done returns `404 not_found`. Sealed message and attachment content is stored and returned unchanged;
+the service never decrypts it. Dropping a dead letter returns its envelope when present and `204 No Content`
+when the dead letter held no envelope.
+
 The one colony SSE connection is `GET …/events?stream=ID&scope=…`. It carries `snapshot`, `change`, `resync_required`,
 `revoked`, and the ephemeral `status` and `presence` events. Only a change and the last part of a snapshot carry an
 `id`: a cursor authenticated by the service. Dedupe each `(kind,key,rev)` per scope; a resync discards the scope and
-its revision memory. `scope_revoked` has no replacement snapshot. Home is a separately fresh scoped snapshot on
-reconnect, even when the cursor is valid. `Home` binds its result to independently verifiable authority evidence;
+its revision memory. The replacement snapshot is sent intact, even if empty or at lower revisions; it replaces the
+scope cache. `scope_revoked` has no replacement snapshot. Message filters share a stream cut, and thread-state keys
+share a KV cut, so a concurrent write cannot be skipped by a later revision in another filter or key. Home is a
+separately fresh scoped snapshot on reconnect, even when the cursor is valid. `Home` binds its result to independently verifiable authority evidence;
 it never asks Web to recompute the count. An included or conclusively excluded basis can provide a count, including
 a verified zero; uncertainty never supplies a count.
 The grant, designated assistant record and exact key revocation stop at the first conclusive exclusion; a failed

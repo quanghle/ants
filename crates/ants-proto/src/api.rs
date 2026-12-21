@@ -63,6 +63,44 @@ pub struct Page<T> {
     pub next_cursor: Option<String>,
 }
 
+/// A stored message, preserving the wire type of channels and thread notes.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum Message {
+    Envelope(Box<crate::Envelope>),
+    Channel(Box<crate::ChannelPost>),
+    Notes(crate::NotesPost),
+    ApprovalRequest(crate::ApprovalRequest),
+    ApprovalDecision(crate::ApprovalDecision),
+    Dead(Box<crate::DeadLetter>),
+    Timeline(crate::Timeline),
+    Admin(crate::AdminOrder),
+}
+
+/// The writable message types; read-only message classes are never accepted by POST.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum WritableMessage {
+    Envelope(Box<crate::Envelope>),
+    Channel(Box<crate::ChannelPost>),
+    Notes(crate::NotesPost),
+}
+
+/// Inspect an ant's queue, cancel its running prompt, or withdraw a waiting message.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum QueueOperation {
+    Cancel(crate::CancelRequest),
+    Queue(crate::QueueRequest),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum QueueOperationReply {
+    Queue(crate::QueueReply),
+    Cancel(crate::CancelReply),
+}
+
 /// The wire spelling of an operation's own refusal.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct Decision {

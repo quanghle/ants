@@ -26,3 +26,13 @@ mod tasks;
 mod teams;
 mod trails;
 mod webhooks;
+
+#[test]
+fn the_server_can_get_and_drop_dead_letters_and_store_attachment_chunks() {
+    let permissions = Permissions::for_server();
+    assert!(permissions.publishes("$JS.API.STREAM.MSG.GET.ANTS"));
+    assert!(permissions.publishes("$JS.API.STREAM.MSG.DELETE.ANTS"));
+    assert!(permissions.publishes("$O.ants_files.C.alice.inbox.bob.alice.id"));
+    assert!(permissions.hears("_INBOX.server.id"));
+    assert!(permissions.hears("_INBOX.request.id"));
+}

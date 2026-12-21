@@ -32,6 +32,26 @@ pub(crate) struct Bus {
     pub creds: std::path::PathBuf,
     pub js_domain: Option<ants_proto::JsDomain>,
     pub colony: String,
+    connection: tokio::sync::OnceCell<(async_nats::Client, async_nats::jetstream::Context)>,
+}
+
+impl Bus {
+    pub async fn connect(&self) -> Result<&async_nats::jetstream::Context> {
+        let user = ants_proto::UserId::server();
+        self.connection
+            .get_or_try_init(|| {
+                ants_daemon::bus::connect_for_account(
+                    &self.url,
+                    &self.creds,
+                    self.js_domain.as_ref(),
+                    &user,
+                    "ants-server",
+                    &self.colony,
+                )
+            })
+            .await
+            .map(|(_, js)| js)
+    }
 }
 
 impl State {
@@ -56,6 +76,7 @@ impl State {
             creds,
             js_domain: config.js_domain,
             colony: keys[0].clone(),
+            connection: tokio::sync::OnceCell::new(),
         });
         let state_dir = match config.state_dir {
             Some(path) => path,
@@ -76,6 +97,7 @@ impl State {
 
 struct Revocations {
     epoch: u64,
+    restore_epoch: u64,
     keys: HashMap<String, u64>,
     targets: HashSet<Target>,
     roles: HashMap<String, RoleRecord>,
@@ -83,6 +105,16 @@ struct Revocations {
     streams: Streams,
     idempotency: HashMap<Uuid, (String, Vec<u8>)>,
     answers: HashMap<Uuid, u64>,
+    responses: HashMap<Uuid, ResponseRecord>,
+    cursor_key: Vec<u8>,
+    home: HashMap<String, (u64, u64, chrono::DateTime<chrono::Utc>)>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ResponseRecord {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -133,12 +165,18 @@ struct Stream {
 #[derive(Serialize, Deserialize)]
 struct Record {
     epoch: u64,
+    #[serde(default)]
+    restore_epoch: u64,
     keys: HashMap<String, u64>,
     targets: HashSet<Target>,
     roles: HashMap<String, RoleRecord>,
     idempotency: HashMap<Uuid, (String, Vec<u8>)>,
     #[serde(default)]
     answers: HashMap<Uuid, u64>,
+    #[serde(default)]
+    responses: HashMap<Uuid, ResponseRecord>,
+    #[serde(default)]
+    cursor_key: Vec<u8>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -151,6 +189,8 @@ pub struct Colony {
     pub(crate) key: String,
     inner: Mutex<Revocations>,
     path: PathBuf,
+    inflight: Mutex<HashMap<Uuid, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    homes: Mutex<HashMap<UserId, std::sync::Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl Colony {
@@ -163,18 +203,22 @@ impl Colony {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Record {
                 epoch: 0,
+                restore_epoch: 0,
                 keys: HashMap::new(),
                 targets: HashSet::new(),
                 roles: HashMap::new(),
                 idempotency: HashMap::new(),
                 answers: HashMap::new(),
+                responses: HashMap::new(),
+                cursor_key: Vec::new(),
             },
             Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
         };
-        Ok(Self {
+        let colony = Self {
             key,
             inner: Mutex::new(Revocations {
                 epoch: record.epoch,
+                restore_epoch: record.restore_epoch,
                 keys: record.keys,
                 targets: record.targets,
                 roles: record.roles,
@@ -182,13 +226,72 @@ impl Colony {
                 streams: HashMap::new(),
                 idempotency: record.idempotency,
                 answers: record.answers,
+                responses: record.responses,
+                cursor_key: record.cursor_key,
+                home: HashMap::new(),
             }),
             path,
-        })
+            inflight: Mutex::new(HashMap::new()),
+            homes: Mutex::new(HashMap::new()),
+        };
+        Ok(colony)
     }
 
     pub fn epoch(&self) -> u64 {
         self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).epoch
+    }
+
+    pub(crate) fn restore_epoch(&self) -> u64 {
+        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).restore_epoch
+    }
+
+    pub(crate) fn inflight(&self, id: Uuid) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let mut inflight = self.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(held) = inflight.get(&id).and_then(std::sync::Weak::upgrade) {
+            return held;
+        }
+        inflight.retain(|_, held| held.strong_count() != 0);
+        let held = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        inflight.insert(id, std::sync::Arc::downgrade(&held));
+        held
+    }
+
+    pub(crate) fn home_guard(&self, human: &UserId) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let mut guards = self.homes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(held) = guards.get(human).and_then(std::sync::Weak::upgrade) {
+            return held;
+        }
+        guards.retain(|_, held| held.strong_count() != 0);
+        let held = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        guards.insert(human.clone(), std::sync::Arc::downgrade(&held));
+        held
+    }
+
+    pub(crate) fn home_revision(&self, human: &UserId, fingerprint: u64) -> (u64, chrono::DateTime<chrono::Utc>) {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = inner.home.entry(human.to_string()).or_insert_with(|| (fingerprint, 0, chrono::Utc::now()));
+        if entry.0 != fingerprint {
+            entry.0 = fingerprint;
+            entry.1 += 1;
+            entry.2 = chrono::Utc::now();
+        } else if entry.1 == 0 {
+            entry.1 = 1;
+        }
+        (entry.1, entry.2)
+    }
+
+    pub(crate) fn cursor_codec(&self) -> Result<ants_proto::api::CursorCodec, ants_proto::api::CursorError> {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.cursor_key.is_empty() {
+            let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+            let key = [first.as_bytes().as_slice(), second.as_bytes().as_slice()].concat();
+            inner.cursor_key = key;
+            if self.persist(&inner).is_err() {
+                inner.cursor_key.clear();
+                return Err(ants_proto::api::CursorError);
+            }
+        }
+        ants_proto::api::CursorCodec::new(&[&inner.cursor_key])
     }
 
     pub(crate) fn check(&self, principal: &Principal) -> ApiResult<()> {
@@ -281,17 +384,61 @@ impl Colony {
         self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).answers.get(&id).copied()
     }
 
-    pub(crate) fn remember_idempotency(&self, principal: &Principal, id: Uuid, body: &[u8]) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if inner.idempotency.contains_key(&id) {
-            return Ok(());
+    pub(crate) fn response(&self, id: Uuid) -> Option<hyper::Response<crate::Body>> {
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stored = inner.responses.get(&id)?;
+        let mut response = hyper::Response::new(crate::Body::new(http_body_util::Full::new(hyper::body::Bytes::from(
+            stored.body.clone(),
+        ))));
+        *response.status_mut() = hyper::StatusCode::from_u16(stored.status).ok()?;
+        for (key, value) in &stored.headers {
+            if let (Ok(key), Ok(value)) =
+                (hyper::header::HeaderName::from_bytes(key.as_bytes()), hyper::header::HeaderValue::from_str(value))
+            {
+                response.headers_mut().insert(key, value);
+            }
         }
-        inner.idempotency.insert(id, (principal.user.public_key.clone(), body.to_vec()));
+        Some(response)
+    }
+
+    pub(crate) fn remember_response(
+        &self,
+        principal: &Principal,
+        id: Uuid,
+        response: &hyper::Response<crate::Body>,
+        body: Vec<u8>,
+        request: &[u8],
+    ) -> Result<()> {
+        let stored = ResponseRecord {
+            status: response.status().as_u16(),
+            headers: response
+                .headers()
+                .iter()
+                .filter_map(|(key, value)| value.to_str().ok().map(|value| (key.to_string(), value.to_owned())))
+                .collect(),
+            body,
+        };
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prior_request = inner.idempotency.insert(id, (principal.user.public_key.clone(), request.to_vec()));
         let epoch = inner.epoch;
-        inner.answers.insert(id, epoch);
+        let prior_answer = inner.answers.insert(id, epoch);
+        let previous = inner.responses.insert(id, stored);
         if let Err(error) = self.persist(&inner) {
-            inner.idempotency.remove(&id);
-            inner.answers.remove(&id);
+            if let Some(previous) = prior_request {
+                inner.idempotency.insert(id, previous);
+            } else {
+                inner.idempotency.remove(&id);
+            }
+            if let Some(previous) = prior_answer {
+                inner.answers.insert(id, previous);
+            } else {
+                inner.answers.remove(&id);
+            }
+            if let Some(previous) = previous {
+                inner.responses.insert(id, previous);
+            } else {
+                inner.responses.remove(&id);
+            }
             return Err(error);
         }
         Ok(())
@@ -390,11 +537,14 @@ impl Colony {
     fn persist(&self, inner: &Revocations) -> Result<()> {
         let record = Record {
             epoch: inner.epoch,
+            restore_epoch: inner.restore_epoch,
             keys: inner.keys.clone(),
             targets: inner.targets.clone(),
             roles: inner.roles.clone(),
             idempotency: inner.idempotency.clone(),
             answers: inner.answers.clone(),
+            responses: inner.responses.clone(),
+            cursor_key: inner.cursor_key.clone(),
         };
         let bytes = serde_json::to_vec(&record).context("encoding service revocations")?;
         let tmp = self.path.with_extension(format!("{}.tmp", Uuid::new_v4()));

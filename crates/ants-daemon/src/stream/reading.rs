@@ -77,6 +77,31 @@ pub async fn read_back(
     .await
 }
 
+/// [`read_back`] bounded to a common stream sequence chosen by the caller for several filters.
+pub async fn read_back_until(
+    js: &jetstream::Context,
+    filter: &str,
+    start: consumer::DeliverPolicy,
+    last: u64,
+    mut take: impl FnMut(u64, SystemTime, &str, &[u8]) -> ControlFlow<()>,
+) -> Result<()> {
+    let at = match start {
+        consumer::DeliverPolicy::All => Position::all(),
+        consumer::DeliverPolicy::ByStartSequence { start_sequence } => Position::from_seq(start_sequence),
+        consumer::DeliverPolicy::ByStartTime { start_time } => Position::since(SystemTime::from(start_time).into()),
+        other => anyhow::bail!("reading from {other:?}"),
+    };
+    read_by_batches(
+        js,
+        filter,
+        at,
+        last,
+        Now(|seq, stored, msg: async_nats::Message| take(seq, stored, &msg.subject, &msg.payload)),
+        false,
+    )
+    .await
+}
+
 /// [`read_back`], handing `take` each whole message, headers included, as it was published (with no reply subject).
 pub async fn read_back_messages(
     js: &jetstream::Context,
