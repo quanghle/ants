@@ -643,7 +643,9 @@ ants-ck040, C4); it is the one attempt that may give a reason in place of a run 
 - **Web client.** No board yet; a board view with the trail gate, references and supplied input comes with parity with
   `ants chat` (planned, ants-rix).
 - **MCP tools of an ant.** `task`, `task_wait`, `task_done` and `task_release` (docs/tasks.md#where-it-shows); a
-  lead's digest and `task` show name blocked work, with no new tool (planned, ants-w62);
+  lead's digest names workers that report health but take no work and wakes whose turns never started
+  (quang, 2026-12-14, ants-w62; ants-ik7.4, ants #292; ants-ik7.5, ants #376). `task` show and why list the blockers
+  that name the task, with no new tool (quang, 2026-12-14, ants-w62; ants-ocx, ants #276);
   `task_done` done on a task whose result pull request has not landed turns into a wait on it ([above](#waits);
   quang, 2026-12-10, ants-tcs; ants #74). An answer for another gives ants no new tool: the board's owner and
   an admin are humans, and an ant's `supply_input` stays the named ant's and a lead's; the wake names who answered.
