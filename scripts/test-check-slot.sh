@@ -21,8 +21,10 @@ set -euo pipefail
 gate=$(cd "$(dirname "$0")" && pwd)/check-slot.sh
 work=$(mktemp -d)
 pids=()
+locking_pid=
 cleanup() {
-    for f in "$work"/*.started; do [ -f "$f" ] && touch "${f%.started}.done"; done
+    for f in "$work"/*.started; do [ -f "$f" ] && { touch "${f%.started}.done" 2>/dev/null || true; }; done
+    [ -z "$locking_pid" ] || kill -9 "$locking_pid" 2>/dev/null || true
     for p in "${pids[@]}"; do kill -9 "$p" 2>/dev/null || true; done
     [ ! -f "$work/orphan" ] || kill -9 "$(cat "$work/orphan")" 2>/dev/null || true
     if [ -n "$failed" ]; then echo "test-check-slot: work directory kept: $work" >&2; else rm -rf "$work"; fi
@@ -156,40 +158,100 @@ started q && fail "the terminated waiter ran its command"
 
 # A signal while the lock is being taken, to the gate or to its whole process group (a Ctrl-C or hangup at a terminal,
 # which also kills the command taking the lock), leaves no lock and no queue entry, and the gate exits at once. Each
-# command taking the lock (mkdir, mv, ln) is wrapped to stall a second on the lock's path, before or after doing its
-# work, and to append a line to $work/locking as it stalls; the signal goes once that file has $nth lines.
+# command taking the lock (mkdir, mv, ln) is wrapped to publish its case and PID, before or after doing its work, and
+# block for an acknowledgment of that PID. The parent releases earlier stalls and signals at the requested one.
 for when in before after; do
     mkdir "$work/slow-$when"
     for cmd in mkdir mv ln; do
         real=$(command -v $cmd)
+        cat >"$work/slow-$when/$cmd" <<EOF
+#!/bin/sh
+stall() {
+    case "\$*" in */lock | */lock/owner) ;; *) return 0 ;; esac
+    case=\${ANTS_TEST_SLOT_HANDSHAKE##*/}
+    printf '%s %s %s\n' "\$case" "\$\$" "\${0##*/}" >"\$ANTS_TEST_SLOT_HANDSHAKE.events" || exit 1
+    IFS=' ' read -r ack_case ack_pid <"\$ANTS_TEST_SLOT_HANDSHAKE.acks" || exit 1
+    [ "\$ack_case" = "\$case" ] && [ "\$ack_pid" = "\$\$" ] || {
+        printf 'wrong acknowledgment: %s %s (expected %s %s)\n' "\$ack_case" "\$ack_pid" "\$case" "\$\$" >&2
+        exit 1
+    }
+}
+EOF
         if [ $when = before ]; then
-            body="case \"\$*\" in */lock | */lock/owner) echo \$\$ >>'$work/locking'; sleep 1 ;; esac; exec $real \"\$@\""
+            printf 'stall "$@"\nexec %s "$@"\n' "$real" >>"$work/slow-$when/$cmd"
         else
-            body="$real \"\$@\" || exit; case \"\$*\" in */lock | */lock/owner) echo \$\$ >>'$work/locking'; sleep 1 ;; esac"
+            printf '%s "$@" || exit\nstall "$@"\n' "$real" >>"$work/slow-$when/$cmd"
         fi
-        printf '#!/bin/sh\n%s\n' "$body" >"$work/slow-$when/$cmd"
         chmod +x "$work/slow-$when/$cmd"
     done
 done
-locking() { [ -f "$work/locking" ] && [ "$(wc -l <"$work/locking")" -ge "$1" ]; }
 gone() { ! kill -0 "$1" 2>/dev/null; }
 nolock() { [ ! -e "$ANTS_CHECK_SLOT_DIR/lock" ]; }
+signal_failure() {
+    local name=$1 pid=$2 seen=$3 last=$4 reason=$5
+    if [ -s "$work/$name.launch" ]; then
+        printf '%s\n' "--- $work/$name.launch" >&2
+        cat "$work/$name.launch" >&2
+    fi
+    df -h "$work" >&2 || true
+    fail "$name: $reason (gate pid $pid, stalls seen $seen, last event: ${last:-none})"
+}
 # $1: before or after, $2: the stall to signal at (1 takes the queue entry, 2 takes the free slot), $3: the signal, $4:
 # pid or group.
 signal_while_locking() {
-    local name="lock-$1-$2-$3-$4" pid
-    rm -f "$work/locking"
-    set -m
+    local name="lock-$1-$2-$3-$4" pid status=0 seen=0 last= deadline event_case event_pid event_cmd expected
+    case "$3" in HUP) expected=129 ;; INT) expected=130 ;; TERM) expected=143 ;; esac
+    locking_pid=
+    mkfifo "$work/$name.events" "$work/$name.acks" || signal_failure "$name" none 0 '' "could not create the handshake"
+    : >"$work/$name.launch" || signal_failure "$name" none 0 '' "could not open the launch diagnostics"
+    exec 3<>"$work/$name.events" 4<>"$work/$name.acks"
+    if [ "$4" = group ]; then set -m; fi
     # A shell run as a background command, as scripts/check.sh is under scripts/check-slot.sh, ignores SIGINT, and so
-    # would the gate started here: perl restores the default dispositions the gate's traps need.
-    (PATH="$work/slow-$1:$PATH" exec perl -e '$SIG{$_} = "DEFAULT" for qw(HUP INT TERM); exec @ARGV or die "$!\n"' \
-        "$gate" touch "$work/$name.ran" >"$work/$name.log" 2>&1) &
+    # would the gate started here: perl restores the default dispositions the gate's traps need. The launch stderr is
+    # opened outside the gate's log, so a failed gate-log redirection is still captured.
+    (PATH="$work/slow-$1:$PATH" ANTS_TEST_SLOT_HANDSHAKE="$work/$name" \
+        exec perl -e '$SIG{$_} = "DEFAULT" for qw(HUP INT TERM); exec @ARGV or die "$!\n"' \
+        "$gate" touch "$work/$name.ran" >"$work/$name.log" 2>&1) 2>"$work/$name.launch" 3>&- 4>&- &
     pid=$!
-    set +m
+    if [ "$4" = group ]; then set +m; fi
     pids+=($pid)
-    until_true locking "$2" || fail "$name: the waiter did not reach its stall $2 taking the lock"
+    deadline=$((SECONDS + 10))
+    while [ $SECONDS -lt $deadline ]; do
+        # Bash 3.2 on macOS accepts only integer read timeouts; a FIFO wakes it immediately when an event is written.
+        if IFS=' ' read -r -t 1 -u 3 event_case event_pid event_cmd; then
+            [ "$event_case" = "$name" ] && [[ "$event_pid" =~ ^[0-9]+$ ]] &&
+                [[ "$event_cmd" = mkdir || "$event_cmd" = mv || "$event_cmd" = ln ]] ||
+                signal_failure "$name" "$pid" "$seen" "$last" "invalid stall event: $event_case $event_pid $event_cmd"
+            locking_pid=$event_pid
+            seen=$((seen + 1))
+            last="$event_case $event_pid $event_cmd (stall $seen)"
+            if [ $seen -eq "$2" ]; then
+                break
+            fi
+            printf '%s %s\n' "$name" "$event_pid" >&4
+        fi
+        if gone "$pid"; then
+            wait "$pid" 2>/dev/null || status=$?
+            if [ ! -f "$work/$name.log" ]; then
+                signal_failure "$name" "$pid" "$seen" "$last" "the waiter exited ($status) before stall $2; its log could not be opened: $work/$name.log"
+            fi
+            signal_failure "$name" "$pid" "$seen" "$last" "the waiter exited ($status) before stall $2"
+        fi
+    done
+    if [ $seen -lt "$2" ] && gone "$pid"; then
+        wait "$pid" 2>/dev/null || status=$?
+        signal_failure "$name" "$pid" "$seen" "$last" "the waiter exited ($status) before stall $2"
+    fi
+    [ $seen -eq "$2" ] || signal_failure "$name" "$pid" "$seen" "$last" "the waiter did not reach its stall $2 taking the lock"
     if [ "$4" = group ]; then kill -"$3" -- -"$pid"; else kill -"$3" "$pid"; fi
-    until_true gone "$pid" || fail "$name: the waiter did not exit"
+    # Bash defers a gate-PID signal until its foreground wrapper returns; a group signal can already have ended it.
+    printf '%s %s\n' "$name" "$event_pid" >&4
+    until_true gone "$pid" || signal_failure "$name" "$pid" "$seen" "$last" "the waiter did not exit"
+    wait "$pid" 2>/dev/null || status=$?
+    [ $status -eq "$expected" ] ||
+        signal_failure "$name" "$pid" "$seen" "$last" "the waiter exited with unexpected status $status"
+    locking_pid=
+    exec 3>&- 4>&-
     nolock || fail "$name: the waiter left the lock"
     queued 0 || fail "$name: the waiter left its queue entry"
     [ ! -f "$work/$name.ran" ] || fail "$name: the waiter ran its command"
@@ -202,6 +264,21 @@ for when in before after; do
     signal_while_locking $when 2 TERM group
     signal_while_locking $when 2 TERM pid
 done
+# A failed redirection exits the waiter before it can reach a stall. It must report that, not a timing failure.
+mkdir "$work/lock-unwritable-1-TERM-pid.log"
+status=0
+(trap - EXIT; signal_while_locking unwritable 1 TERM pid) >"$work/signal-start.out" 2>&1 &
+startup_pid=$!
+wait "$startup_pid" || status=$?
+[ "$status" -eq 1 ] || fail "a waiter whose log could not be opened exited $status, not 1"
+grep -q 'the waiter exited (1) before stall 1; its log could not be opened' "$work/signal-start.out" ||
+    fail "a waiter whose log could not be opened did not report its startup failure"
+grep -qF -- "--- $work/lock-unwritable-1-TERM-pid.launch" "$work/signal-start.out" ||
+    fail "a waiter whose log could not be opened did not name its launch diagnostic"
+grep -q 'Is a directory' "$work/signal-start.out" ||
+    fail "a waiter whose log could not be opened did not preserve the launch diagnostic"
+grep -q 'Filesystem' "$work/signal-start.out" || fail "an early waiter exit did not report disk capacity"
+rmdir "$work/lock-unwritable-1-TERM-pid.log"
 
 # A signal ends a waiter at once even while a live process holds the lock: its release removes its own queue entry
 # without taking the lock.

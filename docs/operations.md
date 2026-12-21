@@ -478,7 +478,9 @@ way once it is dead, and removed with `rmdir` once left without an owner file fo
 (`lock-owner.PID`) and `lock.break.*` claims left by dead processes are removed by the next waiter. A waiter on a live
 holder that keeps the lock for 10 seconds (stopped, or its `ps` hanging) says once which PID holds it.
 `scripts/test-check-slot.sh` tests the gate in a throwaway directory, and with `ANTS_STRESS` set, many processes
-contending for its lock.
+contending for its lock. Its signal tests coordinate each lock stall by PID, rather than relying on a delay; if the
+gate exits before the requested stall, they report its status, launch diagnostics and disk capacity separately from
+the gate's log.
 
 ### Running a gated check in the background
 
