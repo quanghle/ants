@@ -73,6 +73,25 @@ defaults, missing snoozes return an empty object, and missing done returns `404 
 the service never decrypts it. Dropping a dead letter returns its envelope when present and `204 No Content`
 when the dead letter held no envelope.
 
+`GET …/ants` and `GET …/machines` list the current colony entries and machine records, sorted by ant and machine
+name. `GET …/ants/{name}` and `GET …/humans/{name}` return the named record; a foreign or absent record is `404`.
+These reads, plus `GET …/teams` and `GET …/settings`, use the internal bus; an unavailable store is `503`, never
+absence. `GET …/ants/{name}/memories` forwards a human or web request to the serving daemon; its read or refusal
+is returned, and no reply is `503`. `GET …/teams` returns the directory, and `POST …/teams` takes `TeamAdminRequest`
+with the request id in `Idempotency-Key`. Ants and assistants may change only teams they lead; humans and web
+credentials may change teams directly. A stale `last` is `409 conflict`; a typed refusal is `409 refused`.
+`GET …/settings` returns `ColonySettings`, with defaults when absent; `PUT …/settings` writes it with the
+authenticated human's attribution and optional `If-Match` revision. Named records and the settings and teams
+directory return a quoted `ETag` revision. Lists use an opaque `cursor` and `limit` (default 100, maximum 1000).
+`POST …/admin-orders` takes the signed `AdminOrder`; its UUIDv7 must be the `Idempotency-Key`. The service checks
+the embedded credentials and signature, then publishes for the target machine and waits for JetStream acknowledgement.
+An order not yet decided returns `pending`. `GET …/admin-orders/{id}` returns its stored outcome and revision, or
+the pending answer for its submitting principal. Human, admin and server credentials may read a stored outcome;
+web credentials are denied. The pending fallback is private to the submitting device, even from another device of the
+same human. A move prefers the source machine's outcome over the target's; when only the target has recorded an
+outcome, that is returned. A repeat under the same key and bytes returns the first answer; different bytes return
+`409 idempotency_conflict`. `POST` remains limited to admin and server credentials.
+
 The one colony SSE connection is `GET …/events?stream=ID&scope=…`. It carries `snapshot`, `change`, `resync_required`,
 `revoked`, and the ephemeral `status` and `presence` events. Only a change and the last part of a snapshot carry an
 `id`: a cursor authenticated by the service. Dedupe each `(kind,key,rev)` per scope; a resync discards the scope and

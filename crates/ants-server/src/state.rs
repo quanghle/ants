@@ -63,6 +63,11 @@ impl Bus {
             })
             .await
     }
+
+    pub async fn client(&self) -> Result<&async_nats::Client> {
+        self.connect().await?;
+        self.connection.get().map(|(client, _)| client).context("bus client was not connected")
+    }
 }
 
 impl State {
@@ -695,6 +700,24 @@ impl Colony {
             return Err(error);
         }
         Ok(())
+    }
+
+    pub(crate) fn pending_order(&self, principal: &str, id: &Uuid) -> Option<ants_proto::AdminOutcome> {
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (key, _) = inner.idempotency.get(id)?;
+        if key != principal {
+            return None;
+        }
+        let cached = inner.responses.get(id)?;
+        let outcome = serde_json::from_slice::<ants_proto::AdminOutcome>(&cached.body).ok()?;
+        (outcome.id == *id && outcome.state == ants_proto::OrderState::Pending).then_some(outcome)
+    }
+
+    pub(crate) fn order_source(&self, id: &Uuid) -> Option<ants_proto::Machine> {
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cached = inner.responses.get(id)?;
+        let outcome = serde_json::from_slice::<ants_proto::AdminOutcome>(&cached.body).ok()?;
+        (outcome.id == *id && matches!(&outcome.op, Some(ants_proto::AdminOp::Move { .. }))).then_some(outcome.machine)
     }
 
     pub(crate) fn revoke(&self, revocation: DeviceRevocation) -> Result<()> {

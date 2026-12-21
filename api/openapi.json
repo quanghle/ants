@@ -23606,12 +23606,13 @@
         ],
         "x-ants-policy": {
           "auth": "device",
-          "capability": "admin",
+          "capability": null,
           "roles": [
+            "human",
             "admin",
             "server"
           ],
-          "row": "self_only"
+          "row": null
         },
         "x-ants-scopes": [
           "admin:<machine>"

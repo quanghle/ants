@@ -600,7 +600,7 @@ pub const ROUTES: &[Route] = &[
         "/v1/colonies/{c}/admin-orders/{id}",
         None,
         "AdminOutcome",
-        policy(Auth::Device, ADMIN, Some(SelfOnly), Some(Capability::Admin)),
+        policy(Auth::Device, &[Human, Admin, Server], None, None),
         &["admin:<machine>"],
     ),
     route(

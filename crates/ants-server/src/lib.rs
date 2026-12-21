@@ -5,6 +5,7 @@ mod config;
 mod events;
 mod messaging;
 mod registrations;
+mod routes;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -420,6 +421,18 @@ impl Service {
                 | "/v1/colonies/{c}/inbox",
             ) => self.history(route, path, principal).await,
             _ if trail_route(path) => self.trails(route, path, headers, body, principal, colony).await,
+            (
+                "GET" | "POST" | "PUT",
+                "/v1/colonies/{c}/ants"
+                | "/v1/colonies/{c}/ants/{name}"
+                | "/v1/colonies/{c}/ants/{name}/memories"
+                | "/v1/colonies/{c}/humans/{name}"
+                | "/v1/colonies/{c}/teams"
+                | "/v1/colonies/{c}/machines"
+                | "/v1/colonies/{c}/settings"
+                | "/v1/colonies/{c}/admin-orders"
+                | "/v1/colonies/{c}/admin-orders/{id}",
+            ) => self.colony_route(route, path, headers, body, principal, colony).await,
             _ => Box::pin(messaging::handle(route, path, headers, body, principal, &self.state)).await,
         }
     }
@@ -509,6 +522,37 @@ impl Service {
             failure(ErrorCode::Unavailable)
         })?;
         json(page)
+    }
+
+    async fn colony_route(
+        &self,
+        route: &Route,
+        path: &str,
+        headers: &HeaderMap,
+        body: &[u8],
+        principal: &Principal,
+        colony: &Arc<Colony>,
+    ) -> ApiResult<Response<Body>> {
+        let bus = self.state.bus.as_ref().ok_or_else(|| failure(ErrorCode::Unavailable))?;
+        if bus.colony != colony.key {
+            return Err(failure(ErrorCode::Unavailable));
+        }
+        let js = bus.connect().await.map_err(|error| {
+            tracing::error!(%error, "connecting the HTTP service to the colony");
+            failure(ErrorCode::Unavailable)
+        })?;
+        let client = bus.client().await.map_err(|error| {
+            tracing::error!(%error, "connecting the HTTP service to the colony");
+            failure(ErrorCode::Unavailable)
+        })?;
+        routes::handle(
+            route,
+            path,
+            headers,
+            body,
+            routes::Routes { principal, colony, client, js, domain: bus.js_domain.as_ref() },
+        )
+        .await
     }
 
     async fn events(

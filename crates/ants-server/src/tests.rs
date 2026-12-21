@@ -2,6 +2,7 @@
 
 use super::*;
 use ants_daemon::bus::relayed::GuardedKv as _;
+use ants_proto::{TeamAdminRequest, TeamOp};
 use data_encoding::BASE64URL_NOPAD;
 use http_body_util::Empty;
 use hyper::client::conn::http1;
@@ -60,6 +61,10 @@ impl Fixture {
         let user = name.parse().unwrap();
         let (permissions, mut tags) = match role {
             "human" => (ants_proto::Permissions::for_user(&user, ants_proto::Role::Human), vec![device.tag()]),
+            "admin" => (
+                ants_proto::Permissions::for_user(&user, ants_proto::Role::Human),
+                vec![device.tag(), ants_proto::ADMIN_TAG.into()],
+            ),
             "web" => (ants_proto::Permissions::for_web(&user), vec![device.tag(), ants_proto::WEB_TAG.into()]),
             "ant" => (ants_proto::Permissions::for_user(&user, ants_proto::Role::Ant), Vec::new()),
             "server" => (ants_proto::Permissions::for_server(), vec![ants_proto::SERVER_TAG.into()]),
@@ -347,6 +352,410 @@ fn principal(f: &Fixture, key: &KeyPair, jwt: &str) -> Principal {
 fn stream_closed(stream: &mut tokio::sync::broadcast::Receiver<Option<String>>) {
     assert!(stream.try_recv().unwrap().unwrap().contains("revoked"));
     assert!(stream.try_recv().unwrap().is_none());
+}
+
+async fn put(kv: &async_nats::jetstream::kv::Store, key: &str, value: &impl serde::Serialize) {
+    kv.put(key, serde_json::to_vec(value).unwrap().into()).await.unwrap();
+}
+
+async fn request(
+    f: &Fixture,
+    method: &str,
+    path: &str,
+    jwt: &str,
+    key: &KeyPair,
+    body: &impl serde::Serialize,
+    headers: (Uuid, Option<&str>),
+) -> (StatusCode, HeaderMap, Value) {
+    let (id, revision) = headers;
+    let bytes = serde_json::to_vec(body).unwrap();
+    let mut req = signed(method, path, jwt, key, &bytes);
+    req.headers_mut().insert("idempotency-key", id.to_string().parse().unwrap());
+    if let Some(rev) = revision {
+        req.headers_mut().insert("if-match", rev.parse().unwrap());
+    }
+    f.call(req).await
+}
+
+#[tokio::test]
+async fn colony_routes_read_entries_and_reject_foreign_records() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    f.with_bus(&nats).await;
+    let client = async_nats::connect(&nats.url).await.unwrap();
+    let js = async_nats::jetstream::new(client);
+    let colony =
+        js.create_key_value(ants_daemon::hub::colony_config(std::time::Duration::from_secs(600))).await.unwrap();
+    let humans = js.create_key_value(ants_daemon::hub::humans_config()).await.unwrap();
+    let machines = js.create_key_value(ants_daemon::hub::machines_config()).await.unwrap();
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let a = ants_test_support::colony_entry("a", "mini");
+    let b = ants_test_support::colony_entry("b", "mini");
+    put(&colony, "b", &b).await;
+    put(&colony, "a", &a).await;
+    colony.put("foreign", serde_json::to_vec(&b).unwrap().into()).await.unwrap();
+    colony.put("malformed", Vec::from(b"{}").into()).await.unwrap();
+    let path = f.path("/ants?limit=1");
+    let (status, _, value) = f.signed("GET", &path, &jwt, &key, b"").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["items"][0]["ant"], "a");
+    let cursor = value["next_cursor"].as_str().unwrap();
+    let (status, _, value) = f.signed("GET", &format!("{path}&cursor={cursor}"), &jwt, &key, b"").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["items"][0]["ant"], "b");
+    assert!(value.get("next_cursor").is_none());
+    assert_eq!(f.signed("GET", &f.path("/ants?cursor=bad"), &jwt, &key, b"").await.2["code"], "invalid_cursor");
+    assert_eq!(f.signed("GET", &f.path("/ants?limit=0"), &jwt, &key, b"").await.2["code"], "invalid_request");
+    let (status, headers, value) = f.signed("GET", &f.path("/ants/a"), &jwt, &key, b"").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["ant"], "a");
+    assert!(headers["etag"].to_str().unwrap().starts_with('"'));
+    assert_eq!(f.signed("GET", &f.path("/ants/foreign"), &jwt, &key, b"").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(f.signed("GET", &f.path("/ants/absent"), &jwt, &key, b"").await.0, StatusCode::NOT_FOUND);
+    put(&humans, "alice", &ants_proto::HumanEntry::new("alice".parse().unwrap())).await;
+    put(&humans, "foreign", &ants_proto::HumanEntry::new("alice".parse().unwrap())).await;
+    assert_eq!(f.signed("GET", &f.path("/humans/alice"), &jwt, &key, b"").await.0, StatusCode::OK);
+    assert_eq!(f.signed("GET", &f.path("/humans/foreign"), &jwt, &key, b"").await.0, StatusCode::NOT_FOUND);
+    let record = |machine: &str| ants_proto::MachineRecord {
+        machine: machine.parse().unwrap(),
+        ants: vec!["a".parse().unwrap()],
+        hostname: format!("{machine}.local"),
+        version: "1".into(),
+        updated_at: Utc::now(),
+        drift: Default::default(),
+    };
+    put(&machines, "mini", &record("mini")).await;
+    put(&machines, "alpha", &record("alpha")).await;
+    put(&machines, "foreign", &record("mini")).await;
+    put(&machines, "_account", &json!({})).await;
+    let (status, _, value) = f.signed("GET", &f.path("/machines"), &jwt, &key, b"").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        value["items"].as_array().unwrap().iter().map(|v| v["machine"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["alpha", "mini"]
+    );
+}
+
+#[tokio::test]
+async fn colony_routes_settings_cas_and_idempotency() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    f.with_bus(&nats).await;
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    js.create_stream(ants_daemon::hub::colony_settings_config()).await.unwrap();
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let web = KeyPair::new_user();
+    let web_jwt = f.jwt(&web, "alice", "web");
+    let path = f.path("/settings");
+    assert_eq!(f.signed("GET", &path, &jwt, &key, b"").await.2["trails"], "required");
+    let settings = json!({"trails":"optional","navigator":"ask"});
+    let (status, headers, value) =
+        request(&f, "PUT", &path, &jwt, &key, &settings, (Uuid::now_v7(), Some("\"0\""))).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["by"], "alice");
+    assert_eq!(value["trails"], "optional");
+    let rev = headers["etag"].to_str().unwrap();
+    assert_ne!(rev, "\"0\"");
+    assert_eq!(
+        request(&f, "PUT", &path, &jwt, &key, &settings, (Uuid::now_v7(), Some("\"0\""))).await.2["code"],
+        "conflict"
+    );
+    assert_eq!(
+        request(&f, "PUT", &path, &web_jwt, &web, &settings, (Uuid::now_v7(), None)).await.2["code"],
+        "forbidden"
+    );
+    let id = Uuid::now_v7();
+    let second = json!({"trails":"required","navigator":"ask"});
+    let (status, _, value) = request(&f, "PUT", &path, &jwt, &key, &second, (id, Some(rev))).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let (status, _, retry) = request(&f, "PUT", &path, &jwt, &key, &second, (id, Some(rev))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value, retry);
+    assert_eq!(request(&f, "PUT", &path, &jwt, &key, &settings, (id, None)).await.2["code"], "idempotency_conflict");
+    f.with_bus(&nats).await;
+    assert_eq!(request(&f, "PUT", &path, &jwt, &key, &second, (id, Some(rev))).await.2, retry);
+}
+
+#[tokio::test]
+async fn colony_routes_teams_enforce_authority_and_revisions() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    f.with_bus(&nats).await;
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    js.create_stream(ants_daemon::hub::teams_config()).await.unwrap();
+    let identities = js.create_key_value(ants_daemon::hub::identities_config()).await.unwrap();
+    let humans = js.create_key_value(ants_daemon::hub::humans_config()).await.unwrap();
+    for ant in ["lead", "worker"] {
+        let ant = ant.parse().unwrap();
+        let value = ants_proto::AntIdentity::new(ant, "id".into(), Utc::now());
+        put(&identities, value.key(), &value).await;
+    }
+    put(&humans, "alice", &ants_proto::HumanEntry::new("alice".parse().unwrap())).await;
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let lead = KeyPair::new_user();
+    let lead_jwt = f.jwt(&lead, "lead", "ant");
+    let path = f.path("/teams");
+    let initial = f.signed("GET", &path, &jwt, &key, b"").await;
+    assert_eq!(initial.0, StatusCode::OK);
+    assert_eq!(initial.2["teams"], json!([]));
+    let create = TeamAdminRequest::new(
+        "alice".parse().unwrap(),
+        "eng".parse().unwrap(),
+        vec![TeamOp::CreateTeam {
+            team: "eng".parse().unwrap(),
+            lead: Some("lead".parse().unwrap()),
+            description: None,
+        }],
+        0,
+    );
+    let (status, _, value) = request(&f, "POST", &path, &jwt, &key, &create, (create.id, None)).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["outcome"]["outcome"], "applied");
+    let rev = value["outcome"]["last"].as_u64().unwrap();
+    assert_eq!(request(&f, "POST", &path, &jwt, &key, &create, (create.id, None)).await.2, value);
+    let denied = TeamAdminRequest::new(
+        "worker".parse().unwrap(),
+        "eng".parse().unwrap(),
+        vec![TeamOp::SetDescription { description: "no".into() }],
+        rev,
+    );
+    let worker = KeyPair::new_user();
+    let worker_jwt = f.jwt(&worker, "worker", "ant");
+    assert_eq!(request(&f, "POST", &path, &worker_jwt, &worker, &denied, (denied.id, None)).await.2["code"], "refused");
+    let change = TeamAdminRequest::new(
+        "lead".parse().unwrap(),
+        "eng".parse().unwrap(),
+        vec![TeamOp::SetDescription { description: "yes".into() }],
+        rev,
+    );
+    let (status, _, value) = request(&f, "POST", &path, &lead_jwt, &lead, &change, (change.id, None)).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(f.signed("GET", &path, &jwt, &key, b"").await.2["teams"][0]["description"], "yes");
+    let stale =
+        TeamAdminRequest::new("alice".parse().unwrap(), "eng".parse().unwrap(), vec![TeamOp::ClearDescription], 0);
+    assert_eq!(request(&f, "POST", &path, &jwt, &key, &stale, (stale.id, None)).await.2["code"], "conflict");
+}
+
+#[tokio::test]
+async fn colony_routes_forward_memories_with_subject_and_request_checks() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    f.with_bus(&nats).await;
+    let client = async_nats::connect(&nats.url).await.unwrap();
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "web");
+    let ant = "worker".parse().unwrap();
+    let mut requests =
+        ants_daemon::bus::relayed::subscribe(&client, ants_proto::subject::memories(&ant)).await.unwrap();
+    client.flush().await.unwrap();
+    let daemon = tokio::spawn({
+        let client = client.clone();
+        async move {
+            use futures::StreamExt as _;
+            let received = requests.next().await.unwrap();
+            let request = serde_json::from_slice::<ants_proto::MemoriesRequest>(&received.payload).unwrap();
+            assert_eq!(request.by.as_str(), "alice");
+            assert_eq!(request.ant.as_str(), "worker");
+            let wrong = request.answer(ants_proto::MemoriesOutcome::Refused { error: "wrong".into() });
+            client
+                .publish(
+                    wrong.subject(),
+                    serde_json::to_vec(&ants_proto::MemoriesReply { request_id: Uuid::now_v7(), ..wrong })
+                        .unwrap()
+                        .into(),
+                )
+                .await
+                .unwrap();
+            let reply = request.answer(ants_proto::MemoriesOutcome::Read(Default::default()));
+            client.publish(reply.subject(), serde_json::to_vec(&reply).unwrap().into()).await.unwrap();
+            client.flush().await.unwrap();
+        }
+    });
+    let (status, _, value) = f.signed("GET", &f.path("/ants/worker/memories"), &jwt, &key, b"").await;
+    daemon.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["outcome"], "read");
+    let ant_key = KeyPair::new_user();
+    let ant_jwt = f.jwt(&ant_key, "worker", "ant");
+    assert_eq!(f.signed("GET", &f.path("/ants/worker/memories"), &ant_jwt, &ant_key, b"").await.2["code"], "forbidden");
+}
+
+#[tokio::test]
+async fn colony_routes_admin_orders_are_signed_acknowledged_and_replayed() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    f.with_bus(&nats).await;
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    js.create_stream(ants_daemon::hub::stream_config()).await.unwrap();
+    let machines = js.create_key_value(ants_daemon::hub::machines_config()).await.unwrap();
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "admin");
+    let mut order = ants_proto::AdminOrder::new(
+        "alice".parse().unwrap(),
+        "mini".parse().unwrap(),
+        "worker".parse().unwrap(),
+        ants_proto::AdminOp::Pause,
+        &jwt,
+    );
+    order.signature = BASE64URL_NOPAD.encode(&key.sign(&order.signed()).unwrap());
+    let path = f.path("/admin-orders");
+    let (status, _, value) = request(&f, "POST", &path, &jwt, &key, &order, (order.id, None)).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["state"], "pending");
+    let human = KeyPair::new_user();
+    let human_jwt = f.jwt(&human, "carol", "human");
+    let same_human = KeyPair::new_user();
+    let same_human_jwt = f.jwt(&same_human, "alice", "human");
+    let web = KeyPair::new_user();
+    let web_jwt = f.jwt(&web, "alice", "web");
+    for (jwt, key) in [(&human_jwt, &human), (&web_jwt, &web)] {
+        let (status, _, value) = request(&f, "POST", &path, jwt, key, &order, (order.id, None)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+        assert_eq!(value["code"], "forbidden");
+    }
+    let stored = js.get_stream("ANTS").await.unwrap().get_last_raw_message_by_subject(&order.subject()).await.unwrap();
+    assert_eq!(serde_json::from_slice::<ants_proto::AdminOrder>(&stored.payload).unwrap(), order);
+    let (status, _, retry) = request(&f, "POST", &path, &jwt, &key, &order, (order.id, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value, retry);
+    let get = f.path(&format!("/admin-orders/{}", order.id));
+    assert_eq!(f.signed("GET", &get, &jwt, &key, b"").await.2["state"], "pending");
+    let other = KeyPair::new_user();
+    let other_jwt = f.jwt(&other, "bob", "admin");
+    for (jwt, key) in [(&other_jwt, &other), (&human_jwt, &human), (&same_human_jwt, &same_human)] {
+        let (status, _, value) = f.signed("GET", &get, jwt, key, b"").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
+    }
+    let (status, _, value) = f.signed("GET", &get, &web_jwt, &web, b"").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+    let outcome = ants_proto::AdminOutcome::of(&order, ants_proto::OrderState::Applied, None, None);
+    put(&machines, &outcome.key(), &outcome).await;
+    let (status, headers, value) = f.signed("GET", &get, &jwt, &key, b"").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["state"], "applied");
+    assert!(headers.contains_key("etag"));
+    for (jwt, key) in [(&other_jwt, &other), (&human_jwt, &human), (&same_human_jwt, &same_human)] {
+        let (status, other_headers, other_value) = f.signed("GET", &get, jwt, key, b"").await;
+        assert_eq!(status, StatusCode::OK, "{other_value}");
+        assert_eq!(other_value, value);
+        assert_eq!(other_headers["etag"], headers["etag"]);
+    }
+    let (status, _, denied) = f.signed("GET", &get, &web_jwt, &web, b"").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(denied["code"], "forbidden");
+    let unreadable = ants_proto::AdminOutcome::unreadable(
+        order.id,
+        order.machine.clone(),
+        order.ant.clone(),
+        "could not read".into(),
+    );
+    put(&machines, &unreadable.key(), &unreadable).await;
+    let (status, _, value) = f.signed("GET", &get, &other_jwt, &other, b"").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["state"], "refused");
+    assert!(value.get("admin").is_none());
+    assert_eq!(f.signed("GET", &get, &human_jwt, &human, b"").await.2, value);
+    let server = KeyPair::new_user();
+    let server_jwt = f.jwt(&server, "server", "server");
+    assert_eq!(f.signed("GET", &get, &server_jwt, &server, b"").await.2, value);
+    let mut invalid = order.clone();
+    invalid.id = Uuid::now_v7();
+    invalid.signature = BASE64URL_NOPAD.encode(&other.sign(&invalid.signed()).unwrap());
+    assert_eq!(request(&f, "POST", &path, &jwt, &key, &invalid, (invalid.id, None)).await.2["code"], "bad_signature");
+    invalid.credentials = other_jwt;
+    assert_eq!(
+        request(&f, "POST", &path, &jwt, &key, &invalid, (invalid.id, None)).await.2["code"],
+        "idempotency_conflict"
+    );
+}
+
+#[tokio::test]
+async fn colony_routes_admin_move_prefers_source_outcome_over_target() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    f.with_bus(&nats).await;
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    js.create_stream(ants_daemon::hub::stream_config()).await.unwrap();
+    let machines = js.create_key_value(ants_daemon::hub::machines_config()).await.unwrap();
+    let admin = KeyPair::new_user();
+    let jwt = f.jwt(&admin, "alice", "admin");
+    let other = KeyPair::new_user();
+    let other_jwt = f.jwt(&other, "bob", "admin");
+    let human = KeyPair::new_user();
+    let human_jwt = f.jwt(&human, "carol", "human");
+    let mut order = ants_proto::AdminOrder::new(
+        "alice".parse().unwrap(),
+        "source".parse().unwrap(),
+        "worker".parse().unwrap(),
+        ants_proto::AdminOp::Move {
+            to: "target".parse().unwrap(),
+            settings: Default::default(),
+            check: false,
+            ignore_missing: false,
+        },
+        &jwt,
+    );
+    order.signature = BASE64URL_NOPAD.encode(&admin.sign(&order.signed()).unwrap());
+    let (status, _, value) =
+        request(&f, "POST", &f.path("/admin-orders"), &jwt, &admin, &order, (order.id, None)).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["state"], "pending");
+    let get = f.path(&format!("/admin-orders/{}", order.id));
+    let mut target = ants_proto::AdminOutcome::of(&order, ants_proto::OrderState::Underway, None, None);
+    target.machine = "target".parse().unwrap();
+    let target_rev = machines.put(&target.key(), serde_json::to_vec(&target).unwrap().into()).await.unwrap();
+    let (status, headers, value) = f.signed("GET", &get, &jwt, &admin, b"").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["machine"], "target");
+    assert_eq!(value["state"], "underway");
+    assert_eq!(headers["etag"], format!("\"{target_rev}\""));
+    let (status, _, value) = f.signed("GET", &get, &other_jwt, &other, b"").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["machine"], "target");
+
+    let source = ants_proto::AdminOutcome::of(&order, ants_proto::OrderState::Underway, None, None);
+    let source_rev = machines.put(&source.key(), serde_json::to_vec(&source).unwrap().into()).await.unwrap();
+    for (jwt, key) in [(&jwt, &admin), (&other_jwt, &other), (&human_jwt, &human)] {
+        let (status, headers, value) = f.signed("GET", &get, jwt, key, b"").await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["machine"], "source");
+        assert_eq!(value["state"], "underway");
+        assert_eq!(headers["etag"], format!("\"{source_rev}\""));
+    }
+
+    target.state = ants_proto::OrderState::Applied;
+    let later_target = machines.put(&target.key(), serde_json::to_vec(&target).unwrap().into()).await.unwrap();
+    assert!(later_target > source_rev);
+    let (status, headers, value) = f.signed("GET", &get, &other_jwt, &other, b"").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["machine"], "source");
+    assert_eq!(value["state"], "underway");
+    assert_eq!(headers["etag"], format!("\"{source_rev}\""));
+
+    let final_source = ants_proto::AdminOutcome::of(&order, ants_proto::OrderState::Applied, None, None);
+    let final_rev = machines.put(&final_source.key(), serde_json::to_vec(&final_source).unwrap().into()).await.unwrap();
+    assert!(final_rev > later_target);
+    for (jwt, key) in [(&jwt, &admin), (&other_jwt, &other), (&human_jwt, &human)] {
+        let (status, headers, value) = f.signed("GET", &get, jwt, key, b"").await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["machine"], "source");
+        assert_eq!(value["state"], "applied");
+        assert_eq!(headers["etag"], format!("\"{final_rev}\""));
+    }
+
+    target.op = None;
+    let mut source = final_source;
+    source.op = None;
+    let source_rev = machines.put(&source.key(), serde_json::to_vec(&source).unwrap().into()).await.unwrap();
+    let target_rev = machines.put(&target.key(), serde_json::to_vec(&target).unwrap().into()).await.unwrap();
+    assert!(target_rev > source_rev);
+    let (status, headers, value) = f.signed("GET", &get, &other_jwt, &other, b"").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["machine"], "source");
+    assert_eq!(headers["etag"], format!("\"{source_rev}\""));
 }
 
 fn stream_open(stream: &mut tokio::sync::broadcast::Receiver<Option<String>>) {

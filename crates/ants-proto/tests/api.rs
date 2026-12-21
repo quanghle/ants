@@ -444,6 +444,31 @@ fn routes_and_policy_match_the_v5_surfaces() {
 }
 
 #[test]
+fn admin_order_outcome_reads_allow_humans_without_changing_writes() {
+    let get = route("GET", "/v1/colonies/A/admin-orders/id").unwrap();
+    let post = route("POST", "/v1/colonies/A/admin-orders").unwrap();
+    assert_eq!(get.policy.roles, &[Role::Human, Role::Admin, Role::Server]);
+    assert_eq!(get.policy.row, None);
+    assert_eq!(get.policy.capability, None);
+    assert_eq!(post.policy.roles, &[Role::Admin, Role::Server]);
+    assert_eq!(post.policy.row, Some(RowRule::SelfOnly));
+    assert_eq!(post.policy.capability, Some(Capability::Admin));
+    for role in Role::ALL {
+        assert_eq!(get.allows(Some(role)), matches!(role, Role::Human | Role::Admin | Role::Server));
+        assert_eq!(post.allows(Some(role)), matches!(role, Role::Admin | Role::Server));
+    }
+    let document = openapi();
+    assert_eq!(
+        document["paths"]["/v1/colonies/{c}/admin-orders/{id}"]["get"]["x-ants-policy"],
+        json!({"auth":"device","roles":["human","admin","server"],"row":null,"capability":null})
+    );
+    assert_eq!(
+        document["paths"]["/v1/colonies/{c}/admin-orders"]["post"]["x-ants-policy"],
+        json!({"auth":"device","roles":["admin","server"],"row":"self_only","capability":"admin"})
+    );
+}
+
+#[test]
 fn cursor_vectors_and_binding_fences() {
     let vectors: Value = serde_json::from_str(include_str!("../../../api/vectors/cursors.json")).unwrap();
     let codec = CursorCodec::new(&[key(), b"11111111111111111111111111111111"]).unwrap();
