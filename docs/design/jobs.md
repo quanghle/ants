@@ -28,8 +28,9 @@ Invariants:
 3. **Room is freed on proof.** A job's place in the cap, and its worktree, are held until its processes are verified
    gone, also after the keeper recorded its end.
 4. **Nothing runs twice.** A job is started at most once. A job whose start is uncertain is looked for, never restarted.
-   One exception, accepted by quang for forage (its `docs/spec/operations.md`, forage-1qx): forage is restored from a
-   backup, and a job started after that backup without ants ever hearing of it.
+   One exception, accepted by quang (2026-12-17; forage's `docs/spec/operations.md`): after forage is restored from a
+   backup, a job that ran to its end after that backup, and whose outcome ants never received, runs again. One that was
+   still running then, without ants ever hearing of its start, is [open](#open-with-quang).
 5. **Unpushed work never leaves its machine.** Such a job has no path to the forage adapter: the type the adapter takes
    holds a repository and a commit, never a directory.
 6. **Nothing idles.** With no job running there is no process, connection or timer for jobs, but the daemon's
@@ -47,6 +48,7 @@ Invariants:
 | `source` | `worktree` (with HEAD's commit and whether it was dirty, at start and at end), or `commit { repo, sha }` |
 | `after` | The job this one supersedes, until that one is cleared. It is not started before |
 | `command`, `labels`, `deadline_at` | The command as one string, as the ant's shell tool takes it |
+| `order` | A number the keeper gives each job as it records it, by which a machine's queue is ordered. A KV revision does not serve, as it changes with each update |
 | `state` | `queued`, `starting`, `running`, or an end |
 | `why_queued` | Free text from the backend, such as `2 jobs ahead, cap 1` or forage's reason |
 | `runner` | The machine it runs on: its own, or the one forage picked |
@@ -93,7 +95,7 @@ At start and on every reconnect the daemon compares its directories with its mac
 |---|---|---|
 | yes | live | Carry on: queue it, or reattach to its supervisor |
 | yes | none, and the keeper answered | Kept for 10 minutes from its writing, for a request still on its way, then removed |
-| no | `queued` | The directory is written again from the record, and the job queued. A `worktree` job's path is its ant's worktree of its thread (`<home>/worktrees/<thread>`). Nothing guarded it meanwhile, so if it is gone the job ends `start_failed`, saying so |
+| no | `queued` | The directory is written again from the record, and the job queued. A `worktree` job's path is its ant's worktree of its thread (`<home>/worktrees/<thread>`), or the ant's workdir where it has worktrees off. Nothing guarded it meanwhile, so if it is gone the job ends `start_failed`, saying so |
 | no | `starting` or `running` | `lost` |
 | yes | ended | Stop what still runs, verify, report it cleared |
 
@@ -193,14 +195,17 @@ Both answers are built the same way for the two backends:
 ### One supervisor per running job
 
 `ants-node job-supervisor <directory>` is a hidden command of the same binary. It lives exactly as long as its job. The
-daemon starts it when a place is free, in the order the keeper recorded the jobs, and it:
+daemon starts it when a place is free, for the first job by `order` that has no `after`: one that still waits for an
+older job, perhaps on a machine that is away, is passed over and holds up nothing. The supervisor:
 
 1. Takes an exclusive lock on `jobs/<id>/lock` and holds it for life: a held lock means it is alive. If it cannot, or if
    `started` or `end.json` exists, it exits: another supervisor has the job, or had it.
 2. Writes `supervisor`: its pid, its start time and the boot's id. Then it looks for `stop`, and looks again before
    step 4. If it is there, it exits without running the command.
 3. For a `commit` job, fetches that commit at depth one into a new `jobs/<id>/work`, with the git setup reviews'
-   checkouts use (`checkouts.rs`). Failing to is `start_failed`.
+   checkouts use (`checkouts.rs`). Failing to is `start_failed`. On macOS the fetch's processes go into
+   `processes` as the command's do, and the next supervisor first ends what an earlier one's fetch left running. On
+   Linux systemd ends those with the unit.
 4. Writes `started` and syncs it, then starts the command through `/bin/sh -c`.
 5. Masks and writes the log, and samples usage where the platform does not count it.
 6. On the command's exit, at the deadline, or on being told to stop: TERM to what is left, 10 s, then KILL.
@@ -351,7 +356,7 @@ Each machine is a submitter of its own, with its own key, and the colony is the 
 | `starting`; `running` | `starting`; `running`, with forage's machine as `runner` |
 | `succeeded`, `failed`, `cancelled`, `superseded`, `lost`, `start_failed` | The same |
 | `timed_out`, `expired` | `deadline` |
-| `oom_killed` | `out_of_memory`. ants does not retry; the ant decides |
+| `oom_killed` | `out_of_memory`. ants does not retry and the ant decides, which is [open](#open-with-quang) |
 | `redeeming`, `declined` | Lease mode only: logged as a contract error |
 
 - **Following.** One `GET /v1/events` stream while this machine has a live forage job, none otherwise. On start, on
@@ -369,7 +374,7 @@ Each machine is a submitter of its own, with its own key, and the colony is the 
   | Ended, or superseded | Not ended | Cancels it again |
   | `starting` or `running` | `queued` | Cancels it and ends it `lost`: forage forgot the start and would run it again |
   | `starting` or `running` | Unknown | Ends it `lost`, and does not submit it again |
-  | `queued` | Unknown | Submits it again under its key. It names the older job in `supersedes` only if forage still knows that one, as it answers `422` otherwise. Leaving it out is safe: forage places nothing until every sandbox it does not know is verified gone |
+  | `queued` | Unknown | Submits it again under its key ([open](#open-with-quang), as it may have been running). It names the older job in `supersedes` only if forage still knows that one, as it answers `422` otherwise. Leaving it out is safe: forage places nothing until every sandbox it does not know is verified gone |
   | Anything else | Anything else | Follows it as before. The first end ants recorded stays |
 
   An old sandbox may still be stopping then, and forage has no job left to read it from. So a job this table ends, or
@@ -437,8 +442,8 @@ Every log, tail and `why_queued` is shown with terminal control sequences remove
 
 ## Open with quang
 
-riju asks the first four and records the answers in a follow-up spec PR; tulin settles the last with riju
-(forage-23t). The design changes only where the table says.
+riju asks all but the private repositories, which tulin settles with riju (forage-23t), and records the answers in a
+follow-up spec PR. The design changes only where the table says.
 
 | Question | The design now | If quang decides otherwise |
 |---|---|---|
@@ -447,6 +452,9 @@ riju asks the first four and records the answers in a follow-up spec PR; tulin s
 | May the full log be out of reach while its machine is away? | Yes, the tail stays | Logs are also stored on the hub, with a size limit |
 | What becomes of jobs queued when the backend becomes `none`? | [Either](#choosing-the-backend) | Nothing more |
 | May forage's operator hold a fetch credential for private repositories? | Yes | On a forage machine they need the built-in runner, a new exception to one backend per machine |
+| After forage is restored, may a job run again that was running when forage lost it, if ants never heard it start? quang accepted this only for one that had ended | Yes: forage cuts the old run off, verifies it gone, and runs the job again. ants cannot tell it from a job that never started | Every job ants knows as `queued` and forage does not know ends `lost`, those that never started included |
+| Does ants run a job again that ran out of memory on forage? | No, the ant decides | The adapter submits it again, by the rule quang sets |
+| May ants release jobs before the CLI's part (row 5)? | No: a human could neither read nor cancel a job | Rows 1 to 4 are released first |
 
 ### Additions to the spec
 
@@ -498,8 +506,9 @@ sets one.
 
 ## Build order
 
-Rows 1 to 4 are useful to ants alone, and are released without waiting for the rest. Only row 7
-waits for forage.
+The first release of jobs carries rows 1 to 5, as without row 5 no human could read or cancel a job. Of row 5 it needs
+`ants job ls`, `show`, `logs` and `cancel`. If ants-jbg.13 holds that up for long, riju asks quang whether ants get jobs
+first. Rows 6 to 8 follow, and only row 7 waits for forage.
 
 | # | Work | Task | After |
 |---|---|---|---|
