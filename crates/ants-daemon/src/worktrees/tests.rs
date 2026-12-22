@@ -1067,3 +1067,35 @@ async fn removing_a_worktree_reads_no_other_worktree_of_the_repository() {
     assert!(!repo.join(".git/logs/refs/heads/ants/dev-a/a").exists(), "a's reflog is gone");
     std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
 }
+
+#[tokio::test]
+async fn a_build_output_goes_under_the_worktree_lock_so_a_prompt_waits_for_it() {
+    let Some(repo) = repo("worktrees-build-output") else { return };
+    let home = repo.parent().unwrap().join("home");
+    let worktrees = Arc::new(Worktrees::find(&ant(), &repo, &home).await.unwrap());
+    let a = thread("a");
+    let path = worktrees.checkout(&a).await.unwrap().cwd;
+    let target = path.join("target");
+    std::fs::write(path.join(".gitignore"), "target/\n").unwrap();
+    std::fs::create_dir_all(target.join("debug")).unwrap();
+    std::fs::write(target.join("debug/big"), "build").unwrap();
+    std::fs::write(target.join("CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
+
+    let busy = async |_: &ThreadId| false;
+    assert!(!worktrees.delete_build_output(&a, target.clone(), Duration::ZERO, busy).await.unwrap());
+    assert!(target.join("debug/big").exists(), "work in flight keeps it");
+
+    let prompt = std::sync::Mutex::new(None);
+    let idle = async |thread: &ThreadId| {
+        let started = tokio::spawn(worktrees.clone().checkout_for_prompt(thread.clone()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!started.is_finished(), "a prompt's checkout waits for the deletion");
+        *prompt.lock().unwrap() = Some(started);
+        true
+    };
+    assert!(worktrees.delete_build_output(&a, target.clone(), Duration::ZERO, idle).await.unwrap());
+    assert!(!target.exists() && path.join("sub/file").exists(), "the build output goes, the source stays");
+    let started = prompt.lock().unwrap().take().unwrap();
+    assert_eq!(started.await.unwrap().unwrap().cwd, path);
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}

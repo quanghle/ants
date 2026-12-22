@@ -37,6 +37,7 @@ pub(super) fn check_top_level(
     file.trails.validate().with_context(|| format!("config {}", path.display()))?;
     file.waits.validate().with_context(|| format!("config {}", path.display()))?;
     file.clocks.validate().with_context(|| format!("config {}", path.display()))?;
+    file.worktree_sweep.validate().with_context(|| format!("config {}", path.display()))?;
     if file.turn_budget == Some(0) {
         bail!("config {}: turn_budget must be at least 1", path.display());
     }
@@ -111,6 +112,7 @@ pub(super) fn settle_ant(
     ant.trail_workers = file.trails.workers;
     ant.waits = file.waits;
     ant.clocks = file.clocks;
+    ant.worktree_sweep = file.worktree_sweep;
     ant.remote_admin = file.admin.remote;
     Ok(ant)
 }

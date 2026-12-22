@@ -281,6 +281,9 @@ struct File {
     /// How long the tasks of the boards the ants lead wait in a state before they stall ([`crate::tasks::leads::Clocks`]).
     #[serde(default)]
     clocks: crate::tasks::leads::Clocks,
+    /// The floor of the disk the worktrees are on and when build outputs go for room ([`crate::worktrees::sweep`]).
+    #[serde(default)]
+    worktree_sweep: crate::worktrees::sweep::Settings,
     #[serde(default)]
     cli: CliSection,
     /// The CLI's colonies ([`colonies::Profiles`]), which the daemon does not read.

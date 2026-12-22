@@ -105,6 +105,7 @@ async fn sweep_keeps_background_commands_until_they_end() {
         board: None,
         checks: None,
         cap: u64::MAX,
+        sweep: sweep::Settings::default(),
     });
 
     let [running, ended, watched] = ["running", "ended", "watched"].map(|name| name.parse::<ThreadId>().unwrap());

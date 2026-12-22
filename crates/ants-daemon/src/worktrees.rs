@@ -430,6 +430,24 @@ impl Worktrees {
         }
     }
 
+    /// Delete `target`, a build output in `thread`'s worktree, once `release` releases its idle harness and the checks
+    /// under the worktree lock still pass. A prompt starting meanwhile waits for its checkout until deletion ends.
+    pub(crate) async fn delete_build_output(
+        &self,
+        thread: &ThreadId,
+        target: PathBuf,
+        idle: Duration,
+        release: impl AsyncFnOnce(&ThreadId) -> bool,
+    ) -> std::io::Result<bool> {
+        let _changing = self.changing.alone().await;
+        if !release(thread).await || sweep::build_output(&self.path(thread)).await.is_none() {
+            return Ok(false);
+        }
+        tokio::task::spawn_blocking(move || disk::delete_build_output(&target, idle))
+            .await
+            .map_err(std::io::Error::other)?
+    }
+
     /// Note that `thread` works on `task`, saved at once.
     pub async fn works_on(&self, thread: &ThreadId, task: &TaskId) {
         if self.state.record_task(thread, task) {

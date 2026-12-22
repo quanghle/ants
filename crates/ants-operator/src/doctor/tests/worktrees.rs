@@ -4,7 +4,7 @@
 use ants_daemon::worktrees::state::{Kind, State, Worktree};
 use chrono::{TimeDelta, Utc};
 
-use ants_daemon::worktrees::disk::Space;
+use ants_daemon::worktrees::disk::{Floor, Space};
 
 use super::super::worktrees::{check_worktrees, floor_status};
 use super::*;
@@ -249,20 +249,50 @@ fn an_ants_own_home_is_not_taken_for_a_retired_one() {
     ants_test_support::remove_scratch(&user);
 }
 
+const SHARE: Floor = Floor { percent: 15, bytes: None };
+
 /// Under 15% free the disk warns, by the share rounded down and by exact comparison, and says what the worktrees of the
 /// ants on it take.
 #[test]
 fn a_disk_under_the_floor_warns_and_at_it_passes() {
     let space = |free| Space { volume: "1".to_owned(), total: 1000 << 30, free };
-    let at = floor_status("worktree disk floor".to_owned(), &space(150 << 30), &["dev-a", "dev-b"], 14 << 30);
+    let at = floor_status("worktree disk floor".to_owned(), &space(150 << 30), SHARE, &["dev-a", "dev-b"], 14 << 30);
     assert_eq!(at.status, Status::Ok, "{at}");
     assert_eq!(
         at.detail,
-        "15% free (150.0 GB of 1000.0 GB); the worktrees of dev-a, dev-b take 14.0 GB by the last sweeps"
+        "15% free (150.0 GB of 1000.0 GB); the worktrees of dev-a, dev-b take 14.0 GB by the last sweeps; floor 15%"
     );
-    let under = floor_status("worktree disk floor".to_owned(), &space((150 << 30) - 1), &["dev-a"], 1 << 30);
+    let under = floor_status("worktree disk floor".to_owned(), &space((150 << 30) - 1), SHARE, &["dev-a"], 1 << 30);
     assert_eq!(under.status, Status::Warn, "{under}");
     assert!(under.detail.starts_with("14% free"), "{}", under.detail);
-    assert!(under.detail.ends_with("under the 15% the daemon keeps by removing worktrees with nothing to lose"));
+    let keeps =
+        "under the 15% the daemon keeps by deleting idle build outputs and removing worktrees with nothing to lose";
+    assert!(under.detail.ends_with(keeps), "{}", under.detail);
     assert!(under.fix[0].contains("idlest first"), "{}", under.fix[0]);
+}
+
+/// A floor set as a size warns below it even with the share free, and the detail names the floor in effect.
+#[test]
+fn a_disk_under_a_size_floor_warns_though_its_share_is_free() {
+    let floor = Floor { percent: 15, bytes: Some(50 << 30) };
+    let space = |free| Space { volume: "1".to_owned(), total: 200 << 30, free };
+    let under = floor_status("worktree disk floor".to_owned(), &space(40 << 30), floor, &["dev-a"], 1 << 30);
+    assert_eq!(under.status, Status::Warn, "{under}");
+    assert!(under.detail.starts_with("20% free"), "{}", under.detail);
+    assert!(under.detail.contains("under the 15% or 50.0 GB, whichever is more, the daemon keeps"), "{}", under.detail);
+    let at = floor_status("worktree disk floor".to_owned(), &space(50 << 30), floor, &["dev-a"], 1 << 30);
+    assert_eq!(at.status, Status::Ok, "{at}");
+    assert!(at.detail.ends_with("; floor 15% or 50.0 GB, whichever is more"), "{}", at.detail);
+}
+
+#[test]
+fn a_size_floor_at_or_above_the_disk_size_warns_that_it_can_never_hold() {
+    for bytes in [100, 101] {
+        let floor = Floor { percent: 15, bytes: Some(bytes) };
+        let space = Space { volume: "1".to_owned(), total: 100, free: 100 };
+        let found = floor_status("worktree disk floor".to_owned(), &space, floor, &["dev-a"], 0);
+        assert_eq!(found.status, Status::Warn, "{found}");
+        assert!(found.detail.contains("can never hold"), "{}", found.detail);
+        assert!(found.fix[0].contains("lower [worktree_sweep] disk_floor"), "{}", found.fix[0]);
+    }
 }

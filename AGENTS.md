@@ -120,6 +120,9 @@ may affect them:
 
 What the checks are, and what each needs:
 
+- A read-only disk guard runs first: below `ANTS_CHECK_DISK_FLOOR_PERCENT` (default 15) or `ANTS_CHECK_DISK_FLOOR_GB`
+  (default 50) free it refuses to start and lists the ants' `target/` dirs idle for an hour, deleting nothing;
+  `--no-disk-guard` skips it.
 - `cargo fmt --all --check`, `cargo clippy --all-targets`, `cargo test`, all with `CARGO_BUILD_WARNINGS=deny` as in
   CI, so any lint warning fails.
 - Check slots: after its script tests (`scripts/test-release-notes.sh`, `scripts/test-check-slot.sh`) and `cargo fmt`,

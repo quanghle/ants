@@ -596,6 +596,7 @@ fn sweeping(
         board,
         checks: Some(checks),
         cap: config.worktrees.cap,
+        sweep: config.worktrees.sweep,
     };
     (Some(sweeper.register(ant)), answers)
 }

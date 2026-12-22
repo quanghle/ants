@@ -213,6 +213,9 @@ pub struct Ant {
     /// The file's `[clocks]` table.
     #[serde(skip)]
     pub clocks: crate::tasks::leads::Clocks,
+    /// The file's `[worktree_sweep]` table.
+    #[serde(skip)]
+    pub worktree_sweep: crate::worktrees::sweep::Settings,
     /// The file's `[admin] remote`: false refuses humans' reads of the ant's memories too
     /// ([`ants_proto::MemoriesRequest`]).
     #[serde(skip, default = "super::yes")]
@@ -352,6 +355,7 @@ impl Ant {
             trail_workers: crate::trail::DEFAULT_WORKERS,
             waits: crate::tasks::waits::Deadlines::default(),
             clocks: crate::tasks::leads::Clocks::default(),
+            worktree_sweep: crate::worktrees::sweep::Settings::default(),
             remote_admin: true,
             provider_setting: Setting::Sense,
             timezone: None,
@@ -500,6 +504,7 @@ impl Ant {
             per_thread: self.worktrees,
             base: self.worktree_base,
             cap: self.worktree_cap,
+            sweep: self.worktree_sweep,
             publish: self.publish,
         }
     }

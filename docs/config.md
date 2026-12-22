@@ -71,6 +71,11 @@ assigned = "2h"                            # default; ready and assigned to an a
 urgent = "30m"                             # default; the same at priority 0 or 1
 unassigned = "1h"                          # default; ready in a team's pool
 
+[worktree_sweep]                           # the floor of the worktrees' disk (see config/worktrees.md, When a worktree goes)
+disk_floor_percent = 15                    # default; share of the file system kept free (0 to 99)
+disk_floor = "50GB"                        # default: none; bytes kept free too, whichever floor asks more
+target_idle = "1h"                         # default; how long a worktree's target/ is unwritten before it may go for room
+
 [host]                                     # the machine's host connection (docs/auth.md, Machine host credentials)
 creds = "~/.config/ants/auth/host.creds"   # default: that file, else host-<machine>.creds beside it, if either exists
 machine = "dev-vm1"                        # default: the credentials' name, else the top-level machine, else the host name
