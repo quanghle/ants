@@ -23,7 +23,7 @@ use hyper::{Response, header};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::auth::Principal;
+use crate::listener_auth::Principal;
 use crate::state::{Bus, Colony};
 use crate::{ApiResult, Body, Service, decode, failure, idempotency, json, query};
 

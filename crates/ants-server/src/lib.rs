@@ -1,8 +1,34 @@
 //! The authenticated listener, resumable events and revocation fences of ants-server.
 
-mod auth;
+#![cfg_attr(
+    all(test, unix, feature = "host"),
+    expect(clippy::disallowed_methods, reason = "host tests read and hear as they please")
+)]
+
+pub use ants_client::api::{Api, Events, HttpAnswer, HttpRequest};
+pub use ants_daemon::tasks::keeper;
+
+/// The command after the global bus options, and the arguments that belong to it.
+pub fn leading(args: impl Iterator<Item = String>) -> (Option<String>, Vec<String>) {
+    let args = args.collect::<Vec<_>>();
+    let (command, rest) = ants_operator::leading(args.iter());
+    (command.map(str::to_owned), rest.cloned().collect())
+}
+
+#[cfg(all(unix, feature = "host"))]
+pub(crate) use ants_operator::{auth, credentials, people, signing, teams};
+#[cfg(all(unix, feature = "host"))]
+mod host;
+
+/// Run the hosted signer or operator, which owns service SQL and never builds into a worker node.
+#[cfg(all(unix, feature = "host"))]
+pub fn host(args: Vec<String>) -> anyhow::Result<()> {
+    host::command::run(args)
+}
+
 mod config;
 mod events;
+mod listener_auth;
 mod messaging;
 mod registrations;
 mod routes;
@@ -34,7 +60,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
 
-use self::auth::Principal;
+use self::listener_auth::Principal;
 use self::state::{Colony, State};
 
 type Body = BoxBody<Bytes, Infallible>;
@@ -1029,4 +1055,19 @@ fn cors(headers: &mut HeaderMap, origin: &str) {
         HeaderValue::from_static("ETag, Ants-Version, Ants-Protocol, Retry-After"),
     );
     headers.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+}
+#[cfg(test)]
+mod operator_tests {
+    use super::leading;
+
+    #[test]
+    fn global_operator_flags_do_not_hide_the_service_command() {
+        let args = |values: &[&str]| values.iter().map(|value| (*value).to_owned()).collect::<Vec<_>>().into_iter();
+        assert_eq!(leading(args(&[])), (None, Vec::new()));
+        assert_eq!(
+            leading(args(&["--nats", "nats://hub", "--creds=a.creds", "--js-domain", "hub", "host", "signer"])),
+            (Some("host".to_owned()), vec!["signer".to_owned()]),
+        );
+        assert_eq!(leading(args(&["--colony=missing", "--help"])), (Some("--help".to_owned()), Vec::new()),);
+    }
 }

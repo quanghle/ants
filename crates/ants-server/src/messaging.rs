@@ -28,7 +28,7 @@ use futures::StreamExt as _;
 use hyper::{HeaderMap, Response, header};
 use tokio::sync::{Notify, watch};
 
-use crate::{ApiResult, Body, auth::Principal, decode, failure, json, query, state::State};
+use crate::{ApiResult, Body, decode, failure, json, listener_auth::Principal, query, state::State};
 
 pub(crate) async fn handle(
     route: &Route,

@@ -14,8 +14,8 @@ use nkeys::XKey;
 use serde::{Deserialize, Serialize};
 
 use super::{Bootstrap, Credentials, Error};
+use crate::api::Message;
 use crate::relayed;
-use crate::transport::Message;
 
 /// The GitHub a device trusts to sign in at when told of no other.
 pub const GITHUB_URL: &str = "https://github.com";

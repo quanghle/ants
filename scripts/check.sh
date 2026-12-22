@@ -67,6 +67,7 @@ run scripts/test-check-slot.sh
 run scripts/test-ci-workspace.sh
 run scripts/test-ci-test.sh
 run scripts/test-nats-server.sh
+run scripts/test-footprint.sh
 run cargo fmt --all --check
 
 # The builds wait for one of the machine's check slots (scripts/check-slot.sh, ANTS_CHECK_SLOTS=0 to skip).
@@ -74,13 +75,13 @@ run cargo fmt --all --check
 . scripts/check-slot.sh
 slot_acquire "$PWD: scripts/check.sh${args:+ $args}"
 run cargo clippy --all-targets
-run cargo clippy --all-targets -p ants --features host
+run cargo clippy --all-targets -p ants-server --features host
 run cargo check -p ants-client --target wasm32-unknown-unknown
 run env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items
-run env RUSTDOCFLAGS="-D warnings" cargo doc -p ants --features host --no-deps --document-private-items
+run env RUSTDOCFLAGS="-D warnings" cargo doc -p ants-server --features host --no-deps --document-private-items
 run env ANTS_REQUIRE_TOOLS=$require_tools cargo test
 # The host services (`ants host`) are built only with the `host` feature: their tests run apart.
-run env ANTS_REQUIRE_TOOLS=$require_tools cargo test -p ants --features host -- host:: cli::tests::
+run env ANTS_REQUIRE_TOOLS=$require_tools cargo test -p ants-server -p ants-operator --features ants-server/host -- host:: cli::tests::
 
 if [ $footprint -eq 0 ]; then
     skip "the release build and footprint check (pass --footprint)"
@@ -88,7 +89,7 @@ else
     run cargo build --release
     why=$(footprint_unmeasurable)
     if [ -z "$why" ]; then
-        run scripts/footprint.sh --ants target/release/ants --port 14722 --max-mb 10
+        run scripts/footprint.sh --ants target/release/ants-node --port 14722 --max-mb 10
     else
         skip "the footprint check ($why)"
     fi

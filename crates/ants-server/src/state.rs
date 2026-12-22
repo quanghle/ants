@@ -16,9 +16,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, broadcast};
 use uuid::Uuid;
 
-use crate::auth::Principal;
 use crate::config::{Config, account_key};
 use crate::events::Metrics;
+use crate::listener_auth::Principal;
 use crate::{ApiResult, failure};
 
 type Streams = HashMap<(String, Uuid), Stream>;

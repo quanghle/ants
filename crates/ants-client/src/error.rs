@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::transport::TransportError;
+use crate::api::ApiError;
 
 /// Why a read or write failed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,7 +18,7 @@ pub struct Error {
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
     #[error("{0}")]
-    Transport(TransportError),
+    Api(ApiError),
     /// JetStream answered with an error.
     #[error("JetStream refused it: {description} (code {code}, error {err_code})")]
     Refused { code: u16, err_code: u32, description: String },
@@ -48,8 +48,8 @@ impl Error {
     }
 
     /// `error`, of the transport, while `what` was done.
-    pub(crate) fn transport(what: &str, error: TransportError) -> Self {
-        Self::new(what, ErrorKind::Transport(error))
+    pub(crate) fn api(what: &str, error: ApiError) -> Self {
+        Self::new(what, ErrorKind::Api(error))
     }
 
     pub(crate) fn status(what: &str, status: u16, description: Option<String>) -> Self {

@@ -11,7 +11,8 @@ NATS_SERVER_CACHE=${ANTS_CI_CACHE:-${HOME:-/nonexistent}/.cache/ants-ci}/nats-se
     scripts/nats-server.sh linux-amd64 "$PWD/target/ci-bin"
 export PATH="$PWD/target/ci-bin:$PATH"
 export ANTS_REQUIRE_TOOLS=1 CARGO_BUILD_JOBS=3 CARGO_BUILD_WARNINGS=deny
-export CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 RUST_TEST_THREADS=4
-# The host tests and CLI use the same ants build as the other tests, not a second build in shard 1.
-scripts/test-shard.sh "${ANTHUB_SHARD:-1/1}" -- --features ants/host
+export CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 RUST_TEST_THREADS=4
+export ANTS_E2E_SERVICE_HOST=1
+# The host tests and node use the same build as the other tests, not a second build in shard 1.
+scripts/test-shard.sh "${ANTHUB_SHARD:-1/1}" -- --features ants-server/host
 date -u "+Linux test check ${ANTHUB_SHARD:-1/1} finished at %Y-%m-%dT%H:%M:%SZ"

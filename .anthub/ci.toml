@@ -10,13 +10,14 @@ scripts/test-check-slot.sh
 scripts/test-ci-workspace.sh
 scripts/test-ci-test.sh
 scripts/test-nats-server.sh
+scripts/test-footprint.sh
 cargo fmt --all --check
 cargo clippy --locked --all-targets
-cargo clippy --locked --all-targets -p ants --features host
+cargo clippy --locked --all-targets -p ants-server --features host
 rustup target add wasm32-unknown-unknown
 cargo check --locked -p ants-client --target wasm32-unknown-unknown
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --document-private-items
-RUSTDOCFLAGS="-D warnings" cargo doc --locked -p ants --features host --no-deps --document-private-items
+RUSTDOCFLAGS="-D warnings" cargo doc --locked -p ants-server --features host --no-deps --document-private-items
 '''
 
 # The merge queue only has Linux runners: this builds ants for Windows (clippy over every target, no linking), so

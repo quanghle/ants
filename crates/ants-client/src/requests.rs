@@ -21,9 +21,9 @@ use ants_proto::{
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::api::Message;
 use crate::error::{Error, ErrorKind};
 use crate::relayed::{self, DIRECT_HEADERS, Read};
-use crate::transport::Message;
 
 /// How long a request waits for its answer.
 pub const REQUEST_WAIT: Duration = Duration::from_secs(10);

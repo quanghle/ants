@@ -577,7 +577,7 @@ One procedure, run per domain in the [build order](#build-order-and-tasks), by t
 2. **Fence.** The domain's old writers stop: for trails, sense, delivery and directories the daemons and hosts switch
    that domain to ants-server on restart (a release that knows the domain is cut over refuses to write its bucket);
    for tasks, the keeper stops; for messaging, intake switches to the intake stream. The source is then fenced **by
-   publish permissions**. Each user JWT carries its own `pub.allow` (`crates/ants/src/auth/claims.rs`, `user_jwt`) and
+   publish permissions**. Each user JWT carries its own `pub.allow` (`crates/ants-operator/src/auth/claims.rs`, `user_jwt`) and
    the account JWT only empty defaults, so the fence is a credential change, in four steps:
    0. **Fix the cutoff** `T`, in whole seconds, and wait until the clock is past it: an account revocation of `*` at
       `T` revokes every JWT with `iat <= T` ([auth.md](../auth.md)), so nothing issued from here on may carry
@@ -597,7 +597,7 @@ One procedure, run per domain in the [build order](#build-order-and-tasks), by t
 
    **Stream sources** store what they move without checking any user's `pub.allow`, so the fence covers them too.
    For messaging, the hub's admission into `ANTS`, `ants_links`, `ants_owners` and `OBJ_ants_files` from `ANTS_IN`
-   (per admitted user, [transport.md](../transport.md); `crates/ants/src/node/outbox.rs` `admit_into`, `admit_ant`,
+   (per admitted user, [transport.md](../transport.md); `crates/ants-operator/src/node/outbox.rs` `admit_into`, `admit_ant`,
    `member_source`) moves with `ANTS`'s own subjects to the **intake stream**, before the snapshot, so a leaf's
    `ANTS_OUT` backlog delivered after the fence lands in intake and is committed by the ingester, never in the fenced
    source past `cutover.last_seq`. Subjects may not overlap between streams of one account, and each source carries

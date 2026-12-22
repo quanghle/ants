@@ -1,5 +1,5 @@
 # The nats-server release bundled with ants: packed into each release archive beside ants (.github/workflows/release.yml),
-# downloaded by `ants setup` when none is found (crates/ants/src/node/natsd/bundled.rs), run by CI's tests, and the nats
+# downloaded by `ants setup` when none is found (crates/ants-operator/src/node/natsd/bundled.rs), run by CI's tests, and the nats
 # image of the container demo and of the e2e fixture (contrib/container-demo/Containerfile, contrib/e2e/Containerfile),
 # whose NATS_VERSION scripts/demo-containers.sh and scripts/e2e.sh take from here. The SHA-256 digests, from the
 # release's SHA256SUMS, of https://github.com/nats-io/nats-server/releases/download/VERSION/ARCHIVE.

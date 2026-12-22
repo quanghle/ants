@@ -154,49 +154,18 @@ dependencies = [
 name = "ants"
 version = "0.17.0"
 dependencies = [
- "agent-client-protocol",
  "ants-client",
- "ants-daemon",
  "ants-proto",
- "ants-sense",
- "ants-server",
- "ants-test-support",
- "ants-trail",
  "anyhow",
- "async-nats",
- "chrono",
  "clap",
- "clap_complete",
- "crypto_secretbox",
- "data-encoding",
- "futures",
  "http-body-util",
  "hyper",
  "hyper-util",
- "image",
- "jiff 1.1.0",
  "libc",
- "nkeys 0.6.0",
- "ratatui",
- "ratatui-image",
- "ring",
- "rmcp",
- "rusqlite",
  "rustls-native-certs",
- "rustls-webpki",
- "scrypt",
- "serde",
  "serde_json",
  "tokio",
  "tokio-rustls",
- "toml",
- "tracing",
- "tracing-subscriber",
- "unicode-width",
- "url",
- "uuid",
- "windows-sys 0.101.0",
- "zeroize",
 ]
 
 [[package]]
@@ -253,6 +222,76 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "uuid",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "ants-node"
+version = "0.17.0"
+dependencies = [
+ "agent-client-protocol",
+ "ants-daemon",
+ "ants-operator",
+ "ants-proto",
+ "ants-test-support",
+ "ants-trail",
+ "anyhow",
+ "async-nats",
+ "chrono",
+ "data-encoding",
+ "futures",
+ "libc",
+ "nkeys 0.6.0",
+ "ring",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+]
+
+[[package]]
+name = "ants-operator"
+version = "0.17.0"
+dependencies = [
+ "agent-client-protocol",
+ "ants-client",
+ "ants-daemon",
+ "ants-proto",
+ "ants-sense",
+ "ants-server",
+ "ants-test-support",
+ "ants-trail",
+ "anyhow",
+ "async-nats",
+ "chrono",
+ "clap",
+ "clap_complete",
+ "crypto_secretbox",
+ "data-encoding",
+ "futures",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "image",
+ "jiff 1.1.0",
+ "libc",
+ "nkeys 0.6.0",
+ "ratatui",
+ "ratatui-image",
+ "ring",
+ "rmcp",
+ "rustls-native-certs",
+ "scrypt",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "unicode-width",
  "uuid",
  "windows-sys 0.101.0",
 ]
@@ -317,6 +356,7 @@ version = "0.17.0"
 dependencies = [
  "ants-client",
  "ants-daemon",
+ "ants-operator",
  "ants-proto",
  "ants-test-support",
  "anyhow",
@@ -328,16 +368,21 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "nkeys 0.6.0",
  "rcgen",
  "ring",
+ "rusqlite",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "tokio",
  "tokio-rustls",
  "toml",
  "tracing",
+ "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -1681,9 +1726,9 @@ dependencies = [
 
 [[package]]
 name = "h2"
-version = "0.4.20"
+version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c18c05b8ab635fc118"
+checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
 dependencies = [
  "atomic-waker",
  "bytes",

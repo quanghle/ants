@@ -20,10 +20,10 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::*;
+use crate::api::{Api, BusAdapter, Connect, Events, HttpAnswer, HttpRequest, Pending, Subscription};
 use crate::client::Session;
 use crate::device::Capabilities;
 use crate::p;
-use crate::transport::{Connect, Pending, Subscription, Transport};
 
 const SNAPSHOT: &str = include_str!("../../../../ants-proto/tests/fixtures/milestones/1-milestone-snapshot.json");
 const PREVIEW: &str = include_str!("../../../../ants-proto/tests/fixtures/milestones/2-removal-preview.json");
@@ -122,12 +122,12 @@ impl Keeper {
     }
 }
 
-impl Transport for Keeper {
-    fn connect(&self, _: Connect) -> Pending<'_, Result<(), TransportError>> {
+impl BusAdapter for Keeper {
+    fn connect(&self, _: Connect) -> Pending<'_, Result<(), ApiError>> {
         Box::pin(std::future::ready(Ok(())))
     }
 
-    fn publish(&self, message: Message) -> Pending<'_, Result<(), TransportError>> {
+    fn publish(&self, message: Message) -> Pending<'_, Result<(), ApiError>> {
         let mut state = self.0.borrow_mut();
         state.published.push(message.subject.clone());
         if let Ok(request) = serde_json::from_slice::<TaskReadRequest>(&message.payload) {
@@ -145,15 +145,25 @@ impl Transport for Keeper {
         Box::pin(std::future::ready(Ok(())))
     }
 
-    fn subscribe(&self, subject: String) -> Pending<'_, Result<Box<dyn Subscription>, TransportError>> {
+    fn subscribe(&self, subject: String) -> Pending<'_, Result<Box<dyn Subscription>, ApiError>> {
         let queue = Rc::new(RefCell::new(VecDeque::new()));
         self.0.borrow_mut().subscribed.push((subject, queue.clone()));
         let heard = Heard { keeper: self.clone(), queue };
         Box::pin(std::future::ready(Ok(Box::new(heard) as Box<dyn Subscription>)))
     }
 
-    fn request(&self, _: Message, _: Duration) -> Pending<'_, Result<Message, TransportError>> {
-        Box::pin(std::future::ready(Err(TransportError::NoResponders)))
+    fn request(&self, _: Message, _: Duration) -> Pending<'_, Result<Message, ApiError>> {
+        Box::pin(std::future::ready(Err(ApiError::NoResponders)))
+    }
+}
+
+impl Api for Keeper {
+    fn call(&self, request: HttpRequest) -> Pending<'_, Result<HttpAnswer, ApiError>> {
+        crate::api::call(self, request)
+    }
+
+    fn stream(&self, request: HttpRequest) -> Pending<'_, Result<Box<dyn Events>, ApiError>> {
+        crate::api::stream(self, request)
     }
 }
 
@@ -165,14 +175,14 @@ struct Heard {
 impl Subscription for Heard {
     /// The next message heard; with none, it waits while the keeper holds a read unanswered, else the wait runs out,
     /// so no test hangs.
-    fn next(&mut self, _wait: Option<Duration>) -> Pending<'_, Result<Message, TransportError>> {
+    fn next(&mut self, _wait: Option<Duration>) -> Pending<'_, Result<Message, ApiError>> {
         Box::pin(poll_fn(|cx| {
             if let Some(message) = self.queue.borrow_mut().pop_front() {
                 return Poll::Ready(Ok(message));
             }
             let mut state = self.keeper.0.borrow_mut();
             if state.held.is_empty() {
-                return Poll::Ready(Err(TransportError::TimedOut));
+                return Poll::Ready(Err(ApiError::TimedOut));
             }
             state.wakers.push(cx.waker().clone());
             Poll::Pending
@@ -394,7 +404,7 @@ fn concurrent_reads_of_one_human_each_take_their_own_answer() {
         read.await
     };
     let ran_out = block_on(reading).unwrap_err();
-    assert_eq!(ran_out.kind, ErrorKind::Transport(TransportError::TimedOut));
+    assert_eq!(ran_out.kind, ErrorKind::Api(ApiError::TimedOut));
 }
 
 #[test]

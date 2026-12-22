@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests that all Linux test shards share one Cargo build with the host feature and that only shard 1 runs the doc tests.
+# Tests shared host builds, debug-free Cargo profiles and doc tests in shard 1 only.
 set -euo pipefail
 
 scripts=$(cd "$(dirname "$0")" && pwd)
@@ -23,6 +23,9 @@ EOF
 cat >"$work/bin/cargo" <<'EOF'
 #!/bin/sh
 set -eu
+[ "$CARGO_PROFILE_TEST_DEBUG" = 0 ] && [ "$CARGO_PROFILE_DEV_DEBUG" = 0 ] &&
+    [ "$CARGO_INCREMENTAL" = 0 ] && [ "$ANTS_E2E_SERVICE_HOST" = 1 ] ||
+    { echo "missing shard Cargo profile or service fixture settings" >&2; exit 1; }
 printf '%s\n' "$*" >>"$work/cargo"
 case " $* " in
     *" --no-run "*) printf '{"manifest_path":"%s/repo/crates/ants/Cargo.toml","target":{"kind":["test"],"name":"suite"},"profile":{"test":true},"executable":"%s/bin/suite"}\n' "$work" "$work" ;;
@@ -46,10 +49,10 @@ for shard in 1/3 2/3 3/3; do
     : >"$work/cargo"
     (cd "$work/repo" && ANTHUB_SHARD=$shard scripts/ci-test.sh >"$work/out" 2>"$work/log") ||
         fail "$shard exited nonzero"
-    grep -q "^test --locked --no-run --message-format=json-render-diagnostics --features ants/host$" "$work/cargo" ||
+    grep -q "^test --locked --no-run --message-format=json-render-diagnostics --features ants-server/host$" "$work/cargo" ||
         fail "$shard did not build once with the host feature"
     if [ "$shard" = 1/3 ]; then
-        grep -q "^test --locked --doc --workspace --features ants/host$" "$work/cargo" ||
+        grep -q "^test --locked --doc --workspace --features ants-server/host$" "$work/cargo" ||
             fail "$shard did not run workspace doc tests with the host feature"
         [ "$(wc -l <"$work/cargo")" -eq 2 ] || fail "$shard built or tested again"
     else

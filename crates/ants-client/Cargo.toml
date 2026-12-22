@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "What a human's client derives from what it reads and sends, with no I/O, and its reads and writes over a transport"
+description = "What a human's client derives from what it reads and sends, with no I/O, and its reads and writes over HTTP and events"
 
 [dependencies]
 ants-proto.workspace = true

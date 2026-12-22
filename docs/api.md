@@ -112,6 +112,8 @@ share a KV cut, so a concurrent write cannot be skipped by a later revision in a
 separately fresh scoped snapshot on reconnect, even when the cursor is valid. `Home` binds its result to independently verifiable authority evidence;
 it never asks Web to recompute the count. An included or conclusively excluded basis can provide a count, including
 a verified zero; uncertainty never supplies a count.
+If opening a stream fails, the native client's API error retains the HTTP status, headers and raw body, including
+`Retry-After` on 429 and 503 and upstream gateway failures that are not RFC 9457 problems. RFC 9457 errors remain typed.
 An affected stream's final frame is `event: revoked` followed by EOF, even when the stream was slow; queued frames
 are discarded in that case. An unaffected revocation feed that falls behind receives `resync_required` with
 `reason: slow_consumer`, followed by EOF, and reconnects for a fresh snapshot. Role changes use `reason: role_changed`

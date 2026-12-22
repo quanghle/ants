@@ -14,7 +14,7 @@ use ants_proto::{
     InviteResponse, ListMilestonesQuery, MilestoneBoardSummary, MilestoneId, MilestoneListSnapshot, MilestoneOp,
     MilestoneSnapshot, MilestoneTaskScope, RemovalAction, RemovalTerms, ShowMilestoneQuery,
 };
-use ants_test_support::NatsTransport;
+use ants_test_support::NatsApi;
 
 use super::milestones::{create_ms, keeper, two_boards};
 use super::*;
@@ -28,7 +28,7 @@ async fn reader(server: &NatsServer, web: bool) -> Client {
         capabilities: Capabilities::all(),
         web,
     };
-    let client = Client::new(Rc::new(NatsTransport::new(&server.url, None)), session);
+    let client = Client::new(Rc::new(NatsApi::new(&server.url, None)), session);
     client.connect().await.unwrap();
     client
 }

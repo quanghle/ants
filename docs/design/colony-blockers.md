@@ -31,7 +31,7 @@ This design extends existing lead-digest and task-keeper behavior across boards 
    and persistence key uses permissions already granted by `Permissions::for_user()` and
    `Permissions::for_task_keeper()` at `937a7d07`.
 2. **Strict two-plane ACL isolation.** `Permissions::for_user()` never gains `FORGE_STATE_BUCKET`,
-   `FORGE_CURSORS_BUCKET`, or `ANTS_FORGE` rights (`crates/ants/src/auth/tests/forge.rs:121-126`). All forge-sourced
+   `FORGE_CURSORS_BUCKET`, or `ANTS_FORGE` rights (`crates/ants-operator/src/auth/tests/forge.rs:121-126`). All forge-sourced
    blocker checks evaluate inside the task keeper (`crates/ants-daemon/src/tasks/keeper/forge/`), never in a user or
    lead daemon, and Ants makes zero HTTP or RPC calls to any forge ([forge-waits.md](forge-waits.md)).
 3. **NATS server clock only.** Every elapsed time, freshness check, and incident timestamp comparison uses the NATS
@@ -1024,7 +1024,7 @@ record and single-key CAS loop (`MAX_LEDGER_BYTES = 256 KiB`, `MAX_RESOLVED_RECE
    with deterministic `tell_id` → `CommitOwnerTell` writes `BlockerReceipt { channel: OwnerTell, key.tier == chain.len(),
    resolved_at: None }` on `blocker_ledger.<board.owner>`. Competing chain leads and retries emit `0` duplicate notices
    and `1` receipt; a leadless board (`chain.is_empty()`) is refused with `NotAllowed`.
-2. **Credentialed human-scoped read & isolation (`crates/ants/src/auth/tests/tasks.rs`):** Under real NATS credentials
+2. **Credentialed human-scoped read & isolation (`crates/ants-operator/src/auth/tests/tasks.rs`):** Under real NATS credentials
    (`PERMISSIONS_VERSION = 4`, unchanged):
    - Board owner `alice` reads `blocker_ledger.alice` via `subject::taskadm_human(alice)` (`TaskOp::ReadBlockerLedger`)
      and sees only her owned boards' `OwnerTell` receipts (never lead-only receipts, never `pending_tells`).
@@ -1259,7 +1259,7 @@ Every surface consumes the same `ants-proto` types and `ants-client` pure deriva
   - **None** ([docs/spec/tasks.md](../spec/tasks.md#surfaces)). Blocker detection is read-only; machine interventions
     continue using existing `AdminOp::Restart` / `Pause` / `Resume` / `ReadSettings`.
 - **`ants doctor`.**
-  - Extend `crates/ants/src/doctor/tasks.rs` (`findings`) to run the same shared v1 checks on demand: cross-board wait
+  - Extend `crates/ants-operator/src/doctor/tasks.rs` (`findings`) to run the same shared v1 checks on demand: cross-board wait
     cycles (`ants-9l7`), workers with fresh heartbeats not accepting work or past reload drain bound (`ants-mr9` /
     `ants-mdu`) alongside the existing offline/unserved check, and overdue wakes (`ants-q5y`).
   - Keep `check_forge_state` (`doctor/tasks.rs:176-235`) for stale `meta.<source>` and never warn on colonies without a

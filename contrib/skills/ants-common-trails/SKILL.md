@@ -65,7 +65,7 @@ run_trail(name: "fix-flaky-test", args: {...}, limits: {"wall": "6h"})
 
 Each trail's script is a file of `trails/` beside this one, to read only when changing the trail or carrying a run on
 by hand: a run needs the trail's name, its args and what each outcome asks, which the sections below give. Every script
-is run to its end by the repository's tests (`crates/ants/tests/trail_guide.rs`) against a fake host, as the examples
+is run to its end by the repository's tests (`crates/ants-node/tests/trail_guide.rs`) against a fake host, as the examples
 of the authoring guide are; the colony's copy is saved from the script's file, so a change there is a change to save
 again.
 
@@ -83,7 +83,7 @@ Args, as the tests run it:
 ```json
 {
   "repo": "https://anthub.quangle.net/ants.git",
-  "test": "crates/ants/tests/trail_daemon/ends.rs a_reply_after_the_run_ended_is_noted_on_its_thread_not_prompted",
+  "test": "crates/ants-node/tests/trail_daemon/ends.rs a_reply_after_the_run_ended_is_noted_on_its_thread_not_prompted",
   "failure": "assert!(!lead.trails.take(&plain)) failed once in CI's test check of PR 46: 127 passed, 1 failed",
   "task": "ants-xuv: flaky trail_daemon ends test"
 }

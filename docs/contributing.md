@@ -16,7 +16,7 @@ ANTS_CHECK_SLOTS=0 scripts/check.sh  # without waiting for one of the machine's 
 Anthub pull requests run the Linux lint, test, and dependency checks and a Windows lint check in
 [`.anthub/ci.toml`](../.anthub/ci.toml). Anthub skips all four checks in the trial and merge queue when every
 changed path is the root `README.md` or a Markdown file (`*.md`) under `docs/`. Review requirements still apply.
-For documentation-only changes, run `cargo test -p ants --test doc_links` locally to catch broken links and anchors.
+For documentation-only changes, run `cargo test -p ants-node --test doc_links` locally to catch broken links and anchors.
 
 The Windows check runs `cargo clippy --all-targets` for
 `x86_64-pc-windows-gnu` on a Linux runner (no linking, so no Windows host), failing a change that uses unix-only code
@@ -28,8 +28,11 @@ test lands in one with no list to update (`--plan` prints the assignment; `anthu
 a shard). Every test binary answers libtest's `--list` and `--exact`, the e2e binary's own main too; one listing no
 tests, or a built test binary the script does not parse, fails the check. `I/N` takes exactly one slash (`2` or
 `1/2/3` exit 2), and `-- -p PKG` limits the doc tests, which run in shard 1, to that package. Start and finish
-timestamps in each job's log show its elapsed time. Every shard builds with `ants/host` enabled, so shard 1 does not
-compile `ants` again for the host and CLI tests; the host tests are assigned like any other test. The check installs the
+timestamps in each job's log show its elapsed time. Every shard builds with `ants-server/host` enabled, so shard 1 does not
+compile the service again for the host and CLI tests; the host tests are assigned like any other test. The node E2E
+fixture also uses that feature in CI and the prepared Rust toolchain from Cargo, so it does not trigger separate
+toolchain downloads in concurrent shards. Both test and dev profiles omit debug info, including the nested service
+build, so it does not exhaust the shared target's size bound. The check installs the
 pinned `nats-server` and fails if a test dependency is missing. Its archive is kept in `~/.cache/ants-ci/nats-server`
 (under `ANTS_CI_CACHE`) and used from there while its digest matches the pin, so a runner downloads it from GitHub once;
 a download gives up within four minutes rather than stalling the shard (`scripts/nats-server.sh`, tested by

@@ -14,7 +14,7 @@ use chrono::Utc;
 use hyper::header::{HeaderMap, HeaderValue};
 use hyper::{Response, header};
 
-use crate::auth::Principal;
+use crate::listener_auth::Principal;
 use crate::state::Colony;
 use crate::{ApiResult, Body, Service, failure, json, query};
 

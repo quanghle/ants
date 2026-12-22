@@ -69,11 +69,14 @@ Read at main 53df6994f (v0.17.0). Research spikes by rauru-wire, rauru-daemon, r
 | `ants` | **The CLI**: user commands, `ants chat`, `ants login`, `ants doctor` (client half), `ants update` (itself), completions. A native `Api` over hyper and rustls | ants-proto, ants-client, hyper, rustls, ratatui |
 | `ants-server` (new) | **The service**: `serve` (API, SSE, authz, keeper, outbox, ingester, SQL), the signer, and the hub's operator roles | ants-proto, ants-client, ants-daemon (shared parts), async-nats, sqlx |
 | `ants-node` (new) | **The worker node**: the daemon, harnesses, MCP, leaf and the machine's operator roles. No HTTP API server, no SSE engine and no SQL | ants-proto, ants-client, ants-daemon, ants-sense, ants-trail, async-nats |
+| `ants-operator` (shared legacy implementation) | The node and service entry points share existing operator commands and config without depending on each other. It owns no SQL; the service itself owns the hosted signer's SQLite-backed implementation behind `ants-server --features host`. | ants-proto, ants-client, ants-daemon, ants-sense, ants-trail, async-nats |
 | `ants-daemon`, `ants-sense`, `ants-trail`, `ants-process` | Unchanged libraries of ants-server and ants-node | as today |
 
 - **The dependency guard.** A test fails when `ants` (the CLI crate) depends, directly or transitively, on
   async-nats, ants-daemon, ants-sense, ants-trail, rusqlite or sqlx. ants-client's guard
-  (`crates/ants-client/src/lib.rs`) is the precedent. A second guard keeps sqlx and the API server out of `ants-node`.
+  (`crates/ants-client/src/lib.rs`) is the precedent. A second guard keeps sqlx and the API server out of `ants-node`;
+  neither it nor `ants-operator` may own SQLite directly. The worker's local `ants-sense` database is the only
+  existing SQLite dependency; the hosted signer's database belongs to `ants-server`.
 - **Three packages**, as the joint recommendation to quang said (#colony 01a27cea): a worker node stays small and
   links nothing of the service's.
 - **How it gets there.** Today's `ants` crate is split by role into `ants-server` and `ants-node`, each keeping its
@@ -93,7 +96,8 @@ Read at main 53df6994f (v0.17.0). Research spikes by rauru-wire, rauru-daemon, r
 - `ants-server` and `ants-node` keep today's flag and config names: `--nats`, `--creds` and `--js-domain` for their
   bus roles, and `~/.ants/config.toml`. The CLI drops all three. It takes `--server URL`, `--creds` (the device's
   credentials file, as now) and `--colony`. `[cli] server` and the colony profiles in `~/.config/ants/colonies/NAME/`
-  hold them.
+  hold them. The service's global bus options also work between `channel` and `serve`; only `ants-server` exposes
+  `channel serve`, and `ants-node` refuses it regardless of where those options appear.
 - A CLI-only machine has no `nats-server`, no daemon and no sense data. Windows stays CLI-only.
 
 ### Install, paths and restart

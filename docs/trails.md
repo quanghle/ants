@@ -150,7 +150,7 @@ for again, and any other answer nested deeper raises `RuntimeError` where it is 
 The script runs sandboxed: no files, environment, network, subprocesses or sleep; the clock reads the leg's start time
 on every call and `random` is seeded once per leg, so the same answers make the same calls. The authoring guide
 covers the API, the sandbox, the bundled modules, patterns and complete example trails, each run by the repository's
-tests (`crates/ants/tests/trail_guide.rs`); the `run_trail` tool's description carries a short version of it.
+tests (`crates/ants-node/tests/trail_guide.rs`); the `run_trail` tool's description carries a short version of it.
 
 A saved trail can also be a watcher's check ([sense.md](sense.md#watchers)): the ant's daemon runs it on an interval in
 a one-shot worker, outside any run, for at most the watcher's `limit_seconds`. Such a script makes no step and writes
@@ -752,7 +752,7 @@ a human carries a proposal out with `ants trail save FILE`, `ants trail rm NAME`
 
 ### The map under load
 
-The test binary `trail_stress` (`crates/ants/tests/trail_stress.rs`) runs the map under load against a throwaway
+The test binary `trail_stress` (`crates/ants-node/tests/trail_stress.rs`) runs the map under load against a throwaway
 nats-server: conductors, each on a current-thread runtime of its own as a daemon is, run many runs of saved trails at
 once over a map seeded with the moves and credits of many other conductors' runs, while the test kills and restarts
 them at random moments. The ants answering steps and the navigators are played by the test, which delivers each message
@@ -767,8 +767,8 @@ test process, and holds them to budgets that grow with the map. Its two tests, `
 their own:
 
 ```sh
-cargo test -p ants --test trail_stress -- --nocapture                  # 1,000 records, 20 runs on 3 conductors
-ANTS_STRESS=2 cargo test -p ants --test trail_stress -- --nocapture    # 20,000 records, 40 runs on 4 conductors
+cargo test -p ants-node --test trail_stress -- --nocapture                  # 1,000 records, 20 runs on 3 conductors
+ANTS_STRESS=2 cargo test -p ants-node --test trail_stress -- --nocapture    # 20,000 records, 40 runs on 4 conductors
 ```
 
 `ANTS_STRESS=N` seeds 10,000×N records and runs 20×N runs on 2+N conductors; `ANTS_STRESS_SEED` replays the
@@ -1167,7 +1167,7 @@ the repository's check on the exact head before any push, what was not run said 
 the conductor does with each outcome are in
 [contrib/skills/ants-common-trails/SKILL.md](../contrib/skills/ants-common-trails/SKILL.md), their scripts in the files
 of `trails/` beside it; the repository's tests run
-each to its end like the examples above (`crates/ants/tests/trail_guide.rs`, `crates/ants/tests/trail_daemon/guide.rs`).
+each to its end like the examples above (`crates/ants-node/tests/trail_guide.rs`, `crates/ants-node/tests/trail_daemon/guide.rs`).
 They are saved by an ant (`save_trail`), so only that ant or a human replaces them.
 
 ## Storage

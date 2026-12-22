@@ -52,11 +52,13 @@ cites its source.
   provider, no daemon dependency), `ants-trail` (trails: Monty runs, the one-shot `ants subprocess` worker and its
   runner, no NATS), `ants-process` (the start of a child process in the blocking pool and the wait for it that the
   daemon and the trail runner share, on macOS by a kqueue of its own rather than tokio's SIGCHLD, no other I/O), `ants-client` (what a human's client derives from what it reads, its requests and its reads and
-  writes over a transport trait: no I/O, no runtime, built for wasm32 too, used by the daemon, the CLI, `ants chat`
-  and the web client), `ants-daemon` (NATS + ACP), `ants` (binary), `ants-test-support` (dev-only test helpers: tools
-  on PATH, throwaway nats-server, `ants-client`'s transport over async-nats).
-- The daemon reaches `ants-sense` only through its `sense` module (`crates/ants-daemon/src/sense.rs`), the `ants`
-  crate through that module and, for the files of an ant's home, the few files `sense/tests.rs` lists.
+  writes over the HTTP API seam: no I/O, no runtime, built for wasm32 too, used by the daemon, the CLI, `ants chat`
+  and the web client), `ants-daemon` (NATS + ACP), `ants` (the independent CLI and its native HTTP API),
+  `ants-node` (worker and machine operator commands), `ants-server` (service and hub operator commands),
+  `ants-operator` (shared legacy operator implementation),
+  `ants-test-support` (dev-only test helpers: tools on PATH, throwaway nats-server, `ants-client`'s bus adapter).
+- The daemon reaches `ants-sense` only through its `sense` module (`crates/ants-daemon/src/sense.rs`), `ants-node`
+  through that module and, for the files of an ant's home, the few shared operator files `sense/tests.rs` lists.
 - Keep the footprint small: tokio current-thread, minimal features, no per-session helper processes; the one
   exception is a trail's one-shot `ants subprocess` worker, run only while the trail's script computes.
 - TLS stays on rustls.
@@ -134,9 +136,9 @@ What the checks are, and what each needs:
   task with `task_wait` on that poll, its deadline sized to the queue `scripts/check-slot.sh --status` shows; a poll
   an eviction kills ends the wait early, and the ant starts it again
   ([operations](docs/operations.md#running-a-gated-check-in-the-background)).
-- The `ants` crate's `host` feature (`ants host`, off by default: the host services of a shared host) builds and tests
-  apart: `cargo clippy --all-targets -p ants --features host`, `cargo doc -p ants --features host`, and `cargo test -p ants
-  --features host host::`, which `scripts/check.sh` and CI run besides.
+- The `ants-server` crate's `host` feature (`ants-server host`, off by default: the host services of a shared host) builds and tests
+  apart: `cargo clippy --all-targets -p ants-server --features host`, `cargo doc -p ants-server --features host`, and `cargo test -p ants-server -p ants-operator
+  --features ants-server/host -- host:: cli::tests::`, which `scripts/check.sh` and CI run besides.
 - `cargo check -p ants-client --target wasm32-unknown-unknown` (needs `rustup target add wasm32-unknown-unknown`):
   the crate names neither async-nats, tokio, ratatui, wasm-bindgen nor js-sys.
 - `cargo doc --workspace --no-deps --document-private-items` with `RUSTDOCFLAGS=-D warnings`, so a broken or
@@ -155,10 +157,10 @@ What the checks are, and what each needs:
 - `scripts/test-check-slot.sh`, run by `scripts/check.sh`, covers the check slots' functions in under two minutes;
   `ANTS_STRESS=1 scripts/test-check-slot.sh` adds the contention cases (20 waiters, 15 waiters beside held slots,
   lockers killed while holding the lock: minutes, loading the machine). Run them when `scripts/check-slot.sh` changes.
-- On a quiet Linux or macOS machine, `ANTS_REQUIRE_TOOLS=1 cargo test --locked --release -p ants --test e2e --
+- On a quiet Linux or macOS machine, `ANTS_REQUIRE_TOOLS=1 cargo test --locked --release -p ants-node --test e2e --
   lifecycle_burst` reports provider delivery latency for 1,000 new worktree sessions on 200 ants; compare p99 with
   the two-second target in `ants-gelpo`. The timing is not a test assertion.
-- `ANTS_REQUIRE_TOOLS=1 cargo test --locked --release -p ants --test e2e -- soak` runs one hour on an isolated NATS
+- `ANTS_REQUIRE_TOOLS=1 cargo test --locked --release -p ants-node --test e2e -- soak` runs one hour on an isolated NATS
   server. Set `ANTS_SOAK_SECONDS=90000` to continue for 24 hours after the one-hour audit passes. The probe checks
   for lost or duplicate replies and samples private memory, descriptors, daemon children and JetStream bytes.
 - `cargo deny --locked check` (skipped without cargo-deny). A new license goes into `deny.toml`'s allow-list only if
@@ -177,6 +179,6 @@ What the checks are, and what each needs:
   `docs/tasks.md`, …), never in `README.md` or an index (`docs/architecture.md`, `docs/README.md`,
   `docs/spec/README.md`): `README.md` stays what ants is, install, a quick start and links into `docs/`. A new area
   gets a file of its own and a line in its index.
-- Links and anchors stay reachable: `crates/ants/tests/doc_links.rs` (run by `cargo test`) fails on a relative link
+- Links and anchors stay reachable: `crates/ants-node/tests/doc_links.rs` (run by `cargo test`) fails on a relative link
   of any markdown file, or a `docs/….md#anchor` named in code, that reaches no file or heading.
 - User-facing text (docs, CLI messages) avoids pronouns: impersonal or imperative phrasing.

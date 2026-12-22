@@ -25,7 +25,7 @@ use serde_json::Value;
 use tokio::sync::{Notify, broadcast, mpsc};
 use uuid::Uuid;
 
-use crate::{ApiResult, auth::Principal, failure, state::Colony};
+use crate::{ApiResult, failure, listener_auth::Principal, state::Colony};
 
 const BUFFER: usize = 1 << 20;
 const SNAPSHOT: usize = 128;

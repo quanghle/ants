@@ -9,11 +9,11 @@ use ants_proto::{
 };
 
 use super::Client;
+use crate::api::{ApiError, Bus, Message};
 use crate::error::Error;
 use crate::lasts::{self, LastGot, Lasts};
 use crate::requests::{self, Got, Position, REQUEST_WAIT};
 use crate::tasks::{self, BoardTasks, KeyMessage, TaskHistory};
-use crate::transport::{Message, TransportError};
 
 impl Client {
     /// A request of the client's human to make `op`, expiring [`ants_proto::TASKADM_TTL`] from now; the caller sets
@@ -32,12 +32,12 @@ impl Client {
         let rounds = TASKADM_WAIT.as_millis().div_ceil(TASKADM_REPEAT.as_millis()).max(1);
         for _ in 0..rounds {
             let message = Message::new(request.subject(), payload.clone());
-            self.transport.publish(message).await.map_err(|e| Error::transport(WHAT, e))?;
+            Bus(&*self.transport).publish(message).await.map_err(|e| Error::api(WHAT, e))?;
             loop {
                 let answer = match answers.next(Some(TASKADM_REPEAT)).await {
                     Ok(answer) => answer,
-                    Err(TransportError::TimedOut) => break,
-                    Err(e) => return Err(Error::transport(WHAT, e)),
+                    Err(ApiError::TimedOut) => break,
+                    Err(e) => return Err(Error::api(WHAT, e)),
                 };
                 if crate::relayed::heard_relayed(answer.reply.as_deref(), answer.header_names()) {
                     continue;
@@ -90,9 +90,9 @@ impl Client {
         let mut read = Lasts::new(subject::kv(bucket, filter));
         let (mut messages, mut relayed) = (Vec::new(), Vec::new());
         while let Some(get) = read.message(self.domain(), &stream, reply.clone()) {
-            self.transport.publish(get).await.map_err(|e| Error::transport(what, e))?;
+            Bus(&*self.transport).publish(get).await.map_err(|e| Error::api(what, e))?;
             loop {
-                let answer = answers.next(Some(REQUEST_WAIT)).await.map_err(|e| Error::transport(what, e))?;
+                let answer = answers.next(Some(REQUEST_WAIT)).await.map_err(|e| Error::api(what, e))?;
                 match read.take(answer)? {
                     LastGot::Stored(stored) => {
                         let Some(key) = stored.subject.strip_prefix(&prefix) else { continue };
@@ -150,10 +150,10 @@ impl Client {
         let (mut at, mut messages) = (Position::all(), Vec::new());
         loop {
             let get = requests::batch_get_of(self.domain(), &stream, &filter, &at, reply.clone());
-            self.transport.publish(get).await.map_err(|e| Error::transport(what, e))?;
+            Bus(&*self.transport).publish(get).await.map_err(|e| Error::api(what, e))?;
             let mut got = 0;
             let more = loop {
-                let answer = answers.next(Some(REQUEST_WAIT)).await.map_err(|e| Error::transport(what, e))?;
+                let answer = answers.next(Some(REQUEST_WAIT)).await.map_err(|e| Error::api(what, e))?;
                 match requests::batch_answer(answer)? {
                     Got::Stored(stored) => {
                         got += 1;

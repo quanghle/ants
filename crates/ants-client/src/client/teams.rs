@@ -13,11 +13,11 @@ use ants_proto::{
 use serde::{Deserialize, Serialize};
 
 use super::Client;
+use crate::api::{ApiError, Bus};
 use crate::error::Error;
 use crate::requests::{self, Got, Position, REQUEST_WAIT};
 use crate::teams::change::{self, Change, Create};
 use crate::teams::{Directory, TeamError};
-use crate::transport::TransportError;
 
 /// How often a change reads the directory again when another writer changed it meanwhile.
 const TRIES: usize = 10;
@@ -40,10 +40,10 @@ impl Client {
     pub async fn teams(&self) -> Result<Directory, TeamError> {
         const WHAT: &str = "reading the team directory";
         let get = requests::kv_last(self.domain(), TEAMS_BUCKET, TEAM_DIRECTORY_KEY);
-        let answer = match self.transport.request(get, REQUEST_WAIT).await {
+        let answer = match Bus(&*self.transport).request(get, REQUEST_WAIT).await {
             Ok(answer) => answer,
-            Err(TransportError::NoResponders) => return Err(TeamRefusal::NoDirectory.into()),
-            Err(e) => return Err(Error::transport(WHAT, e).into()),
+            Err(ApiError::NoResponders) => return Err(TeamRefusal::NoDirectory.into()),
+            Err(e) => return Err(Error::api(WHAT, e).into()),
         };
         let (value, revision) = match requests::kv_entry_or_relayed(WHAT, answer)? {
             Ok(entry) => (entry.value, entry.revision),
@@ -66,10 +66,10 @@ impl Client {
         let (mut at, mut last) = (Position::all(), None);
         loop {
             let get = requests::batch_get_of(self.domain(), &stream, &filter, &at, reply.clone());
-            self.transport.publish(get).await.map_err(|e| Error::transport(what, e))?;
+            Bus(&*self.transport).publish(get).await.map_err(|e| Error::api(what, e))?;
             let mut got = 0;
             let more = loop {
-                let answer = answers.next(Some(REQUEST_WAIT)).await.map_err(|e| Error::transport(what, e))?;
+                let answer = answers.next(Some(REQUEST_WAIT)).await.map_err(|e| Error::api(what, e))?;
                 match requests::batch_answer(answer)? {
                     Got::Stored(stored) => {
                         got += 1;
@@ -96,14 +96,13 @@ impl Client {
         let me = &self.session.human;
         let mut humans = Humans::of([me.clone()]);
         for name in names.iter().filter(|name| *name != me).collect::<BTreeSet<_>>() {
-            let answer = match self
-                .transport
+            let answer = match Bus(&*self.transport)
                 .request(requests::kv_get(self.domain(), HUMANS_BUCKET, name.as_str()), REQUEST_WAIT)
                 .await
             {
                 Ok(answer) => answer,
-                Err(TransportError::NoResponders) => continue,
-                Err(e) => return Err(Error::transport(WHAT, e)),
+                Err(ApiError::NoResponders) => continue,
+                Err(e) => return Err(Error::api(WHAT, e)),
             };
             let Some(value) = requests::kv_entry(WHAT, answer)?.value else { continue };
             if let Ok(entry) = serde_json::from_slice::<HumanEntry>(&value) {
@@ -120,10 +119,10 @@ impl Client {
         let mut known = BTreeSet::new();
         for name in names.into_iter().collect::<BTreeSet<_>>() {
             let get = requests::kv_last(self.domain(), IDENTITIES_BUCKET, name.as_str());
-            let answer = match self.transport.request(get, REQUEST_WAIT).await {
+            let answer = match Bus(&*self.transport).request(get, REQUEST_WAIT).await {
                 Ok(answer) => answer,
-                Err(TransportError::NoResponders) => return Ok(known),
-                Err(e) => return Err(Error::transport(WHAT, e)),
+                Err(ApiError::NoResponders) => return Ok(known),
+                Err(e) => return Err(Error::api(WHAT, e)),
             };
             if requests::kv_entry(WHAT, answer)?.value.is_some() {
                 known.insert(name);

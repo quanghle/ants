@@ -18,7 +18,7 @@ Design for `docs/spec/accounts.md`, with
 Today `ants` requires an operator to provision every colony by hand (`ants auth init` / `ants auth init --shared`),
 run a single-colony `ants signer` that also embeds all four colony keepers (tasks, teams, trails, reactions) beside
 `account.nk`, and register humans exclusively through GitHub's device flow over public NATS bootstrap credentials
-(`crates/ants/src/signing/registrar.rs`, `crates/ants/src/cmd/login.rs`). A person with no colony cannot sign up on a
+(`crates/ants-operator/src/signing/registrar.rs`, `crates/ants-operator/src/cmd/login.rs`). A person with no colony cannot sign up on a
 shared host, Google and Apple sign-in do not exist, and a shared forge such as anthub cannot discover new colonies,
 verify cross-colony person identity, or receive rotated forge credentials without operator intervention.
 
@@ -96,7 +96,8 @@ read-only `directory-reader`). Internal RPCs use HTTP/1.1 over Unix domain socke
 mTLS with distinct client certificates per caller when split across hosts. No ambient bearer token files are shared on
 disk.
 
-Because `crates/ants/src/main.rs:83` uses `#[tokio::main(flavor = "current_thread")]`, all SQLite transactions and
+Because the hosted entry (`crates/ants-server/src/host/command.rs:26`) and legacy operator
+(`crates/ants-operator/src/lib.rs:133`) use `#[tokio::main(flavor = "current_thread")]`, all SQLite transactions and
 cryptographic operations (`ring` HKDF/AEAD/RSA/ECDSA, `scrypt`/`age` export) run inside `tokio::task::spawn_blocking`
 (matching `ants-sense`) so NATS pings and HTTP keepalives are never starved.
 
@@ -107,7 +108,7 @@ and `PrivateTmp=true`.
 
 ### The operator's keys and `ants host operator`
 
-Today `crates/ants/src/auth.rs:406-433` signs account JWTs directly with `operator.nk` under `resolver: MEMORY`. On a
+Today `crates/ants-operator/src/auth.rs:406-433` signs account JWTs directly with `operator.nk` under `resolver: MEMORY`. On a
 shared host, the operator root key never sits on an online machine (`docs/spec/accounts.md#the-host-and-its-parts`).
 `ants` already requires `nats-server >= 2.15.3` (`crates/ants-daemon/src/bus/connect.rs:21-31`), which supports
 `resolver: FULL`, `allow_delete: true`, `$JS.API.ACCOUNT.PURGE.<account>`, and multi-subject consumer `filter_subjects`
@@ -139,21 +140,21 @@ shared host, the operator root key never sits on an online machine (`docs/spec/a
    `O_new` to `signing_keys` alongside `O_old` and restart `nats-server` (`nats-server` does not hot-reload `operator:`);
    (b) deploy `O_new` to `ants host operator` and run `ants host operator resign-all` to push every account JWT signed
    by `O_new`; (c) offline, remove `O_old` from `signing_keys` and restart `nats-server`.
-3. **Full-resolver account CRUD (reusing `crates/ants/src/credentials/push.rs:61-135`):**
+3. **Full-resolver account CRUD (reusing `crates/ants-operator/src/credentials/push.rs:61-135`):**
    - **Create (`POST /internal/v1/accounts`):** Idempotent on `bus_pub`. Validates the `host_spec`
-     (`crates/ants/src/auth/spec.rs:70-89`: `token_req: true` store exports and `store.nk`-signed activation JWTs),
+     (`crates/ants-operator/src/auth/spec.rs:70-89`: `token_req: true` store exports and `store.nk`-signed activation JWTs),
      applies `ColonyLimits`, signs `store` and `bus` account JWTs with `operator-signing.nk`
      (`iss = <online_op_signing_pub>`), persists the colony metadata in `operator.db` (SQLite WAL), and pushes
      **`store` before `bus`** via `$SYS.REQ.ACCOUNT.<A>.CLAIMS.UPDATE` so the store exports exist before bus imports
      bind.
    - **Update / upgrade (`PUT /internal/v1/accounts/{bus_pub}`):** Applies new `ColonyLimits`, updated `host_spec`
-     exports/imports, or revocations; pushes **`bus` before `store`** (`crates/ants/src/auth.rs:176-179`) so existing
+     exports/imports, or revocations; pushes **`bus` before `store`** (`crates/ants-operator/src/auth.rs:176-179`) so existing
      connections never hit a window where `store` demands new activation tokens before `bus` holds them.
    - **Revocation push (`POST /internal/v1/accounts/{bus_pub}/revocations`):** Merges pruned revocations
      (`expires_at > now`), enforces the `<= 8,000` active keys / `<= 900 KiB` signed JWT ceiling
      (`docs/design/multi-colony.md#bounding-revocations-per-account`), re-signs the account JWT, and pushes via
      `$SYS.REQ.ACCOUNT.<A>.CLAIMS.UPDATE` so `nats-server` disconnects revoked users immediately. Optionally also
-     serves the colony-signed HTTPS revocation contract (`crates/ants/src/credentials/host.rs`) for self-hosted
+     serves the colony-signed HTTPS revocation contract (`crates/ants-operator/src/credentials/host.rs`) for self-hosted
      colonies hosted on the same shared cluster (`ants-wju`).
    - **Delete (`DELETE /internal/v1/accounts/{bus_pub}`):** Idempotent — deleting an already-deleted or unknown
      `bus_pub` returns `200 OK` so crashed delete sagas can retry safely. Execution order:
@@ -172,7 +173,7 @@ shared host, the operator root key never sits on an online machine (`docs/spec/a
        `revoke "*"` with zeroed limits (`conn: 0, leaf: 0, mem_storage: 0, disk_storage: 0, streams: 0, consumer: 0`) via
        `CLAIMS.UPDATE` (making the purged accounts immediately dead and unusable) and records `(bus_pub, store_pub)` in
        a `pending_root_delete` table for periodic offline root-key `CLAIMS.DELETE` sweeps.
-4. **Parameterized `ColonyLimits`:** Replaces the hardcoded `-1` values in `crates/ants/src/auth.rs:447-454`. Configurable
+4. **Parameterized `ColonyLimits`:** Replaces the hardcoded `-1` values in `crates/ants-operator/src/auth.rs:447-454`. Configurable
    per tier (`personal`, `team`) in `operator.toml` and reloadable on `SIGHUP`:
    - **Store account:** `disk_storage`, `mem_storage`, `streams` (minimum 50 per `auth/spec.rs:87`), `consumer`,
      `max_bytes_required: false` (required by `docs/design/multi-colony.md:671-672`), `conn: 0` (or `leaf` limit if host
@@ -302,7 +303,7 @@ self-hosted security by removing all non-signing workloads from the process hold
 
 ### Exact split of `signing/signer.rs`
 
-Audit of `signer::serve` (`crates/ants/src/signing/signer.rs:169-263`):
+Audit of `signer::serve` (`crates/ants-operator/src/signing/signer.rs:169-263`):
 
 | Component | Current location | Needs `account.nk`? | Target |
 | --- | --- | --- | --- |
@@ -323,7 +324,7 @@ Audit of `signer::serve` (`crates/ants/src/signing/signer.rs:169-263`):
 1. **`leave_team` on ant retirement** (`signing/signer.rs:556, 766-774`, `signing/signer/ordered.rs:326`) currently
    writes `TEAMS_BUCKET` over the signer's main connection only because `signer_creds` merges `for_team_keeper()`. After
    the split, `leave_team` connects with short-lived `auth::team_keeper_creds` (already used by `ants auth revoke` at
-   `crates/ants/src/teams.rs:112`, narrowed to `DIRECT.GET.KV_ants_teams` + `$KV.ants_teams.directory`).
+   `crates/ants-operator/src/teams.rs:112`, narrowed to `DIRECT.GET.KV_ants_teams` + `$KV.ants_teams.directory`).
 2. **Rename `ReactionsResponder::Signer` -> `ReactionsResponder::Keeper`** (`crates/ants-proto/src/reactions.rs:162`,
    `crates/ants-daemon/src/records/reactions.rs:350`; pre-1.0, no backward compat).
 3. **`UserId::keeper()` migration:** Add reserved `UserId::keeper()` (`"keeper"`) to `UserId::is_reserved()`
@@ -336,7 +337,7 @@ Audit of `signer::serve` (`crates/ants/src/signing/signer.rs:169-263`):
 
 Mirroring `Permissions::for_channel_manager()` (`crates/ants-proto/src/permissions/services.rs:73-105`):
 
-- **Identity & credential kind:** Add `Kind::Keeper` (`crates/ants/src/credentials/issued.rs`) and `CredsKind::Keeper`
+- **Identity & credential kind:** Add `Kind::Keeper` (`crates/ants-operator/src/credentials/issued.rs`) and `CredsKind::Keeper`
   (`crates/ants-daemon/src/secrets/creds.rs`), issued by `ants auth keeper [--dir DIR] [--out FILE] [--store-key]`
   (default `<dir>/keeper.creds`) and renewable via `ants enroll renew` / `renewal.rs`.
 - **Dedicated inbox:** Replace hardcoded `ENROLL_INBOX` in `for_reactions_responder`, `for_trail_keeper`,
@@ -412,7 +413,7 @@ Running one OS process per hosted colony (~8–10 MB RSS each) does not scale to
 
 ### Generic identity check (Option A, `ants-7yv`)
 
-A single internal module (`crates/ants/src/oidc/` — shared between `ants host accounts` and self-hosted `ants signer`)
+A single internal module (`crates/ants-operator/src/oidc/` — shared between `ants host accounts` and self-hosted `ants signer`)
 implements all three providers using workspace `hyper`, `tokio-rustls`, and `ring` (zero new crypto or HTTP crates):
 
 1. **Generic OIDC verifier (Google and Apple):**
@@ -451,7 +452,7 @@ implements all three providers using workspace `hyper`, `tokio-rustls`, and `rin
    configured provider whose ID token was verified (`https://accounts.google.com` for either form Google signs as,
    `https://appleid.apple.com`); its subject is the `sub`. GitHub OAuth, which has no ID token, stays its own kind:
    issuer `github`, which never collides with an OIDC issuer (always an `https` URL), and the numeric user id.
-   `crates/ants/src/oidc` yields it as `Link` (`Link::key`).
+   `crates/ants-operator/src/oidc` yields it as `Link` (`Link::key`).
 
 ### Enterprise membership (ants-f5w, 2026-12-20)
 
@@ -803,7 +804,7 @@ settings.
 ### Accounts service NATS account topology
 
 `ants host accounts` owns a dedicated `(accounts-bus, accounts-store)` NATS account pair on the shared hub, using the
-exact same `token_req: true` private store exports (`crates/ants/src/auth/store.rs`) as a colony account pair, exported
+exact same `token_req: true` private store exports (`crates/ants-operator/src/auth/store.rs`) as a colony account pair, exported
 specifically for the directory buckets and stream below. External services connect only to `accounts-bus` and never
 directly to JetStream on `accounts-store`.
 
@@ -1276,7 +1277,7 @@ implementation:
 
 ### `ants login` pairing over HTTPS
 
-Clean pre-1.0 split in `crates/ants/src/cmd/login.rs`:
+Clean pre-1.0 split in `crates/ants-operator/src/cmd/login.rs`:
 
 - **Hosted pairing (default when `--hub` is omitted):**
   `ants login [--host URL] [--colony ALIAS] [--label TEXT] [--admin] [--store-key] [--use]` (`ANTS_HOST` fallback;
@@ -1287,7 +1288,7 @@ Clean pre-1.0 split in `crates/ants/src/cmd/login.rs`:
 - **Hosted pairing flow:**
   1. Generate local `KeyPair::new_user()` (`U…`) and `XKey::new()` (`X…`) in memory (never written to disk until
      settled).
-  2. Call `POST /v1/pair` over `crates/ants/src/http.rs` (`hyper` + `tokio-rustls`) using `ants_client::accounts`,
+  2. Call `POST /v1/pair` over `crates/ants-operator/src/http.rs` (`hyper` + `tokio-rustls`) using `ants_client::accounts`,
      proving possession of `U…` and sending `xkey`, `label`, `requested_admin`, and optional `colony_hint`.
   3. **Anti-phishing check:** Verify `verification_url` is the trusted `--host` origin's `/pair#code=<user_code>` before
      displaying `XXXX-XXXX`, URL, and local expiry.
@@ -1317,7 +1318,7 @@ never expose raw account seeds to a browser, and must cleanly remove the colony 
 
 ### Two-phase X25519-sealed CLI export
 
-Command: `ants colony export [--colony NAME] --out FILE [--passphrase-file FILE]` (in `crates/ants/src/cmd/colony.rs`).
+Command: `ants colony export [--colony NAME] --out FILE [--passphrase-file FILE]` (in `crates/ants-operator/src/cmd/colony.rs`).
 
 1. **Warning & begin (`POST /v1/colonies/{colony}/export/begin`):** Requires a hosted profile (`[colonies.<name>].host`)
    and owner device credentials. Before confirming, `ants colony export` **explicitly warns the owner** that taking the
@@ -1333,7 +1334,7 @@ Command: `ants colony export [--colony NAME] --out FILE [--passphrase-file FILE]
    assemble `{ account.nk, store.nk, issued.jsonl, revoked.json }` and X25519-seal it to `recipient_xkey` (returning
    `{ sealed_bundle, confirm_challenge }`). CLI opens `sealed_bundle`, verifies both `A…` seeds match the colony's
    `bus_pub` and `store_pub`, writes a standard Format 2 `age`-encrypted `ants auth backup` archive
-   (`crates/ants/src/credentials/backup.rs:33-65`, directly readable by `ants auth restore`), and `fsync`s the file.
+   (`crates/ants-operator/src/credentials/backup.rs:33-65`, directly readable by `ants auth restore`), and `fsync`s the file.
 4. **Cryptographic confirm & host teardown (`POST /v1/colonies/{colony}/export/confirm`):** CLI signs
    `"ants-export-confirm-v1\n{export_id}\n{bus_pub}\n{confirm_challenge}"` **using the decrypted `account.nk` itself** —
    cryptographically proving the owner possesses the live account key on disk. Only upon verifying this signature does
@@ -1348,7 +1349,7 @@ Command: `ants colony export [--colony NAME] --out FILE [--passphrase-file FILE]
 
 ### Adopting onto a self-hosted hub (`ants auth init-operator`)
 
-Today `auth::init` (`crates/ants/src/auth.rs:132`) calls `refuse_keys_held`, refusing to generate an operator when
+Today `auth::init` (`crates/ants-operator/src/auth.rs:132`) calls `refuse_keys_held`, refusing to generate an operator when
 `account.nk` and `store.nk` already exist. Add **`ants auth init-operator [--dir DIR]`**: verifies `holds_colony(dir)`
 and `!holds_operator(dir)`, generates `operator.nk` + `system.nk`, and writes `server.conf` wrapping the preserved
 `(account.nk, store.nk)` with `revoked.json` applied.
@@ -1367,7 +1368,7 @@ out of scope without a separate product decision from `quang`).
 ## Self-hosted `ants signer` registration with Google, Apple, and GitHub
 
 Replaces GitHub-device-flow-only registration (`crates/ants-daemon/src/config/registration.rs`,
-`crates/ants/src/signing/binding.rs`, `crates/ants/src/credentials/issued.rs:100`) with the shared multi-provider
+`crates/ants-operator/src/signing/binding.rs`, `crates/ants-operator/src/credentials/issued.rs:100`) with the shared multi-provider
 verifier:
 
 ### Generalized identity binding
@@ -1524,7 +1525,7 @@ land under the single `PERMISSIONS_VERSION` `3 -> 4` bump, signed off by `quang`
    *(area: `wire`, reviewed by `auth`)*
    - *Scope:* `crates/ants-proto/src/{ids.rs, keys.rs, reactions.rs, permissions.rs, permissions/services.rs}`,
      `crates/ants-daemon/src/{secrets/creds.rs, tasks/keeper.rs, tasks/keeper/forge.rs, daemon/incoming.rs,
-     delivery/unserved.rs, mcp/messages.rs, mcp/routing.rs}`, `crates/ants/src/{auth/issuing.rs, auth/renewal.rs,
+     delivery/unserved.rs, mcp/messages.rs, mcp/routing.rs}`, `crates/ants-operator/src/{auth/issuing.rs, auth/renewal.rs,
      auth/uplink.rs, credentials/issued.rs, cmd/auth.rs}`.
    - *Depends on:* none.
    - *Acceptance:* `Permissions::for_keeper(hub_buckets)`, `UserId::keeper()`, `KEEPER_INBOX`, `keeper_serving_key()`,
@@ -1532,7 +1533,7 @@ land under the single `PERMISSIONS_VERSION` `3 -> 4` bump, signed off by `quang`
      with full permission & wire tests; task-keeper events and forge wake notices use `UserId::keeper()`.
 
 2. **Task 2 — Split `ants keeper` off `ants signer` (`ants-qg9.9`, un-deferred)** *(area: `tasks`)*
-   - *Scope:* `crates/ants/src/{cmd/keeper.rs, signing/signer.rs, signing/signer/ordered.rs, auth/short_lived.rs,
+   - *Scope:* `crates/ants-operator/src/{cmd/keeper.rs, signing/signer.rs, signing/signer/ordered.rs, auth/short_lived.rs,
      service.rs, cmd/setup.rs, doctor/{services,tasks,teams,ants,colony,credentials}.rs, release/versions.rs}`,
      `contrib/systemd/ants-keeper.service`, `contrib/launchd/ants.keeper.plist`, `scripts/install-units.sh`,
      `docs/{auth,cli,operations,tasks,trails}.md`.
@@ -1545,7 +1546,7 @@ land under the single `PERMISSIONS_VERSION` `3 -> 4` bump, signed off by `quang`
 3. **Task 3 — `ants-proto::accounts` directory records, `PersonId`/`ants-person:`, reserved names, and `for_directory_reader`**
    *(area: `wire`, batched with Task 1 under `PERMISSIONS_VERSION = 4`)*
    - *Scope:* `crates/ants-proto/src/{accounts.rs, accounts/*, roles.rs, permissions/services.rs}`,
-     `crates/ants/src/auth/store.rs`, `crates/ants-proto/tests/`.
+     `crates/ants-operator/src/auth/store.rs`, `crates/ants-proto/tests/`.
    - *Depends on:* Task 1.
    - *Acceptance:* `PersonId`, `PersonTag` (`VerifiedUser::person_id()`), `ACCOUNTS_ONLY_TAG`, `ColonyCredentials`,
      `SignedRecord<T>` + `verify(pinned_u_keys)` with `KeyPairType::User` check and shared entity-counter monotonic `seq`, all
@@ -1567,8 +1568,9 @@ land under the single `PERMISSIONS_VERSION` `3 -> 4` bump, signed off by `quang`
      consumed by `ants-web` (`web-idv`).
 
 5. **Task 5 — Operator-key service (`ants host operator`) and offline root initialization** *(area: `auth`)*
-   - *Scope:* `Cargo.toml` (`host` feature, promote `rusqlite` & `zeroize` to workspace), `crates/ants/src/{auth.rs,
-     auth/claims.rs, credentials/push.rs, host/operator/**, cmd/host.rs}`, `docs/operations.md`, `docs/auth.md`.
+   - *Scope:* `Cargo.toml` (`host` feature, promote `rusqlite` & `zeroize` to workspace), `crates/ants-operator/src/{auth.rs,
+     auth/claims.rs, credentials/push.rs}`, `crates/ants-server/src/host/operator/**`,
+     `crates/ants-server/src/host/command.rs`, `docs/operations.md`, `docs/auth.md`.
    - *Depends on:* none (can run in parallel with Tasks 1–3; aligns with `ants-dgk`).
    - *Acceptance:* `ants host operator init-offline` generates offline root `operator.jwt` (`signing_keys` +
      `strict_signing_key_usage: true`) and `resolver: FULL` (`allow_delete: true`) config; `ants host operator` serves
@@ -1579,7 +1581,7 @@ land under the single `PERMISSIONS_VERSION` `3 -> 4` bump, signed off by `quang`
      against bundled `nats-server` (`>= 2.15.3`).
 
 6. **Task 6 — Multi-tenant hosted colony signer (`ants host signer`) and encrypted SQLite key store** *(area: `auth`)*
-   - *Scope:* `crates/ants/src/host/signer/**`, `crates/ants/src/cmd/host.rs`.
+   - *Scope:* `crates/ants-server/src/host/signer/**`.
    - *Depends on:* Tasks 1, 3, 5 *(does not depend on Task 2: hosted signer never embedded keepers)*.
    - *Acceptance:* Envelope encryption (`ring` HKDF + ChaCha20-Poly1305, AAD bound to `(kek_id, bus_pub, key_kind)`,
      `Zeroizing` per-call load/drop, `rotate-kek`), SQLite WAL `signer.db`, `directory-reader` cache for outage-resilient
@@ -1588,7 +1590,7 @@ land under the single `PERMISSIONS_VERSION` `3 -> 4` bump, signed off by `quang`
      per-colony reconnect backoff, and an **`N = 200` colony RSS & latency benchmark** on `current_thread` runtime.
 
 7. **Task 7 — Multi-tenant hosted keeper pool (`ants host keeper`)** *(area: `tasks`)*
-   - *Scope:* `crates/ants/src/host/keeper/**`, `crates/ants-daemon/src/tasks/keeper/**` (idle `View` eviction, jittered
+   - *Scope:* `crates/ants-server/src/host/keeper/**`, `crates/ants-daemon/src/tasks/keeper/**` (idle `View` eviction, jittered
      skip-when-clean `REPAIR`, forge-watch backoff).
    - *Depends on:* Tasks 2, 3.
    - *Acceptance:* Keyless multi-tenant pool runs per-colony `tasks`, `teams`, `trails`, `reactions`, `chanadm`, and
@@ -1597,7 +1599,7 @@ land under the single `PERMISSIONS_VERSION` `3 -> 4` bump, signed off by `quang`
      colony RSS & idle-eviction benchmark** on `current_thread` runtime.
 
 8. **Task 8 — Generic OIDC (Google/Apple) + GitHub provider verifier module** *(area: `auth`)*
-   - *Scope:* `crates/ants/src/oidc/**` (reusing `http.rs` + `ring::signature` RS256/ES256 + `EcdsaKeyPair`).
+   - *Scope:* `crates/ants-operator/src/oidc/**` (reusing `http.rs` + `ring::signature` RS256/ES256 + `EcdsaKeyPair`).
    - *Depends on:* none (can run in parallel with Tasks 1–5).
    - *Acceptance:* Authorization Code + PKCE (`S256`) + signed `state` + `nonce` + JWKS verification for Google and
      Apple (`form_post` + ES256 client secret + S2S `account-delete`/`consent-revoked` webhook verifier), plus GitHub
@@ -1605,7 +1607,7 @@ land under the single `PERMISSIONS_VERSION` `3 -> 4` bump, signed off by `quang`
 
 9. **Task 9a — Accounts service core: SQLite schema, signed outbox publisher, lifecycle sagas & reconciler**
    *(area: `daemon`)*
-   - *Scope:* `crates/ants/src/host/accounts/{db,outbox,saga,resign}.rs`.
+   - *Scope:* `crates/ants-server/src/host/accounts/{db,outbox,saga,resign}.rs`.
    - *Depends on:* Tasks 3, 5, 6, 7.
    - *Acceptance:* Full SQLite WAL schema (`record_seqs`, `outbox` with `published_at` set only after JetStream ack,
      terminal `Deleted`/`Departed` KV retention), transactional signed `U…` record publishing to `accounts-bus`,
@@ -1614,8 +1616,8 @@ land under the single `PERMISSIONS_VERSION` `3 -> 4` bump, signed off by `quang`
 
 10. **Task 9b — Accounts service HTTP API, stateless request signing, CORS/origin checks (`ants-9lt`), and host units**
     *(area: `daemon`)*
-    - *Scope:* `crates/ants/src/host/accounts/{http,auth,cors,apple_webhook}.rs`, `crates/ants/src/cmd/host.rs`,
-      `crates/ants/src/doctor/web.rs`, `contrib/systemd/host/*.service`, `docs/operations.md`.
+    - *Scope:* `crates/ants-server/src/host/accounts/{http,auth,cors,apple_webhook}.rs`, `crates/ants-server/src/host/command.rs`,
+      `crates/ants-operator/src/doctor/web.rs`, `contrib/systemd/host/*.service`, `docs/operations.md`.
     - *Depends on:* Tasks 4, 8, 9a.
     - *Acceptance:* All HTTP endpoints with `bus_pub` paths, `ColonyCredentials`, `ants-accounts-only` JWT for
       zero-colony users, two-step admin pairing binding + purpose-bound fresh checks (preconditions of the three
@@ -1629,7 +1631,7 @@ land under the single `PERMISSIONS_VERSION` `3 -> 4` bump, signed off by `quang`
 
 11. **Task 9c — Accounts service loopback `--test-mode` with stub providers & clock control (`ants-404`)**
     *(area: `daemon`)*
-    - *Scope:* `crates/ants/src/host/accounts/test_mode.rs`.
+    - *Scope:* `crates/ants-server/src/host/accounts/test_mode.rs`.
     - *Depends on:* Task 9b.
     - *Acceptance:* `ants host accounts --test-mode` serves stub Google/Apple (`form_post`)/GitHub providers with zero
       consent UI, deterministic identity selection via `POST /__test/next-identity` and `login_hint`,
@@ -1638,8 +1640,8 @@ land under the single `PERMISSIONS_VERSION` `3 -> 4` bump, signed off by `quang`
 
 12. **Task 10 — Hosted `ants login` HTTPS pairing, `ants colony export`, `ants auth init-operator`, and `ants doctor` hosted checks**
     *(area: `cli`)*
-    - *Scope:* `crates/ants-daemon/src/config/colonies.rs` (`host` field), `crates/ants/src/cmd/{login.rs, colony.rs,
-      auth.rs}`, `crates/ants/src/{auth.rs, doctor/credentials.rs, doctor/server.rs}`, `docs/{auth.md, cli.md}`.
+    - *Scope:* `crates/ants-daemon/src/config/colonies.rs` (`host` field), `crates/ants-operator/src/cmd/{login.rs, colony.rs,
+      auth.rs}`, `crates/ants-operator/src/{auth.rs, doctor/credentials.rs, doctor/server.rs}`, `docs/{auth.md, cli.md}`.
     - *Depends on:* Tasks 4, 9c (CLI client work can begin after Task 4; full E2E runs against Task 9c `--test-mode`).
     - *Acceptance:* Hosted `ants login` pairs over HTTPS without bootstrap creds (non-admin + `--admin` with fresh check
       + anti-phishing origin check), writes `~/.config/ants/colonies/<alias>/<handle>.creds` and `[colonies.<alias>]`;
@@ -1649,7 +1651,7 @@ land under the single `PERMISSIONS_VERSION` `3 -> 4` bump, signed off by `quang`
       hosted-appropriate remediation and passes CLI doc tests.
 
 13. **Task 11 — Self-hosted `ants signer` multi-provider registration (Google, Apple, GitHub)** *(area: `auth` + `cli`)*
-    - *Scope:* `crates/ants-daemon/src/config/registration.rs`, `crates/ants/src/{credentials/issued.rs,
+    - *Scope:* `crates/ants-daemon/src/config/registration.rs`, `crates/ants-operator/src/{credentials/issued.rs,
       signing/binding.rs, signing/registrar/**, cmd/login.rs}`, `docs/auth.md`, `docs/cli.md`.
     - *Depends on:* Tasks 2 and 8 for generalized `ExternalIdentity` binding and GitHub/Google provider registration;
       depends on Task 10 only for reusing the HTTPS pairing flow in `ants login --hub ... --provider apple|google`.
@@ -1659,7 +1661,7 @@ land under the single `PERMISSIONS_VERSION` `3 -> 4` bump, signed off by `quang`
       colony.
 
 14. **Task 12 — Passkeys in the accounts service (`ants-292.16`)** *(area: `accounts`)*
-    - *Scope:* `crates/ants/src/host/accounts/passkeys.rs` (the only module naming the WebAuthn crate), the `passkeys`
+    - *Scope:* `crates/ants-server/src/host/accounts/passkeys.rs` (the only module naming the WebAuthn crate), the `passkeys`
       and `passkey_ceremonies` tables and `persons.webauthn_user_id` in `db.rs`, redeem and signup binding in `http.rs`,
       the TTL sweep, `Cargo.toml` (`webauthn-rs` under feature `host`), `deny.toml` (after Open Question 12),
       `docs/operations.md` (`rp_id` permanent; what the per-IP and host-wide sign-up caps turn away).
@@ -1688,7 +1690,7 @@ land under the single `PERMISSIONS_VERSION` `3 -> 4` bump, signed off by `quang`
       `Action::Approved` and `Poll::Approved`.
 
 16. **Task 14 — Passkey checks in `ants doctor` and test mode (`ants-404`)** *(area: `accounts`)*
-    - *Scope:* `crates/ants/src/doctor/web.rs`, `crates/ants/src/host/accounts/test_mode.rs`.
+    - *Scope:* `crates/ants-operator/src/doctor/web.rs`, `crates/ants-server/src/host/accounts/test_mode.rs`.
     - *Depends on:* Tasks 9c and 12.
     - *Acceptance:* `ants doctor` warns on an `rp_id` that is neither `public_origin`'s host nor a registrable suffix of
       it, is a public suffix, or is an IP address; test mode with `public_origin` on `localhost` passes an end-to-end

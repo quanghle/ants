@@ -13,11 +13,11 @@ use futures::executor::block_on;
 use nkeys::KeyPair;
 
 use super::*;
+use crate::api::{Api, ApiError, BusAdapter, Events, HttpAnswer, HttpRequest, Pending};
 use crate::entry::Kind;
 use crate::error::ErrorKind;
 use crate::p;
 use crate::sealed::State;
-use crate::transport::{Pending, TransportError};
 
 /// A message a stream of the [`Server`] stored.
 struct Kept {
@@ -209,13 +209,13 @@ impl Server {
     }
 }
 
-impl Transport for Server {
-    fn connect(&self, options: Connect) -> Pending<'_, Result<(), TransportError>> {
+impl BusAdapter for Server {
+    fn connect(&self, options: Connect) -> Pending<'_, Result<(), ApiError>> {
         self.0.borrow_mut().connected.push(options);
         Box::pin(std::future::ready(Ok(())))
     }
 
-    fn publish(&self, message: Message) -> Pending<'_, Result<(), TransportError>> {
+    fn publish(&self, message: Message) -> Pending<'_, Result<(), ApiError>> {
         let mut inner = self.0.borrow_mut();
         inner.asked.push(message.subject.clone());
         let batch = message.subject.strip_prefix(&format!("{API}DIRECT.GET.")).filter(|stream| !stream.contains('.'));
@@ -229,13 +229,13 @@ impl Transport for Server {
         Box::pin(std::future::ready(Ok(())))
     }
 
-    fn subscribe(&self, subject: String) -> Pending<'_, Result<Box<dyn Subscription>, TransportError>> {
+    fn subscribe(&self, subject: String) -> Pending<'_, Result<Box<dyn Subscription>, ApiError>> {
         let queue = Rc::new(RefCell::new(VecDeque::new()));
         self.0.borrow_mut().subscribed.push((subject, queue.clone()));
         Box::pin(std::future::ready(Ok(Box::new(Queue(queue)) as Box<dyn Subscription>)))
     }
 
-    fn request(&self, message: Message, _wait: Duration) -> Pending<'_, Result<Message, TransportError>> {
+    fn request(&self, message: Message, _wait: Duration) -> Pending<'_, Result<Message, ApiError>> {
         let mut inner = self.0.borrow_mut();
         inner.asked.push(message.subject.clone());
         let answer = match message.subject.strip_prefix(API).and_then(|rest| rest.strip_prefix("DIRECT.GET.KV_")) {
@@ -253,7 +253,7 @@ impl Transport for Server {
             }
             None => match inner.store(&message) {
                 Some(answer) => Ok(Message::new("reply", answer)),
-                None => Err(TransportError::NoResponders),
+                None => Err(ApiError::NoResponders),
             },
         };
         Box::pin(std::future::ready(answer))
@@ -265,8 +265,8 @@ struct Queue(Rc<RefCell<VecDeque<Message>>>);
 impl Subscription for Queue {
     /// The next message waiting. With none, a wait runs out at once, and a subscription waited on for good is closed,
     /// so no test hangs.
-    fn next(&mut self, wait: Option<Duration>) -> Pending<'_, Result<Message, TransportError>> {
-        let closed = if wait.is_some() { TransportError::TimedOut } else { TransportError::Closed };
+    fn next(&mut self, wait: Option<Duration>) -> Pending<'_, Result<Message, ApiError>> {
+        let closed = if wait.is_some() { ApiError::TimedOut } else { ApiError::Closed };
         Box::pin(std::future::ready(self.0.borrow_mut().pop_front().ok_or(closed)))
     }
 }
@@ -356,30 +356,50 @@ fn a_send_records_the_thread_s_owner_and_is_sent_once_the_stream_acks_it() {
     // With no stream to store it, nothing is sent.
     let nowhere = Client::new(Rc::new(Nowhere), client.session().clone());
     let failed = block_on(nowhere.send(Send { to: Some(p("dev-a")), ..ask("anyone?") })).unwrap_err();
-    let unanswered = Error::transport("sending the message", TransportError::NoResponders);
+    let unanswered = Error::api("sending the message", ApiError::NoResponders);
     assert_eq!(failed, unanswered);
     assert_eq!(failed.to_string(), "sending the message: nobody answers");
     assert!(matches!(block_on(client.send(ask(" "))).unwrap_err().kind, ErrorKind::Invalid(_)), "no text");
 }
 
+impl Api for Server {
+    fn call(&self, request: HttpRequest) -> Pending<'_, Result<HttpAnswer, ApiError>> {
+        crate::api::call(self, request)
+    }
+
+    fn stream(&self, request: HttpRequest) -> Pending<'_, Result<Box<dyn Events>, ApiError>> {
+        crate::api::stream(self, request)
+    }
+}
+
 /// A server with no JetStream.
 struct Nowhere;
 
-impl Transport for Nowhere {
-    fn connect(&self, _: Connect) -> Pending<'_, Result<(), TransportError>> {
+impl BusAdapter for Nowhere {
+    fn connect(&self, _: Connect) -> Pending<'_, Result<(), ApiError>> {
         Box::pin(std::future::ready(Ok(())))
     }
 
-    fn publish(&self, _: Message) -> Pending<'_, Result<(), TransportError>> {
+    fn publish(&self, _: Message) -> Pending<'_, Result<(), ApiError>> {
         Box::pin(std::future::ready(Ok(())))
     }
 
-    fn subscribe(&self, _: String) -> Pending<'_, Result<Box<dyn Subscription>, TransportError>> {
-        Box::pin(std::future::ready(Err(TransportError::Closed)))
+    fn subscribe(&self, _: String) -> Pending<'_, Result<Box<dyn Subscription>, ApiError>> {
+        Box::pin(std::future::ready(Err(ApiError::Closed)))
     }
 
-    fn request(&self, _: Message, _: Duration) -> Pending<'_, Result<Message, TransportError>> {
-        Box::pin(std::future::ready(Err(TransportError::NoResponders)))
+    fn request(&self, _: Message, _: Duration) -> Pending<'_, Result<Message, ApiError>> {
+        Box::pin(std::future::ready(Err(ApiError::NoResponders)))
+    }
+}
+
+impl Api for Nowhere {
+    fn call(&self, request: HttpRequest) -> Pending<'_, Result<HttpAnswer, ApiError>> {
+        crate::api::call(self, request)
+    }
+
+    fn stream(&self, request: HttpRequest) -> Pending<'_, Result<Box<dyn Events>, ApiError>> {
+        crate::api::stream(self, request)
     }
 }
 
@@ -579,7 +599,7 @@ fn live_updates_are_taken_only_as_their_subjects_name_them() {
     server.say(Message::new(idle.subject(), json(&idle)));
     assert_eq!(block_on(status.next()).unwrap(), working, "the forged and the relayed ones are passed over");
     assert_eq!(block_on(status.next()).unwrap(), idle);
-    let ended = Error::transport("following the thread's ants", TransportError::Closed);
+    let ended = Error::api("following the thread's ants", ApiError::Closed);
     assert_eq!(block_on(status.next()).unwrap_err(), ended);
 
     let reply = Envelope::new(dev_a, p("alice"), "done");
@@ -615,7 +635,7 @@ fn a_pull_request_s_forge_events_are_taken_only_as_the_forge_published_them() {
     server.say(said(event(id, 12), id));
     let heard = block_on(feed.next()).unwrap();
     assert_eq!((heard.id.as_str(), heard.pull), (id, Some(12)));
-    let ended = Error::transport("following the pull request", TransportError::Closed);
+    let ended = Error::api("following the pull request", ApiError::Closed);
     assert_eq!(block_on(feed.next()).unwrap_err(), ended, "nothing else was taken");
 
     assert!(matches!(block_on(client.forge_pull("quang", "a.b", 1)), Err(Error { kind: ErrorKind::Invalid(_), .. })));
@@ -679,7 +699,7 @@ fn forge_account_yields_only_valid_hints_for_the_selected_account() {
         assert_eq!(serde_json::to_value(&hint).unwrap(), expected);
         assert_eq!(serde_json::from_value::<ForgeHint>(expected).unwrap(), hint);
     }
-    assert!(matches!(block_on(feed.next()).unwrap_err().kind, ErrorKind::Transport(_)));
+    assert!(matches!(block_on(feed.next()).unwrap_err().kind, ErrorKind::Api(_)));
 
     assert_eq!(Rc::strong_count(&queue), 3, "the feed owns the transport's subscription");
     drop(feed);

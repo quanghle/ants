@@ -140,8 +140,8 @@ task's board (its owner with no lead), on the board's notice thread.
 
 #### Milestones end to end
 
-`ANTS_REQUIRE_TOOLS=1 cargo test -p ants --test e2e -- a_shared_milestone` (about two and a half minutes, needs
-`nats-server`) runs milestones in a throwaway colony (`crates/ants/tests/e2e/milestones.rs`). The colony has boards
+`ANTS_REQUIRE_TOOLS=1 cargo test -p ants-node --test e2e -- a_shared_milestone` (about two and a half minutes, needs
+`nats-server`) runs milestones in a throwaway colony (`crates/ants-node/tests/e2e/milestones.rs`). The colony has boards
 `ants`, `hub` and `web`, a lead and a worker ant on each, `ants signer` and stub harnesses. It has no forge and no
 remote, so nothing is tagged, published or deployed. A human uses `ants milestone` and `ants task`; the leads use the
 `milestone` tool. The scenario checks the following:
@@ -172,7 +172,7 @@ Tests nearer the keeper cover the rest:
   replay through `ants-client`.
 - `crates/ants-proto/src/tasks/milestone/policy/tests.rs` covers the dispatch order, including reviews that follow
   their task and reviews of attempts made before the freeze.
-- `crates/ants/src/tui/milestones/parity.rs` covers `ants chat`.
+- `crates/ants-operator/src/tui/milestones/parity.rs` covers `ants chat`.
 
 Every member of a colony reads every board, so the colony has no restricted task to test.
 

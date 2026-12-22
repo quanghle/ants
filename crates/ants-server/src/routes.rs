@@ -20,7 +20,7 @@ use hyper::Response;
 use hyper::header::{ETAG, HeaderMap, HeaderValue, IF_MATCH};
 use serde::de::DeserializeOwned;
 
-use crate::auth::Principal;
+use crate::listener_auth::Principal;
 use crate::{ApiResult, Body, failure, json};
 
 const WAIT: Duration = Duration::from_secs(15);

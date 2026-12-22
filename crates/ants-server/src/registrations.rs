@@ -56,7 +56,7 @@ impl Service {
         route: &ants_proto::api::Route,
         path: &str,
         body: &[u8],
-        principal: &crate::auth::Principal,
+        principal: &crate::listener_auth::Principal,
         colony: &crate::state::Colony,
     ) -> ApiResult<Response<Body>> {
         let (_client, js) = self.device_bus().await?;

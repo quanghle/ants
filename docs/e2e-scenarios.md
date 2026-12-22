@@ -1100,7 +1100,7 @@ alice ask --wait --thread $TH @mover-$t "Reply with the code word of this thread
 - Back on the leaf, `mover-$t` still knows `WORD-$t`.
 
 Teams, channels, memories, worktrees and tasks of a moved ant are checked, with stub harnesses, by the test
-`an_ant_moves_between_leaf_machines_and_back` (`crates/ants/tests/e2e/moves/leaf.rs`).
+`an_ant_moves_between_leaf_machines_and_back` (`crates/ants-node/tests/e2e/moves/leaf.rs`).
 
 **Undo:** retire `mover-$t`, remove its homes on the leaf, and undo `join-o8` as in B2.
 
@@ -1924,7 +1924,7 @@ produced on demand:
 - Personal assistants: the grant, `*_for_human` tools, held decisions and orders, assistant-first escalations.
 - Task waits on pull requests, CI runs and reviews (no forge in the fixture: the GitHub stub answers sign-in alone, so
   the saved trails `pr-blocked` and `ci-run` have nothing to read; both are tested against stub forges in
-  `crates/ants/tests/trail_guide`),
+  `crates/ants-node/tests/trail_guide`),
   task clocks past their thresholds (30 minutes at least), a webhook's task in triage ([W](#w-work-on-boards)).
 - Webhook ingress, push notification sinks, quiet hours, approve and reject links; schedules.
 - `wss://`/`tls://` hubs behind a reverse proxy, the HTTPS bridge, Dev Tunnels.

@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use super::Client;
 #[cfg(doc)]
 use super::Session;
+use crate::api::{ApiError, Bus, Message};
 use crate::error::{Error, ErrorKind};
-use crate::transport::{Message, TransportError};
 
 /// How long a read waits for the keeper's answer in all, however many answers to other requests of the same human
 /// arrive meanwhile; its request expires then.
@@ -91,7 +91,7 @@ impl Client {
         }
     }
 
-    /// Ask the keeper for `op`, answered within [`TASKREAD_WAIT`] or failed as [`TransportError::TimedOut`]. Refused
+    /// Ask the keeper for `op`, answered within [`TASKREAD_WAIT`] or failed as [`ApiError::TimedOut`]. Refused
     /// before anything is sent when the credentials do not allow it ([`ErrorKind::CapabilityMissing`]) or `op` is
     /// malformed ([`TaskReadOp::check`]).
     pub async fn read_tasks(&self, op: TaskReadOp) -> Result<TaskReadOutcome, Error> {
@@ -109,16 +109,16 @@ impl Client {
         let mut answers = self.subscribe(READING, request.reply_subject()).await?;
         let payload = serde_json::to_vec(request).map_err(|e| Error::invalid(READING, e))?;
         let deadline = Utc::now() + wait();
-        self.transport
+        Bus(&*self.transport)
             .publish(Message::new(request.subject(), payload))
             .await
-            .map_err(|e| Error::transport(READING, e))?;
+            .map_err(|e| Error::api(READING, e))?;
         loop {
             let left = (deadline - Utc::now()).to_std().unwrap_or_default();
             if left.is_zero() {
-                return Err(Error::transport(READING, TransportError::TimedOut));
+                return Err(Error::api(READING, ApiError::TimedOut));
             }
-            let answer = answers.next(Some(left)).await.map_err(|e| Error::transport(READING, e))?;
+            let answer = answers.next(Some(left)).await.map_err(|e| Error::api(READING, e))?;
             if crate::relayed::heard_relayed(answer.reply.as_deref(), answer.header_names()) {
                 continue;
             }

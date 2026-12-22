@@ -1,7 +1,7 @@
 # The identity check
 
 The identity check says who signed in with Google, Apple or GitHub, and nothing more. The module in
-`crates/ants/src/oidc/` serves both `ants host accounts` and the self-hosted `ants signer`. Each caller supplies
+`crates/ants-operator/src/oidc/` serves both `ants host accounts` and the self-hosted `ants signer`. Each caller supplies
 configuration, routes and storage. Requirements: [Accounts](../spec/accounts.md#the-host-and-its-parts); design:
 [the identity check](../design/accounts.md#generic-identity-check-option-a-ants-7yv).
 
@@ -44,5 +44,5 @@ idempotent, and `Notification::id` (the `jti`) lets the caller recognise a retry
 
 ## Tests
 
-`crates/ants/src/oidc/tests/` runs the flows against stub providers on loopback (`test_support::github::fake`) with
+`crates/ants-operator/src/oidc/tests/` runs the flows against stub providers on loopback (`test_support::github::fake`) with
 ES256 keys made per test and one fixed RS256 key that guards nothing.

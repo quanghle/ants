@@ -1,0 +1,50 @@
+[package]
+name = "ants-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "The ants worker node: daemons, harnesses, MCP and machine operations"
+
+[dependencies]
+ants-operator.workspace = true
+ants-trail.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+agent-client-protocol = { workspace = true, features = ["stdio"] }
+ants-daemon.workspace = true
+ants-proto.workspace = true
+ants-test-support.workspace = true
+async-nats = { workspace = true, features = ["ring", "jetstream", "nkeys"] }
+chrono = { workspace = true, features = ["clock", "std"] }
+data-encoding.workspace = true
+futures.workspace = true
+nkeys.workspace = true
+ring.workspace = true
+rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "test-util", "net", "io-util", "process"] }
+toml.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+test = false
+
+[[bin]]
+name = "ants-node"
+path = "src/main.rs"
+test = false
+
+# Its own main: run as `copilot`, the test binary is the stub harness the daemon under test starts.
+[[test]]
+name = "e2e"
+harness = false
+
+[target."cfg(unix)".dev-dependencies]
+libc.workspace = true

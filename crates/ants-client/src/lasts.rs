@@ -13,9 +13,9 @@ use std::collections::BTreeMap;
 use ants_proto::JsDomain;
 use serde::{Deserialize, Serialize};
 
+use crate::api::Message;
 use crate::error::Error;
 use crate::requests::{DIRECT_BATCH, DIRECT_BATCH_BYTES, Got, NUM_PENDING, Stored, api, batch_answer};
-use crate::transport::Message;
 
 /// Subjects one batched direct get of last messages may match: nats-server answers one matching more with
 /// [`TOO_MANY_RESULTS`].

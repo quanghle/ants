@@ -96,7 +96,7 @@ Args:
 {
   "repo": "/src/ants",
   "branch": "trails",
-  "files": ["crates/ants-trail/src/run.rs", "crates/ants-trail/src/worker.rs", "crates/ants/src/main.rs"],
+  "files": ["crates/ants-trail/src/run.rs", "crates/ants-trail/src/worker.rs", "crates/ants-node/src/lib.rs"],
   "reviewer": "dev-a",
   "skeptic": "dev-b"
 }

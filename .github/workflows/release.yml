@@ -1,9 +1,8 @@
 name: Release
 
-# A tag vX.Y.Z (X.Y.Z the workspace version in Cargo.toml) builds the `ants` binary for each target and publishes a
-# GitHub Release with the archives, SHA256SUMS and build provenance attestations, once the checks of ci.yml pass. Each
-# archive holds the nats-server pinned in crates/ants/nats-server.sha256 beside ants, with its license. ants serves no
-# page of the web client. The checks of ci.yml
+# A tag vX.Y.Z (X.Y.Z the workspace version in Cargo.toml) builds the CLI for each target and the node and service
+# on Unix, then publishes the archives, SHA256SUMS and build provenance attestations once the checks of ci.yml pass.
+# Node and service archives hold the nats-server pinned in crates/ants/nats-server.sha256 with its license. The checks of ci.yml
 # rerun here unless CI already passed on the same commit pushed to main. A tag with a pre-release suffix (v0.2.0-rc.1)
 # makes a pre-release. The notes come from scripts/release-notes.sh: the commits landed since the previous release, and
 # those that changed docs/spec. Run by hand (workflow_dispatch), it checks and builds only, keeping the archives and
@@ -127,7 +126,11 @@ jobs:
           targets: ${{ matrix.target }}
 
       # No build cache: a release builds from the lock file alone.
-      - run: cargo build --release --locked -p ants --target ${{ matrix.target }}
+      - shell: bash
+        run: |
+          packages=(-p ants)
+          if [ "$RUNNER_OS" != Windows ]; then packages+=(-p ants-node -p ants-server); fi
+          cargo build --release --locked "${packages[@]}" --target ${{ matrix.target }}
 
       - name: Package
         shell: bash
@@ -136,25 +139,39 @@ jobs:
           TARGET: ${{ matrix.target }}
           NATS: ${{ matrix.nats }}
         run: |
-          exe=ants nats=nats-server
-          [ "$RUNNER_OS" != Windows ] || exe=ants.exe nats=nats-server.exe
-          "target/$TARGET/release/$exe" --version
-          dir=ants-$NAME-$TARGET
-          mkdir -p "dist/$dir"
-          cp "target/$TARGET/release/$exe" LICENSE README.md "dist/$dir/"
-          cp -R api "dist/$dir/"
-          scripts/nats-server.sh "$NATS" "dist/$dir"
-          "dist/$dir/$nats" --version
-          cd dist
-          if [ "$RUNNER_OS" = Windows ]; then
-            7z a -tzip -bso0 "$dir.zip" "$dir"
-          else
-            tar -czf "$dir.tar.gz" "$dir"
+          suffix=
+          [ "$RUNNER_OS" != Windows ] || suffix=.exe
+          package() {
+            role=$1; shift
+            dir=ants-$role-$NAME-$TARGET
+            mkdir -p "dist/$dir"
+            for binary in "$@"; do
+              "target/$TARGET/release/$binary$suffix" --version
+              cp "target/$TARGET/release/$binary$suffix" "dist/$dir/"
+            done
+            cp LICENSE README.md "dist/$dir/"
+            if [ "$role" != cli ]; then
+              cp -R api "dist/$dir/"
+              cp dist/nats/nats-server dist/nats/LICENSE-nats-server "dist/$dir/"
+              "dist/$dir/nats-server$suffix" --version
+            fi
+            if [ "$RUNNER_OS" = Windows ]; then
+              (cd dist && 7z a -tzip -bso0 "$dir.zip" "$dir")
+            else
+              tar -czf "dist/$dir.tar.gz" -C dist "$dir"
+            fi
+            rm -r "dist/$dir"
+          }
+          package cli ants
+          if [ "$RUNNER_OS" != Windows ]; then
+            scripts/nats-server.sh "$NATS" dist/nats
+            package node ants-node ants
+            package server ants-server ants-node ants
+            rm -r dist/nats
           fi
-          rm -r "$dir"
           if [ "$TARGET" = x86_64-unknown-linux-gnu ]; then
-            cp ../api/openapi.json openapi.json
-            tar -czf api-vectors.tar.gz -C ../api vectors
+            cp api/openapi.json dist/openapi.json
+            tar -czf dist/api-vectors.tar.gz -C api vectors
           fi
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

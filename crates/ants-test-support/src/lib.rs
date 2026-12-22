@@ -1,17 +1,17 @@
 //! Test helpers shared by the ants crates (dev-dependency only): external tools, a throwaway nats-server, a scripted
 //! stub CLI ([`StubCli`]), the `ants` command free of the caller's `ANTS_*` variables ([`ants_command`]), waits for a
 //! condition ([`eventually`], [`holds_within`] and [`wait_until`] without a runtime) or for nothing to happen
-//! ([`quiet_for`]), a client's transport over async-nats ([`NatsTransport`]) and sample records ([`user`], [`human`],
+//! ([`quiet_for`]), a client's transport over async-nats ([`NatsApi`]) and sample records ([`user`], [`human`],
 //! [`colony_entry`], [`trail_run`]) and a test's capture of what it logs ([`capture_logs`]).
 //!
 //! A test that needs `nats-server` skips when the tool is not on PATH, unless [`REQUIRE_TOOLS`] is set to `1`
 //! (CI sets it), where it fails instead, so a broken install cannot pass as skipped tests. Every test nats-server uses
 //! v2 JetStream ack and flow control subjects.
 
+mod api;
 mod colony;
 mod task_watch;
 mod trails;
-mod transport;
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -20,9 +20,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
+pub use api::NatsApi;
 pub use colony::{colony_entry, human, user};
 pub use trails::{trail_leg, trail_run};
-pub use transport::NatsTransport;
 
 pub use task_watch::TaskWatch;
 

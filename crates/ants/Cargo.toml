@@ -6,75 +6,23 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "ants: agent teams messaging over NATS, from the terminal"
+description = "ants: agent teams messaging from the terminal"
 
 [dependencies]
-ants-proto.workspace = true
 ants-client.workspace = true
-ants-sense.workspace = true
-ants-trail.workspace = true
-ants-daemon.workspace = true
-clap = { version = "4.6.10", features = ["derive", "env"] }
+ants-proto.workspace = true
 anyhow.workspace = true
-chrono = { workspace = true, features = ["clock", "std"] }
-async-nats = { workspace = true, features = ["ring", "jetstream", "nkeys", "websockets", "nuid"] }
-data-encoding.workspace = true
-nkeys = { workspace = true, features = ["xkeys"] }
-ring.workspace = true
-zeroize = { workspace = true, optional = true }
-rusqlite = { workspace = true, optional = true }
-futures.workspace = true
-http-body-util.workspace = true
-hyper = { workspace = true, features = ["client", "server", "http1"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
+hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
-jiff.workspace = true
-rustls-webpki = { version = "0.103.17", optional = true, default-features = false }
-rustls-native-certs = "0.8.3"
+http-body-util.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "net", "io-util", "time"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"] }
-tracing.workspace = true
-serde.workspace = true
+rustls-native-certs = "0.8.3"
 serde_json.workspace = true
-toml.workspace = true
-tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
-tokio = { workspace = true, features = ["rt", "macros", "signal", "time", "net", "io-util", "sync", "process"] }
-clap_complete = { version = "4.6.12", features = ["unstable-dynamic"] }
-ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
-scrypt = { version = "0.12.0", default-features = false }
-crypto_secretbox.workspace = true
-unicode-width = "0.2.3"
-ratatui-image = { version = "12.0.0", default-features = false, features = ["crossterm"] }
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
-url = { workspace = true, optional = true }
-uuid = { workspace = true, features = ["v5"] }
-
-[features]
-# The services of a shared host (`ants host`), off in the release archives of users' machines: the host builds with
-# `--features host`.
-host = ["dep:rusqlite", "dep:rustls-webpki", "dep:url", "dep:zeroize"]
-
-[dev-dependencies]
-agent-client-protocol = { workspace = true, features = ["stdio"] }
-ants-server.workspace = true
-ants-test-support.workspace = true
-rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest"] }
-tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "test-util"] }
-
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true
 
 [lints]
 workspace = true
-
-# Its own main: run as `copilot`, the test binary is the stub harness the daemon under test starts.
-[[test]]
-name = "e2e"
-harness = false
-
-[[test]]
-name = "host_cli"
-required-features = ["host"]
-
-[target."cfg(unix)".dependencies]
-libc.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

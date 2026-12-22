@@ -36,7 +36,7 @@ This design replaces session-expiry-only pruning with a daemon-wide worktree swe
 ### Process-level coordinator
 
 Replace per-ant `Pool::prune_worktrees_every` (`crates/ants-daemon/src/daemon.rs`, `pool.rs`) with a shared
-`worktrees::sweep::Sweeper` owned by the daemon process (created in `crates/ants/src/serve.rs` alongside `Restarts` and
+`worktrees::sweep::Sweeper` owned by the daemon process (created in `crates/ants-operator/src/serve.rs` alongside `Restarts` and
 `Providers`, with a single-ant default in `daemon::run` for `ants daemon --ant` and tests).
 
 Each served ant that has either active worktrees (`Worktrees::find`) or worktrees left behind after disabling
@@ -428,7 +428,7 @@ and `Worktrees::checkout`:
 - Corrupt or missing `worktrees.json` logs a warning and rebuilds cleanly on the next sweep (never blocking daemon
   startup).
 
-### `ants doctor` checks (`crates/ants/src/doctor/worktrees.rs`)
+### `ants doctor` checks (`crates/ants-operator/src/doctor/worktrees.rs`)
 
 Fast, read-only, zero recursive disk walks, zero git/network calls:
 
@@ -561,13 +561,13 @@ table has been removed from `config.toml`):
        ]
        ```
      - Update `<home>/worktrees.json` with the remaining kept worktrees so `ants doctor` reports them accurately.
-   - `crates/ants/src/admin/orders/retire.rs::retire`: format `worktrees_removed` and `worktrees_kept` via the shared
+   - `crates/ants-operator/src/admin/orders/retire.rs::retire`: format `worktrees_removed` and `worktrees_kept` via the shared
      formatter below.
-2. **`ants retire ANT` (`crates/ants/src/signing/retire.rs`):**
+2. **`ants retire ANT` (`crates/ants-operator/src/signing/retire.rs`):**
    - Runs `clean_home(...)` after the ant stops and its credentials are revoked (passing `colony` for optional
      `TASKS_BUCKET` point lookups), prints the formatted summary, and updates `home_note()` to note that clean worktrees
      were removed while memory, task database, and any kept worktrees stay.
-3. **`retire_ant` MCP tool (`crates/ants/src/signing/manager.rs`):**
+3. **`retire_ant` MCP tool (`crates/ants-operator/src/signing/manager.rs`):**
    - Runs `clean_home(...)` after stopping and revoking (passing the manager's `js` for optional `TASKS_BUCKET` point
      lookups) and appends the formatted summary lines to the tool's response text.
 
@@ -637,7 +637,7 @@ One task per seam, sized for independent PRs with unit/integration tests:
      `pr-blocked` fail-closed.
 
 4. **Daemon-wide `Sweeper` (cadence, live guards, 7d idle, cap, 15% machine floor)**
-   - *Scope:* `worktrees/sweep.rs` wired into `crates/ants/src/serve.rs` and `daemon::run_until` (replacing
+   - *Scope:* `worktrees/sweep.rs` wired into `crates/ants-operator/src/serve.rs` and `daemon::run_until` (replacing
      `Pool::prune_worktrees_every` and `tell_kept_branches`); 30s initial delay / 15m cadence; single
      `TASK_QUEUE_BUCKET` scan per sweep (live attempts + `WaitKind::Task` / `WaitKind::Review` waits); O(1)
      `TASKS_BUCKET` point lookups with one-time backfill for pre-upgrade worktrees; idle harness eviction and TOCTOU
@@ -661,15 +661,15 @@ One task per seam, sized for independent PRs with unit/integration tests:
 6. **Retirement worktree cleanup and admin order outcome**
    - *Scope:* Shared `worktrees/retire.rs` (`clean_home` + outcome formatter) wired into `admin/retire.rs` (under
      `turn.aside`, additive `worktrees_removed` and `worktrees_kept` in `AdminOutcome.result`, optional pre-revoke
-     task refresh), `crates/ants/src/admin/orders/retire.rs`, `crates/ants/src/signing/retire.rs` (including
-     `home_note`), and `crates/ants/src/signing/manager.rs`.
+     task refresh), `crates/ants-operator/src/admin/orders/retire.rs`, `crates/ants-operator/src/signing/retire.rs` (including
+     `home_note`), and `crates/ants-operator/src/signing/manager.rs`.
    - *Depends on:* Task 3.
    - *Acceptance:* Tests for `AdminOp::Retire`, `ants retire`, and `retire_ant` verify clean worktrees are removed,
      dirty/unpushed worktrees are kept and named in the outcome (and in `worktrees.json`), `!stopped` keeps worktrees
      safely, and the rest of the home stays intact.
 
 7. **`ants doctor` checks, docs, and end-to-end acceptance**
-   - *Scope:* `crates/ants/src/doctor/worktrees.rs` (`ant <name> worktrees`, `retired ant <name> worktrees`,
+   - *Scope:* `crates/ants-operator/src/doctor/worktrees.rs` (`ant <name> worktrees`, `retired ant <name> worktrees`,
      `worktree disk floor` using cached sizes and live `statvfs`); update `docs/config/worktrees.md`,
      `docs/architecture.md`, and `docs/operations.md`; end-to-end test covering the full `ants-vd4` acceptance criteria.
    - *Depends on:* Tasks 4, 5, 6, and `hub-q8w` (so end-to-end acceptance covers squash-merged Anthub PRs whose remote

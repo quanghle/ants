@@ -10,7 +10,7 @@ use serde_json::json;
 use super::registration::{Registration, Step, device_page};
 use super::renewal::{Renewal, Renewed};
 use super::*;
-use crate::transport::Message;
+use crate::api::Message;
 
 const GITHUB: &str = "https://github.com";
 

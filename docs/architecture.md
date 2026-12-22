@@ -4,6 +4,7 @@ How ants is built, one file per area. A change documents itself in the file of i
 
 - [Overview](architecture/overview.md)
 - [Client logic](architecture/clients.md)
+- [Service split and packages](design/service-split.md)
 - [Stores and subjects](architecture/stores.md)
 - [Delivery](architecture/delivery.md)
 - [Colony, identity and memory](architecture/colony.md)

@@ -1,0 +1,61 @@
+[package]
+name = "ants-operator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Shared legacy operator commands for the ants node and service"
+
+[dependencies]
+ants-proto.workspace = true
+ants-client.workspace = true
+ants-sense.workspace = true
+ants-trail.workspace = true
+ants-daemon.workspace = true
+clap = { version = "4.6.10", features = ["derive", "env"] }
+anyhow.workspace = true
+chrono = { workspace = true, features = ["clock", "std"] }
+async-nats = { workspace = true, features = ["ring", "jetstream", "nkeys", "websockets", "nuid"] }
+data-encoding.workspace = true
+nkeys = { workspace = true, features = ["xkeys"] }
+ring.workspace = true
+futures.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+jiff.workspace = true
+rustls-native-certs = "0.8.3"
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"] }
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+uuid = { workspace = true, features = ["v4", "v5"] }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+tokio = { workspace = true, features = ["rt", "macros", "signal", "time", "net", "io-util", "sync", "process"] }
+clap_complete = { version = "4.6.12", features = ["unstable-dynamic"] }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+scrypt = { version = "0.12.0", default-features = false }
+crypto_secretbox.workspace = true
+unicode-width = "0.2.3"
+ratatui-image = { version = "12.0.0", default-features = false, features = ["crossterm"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+
+[dev-dependencies]
+agent-client-protocol = { workspace = true, features = ["stdio"] }
+ants-server = { path = "../ants-server" }
+ants-test-support.workspace = true
+rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest"] }
+tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "test-util"] }
+
+
+[lints]
+workspace = true
+
+[target."cfg(unix)".dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

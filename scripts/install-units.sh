@@ -18,7 +18,8 @@
 #   scripts/install-units.sh --colony work           # the units of the colony `work`, beside the machine's own
 #   scripts/install-units.sh --managed-nats          # the daemon only; it runs nats-server from [nats_server]
 #
-# Options:  --ants PATH              ants binary (default: ants on PATH)
+# Options:  --ants PATH              node binary (default: ants-node on PATH; --node is an alias)
+#           --ants-server PATH       service binary (default: ants-server on PATH; --server is an alias)
 #           --nats-server PATH       nats-server binary (default: the one beside the ants binary, in ~/.ants/bin
 #                                    or on PATH)
 #           --nats-conf FILE         nats-server configuration (default: ~/.config/ants/leaf.conf)
@@ -57,8 +58,7 @@
 #
 # The daemon gets the PATH of this shell, so it finds the harness and configured tools. Logs: ~/Library/Logs/ants on
 # macOS, rotated by the agent ants.logrotate (over 10 MiB, 5 gzipped copies kept), the journal on Linux
-# (journalctl --user -u ants-daemon). With ants, also installs the completions for the login shell
-# (`ants completions --install`).
+# (journalctl --user -u ants-daemon). Shell completions are deferred to the independent ants CLI.
 set -eu
 
 die() {
@@ -74,10 +74,10 @@ absolute() {
     esac
 }
 
-# The nats-server bundled with ants: beside the ants binary (--ants, else on PATH, its real path), else the one
+# The nats-server bundled with ants: beside the node or service binary (its real path), else the one
 # `ants setup` downloads into ~/.ants/bin, else on PATH.
 find_nats_server() {
-    bin=${ants:-$(command -v ants)}
+    bin=${ants:-${ants_server:-$(command -v ants-node || command -v ants-server || true)}}
     if [ -n "$bin" ]; then
         bin=$(realpath "$bin" 2>/dev/null || printf '%s\n' "$bin")
         if [ -x "$(dirname "$bin")/nats-server" ]; then
@@ -94,6 +94,7 @@ find_nats_server() {
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 ants=
+ants_server=
 nats_server=
 nats_conf=
 nats_conf_given=
@@ -119,7 +120,8 @@ out=
 
 while [ $# -gt 0 ]; do
     case "$1" in
-    --ants) ants=$2; shift 2 ;;
+    --ants|--node) ants=$2; shift 2 ;;
+    --ants-server|--server) ants_server=$2; shift 2 ;;
     --nats-server) nats_server=$2; shift 2 ;;
     --nats-conf) nats_conf=$2; nats_conf_given=1; shift 2 ;;
     --managed-nats) managed=1; shift ;;
@@ -174,10 +176,17 @@ else
     [ -x "$nats_server" ] || die "no nats-server binary at $nats_server"
     nats_conf=$(absolute "$nats_conf")
 fi
-if [ -n "$daemon$channel_creds$signer$webhook$bridge_url$bridge_serve" ]; then
-    [ -n "$ants" ] || ants=$(command -v ants) || die "ants not found (give --ants, or cargo install --path crates/ants)"
+if [ -n "$daemon" ]; then
+    [ -n "$ants" ] || ants=$(command -v ants-node) || die "ants-node not found (give --ants PATH, or cargo install --path crates/ants-node)"
     ants=$(absolute "$ants")
-    [ -x "$ants" ] || die "no ants binary at $ants"
+    [ -x "$ants" ] || die "no ants-node binary at $ants"
+fi
+if [ -n "$channel_creds$signer$webhook$bridge_url$bridge_serve" ]; then
+    [ -n "$ants_server" ] || ants_server=$(command -v ants-server) || die "ants-server not found (give --ants-server PATH, or cargo install --path crates/ants-server)"
+    ants_server=$(absolute "$ants_server")
+    [ -x "$ants_server" ] || die "no ants-server binary at $ants_server"
+fi
+if [ -n "$daemon$channel_creds$signer$webhook$bridge_url$bridge_serve" ]; then
     config=$(absolute "$config")
     webhook_config=$(absolute "$webhook_config")
 fi
@@ -312,11 +321,17 @@ for unit in $units; do
     targets="$targets $target"
     unit_logs=$logs
     [ "$unit" != ants.logrotate.plist ] || unit_logs=$logs_root
+    case "$unit" in
+    ants.channels.*|ants-channels.*|ants.signer.*|ants-signer.*|ants.webhook.*|ants-webhook.*|ants.bridge.*|ants-bridge.*|ants.bridge-serve.*|ants-bridge-serve.*)
+        unit_ants=$ants_server
+        ;;
+    *) unit_ants=$ants ;;
+    esac
     sed -e "$drop" \
         -e "$colony_names" \
         -e 's/[[:space:]]*<!-- @IF_[A-Z_]*@ -->//' \
         -e 's/^@IF_[A-Z_]*@//' \
-        -e "s|@ANTS@|$(escape "$ants")|g" \
+        -e "s|@ANTS@|$(escape "$unit_ants")|g" \
         -e "s|@NATS_SERVER@|$(escape "$nats_server")|g" \
         -e "s|@NATS_CONF@|$(escape "$nats_conf")|g" \
         -e "s|@CONFIG@|$(escape "$config")|g" \
@@ -372,4 +387,3 @@ else
         printf 'to keep them running without a login session: loginctl enable-linger %s\n' "$(id -un)"
     fi
 fi
-[ -z "$ants" ] || "$ants" completions --install || true

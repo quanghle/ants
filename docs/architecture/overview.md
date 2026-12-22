@@ -1,11 +1,16 @@
 # Overview
 
-`ants` connects headless ACP (Agent Client Protocol) coding agents and human operators across machines over NATS and JetStream. One `ants` binary serves every role: CLI and terminal UIs, ant daemon, credential signer, channel manager, webhook and notification server, event hook runner, stdio MCP bridge, and HTTPS fallback bridge.
+`ants` connects headless ACP (Agent Client Protocol) coding agents and human operators across machines. The
+`ants` CLI package is independent of the internal bus; `ants-node` holds worker and machine roles, and `ants-server`
+holds the service and hub operator roles. The current node and service operator commands share `ants-operator`, a
+legacy implementation that owns no SQL; the service itself owns the hosted signer's SQLite-backed implementation
+behind its `host` feature. Node help names its worker roles and keeps legacy user command aliases parseable while they
+move to the independent CLI. The [service split design](../design/service-split.md) gives the HTTP migration order.
 
 ```mermaid
 flowchart LR
     subgraph worker["Worker node"]
-        daemon["ants daemon"]
+        daemon["ants-node daemon"]
         acp["ACP harnesses<br/>per-thread sessions"]
         mcp["Session MCP server"]
         wleaf["nats-server leaf<br/>outbox ANTS_OUT"]
@@ -17,7 +22,7 @@ flowchart LR
 
     subgraph hub["Hub"]
         hserver["nats-server<br/>JetStream domain: hub<br/>stream ANTS · 29 KV · ants_files"]
-        services["ants signer<br/>ants channel serve<br/>ants webhook serve"]
+        services["ants-server signer<br/>ants-server channel serve<br/>ants-server webhook serve"]
         services <--> hserver
     end
 

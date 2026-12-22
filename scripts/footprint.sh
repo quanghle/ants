@@ -1,5 +1,5 @@
 #!/bin/sh
-# Private memory of an idle `ants daemon` serving one ant with its sense data open, against a throwaway
+# Private memory of an idle `ants-node daemon` serving one ant with its sense data open, against a throwaway
 # nats-server.
 #
 #   scripts/footprint.sh                          # idle private memory; fails at or above 10 MB
@@ -8,24 +8,26 @@
 #   scripts/footprint.sh --metrics 127.0.0.1:9464 # idle, with health and metrics served and scraped
 #
 # By default the daemon serves a config file whose one ant has sense as its provider (the default), over the host
-# connection the file gives the machine, after `ants init`: telling sense of the ant added opens the ant's sense data
+# connection the file gives the machine, after `ants-server init`: telling sense of the ant added opens its sense data
 # (its event log in the ANTS_SENSE stream and its cache in <home>/.sense/cache.db) and records its card. The idle
 # samples start once that is done, with no harness session and no trigger due. With --bare it serves that ant alone
-# (`ants daemon --ant`), its provider "none": a daemon serving one ant makes no host connection, and sense, which
+# (`ants-node daemon --ant`), its provider "none": a daemon serving one ant makes no host connection, and sense, which
 # would link with the host credentials for an ant using it, keeps no data.
 #
-# Options:  --ants PATH     ants binary (default: $ANTS_BIN, else target/release/ants, built when missing)
+# Options:  --ants PATH     node binary (default: $ANTS_BIN, else target/release/ants-node, built when missing);
+#                           ants-server must be beside it for init unless --bare
 #           --port N        nats-server port (default: $FOOTPRINT_PORT or 14722)
 #           --max-mb N      idle private memory limit in MB (default: $FOOTPRINT_MAX_MB or 10)
 #           --harness NAME  harness of the ant (default: $FOOTPRINT_HARNESS or copilot)
 #           --bare          serve the ant alone, provider "none": no host connection, no sense data
 #           --ask TEXT      send TEXT to the ant and measure again with its harness session live
 #           --metrics ADDR  serve health and metrics on ADDR, and scrape both before each idle sample (needs curl)
-# Env:      NATS_SERVER (default: nats-server on PATH), FOOTPRINT_DIR (parent of the scratch directory,
-#           default: $TMPDIR or /tmp), FOOTPRINT_SAMPLES (idle samples, 1 s apart, default 5),
+# Env:      ANTS_SERVER_BIN (service binary; default: ants-server beside the node),
+#           NATS_SERVER (default: nats-server on PATH), FOOTPRINT_DIR (parent of the scratch directory, default: $TMPDIR or /tmp),
+#           FOOTPRINT_SAMPLES (idle samples, 1 s apart, default 5),
 #           FOOTPRINT_ASK_TIMEOUT (seconds, default 180). ANTS_ANT, ANTS_CONFIG, ANTS_CREDS, ANTS_JS_DOMAIN and
-#           ANTS_METRICS are ignored, ANTS_HUMAN is set to `human`, as whom the CLI acts, and HOME is a scratch
-#           directory: no config file, credentials or ant's home of whoever runs it is read.
+#           ANTS_METRICS are ignored, ANTS_HUMAN is set to `human`, as whom the node's legacy ask acts, and HOME is
+#           a scratch directory: no config file, credentials or ant's home of whoever runs it is read.
 #
 # Private memory is RssAnon of /proc/PID/status on Linux and the physical footprint (`footprint`) on macOS.
 # Resident memory (`ps -o rss=`) is reported too: it is mostly the binary's clean, file-backed, shared code pages.
@@ -58,18 +60,22 @@ while [ $# -gt 0 ]; do
     --bare) bare=1; shift ;;
     --ask) ask=$2; shift 2 ;;
     --metrics) metrics=$2; shift 2 ;;
-    -h | --help) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h | --help) sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown argument: $1" ;;
     esac
 done
 
 if [ -z "$ants" ]; then
-    ants=$root/target/release/ants
+    ants=$root/target/release/ants-node
     if [ ! -x "$ants" ]; then
-        (cd "$root" && cargo build --release --quiet) || die "building ants"
+        (cd "$root" && cargo build --release --quiet) || die "building ants-node and ants-server"
     fi
 fi
-[ -x "$ants" ] || die "no ants binary at $ants"
+[ -x "$ants" ] || die "no ants-node binary at $ants"
+server=${ANTS_SERVER_BIN:-$(dirname "$ants")/ants-server}
+if [ -z "$bare" ] && [ ! -x "$server" ]; then
+    die "no ants-server binary at $server (set ANTS_SERVER_BIN or place it beside ants-node)"
+fi
 os=$(uname -s)
 case $os in
 Linux) ;;
@@ -184,7 +190,7 @@ if [ -n "$bare" ]; then
     daemon_pid=$!
     wait_for "$work/daemon.log" "serving inbox" 30 "$daemon_pid"
 else
-    "$ants" --nats "$url" init >"$work/init.log" 2>&1 || { cat "$work/init.log" >&2; die "ants init failed"; }
+    "$server" --nats "$url" init >"$work/init.log" 2>&1 || { cat "$work/init.log" >&2; die "ants-server init failed"; }
     ANTS_LOG=${ANTS_LOG:-info} "$ants" --nats "$url" daemon --config "$work/config.toml" >"$work/daemon.log" 2>&1 &
     daemon_pid=$!
     wait_for "$work/daemon.log" "serving inbox" 30 "$daemon_pid"

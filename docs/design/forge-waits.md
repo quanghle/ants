@@ -86,7 +86,7 @@ Because B1 evaluates waits in `ants signer`'s task keeper, ordinary ants need **
     `$JS.API.STREAM.UPDATE.KV_ants_forge_state`, `$JS.API.DIRECT.GET.KV_ants_forge_state.>` (for `ants init` and
     `ants doctor`).
 - **`Permissions::for_user()` (ants)**: unchanged — **no** access to `ANTS_FORGE` or `KV_ants_forge_state`.
-- **Leaf store service export (`crates/ants/src/auth/store.rs`)**: the store account already exports `$KV.>`, so
+- **Leaf store service export (`crates/ants-operator/src/auth/store.rs`)**: the store account already exports `$KV.>`, so
   `$KV.ants_forge_state.>` crosses a leaf node transparently (verified in authenticated leaf-uplink tests).
 - **`PERMISSIONS_VERSION`**: single cutover (`2 -> 3`) when `ants-y7o` lands (pre-1.0: old credentials rejected
   cleanly; rollout documented in `docs/auth.md`).
@@ -664,7 +664,7 @@ cache of the bucket and the server's clock, `waits.rs`: the judgments). Where it
 - **Dedup of content:** the hash of a wait's judgment is kept in memory per wait round; after a restart the first
   judgment wakes only for news the attempt was not told of, as the ant's own checker does.
 - **`deny_delete`:** `true`; a purge of one key by rollup marker works with it and without `$JS.API.STREAM.PURGE`
-  (authenticated test in `crates/ants/src/auth/tests/forge_state.rs`).
+  (authenticated test in `crates/ants-operator/src/auth/tests/forge_state.rs`).
 - **Wire contract migration (`ants-snm`, `ants-yfz`, `ants-v0s`):** `#53` (`c05e83ca`) shipped before `ants-snm`;
   `ants-snm.1` moved the `ants_forge_state` types, KV keys, validation and account-qualified bus-forge URL parsers into
   `ants_proto::forge` (`keeper/forge/state.rs` and `waits.rs` import them); `ants-yfz` moved the `ANTS_FORGE` event

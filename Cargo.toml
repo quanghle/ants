@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ants-proto", "crates/ants-client", "crates/ants-sense", "crates/ants-process", "crates/ants-trail", "crates/ants-daemon", "crates/ants-server", "crates/ants", "crates/ants-test-support"]
+members = ["crates/ants-proto", "crates/ants-client", "crates/ants-sense", "crates/ants-process", "crates/ants-trail", "crates/ants-daemon", "crates/ants-node", "crates/ants-server", "crates/ants-operator", "crates/ants", "crates/ants-test-support"]
 
 [workspace.package]
 edition = "2024"
@@ -18,7 +18,7 @@ ants-sense = { path = "crates/ants-sense" }
 ants-process = { path = "crates/ants-process" }
 ants-trail = { path = "crates/ants-trail" }
 ants-daemon = { path = "crates/ants-daemon" }
-ants-server = { path = "crates/ants-server" }
+ants-operator = { path = "crates/ants-operator" }
 ants-test-support = { path = "crates/ants-test-support" }
 anyhow = "1.0.105"
 async-nats = { version = "0.53.0", default-features = false }
@@ -54,10 +54,9 @@ windows-sys = "0.101.0"
 unused_dependencies = "warn"
 
 [workspace.lints.clippy]
-# Lint suppressions are `#[expect(lint, reason = "...")]`, which fails once the lint no longer fires. Two crate-level
-# allows stay, the `allow(linker_messages)` of crates/ants/src/main.rs and crates/ants-daemon/src/lib.rs: the lint
-# fires only where a binary is linked, on macOS, so an expect there is unfulfilled under `cargo check` and
-# `cargo clippy`, which link nothing.
+# Lint suppressions are `#[expect(lint, reason = "...")]`, which fails once the lint no longer fires. The
+# `allow(linker_messages)` of the node, server and daemon is for macOS linkers: it fires only when a binary is linked,
+# so an expect is unfulfilled under `cargo check` and `cargo clippy`, which link nothing.
 allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
 duration_suboptimal_units = "warn"
@@ -72,7 +71,7 @@ semicolon_if_nothing_returned = "warn"
 too_many_lines = "warn"
 undocumented_unsafe_blocks = "warn"
 
-# Small, lean binaries: one `ants` executable runs on every machine.
+# Small, lean binaries: the CLI and worker are independently installable; service SQL stays out of the worker.
 [profile.release]
 lto = false
 codegen-units = 1

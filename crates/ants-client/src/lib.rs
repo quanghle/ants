@@ -10,18 +10,19 @@
 //!   pull request is linked to ([`pulls`]), and a message's markdown as a tree safe to show ([`markdown`]);
 //! - what a human sends ([`sending`]), and the requests of its reads and writes with the reading of their answers
 //!   ([`requests`]), the last message of each key of a bucket among them ([`lasts`]);
-//! - those reads and writes themselves ([`client`]), over a transport of four calls that names no runtime
-//!   ([`transport`]), and why one failed ([`error`]).
+//! - those reads and writes themselves ([`client`]), over an HTTP and event seam that names no runtime
+//!   ([`api`]), and why one failed ([`error`]).
 //!
 //! Beside them, what the server of a page tells it of where to connect ([`site`]), and a device's credentials, their
 //! registration and their renewal ([`device`]), and hosted accounts over HTTP ([`accounts`]).
 //!
 //! The crate builds natively and for `wasm32-unknown-unknown`. A binding, for a browser or another platform, wraps
-//! [`client::Client`] and implements [`transport::Transport`]; nothing here names the binding's types.
+//! [`client::Client`] and implements [`api::Api`]; nothing here names the binding's types.
 //!
 //! Each item has one path, through its module: the crate's root re-exports none.
 
 pub mod accounts;
+pub mod api;
 pub mod attachments;
 pub mod blockers;
 pub mod client;
@@ -47,7 +48,6 @@ pub mod tasks;
 pub mod teams;
 pub mod text;
 pub mod trails;
-pub mod transport;
 
 /// The user named `s`, for the crate's tests.
 #[cfg(test)]
@@ -65,5 +65,12 @@ mod tests {
         for name in ["async-nats", "tokio", "ratatui", "wasm-bindgen", "js-sys"] {
             assert!(!manifest.contains(name), "{name}");
         }
+    }
+
+    #[test]
+    fn the_client_names_the_http_seam_not_the_old_transport() {
+        let root = include_str!("lib.rs");
+        assert!(root.contains("pub mod api;"));
+        assert!(!root.lines().any(|line| line == "pub mod transport;"));
     }
 }

@@ -17,7 +17,7 @@
 //! Headers are given by name, one name per value a message carries, whatever the client that read them keeps them in.
 //! nats-server tells names apart by case: a header a writer stored under another case of one of the stream's names is
 //! the writer's own, not counted here, and a reader takes the stream's by their exact names, the last value of each
-//! ([`crate::transport::Message::header_value`]).
+//! ([`crate::api::Message::header_value`]).
 
 use serde_json::Value;
 

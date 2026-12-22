@@ -3,8 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
-/// The files of the ants crate naming `ants_sense`, for the files of an ant's home it lays out, and their tests.
-const ANTS_NAMING: [&str; 6] = [
+/// The files of the node naming `ants_sense`, for the files of an ant's home it lays out, and their tests.
+const NODE_NAMING: [&str; 6] = [
     "src/admin/orders/clone/tests.rs",
     "src/ants/add.rs",
     "src/ants/export.rs",
@@ -55,8 +55,12 @@ fn only_the_sense_module_and_the_files_listed_name_ants_sense() {
     let outside: Vec<_> =
         naming(daemon).into_iter().filter(|file| file != "src/sense.rs" && !file.starts_with("src/sense/")).collect();
     assert_eq!(outside, Vec::<String>::new(), "the daemon reaches ants_sense through src/sense alone");
-    let ants = naming(&daemon.join("../ants"));
-    assert_eq!(ants, ANTS_NAMING, "the ants crate reaches ants_sense in the files listed, all naming it");
+    let cli = naming(&daemon.join("../ants"));
+    assert!(cli.is_empty(), "the independent CLI does not reach ants_sense: {cli:?}");
+    let node = naming(&daemon.join("../ants-node"));
+    assert!(node.is_empty(), "the node's thin entry does not reach ants_sense directly: {node:?}");
+    let operator = naming(&daemon.join("../ants-operator"));
+    assert_eq!(operator, NODE_NAMING, "the node's shared operator reaches ants_sense in the files listed");
 }
 
 #[test]

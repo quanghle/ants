@@ -1,5 +1,10 @@
 //! The independently runnable authenticated HTTP service.
 
+#![cfg_attr(
+    all(any(test, debug_assertions), target_os = "macos"),
+    allow(linker_messages, reason = "a debug binary's unwind tables outgrow what ld64 encodes compactly (16 MB)")
+)]
+
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result};
@@ -24,9 +29,39 @@ enum Command {
     },
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
-    let cli = Cli::parse();
+fn main() -> Result<()> {
+    let (command, args) = ants_server::leading(std::env::args().skip(1));
+    if command.as_deref() == Some("host") {
+        #[cfg(all(unix, feature = "host"))]
+        return ants_server::host(std::iter::once("ants-server host".to_owned()).chain(args).collect());
+        #[cfg(not(all(unix, feature = "host")))]
+        {
+            let _ = args;
+            anyhow::bail!("host: build ants-server with --features host on Linux or macOS");
+        }
+    }
+    if matches!(command.as_deref(), Some("serve")) {
+        return tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(serve(args));
+    }
+    if matches!(command.as_deref(), Some("--help" | "-h") | None) {
+        use clap::CommandFactory as _;
+        print!("{}", Cli::command().render_help());
+        println!(
+            "\nservice and operator roles: serve, signer, keeper, init, setup, auth, enroll, bridge, webhook, channel serve, db, doctor, update, host (with --features host).\nGlobal options: --nats URL, --creds FILE, --js-domain DOMAIN, --colony NAME"
+        );
+        return Ok(());
+    }
+    if matches!(command.as_deref(), Some("--version" | "-V")) {
+        println!("ants-server {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    ants_operator::service()
+}
+
+async fn serve(args: Vec<String>) -> Result<()> {
+    let cli = Cli::parse_from(
+        std::iter::once("ants-server".to_owned()).chain(std::iter::once("serve".to_owned())).chain(args),
+    );
     match cli.command {
         Command::Serve { config } => {
             let path = config_path(config)?;

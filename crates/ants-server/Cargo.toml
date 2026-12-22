@@ -9,9 +9,10 @@ publish.workspace = true
 description = "ants: authenticated HTTP service"
 
 [dependencies]
+ants-client.workspace = true
 ants-proto.workspace = true
 ants-daemon.workspace = true
-ants-client.workspace = true
+ants-operator.workspace = true
 anyhow.workspace = true
 async-nats.workspace = true
 chrono.workspace = true
@@ -30,6 +31,10 @@ tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring
 toml.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+rusqlite = { workspace = true, optional = true }
+rustls-webpki = { version = "0.103.17", optional = true, default-features = false }
+url = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
 ants-test-support.workspace = true
@@ -37,5 +42,15 @@ hyper = { workspace = true, features = ["client", "http1", "http2"] }
 rcgen = "0.13"
 tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "test-util"] }
 
+[features]
+host = ["dep:rusqlite", "dep:rustls-webpki", "dep:url", "dep:zeroize"]
+
+[[test]]
+name = "host_cli"
+required-features = ["host"]
+
 [lints]
 workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

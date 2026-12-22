@@ -7,8 +7,8 @@ use ants_proto::{RenewReply, RenewRequest, subject};
 use serde::{Deserialize, Serialize};
 
 use super::{Credentials, Error};
+use crate::api::Message;
 use crate::relayed;
-use crate::transport::Message;
 
 /// The credentials a renewal got: the user JWT of the new key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

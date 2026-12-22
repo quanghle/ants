@@ -1,4 +1,4 @@
-//! A human's reads and writes over a [`Transport`], as `ants ask`, `ants inbox` and `ants chat` make them with
+//! A human's reads and writes over an [`Api`], as `ants ask`, `ants inbox` and `ants chat` make them with
 //! async-nats: the stream read back window by window ([`Client::reader`]), a message sent with its thread's owner
 //! recorded first and stored once the stream acks it ([`Client::send`]), the human's read marker moved by
 //! compare-and-set ([`Client::mark_read`]), and what is heard live ([`Client::status`], [`Client::inbox`]); beside
@@ -25,6 +25,7 @@ use ants_proto::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::api::{Api, Bus, Connect, Message, Subscription};
 use crate::device::Capabilities;
 use crate::entry::Entry;
 use crate::error::{Error, ErrorKind};
@@ -32,7 +33,6 @@ use crate::inbox;
 use crate::parser::Parser;
 use crate::requests::{self, Ack, Got, Position, REQUEST_WAIT};
 use crate::sending::{self, Recipient, Send};
-use crate::transport::{Connect, Message, Subscription, Transport};
 
 /// Who a client acts as, and where.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,16 +150,16 @@ pub struct Sent {
     pub owner_unrecorded: Option<String>,
 }
 
-/// A human's client on a connection. Cloning it shares the connection.
+/// A human's client on an API. Cloning it shares the API.
 #[derive(Clone)]
 pub struct Client {
-    transport: Rc<dyn Transport>,
+    transport: Rc<dyn Api>,
     session: Rc<Session>,
     home_grants: Rc<RefCell<Grants>>,
 }
 
 impl Client {
-    pub fn new(transport: Rc<dyn Transport>, session: Session) -> Self {
+    pub fn new(transport: Rc<dyn Api>, session: Session) -> Self {
         Self { transport, session: Rc::new(session), home_grants: Rc::default() }
     }
 
@@ -177,7 +177,7 @@ impl Client {
     pub async fn connect(&self) -> Result<(), Error> {
         let Session { name, human, .. } = &*self.session;
         let options = Connect { name: name.clone(), inbox_prefix: ants_proto::inbox_prefix(human) };
-        self.transport.connect(options).await.map_err(|e| Error::transport("connecting", e))
+        Bus(&*self.transport).connect(options).await.map_err(|e| Error::api("connecting", e))
     }
 
     fn domain(&self) -> Option<&JsDomain> {
@@ -185,11 +185,11 @@ impl Client {
     }
 
     async fn request(&self, what: &str, message: Message) -> Result<Message, Error> {
-        self.transport.request(message, REQUEST_WAIT).await.map_err(|e| Error::transport(what, e))
+        Bus(&*self.transport).request(message, REQUEST_WAIT).await.map_err(|e| Error::api(what, e))
     }
 
     async fn subscribe(&self, what: &str, subject: String) -> Result<Box<dyn Subscription>, Error> {
-        self.transport.subscribe(subject).await.map_err(|e| Error::transport(what, e))
+        Bus(&*self.transport).subscribe(subject).await.map_err(|e| Error::api(what, e))
     }
 
     /// A reader of `window`, which reads nothing until asked for a page ([`Reader::next`]).
@@ -299,10 +299,10 @@ impl Client {
         let reply = format!("{}.{}", ants_proto::inbox_prefix(&self.session.human), Uuid::now_v7().simple());
         let mut answers = self.subscribe(WHAT, reply.clone()).await?;
         let get = requests::colony_get(self.domain(), reply);
-        self.transport.publish(get).await.map_err(|e| Error::transport(WHAT, e))?;
+        Bus(&*self.transport).publish(get).await.map_err(|e| Error::api(WHAT, e))?;
         let mut entries = Vec::new();
         loop {
-            let answer = answers.next(Some(REQUEST_WAIT)).await.map_err(|e| Error::transport(WHAT, e))?;
+            let answer = answers.next(Some(REQUEST_WAIT)).await.map_err(|e| Error::api(WHAT, e))?;
             match requests::batch_answer(answer)? {
                 Got::Stored(stored) => entries.extend(requests::colony_entry(&stored)),
                 Got::Relayed(_) => {}
@@ -380,7 +380,7 @@ impl Client {
             return None;
         }
         let get = requests::kv_get(self.domain(), MACHINES_BUCKET, ACCOUNT_HOLDER_KEY);
-        let answer = self.transport.request(get, HUB_VERSION_WAIT).await.ok()?;
+        let answer = Bus(&*self.transport).request(get, HUB_VERSION_WAIT).await.ok()?;
         let value = requests::kv_entry("reading the hub's version", answer).ok()?.value?;
         let holder: AccountHolder = serde_json::from_slice(&value).ok()?;
         Some(holder.version).filter(|version| !version.is_empty())
@@ -395,9 +395,9 @@ impl Client {
         let mut answers = self.subscribe(WHAT, request.reply_subject()).await?;
         let payload = serde_json::to_vec(&request).map_err(|e| Error::invalid(WHAT, e))?;
         let message = Message::new(request.subject(), payload);
-        self.transport.publish(message).await.map_err(|e| Error::transport(WHAT, e))?;
+        Bus(&*self.transport).publish(message).await.map_err(|e| Error::api(WHAT, e))?;
         loop {
-            let answer = answers.next(Some(MEMORIES_WAIT)).await.map_err(|e| Error::transport(WHAT, e))?;
+            let answer = answers.next(Some(MEMORIES_WAIT)).await.map_err(|e| Error::api(WHAT, e))?;
             if let Some(outcome) = requests::memories_answer(&request, &answer) {
                 return Ok(outcome);
             }
@@ -462,7 +462,7 @@ impl Reader {
         }
         let Some((reply, _)) = &self.replies else { return Ok(0) };
         let get = requests::batch_get(self.client.session.domain.as_ref(), filter, &self.at, reply.clone());
-        self.client.transport.publish(get).await.map_err(|e| Error::transport(WHAT, e))?;
+        Bus(&*self.client.transport).publish(get).await.map_err(|e| Error::api(WHAT, e))?;
         let (until, until_at) = (self.until, self.until_at);
         let past = |seq: u64| until.is_some_and(|until| seq > until);
         let late = |at: DateTime<Utc>| until_at.is_some_and(|until| at > until);
@@ -470,7 +470,7 @@ impl Reader {
         let mut relayed = 0;
         loop {
             let Some((_, replies)) = &mut self.replies else { return Ok(relayed) };
-            let answer = replies.next(Some(REQUEST_WAIT)).await.map_err(|e| Error::transport(WHAT, e))?;
+            let answer = replies.next(Some(REQUEST_WAIT)).await.map_err(|e| Error::api(WHAT, e))?;
             match requests::batch_answer(answer)? {
                 Got::Nothing => self.done = true,
                 Got::End { pending } => self.done = got == 0 || pending == Some(0),
@@ -504,8 +504,7 @@ impl StatusFeed {
     /// than their subject are passed over. Fails once the subscription has ended.
     pub async fn next(&mut self) -> Result<StatusEvent, Error> {
         loop {
-            let message =
-                self.updates.next(None).await.map_err(|e| Error::transport("following the thread's ants", e))?;
+            let message = self.updates.next(None).await.map_err(|e| Error::api("following the thread's ants", e))?;
             if let Some(event) = requests::status_event(&message) {
                 return Ok(event);
             }
@@ -523,7 +522,7 @@ impl InboxFeed {
     /// passed over. Fails once the subscription has ended.
     pub async fn next(&mut self) -> Result<Envelope, Error> {
         loop {
-            let message = self.messages.next(None).await.map_err(|e| Error::transport("following the inbox", e))?;
+            let message = self.messages.next(None).await.map_err(|e| Error::api("following the inbox", e))?;
             if let Some(envelope) = requests::heard(&message) {
                 return Ok(envelope);
             }
@@ -554,8 +553,7 @@ impl ForgeAccountFeed {
     /// A valid event yields a hint regardless of its change kind. A closed subscription returns a transport error.
     pub async fn next(&mut self) -> Result<ForgeHint, Error> {
         loop {
-            let message =
-                self.events.next(None).await.map_err(|e| Error::transport("following the forge account", e))?;
+            let message = self.events.next(None).await.map_err(|e| Error::api("following the forge account", e))?;
             if let Ok(ForgeSubject { account, repo, pull }) = ForgeSubject::parse(&message.subject)
                 && account == self.account
                 && requests::forge_event(&message).is_some()
@@ -578,8 +576,7 @@ impl ForgePullFeed {
     /// they came with ([`ForgeEvent::read`]) are passed over. Fails once the subscription has ended.
     pub async fn next(&mut self) -> Result<ForgeEvent, Error> {
         loop {
-            let message =
-                self.events.next(None).await.map_err(|e| Error::transport("following the pull request", e))?;
+            let message = self.events.next(None).await.map_err(|e| Error::api("following the pull request", e))?;
             if message.subject == self.subject
                 && let Some(event) = requests::forge_event(&message)
             {

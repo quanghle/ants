@@ -63,6 +63,14 @@ ants trail map                                      # where runs went from each 
 ants                                                # full-screen chat with mouse, clipboard and background alerts (also: ants chat)
 ```
 
+The independent `ants` CLI selects the HTTP service with `--server URL` (or `ANTS_SERVER`), defaulting to
+`http://127.0.0.1:8425`; it never connects to NATS. `ants --server https://ants.example version` reads the service
+version, and `ants --server https://ants.example doctor` checks that it answers. The `--creds FILE` and `--colony NAME`
+global options are also available (`ANTS_CREDS` and `ANTS_COLONY`). The remaining user commands, including `ants chat`,
+are moving to this CLI separately; the existing NATS-based operator commands are still available in `ants-node` and
+`ants-server` ([CLI](docs/cli.md#service-connection)). The operator examples below retain the legacy `ants` spelling;
+use `ants-node` for worker commands or `ants-server` for hub commands when running the split binaries.
+
 `ants setup --managed-nats` instead has `ants daemon` start, supervise and stop that `nats-server` itself, with no separate NATS service ([docs/operations.md](docs/operations.md#managed-nats-server)). ants serves no page of the web client: ants-web is released and hosted on its own ([docs/operations.md](docs/operations.md#the-web-clients-page)).
 
 Boards plan milestones, a release with a version per board or an initiative with none, and a board's focus decides what its ants start first; bugs can start in any milestone or none at their usual rank, even with spillover and backlog off. [docs/tasks.md](docs/tasks.md#milestones) runs one across three boards, and no milestone action publishes a release.
