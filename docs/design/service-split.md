@@ -170,6 +170,7 @@ table is the shape.
 | Hosted directory | `GET /v1/host/directory/events?stream=…` (signed snapshot and resumable SSE for a [directory reader](#hosted-directory)) |
 | Messaging | `POST …/messages` (ask, reply, post, notes, answer: an `Envelope`) · `GET …/messages/{id}` · `GET …/threads/{t}/messages?after=&limit=` · `GET …/inbox` · `PUT …/read-marks/{name}` (`If-Match: rev`) · `POST …/reactions` · `POST …/attachments`, `GET …/attachments/{id}` · `POST …/tool-requests/{id}/decision` · `GET`/`PUT …/thread-states/{human}/…` (reminders, snoozes, marks, done) · `GET …/home/{human}` ([Home](#home)) · `POST …/dead/{id}/replay`, `…/drop` · `POST …/queue` (cancel, withdraw) · `POST …/channels/{name}/admin` |
 | Tasks | `POST …/tasks/requests` (`TaskRequest`: create, change, blocker ops, milestone and focus ops) · `GET …/tasks/{id}` · `GET …/boards`, `…/boards/{b}`, `…/boards/{b}/tasks?cursor=` · `GET …/queue/{holder}` · `GET …/tasks/{id}/why` |
+| Jobs (planned, [jobs.md](jobs.md#surfaces)) | `GET`, `POST …/jobs` · `GET …/jobs/{id}` · `POST …/jobs/{id}/cancel` · `GET …/jobs/{id}/log` and a human's `POST …/jobs` (forwarded to the job's daemon) · `GET …/runners` |
 | Milestones | `GET …/milestones` · `GET …/milestones/{id}?cursor=` · `POST …/milestones/removal-preview`. Each answer is one keeper snapshot at one `log_seq`, as `TaskReadReply` is today |
 | Trails | `GET …/trails`, `PUT`/`DELETE …/trails/{name}`, `GET …/trails/{name}/tips` · `GET …/trail-runs`, `GET …/trail-runs/{id}` · `POST …/trail-runs` (start) · `POST …/trail-runs/{id}/stop`, `…/resume`, `…/credit` |
 | Colony | `GET …/ants`, `…/ants/{name}` · `GET …/ants/{name}/memories` (forwarded to the ant's daemon) · `GET …/humans/{name}` · `GET`, `POST …/teams` (`TeamAdminRequest`) · `GET …/machines` · `GET`, `PUT …/settings` |
@@ -396,6 +397,7 @@ The server holds no subscription state between connections. A stream takes at mo
 | `thread-states:<human>` | The human's reminders, snoozes, marks and done states (home counts) | the threads bucket, later the messaging second head |
 | `board:<b>`, `task:<id>`, `queue:<holder>`, `boards` | Task rows, removals included, by key | `ants_tasks` sequence (kept as the task `log_seq`), the boards and the queue head |
 | `milestones`, `milestone:<id>` | Milestone snapshots, re-evaluated by the keeper when their tasks change | task `log_seq` |
+| `jobs`, `job:<id>` | Job records (planned, [jobs.md](jobs.md)) | the jobs bucket, later the task `log_seq` |
 | `trail-runs`, `trail-run:<id>` | Run records and progress | the trail runs bucket, later the trails log |
 | `colony`, `teams`, `channels` | Ants, profiles, teams and channels | their buckets, later directories |
 | `admin:<machine>` | Admin order outcomes | `ants_machines`, later directories |

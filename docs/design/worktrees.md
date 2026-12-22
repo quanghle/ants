@@ -133,7 +133,9 @@ any of the following holds:
 4. **Lost or stalled attempt whose task stays with the ant:**
    - `task.state ∈ {Open, Stalled, Deferred}` and `task.assignee == Some(Assignee::Ant { ant })`. The worktree stays
      for the ant's next attempt until the task closes or leaves the ant.
-5. **NATS read uncertainty (fail-closed):**
+5. **A [job](jobs.md#worktrees) of the worktree** (planned, ants-fk5): a job submitted from it is not yet cleared,
+   queued time included. Read from the daemon's job directories on disk, so it holds with the hub away.
+6. **NATS read uncertainty (fail-closed):**
    - On a bus that has a task board (`tasks.is_some()`), if reading `TASK_QUEUE_BUCKET` or `stores.last(&task_id)` fails
      during the sweep, the worktree is treated as protected/unsure for that sweep and is not removed.
 
