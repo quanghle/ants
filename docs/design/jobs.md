@@ -203,9 +203,8 @@ older job, perhaps on a machine that is away, is passed over and holds up nothin
 2. Writes `supervisor`: its pid, its start time and the boot's id. Then it looks for `stop`, and looks again before
    step 4. If it is there, it exits without running the command.
 3. For a `commit` job, fetches that commit at depth one into a new `jobs/<id>/work`, with the git setup reviews'
-   checkouts use (`checkouts.rs`). Failing to is `start_failed`. On macOS the fetch's processes go into
-   `processes` as the command's do, and the next supervisor first ends what an earlier one's fetch left running. On
-   Linux systemd ends those with the unit.
+   checkouts use (`checkouts.rs`). Failing to is `start_failed`. Where
+   the job runs the macOS way, the fetch's processes go into `processes` as the command's do.
 4. Writes `started` and syncs it, then starts the command through `/bin/sh -c`.
 5. Masks and writes the log, and samples usage where the platform does not count it.
 6. On the command's exit, at the deadline, or on being told to stop: TERM to what is left, 10 s, then KILL.
@@ -254,13 +253,14 @@ start, never touches a supervisor or what it started: they carry the job's tag, 
 environment. On macOS that sweep also counts orphans of Apple's programs in the session's directory as a turn's
 background work. It leaves out those in a job's `processes`, or a job's orphan would hold the harness and the task.
 
-**When the supervisor is gone without an `end.json`:**
+**When the supervisor is gone without an `end.json`,** the daemon first stops whatever of the job is left, a fetch
+included, and verifies it gone, before it clears the job, ends it or starts another supervisor. If it cannot verify, it
+keeps the place, the worktree and `work`, retries every minute, and `ants doctor` names the job. After a reboot, told by
+the boot's id, nothing is left. Then:
 
 - With no `started`, the command never ran. With a `stop` there the job is cleared, else it stays queued. After three
   supervisors that got no further it ends `start_failed`.
-- With `started`, the daemon stops whatever of the job is left, verifies it, and reports `lost` with what it knows. If
-  it cannot verify, it keeps the place and the worktree, retries every minute, and `ants doctor` names the job. After a
-  reboot, told by the boot's id, nothing is left, so the job is `lost` at once.
+- With `started`, it reports `lost` with what it knows.
 
 ### Environment and secrets
 
@@ -483,6 +483,8 @@ none and GitHub's mirror runs them only after it:
   child is gone before the next job starts, and the job is `lost`.
 - The daemon killed between starting a supervisor and its taking the lock: the command runs once. A stop at each step of
   the supervisor, with the daemon killed between `stop` and the signal: the job stops.
+- The supervisor killed during a slow fetch, with and without `stop` written: the fetch is gone before the job is
+  cleared or another supervisor starts.
 - SIGTERM to the supervisor with no `stop`: `lost`. On Linux, an OOM kill in the command: `out_of_memory`, from a
   supervisor still alive.
 - The keeper killed between the two writes of a supersede: the pair is complete before it answers anything. A job
