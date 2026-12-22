@@ -29,6 +29,7 @@ mod blockers;
 pub(super) mod canonical;
 pub(super) mod evidence;
 pub(in crate::tasks::keeper) mod first_review;
+pub(crate) mod stacks;
 mod state;
 mod waits;
 

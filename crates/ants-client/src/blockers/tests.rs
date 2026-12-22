@@ -180,6 +180,300 @@ fn ids(refs: &[TaskRef]) -> Vec<&str> {
 }
 
 #[test]
+fn required_result_stacks_report_ownership_roots_holds_and_replay() {
+    use ants_proto::{Link, ResultResponsibility, TaskState};
+    let url = |n| format!("https://hub.example/quang/ants#{n}");
+    let mut tasks = Vec::new();
+    for (n, task, state) in [
+        (157, "sq-a", TaskState::Open),
+        (156, "sq-b", TaskState::Open),
+        (140, "sq-c", TaskState::Done),
+        (138, "sq-d", TaskState::Done),
+    ] {
+        let mut t = replay(&blocked(task, n, 0, "sq-missing"));
+        t.state = state;
+        t.assignee = (state == TaskState::Open).then(|| Assignee::Ant { ant: p("dev-a") });
+        t.links = vec![Link::PullRequest { url: url(n), number: Some(n), merged: None }];
+        t.reason = (state == TaskState::Done)
+            .then(|| format!("override: result pull request {} not landed; integration", url(n)));
+        if n == 140 {
+            t.result_responsibility = Some(ResultResponsibility {
+                url: url(n),
+                handoff: Some(tid("sq-e")),
+                hold: None,
+                abandoned: None,
+                resumed: false,
+            });
+        }
+        tasks.push(t);
+    }
+    let mut successor = tasks[2].clone();
+    successor.id = tid("sq-e");
+    successor.state = TaskState::Open;
+    successor.assignee = Some(Assignee::Ant { ant: p("dev-a") });
+    successor.reason = None;
+    successor.result_responsibility = None;
+    tasks.push(successor);
+    let mut fixture = Fixture::new(Vec::new());
+    fixture.set = TaskSet::new(tasks.clone());
+    let mut evidence = ResultStackEvidence::default();
+    for (n, parent, conflict) in [
+        (157, Some(156), None),
+        (156, Some(140), None),
+        (140, Some(138), None),
+        (138, None, Some("conflicts with main")),
+    ] {
+        evidence.pulls.push(ants_proto::forge::ResultPull {
+            url: url(n),
+            state: ForgePullState::Open,
+            parent: parent.map(url),
+            conflict: conflict.map(str::to_owned),
+        });
+    }
+    fixture.forge = Forge::State(evidence.clone());
+    let found = fixture.derive();
+    let root = found.blockers.iter().find(|b| b.cause_code == "result_root_conflict").unwrap();
+    assert!(root.cause.contains("#138") && root.cause.contains("conflicts with main"));
+    assert!(root.names(&tid("sq-a")) && root.names(&tid("sq-b")) && root.names(&tid("sq-c")));
+    assert!(found.blockers.iter().any(|b| b.cause_code == "result_owner_missing" && b.names(&tid("sq-d"))));
+    assert!(!found.blockers.iter().any(|b| b.cause_code == "result_owner_missing" && b.names(&tid("sq-c"))));
+    assert_eq!(fixture.derive(), found, "replay is stable");
+    let mut resolved = tasks.clone();
+    resolved[3].result_responsibility = Some(ResultResponsibility {
+        url: url(138),
+        handoff: None,
+        hold: None,
+        abandoned: Some("explicitly abandoned".to_owned()),
+        resumed: false,
+    });
+    fixture.set = TaskSet::new(resolved);
+    fixture.forge = Forge::State(evidence.clone());
+    let found = fixture.derive();
+    assert!(!found.blockers.iter().any(|b| b.cause_code == "result_owner_missing" && b.names(&tid("sq-d"))));
+    assert!(found.blockers.iter().any(|b| b.cause_code == "result_root_conflict" && b.names(&tid("sq-a"))));
+    fixture.set = TaskSet::new(tasks);
+    evidence.pulls[3].state = ForgePullState::Landed;
+    fixture.forge = Forge::State(evidence);
+    let found = fixture.derive();
+    assert!(
+        !found.blockers.iter().any(|b| b.cause_code == "result_root_conflict"
+            || b.cause_code == "result_owner_missing" && b.names(&tid("sq-d")))
+    );
+}
+
+#[test]
+fn result_stack_unknown_and_expired_holds_are_not_clean() {
+    use ants_proto::{Link, ResultHold, ResultResponsibility};
+    let url = "https://hub.example/quang/ants#157";
+    let mut task = replay(&blocked("sq-a", 1, 0, "sq-missing"));
+    task.assignee = Some(Assignee::Ant { ant: p("dev-a") });
+    task.links = vec![Link::PullRequest { url: url.to_owned(), number: Some(157), merged: None }];
+    task.result_responsibility = Some(ResultResponsibility {
+        url: url.to_owned(),
+        handoff: None,
+        hold: Some(ResultHold { reason: "waiting for parent".to_owned(), until: at(NOW - 1) }),
+        abandoned: None,
+        resumed: false,
+    });
+    let mut fixture = Fixture::new(Vec::new());
+    fixture.set = TaskSet::new(vec![task]);
+    fixture.forge = Forge::State(ResultStackEvidence { unknown: Some("stale".to_owned()), ..Default::default() });
+    let found = fixture.derive();
+    assert!(found.unknown_detectors.iter().any(|u| u.kind == BlockerKind::ResultStack && u.detail.contains("stale")));
+    assert!(found.blockers.iter().any(|b| b.cause_code == "result_hold_expired"));
+    fixture.forge = Forge::State(ResultStackEvidence {
+        pulls: vec![ants_proto::forge::ResultPull {
+            url: url.to_owned(),
+            state: ForgePullState::Open,
+            parent: None,
+            conflict: None,
+        }],
+        ..Default::default()
+    });
+    assert!(!fixture.derive().unknown_detectors.iter().any(|u| u.kind == BlockerKind::ResultStack));
+    assert!(fixture.derive().blockers.iter().any(|b| b.cause_code == "result_hold_expired"));
+}
+
+#[test]
+fn inherited_holds_follow_onward_handoffs_and_missing_evidence_never_opens_an_owner_gap() {
+    use ants_proto::{Link, ResultHold, ResultResponsibility};
+    let url = "https://hub.example/quang/ants#138";
+    let mut a = replay(&blocked("sq-a", 1, 0, "sq-missing"));
+    a.state = TaskState::Done;
+    a.links = vec![Link::PullRequest { url: url.to_owned(), number: Some(138), merged: None }];
+    a.result_responsibility = Some(ResultResponsibility {
+        url: url.to_owned(),
+        handoff: Some(tid("sq-b")),
+        hold: Some(ResultHold { reason: "parent wait".to_owned(), until: at(NOW - 1) }),
+        abandoned: None,
+        resumed: false,
+    });
+    let mut b = replay(&blocked("sq-b", 2, 0, "sq-missing"));
+    b.state = TaskState::Done;
+    b.links = a.links.clone();
+    b.result_responsibility = Some(ResultResponsibility {
+        url: url.to_owned(),
+        handoff: Some(tid("sq-c")),
+        hold: None,
+        abandoned: None,
+        resumed: false,
+    });
+    let mut c = replay(&blocked("sq-c", 3, 0, "sq-missing"));
+    c.assignee = Some(Assignee::Ant { ant: p("dev-a") });
+    c.links = a.links.clone();
+    let mut fixture = Fixture::new(Vec::new());
+    fixture.set = TaskSet::new(vec![a.clone(), b.clone(), c.clone()]);
+    fixture.forge = Forge::State(ResultStackEvidence { unknown: Some("missing".to_owned()), ..Default::default() });
+    let found = fixture.derive();
+    assert!(found.unknown_detectors.iter().any(|u| u.kind == BlockerKind::ResultStack));
+    assert!(!found.blockers.iter().any(|b| b.cause_code == "result_owner_missing"));
+    assert!(found.blockers.iter().any(|b| b.cause_code == "result_hold_expired" && b.names(&tid("sq-c"))));
+    fixture.forge = Forge::State(ResultStackEvidence {
+        pulls: vec![ants_proto::forge::ResultPull {
+            url: url.to_owned(),
+            state: ForgePullState::Open,
+            parent: None,
+            conflict: None,
+        }],
+        unknown: None,
+    });
+    let found = fixture.derive();
+    assert!(found.blockers.iter().any(|b| b.cause_code == "result_hold_expired" && b.names(&tid("sq-c"))));
+    assert!(!found.blockers.iter().any(|b| b.cause_code == "result_owner_missing"));
+    let mut missing_owner = a.clone();
+    missing_owner.result_responsibility = None;
+    fixture.set = TaskSet::new(vec![missing_owner]);
+    fixture.forge = Forge::State(ResultStackEvidence { unknown: Some("stale".to_owned()), ..Default::default() });
+    assert!(!fixture.derive().blockers.iter().any(|b| b.cause_code == "result_owner_missing"));
+    fixture.forge = Forge::State(ResultStackEvidence {
+        pulls: vec![ants_proto::forge::ResultPull {
+            url: url.to_owned(),
+            state: ForgePullState::Open,
+            parent: None,
+            conflict: None,
+        }],
+        unknown: None,
+    });
+    assert!(fixture.derive().blockers.iter().any(|b| b.cause_code == "result_owner_missing" && b.names(&tid("sq-a"))));
+    c.result_responsibility =
+        Some(ResultResponsibility { url: url.to_owned(), handoff: None, hold: None, abandoned: None, resumed: true });
+    fixture.set = TaskSet::new(vec![a, b, c]);
+    assert!(!fixture.derive().blockers.iter().any(|b| b.cause_code == "result_hold_expired"));
+}
+
+#[test]
+fn converging_handoffs_keep_the_expired_hold_in_either_insertion_order() {
+    use ants_proto::{Link, ResultHold, ResultResponsibility};
+    let url = "https://hub.example/quang/ants#138";
+    let mut a = replay(&blocked("sq-a", 1, 0, "sq-missing"));
+    a.state = TaskState::Done;
+    a.links = vec![Link::PullRequest { url: url.to_owned(), number: Some(138), merged: None }];
+    a.result_responsibility = Some(ResultResponsibility {
+        url: url.to_owned(),
+        handoff: Some(tid("sq-b")),
+        hold: None,
+        abandoned: None,
+        resumed: false,
+    });
+    let mut c = a.clone();
+    c.id = tid("sq-c");
+    c.result_responsibility = Some(ResultResponsibility {
+        url: url.to_owned(),
+        handoff: Some(tid("sq-b")),
+        hold: Some(ResultHold { reason: "converging hold".to_owned(), until: at(NOW - 1) }),
+        abandoned: None,
+        resumed: false,
+    });
+    let mut b = replay(&blocked("sq-b", 2, 0, "sq-missing"));
+    b.assignee = Some(Assignee::Ant { ant: p("dev-a") });
+    b.links = a.links.clone();
+    for tasks in [vec![a.clone(), b.clone(), c.clone()], vec![c.clone(), b.clone(), a.clone()]] {
+        let mut fixture = Fixture::new(Vec::new());
+        fixture.set = TaskSet::new(tasks);
+        fixture.forge = Forge::State(ResultStackEvidence {
+            pulls: vec![ants_proto::forge::ResultPull {
+                url: url.to_owned(),
+                state: ForgePullState::Open,
+                parent: None,
+                conflict: None,
+            }],
+            unknown: None,
+        });
+        assert!(
+            fixture.derive().blockers.iter().any(|b| b.cause_code == "result_hold_expired" && b.names(&tid("sq-b")))
+        );
+        let mut resumed = b.clone();
+        resumed.result_responsibility = Some(ResultResponsibility {
+            url: url.to_owned(),
+            handoff: None,
+            hold: None,
+            abandoned: None,
+            resumed: true,
+        });
+        fixture.set = TaskSet::new(vec![a.clone(), resumed, c.clone()]);
+        assert!(!fixture.derive().blockers.iter().any(|b| b.cause_code == "result_hold_expired"));
+    }
+}
+
+#[test]
+fn deeper_expired_holds_survive_nearer_future_holds_and_live_unrelated_handoff_branches() {
+    use ants_proto::{Link, ResultHold, ResultResponsibility};
+    let url = "https://hub.example/quang/ants#138";
+    let base = |id: &str, state: TaskState, target: Option<&str>, hold: Option<ResultHold>| {
+        let mut t = replay(&blocked(id, 1, 0, "sq-missing"));
+        t.state = state;
+        t.assignee = (state == TaskState::Open).then(|| Assignee::Ant { ant: p("dev-a") });
+        t.links = vec![Link::PullRequest { url: url.to_owned(), number: Some(138), merged: None }];
+        t.result_responsibility = Some(ResultResponsibility {
+            url: url.to_owned(),
+            handoff: target.map(tid),
+            hold,
+            abandoned: None,
+            resumed: false,
+        });
+        t
+    };
+    let hold = |reason: &str, until| ResultHold { reason: reason.to_owned(), until: at(until) };
+    let a = base("sq-a", TaskState::Done, Some("sq-b"), Some(hold("future", NOW + 100)));
+    let b = base("sq-b", TaskState::Open, None, None);
+    let c = base("sq-c", TaskState::Done, Some("sq-d"), Some(hold("expired", NOW - 1)));
+    let d = base("sq-d", TaskState::Done, Some("sq-b"), None);
+    let mut live_a = a.clone();
+    live_a.state = TaskState::Open;
+    live_a.result_responsibility.as_mut().unwrap().hold = None;
+    let mut live_c = c.clone();
+    live_c.result_responsibility.as_mut().unwrap().handoff = Some(tid("sq-b"));
+    for tasks in [vec![a, b.clone(), c, d.clone()], vec![live_a, b.clone(), live_c, d]] {
+        let mut fixture = Fixture::new(Vec::new());
+        fixture.set = TaskSet::new(tasks.clone());
+        fixture.forge = Forge::State(ResultStackEvidence {
+            pulls: vec![ants_proto::forge::ResultPull {
+                url: url.to_owned(),
+                state: ForgePullState::Open,
+                parent: None,
+                conflict: None,
+            }],
+            unknown: None,
+        });
+        let found = fixture.derive();
+        assert!(
+            found
+                .blockers
+                .iter()
+                .any(|b| b.cause_code == "result_hold_expired" && b.names(&tid("sq-b")) && b.cause.contains("expired")),
+            "{found:?}"
+        );
+        let mut resumed = b.clone();
+        resumed.result_responsibility.as_mut().unwrap().resumed = true;
+        let tasks = tasks.into_iter().map(|t| if t.id == resumed.id { resumed.clone() } else { t }).collect::<Vec<_>>();
+        fixture.set = TaskSet::new(tasks);
+        assert!(
+            !fixture.derive().blockers.iter().any(|b| b.cause_code == "result_hold_expired" && b.names(&tid("sq-b")))
+        );
+    }
+}
+
+#[test]
 fn a_two_hop_cycle_across_boards_is_one_blocker_with_its_owner_cause_elapsed_time_and_action() {
     let fixture = Fixture::new(vec![parked("sq-a", "dev-a", 10, 5, "ot-b"), blocked("ot-b", 20, 20, "sq-a")]);
     assert_eq!(cycle_tasks(&fixture.set, at(NOW)), BTreeSet::from([tid("sq-a"), tid("ot-b")]));

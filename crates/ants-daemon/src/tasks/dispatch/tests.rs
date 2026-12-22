@@ -376,6 +376,8 @@ fn task(base: &str) -> Task {
         priority_seq: 0,
         pending_removal_watches: Vec::new(),
         pending_duplicate: None,
+        result_responsibility: None,
+        result_responsibilities: Vec::new(),
     }
 }
 

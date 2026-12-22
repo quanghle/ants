@@ -9,16 +9,51 @@ use std::collections::{BTreeMap, BTreeSet};
 use ants_client::blockers::{self, Blockers, Clock, FocusPolicy, Forge, Sources};
 use ants_client::tasks::StoredTask;
 use ants_proto::{
-    Assignee, Board, ColonyEntry, FOCUS_KEY, FocusRecord, MilestoneId, MilestoneRecord, TaskId, TaskRefusal, TaskSet,
-    TeamDirectory, UserId,
+    Assignee, Board, ColonyEntry, FOCUS_KEY, FocusRecord, MilestoneId, MilestoneRecord, TaskId, TaskReadOp,
+    TaskReadOutcome, TaskRefusal, TaskSet, TeamDirectory, UserId,
 };
 use anyhow::{Context as _, Result};
 use chrono::Utc;
 
 use super::Stores;
+use super::keeper::{Keeping, read_of};
 
 /// How many holders' queues are read at once.
 const HOLDER_READS: usize = 8;
+
+/// The latest linked result URLs, bounded as the signer's read accepts them.
+pub(crate) fn result_urls(set: &TaskSet) -> Vec<String> {
+    set.result_urls()
+}
+
+/// The forge evidence read directly by a human's CLI, which may read the bus state.
+pub async fn forge(stores: &Stores, urls: &[String]) -> Forge {
+    match super::keeper::forge::stacks::read(&stores.tasks, urls).await {
+        Ok(evidence) => Forge::State(evidence),
+        Err(error) => Forge::Unreadable(format!("{error:#}")),
+    }
+}
+
+/// An ant asks the signer for just the safe parent/conflict fields, never reading the forge state itself.
+pub(crate) async fn stacks(keeping: &Keeping, by: &UserId, urls: Vec<String>) -> Forge {
+    if urls.is_empty() {
+        return Forge::None;
+    }
+    let truncated = urls.len() > 256;
+    let urls = urls.into_iter().take(256).collect();
+    match keeping.read(&read_of(by, TaskReadOp::ResultStacks { urls })).await {
+        Ok(Some(TaskReadOutcome::ResultStacks(mut evidence))) => {
+            if truncated {
+                evidence.unknown = Some("more than 256 result pull requests; stack evidence is incomplete".to_owned());
+            }
+            Forge::State(*evidence)
+        }
+        Ok(Some(TaskReadOutcome::Denied(denial))) => Forge::Unreadable(denial.to_string()),
+        Ok(Some(_)) => Forge::Unreadable("the keeper returned another read".to_owned()),
+        Ok(None) => Forge::Unreadable("no keeper answered the stack read".to_owned()),
+        Err(error) => Forge::Unreadable(format!("{error:#}")),
+    }
+}
 
 /// What was read of the boards, and the colony's entries and forge state read by the caller.
 pub struct Read<'a> {

@@ -11,9 +11,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+use ants_proto::forge::{ForgePullState, ResultStackEvidence};
 use ants_proto::{
-    Assignee, Board, BoardPrefix, ColonyEntry, DueReason, FocusTable, Milestone, TaskDue, TaskEvent, TaskId, TaskSet,
-    TaskState, TeamDirectory, UserId, WaitCycle, WaitEdgeKind,
+    Assignee, Board, BoardPrefix, ColonyEntry, DepKind, DueReason, FocusTable, Milestone, Task, TaskDue, TaskEvent,
+    TaskId, TaskSet, TaskState, TeamDirectory, UserId, WaitCycle, WaitEdgeKind,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,8 @@ pub enum BlockerKind {
     IdleEligiblePullRequest,
     /// A forge's CI failing again outside a change: not judged by this version of ants.
     RecurringCiFailure,
+    /// An open required result has no live owner, or its stack's root conflicts.
+    ResultStack,
 }
 
 impl BlockerKind {
@@ -54,6 +57,7 @@ impl BlockerKind {
             Self::FocusHold => "focus hold",
             Self::IdleEligiblePullRequest => "idle eligible pull request",
             Self::RecurringCiFailure => "recurring CI failure",
+            Self::ResultStack => "result pull request stack",
         }
     }
 }
@@ -207,6 +211,8 @@ pub enum Forge {
     Announced,
     /// Its state could not be read.
     Unreadable(String),
+    /// The signer supplied safe stack evidence, including any uncertainty.
+    State(ResultStackEvidence),
 }
 
 /// The milestones and board focus that dispatch reads, independently of the tasks.
@@ -305,7 +311,7 @@ pub fn derive(sources: &Sources<'_>) -> Blockers {
     unserved_workers(sources, &mut found);
     match &sources.forge {
         Forge::None => {}
-        Forge::Announced | Forge::Unreadable(_) => {
+        Forge::Announced | Forge::Unreadable(_) | Forge::State(_) => {
             for kind in [BlockerKind::IdleEligiblePullRequest, BlockerKind::RecurringCiFailure] {
                 let (reason, detail) = match &sources.forge {
                     Forge::Unreadable(why) => (UnknownReason::SourceReadFailed, format!("the forge state: {why}")),
@@ -315,6 +321,7 @@ pub fn derive(sources: &Sources<'_>) -> Blockers {
             }
         }
     }
+    result_stacks(sources, &mut found);
     found
 }
 
@@ -420,6 +427,256 @@ fn wait_cycles(sources: &Sources<'_>, found: &mut Blockers) {
             next_safe_action: bound(&action, MAX_ACTION),
         });
     }
+}
+
+/// The latest linked result of every task, including historical overrides. An explicit handoff, not a task sharing
+/// the URL, transfers responsibility. Forge parents and board blockers both provide required edges.
+fn result_stacks(sources: &Sources<'_>, found: &mut Blockers) {
+    let mut by_url: BTreeMap<String, Vec<&Task>> = BTreeMap::new();
+    let index = sources.set.result_index();
+    for (url, ids) in &index.tasks {
+        for id in ids {
+            let Some(task) = sources.set.get(id) else { continue };
+            if task.in_triage() || task.result_landed(url) {
+                continue;
+            }
+            if task.state == TaskState::Failed && task.result_for(url).is_none() && !index.has_incoming(id, url) {
+                continue;
+            }
+            by_url.entry(url.clone()).or_default().push(task);
+        }
+    }
+    if by_url.is_empty() {
+        return;
+    }
+    let evidence = match &sources.forge {
+        Forge::State(evidence) => Some(evidence),
+        _ => None,
+    };
+    let unknown = match &sources.forge {
+        Forge::Unreadable(why) => Some(why.clone()),
+        Forge::State(evidence) => evidence.unknown.clone(),
+        Forge::Announced => Some("forge stack evidence was not read".to_owned()),
+        Forge::None => None,
+    };
+    if let Some(why) = unknown {
+        found.unknown_detectors.push(UnknownDetector {
+            kind: BlockerKind::ResultStack,
+            reason: UnknownReason::SourceReadFailed,
+            board: None,
+            detail: format!("result pull request stacks: {why}"),
+        });
+    }
+    let mut parents: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(evidence) = evidence {
+        for pull in &evidence.pulls {
+            if let Some(parent) = &pull.parent {
+                parents.insert(pull.url.clone(), parent.clone());
+            }
+        }
+    }
+    for tasks in by_url.values() {
+        for task in tasks {
+            for dep in &task.deps {
+                if dep.kind != DepKind::Blocks {
+                    continue;
+                }
+                if let Some(parent) = sources.set.get(&dep.on).and_then(Task::unlanded_result)
+                    && let Some(url) = task.unlanded_result()
+                {
+                    parents.entry(url.to_owned()).or_insert_with(|| parent.to_owned());
+                }
+            }
+        }
+    }
+    for (url, tasks) in &by_url {
+        let pull = evidence.and_then(|e| e.pulls.iter().find(|p| p.url == *url));
+        if pull.is_some_and(|p| p.state != ForgePullState::Open) {
+            continue;
+        }
+        result_owner(sources, found, url, tasks, pull.is_some_and(|p| p.state == ForgePullState::Open), &index);
+    }
+    result_conflicts(sources, found, evidence, &by_url, &parents);
+}
+
+fn result_owner(
+    sources: &Sources<'_>,
+    found: &mut Blockers,
+    url: &str,
+    tasks: &[&Task],
+    open: bool,
+    index: &ants_proto::ResultIndex,
+) {
+    let context = Context { sources, boards: sources.boards.iter().map(|b| (&b.prefix, b)).collect() };
+    for task in tasks {
+        if task.state.is_closed() || task.result_for(url).is_some_and(|r| r.abandoned.is_some()) {
+            continue;
+        }
+        let Some(hold) = index.hold(sources.set, &task.id, url) else { continue };
+        if hold.until > sources.now {
+            continue;
+        }
+        let Some(owner) = context.owner(&task.id) else { continue };
+        found.blockers.push(Blocker {
+            kind: BlockerKind::ResultStack,
+            incident_id: format!("result_hold:{url}"),
+            episode_id: None,
+            task: context.task_ref(&task.id),
+            related_tasks: Vec::new(),
+            owner,
+            cause_code: "result_hold_expired".to_owned(),
+            cause: bound(&format!("result hold expired for {url}: {}", hold.reason), MAX_CAUSE),
+            since: Some(hold.until),
+            elapsed_secs: context.elapsed(Some(hold.until)),
+            next_safe_action: bound(
+                "Resume the held result or record a new hold and resumption condition; never auto-merge",
+                MAX_ACTION,
+            ),
+        });
+    }
+    if !open {
+        return;
+    }
+    let closed: Vec<_> = tasks.iter().filter(|t| t.state.is_closed()).collect();
+    let mut gaps = Vec::new();
+    for task in tasks {
+        if task.result_for(url).is_some_and(|r| r.abandoned.is_some()) {
+            continue;
+        }
+        if task.state.is_closed() {
+            let handoff = task.result_for(url).and_then(|r| r.handoff.as_ref());
+            if task.state == TaskState::Done || index.has_incoming(&task.id, url) {
+                if handoff.is_none() || !owned(sources.set, handoff, url) {
+                    gaps.push(*task);
+                }
+            } else if handoff.is_some() && !owned(sources.set, handoff, url) {
+                gaps.push(*task);
+            }
+        } else if !task.has_result_owner()
+            && !closed.iter().any(|t| t.result_for(url).and_then(|r| r.handoff.as_ref()) == Some(&task.id))
+        {
+            gaps.push(*task);
+        }
+    }
+    if !gaps.is_empty() {
+        let task = gaps[0];
+        let Some(owner) = context.owner(&task.id) else { return };
+        let related =
+            tasks.iter().filter(|t| t.id != task.id).take(MAX_RELATED).map(|t| context.task_ref(&t.id)).collect();
+        found.blockers.push(Blocker {
+            kind: BlockerKind::ResultStack,
+            incident_id: format!("result_owner:{url}"),
+            episode_id: None,
+            task: context.task_ref(&task.id),
+            related_tasks: related,
+            owner,
+            cause_code: "result_owner_missing".to_owned(),
+            cause: bound(&format!("no tracked live owner for {url}; hand off or explicitly abandon it"), MAX_CAUSE),
+            since: Some(task.updated_at),
+            elapsed_secs: context.elapsed(Some(task.updated_at)),
+            next_safe_action: bound(
+                &format!("Hand off {} to a live task with a named owner, or record explicit abandonment", task.id),
+                MAX_ACTION,
+            ),
+        });
+    }
+}
+
+fn result_conflicts(
+    sources: &Sources<'_>,
+    found: &mut Blockers,
+    evidence: Option<&ResultStackEvidence>,
+    by_url: &BTreeMap<String, Vec<&Task>>,
+    parents: &BTreeMap<String, String>,
+) {
+    let Some(evidence) = evidence else { return };
+    let context = Context { sources, boards: sources.boards.iter().map(|b| (&b.prefix, b)).collect() };
+    for root in evidence.pulls.iter().filter(|p| p.conflict.is_some() && p.state == ForgePullState::Open) {
+        let mut affected = BTreeSet::new();
+        for start in by_url.keys() {
+            let mut current = start.as_str();
+            let mut seen = BTreeSet::new();
+            while seen.insert(current.to_owned()) {
+                if current == root.url {
+                    if let Some(tasks) = by_url.get(start) {
+                        affected.extend(
+                            tasks
+                                .iter()
+                                .filter(|t| t.result_for(start).is_none_or(|r| r.abandoned.is_none()))
+                                .map(|t| t.id.clone()),
+                        );
+                    }
+                    break;
+                }
+                let Some(parent) = parents.get(current) else { break };
+                current = parent;
+            }
+        }
+        if affected.is_empty() {
+            continue;
+        }
+        let primary = by_url
+            .get(&root.url)
+            .and_then(|tasks| tasks.iter().find(|t| !t.state.is_closed()).copied())
+            .or_else(|| by_url.get(&root.url).and_then(|tasks| tasks.first().copied()))
+            .or_else(|| affected.iter().find_map(|id| sources.set.get(id)));
+        let Some(task) = primary else { continue };
+        let Some(owner) = context.owner(&task.id) else { continue };
+        let related =
+            affected.iter().filter(|id| **id != task.id).take(MAX_RELATED).map(|id| context.task_ref(id)).collect();
+        found.blockers.push(Blocker {
+            kind: BlockerKind::ResultStack,
+            incident_id: format!("result_conflict:{}", root.url),
+            episode_id: None,
+            task: context.task_ref(&task.id),
+            related_tasks: related,
+            owner,
+            cause_code: "result_root_conflict".to_owned(),
+            cause: bound(
+                &format!(
+                    "root {} conflicts: {}; affected: {}",
+                    root.url,
+                    root.conflict.as_deref().unwrap_or("conflict"),
+                    affected.iter().map(TaskId::as_str).collect::<Vec<_>>().join(", ")
+                ),
+                MAX_CAUSE,
+            ),
+            since: Some(task.updated_at),
+            elapsed_secs: context.elapsed(Some(task.updated_at)),
+            next_safe_action: bound(
+                "Resolve the root conflict and keep review; never auto-merge or bypass checks",
+                MAX_ACTION,
+            ),
+        });
+    }
+}
+
+fn owned(set: &TaskSet, task: Option<&TaskId>, url: &str) -> bool {
+    let mut current = task;
+    let mut seen = BTreeSet::new();
+    while let Some(id) = current {
+        if !seen.insert(id.clone()) {
+            return false;
+        }
+        let Some(task) = set.get(id) else { return false };
+        if task.result_landed(url) {
+            return false;
+        }
+        if let Some(result) = task.result_for(url) {
+            if result.abandoned.is_some() {
+                return true;
+            }
+            if let Some(next) = &result.handoff {
+                if task.state.is_closed() {
+                    current = Some(next);
+                    continue;
+                }
+                return task.has_result_owner();
+            }
+        }
+        return task.has_result_owner();
+    }
+    false
 }
 
 fn unserved_workers(sources: &Sources<'_>, found: &mut Blockers) {

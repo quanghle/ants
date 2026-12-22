@@ -269,7 +269,30 @@ impl Leads<'_> {
             escalate_after: self.escalate_after,
             now,
         };
-        Some(plan(&look))
+        let mut plan = plan(&look);
+        let boards: Vec<_> = snapshot.boards.iter().map(|w| w.board.clone()).collect();
+        let tasks = snapshot.boards.iter().flat_map(|w| w.tasks.iter().map(|s| s.task.clone()));
+        let set = ants_proto::TaskSet::new(tasks);
+        let urls = crate::tasks::blockers::result_urls(&set);
+        let forge = crate::tasks::blockers::stacks(&self.keeping, self.me, urls).await;
+        let sources = ants_client::blockers::Sources {
+            boards: &boards,
+            set: &set,
+            unreadable_boards: &[],
+            histories: &Default::default(),
+            directory: Some(directory),
+            colony: colony.as_deref(),
+            queue: &[],
+            failed_holders: &BTreeSet::new(),
+            policy: None,
+            policy_error: None,
+            forge,
+            now,
+            clock: ants_client::blockers::Clock::Server,
+        };
+        let found = ants_client::blockers::derive(&sources);
+        result_digest(&mut plan, found, &set, &boards, directory, self.me);
+        Some(plan)
     }
 
     /// Read the colony as one snapshot. A malformed entry cannot be used to declare its ant offline.
@@ -285,7 +308,53 @@ impl Leads<'_> {
             })
             .collect()
     }
+}
 
+pub(super) fn result_digest(
+    plan: &mut Plan,
+    found: ants_client::blockers::Blockers,
+    set: &ants_proto::TaskSet,
+    boards: &[ants_proto::Board],
+    directory: &TeamDirectory,
+    me: &UserId,
+) {
+    let urls = set.result_urls();
+    for blocker in found.blockers.into_iter().filter(|b| b.kind == ants_client::blockers::BlockerKind::ResultStack) {
+        if blocker.owner.lead.as_ref() != Some(me) {
+            continue;
+        }
+        let Some(task) = set.get(&blocker.task.task) else { continue };
+        plan.digest.items.push(super::Item {
+            concern: super::Concern::ResultStack,
+            task: task.id.clone(),
+            priority: task.priority,
+            episode: Some(blocker.incident_id),
+            line: format!("{}: {}. Next: {}", task.id, blocker.cause, blocker.next_safe_action),
+        });
+    }
+    for unknown in
+        found.unknown_detectors.into_iter().filter(|u| u.kind == ants_client::blockers::BlockerKind::ResultStack)
+    {
+        if let Some(task) = set.tasks().find(|t| {
+            urls.iter().any(|url| t.result_unlanded(url) || t.result_for(url).is_some() && !t.result_landed(url))
+                && boards
+                    .iter()
+                    .find(|b| b.prefix == t.id.board())
+                    .is_some_and(|b| directory.lead_of(&b.team).ok() == Some(me))
+        }) {
+            plan.digest.items.push(super::Item {
+                concern: super::Concern::ResultUnknown,
+                task: task.id.clone(),
+                priority: task.priority,
+                episode: Some("result_stack_evidence".to_owned()),
+                line: unknown.detail,
+            });
+            break;
+        }
+    }
+}
+
+impl Leads<'_> {
     /// Read each holder once. Capacity and idleness use the holder's entries across all boards.
     async fn entries(&self, directory: &TeamDirectory, watched: &[Watched]) -> QueueSnapshot {
         let mut holders = BTreeSet::new();

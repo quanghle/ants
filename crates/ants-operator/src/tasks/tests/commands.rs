@@ -67,6 +67,21 @@ async fn run_board(nats: &Nats<'_>, args: &str) -> Result<String, String> {
     Box::pin(board(nats, board_command(args))).await.map(|lines| lines.join("\n")).map_err(|e| format!("{e:#}"))
 }
 
+#[test]
+fn result_commands_parse_handoffs_holds_resumption_and_abandonment() {
+    let pr = "https://hub.example/quang/ants#7";
+    assert!(
+        matches!(task_command(&format!("handoff sq-a sq-b --pr {pr}")), TaskCommand::Handoff { target, pr: Some(url), .. } if target == "sq-b".parse().unwrap() && url == pr)
+    );
+    assert!(
+        matches!(task_command("hold sq-a --reason 'after parent' --until 2026-12-21T12:00:00Z"), TaskCommand::Hold { reason, .. } if reason == "after parent")
+    );
+    assert!(matches!(task_command("resume sq-a"), TaskCommand::Resume { pr: None, .. }));
+    assert!(
+        matches!(task_command("abandon sq-a --reason 'explicitly abandoned'"), TaskCommand::Abandon { reason, .. } if reason == "explicitly abandoned")
+    );
+}
+
 async fn milestone(nats: &Nats<'_>, args: &str) -> Result<String, String> {
     let Command::Milestone(command) = parse(&format!("milestone {args}")) else { panic!("{args}") };
     Box::pin(crate::cmd::milestone::exec(nats, command, |_| None))

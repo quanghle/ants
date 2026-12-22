@@ -197,7 +197,7 @@ impl Inbox<'_> {
         let publish_notice = match (publishing, &branch) {
             (Some((publisher, worktrees)), Some(branch)) if !cancelled => {
                 let policy = self.pool.launch().policy();
-                let published = self.acking(msg, publisher.publish(worktrees, branch, policy)).await;
+                let published = self.acking(msg, Box::pin(publisher.publish(worktrees, branch, policy))).await;
                 published.map(|(notice, url)| {
                     if let Some(url) = url {
                         self.attempts.send(Event::Published { thread: thread.clone(), url });

@@ -98,6 +98,11 @@ settings say `trails` optional (`ants colony set --trails optional`), or an ant 
 | Waiting on something named | `task_wait` `{"kind": …, "on": …}` (below) |
 | Not this ant's to finish | `task_release` `{"reason": "what stands in the way, and what was done so far"}` |
 
+An unlanded result stays live unless a lead or human records a handoff to a live task with a named owner and the same
+result (`task` action `handoff`, `on: TARGET`), or records explicit abandonment (`abandon`, `reason`). Successors also
+need an onward handoff before closing early. A deliberate hold records `reason` and `deadline` (`hold`); `resume`
+clears it. Expiry is reported, never auto-merged. `show` and `why` list required parent conflicts and ownership gaps.
+
 Each acts on the task this thread holds; `task` names another task this ant holds. With none of them:
 
 - background commands of the turn still running (a build, a test run): the daemon parks the task on them and wakes

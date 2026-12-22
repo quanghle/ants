@@ -7230,6 +7230,13 @@
               "null"
             ]
           },
+          "parent": {
+            "description": "The required parent of a stacked pull, when the forge supplies it; a URL or `#N` on this repository.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "pull": {
             "format": "uint64",
             "minimum": 0,
@@ -15277,6 +15284,183 @@
         ],
         "type": "object"
       },
+      "ResultAction": {
+        "description": "An explicit change of responsibility for a result pull request.",
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "handoff",
+                "type": "string"
+              },
+              "task": {
+                "$ref": "#/components/schemas/TaskId"
+              }
+            },
+            "required": [
+              "kind",
+              "task"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "hold",
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "until": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "reason",
+              "until"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "resume",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "abandon",
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "reason"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ResultHold": {
+        "description": "A deliberate hold retains the current owner and a condition for resumption.",
+        "properties": {
+          "reason": {
+            "type": "string"
+          },
+          "until": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "until"
+        ],
+        "type": "object"
+      },
+      "ResultPull": {
+        "description": "The safe, minimal stack evidence a signer may return to a task reader.",
+        "properties": {
+          "conflict": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/ForgePullState"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "state"
+        ],
+        "type": "object"
+      },
+      "ResultResponsibility": {
+        "description": "The explicit responsibility of a linked result: it remains on a closed task for audit and stack traversal.",
+        "properties": {
+          "abandoned": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "handoff": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hold": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ResultHold"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "resumed": {
+            "type": "boolean"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      },
+      "ResultStackEvidence": {
+        "description": "Stack evidence from the active forge, or why it cannot be judged.",
+        "properties": {
+          "pulls": {
+            "items": {
+              "$ref": "#/components/schemas/ResultPull"
+            },
+            "type": "array"
+          },
+          "unknown": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "pulls"
+        ],
+        "type": "object"
+      },
       "ResyncReason": {
         "description": "Why one scope must discard its entities and revision memory and take a fresh snapshot.",
         "enum": [
@@ -17432,6 +17616,24 @@
             "description": "Whether its assignment to an ant is recoverable: ready and unstarted past its assigned clock while its ant is\nheld, at its cap or served by no daemon, it goes back to its board's pool once ([`TaskChange::Recovered`]).\nNever of a review or a decision, nor of a task assigned to other than an ant.",
             "type": "boolean"
           },
+          "result_responsibilities": {
+            "description": "Earlier recorded results, retained when a newer linked result is acted on.",
+            "items": {
+              "$ref": "#/components/schemas/ResultResponsibility"
+            },
+            "type": "array"
+          },
+          "result_responsibility": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ResultResponsibility"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Responsibility for the current unlanded result, including an explicit handoff, hold or abandonment."
+          },
           "review": {
             "anyOf": [
               {
@@ -18185,6 +18387,27 @@
             "required": [
               "op",
               "note"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Set or clear the responsibility for a linked result pull request.",
+            "properties": {
+              "action": {
+                "$ref": "#/components/schemas/ResultAction"
+              },
+              "op": {
+                "const": "result_responsibility",
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "op",
+              "url",
+              "action"
             ],
             "type": "object"
           },
@@ -19103,6 +19326,26 @@
               "task"
             ],
             "type": "object"
+          },
+          {
+            "description": "The required parent chain of linked result pull requests, from the forge state the signer may read.",
+            "properties": {
+              "kind": {
+                "const": "result_stacks",
+                "type": "string"
+              },
+              "urls": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "urls"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -19153,6 +19396,19 @@
             "properties": {
               "outcome": {
                 "const": "task_why",
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcome"
+            ],
+            "type": "object"
+          },
+          {
+            "$ref": "#/components/schemas/ResultStackEvidence",
+            "properties": {
+              "outcome": {
+                "const": "result_stacks",
                 "type": "string"
               }
             },

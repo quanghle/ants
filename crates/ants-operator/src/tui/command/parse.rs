@@ -178,7 +178,7 @@ pub const COMMANDS: &[Row] = &[
         "create TITLE --board PREFIX [--priority N] [--assign WHO] [--no-trail] | update TASK --no-trail|--trail \
          [--title TITLE] | show TASK | list [--board PREFIX] | ready [--board PREFIX] | why TASK | assign TASK WHO | \
          defer TASK WHEN | undefer TASK | close TASK --reason REASON | accept TASK | reopen TASK | history TASK",
-        "create, update, show, list, assign, defer, close, accept or reopen the tasks of the boards as ants task \
+        "create, update, show, list, assign, defer, close, hand off, hold, resume, abandon, accept or reopen the tasks of the boards as ants task \
          does, with its flags; more than two lines show in the pager",
         Needs::Nothing,
     ),

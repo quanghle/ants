@@ -86,12 +86,17 @@ pub async fn blockers(
     boards: &[Board],
     read: &Tasks,
 ) -> ants_client::blockers::Blockers {
-    use ants_client::blockers::Forge;
     let colony = crate::ants::colony::read(js).await.ok();
-    let forge = match ants_daemon::tasks::keeper::announcement(js, domain).await {
-        Ok(None) => Forge::None,
-        Ok(Some(_)) => Forge::Announced,
-        Err(e) => Forge::Unreadable(format!("{e:#}")),
+    let urls = read.set.result_urls();
+    let forge = if urls.is_empty() {
+        use ants_client::blockers::Forge;
+        match ants_daemon::tasks::keeper::announcement(js, domain).await {
+            Ok(None) => Forge::None,
+            Ok(Some(_)) => Forge::Announced,
+            Err(e) => Forge::Unreadable(format!("{e:#}")),
+        }
+    } else {
+        ants_daemon::tasks::blockers::forge(stores, &urls).await
     };
     let read = ants_daemon::tasks::blockers::Read {
         boards,
@@ -442,6 +447,9 @@ pub fn show_lines(
     if let Some(reason) = &task.reason {
         field("reason", crate::text::one_line(reason, REASON_WIDTH));
     }
+    if let Some(result) = &task.result_responsibility {
+        field("result responsibility", result.to_string());
+    }
     for dep in &task.deps {
         let state = set.get(&dep.on).map_or("missing", |t| t.state.as_str());
         field(dep.kind.shown(), format!("{} ({state})", dep.on));
@@ -620,6 +628,7 @@ pub fn event_line(seq: u64, event: &TaskEvent) -> String {
         TaskChange::LinkReplaced { from, to } => format!("replaced {} by {}", link_text(from), link_text(to)),
         TaskChange::ReferenceRemoved { url } => format!("removed link {url}"),
         TaskChange::Noted { note, .. } => format!("note: {}", crate::text::one_line(note, REASON_WIDTH)),
+        TaskChange::ResultResponsibility { url, action } => format!("result {url}: {action}"),
         TaskChange::Edited { no_trail: Some(true), .. } => "edited: no_trail set".to_owned(),
         TaskChange::Edited { no_trail: Some(false), .. } => "edited: no_trail cleared".to_owned(),
         TaskChange::DuplicateSettled { skipped } if !skipped.is_empty() => {

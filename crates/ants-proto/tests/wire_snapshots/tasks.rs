@@ -7,6 +7,41 @@ fn tid(id: &str) -> TaskId {
     id.parse().unwrap()
 }
 
+#[test]
+fn result_responsibility_and_actions_round_trip() {
+    let url = "https://hub.example/quang/ants#7";
+    let responsibility = ResultResponsibility {
+        url: url.to_owned(),
+        handoff: Some(tid("sq-next")),
+        hold: Some(ResultHold { reason: "after parent lands".to_owned(), until: at(50) }),
+        abandoned: Some("explicitly abandoned".to_owned()),
+        resumed: true,
+    };
+    let encoded = serde_json::to_value(&responsibility).unwrap();
+    assert_eq!(encoded["handoff"], "sq-next");
+    assert_eq!(encoded["hold"]["until"], "2025-01-01T12:50:00Z");
+    assert_eq!(encoded["resumed"], true);
+    let decoded: ResultResponsibility = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded, responsibility);
+    let mut task = TaskDraft::new("result history", 2).task(tid("sq-a"), &user("lead"), at(1)).unwrap();
+    task.result_responsibilities.push(responsibility);
+    let encoded = serde_json::to_value(&task).unwrap();
+    assert_eq!(encoded["result_responsibilities"][0]["resumed"], true);
+    let decoded: Task = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded.result_for(url).unwrap().handoff, Some(tid("sq-next")));
+    for action in [
+        ResultAction::Handoff { task: tid("sq-next") },
+        ResultAction::Hold { reason: "after parent lands".to_owned(), until: at(50) },
+        ResultAction::Resume,
+        ResultAction::Abandon { reason: "explicitly abandoned".to_owned() },
+    ] {
+        let change = TaskChange::ResultResponsibility { url: url.to_owned(), action };
+        let encoded = serde_json::to_value(&change).unwrap();
+        assert_eq!(encoded["op"], "result_responsibility");
+        assert_eq!(serde_json::from_value::<TaskChange>(encoded).unwrap(), change);
+    }
+}
+
 fn draft() -> TaskDraft {
     TaskDraft {
         title: "Port the tab bar".to_owned(),
@@ -113,6 +148,8 @@ fn a_task_as_folded_from_its_log() {
         priority_seq: 0,
         pending_removal_watches: Vec::new(),
         pending_duplicate: None,
+        result_responsibility: None,
+        result_responsibilities: Vec::new(),
     };
     snap("task", &task);
     let assignees = [

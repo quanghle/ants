@@ -51,6 +51,7 @@ fn pull(state: ForgePullState) -> ForgePull {
         task: Some("ants-snm.1".parse().unwrap()),
         thread: Some(thread()),
         state,
+        parent: None,
         merge_readiness: None,
         review_status: None,
         merge_sha: Some("fedcba9876543210fedcba9876543210fedcba98".to_owned()),
@@ -136,6 +137,27 @@ fn forge_keys() {
         ForgeRunUrl::parse("https://hub.example/quang/ants/runs/R-1").unwrap().to_string(),
     ];
     snap_line("forge_urls", &urls.join("\n"));
+}
+
+#[test]
+fn parent_and_safe_stack_evidence_are_additive() {
+    let mut pull = pull(ForgePullState::Open);
+    pull.parent = Some("#6".to_owned());
+    let encoded = serde_json::to_value(&pull).unwrap();
+    assert_eq!(encoded["parent"], "#6");
+    let decoded: ForgePull = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded.parent.as_deref(), Some("#6"));
+    let evidence = ResultStackEvidence {
+        pulls: vec![ResultPull {
+            url: pull.url,
+            state: ForgePullState::Open,
+            parent: Some("#6".to_owned()),
+            conflict: Some("conflicts with main".to_owned()),
+        }],
+        unknown: Some("missing #6".to_owned()),
+    };
+    let decoded: ResultStackEvidence = serde_json::from_value(serde_json::to_value(&evidence).unwrap()).unwrap();
+    assert_eq!(decoded, evidence);
 }
 
 /// An event of the pull request 7, fully populated, with `change`.

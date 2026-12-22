@@ -93,6 +93,63 @@ pub struct TaskSet {
     children: BTreeMap<TaskId, BTreeSet<TaskId>>,
 }
 
+/// The task references and handoff edges used by a single result-stack derivation.
+#[derive(Debug, Default)]
+pub struct ResultIndex {
+    pub urls: BTreeSet<String>,
+    pub tasks: BTreeMap<String, BTreeSet<TaskId>>,
+    pub incoming: BTreeMap<TaskId, BTreeSet<String>>,
+    predecessors: BTreeMap<(TaskId, String), BTreeSet<TaskId>>,
+}
+
+impl ResultIndex {
+    /// Whether this URL is an open inherited obligation of `task`.
+    pub fn has_incoming(&self, task: &TaskId, url: &str) -> bool {
+        self.incoming.get(task).is_some_and(|urls| urls.contains(url))
+    }
+
+    /// The current owner's hold, or the earliest applicable hold across closed predecessor paths.
+    pub fn hold<'a>(&self, set: &'a TaskSet, owner: &TaskId, url: &str) -> Option<&'a super::ResultHold> {
+        let mut frontier = BTreeSet::from([owner.clone()]);
+        let mut seen = BTreeSet::new();
+        let mut holds = Vec::new();
+        while !frontier.is_empty() {
+            let mut next = BTreeSet::new();
+            for id in frontier {
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                let Some(task) = set.get(&id) else { continue };
+                if let Some(result) = task.result_for(url) {
+                    if result.abandoned.is_some() || result.resumed {
+                        if &id == owner {
+                            return None;
+                        }
+                        continue;
+                    }
+                    if let Some(hold) = &result.hold {
+                        if &id == owner {
+                            return Some(hold);
+                        }
+                        holds.push(hold);
+                        continue;
+                    }
+                }
+                if let Some(previous) = self.predecessors.get(&(id, url.to_owned())) {
+                    next.extend(
+                        previous
+                            .iter()
+                            .filter(|previous| set.get(previous).is_some_and(|source| source.state.is_closed()))
+                            .cloned(),
+                    );
+                }
+            }
+            frontier = next;
+        }
+        holds.into_iter().min_by_key(|h| (h.until, &h.reason))
+    }
+}
+
 impl TaskSet {
     pub fn new(tasks: impl IntoIterator<Item = Task>) -> Self {
         let mut set = Self::default();
@@ -109,6 +166,49 @@ impl TaskSet {
     /// Every task, by id.
     pub fn tasks(&self) -> impl Iterator<Item = &Task> {
         self.tasks.values()
+    }
+
+    /// The open, tracked handoff obligations for `task`, even when a newer result was linked.
+    pub fn result_incoming(&self, task: &TaskId) -> Vec<String> {
+        self.result_index().incoming.get(task).cloned().unwrap_or_default().into_iter().collect()
+    }
+
+    /// Result URLs with explicit responsibility as well as the latest unlanded result of every task.
+    pub fn result_urls(&self) -> Vec<String> {
+        self.result_index().urls.into_iter().collect()
+    }
+
+    /// Build the tracked results and handoff edges once for a reader deriving many blockers.
+    pub fn result_index(&self) -> ResultIndex {
+        let mut index = ResultIndex::default();
+        for task in self.tasks.values() {
+            if let Some(url) = task.unlanded_result() {
+                index.tasks.entry(url.to_owned()).or_default().insert(task.id.clone());
+            }
+            for result in task.result_records() {
+                if task.result_landed(&result.url) {
+                    continue;
+                }
+                if result.handoff.is_some() || result.hold.is_some() || result.abandoned.is_some() || result.resumed {
+                    index.tasks.entry(result.url.clone()).or_default().insert(task.id.clone());
+                }
+                if let Some(target) = &result.handoff
+                    && result.abandoned.is_none()
+                    && self.get(target).is_some_and(|t| !t.result_landed(&result.url))
+                {
+                    index.incoming.entry(target.clone()).or_default().insert(result.url.clone());
+                    index.predecessors.entry((target.clone(), result.url.clone())).or_default().insert(task.id.clone());
+                    index.tasks.entry(result.url.clone()).or_default().insert(target.clone());
+                }
+            }
+        }
+        index.urls = index.tasks.keys().cloned().collect();
+        index
+    }
+
+    /// A live owner inherited a hold from a previous task unless a downstream record explicitly resumed it.
+    pub fn result_hold(&self, task: &TaskId, url: &str) -> Option<&super::ResultHold> {
+        self.result_index().hold(self, task, url)
     }
 
     pub fn len(&self) -> usize {

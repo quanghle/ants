@@ -6,8 +6,8 @@ use std::fmt::Write as _;
 use ants_client::tasks::Resume;
 use ants_proto::{
     BoardPrefix, CloseDuplicate, ColonyEntry, DepKind, Dependency, DispatchRank, DueReason, Link, MilestoneId,
-    MilestoneOp, Requester, Resolution, TaskChange, TaskDraft, TaskId, TaskKind, TaskOp, TaskOutcome, TaskReadOp,
-    TaskReadOutcome, TaskRefusal, TaskRequest, ThreadId,
+    MilestoneOp, Requester, Resolution, ResultAction, TaskChange, TaskDraft, TaskId, TaskKind, TaskOp, TaskOutcome,
+    TaskReadOp, TaskReadOutcome, TaskRefusal, TaskRequest, ThreadId,
 };
 use chrono::Utc;
 use futures::FutureExt as _;
@@ -71,15 +71,19 @@ impl Hub {
                 let resume = colony.clone().map(Option::unwrap_or_default);
                 Ok(show_with_details(
                     &history,
-                    |deadline| Box::pin(details(access, &id, colony, deadline)),
+                    |deadline| Box::pin(details(access, &id, &self.ant, colony, deadline)),
                     Box::pin(open_questions(access, &history.task)),
                     resume,
                     TASK_READ_BUDGET,
                 )
                 .await)
             }
-            "why" => self.task_why(access, needed()?).await,
+            "why" => Box::pin(self.task_why(access, needed()?)).await,
             "close" => self.task_close(thread, args).await,
+            "handoff" | "hold" | "resume" | "abandon" => {
+                let id = needed()?;
+                self.result_responsibility(thread, access, id, &action, args).await
+            }
             "create" => {
                 let untrusted = self.may_create(thread).await?;
                 self.create(thread, args, untrusted.as_deref()).await
@@ -145,16 +149,58 @@ impl Hub {
             "no_trail" => self.task_no_trail(thread, args).await,
             other => Err(format!(
                 "{other}: the action is list, show, create, assign, note, add_reference, remove_reference, \
-                 add_dependency, remove_dependency, supply_input, why, close or no_trail"
+                 add_dependency, remove_dependency, supply_input, why, close, handoff, hold, resume, abandon or no_trail"
             )),
         }
+    }
+
+    async fn result_responsibility(
+        &self,
+        thread: &ThreadId,
+        access: &TaskAccess,
+        id: TaskId,
+        action: &str,
+        args: TaskArgs,
+    ) -> Result<String, String> {
+        self.may_write(thread).await?;
+        let action = match action {
+            "handoff" => ResultAction::Handoff {
+                task: task_id(args.on.as_deref().ok_or("handoff takes the successor task (`on`)")?)?,
+            },
+            "hold" => ResultAction::Hold {
+                reason: args.reason.filter(|r| !r.trim().is_empty()).ok_or("hold takes `reason`")?,
+                until: super::time(args.deadline.as_deref().ok_or("hold takes `deadline`")?, Utc::now())?,
+            },
+            "resume" => ResultAction::Resume,
+            "abandon" => ResultAction::Abandon {
+                reason: args.reason.filter(|r| !r.trim().is_empty()).ok_or("abandon takes `reason`")?,
+            },
+            _ => unreachable!(),
+        };
+        let url = match args.url {
+            Some(url) => url,
+            None => read_task(access, &id)
+                .await?
+                .task
+                .unlanded_result()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("task {id} has no unlanded result; name one with `url`"))?,
+        };
+        let task = self
+            .ask_task(
+                thread,
+                TaskOp::Change { task: id, change: TaskChange::ResultResponsibility { url, action } },
+                None,
+            )
+            .await?;
+        Ok(format!("Result responsibility recorded on task {task}."))
     }
 
     /// `task why`: every reason `id` is not ready, then the focus hold the keeper reads for it.
     async fn task_why(&self, access: &TaskAccess, id: TaskId) -> Result<String, String> {
         let request = crate::tasks::keeper::read_of(&self.ant, TaskReadOp::TaskWhy { task: id.clone() });
         let keeper = tokio::time::timeout(TASK_READ_BUDGET, access.keeping.read(&request));
-        let (text, keeper) = tokio::join!(why(access, &id, self.read_colony(), TASK_READ_BUDGET), keeper);
+        let (text, keeper) = tokio::join!(why(access, &id, &self.ant, self.read_colony(), TASK_READ_BUDGET), keeper);
         let mut text = text?;
         if let Some(line) = keeper_why(keeper) {
             let _ = write!(text, "\n{line}");

@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use ants_client::tasks::{Resume, TaskHistory};
 use ants_proto::{
     BoardPrefix, ColonyEntry, DepKind, DueReason, Link, NotReady, TASKADM_WAIT, Task, TaskChange, TaskDue, TaskEvent,
-    TaskId, TaskRefusal, TaskSet, WaitKind, WaitSpec,
+    TaskId, TaskRefusal, TaskSet, UserId, WaitKind, WaitSpec,
 };
 use chrono::Utc;
 use futures::StreamExt as _;
@@ -75,6 +75,7 @@ pub(super) async fn list_board(
 pub(super) async fn why(
     access: &TaskAccess,
     id: &TaskId,
+    ant: &UserId,
     colony: impl Future<Output = Option<Vec<ColonyEntry>>>,
     budget: std::time::Duration,
 ) -> Result<String, String> {
@@ -96,7 +97,7 @@ pub(super) async fn why(
     };
     let blockers = async {
         let read = blocked::read_boards(access).await?;
-        Ok::<_, String>(blocked::naming(access, &read, id, colony.await.as_deref()).await)
+        Ok::<_, String>(blocked::naming(access, &read, id, ant, colony.await.as_deref()).await)
     };
     let blockers = match tokio::time::timeout(budget, blockers).await {
         Ok(Ok(lines)) => lines,
@@ -114,6 +115,7 @@ pub(super) async fn why(
 pub(super) async fn details(
     access: &TaskAccess,
     id: &TaskId,
+    ant: &UserId,
     colony: impl Future<Output = Option<Vec<ColonyEntry>>>,
     deadline: tokio::time::Instant,
 ) -> Result<Details, String> {
@@ -121,7 +123,7 @@ pub(super) async fn details(
     let set = &read.set;
     let of = |kind| set.dependents(id, kind).into_iter().map(|t| format!("{} ({})", t.id, t.state.as_str())).collect();
     let dependents = Dependents { blocks: of(DepKind::Blocks), related: of(DepKind::Related) };
-    let blockers = async { blocked::naming(access, &read, id, colony.await.as_deref()).await };
+    let blockers = async { blocked::naming(access, &read, id, ant, colony.await.as_deref()).await };
     let blockers = tokio::time::timeout_at(deadline, blockers)
         .await
         .unwrap_or_else(|_| vec!["blockers: not read (timed out)".to_owned()]);
@@ -272,6 +274,9 @@ fn show(
     if let Some(reason) = &task.reason {
         let _ = writeln!(text, "reason: {reason}");
     }
+    if let Some(result) = &task.result_responsibility {
+        let _ = writeln!(text, "result responsibility: {result}");
+    }
     if let Some(until) = task.defer_until {
         let _ = writeln!(text, "deferred until {}", until.to_rfc3339());
     }
@@ -374,6 +379,7 @@ fn event_line(event: &TaskEvent) -> String {
             to: Link::PullRequest { url: to, merged, .. },
         } => format!(": {from} by {to}{}", if merged.is_some() { ", merged" } else { "" }),
         TaskChange::Noted { note } => format!(": {note}"),
+        TaskChange::ResultResponsibility { url, action } => format!(": {url} {action}"),
         TaskChange::Closed { resolution, reason, verdict, .. } => {
             let verdict = verdict.map_or_default(|v| format!(" ({})", v.as_str()));
             format!(" {}{verdict}: {reason}", resolution.as_str())

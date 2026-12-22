@@ -1558,6 +1558,13 @@ async fn a_lead_closes_a_task_whose_result_pull_request_has_not_landed_as_an_ove
     let pr = "https://dev.forge.test/o/r/pulls/9";
     let task = task_with_result(&asker, &stores, &client, "boss", &current, pr).await;
 
+    let (ok, text) = call(
+        &client,
+        "task",
+        serde_json::json!({"action":"abandon","task":task.to_string(),"reason":"explicitly abandoned"}),
+    )
+    .await;
+    assert!(ok, "{text}");
     let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "carried by #12"})).await;
     assert_eq!((ok, text), (true, format!("Task {task} is closed as done; its attempt has ended.")));
     let (ok, text) = call(&client, "task", serde_json::json!({"action": "show", "task": task.to_string()})).await;

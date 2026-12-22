@@ -296,6 +296,26 @@ impl Keeper {
     async fn sign(&self, view: &mut View, id: &TaskId, fence: Option<u64>, change: TaskChange) -> Result<Signed> {
         let Some(task) = view.set.get(id) else { return Ok(Signed::Refused) };
         let name = change.name();
+        let change = if let TaskChange::Closed { resolution: Resolution::Done, .. } = &change {
+            if let Some(url) = result_obligation(&view.set, task) {
+                let why = format!(
+                    "pull request landing recorded; inherited result {url} still needs an onward handoff or explicit abandonment"
+                );
+                if task.wait.as_ref().is_some_and(ants_proto::Wait::is_armed) {
+                    TaskChange::WaitFired {
+                        outcome: ants_proto::WaitOutcome::Fired,
+                        output: Some(why),
+                        answered_by: None,
+                    }
+                } else {
+                    return Ok(Signed::Refused);
+                }
+            } else {
+                change
+            }
+        } else {
+            change
+        };
         let event = TaskEvent { task: id.clone(), by: UserId::keeper(), at: Utc::now(), fence, request: None, change };
         let changed = match Task::apply(Some(task), &event) {
             Ok(changed) => changed,
@@ -988,13 +1008,7 @@ fn decide(
             // The trail rule and the other refusals of the fold come first: a close as done of a task whose result
             // has not landed is then refused for a requester who manages no board, and a lead's or a human's marked.
             let mut changed = Task::apply(Some(task), &stored).map_err(refused)?;
-            if let TaskChange::Closed { resolution: Resolution::Done, reason, .. } = &mut change
-                && let Some(url) = task.unlanded_result()
-            {
-                if !rights.manages(&by) {
-                    return Err(refused(TaskRefusal::ResultUnlanded { task: id.clone(), url: url.to_owned() }));
-                }
-                *reason = override_reason(url, reason);
+            if result_change(&view.set, task, &mut change, rights.manages(&by)).map_err(refused)? {
                 stored = event(id, change.clone());
                 changed = Task::apply(Some(task), &stored).map_err(refused)?;
             }
@@ -1011,6 +1025,112 @@ fn decide(
         }
         _ => unreachable!("ledger requests use the blocker ledger"),
     }
+}
+
+fn result_obligation(set: &TaskSet, task: &Task) -> Option<String> {
+    set.result_incoming(&task.id).into_iter().find(|url| {
+        let result = task.result_for(url);
+        if result.is_some_and(|r| r.abandoned.is_some()) {
+            return false;
+        }
+        let Some(target) = result.and_then(|r| r.handoff.as_ref()) else { return true };
+        handoff_target(set, target, url).is_err()
+    })
+}
+
+fn result_change(set: &TaskSet, task: &Task, change: &mut TaskChange, manages: bool) -> Result<bool, TaskRefusal> {
+    if let TaskChange::Closed { resolution, reason, .. } = change {
+        let latest = task.unlanded_result();
+        let mut obligations = set.result_incoming(&task.id);
+        if *resolution == Resolution::Done
+            && let Some(url) = latest
+        {
+            if !manages {
+                return Err(TaskRefusal::ResultUnlanded { task: task.id.clone(), url: url.to_owned() });
+            }
+            if !obligations.iter().any(|u| u == url) {
+                obligations.push(url.to_owned());
+            }
+        }
+        let mut marked = false;
+        for url in obligations {
+            let result = task.result_for(&url);
+            if result.is_some_and(|r| r.abandoned.is_some()) {
+                if *resolution == Resolution::Done && latest == Some(url.as_str()) {
+                    *reason = override_reason(&url, reason);
+                    marked = true;
+                }
+                continue;
+            }
+            let Some(target) = result.and_then(|r| r.handoff.as_ref()) else {
+                return Err(handoff_required(&task.id, &url));
+            };
+            handoff_target(set, target, &url)?;
+            if *resolution == Resolution::Done && !manages {
+                continue;
+            }
+            if *resolution == Resolution::Done {
+                *reason = override_reason(&url, reason);
+                marked = true;
+            }
+        }
+        return Ok(marked);
+    }
+    if let TaskChange::ResultResponsibility { url, .. } = change
+        && !task.result_unlanded(url)
+        && !task.result_for(url).is_some()
+        && !set.result_incoming(&task.id).contains(url)
+    {
+        return Err(TaskRefusal::Invalid { why: format!("task {} has no linked pull request {url}", task.id) });
+    }
+    if let TaskChange::ResultResponsibility { url, action: ants_proto::ResultAction::Handoff { task: target } } = change
+    {
+        if !task.has_result_owner() && !task.state.is_closed() {
+            return Err(TaskRefusal::Invalid {
+                why: format!("task {} needs a named owner before handing off {url}", task.id),
+            });
+        }
+        handoff_target(set, target, url)?;
+        let mut visited = BTreeSet::from([task.id.clone()]);
+        let mut next = Some(target.clone());
+        while let Some(current) = next {
+            if !visited.insert(current.clone()) {
+                return Err(TaskRefusal::Invalid { why: "result handoffs would form a cycle".to_owned() });
+            }
+            next = set.get(&current).and_then(|t| t.result_for(url)).and_then(|r| r.handoff.clone());
+        }
+    }
+    if let TaskChange::ResultResponsibility { url, action: ants_proto::ResultAction::Resume } = change
+        && task.result_for(url).and_then(|r| r.hold.as_ref()).is_none()
+        && set.result_hold(&task.id, url).is_none()
+        && !task.result_for(url).is_some_and(|r| r.resumed)
+    {
+        return Err(TaskRefusal::Invalid { why: "no result hold is set".to_owned() });
+    }
+    Ok(false)
+}
+
+fn handoff_required(id: &TaskId, url: &str) -> TaskRefusal {
+    TaskRefusal::Invalid {
+        why: format!(
+            "task {id} is still live: record a handoff to a live task with a named owner and the same result {url} \
+         (`ants task handoff {id} TARGET --pr URL`), explicitly abandon it, or keep the task live"
+        ),
+    }
+}
+
+fn handoff_target(set: &TaskSet, target: &TaskId, url: &str) -> Result<(), TaskRefusal> {
+    let invalid = |why: String| TaskRefusal::Invalid { why };
+    let task = set.get(target).ok_or_else(|| invalid(format!("handoff target {target} does not exist")))?;
+    if !task.has_result_owner() || task.unlanded_result() != Some(url) {
+        return Err(invalid(format!(
+            "handoff target {target} must be live, have a named owner and link the same latest unlanded result {url}"
+        )));
+    }
+    if task.result_for(url).is_some_and(|r| r.abandoned.is_some()) {
+        return Err(invalid(format!("handoff target {target} explicitly abandoned {url}")));
+    }
+    Ok(())
 }
 
 /// Refuse an attempt `change` starts on `task` of `board` that may not start at `now`, or a stall of `task` with no

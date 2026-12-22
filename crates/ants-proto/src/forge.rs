@@ -574,6 +574,9 @@ pub struct ForgePull {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<ThreadId>,
     pub state: ForgePullState,
+    /// The required parent of a stacked pull, when the forge supplies it; a URL or `#N` on this repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
     /// The commit it landed as.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_sha: Option<String>,
@@ -585,6 +588,25 @@ pub struct ForgePull {
     pub review_status: Option<ForgeReviewStatus>,
     pub blockers: Vec<ForgeBlocker>,
     pub reviews: Vec<ForgeReview>,
+}
+
+/// The safe, minimal stack evidence a signer may return to a task reader.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ResultPull {
+    pub url: String,
+    pub state: ForgePullState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<String>,
+}
+
+/// Stack evidence from the active forge, or why it cannot be judged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ResultStackEvidence {
+    pub pulls: Vec<ResultPull>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<String>,
 }
 
 impl ForgePull {
@@ -929,6 +951,7 @@ mod tests {
             task: None,
             thread: None,
             state: ForgePullState::Open,
+            parent: None,
             merge_readiness: None,
             review_status: None,
             merge_sha: None,

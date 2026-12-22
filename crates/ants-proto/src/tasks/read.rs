@@ -126,6 +126,10 @@ pub enum TaskReadOp {
     TaskWhy {
         task: TaskId,
     },
+    /// The required parent chain of linked result pull requests, from the forge state the signer may read.
+    ResultStacks {
+        urls: Vec<String>,
+    },
 }
 
 impl TaskReadOp {
@@ -157,6 +161,8 @@ impl TaskReadOp {
                 super::milestone::check_batch("removal preview", tasks).or_else(invalid)
             }
             Self::TaskWhy { .. } => Ok(()),
+            Self::ResultStacks { urls } if urls.len() > 256 => invalid("at most 256 result pull requests".to_owned()),
+            Self::ResultStacks { .. } => Ok(()),
         }
     }
 }
@@ -227,6 +233,7 @@ pub enum TaskReadOutcome {
     Milestone(Box<MilestoneSnapshot>),
     RemovalPreview(Box<RemovalPreview>),
     TaskWhy(Box<TaskWhySnapshot>),
+    ResultStacks(Box<crate::forge::ResultStackEvidence>),
     /// The keeper's definitive answer: a reader drops what it cached of the resource, never a transient failure.
     Denied(TaskReadDenial),
 }

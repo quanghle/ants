@@ -123,7 +123,8 @@ struct TaskArgs {
     /// `list` (without `board`, what this ant holds and what is due to it, and the boards; with `board`, its tasks),
     /// `show` a task with its latest events, `create` one, `assign` one, `note` on one, `add_reference` or
     /// `remove_reference` on one, `add_dependency` or `remove_dependency` on one, `supply_input` to a parked attempt,
-    /// `why` one is not ready or is held, `close` one as a duplicate of another, or `no_trail`, for an attempt at a
+    /// `why` one is not ready or is held, `close` one as a duplicate of another, `handoff` to `on`, `hold` with
+    /// `reason` and `deadline`, `resume` or `abandon` with `reason` for its result, or `no_trail`, for an attempt at a
     /// task of untrusted origin only, to record why no saved trail serves it, before development.
     action: String,
     /// The task, such as `sq-1rm.2`: for every action other than list and create.
@@ -211,6 +212,9 @@ struct TaskArgs {
     /// close: ask that its open pull requests stay out of the release; it proves nothing left out.
     #[serde(default)]
     request_exclusion: bool,
+    /// hold: the future resumption time (duration or RFC 3339).
+    #[serde(default)]
+    deadline: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -420,7 +424,7 @@ impl Tools {
         cx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let thread = self.thread(&cx)?;
-        Ok(text(self.hub.task(&thread, args).await))
+        Ok(text(Box::pin(self.hub.task(&thread, args)).await))
     }
 
     #[tool(description = "Park the task in hand on this thread on a wait: another task closing, a pull request, a \

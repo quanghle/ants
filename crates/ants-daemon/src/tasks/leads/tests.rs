@@ -764,6 +764,156 @@ fn the_digest_names_what_it_holds_and_hides_untrusted_titles() {
 }
 
 #[test]
+fn result_stack_concerns_name_the_root_and_unknown_is_not_a_blocker() {
+    let mut digest = Digest::default();
+    digest.items.push(Item {
+        concern: Concern::ResultStack,
+        task: id("stack"),
+        priority: 1,
+        episode: Some("result_conflict:#138".to_owned()),
+        line: "sq-stack: root #138 conflicts; affected: sq-stack".to_owned(),
+    });
+    digest.items.push(Item {
+        concern: Concern::ResultUnknown,
+        task: id("stack"),
+        priority: 1,
+        episode: Some("result_stack_evidence".to_owned()),
+        line: "the forge state lacks #140".to_owned(),
+    });
+    let text = digest.text();
+    assert!(text.contains("1 task needs") && text.contains("root #138") && text.contains("unknown (not blockers)"));
+    assert!(text.contains("the forge state lacks #140"));
+    assert_eq!(digest.keys().len(), 2);
+}
+
+#[test]
+fn result_digest_only_reports_a_missing_owner_after_open_evidence_returns() {
+    use ants_client::blockers::{Clock, Forge, Sources, derive};
+    use ants_proto::{
+        Link, TaskSet,
+        forge::{ForgePullState, ResultPull, ResultStackEvidence},
+    };
+    let mut t = task("stack");
+    t.state = TaskState::Done;
+    let url = "https://hub.example/quang/ants#138";
+    t.links.push(Link::PullRequest { url: url.to_owned(), number: Some(138), merged: None });
+    let set = TaskSet::new([t]);
+    let board = board("web");
+    let boards = [board];
+    let directory = directory();
+    let mut plan = Plan::default();
+    let unknown = Forge::State(ResultStackEvidence { unknown: Some("stale".to_owned()), ..Default::default() });
+    let sources = Sources {
+        boards: &boards,
+        set: &set,
+        unreadable_boards: &[],
+        histories: &Default::default(),
+        directory: Some(&directory),
+        colony: None,
+        queue: &[],
+        failed_holders: &Default::default(),
+        policy: None,
+        policy_error: None,
+        forge: unknown,
+        now: Utc::now(),
+        clock: Clock::Server,
+    };
+    super::follow::result_digest(&mut plan, derive(&sources), &set, &boards, &directory, &p("dev-c"));
+    assert!(plan.digest.items.iter().any(|i| i.concern == Concern::ResultUnknown));
+    assert!(!plan.digest.items.iter().any(|i| i.concern == Concern::ResultStack));
+    let open = Forge::State(ResultStackEvidence {
+        pulls: vec![ResultPull { url: url.to_owned(), state: ForgePullState::Open, parent: None, conflict: None }],
+        unknown: None,
+    });
+    let sources = Sources { forge: open, ..sources };
+    let mut plan = Plan::default();
+    super::follow::result_digest(&mut plan, derive(&sources), &set, &boards, &directory, &p("dev-c"));
+    assert!(
+        plan.digest.items.iter().any(|i| i.concern == Concern::ResultStack && i.line.contains("no tracked live owner"))
+    );
+    assert!(!plan.digest.items.iter().any(|i| i.concern == Concern::ResultUnknown));
+}
+
+#[test]
+fn digest_alerts_the_successor_for_expired_holds_on_deeper_or_closed_converging_paths() {
+    use ants_client::blockers::{Clock, Forge, Sources, derive};
+    use ants_proto::{
+        Link, ResultHold, ResultResponsibility, TaskSet,
+        forge::{ForgePullState, ResultPull, ResultStackEvidence},
+    };
+    let url = "https://hub.example/quang/ants#138";
+    let base = |name: &str, state: TaskState, target: Option<&str>, hold: Option<ResultHold>| {
+        let mut t = task(name);
+        t.state = state;
+        t.assignee = (state == TaskState::Open).then(|| ant("dev-d"));
+        t.links = vec![Link::PullRequest { url: url.to_owned(), number: Some(138), merged: None }];
+        t.result_responsibility = Some(ResultResponsibility {
+            url: url.to_owned(),
+            handoff: target.map(id),
+            hold,
+            abandoned: None,
+            resumed: false,
+        });
+        t
+    };
+    let expired = || ResultHold { reason: "expired on closed path".to_owned(), until: ago(1) };
+    let future = || ResultHold { reason: "future".to_owned(), until: ago(-60) };
+    let a = base("a", TaskState::Done, Some("b"), Some(future()));
+    let b = base("b", TaskState::Open, None, None);
+    let c = base("c", TaskState::Done, Some("d"), Some(expired()));
+    let d = base("d", TaskState::Done, Some("b"), None);
+    let mut live_a = a.clone();
+    live_a.state = TaskState::Open;
+    live_a.result_responsibility.as_mut().unwrap().hold = None;
+    let mut direct_c = c.clone();
+    direct_c.result_responsibility.as_mut().unwrap().handoff = Some(id("b"));
+    let boards = [board("web")];
+    let directory = directory();
+    for tasks in [vec![a, b.clone(), c, d.clone()], vec![live_a, b.clone(), direct_c, d]] {
+        let mut set = TaskSet::new(tasks.clone());
+        let sources = |set: &TaskSet| {
+            derive(&Sources {
+                boards: &boards,
+                set,
+                unreadable_boards: &[],
+                histories: &Default::default(),
+                directory: Some(&directory),
+                colony: None,
+                queue: &[],
+                failed_holders: &Default::default(),
+                policy: None,
+                policy_error: None,
+                forge: Forge::State(ResultStackEvidence {
+                    pulls: vec![ResultPull {
+                        url: url.to_owned(),
+                        state: ForgePullState::Open,
+                        parent: None,
+                        conflict: None,
+                    }],
+                    unknown: None,
+                }),
+                now: Utc::now(),
+                clock: Clock::Server,
+            })
+        };
+        let mut plan = Plan::default();
+        super::follow::result_digest(&mut plan, sources(&set), &set, &boards, &directory, &p("dev-c"));
+        assert!(
+            plan.digest.items.iter().any(|i| i.concern == Concern::ResultStack
+                && i.task == id("b")
+                && i.line.contains("expired on closed path")),
+            "{plan:?}"
+        );
+        let mut resumed = b.clone();
+        resumed.result_responsibility.as_mut().unwrap().resumed = true;
+        set = TaskSet::new(tasks.into_iter().map(|t| if t.id == resumed.id { resumed.clone() } else { t }));
+        let mut plan = Plan::default();
+        super::follow::result_digest(&mut plan, sources(&set), &set, &boards, &directory, &p("dev-c"));
+        assert!(!plan.digest.items.iter().any(|i| i.concern == Concern::ResultStack && i.task == id("b")));
+    }
+}
+
+#[test]
 fn derived_threads_fit_a_thread_id() {
     let long = "a".repeat(60);
     let thread = digest_thread(&p(&long));

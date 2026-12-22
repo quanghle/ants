@@ -198,6 +198,10 @@ pub enum Concern {
     OverdueWake,
     /// Ready in a pool no member pulled from, while members of its team are idle.
     Unrouted,
+    /// An unmerged required result has no live owner, or its root conflicts.
+    ResultStack,
+    /// Forge stack evidence could not be judged: not a blocker.
+    ResultUnknown,
     /// A milestone focus holds work that a focused task needs or a manual review was discovered from.
     FocusHold,
 }
@@ -242,16 +246,19 @@ impl Digest {
 
     /// The wake's text.
     pub fn text(&self) -> String {
+        let blockers = self.items.iter().filter(|i| i.concern != Concern::ResultUnknown).count();
         let mut text = format!(
             "[ants] Digest of the task boards led here: {} {} a lead.",
-            self.items.len(),
-            if self.items.len() == 1 { "task needs" } else { "tasks need" }
+            blockers,
+            if blockers == 1 { "task needs" } else { "tasks need" }
         );
         let heads = [
             (Concern::Stalled, "Stalled, past their clocks or their attempts:"),
             (Concern::Held, "Assignee held:"),
             (Concern::OverdueWake, "Woken, but the turn never started:"),
             (Concern::Unrouted, "Ready, pulled by none, with idle members:"),
+            (Concern::ResultStack, "Required result pull requests:"),
+            (Concern::ResultUnknown, "Result stack evidence unknown (not blockers):"),
             (Concern::FocusHold, "Focused work held:"),
         ];
         let mut listed = 0;

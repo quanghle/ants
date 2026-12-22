@@ -866,6 +866,7 @@ async fn read(client: &ants_client::client::Client, op: TaskReadOp, json: bool) 
         TaskReadOutcome::Milestone(snapshot) => render::show(snapshot),
         TaskReadOutcome::RemovalPreview(preview) => render::preview(preview),
         TaskReadOutcome::TaskWhy(why) => render::why(why),
+        TaskReadOutcome::ResultStacks(_) => bail!("the keeper returned result stack evidence for a milestone read"),
     };
     Ok(lines)
 }

@@ -60,7 +60,8 @@ pub use blocker::{
     MAX_BLOCKER_BATCH_ITEMS, PendingBlockerBatch,
 };
 pub use event::{
-    AnsweredFor, CloseDuplicate, Resolution, TaskChange, TaskDraft, TaskEvent, TaskRecord, UNTRUSTED_CREATE,
+    AnsweredFor, CloseDuplicate, Resolution, ResultAction, ResultHold, ResultResponsibility, TaskChange, TaskDraft,
+    TaskEvent, TaskRecord, UNTRUSTED_CREATE,
 };
 pub use milestone::decide::{
     Decision, DuplicatePlan, DuplicateWorld, Effect, FreshPull, MilestoneWorld, PlanReads, RemovalEvidenceAtApply,
@@ -105,7 +106,9 @@ pub use read::{
     TaskReadOutcome, TaskReadReply, TaskReadRequest, TaskReadRoute, TaskWhySnapshot, Viewer, parse_task_cursor,
     task_cursor,
 };
-pub use ready::{NotReady, TaskSet, WaitCycle, WaitCycleEvidence, WaitEdgeEvidence, WaitEdgeKind, ready_order};
+pub use ready::{
+    NotReady, ResultIndex, TaskSet, WaitCycle, WaitCycleEvidence, WaitEdgeEvidence, WaitEdgeKind, ready_order,
+};
 pub use request::{DueReason, TaskDue, TaskOp, TaskOutcome, TaskReply, TaskRequest, due_order, task_due_key};
 pub use rights::{Requester, Rights};
 
@@ -1003,6 +1006,12 @@ pub struct Task {
     /// settled ([`TaskChange::DuplicateSettled`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_duplicate: Option<Box<PendingDuplicate>>,
+    /// Responsibility for the current unlanded result, including an explicit handoff, hold or abandonment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_responsibility: Option<ResultResponsibility>,
+    /// Earlier recorded results, retained when a newer linked result is acted on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub result_responsibilities: Vec<ResultResponsibility>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -1111,6 +1120,48 @@ impl Task {
             })
             .filter(|(_, merged)| !merged.as_ref().is_some_and(MergedPull::is_known))
             .map(|(url, _)| url.as_str())
+    }
+
+    /// The responsibility recorded for this task's current result, not for a later replacement.
+    pub fn result_responsibility(&self) -> Option<&ResultResponsibility> {
+        let url = self.unlanded_result()?;
+        self.result_responsibility.as_ref().filter(|r| r.url == url)
+    }
+
+    /// Responsibility for any linked result, including an inherited obligation after a newer link.
+    pub fn result_for(&self, url: &str) -> Option<&ResultResponsibility> {
+        self.result_responsibility
+            .as_ref()
+            .filter(|r| r.url == url)
+            .or_else(|| self.result_responsibilities.iter().find(|r| r.url == url))
+    }
+
+    /// Whether this task links `url` and has not recorded its landing.
+    pub fn result_unlanded(&self, url: &str) -> bool {
+        self.links.iter().any(|link| {
+            matches!(link, Link::PullRequest { url: linked, merged, .. }
+            if linked == url && !merged.as_ref().is_some_and(MergedPull::is_known))
+        })
+    }
+
+    /// Whether this task recorded a landing of this exact URL.
+    pub fn result_landed(&self, url: &str) -> bool {
+        self.links.iter().any(|link| {
+            matches!(link, Link::PullRequest { url: linked, merged, .. }
+            if linked == url && merged.as_ref().is_some_and(MergedPull::is_known))
+        })
+    }
+
+    /// All stored result responsibilities, newest field first.
+    pub fn result_records(&self) -> impl Iterator<Item = &ResultResponsibility> {
+        self.result_responsibility.iter().chain(self.result_responsibilities.iter())
+    }
+
+    /// Whether a task is live and has a named responsible person, not a pool or a team.
+    pub fn has_result_owner(&self) -> bool {
+        !self.state.is_closed()
+            && !self.in_triage()
+            && matches!(&self.assignee, Some(Assignee::Ant { .. } | Assignee::Human { .. }))
     }
 
     /// Check that a change made under the attempt of fence `fence`, if any, is made under the live attempt.

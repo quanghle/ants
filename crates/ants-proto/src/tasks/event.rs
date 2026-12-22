@@ -172,9 +172,72 @@ impl TaskDraft {
             priority_seq: 0,
             pending_removal_watches: Vec::new(),
             pending_duplicate: None,
+            result_responsibility: None,
+            result_responsibilities: Vec::new(),
         };
         task.check()?;
         Ok(task)
+    }
+}
+
+/// An explicit change of responsibility for a result pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResultAction {
+    Handoff { task: TaskId },
+    Hold { reason: String, until: DateTime<Utc> },
+    Resume,
+    Abandon { reason: String },
+}
+
+/// A deliberate hold retains the current owner and a condition for resumption.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ResultHold {
+    pub reason: String,
+    pub until: DateTime<Utc>,
+}
+
+/// The explicit responsibility of a linked result: it remains on a closed task for audit and stack traversal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ResultResponsibility {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<TaskId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<ResultHold>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abandoned: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resumed: bool,
+}
+
+impl std::fmt::Display for ResultAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Handoff { task } => write!(f, "handoff to {task}"),
+            Self::Hold { reason, until } => write!(f, "hold: {reason} until {}", until.to_rfc3339()),
+            Self::Resume => f.write_str("resumed"),
+            Self::Abandon { reason } => write!(f, "abandoned: {reason}"),
+        }
+    }
+}
+
+impl std::fmt::Display for ResultResponsibility {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.url)?;
+        if let Some(task) = &self.handoff {
+            write!(f, "; handoff to {task}")?;
+        }
+        if let Some(hold) = &self.hold {
+            write!(f, "; hold: {} until {}", hold.reason, hold.until.to_rfc3339())?;
+        }
+        if let Some(reason) = &self.abandoned {
+            write!(f, "; abandoned: {reason}")?;
+        }
+        if self.resumed {
+            write!(f, "; resumed")?;
+        }
+        Ok(())
     }
 }
 
@@ -357,6 +420,11 @@ pub enum TaskChange {
     Noted {
         note: String,
     },
+    /// Set or clear the responsibility for a linked result pull request.
+    ResultResponsibility {
+        url: String,
+        action: ResultAction,
+    },
     /// A task in triage, of untrusted origin, is accepted as it stands, by a human or its board's lead: it can be ready
     /// from now on.
     Accepted,
@@ -443,6 +511,7 @@ impl TaskChange {
             Self::LinkReplaced { .. } => "link_replaced",
             Self::ReferenceRemoved { .. } => "reference_removed",
             Self::Noted { .. } => "noted",
+            Self::ResultResponsibility { .. } => "result_responsibility",
             Self::Accepted => "accepted",
             Self::ReviewAsked { .. } => "review_asked",
         }
@@ -799,27 +868,7 @@ impl Task {
         match &event.change {
             TaskChange::Created { .. } => unreachable!("refused above"),
             TaskChange::Edited { title, body, acceptance, kind, no_trail } => {
-                if title.is_none() && body.is_none() && acceptance.is_none() && kind.is_none() && no_trail.is_none() {
-                    return Err(invalid("no field to edit".to_owned()));
-                }
-                if let Some(title) = title {
-                    check_title(title).map_err(invalid)?;
-                    self.title.clone_from(title);
-                }
-                if let Some(body) = body {
-                    check_text("body", body, MAX_TASK_BODY).map_err(invalid)?;
-                    self.body.clone_from(body);
-                }
-                if let Some(acceptance) = acceptance {
-                    check_text("acceptance", acceptance, MAX_TASK_ACCEPTANCE).map_err(invalid)?;
-                    self.acceptance.clone_from(acceptance);
-                }
-                if let Some(kind) = kind {
-                    self.kind = *kind;
-                }
-                if let Some(no_trail) = no_trail {
-                    self.no_trail = *no_trail;
-                }
+                self.edit(title.as_ref(), body.as_ref(), acceptance.as_ref(), *kind, *no_trail)?;
             }
             TaskChange::Prioritized { priority } => {
                 check_priority(*priority).map_err(invalid)?;
@@ -889,8 +938,103 @@ impl Task {
             TaskChange::LinkReplaced { from, to } => self.replace_link(from, to)?,
             TaskChange::ReferenceRemoved { url } => self.remove_reference(url)?,
             TaskChange::Noted { note } => check_reason(note).map_err(invalid)?,
+            TaskChange::ResultResponsibility { url, action } => self.change_result_responsibility(url, action)?,
             TaskChange::ReviewAsked { head, pull_request, reviewer, round } => {
                 self.ask_review(head.as_ref(), pull_request.as_ref(), reviewer.as_ref(), *round, at)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn edit(
+        &mut self,
+        title: Option<&String>,
+        body: Option<&String>,
+        acceptance: Option<&String>,
+        kind: Option<TaskKind>,
+        no_trail: Option<bool>,
+    ) -> Result<(), TaskRefusal> {
+        let invalid = |why: String| TaskRefusal::Invalid { why };
+        if title.is_none() && body.is_none() && acceptance.is_none() && kind.is_none() && no_trail.is_none() {
+            return Err(invalid("no field to edit".to_owned()));
+        }
+        if let Some(title) = title {
+            check_title(title).map_err(invalid)?;
+            self.title.clone_from(title);
+        }
+        if let Some(body) = body {
+            check_text("body", body, MAX_TASK_BODY).map_err(invalid)?;
+            self.body.clone_from(body);
+        }
+        if let Some(acceptance) = acceptance {
+            check_text("acceptance", acceptance, MAX_TASK_ACCEPTANCE).map_err(invalid)?;
+            self.acceptance.clone_from(acceptance);
+        }
+        if let Some(kind) = kind {
+            self.kind = kind;
+        }
+        if let Some(no_trail) = no_trail {
+            self.no_trail = no_trail;
+        }
+        Ok(())
+    }
+
+    fn change_result_responsibility(&mut self, url: &str, action: &ResultAction) -> Result<(), TaskRefusal> {
+        let invalid = |why: String| TaskRefusal::Invalid { why };
+        let owner = self.has_result_owner();
+        let linked = self.links.iter().rev().find_map(|link| match link {
+            Link::PullRequest { url: held, merged, .. } if held == url => Some(merged),
+            _ => None,
+        });
+        if linked.is_some_and(|m| m.as_ref().is_some_and(super::MergedPull::is_known)) {
+            return Err(invalid(format!("pull request {url} already landed")));
+        }
+        if self.result_responsibility.as_ref().is_some_and(|r| r.url != url) {
+            let old = self.result_responsibility.take().unwrap();
+            self.result_responsibilities.retain(|r| r.url != old.url);
+            self.result_responsibilities.push(old);
+        }
+        if self.result_responsibility.is_none() {
+            let position = self.result_responsibilities.iter().position(|r| r.url == url);
+            self.result_responsibility = Some(position.map_or_else(
+                || ResultResponsibility {
+                    url: url.to_owned(),
+                    handoff: None,
+                    hold: None,
+                    abandoned: None,
+                    resumed: false,
+                },
+                |position| self.result_responsibilities.remove(position),
+            ));
+        }
+        let result = self.result_responsibility.as_mut().unwrap();
+        match action {
+            ResultAction::Handoff { task } => {
+                if task == &self.id || result.abandoned.is_some() {
+                    return Err(invalid(
+                        "a handoff names another task and cannot revive an abandoned result".to_owned(),
+                    ));
+                }
+                result.handoff = Some(task.clone());
+            }
+            ResultAction::Hold { reason, until } => {
+                check_reason(reason).map_err(invalid)?;
+                if result.abandoned.is_some() || !owner {
+                    return Err(invalid("a hold needs a live task with a named owner and no abandonment".to_owned()));
+                }
+                if *until <= self.updated_at {
+                    return Err(invalid("a result hold needs a future resumption time".to_owned()));
+                }
+                result.hold = Some(ResultHold { reason: reason.clone(), until: *until });
+                result.resumed = false;
+            }
+            ResultAction::Resume => {
+                result.hold = None;
+                result.resumed = true;
+            }
+            ResultAction::Abandon { reason } => {
+                check_reason(reason).map_err(invalid)?;
+                result.abandoned = Some(reason.clone());
             }
         }
         Ok(())

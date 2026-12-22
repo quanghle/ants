@@ -5,9 +5,9 @@
 
 use std::fmt::Write as _;
 
-use ants_client::blockers::{Blocker, Blockers, Forge, UnknownDetector};
+use ants_client::blockers::{Blocker, Blockers, UnknownDetector};
 use ants_client::tasks::StoredTask;
-use ants_proto::{Board, ColonyEntry, TaskId, TaskRefusal, TaskSet};
+use ants_proto::{Board, ColonyEntry, TaskId, TaskRefusal, TaskSet, UserId};
 
 use super::TaskAccess;
 
@@ -41,6 +41,7 @@ pub(super) async fn naming(
     access: &TaskAccess,
     read: &Boards,
     id: &TaskId,
+    ant: &UserId,
     colony: Option<&[ColonyEntry]>,
 ) -> Vec<String> {
     let found = crate::tasks::blockers::derive(
@@ -51,8 +52,8 @@ pub(super) async fn naming(
             set: &read.set,
             unreadable: &read.unreadable,
             colony,
-            // The forge's detectors judge pull requests and CI, never a task: not read for one.
-            forge: Forge::None,
+            forge: crate::tasks::blockers::stacks(&access.keeping, ant, crate::tasks::blockers::result_urls(&read.set))
+                .await,
         },
         Some(id),
     )

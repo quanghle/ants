@@ -73,7 +73,7 @@ impl Read {
             TaskReadOp::ListMilestones(_) => Some(Self::List),
             TaskReadOp::ShowMilestone(query) => Some(Self::Milestone(query.milestone.clone())),
             TaskReadOp::TaskWhy { task } => Some(Self::Why(task.clone())),
-            TaskReadOp::RemovalPreview { .. } => None,
+            TaskReadOp::RemovalPreview { .. } | TaskReadOp::ResultStacks { .. } => None,
         }
     }
 }
@@ -93,7 +93,7 @@ impl Milestones {
             (_, TaskReadOutcome::TaskWhy(why)) => {
                 self.why.insert(why.task.clone(), Ok(*why));
             }
-            (_, TaskReadOutcome::RemovalPreview(_)) => {}
+            (_, TaskReadOutcome::RemovalPreview(_) | TaskReadOutcome::ResultStacks(_)) => {}
             (TaskReadOp::ListMilestones(_), TaskReadOutcome::Denied(denial)) => self.list = Some(Err(denial)),
             (TaskReadOp::ShowMilestone(query), TaskReadOutcome::Denied(denial)) => {
                 self.details.insert(query.milestone.clone(), Err(denial));
@@ -101,7 +101,7 @@ impl Milestones {
             (TaskReadOp::TaskWhy { task }, TaskReadOutcome::Denied(denial)) => {
                 self.why.insert(task.clone(), Err(denial));
             }
-            (TaskReadOp::RemovalPreview { .. }, TaskReadOutcome::Denied(_)) => {}
+            (TaskReadOp::RemovalPreview { .. } | TaskReadOp::ResultStacks { .. }, TaskReadOutcome::Denied(_)) => {}
         }
     }
 

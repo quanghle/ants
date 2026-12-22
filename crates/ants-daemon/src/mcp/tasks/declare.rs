@@ -221,7 +221,8 @@ impl Hub {
             "Not closed: the result of the task, pull request {url}, has not landed, so `task_done` done turned into \
              a wait on it. {parked} The task closes as done once the pull request lands; if it is closed unlanded, \
              this ant is woken to link a new pull request (`task_wait` on it with `result`) or to close the task \
-             as failed with the reason. A lead of the board or a human closes it as done at once, as an override."
+             as failed with the reason. A lead of the board or a human may override with a tracked handoff to a live \
+             task with a named owner, or recorded explicit abandonment; otherwise it stays live."
         ))
     }
 

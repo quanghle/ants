@@ -1101,6 +1101,11 @@ async fn first_review_makes_progress_for_multiple_tasks_despite_unrelated_forge_
     for number in 800..820 {
         put(&colony.js, &format!("pull.quang.ants.{number}"), &pull_value("s1", number, "open", &[], json!([]))).await;
     }
+    let abandon = TaskChange::ResultResponsibility {
+        url: pull_url(435),
+        action: ants_proto::ResultAction::Abandon { reason: "the task no longer owns this result".to_owned() },
+    };
+    applied(Some(colony.keeper.answer(&change(&human(), &a, abandon)).await.unwrap()));
     let close = change(&human(), &a, TaskChange::closed(Resolution::Done, "finished", None));
     applied(Some(colony.keeper.answer(&close).await.unwrap()));
     colony.judged().await;
@@ -1670,6 +1675,50 @@ async fn a_pull_request_landed_closes_the_task_it_is_the_result_of_and_wakes_a_w
     put(&js, "pull.quang.ants.8", &pull_value("s1", 8, "landed", &[], json!([]))).await;
     assert_eq!(colony.fired(&task).await, (WaitOutcome::Fired, "quang/ants#8 is landed as commit 9a8b7c6d".to_owned()));
     assert_eq!(colony.task_now(&task).await.state, TaskState::Active);
+}
+
+#[tokio::test]
+async fn a_forge_landing_wakes_instead_of_closing_a_successor_with_another_required_result() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    let js = colony.js.clone();
+    announce(&js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
+    let (a, a_fence) = colony.task("Original").await;
+    let (b, b_fence) = colony.task("Successor").await;
+    let (c, c_fence) = colony.task("Onward").await;
+    for (task, fence) in [(&a, a_fence), (&b, b_fence), (&c, c_fence)] {
+        colony.link(task, fence, &pull_url(7)).await;
+    }
+    let handoff = |target: &TaskId| TaskChange::ResultResponsibility {
+        url: pull_url(7),
+        action: ants_proto::ResultAction::Handoff { task: target.clone() },
+    };
+    applied(Some(colony.keeper.answer(&change(&human(), &a, handoff(&b))).await.unwrap()));
+    applied(Some(
+        colony
+            .keeper
+            .answer(&change(&human(), &a, TaskChange::closed(Resolution::Done, "handoff", None)))
+            .await
+            .unwrap(),
+    ));
+    colony.link(&b, b_fence, &pull_url(8)).await;
+    let mut run = change(&ant("dev-b"), &b, TaskChange::AttemptTrailRun { run: "run-1".parse().unwrap() });
+    (run.fence, run.thread_id) = (Some(b_fence), Some(thread()));
+    applied(Some(colony.keeper.answer(&run).await.unwrap()));
+    colony.park(&b, b_fence, WaitKind::PullRequest, None).await;
+    put(&js, "pull.quang.ants.8", &pull_value("s1", 8, "landed", &[], json!([]))).await;
+    let (outcome, output) = colony.fired(&b).await;
+    assert_eq!(outcome, WaitOutcome::Fired);
+    assert!(output.contains(&pull_url(7)), "{output}");
+    let task = colony.task_now(&b).await;
+    assert_eq!(task.state, TaskState::Active);
+    assert!(task.links.iter().any(|link| matches!(link, Link::PullRequest { url, merged: Some(merged), .. } if *url == pull_url(8) && merged.is_known())));
+    let request = change(&human(), &b, handoff(&c));
+    applied(Some(colony.keeper.answer(&request).await.unwrap()));
+    colony.park(&b, b_fence, WaitKind::PullRequest, Some(&pull_url(7))).await;
+    put(&js, "pull.quang.ants.7", &pull_value("s1", 7, "landed", &[], json!([]))).await;
+    let task = colony.until(&b, "successor to close after onward handoff", |t| t.state.is_closed()).await;
+    assert_eq!(task.state, TaskState::Done);
 }
 
 #[tokio::test]

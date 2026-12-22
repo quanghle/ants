@@ -174,6 +174,10 @@ impl Keeper {
             }
             _ => None,
         };
+        let stacks = match &request.op {
+            TaskReadOp::ResultStacks { urls } => Some(super::forge::stacks::read(&self.stores.tasks, urls).await?),
+            _ => None,
+        };
         let mut state = self.state.lock().await;
         if let Err(refusal) = self.catch_up(&mut state.view).await? {
             anyhow::bail!("{refusal}");
@@ -223,6 +227,9 @@ impl Keeper {
                 }
             }
             TaskReadOp::TaskWhy { task } => why(view, task, now),
+            TaskReadOp::ResultStacks { .. } => {
+                TaskReadOutcome::ResultStacks(Box::new(stacks.expect("read for stacks")))
+            }
         };
         Ok(Some(outcome))
     }

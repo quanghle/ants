@@ -7,8 +7,8 @@ use ants_daemon::tasks::Stores;
 use ants_daemon::tasks::keeper::Asker;
 use ants_proto::{
     BoardPrefix, CandidateDecision, CloseDuplicate, DepKind, Dependency, Link, MilestoneId, MilestoneOp, Requester,
-    Resolution, ReviewVerdict, ScopeApproval, TaskChange, TaskDraft, TaskId, TaskKind, TaskOp, TaskOutcome, TaskReadOp,
-    TaskReadOutcome, TaskRefusal, TaskRequest, TaskState, TeamDirectory, UserId,
+    Resolution, ResultAction, ReviewVerdict, ScopeApproval, TaskChange, TaskDraft, TaskId, TaskKind, TaskOp,
+    TaskOutcome, TaskReadOp, TaskReadOutcome, TaskRefusal, TaskRequest, TaskState, TeamDirectory, UserId,
 };
 use anyhow::{Context as _, Result, bail};
 use chrono::{DateTime, Utc};
@@ -164,6 +164,38 @@ pub(crate) enum TaskCommand {
     Accept {
         /// The task.
         id: TaskId,
+    },
+    /// Hand a result pull request to a live task with a named owner; required before an override.
+    Handoff {
+        id: TaskId,
+        target: TaskId,
+        /// The linked pull request; defaults to the latest result.
+        #[arg(long, value_name = "URL")]
+        pr: Option<String>,
+    },
+    /// Hold a result with its owner and a condition for resumption.
+    Hold {
+        id: TaskId,
+        #[arg(long, value_name = "TEXT")]
+        reason: String,
+        #[arg(long, value_name = "UNTIL", value_parser = parse_time)]
+        until: DateTime<Utc>,
+        #[arg(long, value_name = "URL")]
+        pr: Option<String>,
+    },
+    /// Resume a held result; never merges or bypasses reviews.
+    Resume {
+        id: TaskId,
+        #[arg(long, value_name = "URL")]
+        pr: Option<String>,
+    },
+    /// Explicitly abandon a result; abandonment is not landing.
+    Abandon {
+        id: TaskId,
+        #[arg(long, value_name = "TEXT")]
+        reason: String,
+        #[arg(long, value_name = "URL")]
+        pr: Option<String>,
     },
     /// Open a closed or stalled task again; a stalled task's count of attempts ended lost or stalled starts over.
     Reopen {
@@ -447,6 +479,14 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: TaskCommand) -> Result<Vec<St
         }
         TaskCommand::Reopen { id, reason } => TaskOp::Change { task: id, change: TaskChange::Reopened { reason } },
         TaskCommand::Accept { id } => TaskOp::Change { task: id, change: TaskChange::Accepted },
+        TaskCommand::Handoff { id, target, pr } => {
+            result_op(&stores, id, pr, ResultAction::Handoff { task: target }).await?
+        }
+        TaskCommand::Hold { id, reason, until, pr } => {
+            result_op(&stores, id, pr, ResultAction::Hold { reason, until }).await?
+        }
+        TaskCommand::Resume { id, pr } => result_op(&stores, id, pr, ResultAction::Resume).await?,
+        TaskCommand::Abandon { id, reason, pr } => result_op(&stores, id, pr, ResultAction::Abandon { reason }).await?,
     };
     let created = matches!(op, TaskOp::Create { .. });
     let asker = tasks::asker(nats, &client, &js).await?;
@@ -461,6 +501,18 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: TaskCommand) -> Result<Vec<St
         Ok(added) => Ok(vec![line, added]),
         Err(error) => Err(scope_failed(&line, &error)),
     }
+}
+
+async fn result_op(stores: &Stores, id: TaskId, pr: Option<String>, action: ResultAction) -> Result<TaskOp> {
+    let url = match pr {
+        Some(url) => url,
+        None => stores
+            .last(&id)
+            .await?
+            .and_then(|task| task.unlanded_result().map(str::to_owned))
+            .with_context(|| format!("task {id} has no unlanded result; name one with --pr"))?,
+    };
+    Ok(TaskOp::Change { task: id, change: TaskChange::ResultResponsibility { url, action } })
 }
 
 /// The error of a `--milestone` that failed after its task was created or changed: the line saying so first, so the

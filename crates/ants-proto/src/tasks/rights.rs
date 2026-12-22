@@ -217,12 +217,7 @@ impl Rights<'_> {
                 return Err(not_allowed(id, NO_TRAIL_HUMANS));
             }
             TaskChange::Closed { .. } if task.kind == TaskKind::Decision => {
-                let ruler = match &task.assignee {
-                    Some(Assignee::Ant { ant }) => Some(ant),
-                    Some(Assignee::Human { human }) => Some(human),
-                    Some(Assignee::Team { .. }) | None => None,
-                };
-                if let Some(ruler) = ruler {
+                if let Some(ruler) = decision_ruler(task) {
                     if by.is_human() || ruler == id {
                         return Ok(());
                     }
@@ -269,9 +264,21 @@ impl Rights<'_> {
             TaskChange::Recovered { .. } => {
                 Err(not_allowed(id, &format!("move {} back to the pool; the board's leads do", task.id)))
             }
+            TaskChange::ResultResponsibility { .. } if task.state.is_closed() && !self.manages(by) => Err(not_allowed(
+                id,
+                &format!("record result responsibility on closed task {}; the board's lead or a human does", task.id),
+            )),
             _ if owns(id, task) => Ok(()),
             _ => Err(not_allowed(id, &format!("change {}, neither assigned to it nor its own", task.id))),
         }
+    }
+}
+
+fn decision_ruler(task: &Task) -> Option<&UserId> {
+    match &task.assignee {
+        Some(Assignee::Ant { ant }) => Some(ant),
+        Some(Assignee::Human { human }) => Some(human),
+        Some(Assignee::Team { .. }) | None => None,
     }
 }
 

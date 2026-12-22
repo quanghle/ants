@@ -687,11 +687,24 @@ the task once it is linked after it (a pull request may be the result of several
 
 The keeper holds to it for every close as done of such a task, after the trail rule and the checks of the reason: an
 ant that manages no board is refused (`task N is not done: its result, pull request URL, has not landed`), and a lead
-of the board or a human has the close go through with its reason recorded as `override: result pull request URL not
-landed; REASON`. `task_done` done turns the refusal into a `task_wait` on that pull request with `result` and says so,
+of the board or a human may override with its reason recorded as `override: result pull request URL not
+landed; REASON`, only after recording a handoff to a live task with a named ant or human and the same latest unlanded
+result, or explicitly abandoning the result. The original stays live when neither is recorded. A successor cannot close
+early without an onward handoff or recorded abandonment, even if it closes as failed or links a newer landed result.
+Each inherited open result remains an obligation independently. Abandonment is not landing. A handoff can repair an
+older override without reopening it. `ants task handoff TASK TARGET [--pr URL]` (MCP `task` action `handoff`, `on: TARGET`)
+records it; `ants task abandon TASK --reason TEXT [--pr URL]` (MCP `abandon`, `reason`) records explicit abandonment.
+`ants task hold TASK --reason TEXT --until WHEN [--pr URL]` (MCP `hold`, `reason`, `deadline`) records a deliberate
+hold with its owner and future resumption condition; `ants task resume TASK [--pr URL]` (MCP `resume`) clears it.
+An onward handoff carries a hold to the live owner; when handoffs converge, the earliest applicable hold across
+closed predecessor paths is reported unless explicitly resumed by the successor. An expired hold
+is reported, never automatically merged or used to bypass review or checks.
+`task_done` done turns the ordinary ant's refusal into a `task_wait` on that pull request with `result` and says so,
 keeping the reason given as a note on the task; the task closes `done` as the pull request lands. A pull request
 closed unlanded wakes the ant, which links a new one (`task_wait` on it with `result`) or closes the task as `failed`
-with the reason. A task with no pull request linked, a review, a decision and any close as failed are unaffected.
+with the reason. A task with no pull request linked, a review, a decision and an ordinary close as failed remain
+unaffected. Missing or stale forge evidence does not report an owner gap; an open pull request must be known before
+that finding is reported.
 
 A daemon that runs no trails, or a colony with no trail `pr-blocked` saved, fails every GitHub or Forgejo `pull_request` wait at once
 (`cannot_fire`, saying why). A failed check with a missing command (shell exit 127) also ends the wait immediately.
@@ -1020,6 +1033,7 @@ client (`ants_client::blockers`). A board whose team has no lead shows its block
 |---|---|---|
 | `wait_cycle` | Tasks waiting on each other in a circle, across boards: dependencies, open children, review waits, task waits and waits on another task's unlanded pull request, as the keeper's cycle check reads them. One blocker per cycle, its task the first by id. | `circular_wait`, `circular_wait_leadless` (a board in it has no lead), `circular_wait_unattributed` (a task's history could not be replayed: no episode or elapsed time) |
 | `unserved_worker` | An ant holding or due tasks of a board that it cannot take up: one blocker per board and ant, its task the highest priority. A fallback answering for the harness, a reload drain within its deadline, a daemon stopping, a healthy turn and a task assigned to a human are not blocked. | `served_by_no_daemon`, `not_served`, `reload_overdue`, `removal_draining`, `paused`, `signed_out`, `provider_limit`, `harness_failing`, `prompt_silent` (a prompt past its report limit with no progress), `not_accepting` (live, taking no work, no hold named), `at_cap` (ready tasks only) |
+| `result_stack` | An unmerged required result with no tracked live owner, an expired deliberate hold, or a conflict at the root of a stack. The stack follows required parents and names affected tasks, including older overrides. The lead's digest names it; missing or stale forge evidence is unknown, never clean. | `result_owner_missing`, `result_hold_expired`, `result_root_conflict` |
 | `focus_hold` | A focus holds an open task that an open task in a focused milestone is `blocked_by`, waits on (`task wait`), or names as `discovered_from` (including a manual review created as a task). The primary task is the focused one; the held task is related. One blocker per pair, naming all recorded relationships. | `focus_backlog_off`, `focus_spillover_off`, `focus_frozen` |
 
 Each blocker carries an `incident_id` that stays the same across reads (`wait_cycle:A->B->A`,
@@ -1041,7 +1055,7 @@ or a related one), each in a line with its kind, task, owner, elapsed time, caus
 detectors that could not judge the colony or the task's board. It reads with the ant's credentials, as the CLI does,
 but only what could name the task: the histories of the wait cycles through it and the queue entries of the ants
 holding it, within the tool's 3-second budget (`blockers: not read (timed out)` past it). Tasks are named by id
-alone, never by title; the forge's detectors are not read for a task.
+alone, never by title; the signer supplies just stack parent, state and conflict evidence, so an ant reads no forge state.
 
 ## Tasks for a person
 

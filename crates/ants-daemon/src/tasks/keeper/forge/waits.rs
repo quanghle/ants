@@ -10,7 +10,8 @@
 //!   changes nothing, nor required checks the ant does not act on being added, queued or run); the first judgment of
 //!   a wait, or after a restart, wakes it only for news the ant was not told.
 //!   Landed, a pull request linked as the task's result closes the task as done with no turn, as the daemon's checker
-//!   does a GitHub one, unless its acceptance asks for work after the merge or its attempt lacks a trail.
+//!   does a GitHub one, unless its acceptance asks for work after the merge, its attempt lacks a trail, or another
+//!   inherited result still needs onward ownership; that records the landing and wakes the owner.
 //!   While the forge shows the transient blocker `checking mergeability` the pull request is not judged, so it coming and
 //!   going wakes nothing.
 //! - A **check run** wakes the wait with its conclusion once it ended.
@@ -387,8 +388,9 @@ impl Engine {
                         let requested = asked(&self.state, view, &target, &pull);
                         if pull.state == ForgePullState::Landed
                             && let Some(link) = landing(&self.state, &task, &target, &pull)
+                            && keeper.sign(view, id, None, TaskChange::Linked { link }).await? == Signed::Raced
                         {
-                            keeper.sign(view, id, None, TaskChange::Linked { link }).await?;
+                            return Ok(true);
                         }
                         self.on_pull(keeper, &task, &round, &target, &pull, requested).await?
                     }
