@@ -1,4 +1,5 @@
-//! Measures delivery of ThreadStarted events to a stub provider during a burst of 1,000 sessions on 200 ants.
+//! Measures delivery of ThreadStarted events to a stub provider during a burst of 1,000 sessions on 200 ants, with
+//! optional Git remotes to measure the upstream default as well.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead as _, Write as _};
@@ -118,15 +119,19 @@ async fn publish_and_check_replies(server: &NatsServer, messages: &[Envelope]) {
         }
         seen.len()
     };
+    let mut received = 0;
     let drain = async {
         while let Some(message) = replies.next().await {
-            if receive(message) == messages.len() {
+            received = receive(message);
+            if received == messages.len() {
                 return;
             }
         }
         panic!("the stored inbox closed early");
     };
-    tokio::time::timeout(WAIT, drain).await.expect("waiting for all burst replies on the stored inbox");
+    tokio::time::timeout(WAIT, drain)
+        .await
+        .unwrap_or_else(|_| panic!("waiting for all burst replies on the stored inbox: {received}/{}", messages.len()));
     while let Ok(Some(message)) = tokio::time::timeout(Duration::from_secs(2), replies.next()).await {
         receive(message);
     }
@@ -137,14 +142,37 @@ fn config(dir: &Path, names: &[String], log: &Path) -> PathBuf {
     use std::fmt::Write as _;
 
     let exe = std::env::current_exe().unwrap();
+    let remote = std::env::var_os("ANTS_TEST_LIFECYCLE_BURST_REMOTE").map(|_| {
+        let remote = dir.join("remote.git");
+        let result = std::process::Command::new("git")
+            .args(["init", "--quiet", "--bare", "--initial-branch=main"])
+            .arg(&remote)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        remote
+    });
     let mut config = format!(
         "messenger = false\nsage = \"none\"\nharness = \"copilot\"\nhuman = \"human\"\n\
          [providers.probe]\ncommand = {exe:?}\nargs = [\"lifecycle-probe-provider\", {log:?}]\n",
     );
-    for name in names {
+    for (i, name) in names.iter().enumerate() {
         let home = dir.join(name);
         let work = home.join("repo");
         many::make_repo(&work);
+        if let Some(remote) = &remote {
+            let git = |args: &[&str]| {
+                let result = std::process::Command::new("git").args(args).current_dir(&work).output().unwrap();
+                assert!(result.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&result.stderr));
+            };
+            git(&["branch", "-M", "main"]);
+            git(&["remote", "add", "origin", remote.to_str().unwrap()]);
+            if i == 0 {
+                git(&["push", "--quiet", "origin", "main"]);
+            }
+            git(&["fetch", "--quiet", "origin"]);
+            git(&["remote", "set-head", "origin", "main"]);
+        }
         writeln!(
             config,
             "\n[[ant]]\nname = {name:?}\nhome = {home:?}\nworkdir = {work:?}\n\

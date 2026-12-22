@@ -95,7 +95,7 @@
 //! worktrees = true                  # a git worktree per thread, under the ant's home; unset: on for a git
 //!                                   # workdir git does not ignore, with max_harnesses above 1
 //!                                   # (crate::worktrees::per_thread)
-//! worktree_base = "upstream"        # start its branch from the fetched remote default branch, not HEAD
+//! worktree_base = "head"            # start its branch from HEAD, not the fetched remote default branch
 //! publish = "draft-pr"              # push a branch with new commits and open a draft pull request with gh
 //! harness = "my-agent"
 //! fallback = ["claude", "copilot:gpt-5"]  # tried in order while my-agent cannot serve (crate::limits::fallback)

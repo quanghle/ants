@@ -27,14 +27,15 @@ pub enum Recreated {
     /// The remote still had the branch: `branch` is at `remote_ref`, such as `origin/fix/custom-name`.
     FromRemote { branch: String, remote_ref: String },
     /// The remote did not have the branch (`remote_missing` names it, none when there is no remote): `branch` starts
-    /// at `start_ref`, where the ant's `worktree_base` says. `wanted` is the branch the remote lacked, which is not
-    /// `branch` when that was checked out elsewhere. `was_detached`: the earlier worktree had a detached `HEAD`, so
-    /// `branch` is the thread's own.
+    /// at `start_ref`, where the ant's `worktree_base` says, then at `commit` (abbreviated). `wanted` is the branch
+    /// the remote lacked, which is not `branch` when that was checked out elsewhere. `was_detached`: the earlier
+    /// worktree had a detached `HEAD`, so `branch` is the thread's own.
     FromBase {
         branch: String,
         wanted: String,
         base: Base,
         start_ref: String,
+        commit: String,
         remote_missing: Option<String>,
         was_detached: bool,
     },
@@ -51,20 +52,18 @@ impl Recreated {
             Self::FromRemote { branch, remote_ref } => {
                 format!("{EARLIER} was removed and recreated on branch {branch} from {remote_ref}.")
             }
-            Self::FromBase { branch, start_ref, was_detached: true, .. } => {
+            Self::FromBase { branch, was_detached: true, .. } => {
+                format!("{EARLIER} (detached HEAD) was removed and recreated on branch {branch} from {}.", self.base())
+            }
+            Self::FromBase { branch, wanted, remote_missing: Some(remote), .. } => {
                 format!(
-                    "{EARLIER} (detached HEAD) was removed and recreated on branch {branch} from worktree_base \
-                     ({start_ref})."
+                    "{EARLIER} was removed and recreated on branch {branch} from {} ({remote} no longer had \
+                     {wanted}).",
+                    self.base()
                 )
             }
-            Self::FromBase { branch, wanted, start_ref, remote_missing: Some(remote), .. } => {
-                format!(
-                    "{EARLIER} was removed and recreated on branch {branch} from worktree_base ({start_ref}; \
-                     {remote} no longer had {wanted})."
-                )
-            }
-            Self::FromBase { branch, start_ref, remote_missing: None, .. } => {
-                format!("{EARLIER} was removed and recreated on branch {branch} from worktree_base ({start_ref}).")
+            Self::FromBase { branch, remote_missing: None, .. } => {
+                format!("{EARLIER} was removed and recreated on branch {branch} from {}.", self.base())
             }
             Self::FromLocal { branch, remote } => {
                 let lacking = remote.as_deref().unwrap_or("worktree_base");
@@ -74,6 +73,18 @@ impl Recreated {
                 )
             }
         }
+    }
+
+    /// Where a branch made from `worktree_base` started, and the commit it was at: such as `worktree_base: origin/main
+    /// at 10cc108e`, saying so when the remote's default branch was wanted but `HEAD` taken.
+    fn base(&self) -> String {
+        let Self::FromBase { base, start_ref, commit, .. } = self else { return String::new() };
+        let fallback = if *base == Base::Upstream && start_ref == "HEAD" {
+            ", the remote's default branch unavailable"
+        } else {
+            ""
+        };
+        format!("worktree_base: {start_ref} at {commit}{fallback}")
     }
 }
 
@@ -118,7 +129,11 @@ impl Worktrees {
         }
         // Fetched before the repository is taken, as for a new thread.
         let start = self.start(thread).await;
-        let placed = self.place(thread, path, &wanted, &start, &[&start, "--remotes"]).await?;
+        let verify = format!("{start}^{{commit}}");
+        let commit = git(&self.repo, ["rev-parse", "--verify", "--end-of-options", &verify]).await?;
+        let commit = commit.trim();
+        let short = git(&self.repo, ["rev-parse", "--short=8", "--verify", "--end-of-options", commit]).await?;
+        let placed = self.place(thread, path, &wanted, commit, &[commit, "--remotes"]).await?;
         Ok(match placed {
             Placed { local: true, branch } => Recreated::FromLocal { branch, remote: remote_missing },
             Placed { branch, .. } => Recreated::FromBase {
@@ -126,6 +141,7 @@ impl Worktrees {
                 wanted,
                 base: self.base,
                 start_ref: shorten(&start).to_owned(),
+                commit: short.trim().to_owned(),
                 remote_missing,
                 was_detached: removed.detached,
             },

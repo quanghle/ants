@@ -896,7 +896,7 @@ async fn a_head_base_counts_only_the_commits_the_remote_default_branch_lacks() {
         commit(&other, &format!("upstream work {n}"));
     }
     run(&other, &["push", "--quiet", "origin", "main"]);
-    let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap();
+    let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap().with_base(Base::Head);
     let a = thread("a");
     let path = worktrees.checkout(&a).await.unwrap().cwd;
     assert_eq!(run(&path, &["log", "-1", "--format=%s"]).trim(), "first", "started from the repository's HEAD");
@@ -911,6 +911,68 @@ async fn a_head_base_counts_only_the_commits_the_remote_default_branch_lacks() {
         ahead.holds_line(),
         "[ants] Branch ants/dev-a/a holds 1 commit not in the repository's HEAD or origin/main."
     );
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn default_worktrees_ignore_an_unmerged_checked_out_feature_branch() {
+    let Some(repo) = repo("worktrees-default-feature") else { return };
+    let home = repo.parent().unwrap().join("home");
+    let (_, other) = with_remote(&repo, true);
+    run(&repo, &["switch", "--quiet", "-c", "fix/unmerged"]);
+    commit(&repo, "unmerged feature work");
+    run(&repo, &["push", "--quiet", "--set-upstream", "origin", "fix/unmerged"]);
+    let feature = run(&repo, &["rev-parse", "HEAD"]);
+    commit(&other, "upstream main work");
+    run(&other, &["push", "--quiet", "origin", "main"]);
+    let main = run(&other, &["rev-parse", "HEAD"]);
+    assert_ne!(feature, main);
+    std::fs::write(repo.join("keep"), "uncommitted").unwrap();
+
+    let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap();
+    assert_eq!(worktrees.base, Base::Upstream);
+    let path = worktrees.checkout(&thread("a")).await.unwrap().cwd;
+    assert_eq!(run(&path, &["rev-parse", "HEAD"]), main);
+    assert!(!run(&path, &["log", "--format=%s"]).contains("unmerged feature work"));
+    assert_eq!(run(&repo, &["branch", "--show-current"]).trim(), "fix/unmerged");
+    assert_eq!(run(&repo, &["rev-parse", "HEAD"]), feature);
+    assert_eq!(std::fs::read_to_string(repo.join("keep")).unwrap(), "uncommitted");
+    let path = worktrees.with_base(Base::Head).checkout(&thread("b")).await.unwrap().cwd;
+    assert_eq!(run(&path, &["rev-parse", "HEAD"]), feature, "explicit head still uses the checked-out feature");
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn an_unknown_remote_default_does_not_start_from_the_checked_out_feature_upstream() {
+    let Some(repo) = repo("worktrees-unknown-feature") else { return };
+    let home = repo.parent().unwrap().join("home");
+    let (_, other) = with_remote(&repo, false);
+    run(&repo, &["switch", "--quiet", "-c", "fix/unmerged"]);
+    commit(&repo, "local feature work");
+    run(&repo, &["push", "--quiet", "--set-upstream", "origin", "fix/unmerged"]);
+    let feature = run(&repo, &["rev-parse", "HEAD"]);
+    run(&other, &["fetch", "--quiet", "origin"]);
+    run(&other, &["switch", "--quiet", "--track", "origin/fix/unmerged"]);
+    commit(&other, "upstream feature work");
+    run(&other, &["push", "--quiet", "origin", "HEAD:refs/heads/fix/unmerged"]);
+    let feature_upstream = run(&other, &["rev-parse", "HEAD"]);
+    run(&other, &["switch", "--quiet", "main"]);
+    commit(&other, "upstream main work");
+    run(&other, &["push", "--quiet", "origin", "HEAD:refs/heads/main"]);
+    let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap().with_base(Base::default());
+    assert_eq!(worktrees.remote().await.as_deref(), Some("origin"));
+    assert_eq!(
+        run(&repo, &["rev-parse", "--symbolic-full-name", "@{upstream}"]).trim(),
+        "refs/remotes/origin/fix/unmerged"
+    );
+    let path = worktrees.checkout(&thread("a")).await.unwrap().cwd;
+    assert_eq!(run(&path, &["rev-parse", "HEAD"]), feature, "unknown remote HEAD falls back to local HEAD");
+    assert_ne!(run(&path, &["rev-parse", "HEAD"]), feature_upstream);
+    assert_eq!(run(&repo, &["branch", "--show-current"]).trim(), "fix/unmerged");
+    assert_eq!(run(&repo, &["rev-parse", "HEAD"]), feature);
+    commit(&path, "thread work");
+    let ahead = worktrees.ahead(&thread("a")).await.unwrap();
+    assert_eq!((ahead.commits, ahead.upstream.as_deref()), (1, Some("origin/fix/unmerged")));
     std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
 }
 
@@ -936,6 +998,62 @@ async fn ants_sharing_a_repository_fetch_one_at_a_time() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn upstream_requests_waiting_on_one_fetch_reuse_its_result() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Some(repo) = repo("worktrees-upstream-coalesced") else { return };
+    let dir = repo.parent().unwrap();
+    let (_, other) = with_remote(&repo, true);
+    commit(&other, "upstream work");
+    run(&other, &["push", "--quiet", "origin", "main"]);
+    let script = dir.join("upload-pack");
+    let calls = dir.join("fetches");
+    let started = dir.join("started");
+    let release = dir.join("release");
+    assert!(Command::new("mkfifo").arg(&release).status().unwrap().success());
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf 'fetch\\n' >> '{}'\nif [ ! -e '{}' ]; then : > '{}'; read -r answer < '{}'; fi\n\
+             exec git upload-pack \"$@\"\n",
+            calls.display(),
+            started.display(),
+            started.display(),
+            release.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    run(&repo, &["config", "remote.origin.uploadpack", script.to_str().unwrap()]);
+    let worktrees = Worktrees::find(&ant(), &repo, &dir.join("home")).await.unwrap();
+    let a = worktrees.fetched_upstream("origin");
+    let mut a = std::pin::pin!(a);
+    assert!(futures::poll!(a.as_mut()).is_pending());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !started.exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let b = worktrees.fetched_upstream("origin");
+    let c = worktrees.fetched_upstream("origin");
+    let (mut b, mut c) = (std::pin::pin!(b), std::pin::pin!(c));
+    assert!(futures::poll!(b.as_mut()).is_pending());
+    assert!(futures::poll!(c.as_mut()).is_pending());
+    std::fs::write(&release, "go\n").unwrap();
+    let (a, b, c) = tokio::join!(a, b, c);
+    assert_eq!(a.unwrap(), "refs/remotes/origin/main");
+    assert_eq!(b.unwrap(), "refs/remotes/origin/main");
+    assert_eq!(c.unwrap(), "refs/remotes/origin/main");
+    assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
+    assert_eq!(worktrees.fetched_upstream("origin").await.unwrap(), "refs/remotes/origin/main");
+    assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 2, "a later request fetches again");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn an_upstream_base_falls_back_to_head() {
     let Some(repo) = repo("worktrees-upstream-fallback") else { return };
@@ -954,7 +1072,7 @@ async fn an_upstream_base_falls_back_to_head() {
 
     run(&repo, &["branch", "--quiet", "--set-upstream-to=origin/main"]);
     let path = worktrees.checkout(&thread("c")).await.unwrap().cwd;
-    assert_eq!(run(&path, &["log", "-1", "--format=%s"]).trim(), "upstream work", "main's upstream instead");
+    assert_eq!(run(&path, &["log", "-1", "--format=%s"]).trim(), "local work", "even main's upstream is not HEAD");
 
     std::fs::remove_dir_all(&remote).unwrap();
     let path = worktrees.checkout(&thread("d")).await.unwrap().cwd;

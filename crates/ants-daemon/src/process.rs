@@ -177,7 +177,7 @@ pub(crate) fn daemon_environment<K: AsRef<OsStr>, V: AsRef<OsStr>>(
 }
 
 /// The owning ant's environment for Git children, shared by review and thread worktrees.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub(crate) struct GitEnv(std::sync::Arc<std::collections::BTreeMap<String, String>>);
 
 impl std::fmt::Debug for GitEnv {

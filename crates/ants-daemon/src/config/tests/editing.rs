@@ -42,7 +42,7 @@ fn entries_read_back_as_written() {
     full.max_thread_cost = Some(2.5);
     full.max_daily_tokens = Some(1000);
     full.spend_warn_percent = 0;
-    full.worktree_base = Base::Upstream;
+    full.worktree_base = Base::Head;
     full.worktree_cap = 250 << 30;
     full.publish = Publish::DraftPr;
     let text = entry(&full).unwrap();
@@ -53,6 +53,8 @@ fn entries_read_back_as_written() {
         "{text}"
     );
     assert!(text.contains("\nworktree_cap = \"250GB\"\n"), "{text}");
+    assert!(text.contains("\nworktree_base = \"head\"\n"), "{text}");
+    assert!(!entry(&Ant::new("dev-a".parse().unwrap(), manifest_dir())).unwrap().contains("worktree_base"));
     let read: Vec<_> = parse_here(&text).unwrap().into_iter().filter(|ant| ant.builtin.is_none()).collect();
     assert_eq!(read, [full]);
 }

@@ -292,6 +292,12 @@ An ant's thread worktrees, with their build outputs, are what fills a machine's 
 
 For an active ant, the next sweep removes a warned worktree once eligible and all work has been pushed, merged or discarded. For a retired ant, preserve unsaved work and remove the worktree manually. A thread whose worktree was removed and has a message later gets one again on its earlier branch ([config.md](config/worktrees.md#when-a-worktree-goes)).
 
+To measure 1,000 new worktree sessions across 200 ants with the default upstream fetch, run
+`ANTS_REQUIRE_TOOLS=1 ANTS_TEST_LIFECYCLE_BURST_REMOTE=1 cargo test --locked --release -p ants-node --test e2e -- lifecycle_burst --nocapture`.
+It creates a local bare remote for the ants' separate Git repositories and reports delivery p50, p99 and maximum; the
+two-second p99 target is in [docs/spec/operations.md](spec/operations.md#reliability). Omit
+`ANTS_TEST_LIFECYCLE_BURST_REMOTE` to measure without a remote.
+
 ### Revocations on a shared cluster
 
 A colony on a NATS cluster whose operator someone else holds ([auth.md](auth.md#shared-cluster)) revokes credentials with its own keys: `ants auth revoke` and `ants retire` record them in `revoked.json` and `ants_devices` at once, and `ants auth push` records the ones still missing, which stops anthub, admin orders, assistant orders, sealing and renewals for those keys even while the host is out of reach. The host's own connections and permissions follow only when the host applies the revocations to the colony's account JWT: with a `revocation_url` in `<auth_dir>/host.toml` (or `ANTS_REVOCATION_URL`, `--revocation-url`) the commands post them to the host, signed with the colony's account keys; without one they print that bus permissions stay open until the host updates the account JWT or credentials expire, and the operator of the colony gives the host the revoked keys from `ants auth revoked`. After a failed post (the host out of reach, `503`), run `ants auth push --nats URL` again: it records what is missing and posts the whole snapshot anew. `ants signer` does the same for the retirements and moves it signs, with `push_error` set only when a configured endpoint failed.

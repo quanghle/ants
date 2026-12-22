@@ -1,9 +1,9 @@
 //! A git worktree per thread, so the threads of one ant running at once do not edit and build in the same checkout.
 //!
 //! Each thread works in `<home>/worktrees/<thread>`, a worktree of the repository the ant's workdir is in, on its own
-//! branch `ants/<ant>/<thread>` started from the repository's `HEAD`, or with [`Base::Upstream`] from the default
-//! branch of its default remote, fetched first ([`Worktrees::with_base`]). A branch rather than a detached `HEAD` keeps
-//! what the thread committed reachable after its worktree is removed, and two worktrees never need the same branch.
+//! branch `ants/<ant>/<thread>` started from the default branch of the repository's default remote, fetched first, or
+//! with [`Base::Head`] from the repository's `HEAD` ([`Worktrees::with_base`]). A branch rather than a detached `HEAD`
+//! keeps what the thread committed reachable after its worktree is removed, and two worktrees never need the same branch.
 //! The worktree is created on the thread's first prompt, reused whenever its harness starts again (so session/load
 //! sees the same directory) and removed by the daemon-wide [`sweep::Sweeper`] once nothing would be lost by it
 //! (`Worktrees::verify`), along with its branch. Worktrees left behind once the option is turned off are swept the
@@ -32,10 +32,10 @@
 //! a branch made by an add that failed is deleted; an add git does not finish within [`ADD_TIMEOUT`] is stopped, and
 //! failed. Failed checkouts clear their partial directories and registrations; a host failure is distinguished from
 //! an ordinary Git failure, so the daemon can keep messages waiting without spending attempts. Fetches of one repository
-//! go one at a time, apart from those changes, so they do not clash on the remote's
-//! refs while other ants' worktrees need not wait for the remote. A branch of the ant left without a worktree, as by a
-//! daemon killed while adding one, is deleted once its thread has no session, unless it holds commits
-//! ([`Worktrees::prune_orphans`]).
+//! go one at a time, apart from those changes, so they do not clash on the remote's refs while other ants' worktrees
+//! need not wait for the remote. Concurrent upstream requests for the same remote and Git environment share a fetch.
+//! A branch of the ant left without a worktree, as by a daemon killed while adding one, is deleted once its thread has
+//! no session, unless it holds commits ([`Worktrees::prune_orphans`]).
 
 use std::ffi::OsStr;
 use std::io;
@@ -88,10 +88,11 @@ const ADDS_AT_ONCE: u32 = 4;
 #[serde(rename_all = "lowercase")]
 pub enum Base {
     /// The repository's `HEAD`.
-    #[default]
     Head,
-    /// The default branch of the repository's default remote, fetched first: the remote's `HEAD`, else the upstream of
-    /// the current branch. `HEAD`, with a warning, when there is no remote, the fetch fails or neither is known.
+    /// The default branch of the repository's default remote, fetched first. `HEAD` when no remote exists, or with a
+    /// warning when the fetch fails or the remote's default branch is unknown. The current branch's upstream is never
+    /// a fallback for a new worktree.
+    #[default]
     Upstream,
 }
 
@@ -402,7 +403,7 @@ impl Worktrees {
             repository: repository(&common),
             common,
             by_hand: false,
-            base: Base::Head,
+            base: Base::default(),
             add_timeout: ADD_TIMEOUT,
             state: Arc::new(state::Store::open(dir.parent().unwrap_or(Path::new("")))),
             dir,

@@ -59,6 +59,11 @@ impl Fx {
         self.home.join("worktrees").join(name)
     }
 
+    /// The abbreviated commit `rev` is at, as the `[ants]` line names it.
+    fn short(&self, rev: &str) -> String {
+        short(&self.repo, rev)
+    }
+
     fn branches(&self) -> Vec<String> {
         let all = run(&self.repo, &["branch", "--list", "--format=%(refname:short)"]);
         all.lines().map(str::to_owned).collect()
@@ -143,6 +148,10 @@ async fn a_custom_branch_with_commits_the_remote_lacks_is_checked_out_as_it_is()
     std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
 }
 
+fn short(repo: &Path, rev: &str) -> String {
+    run(repo, &["rev-parse", "--short=8", rev]).trim().to_owned()
+}
+
 #[tokio::test]
 async fn a_custom_branch_ahead_of_the_fetched_branch_names_the_ref_compared() {
     let Some(fx) = fixture("recreate-local-ahead", Base::Head).await else { return };
@@ -179,14 +188,18 @@ async fn a_branch_the_remote_dropped_starts_again_from_the_worktree_base() {
         wanted: "ants/dev-a/a".to_owned(),
         base: Base::Head,
         start_ref: "HEAD".to_owned(),
+        commit: fx.short("HEAD"),
         remote_missing: Some("origin".to_owned()),
         was_detached: false,
     };
     assert_eq!(again.recreated, Some(recreated.clone()));
     assert_eq!(
         recreated.line(),
-        "[ants] This thread's earlier worktree was removed and recreated on branch ants/dev-a/a from worktree_base \
-         (HEAD; origin no longer had ants/dev-a/a)."
+        format!(
+            "[ants] This thread's earlier worktree was removed and recreated on branch ants/dev-a/a from worktree_base: \
+             HEAD at {} (origin no longer had ants/dev-a/a).",
+            fx.short("HEAD")
+        )
     );
     assert_eq!(run(&again.cwd, &["log", "-1", "--format=%s"]).trim(), "work on main");
     std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
@@ -202,12 +215,45 @@ async fn an_upstream_base_starts_from_the_remotes_default_branch() {
     commit(&fx.repo, "local work");
 
     let again = fx.checkout("a").await;
-    let Some(Recreated::FromBase { base, start_ref, remote_missing, .. }) = again.recreated else {
-        panic!("{:?}", again.recreated)
-    };
-    assert_eq!((base, start_ref.as_str(), remote_missing.as_deref()), (Base::Upstream, "origin/main", Some("origin")));
-    assert_eq!(run(&again.cwd, &["log", "-1", "--format=%s"]).trim(), "upstream work");
+    let recreated = again.recreated.unwrap();
+    let Recreated::FromBase { base, start_ref, remote_missing, .. } = &recreated else { panic!("{recreated:?}") };
+    assert_eq!((*base, start_ref.as_str(), remote_missing.as_deref()), (Base::Upstream, "origin/main", Some("origin")));
+    assert_eq!(run(&again.cwd, &["log", "-1", "--format=%s"]).trim(), "upstream work", "not the stale local HEAD");
+    assert_eq!(
+        recreated.line(),
+        format!(
+            "[ants] This thread's earlier worktree was removed and recreated on branch ants/dev-a/a from worktree_base: \
+             origin/main at {} (origin no longer had ants/dev-a/a).",
+            fx.short("origin/main")
+        )
+    );
     assert_eq!(again.cwd, a.cwd);
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn recreation_with_an_unknown_remote_default_uses_head_not_the_feature_upstream() {
+    let Some(fx) = fixture("recreate-unknown-feature", Base::Head).await else { return };
+    let a = fx.checkout("a").await;
+    run(&a.cwd, &["push", "--quiet", "origin", "HEAD"]);
+    fx.remove("a").await;
+    run(&fx.remote, &["branch", "--delete", "--force", "ants/dev-a/a"]);
+    run(&fx.repo, &["switch", "--quiet", "-c", "fix/unmerged"]);
+    commit(&fx.repo, "local feature work");
+    run(&fx.repo, &["push", "--quiet", "--set-upstream", "origin", "fix/unmerged"]);
+    let feature = run(&fx.repo, &["rev-parse", "HEAD"]);
+    run(&fx.other, &["fetch", "--quiet", "origin"]);
+    run(&fx.other, &["switch", "--quiet", "--track", "origin/fix/unmerged"]);
+    commit(&fx.other, "upstream feature work");
+    run(&fx.other, &["push", "--quiet", "origin", "HEAD:refs/heads/fix/unmerged"]);
+    run(&fx.repo, &["config", "remote.origin.followRemoteHEAD", "never"]);
+    run(&fx.repo, &["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"]);
+    let worktrees = Worktrees::find(&ant(), &fx.repo, &fx.home).await.unwrap().with_base(Base::Upstream);
+    let again = worktrees.checkout(&thread("a")).await.unwrap();
+    assert_eq!(run(&again.cwd, &["rev-parse", "HEAD"]), feature);
+    let recreated = again.recreated.unwrap();
+    assert!(recreated.line().contains("HEAD at "));
+    assert!(recreated.line().contains("the remote's default branch unavailable"));
     std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
 }
 
@@ -226,8 +272,11 @@ async fn a_detached_head_comes_back_on_the_threads_own_branch() {
     assert_eq!((branch.as_str(), *was_detached, remote_missing.as_deref()), ("ants/dev-a/a", true, Some("origin")));
     assert_eq!(
         recreated.line(),
-        "[ants] This thread's earlier worktree (detached HEAD) was removed and recreated on branch ants/dev-a/a from \
-         worktree_base (HEAD)."
+        format!(
+            "[ants] This thread's earlier worktree (detached HEAD) was removed and recreated on branch ants/dev-a/a \
+             from worktree_base: HEAD at {}.",
+            fx.short("HEAD")
+        )
     );
     assert_eq!(run(&again.cwd, &["branch", "--show-current"]).trim(), "ants/dev-a/a");
     std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
@@ -246,10 +295,10 @@ async fn a_branch_checked_out_elsewhere_gives_way_to_the_threads_own() {
 }
 
 #[tokio::test]
-async fn with_no_remote_the_branch_starts_from_the_base() {
+async fn with_no_remote_the_branch_starts_from_head_and_says_so() {
     let Some(repo) = repo("recreate-no-remote") else { return };
     let home = repo.parent().unwrap().join("home");
-    let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap();
+    let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap().with_base(Base::default());
     let a = thread("a");
     let first = worktrees.checkout(&a).await.unwrap();
     commit(&first.cwd, "merged work");
@@ -265,8 +314,11 @@ async fn with_no_remote_the_branch_starts_from_the_base() {
     let recreated = again.recreated.unwrap();
     assert_eq!(
         recreated.line(),
-        "[ants] This thread's earlier worktree was removed and recreated on branch ants/dev-a/a from worktree_base \
-         (HEAD)."
+        format!(
+            "[ants] This thread's earlier worktree was removed and recreated on branch ants/dev-a/a from worktree_base: \
+             HEAD at {}, the remote's default branch unavailable.",
+            short(&repo, "HEAD")
+        )
     );
     assert_eq!(run(&again.cwd, &["log", "-1", "--format=%s"]).trim(), "merged work");
     std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
@@ -322,8 +374,11 @@ async fn a_dropped_branch_checked_out_elsewhere_is_named_as_the_one_the_remote_l
     assert_eq!((branch.as_str(), wanted.as_str()), ("ants/dev-a/a", "fix/custom"));
     assert_eq!(
         recreated.line(),
-        "[ants] This thread's earlier worktree was removed and recreated on branch ants/dev-a/a from worktree_base \
-         (HEAD; origin no longer had fix/custom)."
+        format!(
+            "[ants] This thread's earlier worktree was removed and recreated on branch ants/dev-a/a from worktree_base: \
+             HEAD at {} (origin no longer had fix/custom).",
+            fx.short("HEAD")
+        )
     );
     std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
 }

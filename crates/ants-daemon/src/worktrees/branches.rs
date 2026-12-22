@@ -1,7 +1,7 @@
 //! The branches of an ant's threads: the commits they hold, where a new one starts, the remote they are pushed to and
 //! what they are described with.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ants_proto::ThreadId;
 use anyhow::{Context as _, Result, bail};
@@ -148,13 +148,24 @@ impl Worktrees {
         None
     }
 
+    /// The remote's default branch, never the upstream of the feature branch checked out in the shared workdir.
+    async fn remote_head(&self, remote: &str) -> Option<String> {
+        let name = format!("refs/remotes/{remote}/HEAD");
+        let full = git(&self.repo, ["rev-parse", "--verify", "--quiet", "--symbolic-full-name", &name]).await.ok()?;
+        (!full.trim().is_empty()).then(|| full.trim().to_owned())
+    }
+
     /// Where a new branch starts: `HEAD`, or with [`Base::Upstream`] the default branch of the default remote once
     /// fetched, else `HEAD` with a warning.
     pub(super) async fn start(&self, thread: &ThreadId) -> String {
         if self.base == Base::Head {
             return "HEAD".to_owned();
         }
-        match self.fetched_upstream().await {
+        let Some(remote) = self.remote().await else {
+            tracing::info!(%thread, "starting the thread's branch from HEAD: the repository has no default remote");
+            return "HEAD".to_owned();
+        };
+        match self.fetched_upstream(&remote).await {
             Ok(upstream) => {
                 tracing::info!(%thread, %upstream, "starting the thread's branch from the remote's default branch");
                 upstream
@@ -167,16 +178,23 @@ impl Worktrees {
     }
 
     /// The default branch of the default remote, once fetched.
-    async fn fetched_upstream(&self) -> Result<String> {
-        let remote = self.remote().await.context("the repository has no default remote")?;
-        let _fetching = self.repository.fetching.lock().await;
-        let fetch = ["fetch", "--quiet", "--no-tags", &remote];
-        self.git_env.git(&self.repo, fetch, FETCH_TIMEOUT).await?;
-        self.upstream(&remote).await.with_context(|| {
-            format!(
-                "remote {remote} has no HEAD (git remote set-head {remote} --auto) and the current branch no upstream"
-            )
-        })
+    pub(super) async fn fetched_upstream(&self, remote: &str) -> Result<String> {
+        let requested = Instant::now();
+        let mut fetching = self.repository.fetching.lock().await;
+        if let Some(result) = fetching.since(remote, &self.git_env, requested) {
+            return result.map_err(anyhow::Error::msg);
+        }
+        let fetch = ["fetch", "--quiet", "--no-tags", remote];
+        let result = async {
+            self.git_env.git(&self.repo, fetch, FETCH_TIMEOUT).await?;
+            self.remote_head(remote)
+                .await
+                .with_context(|| format!("remote {remote} has no HEAD (git remote set-head {remote} --auto)"))
+        }
+        .await
+        .map_err(|e| format!("{e:#}"));
+        fetching.record(remote, &self.git_env, result.clone());
+        result.map_err(anyhow::Error::msg)
     }
 
     /// Whether `branch` is at the commit `remote` had it at when last pushed or fetched.

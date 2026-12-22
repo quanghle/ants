@@ -139,8 +139,12 @@ async fn a_session_whose_directory_is_no_longer_the_thread_s_starts_over_told_wh
     pool.evict_idle(Instant::now() + IDLE * 2);
     let t1 = home.join("worktrees/t1");
     std::fs::remove_dir_all(&t1).unwrap();
-    let told = "s1: [ants] This thread's earlier worktree was removed and recreated on branch ants/dev-a/t1 from \
-                worktree_base (HEAD).\n\nb";
+    let head = crate::test_support::run(&repo, &["rev-parse", "--short=8", "HEAD"]);
+    let told = format!(
+        "s1: [ants] This thread's earlier worktree was removed and recreated on branch ants/dev-a/t1 from \
+         worktree_base: HEAD at {}, the remote's default branch unavailable.\n\nb",
+        head.trim()
+    );
     assert_eq!(pool.prompt(&thread(1), "b").await.unwrap(), told, "its worktree gone, made again at its place");
     assert_eq!(log.locked().cwds, [t1.clone(), t1.clone()]);
     pool.shutdown().await;
@@ -249,8 +253,12 @@ async fn a_worktree_made_again_resumes_the_session_and_tells_the_thread_once() {
     assert!(pool.run(&thread(1), Prompt::new("b")).await.is_err());
     assert!(t1.is_dir());
     log.locked().knobs.broken = false;
-    let line = "[ants] This thread's earlier worktree was removed and recreated on branch ants/dev-a/t1 from \
-                worktree_base (HEAD).";
+    let head = crate::test_support::run(&repo, &["rev-parse", "--short=8", "HEAD"]);
+    let line = format!(
+        "[ants] This thread's earlier worktree was removed and recreated on branch ants/dev-a/t1 from worktree_base: \
+         HEAD at {}, the remote's default branch unavailable.",
+        head.trim()
+    );
     let second = pool.run(&thread(1), Prompt::new("c")).await.unwrap().text;
     assert_eq!(second, format!("s1: {line}\n\nc"), "the kept session, told once the prompt reaches the harness");
     assert_eq!(log.locked().loaded, ["s1"], "session/load, not a new session");

@@ -596,11 +596,14 @@ When a message arrives for `thread` whose worktree was removed (indicated by eit
      - Record `Recreated::FromRemote { branch, remote_ref: format!("{R}/{B}") }`.
    - **If the remote does not have `B` (or there is no remote):**
      - Resolve `start` from the ant's `worktree_base` (`Worktrees::start`: `HEAD` for `Base::Head`, fetched default
-       branch of default remote for `Base::Upstream`).
+       branch of the default remote for `Base::Upstream`, the default). The default remote is the current branch's
+       upstream remote, else `origin`. Only `refs/remotes/<remote>/HEAD` selects the upstream start: when it is
+       unknown, the fetch fails, or there is no remote, use `HEAD`, never the current branch's feature upstream.
+       Concurrent requests for the same remote and Git environment reuse a fetch that finishes after their request.
      - Create `<home>/worktrees/<thread>` on branch `B` starting at `start` (if custom local `refs/heads/<B>` still
        exists with 0 commits outside `fetched_remotes` / merged, reset `B` to `start`; if it holds local unpushed
        commits, do not overwrite — check it out as-is or fall back to `ants/<ant>/<thread>` from `start`).
-     - Record `Recreated::FromBase { branch, wanted, base: self.base, start_ref, remote_missing: Option<String>, was_detached: bool }`, `wanted` the branch the remote lacked (not `branch` when `B` was checked out elsewhere).
+     - Record `Recreated::FromBase { branch, wanted, base: self.base, start_ref, commit, remote_missing: Option<String>, was_detached: bool }`, `commit` the abbreviated commit `start` was at, `wanted` the branch the remote lacked (not `branch` when `B` was checked out elsewhere).
 3. **Session resumption and `[ants]` line:**
    - `Worktrees::checkout` returns `Checkout { cwd: PathBuf, recreated: Option<Recreated> }`.
    - Because `cwd` is the exact same path `<home>/worktrees/<thread>`, `Pool::directory` sees `same_dir(&stored.cwd, &cwd)`
@@ -615,15 +618,18 @@ When a message arrives for `thread` whose worktree was removed (indicated by eit
        ```
      - From `worktree_base` (when `<remote>` no longer had `<wanted>`):
        ```text
-       [ants] This thread's earlier worktree was removed and recreated on branch <branch> from worktree_base (<start_ref>; <remote> no longer had <wanted>).
+       [ants] This thread's earlier worktree was removed and recreated on branch <branch> from worktree_base: <start_ref> at <commit> (<remote> no longer had <wanted>).
        ```
      - From `worktree_base` (when no remote exists):
        ```text
-       [ants] This thread's earlier worktree was removed and recreated on branch <branch> from worktree_base (<start_ref>).
+       [ants] This thread's earlier worktree was removed and recreated on branch <branch> from worktree_base: <start_ref> at <commit>.
        ```
+     - With `Base::Upstream` (the default since ants-vlr) and `start_ref` `HEAD` because the fetch failed or no remote
+       default branch is known, `<start_ref> at <commit>` reads `HEAD at <commit>, the remote's default branch
+       unavailable`.
      - Detached-HEAD fallback:
        ```text
-       [ants] This thread's earlier worktree (detached HEAD) was removed and recreated on branch <branch> from worktree_base (<start_ref>).
+       [ants] This thread's earlier worktree (detached HEAD) was removed and recreated on branch <branch> from worktree_base: <start_ref> at <commit>.
        ```
      - From local branch after a successful fetch (`Recreated::FromLocal { branch, remote: Some(remote_ref) }`,
        keeping commits the compared `<remote>/<wanted>` lacks):

@@ -358,6 +358,16 @@ fn durations_need_a_unit() {
 }
 
 #[test]
+fn the_worktree_base_is_the_fetched_remote_default_branch_unless_head_is_set() {
+    let base = |line: &str| parse_here(&format!("[[ant]]\nname = \"dev-a\"\nworkdir = \".\"\n{line}"));
+    assert_eq!(base("").unwrap()[0].worktree_base, Base::Upstream, "upstream by default");
+    assert_eq!(config(base("").unwrap().remove(0)).unwrap().worktrees.base, Base::Upstream);
+    assert_eq!(base("worktree_base = \"upstream\"").unwrap()[0].worktree_base, Base::Upstream);
+    assert_eq!(base("worktree_base = \"head\"").unwrap()[0].worktree_base, Base::Head);
+    assert_eq!(config(base("worktree_base = \"head\"").unwrap().remove(0)).unwrap().worktrees.base, Base::Head);
+}
+
+#[test]
 fn the_worktree_cap_reads_bytes_or_a_size_and_is_more_than_zero() {
     let cap = |line: &str| parse_here(&format!("[[ant]]\nname = \"dev-a\"\nworkdir = \".\"\n{line}"));
     assert_eq!(cap("").unwrap()[0].worktree_cap, 100 << 30, "100GB by default");

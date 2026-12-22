@@ -334,7 +334,7 @@ impl Ant {
             escalate_after: DEFAULT_ESCALATE_AFTER,
             escalation_reminder: DEFAULT_ESCALATION_REMINDER,
             stand_in: None,
-            worktree_base: Base::Head,
+            worktree_base: Base::Upstream,
             worktree_cap: crate::worktrees::DEFAULT_WORKTREE_CAP,
             publish: Publish::Off,
             sage: None,
