@@ -70,10 +70,11 @@ never made.
 The MCP tool `job` with `run` takes the command, the source (default: the session's worktree), labels, a deadline and
 `supersedes`. The daemon, in this order:
 
-1. Refuses on a review thread, and on a thread that works or worked on a task of untrusted origin, or that a webhook or
-   schedule started: the checks the other writing tools already make.
+1. Refuses on a review thread, and on a thread that works or worked on a task of untrusted origin. Threads a webhook or
+   a schedule started are [open](#open-with-quang).
 2. Picks the backend ([below](#choosing-the-backend)). Refuses if it is `none`, if a label was not given to this
-   machine (built-in), or if 100 jobs are already queued here.
+   machine (built-in), or if 100 jobs are already queued here
+   ([an addition to the spec](#additions-to-the-spec)).
 3. Settles the command by the ant's `allow` rules as if the ant ran it in its shell. What they do not settle becomes
    an ordinary approval request, and the tool call waits for it as any tool call does. Nothing is recorded until then.
    Where the ant's harness runs tools unasked, so does this.
@@ -107,12 +108,14 @@ machine's user can write:
    under the machine's host credentials, naming the human. A file older than 5 minutes is deleted unread.
 
 A host can therefore name a human falsely, but only for a job on its own machine, which its operator controls anyway.
-The keeper lets a job submitted this way supersede only jobs of the same human on the same machine.
+The keeper lets a job submitted this way supersede only jobs of the same human on the same machine
+([an addition to the spec](#additions-to-the-spec)).
 
 ### Deadline
 
 One deadline, counted from submission and including time queued: it is when the waiting task hears at the latest, and
-the one rule the keeper can apply while a machine is away. Default `6h`, at most `7d`, both in config.
+the one rule the keeper can apply while a machine is away. Default `6h`, at most `7d`, both in config. That it starts at
+submission is [open](#open-with-quang). A job that never started says so in its end's `reason`.
 
 - The supervisor stops the command at the deadline by the machine's clock, and the daemon reports the end `deadline`.
 - The keeper records `deadline` itself 60 s later if it has heard nothing, so that a machine at work reports the usage
@@ -165,13 +168,20 @@ trait Backend {
 
 It holds nothing about leases, claims or CI: anthub's interface is its own (hub-a8h), and the two share no code.
 
-**Changing the backend.** A reload applies to new jobs. Running jobs finish where they are, and the forage adapter keeps
-following its jobs while `[jobs.forage]` is configured. Without it they end at their deadline, and `ants doctor`
-names them.
+**Changing the backend.** A reload applies to new jobs. Running jobs finish where they are and are followed to their
+end, forage's too, also when `[jobs.forage]` is changed or removed and across a restart: each forage job's directory
+keeps the URL and the path of the key it was submitted with, and the adapter runs until the last such job is cleared. If
+that key file is gone or refused, the job is out of reach as when its machine is away: `ants doctor` names it and the
+file to restore, an end read later counts unless the job already ended, and its deadline still ends it.
 
-> **Open, with quang through riju:** jobs already queued on the built-in runner when the backend becomes `none`. rauru
-> recommends they still run in order, as they were accepted; ganondorf recommends they end `cancelled`, naming the
-> change. Either is one branch in the reload, and no record or interface depends on it.
+Jobs still queued when the backend becomes `none`, on the built-in runner or in forage, are [open](#open-with-quang).
+Both answers are built the same way for the two backends:
+
+- **They still run** (rauru): nothing to do, as a job stays with the backend that accepted it.
+- **They end** (ganondorf): the daemon reports `cancelled` for each job of its machine the record shows `queued`, with
+  its machine as `by` and `backend set to none` as `reason`, and the keeper accepts that from the job's own machine
+  only while the job is `queued`. It then stops them like any cancelled job. forage has no cancel that spares a job
+  just started, so one that starts in that moment is stopped too.
 
 ## The built-in runner
 
@@ -230,7 +240,8 @@ why jobs from untrusted work are refused.
 `jobs/<id>/log` holds stdout and stderr as they came. Past 64 MiB the oldest half goes and offsets keep counting, as
 forage's do. The log and the directory go `keep_logs` after the end, at once for a `work` checkout whose processes are
 gone. Reads go to the daemon of the machine that submitted the job, for forage's jobs too, as only it holds the key.
-**While that machine is away the full log cannot be read;** the record, with its tail, can.
+**While that machine is away the full log cannot be read;** the record, with its tail, can. This narrows the spec and is
+[open](#open-with-quang).
 
 ### Worktrees
 
@@ -243,9 +254,9 @@ with the hub away. The per-ant cap, the disk floor and the removal of build outp
 All of these are one append by the keeper, the first to arrive winning:
 
 - **Ended.** The daemon reports it, with the credentials of the job's machine, until acknowledged.
-- **Cancelled.** By the submitter, the owner or a lead of the task's board, or an admin. The end is recorded at once,
-  and the daemon then stops the job. With the daemon away, it sees the ended record when it is back and stops the job
-  then.
+- **Cancelled.** By the submitter, the owner or a lead of the task's board, or an admin, and by the job's own machine
+  only if quang chooses that for [queued jobs under `none`](#open-with-quang). The end is recorded at once, and the
+  daemon then stops the job. With the daemon away, it sees the ended record when it is back and stops the job then.
 - **Superseded.** The new job and the old one's end are recorded together. The new one names the old in `after`, and
   is not started, on whichever machine, until the old one is cleared. If the old one already ended, nothing is
   superseded and the new job simply runs. Only the same submitter may, and a job is superseded once.
@@ -264,7 +275,8 @@ was told. An exit status arriving after the end is logged and dropped.
   checks every armed `job` wait again, which covers a crash between the two appends. The ant's daemon need not be up.
 - **Outcome.** `succeeded`, `failed`, `out_of_memory` and `start_failed` fire it. `cancelled`, `superseded`, `deadline`
   and `lost`, and a job no longer known, end it as `cannot_fire`, naming which and why, and the job that superseded it.
-- **The report** is the wait's `output`, at most 2,000 characters in all: how it ended, exit status, duration, usage,
+- **The report** is the wait's `output`, at most 2,000 characters in all: how it ended (past its deadline: whether
+  it ever started), exit status, duration, usage,
   the command `ants job logs <id>`, then as much of the tail as fits, fenced and introduced as output, not
   instructions. The tail is cut first, from its start.
 - **Deadline.** By default the job's own plus 10 minutes, so also longer than a day. It ends the wait and not the job.
@@ -356,7 +368,7 @@ everything else works.
 | `ants chat` | Under Work: a parked task shows its job's state, why it is queued, where it runs, for how long, and its end. Read-only views of jobs, with their logs, and of runners |
 | Web client | The same views, read-only, over the routes and scopes above: a task on web's board once they ship |
 | Admin orders | None |
-| `ants doctor` | On a machine: a secret file missing or readable by others, forage unreachable, its key refused or its protocol too old, jobs not cleared, forage jobs with no adapter. For the colony: a wait armed on an ended or unknown job, and a live job whose machine has been away for an hour |
+| `ants doctor` | On a machine: a secret file missing or readable by others, forage unreachable, its key refused or its protocol too old, jobs not cleared, live forage jobs whose key file is gone. For the colony: a wait armed on an ended or unknown job, and a live job whose machine has been away for an hour |
 | Docs | New docs/jobs.md and docs/config/jobs.md; docs/cli.md, docs/tasks.md, docs/auth.md (permissions), docs/operations.md (what a restart does to jobs) |
 | Skills | New `contrib/skills/ants-jobs`; `contrib/skills/ants-tasks` says to run a long check as a job and wait on it |
 
@@ -364,6 +376,26 @@ A runner is listed with its machine, backend, labels, cap, and how many jobs run
 its machine's record. forage's come from `GET /v1/machines`, through a daemon that uses it.
 
 Every log, tail and `why_queued` is shown with terminal control sequences removed.
+
+## Open with quang
+
+riju asks these and records the answers in a follow-up spec PR. The design changes only where the table says.
+
+| Question | The design now | If quang decides otherwise |
+|---|---|---|
+| May a thread a webhook or schedule started submit jobs? riju recommends refusing a webhook's and allowing a schedule's, so a nightly check can be a job | As riju recommends | The check in step 1 of [submitting](#an-ant) |
+| Does a deadline count from submission? | Yes | `deadline_at` is set at the start, and a second limit bounds the time queued |
+| May the full log be out of reach while its machine is away? | Yes, the tail stays | Logs are also stored on the hub, with a size limit |
+| What becomes of jobs queued when the backend becomes `none`? | [Either](#choosing-the-backend) | Nothing more |
+
+### Additions to the spec
+
+Two limits the spec does not have, which riju proposes in the same PR:
+
+- A human's job supersedes only that human's jobs on the same machine. The spec says the same submitter. The machine
+  vouches for the human's name, so it must not reach another machine's jobs.
+- A machine refuses a job once 100 are queued on it. The spec has the others queue. It bounds what a looping ant can
+  leave.
 
 ## Verification
 
@@ -383,6 +415,7 @@ With real processes, on Linux, macOS and Windows in CI:
 - The hub away through a job's end; the daemon away through a job's deadline; both, in either order.
 - A superseded job that ignores TERM: the new one starts only after the KILL is verified.
 - The cap and order across a restart; the sweeper at its disk floor with a job queued on an idle worktree.
+- The forage section removed with a job running, then a restart: the job's own end is recorded, not `deadline`.
 - A human's request naming another machine, with no file, a different file and an old one: each refused.
 - Footprint: a daemon with `[jobs]` and nothing running has no more processes or connections than before.
 
