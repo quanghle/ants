@@ -26,7 +26,8 @@ Invariants:
 2. **An end is on disk before it is reported.** The supervisor syncs it to disk and the daemon reports it until the
    keeper has acknowledged it, so neither a daemon restart nor a hub outage loses it.
 3. **Room is freed on proof.** A job's place in the cap, and its worktree, are held until its processes are verified
-   gone, also after the keeper recorded its end.
+   gone, also after the keeper recorded its end. One exception: a forage job on a machine that forage's operator
+   declared gone counts as cleared [without proof](#the-forage-adapter), as none can come.
 4. **Nothing runs twice.** A job is started at most once. A job whose start is uncertain is looked for, never restarted.
    One exception, accepted by quang (2026-12-17; forage's `docs/spec/operations.md`): after forage is restored from a
    backup, a job that ran to its end after that backup, and whose outcome ants never received, runs again. One that was
@@ -52,7 +53,7 @@ Invariants:
 | `state` | `queued`, `starting`, `running`, or an end |
 | `why_queued` | Free text from the backend, such as `2 jobs ahead, cap 1` or forage's reason |
 | `runner` | The machine it runs on: its own, or the one forage picked |
-| `forage` | `{ url, id }` of a forage job, once forage has answered its submit: enough to follow or cancel it if its directory is lost |
+| `forage` | `{ url, id, generation }` of a forage job, once forage has answered its submit: enough to follow or cancel it if its directory is lost. `generation` is forage's when the job was last [settled](#the-forage-adapter) with it |
 | `end` | `{ how, at, exit, wall_ms, usage, tail, reason, by, superseded_by }` |
 | `cleared_at` | When its processes were verified gone. Until then an ended job shows as `stopping` |
 
@@ -114,11 +115,12 @@ do, so a daemon that restarts halfway does it again.
   supervisor is dead is not found: a known limit, stated in docs/jobs.md.
 - **forage** still has the job, its log and its end. The adapter writes the directory again with the record's `forage`
   and the configured key, and follows the job to its real end, or cancels it if it had ended in ants. Only the request
-  is missing, and without it nothing is submitted: a job that forage no longer knows ends `lost`. So does one whose
-  record has no id yet. forage may still run that one until its deadline there, so it stays not cleared and
-  `ants doctor` names it. With forage only out of reach the job stays live until its deadline, as in any outage.
-  Here the key goes only to the configured URL: the keeper writes the record, and must not be able to send the key
-  elsewhere. If the record's URL is another one, forage counts as out of reach and `ants doctor` names the job.
+  is missing, and without it nothing is submitted: a job that a [restored](#the-forage-adapter) forage no longer knows
+  ends `lost`. So does one whose record has no id yet. With no adapter to cancel it, forage may start that one as late
+  as its deadline and then run it for its whole timeout, so it stays not cleared and `ants doctor` names it. With forage
+  only out of reach the job stays live until its deadline, as in any outage. Here the key goes only to the configured
+  URL: the keeper writes the record, and must not be able to send the key elsewhere. If the record's URL is another one,
+  forage counts as out of reach and `ants doctor` names the job.
 
 ### A human
 
@@ -190,7 +192,7 @@ trait Backend {
     async fn runners(&self) -> Result<Vec<Runner>>;
     async fn resume(&self, live: &[Job]) -> Result<()>;                  // after a restart or a reconnect
 }
-// Each sends `JobReport`s: Queued{why, forage}, Started{runner}, Ended{..}, Cleared.
+// Each sends `JobReport`s: Queued{why}, Forage{url, id, generation}, Started{runner}, Ended{..}, Cleared.
 // The daemon itself sends one more, Submitted{job, human}, for `ants job run`; the keeper answers with the record.
 ```
 
@@ -386,13 +388,26 @@ Each machine is a submitter of its own, with its own key, and the colony is the 
 
 - **Following.** One `GET /v1/events` stream while this machine has a live forage job, none otherwise. On start, on
   reconnect, on `reset` and every 60 s it reads `POST /v1/jobs/batch` for its live jobs, which is what decides.
+- **What an answer proves.** The adapter compares the generation on each answer with the one in the job's record:
+
+  | Generation | forage reads | The adapter |
+  |---|---|---|
+  | Same | Ended, or `410` | Reports its end if ants has none, `lost` for a `410`, and cleared: forage's agent reports an end only once the sandbox is proven gone |
+  | Same | Unknown | Takes it as no answer about the job, as forage says so too of a job of another submitter, which the configured key may now belong to. The job stays live until its deadline, then not cleared, and `ants doctor` names the key |
+  | Changed | Anything | Settles it by the table for a restored forage below. A job that stays live gets the new generation in its record only once `/v1/reconciled` is accepted, so a daemon that stops halfway settles again. One that has ended keeps the old one, and is cleared by the rule below also when forage does not know it |
+
+  In every row, a job is reported cleared only while `GET /v1/version` says `reconciling: false`. Two ends prove less.
+  `lost` with the reason code `forgotten` means that an operator declared a silent machine gone. It counts as cleared,
+  as for forage's own successors, since nothing better will come. And forage's `process` driver without a cgroup, as on
+  macOS, checks only the process groups it started, so a child that left them can survive: a known limit, stated in
+  docs/jobs.md.
 - **Not reachable.** Submitting is retried by key until the deadline, the job staying `queued` with the reason. A
   timeout or a 5xx is never an answer about a job. The request is written to the job's directory before it is first
   sent, and repeats send those bytes: forage answers `409` to another body under the same key, and `public` or `after`
   may have changed since. It is built anew only for a job a restored forage no longer knows.
-- **forage restored from a backup.** Seen by its generation changing on any answer. Before it posts `/v1/reconciled`,
-  which lets forage place this machine's work again, the adapter settles each job by what ants knows and what forage
-  now reads:
+- **forage restored from a backup.** Seen by its generation differing from the one in a job's record, so also by a
+  daemon that was down meanwhile. Before it posts `/v1/reconciled`, which lets forage place this machine's work again,
+  the adapter settles each job by what ants knows and what forage now reads:
 
   | ants knows | forage reads | The adapter |
   |---|---|---|
@@ -403,10 +418,10 @@ Each machine is a submitter of its own, with its own key, and the colony is the 
   | Anything else | Anything else | Follows it as before. The first end ants recorded stays |
 
   An old sandbox may still be stopping then, and forage has no job left to read it from. So a job this table ends, or
-  one ended before but not yet cleared, is reported `Cleared` only once `GET /v1/version` says `reconciling: false` in
-  the new generation. That matters most when its successor runs on the built-in runner, which forage does not hold back.
-  forage's own job id may change by a new submit, so the adapter then writes the new one to the job's directory and
-  reports it for the record. Built as ants-3xw, after forage-1qx and forage-2fm, whose hold is not on forage's main yet.
+  one ended before but not yet cleared, also waits for `reconciling: false` before it is cleared. That matters most when
+  its successor runs on the built-in runner, which forage does not hold back. forage's own job id may change by a new
+  submit, so the adapter then writes the new one to the job's directory and reports it for the record. Built as
+  ants-3xw, after forage-1qx and forage-2fm, whose hold is not on forage's main yet.
 - **Contract.** A pinned copy of forage's `openapi.yaml` is in the tests, and every request and answer is checked
   against it. The adapter speaks its own protocol and the one before, and turns `426` into a doctor failure naming
   which side to upgrade.
@@ -425,6 +440,8 @@ Each machine is a submitter of its own, with its own key, and the colony is the 
 - **One account, several submitters.** Keys, reads, cancels, events and `supersedes` are each submitter's own; cost
   history is the account's. Each machine posts `/v1/reconciled` for itself, and one that is away holds back only its own
   work.
+- **An agent that loses its server.** It may run a job that forage takes for never started, and places again or calls
+  cancelled at once. That is forage's bug (forage-gfm). The adapter does not work around it and ships after its fix.
 - **Private repositories.** forage's design has its operator put one read-only fetch credential for the account on its
   agents, for one forge host. ants needs no second host today. forage's spec has not confirmed it, so it is
   [open](#open-with-quang).
@@ -533,10 +550,12 @@ none and GitHub's mirror runs them only after it:
 - Footprint: a daemon with `[jobs]` and nothing running has no more processes or connections than before.
 
 forage adapter: the contract tests, then a fake server for `reset`, a lost answer to a submit, `410`, `426` and a
-restore, with one test for each row of its table, one that a job ants saw start never starts again, and for a job
-whose directory is gone: it is followed to its real end, one that had ended in ants is cancelled, and one that forage
-does not know or whose record has no id ends `lost` with nothing submitted; then one real job on a real forage, before
-ants-fk5.11 closes.
+restore, with one test for each row of its table, one that a job ants saw start never starts again, and for a job whose
+directory is gone: it is followed to its real end, one that had ended in ants is cancelled, one that a restored forage
+does not know or whose record has no id ends `lost` with nothing submitted, and the key is not sent to a URL that is not
+the configured one. Also one test for each row of the table of generations: an unknown job in the same generation stays
+live, a restore while the daemon was down is noticed, and a daemon killed while it settles one settles it again and
+clears what ended; then one real job on a real forage, before ants-fk5.11 closes.
 
 Before release: an ant runs this repository's full check as a job on macmini64, parks on it past a daemon restart, and
 is woken with the result. The same check is also timed as a job and as it is run there today: launchd may throttle what
@@ -557,7 +576,7 @@ first. Rows 6 to 8 follow, and only row 7 waits for forage.
 | 4 | MCP tools, approval, the ants-tasks and ants-jobs skills, docs/jobs.md; an ant runs a script end to end | ants-fk5.10 | 3 |
 | 5 | HTTP routes and scopes, the CLI with a human's `run`, `ants doctor` | ants-fk5.14 | 3, ants-jbg.13 |
 | 6 | `ants chat` views | ants-fk5.15 | 5 |
-| 7 | forage adapter | ants-fk5.11, then ants-3xw | 3, 4, 5, forage-ifp; ants-3xw also after forage-1qx and forage-2fm |
+| 7 | forage adapter | ants-fk5.11, then ants-3xw | 3, 4, 5, forage-ifp, forage-gfm; ants-3xw also after forage-1qx and forage-2fm |
 | 8 | Web views | web-whz | 5 |
 
 The end-to-end acceptance of ants-fk5.5 moves to row 4. ants-7fe supersedes ants-fk5.6 (heartbeats, drain, leases),
