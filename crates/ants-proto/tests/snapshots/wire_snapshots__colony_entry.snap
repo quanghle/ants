@@ -67,6 +67,7 @@ expression: value
     "max_harnesses": 1
   },
   "max_held": 2,
+  "dispatch": false,
   "model": {
     "model": "gpt-5",
     "reasoning_effort": "high",

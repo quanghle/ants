@@ -56,14 +56,18 @@ pub(crate) fn activity(entry: &ColonyEntry) -> &'static str {
 /// One line per ant its daemon cannot serve (why, since when, and when it is tried again), paused (since when, by
 /// whom, and how to resume it), whose harness is signed out (since when, and how to sign it in), keeps failing to start
 /// (since when, with its last error) or is held back by a provider limit (until when), or a fallback answers for.
+/// An ant with dispatch disabled is also named, independently of its inbox.
 pub fn held(entries: &[ColonyEntry], now: DateTime<Utc>) -> Vec<String> {
     entries
         .iter()
-        .filter_map(|e| {
-            unserved_line(e, now)
+        .flat_map(|e| {
+            let inbox = unserved_line(e, now)
                 .or_else(|| paused_line(e, now))
                 .or_else(|| held_line(e, now))
-                .or_else(|| fallback_line(e, now))
+                .or_else(|| fallback_line(e, now));
+            let dispatch = (!e.dispatches())
+                .then(|| format!("{}: messages only (dispatch = false); starts no board tasks.", e.ant));
+            [inbox, dispatch].into_iter().flatten()
         })
         .collect()
 }

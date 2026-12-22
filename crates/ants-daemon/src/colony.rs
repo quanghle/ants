@@ -62,6 +62,7 @@ pub async fn entry(config: &Config) -> ColonyEntry {
         mcp: harness.harness.reports_mcp(),
         wake_telemetry: None,
         max_held: config.dispatch.max_held,
+        dispatch: (!config.dispatch.on).then_some(false),
         model: AntModel::of(
             harness.model_settings.model.clone(),
             harness.model_settings.reasoning_effort.clone(),
@@ -99,6 +100,21 @@ mod tests {
             capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
             ..ants_test_support::colony_entry(ant, machine)
         }
+    }
+
+    #[tokio::test]
+    async fn disabled_task_dispatch_is_published_without_disabling_messages() {
+        let harnesses = crate::harness::Harnesses::builtin();
+        let mut ant = crate::config::Ant::new("dev-a".parse().unwrap(), "/".into());
+        ant.harness = Some("copilot".to_owned());
+        ant.human = Some(ants_test_support::human());
+        let mut config = ant.into_config("nats://unused", &harnesses).unwrap();
+        assert!(super::entry(&config).await.dispatches());
+        config.dispatch.on = false;
+        let entry = super::entry(&config).await;
+        assert!(!entry.dispatches());
+        assert_eq!(entry.dispatch, Some(false));
+        assert_eq!(entry.accepting, None);
     }
 
     #[tokio::test]

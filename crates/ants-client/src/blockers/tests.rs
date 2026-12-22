@@ -714,6 +714,32 @@ fn workers_unserved_paused_stale_at_cap_or_draining_past_the_bound_are_reported(
 }
 
 #[test]
+fn disabled_dispatch_names_ready_reviews_and_fired_waits_but_not_work_in_hand() {
+    let mut fixture = worker_fixture();
+    fixture.colony("dev-a").accepting = Some(true);
+    fixture.colony("dev-a").dispatch = Some(false);
+    fixture.colony("dev-b").dispatch = Some(false);
+    fixture.queue[0].kind = ants_proto::TaskKind::Review;
+    fixture.queue.push(due("sq-f", "dev-a", DueReason::WaitFired, 50));
+    let mut fired = replay(&assigned("sq-f", "dev-a", 40));
+    fired.state = ants_proto::TaskState::Waiting;
+    fixture.set.insert(fired);
+    let found = fixture.derive();
+    assert_eq!(codes(&found), [("unserved_worker:sq:dev-a", "dispatch_off")]);
+    let blocker = &found.blockers[0];
+    assert_eq!(blocker.task.task, tid("sq-r"));
+    assert_eq!(ids(&blocker.related_tasks), ["sq-f"]);
+    assert!(blocker.cause.contains("messages only (dispatch = false)"), "{}", blocker.cause);
+    assert!(blocker.cause.contains("ready, wait_fired"), "{}", blocker.cause);
+    assert!(blocker.next_safe_action.contains("Enable dispatch for dev-a"), "{}", blocker.next_safe_action);
+    assert_eq!(blocker.since, Some(at(30)));
+    assert!(found.naming(&tid("sq-f")).len() == 1);
+    assert!(found.naming(&tid("sq-p")).is_empty(), "the parked attempt stays in hand");
+    fixture.colony("dev-a").dispatch = None;
+    assert!(fixture.derive().blockers.is_empty(), "an older entry defaults to dispatch on");
+}
+
+#[test]
 fn a_fallback_a_healthy_turn_a_human_assignee_and_a_failed_holder_read_are_not_blockers() {
     let mut fixture = worker_fixture();
     fixture.colony("dev-a").signed_out = Some(ants_proto::SignInNeeded { since: at(5), sign_in: None });

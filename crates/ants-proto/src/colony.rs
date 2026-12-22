@@ -122,6 +122,10 @@ pub struct ColonyEntry {
     /// `max_held`. Missing when it sets none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_held: Option<u32>,
+    /// False when the ant takes messages only and its daemon starts none of its tasks (`dispatch = false`). Missing
+    /// when dispatch is on, including on daemons that do not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch: Option<bool>,
     /// The model, reasoning effort and context the ant's config sets for its harness. Missing when the config sets
     /// none, so the harness's defaults hold.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -416,6 +420,11 @@ impl ColonyEntry {
     pub fn leader(&self) -> Option<&UserId> {
         self.escalate_to.first()
     }
+
+    /// Whether the daemon starts the ant's tasks; older entries do not report it and default to on.
+    pub fn dispatches(&self) -> bool {
+        self.dispatch.unwrap_or(true)
+    }
 }
 
 #[cfg(test)]
@@ -453,6 +462,7 @@ mod tests {
             fallback: None,
             memory_low: None,
             max_held: None,
+            dispatch: None,
             model: None,
             paused: None,
             drift: Vec::new(),
@@ -484,6 +494,7 @@ mod tests {
         assert!(!json.contains("agent") && !json.contains("fallback") && !json.contains("memory_low"), "{json}");
         assert!(!json.contains("model") && !json.contains("paused") && !json.contains("sage"), "{json}");
         assert!(!json.contains("profile") && !json.contains("sense_unkept"), "{json}");
+        assert!(!json.contains("dispatch") && entry.dispatches(), "{json}");
         assert_eq!(serde_json::from_str::<ColonyEntry>(&json).unwrap(), entry);
         assert_eq!(entry.leader(), None);
         let agent = HarnessAgent { name: "copilot-agent".to_owned(), version: "1.0.3".to_owned() };
@@ -554,6 +565,9 @@ mod tests {
         };
         round_trips(&low, r#""memory_low":{"since":"2026-01-01T00:00:00Z","available":536870912,"max_harnesses":1}"#);
         round_trips(&ColonyEntry { max_held: Some(2), ..entry.clone() }, r#""max_held":2"#);
+        let messages_only = ColonyEntry { dispatch: Some(false), ..entry.clone() };
+        round_trips(&messages_only, r#""dispatch":false"#);
+        assert!(!messages_only.dispatches());
         let paused = ColonyEntry { paused: Some(Paused { since, by: Some(p("alice")) }), ..entry.clone() };
         round_trips(&paused, r#""paused":{"since":"2026-01-01T00:00:00Z","by":"alice"}"#);
         let by_hand = ColonyEntry { paused: Some(Paused { since, by: None }), ..entry };

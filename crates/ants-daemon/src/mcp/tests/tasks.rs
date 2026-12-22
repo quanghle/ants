@@ -34,14 +34,27 @@ mod milestones;
 /// An MCP server for `ant` serving the task tools on `server`'s bus, with an asker of its own for the test, and the
 /// stores.
 async fn serving(home: &Path, ant: &str, server: &NatsServer) -> (Mcp, Asker, Stores) {
-    let (client, js) = bus_with_board(server).await;
-    let outbox: Outbox = Arc::new(|_| Box::pin(async { Ok(()) }));
-    let stores = Stores::open(&js, None).await.unwrap();
-    let mcp =
-        task_tools_with_access(home, ant, TaskAccess::local(stores.clone(), client.clone(), js.clone(), None), outbox)
-            .await;
-    let asker = Asker::local(client, &js, None).await.unwrap();
-    (mcp, asker, stores)
+    serving_with_colony(home, ant, server, Arc::new(|| Box::pin(async { Ok(Vec::new()) }))).await
+}
+
+fn serving_with_colony<'a>(
+    home: &'a Path,
+    ant: &'a str,
+    server: &'a NatsServer,
+    colony: Colony,
+) -> std::pin::Pin<Box<dyn Future<Output = (Mcp, Asker, Stores)> + 'a>> {
+    Box::pin(async move {
+        let (client, js) = bus_with_board(server).await;
+        let outbox: Outbox = Arc::new(|_| Box::pin(async { Ok(()) }));
+        let stores = Stores::open(&js, None).await.unwrap();
+        let access = TaskAccess::local(stores.clone(), client.clone(), js.clone(), None);
+        let humans = Registry::new(ants_test_support::human());
+        let mcp =
+            Mcp::start(user(ant), home, outbox, colony, Arc::<MemoryNotes>::default(), humans, None).await.unwrap();
+        mcp.with_tasks(access);
+        let asker = Asker::local(client, &js, None).await.unwrap();
+        (mcp, asker, stores)
+    })
 }
 
 async fn task_tools(
@@ -222,6 +235,40 @@ async fn show_and_why_name_the_unserved_worker_a_ready_task_waits_on() {
         assert!(!line.contains("Parse dates"), "named by id alone: {line}");
         let (ok, text) = call(&client, "task", serde_json::json!({"action": action, "task": pooled})).await;
         assert!(ok && !text.contains("unserved worker"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn show_and_why_name_disabled_dispatch_even_when_the_worker_accepts_messages() {
+    let Some(server) = NatsServer::start() else { return };
+    let entry = ants_proto::ColonyEntry {
+        dispatch: Some(false),
+        accepting: Some(true),
+        ..ants_test_support::colony_entry("dev-b", "m1")
+    };
+    let colony: Colony = Arc::new(move || {
+        let entry = entry.clone();
+        Box::pin(async move { Ok(vec![entry]) })
+    });
+    let (mcp, asker, _) = serving_with_colony(&home("tasks-dispatch-off"), "dev-a", &server, colony).await;
+    let current = from_human();
+    let _turn = mcp.begin(&current);
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+    let draft = TaskDraft {
+        kind: ants_proto::TaskKind::Review,
+        assignee: Some(Assignee::Ant { ant: user("dev-b") }),
+        ..TaskDraft::new("Review dates", 2)
+    };
+    let request = TaskRequest::new(
+        &Requester::Human(ants_test_support::human()),
+        TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft },
+    );
+    let (task, _) = applied(asker.ask(&request).await.unwrap());
+    for action in ["show", "why"] {
+        let (ok, text) = call(&client, "task", serde_json::json!({"action": action, "task": task})).await;
+        assert!(ok && text.contains("dispatch = false") && text.contains("dev-b"), "{text}");
+        assert!(text.contains("Enable dispatch for dev-b"), "{text}");
     }
 }
 

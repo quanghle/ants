@@ -786,7 +786,13 @@ fn unserved_workers(sources: &Sources<'_>, found: &mut Blockers) {
         }
         let hold = hold_of(ant, colony, sources.now).filter(|h| h.told());
         let (code, text, hold_since, affected): (&str, String, Option<DateTime<Utc>>, Vec<&TaskDue>) = match hold {
-            Some(hold) => (hold.code(), hold.text().to_owned(), hold.since(), entries),
+            Some(hold) => {
+                let entries: Vec<_> = entries.into_iter().filter(|d| hold.affects(d.reason)).collect();
+                if entries.is_empty() {
+                    continue;
+                }
+                (hold.code(), hold.text().to_owned(), hold.since(), entries)
+            }
             None => {
                 let ready: Vec<&TaskDue> =
                     entries.into_iter().filter(|d| d.reason == DueReason::Ready && !d.is_review()).collect();
@@ -861,6 +867,7 @@ fn fix_of(hold: Option<Hold>, ant: &UserId) -> String {
             format!("`ants queue {ant}` shows the silent prompt, `ants cancel {ant} THREAD` cancels it")
         }
         Some(Hold::NotAccepting { .. }) => format!("`ants ant show {ant}` shows its readiness, its daemon's logs why"),
+        Some(Hold::DispatchOff) => format!("Enable dispatch for {ant} on its machine if board tasks should start"),
         None => format!("Wait for {ant} to finish a task in hand"),
     }
 }

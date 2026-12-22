@@ -48,7 +48,8 @@ an ant works its tasks, and how a lead triages, is the skill
 - **Ready:** a task is ready when it is open (or deferred to a time that came), no blocker is open or missing, no child
   is open, it is not in triage and not stalled. A closed blocker, done or failed, blocks nothing. Ready tasks come by
   priority, then age, then id, the same for every reader; `ants task why ID` (or the tool's `why`) names every reason
-  one is not ready.
+  one is not ready. Readiness is separate from dispatch: a ready task assigned to an ant with `dispatch = false`
+  is named by `task why` and the lead's digest as held by that switch, even when the ant accepts messages.
 - **The log:** every change of a task is an event in its log on the hub (KV `ants_tasks`), kept without expiry; a task
   is the fold of its events, so `ants task history ID` shows how it got where it is. No one writes the log directly:
   each change is asked of the task keeper in `ants-server serve`, which checks who asks, the dependencies, the state and the

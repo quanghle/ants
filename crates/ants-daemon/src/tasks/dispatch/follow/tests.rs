@@ -209,6 +209,32 @@ async fn an_assignment_to_an_idle_ant_starts_its_attempt_and_wakes_it() {
     assert_eq!(held, vec![DueReason::Running]);
 }
 
+#[tokio::test]
+async fn dispatch_disabled_leaves_an_assigned_ready_review_unstarted_without_a_wake() {
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let keeper = Asker::local(client, &js, None).await.unwrap();
+    let stores = Stores::open(&js, None).await.unwrap();
+    let mut dev_b = Daemon::of(&server, "dev-b", &[]).await;
+    dev_b.settings.on = false;
+    let review = create(&human(), "Review the slider", |d| {
+        d.assignee = Some(Assignee::Ant { ant: p("dev-b") });
+        d.kind = ants_proto::TaskKind::Review;
+    });
+    let task = dev_b
+        .running(&running(), async {
+            quiet().await;
+            let task = make(&keeper, review).await;
+            quiet().await;
+            task
+        })
+        .await;
+    assert!(dev_b.sent().is_empty(), "disabled dispatch sends no task wake");
+    let record = stores.task(&task).await.unwrap().unwrap();
+    assert!(record.task.live_attempt().is_none());
+    assert_eq!(stores.due(&p("dev-b")).await.unwrap()[0].reason, DueReason::Ready);
+}
+
 /// Assign a task to dev-b, whose first asks of its keeper go as `faults` say, `meanwhile` running beside its
 /// dispatcher with the requests no keeper answered: once dev-b was woken once and a quiet moment passed, the task's
 /// history and the requests of its `attempt_started` records.

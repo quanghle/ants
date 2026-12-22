@@ -3199,6 +3199,13 @@
             },
             "type": "array"
           },
+          "dispatch": {
+            "description": "False when the ant takes messages only and its daemon starts none of its tasks (`dispatch = false`). Missing\nwhen dispatch is on, including on daemons that do not report it.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "drift": {
             "description": "The ant's settings the serving machine's config sets otherwise than the ant's [`crate::SharedSettings`], which\nthe daemon runs it with: drift to mend in that config. Missing when none.",
             "items": {

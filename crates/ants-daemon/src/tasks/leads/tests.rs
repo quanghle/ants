@@ -1001,6 +1001,24 @@ fn a_live_worker_taking_no_work_or_with_a_silent_prompt_is_told_until_it_serves_
 }
 
 #[test]
+fn the_digest_names_disabled_dispatch_on_ready_reviews_but_not_work_in_hand() {
+    let mut case = worker_case();
+    worker(&mut case).dispatch = Some(false);
+    assert!(case.plan().digest.items.is_empty(), "running work stays in hand");
+    let mut ready = due("run", ant("dev-d"), DueReason::Ready, 30);
+    ready.kind = ants_proto::TaskKind::Review;
+    let mut task = task("run");
+    task.kind = ready.kind;
+    case = Case::new("dev-c", "web", vec![task], vec![ready]);
+    worker(&mut case).dispatch = Some(false);
+    let line = worker_line(&case);
+    assert!(line.contains("dev-d is messages only (dispatch = false): starts no board tasks"), "{line}");
+    assert!(line.contains("its task is ready"), "{line}");
+    worker(&mut case).dispatch = None;
+    assert!(case.plan().digest.items.is_empty(), "an older daemon's absent field is on");
+}
+
+#[test]
 fn a_stopping_daemon_finishing_its_prompts_holds_quietly() {
     let mut case = worker_case();
     worker(&mut case).accepting = Some(false);

@@ -316,6 +316,15 @@ mod tests {
         assert!(holds(&ant, Some(&stale), None, now())[0].starts_with("dev-a is stale in the colony"));
         let mut e = entry("dev-a", 7200, 3, now());
         assert!(holds(&ant, Some(&e), None, now()).is_empty());
+        e.dispatch = Some(false);
+        assert_eq!(holds(&ant, Some(&e), None, now()), ["messages only (dispatch = false); starts no board tasks."]);
+        e.fallback = Some(ants_proto::ServingFallback { name: "codex".into(), since: now() });
+        let lines = holds(&ant, Some(&e), None, now());
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("fallback codex answers"));
+        assert!(lines[1].contains("dispatch = false"));
+        e.fallback = None;
+        e.dispatch = None;
         e.signed_out = Some(SignInNeeded { since: now() - chrono::Duration::minutes(5), sign_in: None });
         e.memory_low = Some(MemoryLow { since: now(), available: 512 << 20, max_harnesses: 1 });
         e.sense_unkept = Some("no host credentials on m1".to_owned());

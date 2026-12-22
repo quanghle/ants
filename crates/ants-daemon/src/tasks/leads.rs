@@ -360,11 +360,12 @@ fn hold_line(hold: ants_client::readiness::Hold, now: DateTime<Utc>) -> String {
     }
 }
 
-/// What holds `ant` from starting the wakes of its attempts: any hold but a silent prompt, which holds one thread
-/// rather than the ant.
+/// What holds `ant` from starting the wakes of its attempts: not a silent prompt, which holds one thread rather than
+/// the ant, nor disabled dispatch, which does not explain an overdue wake of an attempt already in hand.
 fn worker_hold(ant: &UserId, colony: &[ColonyEntry], now: DateTime<Utc>) -> Option<ants_client::readiness::Hold> {
-    ants_client::readiness::hold_of(ant, colony, now)
-        .filter(|hold| !matches!(hold, ants_client::readiness::Hold::Silent { .. }))
+    ants_client::readiness::hold_of(ant, colony, now).filter(|hold| {
+        !matches!(hold, ants_client::readiness::Hold::Silent { .. } | ants_client::readiness::Hold::DispatchOff)
+    })
 }
 
 /// Whether `ant` starts no new task as it holds as many as its `max_held` allows, as the colony's `entries` name the
@@ -630,6 +631,9 @@ fn look_at_workers(look: &Look<'_>, watched: &Watched, entries: &[&TaskDue], pla
     for due in entries {
         let (Assignee::Ant { ant }, Some(stored)) = (&due.holder, task(&due.task)) else { continue };
         if stored.task.state.is_closed() || stored.task.state == TaskState::Stalled || failed(ant) {
+            continue;
+        }
+        if ants_client::readiness::hold_of(ant, colony, now).is_some_and(|hold| !hold.affects(due.reason)) {
             continue;
         }
         let hold = told_hold(ant, colony, now).or_else(|| {

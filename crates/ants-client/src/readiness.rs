@@ -135,6 +135,8 @@ pub enum Hold {
         since: Option<DateTime<Utc>>,
         settled: bool,
     },
+    /// Its daemon starts no board tasks (`dispatch = false`); messages still reach it.
+    DispatchOff,
 }
 
 /// A config drain an unserved entry reports.
@@ -166,6 +168,7 @@ impl Hold {
             Self::Stopping { .. } => "stopping: its daemon finishes the prompts in hand",
             Self::Silent { .. } => "live, but a prompt of it shows no progress",
             Self::NotAccepting { .. } => "live, but takes no new work and names no hold",
+            Self::DispatchOff => "messages only (dispatch = false): starts no board tasks",
         }
     }
 
@@ -184,6 +187,7 @@ impl Hold {
             Self::Stopping { .. } => "stopping",
             Self::Silent { .. } => "prompt_silent",
             Self::NotAccepting { .. } => "not_accepting",
+            Self::DispatchOff => "dispatch_off",
         }
     }
 
@@ -210,7 +214,13 @@ impl Hold {
             | Self::Stopping { since }
             | Self::Silent { since } => Some(since),
             Self::NotAccepting { since, .. } => since,
+            Self::DispatchOff => None,
         }
+    }
+
+    /// Whether this hold affects an entry of `reason`: dispatch off blocks starts and fired wakes, not work in hand.
+    pub fn affects(self, reason: DueReason) -> bool {
+        self != Self::DispatchOff || matches!(reason, DueReason::Ready | DueReason::WaitFired)
     }
 }
 
@@ -241,6 +251,8 @@ pub fn hold_of(ant: &UserId, entries: &[ColonyEntry], now: DateTime<Utc>) -> Opt
         Some(Hold::Stopping { since })
     } else if let Some(silent) = &entry.silent {
         Some(Hold::Silent { since: silent.since })
+    } else if !entry.dispatches() {
+        Some(Hold::DispatchOff)
     } else {
         let since = entry.refusing_since;
         let settled = since.is_none_or(|since| now - since >= NOT_ACCEPTING_GRACE);
@@ -433,5 +445,31 @@ mod tests {
         e.stopping = Some(since);
         assert_eq!(hold(&e), Some(Hold::Stopping { since }), "a stop comes before what it leaves in hand");
         assert!(!hold(&e).unwrap().told(), "a stop ends on its own");
+    }
+
+    #[test]
+    fn disabled_task_dispatch_is_a_deliberate_hold_but_not_an_inbox_outage() {
+        let now = Utc::now();
+        let ant = p("dev-a");
+        let mut e = entry(now);
+        e.accepting = Some(true);
+        e.dispatch = Some(false);
+        let hold = |e: &ColonyEntry| hold_of(&ant, std::slice::from_ref(e), now);
+        assert_eq!(hold(&e), Some(Hold::DispatchOff));
+        assert_eq!(hold(&e).unwrap().code(), "dispatch_off");
+        assert!(hold(&e).unwrap().told());
+        assert_eq!(hold(&e).unwrap().since(), None);
+        assert!(hold(&e).unwrap().affects(DueReason::Ready));
+        assert!(hold(&e).unwrap().affects(DueReason::WaitFired));
+        assert!(!hold(&e).unwrap().affects(DueReason::Running));
+        assert!(!hold(&e).unwrap().affects(DueReason::Parked));
+        assert_eq!(Readiness::of(&e, now).accepting, Some(true));
+        e.fallback = Some(ants_proto::ServingFallback { name: "codex".into(), since: now });
+        assert_eq!(hold(&e), Some(Hold::DispatchOff), "fallbacks do not lift the switch");
+        e.paused = Some(ants_proto::Paused { since: now, by: None });
+        assert_eq!(hold(&e), Some(Hold::Paused { since: now }), "an actual pause takes precedence");
+        e.paused = None;
+        e.dispatch = Some(true);
+        assert_eq!(hold(&e), None);
     }
 }

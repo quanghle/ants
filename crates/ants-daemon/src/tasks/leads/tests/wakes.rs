@@ -159,6 +159,18 @@ fn an_ant_its_daemon_does_not_serve_is_held_not_overdue() {
 }
 
 #[test]
+fn disabled_dispatch_does_not_hide_an_overdue_wake_of_an_attempt_in_hand() {
+    let mut case = running(30);
+    telemetry(&mut case, vec![record(start(), Some(30))], false);
+    case.colony.iter_mut().filter(|e| e.ant == p("dev-a")).for_each(|e| e.dispatch = Some(false));
+    let plan = case.plan();
+    assert!(plan.digest.items.iter().all(|item| item.concern == Concern::OverdueWake));
+    assert_eq!(overdue(&plan).len(), 1);
+    assert!(overdue(&plan)[0].1.contains("wake_queued_undelivered"));
+    assert!(!unknown(&plan));
+}
+
+#[test]
 fn an_armed_wait_and_a_superseded_wake_name_nothing() {
     let mut case =
         Case::new("zelda", "squid", vec![task("run")], vec![due("run", ant("dev-a"), DueReason::Parked, 30)]);
