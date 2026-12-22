@@ -388,40 +388,48 @@ Each machine is a submitter of its own, with its own key, and the colony is the 
 
 - **Following.** One `GET /v1/events` stream while this machine has a live forage job, none otherwise. On start, on
   reconnect, on `reset` and every 60 s it reads `POST /v1/jobs/batch` for its live jobs, which is what decides.
-- **What an answer proves.** The adapter compares the generation on each answer with the one in the job's record:
+- **What an answer proves.** The adapter compares the generation on each answer with the job's own, kept in its record
+  and in its directory. The directory's counts while there is one, as with the hub away the record may be behind:
 
   | Generation | forage reads | The adapter |
   |---|---|---|
   | Same | Ended, or `410` | Reports its end if ants has none, `lost` for a `410`, and cleared: forage's agent reports an end only once the sandbox is proven gone |
   | Same | Unknown | Takes it as no answer about the job, as forage says so too of a job of another submitter, which the configured key may now belong to. The job stays live until its deadline, then not cleared, and `ants doctor` names the key |
-  | Changed | Anything | Settles it by the table for a restored forage below. A job that stays live gets the new generation in its record only once `/v1/reconciled` is accepted, so a daemon that stops halfway settles again. One that has ended keeps the old one, and is cleared by the rule below also when forage does not know it |
+  | Changed | Anything | Settles it by the table for a restored forage below. A job that stays live gets the new generation only once `/v1/reconciled` is accepted, so a daemon that stops halfway settles again. One that has ended keeps the old one, and is cleared by the rule below also when forage does not know it |
 
-  In every row, a job is reported cleared only while `GET /v1/version` says `reconciling: false`. Two ends prove less.
-  `lost` with the reason code `forgotten` means that an operator declared a silent machine gone. It counts as cleared,
-  as for forage's own successors, since nothing better will come. And forage's `process` driver without a cgroup, as on
-  macOS, checks only the process groups it started, so a child that left them can survive: a known limit, stated in
-  docs/jobs.md.
+  A job is reported cleared only when forage reads it as ended or answers `410`, or in a changed generation does not
+  know it, and `GET /v1/version` says `reconciling: false`. Neither is enough alone: a job restored as running and then
+  cancelled may still be stopping when the flag is `false`, and an old sandbox that forage no longer knows may be
+  stopping while it is `true`. Two ends prove less. `lost` with the reason code `forgotten` means that an operator
+  declared a silent machine gone. It counts as cleared, as for forage's own successors, since nothing better will come.
+  And forage's `process` driver without a cgroup, as on macOS, checks only the process groups it started, so a child
+  that left them can survive: a known limit, stated in docs/jobs.md.
 - **Not reachable.** Submitting is retried by key until the deadline, the job staying `queued` with the reason. A
   timeout or a 5xx is never an answer about a job. The request is written to the job's directory before it is first
-  sent, and repeats send those bytes: forage answers `409` to another body under the same key, and `public` or `after`
-  may have changed since. It is built anew only for a job a restored forage no longer knows.
-- **forage restored from a backup.** Seen by its generation differing from the one in a job's record, so also by a
-  daemon that was down meanwhile. Before it posts `/v1/reconciled`, which lets forage place this machine's work again,
-  the adapter settles each job by what ants knows and what forage now reads:
+  sent, with the generation it was built for, and repeats send those bytes: forage answers `409` to another body under
+  the same key, and `public` or `after` may have changed since. It is built anew only for a job a restored forage no
+  longer knows, once for each generation.
+- **forage restored from a backup.** It places nothing for this machine until the machine posts `/v1/reconciled`. So the
+  adapter posts it once in each run of the daemon, before its first submit, and again when an answer shows another
+  generation, also with nothing to settle: a machine that had no job then has no record to notice the restore by. A
+  repeat is harmless. Before each post it settles, by what ants knows and what forage now reads, every job of another
+  generation that is live or not cleared. If forage names a `backup_at`, it also settles every job cleared since then,
+  less 10 minutes for the difference between two clocks. Such a job may be back as `queued`, and would run again. It is
+  found by its record, with or without a directory.
 
   | ants knows | forage reads | The adapter |
   |---|---|---|
-  | Ended, or superseded | Not ended | Cancels it again |
+  | Ended or superseded, also if cleared | Not ended | Cancels it again |
   | `starting` or `running` | `queued` | Cancels it and ends it `lost`: forage forgot the start and would run it again |
   | `starting` or `running` | Unknown | Ends it `lost`, and does not submit it again |
   | `queued` | Unknown | Submits it again under its key ([open](#open-with-quang), as it may have been running). Not one whose [directory was gone](#when-a-jobs-directory-is-gone): that ends `lost`. It names the older job in `supersedes` only if forage still knows that one, as it answers `422` otherwise. Leaving it out is safe: forage places nothing until every sandbox it does not know is verified gone |
   | Anything else | Anything else | Follows it as before. The first end ants recorded stays |
 
-  An old sandbox may still be stopping then, and forage has no job left to read it from. So a job this table ends, or
-  one ended before but not yet cleared, also waits for `reconciling: false` before it is cleared. That matters most when
-  its successor runs on the built-in runner, which forage does not hold back. forage's own job id may change by a new
-  submit, so the adapter then writes the new one to the job's directory and reports it for the record. Built as
-  ants-3xw, after forage-1qx and forage-2fm, whose hold is not on forage's main yet.
+  Waiting for `reconciling: false` matters most when a job's successor runs on the built-in runner, which forage does
+  not hold back. forage's own job id may change by a new submit, so the adapter then writes the new one to the job's
+  directory and reports it for the record. Built as ants-3xw, after forage-1qx and forage-2fm, whose hold is not on
+  forage's main yet. Until then ants-fk5.11 only notices a changed generation: it ends, clears and submits nothing and
+  posts no `/v1/reconciled`, the jobs stay live until their deadline, and `ants doctor` names the restore.
 - **Contract.** A pinned copy of forage's `openapi.yaml` is in the tests, and every request and answer is checked
   against it. The adapter speaks its own protocol and the one before, and turns `426` into a doctor failure naming
   which side to upgrade.
@@ -555,8 +563,11 @@ restore, with one test for each row of its table, one that a job ants saw start 
 directory is gone: it is followed to its real end, one that had ended in ants is cancelled, one that a restored forage
 does not know or whose record has no id ends `lost` with nothing submitted, and the key is not sent to a URL that is not
 the configured one. Also one test for each row of the table of generations: an unknown job in the same generation stays
-live, a restore while the daemon was down is noticed, and a daemon killed while it settles one settles it again and
-clears what ended; then one real job on a real forage, before ants-fk5.11 closes.
+live, a restore while the daemon was down is noticed, a daemon killed while it settles one settles it again and clears
+what ended, also when it had submitted a job again and `public` has changed since. A job that ended and was cleared
+after the backup, and is restored as `queued`, never runs again. A machine with no job at the restore posts
+`/v1/reconciled` before its next submit. A job restored as running and then cancelled is not cleared while it is
+stopping, though `reconciling` is `false`; then one real job on a real forage, before ants-fk5.11 closes.
 
 Before release: an ant runs this repository's full check as a job on macmini64, parks on it past a daemon restart, and
 is woken with the result. The same check is also timed as a job and as it is run there today: launchd may throttle what
