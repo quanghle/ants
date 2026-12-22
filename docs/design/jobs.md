@@ -117,6 +117,8 @@ do, so a daemon that restarts halfway does it again.
   is missing, and without it nothing is submitted: a job that forage no longer knows ends `lost`. So does one whose
   record has no id yet. forage may still run that one until its deadline there, so it stays not cleared and
   `ants doctor` names it. With forage only out of reach the job stays live until its deadline, as in any outage.
+  Here the key goes only to the configured URL: the keeper writes the record, and must not be able to send the key
+  elsewhere. If the record's URL is another one, forage counts as out of reach and `ants doctor` names the job.
 
 ### A human
 
@@ -303,10 +305,10 @@ why jobs from untrusted work are refused.
 ### Logs
 
 `jobs/<id>/log` holds stdout and stderr as they came. Past 64 MiB the oldest half goes and offsets keep counting, as
-forage's do. The log and the directory go `keep_logs` after the end, at once for a `work` checkout whose processes are
-gone. Reads go to the daemon of the machine that submitted the job, for forage's jobs too, as only it holds the key.
-**While that machine is away the full log cannot be read;** the record, with its tail, can. This narrows the spec and is
-[open](#open-with-quang).
+forage's do. The log and the directory go `keep_logs` after the end, but never before the record says ended and cleared:
+`processes` is needed until then. A `work` checkout goes as soon as its processes are gone. Reads go to the daemon of
+the machine that submitted the job, for forage's jobs too, as only it holds the key. **While that machine is away the
+full log cannot be read;** the record, with its tail, can. This narrows the spec and is [open](#open-with-quang).
 
 ### Worktrees
 
