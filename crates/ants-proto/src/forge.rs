@@ -383,8 +383,8 @@ impl ForgePullState {
 pub const BLOCKER_REVIEW: &str = "review";
 /// The `kind` of a blocker that the pull request conflicts with its base.
 pub const BLOCKER_CONFLICT: &str = "conflict";
-/// The `kind` of a blocker of a required check: one the ant acts on has failed or was cancelled, one it does not is
-/// queued or running.
+/// The `kind` of a blocker of a required check: failure, cancellation and a stopped check needing a manual rerun are
+/// actionable; queued, running and transient retries are not.
 pub const BLOCKER_CHECK: &str = "check";
 
 /// The `text` of the blocker a forge shows while it works out whether a pull request merges: a state that ends by
@@ -396,12 +396,27 @@ pub const BLOCKER_CHECKING: &str = "checking mergeability";
 pub struct ForgeBlocker {
     /// What kind of thing it is, in the forge's words.
     pub kind: String,
-    /// Whether the ant that owns the pull request is the one to act on it.
+    /// Whether the ant that owns the pull request is the one to act on it. A terminal stopped required check is
+    /// actionable even when the forge leaves this false.
     pub act: bool,
     pub text: String,
+    /// The forge's untrusted explanation, carried in the same value as the blocker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 impl ForgeBlocker {
+    /// Whether this is a required trial check that stopped and needs a manual rerun. Anthub currently leaves `act`
+    /// false for it.
+    pub fn is_stopped_check(&self) -> bool {
+        self.kind == BLOCKER_CHECK && self.text.ends_with(" is stopped")
+    }
+
+    /// Whether the ant acts on it, including a stopped required check from a forge that did not flag it.
+    pub fn actionable(&self) -> bool {
+        self.act || self.is_stopped_check()
+    }
+
     /// Whether it is a state the forge passes through ([`BLOCKER_CHECKING`]), which neither ends nor begins anything the
     /// ant acts on.
     pub fn is_transient(&self) -> bool {

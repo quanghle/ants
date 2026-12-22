@@ -11,8 +11,18 @@ fn member(account: &str, name: &str) -> ForgeMember {
 
 fn blockers() -> Vec<ForgeBlocker> {
     vec![
-        ForgeBlocker { kind: "review".to_owned(), act: false, text: "waiting for a review of rauru".to_owned() },
-        ForgeBlocker { kind: "checks".to_owned(), act: true, text: "run R-1 (test) failed".to_owned() },
+        ForgeBlocker {
+            kind: "review".to_owned(),
+            act: false,
+            text: "waiting for a review of rauru".to_owned(),
+            detail: None,
+        },
+        ForgeBlocker {
+            kind: "checks".to_owned(),
+            act: true,
+            text: "run R-1 (test) failed".to_owned(),
+            detail: Some("2 tests failed".to_owned()),
+        },
     ]
 }
 
@@ -120,6 +130,17 @@ fn forge_state() {
             log_tail: Some("error: test failed".to_owned()),
         },
     );
+}
+
+#[test]
+fn blocker_detail_defaults_to_none_and_is_skipped_when_absent() {
+    let text = r#"{"kind":"check","act":false,"text":"required trial check test is stopped"}"#;
+    let blocker: ForgeBlocker = serde_json::from_str(text).unwrap();
+    assert!(blocker.detail.is_none());
+    assert!(blocker.is_stopped_check());
+    assert_eq!(serde_json::to_value(&blocker).unwrap(), serde_json::from_str::<serde_json::Value>(text).unwrap());
+    let with = ForgeBlocker { detail: Some("runner failed".into()), ..blocker };
+    assert_eq!(serde_json::to_value(with).unwrap()["detail"], "runner failed");
 }
 
 #[test]

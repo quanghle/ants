@@ -212,10 +212,15 @@ pub(super) async fn parks_silently(tasks: &DirectKv, url: &str, told: &str) -> R
         [] => "with `ci_run` on the check run of a rerun, or with `time`".to_owned(),
         runs => format!("with `ci_run` on a check run still running on its head ({}), or with `time`", runs.join(", ")),
     };
+    let manual = if pull.blockers.iter().any(ants_proto::forge::ForgeBlocker::is_stopped_check) {
+        format!("\n{}", waits::MANUAL_RERUN)
+    } else {
+        String::new()
+    };
     Ok(Some(format!(
         "{url} is still blocked on what the last wake on it told, which only this ant clears:{listed}\nA wait on it \
          would wake for none of these again and stay parked until its deadline. Fix them first (push, rebase, answer \
-         the review), or wait {instead}. A push the forge has not checked yet leaves them standing: set the wait \
+         the review), or wait {instead}.{manual} A push the forge has not checked yet leaves them standing: set the wait \
          again once the forge shows the new head."
     )))
 }

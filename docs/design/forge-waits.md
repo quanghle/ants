@@ -114,7 +114,7 @@ All state types implement `Serialize` and `Deserialize` with JSON wire-snapshot 
 | `ci_recurrence.<account>.<repo>` | `ForgeCiRecurrence` | Versioned owner-account CI evidence for [Case 5](#ci-recurrence-snapshots-v1) |
 | `clock.<source>` | *(opaque marker)* | Written by the forge only to obtain a NATS server timestamp; ignored by ants wait evaluation |
 | `rename.<old>` | `ForgeRename` | `source`, `old`, `new` (strings). Both handles must be valid and distinct, and `old` must match the key. |
-| `pull.<account>.<repo>.<n>` | `ForgePull` | `source: String`, `at: DateTime<Utc>`, `base_url: String`, `repo: String` (`ACCOUNT/REPO`), `pull: u64`, `url: String`, `head: String`, `author_member: Option<ForgeMember>`, `last_pusher: Option<ForgeMember>`, `task: Option<TaskId>`, `thread: Option<ThreadId>`, `state: ForgePullState` (`open` \| `closed` \| `landed`), `parent: Option<String>` (the required stack parent: a URL or `#N` in this repository), `merge_sha: Option<String>`, `blockers: Vec<ForgeBlocker>` (`{kind, act, text}`), `merge_readiness: Option<ForgeMergeReadiness>`, `reviews: Vec<ForgeReview>` (`{reviewer: ForgeMember, verdict: ForgeReviewVerdict, sha, at?, body?, truncated?}`) |
+| `pull.<account>.<repo>.<n>` | `ForgePull` | `source: String`, `at: DateTime<Utc>`, `base_url: String`, `repo: String` (`ACCOUNT/REPO`), `pull: u64`, `url: String`, `head: String`, `author_member: Option<ForgeMember>`, `last_pusher: Option<ForgeMember>`, `task: Option<TaskId>`, `thread: Option<ThreadId>`, `state: ForgePullState` (`open` \| `closed` \| `landed`), `parent: Option<String>` (the required stack parent: a URL or `#N` in this repository), `merge_sha: Option<String>`, `blockers: Vec<ForgeBlocker>` (`{kind, act, text, detail?}`), `merge_readiness: Option<ForgeMergeReadiness>`, `reviews: Vec<ForgeReview>` (`{reviewer: ForgeMember, verdict: ForgeReviewVerdict, sha, at?, body?, truncated?}`) |
 | `run.<account>.<repo>.<run_id>` | `ForgeRun` | `source: String`, `at: DateTime<Utc>`, `base_url: String`, `repo: String` (`ACCOUNT/REPO`), `run_id: String`, `url: String`, `pull: Option<u64>`, `name: String`, `sha: String`, `state: ForgeRunState` (`queued` \| `running` \| `success` \| `failure` \| `cancelled` \| `skipped`), `runner: Option<String>`, `summary: Option<String>`, `log_tail: Option<String>` |
 
 The optional `ForgePull.review_status` is provider-owned approval evidence at the full current head (`40` or `64`
@@ -173,10 +173,10 @@ Supporting enums and helpers exported by `ants_proto::forge`:
   validated via `is_name(account)` and `UserId(member)`), with `account()`, `member()`, and
   `local_if(account: &str) -> Option<&UserId>` so local `UserId` matching is always scoped to the bus's own account.
 - `ForgePullState` (`Open`, `Closed`, `Landed`, `snake_case`)
-- `ForgeBlocker` (`kind: String`, `act: bool`, `text: String`)
+- `ForgeBlocker` (`kind: String`, `act: bool`, `text: String`, `detail: Option<String>`, serde default and skipped when absent)
 - `ForgeReviewVerdict` (`Approve`, `Changes`, `#[serde(other)] Other`, `snake_case`; maps `Approve`/`Changes` to
   `ReviewVerdict`, ignoring unknown verdicts rather than failing deserialization of `ForgePull`)
-- `ForgeRunState` (`Queued`, `Running`, `Success`, `Failure`, `Cancelled`, `Skipped`, `snake_case`)
+- `ForgeRunState` (`Queued`, `Running`, `Success`, `Failure`, `Cancelled`, `Skipped`, `snake_case`).
 - **Key constructors and parsers:** `ForgeKey::{meta(source), clock(source), rename(old), pull(account, repo, n), run(account, repo, run_id), ci_recurrence(account, repo)}`,
   `ForgeKey::parse` (parsed by position so keyword-named accounts/repos round-trip) and `Display`;
   `ForgeKey::read(bytes)` reads and checks a value under its key, `ForgeValue::check(&key)` checks one in hand.
@@ -450,11 +450,19 @@ URL (`waited_on(task, wait.on.as_deref())`) is a `PullRef::Bus` (`(origin, accou
        - `actionable = ["ready to merge"]`
      - Else:
        - `rendered = "{account}/{repo}#{number} is blocked:\n" + blockers.iter().map(|b| format!("- {}", scrub(&b.text))).join("\n")`
-       - `actionable = blockers.iter().filter(|b| b.act).map(|b| scrub(&b.text)).collect()`
-   - Hash the state, readiness and sorted set of blocker kinds, action flags and scrubbed messages with SHA-256.
+       - `actionable = blockers.iter().filter(|b| b.actionable()).map(|b| scrub(&b.text)).collect()`
+       - Append each distinct, nonempty blocker `detail` as `quoted` untrusted data, scrubbed/redacted and bounded;
+         omit it from the hash. The forge writes it in the same KV value as the blocker, not a separate run key.
+   - Hash the state, readiness and sorted set of blocker kinds, effective action flags and scrubbed messages with SHA-256.
      Omit passive queue and trail positions, behind-base counts and required checks the ant does not act on (kind
-     `check`, queued or running) from the set, so CI starting on an open pull request wakes nothing; a check failing is a
-     blocker the ant acts on and is in it. Keep the full report in forge order.
+     `check`, queued, running or retrying) from the set, so CI starting on an open pull request wakes nothing; a check
+     failing or stopped after retries is a blocker the ant acts on and is in it. Keep the full report in forge order.
+     Anthub currently emits `act: false` for a terminal stopped required check; the keeper recognizes `kind: check`
+     with text ending in ` is stopped` regardless of `act`. A stopped blocker wakes once (including at the first look),
+     names the check and available runner-failure reason and tells the author to manually rerun it. It is not
+     automatically rerun or merged; the gate stays. A transient retry that mentions a stopped runner is not terminal.
+     The detail can arrive later but never wakes again by itself. Repeating the same facts or the producer adding
+     `act: true` to the same stopped blocker does not duplicate the wake.
    - Compare against keeper's in-memory baseline `seen_hash` for `(task_id, attempt.fence, wait_set_seq)`:
      - **First evaluation for this wait (no `seen_hash` yet, e.g., wait just set or after keeper restart):**
        - Check `last_told = told(history, attempt.fence, url)` (the output of the last `PullRequest` wait firing on `url`

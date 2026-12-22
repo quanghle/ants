@@ -132,8 +132,12 @@ mod tests {
             value["parent"] = parent.into();
         }
         if let Some((kind, text)) = blocker {
-            value["blockers"] =
-                serde_json::json!([ForgeBlocker { kind: kind.to_owned(), act: true, text: text.to_owned() }]);
+            value["blockers"] = serde_json::json!([ForgeBlocker {
+                kind: kind.to_owned(),
+                act: true,
+                text: text.to_owned(),
+                detail: None,
+            }]);
         }
         serde_json::from_value(value).unwrap()
     }

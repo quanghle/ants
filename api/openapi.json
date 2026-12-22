@@ -5976,8 +5976,15 @@
         "description": "One thing that blocks a pull request.",
         "properties": {
           "act": {
-            "description": "Whether the ant that owns the pull request is the one to act on it.",
+            "description": "Whether the ant that owns the pull request is the one to act on it. A terminal stopped required check is\nactionable even when the forge leaves this false.",
             "type": "boolean"
+          },
+          "detail": {
+            "description": "The forge's untrusted explanation, carried in the same value as the blocker.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "kind": {
             "description": "What kind of thing it is, in the forge's words.",

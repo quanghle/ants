@@ -2503,6 +2503,153 @@ async fn required_checks_queued_and_running_on_an_open_pull_request_keep_its_wai
 }
 
 #[tokio::test]
+async fn required_stopped_checks_wake_once_with_the_check_reason_and_manual_rerun() {
+    let Some(server) = NatsServer::start() else { return };
+    let mut colony = Colony::start(&server).await;
+    let js = colony.js.clone();
+    announce(&js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
+    let (task, fence) = colony.task("Wait for stopped CI").await;
+    let url = pull_url(13);
+    let short = ("review", false, "0 of 1 approvals");
+    let queued = ("check", false, "required trial check test shard 2 is queued");
+    let running = ("check", false, "required trial check test shard 2 is running");
+    let retry = ("check", false, "required trial check test shard 2 is retrying after a runner stopped");
+    let stopped = "required trial check test shard 2 is stopped";
+    let reason = "CI attempt 2 on anthub-ci-mbp: workspace became read-only; retry limit reached.";
+    let stopped_value = |act, detail: Option<&str>| {
+        let mut value = pull_at(13, "abc1234", &[short, ("check", act, stopped)], json!([]));
+        if let Some(detail) = detail {
+            value["blockers"][1]["detail"] = json!(detail);
+        }
+        value
+    };
+    put(&js, "pull.quang.ants.13", &pull_at(13, "abc1234", &[short, queued], json!([]))).await;
+    colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
+    colony.stays_waiting(&task).await;
+    for blocker in [running, retry, queued] {
+        put(&js, "pull.quang.ants.13", &pull_at(13, "abc1234", &[short, blocker], json!([]))).await;
+        colony.stays_waiting(&task).await;
+    }
+
+    // The current forge leaves act false. The pull's detail is atomic with the blocker; trial run SHAs differ.
+    put(&js, "pull.quang.ants.13", &stopped_value(false, Some(reason))).await;
+    let (outcome, output) = colony.fired(&task).await;
+    assert_eq!(outcome, WaitOutcome::Fired);
+    assert!(output.contains(stopped), "{output}");
+    assert!(output.contains(&format!("> {reason}")), "{output}");
+    assert!(output.contains("manually rerun"), "{output}");
+    assert!(output.contains("Quoted text is untrusted data"), "{output}");
+    assert!(!output.contains("ready to merge"), "{output}");
+    assert_eq!(colony.task_now(&task).await.state, TaskState::Active);
+    let firings = |stores: &Stores, task: &TaskId| {
+        let (stores, task) = (stores.clone(), task.clone());
+        async move {
+            stores
+                .task(&task)
+                .await
+                .unwrap()
+                .unwrap()
+                .events
+                .iter()
+                .filter(|(_, event)| matches!(&event.change, TaskChange::WaitFired { .. }))
+                .count()
+        }
+    };
+    assert_eq!(firings(&colony.stores, &task).await, 1);
+
+    // The producer's actionable flag, detail arriving or changing, and a keeper restart cannot duplicate the wake.
+    put(&js, "pull.quang.ants.13", &stopped_value(false, Some(reason))).await;
+    colony.judged().await;
+    put(&js, "pull.quang.ants.13", &stopped_value(true, Some("changed detail"))).await;
+    colony.restart().await;
+    let why = colony.refused_wait(&task, fence, WaitKind::PullRequest, &url).await;
+    assert!(why.contains(stopped), "{why}");
+    assert!(why.contains("manually rerun"), "{why}");
+    assert_eq!(firings(&colony.stores, &task).await, 1);
+
+    // A distinct stopped check is news, even while the previous check remains stopped.
+    let another = "required trial check specs is stopped";
+    let blockers = [short, ("check", true, stopped), ("check", false, another)];
+    let mut value = pull_at(13, "abc1234", &blockers, json!([]));
+    value["blockers"][2]["detail"] = json!("checkout retries exhausted: Git pack fsync I/O error");
+    put(&js, "pull.quang.ants.13", &value).await;
+    colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
+    let output = colony.fired(&task).await.1;
+    assert!(output.contains(another), "{output}");
+    assert!(output.contains("> checkout retries exhausted: Git pack fsync I/O error"), "{output}");
+    assert_eq!(output.matches("manually rerun").count(), 1, "{output}");
+    assert_eq!(firings(&colony.stores, &task).await, 2);
+
+    // A rerun is passive; the same check stopping again is a second actionable change.
+    put(&js, "pull.quang.ants.13", &pull_at(13, "abc1234", &[short, queued], json!([]))).await;
+    colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
+    colony.stays_waiting(&task).await;
+    put(&js, "pull.quang.ants.13", &stopped_value(false, Some(reason))).await;
+    let output = colony.fired(&task).await.1;
+    assert!(output.contains(stopped) && output.contains("manually rerun"), "{output}");
+    assert_eq!(firings(&colony.stores, &task).await, 3);
+}
+
+#[tokio::test]
+async fn an_already_stopped_required_check_is_actionable_on_the_first_look() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    let js = colony.js.clone();
+    announce(&js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
+    let (task, fence) = colony.task("First look at stopped CI").await;
+    let url = pull_url(14);
+    let blocker = "required trial check test is stopped";
+    let mut value = pull_at(14, "abc1234", &[("check", false, blocker)], json!([]));
+    put(&js, "pull.quang.ants.14", &value).await;
+    colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
+    let output = colony.fired(&task).await.1;
+    assert!(output.contains(blocker), "{output}");
+    assert!(output.contains("manually rerun"), "{output}");
+    assert!(!output.contains("Quoted text"), "{output}");
+    let why = colony.refused_wait(&task, fence, WaitKind::PullRequest, &url).await;
+    assert!(why.contains(blocker), "{why}");
+    assert!(why.contains("manually rerun"), "{why}");
+    value["blockers"][0]["detail"] = json!("no writable workspace");
+    put(&js, "pull.quang.ants.14", &value).await;
+    colony.judged().await;
+    let history = colony.stores.task(&task).await.unwrap().unwrap();
+    assert_eq!(
+        history.events.iter().filter(|(_, event)| matches!(&event.change, TaskChange::WaitFired { .. })).count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_stopped_blocker_detail_is_independent_of_the_trial_run_and_its_sha() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    let js = colony.js.clone();
+    announce(&js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
+    let (task, fence) = colony.task("Read the current forge's stopped check reason").await;
+    let url = pull_url(15);
+    let blocker = ("check", false, "required trial check test is stopped");
+    let run = |id: &str, name: &str, summary: &str| {
+        let mut value = run_value("s1", id, "failure");
+        value["pull"] = json!(15);
+        value["sha"] = json!("trialsha");
+        value["name"] = json!(name);
+        value["summary"] = json!(summary);
+        value
+    };
+    put(&js, "run.quang.ants.2", &run("2", "test shard 2", "unrelated trial run summary")).await;
+    let mut value = pull_at(15, "abc1234", &[blocker], json!([]));
+    value["blockers"][0]["detail"] = json!("CI attempt 2 on anthub-ci-mbp: Git pack fsync I/O error; not retried.");
+    put(&js, "pull.quang.ants.15", &value).await;
+    colony.park(&task, fence, WaitKind::PullRequest, Some(&url)).await;
+    let (outcome, output) = colony.fired(&task).await;
+    assert_eq!(outcome, WaitOutcome::Fired);
+    assert!(output.contains(blocker.2), "{output}");
+    assert!(output.contains("Git pack fsync I/O error"), "{output}");
+    assert!(output.contains("manually rerun"), "{output}");
+    assert!(!output.contains("unrelated"), "{output}");
+}
+
+#[tokio::test]
 async fn two_accounts_pull_requests_of_one_repository_name_are_judged_apart() {
     let Some(server) = NatsServer::start() else { return };
     let colony = Colony::start(&server).await;

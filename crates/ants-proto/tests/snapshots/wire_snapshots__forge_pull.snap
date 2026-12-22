@@ -25,7 +25,8 @@ expression: value
     {
       "kind": "checks",
       "act": true,
-      "text": "run R-1 (test) failed"
+      "text": "run R-1 (test) failed",
+      "detail": "2 tests failed"
     }
   ],
   "reviews": [

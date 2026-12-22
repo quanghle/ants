@@ -769,13 +769,20 @@ each append to the task log, at its start and every minute. The ant's own daemon
   Reordering blockers, moving in the merge queue and changes in the number of commits behind the base leave the
   wait parked. A pull request becoming ready to merge still wakes the wait.
 
-  A `pull_request` wait set while every blocker of the pull request that the ant acts on (a failed or cancelled check,
-  a conflict, a review asking for changes, a draft) is one the attempt's last wake on it told is refused:
+  A `pull_request` wait set while every blocker of the pull request that the ant acts on (a failed, cancelled or
+  stopped required check, a conflict, a review asking for changes, a draft) is one the attempt's last wake on it told is refused:
   it would wake for none of that again and park until its deadline. The refusal names those blockers and the check
   runs still running on the head; fix them first (push, rebase, answer the review), or wait with `ci_run` on such a
   run (or the run of a rerun), or with `time`. Blockers that clear by themselves (approvals pending, checks queued or
   running) leave the wait to park, and a new blocker the ant acts on beside them wakes it at once. A push the forge has
   not checked yet leaves the blockers standing, and the wait is refused until it has.
+
+  A required check stopped after runner retries were exhausted wakes the parked author once, naming the check and the
+  available runner-failure reason, and saying to manually rerun it. It is actionable even when already stopped at the
+  wait's first look. The forge carries the reason in the blocker itself when available; a detail added or changed
+  later does not wake again. Anthub currently leaves `act: false` for a stopped check. Queued/running checks and
+  transient retries stay quiet; repeating the same facts does not wake again. The merge gate remains in place: ants
+  does not rerun or merge automatically.
 
   While the forge works out whether the pull request merges, it shows the blocker `checking mergeability`: a state it
   passes through, so the wait is not judged while it shows (nothing wakes as it comes, and the pull request is judged

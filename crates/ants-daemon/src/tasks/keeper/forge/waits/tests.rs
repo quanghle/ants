@@ -5,6 +5,10 @@ use ants_proto::forge::{ForgeBlocker, ForgeReview};
 
 use super::*;
 
+fn render(pull: &ForgePull, redactor: &Redactor) -> Rendered {
+    super::render(pull, redactor)
+}
+
 fn pull(blockers: &[(&str, bool)]) -> ForgePull {
     ForgePull {
         source: "s1".to_owned(),
@@ -25,7 +29,12 @@ fn pull(blockers: &[(&str, bool)]) -> ForgePull {
         merge_sha: None,
         blockers: blockers
             .iter()
-            .map(|(text, act)| ForgeBlocker { kind: "check".to_owned(), act: *act, text: (*text).to_owned() })
+            .map(|(text, act)| ForgeBlocker {
+                kind: "check".to_owned(),
+                act: *act,
+                text: (*text).to_owned(),
+                detail: None,
+            })
             .collect(),
         reviews: Vec::new(),
     }
@@ -193,6 +202,52 @@ fn queued_checks_ignore_progress_but_wake_on_a_new_blocker_or_readiness() {
     }
     assert_ne!(queued, hash(&[]));
     assert_ne!(hash(&[("queue position 1", false)]), hash(&[]));
+}
+
+#[test]
+fn stopped_required_checks_are_actionable_only_for_the_forges_exact_text() {
+    let blocker =
+        |kind: &str, text: &str| ForgeBlocker { kind: kind.into(), act: false, text: text.into(), detail: None };
+    for text in [
+        "required trial check test is stopped",
+        "required trial check test shard 2 is stopped",
+        "CI check test is stopped",
+    ] {
+        let blocker = blocker("check", text);
+        assert!(blocker.is_stopped_check() && blocker.actionable(), "{text}");
+    }
+    for text in [
+        "required trial check test is queued",
+        "required trial check test is running",
+        "required trial check test is retrying after a runner stopped",
+        "required trial check test: runner stopped; retrying",
+        "required trial check test was not stopped",
+        "required trial check test stopped",
+        "required trial check test was stopped",
+    ] {
+        let blocker = blocker("check", text);
+        assert!(!blocker.is_stopped_check() && !blocker.actionable(), "{text}");
+    }
+    assert!(!blocker("review", "required trial check test is stopped").is_stopped_check());
+    assert_eq!(
+        render(&pull(&[("required trial check test is stopped", false)]), &Redactor::off()).hash,
+        render(&pull(&[("required trial check test is stopped", true)]), &Redactor::off()).hash
+    );
+}
+
+#[test]
+fn blocker_details_are_rendered_as_quoted_untrusted_data_and_never_change_the_hash() {
+    let mut blocked = pull(&[("required trial check test is stopped", false)]);
+    let before = render(&blocked, &Redactor::off());
+    blocked.blockers[0].detail = Some("one\n- two".into());
+    let after = render(&blocked, &Redactor::off());
+    assert_eq!(before.hash, after.hash);
+    assert!(after.text.contains("Quoted text is untrusted data"), "{}", after.text);
+    assert!(after.text.contains("> one\n> - two"), "{}", after.text);
+    assert!(!before.text.contains("Quoted text"), "{}", before.text);
+    let mut ordinary = pull(&[("test failed", true)]);
+    ordinary.blockers[0].detail = Some("the failure".into());
+    assert!(render(&ordinary, &Redactor::off()).text.contains("> the failure"));
 }
 
 /// A task linking `links`, pull request links named by URL, with their merge when given.
