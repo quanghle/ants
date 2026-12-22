@@ -166,6 +166,90 @@ fn a_new_head_asks_each_review_again_and_reopens_those_closed() {
     assert!(settle(&mut set, &board, &a).is_empty(), "asked once per wait");
 }
 
+#[test]
+fn a_failed_old_head_is_not_reused_or_a_failed_current_head() {
+    let board = board(vec![rule("code", Assignee::Ant { ant: p("dev-a") })]);
+    let a: TaskId = "sq-a".parse().unwrap();
+    let mut set = TaskSet::new([waiting(Some("aaa1111"), 2)]);
+    settle(&mut set, &board, &a);
+    let id: TaskId = "sq-a.1".parse().unwrap();
+    let failed = TaskChange::closed(Resolution::Failed, "not made", None);
+    set.insert(apply(set.get(&id), "sq-a.1", "dev-a", 40, None, failed));
+    let task = set.get(&a).unwrap();
+    assert!(failed_for(&set, &board, task, Some("aaa1111"), None).is_some());
+    set.insert(waiting(Some("bbb2222"), 50));
+    let task = set.get(&a).unwrap();
+    assert!(failed_for(&set, &board, task, Some("bbb2222"), None).is_none());
+    let plan = Round::plan(&set, &board, &directory(), task, Some("bbb2222".into()), None).unwrap();
+    let next =
+        automatic(&set, &board, task, &plan, ("https://dev.example/acme/nav/pulls/951", at(50), &["code".into()]))
+            .unwrap();
+    assert_eq!(next.task, "sq-a.2".parse::<TaskId>().unwrap());
+    assert!(matches!(next.change, TaskChange::Created { .. }));
+    assert_eq!(set.get(&id).unwrap().state, TaskState::Failed);
+}
+
+#[test]
+fn a_round_prefers_the_matching_head_over_an_older_child_of_the_same_aspect() {
+    let board = board(vec![rule("code", Assignee::Ant { ant: p("dev-a") })]);
+    let a: TaskId = "sq-a".parse().unwrap();
+    let mut set = TaskSet::new([waiting(Some("aaa1111"), 2)]);
+    settle(&mut set, &board, &a);
+    let first: TaskId = "sq-a.1".parse().unwrap();
+    let old = apply(
+        set.get(&first),
+        "sq-a.1",
+        "dev-a",
+        40,
+        None,
+        TaskChange::closed(Resolution::Done, "approved", Some(ReviewVerdict::Approve)),
+    );
+    set.insert(old);
+    let task = set.get(&a).unwrap();
+    let plan = Round::plan(&set, &board, &directory(), task, Some("bbb2222".into()), None).unwrap();
+    let id = "sq-a.2".parse::<TaskId>().unwrap();
+    let of = ReviewOf {
+        aspect: "code".into(),
+        head: Some("bbb2222".into()),
+        pull_request: Some("https://dev.example/acme/nav/pulls/951".into()),
+        round: at(50),
+    };
+    let change = TaskChange::Created { draft: draft(task, &board.reviews[0], of, Assignee::Ant { ant: p("dev-a") }) };
+    set.insert(apply(None, id.as_str(), "dev-b", 50, None, change));
+    let current = set.get(&id).unwrap().clone();
+    assert!(
+        automatic(
+            &set,
+            &board,
+            set.get(&a).unwrap(),
+            &plan,
+            ("https://dev.example/acme/nav/pulls/951", at(50), &["code".into()]),
+        )
+        .is_none()
+    );
+    assert_eq!(set.get(&first).unwrap().review.as_ref().unwrap().head.as_deref(), Some("aaa1111"));
+    assert_eq!(current.review.as_ref().unwrap().head.as_deref(), Some("bbb2222"));
+}
+
+#[test]
+fn the_same_pull_page_and_hash_do_not_relink_an_open_review() {
+    let page = "https://hub.example/quang/ants/pulls/443";
+    let hash = "https://hub.example/quang/ants#443";
+    assert!(same_target(page, hash));
+    assert!(!same_target(page, "https://hub.example/quang/ants#444"));
+    let board = board(vec![rule("code", Assignee::Ant { ant: p("dev-a") })]);
+    let a: TaskId = "sq-a".parse().unwrap();
+    let mut set = TaskSet::new([waiting(Some("aaa1111"), 2)]);
+    settle(&mut set, &board, &a);
+    let review = set.get(&"sq-a.1".parse().unwrap()).unwrap();
+    let mut review = review.clone();
+    review.review.as_mut().unwrap().pull_request = Some(page.to_owned());
+    assert!(
+        renew(&review, &Assignee::Ant { ant: p("dev-a") }, at(2), Some(&"AAA1111".into()), Some(&hash.to_owned()))
+            .is_none()
+    );
+}
+
 /// The link of the pull request `url` as the task's result.
 fn pull(url: &str) -> TaskChange {
     TaskChange::Linked { link: Link::PullRequest { url: url.to_owned(), number: None, merged: None } }
@@ -203,7 +287,14 @@ fn a_pull_request_linked_after_the_wait_reaches_the_open_reviews_in_their_round(
     let url = "https://dev.example/acme/nav/pulls/951";
     set.insert(apply(set.get(&a), "sq-a", "dev-b", 30, None, pull(url)));
     let made = settle(&mut set, &board, &a);
-    assert_eq!(made.len(), 1, "only the open review learns it: {made:?}");
+    assert_eq!(
+        made.len(),
+        2,
+        "the open review learns it and the closed standalone aspect gets a linked review: {made:?}"
+    );
+    assert!(matches!(made[0].change, TaskChange::Created { .. }));
+    assert_eq!(made[0].task, "sq-a.3".parse::<TaskId>().unwrap());
+    assert_eq!(made[1].task, "sq-a.2".parse::<TaskId>().unwrap());
     let code = set.get(&"sq-a.2".parse().unwrap()).unwrap();
     let of = code.review.as_ref().unwrap();
     assert_eq!((of.pull_request.as_deref(), of.head.as_deref(), of.round), (Some(url), Some("aaa1111"), at(2)));
@@ -223,7 +314,19 @@ fn a_pull_request_linked_after_the_wait_reaches_the_open_reviews_in_their_round(
         pull("https://dev.example/acme/nav/pulls/952"),
     ));
     let made = settle(&mut set, &board, &a);
-    assert_eq!(made.len(), 1, "a task waiting on no review still keeps its open reviews current");
+    assert_eq!(made.len(), 2, "both open linked reviews move to the new result: {made:?}");
+    assert!(made.iter().any(|next| next.task == "sq-a.2".parse::<TaskId>().unwrap()));
+    assert!(made.iter().any(|next| next.task == "sq-a.3".parse::<TaskId>().unwrap()));
+    for id in ["sq-a.2", "sq-a.3"] {
+        let child = set.get(&id.parse().unwrap()).unwrap();
+        assert_eq!(
+            child.review.as_ref().unwrap().pull_request.as_deref(),
+            Some("https://dev.example/acme/nav/pulls/952")
+        );
+    }
+    assert_eq!(set.get(&arch).unwrap().verdict, Some(ReviewVerdict::Approve));
+    assert!(set.get(&arch).unwrap().review.as_ref().unwrap().pull_request.is_none());
+    assert!(settle(&mut set, &board, &a).is_empty());
 }
 
 #[test]
@@ -277,9 +380,12 @@ fn named_alternate_is_reserved_before_team_selection() {
         Round::plan(&set, &policy, &dir, &task, None, Some(&pull))
     };
     let round = selected(Some("impa"), "daruk").unwrap();
-    assert_eq!(round.assignees, [Assignee::Ant { ant: p("other-peer") }, Assignee::Ant { ant: p("zelda") }]);
+    assert_eq!(
+        round.assignees,
+        [Some(Assignee::Ant { ant: p("other-peer") }), Some(Assignee::Ant { ant: p("zelda") })]
+    );
     let round = selected(Some("zelda"), "daruk").unwrap();
-    assert_eq!(round.assignees, [Assignee::Ant { ant: p("other-peer") }, Assignee::Ant { ant: p("impa") }]);
+    assert_eq!(round.assignees, [Some(Assignee::Ant { ant: p("other-peer") }), Some(Assignee::Ant { ant: p("impa") })]);
     let reason = selected(Some("impa"), "zelda").err().unwrap().to_string();
     assert!(reason.contains("no distinct eligible reviewer for architecture"), "{reason}");
     assert!(reason.contains("Ask the lead of sq to set a named alternate"), "{reason}");
@@ -301,6 +407,176 @@ fn a_named_self_review_or_duplicate_has_no_round() {
 }
 
 #[test]
+fn a_covered_team_reviewer_is_reserved_before_a_new_named_aspect_in_either_rule_order() {
+    let task = waiting(None, 2);
+    let a: TaskId = "sq-a".parse().unwrap();
+    let code = rule("code", Assignee::Team { team: p("backend") });
+    let design = rule("design", Assignee::Ant { ant: p("dev-a") });
+    for rules in [vec![code.clone(), design.clone()], vec![design, code]] {
+        let policy = board(rules);
+        let mut set = TaskSet::new([task.clone()]);
+        let existing = apply(
+            None,
+            "sq-a.1",
+            "dev-b",
+            3,
+            None,
+            TaskChange::Created {
+                draft: draft(
+                    &task,
+                    &rule("code", Assignee::Team { team: p("backend") }),
+                    ReviewOf { aspect: "code".into(), head: None, pull_request: None, round: at(2) },
+                    Assignee::Ant { ant: p("dev-a") },
+                ),
+            },
+        );
+        set.insert(existing);
+        let (plan, obstacles) =
+            Round::for_aspects(&set, &policy, &directory(), &task, None, None, Some(&["design".into()]));
+        assert_eq!(plan.assignees[policy.reviews.iter().position(|r| r.aspect == "design").unwrap()], None);
+        assert!(obstacles["design"].contains("distinct eligible reviewer"), "{obstacles:?}");
+        assert!(set.get(&a).is_some());
+    }
+}
+
+#[test]
+fn matching_head_and_alias_do_not_renew_a_round_or_reopen_a_closed_verdict() {
+    let head = "abcdef1234567890abcdef1234567890abcdef12";
+    let task = waiting(Some(head), 2);
+    let a: TaskId = "sq-a".parse().unwrap();
+    let mut set = TaskSet::new([task.clone()]);
+    let policy = board(vec![rule("code", Assignee::Ant { ant: p("dev-a") })]);
+    let page = "https://hub.example/quang/ants/pulls/443";
+    let hash = "https://hub.example/quang/ants#443";
+    let of = ReviewOf { aspect: "code".into(), head: Some(head.into()), pull_request: Some(page.into()), round: at(1) };
+    let child = apply(
+        None,
+        "sq-a.1",
+        "dev-b",
+        3,
+        None,
+        TaskChange::Created { draft: draft(&task, &policy.reviews[0], of, Assignee::Ant { ant: p("dev-a") }) },
+    );
+    set.insert(child.clone());
+    let plan = Round::plan(&set, &policy, &directory(), &task, Some(head.into()), None).unwrap();
+    assert!(automatic(&set, &policy, &task, &plan, (hash, at(2), &["code".into()])).is_none());
+    assert!(follow_up(&set, &policy, &task, 1, Some(&plan), Some(hash.into())).is_none());
+    let closed = apply(
+        Some(&child),
+        "sq-a.1",
+        "dev-a",
+        4,
+        None,
+        TaskChange::closed(Resolution::Done, "approved", Some(ReviewVerdict::Approve)),
+    );
+    set.insert(closed.clone());
+    assert!(automatic(&set, &policy, &task, &plan, (hash, at(2), &["code".into()])).is_none());
+    assert!(follow_up(&set, &policy, &task, 1, Some(&plan), Some(hash.into())).is_none());
+    assert_eq!(set.get(&closed.id).unwrap().state, TaskState::Done);
+    assert!(set.get(&a).is_some());
+}
+
+#[test]
+fn a_closed_review_without_a_target_keeps_its_verdict_when_the_parent_links_a_pull() {
+    let task = waiting(Some("aaa1111"), 2);
+    let policy = board(vec![rule("code", Assignee::Ant { ant: p("dev-a") })]);
+    let of = ReviewOf { aspect: "code".into(), head: Some("aaa1111".into()), pull_request: None, round: at(2) };
+    let child = apply(
+        None,
+        "sq-a.1",
+        "dev-b",
+        3,
+        None,
+        TaskChange::Created { draft: draft(&task, &policy.reviews[0], of, Assignee::Ant { ant: p("dev-a") }) },
+    );
+    let closed = apply(
+        Some(&child),
+        "sq-a.1",
+        "dev-a",
+        4,
+        None,
+        TaskChange::closed(Resolution::Done, "approved", Some(ReviewVerdict::Approve)),
+    );
+    let by = Assignee::Ant { ant: p("dev-a") };
+    let first = "https://hub.example/quang/ants#443".to_owned();
+    assert!(renew(&closed, &by, at(5), Some(&"aaa1111".into()), Some(&first)).is_none());
+    assert!(renew(&child, &by, at(5), Some(&"aaa1111".into()), Some(&first)).is_some());
+    let mut set = TaskSet::new([task.clone(), closed.clone()]);
+    let plan = Round::plan(&set, &policy, &directory(), &task, Some("aaa1111".into()), None).unwrap();
+    let next = follow_up(&set, &policy, &task, 1, Some(&plan), Some(first)).unwrap();
+    assert_eq!(next.task, "sq-a.2".parse::<TaskId>().unwrap());
+    assert!(matches!(next.change, TaskChange::Created { .. }));
+    let new = apply(None, next.task.as_str(), next.by.as_str(), 5, None, next.change);
+    assert!(check_result(&set, &new, &p("dev-a"), None).is_ok());
+    set.insert(new.clone());
+    assert_eq!(set.get(&closed.id).unwrap().verdict, Some(ReviewVerdict::Approve));
+    let linked = apply(
+        Some(&new),
+        new.id.as_str(),
+        "dev-a",
+        6,
+        None,
+        TaskChange::closed(Resolution::Done, "linked", Some(ReviewVerdict::Approve)),
+    );
+    set.insert(linked.clone());
+    let second = "https://hub.example/quang/ants#444".to_owned();
+    assert!(renew(&linked, &by, at(5), Some(&"aaa1111".into()), Some(&second)).is_some());
+}
+
+#[test]
+fn a_wait_satisfied_by_an_automatic_round_uses_its_exact_head_and_canonical_target() {
+    let head = "abcdef1234567890abcdef1234567890abcdef12";
+    let mut task = waiting(Some(head), 2);
+    let policy = board(vec![rule("code", Assignee::Ant { ant: p("dev-a") })]);
+    let hash = "https://hub.example/quang/ants#443";
+    let page = "https://hub.example/quang/ants/pulls/443";
+    task = apply(Some(&task), "sq-a", "dev-b", 3, None, pull(hash));
+    let of = ReviewOf { aspect: "code".into(), head: Some(head.into()), pull_request: Some(page.into()), round: at(1) };
+    let review = apply(
+        None,
+        "sq-a.1",
+        "dev-b",
+        3,
+        None,
+        TaskChange::Created { draft: draft(&task, &policy.reviews[0], of, Assignee::Ant { ant: p("dev-a") }) },
+    );
+    let closed = apply(
+        Some(&review),
+        "sq-a.1",
+        "dev-a",
+        4,
+        None,
+        TaskChange::closed(Resolution::Done, "approved", Some(ReviewVerdict::Approve)),
+    );
+    assert!(verdict_for(&task, std::slice::from_ref(&closed), &policy.reviews).is_some());
+    let mut different = closed.clone();
+    different.review.as_mut().unwrap().pull_request = Some("https://hub.example/quang/ants#444".into());
+    assert!(verdict_for(&task, &[different], &policy.reviews).is_none());
+    let mut old = closed;
+    old.review.as_mut().unwrap().head = Some("bbb2222".into());
+    assert!(verdict_for(&task, &[old], &policy.reviews).is_none());
+}
+
+#[test]
+fn an_abbreviated_head_renews_the_timestamp_but_a_full_head_keeps_its_round() {
+    let task = waiting(Some("abc1234"), 2);
+    let policy = board(vec![rule("code", Assignee::Ant { ant: p("dev-a") })]);
+    let by = Assignee::Ant { ant: p("dev-a") };
+    let head = "abc1234".to_owned();
+    let mut set = TaskSet::new([task.clone()]);
+    let plan = Round::plan(&set, &policy, &directory(), &task, Some(head.clone()), None).unwrap();
+    let next = follow_up(&set, &policy, &task, 0, Some(&plan), None).unwrap();
+    let child = apply(None, next.task.as_str(), next.by.as_str(), 3, None, next.change);
+    assert!(matches!(renew(&child, &by, at(4), Some(&head), None),
+        Some(TaskChange::ReviewAsked { round, .. }) if round == at(4)));
+    let exact = "abcdef1234567890abcdef1234567890abcdef12".to_owned();
+    let mut child = child;
+    child.review.as_mut().unwrap().head = Some(exact.clone());
+    assert!(renew(&child, &by, at(4), Some(&exact), None).is_none());
+    set.insert(child);
+}
+
+#[test]
 fn the_task_worker_triggers_an_alternate_only_without_forge_provenance() {
     let task = waiting(None, 2);
     let set = TaskSet::new([task.clone()]);
@@ -308,7 +584,7 @@ fn the_task_worker_triggers_an_alternate_only_without_forge_provenance() {
     code.alternate = Some(Assignee::Ant { ant: p("dev-a") });
     let board = board(vec![code]);
     let select = |forge| Round::plan(&set, &board, &directory(), &task, None, forge);
-    assert_eq!(select(None).unwrap().assignees, [Assignee::Ant { ant: p("dev-a") }]);
+    assert_eq!(select(None).unwrap().assignees, [Some(Assignee::Ant { ant: p("dev-a") })]);
     let pull = ReviewHead { head: "aaa1111".into(), author: Some(p("dev-c")), last_pusher: None };
     let reason = select(Some(&pull)).err().unwrap().to_string();
     assert!(reason.contains("task worker") && reason.contains("correct the primary reviewer"), "{reason}");

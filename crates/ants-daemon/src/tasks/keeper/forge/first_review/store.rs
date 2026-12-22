@@ -3,9 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ants_client::tasks::{KeyMessage, is_milestone_key, read_record};
+use ants_proto::forge::ForgePull;
 use ants_proto::{
     Board, BoardPrefix, FOCUS_KEY, FORGE_CURSORS_BUCKET, FORGE_STATE_BUCKET, FocusRecord, FocusTable, Milestone,
-    MilestoneId, MilestonePolicy, MilestoneRecord, Task, TaskId, TaskKind, TaskState,
+    MilestoneId, MilestonePolicy, MilestoneRecord, Task, TaskId, TaskKind, TaskState, TeamDirectory,
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -15,6 +16,7 @@ use super::super::state::State;
 use super::{Assessment, Disposition, Inputs, Key, aspects, assess, assessment, latest};
 use crate::records::direct_kv::{DirectKv, Entry, Lookup};
 use crate::tasks::keeper::Keeper;
+use crate::tasks::reviews::{self, ReviewHead};
 use crate::tasks::view::View;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +46,14 @@ pub(super) struct Record {
     pub receipts: BTreeMap<String, String>,
     #[serde(default)]
     pub ended_episodes: Vec<EndedEpisode>,
+    #[serde(default)]
+    pub dispatch_obstacles: BTreeMap<String, DispatchObstacle>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct DispatchObstacle {
+    pub reason: String,
+    pub inputs: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +88,7 @@ impl Record {
             timer_evidence: BTreeMap::new(),
             receipts: BTreeMap::new(),
             ended_episodes: Vec::new(),
+            dispatch_obstacles: BTreeMap::new(),
         }
     }
 }
@@ -247,9 +258,13 @@ fn apply(record: &mut Record, mut next: Assessment, now: DateTime<Utc>, source: 
         record.last_server = None;
         record.timer_evidence.clear();
         record.receipts.clear();
+        record.dispatch_obstacles.clear();
     } else if record.assessment.source.as_deref() != source {
         record.last_sample = None;
         record.last_server = None;
+    }
+    if next.disposition == Disposition::Covered {
+        record.dispatch_obstacles.clear();
     }
     sample(record, &next, now);
     record.assessment = next;
@@ -625,6 +640,263 @@ pub(in crate::tasks::keeper::forge) async fn reconcile(
     Ok(raced)
 }
 
+/// Dispatch each verified omission once. The assessment is read from its own revision, and every task append is
+/// guarded by the same log precondition as explicit review requests. Obstacle inputs are persisted even without a child.
+pub(in crate::tasks::keeper::forge) async fn dispatch(
+    keeper: &Keeper,
+    view: &mut View,
+    state: &State,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let kv = keeper.stores.tasks.exact_bucket(FORGE_CURSORS_BUCKET).await?;
+    let mut records = BTreeMap::new();
+    kv.scan("first_review.>", |key, value| {
+        if let Ok(record) = decode(value)
+            && let Some(id) = key.strip_prefix("first_review.").and_then(|k| TaskId::from_key(k).ok())
+            && record.assessment.disposition == Disposition::Gap
+            && !record.ended
+        {
+            records.insert(id, record);
+        }
+    })
+    .await?;
+    for (id, _) in records {
+        if dispatch_task(keeper, view, state, now, &kv, &id).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn dispatch_task(
+    keeper: &Keeper,
+    view: &mut View,
+    state: &State,
+    now: DateTime<Utc>,
+    kv: &DirectKv,
+    id: &TaskId,
+) -> Result<bool> {
+    let mut again = false;
+    let key = record_key(id);
+    let (Some(mut record), rev) = read(kv, &key).await? else { return Ok(false) };
+    if record.assessment.disposition != Disposition::Gap || record.ended {
+        return Ok(false);
+    }
+    let Some(task) = view.set.get(id).cloned() else { return Ok(false) };
+    let Some(result) = latest(&task) else { return Ok(false) };
+    let Some(assessed) = &record.assessment.key else { return Ok(false) };
+    let Some(head) = assessed.head.as_deref() else { return Ok(false) };
+    if record.task_revision != view.last(id) || record.result.as_deref() != Some(result) {
+        return Ok(false);
+    }
+    let Some(board) = keeper.stores.board(&id.board()).await? else { return Ok(false) };
+    if board.paused.is_some() || view.policy().review_hold(&id.board(), Some(&task)).is_some() {
+        return Ok(false);
+    }
+    let Some(pull) = state.pull(&assessed.account, &assessed.repo, assessed.number) else { return Ok(false) };
+    if !pull.head.eq_ignore_ascii_case(head)
+        || state.pull_revision(&assessed.account, &assessed.repo, assessed.number) != record.forge_revision
+    {
+        return Ok(false);
+    }
+    let directory = keeper.directory().await?;
+    let mut inputs = BTreeMap::new();
+    let data = ObstacleInputs { board: &board, directory: &directory, task: &task, pull, head };
+    let (requested, mut obstacles) = requested_obstacles(&record, &data, view)?;
+    if board.reviews.is_empty() {
+        let reason = format!(
+            "board {} has no review policy, so nothing reviews {}: a human sets one with `ants board set {} --review ASPECT=WHO`",
+            board.prefix, id, board.prefix
+        );
+        obstacles.insert("policy".to_owned(), reason);
+    } else if id.depth() >= ants_proto::MAX_TASK_DEPTH {
+        for aspect in &requested {
+            obstacles
+                .insert(aspect.clone(), format!("task {} is as deep as tasks go, so it can have no review child", id));
+        }
+    } else if !requested.is_empty() {
+        match state.review_parties(pull, Some(head), super::super::state::ReviewRead::Request) {
+            Ok((author, last_pusher)) => {
+                let forge = ReviewHead { head: head.to_owned(), author, last_pusher };
+                let round = reviews::review_wait(&task).map_or(record.linked_at.unwrap_or(now), |wait| wait.set_at);
+                let data = ObstacleInputs { board: &board, directory: &directory, task: &task, pull, head };
+                let plan = DispatchPlan {
+                    obstacles: &mut obstacles,
+                    requested: &requested,
+                    data: &data,
+                    forge: &forge,
+                    result,
+                    round,
+                    record: &record,
+                };
+                if dispatch_plan(keeper, view, state, plan).await? {
+                    let data = ObstacleInputs { board: &board, directory: &directory, task: &task, pull, head };
+                    if changed_since(keeper, state, view.upto, record.board_cursor, id, Some(assessed)).await? {
+                        return Ok(true);
+                    }
+                    persist_obstacles(&mut inputs, &obstacles, &record, &data, view)?;
+                    if record.dispatch_obstacles != inputs {
+                        record.dispatch_obstacles = inputs;
+                        remedies(&mut record);
+                        kv.update(&key, serde_json::to_vec(&record)?, rev).await?;
+                    }
+                    return Ok(true);
+                }
+            }
+            Err(reason) => {
+                for aspect in &requested {
+                    obstacles.insert(aspect.clone(), reason.to_owned());
+                }
+            }
+        }
+    }
+    let data = ObstacleInputs { board: &board, directory: &directory, task: &task, pull, head };
+    persist_obstacles(&mut inputs, &obstacles, &record, &data, view)?;
+    if record.dispatch_obstacles != inputs {
+        if changed_since(keeper, state, view.upto, record.board_cursor, id, Some(assessed)).await? {
+            return Ok(true);
+        }
+        record.dispatch_obstacles = inputs;
+        remedies(&mut record);
+        if !kv.update(&key, serde_json::to_vec(&record)?, rev).await? {
+            again = true;
+        }
+    }
+    Ok(again)
+}
+
+struct DispatchPlan<'a> {
+    obstacles: &'a mut BTreeMap<String, String>,
+    requested: &'a [String],
+    data: &'a ObstacleInputs<'a>,
+    forge: &'a ReviewHead,
+    result: &'a str,
+    round: DateTime<Utc>,
+    record: &'a Record,
+}
+
+fn requested_obstacles(
+    record: &Record,
+    data: &ObstacleInputs<'_>,
+    view: &View,
+) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+    let mut requested = Vec::new();
+    let mut obstacles = BTreeMap::new();
+    for obstacle in &record.assessment.missing {
+        if obstacle.reason == "failed_review"
+            && let Some(child) = obstacle.child.as_ref().and_then(|id| view.set.get(id))
+            && child.state == TaskState::Failed
+        {
+            obstacles.insert(
+                obstacle.aspect.clone(),
+                format!(
+                    "review {} failed and needs authorized reopening; ask its reviewer or a lead to reopen it",
+                    child.id
+                ),
+            );
+        } else if obstacle.reason == "no_current_review" {
+            let signature = dispatch_inputs(data, view, &obstacle.aspect)?;
+            if let Some(previous) = record.dispatch_obstacles.get(&obstacle.aspect)
+                && previous.inputs == signature
+            {
+                obstacles.insert(obstacle.aspect.clone(), previous.reason.clone());
+            } else {
+                requested.push(obstacle.aspect.clone());
+            }
+        }
+    }
+    Ok((requested, obstacles))
+}
+
+async fn dispatch_plan(keeper: &Keeper, view: &mut View, state: &State, plan: DispatchPlan<'_>) -> Result<bool> {
+    let DispatchPlan { obstacles, requested, data, forge, result, round, record } = plan;
+    let (plan, refused) = reviews::Round::for_aspects(
+        &view.set,
+        data.board,
+        data.directory,
+        data.task,
+        Some(data.head.to_owned()),
+        Some(forge),
+        Some(requested),
+    );
+    obstacles.extend(refused);
+    let Some(next) = reviews::automatic(&view.set, data.board, data.task, &plan, (result, round, requested)) else {
+        return Ok(false);
+    };
+    if changed_since(keeper, state, view.upto, record.board_cursor, &data.task.id, record.assessment.key.as_ref())
+        .await?
+    {
+        return Ok(true);
+    }
+    let aspect = match &next.change {
+        ants_proto::TaskChange::Created { draft } => draft.review.as_ref().map(|of| of.aspect.clone()),
+        _ => view.set.get(&next.task).and_then(|task| task.review.as_ref()).map(|of| of.aspect.clone()),
+    };
+    match keeper.append_review(view, next, None).await? {
+        Ok(()) => Ok(true),
+        Err(reason) => {
+            if let Some(aspect) = aspect {
+                obstacles.insert(aspect, reason.to_string());
+            }
+            Ok(false)
+        }
+    }
+}
+
+struct ObstacleInputs<'a> {
+    board: &'a Board,
+    directory: &'a TeamDirectory,
+    task: &'a Task,
+    pull: &'a ForgePull,
+    head: &'a str,
+}
+
+fn persist_obstacles(
+    inputs: &mut BTreeMap<String, DispatchObstacle>,
+    obstacles: &BTreeMap<String, String>,
+    record: &Record,
+    data: &ObstacleInputs<'_>,
+    view: &View,
+) -> Result<()> {
+    for (aspect, reason) in obstacles {
+        let signature = dispatch_inputs(data, view, aspect)?;
+        let previous = record.dispatch_obstacles.get(aspect);
+        if previous.is_none_or(|old| old.inputs != signature || old.reason != *reason) {
+            tracing::warn!(task = %data.task.id, aspect, %reason, "a missing review cannot be dispatched");
+        }
+        inputs.insert(aspect.clone(), DispatchObstacle { reason: reason.clone(), inputs: signature });
+    }
+    Ok(())
+}
+
+fn remedies(record: &mut Record) {
+    for missing in &mut record.assessment.missing {
+        missing.remedy = record.dispatch_obstacles.get(&missing.aspect).map(|obstacle| obstacle.reason.clone());
+    }
+}
+
+fn dispatch_inputs(data: &ObstacleInputs<'_>, view: &View, aspect: &str) -> Result<String> {
+    let ObstacleInputs { board, directory, task, pull, head } = data;
+    let children = view
+        .set
+        .tasks()
+        .filter(|child| child.id.parent().as_ref() == Some(&task.id) && child.kind == TaskKind::Review)
+        .map(|child| (&child.id, child.state, &child.assignee, &child.review))
+        .collect::<Vec<_>>();
+    let input = serde_json::to_vec(&(
+        aspect,
+        &board.reviews,
+        directory,
+        task.attempt.as_ref().map_or(&task.created_by, |attempt| &attempt.ant),
+        &pull.author_member,
+        &pull.last_pusher,
+        head,
+        children,
+    ))?;
+    let digest = ring::digest::digest(&ring::digest::SHA256, &input);
+    Ok(digest.as_ref().iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 fn finalized(
     record: &Record,
     id: &TaskId,
@@ -772,6 +1044,7 @@ async fn reconcile_task(
             record.last_server = None;
         }
         apply(&mut record, next, now, state.active().map(|(s, _)| s));
+        remedies(&mut record);
         record.task_revision = view.last(&id);
         record.child_revisions = children.iter().map(|c| (c.id.clone(), view.last(&c.id))).collect();
     } else if record.episode.is_some() {

@@ -53,8 +53,49 @@ fn reviews_of<'a>(set: &'a TaskSet, task: &'a TaskId) -> impl Iterator<Item = &'
         .filter(move |t| t.id.parent().as_ref() == Some(task) && t.kind == TaskKind::Review && t.review.is_some())
 }
 
-fn review_for<'a>(set: &'a TaskSet, id: &'a TaskId, rule: &ReviewRule) -> Option<&'a Task> {
-    reviews_of(set, id).find(|r| r.review.as_ref().is_some_and(|o| o.aspect == rule.aspect))
+fn review_for<'a>(
+    set: &'a TaskSet,
+    id: &'a TaskId,
+    rule: &ReviewRule,
+    head: Option<&str>,
+    pull: Option<&str>,
+) -> Option<&'a Task> {
+    let mut matching: Vec<_> =
+        reviews_of(set, id).filter(|r| r.review.as_ref().is_some_and(|o| o.aspect == rule.aspect)).collect();
+    matching.sort_by_key(|review| {
+        let of = review.review.as_ref().expect("a review");
+        let head_matches =
+            head.is_some_and(|head| of.head.as_deref().is_some_and(|old| old.eq_ignore_ascii_case(head)));
+        let pull_matches =
+            pull.is_some_and(|pull| of.pull_request.as_deref().is_some_and(|old| same_target(old, pull)));
+        let state = if !review.state.is_closed() {
+            0
+        } else if review.state == TaskState::Failed {
+            1
+        } else {
+            2
+        };
+        (!pull_matches, !head_matches, state, review.id.clone())
+    });
+    matching.into_iter().find(|review| {
+        let of = review.review.as_ref().expect("a review");
+        if review.state.is_closed() && of.pull_request.is_none() && pull.is_some() {
+            return false;
+        }
+        if review.state != TaskState::Failed {
+            return true;
+        }
+        head.is_none_or(|head| {
+            of.head.as_deref().is_none_or(|old| {
+                old.eq_ignore_ascii_case(head)
+                    || (old.len() < head.len() && head.to_ascii_lowercase().starts_with(&old.to_ascii_lowercase()))
+            })
+        }) && pull.is_none_or(|pull| of.pull_request.as_deref().is_none_or(|old| same_target(old, pull)))
+    })
+}
+
+fn same_target(a: &str, b: &str) -> bool {
+    ReviewOf::same_pull(a, b)
 }
 
 /// The verified colony-forge head and its local participants. A qualified foreign member has no local id.
@@ -73,7 +114,7 @@ impl ReviewHead {
 /// The eligible assignees in policy order, and the head to put on their review tasks.
 pub(super) struct Round {
     pub head: Option<String>,
-    assignees: Vec<Assignee>,
+    assignees: Vec<Option<Assignee>>,
 }
 
 impl Round {
@@ -85,37 +126,83 @@ impl Round {
         head: Option<String>,
         forge: Option<&ReviewHead>,
     ) -> Result<Self, TaskRefusal> {
+        let (round, obstacles) = Self::for_aspects(set, board, directory, task, head, forge, None);
+        if let Some(reason) = board.reviews.iter().find_map(|rule| obstacles.get(&rule.aspect)) {
+            return Err(TaskRefusal::Invalid { why: reason.clone() });
+        }
+        Ok(round)
+    }
+
+    /// Plan the requested aspects without letting a failed aspect stop another. Covered or failed children still
+    /// reserve their assignees, and named rules are reserved before team peers are chosen.
+    pub fn for_aspects(
+        set: &TaskSet,
+        board: &Board,
+        directory: &TeamDirectory,
+        task: &Task,
+        head: Option<String>,
+        forge: Option<&ReviewHead>,
+        requested: Option<&[String]>,
+    ) -> (Self, BTreeMap<String, String>) {
         let worker = author(task);
         let alternate_for = forge.map_or(Some(worker), |pull| pull.author.as_ref());
         let eligible = |member: &UserId| member != worker && !forge.is_some_and(|pull| pull.excludes(member));
         let mut named = BTreeSet::new();
         let mut assignees = vec![None; board.reviews.len()];
         let mut candidates = vec![Vec::new(); board.reviews.len()];
-        let unavailable = |rule: &ReviewRule| TaskRefusal::Invalid {
-            why: format!(
+        let mut obstacles = BTreeMap::new();
+        let requested = |rule: &ReviewRule| requested.is_none_or(|aspects| aspects.contains(&rule.aspect));
+        let head = forge.map(|pull| pull.head.as_str()).or(head.as_deref());
+        let pull = task.unlanded_result();
+        let unavailable = |rule: &ReviewRule| {
+            format!(
                 "no distinct eligible reviewer for {} on {}. Ask the lead of {} to set a named alternate or add an eligible team peer, then request review again",
                 rule.aspect, task.id, board.prefix
-            ),
+            )
         };
         for (index, rule) in board.reviews.iter().enumerate() {
+            let Some(current) = review_for(set, &task.id, rule, head, pull)
+                .filter(|r| !r.state.is_closed() || r.state == TaskState::Failed)
+            else {
+                continue;
+            };
+            let Some(assignee) = current.assignee.as_ref() else { continue };
+            let Some(member) = named_member(assignee) else { continue };
+            let retain = !requested(rule)
+                || (matches!(&rule.by, Assignee::Team { team } if directory.ants_under(team).contains(member))
+                    && eligible(member));
+            if retain {
+                named.insert(member.clone());
+                assignees[index] = Some(assignee.clone());
+            }
+        }
+        for (index, rule) in board.reviews.iter().enumerate() {
             if let Some(member) = named_member(&rule.by) {
+                if assignees[index].is_some() {
+                    continue;
+                }
                 let chosen = if eligible(member) {
                     Some(&rule.by)
                 } else if alternate_for == Some(member) {
                     rule.alternate.as_ref().filter(|by| named_member(by).is_some_and(eligible))
                 } else {
-                    return Err(TaskRefusal::Invalid {
-                        why: format!(
+                    if requested(rule) {
+                        obstacles.insert(rule.aspect.clone(), format!(
                             "no distinct eligible reviewer for {} on {}. The primary {member} is the last pusher or task worker. Ask the lead of {} to correct the primary reviewer under the forge policy, then request review again",
                             rule.aspect, task.id, board.prefix
-                        ),
-                    });
+                        ));
+                    }
+                    continue;
+                };
+                if let Some(chosen) = chosen {
+                    if named.insert(named_member(chosen).expect("named reviewer").clone()) {
+                        assignees[index] = Some(chosen.clone());
+                    } else if requested(rule) {
+                        obstacles.insert(rule.aspect.clone(), unavailable(rule));
+                    }
+                } else if requested(rule) {
+                    obstacles.insert(rule.aspect.clone(), unavailable(rule));
                 }
-                .ok_or_else(|| unavailable(rule))?;
-                if !named.insert(named_member(chosen).expect("named reviewer").clone()) {
-                    return Err(unavailable(rule));
-                }
-                assignees[index] = Some(chosen.clone());
             }
         }
         let mut load = BTreeMap::new();
@@ -127,7 +214,10 @@ impl Round {
         let mut team_slots = BTreeMap::new();
         for (index, rule) in board.reviews.iter().enumerate() {
             let Assignee::Team { team } = &rule.by else { continue };
-            let previous = review_for(set, &task.id, rule).and_then(|review| review.assignee.as_ref());
+            let previous = review_for(set, &task.id, rule, head, pull).and_then(|review| review.assignee.as_ref());
+            if !requested(rule) || assignees[index].is_some() {
+                continue;
+            }
             let mut peers: Vec<_> =
                 directory.ants_under(team).into_iter().filter(|ant| eligible(ant) && !named.contains(ant)).collect();
             peers.sort_by(|a, b| {
@@ -139,14 +229,13 @@ impl Round {
             });
             candidates[index] = peers;
             if !assign_team_peer(index, &candidates, &mut team_slots, &mut BTreeSet::new()) {
-                return Err(unavailable(rule));
+                obstacles.insert(rule.aspect.clone(), unavailable(rule));
             }
         }
         for (ant, index) in team_slots {
             assignees[index] = Some(Assignee::Ant { ant });
         }
-        let assignees = assignees.into_iter().map(|assignee| assignee.expect("one reviewer per rule")).collect();
-        Ok(Self { head: forge.map(|pull| pull.head.clone()).or(head), assignees })
+        (Self { head: head.map(str::to_owned), assignees }, obstacles)
     }
 }
 
@@ -195,7 +284,10 @@ pub(super) fn check_round(
     let Some(wait) = review_wait(task) else { return Ok(()) };
     let mut renewed = Vec::new();
     for (rule, by) in board.reviews.iter().zip(&plan.assignees) {
-        let Some(review) = review_for(set, &task.id, rule) else { continue };
+        let Some(by) = by else { continue };
+        let Some(review) = review_for(set, &task.id, rule, plan.head.as_deref(), pull.map(String::as_str)) else {
+            continue;
+        };
         let Some(change) = renew(review, by, wait.set_at, plan.head.as_ref(), pull) else { continue };
         let event = TaskEvent {
             task: review.id.clone(),
@@ -215,11 +307,24 @@ pub(super) fn review_wait(task: &Task) -> Option<&ants_proto::Wait> {
     task.wait.as_ref().filter(|w| w.is_armed() && w.fence == attempt.fence && w.kind == WaitKind::Review)
 }
 
+pub(super) fn failed_for<'a>(
+    set: &'a TaskSet,
+    board: &Board,
+    task: &'a Task,
+    head: Option<&str>,
+    pull: Option<&str>,
+) -> Option<&'a Task> {
+    board
+        .reviews
+        .iter()
+        .find_map(|rule| review_for(set, &task.id, rule, head, pull).filter(|review| review.state == TaskState::Failed))
+}
+
 /// A wait with no explicit head still pins the head once a child names it.
 pub(super) fn head_moved(set: &TaskSet, task: &Task, round: DateTime<Utc>, url: &str, head: &str) -> bool {
     reviews_of(set, &task.id).filter_map(|review| review.review.as_ref()).any(|of| {
         of.round == round
-            && of.pull_request.as_deref() == Some(url)
+            && of.pull_request.as_deref().is_some_and(|old| ants_proto::same_review_pull(old, url))
             && of.head.as_deref().is_some_and(|old| !old.eq_ignore_ascii_case(head))
     })
 }
@@ -232,9 +337,25 @@ fn renew(
     pull_request: Option<&String>,
 ) -> Option<TaskChange> {
     let of = review.review.as_ref()?;
+    if review.state == TaskState::Failed {
+        return None;
+    }
+    if review.state.is_closed() && of.pull_request.is_none() && pull_request.is_some() {
+        return None;
+    }
     let reviewer = (review.assignee.as_ref() != Some(by)).then(|| by.clone());
-    let relinked = !review.state.is_closed() && of.pull_request.as_ref() != pull_request;
-    (of.round != round || of.head.as_ref() != head || relinked || reviewer.is_some()).then(|| TaskChange::ReviewAsked {
+    let relinked = match (of.pull_request.as_ref(), pull_request) {
+        (Some(old), Some(new)) => !ants_proto::same_review_pull(old, new),
+        (old, new) => !review.state.is_closed() && old != new,
+    };
+    let head_changed = match (of.head.as_ref(), head) {
+        (Some(old), Some(new)) => !old.eq_ignore_ascii_case(new),
+        (old, new) => old != new,
+    };
+    let exact = head.is_some_and(|head| ReviewOf::exact_head(head));
+    let changed_round = (of.round != round) && !exact;
+    let round = if exact && !head_changed && !relinked && reviewer.is_none() { of.round } else { round };
+    (changed_round || head_changed || relinked || reviewer.is_some()).then(|| TaskChange::ReviewAsked {
         head: head.cloned(),
         pull_request: pull_request.cloned(),
         reviewer,
@@ -261,7 +382,8 @@ pub(super) fn follow_up(
     }
     if let (Some(wait), Some(plan)) = (review_wait(task), plan) {
         for (rule, assignee) in board.reviews.iter().zip(&plan.assignees) {
-            let Some(review) = review_for(set, &task.id, rule) else {
+            let Some(assignee) = assignee else { continue };
+            let Some(review) = review_for(set, &task.id, rule, plan.head.as_deref(), pull_request.as_deref()) else {
                 let id = task.id.child(last_child + 1).ok()?;
                 let of =
                     ReviewOf { aspect: rule.aspect.clone(), head: plan.head.clone(), pull_request, round: wait.set_at };
@@ -279,15 +401,61 @@ pub(super) fn follow_up(
     Some(FollowUp { task: review.id.clone(), by, change })
 }
 
+/// The next automatic change for a verified omission. It never reopens a failed child and never touches a wait.
+pub(super) fn automatic(
+    set: &TaskSet,
+    board: &Board,
+    task: &Task,
+    plan: &Round,
+    (url, round, missing): (&str, DateTime<Utc>, &[String]),
+) -> Option<FollowUp> {
+    let last_child = set
+        .tasks()
+        .filter(|r| r.id.parent().as_ref() == Some(&task.id))
+        .filter_map(|r| r.id.path().last().copied())
+        .max()
+        .unwrap_or_default();
+    for (rule, assignee) in board.reviews.iter().zip(&plan.assignees) {
+        if !missing.contains(&rule.aspect) {
+            continue;
+        }
+        let Some(assignee) = assignee else { continue };
+        let Some(review) = review_for(set, &task.id, rule, plan.head.as_deref(), Some(url)) else {
+            let id = task.id.child(last_child + 1).ok()?;
+            let of = ReviewOf {
+                aspect: rule.aspect.clone(),
+                head: plan.head.clone(),
+                pull_request: Some(url.to_owned()),
+                round,
+            };
+            return Some(FollowUp {
+                task: id,
+                by: author(task).clone(),
+                change: TaskChange::Created { draft: draft(task, rule, of, assignee.clone()) },
+            });
+        };
+        if let Some(change) = renew(review, assignee, round, plan.head.as_ref(), Some(&url.to_owned())) {
+            return Some(FollowUp { task: review.id.clone(), by: author(task).clone(), change });
+        }
+    }
+    None
+}
+
 /// An open review of `task` in `set` naming another pull request than `pull_request`, the one its reviews review.
 pub fn stale_pull_request<'a>(
     set: &'a TaskSet,
     task: &'a Task,
     pull_request: Option<&String>,
 ) -> Option<(&'a Task, &'a ReviewOf)> {
-    reviews_of(set, &task.id)
-        .filter(|r| !r.state.is_closed())
-        .find_map(|r| r.review.as_ref().filter(|o| o.pull_request.as_ref() != pull_request).map(|o| (r, o)))
+    reviews_of(set, &task.id).filter(|r| !r.state.is_closed()).find_map(|r| {
+        r.review
+            .as_ref()
+            .filter(|o| match (o.pull_request.as_ref(), pull_request) {
+                (Some(old), Some(new)) => !ants_proto::same_review_pull(old, new),
+                (old, new) => old != new,
+            })
+            .map(|o| (r, o))
+    })
 }
 
 /// The review task `rule` names of `task`, reviewing `of`.
@@ -330,7 +498,7 @@ pub(super) fn check_result(
         && reviewer.is_some_and(eligible)
         && !reviews_of(set, &parent.id).any(|other| {
             other.id != review.id
-                && other.review.as_ref().is_some_and(|o| o.round == of.round)
+                && other.review.as_ref().is_some_and(|other| same_round(other, of))
                 && other.assignee.as_ref().and_then(named_member) == reviewer
         })
     {
@@ -345,6 +513,21 @@ pub(super) fn check_result(
     })
 }
 
+fn same_round(a: &ReviewOf, b: &ReviewOf) -> bool {
+    match (a.pull_request.as_deref(), b.pull_request.as_deref()) {
+        (Some(a), Some(b)) if !same_target(a, b) => return false,
+        (Some(_), None) | (None, Some(_)) => return false,
+        _ => {}
+    }
+    if let (Some(a), Some(b)) = (a.head.as_deref(), b.head.as_deref())
+        && ReviewOf::exact_head(a)
+        && ReviewOf::exact_head(b)
+    {
+        return ReviewOf::same_head(a, b);
+    }
+    a.round == b.round
+}
+
 /// How a review asking for changes is named in the output of the wait on review it fires ([`verdict`]).
 pub const CHANGES_ASKED: &str = "changes asked";
 
@@ -352,11 +535,36 @@ pub const CHANGES_ASKED: &str = "changes asked";
 /// the output it fires with once each review answering it is closed, or one asks for changes or is closed as failed,
 /// not made; None while it waits. Each review's line names its verdict, or that it was not made, with the reason.
 pub fn verdict(task: &TaskId, children: &[Task], round: DateTime<Utc>, policy: &[ReviewRule]) -> Option<String> {
+    verdict_at(task, children, round, None, None, policy)
+}
+
+pub fn verdict_at(
+    task: &TaskId,
+    children: &[Task],
+    round: DateTime<Utc>,
+    head: Option<&str>,
+    pull: Option<&str>,
+    policy: &[ReviewRule],
+) -> Option<String> {
     let reviews: Vec<&Task> = children
         .iter()
         .filter(|t| t.id.parent().as_ref() == Some(task) && t.kind == TaskKind::Review)
-        .filter(|t| t.review.as_ref().is_some_and(|o| o.round == round && policy.iter().any(|r| r.aspect == o.aspect)))
+        .filter(|t| {
+            t.review.as_ref().is_some_and(|o| {
+                let current = head.map_or(o.round == round, |head| {
+                    o.head.as_ref().is_some_and(|old| old.eq_ignore_ascii_case(head))
+                        && pull.is_none_or(|url| {
+                            o.pull_request.as_deref().is_some_and(|old| ants_proto::same_review_pull(old, url))
+                        })
+                });
+                current && policy.iter().any(|r| r.aspect == o.aspect)
+            })
+        })
         .collect();
+    verdict_of(&reviews, policy)
+}
+
+fn verdict_of(reviews: &[&Task], policy: &[ReviewRule]) -> Option<String> {
     let stops = |r: &Task| r.state == TaskState::Failed || r.verdict == Some(ReviewVerdict::Changes);
     let complete = || {
         reviews.len() == policy.len()
@@ -388,6 +596,63 @@ pub fn verdict(task: &TaskId, children: &[Task], round: DateTime<Utc>, policy: &
         output.truncate(cut);
     }
     Some(output)
+}
+
+/// The verdict of the current wait, matching an explicit head and result across automatic and explicit rounds.
+pub fn verdict_for(task: &Task, children: &[Task], policy: &[ReviewRule]) -> Option<String> {
+    verdict_for_target(task, children, task.unlanded_result(), policy)
+}
+
+pub(super) fn verdict_for_target(
+    task: &Task,
+    children: &[Task],
+    target: Option<&str>,
+    policy: &[ReviewRule],
+) -> Option<String> {
+    let wait = task.wait.as_ref()?;
+    if wait.kind != WaitKind::Review {
+        return None;
+    }
+    let matching = |child: &&Task| {
+        let Some(of) = &child.review else { return false };
+        if let Some(head) = wait.on.as_deref() {
+            if of.head.as_deref().is_none_or(|old| !ReviewOf::same_head(old, head)) {
+                return false;
+            }
+            if of.round != wait.set_at && !ReviewOf::exact_head(head) {
+                return false;
+            }
+        } else if of.round != wait.set_at
+            && (target.is_none() || of.head.as_deref().is_none_or(|head| !ReviewOf::exact_head(head)))
+        {
+            return false;
+        }
+        match (target, of.pull_request.as_deref()) {
+            (Some(target), Some(old)) => same_target(old, target),
+            (Some(_), None) => false,
+            _ => true,
+        }
+    };
+    let mut selected = Vec::new();
+    for rule in policy {
+        let mut matching = children
+            .iter()
+            .filter(|child| {
+                child.id.parent().as_ref() == Some(&task.id)
+                    && child.kind == TaskKind::Review
+                    && child.review.as_ref().is_some_and(|of| of.aspect == rule.aspect)
+                    && matching(child)
+            })
+            .collect::<Vec<_>>();
+        matching.sort_by(|a, b| {
+            let rank = |child: &Task| (!child.state.is_closed(), child.id.clone());
+            rank(b).cmp(&rank(a))
+        });
+        if let Some(child) = matching.first() {
+            selected.push((*child).clone());
+        }
+    }
+    verdict_of(&selected.iter().collect::<Vec<_>>(), policy)
 }
 
 #[cfg(test)]

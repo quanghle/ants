@@ -34,6 +34,27 @@ mod ready;
 mod request;
 mod rights;
 
+/// Whether two review targets name the same pull request, including a page and its bus-forge form.
+pub fn same_review_pull(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let parse = |url: &str| {
+        if let Some(pull) = crate::forge::ForgePullUrl::parse(url) {
+            return Some(pull);
+        }
+        let origin = url.trim().split_once("://").and_then(|(scheme, rest)| {
+            rest.split_once('/')
+                .map(|(host, _)| format!("{}://{}", scheme.to_ascii_lowercase(), host.to_ascii_lowercase()))
+        })?;
+        crate::forge::canonical_pull(url, &origin)
+            .ok()
+            .flatten()
+            .and_then(|url| crate::forge::ForgePullUrl::parse(&url))
+    };
+    parse(a).is_some_and(|a| parse(b) == Some(a))
+}
+
 pub use blocker::{
     BlockerBatchDraft, BlockerBatchItem, BlockerBatchState, BlockerLedger, BlockerReceipt, BlockerReceiptKey,
     MAX_BLOCKER_BATCH_ITEMS, PendingBlockerBatch,
@@ -1005,6 +1026,23 @@ pub struct ReviewOf {
     /// When the parent's wait on review it answers was set ([`Wait::set_at`]): a review answers one wait, and a later
     /// wait asks it again ([`TaskChange::ReviewAsked`]).
     pub round: DateTime<Utc>,
+}
+
+impl ReviewOf {
+    /// Whether two heads name the same reviewed commit, without treating a prefix as exact.
+    pub fn same_head(a: &str, b: &str) -> bool {
+        a.eq_ignore_ascii_case(b)
+    }
+
+    /// Whether a head names a complete Git object ID.
+    pub fn exact_head(head: &str) -> bool {
+        matches!(head.len(), 40 | 64) && is_commit_sha(head)
+    }
+
+    /// Whether both URLs name the same pull request, including a page and hash form on its own origin.
+    pub fn same_pull(a: &str, b: &str) -> bool {
+        same_review_pull(a, b)
+    }
 }
 
 /// The verdict of a review closed as done ([`TaskChange::Closed`]): the work approved, or changes asked for.

@@ -664,7 +664,38 @@ fn mixed_cycle_on_review_uses_only_the_current_round() {
     let set = TaskSet::new([a]);
     assert!(matches!(set.check_write(&r), Err(TaskRefusal::Cycle { .. })));
     r.review.as_mut().unwrap().round = at(3);
+    assert!(matches!(set.check_write(&r), Err(TaskRefusal::Cycle { .. })));
+    r.review.as_mut().unwrap().head = Some("def5678".into());
     assert_eq!(set.check_write(&r), Ok(()));
+}
+
+#[test]
+fn proposed_review_target_at_the_same_head_uses_the_renewed_child_for_cycle_validation() {
+    let a = "https://example.org/o/repo#231";
+    let b = "https://example.org/o/repo#232";
+    let mut parent = parked_result("sq-a", "dev-a", 231, WaitKind::Review, "abc1234");
+    parent.wait.as_mut().unwrap().kind = WaitKind::Time;
+    parent.wait.as_mut().unwrap().on = None;
+    parent.links.push(Link::PullRequest { url: b.into(), number: Some(232), merged: None });
+    let mut child = parked_result("sq-a.1", "dev-b", 236, WaitKind::Task, "sq-a");
+    child.kind = TaskKind::Review;
+    child.review = Some(ReviewOf {
+        aspect: "code".into(),
+        head: Some("abc1234".into()),
+        round: at(4),
+        pull_request: Some(a.into()),
+    });
+    let set = TaskSet::new([parent.clone(), child.clone()]);
+    assert!(set.live_cycle_through(&parent, at(5)).is_none());
+    let mut renewed = child.clone();
+    renewed.review.as_mut().unwrap().pull_request = Some(b.into());
+    parent.wait.as_mut().unwrap().kind = WaitKind::Review;
+    parent.wait.as_mut().unwrap().on = Some("abc1234".into());
+    parent.updated_at = at(6);
+    assert_eq!(
+        set.check_review_round(&parent, &[renewed]),
+        Err(TaskRefusal::Cycle { path: vec![parent.id.clone(), child.id, parent.id] })
+    );
 }
 
 #[test]
@@ -964,6 +995,27 @@ fn wait_cycle_evidence_identifies_the_current_review_round() {
     ));
     let set = TaskSet::new(histories.iter().map(|history| replay(history)));
     assert!(evidence(&set, 10, &histories).is_empty());
+}
+
+#[test]
+fn review_wait_edge_keeps_the_selected_child_when_a_later_link_is_skipped() {
+    let pr = "https://example.org/o/repo#231";
+    let mut parent = parked_result("sq-a", "dev-a", 231, WaitKind::Review, "abc1234");
+    parent.links.push(Link::PullRequest {
+        url: "https://example.org/o/repo#232".into(),
+        number: Some(232),
+        merged: None,
+    });
+    let mut child = parked_result("sq-a.1", "dev-b", 236, WaitKind::Task, "sq-a");
+    child.kind = TaskKind::Review;
+    child.review = Some(ReviewOf {
+        aspect: "code".into(),
+        head: Some("abc1234".into()),
+        round: at(4),
+        pull_request: Some(pr.into()),
+    });
+    let set = TaskSet::new([parent.clone(), child.clone()]);
+    assert_eq!(set.live_cycle_through(&parent, at(5)), Some(vec![parent.id.clone(), child.id, parent.id]));
 }
 
 #[test]

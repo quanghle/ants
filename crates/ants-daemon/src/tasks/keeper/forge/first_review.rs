@@ -38,6 +38,8 @@ pub(super) struct Obstacle {
     pub reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub child: Option<TaskId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remedy: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,6 +321,7 @@ fn aspects(
                 aspect: rule.aspect.clone(),
                 reason: "failed_review".to_owned(),
                 child: failed,
+                remedy: None,
             });
         } else if uncertain {
             out.uncertain.push(rule.aspect.clone());
@@ -327,6 +330,7 @@ fn aspects(
                 aspect: rule.aspect.clone(),
                 reason: "no_current_review".to_owned(),
                 child: None,
+                remedy: None,
             });
         }
     }

@@ -899,6 +899,10 @@ the current head and selects a replacement for any reviewer who became ineligibl
 head keeps its verdict if the assignee is still the same. A review wait with no eligible assignment is refused
 before parking. Ask the board lead to correct the review policy, then request review again. A named alternate can
 resolve an author conflict. A last-pusher conflict alone requires an eligible primary.
+On the colony forge, a verified missing first approval also requests missing aspects automatically, even while CI
+runs and without an author wait. An explicit review wait shares those children; it does not duplicate them. A failed
+review is not retried by a new wait or a keeper restart: its reviewer or a lead must reopen that review task.
+Automatic dispatch leaves unrelated author waits alone and does not approve, arm or merge anything.
 On the colony forge, link the PR once its state includes both the author and last pusher. The forge publishes a
 last pusher only from a verified push of the current head: when the state has none, the wait is refused, and a new
 push of the head by a member (an empty commit will do) lets review be requested again on the new head. Use the

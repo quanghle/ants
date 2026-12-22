@@ -44,7 +44,7 @@ use crate::tasks::waits::checker::pull_request::{told as told_before, waited_on}
 mod admins;
 mod blocker_ledger;
 mod duplicates;
-mod forge;
+pub(in crate::tasks) mod forge;
 mod milestones;
 mod read;
 mod watches;
@@ -90,6 +90,8 @@ pub struct Keeper {
     /// A write another keeper wins the race with: stored right before this keeper's next task write, which then loses.
     #[cfg(test)]
     rival: std::sync::Mutex<Option<milestones::Put>>,
+    #[cfg(test)]
+    review_rival: std::sync::Mutex<Option<(TaskId, milestones::Put)>>,
     /// A write another keeper wins the race with: stored right before this keeper's next write settling a milestone
     /// change.
     #[cfg(test)]
@@ -150,6 +152,8 @@ impl Keeper {
             previews: milestones::Previews::default(),
             #[cfg(test)]
             rival: std::sync::Mutex::default(),
+            #[cfg(test)]
+            review_rival: std::sync::Mutex::default(),
             #[cfg(test)]
             rival_settling: std::sync::Mutex::default(),
             #[cfg(test)]
@@ -450,24 +454,15 @@ impl Keeper {
         let mut duplicate = self.duplicate_reads(request).await?;
         let mut busy = request.task().cloned();
         for _ in 0..TRIES {
-            let write = match self.planned(view, &context, request, &admin, &mut duplicate).await? {
+            let mut write = match self.planned(view, &context, request, &admin, &mut duplicate).await? {
                 Ok(write) => write,
                 Err(outcome) => return Ok(self.resynced(view, outcome).await),
             };
             if matches!(write.record.event.change, TaskChange::WaitSet { .. })
                 && reviews::review_wait(&write.record.task).is_some()
+                && let Err(reason) = self.review_request(view, &context, &mut write.record).await?
             {
-                let pull = Box::pin(forge::review_target(&self.stores.tasks, &write.record.task)).await?;
-                let (task, (board, teams)) = (&write.record.task, (&context.board, &context.directory));
-                let read = forge::ReviewRead::Request;
-                let plan = match self.review_plan(view, board, teams, task, pull.as_deref(), read).await? {
-                    Ok(Some(plan)) => plan,
-                    Ok(None) => unreachable!("a review wait was just set"),
-                    Err(reason) => return refused(reason),
-                };
-                if let Err(reason) = reviews::check_round(&view.set, &context.board, task, &plan, pull.as_ref()) {
-                    return refused(reason);
-                }
+                return refused(reason);
             }
             if let Err(reason) = self.parks_silently(&write.record.task, &write.record.event.change).await? {
                 return refused(reason);
@@ -520,6 +515,33 @@ impl Keeper {
         }
         let task = busy.expect("a task decided on");
         refused(TaskRefusal::Busy { task })
+    }
+
+    async fn review_request(
+        &self,
+        view: &View,
+        context: &Context,
+        record: &mut TaskRecord,
+    ) -> Result<Result<(), TaskRefusal>> {
+        let pull = Box::pin(forge::review_target(&self.stores.tasks, &record.task)).await?;
+        let (task, board, teams) = (&record.task, &context.board, &context.directory);
+        let plan = match self.review_plan(view, board, teams, task, pull.as_deref(), forge::ReviewRead::Request).await?
+        {
+            Ok(Some(plan)) => plan,
+            Ok(None) => unreachable!("a review wait was just set"),
+            Err(reason) => return Ok(Err(reason)),
+        };
+        if let Err(reason) = reviews::check_round(&view.set, board, task, &plan, pull.as_ref()) {
+            return Ok(Err(reason));
+        }
+        if pull.is_some()
+            && let (Some(head), TaskChange::WaitSet { wait }) = (&plan.head, &mut record.event.change)
+            && wait.on.is_none()
+        {
+            wait.on = Some(head.clone());
+            record.task.wait.as_mut().unwrap().on = Some(head.clone());
+        }
+        Ok(Ok(()))
     }
 
     /// Refuses a wait on a pull request that `change` sets on `task` when it would park silently
@@ -591,6 +613,22 @@ impl Keeper {
         } else {
             None
         };
+        if read == forge::ReviewRead::Request
+            && let Some(failed) = reviews::failed_for(
+                &view.set,
+                board,
+                task,
+                forge.as_ref().map(|pull| pull.head.as_str()).or(wait.on.as_deref()),
+                url,
+            )
+        {
+            return Ok(Err(TaskRefusal::Invalid {
+                why: format!(
+                    "review {} failed and needs authorized reopening; ask its reviewer or a lead to reopen it",
+                    failed.id
+                ),
+            }));
+        }
         Ok(reviews::Round::plan(&view.set, board, directory, task, wait.on.clone(), forge.as_ref()).map(Some))
     }
 
@@ -635,39 +673,64 @@ impl Keeper {
                 }
             }
             let Some(next) = next else { return Ok(()) };
-            let event = TaskEvent {
-                task: next.task.clone(),
-                by: next.by,
-                at: Utc::now(),
-                fence,
-                request: None,
-                change: next.change,
-            };
-            let prev = view.set.get(&next.task);
-            let checked = Task::apply(prev, &event).and_then(|task| {
-                if prev.is_none() || matches!(event.change, TaskChange::ReviewAsked { .. }) {
-                    view.set.check_write(&task)?;
-                }
-                Ok(task)
-            });
-            let task = match checked {
-                Ok(task) => task,
-                Err(refusal) => {
-                    tracing::warn!(task = %next.task, %refusal, "a change the review policy needs is refused");
-                    return Ok(());
-                }
-            };
-            let payload = serde_json::to_vec(&TaskRecord { event, task })?;
-            let stored = self.stores.tasks.append(&next.task.key(), payload, view.upto, view.last(&next.task)).await?;
-            if stored {
-                tracing::info!(task = %next.task, "changed a review as the board's review policy needs");
-            }
-            match self.catch_up(view).await? {
-                Ok(moved) => self.write_queue(view, moved).await,
-                Err(refusal) => return Err(refusal.into()),
+            if self.append_review(view, next, fence).await?.is_err() {
+                return Ok(());
             }
         }
         Ok(())
+    }
+
+    /// Guarded review append shared by explicit and automatic rounds. A lost stream precondition is caught up
+    /// before the next decision; it never changes an author's wait.
+    async fn append_review(
+        &self,
+        view: &mut View,
+        next: reviews::FollowUp,
+        fence: Option<u64>,
+    ) -> Result<Result<(), TaskRefusal>> {
+        let event = TaskEvent {
+            task: next.task.clone(),
+            by: next.by,
+            at: Utc::now(),
+            fence,
+            request: None,
+            change: next.change,
+        };
+        let prev = view.set.get(&next.task);
+        let checked = Task::apply(prev, &event).and_then(|task| {
+            if prev.is_none() || matches!(event.change, TaskChange::ReviewAsked { .. }) {
+                view.set.check_write(&task)?;
+            }
+            Ok(task)
+        });
+        let task = match checked {
+            Ok(task) => task,
+            Err(refusal) => {
+                tracing::warn!(task = %next.task, %refusal, "a change the review policy needs is refused");
+                return Ok(Err(refusal));
+            }
+        };
+        let payload = serde_json::to_vec(&TaskRecord { event, task })?;
+        #[cfg(test)]
+        {
+            let rival = self.review_rival.lock().unwrap().take();
+            if let Some((trigger, put)) = rival {
+                if trigger == next.task {
+                    assert!(self.stores.tasks.append(&put.key, put.payload, view.upto, put.key_last).await?);
+                } else {
+                    *self.review_rival.lock().unwrap() = Some((trigger, put));
+                }
+            }
+        }
+        let stored = self.stores.tasks.append(&next.task.key(), payload, view.upto, view.last(&next.task)).await?;
+        if stored {
+            tracing::info!(task = %next.task, "changed a review as the board's review policy needs");
+        }
+        match self.catch_up(view).await? {
+            Ok(moved) => self.write_queue(view, moved).await,
+            Err(refusal) => return Err(refusal.into()),
+        }
+        Ok(Ok(()))
     }
 
     /// [`Keeper::review`] of every task whose reviews may need a change: waiting on review, closed with a review open,

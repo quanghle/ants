@@ -1019,9 +1019,12 @@ impl Task {
         }
         let reassigned = reviewer.is_some() && self.assignee.as_ref() != reviewer;
         let same = !reassigned
-            && review.pull_request.as_ref() == pull_request
+            && match (review.pull_request.as_ref(), pull_request) {
+                (Some(old), Some(new)) => super::same_review_pull(old, new),
+                (old, new) => old == new,
+            }
             && head.is_some()
-            && review.head.as_ref() == head;
+            && review.head.as_ref().is_some_and(|old| head.is_some_and(|new| old.eq_ignore_ascii_case(new)));
         review.head = head.cloned();
         review.pull_request = pull_request.cloned();
         review.round = round;

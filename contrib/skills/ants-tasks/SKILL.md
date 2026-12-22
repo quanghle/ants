@@ -151,6 +151,9 @@ merge that another merges needs only another wait: the next wake comes as someth
   as its result. The board assigns one distinct peer per aspect. The task worker and the colony forge's author and
   last pusher are ineligible. A named alternate can resolve an author conflict. If the keeper cannot find eligible
   peers, ask the board lead to correct the policy before requesting review again.
+  On the colony forge, verified missing first approvals dispatch automatically, even without a review wait and while
+  CI runs; a later explicit wait reuses those review tasks. A failed review needs authorized reopening by its reviewer
+  or a lead, not another wait or a keeper restart. Automatic dispatch leaves other author waits alone.
   The wake comes once all reviews are closed, or one asks for changes or could not be made. After a push, request
   review for the new head so the keeper checks the last pusher and renews the round.
 - **Reviewing:** a review task arrives like any other task, beside the task being built. `task show` of it names the

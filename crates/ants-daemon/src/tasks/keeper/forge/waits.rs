@@ -278,6 +278,9 @@ impl Engine {
         if !again {
             let now = clock.now().await?;
             again |= super::first_review::store::reconcile(keeper, view, &self.state, now, &self.session).await?;
+            if !again {
+                again |= super::first_review::store::dispatch(keeper, view, &self.state, now).await?;
+            }
         }
         // The removals' watched pull requests, in every phase of their milestones (docs/design/milestones.md §6.4).
         let forge = super::evidence::ForgeView::new(Some(&self.state), clock.now().await?);

@@ -8,7 +8,7 @@ use std::fmt;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::{DepKind, ReviewOf, Task, TaskId, TaskRefusal, TaskState, Wait, WaitKind};
+use super::{DepKind, Link, ReviewOf, Task, TaskId, TaskRefusal, TaskState, Wait, WaitKind};
 
 mod evidence;
 
@@ -330,6 +330,7 @@ impl TaskSet {
             next.extend(
                 self.children(id).filter(|child| **child != task.id).cloned().map(|id| (id, WaitEdgeKind::Child)),
             );
+            next.extend(projected_children(id, projected, &task.id).map(|r| (r.id.clone(), WaitEdgeKind::Child)));
             if parents.contains(id) {
                 next.push((task.id.clone(), WaitEdgeKind::Child));
             }
@@ -349,7 +350,12 @@ impl TaskSet {
                     .filter(|_| needs_review_wait(node, other) && !node.blockers().any(|b| b == target))
                 {
                     *kind = WaitEdgeKind::ReviewWait;
-                    return review_wait_matches(wait, review);
+                    let children = self
+                        .children(id)
+                        .chain(projected_children(id, projected, id).map(|r| &r.id))
+                        .filter_map(&get)
+                        .chain((task.id.parent().as_ref() == Some(id) && task.id != *id).then_some(task));
+                    return review_wait_matches(wait, review, node, children);
                 }
                 true
             });
@@ -426,6 +432,44 @@ fn needs_review_wait(parent: &Task, child: &Task) -> bool {
     parent.live_attempt().is_some() && child.id.parent().as_ref() == Some(&parent.id)
 }
 
-fn review_wait_matches(wait: Option<&Wait>, review: &ReviewOf) -> bool {
-    wait.is_some_and(|w| w.kind == WaitKind::Review && w.set_at == review.round && w.on == review.head)
+fn projected_children<'a>(
+    id: &'a TaskId,
+    projected: &'a [&'a Task],
+    except: &'a TaskId,
+) -> impl Iterator<Item = &'a Task> {
+    projected.iter().copied().filter(move |r| r.id.parent().as_ref() == Some(id) && &r.id != except)
+}
+
+fn review_wait_matches<'a>(
+    wait: Option<&Wait>,
+    review: &ReviewOf,
+    parent: &Task,
+    children: impl Iterator<Item = &'a Task>,
+) -> bool {
+    wait.is_some_and(|w| {
+        w.kind == WaitKind::Review
+            && if let Some(head) = &w.on {
+                review.head.as_ref().is_some_and(|current| current.eq_ignore_ascii_case(head)) && {
+                    let mut links = parent.links.iter().rev().filter_map(|link| match link {
+                        Link::PullRequest { url, .. } => Some(url.as_str()),
+                        _ => None,
+                    });
+                    // A later probe may have been skipped; the latest link named by a review at this head
+                    // is the one the keeper selected, without requiring forge state in this pure reader.
+                    let targets: Vec<_> = children
+                        .filter_map(|child| child.review.as_ref())
+                        .filter(|of| of.head.as_ref().is_some_and(|current| current.eq_ignore_ascii_case(head)))
+                        .filter_map(|of| of.pull_request.as_deref())
+                        .collect();
+                    let selected = links.find(|url| targets.iter().any(|target| super::same_review_pull(target, url)));
+                    if let Some(selected) = selected {
+                        review.pull_request.as_deref().is_some_and(|target| super::same_review_pull(target, selected))
+                    } else {
+                        !parent.links.iter().any(|link| matches!(link, Link::PullRequest { .. }))
+                    }
+                }
+            } else {
+                w.set_at == review.round && w.on == review.head
+            }
+    })
 }

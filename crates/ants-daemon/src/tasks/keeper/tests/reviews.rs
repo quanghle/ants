@@ -163,7 +163,7 @@ async fn mixed_cycle_reopening_a_review_checks_the_child_before_storing_the_pare
     let blocks = |on: &TaskId| Dependency { kind: DepKind::Blocks, on: on.clone() };
     let block = TaskChange::DependencyAdded { dep: blocks(&b) };
     applied(asker.ask(&change(&human(), &review, block)).await.unwrap());
-    let close = TaskChange::closed(Resolution::Failed, "blocked", None);
+    let close = TaskChange::closed(Resolution::Done, "reviewed", Some(ants_proto::ReviewVerdict::Approve));
     applied(asker.ask(&change(&ant("dev-a"), &review, close)).await.unwrap());
     let after = create(&human(), "After review", |d| d.deps.push(blocks(&review)));
     let (c, _) = applied(asker.ask(&after).await.unwrap());

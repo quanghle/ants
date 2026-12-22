@@ -205,7 +205,7 @@ pub use tasks::{
     TaskDraft, TaskDue, TaskEvent, TaskId, TaskKind, TaskOp, TaskOutcome, TaskRecord, TaskRefusal, TaskReply,
     TaskRequest, TaskSet, TaskState, TaskThread, TrailExemption, UNTRUSTED_CREATE, Wait, WaitCycle, WaitCycleEvidence,
     WaitEdgeEvidence, WaitEdgeKind, WaitFiring, WaitKind, WaitOutcome, WaitSpec, check_area, check_reviews, due_order,
-    is_commit_sha, override_reason, ready_order, task_due_key,
+    is_commit_sha, override_reason, ready_order, same_review_pull, task_due_key,
 };
 pub use tasks::{
     BlockerRef, BoardFocusEntry, BoardFocusView, BoardParticipationState, BoardTarget, BranchTip, CandidateDecision,

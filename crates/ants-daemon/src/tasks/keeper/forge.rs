@@ -224,7 +224,7 @@ pub(super) async fn parks_silently(tasks: &DirectKv, url: &str, told: &str) -> R
 /// duplicate) so leaves the review on the open one. A pull request off the forge, or one it has not published, counts
 /// as open, unless the forge does not know it ([`unknown`]: a URL of a wrong account, repository or number), which is
 /// passed over for another.
-pub(super) async fn review_target(tasks: &DirectKv, task: &Task) -> Result<Option<String>> {
+pub(in crate::tasks) async fn review_target(tasks: &DirectKv, task: &Task) -> Result<Option<String>> {
     let linked: Vec<&str> = task
         .links
         .iter()

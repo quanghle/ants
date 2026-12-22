@@ -118,9 +118,9 @@ impl TaskSet {
             match edge.kind {
                 WaitEdgeKind::Blocks | WaitEdgeKind::TaskWait => true,
                 WaitEdgeKind::Child => past.parents().contains(&edge.from),
-                WaitEdgeKind::ReviewWait => {
-                    past.review.as_ref().is_some_and(|past_review| review_wait_matches(wait, past_review))
-                }
+                WaitEdgeKind::ReviewWait => past.review.as_ref().is_some_and(|past_review| {
+                    review_wait_matches(wait, past_review, from, self.children(&from.id).filter_map(|id| self.get(id)))
+                }),
                 WaitEdgeKind::ResultPull => {
                     past.unlanded_result().is_some_and(|url| Some(self.pull_key(url)) == result_key)
                 }

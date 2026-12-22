@@ -33,6 +33,566 @@ async fn put(js: &jetstream::Context, key: &str, value: &Value) {
     js.publish(subject, serde_json::to_vec(value).unwrap().into()).await.unwrap().await.unwrap();
 }
 
+async fn policy(stores: &Stores, rules: &[(&str, &str)]) {
+    let mut board = stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
+    board.reviews = rules
+        .iter()
+        .map(|(aspect, reviewer)| ReviewRule {
+            aspect: (*aspect).to_owned(),
+            by: Assignee::Ant { ant: p(reviewer) },
+            alternate: None,
+        })
+        .collect();
+    stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
+}
+
+async fn missing(colony: &Colony, task: &TaskId, number: u64) -> Value {
+    let head = "abcdef1234567890abcdef1234567890abcdef12";
+    let mut value = pull_value("s1", number, "open", &[], json!([]));
+    value["head"] = head.into();
+    value["review_status"] = json!({"head":head,"draft":false,"approval_blocked":true,"approved":false,
+        "changes_requested":false,"lost_approval":false,"approval_only":false});
+    announce(&colony.js, "s1", colony.covered_just_after(task).await).await;
+    put(&colony.js, &format!("pull.quang.ants.{number}"), &value).await;
+    value
+}
+
+#[tokio::test]
+async fn automatic_review_and_explicit_wait_share_children_in_either_order() {
+    for explicit_first in [false, true] {
+        let Some(server) = NatsServer::start() else { return };
+        let mut colony = Colony::start(&server).await;
+        policy(&colony.stores, &[("code", "dev-a"), ("design", "dev-c")]).await;
+        let (task, fence) = colony.task("Share automatic and explicit review").await;
+        colony.link(&task, fence, &pull_url(443)).await;
+        if explicit_first {
+            colony.judging.abort();
+            let _ = (&mut colony.judging).await;
+        }
+        let value = missing(&colony, &task, 443).await;
+        let head = value["head"].as_str().unwrap();
+        if explicit_first {
+            colony.park(&task, fence, WaitKind::Review, Some(head)).await;
+            colony.restart().await;
+        }
+        colony.review_until(&task, 2, "covered").await;
+        let first = colony.stores.descendants(&task).await.unwrap();
+        assert_eq!(first.len(), 2);
+        assert_eq!(
+            first.iter().map(|r| r.review.as_ref().unwrap().aspect.as_str()).collect::<Vec<_>>(),
+            ["code", "design"]
+        );
+        if !explicit_first {
+            assert!(colony.task_now(&task).await.wait.is_none());
+            colony.park(&task, fence, WaitKind::Review, Some(head)).await;
+        }
+        let wait = colony.task_now(&task).await.wait.unwrap();
+        assert!(wait.is_armed());
+        let children = colony.stores.descendants(&task).await.unwrap();
+        assert_eq!(children.iter().map(|r| &r.id).collect::<Vec<_>>(), first.iter().map(|r| &r.id).collect::<Vec<_>>());
+        assert!(children.iter().all(|r| r.review.as_ref().unwrap().round
+            == first.iter().find(|old| old.id == r.id).unwrap().review.as_ref().unwrap().round));
+        colony.restart().await;
+        colony.judged().await;
+        assert_eq!(colony.stores.descendants(&task).await.unwrap(), children);
+        assert_eq!(colony.task_now(&task).await.wait.as_ref(), Some(&wait));
+    }
+}
+
+#[tokio::test]
+async fn automatic_review_reserves_retained_team_peers_before_named_rules_in_either_order() {
+    for named_first in [false, true] {
+        let Some(server) = NatsServer::start() else { return };
+        let mut colony = Colony::start(&server).await;
+        let mut board = colony.stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
+        let team = ReviewRule { aspect: "code".into(), by: Assignee::Team { team: p("backend") }, alternate: None };
+        board.reviews = vec![team];
+        colony.stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
+        let (task, fence) = colony.task("Reserve an existing team peer").await;
+        colony.link(&task, fence, &pull_url(443)).await;
+        missing(&colony, &task, 443).await;
+        colony.judged().await;
+        let child = colony.stores.descendants(&task).await.unwrap().remove(0);
+        assert_eq!(child.assignee, Some(Assignee::Ant { ant: p("dev-a") }));
+        let named = ReviewRule { aspect: "design".into(), by: Assignee::Ant { ant: p("dev-a") }, alternate: None };
+        board.reviews =
+            if named_first { vec![named, board.reviews.remove(0)] } else { vec![board.reviews.remove(0), named] };
+        colony.stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
+        colony.restart().await;
+        colony.judged().await;
+        let record = colony.first_review(&task).await;
+        assert_eq!(record["assessment"]["disposition"], "gap");
+        assert!(record["dispatch_obstacles"]["design"]["reason"].as_str().unwrap().contains("distinct"), "{record}");
+        assert_eq!(colony.stores.descendants(&task).await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn automatic_review_does_not_rewrite_same_head_for_timer_or_alias_and_wait_satisfies_it() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    policy(&colony.stores, &[("code", "dev-a")]).await;
+    let (task, fence) = colony.task("Keep one logical round").await;
+    colony.link(&task, fence, &pull_url(443)).await;
+    let value = missing(&colony, &task, 443).await;
+    let head = value["head"].as_str().unwrap();
+    colony.judged().await;
+    let child = colony.stores.descendants(&task).await.unwrap().remove(0);
+    let before = colony.stores.task(&child.id).await.unwrap().unwrap().events.len();
+    colony.park(&task, fence, WaitKind::Review, Some(head)).await;
+    assert_eq!(colony.stores.task(&child.id).await.unwrap().unwrap().events.len(), before);
+    colony.park(&task, fence, WaitKind::Time, None).await;
+    colony.judged().await;
+    assert_eq!(colony.stores.task(&child.id).await.unwrap().unwrap().events.len(), before);
+    assert!(ants_proto::same_review_pull(&pull_url(443), &format!("{BASE}/quang/ants/pulls/443")));
+    let alias = format!("{BASE}/quang/ants/pulls/443");
+    let change = TaskChange::ReviewAsked {
+        head: Some(head.to_owned()),
+        pull_request: Some(alias),
+        reviewer: None,
+        round: child.review.as_ref().unwrap().round,
+    };
+    let mut child = child;
+    child.state = TaskState::Done;
+    child.verdict = Some(ReviewVerdict::Approve);
+    let event = ants_proto::TaskEvent {
+        task: child.id.clone(),
+        by: p("dev-a"),
+        at: Utc::now(),
+        fence: None,
+        request: None,
+        change,
+    };
+    let same = Task::apply(Some(&child), &event).unwrap();
+    assert_eq!(same.state, TaskState::Done);
+    assert_eq!(same.verdict, Some(ReviewVerdict::Approve));
+    let board = colony.stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
+    assert!(
+        crate::tasks::reviews::verdict_at(&task, &[same], Utc::now(), Some(head), Some(&pull_url(443)), &board.reviews)
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn automatic_review_reopens_for_a_different_result_at_the_same_head() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    policy(&colony.stores, &[("code", "dev-a")]).await;
+    let (task, fence) = colony.task("Review the new result at the same head").await;
+    colony.link(&task, fence, &pull_url(443)).await;
+    let first = missing(&colony, &task, 443).await;
+    let head = first["head"].as_str().unwrap();
+    colony.judged().await;
+    let child = colony.stores.descendants(&task).await.unwrap().remove(0);
+    let close = change(
+        &ant("dev-a"),
+        &child.id,
+        TaskChange::closed(Resolution::Done, "approved", Some(ReviewVerdict::Approve)),
+    );
+    applied(Some(colony.keeper.answer(&close).await.unwrap()));
+    let closed = colony.task_now(&child.id).await;
+    assert_eq!(closed.verdict, Some(ReviewVerdict::Approve));
+    let board = colony.stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
+    assert!(
+        crate::tasks::reviews::verdict_at(
+            &task,
+            std::slice::from_ref(&closed),
+            Utc::now(),
+            Some(head),
+            Some(&pull_url(443)),
+            &board.reviews
+        )
+        .is_some()
+    );
+    assert!(
+        crate::tasks::reviews::verdict_at(
+            &task,
+            std::slice::from_ref(&closed),
+            Utc::now(),
+            Some(head),
+            Some(&pull_url(435)),
+            &board.reviews
+        )
+        .is_none()
+    );
+    colony.link(&task, fence, &pull_url(435)).await;
+    let second = missing(&colony, &task, 435).await;
+    assert_eq!(first["head"], second["head"]);
+    colony.judged().await;
+    let after = colony.task_now(&child.id).await;
+    assert_eq!(after.state, TaskState::Open);
+    assert_eq!(after.verdict, None);
+    assert_eq!(after.review.as_ref().unwrap().pull_request, Some(pull_url(435)));
+    assert_eq!(after.review.as_ref().unwrap().head.as_deref(), Some(head));
+    assert_eq!(colony.stores.descendants(&task).await.unwrap().len(), 1);
+    let log = colony.stores.task(&child.id).await.unwrap().unwrap();
+    assert_eq!(
+        log.events.iter().filter(|(_, event)| matches!(event.change, TaskChange::ReviewAsked { .. })).count(),
+        1
+    );
+    colony.park(&task, fence, WaitKind::Review, Some(head)).await;
+    colony.judged().await;
+    assert_eq!(colony.task_now(&task).await.wait.as_ref().unwrap().kind, WaitKind::Review);
+    assert!(colony.task_now(&task).await.wait.as_ref().unwrap().is_armed());
+}
+
+#[tokio::test]
+async fn automatic_review_repairs_a_partial_round_after_restart() {
+    let Some(server) = NatsServer::start() else { return };
+    let mut colony = Colony::start(&server).await;
+    policy(&colony.stores, &[("code", "dev-a")]).await;
+    let (task, fence) = colony.task("Repair a partial round").await;
+    colony.link(&task, fence, &pull_url(443)).await;
+    let value = missing(&colony, &task, 443).await;
+    let head = value["head"].as_str().unwrap();
+    colony.judging.abort();
+    let _ = (&mut colony.judging).await;
+    colony.park(&task, fence, WaitKind::Review, Some(head)).await;
+    let children = colony.stores.descendants(&task).await.unwrap();
+    assert_eq!(children.len(), 1);
+    let first = &children[0];
+    policy(&colony.stores, &[("code", "dev-a"), ("design", "dev-c")]).await;
+    colony.restart().await;
+    colony.review_until(&task, 2, "covered").await;
+    let after = colony.stores.descendants(&task).await.unwrap();
+    assert_eq!(after.len(), 2);
+    assert_eq!(after[0].id, first.id);
+    assert_eq!(after[1].review.as_ref().unwrap().aspect, "design");
+}
+
+#[tokio::test]
+async fn automatic_review_reconciles_a_second_parent_repaired_during_the_first_append() {
+    let Some(server) = NatsServer::start() else { return };
+    let mut colony = Colony::start(&server).await;
+    policy(&colony.stores, &[("code", "dev-a")]).await;
+    colony.judging.abort();
+    let _ = (&mut colony.judging).await;
+    let (mut a, af) = colony.task("First parent").await;
+    let (mut b, bf) = colony.task("Second parent").await;
+    colony.link(&a, af, &pull_url(443)).await;
+    colony.link(&b, bf, &pull_url(435)).await;
+    let mut a_value = missing(&colony, &a, 443).await;
+    let mut b_value = missing(&colony, &b, 435).await;
+    if a > b {
+        std::mem::swap(&mut a, &mut b);
+        std::mem::swap(&mut a_value, &mut b_value);
+    }
+    let clear = |id: TaskId| {
+        let mut draft = TaskDraft::new("Review code".to_owned(), 2);
+        draft.kind = TaskKind::Review;
+        draft.assignee = Some(Assignee::Ant { ant: p("dev-a") });
+        draft.deps = vec![Dependency { on: b.clone(), kind: DepKind::ParentChild }];
+        draft.review = Some(Box::new(ants_proto::ReviewOf {
+            aspect: "code".to_owned(),
+            head: Some(b_value["head"].as_str().unwrap().to_owned()),
+            pull_request: Some(b_value["url"].as_str().unwrap().to_owned()),
+            round: Utc::now(),
+        }));
+        let event = ants_proto::TaskEvent {
+            task: id.clone(),
+            by: p("dev-b"),
+            at: Utc::now(),
+            fence: None,
+            request: None,
+            change: TaskChange::Created { draft },
+        };
+        let task = Task::apply(None, &event).unwrap();
+        crate::tasks::keeper::milestones::Put {
+            key: id.key(),
+            key_last: 0,
+            payload: serde_json::to_vec(&ants_proto::TaskRecord { event, task }).unwrap(),
+        }
+    };
+    let a_child = a.child(1).unwrap();
+    let b_child = b.child(1).unwrap();
+    assert_eq!(a_value["head"], b_value["head"]);
+    *colony.keeper.review_rival.lock().unwrap() = Some((a_child, clear(b_child.clone())));
+    let (k, js) = (colony.keeper.clone(), colony.js.clone());
+    colony.judging =
+        tokio::spawn(async move { Box::pin(forge::serve(&k, &js, None, forge::ANNOUNCEMENT_GRACE)).await });
+    colony.judged().await;
+    let children = colony.stores.descendants(&b).await.unwrap();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].id, b_child);
+}
+
+#[tokio::test]
+async fn automatic_review_preserves_unrelated_waits_and_dispatches_past_an_ineligible_aspect() {
+    let Some(server) = NatsServer::start() else { return };
+    let mut colony = Colony::start(&server).await;
+    policy(&colony.stores, &[("blocked", "dev-b"), ("code", "dev-a")]).await;
+    let (task, fence) = colony.task("Keep the timer").await;
+    colony.link(&task, fence, &pull_url(443)).await;
+    colony.park(&task, fence, WaitKind::Time, None).await;
+    let wait = colony.task_now(&task).await.wait.clone();
+    missing(&colony, &task, 443).await;
+    colony.review_until(&task, 1, "gap").await;
+    let children = colony.stores.descendants(&task).await.unwrap();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].review.as_ref().unwrap().aspect, "code");
+    let record = colony.first_review(&task).await;
+    assert_eq!(record["assessment"]["disposition"], "gap");
+    assert!(record["dispatch_obstacles"]["blocked"]["reason"].as_str().unwrap().contains("eligible"));
+    assert_eq!(colony.task_now(&task).await.wait, wait);
+    colony.restart().await;
+    colony.judged().await;
+    assert_eq!(colony.first_review(&task).await["dispatch_obstacles"], record["dispatch_obstacles"]);
+    assert_eq!(colony.stores.descendants(&task).await.unwrap(), children);
+    assert_eq!(colony.task_now(&task).await.wait, wait);
+    policy(&colony.stores, &[("blocked", "dev-c"), ("code", "dev-a")]).await;
+    colony.review_until(&task, 2, "covered").await;
+    let children = colony.stores.descendants(&task).await.unwrap();
+    assert_eq!(children.len(), 2);
+    assert_eq!(colony.first_review(&task).await["assessment"]["disposition"], "covered");
+    assert_eq!(colony.task_now(&task).await.wait, wait);
+}
+
+#[tokio::test]
+async fn automatic_review_recovers_when_a_policy_appears() {
+    let Some(server) = NatsServer::start() else { return };
+    let mut colony = Colony::start(&server).await;
+    let (task, fence) = colony.task("A board without a review policy").await;
+    colony.link(&task, fence, &pull_url(443)).await;
+    missing(&colony, &task, 443).await;
+    colony.review_until(&task, 0, "gap").await;
+    let before = colony.first_review(&task).await;
+    assert_eq!(before["assessment"]["reason"], "no_policy");
+    assert!(before["dispatch_obstacles"]["policy"]["reason"].as_str().unwrap().contains("--review ASPECT=WHO"));
+    assert!(colony.stores.descendants(&task).await.unwrap().is_empty());
+    colony.restart().await;
+    colony.judged().await;
+    assert_eq!(colony.first_review(&task).await["dispatch_obstacles"], before["dispatch_obstacles"]);
+    assert!(colony.stores.descendants(&task).await.unwrap().is_empty());
+    policy(&colony.stores, &[("code", "dev-a")]).await;
+    colony.review_until(&task, 1, "covered").await;
+    assert_eq!(colony.stores.descendants(&task).await.unwrap().len(), 1);
+    let after = colony.first_review(&task).await;
+    assert_eq!(after["episode"], before["episode"]);
+    assert_eq!(after["assessment"]["disposition"], "covered");
+    assert!(after["dispatch_obstacles"].as_object().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn automatic_review_excludes_the_named_pusher_and_honors_a_board_pause() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    policy(&colony.stores, &[("pusher", "boss"), ("code", "dev-a")]).await;
+    let (task, fence) = colony.task("Named pusher and paused board").await;
+    colony.link(&task, fence, &pull_url(443)).await;
+    let mut board = colony.stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
+    board.paused = Some(ants_proto::BoardPause { by: p("human"), at: Utc::now() });
+    colony.stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
+    missing(&colony, &task, 443).await;
+    colony.judged().await;
+    assert_eq!(colony.first_review(&task).await["assessment"]["disposition"], "held");
+    assert!(colony.stores.descendants(&task).await.unwrap().is_empty());
+    board.paused = None;
+    colony.stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
+    colony.judged().await;
+    let children = colony.stores.descendants(&task).await.unwrap();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].review.as_ref().unwrap().aspect, "code");
+    let record = colony.first_review(&task).await;
+    assert_eq!(record["assessment"]["disposition"], "gap");
+    assert!(record["dispatch_obstacles"]["pusher"]["reason"].as_str().unwrap().contains("last pusher"));
+    assert!(colony.task_now(&task).await.wait.is_none());
+}
+
+#[tokio::test]
+async fn automatic_review_requires_a_verified_pusher_and_never_retries_a_failed_child() {
+    let Some(server) = NatsServer::start() else { return };
+    let mut colony = Colony::start(&server).await;
+    policy(&colony.stores, &[("code", "dev-a")]).await;
+    let (task, fence) = colony.task("Pusher and failed review").await;
+    colony.link(&task, fence, &pull_url(443)).await;
+    let mut value = missing(&colony, &task, 443).await;
+    value.as_object_mut().unwrap().remove("last_pusher");
+    put(&colony.js, "pull.quang.ants.443", &value).await;
+    colony.judged().await;
+    assert!(colony.stores.descendants(&task).await.unwrap().is_empty());
+    let obstacle = colony.first_review(&task).await;
+    assert!(obstacle["dispatch_obstacles"]["code"]["reason"].as_str().unwrap().contains("last pusher"));
+    value["last_pusher"] = "quang/boss".into();
+    put(&colony.js, "pull.quang.ants.443", &value).await;
+    colony.judged().await;
+    let child = colony.stores.descendants(&task).await.unwrap().remove(0);
+    let close = change(&human(), &child.id, TaskChange::closed(Resolution::Failed, "not made", None));
+    applied(Some(colony.keeper.answer(&close).await.unwrap()));
+    colony.judged().await;
+    let failed = colony.first_review(&task).await;
+    assert_eq!(failed["assessment"]["missing"][0]["reason"], "failed_review");
+    assert!(failed["dispatch_obstacles"]["code"]["reason"].as_str().unwrap().contains("authorized reopening"));
+    colony.restart().await;
+    colony.judged().await;
+    let again = colony.stores.descendants(&task).await.unwrap();
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].state, TaskState::Failed);
+    let refused = colony.refused_wait(&task, fence, WaitKind::Review, value["head"].as_str().unwrap()).await;
+    assert!(refused.contains("authorized reopening"), "{refused}");
+    assert!(colony.task_now(&task).await.wait.is_none());
+}
+
+#[tokio::test]
+async fn automatic_review_does_not_carry_a_failed_child_to_a_new_head() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    policy(&colony.stores, &[("code", "dev-a")]).await;
+    let (task, fence) = colony.task("A failed review at another head").await;
+    colony.link(&task, fence, &pull_url(443)).await;
+    let mut value = missing(&colony, &task, 443).await;
+    colony.judged().await;
+    let old = colony.stores.descendants(&task).await.unwrap().remove(0);
+    let close = change(&human(), &old.id, TaskChange::closed(Resolution::Failed, "not made", None));
+    applied(Some(colony.keeper.answer(&close).await.unwrap()));
+    colony.judged().await;
+    assert_eq!(colony.first_review(&task).await["assessment"]["missing"][0]["reason"], "failed_review");
+    let head = "fedcba9876543210fedcba9876543210fedcba98";
+    value["head"] = head.into();
+    value["review_status"]["head"] = head.into();
+    put(&colony.js, "pull.quang.ants.443", &value).await;
+    colony.review_until(&task, 2, "covered").await;
+    let children = colony.stores.descendants(&task).await.unwrap();
+    assert_eq!(children.len(), 2);
+    assert_eq!((children[0].id.clone(), children[0].state), (old.id.clone(), TaskState::Failed));
+    assert_eq!(children[1].state, TaskState::Open);
+    assert_eq!(children[1].review.as_ref().unwrap().head.as_deref(), Some(head));
+    assert_eq!(children[0].review.as_ref().unwrap().round, children[1].review.as_ref().unwrap().round);
+    assert_eq!(colony.first_review(&task).await["assessment"]["disposition"], "covered");
+    colony.park(&task, fence, WaitKind::Review, Some(head)).await;
+    assert_eq!(colony.stores.descendants(&task).await.unwrap().len(), 2);
+    assert_eq!(colony.task_now(&task).await.wait.unwrap().kind, WaitKind::Review);
+    let close = change(
+        &ant("dev-a"),
+        &children[1].id,
+        TaskChange::closed(Resolution::Done, "new head approved", Some(ReviewVerdict::Approve)),
+    );
+    applied(Some(colony.keeper.answer(&close).await.unwrap()));
+    colony.fires_review(&task).await;
+    let (_, output) = colony.fired(&task).await;
+    assert!(output.contains("new head approved"), "{output}");
+    assert!(!output.contains("not made"), "{output}");
+    assert_eq!(colony.stores.descendants(&task).await.unwrap()[0].state, TaskState::Failed);
+}
+
+#[tokio::test]
+async fn a_closed_standalone_review_keeps_its_verdict_and_the_linked_wait_fires_after_a_new_review() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    policy(&colony.stores, &[("code", "dev-a")]).await;
+    let (task, fence) = colony.task("Standalone review before linking").await;
+    colony.park(&task, fence, WaitKind::Review, None).await;
+    colony.judged().await;
+    let old = colony.stores.descendants(&task).await.unwrap().remove(0);
+    let close = change(
+        &ant("dev-a"),
+        &old.id,
+        TaskChange::closed(Resolution::Done, "standalone approved", Some(ReviewVerdict::Approve)),
+    );
+    applied(Some(colony.keeper.answer(&close).await.unwrap()));
+    colony.fires_review(&task).await;
+    let (_, output) = colony.fired(&task).await;
+    assert!(output.contains("standalone approved"), "{output}");
+    let fence = colony.task_now(&task).await.live_attempt().unwrap().fence;
+    let mut colony = colony;
+    colony.judging.abort();
+    let _ = (&mut colony.judging).await;
+    colony.link(&task, fence, &pull_url(443)).await;
+    let value = missing(&colony, &task, 443).await;
+    let head = value["head"].as_str().unwrap();
+    colony.park(&task, fence, WaitKind::Review, Some(head)).await;
+    colony.restart().await;
+    colony.judged().await;
+    let children = colony.stores.descendants(&task).await.unwrap();
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[0].verdict, Some(ReviewVerdict::Approve));
+    assert_eq!(children[1].state, TaskState::Open);
+    assert_eq!(children[1].review.as_ref().unwrap().pull_request.as_deref(), Some(pull_url(443).as_str()));
+    let close = change(
+        &ant("dev-a"),
+        &children[1].id,
+        TaskChange::closed(Resolution::Done, "linked approved", Some(ReviewVerdict::Approve)),
+    );
+    applied(Some(colony.keeper.answer(&close).await.unwrap()));
+    colony.fires_review(&task).await;
+    let (_, output) = colony.fired(&task).await;
+    assert!(output.contains("linked approved"), "{output}");
+    assert!(!output.contains("standalone"), "{output}");
+}
+
+#[tokio::test]
+async fn an_abbreviated_review_wait_renews_its_timestamp_and_fires_after_approval() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    policy(&colony.stores, &[("code", "dev-a")]).await;
+    let (task, fence) = colony.task("Abbreviated review rounds").await;
+    colony.park(&task, fence, WaitKind::Review, Some("abc1234")).await;
+    colony.judged().await;
+    let old = colony.stores.descendants(&task).await.unwrap().remove(0);
+    let first = colony.task_now(&task).await.wait.unwrap().set_at;
+    assert_eq!(old.review.as_ref().unwrap().round, first);
+    colony.park(&task, fence, WaitKind::Review, Some("abc1234")).await;
+    colony.judged().await;
+    let child = colony.stores.descendants(&task).await.unwrap().remove(0);
+    let second = colony.task_now(&task).await.wait.unwrap().set_at;
+    assert_ne!(first, second);
+    assert_eq!(old.id, child.id);
+    assert_eq!(child.review.as_ref().unwrap().round, second);
+    let close = change(
+        &ant("dev-a"),
+        &child.id,
+        TaskChange::closed(Resolution::Done, "abbreviated approved", Some(ReviewVerdict::Approve)),
+    );
+    applied(Some(colony.keeper.answer(&close).await.unwrap()));
+    colony.fires_review(&task).await;
+    let (_, output) = colony.fired(&task).await;
+    assert!(output.contains("abbreviated approved"), "{output}");
+}
+
+#[tokio::test]
+async fn automatic_review_renews_a_push_and_stops_on_effective_verdicts_or_holds() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    policy(&colony.stores, &[("code", "dev-a")]).await;
+    let (task, fence) = colony.task("Push and verdict").await;
+    colony.link(&task, fence, &pull_url(443)).await;
+    let mut value = missing(&colony, &task, 443).await;
+    colony.judged().await;
+    let old = colony.stores.descendants(&task).await.unwrap().remove(0);
+    let old_episode = colony.first_review(&task).await["episode"].clone();
+    let head = "fedcba9876543210fedcba9876543210fedcba98";
+    value["head"] = head.into();
+    value["review_status"]["head"] = head.into();
+    value["review_status"]["lost_approval"] = true.into();
+    put(&colony.js, "pull.quang.ants.443", &value).await;
+    colony.judged().await;
+    let children = colony.stores.descendants(&task).await.unwrap();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].id, old.id);
+    assert_eq!(children[0].review.as_ref().unwrap().head.as_deref(), Some(head));
+    assert_eq!(children[0].state, TaskState::Open);
+    let record = colony.first_review(&task).await;
+    assert_ne!(record["episode"], old_episode);
+    assert_eq!(record["assessment"]["lost_approval"], true);
+
+    let close =
+        change(&ant("dev-a"), &old.id, TaskChange::closed(Resolution::Done, "approved", Some(ReviewVerdict::Approve)));
+    applied(Some(colony.keeper.answer(&close).await.unwrap()));
+    value["review_status"]["approved"] = true.into();
+    put(&colony.js, "pull.quang.ants.443", &value).await;
+    colony.judged().await;
+    assert_eq!(colony.first_review(&task).await["assessment"]["reason"], "approved");
+    assert_eq!(colony.stores.descendants(&task).await.unwrap().len(), 1);
+
+    let (held, fence) = colony.task("Draft suppresses dispatch").await;
+    colony.link(&held, fence, &pull_url(435)).await;
+    let mut value = missing(&colony, &held, 435).await;
+    value["review_status"]["draft"] = true.into();
+    put(&colony.js, "pull.quang.ants.435", &value).await;
+    colony.judged().await;
+    assert_eq!(colony.first_review(&held).await["assessment"]["disposition"], "held");
+    assert!(colony.stores.descendants(&held).await.unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn first_review_is_assessed_without_a_wait_and_does_not_dispatch() {
     let Some(server) = NatsServer::start() else { return };
@@ -122,10 +682,10 @@ async fn first_review_replays_an_open_then_failed_child_live_and_across_restart(
             value["review_status"] = json!({"head": head, "draft": false, "approval_blocked": true,
             "approved": false, "changes_requested": false, "lost_approval": false, "approval_only": false});
             put(&colony.js, "pull.quang.ants.443", &value).await;
-            colony.judged().await;
+            colony.review_until(&task, 1, "covered").await;
             let before = colony.first_review(&task).await;
-            assert_eq!(before["assessment"]["disposition"], "gap", "{before}");
-            assert_eq!(before["assessment"]["missing"][0]["reason"], "no_current_review");
+            assert_eq!(before["assessment"]["disposition"], "covered", "{before}");
+            assert_eq!(before["assessment"]["covered"], json!(["code"]));
 
             colony.judging.abort();
             let _ = (&mut colony.judging).await;
@@ -152,13 +712,13 @@ async fn first_review_replays_an_open_then_failed_child_live_and_across_restart(
                         async move { Box::pin(forge::serve(&keeper, &js, None, forge::ANNOUNCEMENT_GRACE)).await },
                     );
             }
-            colony.judged().await;
+            colony.review_until(&task, 1, if stale { "unknown" } else { "gap" }).await;
             let after = colony.first_review(&task).await;
             if stale {
                 assert_eq!(after["assessment"]["disposition"], "unknown", "{after}");
                 assert_eq!(after["ended"], true);
                 announce(&colony.js, "s1", colony.covered_just_after(&task).await).await;
-                colony.judged().await;
+                colony.review_until(&task, 1, "gap").await;
             }
             let after = colony.first_review(&task).await;
             assert_eq!(after["assessment"]["disposition"], "gap", "{after}");
@@ -245,9 +805,28 @@ async fn first_review_replays_nonoverlapping_and_overlapping_children_live_and_a
     }
 }
 
+async fn held_milestone(colony: &Colony, blocker: TaskId) -> ants_proto::MilestoneId {
+    use super::milestones::{create_ms, milestone_applied, ms};
+    let (milestone, _) = milestone_applied(
+        colony.keeper.answer(&ms(&ant("dev-a"), create_ms("Review hold", "sq", Some("1.0.0")))).await.unwrap(),
+    );
+    let scope = ants_proto::MilestoneOp::ScopeAdd {
+        milestone: milestone.clone(),
+        tasks: vec![blocker],
+        blocker: true,
+        reason: None,
+    };
+    milestone_applied(colony.keeper.answer(&ms(&ant("dev-a"), scope)).await.unwrap());
+    let activate = ants_proto::MilestoneOp::Activate { milestone: milestone.clone(), reason: None };
+    milestone_applied(colony.keeper.answer(&ms(&ant("dev-a"), activate)).await.unwrap());
+    let freeze = ants_proto::MilestoneOp::Freeze { milestone: milestone.clone(), reason: "hold".into() };
+    milestone_applied(colony.keeper.answer(&ms(&ant("dev-a"), freeze)).await.unwrap());
+    milestone
+}
+
 #[tokio::test]
 async fn first_review_thaws_on_a_milestone_change_with_the_same_pull_revision() {
-    use super::milestones::{create_ms, milestone_applied, ms};
+    use super::milestones::{milestone_applied, ms};
     let Some(server) = NatsServer::start() else { return };
     let colony = Colony::start(&server).await;
     let ask = create(&human(), "Thaw a held first review", |_| {});
@@ -279,49 +858,16 @@ async fn first_review_thaws_on_a_milestone_change_with_the_same_pull_revision() 
     colony.judged().await;
     let before = colony.first_review(&task).await;
     assert_eq!(before["assessment"]["disposition"], "gap", "{before}");
-    let (milestone, _) = milestone_applied(
-        colony.keeper.answer(&ms(&ant("dev-a"), create_ms("Review hold", "sq", Some("1.0.0")))).await.unwrap(),
-    );
-    milestone_applied(
-        colony
-            .keeper
-            .answer(&ms(
-                &ant("dev-a"),
-                ants_proto::MilestoneOp::ScopeAdd {
-                    milestone: milestone.clone(),
-                    tasks: vec![blocker],
-                    blocker: true,
-                    reason: None,
-                },
-            ))
-            .await
-            .unwrap(),
-    );
-    milestone_applied(
-        colony
-            .keeper
-            .answer(&ms(
-                &ant("dev-a"),
-                ants_proto::MilestoneOp::Activate { milestone: milestone.clone(), reason: None },
-            ))
-            .await
-            .unwrap(),
-    );
-    milestone_applied(
-        colony
-            .keeper
-            .answer(&ms(
-                &ant("dev-a"),
-                ants_proto::MilestoneOp::Freeze { milestone: milestone.clone(), reason: "hold".into() },
-            ))
-            .await
-            .unwrap(),
-    );
+    let milestone = held_milestone(&colony, blocker).await;
     colony.judged().await;
     let held = colony.first_review(&task).await;
     assert_eq!(held["assessment"]["disposition"], "held", "{held}");
     assert_eq!(held["ended"], true);
     assert_eq!(held["forge_revision"], before["forge_revision"]);
+    policy(&colony.stores, &[("code", "dev-c")]).await;
+    colony.judged().await;
+    assert_eq!(colony.first_review(&task).await["assessment"]["disposition"], "held");
+    assert!(colony.stores.descendants(&task).await.unwrap().is_empty());
     announce(&colony.js, "s1", colony.stores.tasks.server_now().await.unwrap() - chrono::TimeDelta::minutes(6)).await;
     milestone_applied(
         colony
@@ -338,12 +884,13 @@ async fn first_review_thaws_on_a_milestone_change_with_the_same_pull_revision() 
     assert_eq!(stale["assessment"]["disposition"], "unknown", "{stale}");
     assert_eq!(stale["ended"], true);
     announce(&colony.js, "s1", colony.covered_just_after(&task).await).await;
-    colony.judged().await;
+    colony.review_until(&task, 1, "covered").await;
     let after = colony.first_review(&task).await;
-    assert_eq!(after["assessment"]["disposition"], "gap", "{after}");
+    assert_eq!(after["assessment"]["disposition"], "covered", "{after}");
     assert_eq!(after["forge_revision"], held["forge_revision"]);
     assert_ne!(after["episode"], before["episode"]);
     assert_eq!(after["duration"], 0);
+    assert_eq!(colony.stores.descendants(&task).await.unwrap()[0].assignee, Some(Assignee::Ant { ant: p("dev-c") }));
 }
 
 #[tokio::test]
@@ -730,6 +1277,7 @@ fn pull_url(number: u64) -> String {
 
 /// The keeper of a bus with the forge's bucket, judging waits.
 struct Colony {
+    client: async_nats::Client,
     js: jetstream::Context,
     stores: Stores,
     keeper: std::sync::Arc<Keeper>,
@@ -738,11 +1286,11 @@ struct Colony {
 
 impl Colony {
     async fn start(server: &NatsServer) -> Self {
-        let (_client, js) = bus_with_board(server).await;
+        let (client, js) = bus_with_board(server).await;
         with_forge_state(&js).await;
         let stores = Stores::open(&js, None).await.unwrap();
         let (keeper, judging) = Self::judge(&js).await;
-        Self { js, stores, keeper, judging }
+        Self { client, js, stores, keeper, judging }
     }
 
     async fn judge(js: &jetstream::Context) -> (std::sync::Arc<Keeper>, tokio::task::JoinHandle<()>) {
@@ -753,8 +1301,10 @@ impl Colony {
 
     /// Stop the keeper and start another, as a restart does.
     async fn restart(&mut self) {
-        self.judging.abort();
-        let _ = (&mut self.judging).await;
+        if !self.judging.is_finished() {
+            self.judging.abort();
+            let _ = (&mut self.judging).await;
+        }
         (self.keeper, self.judging) = Self::judge(&self.js).await;
     }
 
@@ -794,6 +1344,53 @@ impl Colony {
 
     async fn task_now(&self, task: &TaskId) -> Task {
         self.stores.last(task).await.unwrap().unwrap()
+    }
+
+    async fn fires_review(&self, task: &TaskId) {
+        use crate::tasks::attempts::{Attempts, Events, lost};
+        use crate::tasks::waits::checker::{Checker, Remote};
+        let ant = p("dev-b");
+        let marks = crate::bus::ensure_attempts(&self.js, None, &ant).await.unwrap();
+        let sent = crate::tasks::attempts::tests::Sent::default();
+        let wakes = crate::provider::wake::OwnWakes::of(
+            &ant,
+            &self.js,
+            sent.outbox(),
+            crate::pool::SessionStore::memory(),
+            marks,
+        );
+        let (launch, _, _) = crate::pool::fake::launch();
+        let pool = crate::pool::Pool::new(launch, crate::pool::SessionStore::memory(), 1, Duration::from_secs(60));
+        let before = lost::Before::none("run-m1");
+        let attempts = Attempts {
+            ant: &ant,
+            stores: self.stores.clone(),
+            keeping: Keeping::local(self.client.clone(), self.js.clone(), None),
+            machine: "m1".parse().unwrap(),
+            wakes,
+            pool: &pool,
+            events: Events::default(),
+            command_wait: Duration::from_secs(60),
+            before: &before,
+        };
+        let due = self.stores.due(&ant).await.unwrap();
+        let (_sender, entries) = tokio::sync::watch::channel(due);
+        let workdir = std::env::temp_dir();
+        let env = std::collections::BTreeMap::new();
+        let checker = Checker {
+            attempts: &attempts,
+            js: &self.js,
+            entries,
+            workdir: &workdir,
+            env: &env,
+            remote: Remote::default(),
+        };
+        tokio::select! {
+            () = Box::pin(checker.run()) => panic!("checker stopped"),
+            task = self.until(task, "the review wait to fire", |t| t.wait.as_ref().is_some_and(|w| !w.is_armed())) => {
+                assert_eq!(task.wait.unwrap().fired.unwrap().outcome, WaitOutcome::Fired);
+            }
+        }
     }
 
     async fn first_review(&self, task: &TaskId) -> Value {
@@ -848,6 +1445,26 @@ impl Colony {
         })
         .await
         .expect("keeper to judge the updated forge state");
+    }
+
+    async fn review_until(&self, task: &TaskId, count: usize, disposition: &str) {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                self.judged().await;
+                let children = self.stores.descendants(task).await.unwrap();
+                let kv = self.stores.tasks.exact_bucket(ants_proto::FORGE_CURSORS_BUCKET).await.unwrap();
+                if children.len() == count
+                    && let Some(bytes) = kv.get(format!("first_review.{}", task.key())).await.unwrap()
+                {
+                    let record: Value = serde_json::from_slice(&bytes).unwrap();
+                    if record["assessment"]["disposition"] == disposition {
+                        return;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("keeper to reach {disposition} with {count} reviews for {task}"));
     }
 
     async fn stays_waiting(&self, task: &TaskId) {
@@ -1219,6 +1836,7 @@ async fn a_review_skips_a_later_linked_pull_request_closed_unlanded() {
     close.thread_id = Some(thread());
     applied(Some(colony.keeper.answer(&close).await.unwrap()));
     assert_eq!(colony.task_now(&review).await.verdict, Some(ReviewVerdict::Approve));
+    colony.fires_review(&task).await;
 }
 
 /// A pull request the forge has not published, of a repository it holds or of a new one, is waited for while the
@@ -1279,6 +1897,17 @@ async fn a_review_passes_over_a_linked_pull_request_the_forge_covers_and_does_no
     assert_eq!(reviews[0].review.as_ref().unwrap().pull_request, Some(pull_url(7)), "a later write keeps the target");
     let why = colony.refused_wait(&alone, alone_fence, WaitKind::Review, "abc1234ffff").await;
     assert!(why.contains(&format!("holds no pull request {wrong}")) && !why.contains(publish), "{why}");
+    let review = &reviews[0].id;
+    let (_, review_fence) =
+        applied(Some(colony.keeper.answer(&change(&ant("dev-a"), review, started("dev-a"))).await.unwrap()));
+    let mut run = change(&ant("dev-a"), review, TaskChange::AttemptTrailRun { run: "run-7".parse().unwrap() });
+    (run.fence, run.thread_id) = (Some(review_fence), Some(thread()));
+    applied(Some(colony.keeper.answer(&run).await.unwrap()));
+    let mut close =
+        change(&ant("dev-a"), review, TaskChange::closed(Resolution::Done, "approved", Some(ReviewVerdict::Approve)));
+    (close.fence, close.thread_id) = (Some(review_fence), Some(thread()));
+    applied(Some(colony.keeper.answer(&close).await.unwrap()));
+    colony.fires_review(&task).await;
     let mut remove = change(&ant("dev-b"), &alone, TaskChange::ReferenceRemoved { url: wrong.clone() });
     remove.fence = Some(alone_fence);
     applied(Some(colony.keeper.answer(&remove).await.unwrap()));

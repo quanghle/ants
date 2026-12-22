@@ -274,12 +274,14 @@ impl Checker<'_> {
     async fn on_review(&self, wait: &Watched, pass: &mut Pass) -> Result<Look> {
         let stores = &self.attempts.stores;
         let Some(waiting) = stores.last(&wait.task).await? else { return Ok(Look::Waits) };
-        let Some(round) = waiting.wait.as_ref().filter(|w| w.fence == wait.fence).map(|w| w.set_at) else {
+        if !waiting.wait.as_ref().is_some_and(|w| w.fence == wait.fence) {
             return Ok(Look::Waits);
-        };
+        }
         let children = stores.descendants(&wait.task).await?;
+        let target = crate::tasks::keeper::forge::review_target(&stores.tasks, &waiting).await?;
         if let Some(board) = stores.board(&wait.task.board()).await?
-            && let Some(output) = crate::tasks::reviews::verdict(&wait.task, &children, round, &board.reviews)
+            && let Some(output) =
+                crate::tasks::reviews::verdict_for_target(&waiting, &children, target.as_deref(), &board.reviews)
         {
             return Ok(Look::Tell(WaitOutcome::Fired, output));
         }
