@@ -72,14 +72,14 @@ never made.
 
 ### An ant
 
-The MCP tool `job` with `run` takes the command, the source (default: the session's worktree), labels, a deadline and
-`supersedes`. The daemon, in this order:
+The MCP tool `job` with `run` takes the command, the source (default: the session's worktree, or the ant's
+workdir where it has worktrees off), labels, a deadline and `supersedes`. The daemon, in this order:
 
 1. Refuses on a review thread, and on a thread that works or worked on a task of untrusted origin. Threads a webhook or
    a schedule started are [open](#open-with-quang).
 2. Picks the backend ([below](#choosing-the-backend)). Refuses if it is `none`, if a label was not given to this
-   machine (built-in), or if 100 jobs are already queued here
-   ([an addition to the spec](#additions-to-the-spec)).
+   machine (built-in), or if 100 jobs are already queued here ([an addition to the spec](#additions-to-the-spec)). A job
+   that supersedes a live one of this machine is not refused for that number, as it ends one for the one it adds.
 3. Settles the command by the ant's `allow` rules as if the ant ran it in its shell. What they do not settle becomes
    an ordinary approval request, and the tool call waits for it as any tool call does. Nothing is recorded until then.
    Where the ant's harness runs tools unasked, so does this.
@@ -96,8 +96,16 @@ At start and on every reconnect the daemon compares its directories with its mac
 | yes | live | Carry on: queue it, or reattach to its supervisor |
 | yes | none, and the keeper answered | Kept for 10 minutes from its writing, for a request still on its way, then removed |
 | no | `queued` | The directory is written again from the record, and the job queued. A `worktree` job's path is its ant's worktree of its thread (`<home>/worktrees/<thread>`), or the ant's workdir where it has worktrees off. Nothing guarded it meanwhile, so if it is gone the job ends `start_failed`, saying so |
-| no | `starting` or `running` | `lost` |
+| no | `starting` or `running` | [Looked for](#when-a-running-jobs-directory-is-gone), stopped, then `lost` |
 | yes | ended | Stop what still runs, verify, report it cleared |
+
+#### When a running job's directory is gone
+
+The daemon looks for the unit `ants-job-<id>` where there is one, the supervisor by its command line, and processes with
+the job's `ANTS_JOB_ID`. It notes the supervisor's descendants before it stops anything, as they may hide their tag.
+What it finds it stops, as there is nowhere left to write the job's end. It then reports the job `lost`, and cleared
+once all of it is verified gone. `processes` went with the directory, so where the job ran the macOS way, an orphan that
+hides its tag and whose supervisor is dead is not found: a known limit, stated in docs/jobs.md.
 
 ### A human
 
@@ -109,8 +117,9 @@ machine's user can write:
    It writes the full request to `jobs/asked/<id>.json`, mode 0600.
 2. It sends `POST /v1/colonies/{c}/jobs` with the request and the machine's name. ants-server authenticates the human
    and forwards it to that machine's daemon.
-3. The daemon takes it only if its own `jobs/asked/<id>.json` holds the same bytes, then deletes the file and submits
-   under the machine's host credentials, naming the human. A file older than 5 minutes is deleted unread.
+3. The daemon takes it only if its own `jobs/asked/<id>.json` holds the same bytes, then deletes the file and does steps
+   2, 4 and 5 of [an ant's](#an-ant) under the machine's host credentials, naming the human. A file older than 5 minutes
+   is deleted unread.
 
 A host can therefore name a human falsely, but only for a job on its own machine, which its operator controls anyway.
 The keeper lets a job submitted this way supersede only jobs of the same human on the same machine
@@ -169,6 +178,7 @@ trait Backend {
     async fn resume(&self, live: &[Job]) -> Result<()>;                  // after a restart or a reconnect
 }
 // Each sends `JobReport`s: Queued{why}, Started{runner}, Ended{..}, Cleared.
+// The daemon itself sends one more, Submitted{job, human}, for `ants job run`; the keeper answers with the record.
 ```
 
 It holds nothing about leases, claims or CI: anthub's interface is its own (hub-a8h), and the two share no code.
@@ -203,8 +213,8 @@ older job, perhaps on a machine that is away, is passed over and holds up nothin
 2. Writes `supervisor`: its pid, its start time and the boot's id. Then it looks for `stop`, and looks again before
    step 4. If it is there, it exits without running the command.
 3. For a `commit` job, fetches that commit at depth one into a new `jobs/<id>/work`, with the git setup reviews'
-   checkouts use (`checkouts.rs`). Failing to is `start_failed`. Where
-   the job runs the macOS way, the fetch's processes go into `processes` as the command's do.
+   checkouts use (`checkouts.rs`). Failing to is `start_failed`. Where the job runs the macOS way, the fetch's
+   processes go into `processes` as the command's do.
 4. Writes `started` and syncs it, then starts the command through `/bin/sh -c`.
 5. Masks and writes the log, and samples usage where the platform does not count it.
 6. On the command's exit, at the deadline, or on being told to stop: TERM to what is left, 10 s, then KILL.
@@ -233,10 +243,11 @@ alone says nothing: the daemon then reads the lock, `started` and `end.json`.
 The built-in runner has no Windows side: the daemon does not run there
 ([operations.md](../spec/operations.md)), and `ants job run` on Windows is refused for want of one.
 
-**Linux.** The unit has `Delegate=yes`, `KillMode=mixed` and `OOMPolicy=continue`. The supervisor makes two cgroups
-below the unit's, moves itself into one and starts the command in the other. Stopping, the proof, the counters and
-`memory.events` use the command's alone, so the supervisor is never what keeps it from being empty, nor killed with it.
-If the supervisor dies, systemd kills the rest of the unit.
+**Linux.** The unit has `Delegate=yes`, `KillMode=mixed`, `OOMPolicy=continue` and `CollectMode=inactive-or-failed`. By
+the last, systemd forgets a unit that failed, so the job's next supervisor can have the same name. The supervisor makes
+two cgroups below the unit's, moves itself into one and starts the command in the other. Stopping, the proof, the
+counters and `memory.events` use the command's alone, so the supervisor is never what keeps it from being empty, nor
+killed with it. If the supervisor dies, systemd kills the rest of the unit.
 
 Without a user service manager, Linux uses the macOS way. A new session does not leave a cgroup, so where the daemon
 runs in a system unit its restart then kills its jobs, which end `lost`. `ants doctor` warns of such a machine.
@@ -297,9 +308,10 @@ with the hub away. The per-ant cap, the disk floor and the removal of build outp
 All of these are one write by the keeper to the job's record, the first to arrive winning:
 
 - **Ended.** The daemon reports it, with the credentials of the job's machine, until acknowledged.
-- **Cancelled.** By the submitter, the owner or a lead of the task's board, or an admin, and by the job's own machine
-  only if quang chooses that for [queued jobs under `none`](#open-with-quang). The end is recorded at once, and the
-  daemon then stops the job. With the daemon away, it sees the ended record when it is back and stops the job then.
+- **Cancelled.** By the submitter, the owner or a lead of the task's board, an ant that leads included, or an admin, and
+  by the job's own machine only if quang chooses that for [queued jobs under `none`](#open-with-quang). The end is
+  recorded at once, and the daemon then stops the job. With the daemon away, it sees the ended record when it is back
+  and stops the job then.
 - **Superseded.** Two records change, and a KV bucket has no write of both. The keeper writes the new job first, naming
   the old one in `after`, then the old one's end, and answers after both. At its start, before it takes any ask or
   report, and in its 60 s pass, it ends each older job still live that an `after` names. Once the old job is cleared
@@ -410,8 +422,8 @@ One new permissions version. No ant, human or page may write the bucket.
 
 | Who | May |
 |---|---|
-| Ant | Ask on `ants.jobs.ask.<ant>`: submit, read, list and cancel its own jobs, and list its colony's runners |
-| Host of machine M | Report on `ants.jobs.report.<M>`; follow `ants_jobs` under `<M>.>` only; answer on `ants.jobs.run.<M>` and `ants.jobs.log.<M>` |
+| Ant | Ask on `ants.jobs.ask.<ant>`: submit, read, list and cancel its own jobs; cancel a job of a task whose board it owns or leads, by the id the task's wait shows, without reading its log; list its colony's runners |
+| Host of machine M | Report on `ants.jobs.report.<M>`, and submit there for a human, on machine M and with a `commit` source only: the keeper checks both, and that the human belongs to the colony; follow `ants_jobs` under `<M>.>` only; answer on `ants.jobs.run.<M>` and `ants.jobs.log.<M>` |
 | ants-server | Ask for any human or ant it authenticated; ask any machine on the two last subjects |
 | Keeper | Write `ants_jobs`; hear asks and reports |
 
@@ -462,8 +474,8 @@ Two limits the spec does not have, which riju proposes in the same PR:
 
 - A human's job supersedes only that human's jobs on the same machine. The spec says the same submitter. The machine
   vouches for the human's name, so it must not reach another machine's jobs.
-- A machine refuses a job once 100 are queued on it. The spec has the others queue. It bounds what a looping ant can
-  leave.
+- A machine refuses a job once 100 are queued on it, unless it supersedes a live one there. The spec has the others
+  queue. It bounds what a looping ant can leave.
 
 ## Verification
 
@@ -494,6 +506,10 @@ none and GitHub's mirror runs them only after it:
 - A superseded job that ignores TERM: the new one starts only after the KILL is verified.
 - The cap and order across a restart; the sweeper at its disk floor with a job queued on an idle worktree.
 - The forage section removed with a job running, then a restart: the job's own end is recorded, not `deadline`.
+- A running job's directory deleted, then the daemon restarted: its processes are gone before it is cleared.
+- With 100 jobs queued, a new one is refused and one that supersedes a queued or running one is taken.
+- An ant that leads the task's board cancels another ant's job; one that does not is refused.
+- On Linux, a supervisor killed before `started`: the next one starts under the same unit name.
 - A human's request naming another machine, with no file, a different file and an old one: each refused.
 - Footprint: a daemon with `[jobs]` and nothing running has no more processes or connections than before.
 
