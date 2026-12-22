@@ -511,6 +511,8 @@ none and GitHub's mirror runs them only after it:
 - An ant that leads the task's board cancels another ant's job; one that does not is refused.
 - On Linux, a supervisor killed before `started`: the next one starts under the same unit name.
 - A human's request naming another machine, with no file, a different file and an old one: each refused.
+- A host's submission for a human: taken for a `commit` job on its own machine; the keeper refuses one for another
+  machine, one with a `worktree` source and one for a human outside the colony.
 - Footprint: a daemon with `[jobs]` and nothing running has no more processes or connections than before.
 
 forage adapter: the contract tests, then a fake server for `reset`, a lost answer to a submit, `410`, `426` and a
@@ -531,17 +533,17 @@ first. Rows 6 to 8 follow, and only row 7 waits for forage.
 | # | Work | Task | After |
 |---|---|---|---|
 | 1 | Record, keeper, permissions, the `job` wait, tested with a fake host reporting | ants-fk5.5 | This design |
-| 2 | The streaming masker: pure code | New | This design |
-| 3 | Built-in runner: supervisor, queue, cap, environment, logs, worktree guard | New, from ants-fk5.4 and ants-fk5.9 | 1, 2 |
-| 4 | MCP tools, approval, the ants-tasks and ants-jobs skills, docs/jobs.md; an ant runs a script end to end | ants-fk5.10, split | 3 |
-| 5 | HTTP routes and scopes, the CLI with a human's `run`, `ants doctor` | ants-fk5.10, split | 3, ants-jbg.13 |
-| 6 | `ants chat` views | ants-fk5.10, split | 5 |
+| 2 | The streaming masker: pure code | ants-fk5.12 | This design |
+| 3 | Built-in runner: supervisor, queue, cap, environment, logs, worktree guard | ants-fk5.13 | 1, 2 |
+| 4 | MCP tools, approval, the ants-tasks and ants-jobs skills, docs/jobs.md; an ant runs a script end to end | ants-fk5.10 | 3 |
+| 5 | HTTP routes and scopes, the CLI with a human's `run`, `ants doctor` | ants-fk5.14 | 3, ants-jbg.13 |
+| 6 | `ants chat` views | ants-fk5.15 | 5 |
 | 7 | forage adapter | ants-fk5.11, then ants-3xw | 3, 4, 5, forage-ifp; ants-3xw also after forage-1qx and forage-2fm |
-| 8 | Web views | On web's board | 5 |
+| 8 | Web views | web-whz | 5 |
 
-ants-fk5.5 and ants-fk5.10 lose their blocks on ants-fk5.4 and ants-fk5.6, and the end-to-end acceptance of ants-fk5.5
-moves to row 4. ants-fk5.6 (heartbeats, drain, leases), ants-fk5.7 (cost history) and ants-fk5.8 (placement) are
-superseded by ants-7fe and close without a build. ants-fk5.4 and ants-fk5.9 close once the tasks of rows 2 and 3 exist.
+The end-to-end acceptance of ants-fk5.5 moves to row 4. ants-7fe supersedes ants-fk5.6 (heartbeats, drain, leases),
+ants-fk5.7 (cost history) and ants-fk5.8 (placement), which close without a build. So do ants-fk5.4 and ants-fk5.9: what
+still holds of them is in rows 1 to 3.
 Validation shared with anthub's CI stays behind hub-n2f and is not part of this.
 
 ## Rejected
