@@ -437,11 +437,12 @@ reviews are included (quang, 2026-12-03, ants-ck040, C5).
 
 ## Waits
 
-`task_wait` parks a task on another task, a pull request, a CI run, background commands, a reply, missing input, a time
-or reviews, until a deadline, which only `time` lacks a default for (docs/tasks.md#waits). The daemon watches waits with
-no model, apart from the sense provider (quang, 2026-12-01, ants-h38qy, C9). A wait that ends wakes the ant on the
-attempt's thread with what happened, as data and not as instructions, except a person's reply, which is itself the next
-prompt (docs/tasks.md#waits). A new `task_wait` replaces the armed one.
+`task_wait` parks a task on another task, a pull request, a CI run, background commands, a job (planned; quang,
+2026-12-16, ants-fk5.2), a reply, missing input, a time or reviews, until a deadline, which only `time` lacks a default
+for (docs/tasks.md#waits). The daemon watches waits with no model, apart from the sense provider (quang, 2026-12-01,
+ants-h38qy, C9). A wait that ends wakes the ant on the attempt's thread with what happened, as data and not as
+instructions, except a person's reply, which is itself the next prompt (docs/tasks.md#waits). A new `task_wait` replaces
+the armed one.
 
 - **A pull request as the result.** When a task waits on its pull request as its result, the merge closes the task as
   done with no turn; a task whose work continues after the merge says so in its acceptance (quang, 2026-12-01,
@@ -475,6 +476,12 @@ prompt (docs/tasks.md#waits). A new `task_wait` replaces the armed one.
   (planned; quang, 2026-12-09, hub-p95.5). What they wait on is read from the state the forge supplies to ants, never
   from anthub itself, so a keeper that missed events, or a forge down for a while, loses no wait (planned; quang,
   2026-12-10, ants-y7z, hub-p95.5.1, quang, 2026-12-20, ants-jbg.1, see [ants and anthub](product.md#ants-and-anthub)).
+- **Long work is a job, not a background command.** A `command` wait ends with the harness that runs the command and
+  suits short local work (ants-039). Work that may outlast a turn, a harness or a day runs as a [job](jobs.md), and a
+  `job` wait fires when the job ends, with no polling and after a restart of the ant's daemon, with the job's end state,
+  exit status, duration, usage and log tail as data, in at most 2,000 characters (planned; quang, 2026-12-16,
+  ants-fk5.2; ants-7fe). A job cancelled, superseded, lost or past its own deadline ends the wait as unable to fire,
+  naming why; the wait's deadline ends the wait, not the job (planned; quang, 2026-12-16, ants-fk5.2).
 - **Supplied input.** An `input` wait is met only when the named person, a lead of the board, or, as below, the board's
   owner or an admin explicitly supplies the input; an ordinary message does not meet it (ants-r0ilb.47; quang,
   2026-12-10, ants-gt0, ants-niz; an admin planned).
@@ -618,7 +625,8 @@ The attempt thread of an untrusted task stays untrusted for the task and team to
 created there are untrusted, other task and team writes are refused, and the attempt still declares where its own task
 stands (quang, 2026-12-03, ants-wsflj.7; ants-r0ilb.42). There, only saved trails run, as untrusted runs; when none
 serves, the attempt records why, marked untrusted, so a human can save a trail for that kind of work (quang, 2026-12-03,
-ants-ck040, C4); it is the one attempt that may give a reason in place of a run (quang, 2026-12-10, ants-lxj).
+ants-ck040, C4); it is the one attempt that may give a reason in place of a run (quang, 2026-12-10, ants-lxj). It
+runs no [job](jobs.md#trust) until forage's VM isolation is verified (planned; quang, 2026-12-16, ants-7fe).
 
 ## Guards
 
@@ -642,9 +650,10 @@ ants-ck040, C4); it is the one attempt that may give a reason in place of a run 
   (planned, ants-w62).
 - **Web client.** No board yet; a board view with the trail gate, references and supplied input comes with parity with
   `ants chat` (planned, ants-rix).
-- **MCP tools of an ant.** `task`, `task_wait`, `task_done` and `task_release` (docs/tasks.md#where-it-shows); a
-  lead's digest names workers that report health but take no work and wakes whose turns never started
-  (quang, 2026-12-14, ants-w62; ants-ik7.4, ants #292; ants-ik7.5, ants #376). `task` show and why list the blockers
+- **MCP tools of an ant.** `task`, `task_wait` (with a `job` kind, [jobs.md](jobs.md#surfaces), planned, quang,
+  2026-12-16, ants-fk5.2), `task_done` and `task_release` (docs/tasks.md#where-it-shows); a lead's digest names
+  workers that report health but take no work and wakes whose turns never started (quang, 2026-12-14, ants-w62;
+  ants-ik7.4, ants #292; ants-ik7.5, ants #376). `task` show and why list the blockers
   that name the task, with no new tool (quang, 2026-12-14, ants-w62; ants-ocx, ants #276);
   `task_done` done on a task whose result pull request has not landed turns into a wait on it ([above](#waits);
   quang, 2026-12-10, ants-tcs; ants #74). An answer for another gives ants no new tool: the board's owner and

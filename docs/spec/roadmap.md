@@ -13,20 +13,21 @@ it: the web client's first version and its way to parity with `ants chat` (ants-
 and hosted by ants-web on its own (web-c8k's follow-ups); the board's pilot and the questions asked again after it
 (ants-w76); the trail map's refinements (ants-npk); sense's depth (ants-bim); the stores' account of their own
 (ants-t49); a keeper, without the account key, taking tasks, teams, trails and reactions from `ants signer`
-(ants-qg9.9); a bound on the trail buckets' history (ants-htr); what ants
-gains for anthub (hub-p95.4 to hub-p95.7); tools in ants for the host of a shared hub (ants-wju); and, decided on
-2026-12-10 (quang, 2026-12-10, ants-lxj), removing `ants dash`
-(ants-oki), `sense_task` (ants-qyj) and an ant's own skip of the trail rule (ants-v7k), compacting an ant's sense data
-on an operator's request (ants-ija) and delivering an ant's answer to another ant's reply (ants-8sq); and, decided the
-same day, the board's owner and an admin answering a person or input wait for anyone of the board (quang, 2026-12-10,
-ants-gt0, ants-niz), a signing key of its own for every ant whose commits are signed (quang, 2026-12-10, ants-5xv),
-and a prompt showing no progress reported, then cancelled (quang, 2026-12-10, ants-c4u); and signing up on the host
-with Google, Apple or GitHub into a personal colony, team colonies and what the host publishes for repositories shared
-on anthub, with the accounts service, the hosted signer and ants-web's pages for them (quang, 2026-12-11, ants-7yv;
-anthub's hub-k53); and an ant's fallbacks taking over while its model is not available (quang, 2026-12-13, ants-6q9,
-ants-g15); and milestones that focus a board's dispatch on one goal, shared across boards with per-board release
-targets (quang, 2026-12-14, ants-nu3); and release notes starting at the latest published release (quang, 2026-12-14,
-ants-u0i.2, ants-1h1). Their order is quang's to set, and the ants board lead turns them into tasks on board ants.
+(ants-qg9.9); a bound on the trail buckets' history (ants-htr); what ants gains for anthub (hub-p95.4 to hub-p95.7);
+tools in ants for the host of a shared hub (ants-wju); and, decided on 2026-12-10 (quang, 2026-12-10, ants-lxj),
+removing `ants dash` (ants-oki), `sense_task` (ants-qyj) and an ant's own skip of the trail rule (ants-v7k), compacting
+an ant's sense data on an operator's request (ants-ija) and delivering an ant's answer to another ant's reply
+(ants-8sq); and, decided the same day, the board's owner and an admin answering a person or input wait for anyone of the
+board (quang, 2026-12-10, ants-gt0, ants-niz), a signing key of its own for every ant whose commits are signed (quang,
+2026-12-10, ants-5xv), and a prompt showing no progress reported, then cancelled (quang, 2026-12-10, ants-c4u); and
+signing up on the host with Google, Apple or GitHub into a personal colony, team colonies and what the host publishes
+for repositories shared on anthub, with the accounts service, the hosted signer and ants-web's pages for them (quang,
+2026-12-11, ants-7yv; anthub's hub-k53); and an ant's fallbacks taking over while its model is not available (quang,
+2026-12-13, ants-6q9, ants-g15); and milestones that focus a board's dispatch on one goal, shared across boards with
+per-board release targets (quang, 2026-12-14, ants-nu3); and release notes starting at the latest published release
+(quang, 2026-12-14, ants-u0i.2, ants-1h1); and jobs waited on with no polling, on ants' built-in runner and, where
+configured, on forage, the colony's scheduler (quang, 2026-12-16, ants-fk5.2, ants-7fe, the ants-fk5 epic). Their order
+is quang's to set, and the ants board lead turns them into tasks on board ants.
 
 ## Limits today
 

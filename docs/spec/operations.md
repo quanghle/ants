@@ -17,7 +17,8 @@ are [tasks.md](tasks.md).
   inside the service. Neither the CLI nor the [web client](clients.md#remote-clients) connects to the bus.
 - **Work on the machine** (planned, quang, 2026-12-16, ants-jbg). The operator bootstraps the colony and starts
   and restarts the service locally. Only the signer on the account-key machine issues credentials. Worker machines
-  run the daemons, harnesses, worktrees and MCP tools. Each machine updates the software installed there.
+  run the daemons, harnesses, worktrees and MCP tools, and the built-in runner of [jobs](jobs.md#runner-backends)
+  (planned, quang, 2026-12-16, ants-7fe). Each machine updates the software installed there.
   Installing or updating a CLI alone requires no running worker, local bus or account key.
 - **During an outage** worker daemons stay on the internal bus for local delivery on leaf machines.
   [Human clients](clients.md#remote-clients) fail writes immediately even there (planned, quang, 2026-12-20,
@@ -54,6 +55,8 @@ are [tasks.md](tasks.md).
 
 - **Small daemons.** An idle `ants daemon` serving one ant, with that ant's sense data open, stays under 10 MB of
   private memory, checked in CI on Linux and macOS (AGENTS.md; docs/operations.md, Footprint).
+- **Jobs cost nothing idle.** ants keeps no runner process while no job runs; a job's processes live only while it runs
+  (planned; quang, 2026-12-16, ants-fk5.2).
 - **Harnesses are extra.** Harness processes run outside the daemon's budget, capped and stopped when idle (quang,
   2026-11-13, ants-bdh). When the machine runs low on memory, each ant stops its idle harnesses and runs at most one
   until memory recovers (docs/operations.md, Footprint).

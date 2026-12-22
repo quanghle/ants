@@ -135,7 +135,8 @@ them, 255 GB with their build outputs, and its disk was 93% full (quang, 2026-12
   disk it takes (quang, 2026-12-10, ants-app).
 - **Live work is never touched.** The worktree stays of a live attempt, running or parked on a `task_wait`, of a
   thread whose task another live wait still waits on, and of a thread with a prompt running, as a last reply after
-  `task_done` (quang, 2026-12-10, ants-app).
+  `task_done` (quang, 2026-12-10, ants-app). So does the worktree of a [job](jobs.md#jobs), from the job's
+  submission until its end (planned; quang, 2026-12-22, ants-fk5.3; quang, 2026-12-16, ants-fk5.2).
 - **A thread without a task** loses its worktree after 7 days idle, when nothing would be lost; its session is kept
   (quang, 2026-12-10, ants-app).
 - **A cap on an ant's worktrees.** Past a size of disk set per ant, 100 GB unless set, the worktrees with nothing to

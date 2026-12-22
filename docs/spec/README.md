@@ -26,6 +26,9 @@ the humans who own the work (quang, 2026-11-13, ants-bdh). This spec says what a
 7. **ants stands alone.** ants works fully without anthub or any other service built on it, and never depends on one
    (quang, 2026-12-10, ants-lxj). anthub pins a release of ants-proto (quang, 2026-12-10, ants-y7z) and uses
    ants HTTP and SSE for identity, revocation, events and forge state (planned, quang, 2026-12-20, ants-jbg.1).
+   forage, the colony's standalone scheduler, is not built on ants and depends on neither ants nor anthub. It is one
+   runner backend an operator may choose for ants' [jobs](jobs.md), never required (planned, quang, 2026-12-16,
+   ants-7fe).
 8. **One compatibility exception.** The ants service supports the current and immediately preceding API protocols
    through upgrades (planned, quang, 2026-12-20, ants-jbg.1). Otherwise a release may change behavior, the wire,
    stored state and hooks. Operators migrate or reset incompatible state by hand (quang, 2026-12-03,
@@ -46,6 +49,7 @@ the humans who own the work (quang, 2026-11-13, ants-bdh). This spec says what a
 | [messaging](messaging.md)   | threads, messages, questions, channels, attachments, reactions, escalations               |
 | [clients](clients.md)       | the surfaces: the CLI, `ants chat`, the web client, the MCP tools, `ants doctor`          |
 | [tasks](tasks.md)           | the board: tasks, assignment, attempts, waits, reviews                                    |
+| [jobs](jobs.md)             | commands run durably and waited on, on ants' own runner or another backend such as forage |
 | [trails](trails.md)         | scripts that orchestrate ants, saved, rated and found by the colony                       |
 | [sense](sense.md)           | an ant's identity, memory and private work, and the dreams that grow them                 |
 | [operations](operations.md) | installing, running and upgrading a colony, webhooks and hooks                            |
