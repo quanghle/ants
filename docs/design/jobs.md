@@ -52,6 +52,7 @@ Invariants:
 | `state` | `queued`, `starting`, `running`, or an end |
 | `why_queued` | Free text from the backend, such as `2 jobs ahead, cap 1` or forage's reason |
 | `runner` | The machine it runs on: its own, or the one forage picked |
+| `forage` | `{ url, id }` of a forage job, once forage has answered its submit: enough to cancel it if its directory is lost |
 | `end` | `{ how, at, exit, wall_ms, usage, tail, reason, by, superseded_by }` |
 | `cleared_at` | When its processes were verified gone. Until then an ended job shows as `stopping` |
 
@@ -95,17 +96,24 @@ At start and on every reconnect the daemon compares its directories with its mac
 |---|---|---|
 | yes | live | Carry on: queue it, or reattach to its supervisor |
 | yes | none, and the keeper answered | Kept for 10 minutes from its writing, for a request still on its way, then removed |
-| no | `queued` | The directory is written again from the record, and the job queued. A `worktree` job's path is its ant's worktree of its thread (`<home>/worktrees/<thread>`), or the ant's workdir where it has worktrees off. Nothing guarded it meanwhile, so if it is gone the job ends `start_failed`, saying so |
-| no | `starting` or `running` | [Looked for](#when-a-running-jobs-directory-is-gone), stopped, then `lost` |
+| no | live, or ended and not cleared | [Looked for](#when-a-jobs-directory-is-gone) and stopped, `lost` if it had not ended, then cleared |
+| no | ended and cleared | Nothing to do |
 | yes | ended | Stop what still runs, verify, report it cleared |
 
-#### When a running job's directory is gone
+#### When a job's directory is gone
 
-The daemon looks for the unit `ants-job-<id>` where there is one, the supervisor by its command line, and processes with
-the job's `ANTS_JOB_ID`. It notes the supervisor's descendants before it stops anything, as they may hide their tag.
-What it finds it stops, as there is nowhere left to write the job's end. It then reports the job `lost`, and cleared
-once all of it is verified gone. `processes` went with the directory, so where the job ran the macOS way, an orphan that
-hides its tag and whose supervisor is dead is not found: a known limit, stated in docs/jobs.md.
+It was written and synced before the job was recorded, so something deleted it. The job ends `lost`, also one the record
+calls `queued`: with the hub away it may have started, or even ended, and it is never started twice. The record alone
+says what is left to do, so a daemon that restarts halfway does it again.
+
+- **Built-in runner.** The daemon looks for the unit `ants-job-<id>` where there is one, the supervisor by its command
+  line, and processes with the job's `ANTS_JOB_ID`. It notes the supervisor's descendants before it stops anything, as
+  they may hide their tag. It stops what it finds, and reports the job cleared once all of it is verified gone.
+  `processes` went with the directory, so where the job ran the macOS way, an orphan that hides its tag and whose
+  supervisor is dead is not found: a known limit, stated in docs/jobs.md.
+- **forage.** Nothing is looked for on this machine. The adapter cancels the job by the record's `forage`, with the
+  configured key, and reports it cleared once forage reads it as ended. If the record has no id yet, or forage cannot be
+  asked, the job stays not cleared and `ants doctor` names it. It may still run in forage until its deadline there.
 
 ### A human
 
@@ -177,7 +185,7 @@ trait Backend {
     async fn runners(&self) -> Result<Vec<Runner>>;
     async fn resume(&self, live: &[Job]) -> Result<()>;                  // after a restart or a reconnect
 }
-// Each sends `JobReport`s: Queued{why}, Started{runner}, Ended{..}, Cleared.
+// Each sends `JobReport`s: Queued{why, forage}, Started{runner}, Ended{..}, Cleared.
 // The daemon itself sends one more, Submitted{job, human}, for `ants job run`; the keeper answers with the record.
 ```
 
@@ -391,9 +399,9 @@ Each machine is a submitter of its own, with its own key, and the colony is the 
 
   An old sandbox may still be stopping then, and forage has no job left to read it from. So a job this table ends, or
   one ended before but not yet cleared, is reported `Cleared` only once `GET /v1/version` says `reconciling: false` in
-  the new generation. That matters most when its successor runs on the built-in runner, which forage does not hold
-  back. forage's own job id may change by a new submit, so it is kept in the job's directory and never in the record.
-  Built as ants-3xw, after forage-1qx and forage-2fm, whose hold is not on forage's main yet.
+  the new generation. That matters most when its successor runs on the built-in runner, which forage does not hold back.
+  forage's own job id may change by a new submit, so the adapter then writes the new one to the job's directory and
+  reports it for the record. Built as ants-3xw, after forage-1qx and forage-2fm, whose hold is not on forage's main yet.
 - **Contract.** A pinned copy of forage's `openapi.yaml` is in the tests, and every request and answer is checked
   against it. The adapter speaks its own protocol and the one before, and turns `426` into a doctor failure naming
   which side to upgrade.
@@ -506,7 +514,9 @@ none and GitHub's mirror runs them only after it:
 - A superseded job that ignores TERM: the new one starts only after the KILL is verified.
 - The cap and order across a restart; the sweeper at its disk floor with a job queued on an idle worktree.
 - The forage section removed with a job running, then a restart: the job's own end is recorded, not `deadline`.
-- A running job's directory deleted, then the daemon restarted: its processes are gone before it is cleared.
+- A running job's directory deleted, then the daemon restarted, and once more between `lost` and cleared: its processes
+  are gone before it is cleared, and a job that supersedes it then starts. The same for a job cancelled while the daemon
+  was away. A queued job's directory deleted: it ends `lost` and never runs.
 - With 100 jobs queued, a new one is refused and one that supersedes a queued or running one is taken.
 - An ant that leads the task's board cancels another ant's job; one that does not is refused.
 - On Linux, a supervisor killed before `started`: the next one starts under the same unit name.
@@ -516,8 +526,9 @@ none and GitHub's mirror runs them only after it:
 - Footprint: a daemon with `[jobs]` and nothing running has no more processes or connections than before.
 
 forage adapter: the contract tests, then a fake server for `reset`, a lost answer to a submit, `410`, `426` and a
-restore, with one test for each row of its table and one that a job ants saw start never starts again; then one real
-job on a real forage, before ants-fk5.11 closes.
+restore, with one test for each row of its table, one that a job ants saw start never starts again, and one that a job
+whose directory is gone is cancelled and not cleared before forage reads it as ended; then one real job on a real
+forage, before ants-fk5.11 closes.
 
 Before release: an ant runs this repository's full check as a job on macmini64, parks on it past a daemon restart, and
 is woken with the result. The same check is also timed as a job and as it is run there today: launchd may throttle what
