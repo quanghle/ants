@@ -382,7 +382,7 @@ Once a worktree `W` passes all checks:
     `disk_floor_percent` is `0..=99` (`0` leaves only `disk_floor`; with neither there is no floor; `100` would hold
     every disk below it); `disk_floor`, when set, is a size above `0`; `target_idle` is a duration above `0`. Whether
     `disk_floor` fits the disk cannot be known when the file loads: `ants doctor` warns
-    ([below](#ants-doctor-checks-cratesantssrcdoctorworktreesrs)).
+    ([below](#ants-doctor-checks-cratesants-operatorsrcdoctorworktreesrs)).
 - **The floor:** `disk::Floor { percent, bytes }`. A filesystem is **below** it when
   `free * 100 < total * percent` (exact `u128`) **or** `free < bytes`: with both set, the stricter holds. A filesystem
   reporting no size has no floor. Ants of one daemon on one filesystem hold the strictest of their settings

@@ -189,7 +189,9 @@ daemon starts it when a place is free, in the order the keeper recorded the jobs
 6. Verifies the processes gone, writes `end.json` to a temporary file, syncs it, renames it and syncs the directory.
 
 The daemon watches the supervisor's process with `ants_process::wait` and reads `end.json` once it exits. After a daemon
-restart the lock tells which supervisors live, and the daemon watches those again.
+restart the lock tells which supervisors live, and the daemon watches those again. The sweep of what harnesses left
+running (`leftovers.rs`), at a session's end and at the daemon's start, never touches a supervisor or what it started:
+they carry the job's tag and not a harness run's.
 
 | | Linux | macOS | Windows |
 |---|---|---|---|
@@ -211,13 +213,14 @@ and no lock held never ran its command, and stays queued.
 ### Environment and secrets
 
 The command starts with a cleared environment: `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH`, `LANG`, `TMPDIR`, the tag
-`ANTS_JOB_ID`, then `[jobs] env` and `[jobs.secrets]`. It gets nothing of the ant's or harness's `env`.
+`ANTS_JOB_ID`, then `[jobs] env` and `[jobs.secrets]`. It gets nothing of the ant's or harness's `env`, and a request
+cannot add variables: the command sets its own.
 
 Every secret's value is masked before a byte reaches the disk: as it is, line by line when it has several, and
 URL-encoded and in base64. The masker holds back as many bytes as the longest form less one, so a value split between
-two writes is still caught. The known token patterns of `secrets/redact.rs` are masked too. A secret shorter than 8
-characters fails the config, as masking it would mangle the log. A job that transforms a secret in another way can
-still print it.
+two writes is still caught. That is new: `secrets/redact.rs` masks whole texts only. Its known token patterns are
+applied line by line as well. A secret shorter than 8 characters fails the config, as masking it would mangle the log.
+A job that transforms a secret in another way can still print it.
 
 The built-in runner is no sandbox. A job runs as the daemon's user and can read what the ant's own shell can, which is
 why jobs from untrusted work are refused.
