@@ -1,7 +1,8 @@
 # Design: When a worktree goes
 
 Design for [docs/spec/ants.md](../spec/ants.md#when-a-worktree-goes), with [docs/spec/tasks.md](../spec/tasks.md#attempts)
-and [docs/spec/colony.md](../spec/colony.md#the-life-of-an-ant) (anthub PR #9, `ants-app`; build epic `ants-vd4`).
+and [docs/spec/colony.md](../spec/colony.md#the-life-of-an-ant) (anthub PR #9, `ants-app`; build epic `ants-vd4`). The
+configurable floor and build outputs going before worktrees follow spec PR #297 (`ants-28a`).
 
 ## Problem and invariants
 
@@ -27,7 +28,8 @@ This design replaces session-expiry-only pruning with a daemon-wide worktree swe
    worktrees or touching the network.
 5. **No TOCTOU races with live prompts.** Slow work (disk walks, `git fetch --prune`, NATS reads, `pr-blocked` trail
    runs) never holds `Worktrees::changing` or `Repository::changes`. Every removal re-verifies live guards and git
-   cleanliness under lock immediately before deleting.
+   cleanliness under lock immediately before deleting. One walk is made under `changing`: of a single `target/` about to
+   be deleted, which the deletion then walks anyway ([Build outputs before worktrees](#build-outputs-before-worktrees)).
 
 ---
 
@@ -55,8 +57,8 @@ Each served ant that has either active worktrees (`Worktrees::find`) or worktree
 
 - **Startup delay:** `INITIAL_SWEEP_DELAY = 30s`, letting ants in a multi-ant daemon register, connect, and finish
   `Attempts::settle_held` before the first cross-ant sweep.
-- **Interval:** `SWEEP_EVERY = 15m` (reduced from 1 hour so ended attempts reclaim promptly and the 15% disk floor
-  reacts before concurrent builds exhaust free space).
+- **Interval:** `SWEEP_EVERY = 15m` (reduced from 1 hour so ended attempts reclaim promptly and the disk floor reacts
+  before concurrent builds exhaust free space).
 - **Single-flight:** One sweep runs at a time inside the sweeper task. A `sweep_once()` entry point is exposed for
   tests.
 
@@ -84,11 +86,17 @@ Each sweep executes four phases across all currently registered ants:
    - For worktrees eligible for immediate removal (ended attempts, >= 7 days idle no-task threads, expired sessions) and
      worktrees needed as cap/floor eviction candidates, run the "nothing would be lost" check (cleanliness, tips, remote
      reachability, and merged-PR verification when needed).
-3. **Reclaim, enforce caps, and enforce the machine floor (short lock per removal).**
-   - Remove eligible clean worktrees (ended attempts, >= 7 days idle no-task threads, expired sessions).
+3. **Delete build outputs, reclaim, enforce caps, and enforce the machine floor (short lock per deletion), in this
+   order.**
+   - On each filesystem below its floor, delete the cargo `target/` of worktrees nothing in flight keeps, idlest first
+     across the ants on it, until the floor holds ([Build outputs before worktrees](#build-outputs-before-worktrees)).
+     This comes before every removal, the normal ones of the next step included.
+   - Remove eligible clean worktrees (ended attempts, >= 7 days idle no-task threads, expired sessions), whether or not
+     the floor holds.
    - Enforce each ant's per-ant `worktree_cap` (idlest clean non-protected worktrees first).
-   - Enforce the 15% machine disk floor per filesystem/mount across all registered ants on that mount (idlest clean
-     non-protected worktrees first).
+   - Enforce the machine disk floor ([`[worktree_sweep]`](#machine-disk-floor-worktree_sweep)) per filesystem/mount
+     across all registered ants on that mount: on one below its floor now, the build-output step once more, then
+     eviction (idlest clean non-protected worktrees first).
    - Clean up orphaned branches `refs/heads/ants/<ant>/<thread>` that have no worktree directory on disk and hold no
      unpushed commits once their attempt ended or session expired.
    - Immediately before each removal, refresh the harness's background work. Then acquire `Worktrees::changing`,
@@ -141,16 +149,21 @@ or the pool stops its harness.
 
 ### Decision table
 
-| Thread category | Condition | Normal sweep | Cap / Floor |
-| --- | --- | --- | --- |
-| Any | Prompt running, `in_hand`, `Slot::Starting`, or background work watched or still running | Never touched | Never touched |
-| Task thread | Live attempt (`Running`, `Parked`, `WaitFired`) | Never touched | Never touched |
-| Task thread | Another live wait waits on `task.id` | Never touched | Never touched |
-| Task thread | Attempt lost/stalled, `task.state ∈ {Open, Stalled, Deferred}` and `assignee == ant` | Kept for next attempt | Never touched |
-| Task thread | Ended attempt (`task.state ∈ {Done, Failed}` or `assignee != Some(ant)`) | Remove if nothing lost; else keep & report | Already handled in normal sweep |
-| No-task thread | Idle `< 7d`, session alive | Keep | Evict idlest first if nothing lost |
-| No-task thread | Idle `>= 7d`, session alive | Remove if nothing lost (keep session); else keep & report | Already handled in normal sweep |
-| Any | Session expired (`ants_sessions` missing, 30d), not protected | Remove if nothing lost (emit `ThreadExpired`); else keep & report | Already handled in normal sweep |
+| Thread category | Condition | Normal sweep | `target/` below floor | Cap / Floor |
+| --- | --- | --- | --- | --- |
+| Any | Prompt running, `in_hand`, `Slot::Starting`, or background work watched or still running | Never touched | Kept | Never touched |
+| Task thread | Live attempt (`Running`, `Parked`, `WaitFired`) | Never touched | Kept | Never touched |
+| Task thread | Another live wait waits on `task.id` | Never touched | Kept | Never touched |
+| Task thread | Attempt lost/stalled, `task.state ∈ {Open, Stalled, Deferred}` and `assignee == ant` | Kept for next attempt | Kept | Never touched |
+| Task thread | Ended attempt (`task.state ∈ {Done, Failed}` or `assignee != Some(ant)`) | Remove if nothing lost; else keep & report | Deleted, idlest first, before the normal sweep | Already handled in normal sweep |
+| No-task thread | Idle `< 7d`, session alive | Keep | Deleted, idlest first | Evict idlest first if nothing lost |
+| No-task thread | Idle `>= 7d`, session alive | Remove if nothing lost (keep session); else keep & report | Deleted, idlest first, before the normal sweep | Already handled in normal sweep |
+| Any | Session expired (`ants_sessions` missing, 30d), not protected | Remove if nothing lost (emit `ThreadExpired`); else keep & report | Deleted, idlest first, before the normal sweep | Already handled in normal sweep |
+| Any | The ant's board, queue or a task could not be read this sweep | Unsure rows kept | Kept, for every worktree of the ant | Unsure rows never touched |
+
+A `target/` marked deleted goes only while the floor is breached and when it passes
+[the build-output checks](#build-outputs-before-worktrees). Those checks guard that step alone: a removal, normal or for
+the cap or floor, has its own guards and takes the worktree with whatever `target/` it still has.
 
 ---
 
@@ -348,24 +361,113 @@ Once a worktree `W` passes all checks:
   - If `total_bytes > cap_bytes` still holds (only live or unsaved worktrees remain), stop and record `over_cap = true`
     in `<home>/worktrees.json` so `ants doctor` warns.
 
-### Machine disk floor (15% free)
+### Machine disk floor (`[worktree_sweep]`)
 
-- Constant: `MACHINE_DISK_FLOOR_PERCENT = 15` (fixed; not a config knob).
+- **Config:** a top-level `[worktree_sweep]` table of the config file, a machine's own setting like `[storage]` and
+  `[memory_pressure]` (not on `[[ant]]`, not shared, no `ants ant set` key, no admin order: the machine's file sets it):
+
+  ```toml
+  [worktree_sweep]
+  disk_floor_percent = 15   # share of the filesystem kept free, whole percent (the default)
+  disk_floor = "50GB"       # bytes kept free besides, `storage::parse_size` (default: unset)
+  target_idle = "1h"        # no write in a target/ for this long before it may go (the default)
+  ```
+
+  - `worktrees::sweep::Settings`, `#[serde(default, deny_unknown_fields)]`, settled onto each `Ant` like `[clocks]`
+    and handed to the sweeper in `sweep::Ant`. Defaults: `DEFAULT_DISK_FLOOR_PERCENT = 15`, `disk_floor = None`,
+    `DEFAULT_TARGET_IDLE = 1h`. Read on start and on reload, as the ant registers again.
+  - **Validation** (`Settings::validate` in `config/settle.rs::check_top_level`, refusing the file):
+    `disk_floor_percent` is `0..=99` (`0` leaves only `disk_floor`; with neither there is no floor; `100` would hold
+    every disk below it); `disk_floor`, when set, is a size above `0`; `target_idle` is a duration above `0`. Whether
+    `disk_floor` fits the disk cannot be known when the file loads: `ants doctor` warns
+    ([below](#ants-doctor-checks-cratesantssrcdoctorworktreesrs)).
+- **The floor:** `disk::Floor { percent, bytes }`. A filesystem is **below** it when
+  `free * 100 < total * percent` (exact `u128`) **or** `free < bytes`: with both set, the stricter holds. A filesystem
+  reporting no size has no floor. Ants of one daemon on one filesystem hold the strictest of their settings
+  (`Settings::strictest`: the higher percent, the higher size, the longer `target_idle`). One file's ants differ only
+  during a reload: a changed `[worktree_sweep]` changes every ant's entry, so `serve::running::reconcile` restarts
+  each, and each registers again with the new settings once its prompts finish (up to 5 minutes). Until then, the
+  stricter of the old and new settings holds. Each daemon process sweeps only its own ants.
 - **Measurement:** Cross-platform helper in `crates/ants-daemon/src/worktrees/disk.rs`:
   - Unix: `libc::statvfs` on `<home>/worktrees` (or `<home>` if missing), using `f_bavail * f_frsize` (available to
     unprivileged users) and `f_blocks * f_frsize`, grouped by filesystem device id (`MetadataExt::dev()`).
   - Windows: `windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW`, grouped by volume root.
-  - Check via exact `u128` cross-multiplication: `avail_bytes * 100 < total_bytes * 15`.
-- **Eviction:** Runs after all per-ant caps in Phase 3, once per unique filesystem/mount hosting registered ants:
-  - While `avail_bytes * 100 < total_bytes * 15`:
+- **Eviction:** Runs after all per-ant caps in Phase 3, once per unique filesystem/mount hosting registered ants. The
+  [build-output step](#build-outputs-before-worktrees) runs again just before it, as the disk may have fallen below its
+  floor since Phase 3 began; with the floor holding, that costs one reading of the free space:
+  - While the filesystem is below its floor:
     - Pool remaining non-protected, clean worktrees across **all** registered ants on that mount.
     - Sort globally by `(last_active_at, ant, thread_id)` ascending (idlest thread across ants first).
     - Evict the idlest worktree (under its ant's `Worktrees::changing`), then re-query `statvfs` / `GetDiskFreeSpaceExW`
       so copy-on-write / shared blocks and concurrent disk changes are reflected accurately.
-    - Stop as soon as free space reaches `>= 15%` or no clean evictable worktree remains (bounded by candidate count,
-      avoiding any loop if APFS snapshots or external files hold disk space).
-  - If still `< 15%` free with no clean evictable worktrees left, stop and record the snapshot in `worktrees.json` so
-    `ants doctor` warns.
+    - Stop as soon as the floor holds or no clean evictable worktree remains (bounded by candidate count, avoiding any
+      loop if APFS snapshots or external files hold disk space).
+  - If still below with no clean evictable worktrees left, stop and record the snapshot, with the floor in effect, in
+    `worktrees.json` so `ants doctor` warns.
+
+### Build outputs before worktrees
+
+Below the floor, the sweep first deletes cargo build outputs, which hold most of a worktree's bytes (5–41 GiB each on
+macmini64, 2026-12-15) and lose nothing, before it removes any worktree, one a normal removal would take included.
+Source, commits, branches, the `.git` file and every other ignored file stay; only `<worktree>/target` goes.
+
+**Which worktrees.** On a filesystem below its floor, the rows of its ants that nothing in flight keeps, by the same
+classification as removal: `Young`, `Idle(_)` (what the normal removals take next, or find unsaved work in and keep) and
+`Kept(_)` (kept for unsaved work, which an ignored `target/` is not part of). Never `Live`, `Owned` (a lost or stalled
+task still the ant's) or `Unsure`. **Nothing of an ant whose board could not be read**: any failed read of its queue, of
+a task or of the backfill this sweep (the sweep's `note_unread`) excludes every worktree of that ant, as the board is
+what tells a live attempt from an ended one. Sorted `(last_active_at, ant, thread_id)` ascending across the ants on the
+filesystem.
+
+**Which directory.** Checked without any lock, then again under it; a `target/` failing any check is left alone, and an
+error of any check keeps it:
+
+1. `<worktree>/target` is a real directory: `symlink_metadata` says directory (a link is never followed), and its
+   canonical parent is the worktree's canonical root. Only the root `target/` is considered, not nested workspaces'.
+2. It holds cargo's `CACHEDIR.TAG`, whose first line is `Signature: 8a477f597d28d172789f06886806bc55`, so a `target/`
+   some other tool made is never cargo's to delete.
+3. Git ignores it and tracks nothing in it: `git check-ignore --quiet --no-index target/` succeeds and
+   `git ls-files -- target` is empty.
+
+**Not in use.** Two signals, either keeping it, both read under the worktree lock just before deleting:
+
+- **A write within `target_idle`.** One iterative walk of `target/` in `spawn_blocking` (no symlinks followed,
+  vanishing entries skipped, as the size walk), comparing each entry's mtime, directories included, with
+  `now - target_idle`, and **stopping at the first newer one**. The walk runs only for a filesystem below its floor and
+  only for candidates the loop reaches, so a sweep above the floor walks nothing. It also notes each `.cargo-lock` it
+  passes (`target/<profile>/.cargo-lock`, `target/<triple>/<profile>/.cargo-lock`). It is made twice: without the lock,
+  so a `target/` in use costs no lock at all, and again under it, as a write may land while the sweep waits for
+  `changing` and a build may have come and gone in that time, leaving no lock held.
+- **A build holding cargo's lock.** Cargo holds an exclusive file lock on `.cargo-lock` of the build directory for the
+  whole build, whoever started it: an ant's prompt, a detached `ants-build` check, or a person's shell, none of which
+  the harness pool sees. Under the worktree lock, the sweep takes `File::try_lock` (std; `flock` on Unix,
+  `LockFileEx` on Windows) on every `.cargo-lock` noted, and keeps the `target/` if any is held. Each lock is released
+  before deleting (Windows cannot delete a file held open).
+
+**Deleting** (`Worktrees::delete_build_output`), mirroring `remove_verified`:
+
+1. Outside the lock: the three directory checks and the walk; `Threads::refresh_background`.
+2. Take `Worktrees::changing`. **Release the thread's idle harness** (`Threads::release`, as removal does); false,
+   work having started, keeps the `target/`. Releasing matters: a `Slot::Ready` harness takes a prompt without
+   `checkout_for_prompt`, so only with no harness does every new prompt wait on `changing` until the deletion ends.
+   The released session resumes on the thread's next message, its worktree and `cwd` unchanged.
+3. Under `changing`, re-check in this order, any failure keeping the `target/`: the three directory checks; **the walk
+   for a write within `target_idle`**, whole, its list of `.cargo-lock` files replacing the first's; the try-locks on
+   that list, last, so a build that started during the walk is still seen.
+4. Delete in `spawn_blocking`: everything under `target/` except `CACHEDIR.TAG`, then `CACHEDIR.TAG`, then the
+   directory. Cut short (a crash, an error), what is left still carries the tag, so a later sweep finishes it; cargo
+   rebuilds whatever is missing. An error is logged, keeps the rest, and the loop goes on to the next candidate.
+5. Release `changing`. Measure the worktree again for its row (`size_bytes`, `size_at`), note `target_reclaimed_at`
+   in `worktrees.json`, log `ant`, `thread`, bytes freed, and re-read the filesystem's space; stop once the floor
+   holds.
+
+**Cost and bounds.** No new crates, NATS reads or permissions; one walk per candidate tried and a second per candidate
+deleted, only below the floor; the ant's worktree lock is held for one `target/`'s walk and deletion at a time, so a
+prompt of that ant needing a checkout waits that long, as for a removal. What is left is a write by something that is
+neither a prompt nor cargo in the moment between the last check and the deletion: it costs a rebuild, no work. The cap
+(`worktree_cap`) does not delete build outputs, as the spec gives them to the floor alone; but they go before the cap
+step, so its totals count what they freed in the same sweep. Other build outputs (`node_modules/`, other languages'
+caches) are out of scope.
 
 ---
 
@@ -387,7 +489,9 @@ and `Worktrees::checkout`:
     "free_bytes": 62000000000,
     "total_bytes": 500000000000,
     "free_percent": 12,
-    "below_floor": true
+    "below_floor": true,
+    "floor_percent": 15,
+    "floor_bytes": 53687091200
   },
   "worktrees": {
     "01a25e3c-1c42-77dc-abdb-a3255a0891ce": {
@@ -398,7 +502,8 @@ and `Worktrees::checkout`:
       "size_at": "2026-12-10T04:45:00Z",
       "last_active_at": "2026-12-09T18:00:00Z",
       "state": "kept_unsaved",
-      "why": "2 modified files, 1 untracked file; 1 commit on ants/rauru/... not on a remote"
+      "why": "2 modified files, 1 untracked file; 1 commit on ants/rauru/... not on a remote",
+      "target_reclaimed_at": "2026-12-10T04:46:00Z"
     }
   },
   "removed": {
@@ -418,6 +523,8 @@ and `Worktrees::checkout`:
 ```
 
 - `worktrees[thread].state` is one of `live`, `active_task` (lost/stalled owned), `idle`, or `kept_unsaved`.
+- `disk_floor.floor_percent` and `floor_bytes` are the floor the sweep held (absent from a sweep before ants-28a);
+  `target_reclaimed_at` is when the sweep last deleted the worktree's `target/` for room.
 - `removed` entries older than 90 days (3x `ants_sessions` TTL) are pruned each sweep; `merged_prs` entries no longer
   referenced by any task worktree on disk are pruned each sweep.
 - `task` is recorded immediately when a task attempt starts (`dispatch::follow::start`) or is seen on a thread
@@ -449,8 +556,14 @@ Fast, read-only, zero recursive disk walks, zero git/network calls:
      with the same fields so kept worktrees from retired ants remain visible until resolved.
 3. **`worktree disk floor`** (once per unique filesystem hosting configured ants' worktrees):
    - Calls `statvfs` / `GetDiskFreeSpaceExW` live (one syscall).
-   - **`Warn`** when `< 15%` free, showing free/total bytes, percent free, and aggregate cached worktree bytes across
-     ants on that mount. **`Ok`** when `>= 15%` free.
+   - The floor in effect is the strictest `[worktree_sweep]` of the configured ants on that filesystem, as the daemon
+     holds it, read from the config file (not from `worktrees.json`, so a changed setting shows before the next sweep).
+   - **`Warn`** when below the floor, showing free/total bytes, percent free, **the floor in effect** (`15%`, or `15%
+     or 50.0 GB, whichever is more`), and aggregate cached worktree bytes across ants on that mount; the fix names
+     the idle `target/` deletion, the worktrees kept live or unsaved, and the `[worktree_sweep]` keys.
+   - **`Warn`** when `disk_floor` is at least the filesystem's total size: the floor can never hold, so every sweep
+     deletes every idle `target/` and evicts every worktree with nothing to lose; the fix is to lower `disk_floor`.
+   - **`Ok`** otherwise, naming the floor in effect.
 
 ---
 
@@ -586,9 +699,9 @@ Kept 1 worktree:
 | Surface | What this feature offers |
 | --- | --- |
 | **CLI (`ants retire`, `ants ant retire`)** | Removes clean worktrees on retirement and prints removed count plus every kept worktree (thread, task, size, reason, path). No new subcommand or flag; routine removal is automatic. |
-| **`ants doctor`** | `ant <name> worktrees` (disk use vs `worktree_cap`; warns with ant, thread, task, what would be lost, and disk taken for kept unsaved/unsure worktrees, and warns when live/unsaved work alone passes the cap), `retired ant <name> worktrees` (kept worktrees in retired homes), and `worktree disk floor` (live free space vs 15% floor). Uses cached sweep sizes; no recursive disk walk. |
-| **Admin orders** | `AdminOp::Retire` removes clean worktrees and reports `worktrees_removed` and `worktrees_kept` in `AdminOutcome.result`. `worktree_cap` is a local machine key in `config/edit.rs` (not a shared setting). |
-| **Docs (`docs/config/worktrees.md`, `docs/architecture.md`, `docs/operations.md`)** | Documents `worktree_cap` (default `100GB`), when a worktree goes and when it is kept, live and lost/stalled guards, 7-day idle no-task rule, 15% machine floor, recreation on the earlier branch with its `[ants]` line, retirement cleanup, and `ants doctor` reporting. |
+| **`ants doctor`** | `ant <name> worktrees` (disk use vs `worktree_cap`; warns with ant, thread, task, what would be lost, and disk taken for kept unsaved/unsure worktrees, and warns when live/unsaved work alone passes the cap), `retired ant <name> worktrees` (kept worktrees in retired homes), and `worktree disk floor` (live free space vs the floor in effect, named; warns below it and when `disk_floor` is at least the disk's size). Uses cached sweep sizes; no recursive disk walk. |
+| **Admin orders** | `AdminOp::Retire` removes clean worktrees and reports `worktrees_removed` and `worktrees_kept` in `AdminOutcome.result`. `worktree_cap` is a local machine key in `config/edit.rs` (not a shared setting). No order for `[worktree_sweep]`: the machine's config file sets it. |
+| **Docs (`docs/config/worktrees.md`, `docs/architecture.md`, `docs/operations.md`)** | Documents `worktree_cap` (default `100GB`), when a worktree goes and when it is kept, live and lost/stalled guards, 7-day idle no-task rule, the machine floor and its `[worktree_sweep]` settings (`disk_floor_percent`, `disk_floor`, `target_idle`, validation), build outputs going before worktrees and what keeps a `target/`, recreation on the earlier branch with its `[ants]` line, retirement cleanup, and `ants doctor` reporting. |
 | **`ants chat`** | Nothing: removal requires no user action; `ants doctor` and retirement outcomes surface kept worktrees. |
 | **Web client (`ants-web`)** | Nothing: same reason as `ants chat`. |
 | **MCP tools** | No new tool; existing `retire_ant` includes the shared retirement worktree outcome lines. |
@@ -677,3 +790,23 @@ One task per seam, sized for independent PRs with unit/integration tests:
    - *Acceptance:* `ants doctor` reports disk use vs cap, kept unsaved worktrees with all five required fields,
      over-cap and under-floor warnings without walking worktrees; docs match config and behavior; `scripts/check.sh`
      passes.
+
+8. **Configurable floor and build outputs before worktrees (`ants-28a`, spec PR #297)**
+   - *Scope:* `[worktree_sweep]` (`sweep::Settings`, validation, settling onto `Ant`, `Settings::strictest`);
+     `disk::Floor`; the build-output step first in Phase 3 and again before floor eviction (`build_output` checks with
+     `CACHEDIR.TAG`, an early-stopping newest-write walk noting `.cargo-lock` files, `Worktrees::delete_build_output`
+     releasing the idle harness under `changing`, walking again there, try-locking `.cargo-lock`, deleting
+     `CACHEDIR.TAG` last); `worktrees.json` `floor_percent`, `floor_bytes`, `target_reclaimed_at`; the
+     `worktree disk floor` check naming the floor and warning on a `disk_floor` at least the disk's size; `docs/config.md`,
+     `docs/config/worktrees.md`, `docs/operations.md`.
+   - *Depends on:* Task 4 and spec PR #297. The implementation's branch carries no `docs/design` change: this
+     document is the design.
+   - *Acceptance:* Tests cover each validation bound; the floor by share, by size and by both; a `target/` deleted for
+     each eligible class and kept for `Live`, `Owned`, `Unsure` and for every worktree of an ant with an unread board;
+     kept when a link, nested, untagged, tracked or not ignored; kept on a write within `target_idle`; kept on a write
+     landing while the deletion waits for `changing`, after the first walk passed; kept while another process holds
+     `.cargo-lock`; kept when a prompt starts on a ready harness during the sweep (release refused); a deletion cut
+     short finished by the next sweep; deletion stopping once the floor holds. For the order: below the floor,
+     `target/`s go, until the floor holds, before a normal removal (an ended attempt's clean worktree), which happens
+     either way; a filesystem falling below its floor after that step loses its idle `target/`s before floor eviction
+     takes a worktree. The doctor check's floor text and its `disk_floor` warning.
