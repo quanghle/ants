@@ -445,7 +445,7 @@ fn blocker_ledger_operations_and_replies() {
         TaskOp::MarkBatchDispatched { batch_id: batch_id.clone(), message_id: id(6) },
         TaskOp::TakeBlockerBatch { batch_id: batch_id.clone(), message_id: id(6) },
         TaskOp::SettleBlockerBatch { batch_id: batch_id.clone(), message_id: id(6) },
-        TaskOp::AbandonBlockerBatch { batch_id, message_id: id(6) },
+        TaskOp::AbandonBlockerBatch { batch_id: batch_id.clone(), message_id: id(6) },
         TaskOp::ResolveBlockerReceipt { key: key.clone() },
     ];
     snap("blocker_ledger_ops", &ops);
@@ -458,6 +458,8 @@ fn blocker_ledger_operations_and_replies() {
                     first_alerted_at: at(3),
                     batch_id: format!("blocker-batch:dev-a:{}", id(4)),
                     resolved_at: Some(at(4)),
+                    review_digest: None,
+                    review_digest_at: None,
                 }],
                 active_batch: Some(PendingBlockerBatch {
                     state: BlockerBatchState::Accepted { owner_message_id: id(6), accepted_at: at(6) },
@@ -473,4 +475,38 @@ fn blocker_ledger_operations_and_replies() {
     ];
     snap("blocker_ledger_outcomes", &outcomes);
     snap("blocker_batch_dispatched", &BlockerBatchState::Dispatched { message_id: id(6), dispatched_at: at(5) });
+    snap(
+        "review_blocker_alert_op",
+        &TaskOp::ClaimReviewBlockerAlert {
+            task: "sq-a".parse().unwrap(),
+            episode: "episode".into(),
+            claim: true,
+            escalate_after: Some(60),
+            digest: Some(ReviewBlockerDigest { id: "digest:dev-a:123".into(), change: "missing".into() }),
+        },
+    );
+    snap(
+        "review_blocker_alert_outcome",
+        &TaskOutcome::ReviewBlockerAlertClaimed {
+            claimed: true,
+            digest: Some(ReviewBlockerDigest { id: "digest:dev-a:123".into(), change: "missing".into() }),
+        },
+    );
+    snap(
+        "review_blocker_receipt",
+        &BlockerReceipt {
+            key: BlockerReceiptKey::for_missing_review(
+                "sq".parse().unwrap(),
+                user("dev-a"),
+                0,
+                &"sq-a".parse().unwrap(),
+                "episode".into(),
+            ),
+            first_alerted_at: at(3),
+            batch_id,
+            resolved_at: Some(at(4)),
+            review_digest: Some(ReviewBlockerDigest { id: "digest:dev-a:123".into(), change: "missing".into() }),
+            review_digest_at: Some(at(5)),
+        },
+    );
 }

@@ -116,6 +116,58 @@ async fn hashed_wait_cycle_and_unrelated_route_settle_together_and_survive_resta
 }
 
 #[tokio::test]
+async fn a_board_scoped_resolution_keeps_other_receipts_and_active_batch_items() {
+    let Some(server) = NatsServer::start() else { return };
+    let js = fixture(&server).await;
+    add_board(&js, "peer").await;
+    let mut directory = forest();
+    directory.create(Team::new(p("peer-team"), p("dev-c"), ants_test_support::human()), Some(&p("backend"))).unwrap();
+    let teams = crate::teams::open(&js, None).await.unwrap();
+    let (_, last) = teams.lookup_last(TEAM_DIRECTORY_KEY).await.unwrap();
+    assert!(crate::teams::write(&teams, &directory, last).await.unwrap());
+    let keeper = Keeper::open(&js, None).await.unwrap();
+    let mut peer = keeper.stores.board(&"peer".parse().unwrap()).await.unwrap().unwrap();
+    peer.team = p("peer-team");
+    keeper.stores.boards.put("peer", serde_json::to_vec(&peer).unwrap()).await.unwrap();
+    let mut peer_item = item("peer", 2);
+    peer_item.key.tier = 1;
+    let batch = prepared(ask(&keeper, prepare(0, None, vec![item("sq", 1), peer_item.clone()], 0)).await);
+    let receipt = |key| BlockerReceipt {
+        key,
+        first_alerted_at: Utc::now(),
+        batch_id: batch.batch_id.clone(),
+        resolved_at: None,
+        review_digest: None,
+        review_digest_at: None,
+    };
+    let sq: TaskId = "sq-one".parse().unwrap();
+    let sq_receipt =
+        receipt(BlockerReceiptKey::for_missing_review("sq".parse().unwrap(), p("dev-a"), 0, &sq, "old".into()));
+    let peer_receipt = receipt(peer_item.key.clone());
+    let kv = DirectKv::new(&js, None, FORGE_CURSORS_BUCKET).await.unwrap();
+    let mut stored =
+        serde_json::from_slice::<serde_json::Value>(&kv.get("blocker_ledger.dev-a").await.unwrap().unwrap()).unwrap();
+    stored["receipts"] = serde_json::json!([sq_receipt, peer_receipt]);
+    kv.put("blocker_ledger.dev-a", serde_json::to_vec(&stored).unwrap()).await.unwrap();
+    let key = format!("first_review.{}", sq.key());
+    let record = serde_json::json!({
+        "assessment":{"key":null,"disposition":"ended","reason":"approved","missing":[],"covered":[],"uncertain":[],"lost_approval":null,"approval_only":null,"covered_at":null,"source":null},
+        "episode":"old","ended":true,"duration":0,"last_sample":null,"last_server":null,"session":null,
+        "task_cursor":0,"board_cursor":0,"task_revision":0,"board_revision":0,"child_revisions":{},"forge_revision":0,
+        "aliases_revision":0,"watermark":null,"timer_evidence":{},"receipts":{}
+    });
+    kv.put(&key, serde_json::to_vec(&record).unwrap()).await.unwrap();
+    let scoped = ledger(&keeper, &["sq"]).await;
+    assert_eq!(scoped.receipts.len(), 1);
+    assert!(scoped.receipts[0].resolved_at.is_some());
+    assert_eq!(scoped.active_batch.as_ref().unwrap().items, vec![item("sq", 1)]);
+    let both = ledger(&keeper, &["sq", "peer"]).await;
+    assert_eq!(both.receipts.len(), 2);
+    assert!(both.receipts.iter().any(|r| r.key == peer_receipt.key && r.resolved_at.is_none()));
+    assert_eq!(both.active_batch.as_ref().unwrap().items, vec![item("sq", 1), peer_item]);
+}
+
+#[tokio::test]
 async fn intake_reopens_after_restart_and_rechecks_the_same_request_after_authority_changes() {
     let Some(server) = NatsServer::start() else { return };
     let js = fixture(&server).await;
@@ -338,6 +390,8 @@ async fn resolution_prunes_only_old_resolved_receipts_and_prepare_reserves_settl
         first_alerted_at: old,
         batch_id: format!("blocker-batch:dev-a:{}", Uuid::now_v7()),
         resolved_at,
+        review_digest: None,
+        review_digest_at: None,
     };
     let mut receipts: Vec<_> =
         (0..256).map(|n| receipt(item("sq", n).key, Some(old + chrono::TimeDelta::seconds(n as i64)))).collect();
@@ -393,6 +447,8 @@ async fn prepare_prunes_oldest_resolved_receipts_to_fit_below_the_count_limit() 
             first_alerted_at: old,
             batch_id: format!("blocker-batch:dev-a:{}", Uuid::now_v7()),
             resolved_at: (n != 0).then(|| old + chrono::TimeDelta::seconds(n as i64)),
+            review_digest: None,
+            review_digest_at: None,
         });
     }
     assert!(before.receipts.len() < 256);

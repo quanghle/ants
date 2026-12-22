@@ -19,6 +19,60 @@ fn at(minute: i64) -> DateTime<Utc> {
     "2026-12-01T12:00:00Z".parse::<DateTime<Utc>>().unwrap() + TimeDelta::minutes(minute)
 }
 
+#[test]
+fn missing_review_projects_the_same_incident_and_keeps_held_outside_counts() {
+    let id = tid("sq-one");
+    let task = replay(&blocked("sq-one", 1, 0, "sq-other"));
+    let review = ReviewBlocker {
+        task: id.clone(),
+        episode: Some("episode".into()),
+        pull_request: "https://hub.example/quang/ants#435".into(),
+        head: Some("abcdef".into()),
+        verified_nanos: 601_000_000_000,
+        status: ReviewBlockerStatus::Gap,
+        cause_code: "missing_aspects".into(),
+        cause: "missing: code".into(),
+        next_safe_action: "reopen the failed review".into(),
+    };
+    let board = board("sq", "squid");
+    let set = TaskSet::new([task]);
+    let sources = Sources {
+        boards: &[board],
+        set: &set,
+        unreadable_boards: &[],
+        histories: &BTreeMap::new(),
+        directory: None,
+        colony: None,
+        queue: &[],
+        failed_holders: &BTreeSet::new(),
+        policy: None,
+        policy_error: None,
+        forge: Forge::None,
+        reviews: Some(std::slice::from_ref(&review)),
+        now: at(NOW),
+        clock: Clock::Server,
+    };
+    let found = derive(&sources);
+    assert_eq!(found.blockers.iter().filter(|b| b.kind == BlockerKind::MissingReview).count(), 1);
+    let blocker = found.naming(&id).into_iter().find(|b| b.kind == BlockerKind::MissingReview).unwrap();
+    assert_eq!(blocker.episode_id.as_deref(), Some("episode"));
+    assert!(blocker.cause.contains("#435") && blocker.cause.contains("abcdef"));
+    assert_eq!(blocker.pull_request.as_deref(), Some(review.pull_request.as_str()));
+    assert_eq!(blocker.head.as_deref(), Some("abcdef"));
+    assert_eq!(blocker.elapsed_secs, Some(601));
+    let encoded = serde_json::to_value(blocker).unwrap();
+    assert_eq!(encoded["pull_request"], review.pull_request);
+    assert_eq!(encoded["head"], "abcdef");
+    let mut held = review.clone();
+    held.status = ReviewBlockerStatus::Held;
+    let sources = Sources { reviews: Some(std::slice::from_ref(&held)), ..sources };
+    let found = derive(&sources);
+    assert!(!found.blockers.iter().any(|b| b.kind == BlockerKind::MissingReview));
+    assert!(
+        found.unknown_detectors.iter().any(|d| d.kind == BlockerKind::MissingReview && d.reason == UnknownReason::Held)
+    );
+}
+
 const NOW: i64 = 90;
 
 fn tid(s: &str) -> TaskId {
@@ -165,6 +219,7 @@ impl Fixture {
             policy: None,
             policy_error: None,
             forge: self.forge.clone(),
+            reviews: None,
             now: at(NOW),
             clock: Clock::Server,
         })

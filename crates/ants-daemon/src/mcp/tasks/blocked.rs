@@ -44,6 +44,17 @@ pub(super) async fn naming(
     ant: &UserId,
     colony: Option<&[ColonyEntry]>,
 ) -> Vec<String> {
+    let reviews = if let Some(ant) = &access.ant {
+        match crate::tasks::blockers::reviews(&access.keeping, ant, None, Some(id)).await {
+            Ok(reviews) => Some(reviews),
+            Err(e) => {
+                tracing::debug!(error = format!("{e:#}"), "reading the keeper's missing reviews");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let found = crate::tasks::blockers::derive(
         &access.stores,
         crate::tasks::blockers::Read {
@@ -54,6 +65,7 @@ pub(super) async fn naming(
             colony,
             forge: crate::tasks::blockers::stacks(&access.keeping, ant, crate::tasks::blockers::result_urls(&read.set))
                 .await,
+            reviews,
         },
         Some(id),
     )
@@ -89,6 +101,9 @@ fn blocker_line(blocker: &Blocker) -> String {
     if let Some(assignee) = &owner.assignee {
         let _ = write!(text, ", assignee {assignee}");
     }
+    if blocker.kind == ants_client::blockers::BlockerKind::MissingReview {
+        let _ = write!(text, ", owner {}", owner.board_owner);
+    }
     if !blocker.related_tasks.is_empty() {
         let related: Vec<&str> = blocker.related_tasks.iter().map(|r| r.task.as_str()).collect();
         let _ = write!(text, "; with {}", related.join(", "));
@@ -101,7 +116,9 @@ fn blocker_line(blocker: &Blocker) -> String {
 
 /// A detector that could not judge, as a line.
 fn unknown_line(detector: &UnknownDetector) -> String {
-    format!("- {}: unknown, not judged: {}", detector.kind.as_str(), detector.detail)
+    let status =
+        if detector.reason == ants_client::blockers::UnknownReason::Held { "held" } else { "unknown, not judged" };
+    format!("- {}: {status}: {}", detector.kind.as_str(), detector.detail)
 }
 
 /// `secs` in its largest whole unit, such as `5m` or `2d`.

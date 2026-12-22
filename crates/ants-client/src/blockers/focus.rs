@@ -181,6 +181,8 @@ pub(super) fn of(
             cause: bound(&cause, MAX_CAUSE),
             since: None,
             elapsed_secs: None,
+            pull_request: None,
+            head: None,
             next_safe_action: bound(&hold.action, MAX_ACTION),
         });
     }

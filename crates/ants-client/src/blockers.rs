@@ -13,8 +13,9 @@ use std::fmt::Write as _;
 
 use ants_proto::forge::{ForgePullState, ResultStackEvidence};
 use ants_proto::{
-    Assignee, Board, BoardPrefix, ColonyEntry, DepKind, DueReason, FocusTable, Milestone, Task, TaskDue, TaskEvent,
-    TaskId, TaskSet, TaskState, TeamDirectory, UserId, WaitCycle, WaitEdgeKind,
+    Assignee, Board, BoardPrefix, ColonyEntry, DepKind, DueReason, FocusTable, Milestone, ReviewBlocker,
+    ReviewBlockerStatus, Task, TaskDue, TaskEvent, TaskId, TaskSet, TaskState, TeamDirectory, UserId, WaitCycle,
+    WaitEdgeKind,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,8 @@ pub enum BlockerKind {
     UnservedWorker,
     /// A focus holds work that a focused task needs or a manual review was discovered from.
     FocusHold,
+    /// The first approval remains missing after ten verified minutes, including dispatch failures.
+    MissingReview,
     /// A forge's pull request eligible to merge and idle: not judged by this version of ants.
     IdleEligiblePullRequest,
     /// A forge's CI failing again outside a change: not judged by this version of ants.
@@ -55,6 +58,7 @@ impl BlockerKind {
             Self::WaitCycle => "wait cycle",
             Self::UnservedWorker => "unserved worker",
             Self::FocusHold => "focus hold",
+            Self::MissingReview => "missing review",
             Self::IdleEligiblePullRequest => "idle eligible pull request",
             Self::RecurringCiFailure => "recurring CI failure",
             Self::ResultStack => "result pull request stack",
@@ -70,6 +74,8 @@ pub enum UnknownReason {
     SourceReadFailed,
     /// The colony has a source this version of ants does not judge.
     UnsupportedContract,
+    /// An explicit hold prevents review; not a blocker.
+    Held,
 }
 
 /// A task a blocker names: its board and state, and its title unless it is of untrusted origin or on a board outside
@@ -123,6 +129,11 @@ pub struct Blocker {
     pub since: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_secs: Option<u64>,
+    /// The pull request and exact head of a missing first approval; absent for task-only blockers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
     /// What to do within a lead's or a board owner's authority, at most [`MAX_ACTION`] characters.
     pub next_safe_action: String,
 }
@@ -245,6 +256,8 @@ pub struct Sources<'a> {
     pub policy: Option<&'a FocusPolicy>,
     pub policy_error: Option<&'a str>,
     pub forge: Forge,
+    /// Public projections from the keeper; None when the read failed.
+    pub reviews: Option<&'a [ReviewBlocker]>,
     pub now: DateTime<Utc>,
     pub clock: Clock,
 }
@@ -309,6 +322,7 @@ pub fn derive(sources: &Sources<'_>) -> Blockers {
     }
     wait_cycles(sources, &mut found);
     unserved_workers(sources, &mut found);
+    missing_reviews(sources, &mut found);
     match &sources.forge {
         Forge::None => {}
         Forge::Announced | Forge::Unreadable(_) | Forge::State(_) => {
@@ -323,6 +337,54 @@ pub fn derive(sources: &Sources<'_>) -> Blockers {
     }
     result_stacks(sources, &mut found);
     found
+}
+
+fn missing_reviews(sources: &Sources<'_>, found: &mut Blockers) {
+    let context = Context { sources, boards: sources.boards.iter().map(|b| (&b.prefix, b)).collect() };
+    let Some(reviews) = sources.reviews else { return };
+    for review in reviews {
+        let Some(owner) = context.owner(&review.task) else { continue };
+        if sources.set.get(&review.task).is_some_and(|t| t.state.is_closed()) {
+            continue;
+        }
+        let detail = format!(
+            "{} at {}: {}",
+            review.pull_request,
+            review.head.as_deref().unwrap_or("unknown head"),
+            review.cause
+        );
+        if review.status != ReviewBlockerStatus::Gap {
+            if review.status == ReviewBlockerStatus::Resolved {
+                continue;
+            }
+            found.unknown_detectors.push(UnknownDetector {
+                kind: BlockerKind::MissingReview,
+                reason: if review.status == ReviewBlockerStatus::Held {
+                    UnknownReason::Held
+                } else {
+                    UnknownReason::SourceReadFailed
+                },
+                board: Some(review.task.board()),
+                detail: format!("task {}: {}", review.task, bound(&detail, MAX_CAUSE)),
+            });
+            continue;
+        }
+        found.blockers.push(Blocker {
+            kind: BlockerKind::MissingReview,
+            incident_id: format!("missing_review:{}", review.task),
+            episode_id: review.episode.clone(),
+            task: context.task_ref(&review.task),
+            related_tasks: Vec::new(),
+            owner,
+            cause_code: review.cause_code.clone(),
+            cause: bound(&detail, MAX_CAUSE),
+            since: None,
+            elapsed_secs: Some(review.verified_nanos / 1_000_000_000),
+            pull_request: Some(review.pull_request.clone()),
+            head: review.head.clone(),
+            next_safe_action: bound(&review.next_safe_action, MAX_ACTION),
+        });
+    }
 }
 
 struct Context<'a> {
@@ -424,6 +486,8 @@ fn wait_cycles(sources: &Sources<'_>, found: &mut Blockers) {
             cause: bound(&cause, MAX_CAUSE),
             since,
             elapsed_secs: context.elapsed(since),
+            pull_request: None,
+            head: None,
             next_safe_action: bound(&action, MAX_ACTION),
         });
     }
@@ -528,6 +592,8 @@ fn result_owner(
             cause: bound(&format!("result hold expired for {url}: {}", hold.reason), MAX_CAUSE),
             since: Some(hold.until),
             elapsed_secs: context.elapsed(Some(hold.until)),
+            pull_request: None,
+            head: None,
             next_safe_action: bound(
                 "Resume the held result or record a new hold and resumption condition; never auto-merge",
                 MAX_ACTION,
@@ -574,6 +640,8 @@ fn result_owner(
             cause: bound(&format!("no tracked live owner for {url}; hand off or explicitly abandon it"), MAX_CAUSE),
             since: Some(task.updated_at),
             elapsed_secs: context.elapsed(Some(task.updated_at)),
+            pull_request: None,
+            head: None,
             next_safe_action: bound(
                 &format!("Hand off {} to a live task with a named owner, or record explicit abandonment", task.id),
                 MAX_ACTION,
@@ -643,6 +711,8 @@ fn result_conflicts(
             ),
             since: Some(task.updated_at),
             elapsed_secs: context.elapsed(Some(task.updated_at)),
+            pull_request: None,
+            head: None,
             next_safe_action: bound(
                 "Resolve the root conflict and keep review; never auto-merge or bypass checks",
                 MAX_ACTION,
@@ -762,6 +832,8 @@ fn unserved_workers(sources: &Sources<'_>, found: &mut Blockers) {
             cause: bound(&cause, MAX_CAUSE),
             since,
             elapsed_secs: context.elapsed(since),
+            pull_request: None,
+            head: None,
             next_safe_action: bound(&action, MAX_ACTION),
         });
     }

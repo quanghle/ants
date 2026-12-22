@@ -78,6 +78,19 @@ impl Client {
         })
     }
 
+    /// Public missing first-approval evidence for a task, a board, or all boards; never private forge data.
+    pub async fn review_blockers(
+        &self,
+        board: Option<&ants_proto::BoardPrefix>,
+        task: Option<&TaskId>,
+    ) -> Result<ReadOutcome<Vec<ants_proto::ReviewBlocker>>, Error> {
+        let op = TaskReadOp::ReviewBlockers { board: board.cloned(), task: task.cloned() };
+        typed(self.read_tasks(op).await?, |outcome| match outcome {
+            TaskReadOutcome::ReviewBlockers { reviews } => Ok(reviews),
+            other => Err(other),
+        })
+    }
+
     /// A read of `op` by the client's human on the session's route, expiring [`TASKREAD_WAIT`] from now.
     pub fn read_request(&self, op: TaskReadOp) -> TaskReadRequest {
         let requested_at = Utc::now();

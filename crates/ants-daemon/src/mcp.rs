@@ -253,7 +253,8 @@ impl Mcp {
 
     /// Read the tasks and ask the keeper for their changes through `tasks`, for `task`, `task_wait`, `task_done` and
     /// `task_release`; without it they are not offered.
-    pub fn with_tasks(&self, tasks: TaskAccess) {
+    pub fn with_tasks(&self, mut tasks: TaskAccess) {
+        tasks.ant = Some(self.hub.ant.clone());
         let _ = self.hub.tasks.set(tasks);
     }
 

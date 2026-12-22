@@ -316,6 +316,34 @@ fn a_removal_preview_and_why_a_task_waits_decode() {
 }
 
 #[test]
+fn missing_review_blockers_are_a_typed_public_read() {
+    use ants_proto::{ReviewBlocker, ReviewBlockerStatus};
+    let id = task("sq-one");
+    let review = ReviewBlocker {
+        task: id.clone(),
+        episode: Some("episode".into()),
+        pull_request: "https://hub.example/quang/ants#435".into(),
+        head: Some("abcdef".into()),
+        verified_nanos: 601_000_000_000,
+        status: ReviewBlockerStatus::Gap,
+        cause_code: "missing".into(),
+        cause: "missing approval".into(),
+        next_safe_action: "reopen the review".into(),
+    };
+    let keeper = Keeper::answering(move |request| {
+        assert_eq!(
+            request.op,
+            TaskReadOp::ReviewBlockers { board: Some("sq".parse().unwrap()), task: Some(id.clone()) }
+        );
+        TaskReadOutcome::ReviewBlockers { reviews: vec![review.clone()] }
+    });
+    let client = client(&keeper, true);
+    let read = ok(block_on(client.review_blockers(Some(&"sq".parse().unwrap()), Some(&task("sq-one")))).unwrap());
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].status, ReviewBlockerStatus::Gap);
+}
+
+#[test]
 fn a_denial_is_the_keeper_s_answer_and_not_an_error() {
     let envelope: Value = serde_json::from_str(ENVELOPE).unwrap();
     let answered: TaskReadReply = serde_json::from_value(envelope["reply"].clone()).unwrap();

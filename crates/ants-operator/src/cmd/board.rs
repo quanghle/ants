@@ -183,14 +183,14 @@ async fn list(stores: &Stores, json: bool, now: chrono::DateTime<Utc>) -> Result
 
 /// What `command` prints, a line each.
 pub(crate) async fn exec(nats: &Nats<'_>, command: BoardCommand) -> Result<Vec<String>> {
-    let (_client, js) = nats.connect("ants-cli").await?;
+    let (client, js) = nats.connect("ants-cli").await?;
     let stores = Stores::open(&js, nats.domain).await?;
     let now = Utc::now();
     match command {
         BoardCommand::List { json } => list(&stores, json, now).await,
-        BoardCommand::Blockers { prefix, json } => blockers(nats, &js, &stores, prefix.as_ref(), json).await,
+        BoardCommand::Blockers { prefix, json } => blockers(nats, &client, &js, &stores, prefix.as_ref(), json).await,
         BoardCommand::Show { prefix, json, follow: _ } => {
-            let view = view(nats, &js, &stores, &prefix, now).await?;
+            let view = view(nats, &client, &js, &stores, &prefix, now).await?;
             if json {
                 return Ok(vec![serde_json::to_string(&view)?]);
             }
@@ -287,13 +287,15 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: BoardCommand) -> Result<Vec<S
 /// object.
 async fn blockers(
     nats: &Nats<'_>,
+    client: &async_nats::Client,
     js: &async_nats::jetstream::Context,
     stores: &Stores,
     prefix: Option<&BoardPrefix>,
     json: bool,
 ) -> Result<Vec<String>> {
     let (boards, read) = tasks::read_all(stores).await?;
-    let mut found = tasks::blockers(js, nats.domain, stores, &boards, &read).await;
+    let reviews = tasks::review_blockers(nats, client, prefix, None).await;
+    let mut found = tasks::blockers(js, nats.domain, stores, &boards, &read, reviews).await;
     if let Some(prefix) = prefix {
         if !boards.iter().any(|b| b.prefix == *prefix) {
             bail!(tasks::refusal(&TaskRefusal::NoSuchBoard { board: prefix.clone() }));
@@ -310,6 +312,7 @@ async fn blockers(
 /// Board `prefix` as `ants board show` prints it at `now`.
 async fn view(
     nats: &Nats<'_>,
+    client: &async_nats::Client,
     js: &async_nats::jetstream::Context,
     stores: &Stores,
     prefix: &BoardPrefix,
@@ -322,7 +325,8 @@ async fn view(
     let view = BoardView::of(&board, &read.set, &directory(stores).await?, now);
     let asked = crate::messages::questions::open_for_humans(nats, js).await?.unwrap_or_default();
     let colony = crate::ants::colony::read(js).await.unwrap_or_default();
-    let found = tasks::blockers(js, nats.domain, stores, &boards, &read).await;
+    let reviews = tasks::review_blockers(nats, client, Some(prefix), None).await;
+    let found = tasks::blockers(js, nats.domain, stores, &boards, &read, reviews).await;
     Ok(view
         .with_questions(&read.set, &asked)
         .with_queue(&read.queue)
@@ -337,7 +341,7 @@ async fn view(
 async fn follow(nats: &Nats<'_>, prefix: &BoardPrefix, json: bool) -> Result<()> {
     use std::io::{IsTerminal as _, Write as _};
 
-    let (_client, js) = nats.connect("ants-cli").await?;
+    let (client, js) = nats.connect("ants-cli").await?;
     let stores = Stores::open(&js, nats.domain).await?;
     let terminal = !json && std::io::stdout().is_terminal();
     let mut last: Option<(BoardView, chrono::DateTime<Utc>)> = None;
@@ -346,7 +350,7 @@ async fn follow(nats: &Nats<'_>, prefix: &BoardPrefix, json: bool) -> Result<()>
     loop {
         every.tick().await;
         let now = Utc::now();
-        let view = match view(nats, &js, &stores, prefix, now).await {
+        let view = match view(nats, &client, &js, &stores, prefix, now).await {
             Ok(view) => view,
             Err(e) if last.is_none() => return Err(e),
             Err(e) => {

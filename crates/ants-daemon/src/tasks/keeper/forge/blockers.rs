@@ -33,6 +33,9 @@ pub(super) fn linked_pulls<'a, 't>(
 }
 
 fn episode(pull: &ForgePull) -> Option<&ForgeEpisode> {
+    if pull.review_status().is_some_and(|status| status.approval_blocked == Some(true)) {
+        return None;
+    }
     pull.readiness()?.episode.as_ref().filter(|episode| episode.since.is_some())
 }
 

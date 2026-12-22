@@ -153,6 +153,7 @@ fn discovered_from_blocked_by_and_task_wait_each_name_the_focused_and_held_tasks
         policy: Some(&p),
         policy_error: None,
         forge: super::super::Forge::None,
+        reviews: None,
         now: at(50),
         clock: super::super::Clock::Server,
     };
@@ -369,6 +370,7 @@ fn cross_board_holds_keep_untrusted_titles_out_and_redact_peer_board_titles() {
         policy: Some(&p),
         policy_error: None,
         forge: super::super::Forge::None,
+        reviews: None,
         now: at(50),
         clock: super::super::Clock::Server,
     };

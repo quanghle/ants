@@ -6,11 +6,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ants_client::blockers::{self, Blockers, Clock, FocusPolicy, Forge, Sources};
+use ants_client::blockers::{
+    self, BlockerKind, Blockers, Clock, FocusPolicy, Forge, Sources, UnknownDetector, UnknownReason,
+};
 use ants_client::tasks::StoredTask;
 use ants_proto::{
-    Assignee, Board, ColonyEntry, FOCUS_KEY, FocusRecord, MilestoneId, MilestoneRecord, TaskId, TaskReadOp,
-    TaskReadOutcome, TaskRefusal, TaskSet, TeamDirectory, UserId,
+    Assignee, Board, ColonyEntry, FOCUS_KEY, FocusRecord, MilestoneId, MilestoneRecord, ReviewBlocker, TaskId,
+    TaskReadOp, TaskReadOutcome, TaskRefusal, TaskSet, TeamDirectory, UserId,
 };
 use anyhow::{Context as _, Result};
 use chrono::Utc;
@@ -66,6 +68,7 @@ pub struct Read<'a> {
     /// None when the colony could not be read.
     pub colony: Option<&'a [ColonyEntry]>,
     pub forge: Forge,
+    pub reviews: Option<Vec<ReviewBlocker>>,
 }
 
 /// The blocked work `read` shows, every blocker with no `focus`, else at least those naming task `focus`. Elapsed times
@@ -113,9 +116,37 @@ pub async fn derive(stores: &Stores, read: Read<'_>, focus: Option<&TaskId>) -> 
         policy: policy.as_ref().ok(),
         policy_error: policy.as_ref().err().map(String::as_str),
         forge: read.forge,
+        reviews: read.reviews.as_deref(),
         now,
         clock,
     })
+}
+
+/// The keeper's public assessment, never private forge rights on the caller.
+pub async fn reviews(
+    keeping: &super::keeper::Keeping,
+    by: &UserId,
+    board: Option<&ants_proto::BoardPrefix>,
+    task: Option<&TaskId>,
+) -> Result<Vec<ReviewBlocker>> {
+    let op = ants_proto::TaskReadOp::ReviewBlockers { board: board.cloned(), task: task.cloned() };
+    let request = super::keeper::read_of(by, op);
+    match keeping.read(&request).await? {
+        Some(ants_proto::TaskReadOutcome::ReviewBlockers { reviews }) => Ok(reviews),
+        Some(ants_proto::TaskReadOutcome::Denied(denial)) => anyhow::bail!("{denial}"),
+        Some(_) => anyhow::bail!("the keeper answered another read"),
+        None => anyhow::bail!("no keeper answered in time"),
+    }
+}
+
+/// A failed public projection is unknown, not an empty result.
+pub fn review_unknown(board: Option<&ants_proto::BoardPrefix>, error: &str) -> UnknownDetector {
+    UnknownDetector {
+        kind: BlockerKind::MissingReview,
+        reason: UnknownReason::SourceReadFailed,
+        board: board.cloned(),
+        detail: format!("the keeper's missing-review evidence could not be read: {error}"),
+    }
 }
 
 /// The milestones and focus from their latest records, as dispatch reads them.

@@ -184,6 +184,21 @@ impl Keeper {
         }
         let view = &state.view;
         let outcome = match &request.op {
+            TaskReadOp::ReviewBlockers { board, task } => {
+                if let Some(task) = task
+                    && view.set.get(task).is_none()
+                {
+                    return Ok(Some(not_found(format!("task {task}"))));
+                }
+                TaskReadOutcome::ReviewBlockers {
+                    reviews: super::forge::first_review::store::projections(
+                        &self.stores,
+                        board.as_ref(),
+                        task.as_ref(),
+                    )
+                    .await?,
+                }
+            }
             TaskReadOp::ListMilestones(query) => {
                 let mut boards: Vec<BoardPrefix> = boards.into_iter().map(|b| b.prefix).collect();
                 if let Some(board) = &query.board {

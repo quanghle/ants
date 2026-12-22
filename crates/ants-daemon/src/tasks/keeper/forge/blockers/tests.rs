@@ -114,6 +114,17 @@ fn wrong_sources_gaps_gate_changes_and_new_heads_cannot_reuse_old_age() {
 }
 
 #[test]
+fn approval_blocked_pulls_cannot_also_be_idle_and_merge_eligible() {
+    let now = anchor() + TimeDelta::minutes(12);
+    let meta = meta(TimeDelta::minutes(11), now);
+    let mut pull = pull("quang");
+    let mut value = serde_json::to_value(&pull).unwrap();
+    value["review_status"] = serde_json::json!({"head": HEAD, "approval_blocked": true});
+    pull = serde_json::from_value(value).unwrap();
+    assert_eq!(idle_age("s1", &meta, &pull, now), None);
+}
+
+#[test]
 fn only_an_open_accepted_tasks_result_can_qualify() {
     let mut state = State::default();
     let now = anchor() + TimeDelta::minutes(11);

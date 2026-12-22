@@ -130,6 +130,7 @@ fn found(directory: Option<&TeamDirectory>) -> ants_client::blockers::Blockers {
         policy: None,
         policy_error: None,
         forge: ants_client::blockers::Forge::None,
+        reviews: None,
         now: at(130),
         clock: Clock::Server,
     })

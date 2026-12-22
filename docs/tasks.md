@@ -1042,9 +1042,10 @@ client (`ants_client::blockers`). A board whose team has no lead shows its block
 | `unserved_worker` | An ant holding or due tasks of a board that it cannot take up: one blocker per board and ant, its task the highest priority. A fallback answering for the harness, a reload drain within its deadline, a daemon stopping, a healthy turn and a task assigned to a human are not blocked. | `served_by_no_daemon`, `not_served`, `reload_overdue`, `removal_draining`, `paused`, `signed_out`, `provider_limit`, `harness_failing`, `prompt_silent` (a prompt past its report limit with no progress), `not_accepting` (live, taking no work, no hold named), `at_cap` (ready tasks only) |
 | `result_stack` | An unmerged required result with no tracked live owner, an expired deliberate hold, or a conflict at the root of a stack. The stack follows required parents and names affected tasks, including older overrides. The lead's digest names it; missing or stale forge evidence is unknown, never clean. | `result_owner_missing`, `result_hold_expired`, `result_root_conflict` |
 | `focus_hold` | A focus holds an open task that an open task in a focused milestone is `blocked_by`, waits on (`task wait`), or names as `discovered_from` (including a manual review created as a task). The primary task is the focused one; the held task is related. One blocker per pair, naming all recorded relationships. | `focus_backlog_off`, `focus_spillover_off`, `focus_frozen` |
+| `missing_review` | The first approval remains missing for strictly more than ten minutes of verified coverage, including unresolved dispatch failures. The board and lead digest name the task, owner, pull request, exact head, elapsed time, cause and safe action. Stale evidence is unknown and explicit holds are held, outside the blocker count. An approval-blocked pull is never also eligible and idle. | `no_policy`, `missing_aspects`, `failed_review`, and the keeper's evidence or hold reason |
 
 Each blocker carries an `incident_id` that stays the same across reads (`wait_cycle:A->B->A`,
-`unserved_worker:BOARD:ANT`, `focus_hold:FOCUSED:HELD`), an `episode_id` for an attributed wait cycle, its `task` and up to 10 `related_tasks`
+`unserved_worker:BOARD:ANT`, `focus_hold:FOCUSED:HELD`, `missing_review:TASK`), an `episode_id` for an attributed wait cycle or a missing review, its `task` and up to 10 `related_tasks`
 (each with its board and state, and its title unless of untrusted origin or, in `ants board show`, of another board),
 its `owner` (`board`, `team`, `board_owner`, `assignee`, `lead`), a `cause` of at most 240 characters naming tasks by id
 alone, `since` and `elapsed_secs` by the server's clock, and a `next_safe_action` of at most 200 characters: the
@@ -1053,6 +1054,12 @@ pause to resume, the harness to sign in, and the task to assign elsewhere. A rea
 colony, an ant's queue entries, the forge's state) lists the detector under `unknown_detectors` and makes no blocker.
 A team directory that cannot be read lists the wait-cycle and unserved-worker detectors there too: their blockers still
 show, naming no lead and no board as leadless.
+Missing-review blockers also carry `pull_request` and `head` as structured fields; their cause and safe action
+reflect the current dispatch obstacle, and the same episode stays in place when that obstacle changes. The lead
+digest alerts once per episode and lead across restarts; a changed cause replaces an unread entry without another
+alert, and resolved or held episodes are not active blockers. A restarted lead withdraws or replaces a previous
+unread entry even when no gap remains; uncertain evidence leaves it in place. The board lead is eligible immediately after
+qualification; leads above it follow their configured escalation interval in verified time beyond the threshold.
 On a colony with a forge, idle eligible pull requests and recurring CI failures are listed there as not judged; with no
 forge they are left out. Overdue wakes are not detected yet. A milestone or focus read failure lists `focus_hold` as
 unknown, not as an empty result; no scope or dispatch decision is changed by reporting.
@@ -1062,7 +1069,11 @@ or a related one), each in a line with its kind, task, owner, elapsed time, caus
 detectors that could not judge the colony or the task's board. It reads with the ant's credentials, as the CLI does,
 but only what could name the task: the histories of the wait cycles through it and the queue entries of the ants
 holding it, within the tool's 3-second budget (`blockers: not read (timed out)` past it). Tasks are named by id
-alone, never by title; the signer supplies just stack parent, state and conflict evidence, so an ant reads no forge state.
+alone, never by title; the signer supplies just stack parent, state and conflict evidence, so an ant reads no forge
+state. Missing-review evidence is read through the keeper, not from the forge bucket.
+The public task read `review_blockers` takes an optional `board` and `task`; its `review_blockers` outcome carries
+`reviews`, each with `task`, optional `episode`, `pull_request`, `head`, `verified_nanos`, `status`, `cause_code`, `cause`
+and `next_safe_action`. The statuses are `gap`, `unknown`, `held` and `resolved`.
 
 ## Tasks for a person
 

@@ -42,7 +42,7 @@ use crate::records::direct_kv::Lookup;
 use crate::tasks::waits::checker::pull_request::{told as told_before, waited_on};
 
 mod admins;
-mod blocker_ledger;
+pub(super) mod blocker_ledger;
 mod duplicates;
 pub(in crate::tasks) mod forge;
 mod milestones;
@@ -1587,6 +1587,10 @@ impl Keeping {
     /// Whether the local keeper is open: false asking `ants signer`, or before the first change asked.
     pub fn is_open(&self) -> bool {
         matches!(&self.0, Way::Local(local) if local.asker.initialized())
+    }
+
+    pub(crate) fn is_local(&self) -> bool {
+        matches!(&self.0, Way::Local(_))
     }
 }
 

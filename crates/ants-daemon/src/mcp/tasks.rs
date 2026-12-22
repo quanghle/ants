@@ -48,6 +48,7 @@ pub(super) use trust::{UntrustedAttempt, WriterTrust};
 pub struct TaskAccess {
     stores: Stores,
     keeping: Keeping,
+    pub(super) ant: Option<UserId>,
     /// How long a wait lasts when `task_wait` names no deadline.
     deadlines: Deadlines,
     /// Where the questions this ant asked are read back, for `show`; None where they cannot be.
@@ -68,7 +69,7 @@ pub struct QuestionReads {
 impl TaskAccess {
     /// Reading `stores` and asking for changes through `keeping`, its waits lasting the default [`Deadlines`].
     pub fn new(stores: Stores, keeping: Keeping) -> Self {
-        Self { stores, keeping, deadlines: Deadlines::default(), questions: None }
+        Self { stores, keeping, ant: None, deadlines: Deadlines::default(), questions: None }
     }
 
     /// Its waits lasting `deadlines` when `task_wait` names none.

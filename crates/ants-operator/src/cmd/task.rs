@@ -409,7 +409,7 @@ pub(crate) async fn exec(nats: &Nats<'_>, command: TaskCommand) -> Result<Vec<St
     let now = Utc::now();
     let mut scope = None;
     let op = match command {
-        TaskCommand::Show { id, json } => return show(nats, &js, &stores, &id, json, now).await,
+        TaskCommand::Show { id, json } => return show(nats, &client, &js, &stores, &id, json, now).await,
         TaskCommand::List { filter, all, state, json } => {
             return list(&js, &stores, filter, all, state, json, now).await;
         }
@@ -663,7 +663,8 @@ async fn why(
 ) -> Result<Vec<String>> {
     let (boards, read) = tasks::read_all(stores).await?;
     let task = known(stores, &read, id).await?;
-    let found = tasks::blockers(js, nats.domain, stores, &boards, &read).await;
+    let reviews = tasks::review_blockers(nats, client, None, Some(id)).await;
+    let found = tasks::blockers(js, nats.domain, stores, &boards, &read, reviews).await;
     let blockers = found.naming(id);
     let keeper = keeper_why(nats, client, id).await;
     if json {
@@ -690,6 +691,7 @@ async fn why(
 
 async fn show(
     nats: &Nats<'_>,
+    client: &async_nats::Client,
     js: &async_nats::jetstream::Context,
     stores: &Stores,
     id: &TaskId,
@@ -704,7 +706,8 @@ async fn show(
         if ants_client::tasks::Resume::needs_evidence(&history.task) { resume_colony(js).await } else { Vec::new() }
     };
     let (asked, colony) = tokio::join!(questions::open_for_humans(nats, js), colony);
-    let found = tasks::blockers(js, nats.domain, stores, &boards, &read).await;
+    let reviews = tasks::review_blockers(nats, client, None, Some(id)).await;
+    let found = tasks::blockers(js, nats.domain, stores, &boards, &read, reviews).await;
     let asked = asked?.unwrap_or_default();
     let resume = ants_client::tasks::Resume::of(&history.task, &colony, now);
     let blockers = found.naming(id);

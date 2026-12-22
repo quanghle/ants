@@ -2,7 +2,7 @@
 //! fresh read alongside periodic reconciliation. The loop plans ([`super::plan`]), asks the keeper for stalls, wakes
 //! its ant with the digest and sends the notices to humans. An ant that leads no team reads only the directory.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use ants_proto::{
@@ -14,13 +14,13 @@ use async_nats::jetstream::{self, kv};
 use futures::StreamExt as _;
 use tokio::time::Instant;
 
-use super::{Clocks, Concern, Key, Look, Plan, Watched, chain, digest_thread, plan};
+use super::{Clocks, Concern, Item, Key, Look, Plan, Watched, chain, digest_thread, plan};
 use crate::provider::wake::OwnWakes;
 use crate::records::direct_kv::DirectKv;
 use crate::tasks::Stores;
 use crate::tasks::keeper::Keeping;
 use ants_client::blockers::FocusPolicy;
-use ants_proto::TaskSet;
+use ants_proto::{ReviewBlocker, ReviewBlockerStatus, TaskSet};
 
 /// The most notice ids remembered as sent, past which the memory starts again: the stream's duplicate window then
 /// keeps a notice sent again once.
@@ -52,8 +52,19 @@ struct Memory {
     told: BTreeSet<Key>,
     /// The wake id of the last digest sent, which the next replaces while unread.
     digest: Option<(String, BTreeSet<Key>)>,
+    /// The last published missing-review evidence, independent of elapsed time.
+    review_changes: BTreeMap<Key, String>,
     /// The notices to humans sent.
     sent: BTreeSet<Uuid>,
+    restored: bool,
+    verified: BTreeSet<Key>,
+    pending: BTreeMap<Key, ants_proto::ReviewBlockerDigest>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ReviewWake {
+    id: String,
+    reviews: Vec<(ants_proto::TaskId, String, String)>,
 }
 
 #[derive(Default)]
@@ -68,6 +79,7 @@ struct WorkSnapshot {
     queue: QueueSnapshot,
     policy: Option<FocusPolicy>,
     focus_tasks: Option<TaskSet>,
+    reviews: Option<Vec<ReviewBlocker>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -235,7 +247,21 @@ impl Leads<'_> {
         } else {
             policy.as_ref().map(|_| TaskSet::default())
         };
-        WorkSnapshot { boards: watched, unreadable: unreadable_boards, queue, policy, focus_tasks }
+        let reviews = if unreadable_boards.is_empty()
+            && !watched.iter().any(|board| {
+                board
+                    .tasks
+                    .iter()
+                    .any(|stored| !stored.task.state.is_closed() && stored.task.unlanded_result().is_some())
+            }) {
+            Some(Vec::new())
+        } else {
+            crate::tasks::blockers::reviews(&self.keeping, self.me, None, None)
+                .await
+                .inspect_err(|e| tracing::debug!(error = format!("{e:#}"), "reading the keeper's missing reviews"))
+                .ok()
+        };
+        WorkSnapshot { boards: watched, unreadable: unreadable_boards, queue, policy, focus_tasks, reviews }
     }
 
     /// Read colony evidence after the queue to keep it adjacent to the server clock.
@@ -270,6 +296,7 @@ impl Leads<'_> {
             now,
         };
         let mut plan = plan(&look);
+        self.review_digest(directory, snapshot, &mut plan);
         let boards: Vec<_> = snapshot.boards.iter().map(|w| w.board.clone()).collect();
         let tasks = snapshot.boards.iter().flat_map(|w| w.tasks.iter().map(|s| s.task.clone()));
         let set = ants_proto::TaskSet::new(tasks);
@@ -287,12 +314,83 @@ impl Leads<'_> {
             policy: None,
             policy_error: None,
             forge,
+            reviews: None,
             now,
             clock: ants_client::blockers::Clock::Server,
         };
         let found = ants_client::blockers::derive(&sources);
         result_digest(&mut plan, found, &set, &boards, directory, self.me);
         Some(plan)
+    }
+
+    fn review_digest(&self, directory: &TeamDirectory, snapshot: &WorkSnapshot, plan: &mut Plan) {
+        if snapshot.reviews.is_none() {
+            for watched in &snapshot.boards {
+                for stored in &watched.tasks {
+                    plan.unconfirmed.insert((Concern::MissingReview, stored.task.id.clone()));
+                }
+            }
+        }
+        if let Some(reviews) = &snapshot.reviews {
+            for review in reviews {
+                let Some(watched) = snapshot.boards.iter().find(|watched| watched.board.prefix == review.task.board())
+                else {
+                    continue;
+                };
+                let Some(stored) = watched.tasks.iter().find(|stored| stored.task.id == review.task) else { continue };
+                if stored.task.state.is_closed() {
+                    continue;
+                }
+                let owner = stored.task.assignee.as_ref().map_or_else(
+                    || format!("owner {}, team {}", watched.board.owner, watched.board.team),
+                    |assignee| {
+                        format!("owner {}, team {}, assignee {assignee}", watched.board.owner, watched.board.team)
+                    },
+                );
+                if review.status != ReviewBlockerStatus::Gap {
+                    if matches!(review.status, ReviewBlockerStatus::Held | ReviewBlockerStatus::Unknown) {
+                        if review.status == ReviewBlockerStatus::Unknown {
+                            plan.unconfirmed.insert((Concern::MissingReview, review.task.clone()));
+                        }
+                        let status = if review.status == ReviewBlockerStatus::Held { "held" } else { "unknown" };
+                        plan.digest.notes.push(format!(
+                            "{} ({owner}): missing review {status}: {} at {}: {}",
+                            review.task,
+                            review.pull_request,
+                            review.head.as_deref().unwrap_or("unknown head"),
+                            review.cause
+                        ));
+                    }
+                    continue;
+                }
+                let mine = chain(directory, &watched.board.team).iter().position(|lead| lead == self.me);
+                if mine.is_none_or(|mine| super::review_tier(review.verified_nanos, self.escalation_nanos()) < mine) {
+                    continue;
+                }
+                let line = format!(
+                    "{} ({owner}): {} at {} for {}s: {}. Next: {}",
+                    review.task,
+                    review.pull_request,
+                    review.head.as_deref().unwrap_or("unknown head"),
+                    review.verified_nanos / 1_000_000_000,
+                    review.cause,
+                    review.next_safe_action
+                );
+                let Some(episode) = &review.episode else { continue };
+                plan.digest.items.push(super::Item {
+                    concern: Concern::MissingReview,
+                    task: review.task.clone(),
+                    priority: stored.task.priority,
+                    episode: Some(episode.clone()),
+                    change: Some(format!("{}:{}:{}", review.cause_code, review.cause, review.next_safe_action)),
+                    line,
+                });
+            }
+        }
+    }
+
+    fn escalation_nanos(&self) -> Option<u64> {
+        self.escalate_after.map(|after| u64::try_from(after.as_nanos()).unwrap_or(u64::MAX))
     }
 
     /// Read the colony as one snapshot. A malformed entry cannot be used to declare its ant offline.
@@ -329,6 +427,7 @@ pub(super) fn result_digest(
             task: task.id.clone(),
             priority: task.priority,
             episode: Some(blocker.incident_id),
+            change: None,
             line: format!("{}: {}. Next: {}", task.id, blocker.cause, blocker.next_safe_action),
         });
     }
@@ -347,6 +446,7 @@ pub(super) fn result_digest(
                 task: task.id.clone(),
                 priority: task.priority,
                 episode: Some("result_stack_evidence".to_owned()),
+                change: None,
                 line: unknown.detail,
             });
             break;
@@ -399,8 +499,8 @@ impl Leads<'_> {
         snapshot
     }
 
-    async fn act(&self, plan: Plan, memory: &mut Memory) {
-        for stall in plan.stalls {
+    async fn act(&self, mut plan: Plan, memory: &mut Memory) {
+        for stall in std::mem::take(&mut plan.stalls) {
             let what = if stall.recover {
                 "moving a task back to the pool past its clock"
             } else {
@@ -428,6 +528,15 @@ impl Leads<'_> {
                 }
             }
         }
+        if !plan.boards.is_empty() && !memory.restored && !self.restore_reviews(&plan, memory).await {
+            self.notices(plan.tells, memory).await;
+            return;
+        }
+        self.digest(&plan, memory).await;
+        self.notices(plan.tells, memory).await;
+    }
+
+    async fn digest(&self, plan: &Plan, memory: &mut Memory) {
         let unconfirmed = |(concern, task, _): &Key| {
             plan.unreadable_boards.contains(&task.board())
                 || plan.unconfirmed.contains(&(*concern, task.clone()))
@@ -435,37 +544,130 @@ impl Leads<'_> {
         };
         let listed = plan.digest.keys();
         memory.told.retain(|key| listed.contains(key) || unconfirmed(key));
+        memory.review_changes.retain(|key, _| listed.contains(key) || unconfirmed(key));
+        memory.verified.retain(|key| listed.contains(key) || unconfirmed(key));
+        memory.pending.retain(|key, _| listed.contains(key) || unconfirmed(key));
         let has_new = !listed.is_subset(&memory.told);
-        let focus_cleared = memory.digest.as_ref().is_some_and(|(_, previous)| {
-            previous.iter().any(|key| key.0 == Concern::FocusHold && !listed.contains(key) && !unconfirmed(key))
+        let expected = plan.digest.wake_id(self.me);
+        if !self.review_alerts(&plan.digest.items, memory, false, Some(&expected)).await {
+            return;
+        }
+        let has_new = has_new && !listed.is_subset(&memory.told);
+        if memory.digest.as_ref().is_some_and(|(id, _)| *id == expected) {
+            let retries = plan
+                .digest
+                .items
+                .iter()
+                .filter(|item| {
+                    let key = (item.concern, item.task.clone(), item.episode.clone());
+                    memory.pending.contains_key(&key)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            if !retries.is_empty() {
+                self.review_alerts(&retries, memory, true, Some(&expected)).await;
+            }
+        }
+        let changes = plan
+            .digest
+            .items
+            .iter()
+            .filter_map(|item| {
+                item.change
+                    .as_ref()
+                    .map(|change| ((item.concern, item.task.clone(), item.episode.clone()), change.clone()))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let updated = changes.iter().any(|(key, change)| {
+            listed.contains(key) && memory.review_changes.get(key).is_some_and(|old| old != change)
+        });
+        let cleared = memory.digest.as_ref().is_some_and(|(_, previous)| {
+            previous.iter().any(|key| {
+                matches!(key.0, Concern::FocusHold | Concern::MissingReview)
+                    && !listed.contains(key)
+                    && !unconfirmed(key)
+            })
         });
         let replaceable = memory
             .digest
             .as_ref()
             .is_none_or(|(_, previous)| previous.iter().all(|key| !memory.told.contains(key) || !unconfirmed(key)));
-        if focus_cleared && listed.is_empty() && replaceable {
-            if let Some((id, _)) = &memory.digest {
-                match self.wakes.withdraw_own(id).await {
-                    Ok(()) => memory.digest = None,
-                    Err(e) => tracing::warn!(error = %e, "withdrawing a cleared focus hold from the lead's digest"),
-                }
-            }
-        } else if (has_new || focus_cleared) && self.wakes.has_room() && replaceable {
+        if cleared && listed.is_empty() && replaceable {
+            self.clear_digest(plan, memory, listed).await;
+        } else if (has_new || updated || cleared) && self.wakes.has_room() && replaceable {
             let id = plan.digest.wake_id(self.me);
             let text = plan.digest.text();
             let replacing = memory.digest.as_ref().map(|(id, _)| id.as_str());
             match self.wakes.wake_replacing(&id, digest_thread(self.me), &text, replacing).await {
                 Ok(_) => {
-                    memory.told.extend(listed.iter().cloned());
-                    memory.digest = Some((id, listed));
+                    memory.told.extend(listed.iter().filter(|key| key.0 != Concern::MissingReview).cloned());
+                    memory.digest = Some((id.clone(), listed));
+                    memory.review_changes = changes;
+                    if plan.digest.items.iter().any(|item| item.concern == Concern::MissingReview) {
+                        self.mark_reviews(Some((&id, &plan.digest.items))).await;
+                        for item in &plan.digest.items {
+                            if item.concern == Concern::MissingReview
+                                && let (Some(episode), Some(change)) = (&item.episode, &item.change)
+                            {
+                                let key = (item.concern, item.task.clone(), Some(episode.clone()));
+                                memory.pending.insert(
+                                    key,
+                                    ants_proto::ReviewBlockerDigest { id: id.clone(), change: change.clone() },
+                                );
+                                memory.verified.remove(&(item.concern, item.task.clone(), Some(episode.clone())));
+                            }
+                        }
+                    } else if cleared && !plan.unconfirmed.iter().any(|(concern, _)| *concern == Concern::MissingReview)
+                    {
+                        self.mark_reviews(None).await;
+                    }
+                    self.review_alerts(&plan.digest.items, memory, true, Some(&id)).await;
                 }
                 Err(e) => tracing::warn!(error = %e, "waking a lead with the task boards' digest"),
             }
         }
+    }
+
+    async fn clear_digest(&self, plan: &Plan, memory: &mut Memory, listed: BTreeSet<Key>) {
+        if let Some((id, _)) = &memory.digest {
+            if plan.digest.notes.is_empty() {
+                match self.wakes.withdraw_own(id).await {
+                    Ok(()) => {
+                        memory.digest = None;
+                        if !plan.unconfirmed.iter().any(|(concern, _)| *concern == Concern::MissingReview) {
+                            self.mark_reviews(None).await;
+                        }
+                    }
+                    Err(e) => tracing::warn!(error = %e, "withdrawing a cleared blocker from the lead's digest"),
+                }
+            } else {
+                let next = plan.digest.wake_id(self.me);
+                let result = if next == *id {
+                    Ok(())
+                } else {
+                    self.wakes
+                        .wake_replacing(&next, digest_thread(self.me), &plan.digest.text(), Some(id))
+                        .await
+                        .map(|_| ())
+                };
+                match result {
+                    Ok(()) => {
+                        memory.digest = Some((next, listed));
+                        if !plan.unconfirmed.iter().any(|(concern, _)| *concern == Concern::MissingReview) {
+                            self.mark_reviews(None).await;
+                        }
+                    }
+                    Err(e) => tracing::warn!(error = %e, "replacing a cleared blocker with the lead's digest note"),
+                }
+            }
+        }
+    }
+
+    async fn notices(&self, tells: Vec<super::Tell>, memory: &mut Memory) {
         if memory.sent.len() > SENT_KEPT {
             memory.sent.clear();
         }
-        for tell in plan.tells {
+        for tell in tells {
             if memory.sent.contains(&tell.id) {
                 continue;
             }
@@ -482,6 +684,235 @@ impl Leads<'_> {
                 }
             }
         }
+    }
+
+    async fn mark_reviews(&self, wake: Option<(&str, &[Item])>) {
+        let key = format!("{}.lead-review-digest", self.me);
+        let result = async {
+            let kv = DirectKv::new(self.js, self.domain, ants_proto::ATTEMPTS_BUCKET).await?;
+            if let Some((id, items)) = wake {
+                let reviews = items
+                    .iter()
+                    .filter(|item| item.concern == Concern::MissingReview)
+                    .filter_map(|item| Some((item.task.clone(), item.episode.clone()?, item.change.clone()?)))
+                    .collect();
+                kv.put(&key, serde_json::to_vec(&ReviewWake { id: id.to_owned(), reviews })?).await?;
+            } else if kv.get(&key).await?.is_some() {
+                kv.delete(&key).await?;
+            }
+            anyhow::Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(error = format!("{error:#}"), "recording missing-review digest recovery for a lead");
+        }
+    }
+
+    async fn restore_reviews(&self, plan: &Plan, memory: &mut Memory) -> bool {
+        let marker = async {
+            let kv = DirectKv::new(self.js, self.domain, ants_proto::ATTEMPTS_BUCKET).await?;
+            let Some(value) = kv.get(&format!("{}.lead-review-digest", self.me)).await? else {
+                return anyhow::Ok(None);
+            };
+            anyhow::Ok(Some(serde_json::from_slice::<ReviewWake>(&value)?))
+        }
+        .await;
+        let marker = match marker {
+            Ok(marker) => marker,
+            Err(error) => {
+                tracing::warn!(error = format!("{error:#}"), "reading missing-review digest recovery for a lead");
+                return false;
+            }
+        };
+        if let Some(marker) = marker {
+            let mut keys = BTreeSet::new();
+            for (task, episode, change) in marker.reviews {
+                if !plan.boards.contains(&task.board()) {
+                    continue;
+                }
+                let key = (Concern::MissingReview, task, Some(episode));
+                keys.insert(key.clone());
+                memory.told.insert(key.clone());
+                memory.review_changes.insert(key, change);
+            }
+            if !keys.is_empty() {
+                memory.digest = Some((marker.id, keys));
+            }
+            memory.restored = true;
+            return true;
+        }
+        if !plan.linked_reviews && self.keeping.is_local() {
+            match self.has_review_ledger().await {
+                Ok(false) => {
+                    memory.restored = true;
+                    return true;
+                }
+                Ok(true) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        error = format!("{error:#}"),
+                        "checking prior missing-review digest receipts for a local lead"
+                    );
+                    return false;
+                }
+            }
+        }
+        let boards = plan.boards.iter().cloned().collect::<Vec<_>>();
+        let mut receipts = Vec::new();
+        for boards in boards.chunks(crate::tasks::keeper::blocker_ledger::MAX_READ_BOARDS) {
+            let request = TaskRequest::new(
+                &Requester::Ant(self.me.clone()),
+                TaskOp::ReadBlockerLedger { boards: boards.to_vec() },
+            );
+            match self.keeping.ask(&request).await {
+                Ok(Some(TaskOutcome::BlockerLedger { ledger })) => receipts.extend(ledger.receipts),
+                result => {
+                    tracing::warn!(?result, "reading prior missing-review digest receipts for a lead");
+                    return false;
+                }
+            }
+        }
+        memory.restored = true;
+        let latest = receipts
+            .iter()
+            .filter_map(|receipt| {
+                let digest = receipt.review_digest.as_ref()?;
+                Some((receipt.review_digest_at.unwrap_or(receipt.first_alerted_at), digest.id.clone()))
+            })
+            .max();
+        if let Some((_, id)) = latest {
+            let mut keys = BTreeSet::new();
+            for receipt in &receipts {
+                let Some(digest) = &receipt.review_digest else { continue };
+                if digest.id != id || !receipt.key.incident_id.starts_with("missing_review:") {
+                    continue;
+                }
+                let Some(task) = receipt.key.incident_id.strip_prefix("missing_review:") else {
+                    continue;
+                };
+                let Ok(task) = task.parse::<ants_proto::TaskId>() else {
+                    continue;
+                };
+                let key = (Concern::MissingReview, task, Some(receipt.key.episode_id.clone()));
+                keys.insert(key.clone());
+                memory.told.insert(key.clone());
+                memory.review_changes.insert(key, digest.change.clone());
+            }
+            if !keys.is_empty() {
+                memory.digest = Some((id, keys));
+            }
+        }
+        true
+    }
+
+    async fn has_review_ledger(&self) -> anyhow::Result<bool> {
+        let kv = DirectKv::new(self.js, self.domain, ants_proto::FORGE_CURSORS_BUCKET).await?;
+        Ok(matches!(
+            kv.lookup(format!("blocker_ledger.{}", self.me)).await?,
+            crate::records::direct_kv::Lookup::Value(_)
+        ))
+    }
+
+    /// Probe durable alert receipts before waking; record only after publication so a failed wake remains retryable.
+    async fn review_alerts(&self, items: &[Item], memory: &mut Memory, claim: bool, digest: Option<&str>) -> bool {
+        if !claim && !self.wakes.has_room() {
+            return true;
+        }
+        let mut ok = true;
+        for item in items {
+            if item.concern != Concern::MissingReview {
+                continue;
+            }
+            let key = (item.concern, item.task.clone(), item.episode.clone());
+            if memory.told.contains(&key) && claim && item.change.is_none() {
+                continue;
+            }
+            if !claim
+                && (memory.verified.contains(&key)
+                    || memory.told.contains(&key)
+                        && memory.review_changes.contains_key(&key)
+                        && !memory.restored
+                        && !memory.pending.contains_key(&key))
+            {
+                continue;
+            }
+            let Some(episode) = &item.episode else { continue };
+            let expected = digest
+                .zip(item.change.as_ref())
+                .map(|(id, change)| ants_proto::ReviewBlockerDigest { id: id.to_owned(), change: change.clone() });
+            let request = TaskRequest::new(
+                &Requester::Ant(self.me.clone()),
+                TaskOp::ClaimReviewBlockerAlert {
+                    task: item.task.clone(),
+                    episode: episode.clone(),
+                    claim,
+                    escalate_after: self.escalation_nanos(),
+                    digest: if claim { expected.clone() } else { None },
+                },
+            );
+            match self.keeping.ask(&request).await {
+                Ok(Some(TaskOutcome::ReviewBlockerAlertClaimed { claimed: true, digest })) if !claim => {
+                    memory.told.insert(key.clone());
+                    if let Some(digest) = digest {
+                        let matches = item.change.as_ref() == Some(&digest.change)
+                            && expected.as_ref().is_none_or(|expected| expected.id == digest.id);
+                        if matches {
+                            memory.verified.insert(key.clone());
+                            memory.pending.remove(&key);
+                        } else if let Some(expected) = expected.as_ref() {
+                            memory.pending.insert(key.clone(), expected.clone());
+                        }
+                        if memory
+                            .digest
+                            .as_ref()
+                            .is_none_or(|(id, _)| expected.as_ref().is_none_or(|expected| id != &expected.id))
+                        {
+                            memory.review_changes.insert(key.clone(), digest.change.clone());
+                            if let Some((id, keys)) = &mut memory.digest
+                                && *id == digest.id
+                            {
+                                keys.insert(key);
+                            } else if memory.digest.is_none() {
+                                memory.digest = Some((digest.id, BTreeSet::from([key])));
+                            }
+                        }
+                    } else if let Some(expected) = expected {
+                        memory.pending.insert(key, expected);
+                    }
+                }
+                Ok(Some(TaskOutcome::ReviewBlockerAlertClaimed { claimed, digest })) if claim => {
+                    if claimed || digest.is_some() || memory.told.contains(&key) {
+                        memory.told.insert(key.clone());
+                    }
+                    if (claimed || digest.is_some())
+                        && expected.as_ref().is_none_or(|expected| digest.as_ref() == Some(expected))
+                    {
+                        memory.verified.insert(key.clone());
+                        memory.pending.remove(&key);
+                    }
+                }
+                Ok(Some(TaskOutcome::ReviewBlockerAlertClaimed { .. })) => {
+                    if (claim
+                        || memory.told.contains(&key)
+                            && memory
+                                .digest
+                                .as_ref()
+                                .is_some_and(|(id, _)| expected.as_ref().is_some_and(|expected| id == &expected.id)))
+                        && let Some(expected) = expected
+                    {
+                        memory.pending.insert(key, expected);
+                    }
+                }
+                result => {
+                    tracing::warn!(?result, claim, "reading or recording a missing-review digest alert");
+                    ok = false;
+                    if claim && let Some(expected) = expected {
+                        memory.pending.insert(key, expected);
+                    }
+                }
+            }
+        }
+        ok
     }
 }
 
@@ -568,12 +999,519 @@ mod tests {
         (board, directory)
     }
 
+    async fn durable_review(fixture: &Fixture, board: &Board, directory: &TeamDirectory, task: &TaskId) {
+        fixture.stores.boards.put("sq", serde_json::to_vec(board).unwrap()).await.unwrap();
+        let teams = crate::teams::open(&fixture.js, None).await.unwrap();
+        assert!(crate::teams::write(&teams, directory, 0).await.unwrap());
+        crate::hub::apply(
+            &fixture.js,
+            &crate::hub::Finding { object: crate::hub::Object::ForgeCursors, problem: crate::hub::Problem::Missing },
+        )
+        .await
+        .unwrap();
+        let kv = DirectKv::new(&fixture.js, None, ants_proto::FORGE_CURSORS_BUCKET).await.unwrap();
+        let record = serde_json::json!({
+            "assessment":{"key":{"task":task,"origin":"https://hub.example","account":"quang","repo":"ants","number":443,"head":"abcdef"},
+                "disposition":"gap","reason":"missing_aspects","missing":[],"covered":[],"uncertain":[],"lost_approval":null,"approval_only":null,"covered_at":null,"source":null},
+            "episode":"episode","ended":false,"duration":ants_proto::REVIEW_BLOCKER_AFTER_NS + 1,
+            "last_sample":null,"last_server":null,"session":null,"task_cursor":0,"board_cursor":0,"task_revision":0,
+            "board_revision":0,"child_revisions":{},"forge_revision":0,"aliases_revision":0,"watermark":null,"timer_evidence":{},"receipts":{}
+        });
+        kv.put(&format!("first_review.{}", task.key()), serde_json::to_vec(&record).unwrap()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_review_escalates_at_the_reached_tier_and_stays_at_the_board_when_disabled() {
+        let Some(fixture) = Fixture::start().await else { return };
+        let (mut board, _) = board_led_by(&fixture.me, chrono::Utc::now());
+        let mut directory = TeamDirectory::default();
+        directory.create(ants_proto::Team::new(p("root"), fixture.me.clone(), p("alice")), None).unwrap();
+        directory.create(ants_proto::Team::new(p("squid"), p("other"), p("alice")), Some(&p("root"))).unwrap();
+        board.team = p("squid");
+        let ids = crate::tasks::tests::fill(&fixture.js, "sq", 1, 1, 64).await;
+        let history = fixture.stores.task(&ids[0]).await.unwrap().unwrap();
+        let stored = ants_client::tasks::StoredTask { task: history.task, last: history.last };
+        let review = ReviewBlocker {
+            task: stored.task.id.clone(),
+            episode: Some("episode".into()),
+            pull_request: "https://hub.example/quang/ants#443".into(),
+            head: Some("abcdef".into()),
+            verified_nanos: ants_proto::REVIEW_BLOCKER_AFTER_NS + 9,
+            status: ReviewBlockerStatus::Gap,
+            cause_code: "missing_aspects".into(),
+            cause: "missing".into(),
+            next_safe_action: "retry".into(),
+        };
+        let mut snapshot = WorkSnapshot {
+            boards: vec![Watched { board, tasks: vec![stored] }],
+            unreadable: BTreeSet::new(),
+            queue: QueueSnapshot::default(),
+            policy: None,
+            focus_tasks: None,
+            reviews: Some(vec![review.clone()]),
+        };
+        let mut lead = fixture.lead();
+        lead.escalate_after = Some(Duration::from_nanos(10));
+        assert!(lead.look(&directory, &snapshot).await.unwrap().digest.items.is_empty());
+        snapshot.reviews =
+            Some(vec![ReviewBlocker { verified_nanos: ants_proto::REVIEW_BLOCKER_AFTER_NS + 10, ..review.clone() }]);
+        assert_eq!(lead.look(&directory, &snapshot).await.unwrap().digest.items.len(), 1);
+        for disabled in [None, Some(Duration::ZERO)] {
+            lead.escalate_after = disabled;
+            snapshot.reviews = Some(vec![ReviewBlocker {
+                verified_nanos: ants_proto::REVIEW_BLOCKER_AFTER_NS + 100,
+                ..review.clone()
+            }]);
+            assert!(lead.look(&directory, &snapshot).await.unwrap().digest.items.is_empty());
+        }
+        directory = TeamDirectory::default();
+        directory.create(ants_proto::Team::new(p("squid"), fixture.me.clone(), p("alice")), None).unwrap();
+        assert_eq!(lead.look(&directory, &snapshot).await.unwrap().digest.items.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn missing_review_gap_to_hold_clears_but_gap_to_unknown_preserves_the_unread_digest() {
+        let Some(fixture) = Fixture::start().await else { return };
+        let lead = fixture.lead();
+        let task: TaskId = "sq-one".parse().unwrap();
+        let key = (Concern::MissingReview, task.clone(), Some("episode".to_owned()));
+        let initial = Plan {
+            digest: super::super::Digest {
+                items: vec![Item {
+                    concern: Concern::MissingReview,
+                    task: task.clone(),
+                    priority: 2,
+                    episode: Some("episode".into()),
+                    change: Some("cause".into()),
+                    line: "missing".into(),
+                }],
+                notes: Vec::new(),
+            },
+            ..Plan::default()
+        };
+        let id = initial.digest.wake_id(&fixture.me);
+        lead.wakes.wake(&id, digest_thread(&fixture.me), &initial.digest.text()).await.unwrap();
+        let mut memory = Memory {
+            told: BTreeSet::from([key.clone()]),
+            digest: Some((id.clone(), BTreeSet::from([key.clone()]))),
+            review_changes: BTreeMap::from([(key.clone(), "cause".into())]),
+            ..Memory::default()
+        };
+        lead.act(
+            Plan {
+                unconfirmed: BTreeSet::from([(Concern::MissingReview, task.clone())]),
+                digest: super::super::Digest { notes: vec!["unknown".into()], ..super::super::Digest::default() },
+                ..Plan::default()
+            },
+            &mut memory,
+        )
+        .await;
+        assert_eq!(fixture.sent.locked().len(), 1);
+        assert!(memory.digest.is_some());
+        let held = Plan {
+            digest: super::super::Digest { notes: vec!["held".into()], ..super::super::Digest::default() },
+            ..Plan::default()
+        };
+        lead.act(held, &mut memory).await;
+        assert_eq!(fixture.sent.locked().len(), 2);
+        assert!(fixture.sent.locked()[1].text.contains("0 tasks need"));
+        assert!(fixture.sent.locked()[1].text.contains("held"));
+        assert!(!memory.told.contains(&key));
+        let old = fixture.sent.locked()[0].id;
+        let mark =
+            crate::delivery::attempts::withdraw(&fixture.marks, &fixture.me, &old, &p("alice"), None).await.unwrap();
+        assert!(matches!(mark, Some(ants_proto::MessageMark::Withdrawn { by, .. }) if by == fixture.me));
+    }
+
+    #[tokio::test]
+    async fn missing_review_replaces_a_changed_cause_from_fresh_lead_memory_without_realerting() {
+        let Some(fixture) = Fixture::start().await else { return };
+        let (board, directory) = board_led_by(&fixture.me, chrono::Utc::now());
+        let ids = crate::tasks::tests::fill(&fixture.js, "sq", 1, 1, 64).await;
+        durable_review(&fixture, &board, &directory, &ids[0]).await;
+        let lead = fixture.lead();
+        let item = |change: &str| Item {
+            concern: Concern::MissingReview,
+            task: ids[0].clone(),
+            priority: 2,
+            episode: Some("episode".into()),
+            change: Some(change.into()),
+            line: format!("missing: {change}"),
+        };
+        let plan = |change: &str| Plan {
+            digest: super::super::Digest { items: vec![item(change)], notes: Vec::new() },
+            ..Plan::default()
+        };
+        let mut memory = Memory::default();
+        let kv = DirectKv::new(&fixture.js, None, ants_proto::FORGE_CURSORS_BUCKET).await.unwrap();
+        let record_key = format!("first_review.{}", ids[0].key());
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&kv.get(&record_key).await.unwrap().unwrap()).unwrap();
+        record["duration"] = ants_proto::REVIEW_BLOCKER_AFTER_NS.into();
+        kv.put(&record_key, serde_json::to_vec(&record).unwrap()).await.unwrap();
+        assert!(lead.review_alerts(&[item("first")], &mut memory, true, Some("digest")).await);
+        assert!(memory.told.is_empty());
+        record["duration"] = (ants_proto::REVIEW_BLOCKER_AFTER_NS + 1).into();
+        kv.put(&record_key, serde_json::to_vec(&record).unwrap()).await.unwrap();
+        lead.act(plan("first"), &mut memory).await;
+        assert_eq!(fixture.sent.locked().len(), 1);
+        let old = fixture.sent.locked()[0].id;
+        let mut fresh = Memory::default();
+        lead.act(plan("second"), &mut fresh).await;
+        assert_eq!(fixture.sent.locked().len(), 2);
+        assert_ne!(old, fixture.sent.locked()[1].id);
+        assert!(fixture.sent.locked()[1].text.contains("second"));
+        let mark =
+            crate::delivery::attempts::withdraw(&fixture.marks, &fixture.me, &old, &p("alice"), None).await.unwrap();
+        assert!(matches!(mark, Some(ants_proto::MessageMark::Withdrawn { by, .. }) if by == fixture.me));
+        let key = (Concern::MissingReview, ids[0].clone(), Some("episode".to_owned()));
+        assert_eq!(fresh.review_changes.get(&key).map(String::as_str), Some("second"));
+        let mut restarted = Memory::default();
+        lead.act(plan("second"), &mut restarted).await;
+        assert_eq!(fixture.sent.locked().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn missing_review_restarted_lead_clears_held_and_resolved_but_preserves_unknown() {
+        for ending in ["held", "resolved", "unknown"] {
+            let Some(fixture) = Fixture::start().await else { return };
+            let (board, directory) = board_led_by(&fixture.me, chrono::Utc::now());
+            let ids = crate::tasks::tests::fill(&fixture.js, "sq", 1, 1, 64).await;
+            durable_review(&fixture, &board, &directory, &ids[0]).await;
+            let history = fixture.stores.task(&ids[0]).await.unwrap().unwrap();
+            let stored = ants_client::tasks::StoredTask { task: history.task, last: history.last };
+            let boards = vec![Watched { board, tasks: vec![stored] }];
+            let lead = fixture.lead();
+            let plan = |reviews| {
+                let snapshot = WorkSnapshot {
+                    boards: boards.clone(),
+                    unreadable: BTreeSet::new(),
+                    queue: QueueSnapshot::default(),
+                    policy: None,
+                    focus_tasks: None,
+                    reviews: Some(reviews),
+                };
+                let (lead, directory) = (&lead, &directory);
+                async move { lead.look(directory, &snapshot).await.unwrap() }
+            };
+            let review =
+                crate::tasks::blockers::reviews(&lead.keeping, &fixture.me, None, None).await.unwrap().remove(0);
+            let mut memory = Memory::default();
+            let initial = plan(vec![review.clone()]).await;
+            let wake_id = initial.digest.wake_id(&fixture.me);
+            lead.act(initial, &mut memory).await;
+            assert_eq!(fixture.sent.locked().len(), 1, "{ending}");
+            let old = fixture.sent.locked()[0].id;
+            let kv = DirectKv::new(&fixture.js, None, ants_proto::FORGE_CURSORS_BUCKET).await.unwrap();
+            let key = format!("first_review.{}", ids[0].key());
+            let mut record: serde_json::Value = serde_json::from_slice(&kv.get(&key).await.unwrap().unwrap()).unwrap();
+            if ending == "held" {
+                record["assessment"]["disposition"] = "held".into();
+                record["assessment"]["reason"] = "board_paused".into();
+                record["ended"] = true.into();
+            } else if ending == "resolved" {
+                record["assessment"]["disposition"] = "covered".into();
+                record["assessment"]["reason"] = "approved".into();
+                record["ended"] = true.into();
+            } else {
+                record["assessment"]["disposition"] = "unknown".into();
+                record["assessment"]["reason"] = "forge_stale".into();
+            }
+            kv.put(&key, serde_json::to_vec(&record).unwrap()).await.unwrap();
+            let reviews = crate::tasks::blockers::reviews(&lead.keeping, &fixture.me, None, None).await.unwrap();
+            let mut fresh = Memory::default();
+            fixture.lead().act(plan(reviews).await, &mut fresh).await;
+            if ending == "unknown" {
+                assert_eq!(fixture.sent.locked().len(), 1);
+                assert!(fresh.digest.as_ref().is_some_and(|(id, _)| id == &wake_id));
+            } else {
+                let mark = crate::delivery::attempts::withdraw(&fixture.marks, &fixture.me, &old, &p("alice"), None)
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(mark, Some(ants_proto::MessageMark::Withdrawn { by, .. }) if by == fixture.me),
+                    "{ending}"
+                );
+                if ending == "held" {
+                    assert_eq!(fixture.sent.locked().len(), 2);
+                    assert!(fixture.sent.locked()[1].text.contains("held"));
+                } else {
+                    assert_eq!(fixture.sent.locked().len(), 1);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_review_retries_failed_changed_claim_without_realerting() {
+        for (fresh, private_first) in [(false, false), (true, false), (true, true)] {
+            let Some(fixture) = Fixture::start().await else { return };
+            let (board, directory) = board_led_by(&fixture.me, chrono::Utc::now());
+            let ids = crate::tasks::tests::fill(&fixture.js, "sq", 1, 1, 64).await;
+            durable_review(&fixture, &board, &directory, &ids[0]).await;
+            let lead = fixture.lead();
+            let item = |change: &str| Item {
+                concern: Concern::MissingReview,
+                task: ids[0].clone(),
+                priority: 2,
+                episode: Some("episode".into()),
+                change: Some(change.into()),
+                line: change.into(),
+            };
+            let plan = |change: &str| Plan {
+                digest: super::super::Digest { items: vec![item(change)], notes: Vec::new() },
+                boards: BTreeSet::from([board.prefix.clone()]),
+                ..Plan::default()
+            };
+            let mut memory = Memory::default();
+            lead.act(plan("A"), &mut memory).await;
+            assert_eq!(fixture.sent.locked().len(), 1);
+            let held = Arc::new(Mutex::new(Vec::new()));
+            lead.keeping.fail_next([crate::tasks::keeper::tests::Fault::Unanswered(held.clone())]);
+            lead.act(plan("B"), &mut memory).await;
+            assert_eq!(fixture.sent.locked().len(), 2);
+            assert_eq!(held.locked().len(), 1);
+            async fn private(fixture: &Fixture, task: &TaskId, change: &str, shared: &str) {
+                let kv = DirectKv::new(&fixture.js, None, ants_proto::FORGE_CURSORS_BUCKET).await.unwrap();
+                let ledger: serde_json::Value =
+                    serde_json::from_slice(&kv.get(&format!("blocker_ledger.{}", fixture.me)).await.unwrap().unwrap())
+                        .unwrap();
+                assert_eq!(ledger["receipts"][0]["review_digest"]["change"], shared);
+                let record: serde_json::Value =
+                    serde_json::from_slice(&kv.get(&format!("first_review.{}", task.key())).await.unwrap().unwrap())
+                        .unwrap();
+                assert_eq!(record["digests"][format!("alert:{}", fixture.me)]["change"], change);
+            }
+            private(&fixture, &ids[0], "A", "A").await;
+            if private_first {
+                let kv = DirectKv::new(&fixture.js, None, ants_proto::FORGE_CURSORS_BUCKET).await.unwrap();
+                let key = format!("first_review.{}", ids[0].key());
+                let mut record: serde_json::Value =
+                    serde_json::from_slice(&kv.get(&key).await.unwrap().unwrap()).unwrap();
+                record["digests"][format!("alert:{}", fixture.me)] = serde_json::json!({
+                    "id": plan("B").digest.wake_id(&fixture.me), "change": "B"
+                });
+                kv.put(&key, serde_json::to_vec(&record).unwrap()).await.unwrap();
+                private(&fixture, &ids[0], "B", "A").await;
+            }
+            if fresh {
+                memory = Memory::default();
+            }
+            lead.act(plan("B"), &mut memory).await;
+            assert_eq!(fixture.sent.locked().len(), 2);
+            private(&fixture, &ids[0], "B", "B").await;
+            let mut restarted = Memory::default();
+            fixture.lead().act(plan("B"), &mut restarted).await;
+            assert_eq!(fixture.sent.locked().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_recovery_does_not_stop_stalls_or_notices_and_oversized_scopes_are_bounded() {
+        let Some(fixture) = Fixture::start().await else { return };
+        let (board, directory) = board_led_by(&fixture.me, chrono::Utc::now());
+        let ids = crate::tasks::tests::fill(&fixture.js, "sq", 2, 1, 64).await;
+        durable_review(&fixture, &board, &directory, &ids[0]).await;
+        let lead = fixture.lead();
+        let held = Arc::new(Mutex::new(Vec::new()));
+        lead.keeping.fail_next([
+            crate::tasks::keeper::tests::Fault::Unanswered(held.clone()),
+            crate::tasks::keeper::tests::Fault::Unanswered(held.clone()),
+            crate::tasks::keeper::tests::Fault::Unanswered(held.clone()),
+        ]);
+        let tell = super::super::Tell {
+            human: p("alice"),
+            kind: ants_proto::NoticeKind::TaskAssigned,
+            id: Uuid::now_v7(),
+            thread: "task-sq-one".parse().unwrap(),
+            text: "human notice".into(),
+        };
+        let tell_id = tell.id;
+        let stall = |task| super::super::Stall { task, last: 1, reason: "due".into(), recover: false, focus_seq: None };
+        let mut first = Memory::default();
+        lead.act(
+            Plan {
+                boards: BTreeSet::from([board.prefix.clone()]),
+                linked_reviews: true,
+                stalls: vec![stall(ids[0].clone()), stall(ids[1].clone())],
+                tells: vec![tell],
+                ..Plan::default()
+            },
+            &mut first,
+        )
+        .await;
+        assert!(first.sent.contains(&tell_id));
+        {
+            let held = held.locked();
+            assert!(held.iter().any(|request| matches!(&request.op, TaskOp::Change { task, .. } if task == &ids[0])));
+            assert!(held.iter().any(|request| matches!(&request.op, TaskOp::Change { task, .. } if task == &ids[1])));
+            assert!(held.iter().any(|request| matches!(&request.op, TaskOp::ReadBlockerLedger { .. })));
+        }
+        let held = Arc::new(Mutex::new(Vec::new()));
+        lead.keeping.fail_next([crate::tasks::keeper::tests::Fault::Unanswered(held.clone())]);
+        let mut no_stalls = Memory::default();
+        lead.act(
+            Plan { boards: BTreeSet::from([board.prefix.clone()]), linked_reviews: true, ..Plan::default() },
+            &mut no_stalls,
+        )
+        .await;
+        assert!(held.locked().iter().any(|request| matches!(&request.op, TaskOp::ReadBlockerLedger { .. })));
+        assert!(!no_stalls.restored);
+        for n in 0..257 {
+            let prefix = format!("b{n:03}");
+            let mut board = board.clone();
+            board.prefix = prefix.parse().unwrap();
+            fixture.stores.boards.put(&prefix, serde_json::to_vec(&board).unwrap()).await.unwrap();
+        }
+        let boards = (0..257).map(|n| format!("b{n:03}").parse().unwrap()).collect();
+        let mut memory = Memory::default();
+        assert!(lead.restore_reviews(&Plan { boards, linked_reviews: true, ..Plan::default() }, &mut memory).await);
+        assert!(memory.restored);
+    }
+
+    #[tokio::test]
+    async fn missing_review_failed_clear_keeps_marker_and_absent_marker_recovers_the_ledger() {
+        for fail_clear in [true, false] {
+            let Some(fixture) = Fixture::start().await else { return };
+            let (board, directory) = board_led_by(&fixture.me, chrono::Utc::now());
+            let ids = crate::tasks::tests::fill(&fixture.js, "sq", 1, 1, 64).await;
+            durable_review(&fixture, &board, &directory, &ids[0]).await;
+            let lead = fixture.lead();
+            let item = Item {
+                concern: Concern::MissingReview,
+                task: ids[0].clone(),
+                priority: 2,
+                episode: Some("episode".into()),
+                change: Some("gap".into()),
+                line: "gap".into(),
+            };
+            let plan =
+                Plan { digest: super::super::Digest { items: vec![item], notes: Vec::new() }, ..Plan::default() };
+            let wake_id = plan.digest.wake_id(&fixture.me);
+            lead.act(plan, &mut Memory::default()).await;
+            assert_eq!(fixture.sent.locked().len(), 1);
+            let old = fixture.sent.locked()[0].id;
+            let marker = format!("{}.lead-review-digest", fixture.me);
+            let hash = ring::digest::digest(&ring::digest::SHA256, format!("ants\0{wake_id}").as_bytes());
+            let wake_key = format!("{}.wake.{}", fixture.me, data_encoding::HEXLOWER.encode(hash.as_ref()));
+            let wake = fixture.marks.get(&wake_key).await.unwrap().unwrap();
+            if fail_clear {
+                fixture.marks.put(&wake_key, b"invalid".to_vec()).await.unwrap();
+            } else {
+                fixture.marks.delete(&marker).await.unwrap();
+            }
+            let empty = || Plan { boards: BTreeSet::from([board.prefix.clone()]), ..Plan::default() };
+            let mut first = Memory::default();
+            lead.act(empty(), &mut first).await;
+            if fail_clear {
+                assert!(fixture.marks.get(&marker).await.unwrap().is_some());
+                fixture.marks.put(&wake_key, wake).await.unwrap();
+            }
+            let mut fresh = Memory::default();
+            fixture.lead().act(empty(), &mut fresh).await;
+            let mark = crate::delivery::attempts::withdraw(&fixture.marks, &fixture.me, &old, &p("alice"), None)
+                .await
+                .unwrap();
+            assert!(matches!(mark, Some(ants_proto::MessageMark::Withdrawn { by, .. }) if by == fixture.me));
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_review_digest_names_owner_and_keeps_held_outside_the_count() {
+        let Some(fixture) = Fixture::start().await else { return };
+        let lead = fixture.lead();
+        let (board, directory) = board_led_by(&fixture.me, chrono::Utc::now());
+        let ids = crate::tasks::tests::fill(&fixture.js, "sq", 1, 1, 64).await;
+        let history = fixture.stores.task(&ids[0]).await.unwrap().unwrap();
+        let stored = ants_client::tasks::StoredTask { task: history.task, last: history.last };
+        let review = ReviewBlocker {
+            task: stored.task.id.clone(),
+            episode: Some("episode".into()),
+            pull_request: "https://hub.example/quang/ants#443".into(),
+            head: Some("abcdef".into()),
+            verified_nanos: 601_000_000_000,
+            status: ReviewBlockerStatus::Gap,
+            cause_code: "missing_aspects".into(),
+            cause: "review failed".into(),
+            next_safe_action: "reopen the review".into(),
+        };
+        let mut snapshot = WorkSnapshot {
+            boards: vec![Watched { board, tasks: vec![stored] }],
+            unreadable: BTreeSet::new(),
+            queue: QueueSnapshot::default(),
+            policy: None,
+            focus_tasks: None,
+            reviews: Some(vec![review.clone()]),
+        };
+        let plan = lead.look(&directory, &snapshot).await.unwrap();
+        assert_eq!(plan.digest.items.len(), 1);
+        let text = plan.digest.text();
+        assert!(
+            text.contains("owner alice")
+                && text.contains("#443")
+                && text.contains("abcdef")
+                && text.contains("601s")
+                && text.contains("reopen"),
+            "{text}"
+        );
+        snapshot.reviews = Some(vec![ReviewBlocker { status: ReviewBlockerStatus::Held, ..review.clone() }]);
+        let plan = lead.look(&directory, &snapshot).await.unwrap();
+        assert!(plan.digest.items.is_empty());
+        assert!(plan.digest.notes.iter().any(|note| note.contains("held") && note.contains("owner alice")));
+        assert!(!plan.unconfirmed.contains(&(Concern::MissingReview, ids[0].clone())));
+        snapshot.reviews = Some(vec![ReviewBlocker { status: ReviewBlockerStatus::Unknown, ..review }]);
+        let plan = lead.look(&directory, &snapshot).await.unwrap();
+        assert!(plan.unconfirmed.contains(&(Concern::MissingReview, ids[0].clone())));
+    }
+
+    #[tokio::test]
+    async fn missing_review_replaces_changed_causes_without_realerting_or_replacing_elapsed_time() {
+        let Some(fixture) = Fixture::start().await else { return };
+        let lead = fixture.lead();
+        let task: TaskId = "sq-one".parse().unwrap();
+        let item = |change: &str, elapsed: u64| super::super::Item {
+            concern: Concern::MissingReview,
+            task: task.clone(),
+            priority: 2,
+            episode: Some("episode".into()),
+            change: Some(change.into()),
+            line: format!("for {elapsed}s: {change}"),
+        };
+        let plan = |change: &str, elapsed| Plan {
+            digest: super::super::Digest { items: vec![item(change, elapsed)], notes: Vec::new() },
+            ..Plan::default()
+        };
+        let initial = plan("first obstacle", 601);
+        let key = (Concern::MissingReview, task.clone(), Some("episode".to_owned()));
+        let wake = initial.digest.wake_id(&fixture.me);
+        lead.wakes.wake(&wake, digest_thread(&fixture.me), &initial.digest.text()).await.unwrap();
+        let mut memory = Memory {
+            told: BTreeSet::from([key.clone()]),
+            digest: Some((wake.clone(), BTreeSet::from([key.clone()]))),
+            review_changes: BTreeMap::from([(key, "first obstacle".to_owned())]),
+            ..Memory::default()
+        };
+        lead.act(plan("first obstacle", 602), &mut memory).await;
+        assert_eq!(fixture.sent.locked().len(), 1);
+        lead.act(plan("changed obstacle", 603), &mut memory).await;
+        lead.act(plan("changed obstacle", 604), &mut memory).await;
+        let sent = fixture.sent.locked().clone();
+        assert_eq!(sent.len(), 2);
+        assert_ne!(sent[0].id, sent[1].id);
+        assert!(sent[1].text.contains("changed obstacle"));
+        let mark = crate::delivery::attempts::withdraw(&fixture.marks, &fixture.me, &sent[0].id, &p("alice"), None)
+            .await
+            .unwrap();
+        assert!(matches!(mark, Some(ants_proto::MessageMark::Withdrawn { by, .. }) if by == fixture.me));
+    }
+
     #[tokio::test]
     async fn an_unconfirmed_item_defers_replacement_until_the_prior_digest_can_be_replaced() {
         let Some(fixture) = Fixture::start().await else { return };
         let lead = fixture.lead();
         let id = |name: &str| format!("sq-{name}").parse::<TaskId>().unwrap();
         let digest = |names: &[&str]| super::super::Digest {
+            notes: Vec::new(),
             items: names
                 .iter()
                 .map(|name| super::super::Item {
@@ -581,6 +1519,7 @@ mod tests {
                     task: id(name),
                     priority: 2,
                     episode: None,
+                    change: None,
                     line: format!("held task {name}"),
                 })
                 .collect(),
@@ -623,7 +1562,15 @@ mod tests {
         let lead = fixture.lead();
         let a: TaskId = "sq-a".parse().unwrap();
         let digest = |concern, task: TaskId| super::super::Digest {
-            items: vec![super::super::Item { concern, line: task.to_string(), task, priority: 2, episode: None }],
+            notes: Vec::new(),
+            items: vec![super::super::Item {
+                concern,
+                line: task.to_string(),
+                task,
+                priority: 2,
+                episode: None,
+                change: None,
+            }],
         };
         let mut memory = Memory::default();
         lead.act(Plan { digest: digest(Concern::Held, a.clone()), ..Plan::default() }, &mut memory).await;
@@ -658,9 +1605,10 @@ mod tests {
             task,
             priority: 2,
             episode: None,
+            change: None,
             line: "work".into(),
         };
-        let digest = |items| super::super::Digest { items };
+        let digest = |items| super::super::Digest { items, notes: Vec::new() };
         let mut memory = Memory::default();
         lead.act(
             Plan { digest: digest(vec![item(Concern::FocusHold, task("focus"))]), ..Plan::default() },
@@ -805,9 +1753,10 @@ mod tests {
             task: task.clone(),
             priority: 2,
             episode: Some("web-held:blocked_by".into()),
+            change: None,
             line: "sq-focus depends on web-held".into(),
         };
-        let digest = |task| super::super::Digest { items: vec![item(task)] };
+        let digest = |task| super::super::Digest { items: vec![item(task)], notes: Vec::new() };
         let mut memory = Memory::default();
         lead.act(Plan { digest: digest(&held), ..Plan::default() }, &mut memory).await;
         lead.act(
@@ -918,6 +1867,12 @@ mod tests {
     #[expect(clippy::disallowed_methods, reason = "observe which direct-get requests the lead sends")]
     async fn a_heartbeat_burst_reuses_work_on_a_populated_board() {
         let Some(fixture) = Fixture::start().await else { return };
+        crate::hub::apply(
+            &fixture.js,
+            &crate::hub::Finding { object: crate::hub::Object::ForgeCursors, problem: crate::hub::Problem::Missing },
+        )
+        .await
+        .unwrap();
         let lead = fixture.lead();
         let mut directory = TeamDirectory::default();
         directory.create(ants_proto::Team::new(p("squid"), fixture.me.clone(), p("alice")), None).unwrap();
@@ -958,11 +1913,14 @@ mod tests {
             }
             let mut colony_reads = 0;
             let mut work_reads = 0;
-            let deadline = Instant::now() + DEBOUNCE + Duration::from_secs(1);
+            let mut deadline = Instant::now() + Duration::from_secs(8);
             while let Ok(Some(request)) = tokio::time::timeout_at(deadline, reads.next()).await {
                 let subject = request.subject.as_str();
                 colony_reads += usize::from(subject.ends_with(&colony));
                 work_reads += usize::from(subject.ends_with(&task) || subject.ends_with(&queue));
+                if colony_reads == 1 {
+                    deadline = (Instant::now() + DEBOUNCE).min(deadline);
+                }
             }
             let (_, bytes_after) = crate::tasks::tests::received(&fixture.client);
             eprintln!(

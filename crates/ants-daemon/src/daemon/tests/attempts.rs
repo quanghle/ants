@@ -237,11 +237,13 @@ async fn ordinary_digest_recovers(plain_fallback: bool, failure: Option<&'static
     bus.store_every = Duration::from_millis(100);
 
     let digest = crate::tasks::leads::Digest {
+        notes: Vec::new(),
         items: vec![crate::tasks::leads::Item {
             concern: crate::tasks::leads::Concern::Held,
             task: attempted.task.clone(),
             priority: 2,
             episode: None,
+            change: None,
             line: "waiting for its assignee".to_owned(),
         }],
     };

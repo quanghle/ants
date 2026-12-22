@@ -93,11 +93,13 @@ async fn a_slow_ordinary_digest_and_live_required_attempt_recover_without_losing
     let Some(server) = NatsServer::start() else { return };
     let (mcp, asker, stores) = serving(&home("tasks-slow-gate"), "dev-a", &server).await;
     let digest = crate::tasks::leads::Digest {
+        notes: Vec::new(),
         items: vec![crate::tasks::leads::Item {
             concern: crate::tasks::leads::Concern::Held,
             task: "sq-a".parse().unwrap(),
             priority: 2,
             episode: None,
+            change: None,
             line: "held".to_owned(),
         }],
     };

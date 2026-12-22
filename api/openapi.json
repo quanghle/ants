@@ -1525,6 +1525,24 @@
               "string",
               "null"
             ]
+          },
+          "review_digest": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReviewBlockerDigest"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "review_digest_at": {
+            "description": "When this receipt last changed its published missing-review wake ID.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -15524,6 +15542,82 @@
         ],
         "type": "object"
       },
+      "ReviewBlocker": {
+        "description": "The keeper's public projection of a missing first approval, without forge credentials or private evidence.",
+        "properties": {
+          "cause": {
+            "type": "string"
+          },
+          "cause_code": {
+            "type": "string"
+          },
+          "episode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "head": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "next_safe_action": {
+            "type": "string"
+          },
+          "pull_request": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ReviewBlockerStatus"
+          },
+          "task": {
+            "$ref": "#/components/schemas/TaskId"
+          },
+          "verified_nanos": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "task",
+          "pull_request",
+          "verified_nanos",
+          "status",
+          "cause_code",
+          "cause",
+          "next_safe_action"
+        ],
+        "type": "object"
+      },
+      "ReviewBlockerDigest": {
+        "description": "The last published digest for a missing-review episode; elapsed time is deliberately absent.",
+        "properties": {
+          "change": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "change"
+        ],
+        "type": "object"
+      },
+      "ReviewBlockerStatus": {
+        "description": "A missing-review episode as a reader may show it. Held and unknown are outside blocker counts.",
+        "enum": [
+          "gap",
+          "unknown",
+          "held",
+          "resolved"
+        ],
+        "type": "string"
+      },
       "ReviewCommit": {
         "description": "A commit a dream's review packet names ([`Envelope::review_commits`]).",
         "properties": {
@@ -18922,6 +19016,50 @@
             "type": "object"
           },
           {
+            "description": "Claim one missing-review alert per episode and lead route; retries return whether it was claimed.",
+            "properties": {
+              "claim": {
+                "description": "False checks whether the alert was already claimed; true records publication.",
+                "type": "boolean"
+              },
+              "digest": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ReviewBlockerDigest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "episode": {
+                "type": "string"
+              },
+              "escalate_after": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "claim_review_blocker_alert",
+                "type": "string"
+              },
+              "task": {
+                "$ref": "#/components/schemas/TaskId"
+              }
+            },
+            "required": [
+              "kind",
+              "task",
+              "episode",
+              "claim"
+            ],
+            "type": "object"
+          },
+          {
             "$ref": "#/components/schemas/MilestoneOp",
             "description": "Act on a milestone ([`MilestoneOp`]).",
             "properties": {
@@ -19152,6 +19290,33 @@
             "type": "object"
           },
           {
+            "description": "Whether this lead first claimed this missing-review episode.",
+            "properties": {
+              "claimed": {
+                "type": "boolean"
+              },
+              "digest": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ReviewBlockerDigest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome": {
+                "const": "review_blocker_alert_claimed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcome",
+              "claimed"
+            ],
+            "type": "object"
+          },
+          {
             "properties": {
               "items": {
                 "items": {
@@ -19335,6 +19500,39 @@
             "type": "object"
           },
           {
+            "description": "Missing first-approval evidence for a task, a board, or all boards; never the private forge state.",
+            "properties": {
+              "board": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/BoardPrefix"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "kind": {
+                "const": "review_blockers",
+                "type": "string"
+              },
+              "task": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
             "description": "The required parent chain of linked result pull requests, from the forge state the signer may read.",
             "properties": {
               "kind": {
@@ -19408,6 +19606,25 @@
             },
             "required": [
               "outcome"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "const": "review_blockers",
+                "type": "string"
+              },
+              "reviews": {
+                "items": {
+                  "$ref": "#/components/schemas/ReviewBlocker"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "outcome",
+              "reviews"
             ],
             "type": "object"
           },

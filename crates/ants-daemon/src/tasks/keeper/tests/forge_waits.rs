@@ -623,6 +623,182 @@ async fn first_review_is_assessed_without_a_wait_and_does_not_dispatch() {
 }
 
 #[tokio::test]
+async fn prolonged_missing_review_is_public_and_claimed_once_across_keeper_restarts() {
+    let Some(server) = NatsServer::start() else { return };
+    let mut colony = Colony::start(&server).await;
+    let (task, fence) = colony.task("Report a prolonged missing approval").await;
+    colony.link(&task, fence, &pull_url(443)).await;
+    let mut pull = missing(&colony, &task, 443).await;
+    colony.judged().await;
+    let kv = colony.stores.tasks.exact_bucket(ants_proto::FORGE_CURSORS_BUCKET).await.unwrap();
+    let key = format!("first_review.{}", task.key());
+    let mut record: Value = serde_json::from_slice(&kv.get(&key).await.unwrap().unwrap()).unwrap();
+    let episode = record["episode"].as_str().unwrap().to_owned();
+    assert_eq!(read(&colony, &task).await, ants_proto::TaskReadOutcome::ReviewBlockers { reviews: Vec::new() });
+    record["duration"] = (ants_proto::REVIEW_BLOCKER_AFTER_NS + 1).into();
+    kv.put(&key, serde_json::to_vec(&record).unwrap()).await.unwrap();
+    let ants_proto::TaskReadOutcome::ReviewBlockers { reviews: found } = read(&colony, &task).await else {
+        panic!("wrong answer")
+    };
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].status, ants_proto::ReviewBlockerStatus::Gap);
+    assert_eq!(found[0].episode.as_deref(), Some(episode.as_str()));
+    assert_eq!(found[0].head, Some("abcdef1234567890abcdef1234567890abcdef12".to_owned()));
+    assert!(found[0].cause.contains("no review policy") || found[0].cause.contains("board has no review policy"));
+    let claim = || {
+        TaskRequest::new(
+            &Requester::Ant(p("dev-a")),
+            TaskOp::ClaimReviewBlockerAlert {
+                task: task.clone(),
+                episode: episode.clone(),
+                claim: true,
+                escalate_after: None,
+                digest: None,
+            },
+        )
+    };
+    assert_eq!(
+        colony.keeper.answer(&claim()).await.unwrap(),
+        TaskOutcome::ReviewBlockerAlertClaimed { claimed: true, digest: None }
+    );
+    colony.restart().await;
+    let probe = TaskRequest::new(
+        &Requester::Ant(p("dev-a")),
+        TaskOp::ClaimReviewBlockerAlert {
+            task: task.clone(),
+            episode: episode.clone(),
+            claim: false,
+            escalate_after: None,
+            digest: None,
+        },
+    );
+    assert_eq!(
+        colony.keeper.answer(&probe).await.unwrap(),
+        TaskOutcome::ReviewBlockerAlertClaimed { claimed: true, digest: None }
+    );
+    assert_eq!(
+        colony.keeper.answer(&claim()).await.unwrap(),
+        TaskOutcome::ReviewBlockerAlertClaimed { claimed: false, digest: None }
+    );
+    let ledger_request = TaskRequest::new(
+        &Requester::Ant(p("dev-a")),
+        TaskOp::ReadBlockerLedger { boards: vec!["sq".parse().unwrap()] },
+    );
+    let TaskOutcome::BlockerLedger { ledger } = colony.keeper.answer(&ledger_request).await.unwrap() else {
+        panic!("wrong blocker ledger answer")
+    };
+    assert_eq!(ledger.receipts.len(), 1);
+    assert_eq!(ledger.receipts[0].key.incident_id, format!("missing_review:{task}"));
+    assert_eq!(ledger.receipts[0].key.episode_id, episode);
+    let ants_proto::TaskReadOutcome::ReviewBlockers { reviews: found } = read(&colony, &task).await else {
+        panic!("wrong answer")
+    };
+    assert_eq!(found[0].episode.as_deref(), Some(episode.as_str()));
+    let head = "fedcba9876543210fedcba9876543210fedcba98";
+    pull["head"] = head.into();
+    pull["review_status"]["head"] = head.into();
+    put(&colony.js, "pull.quang.ants.443", &pull).await;
+    colony.judged().await;
+    assert_eq!(read(&colony, &task).await, ants_proto::TaskReadOutcome::ReviewBlockers { reviews: Vec::new() });
+    let TaskOutcome::BlockerLedger { ledger } = colony.keeper.answer(&ledger_request).await.unwrap() else {
+        panic!("wrong blocker ledger answer")
+    };
+    assert_eq!(ledger.receipts.len(), 1);
+    assert!(ledger.receipts[0].resolved_at.is_some());
+    let mut next = colony.first_review(&task).await;
+    let next_episode = next["episode"].as_str().unwrap().to_owned();
+    assert_ne!(next_episode, episode);
+    next["duration"] = (ants_proto::REVIEW_BLOCKER_AFTER_NS + 1).into();
+    kv.put(&key, serde_json::to_vec(&next).unwrap()).await.unwrap();
+    let next_claim = TaskRequest::new(
+        &Requester::Ant(p("dev-a")),
+        TaskOp::ClaimReviewBlockerAlert {
+            task: task.clone(),
+            episode: next_episode,
+            claim: true,
+            escalate_after: None,
+            digest: None,
+        },
+    );
+    assert_eq!(
+        colony.keeper.answer(&next_claim).await.unwrap(),
+        TaskOutcome::ReviewBlockerAlertClaimed { claimed: true, digest: None }
+    );
+}
+
+async fn read(colony: &Colony, task: &TaskId) -> ants_proto::TaskReadOutcome {
+    let request = read_of(
+        &p("dev-a"),
+        ants_proto::TaskReadOp::ReviewBlockers { board: Some("sq".parse().unwrap()), task: Some(task.clone()) },
+    );
+    colony.keeper.answer_read(&request).await.unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn missing_review_claims_escalate_at_the_tier_and_persist_digest_evidence() {
+    let Some(server) = NatsServer::start() else { return };
+    let mut colony = Colony::start(&server).await;
+    let (task, fence) = colony.task("Escalate a prolonged missing approval").await;
+    colony.link(&task, fence, &pull_url(443)).await;
+    missing(&colony, &task, 443).await;
+    colony.judged().await;
+    let kv = colony.stores.tasks.exact_bucket(ants_proto::FORGE_CURSORS_BUCKET).await.unwrap();
+    let key = format!("first_review.{}", task.key());
+    let mut record = colony.first_review(&task).await;
+    let episode = record["episode"].as_str().unwrap().to_owned();
+    let claim = |by: &str, claim, escalate_after, digest| {
+        TaskRequest::new(
+            &Requester::Ant(p(by)),
+            TaskOp::ClaimReviewBlockerAlert {
+                task: task.clone(),
+                episode: episode.clone(),
+                claim,
+                escalate_after,
+                digest,
+            },
+        )
+    };
+    let digest =
+        |id: &str, change: &str| Some(ants_proto::ReviewBlockerDigest { id: id.into(), change: change.into() });
+    record["duration"] = (ants_proto::REVIEW_BLOCKER_AFTER_NS + 9).into();
+    kv.put(&key, serde_json::to_vec(&record).unwrap()).await.unwrap();
+    for after in [None, Some(0), Some(10)] {
+        assert_eq!(
+            colony.keeper.answer(&claim("boss", true, after, None)).await.unwrap(),
+            TaskOutcome::ReviewBlockerAlertClaimed { claimed: false, digest: None }
+        );
+    }
+    assert_eq!(
+        colony.keeper.answer(&claim("dev-a", true, None, digest("old", "first"))).await.unwrap(),
+        TaskOutcome::ReviewBlockerAlertClaimed { claimed: true, digest: digest("old", "first") }
+    );
+    record = colony.first_review(&task).await;
+    record["duration"] = (ants_proto::REVIEW_BLOCKER_AFTER_NS + 10).into();
+    kv.put(&key, serde_json::to_vec(&record).unwrap()).await.unwrap();
+    assert_eq!(
+        colony.keeper.answer(&claim("boss", true, Some(10), digest("ancestor", "first"))).await.unwrap(),
+        TaskOutcome::ReviewBlockerAlertClaimed { claimed: true, digest: digest("ancestor", "first") }
+    );
+    colony.restart().await;
+    assert_eq!(
+        colony.keeper.answer(&claim("boss", false, Some(10), None)).await.unwrap(),
+        TaskOutcome::ReviewBlockerAlertClaimed { claimed: true, digest: digest("ancestor", "first") }
+    );
+    assert_eq!(
+        colony.keeper.answer(&claim("dev-a", false, None, None)).await.unwrap(),
+        TaskOutcome::ReviewBlockerAlertClaimed { claimed: true, digest: digest("old", "first") }
+    );
+    assert_eq!(
+        colony.keeper.answer(&claim("dev-a", true, None, digest("new", "second"))).await.unwrap(),
+        TaskOutcome::ReviewBlockerAlertClaimed { claimed: false, digest: digest("new", "second") }
+    );
+    assert_eq!(
+        colony.keeper.answer(&claim("dev-a", false, None, None)).await.unwrap(),
+        TaskOutcome::ReviewBlockerAlertClaimed { claimed: true, digest: digest("new", "second") }
+    );
+}
+
+#[tokio::test]
 async fn first_review_replays_board_pause_and_resume_across_restart() {
     let Some(server) = NatsServer::start() else { return };
     let mut colony = Colony::start(&server).await;

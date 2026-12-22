@@ -771,6 +771,7 @@ fn result_stack_concerns_name_the_root_and_unknown_is_not_a_blocker() {
         task: id("stack"),
         priority: 1,
         episode: Some("result_conflict:#138".to_owned()),
+        change: None,
         line: "sq-stack: root #138 conflicts; affected: sq-stack".to_owned(),
     });
     digest.items.push(Item {
@@ -778,6 +779,7 @@ fn result_stack_concerns_name_the_root_and_unknown_is_not_a_blocker() {
         task: id("stack"),
         priority: 1,
         episode: Some("result_stack_evidence".to_owned()),
+        change: None,
         line: "the forge state lacks #140".to_owned(),
     });
     let text = digest.text();
@@ -815,6 +817,7 @@ fn result_digest_only_reports_a_missing_owner_after_open_evidence_returns() {
         policy: None,
         policy_error: None,
         forge: unknown,
+        reviews: None,
         now: Utc::now(),
         clock: Clock::Server,
     };
@@ -892,6 +895,7 @@ fn digest_alerts_the_successor_for_expired_holds_on_deeper_or_closed_converging_
                     }],
                     unknown: None,
                 }),
+                reviews: None,
                 now: Utc::now(),
                 clock: Clock::Server,
             })

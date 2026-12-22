@@ -66,6 +66,17 @@ pub enum TaskOp {
     ResolveBlockerReceipt {
         key: BlockerReceiptKey,
     },
+    /// Claim one missing-review alert per episode and lead route; retries return whether it was claimed.
+    ClaimReviewBlockerAlert {
+        task: TaskId,
+        episode: String,
+        /// False checks whether the alert was already claimed; true records publication.
+        claim: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        escalate_after: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        digest: Option<super::ReviewBlockerDigest>,
+    },
     /// Act on a milestone ([`MilestoneOp`]).
     Milestone(MilestoneOp),
     /// Set a board's focus or its spillover and backlog ([`FocusOp`]).
@@ -78,6 +89,7 @@ impl TaskOp {
         matches!(
             self,
             Self::ReadBlockerLedger { .. }
+                | Self::ClaimReviewBlockerAlert { .. }
                 | Self::PrepareBlockerBatch { .. }
                 | Self::MarkBatchDispatched { .. }
                 | Self::TakeBlockerBatch { .. }
@@ -194,6 +206,7 @@ impl TaskRequest {
     pub fn task(&self) -> Option<&TaskId> {
         match &self.op {
             TaskOp::Change { task, .. } => Some(task),
+            TaskOp::ClaimReviewBlockerAlert { task, .. } => Some(task),
             _ => None,
         }
     }
@@ -341,6 +354,12 @@ pub enum TaskOutcome {
         batch: Box<PendingBlockerBatch>,
     },
     LedgerChanged,
+    /// Whether this lead first claimed this missing-review episode.
+    ReviewBlockerAlertClaimed {
+        claimed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        digest: Option<super::ReviewBlockerDigest>,
+    },
     BatchAccepted {
         items: Vec<BlockerBatchItem>,
         prompt_text: String,

@@ -8,6 +8,41 @@ use uuid::Uuid;
 use super::BoardPrefix;
 use crate::UserId;
 
+/// The keeper's public projection of a missing first approval, without forge credentials or private evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ReviewBlocker {
+    pub task: super::TaskId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode: Option<String>,
+    pub pull_request: String,
+    pub head: Option<String>,
+    pub verified_nanos: u64,
+    pub status: ReviewBlockerStatus,
+    pub cause_code: String,
+    pub cause: String,
+    pub next_safe_action: String,
+}
+
+/// The last published digest for a missing-review episode; elapsed time is deliberately absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ReviewBlockerDigest {
+    pub id: String,
+    pub change: String,
+}
+
+/// A missing-review episode as a reader may show it. Held and unknown are outside blocker counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewBlockerStatus {
+    Gap,
+    Unknown,
+    Held,
+    Resolved,
+}
+
+/// The strict threshold, in verified nanoseconds, for a prolonged missing first approval.
+pub const REVIEW_BLOCKER_AFTER_NS: u64 = 600_000_000_000;
+
 /// The number of routes represented in one digest. Overflow routes remain eligible for the next batch.
 pub const MAX_BLOCKER_BATCH_ITEMS: usize = 20;
 
@@ -41,6 +76,17 @@ impl BlockerReceiptKey {
         };
         Self { board, recipient, tier, incident_id, episode_id }
     }
+
+    /// Route a missing first approval without changing the incident across causes or heads.
+    pub fn for_missing_review(
+        board: BoardPrefix,
+        recipient: UserId,
+        tier: usize,
+        task: &super::TaskId,
+        episode: String,
+    ) -> Self {
+        Self { board, recipient, tier, incident_id: format!("missing_review:{task}"), episode_id: episode }
+    }
 }
 
 /// The receipt for a route represented in a successfully handled lead digest.
@@ -51,6 +97,11 @@ pub struct BlockerReceipt {
     pub batch_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_digest: Option<ReviewBlockerDigest>,
+    /// When this receipt last changed its published missing-review wake ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_digest_at: Option<DateTime<Utc>>,
 }
 
 /// A represented route and its bounded, redacted line.

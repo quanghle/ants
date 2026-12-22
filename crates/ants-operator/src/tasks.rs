@@ -85,6 +85,7 @@ pub async fn blockers(
     stores: &Stores,
     boards: &[Board],
     read: &Tasks,
+    reviews: Option<Vec<ants_proto::ReviewBlocker>>,
 ) -> ants_client::blockers::Blockers {
     let colony = crate::ants::colony::read(js).await.ok();
     let urls = read.set.result_urls();
@@ -105,8 +106,33 @@ pub async fn blockers(
         unreadable: &read.unreadable,
         colony: colony.as_deref(),
         forge,
+        reviews,
     };
     ants_daemon::tasks::blockers::derive(stores, read, None).await
+}
+
+/// A CLI's public keeper read, scoped to a task or board when named.
+pub async fn review_blockers(
+    nats: &crate::connection::Nats<'_>,
+    client: &async_nats::Client,
+    board: Option<&ants_proto::BoardPrefix>,
+    task: Option<&ants_proto::TaskId>,
+) -> Option<Vec<ants_proto::ReviewBlocker>> {
+    if nats.me.role.is_human() {
+        let shared = crate::shared::client(nats, client.clone(), "ants-cli")?;
+        let op = ants_proto::TaskReadOp::ReviewBlockers { board: board.cloned(), task: task.cloned() };
+        match crate::cmd::milestone::read_within(&shared, op, std::time::Duration::from_secs(3)).await {
+            Ok(ants_proto::TaskReadOutcome::ReviewBlockers { reviews }) => Some(reviews),
+            Err(e) => {
+                tracing::debug!(error = format!("{e:#}"), "reading missing reviews");
+                None
+            }
+            _ => None,
+        }
+    } else {
+        let keeping = ants_daemon::tasks::keeper::Keeping::signer(client.clone());
+        ants_daemon::tasks::blockers::reviews(&keeping, &nats.me.id, board, task).await.ok()
+    }
 }
 
 /// `found` as lines under a `blockers:` heading ([`blocker_text`]), then the detectors of `unknown` that could not judge.
@@ -122,13 +148,18 @@ pub fn blocker_text(blocker: &Blocker) -> [String; 2] {
     let owner = &blocker.owner;
     let lead = owner.lead.as_ref().map_or_else(|| "no lead".to_owned(), |l| format!("lead {l}"));
     let assignee = owner.assignee.as_ref().map_or_default(|a| format!(", assignee {a}"));
+    let board_owner = if blocker.kind == ants_client::blockers::BlockerKind::MissingReview {
+        format!(", owner {}", owner.board_owner)
+    } else {
+        String::new()
+    };
     let elapsed = blocker.elapsed_secs.map_or_else(
         || "for an unknown time".to_owned(),
         |secs| format!("for {}", short(std::time::Duration::from_secs(secs))),
     );
     [
         format!(
-            "  [{}] {} (board {}, team {}, {lead}{assignee}) {elapsed}: {}",
+            "  [{}] {} (board {}, team {}, {lead}{assignee}{board_owner}) {elapsed}: {}",
             blocker.kind.as_str(),
             blocker.task.task,
             owner.board,
@@ -141,7 +172,8 @@ pub fn blocker_text(blocker: &Blocker) -> [String; 2] {
 
 /// A detector that could not judge, in a line.
 pub fn unknown_text(detector: &UnknownDetector) -> String {
-    format!("  [{}] unknown: {}", detector.kind.as_str(), detector.detail)
+    let status = if detector.reason == ants_client::blockers::UnknownReason::Held { "held" } else { "unknown" };
+    format!("  [{}] {status}: {}", detector.kind.as_str(), detector.detail)
 }
 
 /// Where the CLI asks for a change of the tasks: of `ants signer` with a human's credentials, which write nothing of

@@ -126,6 +126,13 @@ pub enum TaskReadOp {
     TaskWhy {
         task: TaskId,
     },
+    /// Missing first-approval evidence for a task, a board, or all boards; never the private forge state.
+    ReviewBlockers {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        board: Option<BoardPrefix>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<TaskId>,
+    },
     /// The required parent chain of linked result pull requests, from the forge state the signer may read.
     ResultStacks {
         urls: Vec<String>,
@@ -161,6 +168,14 @@ impl TaskReadOp {
                 super::milestone::check_batch("removal preview", tasks).or_else(invalid)
             }
             Self::TaskWhy { .. } => Ok(()),
+            Self::ReviewBlockers { board, task } => {
+                if let (Some(board), Some(task)) = (board, task)
+                    && task.board() != *board
+                {
+                    return invalid(format!("task {task} is not on board {board}"));
+                }
+                Ok(())
+            }
             Self::ResultStacks { urls } if urls.len() > 256 => invalid("at most 256 result pull requests".to_owned()),
             Self::ResultStacks { .. } => Ok(()),
         }
@@ -233,6 +248,9 @@ pub enum TaskReadOutcome {
     Milestone(Box<MilestoneSnapshot>),
     RemovalPreview(Box<RemovalPreview>),
     TaskWhy(Box<TaskWhySnapshot>),
+    ReviewBlockers {
+        reviews: Vec<super::ReviewBlocker>,
+    },
     ResultStacks(Box<crate::forge::ResultStackEvidence>),
     /// The keeper's definitive answer: a reader drops what it cached of the resource, never a transient failure.
     Denied(TaskReadDenial),

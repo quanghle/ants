@@ -276,6 +276,8 @@ fn cycle() -> ants_client::blockers::Blocker {
         cause: "circular wait over 2 tasks: ot-b -> sq-a -> ot-b; no lead on board ot".into(),
         since: Some(ago(120)),
         elapsed_secs: Some(7200),
+        pull_request: None,
+        head: None,
         next_safe_action: "`ants task remove-dependency ot-b sq-a` breaks it; keep required reviews".into(),
     }
 }

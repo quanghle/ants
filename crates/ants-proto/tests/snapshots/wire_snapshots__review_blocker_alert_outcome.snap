@@ -1,0 +1,12 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "outcome": "review_blocker_alert_claimed",
+  "claimed": true,
+  "digest": {
+    "id": "digest:dev-a:123",
+    "change": "missing"
+  }
+}

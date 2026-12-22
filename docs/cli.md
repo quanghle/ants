@@ -185,6 +185,9 @@ ends with the same `blockers:` section for the board (`--json`: `blockers` and `
 board by id, board and state alone), and `ants task show` and `ants task why` list the blockers naming the task
 (`--json`: `blockers`). A task of untrusted origin is named by id alone. In `ants chat`, `/board blockers [PREFIX]`
 prints the same in the pager; the board's view there shows no blockers yet.
+`missing_review` blockers name the board owner, pull request and exact head; in JSON, `pull_request` and `head`
+are separate fields alongside `episode_id`, `cause_code`, `elapsed_secs` and `next_safe_action`. Only more than
+600 verified seconds qualifies. Held and unknown evidence is listed separately and does not add to the blocker count.
 
 ### Colony settings
 

@@ -152,7 +152,12 @@ before delivery and retry the same ID through a deduplicating receiver after a c
   Update owner, task, PR, head, duration, cause and safe next action in place. Alert once per episode,
   clear on resolution and show unknown or held outside counts. Exclude approval-blocked pulls from idle
   merge reporting. Reuse the [blocker ledger](colony-blockers.md) delivery path and add a missing-review kind to
-  `ants-client` for both views.
+  `ants-client` for both views. The public read projects no forge input; board blockers additionally expose
+  `pull_request` and `head` as structured fields. The lead's alert is claimed in the private episode and copied
+  to the shared ledger as `missing_review:TASK` and the episode; a ledger read resolves the route on a verified ending.
+  The board lead is eligible immediately after qualification; ancestors follow the same escalation interval as
+  stalls, measured in verified time beyond the threshold. The private claim and ledger also retain the published
+  digest ID and stable cause/action so a restarted lead can replace an unread changed entry without alerting again.
 - **ants-ynm** samples at each timer setting under the attempt fence. Prove exactly one open result
   (deduplicate aliases and check all result links), same episode and approval alone blocking at both
   settings. Persist the first wait revision, actual firing and immediately following setting with their

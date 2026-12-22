@@ -1,12 +1,14 @@
 //! Private revisioned episode records and independent task/board history replay.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use ants_client::tasks::{KeyMessage, is_milestone_key, read_record};
 use ants_proto::forge::ForgePull;
 use ants_proto::{
     Board, BoardPrefix, FOCUS_KEY, FORGE_CURSORS_BUCKET, FORGE_STATE_BUCKET, FocusRecord, FocusTable, Milestone,
-    MilestoneId, MilestonePolicy, MilestoneRecord, Task, TaskId, TaskKind, TaskState, TeamDirectory,
+    MilestoneId, MilestonePolicy, MilestoneRecord, REVIEW_BLOCKER_AFTER_NS, ReviewBlocker, ReviewBlockerStatus, Task,
+    TaskId, TaskKind, TaskState, TeamDirectory,
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -44,6 +46,8 @@ pub(super) struct Record {
     pub result: Option<String>,
     pub timer_evidence: BTreeMap<String, String>,
     pub receipts: BTreeMap<String, String>,
+    #[serde(default)]
+    pub digests: BTreeMap<String, ants_proto::ReviewBlockerDigest>,
     #[serde(default)]
     pub ended_episodes: Vec<EndedEpisode>,
     #[serde(default)]
@@ -87,6 +91,7 @@ impl Record {
             result: None,
             timer_evidence: BTreeMap::new(),
             receipts: BTreeMap::new(),
+            digests: BTreeMap::new(),
             ended_episodes: Vec::new(),
             dispatch_obstacles: BTreeMap::new(),
         }
@@ -99,6 +104,211 @@ pub(super) fn record_key(id: &TaskId) -> String {
 
 fn decode(value: &[u8]) -> Result<Record> {
     serde_json::from_slice(value).context("decoding first review evidence")
+}
+
+pub(in crate::tasks::keeper) async fn review_resolved(
+    stores: &crate::tasks::Stores,
+    id: &TaskId,
+    episode: &str,
+) -> Result<bool> {
+    let kv = stores.tasks.exact_bucket(FORGE_CURSORS_BUCKET).await?;
+    let (Some(record), _) = read(&kv, &record_key(id)).await? else { return Ok(false) };
+    Ok(record.ended_episodes.iter().any(|ended| ended.id == episode)
+        || (record.ended && record.episode.as_deref() == Some(episode)))
+}
+
+/// A probe reports an existing receipt; a claim records publication. Retries and keeper restarts reuse it.
+pub(in crate::tasks::keeper) async fn claim(
+    keeper: &Keeper,
+    by: &ants_proto::UserId,
+    id: &TaskId,
+    episode: &str,
+    claim: bool,
+    escalate_after: Option<u64>,
+    digest: Option<&ants_proto::ReviewBlockerDigest>,
+) -> Result<ants_proto::TaskOutcome> {
+    let Some(board) = keeper.stores.board(&id.board()).await? else {
+        return Ok(ants_proto::TaskOutcome::Refused {
+            refusal: ants_proto::TaskRefusal::NoSuchBoard { board: id.board() },
+        });
+    };
+    let directory = keeper.directory().await?;
+    let chain = crate::tasks::leads::chain(&directory, &board.team);
+    let Some(tier) = chain.iter().position(|lead| lead == by) else {
+        return Ok(ants_proto::TaskOutcome::Refused {
+            refusal: ants_proto::TaskRefusal::Invalid { why: format!("{by} does not lead board {}", board.prefix) },
+        });
+    };
+    let kv = keeper.stores.tasks.exact_bucket(FORGE_CURSORS_BUCKET).await?;
+    let key = record_key(id);
+    for _ in 0..crate::tasks::keeper::TRIES {
+        let (Some(mut record), rev) = read(&kv, &key).await? else {
+            return Ok(ants_proto::TaskOutcome::ReviewBlockerAlertClaimed { claimed: false, digest: None });
+        };
+        let receipt = format!("alert:{by}");
+        if record.episode.as_deref() != Some(episode)
+            || record.ended
+            || record.assessment.disposition != Disposition::Gap
+            || record.duration <= REVIEW_BLOCKER_AFTER_NS
+            || crate::tasks::leads::review_tier(record.duration, escalate_after) < tier
+        {
+            return Ok(ants_proto::TaskOutcome::ReviewBlockerAlertClaimed { claimed: false, digest: None });
+        }
+        if record.receipts.contains_key(&receipt) {
+            if claim
+                && let Some(digest) = digest
+                && record.digests.get(&receipt) != Some(digest)
+            {
+                record.digests.insert(receipt.clone(), digest.clone());
+                if kv.update(&key, serde_json::to_vec(&record)?, rev).await? {
+                    return Ok(ants_proto::TaskOutcome::ReviewBlockerAlertClaimed {
+                        claimed: false,
+                        digest: Some(digest.clone()),
+                    });
+                }
+                continue;
+            }
+            return Ok(ants_proto::TaskOutcome::ReviewBlockerAlertClaimed {
+                claimed: !claim,
+                digest: record.digests.get(&receipt).cloned(),
+            });
+        }
+        if !claim {
+            return Ok(ants_proto::TaskOutcome::ReviewBlockerAlertClaimed { claimed: false, digest: None });
+        }
+        record.receipts.insert(receipt.clone(), episode.to_owned());
+        if let Some(digest) = digest {
+            record.digests.insert(format!("alert:{by}"), digest.clone());
+        }
+        if kv.update(&key, serde_json::to_vec(&record)?, rev).await? {
+            return Ok(ants_proto::TaskOutcome::ReviewBlockerAlertClaimed { claimed: true, digest: digest.cloned() });
+        }
+    }
+    anyhow::bail!("missing-review alert kept changing")
+}
+
+/// The board-visible assessment, never private forge data. Unknown and held suppress a blocker, not its episode.
+pub(in crate::tasks::keeper) async fn projections(
+    stores: &crate::tasks::Stores,
+    board: Option<&BoardPrefix>,
+    task: Option<&TaskId>,
+) -> Result<Vec<ReviewBlocker>> {
+    let kv = stores.tasks.exact_bucket(FORGE_CURSORS_BUCKET).await?;
+    let mut found = Vec::new();
+    let mut add = |key: &str, value: &[u8]| -> Result<()> {
+        let Some(id) = key.strip_prefix("first_review.").and_then(|key| TaskId::from_key(key).ok()) else {
+            return Ok(());
+        };
+        if board.is_some_and(|board| id.board() != *board) || task.is_some_and(|task| id != *task) {
+            return Ok(());
+        }
+        let record = decode(value)?;
+        if let Some(blocker) = project(&id, &record) {
+            found.push(blocker);
+        }
+        Ok(())
+    };
+    if let Some(task) = task {
+        if let Lookup::Value(value) = kv.lookup(record_key(task)).await? {
+            add(&record_key(task), &value)?;
+        }
+    } else {
+        let mut error = None;
+        kv.scan("first_review.>", |key, value| {
+            if error.is_none() {
+                error = add(key, value).err();
+            }
+        })
+        .await?;
+        if let Some(error) = error {
+            return Err(error);
+        }
+    }
+    found.sort_by(|a, b| a.task.cmp(&b.task));
+    Ok(found)
+}
+
+fn project(id: &TaskId, record: &Record) -> Option<ReviewBlocker> {
+    let key = record.assessment.key.as_ref();
+    if key.is_none()
+        && (record.assessment.disposition != Disposition::Unknown
+            || record.result.is_none()
+            || record.assessment.reason == "forge_missing")
+    {
+        return None;
+    }
+    let status = match record.assessment.disposition {
+        Disposition::Gap if record.duration > REVIEW_BLOCKER_AFTER_NS => ReviewBlockerStatus::Gap,
+        Disposition::Gap => return None,
+        Disposition::Unknown => ReviewBlockerStatus::Unknown,
+        Disposition::Held => ReviewBlockerStatus::Held,
+        Disposition::Ended | Disposition::Covered => {
+            if record
+                .episode
+                .as_ref()
+                .is_none_or(|episode| record.ended_episodes.last().is_none_or(|ended| ended.id != *episode))
+            {
+                return None;
+            }
+            ReviewBlockerStatus::Resolved
+        }
+    };
+    if status == ReviewBlockerStatus::Gap && record.episode.is_none() {
+        return None;
+    }
+    let mut cause = match record.assessment.reason.as_str() {
+        "missing_aspects" => "first approval still missing".to_owned(),
+        "no_policy" => "board has no review policy".to_owned(),
+        reason => reason.replace('_', " "),
+    };
+    if record.assessment.lost_approval == Some(true) {
+        cause.push_str("; an earlier approval was lost on push");
+    }
+    let obstacles = record
+        .assessment
+        .missing
+        .iter()
+        .filter_map(|missing| missing.remedy.as_ref().map(|remedy| format!("{}: {remedy}", missing.aspect)))
+        .collect::<Vec<_>>();
+    if !obstacles.is_empty() {
+        let _ = write!(cause, "; {}", obstacles.join("; "));
+    } else if !record.assessment.missing.is_empty() {
+        let _ = write!(
+            cause,
+            "; missing: {}",
+            record.assessment.missing.iter().map(|missing| missing.aspect.as_str()).collect::<Vec<_>>().join(", ")
+        );
+    }
+    let action = if record.assessment.reason == "no_policy" {
+        record.dispatch_obstacles.get("policy").map_or_else(
+            || format!("Ask a human to set a review policy: `ants board set {} --review ASPECT=WHO`", id.board()),
+            |obstacle| obstacle.reason.clone(),
+        )
+    } else if let Some(remedy) = record.assessment.missing.iter().find_map(|missing| missing.remedy.as_ref()) {
+        remedy.clone()
+    } else if status == ReviewBlockerStatus::Gap {
+        format!("Check `ants task show {id}` and the pull request; request or reopen the missing review")
+    } else if status == ReviewBlockerStatus::Held {
+        "Wait for the recorded hold to lift; do not bypass it".to_owned()
+    } else if status == ReviewBlockerStatus::Unknown {
+        "Wait for fresh, unambiguous forge evidence; do not infer coverage".to_owned()
+    } else {
+        "No action: the missing-review episode ended".to_owned()
+    };
+    Some(ReviewBlocker {
+        task: id.clone(),
+        episode: record.episode.clone(),
+        pull_request: record
+            .result
+            .clone()
+            .or_else(|| key.map(|key| format!("{}/{}/{}#{}", key.origin, key.account, key.repo, key.number)))?,
+        head: key.and_then(|key| key.head.clone()),
+        verified_nanos: record.duration,
+        status,
+        cause_code: record.assessment.reason.clone(),
+        cause,
+        next_safe_action: action,
+    })
 }
 
 async fn read(kv: &DirectKv, key: &str) -> Result<(Option<Record>, u64)> {
@@ -258,6 +468,7 @@ fn apply(record: &mut Record, mut next: Assessment, now: DateTime<Utc>, source: 
         record.last_server = None;
         record.timer_evidence.clear();
         record.receipts.clear();
+        record.digests.clear();
         record.dispatch_obstacles.clear();
     } else if record.assessment.source.as_deref() != source {
         record.last_sample = None;
@@ -1198,6 +1409,58 @@ async fn linked_at(kv: &DirectKv, id: &TaskId, url: Option<&str>, state: &State)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_review_projection_is_strict_and_keeps_held_unknown_and_resolution_separate() {
+        let now = "2026-12-20T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        for number in [435, 443] {
+            let id: TaskId = "sq-one".parse().unwrap();
+            let key = Key {
+                task: id.clone(),
+                origin: "https://hub.example".into(),
+                account: "quang".into(),
+                repo: "ants".into(),
+                number,
+                head: Some("abcdef1234567890abcdef1234567890abcdef12".into()),
+            };
+            let mut next = assessment(Some(key), Disposition::Gap, "missing_aspects");
+            next.source = Some("s1".into());
+            next.covered_at = Some(now);
+            let mut record = Record::new(next.clone(), 0, 0);
+            apply(&mut record, next.clone(), now, Some("s1"));
+            for duration in [599_000_000_000, REVIEW_BLOCKER_AFTER_NS - 1, REVIEW_BLOCKER_AFTER_NS] {
+                record.duration = duration;
+                assert!(project(&id, &record).is_none());
+            }
+            record.duration = REVIEW_BLOCKER_AFTER_NS + 1;
+            let found = project(&id, &record).unwrap();
+            assert_eq!(found.status, ReviewBlockerStatus::Gap);
+            assert_eq!(found.episode, record.episode.clone());
+            assert_eq!(found.head, record.assessment.key.as_ref().unwrap().head);
+            assert!(found.pull_request.ends_with(&format!("#{number}")));
+            record.assessment.missing.push(super::super::Obstacle {
+                aspect: "code".into(),
+                reason: "no_current_review".into(),
+                child: None,
+                remedy: Some("reopen the failed review".into()),
+            });
+            let failed = project(&id, &record).unwrap();
+            assert!(failed.cause.contains("reopen the failed review"));
+            assert_eq!(failed.next_safe_action, "reopen the failed review");
+            next.disposition = Disposition::Unknown;
+            next.reason = "forge_stale".into();
+            apply(&mut record, next.clone(), now, Some("s1"));
+            assert_eq!(project(&id, &record).unwrap().status, ReviewBlockerStatus::Unknown);
+            next.disposition = Disposition::Held;
+            next.reason = "draft".into();
+            apply(&mut record, next.clone(), now, Some("s1"));
+            assert_eq!(project(&id, &record).unwrap().status, ReviewBlockerStatus::Held);
+            next.disposition = Disposition::Ended;
+            next.reason = "approved".into();
+            apply(&mut record, next, now, Some("s1"));
+            assert_eq!(project(&id, &record).unwrap().status, ReviewBlockerStatus::Resolved);
+        }
+    }
 
     #[test]
     fn a_proven_rename_normalizes_both_result_identities_without_changing_unrelated_pulls() {

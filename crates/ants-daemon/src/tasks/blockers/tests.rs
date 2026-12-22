@@ -90,7 +90,15 @@ async fn latest_milestone_and_focus_records_report_and_clear_a_manual_review() {
         channel: None,
     };
     let stored = set.tasks().map(|t| StoredTask { task: t.clone(), last: 1 }).collect::<Vec<_>>();
-    let read = Read { boards: &[board], tasks: &stored, set: &set, unreadable: &[], colony: None, forge: Forge::None };
+    let read = Read {
+        boards: &[board],
+        tasks: &stored,
+        set: &set,
+        unreadable: &[],
+        colony: None,
+        forge: Forge::None,
+        reviews: None,
+    };
     let found = derive(&stores, read, Some(&held)).await;
     assert_eq!(found.naming(&held).len(), 1);
     assert_eq!(found.naming(&held)[0].kind, BlockerKind::FocusHold);

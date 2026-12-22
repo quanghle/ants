@@ -1,0 +1,21 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "key": {
+    "board": "sq",
+    "recipient": "dev-a",
+    "tier": 0,
+    "incident_id": "missing_review:sq-a",
+    "episode_id": "episode"
+  },
+  "first_alerted_at": "2025-01-01T12:03:00Z",
+  "batch_id": "blocker-batch:dev-a:019a7d2e-0000-7000-8000-000000000005",
+  "resolved_at": "2025-01-01T12:04:00Z",
+  "review_digest": {
+    "id": "digest:dev-a:123",
+    "change": "missing"
+  },
+  "review_digest_at": "2025-01-01T12:05:00Z"
+}

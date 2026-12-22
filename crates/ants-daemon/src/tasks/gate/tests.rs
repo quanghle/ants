@@ -37,11 +37,13 @@ async fn started() -> Option<(NatsServer, Stores, Asker, TaskId, ThreadId, u64)>
 
 fn ordinary(lead: &UserId) -> Envelope {
     let digest = super::super::leads::Digest {
+        notes: Vec::new(),
         items: vec![super::super::leads::Item {
             concern: super::super::leads::Concern::Held,
             task: "sq-a".parse().unwrap(),
             priority: 2,
             episode: None,
+            change: None,
             line: "held".to_owned(),
         }],
     };

@@ -169,6 +169,8 @@ pub struct Plan {
     /// A failed observation leaves any earlier digest item of this board or task unconfirmed.
     pub(super) unreadable_boards: BTreeSet<BoardPrefix>,
     pub(super) unconfirmed: BTreeSet<(Concern, TaskId)>,
+    pub(super) boards: BTreeSet<BoardPrefix>,
+    pub(super) linked_reviews: bool,
     /// The global policy or tasks were not read, so previous focus pairs are unconfirmed even across boards.
     pub(super) focus_unconfirmed: bool,
 }
@@ -204,6 +206,8 @@ pub enum Concern {
     ResultUnknown,
     /// A milestone focus holds work that a focused task needs or a manual review was discovered from.
     FocusHold,
+    /// The keeper verified a prolonged missing first approval, including dispatch failures.
+    MissingReview,
 }
 
 /// One thing a digest lists.
@@ -214,6 +218,8 @@ pub struct Item {
     pub priority: u8,
     /// Which occurrence of the concern for the task it is, where there can be several: an overdue wake's id.
     pub episode: Option<String>,
+    /// The stable evidence that may update an episode without alerting again; excludes elapsed time.
+    pub change: Option<String>,
     /// The line telling it.
     pub line: String,
 }
@@ -225,6 +231,8 @@ pub type Key = (Concern, TaskId, Option<String>);
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Digest {
     pub items: Vec<Item>,
+    /// Held or uncertain review evidence: shown, not counted or alerted as a blocker.
+    pub notes: Vec<String>,
 }
 
 impl Digest {
@@ -235,11 +243,24 @@ impl Digest {
 
     /// The id of the wake carrying it for `lead`: the same for the same things, so a repeat sends nothing.
     pub fn wake_id(&self, lead: &UserId) -> String {
-        let keys: Vec<String> = self
-            .keys()
+        let changes = self
+            .items
             .iter()
-            .map(|(c, t, e)| e.as_ref().map_or_else(|| format!("{c:?}:{t}"), |e| format!("{c:?}:{t}:{e}")))
+            .map(|i| ((i.concern, i.task.clone(), i.episode.clone()), i.change.as_deref()))
+            .collect::<BTreeMap<_, _>>();
+        let mut keys: Vec<String> = changes
+            .iter()
+            .map(|((concern, task, episode), change)| {
+                let key = episode
+                    .as_ref()
+                    .map_or_else(|| format!("{concern:?}:{task}"), |e| format!("{concern:?}:{task}:{e}"));
+                change.map_or_else(|| key.clone(), |change| format!("{key}:{change}"))
+            })
             .collect();
+        if keys.is_empty() {
+            keys.extend(self.notes.iter().cloned());
+            keys.sort();
+        }
         let hash = ring::digest::digest(&ring::digest::SHA256, keys.join("\n").as_bytes());
         format!("digest:{lead}:{}", data_encoding::HEXLOWER.encode(&hash.as_ref()[..12]))
     }
@@ -260,6 +281,7 @@ impl Digest {
             (Concern::ResultStack, "Required result pull requests:"),
             (Concern::ResultUnknown, "Result stack evidence unknown (not blockers):"),
             (Concern::FocusHold, "Focused work held:"),
+            (Concern::MissingReview, "First approval missing:"),
         ];
         let mut listed = 0;
         for (concern, head) in heads {
@@ -283,6 +305,10 @@ impl Digest {
             text.push_str("\n\n");
             text.push_str(&more.to_string());
             text.push_str(" more: `task` list shows every task.");
+        }
+        for note in &self.notes {
+            text.push_str("\n- ");
+            text.push_str(note);
         }
         text.push_str(
             "\n\nAssign each to an ant that can do it, reopen a stalled task once what stalled it is dealt with, or \
@@ -365,7 +391,19 @@ fn is_idle(ant: &UserId, colony: &[ColonyEntry], entries: &[TaskDue], now: DateT
 
 /// What `look` finds to do.
 pub fn plan(look: &Look<'_>) -> Plan {
-    let mut plan = Plan { unreadable_boards: look.unreadable_boards.clone(), ..Plan::default() };
+    let mut plan = Plan {
+        unreadable_boards: look.unreadable_boards.clone(),
+        boards: look
+            .boards
+            .iter()
+            .map(|watched| watched.board.prefix.clone())
+            .chain(look.unreadable_boards.iter().cloned())
+            .collect(),
+        linked_reviews: look.boards.iter().any(|watched| {
+            watched.tasks.iter().any(|stored| !stored.task.state.is_closed() && stored.task.unlanded_result().is_some())
+        }),
+        ..Plan::default()
+    };
     if let (Some(policy), Some(tasks)) = (look.policy, look.focus_tasks) {
         for hold in focus::holds(tasks, policy, look.now) {
             for watched in look
@@ -393,6 +431,7 @@ pub fn plan(look: &Look<'_>) -> Plan {
                     task: task.id.clone(),
                     priority: task.priority,
                     episode: Some(hold.episode()),
+                    change: None,
                     line,
                 });
             }
@@ -718,6 +757,7 @@ fn look_at_wakes(look: &Look<'_>, watched: &Watched, entries: &[&TaskDue], colon
                 task: task.id.clone(),
                 priority: task.priority,
                 episode: Some(record.wake_id.clone()),
+                change: None,
                 line,
             });
         }
@@ -809,8 +849,13 @@ fn reached(since: DateTime<Utc>, after: Option<Duration>, now: DateTime<Utc>) ->
     usize::try_from(waited.as_millis() / after.as_millis().max(1)).unwrap_or(usize::MAX)
 }
 
+pub(super) fn review_tier(verified: u64, after: Option<u64>) -> usize {
+    let Some(after) = after.filter(|after| *after > 0) else { return 0 };
+    usize::try_from(verified.saturating_sub(ants_proto::REVIEW_BLOCKER_AFTER_NS) / after).unwrap_or(usize::MAX)
+}
+
 fn item(concern: Concern, task: &Task, line: String) -> Item {
-    Item { concern, task: task.id.clone(), priority: task.priority, episode: None, line }
+    Item { concern, task: task.id.clone(), priority: task.priority, episode: None, change: None, line }
 }
 
 /// A task as a digest or notice heads it: its id, priority and title, a title of untrusted origin left out.

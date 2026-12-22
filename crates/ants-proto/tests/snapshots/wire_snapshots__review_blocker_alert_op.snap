@@ -1,0 +1,15 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "kind": "claim_review_blocker_alert",
+  "task": "sq-a",
+  "episode": "episode",
+  "claim": true,
+  "escalate_after": 60,
+  "digest": {
+    "id": "digest:dev-a:123",
+    "change": "missing"
+  }
+}
