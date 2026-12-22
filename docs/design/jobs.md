@@ -415,7 +415,8 @@ Each machine is a submitter of its own, with its own key, and the colony is the 
   repeat is harmless. Before each post it settles, by what ants knows and what forage now reads, every job of another
   generation that is live or not cleared. If forage names a `backup_at`, it also settles every job cleared since then,
   less 10 minutes for the difference between two clocks. Such a job may be back as `queued`, and would run again. It is
-  found by its record, with or without a directory.
+  found by its record, with or without a directory, so the adapter posts only once it has read all of the machine's
+  records from the hub. While the hub is away forage keeps holding the machine's work.
 
   | ants knows | forage reads | The adapter |
   |---|---|---|
@@ -428,8 +429,10 @@ Each machine is a submitter of its own, with its own key, and the colony is the 
   Waiting for `reconciling: false` matters most when a job's successor runs on the built-in runner, which forage does
   not hold back. forage's own job id may change by a new submit, so the adapter then writes the new one to the job's
   directory and reports it for the record. Built as ants-3xw, after forage-1qx and forage-2fm, whose hold is not on
-  forage's main yet. Until then ants-fk5.11 only notices a changed generation: it ends, clears and submits nothing and
-  posts no `/v1/reconciled`, the jobs stay live until their deadline, and `ants doctor` names the restore.
+  forage's main yet. Until ants-3xw is built, ants-fk5.11 only notices a changed generation: it ends, clears and submits
+  nothing and posts no `/v1/reconciled`, the jobs stay live until their deadline, and `ants doctor` names the restore.
+  That serves for building and testing only, as a restored forage could then run a finished job again. So the two are
+  released together, after forage-2fm, and until then no machine with real jobs sets its backend to `forage`.
 - **Contract.** A pinned copy of forage's `openapi.yaml` is in the tests, and every request and answer is checked
   against it. The adapter speaks its own protocol and the one before, and turns `426` into a doctor failure naming
   which side to upgrade.
@@ -564,10 +567,11 @@ directory is gone: it is followed to its real end, one that had ended in ants is
 does not know or whose record has no id ends `lost` with nothing submitted, and the key is not sent to a URL that is not
 the configured one. Also one test for each row of the table of generations: an unknown job in the same generation stays
 live, a restore while the daemon was down is noticed, a daemon killed while it settles one settles it again and clears
-what ended, also when it had submitted a job again and `public` has changed since. A job that ended and was cleared
-after the backup, and is restored as `queued`, never runs again. A machine with no job at the restore posts
-`/v1/reconciled` before its next submit. A job restored as running and then cancelled is not cleared while it is
-stopping, though `reconciling` is `false`; then one real job on a real forage, before ants-fk5.11 closes.
+what ended, also when it had submitted a job again and `public` has changed since. With the hub away it posts no
+`/v1/reconciled`. A job that ended and was cleared after the backup, and is restored as `queued`, never runs again. A
+machine with no job at the restore posts `/v1/reconciled` before its next submit. A job restored as running and then
+cancelled is not cleared while it is stopping, though `reconciling` is `false`; then one real job on a real forage,
+before ants-fk5.11 closes.
 
 Before release: an ant runs this repository's full check as a job on macmini64, parks on it past a daemon restart, and
 is woken with the result. The same check is also timed as a job and as it is run there today: launchd may throttle what
@@ -588,7 +592,7 @@ first. Rows 6 to 8 follow, and only row 7 waits for forage.
 | 4 | MCP tools, approval, the ants-tasks and ants-jobs skills, docs/jobs.md; an ant runs a script end to end | ants-fk5.10 | 3 |
 | 5 | HTTP routes and scopes, the CLI with a human's `run`, `ants doctor` | ants-fk5.14 | 3, ants-jbg.13 |
 | 6 | `ants chat` views | ants-fk5.15 | 5 |
-| 7 | forage adapter | ants-fk5.11, then ants-3xw | 3, 4, 5, forage-ifp, forage-gfm; ants-3xw also after forage-1qx and forage-2fm |
+| 7 | forage adapter | ants-fk5.11, then ants-3xw | 3, 4, 5, forage-ifp, forage-gfm; ants-3xw also after forage-1qx and forage-2fm. The two are [released together](#the-forage-adapter) |
 | 8 | Web views | web-whz | 5 |
 
 The end-to-end acceptance of ants-fk5.5 moves to row 4. ants-7fe supersedes ants-fk5.6 (heartbeats, drain, leases),
