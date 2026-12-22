@@ -52,7 +52,7 @@ Invariants:
 | `state` | `queued`, `starting`, `running`, or an end |
 | `why_queued` | Free text from the backend, such as `2 jobs ahead, cap 1` or forage's reason |
 | `runner` | The machine it runs on: its own, or the one forage picked |
-| `forage` | `{ url, id }` of a forage job, once forage has answered its submit: enough to cancel it if its directory is lost |
+| `forage` | `{ url, id }` of a forage job, once forage has answered its submit: enough to follow or cancel it if its directory is lost |
 | `end` | `{ how, at, exit, wall_ms, usage, tail, reason, by, superseded_by }` |
 | `cleared_at` | When its processes were verified gone. Until then an ended job shows as `stopping` |
 
@@ -96,24 +96,27 @@ At start and on every reconnect the daemon compares its directories with its mac
 |---|---|---|
 | yes | live | Carry on: queue it, or reattach to its supervisor |
 | yes | none, and the keeper answered | Kept for 10 minutes from its writing, for a request still on its way, then removed |
-| no | live, or ended and not cleared | [Looked for](#when-a-jobs-directory-is-gone) and stopped, `lost` if it had not ended, then cleared |
+| no | live, or ended and not cleared | [Never started again](#when-a-jobs-directory-is-gone): a built-in job is stopped and ends `lost`, a forage job is followed on |
 | no | ended and cleared | Nothing to do |
 | yes | ended | Stop what still runs, verify, report it cleared |
 
 #### When a job's directory is gone
 
-It was written and synced before the job was recorded, so something deleted it. The job ends `lost`, also one the record
-calls `queued`: with the hub away it may have started, or even ended, and it is never started twice. The record alone
-says what is left to do, so a daemon that restarts halfway does it again.
+It was written and synced before the job was recorded, so something deleted it. The job is not started again, also one
+the record calls `queued`: with the hub away it may have started, or even ended. The record alone says what is left to
+do, so a daemon that restarts halfway does it again.
 
 - **Built-in runner.** The daemon looks for the unit `ants-job-<id>` where there is one, the supervisor by its command
   line, and processes with the job's `ANTS_JOB_ID`. It notes the supervisor's descendants before it stops anything, as
-  they may hide their tag. It stops what it finds, and reports the job cleared once all of it is verified gone.
+  they may hide their tag. It stops what it finds, as the job's log and end have nowhere to go
+  ([open](#open-with-quang)), reports `lost` if the job had not ended, and cleared once all of it is verified gone.
   `processes` went with the directory, so where the job ran the macOS way, an orphan that hides its tag and whose
   supervisor is dead is not found: a known limit, stated in docs/jobs.md.
-- **forage.** Nothing is looked for on this machine. The adapter cancels the job by the record's `forage`, with the
-  configured key, and reports it cleared once forage reads it as ended. If the record has no id yet, or forage cannot be
-  asked, the job stays not cleared and `ants doctor` names it. It may still run in forage until its deadline there.
+- **forage** still has the job, its log and its end. The adapter writes the directory again with the record's `forage`
+  and the configured key, and follows the job to its real end, or cancels it if it had ended in ants. Only the request
+  is missing, and without it nothing is submitted: a job that forage no longer knows ends `lost`. So does one whose
+  record has no id yet. forage may still run that one until its deadline there, so it stays not cleared and
+  `ants doctor` names it. With forage only out of reach the job stays live until its deadline, as in any outage.
 
 ### A human
 
@@ -394,7 +397,7 @@ Each machine is a submitter of its own, with its own key, and the colony is the 
   | Ended, or superseded | Not ended | Cancels it again |
   | `starting` or `running` | `queued` | Cancels it and ends it `lost`: forage forgot the start and would run it again |
   | `starting` or `running` | Unknown | Ends it `lost`, and does not submit it again |
-  | `queued` | Unknown | Submits it again under its key ([open](#open-with-quang), as it may have been running). It names the older job in `supersedes` only if forage still knows that one, as it answers `422` otherwise. Leaving it out is safe: forage places nothing until every sandbox it does not know is verified gone |
+  | `queued` | Unknown | Submits it again under its key ([open](#open-with-quang), as it may have been running). Not one whose [directory was gone](#when-a-jobs-directory-is-gone): that ends `lost`. It names the older job in `supersedes` only if forage still knows that one, as it answers `422` otherwise. Leaving it out is safe: forage places nothing until every sandbox it does not know is verified gone |
   | Anything else | Anything else | Follows it as before. The first end ants recorded stays |
 
   An old sandbox may still be stopping then, and forage has no job left to read it from. So a job this table ends, or
@@ -474,16 +477,18 @@ follow-up spec PR. The design changes only where the table says.
 | May forage's operator hold a fetch credential for private repositories? | Yes | On a forage machine they need the built-in runner, a new exception to one backend per machine |
 | After forage is restored, may a job run again that was running when forage lost it, if ants never heard it start? quang accepted this only for one that had ended | Yes: forage cuts the old run off, verifies it gone, and runs the job again. ants cannot tell it from a job that never started | Every job ants knows as `queued` and forage does not know ends `lost`, those that never started included |
 | Does ants run a job again that ran out of memory on forage? | No, the ant decides | The adapter submits it again, by the rule quang sets |
+| May a built-in job that still runs be stopped and end `lost` when its directory was deleted? The spec says a running job is not lost. riju recommends yes | Yes | Its supervisor writes the directory again, so the job runs on and its end is kept |
 | May ants release jobs before the CLI's part (row 5)? | No: a human could neither read nor cancel a job | Rows 1 to 4 are released first |
 
 ### Additions to the spec
 
-Two limits the spec does not have, which riju proposes in the same PR:
+What the spec does not have, and riju proposes in the same PR:
 
 - A human's job supersedes only that human's jobs on the same machine. The spec says the same submitter. The machine
   vouches for the human's name, so it must not reach another machine's jobs.
 - A machine refuses a job once 100 are queued on it, unless it supersedes a live one there. The spec has the others
   queue. It bounds what a looping ant can leave.
+- An ant with worktrees off runs its job in its workdir. The spec names only the ant's own worktree.
 
 ## Verification
 
@@ -526,9 +531,10 @@ none and GitHub's mirror runs them only after it:
 - Footprint: a daemon with `[jobs]` and nothing running has no more processes or connections than before.
 
 forage adapter: the contract tests, then a fake server for `reset`, a lost answer to a submit, `410`, `426` and a
-restore, with one test for each row of its table, one that a job ants saw start never starts again, and one that a job
-whose directory is gone is cancelled and not cleared before forage reads it as ended; then one real job on a real
-forage, before ants-fk5.11 closes.
+restore, with one test for each row of its table, one that a job ants saw start never starts again, and for a job
+whose directory is gone: it is followed to its real end, one that had ended in ants is cancelled, and one that forage
+does not know or whose record has no id ends `lost` with nothing submitted; then one real job on a real forage, before
+ants-fk5.11 closes.
 
 Before release: an ant runs this repository's full check as a job on macmini64, parks on it past a daemon restart, and
 is woken with the result. The same check is also timed as a job and as it is run there today: launchd may throttle what
