@@ -32,10 +32,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::time::Duration;
 
+use ants_client::blockers::{FocusPolicy, focus};
 use ants_client::tasks::StoredTask;
 use ants_proto::{
-    Assignee, Board, BoardPrefix, ColonyEntry, DueReason, NoticeKind, Task, TaskDue, TaskId, TaskState, TeamDirectory,
-    ThreadId, UserId, Uuid,
+    Assignee, Board, BoardPrefix, ColonyEntry, DueReason, NoticeKind, Task, TaskDue, TaskId, TaskSet, TaskState,
+    TeamDirectory, ThreadId, UserId, Uuid,
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Deserialize;
@@ -147,6 +148,8 @@ pub struct Look<'a> {
     pub failed_holders: &'a BTreeSet<UserId>,
     /// The colony's entries.
     pub colony: Option<&'a [ColonyEntry]>,
+    pub policy: Option<&'a FocusPolicy>,
+    pub focus_tasks: Option<&'a TaskSet>,
     pub clocks: &'a Clocks,
     /// The lead's `escalate_after`: how long a stall waits on one lead before it reaches the next; None waits for
     /// good.
@@ -166,6 +169,8 @@ pub struct Plan {
     /// A failed observation leaves any earlier digest item of this board or task unconfirmed.
     pub(super) unreadable_boards: BTreeSet<BoardPrefix>,
     pub(super) unconfirmed: BTreeSet<(Concern, TaskId)>,
+    /// The global policy or tasks were not read, so previous focus pairs are unconfirmed even across boards.
+    pub(super) focus_unconfirmed: bool,
 }
 
 /// A task to stall, asked of the keeper naming its last record; or, of a recoverable task whose ant is held, to move
@@ -193,6 +198,8 @@ pub enum Concern {
     OverdueWake,
     /// Ready in a pool no member pulled from, while members of its team are idle.
     Unrouted,
+    /// A milestone focus holds work that a focused task needs or a manual review was discovered from.
+    FocusHold,
 }
 
 /// One thing a digest lists.
@@ -245,6 +252,7 @@ impl Digest {
             (Concern::Held, "Assignee held:"),
             (Concern::OverdueWake, "Woken, but the turn never started:"),
             (Concern::Unrouted, "Ready, pulled by none, with idle members:"),
+            (Concern::FocusHold, "Focused work held:"),
         ];
         let mut listed = 0;
         for (concern, head) in heads {
@@ -351,12 +359,55 @@ fn is_idle(ant: &UserId, colony: &[ColonyEntry], entries: &[TaskDue], now: DateT
 /// What `look` finds to do.
 pub fn plan(look: &Look<'_>) -> Plan {
     let mut plan = Plan { unreadable_boards: look.unreadable_boards.clone(), ..Plan::default() };
+    if let (Some(policy), Some(tasks)) = (look.policy, look.focus_tasks) {
+        for hold in focus::holds(tasks, policy, look.now) {
+            for watched in look
+                .boards
+                .iter()
+                .filter(|w| w.board.prefix == hold.focused.board() || w.board.prefix == hold.held.board())
+            {
+                let chain = chain(look.directory, &watched.board.team);
+                if chain.first() != Some(look.me) {
+                    continue;
+                }
+                if plan.digest.items.iter().any(|i| {
+                    i.concern == Concern::FocusHold
+                        && i.task == hold.focused
+                        && i.episode.as_deref() == Some(hold.episode().as_str())
+                }) {
+                    continue;
+                }
+                let Some(task) = tasks.get(&hold.focused) else { continue };
+                let relations = hold.relations.iter().map(|r| r.as_str()).collect::<Vec<_>>().join(", ");
+                let line =
+                    format!("{}: {} holds {} ({}). Next: {}", task.id, hold.hold, hold.held, relations, hold.action);
+                plan.digest.items.push(Item {
+                    concern: Concern::FocusHold,
+                    task: task.id.clone(),
+                    priority: task.priority,
+                    episode: Some(hold.episode()),
+                    line,
+                });
+            }
+        }
+    } else if look.policy.is_none() || look.focus_tasks.is_none() {
+        plan.focus_unconfirmed = true;
+        for watched in look.boards {
+            for stored in &watched.tasks {
+                plan.unconfirmed.insert((Concern::FocusHold, stored.task.id.clone()));
+            }
+        }
+    }
     let mut failed_holders = look.failed_holders.clone();
     let uncertain = uncertain_queue_tasks(look, &mut failed_holders);
-    let entries = (!uncertain.is_empty()).then(|| {
+    let held = held_by_focus(look);
+    let entries = (!uncertain.is_empty() || !held.is_empty()).then(|| {
         look.entries
             .iter()
             .filter_map(|entry| {
+                if held.contains(&entry.task) {
+                    return None;
+                }
                 if uncertain.contains(&entry.task) {
                     failed_holders.insert(entry.holder.user().clone());
                     None
@@ -379,6 +430,12 @@ pub fn plan(look: &Look<'_>) -> Plan {
     }
     plan.digest.items.sort_by(|a, b| (a.concern, a.priority, &a.task).cmp(&(b.concern, b.priority, &b.task)));
     plan
+}
+
+fn held_by_focus(look: &Look<'_>) -> BTreeSet<TaskId> {
+    let (Some(policy), Some(tasks)) = (look.policy, look.focus_tasks) else { return BTreeSet::new() };
+    let policy = ants_proto::MilestonePolicy::new(tasks, &policy.milestones, &policy.focus);
+    tasks.tasks().filter(|task| policy.schedule(task, look.now).focus_hold.is_some()).map(|t| t.id.clone()).collect()
 }
 
 fn uncertain_queue_tasks(look: &Look<'_>, failed_holders: &mut BTreeSet<UserId>) -> BTreeSet<TaskId> {

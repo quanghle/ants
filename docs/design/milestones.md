@@ -275,6 +275,11 @@ Every refusal names the exact rule violated and NEVER reveals details of unreada
 
 ## 4. Scheduling Policy, Transitive Queue Sync, and Concurrency Fence
 
+The board blockers and lead digest report focus-held work from the same `MilestonePolicy` decision as scheduling;
+reporting never writes scope or changes dispatch. An incomplete global policy or task read preserves all previously
+reported focus pairs, even when a held task belongs to another board. The digest identity includes each relationship
+of a pair, so a live task wait added or fired refreshes an existing discovery or dependency report.
+
 ### 4.1 Shared Pure Policy (`ants-proto::tasks::milestone::policy`)
 
 All three consumers — keeper (`queue::due` & `decide`), daemon (`dispatch::next`), and clients (`ants-client` `why`

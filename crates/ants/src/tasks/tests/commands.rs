@@ -67,6 +67,14 @@ async fn run_board(nats: &Nats<'_>, args: &str) -> Result<String, String> {
     Box::pin(board(nats, board_command(args))).await.map(|lines| lines.join("\n")).map_err(|e| format!("{e:#}"))
 }
 
+async fn milestone(nats: &Nats<'_>, args: &str) -> Result<String, String> {
+    let Command::Milestone(command) = parse(&format!("milestone {args}")) else { panic!("{args}") };
+    Box::pin(crate::cmd::milestone::exec(nats, command, |_| None))
+        .await
+        .map(|lines| lines.join("\n"))
+        .map_err(|e| format!("{e:#}"))
+}
+
 /// The id a `created …` line names.
 fn created(line: &str) -> String {
     line.strip_prefix("created ").unwrap().split(' ').next().unwrap().to_owned()
@@ -676,5 +684,41 @@ async fn blocked_work_is_named_on_boards_tasks_and_the_colony_s_blockers() {
         serde_json::from_str(&run_task(&nats, &format!("show {port} --json")).await.unwrap()).unwrap();
     let kinds: Vec<&str> = shown["blockers"].as_array().unwrap().iter().map(|b| b["kind"].as_str().unwrap()).collect();
     assert_eq!(kinds, ["wait_cycle", "unserved_worker"], "{shown}");
+
+    let focus = milestone(&nats, "create 'Focus held reporting' --board sq").await.unwrap();
+    let focus = focus.split_whitespace().nth(1).unwrap().to_owned();
+    let focused =
+        created(&run_task(&nats, &format!("create 'Focused work' --board sq --milestone {focus}")).await.unwrap());
+    let held = created(
+        &run_task(&nats, &format!("create 'Discovered held work' --board sq --discovered-from {focused}"))
+            .await
+            .unwrap(),
+    );
+    milestone(&nats, &format!("activate {focus}")).await.unwrap();
+    let blockers = run_board(&nats, "blockers sq").await.unwrap();
+    assert!(blockers.contains(&format!("[focus hold] {focused}")) && blockers.contains(&held), "{blockers}");
+    assert!(
+        blockers.contains("backlog off") && blockers.contains(&format!("ants milestone scope-add {focus} {held}")),
+        "{blockers}"
+    );
+    let shown: serde_json::Value = serde_json::from_str(&run_board(&nats, "show sq --json").await.unwrap()).unwrap();
+    assert!(
+        shown["blockers"].as_array().unwrap().iter().any(|b| b["kind"] == "focus_hold"
+            && b["task"]["task"] == focused
+            && b["related_tasks"][0]["task"] == held),
+        "{shown}"
+    );
+    let why: serde_json::Value =
+        serde_json::from_str(&run_task(&nats, &format!("why {held} --json")).await.unwrap()).unwrap();
+    assert!(
+        why["blockers"].as_array().unwrap().iter().any(|b| b["kind"] == "focus_hold"
+            && b["cause"].as_str().unwrap().contains("discovered_from")
+            && b["next_safe_action"].as_str().unwrap().contains(&format!("scope-add {focus} {held}"))),
+        "{why}"
+    );
+    milestone(&nats, &format!("scope-add {focus} {held}")).await.unwrap();
+    let why: serde_json::Value =
+        serde_json::from_str(&run_task(&nats, &format!("why {held} --json")).await.unwrap()).unwrap();
+    assert!(!why["blockers"].as_array().unwrap().iter().any(|b| b["kind"] == "focus_hold"), "{why}");
     signer.abort();
 }

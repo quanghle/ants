@@ -127,6 +127,8 @@ fn found(directory: Option<&TeamDirectory>) -> ants_client::blockers::Blockers {
         colony: Some(&[]),
         queue: &[due("sq-c")],
         failed_holders: &BTreeSet::new(),
+        policy: None,
+        policy_error: None,
         forge: ants_client::blockers::Forge::None,
         now: at(130),
         clock: Clock::Server,

@@ -972,6 +972,18 @@ incomplete task snapshot pauses judgments for that board, and an unavailable ser
 An unread digest stays queued if an incomplete read prevents a safe replacement. A board whose team has no lead, its
 own or above, gets no clocks, stalls, digest or notices. `ants doctor` warns of it.
 
+The digest also names a focus hold that would otherwise hide work: an open task in the board's focused milestone is
+blocked by, waits on, or was the `discovered_from` source of an open task the focus holds. It names both tasks, each
+relationship and the policy's actual reason, and gives the scope-add command when it can clear the hold. A manual review
+created as a task can be scoped; a review of kind `review` follows its parent and cannot be scoped separately. A task
+already in another milestone must be carried over first; a freeze can require an exception as well. Eligible
+prerequisites, bugs and unrelated backlog are not alerts. Clearing the hold clears the digest item, without changing
+scope or dispatch; an unread digest containing only that item is withdrawn without a fresh wake. The primary board's
+lead is told; a held task on another board is also shown to that board's lead. An incomplete policy or global task
+read preserves every previously reported focus pair, including remote held tasks. Adding or firing a live task wait
+changes the digest identity for an existing discovery or dependency, so the unread digest shows the new relationship.
+A changed hold, milestone or next action also replaces the unread digest; an unchanged observation sends nothing.
+
 ### Recoverable assignments
 
 An assignment to an ant is pinned: past its clock the task stalls and waits for the lead. One marked recoverable
@@ -1004,9 +1016,10 @@ client (`ants_client::blockers`). A board whose team has no lead shows its block
 |---|---|---|
 | `wait_cycle` | Tasks waiting on each other in a circle, across boards: dependencies, open children, review waits, task waits and waits on another task's unlanded pull request, as the keeper's cycle check reads them. One blocker per cycle, its task the first by id. | `circular_wait`, `circular_wait_leadless` (a board in it has no lead), `circular_wait_unattributed` (a task's history could not be replayed: no episode or elapsed time) |
 | `unserved_worker` | An ant holding or due tasks of a board that it cannot take up: one blocker per board and ant, its task the highest priority. A fallback answering for the harness, a reload drain within its deadline, a daemon stopping, a healthy turn and a task assigned to a human are not blocked. | `served_by_no_daemon`, `not_served`, `reload_overdue`, `removal_draining`, `paused`, `signed_out`, `provider_limit`, `harness_failing`, `prompt_silent` (a prompt past its report limit with no progress), `not_accepting` (live, taking no work, no hold named), `at_cap` (ready tasks only) |
+| `focus_hold` | A focus holds an open task that an open task in a focused milestone is `blocked_by`, waits on (`task wait`), or names as `discovered_from` (including a manual review created as a task). The primary task is the focused one; the held task is related. One blocker per pair, naming all recorded relationships. | `focus_backlog_off`, `focus_spillover_off`, `focus_frozen` |
 
 Each blocker carries an `incident_id` that stays the same across reads (`wait_cycle:A->B->A`,
-`unserved_worker:BOARD:ANT`), an `episode_id` for an attributed wait cycle, its `task` and up to 10 `related_tasks`
+`unserved_worker:BOARD:ANT`, `focus_hold:FOCUSED:HELD`), an `episode_id` for an attributed wait cycle, its `task` and up to 10 `related_tasks`
 (each with its board and state, and its title unless of untrusted origin or, in `ants board show`, of another board),
 its `owner` (`board`, `team`, `board_owner`, `assignee`, `lead`), a `cause` of at most 240 characters naming tasks by id
 alone, `since` and `elapsed_secs` by the server's clock, and a `next_safe_action` of at most 200 characters: the
@@ -1016,7 +1029,8 @@ colony, an ant's queue entries, the forge's state) lists the detector under `unk
 A team directory that cannot be read lists the wait-cycle and unserved-worker detectors there too: their blockers still
 show, naming no lead and no board as leadless.
 On a colony with a forge, idle eligible pull requests and recurring CI failures are listed there as not judged; with no
-forge they are left out. Overdue wakes are not detected yet.
+forge they are left out. Overdue wakes are not detected yet. A milestone or focus read failure lists `focus_hold` as
+unknown, not as an empty result; no scope or dispatch decision is changed by reporting.
 
 An ant's MCP `task` tool lists, at the end of its `show` and `why` actions, the blockers naming the task (as its task
 or a related one), each in a line with its kind, task, owner, elapsed time, cause and next safe action, and the

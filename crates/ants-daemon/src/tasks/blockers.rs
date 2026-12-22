@@ -6,9 +6,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ants_client::blockers::{self, Blockers, Clock, Forge, Sources};
+use ants_client::blockers::{self, Blockers, Clock, FocusPolicy, Forge, Sources};
 use ants_client::tasks::StoredTask;
-use ants_proto::{Assignee, Board, ColonyEntry, TaskId, TaskRefusal, TaskSet, TeamDirectory, UserId};
+use ants_proto::{
+    Assignee, Board, ColonyEntry, FOCUS_KEY, FocusRecord, MilestoneId, MilestoneRecord, TaskId, TaskRefusal, TaskSet,
+    TeamDirectory, UserId,
+};
+use anyhow::{Context as _, Result};
 use chrono::Utc;
 
 use super::Stores;
@@ -61,6 +65,7 @@ pub async fn derive(stores: &Stores, read: Read<'_>, focus: Option<&TaskId>) -> 
         Some(focus) => holders_of(read.set, focus),
     };
     let (queue, failed_holders) = queues(stores, holders).await;
+    let policy = policy(stores).await;
     blockers::derive(&Sources {
         boards: read.boards,
         set: read.set,
@@ -70,10 +75,41 @@ pub async fn derive(stores: &Stores, read: Read<'_>, focus: Option<&TaskId>) -> 
         colony: read.colony,
         queue: &queue,
         failed_holders: &failed_holders,
+        policy: policy.as_ref().ok(),
+        policy_error: policy.as_ref().err().map(String::as_str),
         forge: read.forge,
         now,
         clock,
     })
+}
+
+/// The milestones and focus from their latest records, as dispatch reads them.
+pub async fn policy(stores: &Stores) -> Result<FocusPolicy, String> {
+    let read = stores.tasks.lasts("_m.>").await.map_err(|e| format!("{e:#}"))?;
+    let mut policy = FocusPolicy::default();
+    for message in read.messages {
+        let Some(value) = message.value else { return Err(format!("{} was deleted", message.key)) };
+        if message.key == FOCUS_KEY {
+            policy.focus = FocusRecord::read(&value, message.seq).map_err(|e| format!("{}: {e}", message.key))?.table;
+        } else {
+            let id = MilestoneId::from_key(&message.key).map_err(|e| format!("{}: {e}", message.key))?;
+            let record =
+                MilestoneRecord::read(&value, &id, message.seq).map_err(|e| format!("{}: {e}", message.key))?;
+            policy.milestones.push(record.milestone);
+        }
+    }
+    Ok(policy)
+}
+
+/// The tasks of every board for cross-board focus relationships; failures are never treated as empty.
+pub async fn all_tasks(stores: &Stores) -> Result<TaskSet, String> {
+    let read =
+        stores.tasks.lasts(">").await.context("reading all tasks for focus holds").map_err(|e| format!("{e:#}"))?;
+    let read = ants_client::tasks::board_tasks_of(read.messages);
+    if let Some(refusal) = read.unreadable.first() {
+        return Err(refusal.to_string());
+    }
+    Ok(TaskSet::new(read.tasks.into_iter().map(|s| s.task)))
 }
 
 /// The team directory, an empty one where none was made; None when it could not be read.
@@ -118,3 +154,6 @@ async fn queues(stores: &Stores, holders: BTreeSet<UserId>) -> (Vec<ants_proto::
     }
     (queue, failed)
 }
+
+#[cfg(test)]
+mod tests;

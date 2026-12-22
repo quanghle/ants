@@ -12,13 +12,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use ants_proto::{
-    Assignee, Board, BoardPrefix, ColonyEntry, DueReason, TaskDue, TaskEvent, TaskId, TaskSet, TaskState,
-    TeamDirectory, UserId, WaitCycle, WaitEdgeKind,
+    Assignee, Board, BoardPrefix, ColonyEntry, DueReason, FocusTable, Milestone, TaskDue, TaskEvent, TaskId, TaskSet,
+    TaskState, TeamDirectory, UserId, WaitCycle, WaitEdgeKind,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::readiness::{Drain, Hold, at_cap, hold_of};
+
+pub mod focus;
 
 /// The most related tasks a blocker lists.
 pub const MAX_RELATED: usize = 10;
@@ -35,6 +37,8 @@ pub enum BlockerKind {
     WaitCycle,
     /// A worker that holds or is due tasks and cannot take them up.
     UnservedWorker,
+    /// A focus holds work that a focused task needs or a manual review was discovered from.
+    FocusHold,
     /// A forge's pull request eligible to merge and idle: not judged by this version of ants.
     IdleEligiblePullRequest,
     /// A forge's CI failing again outside a change: not judged by this version of ants.
@@ -47,6 +51,7 @@ impl BlockerKind {
         match self {
             Self::WaitCycle => "wait cycle",
             Self::UnservedWorker => "unserved worker",
+            Self::FocusHold => "focus hold",
             Self::IdleEligiblePullRequest => "idle eligible pull request",
             Self::RecurringCiFailure => "recurring CI failure",
         }
@@ -94,7 +99,7 @@ pub struct Owner {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Blocker {
     pub kind: BlockerKind,
-    /// The same for the same blocked work across reads: `wait_cycle:<path>`, `unserved_worker:<board>:<ant>`.
+    /// The same for the same blocked work across reads.
     pub incident_id: String,
     /// Changes when the blocked work starts again; None while a cycle's histories cannot be attributed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -204,6 +209,13 @@ pub enum Forge {
     Unreadable(String),
 }
 
+/// The milestones and board focus that dispatch reads, independently of the tasks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FocusPolicy {
+    pub milestones: Vec<Milestone>,
+    pub focus: FocusTable,
+}
+
 /// What blockers are derived from.
 pub struct Sources<'a> {
     /// The boards read.
@@ -224,6 +236,8 @@ pub struct Sources<'a> {
     pub queue: &'a [TaskDue],
     /// The holders whose queue entries could not be read.
     pub failed_holders: &'a BTreeSet<UserId>,
+    pub policy: Option<&'a FocusPolicy>,
+    pub policy_error: Option<&'a str>,
     pub forge: Forge,
     pub now: DateTime<Utc>,
     pub clock: Clock,
@@ -270,6 +284,22 @@ pub fn derive(sources: &Sources<'_>) -> Blockers {
                     .to_owned(),
             });
         }
+    }
+    if let Some(why) = sources.policy_error {
+        found.unknown_detectors.push(UnknownDetector {
+            kind: BlockerKind::FocusHold,
+            reason: UnknownReason::SourceReadFailed,
+            board: None,
+            detail: format!("milestones and board focus could not be read: {why}"),
+        });
+    } else if let Some(policy) = sources.policy {
+        focus::of(
+            sources.set,
+            policy,
+            sources.now,
+            &mut found.blockers,
+            &Context { sources, boards: sources.boards.iter().map(|b| (&b.prefix, b)).collect() },
+        );
     }
     wait_cycles(sources, &mut found);
     unserved_workers(sources, &mut found);

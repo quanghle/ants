@@ -118,6 +118,8 @@ struct Case {
     failed_holders: BTreeSet<UserId>,
     clocks: Clocks,
     escalate_after: Option<Duration>,
+    policy: Option<FocusPolicy>,
+    focus_tasks: Option<TaskSet>,
 }
 
 impl Case {
@@ -173,6 +175,8 @@ impl Case {
             failed_holders: BTreeSet::new(),
             clocks: Clocks::default(),
             escalate_after: Some(Duration::from_mins(30)),
+            policy: Some(FocusPolicy::default()),
+            focus_tasks: None,
         }
     }
 
@@ -182,6 +186,7 @@ impl Case {
 
     fn plan_with_colony(&self, colony: Option<&[ColonyEntry]>) -> Plan {
         let me = p(self.me);
+        let tasks = TaskSet::new(self.boards.iter().flat_map(|w| w.tasks.iter().map(|s| s.task.clone())));
         plan(&Look {
             me: &me,
             directory: &self.directory,
@@ -190,6 +195,8 @@ impl Case {
             entries: &self.entries,
             failed_holders: &self.failed_holders,
             colony,
+            policy: self.policy.as_ref(),
+            focus_tasks: self.focus_tasks.as_ref().or(Some(&tasks)),
             clocks: &self.clocks,
             escalate_after: self.escalate_after,
             now: Utc::now(),
@@ -269,6 +276,197 @@ fn concerns(plan: &Plan) -> Vec<(Concern, String)> {
 
 fn tells(plan: &Plan) -> Vec<(NoticeKind, String)> {
     plan.tells.iter().map(|t| (t.kind, t.human.to_string())).collect()
+}
+
+fn focus_event(change: ants_proto::MilestoneChange) -> ants_proto::MilestoneEvent {
+    ants_proto::MilestoneEvent {
+        milestone: "ms-abc".parse().unwrap(),
+        by: p("alice"),
+        at: ago(10),
+        request: None,
+        change,
+    }
+}
+
+fn focused_policy() -> FocusPolicy {
+    use ants_proto::{FocusChange, FocusEvent, Milestone, MilestoneChange};
+    let mut milestone = Milestone::created(
+        &focus_event(MilestoneChange::Created {
+            name: "Focus".into(),
+            owner_board: "sq".parse().unwrap(),
+            release_version: None,
+            local_owner: p("alice"),
+        }),
+        1,
+    )
+    .unwrap();
+    milestone.apply(&focus_event(MilestoneChange::Activated { reason: None }), 2).unwrap();
+    milestone
+        .apply(&focus_event(MilestoneChange::ScopeAdded { tasks: vec![id("focus")], blocker: false, reason: None }), 3)
+        .unwrap();
+    let mut policy = FocusPolicy { milestones: vec![milestone], ..FocusPolicy::default() };
+    policy.focus.apply(
+        &FocusEvent {
+            by: p("alice"),
+            at: ago(10),
+            request: None,
+            change: FocusChange::FocusSet {
+                board: "sq".parse().unwrap(),
+                milestone: Some("ms-abc".parse().unwrap()),
+                reason: "focus".into(),
+            },
+        },
+        4,
+    );
+    policy
+}
+
+#[test]
+fn focus_holds_reach_the_lead_with_each_relationship_and_clear_without_stalling() {
+    use ants_proto::{DepKind, Dependency, MilestoneChange, TaskKind};
+    let mut policy = focused_policy();
+    let mut focused = task("focus");
+    let mut held = task("held");
+    held.kind = TaskKind::Task;
+    held.deps.push(Dependency { kind: DepKind::DiscoveredFrom, on: id("focus") });
+    focused.deps.push(Dependency { kind: DepKind::Blocks, on: id("held") });
+    let mut case = Case::new("zelda", "squid", vec![focused.clone(), held.clone(), task("other")], vec![]);
+    case.policy = Some(policy.clone());
+    let plan = case.plan();
+    assert!(plan.stalls.is_empty());
+    let [item] = plan.digest.items.as_slice() else { panic!("{plan:#?}") };
+    let episode = item.episode.as_deref().unwrap();
+    assert_eq!((item.concern, &item.task), (Concern::FocusHold, &id("focus")));
+    assert!(episode.starts_with("sq-held:discovered_from,blocked_by:ms-abc:"), "{episode}");
+    assert!(episode.contains("backlog_off:sq:ms-abc"), "{episode}");
+    assert!(
+        item.line.contains("backlog off")
+            && item.line.contains("sq-held")
+            && item.line.contains("discovered_from, blocked_by"),
+        "{}",
+        item.line
+    );
+    assert!(plan.digest.text().contains("ants milestone scope-add ms-abc sq-held"), "{}", plan.digest.text());
+    let keys = plan.digest.keys();
+    assert_eq!(keys.len(), 1);
+    let combined_wake = plan.digest.wake_id(&p("zelda"));
+    let stale = TaskDue { focus_seq: 1, ..due("held", pool("squid"), DueReason::Pool, 600) };
+    case.entries.push(stale);
+    let plan = case.plan();
+    assert_eq!(plan.digest.items.len(), 1, "{plan:#?}");
+    assert!(plan.stalls.is_empty());
+    assert!(!plan.digest.items.iter().any(|i| i.concern == Concern::Unrouted), "{plan:#?}");
+    case.entries.clear();
+    let focused = &mut case.boards[0].tasks[0].task;
+    focused.deps.clear();
+    let discovery = case.plan();
+    let [discovery_item] = discovery.digest.items.as_slice() else { panic!("{discovery:#?}") };
+    assert!(discovery_item.episode.as_deref().unwrap().starts_with("sq-held:discovered_from:ms-abc:"));
+    assert_ne!(discovery.digest.wake_id(&p("zelda")), combined_wake);
+    let focused = &mut case.boards[0].tasks[0].task;
+    let parked = Case::new(
+        "zelda",
+        "squid",
+        vec![task("focus")],
+        vec![TaskDue {
+            wait: Some(WaitSpec { kind: WaitKind::Task, on: Some("sq-held".into()), deadline: ago(-60) }),
+            ..due("focus", ant("dev-a"), DueReason::Parked, 1)
+        }],
+    );
+    let parked = &parked.boards[0].tasks[0].task;
+    focused.attempt = parked.attempt.clone();
+    focused.wait = parked.wait.clone();
+    focused.state = parked.state;
+    let waiting = case.plan();
+    let [waiting_item] = waiting.digest.items.as_slice() else { panic!("{waiting:#?}") };
+    assert!(waiting_item.episode.as_deref().unwrap().starts_with("sq-held:discovered_from,task_wait:ms-abc:"));
+    assert!(waiting_item.line.contains("task wait"), "{}", waiting_item.line);
+    assert_ne!(waiting.digest.wake_id(&p("zelda")), discovery.digest.wake_id(&p("zelda")));
+    case.boards[0].tasks[0].task.wait.as_mut().unwrap().fired = Some(ants_proto::WaitFiring {
+        outcome: ants_proto::WaitOutcome::Fired,
+        at: ago(1),
+        supplier: None,
+        output: None,
+    });
+    assert_eq!(case.plan().digest, discovery.digest);
+    case.me = "dev-c";
+    assert!(case.plan().digest.items.is_empty(), "only the board's own lead hears it");
+    case.me = "zelda";
+    case.boards[0].tasks[0].task.state = TaskState::Open;
+    case.boards[0].tasks[0].task.attempt = None;
+    case.boards[0].tasks[0].task.wait = None;
+    policy.milestones[0]
+        .apply(&focus_event(MilestoneChange::ScopeAdded { tasks: vec![id("held")], blocker: false, reason: None }), 5)
+        .unwrap();
+    case.policy = Some(policy);
+    assert!(case.plan().digest.items.is_empty(), "explicit scoping clears the report");
+}
+
+#[test]
+fn cross_board_focus_pairs_survive_incomplete_policy_and_task_reads() {
+    use ants_proto::{DepKind, Dependency, FocusChange, FocusEvent};
+
+    let remote = "web-held".parse::<TaskId>().unwrap();
+    let mut focused = task("focus");
+    focused.deps.push(Dependency { kind: DepKind::Blocks, on: remote.clone() });
+    let held = TaskDraft::new("Held on web", 2).task(remote.clone(), &p("alice"), ago(60)).unwrap();
+    let mut other = board("web");
+    other.prefix = "web".parse().unwrap();
+    let mut policy = focused_policy();
+    let mut case = Case::new("zelda", "squid", vec![focused, held], vec![]);
+    policy.focus.apply(
+        &FocusEvent {
+            by: p("alice"),
+            at: ago(10),
+            request: None,
+            change: FocusChange::FocusSet {
+                board: "web".parse().unwrap(),
+                milestone: Some("ms-abc".parse().unwrap()),
+                reason: "focus".into(),
+            },
+        },
+        5,
+    );
+    let participation = policy.milestones[0].boards[&"sq".parse().unwrap()].clone();
+    policy.milestones[0].boards.insert(other.prefix.clone(), participation);
+    case.policy = Some(policy);
+    let held = case.boards[0].tasks.pop().unwrap();
+    let held_task = held.task.clone();
+    case.boards.push(Watched { board: other, tasks: vec![held] });
+    case.focus_tasks = Some(TaskSet::new([case.boards[0].tasks[0].task.clone(), held_task]));
+    let snapshot = &case.boards[..1];
+    let me = p("zelda");
+    let clocks = Clocks::default();
+    let empty = BTreeSet::new();
+    let failed_holders = BTreeSet::new();
+    let look = |policy: Option<&FocusPolicy>, tasks: Option<&TaskSet>| {
+        plan(&Look {
+            me: &me,
+            directory: &case.directory,
+            boards: snapshot,
+            unreadable_boards: &empty,
+            entries: &[],
+            failed_holders: &failed_holders,
+            colony: Some(&case.colony),
+            policy,
+            focus_tasks: tasks,
+            clocks: &clocks,
+            escalate_after: None,
+            now: Utc::now(),
+        })
+    };
+    let report = look(case.policy.as_ref(), case.focus_tasks.as_ref());
+    assert_eq!(report.digest.items.len(), 1, "{report:#?}");
+    let item = &report.digest.items[0];
+    assert_eq!(item.task, id("focus"));
+    assert!(item.line.contains(&remote.to_string()), "{}", item.line);
+    assert!(item.line.contains("backlog off"), "{}", item.line);
+    for incomplete in [look(None, case.focus_tasks.as_ref()), look(case.policy.as_ref(), None)] {
+        assert!(incomplete.digest.items.is_empty());
+        assert!(incomplete.unconfirmed.contains(&(Concern::FocusHold, item.task.clone())));
+    }
+    let unknown = look(None, case.focus_tasks.as_ref());
+    assert!(unknown.focus_unconfirmed, "{remote}");
 }
 
 #[test]

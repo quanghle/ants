@@ -160,7 +160,10 @@ After replacement, drain fields return to `null`. In `ants ant show --json` the 
 
 `ants board blockers [PREFIX] [--json]` lists the blocked work of every board, or the blockers naming a task of board PREFIX,
 boards whose team has no lead among them ([tasks.md](tasks.md#blocked-work)): wait cycles across boards and
-workers that cannot take up the tasks they hold or are due. Each blocker names its task, owner (board, team, assignee
+workers that cannot take up the tasks they hold or are due, plus tasks held by focus and related to focused work.
+Discovery (`discovered_from`, informational), a blocking dependency (`blocked_by`) and a live task wait are shown
+separately. The line names both tasks and the actual hold; when it can lift the hold, `next:` gives
+`ants milestone scope-add FOCUS HELD` without `--blocker`. Each blocker names its task, owner (board, team, assignee
 and lead, or `no lead`), elapsed time and cause on one line, then `next:` its next safe action; a detector that could
 not judge, a read having failed, follows as `[KIND] unknown: WHY`. `--json` prints one object with `blockers`,
 `unknown_detectors` and `clock` (`server`, or `local` when the server's clock could not be read). `ants board show`

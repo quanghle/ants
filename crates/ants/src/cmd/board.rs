@@ -127,8 +127,9 @@ pub(crate) enum BoardCommand {
         follow: bool,
     },
     /// List the blocked work of every board, or of board PREFIX, boards with no lead among them: wait cycles across
-    /// boards and workers that cannot take up the tasks they hold or are due, each with its task, owner, cause,
-    /// elapsed time and next safe action; then the detectors that could not judge, a read having failed.
+    /// boards, workers that cannot take up the tasks they hold or are due, and focus-held tasks related to focused
+    /// work, each with its task, owner, cause, elapsed time and next safe action; then the detectors that could not
+    /// judge, a read having failed. A runnable correction names `ants milestone scope-add`.
     Blockers {
         /// Only the blockers naming a task of this board.
         prefix: Option<BoardPrefix>,

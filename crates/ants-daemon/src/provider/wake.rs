@@ -184,6 +184,11 @@ impl OwnWakes {
         woken.map(|woken| woken.thread)
     }
 
+    /// Withdraw an own wake still queued, without sending another wake; a wake already taken up is left alone.
+    pub(crate) async fn withdraw_own(&self, id: &str) -> Result<(), RpcError> {
+        self.0.withdraw(ANTS, id).await.map(|_| ()).ok_or_else(|| unavailable("the own wake could not be withdrawn"))
+    }
+
     pub(crate) fn progress(&self) -> Progress {
         self.0.progress.clone()
     }

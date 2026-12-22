@@ -271,6 +271,16 @@ impl TaskSet {
             .collect()
     }
 
+    /// The open task a live, armed task wait of `task` names at `now`, as the cycle graph reads it.
+    pub fn live_task_wait(&self, task: &Task, now: DateTime<Utc>) -> Option<&Task> {
+        let wait = live_wait(task, now)?;
+        if wait.kind != WaitKind::Task {
+            return None;
+        }
+        let id = wait.on.as_deref()?.parse::<TaskId>().ok()?;
+        self.tasks.get(&id).filter(|target| target.id != task.id && !target.state.is_closed())
+    }
+
     fn wait_cycle_edges(&self, now: DateTime<Utc>) -> Vec<Vec<Edge>> {
         let mut seen = BTreeSet::new();
         let mut cycles = Vec::new();

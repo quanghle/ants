@@ -14,11 +14,13 @@ use async_nats::jetstream::{self, kv};
 use futures::StreamExt as _;
 use tokio::time::Instant;
 
-use super::{Clocks, Key, Look, Plan, Watched, chain, digest_thread, plan};
+use super::{Clocks, Concern, Key, Look, Plan, Watched, chain, digest_thread, plan};
 use crate::provider::wake::OwnWakes;
 use crate::records::direct_kv::DirectKv;
 use crate::tasks::Stores;
 use crate::tasks::keeper::Keeping;
+use ants_client::blockers::FocusPolicy;
+use ants_proto::TaskSet;
 
 /// The most notice ids remembered as sent, past which the memory starts again: the stream's duplicate window then
 /// keeps a notice sent again once.
@@ -64,6 +66,8 @@ struct WorkSnapshot {
     boards: Vec<Watched>,
     unreadable: BTreeSet<BoardPrefix>,
     queue: QueueSnapshot,
+    policy: Option<FocusPolicy>,
+    focus_tasks: Option<TaskSet>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -215,7 +219,23 @@ impl Leads<'_> {
             }
         }
         let queue = self.entries(directory, &watched).await;
-        WorkSnapshot { boards: watched, unreadable: unreadable_boards, queue }
+        let policy = crate::tasks::blockers::policy(&self.stores)
+            .await
+            .inspect_err(|e| {
+                tracing::debug!(error = e, "reading milestones and focus for the leads' digest");
+            })
+            .ok();
+        let focus_tasks = if policy.as_ref().is_some_and(|p| !p.focus.boards.is_empty()) {
+            crate::tasks::blockers::all_tasks(&self.stores)
+                .await
+                .inspect_err(|e| {
+                    tracing::debug!(error = e, "reading all tasks for the leads' focus holds");
+                })
+                .ok()
+        } else {
+            policy.as_ref().map(|_| TaskSet::default())
+        };
+        WorkSnapshot { boards: watched, unreadable: unreadable_boards, queue, policy, focus_tasks }
     }
 
     /// Read colony evidence after the queue to keep it adjacent to the server clock.
@@ -243,6 +263,8 @@ impl Leads<'_> {
             entries: &snapshot.queue.entries,
             failed_holders: &snapshot.queue.failed_holders,
             colony: colony.as_deref(),
+            policy: snapshot.policy.as_ref(),
+            focus_tasks: snapshot.focus_tasks.as_ref(),
             clocks: &self.clocks,
             escalate_after: self.escalate_after,
             now,
@@ -338,18 +360,28 @@ impl Leads<'_> {
             }
         }
         let unconfirmed = |(concern, task, _): &Key| {
-            plan.unreadable_boards.contains(&task.board()) || plan.unconfirmed.contains(&(*concern, task.clone()))
+            plan.unreadable_boards.contains(&task.board())
+                || plan.unconfirmed.contains(&(*concern, task.clone()))
+                || (*concern == Concern::FocusHold && plan.focus_unconfirmed)
         };
         let listed = plan.digest.keys();
         memory.told.retain(|key| listed.contains(key) || unconfirmed(key));
         let has_new = !listed.is_subset(&memory.told);
-        if has_new
-            && self.wakes.has_room()
-            && memory
-                .digest
-                .as_ref()
-                .is_none_or(|(_, previous)| previous.iter().all(|key| !memory.told.contains(key) || !unconfirmed(key)))
-        {
+        let focus_cleared = memory.digest.as_ref().is_some_and(|(_, previous)| {
+            previous.iter().any(|key| key.0 == Concern::FocusHold && !listed.contains(key) && !unconfirmed(key))
+        });
+        let replaceable = memory
+            .digest
+            .as_ref()
+            .is_none_or(|(_, previous)| previous.iter().all(|key| !memory.told.contains(key) || !unconfirmed(key)));
+        if focus_cleared && listed.is_empty() && replaceable {
+            if let Some((id, _)) = &memory.digest {
+                match self.wakes.withdraw_own(id).await {
+                    Ok(()) => memory.digest = None,
+                    Err(e) => tracing::warn!(error = %e, "withdrawing a cleared focus hold from the lead's digest"),
+                }
+            }
+        } else if (has_new || focus_cleared) && self.wakes.has_room() && replaceable {
             let id = plan.digest.wake_id(self.me);
             let text = plan.digest.text();
             let replacing = memory.digest.as_ref().map(|(id, _)| id.as_str());
@@ -456,6 +488,17 @@ mod tests {
         }
     }
 
+    fn board_led_by(me: &UserId, now: chrono::DateTime<chrono::Utc>) -> (Board, TeamDirectory) {
+        let board = serde_json::from_value(serde_json::json!({
+            "prefix": "sq", "title": "Squid", "team": "squid", "owner": "alice",
+            "created_by": "alice", "created_at": now,
+        }))
+        .unwrap();
+        let mut directory = TeamDirectory::default();
+        directory.create(ants_proto::Team::new(p("squid"), me.clone(), p("alice")), None).unwrap();
+        (board, directory)
+    }
+
     #[tokio::test]
     async fn an_unconfirmed_item_defers_replacement_until_the_prior_digest_can_be_replaced() {
         let Some(fixture) = Fixture::start().await else { return };
@@ -534,6 +577,272 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(replaced, Some(ants_proto::MessageMark::Withdrawn { by, .. }) if by == fixture.me));
+    }
+
+    #[tokio::test]
+    async fn a_cleared_focus_hold_withdraws_the_last_digest_or_replaces_it_with_remaining_work() {
+        let Some(fixture) = Fixture::start().await else { return };
+        let lead = fixture.lead();
+        let task = |s: &str| format!("sq-{s}").parse::<TaskId>().unwrap();
+        let item = |concern, task: TaskId| super::super::Item {
+            concern,
+            task,
+            priority: 2,
+            episode: None,
+            line: "work".into(),
+        };
+        let digest = |items| super::super::Digest { items };
+        let mut memory = Memory::default();
+        lead.act(
+            Plan { digest: digest(vec![item(Concern::FocusHold, task("focus"))]), ..Plan::default() },
+            &mut memory,
+        )
+        .await;
+        lead.act(Plan::default(), &mut memory).await;
+        lead.act(Plan::default(), &mut memory).await;
+        assert_eq!(fixture.sent.locked().len(), 1, "clearing withdraws without sending an empty digest");
+        let wake = fixture.sent.locked()[0].id;
+        let mark =
+            crate::delivery::attempts::withdraw(&fixture.marks, &fixture.me, &wake, &p("alice"), None).await.unwrap();
+        assert!(matches!(mark, Some(ants_proto::MessageMark::Withdrawn { by, .. }) if by == fixture.me));
+        assert!(memory.digest.is_none());
+        lead.act(
+            Plan {
+                digest: digest(vec![item(Concern::FocusHold, task("focus")), item(Concern::Stalled, task("stalled"))]),
+                ..Plan::default()
+            },
+            &mut memory,
+        )
+        .await;
+        lead.act(
+            Plan { digest: digest(vec![item(Concern::Stalled, task("stalled"))]), ..Plan::default() },
+            &mut memory,
+        )
+        .await;
+        assert_eq!(fixture.sent.locked().len(), 3, "the remaining work is shown without the cleared focus");
+        assert!(!fixture.sent.locked()[2].text.contains("Focused work held"), "{}", fixture.sent.locked()[2].text);
+    }
+
+    #[tokio::test]
+    async fn freezing_a_focus_replaces_the_queued_digest_and_an_unchanged_observation_sends_nothing() {
+        use ants_proto::{
+            DepKind, Dependency, FocusChange, FocusEvent, Milestone, MilestoneChange, MilestoneEvent, MilestoneId,
+        };
+
+        let Some(fixture) = Fixture::start().await else { return };
+        let lead = fixture.lead();
+        let now = "2026-12-21T12:00:00Z".parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+        let (board, directory) = board_led_by(&fixture.me, now);
+        let focused: TaskId = "sq-focus".parse().unwrap();
+        let held: TaskId = "sq-held".parse().unwrap();
+        let mut held_task = ants_proto::TaskDraft::new("Held", 2).task(held.clone(), &p("alice"), now).unwrap();
+        held_task.deps.push(Dependency { kind: DepKind::DiscoveredFrom, on: focused.clone() });
+        let focused_task = ants_proto::TaskDraft::new("Focused", 2).task(focused.clone(), &p("alice"), now).unwrap();
+        let tasks = TaskSet::new([focused_task.clone(), held_task.clone()]);
+        let watched = [Watched {
+            board,
+            tasks: vec![
+                ants_client::tasks::StoredTask { task: focused_task, last: 1 },
+                ants_client::tasks::StoredTask { task: held_task, last: 2 },
+            ],
+        }];
+        let milestone: MilestoneId = "ms-focus".parse().unwrap();
+        let event =
+            |change| MilestoneEvent { milestone: milestone.clone(), by: p("alice"), at: now, request: None, change };
+        let mut milestone = Milestone::created(
+            &event(MilestoneChange::Created {
+                name: "Focus".into(),
+                owner_board: "sq".parse().unwrap(),
+                release_version: Some("1.0".into()),
+                local_owner: p("alice"),
+            }),
+            1,
+        )
+        .unwrap();
+        milestone.apply(&event(MilestoneChange::Activated { reason: None }), 2).unwrap();
+        milestone
+            .apply(
+                &event(MilestoneChange::ScopeAdded { tasks: vec![focused.clone()], blocker: false, reason: None }),
+                3,
+            )
+            .unwrap();
+        let mut policy = FocusPolicy { milestones: vec![milestone], ..FocusPolicy::default() };
+        policy.focus.apply(
+            &FocusEvent {
+                by: p("alice"),
+                at: now,
+                request: None,
+                change: FocusChange::FocusSet {
+                    board: "sq".parse().unwrap(),
+                    milestone: Some("ms-focus".parse().unwrap()),
+                    reason: "focus".into(),
+                },
+            },
+            4,
+        );
+        let clocks = Clocks::default();
+        let empty = BTreeSet::new();
+        let failed_holders = BTreeSet::new();
+        let look = |policy: &FocusPolicy| {
+            plan(&Look {
+                me: &fixture.me,
+                directory: &directory,
+                boards: &watched,
+                unreadable_boards: &empty,
+                entries: &[],
+                failed_holders: &failed_holders,
+                colony: None,
+                policy: Some(policy),
+                focus_tasks: Some(&tasks),
+                clocks: &clocks,
+                escalate_after: None,
+                now,
+            })
+        };
+        let mut memory = Memory::default();
+        let before = look(&policy);
+        assert!(before.digest.text().contains("backlog off"), "{}", before.digest.text());
+        assert!(before.digest.text().contains("ants milestone scope-add ms-focus sq-held"), "{}", before.digest.text());
+        lead.act(before, &mut memory).await;
+        lead.act(look(&policy), &mut memory).await;
+        assert_eq!(fixture.sent.locked().len(), 1, "the unchanged backlog observation sends nothing");
+        policy.milestones[0].apply(&event(MilestoneChange::Frozen { reason: "cut".into() }), 5).unwrap();
+        let frozen = look(&policy);
+        assert!(frozen.digest.text().contains("frozen"), "{}", frozen.digest.text());
+        assert!(frozen.digest.text().contains("ants task why sq-held"), "{}", frozen.digest.text());
+        assert!(!frozen.digest.text().contains("ants milestone scope-add"), "{}", frozen.digest.text());
+        lead.act(frozen, &mut memory).await;
+        lead.act(look(&policy), &mut memory).await;
+        let sent = fixture.sent.locked().clone();
+        assert_eq!(sent.len(), 2, "freeze replaces the unread backlog digest, then an unchanged freeze sends nothing");
+        assert_ne!(sent[0].id, sent[1].id);
+        assert!(sent[0].text.contains("scope-add"), "{}", sent[0].text);
+        assert!(sent[1].text.contains("frozen") && sent[1].text.contains("ants task why sq-held"), "{}", sent[1].text);
+        let mark = crate::delivery::attempts::withdraw(&fixture.marks, &fixture.me, &sent[0].id, &p("alice"), None)
+            .await
+            .unwrap();
+        assert!(matches!(mark, Some(ants_proto::MessageMark::Withdrawn { by, .. }) if by == fixture.me));
+        assert!(fixture.marks.get(ants_proto::message_mark_key(&fixture.me, &sent[1].id)).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn incomplete_focus_evidence_preserves_a_remote_pair_until_a_complete_read_clears_it() {
+        let Some(fixture) = Fixture::start().await else { return };
+        let lead = fixture.lead();
+        let focused: TaskId = "sq-focus".parse().unwrap();
+        let held: TaskId = "web-held".parse().unwrap();
+        let item = |task: &TaskId| super::super::Item {
+            concern: Concern::FocusHold,
+            task: task.clone(),
+            priority: 2,
+            episode: Some("web-held:blocked_by".into()),
+            line: "sq-focus depends on web-held".into(),
+        };
+        let digest = |task| super::super::Digest { items: vec![item(task)] };
+        let mut memory = Memory::default();
+        lead.act(Plan { digest: digest(&held), ..Plan::default() }, &mut memory).await;
+        lead.act(
+            Plan {
+                unconfirmed: BTreeSet::from([(Concern::FocusHold, focused)]),
+                focus_unconfirmed: true,
+                ..Plan::default()
+            },
+            &mut memory,
+        )
+        .await;
+        assert_eq!(fixture.sent.locked().len(), 1);
+        assert_eq!(memory.told.len(), 1);
+        assert!(memory.digest.is_some());
+        let wake = fixture.sent.locked()[0].id;
+        assert!(fixture.marks.get(ants_proto::message_mark_key(&fixture.me, &wake)).await.unwrap().is_none());
+        lead.act(Plan::default(), &mut memory).await;
+        assert!(memory.told.is_empty());
+        assert!(memory.digest.is_none());
+        let mark =
+            crate::delivery::attempts::withdraw(&fixture.marks, &fixture.me, &wake, &p("alice"), None).await.unwrap();
+        assert!(matches!(mark, Some(ants_proto::MessageMark::Withdrawn { by, .. }) if by == fixture.me));
+    }
+
+    #[tokio::test]
+    async fn work_refresh_reads_milestones_focus_and_global_tasks_without_false_empty_results() {
+        use ants_proto::{
+            FOCUS_KEY, FocusChange, FocusEvent, FocusRecord, FocusTable, Milestone, MilestoneChange, MilestoneEvent,
+            MilestoneId, MilestoneRecord,
+        };
+
+        let Some(fixture) = Fixture::start().await else { return };
+        let lead = fixture.lead();
+        let directory = TeamDirectory::default();
+        let first = lead.read_work(&directory, &[]).await;
+        assert_eq!(first.policy, Some(FocusPolicy::default()));
+        assert!(first.focus_tasks.unwrap().is_empty());
+        let board: BoardPrefix = "sq".parse().unwrap();
+        let milestone: MilestoneId = "ms-focus".parse().unwrap();
+        let event = MilestoneEvent {
+            milestone: milestone.clone(),
+            by: p("alice"),
+            at: chrono::Utc::now(),
+            request: None,
+            change: MilestoneChange::Created {
+                name: "Focus".into(),
+                owner_board: board.clone(),
+                release_version: None,
+                local_owner: p("alice"),
+            },
+        };
+        let value = Milestone::created(&event, 1).unwrap();
+        fixture
+            .stores
+            .tasks
+            .put(
+                &milestone.key(),
+                serde_json::to_vec(&MilestoneRecord { event, milestone: value, pending: Vec::new() }).unwrap(),
+            )
+            .await
+            .unwrap();
+        let event = FocusEvent {
+            by: p("alice"),
+            at: chrono::Utc::now(),
+            request: None,
+            change: FocusChange::FocusSet {
+                board: board.clone(),
+                milestone: Some(milestone.clone()),
+                reason: "plan".into(),
+            },
+        };
+        let mut table = FocusTable::default();
+        table.apply(&event, 2);
+        fixture.stores.tasks.put(FOCUS_KEY, serde_json::to_vec(&FocusRecord { event, table }).unwrap()).await.unwrap();
+        let refreshed = lead.read_work(&directory, &[]).await;
+        assert_eq!(refreshed.policy.as_ref().unwrap().focus.focus(&board), Some(&milestone));
+        assert_eq!(refreshed.policy.as_ref().unwrap().milestones[0].id, milestone);
+        fixture.stores.tasks.put("_m.id.ms-bad", b"{".to_vec()).await.unwrap();
+        let incomplete = lead.read_work(&directory, &[]).await;
+        assert!(incomplete.policy.is_none() && incomplete.focus_tasks.is_none());
+        let bad: MilestoneId = "ms-bad".parse().unwrap();
+        let event = MilestoneEvent {
+            milestone: bad.clone(),
+            by: p("alice"),
+            at: chrono::Utc::now(),
+            request: None,
+            change: MilestoneChange::Created {
+                name: "Repaired".into(),
+                owner_board: board,
+                release_version: None,
+                local_owner: p("alice"),
+            },
+        };
+        let value = Milestone::created(&event, 3).unwrap();
+        fixture
+            .stores
+            .tasks
+            .put(
+                &bad.key(),
+                serde_json::to_vec(&MilestoneRecord { event, milestone: value, pending: Vec::new() }).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(lead.read_work(&directory, &[]).await.policy.is_some());
     }
 
     #[tokio::test]

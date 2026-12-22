@@ -162,6 +162,8 @@ impl Fixture {
             colony: self.colony.as_deref(),
             queue: &self.queue,
             failed_holders: &self.failed,
+            policy: None,
+            policy_error: None,
             forge: self.forge.clone(),
             now: at(NOW),
             clock: Clock::Server,
