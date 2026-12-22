@@ -355,6 +355,45 @@ a `Forge::Bus` variant so:
 - `is_result(task, url)` and `waited_on(task, on)` match bus-forge PR URLs seamlessly (including `on: None` resolving to
   the task's latest linked result PR).
 
+### Stored form of the forge's pull request links (`ants-0rn`)
+
+Before the keeper has read an announcement, a forge pull request can only be linked by its page,
+`BASE/ACCOUNT/REPO/pulls/N`, which the ant daemon takes for a Forgejo page. The worktree sweeper runs on the ant's own
+credentials, so it can't read `ants_forge_state` (the keeper, the forge and humans hold that, and it stays so). It
+would send such a link to `pr-blocked`, which fails against the bus forge, and keep the worktree for good. Instead,
+the keeper stores every such link in the form it stores itself, so a task proves its landed pull requests from its
+links alone:
+
+- **Change on the wire:** `TaskChange::LinkReplaced { from, to }` (`link_replaced`) replaces the link equal to `from`
+  where it stands by `to`. Both are pull request links of the same `number`, and no other link already covers `to`;
+  otherwise it is refused `invalid`. Only the keeper makes it (`Rights` refuses it for everyone else, humans too). Like
+  `linked` and `unlinked`, it applies to closed tasks. It is not offered on the CLI or MCP surfaces.
+- **Why in place:** the task's result is its last pull request link (`Task::unlanded_result`). A rewrite done as
+  `unlinked` plus `linked` would move the link to the end, and keeping the order that way takes a signed event for
+  each later link, so a pass stopped partway (a race, a refusal, the keeper dying) loses links or changes the result.
+  With `link_replaced`, every change leaves the task whole and consistent.
+- **Reconciliation (`Engine::reconcile`, in each pass before judging):** while a forge is announced, for each task,
+  closed ones too, sign one `repair` at a time from the current links, until there is none. Each pull request on the
+  announced origin (`canonical::linked_pull`, origin equal to `meta.base_url`) ends up linked once, in the form
+  `BASE/ACCOUNT/REPO#N`, at the place of its last link, with the merge of a landed one recorded:
+  - linked more than once: the merge is first recorded on the last link if only an earlier one has it, then the
+    first link is unlinked;
+  - linked once in another form: `link_replaced` to the stored form, with the merge;
+  - linked once in the stored form: the merge from `ants_forge_state` (account renames resolved) is recorded in
+    place, as `landing()` does.
+  The merge is taken whole from one source, never combined from two. It is the landing in `ants_forge_state`, unless
+  that landing has no head and a recorded merge has one: then the recorded merge is kept as it is, with its own merge
+  SHA or none, and the forge's merge SHA is not added to it. Without a known landing in the forge state, it is the
+  best recorded merge, preferring one with a head. Links on other hosts are left alone. A pass over reconciled links
+  writes nothing.
+- **Failures:** `Raced` ends the reconciliation and the pass judges no wait, because its view is stale. The next pass
+  picks up from what is stored. `Refused` logs a warning naming the task, the change and why, and stops that task's
+  repairs for the pass; the other tasks are repaired and waits are judged as usual. A refusal at every pass is a fault
+  of `repair`, found from that warning.
+- **Sweeper:** unchanged. To verify commits against a landed pull request, the sweeper needs the head recorded
+  with the merge on the task or in local worktree state. Without that head, the pull request cannot prove the
+  commits landed. A bus-form link never reaches `pr-blocked`.
+
 ### Ant daemon `Checker` handoff
 
 In `crates/ants-daemon/src/tasks/waits/checker.rs` (`pull_request.rs` and `ci_run.rs`):
@@ -607,10 +646,10 @@ Because `keeper/forge.rs` handles both `ANTS_FORGE` notices (`ants#6`) and `KV_a
 
 | Surface | Behavior |
 |---|---|
-| **Wire contract (`ants-proto`)** | `ants_proto::forge` defines `FORGE_STATE_BUCKET`, `ForgeMember`, `ForgeRename`, `ForgeMeta` (with required `account` and optional `boards_covered`), `ForgePull`, `ForgePullState`, `ForgeBlocker`, `ForgeReview`, `ForgeReviewVerdict`, `ForgeRun`, `ForgeRunState`, `<account>.<repo>` KV key helpers, payload validation, and bus-forge URL parsers (`ants-snm`, `ants-v0s`); `ForgeEvent`, `ForgeChange`, `ForgeCheck` and `<account>.<repo>` `ForgeSubject` define the `ANTS_FORGE` events (`ants-yfz`, `ants-v0s`). Anthub pins a released `ants-proto` version. |
-| **CLI (`ants init`, `ants task`, `ants board`, `ants auth`)** | `ants init` provisions `KV_ants_forge_state` alongside `ANTS_FORGE`. `ants task show` / `ants board show` render bus-forge PR (`BASE/ACCOUNT/REPO#N`) and run (`BASE/ACCOUNT/REPO/runs/ID`) links and waits unchanged. `ants auth` issues updated `PERMISSIONS_VERSION` (`2 -> 3`) credentials for `forge` and `signer` (keeper); no ant credential change required for waits themselves. |
+| **Wire contract (`ants-proto`)** | `ants_proto::forge` defines `FORGE_STATE_BUCKET`, `ForgeMember`, `ForgeRename`, `ForgeMeta` (with required `account` and optional `boards_covered`), `ForgePull`, `ForgePullState`, `ForgeBlocker`, `ForgeReview`, `ForgeReviewVerdict`, `ForgeRun`, `ForgeRunState`, `<account>.<repo>` KV key helpers, payload validation, and bus-forge URL parsers (`ants-snm`, `ants-v0s`); `ForgeEvent`, `ForgeChange`, `ForgeCheck` and `<account>.<repo>` `ForgeSubject` define the `ANTS_FORGE` events (`ants-yfz`, `ants-v0s`). `TaskChange::LinkReplaced` (`link_replaced`, keeper-only) stores a page link of the forge's pull request in its bus form where it stands (`ants-0rn`). Anthub pins a released `ants-proto` version. |
+| **CLI (`ants init`, `ants task`, `ants board`, `ants auth`)** | `ants init` provisions `KV_ants_forge_state` alongside `ANTS_FORGE`. `ants task history` shows `link_replaced` as `replaced FROM by TO`. `ants task show` / `ants board show` render bus-forge PR (`BASE/ACCOUNT/REPO#N`) and run (`BASE/ACCOUNT/REPO/runs/ID`) links and waits unchanged. `ants auth` issues updated `PERMISSIONS_VERSION` (`2 -> 3`) credentials for `forge` and `signer` (keeper); no ant credential change required for waits themselves. |
 | **`ants chat`** | Displays bus-forge PR/run links and wait status in board and task detail unchanged; no new slash commands. |
-| **Web client (`ants-web`)** | Unchanged for waits; displays bus-forge links/waits from existing `Task` wire records (forge code views remain `hub-p95.6`/`hub-p95.7`). |
+| **Web client (`ants-web`)** | Unchanged for waits; displays bus-forge links/waits from existing `Task` wire records; its task log must render the new `link_replaced` event, which it reads with the `ants-proto` it pins (forge code views remain `hub-p95.6`/`hub-p95.7`). |
 | **MCP (`task_wait`)** | Accepts `https://HOST/ACCOUNT/REPO#N` (`pull_request`, `result: true`, and `review.pull_request`) and `https://HOST/ACCOUNT/REPO/runs/ID` (`ci_run`). Update tool description in `crates/ants-daemon/src/mcp/tasks.rs`. |
 | **Admin orders** | None. `ants init` creates `KV_ants_forge_state` and the keeper owns all `TASKS_BUCKET` writes. |
 | **`ants doctor`** | When `ANTS_FORGE` exists, verify `KV_ants_forge_state` exists with expected stream flags (`allow_direct`, `allow_rollup`, `allow_message_ttl`). Warn if `meta.<source>` is present and stale (`> 5m`) while any task is parked on a bus-forge wait (`hub-ari`). Silent on colonies with no forge. |
