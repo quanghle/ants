@@ -422,6 +422,7 @@ After the keeper runs apart from the signer (ants-292.6). Task ants-njp.
 | `milestone_log`, `milestone_head` (today's `_m.*` keys in `ants_tasks`) | as tasks | `keeper` |
 | `board`, `board_log` | `prefix`; `prefix, log_seq` | `human` by revision |
 | `task_queue` (`holder`, `task`, `reason`, `priority`, …) | `holder, task` | `keeper`; rebuilt by `repair()` |
+| `job`, `job_log` (planned, [jobs.md](jobs.md#the-record); from the `ants_jobs` bucket where it exists) | `job`; `log_seq` | `keeper`, an end and the wait it fires in one transaction |
 | `forge_cursor` (`source`, `seq`) | `source` | `keeper` |
 | `blocker_ledger` (`recipient`, batch and receipts as rows) | `recipient, …` | `keeper` |
 | `colony_settings`, `colony_settings_log` | `colony`; `log_seq` | `human` by revision |

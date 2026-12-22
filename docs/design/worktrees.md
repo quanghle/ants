@@ -133,7 +133,9 @@ any of the following holds:
 4. **Lost or stalled attempt whose task stays with the ant:**
    - `task.state ∈ {Open, Stalled, Deferred}` and `task.assignee == Some(Assignee::Ant { ant })`. The worktree stays
      for the ant's next attempt until the task closes or leaves the ant.
-5. **NATS read uncertainty (fail-closed):**
+5. **A [job](jobs.md#worktrees) of the worktree** (planned, ants-fk5): a job submitted from it is not yet cleared,
+   queued time included. Read from the daemon's job directories on disk, so it holds with the hub away.
+6. **NATS read uncertainty (fail-closed):**
    - On a bus that has a task board (`tasks.is_some()`), if reading `TASK_QUEUE_BUCKET` or `stores.last(&task_id)` fails
      during the sweep, the worktree is treated as protected/unsure for that sweep and is not removed.
 
@@ -380,7 +382,7 @@ Once a worktree `W` passes all checks:
     `disk_floor_percent` is `0..=99` (`0` leaves only `disk_floor`; with neither there is no floor; `100` would hold
     every disk below it); `disk_floor`, when set, is a size above `0`; `target_idle` is a duration above `0`. Whether
     `disk_floor` fits the disk cannot be known when the file loads: `ants doctor` warns
-    ([below](#ants-doctor-checks-cratesantssrcdoctorworktreesrs)).
+    ([below](#ants-doctor-checks-cratesants-operatorsrcdoctorworktreesrs)).
 - **The floor:** `disk::Floor { percent, bytes }`. A filesystem is **below** it when
   `free * 100 < total * percent` (exact `u128`) **or** `free < bytes`: with both set, the stricter holds. A filesystem
   reporting no size has no floor. Ants of one daemon on one filesystem hold the strictest of their settings
