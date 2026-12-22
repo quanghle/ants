@@ -27,7 +27,7 @@ Invariants:
    keeper has acknowledged it, so neither a daemon restart nor a hub outage loses it.
 3. **Room is freed on proof.** A job's place in the cap, and its worktree, are held until its processes are verified
    gone, also after the keeper recorded its end. One exception: a forage job on a machine that forage's operator
-   declared gone counts as cleared [without proof](#the-forage-adapter), as none can come.
+   declared gone counts as cleared [without proof](#the-forage-adapter), as none can come ([open](#open-with-quang)).
 4. **Nothing runs twice.** A job is started at most once. A job whose start is uncertain is looked for, never restarted.
    One exception, accepted by quang (2026-12-17; forage's `docs/spec/operations.md`): after forage is restored from a
    backup, a job that ran to its end after that backup, and whose outcome ants never received, runs again. One that was
@@ -497,6 +497,7 @@ follow-up spec PR. The design changes only where the table says.
 | After forage is restored, may a job run again that was running when forage lost it, if ants never heard it start? quang accepted this only for one that had ended | Yes: forage cuts the old run off, verifies it gone, and runs the job again. ants cannot tell it from a job that never started | Every job ants knows as `queued` and forage does not know ends `lost`, those that never started included |
 | Does ants run a job again that ran out of memory on forage? | No, the ant decides | The adapter submits it again, by the rule quang sets |
 | May a built-in job that still runs be stopped and end `lost` when its directory was deleted? The spec says a running job is not lost. riju recommends yes | Yes | Its supervisor writes the directory again, so the job runs on and its end is kept |
+| Does a forage job count as cleared, without proof, once forage's operator has declared its silent machine gone? A job that supersedes it may then start while it still runs. riju recommends yes: a person made that call, and no proof can come | Yes | It stays not cleared, and a job that supersedes it does not start |
 | May ants release jobs before the CLI's part (row 5)? | No: a human could neither read nor cancel a job | Rows 1 to 4 are released first |
 
 ### Additions to the spec
