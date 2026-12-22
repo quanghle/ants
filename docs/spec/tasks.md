@@ -71,7 +71,7 @@ wins, so work ants discover need not wait on the lead (quang, 2026-12-01, ants-h
 pulled by no one, and the lead's digest names it (docs/tasks.md).
 
 A task assigned to an ant stays that ant's unless the assignment is marked recoverable, by whoever may assign the task,
-with the assignment or later (planned; quang, 2026-12-15, ants-r5l):
+with the assignment or later (quang, 2026-12-15, ants-r5l; ants #244, #258):
 
 - **Back to the pool once.** A recoverable task that is ready and not started by the end of its assigned clock, while
   its ant is held, busy at capacity or served by no daemon, goes back to the pool of the board's team once, and an ant
@@ -581,7 +581,7 @@ docs/tasks.md#clocks-stalls-and-the-leads-digest). A stall reaches the board's l
 past the top lead reaches the board's owner. A lead hears of stalls in one digest, replaced while unread, naming stalled
 tasks, tasks whose assignee is held, and pool tasks no idle member pulled (ants-r0ilb.21). A recoverable task moved
 back to the pool is no stall: its pool clock starts with the move, and only a stall there reaches the lead
-([Assignment and pools](#assignment-and-pools); planned; quang, 2026-12-15, ants-r5l).
+([Assignment and pools](#assignment-and-pools); quang, 2026-12-15, ants-r5l).
 
 **Prolonged missing review** (planned, quang, 2026-12-20, ants-m5m). After more than ten minutes of verified
 missing review, including unresolved dispatch failures, show one blocker in both the board and the lead's digest
@@ -678,12 +678,13 @@ Missing reviews use the blocked-work views above and the existing review policy.
 on the attempt's thread. No new admin order or tool is needed. docs/tasks.md and `contrib/skills/ants-tasks`
 explain when to wait on review and how to resolve a failed request (planned, ants-d4i.1).
 
-A recoverable assignment reaches the surfaces that assign and show tasks ([above](#assignment-and-pools); planned;
-quang, 2026-12-15, ants-r5l):
+A recoverable assignment reaches the surfaces that assign and show tasks ([above](#assignment-and-pools); quang,
+2026-12-15, ants-r5l):
 
 - **CLI and MCP tools of an ant.** `ants task` and the `task` tool mark an assignment recoverable when creating or
   assigning a task, and clear the mark, under the rights to assign; `show` and history name the mark and any move.
-- **`ants chat`.** Work shows the mark and the move with the task's assignee and log.
+- **`ants chat`.** `/task show` and `/task history` name the mark and the move; Work shows the mark with the
+  task's assignee (planned, ants-we8).
 - **Web client.** None until it has a board (ants-rix).
 - **Admin orders and `ants doctor`.** None: the mark is a choice recorded on the task, and acts on no machine; a move
   that finds no taker is a stall, which `ants doctor` already reports.
