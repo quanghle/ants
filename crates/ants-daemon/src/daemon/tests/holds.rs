@@ -662,6 +662,347 @@ async fn a_message_whose_worktree_keeps_failing_waits_unspent_and_its_owner_is_t
     std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_full_disk_holds_worktree_messages_and_escalation_answers_without_a_dead_letter_loop() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some(repo) = crate::test_support::repo("daemon-worktree-full-disk") else { return };
+    let Some((mut bus, mut replies)) = Bus::start().await else { return };
+    bus.retry_delay = Duration::from_millis(10);
+    let home = repo.parent().unwrap().join("home");
+    let (t1, t2) = (ThreadId::generate(), ThreadId::generate());
+    let lead: UserId = "dev-b".parse().unwrap();
+    let mut to_lead = bus.client.subscribe(subject::inbox_of(&lead)).await.unwrap();
+    bus.client.flush().await.unwrap();
+    let failures = repo.parent().unwrap().join("failures");
+    let hook = repo.join(".git/hooks/post-checkout");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" >> '{}'\nprintf 'partial checkout\\n' > partial\n\
+             echo 'fatal: unable to write: No space left on device' >&2\nexit 1\n",
+            failures.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (launch, log, _) = fake::launch();
+    let worktrees = Worktrees::find(&bus.dev, &repo, &home).await.unwrap();
+    let pool = Pool::new(launch.in_dir(repo.clone()), SessionStore::memory(), 2, IDLE).with_worktrees(worktrees);
+    let (_, first) = bus.send(&t1, "first").await;
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        let notice = next_envelope(&mut replies).await;
+        assert_eq!((notice.notice, &notice.thread_id), (Some(NoticeKind::Worktree), &t1));
+        assert!(notice.text.contains("No space left on device"), "{}", notice.text);
+        assert!(notice.text.contains("without spending attempts"), "{}", notice.text);
+        assert!(notice.text.contains("Free disk space"), "{}", notice.text);
+        bus.until_unmarked(first).await;
+        let first_path = home.join("worktrees").join(t1.as_str());
+        eventually_every(
+            Duration::from_millis(10),
+            WAIT,
+            "the failed checkout removed its partial directory",
+            async || !first_path.exists(),
+        )
+        .await;
+        assert!(!repo.join(".git/worktrees").join(t1.as_str()).exists(), "no failed registration remains");
+
+        let (_, second) = bus.send(&t2, "second").await;
+        let escalation = ants_proto::Escalation {
+            leader: lead.clone(),
+            visited: vec![bus.dev.clone(), lead.clone()],
+            level: 1,
+            ..ants_proto::Escalation::new(bus.dev.clone(), t1.clone(), EscalationReason::DeadLetter)
+        };
+        let answer = Envelope::on_thread(t1.clone(), lead.clone(), bus.dev.clone(), "lead's answer")
+            .with_escalation(Some(escalation));
+        let answer_seq = bus::publish_json(&bus.js, answer.subject(), &answer, None).await.unwrap();
+        let count = |thread: &ThreadId| {
+            std::fs::read_to_string(&failures)
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| line.contains(thread.as_str()))
+                .count()
+        };
+        eventually_every(
+            Duration::from_millis(20),
+            WAIT,
+            "past the ordinary worktree grace on the first message",
+            async || count(&t1) >= (crate::daemon::holds::WORKTREE_HOLDS as usize + 2) * 2 && count(&t2) >= 2,
+        )
+        .await;
+        assert_eq!(bus.consumer().await.num_redelivered, 0, "held messages spend no deliveries");
+        assert!(dead::list(&bus.stream).await.unwrap().is_empty(), "the host failure is not escalated per message");
+        assert!(timeout(Duration::from_millis(100), replies.next()).await.is_err(), "one notice across threads");
+        assert!(timeout(Duration::from_millis(100), to_lead.next()).await.is_err(), "no escalation reply loop");
+        let second_path = home.join("worktrees").join(t2.as_str());
+        eventually_every(
+            Duration::from_millis(10),
+            WAIT,
+            "the second failed checkout removed its partial directory",
+            async || !second_path.exists(),
+        )
+        .await;
+
+        std::fs::remove_file(&hook).unwrap();
+        let (human_replies, lead_reply) = tokio::join!(
+            async { [next_reply(&mut replies).await, next_reply(&mut replies).await] },
+            next_reply(&mut to_lead)
+        );
+        assert_eq!(lead_reply, (t1.clone(), "lead's answer".to_owned()));
+        let mut got = human_replies;
+        got.sort_by_key(|(_, text)| text.clone());
+        assert_eq!(got, [(t1.clone(), "first".to_owned()), (t2.clone(), "second".to_owned())]);
+        for seq in [first, second, answer_seq] {
+            bus.until_acked(seq).await;
+        }
+        assert!(dead::list(&bus.stream).await.unwrap().is_empty());
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert!(log.locked().answered.contains(&"lead's answer".to_owned()));
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_full_disk_holds_worktree_escalation_answers_without_dead_letters_or_repeated_notices() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Some(repo) = crate::test_support::repo("daemon-worktree-disk-full") else { return };
+    let Some((mut bus, mut to_human)) = Bus::start().await else { return };
+    bus.retry_delay = Duration::from_millis(20);
+    let home = repo.parent().unwrap().join("home");
+    let [lead] = ants(["lead"]);
+    bus.chain = Chain { escalate_to: vec![lead.clone()], after: None, ..Chain::default() };
+    let [mut to_lead] = inboxes(&bus, std::slice::from_ref(&lead).try_into().unwrap()).await;
+    let (launch, log, _) = fake::launch();
+    let worktrees = Worktrees::find(&bus.dev, &repo, &home).await.unwrap();
+    let (t1, t2) = (ThreadId::generate(), ThreadId::generate());
+    let kept = worktrees.checkout(&t2).await.unwrap().cwd;
+    std::fs::write(kept.join("keep"), "unrelated work").unwrap();
+    let pool = Pool::new(launch.in_dir(repo.clone()), SessionStore::memory(), 2, IDLE).with_worktrees(worktrees);
+    let marker = repo.parent().unwrap().join("failed");
+    let hook = repo.join(".git/hooks/post-checkout");
+    let script = format!(
+        "#!/bin/sh\nmkdir -p partial; echo checkout > partial/file\nprintf 'failed\\n' >> '{}'\necho 'No space left on device' >&2\nexit 1\n",
+        marker.display()
+    );
+    std::fs::write(&hook, script).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let escalation = ants_proto::Escalation::new(bus.dev.clone(), t1.clone(), EscalationReason::DeadLetter);
+    let escalation = match escalation.up(std::slice::from_ref(&lead), 3) {
+        ants_proto::Hop::Chain { escalation, .. } => *escalation,
+        _ => panic!("the lead is in the chain"),
+    };
+    let mut answer = Envelope::on_thread(t1.clone(), lead.clone(), bus.dev.clone(), "go on");
+    answer = answer.with_escalation(Some(escalation));
+    let seq = bus::publish_json(&bus.js, answer.subject(), &answer, None).await.unwrap();
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        let notice = next_envelope(&mut to_human).await;
+        assert_eq!((notice.notice, &notice.thread_id), (Some(NoticeKind::Worktree), &t1), "{notice:?}");
+        assert!(notice.text.contains("No space left on device"), "{}", notice.text);
+        assert!(notice.text.contains("without spending attempts"), "{}", notice.text);
+        assert!(notice.escalation.is_none(), "one host notice, not an escalation per answer");
+        assert_eq!(bus.stored(&subject::inbox_of(&lead)).await, 0, "no dead-letter escalation");
+        let t3 = ThreadId::generate();
+        let (_, seq3) = bus.send(&t3, "other failing thread").await;
+        eventually_every(
+            Duration::from_millis(10),
+            WAIT,
+            "the disk failure outlasts the ordinary checkout limit",
+            async || {
+                std::fs::read_to_string(&marker).unwrap_or_default().lines().count()
+                    >= (crate::daemon::holds::WORKTREE_HOLDS as usize + 2) * 2
+            },
+        )
+        .await;
+        assert!(timeout(Duration::from_millis(150), to_human.next()).await.is_err(), "the host is told once");
+        assert!(timeout(Duration::from_millis(150), to_lead.next()).await.is_err(), "no loop to the lead");
+        assert_eq!(bus.consumer().await.num_redelivered, 0);
+        assert!(dead::list(&bus.stream).await.unwrap().is_empty());
+        assert_eq!(log.locked().prompted, 0);
+        eventually_every(
+            Duration::from_millis(10),
+            WAIT,
+            "both failed checkouts have been cleared between retries",
+            async || {
+                !home.join("worktrees").join(t1.as_str()).exists()
+                    && !home.join("worktrees").join(t3.as_str()).exists()
+                    && !bus.marked(seq).await
+                    && !bus.marked(seq3).await
+            },
+        )
+        .await;
+        assert_eq!(std::fs::read_to_string(kept.join("keep")).unwrap(), "unrelated work");
+        std::fs::remove_file(&hook).unwrap();
+        let reply = next_envelope(&mut to_lead).await;
+        assert_eq!((reply.thread_id, reply.in_reply_to), (t1.clone(), Some(answer.id)));
+        assert!(reply.escalation.is_none(), "the stuck ant's answer does not escalate again");
+        assert_eq!(next_reply(&mut to_human).await, (t3.clone(), "other failing thread".to_owned()));
+        bus.until_acked(seq).await;
+        bus.until_acked(seq3).await;
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert!(dead::list(&bus.stream).await.unwrap().is_empty());
+    assert_eq!(bus.unacked().await, 0);
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn withdrawing_a_full_disk_hold_keeps_other_holds_and_allows_a_later_outage_notice() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Some(repo) = crate::test_support::repo("daemon-worktree-disk-withdrawn") else { return };
+    let Some((mut bus, mut replies)) = Bus::start().await else { return };
+    bus.retry_delay = Duration::from_millis(100);
+    let home = repo.parent().unwrap().join("home");
+    let (launch, log, _) = fake::launch();
+    let worktrees = Worktrees::find(&bus.dev, &repo, &home).await.unwrap();
+    let pool = Pool::new(launch.in_dir(repo.clone()), SessionStore::memory(), 2, IDLE).with_worktrees(worktrees);
+    let (first, second, third) = (ThreadId::generate(), ThreadId::generate(), ThreadId::generate());
+    let failures = repo.parent().unwrap().join("failures");
+    let hook = repo.join(".git/hooks/post-checkout");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$PWD\" >> '{}'\necho 'No space left on device' >&2\nexit 1\n",
+        failures.display()
+    );
+    let fail = || {
+        std::fs::write(&hook, &script).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let failed = |thread: &ThreadId| {
+        std::fs::read_to_string(&failures).unwrap_or_default().lines().any(|line| line.contains(thread.as_str()))
+    };
+    fail();
+    let (withdrawn, seq1) = bus.send(&first, "withdrawn").await;
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        let notice = next_envelope(&mut replies).await;
+        assert_eq!((notice.notice, &notice.thread_id), (Some(NoticeKind::Worktree), &first));
+        bus.until_unmarked(seq1).await;
+        let (_, seq2) = bus.send(&second, "recovered").await;
+        eventually_every(Duration::from_millis(10), WAIT, "the second thread failed on the host", async || {
+            failed(&second)
+        })
+        .await;
+        bus.until_unmarked(seq2).await;
+        eventually_every(Duration::from_millis(10), WAIT, "the first message is between host retries", async || {
+            mark_of(&bus, &withdrawn).await.is_none() && !bus.marked(seq1).await
+        })
+        .await;
+        assert_eq!(
+            crate::delivery::attempts::withdraw(
+                &bus.markers,
+                &bus.dev,
+                &withdrawn.id,
+                &ants_test_support::human(),
+                None
+            )
+            .await
+            .unwrap(),
+            None
+        );
+        let withdrawal = next_envelope(&mut replies).await;
+        assert_eq!(withdrawal.notice, Some(NoticeKind::Withdrawn));
+        assert_eq!(withdrawal.thread_id, first);
+        bus.until_acked(seq1).await;
+        assert!(
+            timeout(Duration::from_millis(120), replies.next()).await.is_err(),
+            "the second hold still suppresses notices"
+        );
+        std::fs::remove_file(&hook).unwrap();
+        assert_eq!(next_reply(&mut replies).await, (second.clone(), "recovered".to_owned()));
+        bus.until_acked(seq2).await;
+        fail();
+        let (_, seq3) = bus.send(&third, "new outage").await;
+        let notice = next_envelope(&mut replies).await;
+        assert_eq!((notice.notice, &notice.thread_id), (Some(NoticeKind::Worktree), &third));
+        assert!(notice.text.contains("No space left on device"), "{}", notice.text);
+        bus.until_unmarked(seq3).await;
+        assert_eq!(bus.consumer().await.num_redelivered, 0);
+        assert!(dead::list(&bus.stream).await.unwrap().is_empty());
+        std::fs::remove_file(&hook).unwrap();
+        assert_eq!(next_reply(&mut replies).await, (third.clone(), "new outage".to_owned()));
+        bus.until_acked(seq3).await;
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert_eq!(log.locked().answered, ["recovered", "new outage"]);
+    assert_eq!(bus.unacked().await, 0);
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_disk_filling_again_while_the_recovered_thread_still_works_is_told_again() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Some(repo) = crate::test_support::repo("daemon-worktree-disk-refilled") else { return };
+    let Some((mut bus, mut replies)) = Bus::start().await else { return };
+    bus.retry_delay = Duration::from_millis(100);
+    let home = repo.parent().unwrap().join("home");
+    let (launch, log, release) = fake::launch();
+    let worktrees = Worktrees::find(&bus.dev, &repo, &home).await.unwrap();
+    let pool = Pool::new(launch.in_dir(repo.clone()), SessionStore::memory(), 2, IDLE).with_worktrees(worktrees);
+    let (first, second) = (ThreadId::generate(), ThreadId::generate());
+    let hook = repo.join(".git/hooks/post-checkout");
+    let fail = || {
+        std::fs::write(&hook, "#!/bin/sh\necho 'No space left on device' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    fail();
+    let (_, seq1) = bus.send(&first, "hold").await;
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        let notice = next_envelope(&mut replies).await;
+        assert_eq!((notice.notice, &notice.thread_id), (Some(NoticeKind::Worktree), &first));
+        std::fs::remove_file(&hook).unwrap();
+        eventually_every(
+            Duration::from_millis(10),
+            WAIT,
+            "the first thread's checkout succeeded and it works",
+            async || log.locked().prompted == 1,
+        )
+        .await;
+        fail();
+        let (_, seq2) = bus.send(&second, "second").await;
+        let told = timeout(Duration::from_secs(3), next_envelope(&mut replies)).await;
+        std::fs::remove_file(&hook).unwrap();
+        release.add_permits(1);
+        for seq in [seq1, seq2] {
+            bus.until_acked(seq).await;
+        }
+        ctrl_c.add_permits(1);
+        told
+    };
+    let (_, told) = tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+    let told = told.expect("the second outage is told while the first thread still works");
+    assert_eq!((told.notice, &told.thread_id), (Some(NoticeKind::Worktree), &second));
+}
+
+#[test]
+fn forgetting_one_host_hold_preserves_other_messages_of_the_same_thread() {
+    use crate::daemon::holds::NoWorktree;
+    use crate::worktrees::HostFailure;
+
+    let holds = NoWorktree::default();
+    let thread = ThreadId::generate();
+    assert!(holds.failed(1, &thread, Some(HostFailure::Storage)).1);
+    assert!(!holds.failed(2, &thread, Some(HostFailure::Storage)).1);
+    holds.forget(1);
+    assert!(!holds.failed(3, &thread, Some(HostFailure::Storage)).1);
+    holds.forget(2);
+    assert!(!holds.failed(3, &thread, Some(HostFailure::Storage)).1);
+    holds.forget(3);
+    assert!(holds.failed(4, &thread, Some(HostFailure::Storage)).1);
+}
+
 #[test]
 fn a_failing_worktree_backs_off_up_to_its_cap_then_spends_attempts() {
     use crate::daemon::holds::{WORKTREE_HOLDS, worktree_wait};

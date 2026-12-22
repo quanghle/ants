@@ -16,6 +16,7 @@ use crate::limits::signin::{self, SignIn};
 use crate::monitoring::status;
 use crate::sync::MutexExt as _;
 use crate::tasks::dispatch::{Fallbacks, Held, Hold};
+use crate::worktrees::HostFailure;
 
 use super::{Inbox, Incoming, mcp_sign_in, own_turn};
 
@@ -157,22 +158,88 @@ pub(super) const WORKTREE_TELL: u32 = super::MAX_DELIVER as u32;
 pub(super) const WORKTREE_WAIT_MAX: Duration = Duration::from_mins(10);
 
 /// By stream sequence, how often each message in hand found its thread's git worktree could not be made, until the
-/// message is done with ([`Inbox::wait_for_worktree`]).
+/// message is done with ([`Inbox::wait_for_worktree`]). Host failures are counted apart and told once across threads.
 #[derive(Default)]
-pub(super) struct NoWorktree(std::sync::Mutex<std::collections::HashMap<u64, u32>>);
+pub(super) struct NoWorktree(std::sync::Mutex<WorktreeFailures>);
+
+#[derive(Default)]
+struct WorktreeFailures {
+    messages: std::collections::HashMap<u64, (u32, u32, ants_proto::ThreadId)>,
+    /// Host failures told since a checkout last succeeded, and the live messages still failing for each thread.
+    told: std::collections::HashSet<HostFailure>,
+    hosts: std::collections::HashMap<HostFailure, HostHolds>,
+}
+
+struct HostHolds {
+    since: chrono::DateTime<chrono::Utc>,
+    threads: std::collections::HashMap<ants_proto::ThreadId, std::collections::HashSet<u64>>,
+}
+
+impl Default for HostHolds {
+    fn default() -> Self {
+        Self { since: chrono::Utc::now(), threads: Default::default() }
+    }
+}
 
 impl NoWorktree {
-    /// Note that the worktree of the message at stream sequence `seq` failed again: how often it has.
-    fn failed(&self, seq: u64) -> u32 {
+    /// Note that the worktree of the message at stream sequence `seq` failed again: how often it has for its kind,
+    /// and whether a host failure has not been told since a checkout last succeeded.
+    pub(super) fn failed(
+        &self,
+        seq: u64,
+        thread: &ants_proto::ThreadId,
+        host: Option<HostFailure>,
+    ) -> (u32, bool, Option<chrono::DateTime<chrono::Utc>>) {
         let mut failures = self.0.locked();
-        let failed = failures.entry(seq).or_default();
-        *failed += 1;
-        *failed
+        let WorktreeFailures { messages, told, hosts } = &mut *failures;
+        let (ordinary, on_host, _) = messages.entry(seq).or_insert_with(|| (0, 0, thread.clone()));
+        let Some(host) = host else {
+            *ordinary = ordinary.saturating_add(1);
+            return (*ordinary, false, None);
+        };
+        *on_host = on_host.saturating_add(1);
+        let held = hosts.entry(host).or_default();
+        held.threads.entry(thread.clone()).or_default().insert(seq);
+        let tell = told.insert(host);
+        (*on_host, tell, Some(held.since))
+    }
+
+    fn untold(&self, host: HostFailure) {
+        self.0.locked().told.remove(&host);
+    }
+
+    /// A checkout succeeded: another occurrence can be told once no thread still fails for that host condition.
+    pub(super) fn checkout_succeeded(&self, thread: &ants_proto::ThreadId) {
+        let mut failures = self.0.locked();
+        let WorktreeFailures { told, hosts, .. } = &mut *failures;
+        hosts.retain(|host, held| {
+            held.threads.remove(thread);
+            if !held.threads.is_empty() {
+                return true;
+            }
+            told.remove(host);
+            false
+        });
     }
 
     /// Forget the message at stream sequence `seq`, done with.
     pub(super) fn forget(&self, seq: u64) {
-        self.0.locked().remove(&seq);
+        let mut failures = self.0.locked();
+        let WorktreeFailures { messages, told, hosts } = &mut *failures;
+        let Some((_, _, thread)) = messages.remove(&seq) else { return };
+        hosts.retain(|host, held| {
+            if let Some(sequences) = held.threads.get_mut(&thread) {
+                sequences.remove(&seq);
+                if sequences.is_empty() {
+                    held.threads.remove(&thread);
+                }
+            }
+            if !held.threads.is_empty() {
+                return true;
+            }
+            told.remove(host);
+            false
+        });
     }
 }
 
@@ -544,7 +611,8 @@ impl Inbox<'_> {
     /// git worktree could not be made ([`crate::worktrees::WorktreeFailed`]): nothing ran, so it waits in hand,
     /// spending no attempt, and is tried again after a backoff ([`worktree_wait`]). Its thread's owner, else the default
     /// human, is told once it has failed [`WORKTREE_TELL`] times. Returns when it is tried again; None once it has
-    /// waited [`WORKTREE_HOLDS`] times, the failure then spending an attempt.
+    /// waited [`WORKTREE_HOLDS`] times, an ordinary failure then spending an attempt. A host failure is held without
+    /// spending attempts until a checkout succeeds, and told once across the ant's threads.
     pub(super) async fn wait_for_worktree(
         &self,
         incoming: &Incoming,
@@ -552,30 +620,60 @@ impl Inbox<'_> {
         e: &anyhow::Error,
     ) -> Option<tokio::time::Instant> {
         let thread = &incoming.envelope.thread_id;
-        let failed = self.holds.worktree.failed(seq);
+        let host = e.downcast_ref::<crate::worktrees::WorktreeFailed>().and_then(|failed| failed.0);
+        let (failed, tell_host, since) = self.holds.worktree.failed(seq, thread, host);
         let error = self.redactor.redact(&format!("{e:#}")).into_owned();
-        let Some(wait) = worktree_wait(failed, self.pacing.retry_delay, self.pacing.worktree_wait_max) else {
+        let at = if host.is_some() { failed.min(WORKTREE_HOLDS) } else { failed };
+        let Some(wait) = worktree_wait(at, self.pacing.retry_delay, self.pacing.worktree_wait_max) else {
             tracing::warn!(%thread, failed, %error, "the thread's git worktree keeps failing; the message spends attempts");
             return None;
         };
         self.marks.attempts.release(&incoming.envelope).await;
         status::state(self.client, self.ant, thread, State::Idle);
         tracing::warn!(%thread, failed, ?wait, %error, "the thread's git worktree failed; the message waits unspent");
-        if failed == WORKTREE_TELL {
+        if tell_host || failed == WORKTREE_TELL && host.is_none() {
             let (ant, machine) = (self.ant, self.machine);
-            let text = format!(
-                "[ants] {ant} could not make the git worktree of this thread on {machine} {failed} times ({error}). \
+            let text = if let Some(host) = host {
+                let fix = match host {
+                    HostFailure::Storage => format!("Free disk space or increase the disk quota on {machine}"),
+                    HostFailure::Permission => format!("Restore the permissions to create worktrees on {machine}"),
+                    HostFailure::ReadOnly => format!("Make the worktrees' filesystem writable on {machine}"),
+                    HostFailure::Resources => format!("Free process resources on {machine}"),
+                    HostFailure::Io => format!("Check the worktrees' filesystem on {machine}"),
+                };
+                format!(
+                    "[ants] {ant} could not make a git worktree on {machine} ({error}). Messages wait without spending \
+                     attempts, and are tried again at most {max} apart, until a checkout succeeds. {fix}, or withdraw \
+                     the messages (`ants doctor` checks the worktrees' disk).",
+                    max = ants_proto::duration::format(self.pacing.worktree_wait_max),
+                )
+            } else {
+                format!(
+                    "[ants] {ant} could not make the git worktree of this thread on {machine} {failed} times ({error}). \
                  The message waits, spending no attempts, and is tried again, at most {max} apart; after {remaining} \
                  more failures each further one spends an attempt. Free disk space on {machine}, or see to what keeps \
                  the thread's worktree from being made (`ants doctor` checks the worktrees' disk), or withdraw the \
                  message.",
-                max = ants_proto::duration::format(self.pacing.worktree_wait_max),
-                remaining = WORKTREE_HOLDS - failed,
-            );
+                    max = ants_proto::duration::format(self.pacing.worktree_wait_max),
+                    remaining = WORKTREE_HOLDS.saturating_sub(failed),
+                )
+            };
             let notice = self.outage_notice(incoming, &[]).with_text(text).as_notice(ants_proto::NoticeKind::Worktree);
-            let id = format!("worktree-{}-{}", self.ant, incoming.envelope.id);
+            let id = match host {
+                Some(host) => format!(
+                    "worktree-host-{}-{}-{}-{}",
+                    self.ant,
+                    self.machine,
+                    host.key(),
+                    since.expect("a host failure has a start").timestamp_millis()
+                ),
+                None => format!("worktree-{}-{}", self.ant, incoming.envelope.id),
+            };
             if let Err(e) = bus::publish_json(self.js, notice.subject(), &notice, Some(&id)).await {
                 tracing::warn!(%thread, error = format!("{e:#}"), "telling a human the thread's worktree keeps failing");
+                if let Some(host) = host {
+                    self.holds.worktree.untold(host);
+                }
             }
         }
         Some(tokio::time::Instant::now() + wait)

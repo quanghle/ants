@@ -30,12 +30,15 @@
 //! remove`, `git worktree prune` and `git branch --delete` take the longer as well, while new threads' worktrees wait
 //! for the removal. An add that fails anyway, as with another process's git racing it, is tried once more, alone, and
 //! a branch made by an add that failed is deleted; an add git does not finish within [`ADD_TIMEOUT`] is stopped, and
-//! failed. Fetches of one repository go one at a time, apart from those changes, so they do not clash on the remote's
+//! failed. Failed checkouts clear their partial directories and registrations; a host failure is distinguished from
+//! an ordinary Git failure, so the daemon can keep messages waiting without spending attempts. Fetches of one repository
+//! go one at a time, apart from those changes, so they do not clash on the remote's
 //! refs while other ants' worktrees need not wait for the remote. A branch of the ant left without a worktree, as by a
 //! daemon killed while adding one, is deleted once its thread has no session, unless it holds commits
 //! ([`Worktrees::prune_orphans`]).
 
 use std::ffi::OsStr;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -105,7 +108,93 @@ impl Base {
 /// run in the workdir live threads share, and its message waits in hand, spending no delivery, to be tried again.
 /// Nothing ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WorktreeFailed;
+pub struct WorktreeFailed(pub(crate) Option<HostFailure>);
+
+/// A checkout failure of the host, shared by its threads: no message can get past it until the condition clears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum HostFailure {
+    Storage,
+    Permission,
+    ReadOnly,
+    Resources,
+    Io,
+}
+
+impl HostFailure {
+    /// Git reports OS errors in stderr as text; Rust filesystem failures keep their `io::ErrorKind` as well.
+    pub(crate) fn of(error: &anyhow::Error) -> Option<Self> {
+        if error.chain().any(|cause| {
+            cause.downcast_ref::<io::Error>().is_some_and(|error| error.kind() == io::ErrorKind::StorageFull)
+        }) {
+            return Some(Self::Storage);
+        }
+        if error.chain().any(|cause| {
+            cause.downcast_ref::<io::Error>().is_some_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
+        }) {
+            return Some(Self::Permission);
+        }
+        if error.chain().any(|cause| {
+            cause.downcast_ref::<io::Error>().is_some_and(|error| error.kind() == io::ErrorKind::ReadOnlyFilesystem)
+        }) {
+            return Some(Self::ReadOnly);
+        }
+        if error.chain().any(|cause| {
+            cause.downcast_ref::<io::Error>().is_some_and(|error| error.kind() == io::ErrorKind::OutOfMemory)
+        }) {
+            return Some(Self::Resources);
+        }
+        let text = format!("{error:#}").to_ascii_lowercase();
+        if [
+            "no space left on device",
+            "not enough space on the disk",
+            "disk full",
+            "disk quota exceeded",
+            "enospc",
+            "edquot",
+        ]
+        .iter()
+        .any(|part| text.contains(part))
+        {
+            Some(Self::Storage)
+        } else if ["permission denied", "operation not permitted", "access is denied"]
+            .iter()
+            .any(|part| text.contains(part))
+            || ["eacces", "eperm"].iter().any(|code| has_code(&text, code))
+        {
+            Some(Self::Permission)
+        } else if ["read-only file system", "read-only filesystem", "the media is write protected"]
+            .iter()
+            .any(|part| text.contains(part))
+            || has_code(&text, "erofs")
+        {
+            Some(Self::ReadOnly)
+        } else if ["too many open files", "too many files open", "cannot allocate memory", "out of memory"]
+            .iter()
+            .any(|part| text.contains(part))
+            || ["emfile", "enfile", "enomem"].iter().any(|code| has_code(&text, code))
+        {
+            Some(Self::Resources)
+        } else if ["input/output error", "i/o error"].iter().any(|part| text.contains(part)) || has_code(&text, "eio") {
+            Some(Self::Io)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Storage => "storage",
+            Self::Permission => "permission",
+            Self::ReadOnly => "read-only",
+            Self::Resources => "resources",
+            Self::Io => "io",
+        }
+    }
+}
+
+fn has_code(text: &str, code: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == code)
+}
 
 impl std::fmt::Display for WorktreeFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -114,6 +203,82 @@ impl std::fmt::Display for WorktreeFailed {
 }
 
 impl std::error::Error for WorktreeFailed {}
+
+/// The checkout marker could not be inspected before an add: existing files and registration must not be cleared.
+#[derive(Debug)]
+struct CheckoutInspection;
+
+impl std::fmt::Display for CheckoutInspection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("could not inspect the checkout before adding it")
+    }
+}
+
+impl std::error::Error for CheckoutInspection {}
+
+/// The directory and marker left by this add, so a checkout made by another add is never cleared on retry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CheckoutIdentity {
+    directory: FileIdentity,
+    marker: Option<(FileIdentity, Vec<u8>)>,
+}
+
+impl CheckoutIdentity {
+    fn of(path: &Path) -> Result<Option<Self>> {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("inspecting {}", path.display())),
+        };
+        if !meta.is_dir() && !(meta.is_symlink() && std::fs::metadata(path)?.is_dir()) {
+            bail!("{} is not a directory for a git worktree marker", path.display());
+        }
+        let marker = if checkout_marker(path)? {
+            let git = path.join(".git");
+            let identity = FileIdentity::of(&std::fs::symlink_metadata(&git)?)?;
+            let contents = std::fs::read(&git).with_context(|| format!("reading {}", git.display()))?;
+            Some((identity, contents))
+        } else {
+            None
+        };
+        Ok(Some(Self { directory: FileIdentity::of(&meta)?, marker }))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileIdentity {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(not(unix))]
+    created: std::time::SystemTime,
+}
+
+impl FileIdentity {
+    fn of(meta: &std::fs::Metadata) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Ok(Self { device: meta.dev(), inode: meta.ino() })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self { created: meta.created().context("reading the creation time of a checkout")? })
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PartialCheckout(CheckoutIdentity, String);
+
+impl std::fmt::Display for PartialCheckout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+
+impl std::error::Error for PartialCheckout {}
 
 pub struct Worktrees {
     pub(crate) git_env: crate::process::GitEnv,
@@ -283,40 +448,44 @@ impl Worktrees {
     /// when the thread's earlier worktree was removed ([`Recreated`]). The workdir instead, shared, while the
     /// repository has no commit: whoever asks keeps a thread that started there in it.
     pub async fn checkout(&self, thread: &ThreadId) -> Result<Checkout> {
-        let _changing = self.changing_for(thread).await;
+        let _changing = self.changing_for(thread).await?;
         self.checkout_locked(thread).await
     }
 
     /// What a checkout of `thread` holds: the thread, beside other threads' checkouts, or the ant's worktrees alone to
     /// make again a removed worktree, whose branch another thread may want.
-    async fn changing_for(&self, thread: &ThreadId) -> Hold<'_> {
+    async fn changing_for(&self, thread: &ThreadId) -> Result<Hold<'_>> {
         loop {
-            if self.recreates(thread) {
-                return Hold::Alone { _guard: self.changing.alone().await };
+            if self.recreates(thread)? {
+                return Ok(Hold::Alone { _guard: self.changing.alone().await });
             }
             let held = self.changing.thread(thread).await;
             // Removed while waiting: made again alone.
-            if !self.recreates(thread) {
-                return Hold::Thread { _guard: held };
+            if !self.recreates(thread)? {
+                return Ok(Hold::Thread { _guard: held });
             }
         }
     }
 
     /// Whether the thread's worktree is to be made again, as it was removed.
-    fn recreates(&self, thread: &ThreadId) -> bool {
-        !self.path(thread).join(".git").is_file() && self.state.removed(thread).is_some()
+    fn recreates(&self, thread: &ThreadId) -> Result<bool> {
+        Ok(self.state.removed(thread).is_some() && !checkout_marker(&self.path(thread))?)
     }
 
     /// Keep the worktree locks until Git and its cleanup finish, even if the prompt is cancelled.
     pub(crate) async fn checkout_for_prompt(self: Arc<Self>, thread: ThreadId) -> Result<Checkout> {
         let (mut answer, result) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            let _changing = tokio::select! {
+            let held = tokio::select! {
                 biased;
                 () = answer.closed() => return,
                 held = self.changing_for(&thread) => held,
             };
-            let _ = answer.send(self.checkout_locked(&thread).await);
+            let checkout = match held {
+                Ok(_changing) => self.checkout_locked(&thread).await,
+                Err(e) => Err(e),
+            };
+            let _ = answer.send(checkout);
         });
         result.await?
     }
@@ -324,7 +493,7 @@ impl Worktrees {
     async fn checkout_locked(&self, thread: &ThreadId) -> Result<Checkout> {
         let path = self.path(thread);
         let mut recreated = None;
-        if !path.join(".git").is_file() {
+        if !checkout_marker(&path)? {
             if self.unborn().await {
                 tracing::info!(%thread, workdir = %self.workdir.display(), "the thread works in the shared workdir");
                 return Ok(Checkout { cwd: self.workdir.clone(), recreated: None });
@@ -447,24 +616,30 @@ impl Worktrees {
             self.try_add(path, branch, new).await
         };
         let Err(first) = first else { return Ok(()) };
+        if first.is::<CheckoutInspection>() {
+            return Err(first);
+        }
         tracing::info!(%thread, error = format!("{first:#}"), "creating the thread's git worktree again");
         // Alone, as the prune would take the half-made worktrees of other adds for gone.
         let _alone = self.repository.changes.alone().await;
-        let retried = async {
-            // Forget worktrees whose directory is gone, as what the failed add left, which git would not add again.
-            if path.exists() {
-                std::fs::remove_dir_all(path).with_context(|| format!("removing {}", path.display()))?;
+        let partial = first.downcast_ref::<PartialCheckout>().map(|partial| &partial.0);
+        let Err(mut e) = self.retry_add(path, branch, start, partial).await else { return Ok(()) };
+        if e.is::<CheckoutInspection>() {
+            return Err(e);
+        }
+        if let Some(partial) = e.downcast_ref::<PartialCheckout>() {
+            let current = CheckoutIdentity::of(path).map_err(|e| e.context(CheckoutInspection))?;
+            if current.as_ref().is_some_and(|current| current != &partial.0) {
+                return Err(e);
             }
-            git(&self.repo, ["worktree", "prune"]).await?;
-            let exists = self.has_branch(branch).await;
-            self.try_add(path, branch, (!exists).then_some(start)).await
-        };
-        let Err(e) = retried.await else { return Ok(()) };
-        if path.exists() {
-            let _ = std::fs::remove_dir_all(path);
+            if let Err(cleanup) = clear_failed(path) {
+                tracing::warn!(%thread, error = format!("{cleanup:#}"), "removing the failed worktree checkout");
+                e = e.context(format!("also failed to remove the checkout: {cleanup:#}"));
+            }
+            self.forget_failed(path);
         }
         let mut locked = false;
-        if new.is_some() && branch == self.branch(thread) {
+        if e.is::<PartialCheckout>() && new.is_some() && branch == self.branch(thread) {
             let lock = self.common.join(format!("refs/heads/{branch}.lock"));
             match std::fs::symlink_metadata(&lock) {
                 Ok(_) => {
@@ -478,14 +653,52 @@ impl Worktrees {
                 }
             }
         }
-        if new.is_some() && !locked && self.has_branch(branch).await {
+        if e.is::<PartialCheckout>() && new.is_some() && !locked && self.has_branch(branch).await {
             // Left by the failed add, the branch would otherwise outlive the thread: no worktree tells of it.
-            let _ = git(&self.repo, ["worktree", "prune"]).await;
             if let Err(e) = self.delete_branch(branch).await {
                 tracing::warn!(%thread, %branch, error = format!("{e:#}"), "deleting the branch of a failed worktree");
             }
         }
+        // The first failure can name the host condition even when the retry failed while cleaning it up.
+        if HostFailure::of(&first).is_some() && HostFailure::of(&e).is_none() {
+            e = e.context(format!("first checkout failed: {first:#}"));
+        }
         Err(e)
+    }
+
+    /// Retry after an add failed: inspect before clearing anything, since another checkout can have appeared meanwhile.
+    async fn retry_add(
+        &self,
+        path: &Path,
+        branch: &str,
+        start: &str,
+        partial: Option<&CheckoutIdentity>,
+    ) -> Result<()> {
+        let current = CheckoutIdentity::of(path).map_err(|e| e.context(CheckoutInspection))?;
+        if let Some(current) = &current
+            && partial != Some(current)
+        {
+            if current.marker.is_some() {
+                return Ok(());
+            }
+            if partial.is_none_or(|p| current.directory != p.directory || p.marker.is_some()) {
+                bail!("{} appeared while retrying the checkout and has no git worktree marker", path.display());
+            }
+        }
+        // Forget worktrees whose directory is gone, as what the failed add left, which git would not add again.
+        clear_failed(path)?;
+        if partial.is_some() {
+            self.forget_failed(path);
+        }
+        let exists = self.has_branch(branch).await;
+        self.try_add(path, branch, (!exists).then_some(start)).await
+    }
+
+    fn forget_failed(&self, path: &Path) {
+        if let Some(name) = path.file_name() {
+            let dir = self.dir.canonicalize().unwrap_or_else(|_| self.dir.clone());
+            self.forget_cut_short(&dir.join(name));
+        }
     }
 
     /// One attempt at [`Worktrees::add`]: on `branch` with `git worktree add`, or a new branch started from `new` when
@@ -493,26 +706,88 @@ impl Worktrees {
     /// [`Worktrees::add_timeout`]. Registrations of `path` left by an attempt cut short are forgotten first.
     async fn try_add(&self, path: &Path, branch: &str, new: Option<&str>) -> Result<()> {
         // Left over from an add that failed half-way: it is no worktree, and in the way of a new one.
-        if path.exists() {
-            std::fs::remove_dir_all(path).with_context(|| format!("removing {}", path.display()))?;
+        if checkout_marker(path).map_err(|e| e.context(CheckoutInspection))? {
+            return Ok(());
         }
+        clear_failed(path)?;
         std::fs::create_dir_all(&self.dir).with_context(|| format!("creating {}", self.dir.display()))?;
+        // Git accepts an empty directory; making it first records which checkout this add owns.
+        match std::fs::create_dir(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                checkout_marker(path).map_err(|e| e.context(CheckoutInspection))?;
+                return Err(e).with_context(|| format!("another checkout appeared at {}", path.display()));
+            }
+            Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+        }
+        let directory = FileIdentity::of(&std::fs::symlink_metadata(path)?)?;
         if let (Some(name), Ok(dir)) = (path.file_name(), self.dir.canonicalize()) {
             self.forget_cut_short(&dir.join(name));
         }
-        let args: Vec<&OsStr> = match new {
-            Some(start) if self.by_hand => return self.register(path, branch, start).await,
-            None => vec!["worktree".as_ref(), "add".as_ref(), "--quiet".as_ref(), path.as_ref(), branch.as_ref()],
-            Some(start) => {
-                let path = path.as_os_str();
-                // No upstream for the branch, which starting from a remote branch would otherwise set. Forced, which
-                // spares git looking through every worktree of the repository for one with the branch checked out:
-                // none has a branch this add makes.
-                let args = ["worktree", "add", "--quiet", "--force", "--no-track", "-b", branch].map(OsStr::new);
-                args.into_iter().chain([path, OsStr::new(start)]).collect()
-            }
+        let result = async {
+            let args: Vec<&OsStr> = match new {
+                Some(start) if self.by_hand => return self.register(path, branch, start).await,
+                None => vec!["worktree".as_ref(), "add".as_ref(), "--quiet".as_ref(), path.as_ref(), branch.as_ref()],
+                Some(start) => {
+                    let path = path.as_os_str();
+                    // No upstream for the branch, which starting from a remote branch would otherwise set. Forced,
+                    // which spares git looking through every worktree for one with the branch checked out: none has
+                    // a branch this add makes.
+                    let args = ["worktree", "add", "--quiet", "--force", "--no-track", "-b", branch].map(OsStr::new);
+                    args.into_iter().chain([path, OsStr::new(start)]).collect()
+                }
+            };
+            self.git_env.git(&self.repo, args, self.add_timeout).await.map(drop)
         };
-        self.git_env.git(&self.repo, args, self.add_timeout).await.map(drop)
+        let Err(e) = result.await else { return Ok(()) };
+        let current = CheckoutIdentity::of(path).map_err(|e| e.context(CheckoutInspection))?;
+        if let Some(current) = &current
+            && current.directory == directory
+        {
+            let message = e.to_string();
+            return Err(e.context(PartialCheckout(current.clone(), message)));
+        }
+        if current.is_none() {
+            let message = e.to_string();
+            return Err(e.context(PartialCheckout(CheckoutIdentity { directory, marker: None }, message)));
+        }
+        Err(e)
+    }
+}
+
+/// Whether `path` has a worktree's `.git` file. Only a missing marker permits an add; an inspection error or an
+/// unexpected marker must never make checkout clear files that could belong to a live worktree.
+fn checkout_marker(path: &Path) -> Result<bool> {
+    let marker = path.join(".git");
+    let inspect = || format!("inspecting {}", marker.display());
+    match std::fs::symlink_metadata(&marker) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).with_context(inspect),
+            Ok(meta) if meta.is_dir() => Ok(false),
+            Ok(_) => bail!("{} is not a directory for a git worktree marker", path.display()),
+        },
+        Err(e) => Err(e).with_context(inspect),
+        Ok(meta) => {
+            if meta.is_symlink() {
+                let target = std::fs::metadata(&marker).with_context(inspect)?;
+                if target.is_file() {
+                    return Ok(true);
+                }
+            } else if meta.is_file() {
+                return Ok(true);
+            }
+            bail!("{} is not a regular git worktree marker", marker.display())
+        }
+    }
+}
+
+/// Remove a failed checkout, including any files it left behind. A missing directory is already clean.
+fn clear_failed(path: &Path) -> Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
     }
 }
 

@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 
-use super::Worktrees;
+use super::{Worktrees, clear_failed};
 use crate::process::git;
 
 /// What git reads as a worktree cut short while being made, as by a daemon killed: `git worktree prune` leaves it.
@@ -32,14 +32,20 @@ impl Worktrees {
     pub(super) async fn register(&self, path: &Path, branch: &str, start: &str) -> Result<()> {
         let commit = format!("{start}^{{commit}}");
         let commit = git(&self.repo, ["rev-parse", "--verify", "--end-of-options", &commit]).await?;
-        std::fs::create_dir_all(path).with_context(|| format!("creating {}", path.display()))?;
-        let path = path.canonicalize().with_context(|| format!("finding {}", path.display()))?;
+        if let Err(e) = std::fs::create_dir_all(path) {
+            let e = anyhow::Error::new(e).context(format!("creating {}", path.display()));
+            return Err(cleanup(path, e));
+        }
+        let path = match path.canonicalize() {
+            Ok(path) => path,
+            Err(e) => {
+                let e = anyhow::Error::new(e).context(format!("finding {}", path.display()));
+                return Err(cleanup(path, e));
+            }
+        };
         let admin = match self.registration(&path, branch) {
             Ok(admin) => admin,
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&path);
-                return Err(e);
-            }
+            Err(e) => return Err(cleanup(&path, e)),
         };
         let made = async {
             let checkout = ["checkout", "--quiet", "--no-track", "-b", branch, commit.trim()];
@@ -50,12 +56,12 @@ impl Worktrees {
             std::fs::write(path.join(".git"), format!("gitdir: {}\n", admin.display()))
                 .with_context(|| format!("writing {}", path.join(".git").display()))
         };
-        let made = made.await;
-        if made.is_err() {
-            let _ = std::fs::remove_dir_all(&admin);
-            let _ = std::fs::remove_dir_all(&path);
+        let Err(mut e) = made.await else { return Ok(()) };
+        if let Err(cleanup) = clear_failed(&admin) {
+            tracing::warn!(registration = %admin.display(), error = format!("{cleanup:#}"), "removing the failed worktree registration");
+            e = e.context(format!("also failed to remove the registration: {cleanup:#}"));
         }
-        made
+        Err(cleanup(&path, e))
     }
 
     /// Register the worktree `path` on `branch`, locked, in the first directory of `<common dir>/worktrees` free under
@@ -83,8 +89,7 @@ impl Worktrees {
             .and_then(|()| write("HEAD", format!("ref: refs/heads/{branch}\n")))
             .and_then(|()| std::fs::create_dir(admin.join("refs")).context("creating the worktree's refs"));
         if let Err(e) = written {
-            let _ = std::fs::remove_dir_all(&admin);
-            return Err(e);
+            return Err(cleanup(&admin, e));
         }
         Ok(admin)
     }
@@ -101,9 +106,10 @@ impl Worktrees {
                 return;
             }
             let Ok(gitdir) = std::fs::read_to_string(admin.join("gitdir")) else { continue };
-            if Path::new(gitdir.trim()) == git_file {
+            let named = Path::new(gitdir.trim());
+            if named == git_file || normalize(&admin.join(named)) == normalize(&git_file) {
                 tracing::info!(registration = %admin.display(), "forgetting a worktree whose making was cut short");
-                if let Err(e) = std::fs::remove_dir_all(&admin) {
+                if let Err(e) = clear_failed(&admin) {
                     tracing::warn!(registration = %admin.display(), error = %e, "forgetting a cut short worktree");
                 }
             }
@@ -151,6 +157,28 @@ impl Worktrees {
         // As git does once the repository has no worktree left; fails while it has some.
         let _ = std::fs::remove_dir(self.common.join("worktrees"));
         std::fs::remove_dir_all(path).with_context(|| format!("removing {}", path.display()))
+    }
+}
+
+fn normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        if component == std::path::Component::ParentDir && normalized.file_name().is_some() {
+            normalized.pop();
+        } else {
+            normalized.push(component);
+        }
+    }
+    normalized
+}
+
+fn cleanup(path: &Path, e: anyhow::Error) -> anyhow::Error {
+    match clear_failed(path) {
+        Ok(()) => e,
+        Err(cleanup) => {
+            tracing::warn!(path = %path.display(), error = format!("{cleanup:#}"), "removing the failed worktree checkout");
+            e.context(format!("also failed to remove the checkout: {cleanup:#}"))
+        }
     }
 }
 

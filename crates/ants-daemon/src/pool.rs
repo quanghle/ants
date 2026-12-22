@@ -528,7 +528,7 @@ impl Pool {
 
     /// [`Pool::run`] on `fallback`, `None` for the ant's own harness. An error on a fallback carries `OnFallback`.
     pub async fn run_on(&self, thread: &ThreadId, prompt: Prompt, fallback: Option<usize>) -> Result<Reply> {
-        self.run_for(thread, prompt, fallback, None, None).await
+        self.run_for(thread, prompt, fallback, None, None, None).await
     }
 
     pub(crate) async fn run_for(
@@ -538,6 +538,7 @@ impl Pool {
         fallback: Option<usize>,
         attempt: Option<Arc<crate::tasks::gate::AttemptGate>>,
         waiting: Option<CapacityReporter>,
+        checkout_succeeded: Option<&(dyn Fn() + Send + Sync)>,
     ) -> Result<Reply> {
         let on = |e: anyhow::Error| match fallback.and_then(|i| Some((i, self.fallbacks.get(i)?))) {
             Some((index, (name, _))) => e.context(OnFallback { index, name: name.clone() }),
@@ -558,7 +559,8 @@ impl Pool {
         let review = self.launch.policy().reviewing(thread);
         let (began, human) = (prompt.began.take(), prompt.from_human);
         let prepare = crate::sync::boxed(|| async {
-            let lease = self.checkout(thread, fallback, (review, human), (began, waiting), gate).await?;
+            let lease =
+                self.checkout(thread, fallback, (review, human), (began, waiting), gate, checkout_succeeded).await?;
             if let Some(worktrees) = self.shared_worktrees().filter(|worktrees| worktrees.holds(&lease.cwd)) {
                 let thread = thread.clone();
                 tokio::spawn(async move { worktrees.touched(&thread).await }).await?;
@@ -801,6 +803,7 @@ impl Pool {
         (review, human): (bool, bool),
         (began, waiting): (Option<tokio::sync::oneshot::Sender<tokio::time::Instant>>, Option<CapacityReporter>),
         gate: Option<Arc<crate::tasks::gate::AttemptGate>>,
+        checkout_succeeded: Option<&(dyn Fn() + Send + Sync)>,
     ) -> Result<Lease<'_>> {
         let tell = |began: Option<tokio::sync::oneshot::Sender<_>>| {
             if let Some(began) = began {
@@ -817,7 +820,7 @@ impl Pool {
                 }
                 Claim::Start => {
                     tell(began);
-                    return self.start(thread, fallback, review, gate).await;
+                    return self.start(thread, fallback, review, gate, checkout_succeeded).await;
                 }
                 Claim::Reread(work) => {
                     for work in work {
@@ -990,6 +993,7 @@ impl Pool {
         thread: &ThreadId,
         workdir: &Path,
         was: Option<&Path>,
+        checkout_succeeded: Option<&(dyn Fn() + Send + Sync)>,
     ) -> Result<(PathBuf, Option<PathBuf>)> {
         if let Some(dir) = self.checkouts.as_ref().and_then(|checkouts| checkouts.workdir(thread)) {
             return Ok((dir, None));
@@ -1011,6 +1015,9 @@ impl Pool {
                 let _held = self.held.as_ref().map(|held| held.hold(thread));
                 match worktrees.checkout_for_prompt(thread.clone()).await {
                     Ok(checkout) => {
+                        if let Some(succeeded) = checkout_succeeded {
+                            succeeded();
+                        }
                         if let Some(recreated) = checkout.recreated {
                             self.recreated.locked().insert(thread.clone(), recreated.line());
                         }
@@ -1018,7 +1025,8 @@ impl Pool {
                     }
                     Err(e) => {
                         tracing::warn!(%thread, error = format!("{e:#}"), "the thread's git worktree failed; its message waits");
-                        return Err(e.context(WorktreeFailed));
+                        let host = crate::worktrees::HostFailure::of(&e);
+                        return Err(e.context(WorktreeFailed(host)));
                     }
                 }
             }
@@ -1037,6 +1045,7 @@ impl Pool {
         fallback: Option<usize>,
         review: bool,
         gate: Option<Arc<crate::tasks::gate::AttemptGate>>,
+        checkout_succeeded: Option<&(dyn Fn() + Send + Sync)>,
     ) -> Result<Lease<'_>> {
         let mut starting = Starting { pool: self, thread, done: false };
         let restarts = self.restarts.load(Ordering::Relaxed);
@@ -1057,7 +1066,7 @@ impl Pool {
         let arrived = self.arrived.is_some() && stored.as_ref().is_some_and(|stored| stored.arrived != self.arrived);
         // Where a session left on another machine worked says nothing about this one.
         let was = stored.as_ref().filter(|_| !arrived).map(|stored| stored.cwd.as_path());
-        let (cwd, left) = self.directory(thread, launch.cwd(), was).await?;
+        let (cwd, left) = self.directory(thread, launch.cwd(), was, checkout_succeeded).await?;
         let resume = stored
             .as_ref()
             .filter(|_| !moved && !cloned && !arrived && left.is_none())

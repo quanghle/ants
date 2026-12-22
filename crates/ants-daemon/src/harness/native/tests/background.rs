@@ -402,7 +402,7 @@ async fn a_command_an_attempt_is_parked_on_is_not_stopped_for_another_thread_s_w
     park().await;
     let check = Killed(written_pid(&native.dir, "first.pid").await);
     let (report, capacity) = tokio::sync::watch::channel(None);
-    let wake = pool.run_for(&woken, Prompt::new("a wake"), None, None, Some(report));
+    let wake = pool.run_for(&woken, Prompt::new("a wake"), None, None, Some(report), None);
     tokio::pin!(wake);
     let waits = tokio::time::timeout(crate::pool::KEEP_FOR + Duration::from_secs(1), &mut wake).await;
     assert!(waits.is_err(), "the wake waits for a harness");

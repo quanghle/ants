@@ -888,7 +888,8 @@ impl Inbox<'_> {
         let attempt = self.mcp.and_then(|mcp| mcp.task_attempt(thread));
         let fallback = self.prompt_fallback(thread, attempt.as_deref());
         let (mut wake, waiting) = WakePrompt::new(self.wake_progress, envelope);
-        let run = self.pool.run_for(thread, prompt, fallback, attempt, waiting);
+        let checkout_succeeded = || self.holds.worktree.checkout_succeeded(thread);
+        let run = self.pool.run_for(thread, prompt, fallback, attempt, waiting, Some(&checkout_succeeded));
         let prompt = self.telling_mcp_sign_ins(incoming, run);
         let mut prompt = Box::pin(prompt);
         let (mut stop_deadline, mut stall_cut) = (None, None);

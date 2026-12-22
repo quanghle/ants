@@ -912,7 +912,8 @@ async fn a_claude_timeout_notice_leaves_the_wait_armed_until_the_selected_child_
         {
             let (report, mut capacity) = tokio::sync::watch::channel(None);
             let other = ThreadId::generate();
-            let wake = pool.run_for(&other, crate::harness::Prompt::new("resume other task"), None, None, Some(report));
+            let wake =
+                pool.run_for(&other, crate::harness::Prompt::new("resume other task"), None, None, Some(report), None);
             tokio::pin!(wake);
             // The notice turn can still hold the slot briefly after its reply, before the watch holds it alone.
             let watched = capacity.wait_for(|hold| *hold == Some(ants_proto::WakeCapacityHold::WatchedBackground));

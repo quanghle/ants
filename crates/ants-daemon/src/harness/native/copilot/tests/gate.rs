@@ -164,7 +164,7 @@ async fn an_unsupported_fallback_cannot_checkout_a_required_attempt() {
     let fallbacks = vec![("spare".to_owned(), fallback.named("spare"))];
     let pool = Pool::new(played.launch(ModelSettings::default()), SessionStore::memory(), 1, Duration::from_secs(60))
         .with_fallbacks(fallbacks);
-    let Err(error) = pool.run_for(&thread, Prompt::new("go"), Some(0), gate, None).await else {
+    let Err(error) = pool.run_for(&thread, Prompt::new("go"), Some(0), gate, None, None).await else {
         panic!("unsupported fallback ran");
     };
     let unsupported = error.downcast_ref::<UnsupportedGate>().unwrap();

@@ -184,12 +184,204 @@ fn hook(repo: &Path, script: &str) {
 async fn a_failed_checkout_leaves_no_branch() {
     let Some(repo) = repo("worktrees-failed") else { return };
     let home = repo.parent().unwrap().join("home");
-    hook(&repo, "exit 1");
     let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap();
+    let unrelated = thread("unrelated");
+    let unrelated_path = worktrees.checkout(&unrelated).await.unwrap().cwd;
+    std::fs::write(unrelated_path.join("keep"), "unrelated").unwrap();
+    hook(&repo, "exit 1");
     assert!(worktrees.checkout(&thread("a")).await.is_err());
-    assert_eq!(run(&repo, &["branch", "--list", "ants/*"]), "", "the branch the add made is gone");
+    assert_eq!(
+        run(&repo, &["branch", "--list", "ants/*", "--format=%(refname:short)"]).trim(),
+        "ants/dev-a/unrelated",
+        "only the unrelated branch stays"
+    );
     assert!(!home.join("worktrees/a").exists());
+    assert_eq!(std::fs::read_to_string(unrelated_path.join("keep")).unwrap(), "unrelated");
     std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_native_checkout_removes_only_its_partial_files_and_registration() {
+    let Some(repo) = repo("worktrees-native-failed") else { return };
+    let home = repo.parent().unwrap().join("home");
+    let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap();
+    let keep = thread("keep");
+    let kept = worktrees.checkout(&keep).await.unwrap().cwd;
+    std::fs::write(kept.join("keep"), "unrelated work").unwrap();
+    let orphan = thread("orphan");
+    let orphan_path = worktrees.checkout(&orphan).await.unwrap().cwd;
+    std::fs::remove_dir_all(&orphan_path).unwrap();
+    let failing = thread("failing");
+    let branch = worktrees.branch(&failing);
+    run(&repo, &["branch", &branch]);
+    let path = home.join("worktrees/failing");
+    hook(&repo, "mkdir -p partial; echo checkout > partial/file; echo 'No space left on device' >&2; exit 1");
+    let native = Worktrees { by_hand: false, ..worktrees };
+    let error = native.checkout(&failing).await.unwrap_err();
+    assert!(error.to_string().contains("No space left on device"), "{error:#}");
+    assert!(!path.exists(), "even Git's partial checkout is gone");
+    assert!(native.has_branch(&branch).await, "an existing branch is never deleted");
+    let listed = run(&repo, &["worktree", "list", "--porcelain"]);
+    assert!(!listed.contains(path.to_str().unwrap()), "{listed}");
+    assert!(listed.contains(kept.to_str().unwrap()), "{listed}");
+    assert!(listed.contains(orphan_path.to_str().unwrap()), "an unrelated prunable registration stays: {listed}");
+    assert_eq!(std::fs::read_to_string(kept.join("keep")).unwrap(), "unrelated work");
+    std::fs::remove_file(repo.join(".git/hooks/post-checkout")).unwrap();
+    assert!(native.checkout(&failing).await.unwrap().cwd.join(".git").is_file());
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_marker_inspection_never_clears_existing_work_or_registration() {
+    let Some(repo) = repo("worktrees-marker-inspection") else { return };
+    let home = repo.parent().unwrap().join("home");
+    let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap();
+    let thread = thread("keep");
+    let path = worktrees.checkout(&thread).await.unwrap().cwd;
+    std::fs::write(path.join("unsaved"), "unsaved work").unwrap();
+    let listed = run(&repo, &["worktree", "list", "--porcelain"]);
+    let marker = path.join(".git");
+    std::fs::rename(&marker, path.join("saved-git")).unwrap();
+    std::os::unix::fs::symlink(".git", &marker).unwrap();
+    let error = worktrees.checkout(&thread).await.unwrap_err();
+    let expected = std::fs::metadata(&marker).unwrap_err();
+    assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().raw_os_error(), expected.raw_os_error());
+    assert!(error.to_string().contains(marker.to_str().unwrap()), "{error:#}");
+    assert_eq!(std::fs::read_to_string(path.join("unsaved")).unwrap(), "unsaved work");
+    assert_eq!(run(&repo, &["worktree", "list", "--porcelain"]), listed, "registration survives an I/O error");
+    let branch = worktrees.branch(&thread);
+    let error = worktrees.add_on(&thread, &path, &branch, None).await.unwrap_err();
+    assert!(error.is::<CheckoutInspection>(), "{error:#}");
+    assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().raw_os_error(), expected.raw_os_error());
+    assert_eq!(std::fs::read_to_string(path.join("unsaved")).unwrap(), "unsaved work");
+    assert_eq!(run(&repo, &["worktree", "list", "--porcelain"]), listed, "the add must not clear a failed inspection");
+
+    std::fs::remove_file(&marker).unwrap();
+    std::os::unix::fs::symlink("missing", &marker).unwrap();
+    let error = worktrees.checkout(&thread).await.unwrap_err();
+    let expected = std::fs::metadata(&marker).unwrap_err();
+    assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().raw_os_error(), expected.raw_os_error());
+    assert_eq!(std::fs::read_to_string(path.join("unsaved")).unwrap(), "unsaved work");
+    assert_eq!(run(&repo, &["worktree", "list", "--porcelain"]), listed, "a dangling marker is not absence");
+    let error = worktrees.add_on(&thread, &path, &branch, None).await.unwrap_err();
+    assert!(error.is::<CheckoutInspection>(), "{error:#}");
+    assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().raw_os_error(), expected.raw_os_error());
+    assert_eq!(std::fs::read_to_string(path.join("unsaved")).unwrap(), "unsaved work");
+    assert_eq!(run(&repo, &["worktree", "list", "--porcelain"]), listed, "the add must not clear a dangling marker");
+
+    std::fs::remove_file(&marker).unwrap();
+    std::fs::create_dir(&marker).unwrap();
+    let error = worktrees.checkout(&thread).await.unwrap_err();
+    assert!(error.to_string().contains("not a regular git worktree marker"), "{error:#}");
+    assert_eq!(std::fs::read_to_string(path.join("unsaved")).unwrap(), "unsaved work");
+    assert_eq!(run(&repo, &["worktree", "list", "--porcelain"]), listed, "registration survives an unexpected marker");
+    let error = worktrees.add_on(&thread, &path, &branch, Some("HEAD")).await.unwrap_err();
+    assert!(error.is::<CheckoutInspection>(), "{error:#}");
+    assert!(format!("{error:#}").contains("not a regular git worktree marker"), "{error:#}");
+    assert_eq!(std::fs::read_to_string(path.join("unsaved")).unwrap(), "unsaved work");
+    assert_eq!(run(&repo, &["worktree", "list", "--porcelain"]), listed, "the add must not clear an unexpected marker");
+
+    std::fs::remove_dir(&marker).unwrap();
+    std::fs::rename(path.join("saved-git"), &marker).unwrap();
+    assert_eq!(worktrees.checkout(&thread).await.unwrap().cwd, path);
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn retry_marker_inspection_never_clears_existing_work_or_registration() {
+    let Some(repo) = repo("worktrees-retry-marker-inspection") else { return };
+    let home = repo.parent().unwrap().join("home");
+    let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap();
+    let thread = thread("keep");
+    let path = worktrees.checkout(&thread).await.unwrap().cwd;
+    std::fs::write(path.join("unsaved"), "unsaved work").unwrap();
+    let listed = run(&repo, &["worktree", "list", "--porcelain"]);
+    let marker = path.join(".git");
+    let branch = worktrees.branch(&thread);
+    worktrees.retry_add(&path, &branch, "HEAD", None).await.unwrap();
+    assert_eq!(std::fs::read_to_string(path.join("unsaved")).unwrap(), "unsaved work");
+    assert_eq!(run(&repo, &["worktree", "list", "--porcelain"]), listed, "a valid checkout is never cleared on retry");
+    let stale = CheckoutIdentity::of(&path).unwrap().unwrap();
+    std::fs::copy(&marker, path.join("replacement-git")).unwrap();
+    std::fs::remove_file(&marker).unwrap();
+    std::fs::rename(path.join("replacement-git"), &marker).unwrap();
+    worktrees.retry_add(&path, &branch, "HEAD", Some(&stale)).await.unwrap();
+    assert_eq!(std::fs::read_to_string(path.join("unsaved")).unwrap(), "unsaved work");
+    assert_eq!(
+        run(&repo, &["worktree", "list", "--porcelain"]),
+        listed,
+        "a changed checkout marker is never cleared on retry"
+    );
+    std::fs::rename(&marker, path.join("saved-git")).unwrap();
+    std::os::unix::fs::symlink(".git", &marker).unwrap();
+    let error = worktrees.retry_add(&path, &branch, "HEAD", None).await.unwrap_err();
+    assert!(error.is::<CheckoutInspection>(), "{error:#}");
+    assert_eq!(std::fs::read_to_string(path.join("unsaved")).unwrap(), "unsaved work");
+    assert_eq!(run(&repo, &["worktree", "list", "--porcelain"]), listed);
+    std::fs::remove_file(&marker).unwrap();
+    std::fs::rename(path.join("saved-git"), &marker).unwrap();
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn retry_preserves_a_replacement_directory_without_a_worktree_marker() {
+    let Some(repo) = repo("worktrees-retry-replaced-directory") else { return };
+    let home = repo.parent().unwrap().join("home");
+    let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap();
+    let thread = thread("replaced");
+    let path = worktrees.checkout(&thread).await.unwrap().cwd;
+    let stale = CheckoutIdentity::of(&path).unwrap().unwrap();
+    let moved = path.with_file_name("moved");
+    std::fs::rename(&path, &moved).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("unsaved"), "foreign work").unwrap();
+    let listed = run(&repo, &["worktree", "list", "--porcelain"]);
+    let branch = worktrees.branch(&thread);
+    let error = worktrees.retry_add(&path, &branch, "HEAD", Some(&stale)).await.unwrap_err();
+    assert!(format!("{error:#}").contains("has no git worktree marker"), "{error:#}");
+    assert_eq!(std::fs::read_to_string(path.join("unsaved")).unwrap(), "foreign work");
+    assert_eq!(run(&repo, &["worktree", "list", "--porcelain"]), listed);
+    assert!(moved.join(".git").is_file());
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn worktree_host_errors_are_distinct_from_git_conflicts() {
+    for (text, host) in [
+        ("fatal: unable to write: No space left on device", HostFailure::Storage),
+        ("ENOSPC: no space left on device", HostFailure::Storage),
+        ("Disk quota exceeded", HostFailure::Storage),
+        ("fatal: could not create work tree dir: Permission denied", HostFailure::Permission),
+        ("fatal: Read-only file system", HostFailure::ReadOnly),
+        ("Too many open files", HostFailure::Resources),
+        ("fatal: Input/output error", HostFailure::Io),
+    ] {
+        assert_eq!(HostFailure::of(&anyhow::anyhow!(text)), Some(host), "{text}");
+    }
+    assert_eq!(
+        HostFailure::of(&anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::StorageFull))),
+        Some(HostFailure::Storage)
+    );
+    assert_eq!(
+        HostFailure::of(&anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::ReadOnlyFilesystem))),
+        Some(HostFailure::ReadOnly)
+    );
+    assert_eq!(
+        HostFailure::of(&anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::OutOfMemory))),
+        Some(HostFailure::Resources)
+    );
+    for text in [
+        "branch is already checked out",
+        "cannot lock ref",
+        "post-checkout hook failed",
+        "invalid reference",
+        "path /weio/fails",
+    ] {
+        assert_eq!(HostFailure::of(&anyhow::anyhow!(text)), None, "{text}");
+    }
 }
 
 #[tokio::test]
