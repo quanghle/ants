@@ -19,7 +19,7 @@ Pick the trail by the shape of the task, not its repository:
 | a pull request that conflicts with, or fell behind, main | `rebase-pr` | the rebased head pushed, review asked again, merge kept armed |
 | a docs, README or spec wording change | `docs-change` | a pull request with its `Spec:` line |
 | a review task, or a pull request to review | `review-pr` | the verdict, posted on the pull request |
-| a small fix or feature with tests | `code-change` | a pull request, checked on its exact head and armed |
+| a small fix or feature with tests | `code-change` | a pull request, checked on its exact head and armed unless held, checks are unresolved or publication is explicitly unarmed |
 | a review asking for changes on the attempt's own pull request | `answer-review` | the requested changes pushed, each comment answered, review asked again |
 | a CI config change whose effect is measured on the runners | `ci-config-change` | a pull request carrying the before and after measurements |
 
@@ -159,9 +159,17 @@ saying what to change. On `not-posted`, the verdict was not delivered: post it b
 ## code-change
 
 A small fix or feature with its tests: locate, change test-first, an independent read of the diff, the repository's
-whole check on the exact head, the pull request, armed.
+whole check on the exact head, then open the pull request without arming it. A separate step reads the latest task
+notes and PR discussion (including approvals, rejections, review bodies and line comments), then arms only when
+neither has an open hold. An explicit later lift clears a hold; an approval, silence or passage of time does not.
+If either source cannot be read, checks failed or are unknown, or the head moved, it does not arm. Pending required
+checks may arm only when the forge is known to prevent merging while they are pending or failed (Anthub does); otherwise
+they stay unresolved. It disarms an already armed merge when a hold is open, a source cannot be read, checks are
+unresolved, or the head moved. If that step reports the merge still armed, a separate step tries disarming again; a
+failure stays visible in `errors`. The publish step also cancels forge auto-arming immediately; if it cannot confirm
+disarming, or disarming observes a different head, it stops before checking or arming.
 
-> Make a small code change with tests and open the armed PR. Args: task (required), acceptance, repo, branch, spec, ant, reviewer, rounds (3). Plans, implements test-first, has a second step read the diff against the acceptance, runs the repository's whole check on the exact head, pushes, opens the pull request and arms the merge. Outcome: done (pr_url, head, not_run), rejected, check-failed, head-moved, partial (merge still disarmed) or step-failed.
+> Make a small code change with tests and publish the PR, armed unless held, checks are unresolved or publication is explicitly unarmed. Args: task (required), task_id, acceptance, repo, branch, spec, ant, reviewer, rounds (3), arm (true). Plans, implements test-first, retries an exact-head review that has no verdict, reuses exact-head CI or runs the repository's whole check one at a time, honors no-push holds, reads task notes and PR discussion, and disarms on holds or head drift. Pending required checks may arm only when the forge enforces them before merge. Outcome: done (pr_url, head, not_run), unarmed, held, checks-unresolved, rejected, no-verdict, check-failed, head-moved, partial or step-failed.
 
 The script is [trails/code-change.py](trails/code-change.py).
 
@@ -171,14 +179,33 @@ Args, as the tests run it:
 {
   "repo": "https://anthub.quangle.net/ants.git",
   "task": "scripts/test-shard.sh fails when a built test binary is not parsed",
+  "task_id": "ants-example",
   "acceptance": "a binary listing no tests makes the script exit non-zero, naming the binary; a test covers it",
   "spec": "Spec: none, a script fix"
 }
 ```
 
-The conductor, on `done`: `task_wait` on `pr_url` as the task's result. On `rejected`, `check-failed` or `head-moved`
-the branch holds the work: carry it on by hand from the named comments or output, and never push or arm a head the
-check did not pass. On `partial`, confirm the checked head and arm the merge before waiting.
+`task` may be a board ID or prose; give `task_id` when prose does not identify the board task. Set `arm: false`
+(`arm_merge` and `auto_merge` are aliases) to open the PR without arming it, for example while waiting for a person's
+decision. The publication step reads the latest task notes and existing PR discussion before opening or reusing the PR;
+the change step reads them before the first push. Only a hold that forbids pushing (or an unreadable source) means
+committing without pushing; later steps use the shared checkout path on the same machine, and can still open an
+unarmed PR if the checked head is already remote. A hold like "open the PR but stay unarmed" still pushes and opens
+the PR disarmed; `held` includes its URL and the remote head. The change step reports whether the exact head is pushed.
+The separate arm step reads the sources again, including a newly opened PR's discussion. The conductor, on `done`:
+`task_wait` on `pr_url` as the task's result. On `unarmed`, wait on the decision and keep the merge disarmed; on
+`held`, wait on the hold (including when publication found it before a PR existed); on `checks-unresolved`, wait on
+the checks for the exact head without arming, then re-read holds and arm only once checks are green and no hold is
+open. On `rejected`, `check-failed` or `head-moved` the branch holds the work: carry it on by hand from the named
+comments or output, and never push or arm a head the check did not pass. `no-verdict` means an exact-head review
+failed twice or gave no verdict for that head; retry by hand before checking. The check step reuses passing exact-head
+CI, or runs the repository's whole check locally, at most one at a time on the machine and respecting its own lock.
+On `partial`, `remaining` says why: unreadable sources or a merge still to disarm or arm. The result includes `holds`,
+`held`, `checks_passed`, `checks_pending`, `checks_enforced` and `errors` for the conductor; never arm past an open
+hold. On `step-failed`, `progress` records the phase, branch, checked head, known PR URL, merge state and holds. If
+publication fails before it knows a PR, that PR may exist and may be armed; locate it and disarm if needed. A known
+PR is disarmed on a failed publication, arm or disarm step; if it is still armed, the outcome is `partial` and names
+the merge to disarm, even when a hold is open.
 
 ## answer-review
 

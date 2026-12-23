@@ -1163,8 +1163,15 @@ The colony keeps saved trails for the shapes of work it repeats, general across 
 attempt finds a trail that serves it: `fix-flaky-test`, `rebase-pr`, `docs-change`, `review-pr`, `code-change`,
 `answer-review` and `ci-config-change`. Each names its args and the outcomes it ends with in its description, which
 `find_trails` matches against the task, and its steps carry the colony's discipline: a verifier other than the author,
-the repository's check on the exact head before any push, what was not run said plainly. Their args and what
-the conductor does with each outcome are in
+the repository's check on the exact head before any push, what was not run said plainly. `code-change` also reads the
+latest task notes and PR discussion before arming: an open hold disarms an existing merge, unresolved checks leave it
+disarmed, head drift (including drift observed while disarming) never arms it, and `arm: false` explicitly publishes an
+unarmed PR for a decision. A failed publication step reports a known PR and tries to disarm it; if it cannot, the
+merge remains visible. Pending
+required checks may arm when the forge enforces them before merge; failed or unknown checks stay disarmed. The change
+step reads holds before pushing; only a hold that forbids pushing stops it, and other holds still open a disarmed PR.
+Without a verdict for the exact head after two reads it returns `no-verdict`, and checks reuse passing exact-head CI
+or run one at a time locally. Their args and what the conductor does with each outcome are in
 [contrib/skills/ants-common-trails/SKILL.md](../contrib/skills/ants-common-trails/SKILL.md), their scripts in the files
 of `trails/` beside it; the repository's tests run
 each to its end like the examples above (`crates/ants-node/tests/trail_guide.rs`, `crates/ants-node/tests/trail_daemon/guide.rs`).

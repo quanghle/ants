@@ -46,6 +46,7 @@ struct Drive<'a> {
     /// Whether every step is answered as one that went well.
     well: bool,
     override_reply: Option<ReplyOverride<'a>>,
+    fail_step: Option<&'a str>,
     /// The `agent()` and `human()` steps answered.
     steps: usize,
     /// The gotos refused for a waypoint entered before.
@@ -69,6 +70,7 @@ impl<'a> Drive<'a> {
             faults,
             well: false,
             override_reply: None,
+            fail_step: None,
             steps: 0,
             refused: 0,
             forks: 0,
@@ -167,7 +169,9 @@ impl<'a> Drive<'a> {
                 }
                 TrailFunction::Agent | TrailFunction::Human => {
                     self.steps += 1;
-                    if self.faults.is_some_and(|seed| hash(seed, &call.args.to_string()).is_multiple_of(3)) {
+                    if self.fail_step.is_some_and(|label| call.args["label"].as_str() == Some(label))
+                        || self.faults.is_some_and(|seed| hash(seed, &call.args.to_string()).is_multiple_of(3))
+                    {
                         CallAnswer::Error(FAILED.to_owned())
                     } else {
                         let mut reply = answer(trail, &call, self.well);
@@ -400,7 +404,10 @@ async fn common_trails_report_drift_and_partial_completion() {
         ("ci-config-change", "publish", json!({"pr": 101}), "", "head-moved"),
         ("rebase-pr", "push", json!({"armed": false, "requested": []}), "", "partial"),
         ("rebase-pr", "push", json!({"requested": ["someone else"]}), "", "partial"),
-        ("code-change", "publish", json!({"armed": false}), "", "partial"),
+        ("code-change", "publish", json!({"head": "different"}), "arm", "head-moved"),
+        ("code-change", "publish", json!({"head": "different", "pr_url": ""}), "arm", "head-moved"),
+        ("code-change", "publish", json!({"pr_url": ""}), "arm", "partial"),
+        ("code-change", "arm", json!({"armed": false}), "", "partial"),
         ("answer-review", "push", json!({"replied": []}), "request-review", "partial"),
         (
             "answer-review",
@@ -449,5 +456,616 @@ async fn common_trails_report_drift_and_partial_completion() {
         if name == "answer-review" {
             assert_eq!(result["remaining"], if label == "collect" { json!(["id 13"]) } else { json!(["id 1"]) });
         }
+    }
+}
+
+fn code_change_hold_cases() -> Vec<(Option<bool>, Value, &'static str, &'static str)> {
+    vec![
+        (None, json!({}), "done", ""),
+        (None, json!({"armed": false}), "partial", "arm the merge"),
+        (None, json!({"holds": ["task note: do not arm"], "armed": false}), "held", "resolve open holds before arming"),
+        (
+            None,
+            json!({"holds": ["PR approval: stay unarmed"], "armed": false}),
+            "held",
+            "resolve open holds before arming",
+        ),
+        (None, json!({"holds": ["task note: do not arm"], "armed": true}), "held", "resolve open holds before arming"),
+        (
+            None,
+            json!({"holds": ["task note: do not arm"], "armed": true, "disarm_failed": true}),
+            "partial",
+            "disarm the merge",
+        ),
+        (None, json!({"checked": false, "armed": false}), "partial", "read task notes and PR discussion before arming"),
+        (None, json!({"checked": false, "armed": true}), "partial", "read task notes and PR discussion before arming"),
+        (
+            None,
+            json!({"checked": false, "armed": true, "errors": ["could not read merge state"]}),
+            "partial",
+            "read task notes and PR discussion before arming",
+        ),
+        (None, json!({"head": "different", "armed": false}), "head-moved", ""),
+        (None, json!({"head": "different", "armed": true}), "head-moved", ""),
+        (None, json!({"head": "different", "holds": ["task note: do not arm"], "armed": false}), "head-moved", ""),
+        (Some(false), json!({"armed": false}), "unarmed", "merge left disarmed by request"),
+        (Some(false), json!({"armed": true}), "unarmed", "merge left disarmed by request"),
+        (Some(false), json!({"armed": true, "disarm_failed": true}), "partial", "disarm the merge"),
+        (
+            Some(false),
+            json!({"holds": ["PR comment: wait"], "armed": false}),
+            "held",
+            "resolve open holds before arming",
+        ),
+        (None, json!({"held": true, "armed": false}), "held", "resolve open holds before arming"),
+        (
+            None,
+            json!({"checks_passed": false, "armed": false}),
+            "checks-unresolved",
+            "wait for checks on the exact head before arming",
+        ),
+        (
+            None,
+            json!({"checks_passed": false, "armed": true}),
+            "checks-unresolved",
+            "wait for checks on the exact head before arming",
+        ),
+        (None, json!({"checks_passed": false, "armed": true, "disarm_failed": true}), "partial", "disarm the merge"),
+        (
+            None,
+            json!({"checks_passed": false, "checks_pending": true, "checks_enforced": true, "armed": true}),
+            "done",
+            "",
+        ),
+        (
+            None,
+            json!({"checks_passed": false, "checks_pending": true, "checks_enforced": false, "armed": false}),
+            "checks-unresolved",
+            "wait for checks on the exact head before arming",
+        ),
+        (
+            None,
+            json!({"checks_passed": false, "checks_pending": true, "checks_enforced": false, "armed": true}),
+            "checks-unresolved",
+            "wait for checks on the exact head before arming",
+        ),
+        (
+            None,
+            json!({"checks_passed": false, "checks_pending": true, "checks_enforced": true, "holds": ["task: wait"], "armed": true}),
+            "held",
+            "resolve open holds before arming",
+        ),
+        (
+            None,
+            json!({"checks_passed": false, "holds": ["task note: wait"], "armed": false}),
+            "held",
+            "resolve open holds before arming",
+        ),
+        (
+            Some(false),
+            json!({"checks_passed": false, "armed": false}),
+            "checks-unresolved",
+            "wait for checks on the exact head before arming",
+        ),
+    ]
+}
+
+fn code_change_hold_reply(
+    arm: Option<bool>,
+    change: &Value,
+    steps: &std::cell::RefCell<Vec<String>>,
+    call: &Call,
+    value: &mut Value,
+) {
+    let step = call.args["label"].as_str().unwrap();
+    steps.borrow_mut().push(step.to_owned());
+    let prompt = call.args["prompt"].as_str().unwrap();
+    if step == "publish" {
+        assert!(prompt.contains("Open the pull request"), "{prompt}");
+        assert!(prompt.contains("latest task notes"), "publication prompt is missing latest task notes: {prompt}");
+        assert!(prompt.contains("PR discussion"), "{prompt}");
+        assert!(prompt.contains("open hold"), "{prompt}");
+        assert!(prompt.contains("Only a hold that forbids pushing stops the push"), "{prompt}");
+        assert!(prompt.contains("open the PR but stay unarmed"), "{prompt}");
+        assert!(prompt.contains("push a branch not yet remote"), "{prompt}");
+        assert!(prompt.contains("never overwrite a different head"), "{prompt}");
+        assert!(prompt.contains("head drift"), "{prompt}");
+        assert!(prompt.contains("never arm"), "{prompt}");
+        assert!(prompt.contains("--cancel"), "{prompt}");
+        assert!(!prompt.contains("Arm the merge"), "{prompt}");
+        assert!(!prompt.contains("--squash"), "{prompt}");
+        assert!(!prompt.contains("--merge"), "{prompt}");
+        assert!(prompt.contains("auto-arms"), "{prompt}");
+        assert!(prompt.contains("--cancel"), "{prompt}");
+        assert!(call.args["schema"]["properties"].get("holds").is_some());
+    }
+    if step == "arm" {
+        for text in [
+            "latest task notes",
+            "PR discussion",
+            "approvals",
+            "line comments",
+            "do not arm",
+            "disarm",
+            "head",
+            "later explicit lift",
+            "not cleared by an approval",
+            "--cancel",
+            "errors",
+            "checks_passed",
+            "failed or unknown",
+            "checks_pending",
+            "checks_enforced",
+            "Anthub enforces them",
+            "task ID: ants-example",
+        ] {
+            assert!(prompt.contains(text), "{text}: {prompt}");
+        }
+        let schema = call.args["schema"]["properties"].as_object().unwrap();
+        assert_eq!(schema["held"]["type"], "boolean");
+        assert_eq!(schema["checks_passed"]["type"], "boolean");
+        assert_eq!(schema["checks_pending"]["type"], "boolean");
+        assert_eq!(schema["checks_enforced"]["type"], "boolean");
+        assert_eq!(prompt.contains("Arm the merge"), arm != Some(false), "{prompt}");
+        assert_eq!(prompt.contains("--squash"), arm != Some(false), "{prompt}");
+        if let Some(arm) = arm {
+            assert!(prompt.contains(if arm { "Arm the merge" } else { "explicitly unarmed" }), "{prompt}");
+        }
+        assert!(prompt.contains("ants task") || prompt.contains("task tool"), "{prompt}");
+        assert!(prompt.contains("anthub pr show"), "{prompt}");
+        value.as_object_mut().unwrap().extend(
+            change
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter(|(key, _)| key.as_str() != "disarm_failed")
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+    }
+    if step == "disarm" {
+        assert!(prompt.contains("anthub pr merge N --cancel"), "{prompt}");
+        assert!(!prompt.contains("--squash"), "{prompt}");
+        assert!(prompt.contains("Do not arm"), "{prompt}");
+        value["armed"] = json!(change["disarm_failed"] == true);
+        if change["disarm_failed"] == true {
+            value["errors"] = json!(["could not disarm"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn code_change_checks_task_and_pr_holds_before_arming() {
+    let worker = Worker::new(env!("CARGO_BIN_EXE_ants-node"));
+    let (script, args) = common_trails()
+        .into_iter()
+        .find(|(script, _)| ants_trail::check(script).unwrap().name == "code-change")
+        .unwrap();
+    let trails = HashMap::from([("code-change".to_owned(), script)]);
+    for (arm, change, want, remaining) in code_change_hold_cases() {
+        let mut args = args.clone();
+        if let Some(arm) = arm {
+            args["arm"] = json!(arm);
+        }
+        let steps = std::cell::RefCell::new(Vec::new());
+        let overwrite = |call: &Call, value: &mut Value| code_change_hold_reply(arm, &change, &steps, call, value);
+        let mut drive = Drive::new(&worker, &trails, None);
+        drive.well = true;
+        drive.override_reply = Some(&overwrite);
+        let Status::Done { result } = drive.run("code-change", args, &[]).await else {
+            panic!("code-change did not end");
+        };
+        assert_eq!(result["outcome"], want, "{change}: {result}");
+        if !remaining.is_empty() {
+            assert_eq!(result["remaining"], remaining, "{change}: {result}");
+        }
+        assert_eq!(result["pr_url"], "pr_url 1");
+        assert_eq!(result["head"], "head 1");
+        if let Some(holds) = change.get("holds") {
+            assert_eq!(&result["holds"], holds);
+        }
+        assert_eq!(
+            result["held"],
+            change["held"] == true || change["holds"].as_array().is_some_and(|holds| !holds.is_empty())
+        );
+        assert_eq!(result["checks_passed"], change["checks_passed"] != false);
+        assert_eq!(result["checks_pending"], change["checks_pending"] == true);
+        assert_eq!(result["checks_enforced"], change["checks_enforced"] != false);
+        let checks_safe = change["checks_passed"] != false
+            || (change["checks_pending"] == true && change["checks_enforced"] != false);
+        if let Some(armed) = change.get("armed") {
+            let disarm = *armed == true
+                && (arm == Some(false)
+                    || change["head"] == "different"
+                    || change["checked"] == false
+                    || change["held"] == true
+                    || !checks_safe
+                    || change["holds"].as_array().is_some_and(|holds| !holds.is_empty()));
+            assert_eq!(result["armed"], if disarm && change["disarm_failed"] != true { false } else { *armed == true });
+        }
+        if let Some(errors) = change.get("errors") {
+            assert_eq!(&result["errors"], errors);
+        }
+        if change["disarm_failed"] == true {
+            assert_eq!(result["errors"], json!(["could not disarm"]));
+        }
+        if change["head"] == "different" {
+            assert_eq!(result["reported"], "different");
+        }
+        let steps = steps.borrow();
+        let disarm = change["armed"] == true
+            && (arm == Some(false)
+                || change["head"] == "different"
+                || change["checked"] == false
+                || change["held"] == true
+                || !checks_safe
+                || change["holds"].as_array().is_some_and(|holds| !holds.is_empty()));
+        assert_eq!(steps.last().map(String::as_str), Some(if disarm { "disarm" } else { "arm" }), "{steps:?}");
+        assert!(steps.iter().position(|step| step == "publish") < steps.iter().position(|step| step == "arm"));
+    }
+}
+
+#[tokio::test]
+async fn code_change_disarms_forge_auto_arming_before_checking_holds() {
+    let worker = Worker::new(env!("CARGO_BIN_EXE_ants-node"));
+    let (script, args) = common_trails()
+        .into_iter()
+        .find(|(script, _)| ants_trail::check(script).unwrap().name == "code-change")
+        .unwrap();
+    let trails = HashMap::from([("code-change".to_owned(), script)]);
+    for (state, disarm_failed) in [("armed", false), ("armed", true), ("unknown", false), ("unknown", true)] {
+        let steps = std::cell::RefCell::new(Vec::new());
+        let overwrite = |call: &Call, value: &mut Value| {
+            let step = call.args["label"].as_str().unwrap();
+            steps.borrow_mut().push(step.to_owned());
+            if step == "publish" {
+                value["merge_state"] = json!(state);
+                value["errors"] = json!(["forge auto-armed"]);
+            }
+            if step == "disarm" {
+                assert!(call.args["prompt"].as_str().unwrap().contains("--cancel"));
+                value["armed"] = json!(disarm_failed);
+            }
+            if step == "arm" {
+                assert!(!disarm_failed, "an armed or unknown merge must not reach the arm step");
+            }
+        };
+        let mut drive = Drive::new(&worker, &trails, None);
+        drive.well = true;
+        drive.override_reply = Some(&overwrite);
+        let Status::Done { result } = drive.run("code-change", args.clone(), &[]).await else {
+            panic!("code-change did not end");
+        };
+        assert_eq!(result["outcome"], if disarm_failed { "partial" } else { "done" });
+        assert_eq!(result["armed"], true);
+        assert!(result["errors"].as_array().unwrap().contains(&json!("forge auto-armed")));
+        if disarm_failed {
+            assert_eq!(result["remaining"], "disarm the merge");
+            assert!(result["errors"].as_array().unwrap().contains(&json!("merge still armed after disarm")));
+        }
+        let steps = steps.borrow();
+        assert_eq!(
+            steps.iter().position(|step| step == "disarm"),
+            steps.iter().position(|step| step == "publish").map(|i| i + 1)
+        );
+        assert_eq!(steps.iter().any(|step| step == "arm"), !disarm_failed);
+    }
+}
+
+#[tokio::test]
+async fn code_change_disarm_head_drift_stops_before_arming() {
+    let worker = Worker::new(env!("CARGO_BIN_EXE_ants-node"));
+    let (script, args) = common_trails()
+        .into_iter()
+        .find(|(script, _)| ants_trail::check(script).unwrap().name == "code-change")
+        .unwrap();
+    let trails = HashMap::from([("code-change".to_owned(), script)]);
+    for state in ["armed", "unknown"] {
+        for failed in [false, true] {
+            let steps = std::cell::RefCell::new(Vec::new());
+            let overwrite = |call: &Call, value: &mut Value| {
+                let step = call.args["label"].as_str().unwrap();
+                steps.borrow_mut().push(step.to_owned());
+                if step == "publish" {
+                    value["merge_state"] = json!(state);
+                }
+                if step == "disarm" {
+                    value["head"] = json!("different");
+                    value["armed"] = json!(failed);
+                    if failed {
+                        value["errors"] = json!(["could not disarm"]);
+                    }
+                }
+                assert_ne!(step, "arm", "head drift observed by disarm must stop publication");
+            };
+            let mut drive = Drive::new(&worker, &trails, None);
+            drive.well = true;
+            drive.override_reply = Some(&overwrite);
+            let Status::Done { result } = drive.run("code-change", args.clone(), &[]).await else {
+                panic!("code-change did not end");
+            };
+            assert_eq!(result["outcome"], if failed { "partial" } else { "head-moved" }, "{state}: {result}");
+            assert_eq!(result["head"], "head 1");
+            assert_eq!(result["checked"], "head 1");
+            assert_eq!(result["pushed"], "different");
+            assert_eq!(result["pr_url"], "pr_url 1");
+            if failed {
+                assert_eq!(result["armed"], true);
+                assert_eq!(result["remaining"], "disarm the merge");
+                assert_eq!(result["errors"], json!(["could not disarm"]));
+            } else {
+                assert_eq!(result["armed"], false);
+            }
+            let steps = steps.borrow();
+            assert_eq!(steps.last().map(String::as_str), Some("disarm"), "{steps:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn code_change_failed_publication_steps_recover_known_prs() {
+    let worker = Worker::new(env!("CARGO_BIN_EXE_ants-node"));
+    let (script, args) = common_trails()
+        .into_iter()
+        .find(|(script, _)| ants_trail::check(script).unwrap().name == "code-change")
+        .unwrap();
+    let trails = HashMap::from([("code-change".to_owned(), script)]);
+    for (failed, state, held, want) in [
+        ("arm", "disarmed", false, "step-failed"),
+        ("disarm", "disarmed", true, "partial"),
+        ("disarm", "armed", false, "partial"),
+        ("disarm", "unknown", false, "partial"),
+    ] {
+        let steps = std::cell::RefCell::new(Vec::new());
+        let overwrite = |call: &Call, value: &mut Value| {
+            let step = call.args["label"].as_str().unwrap();
+            steps.borrow_mut().push(step.to_owned());
+            if step == "publish" {
+                value["merge_state"] = json!(state);
+            }
+            if step == "arm" && held {
+                value["held"] = json!(true);
+                value["armed"] = json!(true);
+                value["holds"] = json!(["task: stay unarmed"]);
+            }
+            if step == "disarm" && failed == "arm" {
+                value["armed"] = json!(false);
+            }
+        };
+        let mut drive = Drive::new(&worker, &trails, None);
+        drive.well = true;
+        drive.fail_step = Some(failed);
+        drive.override_reply = Some(&overwrite);
+        let Status::Done { result } = drive.run("code-change", args.clone(), &[]).await else { panic!("did not end") };
+        assert_eq!(result["outcome"], want, "{failed}, {state}: {result}");
+        assert_eq!(result["pr_url"], "pr_url 1");
+        assert_eq!(result["progress"]["pr_url"], "pr_url 1");
+        assert_eq!(result["progress"]["step"], failed);
+        assert_eq!(result["armed"], failed == "disarm");
+        assert_eq!(result["held"], held);
+        assert_eq!(result["holds"], if held { json!(["task: stay unarmed"]) } else { json!([]) });
+        assert!(result["errors"].as_array().unwrap().contains(&json!(FAILED)));
+        if want == "partial" {
+            assert_eq!(result["remaining"], "disarm the merge");
+            assert_eq!(result["progress"]["merge_state"], if state == "unknown" { "unknown" } else { "armed" });
+            assert_eq!(result["errors"].as_array().unwrap().len(), 2);
+        } else {
+            assert_eq!(result["progress"]["merge_state"], "disarmed");
+        }
+        let steps = steps.borrow();
+        assert_eq!(steps.iter().filter(|step| step.as_str() == "disarm").count(), usize::from(failed == "arm"));
+    }
+}
+
+/// A failed publication step keeps the exact checked head and phase for a conductor to resume by hand.
+#[tokio::test]
+async fn code_change_publication_step_failure_keeps_progress() {
+    let worker = Worker::new(env!("CARGO_BIN_EXE_ants-node"));
+    let (script, args) = common_trails()
+        .into_iter()
+        .find(|(script, _)| ants_trail::check(script).unwrap().name == "code-change")
+        .unwrap();
+    let trails = HashMap::from([("code-change".to_owned(), script)]);
+    let overwrite = |call: &Call, value: &mut Value| {
+        if call.args["label"] == "check 1" {
+            value["head"] = json!("fixed head");
+        }
+    };
+    let mut drive = Drive::new(&worker, &trails, None);
+    drive.well = true;
+    drive.fail_step = Some("publish");
+    drive.override_reply = Some(&overwrite);
+    let Status::Done { result } = drive.run("code-change", args, &[]).await else { panic!("did not end") };
+    assert_eq!(result["outcome"], "step-failed");
+    assert_eq!(result["progress"]["phase"], "publish");
+    assert_eq!(result["progress"]["head"], "fixed head");
+    assert_eq!(result["progress"]["branch"], "branch 1");
+    assert_eq!(result["progress"]["merge_state"], "unknown");
+    assert_eq!(result["armed"], true);
+    assert!(result["remaining"].as_str().unwrap().contains("may exist and may be armed"));
+}
+
+#[tokio::test]
+async fn code_change_retries_unusable_reviews_and_stops_before_checking() {
+    let worker = Worker::new(env!("CARGO_BIN_EXE_ants-node"));
+    let (script, args) = common_trails()
+        .into_iter()
+        .find(|(script, _)| ants_trail::check(script).unwrap().name == "code-change")
+        .unwrap();
+    let trails = HashMap::from([("code-change".to_owned(), script)]);
+    for (first, second, approved, outcome) in [
+        (Some("different"), Some("different"), true, "no-verdict"),
+        (None, None, true, "no-verdict"),
+        (Some("different"), None, true, "no-verdict"),
+        (Some("different"), Some("head 1"), true, "done"),
+        (None, Some("head 1"), true, "done"),
+        (Some("HEAD 1"), None, true, "done"),
+        (Some("head 1"), None, false, "rejected"),
+    ] {
+        let reads = std::cell::RefCell::new(Vec::new());
+        let overwrite = |call: &Call, value: &mut Value| {
+            let label = call.args["label"].as_str().unwrap();
+            if label.starts_with("read ") {
+                let prompt = call.args["prompt"].as_str().unwrap();
+                assert!(prompt.contains("at exactly head 1"), "{prompt}");
+                assert!(call.args["schema"]["properties"].get("head").is_some());
+                reads.borrow_mut().push(label.to_owned());
+                let head = if label == "read 1" { first } else { second };
+                if let Some(head) = head {
+                    value["head"] = json!(head);
+                    value["approved"] = json!(approved);
+                    value["comments"] = json!("review comments");
+                } else if label != "read 1" {
+                    value["head"] = json!("different");
+                }
+            }
+            if label.starts_with("check") {
+                assert_ne!(outcome, "no-verdict", "a missing verdict must stop before checking");
+                let prompt = call.args["prompt"].as_str().unwrap();
+                for text in [
+                    "First read CI on this exact head",
+                    "run nothing locally",
+                    "at most one on this machine",
+                    "scripts/check-slot.sh",
+                    "FORAGE_CHECK_NOLOCK",
+                    r#"L=/tmp/ants-trail-check.lock; until mkdir $L 2>/dev/null; do p=$(cat $L/pid 2>/dev/null); [ -n "$p" ] && ! kill -0 $p 2>/dev/null && rm -rf $L; sleep 30; done; echo $$ > $L/pid; trap 'rm -rf $L' EXIT"#,
+                ] {
+                    assert!(prompt.contains(text), "{text}: {prompt}");
+                }
+            }
+        };
+        let mut drive = Drive::new(&worker, &trails, None);
+        drive.well = true;
+        drive.override_reply = Some(&overwrite);
+        if first.is_none() {
+            drive.fail_step = Some("read 1");
+        } else if first == Some("different") && second.is_none() {
+            drive.fail_step = Some("read 1 again 2");
+        }
+        let mut inputs = args.clone();
+        inputs["rounds"] = json!(1);
+        let Status::Done { result } = drive.run("code-change", inputs, &[]).await else { panic!("did not end") };
+        assert_eq!(result["outcome"], outcome, "{first:?} / {second:?}: {result}");
+        let reads = reads.borrow();
+        if first.is_none() {
+            assert!(reads.iter().all(|read| read != "read 1"), "{reads:?}");
+            assert!(reads.iter().any(|read| read == "read 1 again 2"), "{reads:?}");
+        } else if first == Some("different") && second.is_none() {
+            assert_eq!(&*reads, &["read 1"]);
+        } else if first == Some("different") {
+            assert_eq!(&*reads, &["read 1", "read 1 again 2"]);
+        } else {
+            assert_eq!(&*reads, &["read 1"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn code_change_preserves_publication_holds_and_errors() {
+    let worker = Worker::new(env!("CARGO_BIN_EXE_ants-node"));
+    let (script, args) = common_trails()
+        .into_iter()
+        .find(|(script, _)| ants_trail::check(script).unwrap().name == "code-change")
+        .unwrap();
+    let trails = HashMap::from([("code-change".to_owned(), script)]);
+    for (pr, remote, hold, state, outcome, remaining) in [
+        (
+            "",
+            "different",
+            Some("task: do not push"),
+            "disarmed",
+            "held",
+            "resolve open holds before publishing or arming",
+        ),
+        (
+            "pr 1",
+            "different",
+            Some("task: do not push"),
+            "disarmed",
+            "held",
+            "resolve open holds before publishing or arming",
+        ),
+        (
+            "pr 1",
+            "different",
+            Some("task: do not push"),
+            "armed",
+            "held",
+            "resolve open holds before publishing or arming",
+        ),
+        (
+            "pr 1",
+            "head 1",
+            Some("task: open the PR but stay unarmed"),
+            "disarmed",
+            "held",
+            "resolve open holds before publishing or arming",
+        ),
+        ("", "head 1", None, "disarmed", "partial", "open or locate the pull request"),
+        ("", "different", None, "disarmed", "head-moved", "open or locate the pull request"),
+    ] {
+        let steps = std::cell::RefCell::new(Vec::new());
+        let overwrite = |call: &Call, value: &mut Value| {
+            let label = call.args["label"].as_str().unwrap();
+            steps.borrow_mut().push(label.to_owned());
+            if label == "change 1" {
+                code_change_publication_hold_change(call, value, hold);
+            }
+            if label == "read 1" || label == "check 1" {
+                let prompt = call.args["prompt"].as_str().unwrap();
+                assert_eq!(prompt.contains("/shared/checkout"), hold == Some("task: do not push"), "{prompt}");
+                assert_eq!(prompt.contains("The branch was not pushed"), hold == Some("task: do not push"), "{prompt}");
+            }
+            if label == "publish" {
+                value["pr_url"] = json!(pr);
+                value["head"] = json!(remote);
+                value["merge_state"] = json!(state);
+                value["holds"] = if let Some(hold) = hold { json!([hold]) } else { json!([]) };
+                value["errors"] = json!(["publication error"]);
+            }
+            if label == "disarm" {
+                value["armed"] = json!(false);
+            }
+        };
+        let mut drive = Drive::new(&worker, &trails, None);
+        drive.well = true;
+        drive.override_reply = Some(&overwrite);
+        let Status::Done { result } = drive.run("code-change", args.clone(), &[]).await else { panic!("did not end") };
+        assert_eq!(result["outcome"], outcome, "{pr} / {remote}: {result}");
+        assert_eq!(result["remaining"], remaining);
+        assert_eq!(result["errors"], json!(["publication error"]));
+        assert_eq!(result["held"], hold.is_some());
+        assert_eq!(result["holds"], if let Some(hold) = hold { json!([hold]) } else { json!([]) });
+        if hold.is_some() {
+            assert_eq!(result["pushed"], remote);
+        }
+        let steps = steps.borrow();
+        assert!(!steps.iter().any(|step| step == "arm"), "{steps:?}");
+        assert_eq!(steps.iter().any(|step| step == "disarm"), state == "armed");
+    }
+}
+
+fn code_change_publication_hold_change(call: &Call, value: &mut Value, hold: Option<&str>) {
+    let prompt = call.args["prompt"].as_str().unwrap();
+    for text in [
+        "Before the first push",
+        "latest task notes",
+        "PR discussion",
+        "commit without pushing",
+        "checkout path",
+        "Only a hold that forbids pushing stops the push",
+        "open the PR but stay unarmed",
+    ] {
+        assert!(prompt.contains(text), "{text}: {prompt}");
+    }
+    assert_eq!(call.args["schema"]["properties"]["pushed"]["type"], "boolean");
+    if let Some(hold) = hold {
+        value["holds"] = json!([hold]);
+    }
+    if hold == Some("task: do not push") {
+        value["checkout"] = json!("/shared/checkout");
+        value["pushed"] = json!(false);
+    } else {
+        value["checkout"] = json!("");
+        value["pushed"] = json!(true);
     }
 }

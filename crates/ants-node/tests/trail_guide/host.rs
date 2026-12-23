@@ -187,7 +187,7 @@ fn cheerful(schema: &Value, name: &str) -> Value {
         "array" => json!([]),
         "integer" => json!(if name == "failures" { 0 } else { 100 }),
         "number" => json!(1.5),
-        "boolean" => json!(name != "real"),
+        "boolean" => json!(name != "real" && name != "held" && name != "checks_pending"),
         _ => json!(format!("{name} 1")),
     }
 }
