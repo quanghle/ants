@@ -86,13 +86,25 @@ enum Command {
     Renew(remote::Renew),
     /// Manage this device's keys.
     Keys(remote::Keys),
+    /// Replace only the CLI with a release checked against SHA256SUMS.
+    Update(ants_release::UpdateArgs),
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
+    #[cfg(windows)]
+    ants_release::remove_old();
     let cli = Cli::parse();
     let command = cli.command;
     match command {
+        Some(Command::Update(args)) => {
+            let (nats, available, _) = ants_release::run(args).await?;
+            anyhow::ensure!(nats.is_none(), "the CLI never installs nats-server");
+            if available {
+                std::process::exit(ants_release::AVAILABLE_EXIT_CODE);
+            }
+            Ok(())
+        }
         Some(Command::Version) => {
             remote::run(
                 "version",
@@ -135,7 +147,7 @@ async fn main() -> Result<()> {
                 Command::Machines(a) => ("machines", a.into()),
                 Command::Renew(a) => ("renew", a.into()),
                 Command::Keys(a) => ("keys", a.into()),
-                Command::Version => unreachable!(),
+                Command::Version | Command::Update(_) => unreachable!(),
             };
             remote::run(name, args, cli.server.as_deref(), cli.creds.as_deref(), cli.colony.as_deref()).await
         }
@@ -159,6 +171,15 @@ mod tests {
         assert!(names.contains(&"colony"));
         assert!(!names.contains(&"nats"));
         assert!(!names.contains(&"js-domain"));
+    }
+
+    #[test]
+    fn the_cli_updates_only_itself_with_version_flags() {
+        let cli = Cli::try_parse_from(["ants", "update", "--check", "--pre", "--version", "v9.0.0"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Update(_))));
+        let help = Cli::command().find_subcommand_mut("update").unwrap().render_help().to_string();
+        assert!(help.contains("--check") && help.contains("--version") && help.contains("--pre"), "{help}");
+        assert!(!help.contains("--nats"));
     }
 
     fn long_flags(command: &clap::Command, path: &str, flags: &mut std::collections::BTreeMap<String, String>) {

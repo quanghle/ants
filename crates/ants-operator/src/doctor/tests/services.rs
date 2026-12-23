@@ -5,6 +5,41 @@ use super::*;
 
 #[cfg(unix)]
 #[test]
+fn review_doctor_checks_the_http_service_only_on_the_service_machine() {
+    let home = ants_test_support::scratch_dir("doctor-http-service").canonicalize().unwrap();
+    let config = home.join("config.toml");
+    let setup = Setup {
+        nats: "nats://127.0.0.1:4222".to_owned(),
+        creds: None,
+        js_domain: None,
+        human: None,
+        config: config.clone(),
+        leaf_config: home.join("leaf.conf"),
+        hub_config: home.join("nats.conf"),
+        nats_conf: None,
+        harnesses: false,
+        team: home.join("no-team"),
+        webhooks: home.join("no-webhooks.toml"),
+        home: Some(home.clone()),
+        worker: None,
+    };
+    let mut services = Services::answering(&home, |command| crate::service::Ran {
+        ok: command == "id -u",
+        stdout: if command == "id -u" { "501\n" } else { "" }.to_owned(),
+        stderr: String::new(),
+    });
+    assert!(named(&check_services(&setup, &mut services, None), "HTTP service").is_empty());
+    let colony = nkeys::KeyPair::new_account().public_key();
+    std::fs::write(&config, format!("[server]\ncolony = '{colony}'\n")).unwrap();
+    assert_eq!(one(&check_services(&setup, &mut services, None), "HTTP service").status, Status::Warn);
+    if install_units(&home, &["--ants-server", "/bin/sh", "--server-service", "--config", config.to_str().unwrap()]) {
+        assert_eq!(one(&check_services(&setup, &mut running(&home), None), "HTTP service").status, Status::Ok);
+    }
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn the_hub_service_of_ants_setup_must_be_installed_and_running() {
     let home = ants_test_support::scratch_dir("doctor-hub-service").canonicalize().unwrap();
     let hub_config = home.join("nats.conf");
@@ -114,7 +149,7 @@ fn a_nats_server_run_by_the_daemon_has_the_daemon_service_as_its_one_owner() {
     assert_eq!(two.detail, owners);
     let remove = if cfg!(target_os = "macos") {
         format!(
-            "launchctl bootout gui/$(id -u)/ants.nats && rm {}",
+            "(launchctl bootout gui/$(id -u)/ants.nats || test $? -eq 3) && rm {}",
             home.join("Library/LaunchAgents/ants.nats.plist").display()
         )
     } else {

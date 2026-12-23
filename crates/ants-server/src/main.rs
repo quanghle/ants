@@ -26,6 +26,10 @@ enum Command {
         /// Configuration file (default: ~/.ants/config.toml).
         #[arg(long, env = "ANTS_CONFIG")]
         config: Option<PathBuf>,
+        /// Check for a replaced executable and exit 75 for the service manager.
+        #[arg(long, value_name = "DURATION", env = "ANTS_UPGRADE_CHECK", default_value = "30s",
+              value_parser = ants_proto::duration::parse)]
+        upgrade_check: std::time::Duration,
     },
 }
 
@@ -41,6 +45,7 @@ fn main() -> Result<()> {
         }
     }
     if matches!(command.as_deref(), Some("serve")) {
+        ants_operator::logging();
         return tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(serve(args));
     }
     if matches!(command.as_deref(), Some("--help" | "-h") | None) {
@@ -63,13 +68,34 @@ async fn serve(args: Vec<String>) -> Result<()> {
         std::iter::once("ants-server".to_owned()).chain(std::iter::once("serve".to_owned())).chain(args),
     );
     match cli.command {
-        Command::Serve { config } => {
+        Command::Serve { config, upgrade_check } => {
             let path = config_path(config)?;
             let config = Config::load(&path)?;
             let service = Service::new(config).context("configuring ants-server")?;
-            Box::pin(service.run()).await
+            let serving = Box::pin(service.clone().run());
+            tokio::select! {
+                result = serving => result,
+                () = ants_operator::executable_replaced(upgrade_check) => {
+                    service.drain().await;
+                    ants_operator::upgrade_exit()
+                }
+                () = stopped() => { service.drain().await; Ok(()) }
+            }
         }
     }
+}
+
+async fn stopped() {
+    #[cfg(unix)]
+    {
+        if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            tokio::select! {
+                _ = term.recv() => return,
+                _ = tokio::signal::ctrl_c() => return,
+            }
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 fn config_path(config: Option<PathBuf>) -> Result<PathBuf> {
@@ -85,7 +111,7 @@ mod tests {
     #[test]
     fn serve_config_flag() {
         let cli = Cli::try_parse_from(["ants-server", "serve", "--config", "custom.toml"]).unwrap();
-        let Command::Serve { config } = cli.command;
+        let Command::Serve { config, .. } = cli.command;
         assert_eq!(config_path(config).unwrap(), PathBuf::from("custom.toml"));
     }
 
@@ -95,7 +121,7 @@ mod tests {
             Cli::command().mut_subcommand("serve", |serve| serve.mut_arg("config", |arg| arg.env(None::<&str>)));
         let matches = command.try_get_matches_from(["ants-server", "serve"]).unwrap();
         let cli = Cli::from_arg_matches(&matches).unwrap();
-        let Command::Serve { config } = cli.command;
+        let Command::Serve { config, .. } = cli.command;
         assert!(config.is_none());
         assert_eq!(config_path(config).unwrap(), std::env::home_dir().unwrap().join(".ants/config.toml"));
     }

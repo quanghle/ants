@@ -157,6 +157,7 @@ dependencies = [
  "ants-client",
  "ants-daemon",
  "ants-proto",
+ "ants-release",
  "ants-server",
  "ants-test-support",
  "anyhow",
@@ -302,6 +303,7 @@ dependencies = [
  "ants-client",
  "ants-daemon",
  "ants-proto",
+ "ants-release",
  "ants-sense",
  "ants-server",
  "ants-test-support",
@@ -369,6 +371,26 @@ dependencies = [
  "thiserror 2.0.21",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "ants-release"
+version = "0.17.0"
+dependencies = [
+ "ants-test-support",
+ "anyhow",
+ "clap",
+ "data-encoding",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ring",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
 ]
 
 [[package]]

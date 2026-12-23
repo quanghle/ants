@@ -12,6 +12,7 @@ for script in test-check-disk test-release-notes test-check-slot test-ci-workspa
     printf '#!/usr/bin/env bash\nexit 0\n' > "$work/scripts/$script.sh"
     chmod +x "$work/scripts/$script.sh"
 done
+printf 'pass\n' > "$work/scripts/test-release-packaging.py"
 printf 'slot_acquire() { :; }\n' > "$work/scripts/check-slot.sh"
 printf '#!/usr/bin/env bash\nexit 42\n' > "$work/bin/cargo"
 chmod +x "$work/bin/cargo"

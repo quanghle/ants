@@ -56,7 +56,7 @@ cites its source.
   and the web client), `ants-native` (shared native credential and CLI profile parsing), `ants-device` (standalone
   device selection and Anthub sign-in proofs), `ants-daemon` (NATS + ACP), `ants` (the independent CLI and its native HTTP API),
   `ants-node` (worker and machine operator commands), `ants-server` (service and hub operator commands),
-  `ants-operator` (shared legacy operator implementation),
+  `ants-operator` (shared legacy operator implementation), `ants-release` (verified archive selection and replacement),
   `ants-test-support` (dev-only test helpers: tools on PATH, throwaway nats-server, `ants-client`'s bus adapter).
 - The daemon reaches `ants-sense` only through its `sense` module (`crates/ants-daemon/src/sense.rs`), `ants-node`
   through that module and, for the files of an ant's home, the few shared operator files `sense/tests.rs` lists.

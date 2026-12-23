@@ -311,6 +311,7 @@ impl Service {
             state: self.state.clone(),
             tick: tokio::time::interval(POLL),
             heartbeat: tokio::time::interval(Duration::from_secs(15)),
+            stop: self.stop.subscribe(),
         };
         let mut response = Response::new(Body::new(http_body_util::StreamBody::new(Live::stream(state))));
         response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
@@ -373,6 +374,7 @@ struct Live {
     state: Arc<crate::state::State>,
     tick: tokio::time::Interval,
     heartbeat: tokio::time::Interval,
+    stop: tokio::sync::watch::Receiver<bool>,
 }
 
 pub(super) fn initial_frames(
@@ -555,17 +557,24 @@ impl Live {
         state.heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         state.heartbeat.reset_immediately();
         let (sender, updates) = tokio::sync::mpsc::channel(8);
-        let guard = (state.receiver.clone(), state.colony.clone(), state.principal.clone());
+        let guard = (state.receiver.clone(), state.colony.clone(), state.principal.clone(), state.stop.clone());
+        let mut stop = state.stop.clone();
         tokio::spawn(async move {
             let mut state = state;
             state.heartbeat.tick().await;
             loop {
                 tokio::select! {
+                    biased;
+                    () = crate::stop_set(&mut stop) => return,
                     _ = sender.closed() => return,
                     next = Self::next(state) => match next {
                         Some((frame, next)) => {
                             state = next;
-                            if sender.send(frame).await.is_err() { return; }
+                            tokio::select! {
+                                biased;
+                                () = crate::stop_set(&mut stop) => return,
+                                sent = sender.send(frame) => if sent.is_err() { return; },
+                            }
                         }
                         None => return,
                     }
@@ -573,9 +582,9 @@ impl Live {
             }
         });
         futures::stream::unfold(Some((updates, guard)), |state| async move {
-            let (mut updates, guard) = state?;
+            let (mut updates, (receiver, colony, principal, mut stop)) = state?;
             let terminal = || {
-                (guard.0.terminal())().or_else(|| match guard.1.check(&guard.2) {
+                (receiver.terminal())().or_else(|| match colony.check(&principal) {
                     Err(error) if error.code == ErrorCode::Revoked => Some(crate::events::revoked("revoked")),
                     Err(error) if error.code == ErrorCode::Fenced => Some(crate::events::revoked("role_changed")),
                     _ => None,
@@ -585,7 +594,15 @@ impl Live {
             if let Some(frame) = terminal() {
                 return Some((emit(frame), None));
             }
-            let Some(frame) = updates.recv().await else {
+            if *stop.borrow_and_update() {
+                return None;
+            }
+            let frame = tokio::select! {
+                biased;
+                () = crate::stop_set(&mut stop) => return None,
+                frame = updates.recv() => frame,
+            };
+            let Some(frame) = frame else {
                 return terminal().map(|frame| (emit(frame), None));
             };
             if let Some(terminal) = terminal() {
@@ -599,7 +616,7 @@ impl Live {
             {
                 return Some((frame, None));
             }
-            Some((frame, Some((updates, guard))))
+            Some((frame, Some((updates, (receiver, colony, principal, stop)))))
         })
     }
 

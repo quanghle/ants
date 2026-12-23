@@ -9,12 +9,19 @@ use crate::notify;
 use crate::service::{Service, Services, State};
 use crate::webhook::{self, SecretSource};
 
-/// The daemon service of the config file, the nats-server service of the leaf node configuration, and that of the
+/// The daemon and HTTP service of the config file, the nats-server service of the leaf node configuration, and that of the
 /// local hub's configuration when there is no leaf node one, as scripts/install-units.sh installs them. A nats-server
 /// configuration `managed`, the `[nats_server]` config of the config file, is run by the daemon instead: its check
 /// follows the daemon service, and an ants-nats service running it too fails it.
 pub(super) fn check_services(setup: &Setup, services: &mut Services, managed: Option<&Path>) -> Vec<Check> {
     let daemon = ("daemon service", Service::Daemon, setup.config.as_path(), "--config");
+    let server = ("HTTP service", Service::Server, setup.config.as_path(), "--server-service --config");
+    let server = std::fs::read_to_string(&setup.config)
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+        .and_then(|file| file.get("server").cloned())
+        .is_some()
+        .then_some(server);
     let nats = ("leaf node service", Service::Nats, setup.leaf_config.as_path(), "--nats-conf");
     // `ants setup` runs a local hub only on a machine with no leaf node, from the same unit.
     let hub = ("hub service", Service::Nats, setup.hub_config.as_path(), "--nats-conf");
@@ -25,7 +32,7 @@ pub(super) fn check_services(setup: &Setup, services: &mut Services, managed: Op
     // Only a machine with the webhooks' config file serves them.
     let webhook = ("webhook service", Service::Webhook, setup.webhooks.as_path(), "--webhook --webhook-config");
     let webhook = setup.webhooks.exists().then_some(webhook);
-    [Some(daemon), Some(nats), hub, other, webhook]
+    [Some(daemon), server, Some(nats), hub, other, webhook]
         .into_iter()
         .flatten()
         .map(|(check, service, file, flag)| {

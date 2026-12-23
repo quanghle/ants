@@ -41,6 +41,7 @@
 #           --channel-manager CREDS  also run the channel manager with CREDS, from `ants auth channel-manager`
 #           --signer                 also keep `ants signer --config FILE` running, on the machine holding the auth
 #                                    directory (see docs/config.md, Manager ants)
+#           --server-service         also keep `ants-server serve --config FILE` running
 #           --devtunnel TUNNEL       also keep `devtunnel connect TUNNEL` running, for an uplink through that tunnel
 #           --devtunnel-host TUNNEL  also keep `devtunnel host TUNNEL` running, on the hub machine
 #           --devtunnel-bin PATH     devtunnel binary (default: devtunnel on PATH)
@@ -109,6 +110,7 @@ host_tunnel=
 token_file=
 channel_creds=
 signer=
+server_service=
 bridge_url=
 bridge_serve=
 bridge_token=
@@ -130,6 +132,7 @@ while [ $# -gt 0 ]; do
     --no-daemon) daemon=; shift ;;
     --channel-manager) channel_creds=$2; shift 2 ;;
     --signer) signer=1; shift ;;
+    --server-service) server_service=1; shift ;;
     --devtunnel) tunnel=$2; shift 2 ;;
     --devtunnel-host) host_tunnel=$2; shift 2 ;;
     --devtunnel-bin) devtunnel=$2; shift 2 ;;
@@ -157,7 +160,7 @@ if [ -n "$colony" ]; then
     *[!abcdefghijklmnopqrstuvwxyz0123456789_-]*) die "--colony $colony: a colony's name takes only a-z, 0-9, - and _" ;;
     esac
     [ ${#colony} -le 63 ] || die "--colony: a colony's name takes at most 63 characters"
-    [ -z "$channel_creds$webhook$tunnel$host_tunnel$bridge_url$bridge_serve" ] ||
+    [ -z "$channel_creds$webhook$tunnel$host_tunnel$bridge_url$bridge_serve$server_service" ] ||
         die "--colony: the channel manager, webhook, tunnels and bridge are the machine's services; install them without --colony"
     [ -n "$nats_conf" ] || nats_conf=$HOME/.config/ants/colonies/$colony/leaf.conf
     [ -n "$config" ] || config=$HOME/.ants/colonies/$colony/config.toml
@@ -181,12 +184,12 @@ if [ -n "$daemon" ]; then
     ants=$(absolute "$ants")
     [ -x "$ants" ] || die "no ants-node binary at $ants"
 fi
-if [ -n "$channel_creds$signer$webhook$bridge_url$bridge_serve" ]; then
+if [ -n "$channel_creds$signer$webhook$bridge_url$bridge_serve$server_service" ]; then
     [ -n "$ants_server" ] || ants_server=$(command -v ants-server) || die "ants-server not found (give --ants-server PATH, or cargo install --path crates/ants-server)"
     ants_server=$(absolute "$ants_server")
     [ -x "$ants_server" ] || die "no ants-server binary at $ants_server"
 fi
-if [ -n "$daemon$channel_creds$signer$webhook$bridge_url$bridge_serve" ]; then
+if [ -n "$daemon$channel_creds$signer$webhook$bridge_url$bridge_serve$server_service" ]; then
     config=$(absolute "$config")
     webhook_config=$(absolute "$webhook_config")
 fi
@@ -255,7 +258,7 @@ case "$(uname -s)" in
 Darwin)
     kind=launchd
     nats_unit=ants.nats.plist
-    units="${tunnel:+ants.devtunnel.plist }${bridge_url:+ants.bridge.plist }${with_nats:+$nats_unit}${daemon:+ ants.daemon.plist}${channel_creds:+ ants.channels.plist}${signer:+ ants.signer.plist}${webhook:+ ants.webhook.plist}${host_tunnel:+ ants.devtunnel-host.plist}${bridge_serve:+ ants.bridge-serve.plist} ants.logrotate.plist"
+    units="${tunnel:+ants.devtunnel.plist }${bridge_url:+ants.bridge.plist }${with_nats:+$nats_unit}${daemon:+ ants.daemon.plist}${channel_creds:+ ants.channels.plist}${signer:+ ants.signer.plist}${server_service:+ ants.server.plist}${webhook:+ ants.webhook.plist}${host_tunnel:+ ants.devtunnel-host.plist}${bridge_serve:+ ants.bridge-serve.plist} ants.logrotate.plist"
     dest=${out:-$HOME/Library/LaunchAgents}
     logs_root=$HOME/Library/Logs/ants
     logs=$logs_root${colony:+/$colony}
@@ -263,7 +266,7 @@ Darwin)
 Linux)
     kind=systemd
     nats_unit=ants-nats.service
-    units="${tunnel:+ants-devtunnel.service }${bridge_url:+ants-bridge.service }${with_nats:+$nats_unit}${daemon:+ ants-daemon.service}${channel_creds:+ ants-channels.service}${signer:+ ants-signer.service}${webhook:+ ants-webhook.service}${host_tunnel:+ ants-devtunnel-host.service}${bridge_serve:+ ants-bridge-serve.service}"
+    units="${tunnel:+ants-devtunnel.service }${bridge_url:+ants-bridge.service }${with_nats:+$nats_unit}${daemon:+ ants-daemon.service}${channel_creds:+ ants-channels.service}${signer:+ ants-signer.service}${server_service:+ ants-server.service}${webhook:+ ants-webhook.service}${host_tunnel:+ ants-devtunnel-host.service}${bridge_serve:+ ants-bridge-serve.service}"
     dest=${out:-$HOME/.config/systemd/user}
     logs=
     logs_root=
@@ -322,7 +325,7 @@ for unit in $units; do
     unit_logs=$logs
     [ "$unit" != ants.logrotate.plist ] || unit_logs=$logs_root
     case "$unit" in
-    ants.channels.*|ants-channels.*|ants.signer.*|ants-signer.*|ants.webhook.*|ants-webhook.*|ants.bridge.*|ants-bridge.*|ants.bridge-serve.*|ants-bridge-serve.*)
+    ants.server.*|ants-server.*|ants.channels.*|ants-channels.*|ants.signer.*|ants-signer.*|ants.webhook.*|ants-webhook.*|ants.bridge.*|ants-bridge.*|ants.bridge-serve.*|ants-bridge-serve.*)
         unit_ants=$ants_server
         ;;
     *) unit_ants=$ants ;;
@@ -379,9 +382,9 @@ else
     # shellcheck disable=SC2086
     systemctl --user restart $names
     at=${colony:+@$colony}
-    printf 'started; logs: journalctl --user%s%s%s%s%s%s%s%s%s\n' "${tunnel:+ -u ants-devtunnel}" \
+    printf 'started; logs: journalctl --user%s%s%s%s%s%s%s%s%s%s\n' "${tunnel:+ -u ants-devtunnel}" \
         "${bridge_url:+ -u ants-bridge}" "${with_nats:+ -u ants-nats$at}" "${daemon:+ -u ants-daemon$at}" "${channel_creds:+ -u ants-channels}" \
-        "${signer:+ -u ants-signer$at}" \
+        "${signer:+ -u ants-signer$at}" "${server_service:+ -u ants-server}" \
         "${webhook:+ -u ants-webhook}" "${host_tunnel:+ -u ants-devtunnel-host}" "${bridge_serve:+ -u ants-bridge-serve}"
     if [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" != yes ]; then
         printf 'to keep them running without a login session: loginctl enable-linger %s\n' "$(id -un)"

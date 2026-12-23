@@ -269,6 +269,78 @@ fn install_writes_and_starts_a_missing_unit_and_starts_or_keeps_an_installed_one
     std::fs::remove_dir_all(&home).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn install_leaves_a_v017_unit_untouched_whether_running_or_stopped() {
+    for manager in [Manager::Launchd, Manager::Systemd] {
+        let home = ants_test_support::scratch_dir("service-old-program").canonicalize().unwrap();
+        let config = home.join("config.toml");
+        let old = home.join("ants");
+        let node = home.join("ants-node");
+        let service = home.join("ants-server");
+        let values = Values { ants: node.clone(), nats_server: "/bin/nats-server".into(), path: "/bin".into() };
+        let (mut services, _) = fake(manager, &home, |_| ok("501\n"));
+        let old_values = Values { ants: old.clone(), ..values };
+        let units = match manager {
+            Manager::Launchd => home.join("Library/LaunchAgents"),
+            Manager::Systemd => home.join(".config/systemd/user"),
+        };
+        let unit = match manager {
+            Manager::Launchd => units.join("ants.daemon.plist"),
+            Manager::Systemd => units.join("ants-daemon.service"),
+        };
+        assert!(matches!(services.install(Service::Daemon, &config, &old_values, false), Installed::New(..)));
+        let original = std::fs::read_to_string(&unit).unwrap();
+        let values = Values { ants: node.clone(), nats_server: "/bin/nats-server".into(), path: "/bin".into() };
+        for running in [false, true] {
+            let (mut services, log) = fake(manager, &home, move |command| match command {
+                "id -u" => ok("501\n"),
+                c if c.starts_with("launchctl print") || c.starts_with("systemctl --user is-active") => {
+                    if running {
+                        ok("\tpid = 7\n")
+                    } else {
+                        failed("not running")
+                    }
+                }
+                _ => ok(""),
+            });
+            assert_eq!(
+                services.install(Service::Daemon, &config, &values, false),
+                Installed::Different { unit: unit.clone(), program: Some(old.clone()), expected: node.clone() }
+            );
+            assert_eq!(
+                services.install(Service::Daemon, &config, &values, true),
+                Installed::Different { unit: unit.clone(), program: Some(old.clone()), expected: node.clone() }
+            );
+            assert!(log.locked().iter().all(|c| c == "id -u"), "{:?}", log.locked());
+            assert_eq!(std::fs::read_to_string(&unit).unwrap(), original);
+        }
+        assert!(same_program(&node, &node));
+        let alias = home.join("alias");
+        std::fs::write(&node, "").unwrap();
+        std::os::unix::fs::symlink(&node, &alias).unwrap();
+        assert!(same_program(&alias, &node));
+        assert!(!same_program(&old, &node));
+        let (mut services, _) = fake(manager, &home, |_| ok("501\n"));
+        let values = Values { ants: service.clone(), nats_server: "/bin/nats-server".into(), path: "/bin".into() };
+        assert!(matches!(services.install(Service::Server, &config, &values, false), Installed::New(..)));
+        assert_eq!(services.unit(Service::Server).unwrap().args[0], service.to_str().unwrap());
+        let (mut services, _) = fake(manager, &home, |_| ok("501\n"));
+        let nats_conf = home.join("nats.conf");
+        let old_nats = home.join("old-nats-server");
+        let new_nats = home.join("nats-server");
+        let old_values = Values { nats_server: old_nats.clone(), ..values };
+        assert!(matches!(services.install(Service::Nats, &nats_conf, &old_values, false), Installed::New(..)));
+        let values = Values { ants: service, nats_server: new_nats.clone(), path: "/bin".into() };
+        assert!(matches!(
+            services.install(Service::Nats, &nats_conf, &values, false),
+            Installed::Different { program: Some(program), expected, .. }
+                if program == old_nats && expected == new_nats
+        ));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+}
+
 #[test]
 fn a_colonys_daemon_and_nats_server_are_units_of_their_own_beside_the_machines() {
     let home = ants_test_support::scratch_dir("service-colony").canonicalize().unwrap();
@@ -306,7 +378,7 @@ fn a_colonys_daemon_and_nats_server_are_units_of_their_own_beside_the_machines()
     assert_eq!(
         services.removal(Service::Nats).unwrap(),
         format!(
-            "launchctl bootout gui/$(id -u)/ants.nats.work && rm {}",
+            "(launchctl bootout gui/$(id -u)/ants.nats.work || test $? -eq 3) && rm {}",
             home.join("Library/LaunchAgents/ants.nats.work.plist").display()
         )
     );
@@ -465,6 +537,7 @@ fn install_units_uses_the_node_and_service_binaries_for_their_roles() {
         "/channel.creds",
         "--signer",
         "--webhook",
+        "--server-service",
     ]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let launchd = std::env::consts::OS == "macos";
@@ -482,10 +555,15 @@ fn install_units_uses_the_node_and_service_binaries_for_their_roles() {
     };
     let daemon = std::fs::read_to_string(dir.join(filename("daemon"))).unwrap();
     assert_eq!(program(&daemon), "/bin/sh");
-    for name in ["signer", "channels", "webhook", "bridge", "bridge-serve"] {
+    for name in ["server", "signer", "channels", "webhook", "bridge", "bridge-serve"] {
         let text = std::fs::read_to_string(dir.join(filename(name))).unwrap();
         assert_eq!(program(&text), "/usr/bin/true");
     }
+    let server = std::fs::read_to_string(dir.join(filename("server"))).unwrap();
+    assert!(
+        server.contains("serve") && server.contains(if launchd { "KeepAlive" } else { "RestartForceExitStatus=75" }),
+        "{server}"
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

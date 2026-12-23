@@ -120,6 +120,7 @@ run scripts/test-ci-workspace.sh
 run scripts/test-ci-test.sh
 run scripts/test-nats-server.sh
 run scripts/test-footprint.sh
+run python3 scripts/test-release-packaging.py
 run cargo fmt --all --check
 
 # The builds wait for one of the machine's check slots (scripts/check-slot.sh, ANTS_CHECK_SLOTS=0 to skip).

@@ -10,6 +10,8 @@ use std::process::Command;
 /// A service of contrib/.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Service {
+    /// `ants-server serve`.
+    Server,
     /// `ants daemon --config FILE`.
     Daemon,
     /// `nats-server -c FILE`: the machine's leaf node, or the hub.
@@ -51,6 +53,7 @@ impl Service {
 
     fn label(self) -> &'static str {
         match self {
+            Service::Server => "ants.server",
             Service::Daemon => "ants.daemon",
             Service::Nats => "ants.nats",
             Service::Webhook => "ants.webhook",
@@ -63,6 +66,7 @@ impl Service {
 
     fn unit(self) -> &'static str {
         match self {
+            Service::Server => "ants-server",
             Service::Daemon => "ants-daemon",
             Service::Nats => "ants-nats",
             Service::Webhook => "ants-webhook",
@@ -267,6 +271,16 @@ impl Services {
         })
     }
 
+    /// An installed unit whose program differs from `expected`, left alone rather than started.
+    pub(crate) fn different(&self, service: Service, expected: &Path) -> Option<Installed> {
+        let unit = self.unit_file(self.manager?, service);
+        let program = self.unit(service).and_then(|unit| unit.args.into_iter().next()).map(PathBuf::from);
+        if program.as_deref().is_some_and(|program| same_program(program, expected)) {
+            return None;
+        }
+        Some(Installed::Different { unit, program, expected: expected.to_owned() })
+    }
+
     /// The commands doing `action` on `service` by hand, on macOS and on Linux, for the colony these services are of.
     pub fn manual(&self, service: Service, action: Action) -> String {
         manual_for(service, action, self.instance())
@@ -286,16 +300,24 @@ impl Services {
     }
 
     /// The commands removing the installed `service` by hand, on this machine: stop it for good, then delete its unit
-    /// file.
+    /// file. launchd exit 3 means it is already unloaded.
     pub fn removal(&self, service: Service) -> Option<String> {
         let manager = self.manager?;
         let unit = self.unit_file(manager, service);
         Some(match manager {
             Manager::Launchd => {
-                format!("launchctl bootout gui/$(id -u)/{} && rm {}", service.label_of(self.instance()), unit.display())
+                format!(
+                    "(launchctl bootout gui/$(id -u)/{} || test $? -eq 3) && rm {}",
+                    service.label_of(self.instance()),
+                    shell_path(&unit)
+                )
             }
             Manager::Systemd => {
-                format!("systemctl --user disable --now {} && rm {}", service.unit_of(self.instance()), unit.display())
+                format!(
+                    "systemctl --user disable --now {} && rm {}",
+                    service.unit_of(self.instance()),
+                    shell_path(&unit)
+                )
             }
         })
     }
@@ -371,6 +393,16 @@ impl Services {
     }
 }
 
+/// A path as one shell word, for commands the operator copies.
+pub(crate) fn shell_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if text.chars().all(|c| c.is_ascii_alphanumeric() || "/._-:".contains(c)) && !text.is_empty() {
+        text.into_owned()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
 /// What a unit runs: the executables, the environment and where launchd agents log.
 pub struct Values {
     pub ants: PathBuf,
@@ -390,6 +422,8 @@ pub enum Installed {
     Running,
     /// This unit file runs another file: left alone.
     Other(PathBuf),
+    /// The unit runs another program: left alone instead of starting it.
+    Different { unit: PathBuf, program: Option<PathBuf>, expected: PathBuf },
     /// The platform has no service manager ants installs units for.
     Unsupported,
     /// This command failed, for this reason.
@@ -401,21 +435,28 @@ const LOGROTATE: &str = "ants.logrotate";
 
 impl Services {
     /// Install `service` to run `file`, as scripts/install-units.sh does, and start it, unless it is installed for a
-    /// file already: then start it when it is not running, and leave the unit of another file alone. On macOS also
-    /// install the agent rotating the logs, if missing. With `dry_run`, only say what would be done.
+    /// file already: then start it when it is not running and its program matches. A unit for another file or program
+    /// is left alone. On macOS also install the agent rotating the logs, if missing. With `dry_run`, only say what
+    /// would be done.
     pub fn install(&mut self, service: Service, file: &Path, values: &Values, dry_run: bool) -> Installed {
         let Some(manager) = self.manager else { return Installed::Unsupported };
         let file = std::path::absolute(file).unwrap_or_else(|_| file.to_owned());
         let installed = match self.locate(service, Some(&file)) {
-            Ok((manager, target)) => match self.running(manager, &target) {
-                Some(true) => return Installed::Running,
-                Some(false) => self.started(command(manager, Action::Start, &target), dry_run),
-                None => {
-                    let unit = self.unit_file(manager, service);
-                    let bootstrap = ["launchctl", "bootstrap", launchd_domain(&target), &unit.to_string_lossy()];
-                    self.started(bootstrap.map(str::to_owned).to_vec(), dry_run)
+            Ok((manager, target)) => {
+                let unit = self.unit_file(manager, service);
+                let expected = if service == Service::Nats { &values.nats_server } else { &values.ants };
+                if let Some(different) = self.different(service, expected) {
+                    return different;
                 }
-            },
+                match self.running(manager, &target) {
+                    Some(true) => return Installed::Running,
+                    Some(false) => self.started(command(manager, Action::Start, &target), dry_run),
+                    None => {
+                        let bootstrap = ["launchctl", "bootstrap", launchd_domain(&target), &unit.to_string_lossy()];
+                        self.started(bootstrap.map(str::to_owned).to_vec(), dry_run)
+                    }
+                }
+            }
             Err(State::NotInstalled) => {
                 let Some(template) = template(manager, service) else { return Installed::Unsupported };
                 let unit = self.unit_file(manager, service);
@@ -513,8 +554,10 @@ impl Services {
 fn template(manager: Manager, service: Service) -> Option<&'static str> {
     Some(match (manager, service) {
         (Manager::Launchd, Service::Daemon) => include_str!("../../../contrib/launchd/ants.daemon.plist"),
+        (Manager::Launchd, Service::Server) => include_str!("../../../contrib/launchd/ants.server.plist"),
         (Manager::Launchd, Service::Nats) => include_str!("../../../contrib/launchd/ants.nats.plist"),
         (Manager::Systemd, Service::Daemon) => include_str!("../../../contrib/systemd/ants-daemon.service"),
+        (Manager::Systemd, Service::Server) => include_str!("../../../contrib/systemd/ants-server.service"),
         (Manager::Systemd, Service::Nats) => include_str!("../../../contrib/systemd/ants-nats.service"),
         _ => return None,
     })
@@ -619,6 +662,24 @@ fn runs(manager: Manager, text: &str, file: &Path) -> bool {
         }
         Manager::Systemd => text.contains(&format!("\"{}\"", p.replace('%', "%%"))),
     })
+}
+
+/// Whether two unit programs name the same executable, including symlinks and a bare name looked up on PATH.
+fn same_program(program: &Path, expected: &Path) -> bool {
+    if program == expected {
+        return true;
+    }
+    let resolve = |path: &Path| -> Option<PathBuf> {
+        if path.components().count() == 1
+            && path.file_name().is_some()
+            && let Some(path) = std::env::var_os("PATH")
+                .and_then(|paths| std::env::split_paths(&paths).map(|dir| dir.join(path)).find(|path| path.is_file()))
+        {
+            return path.canonicalize().ok();
+        }
+        path.canonicalize().ok()
+    };
+    resolve(program).is_some_and(|program| Some(program) == resolve(expected))
 }
 
 /// The text between `start` and the following `end` in `text`, after `from`.

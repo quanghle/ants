@@ -57,6 +57,7 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - run: cargo fmt --all --check
+      - run: python3 scripts/test-release-packaging.py
       - run: cargo clippy --all-targets
       # The host services of `ants host` are built only with the host feature.
       - run: cargo clippy --all-targets -p ants-server --features host

@@ -16,6 +16,141 @@ use uuid::Uuid;
 mod assistant;
 mod trails;
 
+#[tokio::test]
+async fn review_an_idle_connection_opened_after_drain_observes_the_stop() {
+    let fixture = Fixture::new().await;
+    fixture.service.drain().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, server) = tokio::join!(TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
+    let (client, (server, _)) = (client.unwrap(), server.unwrap());
+    let result = tokio::time::timeout(Duration::from_secs(1), fixture.service.connection(server)).await;
+    drop(client);
+    assert!(result.is_ok(), "a connection opened after drain must see the stop immediately");
+    fixture.listener.abort();
+    std::fs::remove_dir_all(&fixture.state).unwrap();
+}
+
+#[tokio::test]
+async fn drain_ends_open_sse_without_waiting_for_keepalives() {
+    let f = Fixture::new().await;
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let stream = Uuid::new_v4();
+    let path = f.path(&format!("/events?stream={stream}&scope=boards"));
+    let (mut sender, conn) =
+        http1::handshake(TokioIo::new(TcpStream::connect(f.address).await.unwrap())).await.unwrap();
+    let connection = tokio::spawn(conn);
+    let mut response = sender.send_request(signed("GET", &path, &jwt, &key, b"")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(wire_frame(response.body_mut()).await.unwrap(), "retry: 1000\n\n");
+    assert_eq!(initial_event(response.body_mut()).await.1, "snapshot");
+    let colony = f.service.colony(&f.account.public_key()).unwrap();
+    let principal = principal(&f, &key, &jwt);
+    assert!(colony.has_stream(&principal, stream));
+    let service = f.service.clone();
+    let draining = tokio::spawn(async move { service.drain().await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        assert!(response.body_mut().frame().await.is_none());
+        draining.await.unwrap();
+    })
+    .await
+    .expect("drain must close an active SSE response without waiting 30 seconds");
+    assert!(!colony.has_stream(&principal, stream));
+    assert!(connection.await.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn drain_allows_an_ordinary_request_in_flight_to_finish() {
+    use std::fmt::Write as _;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let f = Fixture::new().await;
+    let signer = KeyPair::new_user();
+    let jwt = f.jwt(&signer, "server", "server");
+    let revocation = DeviceRevocation { key: KeyPair::new_user().public_key(), revoked_at: 1, ..Default::default() };
+    let body = serde_json::to_vec(&revocation).unwrap();
+    let path = f.path("/revocations");
+    let request = signed("POST", &path, &jwt, &signer, &body);
+    let mut tcp = BufReader::new(TcpStream::connect(f.address).await.unwrap());
+    let mut headers = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nExpect: 100-continue\r\n",
+        body.len()
+    );
+    for (name, value) in request.headers() {
+        write!(headers, "{name}: {}\r\n", value.to_str().unwrap()).unwrap();
+    }
+    headers.push_str("\r\n");
+    tcp.get_mut().write_all(headers.as_bytes()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(tcp.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            assert!(!line.starts_with("HTTP/1.1 200"), "{line}");
+        }
+    })
+    .await
+    .expect("the server must accept the request before the body is sent");
+    let service = f.service.clone();
+    let draining = tokio::spawn(async move { service.drain().await });
+    let mut stopped = f.service.stop.subscribe();
+    stopped.wait_for(|stop| *stop).await.unwrap();
+    assert!(!draining.is_finished());
+    tcp.get_mut().write_all(&body).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut status = String::new();
+        tcp.read_line(&mut status).await.unwrap();
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        draining.await.unwrap();
+    })
+    .await
+    .expect("drain must let an ordinary in-flight request finish");
+}
+
+#[tokio::test]
+async fn drain_closes_tls_connections_stuck_in_the_handshake() {
+    let dir = ants_test_support::scratch_dir("server-drain-tls");
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
+    let account = KeyPair::new_account().public_key();
+    let config = Config::parse(&format!(
+        "[server]\nlisten = '127.0.0.1:0'\ncolony = '{account}'\ntls_cert = '{}'\ntls_key = '{}'\nstate_dir = '{}'",
+        cert_path.display(),
+        key_path.display(),
+        dir.join("state").display()
+    ))
+    .unwrap();
+    let service = Service::new(config).unwrap();
+    let listener = service.bind().await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let accepting = service.clone();
+    let accept = tokio::spawn(async move { accepting.accept(listener).await.unwrap() });
+    let mut client = TcpStream::connect(address).await.unwrap();
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    client.write_all(&[22]).await.unwrap();
+    ants_test_support::eventually("TLS connection is accepted", async || {
+        service.active.load(std::sync::atomic::Ordering::SeqCst) == 1
+    })
+    .await;
+    let mut data = [0u8; 1];
+    let service = service.clone();
+    let drain = tokio::spawn(async move { service.drain().await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        assert_eq!(client.read(&mut data).await.unwrap(), 0);
+        drain.await.unwrap();
+    })
+    .await
+    .expect("drain must close an incomplete TLS handshake");
+    accept.abort();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 struct Fixture {
     account: KeyPair,
     service: Service,
@@ -1177,6 +1312,7 @@ async fn task_sse_discards_queued_frames_on_revocation_and_refuses_malformed_sco
             input,
             size: size.clone(),
             drain: Arc::new(tokio::sync::Notify::new()),
+            stop: f.service.stop.subscribe(),
             colony,
             principal,
             stream,

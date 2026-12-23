@@ -50,6 +50,7 @@ fn cli_exposes_user_commands_without_operator_roles() {
         "keys",
         "doctor",
         "chat",
+        "update",
     ] {
         assert!(
             help.lines().any(|line| line.trim_start().starts_with(command)
@@ -64,7 +65,7 @@ fn cli_exposes_user_commands_without_operator_roles() {
             "operator command {command}: {help}"
         );
     }
-    for command in ["digest", "notify", "assistant", "spend", "update"] {
+    for command in ["digest", "notify", "assistant", "spend"] {
         assert!(!help.lines().any(|line| line.trim_start().starts_with(command)), "split command {command}: {help}");
     }
 }
@@ -80,7 +81,7 @@ fn chat_names_the_follow_up_instead_of_shipping_a_partial_screen() {
 fn unshipped_commands_are_absent_and_chat_names_its_split_task() {
     let help = Command::new(env!("CARGO_BIN_EXE_ants")).arg("--help").output().unwrap();
     let help = String::from_utf8(help.stdout).unwrap();
-    for command in ["digest", "notify", "assistant", "spend", "update", "completions", "attachment", "colony"] {
+    for command in ["digest", "notify", "assistant", "spend", "completions", "attachment", "colony"] {
         assert!(
             !help.lines().any(|line| line.trim_start().starts_with(command)
                 && line.trim_start()[command.len()..].starts_with(char::is_whitespace)),

@@ -119,15 +119,28 @@ Read at main 53df6994f (v0.17.0). Research spikes by rauru-wire, rauru-daemon, r
   `ants-server.service` systemd user unit, which runs `ants-server serve`.
   - `ants.signer` and the hub's other service units run `ants-server <role>`. `ants.daemon` and the machine's units
     run `ants-node <role>`, which a worker machine installs alone, with `ants-node setup`.
+  - `ants-server setup` writes `[server] colony` from the local account key in the config's top-level `auth_dir`,
+    relative to the config file, else `~/.config/ants/auth`. An explicit `auth_dir` without a key never falls back
+    to the default. Without a key or an explicit `[server] colony`/`colonies`, it does not install or start the HTTP unit.
   - `ants-server update` and `ants-node update` replace their archive's binaries and `nats-server` together.
+    The bundled NATS is verified by the archive digest and reports its own version; an installed updater can install
+    another release's NATS pin, including for rollback. An equal or newer installed NATS is kept.
   - The exit-75 upgrade check and its drain are unchanged.
 - **Listening.** `ants-server serve` listens on `[server] listen` (default `127.0.0.1:8425`, beside the bridge's
   8423 and the webhook's 8424). It serves TLS itself with `[server] tls_cert` and `tls_key`, or plain HTTP on loopback behind the reverse
   proxy that docs/transport.md already describes (`/v1/*` to it). No client needs an inbound port on a worker machine.
 - **Restart.** `launchctl kickstart -k gui/$UID/ants.server` or `systemctl --user restart ants-server`. Clients
-  reconnect and resume from their cursors. Every installed service starts again after any exit, as today.
+  reconnect and resume from their cursors. Every installed service starts again after any exit, as today. The service
+  unit runs `ants-server serve`; `ants-server setup` also requires the companion `ants-node` for its daemon. The CLI
+  updater never downloads NATS or restarts services; node and service updates check the bundled NATS version.
+- **One-time move from v0.17.0.** Stop the old single-binary services before unpacking: the split `ants` is CLI-only
+  and cannot run old units. Setup leaves an existing unit whose program differs untouched and names the switch
+  command; the source-only `scripts/install-units.sh` rewrites every role, daemon to `ants-node`, signer/channels/
+  webhook/bridge to `ants-server`. Start the hub first; rollback restores the old binary and units from the old
+  source tag, with compatible state. [Operations](../operations.md#moving-from-v0170s-single-binary) gives the order.
 - **Documented and verified** in docs/operations.md (install, units, restart, upgrade order and rollback), checked by
-  the install tests in [Verification](#verification).
+  the install tests in [Verification](#verification). `scripts/test-release-packaging.py` checks archive contents
+  for all targets and the standalone API artifacts; the Release workflow also checks the published digest listing.
 
 ## The contract
 

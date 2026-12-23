@@ -86,21 +86,25 @@ pub(super) fn findings(
             match running.cmp(version) {
                 Ordering::Less => {
                     said.push(format!("{runs}: this machine runs behind it"));
-                    fix.push(format!("ants update --version {version}"));
+                    fix.push(format!("ants-node update --version {version}"));
                 }
                 Ordering::Greater => {
                     said.push(format!(
                         "{runs}: this machine runs ahead of it, and a release before 1.0 may change the wire"
                     ));
-                    fix.push(format!("ants update --version {running} on {machine}, where `ants signer` runs"));
+                    fix.push(format!(
+                        "ants-server update --version {running} on {machine}, where `ants-server signer` runs"
+                    ));
                 }
                 Ordering::Equal if newer.is_some() => {
                     said.push(format!("{runs}, as this machine does"));
                     let then = match mode {
                         AutoUpdate::Install => "auto_update = \"install\" then takes it here",
-                        _ => "then `ants update` here",
+                        _ => "then `ants-node update` here",
                     };
-                    fix.push(format!("ants update on {machine}, where `ants signer` runs, first; {then}"));
+                    fix.push(format!(
+                        "ants-server update on {machine}, where `ants-server signer` runs, first; {then}"
+                    ));
                 }
                 Ordering::Equal => said.push(format!("{runs}, as this machine does")),
             }
@@ -110,7 +114,7 @@ pub(super) fn findings(
         Err(e) => said.push(format!("the version the bus runs is unread: {e}")),
     }
     if known.is_none() && newer.is_some() {
-        fix.push("ants update".to_owned());
+        fix.push("ants-node update".to_owned());
     }
     if mode == AutoUpdate::Install
         && let Ok(latest) = &latest
@@ -118,7 +122,7 @@ pub(super) fn findings(
         match update::decide(mode, running, latest, known.map(|bus| &bus.version)) {
             Decision::Install(target) => said.push(format!("auto_update = \"install\" takes ants {target}")),
             Decision::BusUnknown => {
-                said.push("auto_update = \"install\" takes none while the version the bus runs is unknown".to_owned());
+                said.push("auto_update = \"install\" takes none while the version the bus runs is unknown: the daemon reads it with the host credentials from `ants auth host`, from the record the signer puts in `ants_machines`".to_owned());
             }
             Decision::Nothing | Decision::Warn => {}
         }

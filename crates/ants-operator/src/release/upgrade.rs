@@ -80,7 +80,7 @@ pub async fn or_exit(serving: impl Future<Output = Result<()>>, args: &UpgradeAr
     }
 }
 
-/// Exit with [`EXIT_CODE`] for the service manager to start the new executable.
+/// Exit with status 75 for the service manager to start the new executable.
 pub fn exit() -> ! {
     tracing::info!(
         status = EXIT_CODE,

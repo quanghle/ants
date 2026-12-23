@@ -73,6 +73,22 @@ impl Steps<'_> {
         }
         let state = self.services.state(Service::Nats, conf);
         if state == State::Running {
+            let expected = match &self.args.nats_server {
+                Some(path) => match std::path::absolute(path) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        self.report.step(Mark::Fail, step, format!("{error}"));
+                        return false;
+                    }
+                },
+                None => bundled::find().unwrap_or_default(),
+            };
+            if !expected.as_os_str().is_empty()
+                && let Some(installed @ service::Installed::Different { .. }) =
+                    self.services.different(Service::Nats, &expected)
+            {
+                return self.installed(step, installed, Service::Nats);
+            }
             self.report.step(Mark::Exists, step, format!("running {}", conf.display()));
             return false;
         }
@@ -249,6 +265,33 @@ mod tests {
         assert_eq!(local_listen("127.0.0.1:5000").as_deref(), Some("127.0.0.1:5000"));
         assert_eq!(local_listen("nats://hub.example:4222"), None);
         assert_eq!(local_listen("tls://127.0.0.1:4222"), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn running_nats_setup_skips_another_program_and_keeps_its_unit() {
+        let home = ants_test_support::scratch_dir("setup-nats-program").canonicalize().unwrap();
+        let paths = paths(&home);
+        Services::install_for_test(&home, None, Service::Nats, "/bin/ants", &paths.nats_conf);
+        let unit = if cfg!(target_os = "macos") {
+            home.join("Library/LaunchAgents/ants.nats.plist")
+        } else {
+            home.join(".config/systemd/user/ants-nats.service")
+        };
+        let original = std::fs::read_to_string(&unit).unwrap();
+        let free = tokio::net::TcpSocket::new_v4().unwrap();
+        free.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let args = managed_args(Some("/bin/other-nats-server"));
+        let mut steps = steps(&args, &paths);
+        steps.services = Services::running_under(&home, None);
+        assert!(!steps.nats_service(&free.local_addr().unwrap().to_string()).await);
+        assert_eq!(steps.report.failed, 0);
+        assert_eq!(std::fs::read_to_string(&unit).unwrap(), original);
+        assert!(matches!(
+            steps.services.different(Service::Nats, Path::new("/bin/other-nats-server")),
+            Some(service::Installed::Different { program: Some(program), .. }) if program == Path::new("/bin/nats-server")
+        ));
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[cfg(unix)]

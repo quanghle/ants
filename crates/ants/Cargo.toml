@@ -11,6 +11,7 @@ description = "ants: agent teams messaging from the terminal"
 [dependencies]
 ants-client.workspace = true
 ants-proto.workspace = true
+ants-release.workspace = true
 anyhow.workspace = true
 clap = { version = "4.6.10", features = ["derive", "env"] }
 chrono.workspace = true

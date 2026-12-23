@@ -175,6 +175,47 @@ async fn trail_scopes_snapshot_replay_and_revoke() {
 }
 
 #[tokio::test]
+async fn drain_ends_open_trail_sse_without_waiting_for_keepalives() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = Fixture::new().await;
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let server = KeyPair::new_user();
+    let creds = f.state.join("server.creds");
+    credentials(&creds, &f.jwt(&server, "server", "server"), &server);
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    js.create_stream(ants_daemon::hub::stream_config()).await.unwrap();
+    progress_bucket(&js).await;
+    let service = progress_service(&f, &nats, &creds);
+    let listener = service.bind().await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let accepting = service.clone();
+    let accept = tokio::spawn(async move { accepting.accept(listener).await.unwrap() });
+    let stream = Uuid::new_v4();
+    let path = f.path(&format!("/events?stream={stream}&scope=trail-runs"));
+    let (mut sender, conn) = http1::handshake(TokioIo::new(TcpStream::connect(address).await.unwrap())).await.unwrap();
+    let connection = tokio::spawn(conn);
+    let mut response = sender.send_request(signed("GET", &path, &jwt, &key, b"")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(initial_event(response.body_mut()).await.1, "snapshot");
+    let colony = service.colony(&f.account.public_key()).unwrap();
+    let who = principal(&f, &key, &jwt);
+    assert!(colony.has_stream(&who, stream));
+    let draining = service.clone();
+    let drain = tokio::spawn(async move { draining.drain().await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        assert!(response.body_mut().frame().await.is_none());
+        drain.await.unwrap();
+    })
+    .await
+    .expect("drain must close an active trail SSE response");
+    assert!(connection.await.unwrap().is_ok());
+    ants_test_support::eventually("trail drain unregisters its stream", async || !colony.has_stream(&who, stream))
+        .await;
+    accept.abort();
+}
+
+#[tokio::test]
 async fn trail_run_snapshots_filter_progress_and_replay_after_reconnect() {
     let Some(nats) = ants_test_support::NatsServer::start() else { return };
     let f = Fixture::new().await;

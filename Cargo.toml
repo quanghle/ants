@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ants-proto", "crates/ants-client", "crates/ants-sense", "crates/ants-process", "crates/ants-trail", "crates/ants-native", "crates/ants-device", "crates/ants-daemon", "crates/ants-node", "crates/ants-server", "crates/ants-operator", "crates/ants", "crates/ants-test-support"]
+members = ["crates/ants-proto", "crates/ants-client", "crates/ants-sense", "crates/ants-process", "crates/ants-trail", "crates/ants-native", "crates/ants-device", "crates/ants-daemon", "crates/ants-node", "crates/ants-server", "crates/ants-operator", "crates/ants-release", "crates/ants", "crates/ants-test-support"]
 
 [workspace.package]
 edition = "2024"
@@ -20,6 +20,7 @@ ants-trail = { path = "crates/ants-trail" }
 ants-native = { path = "crates/ants-native" }
 ants-daemon = { path = "crates/ants-daemon" }
 ants-operator = { path = "crates/ants-operator" }
+ants-release = { path = "crates/ants-release" }
 ants-test-support = { path = "crates/ants-test-support" }
 anyhow = "1.0.105"
 async-nats = { version = "0.53.0", default-features = false }

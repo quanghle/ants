@@ -14,23 +14,23 @@ See [what ants offers](docs/features.md) and the [architecture](docs/architectur
 
 ## Install a release
 
-Each `v*` tag publishes [release](https://github.com/quanghle/ants/releases) archives of the `ants` binary for Linux x86_64 and arm64 (glibc 2.43+), macOS arm64 and Windows x86_64, with `SHA256SUMS` and build provenance attestations. Each archive also holds the [nats-server](https://github.com/nats-io/nats-server) release ants is tested with (pinned in [`crates/ants/nats-server.sha256`](crates/ants/nats-server.sha256)) and its license, `LICENSE-nats-server`:
+Each `v*` tag publishes [release](https://github.com/quanghle/ants/releases) archives with `SHA256SUMS` and build provenance attestations. `ants-cli` contains only `ants` and runs on Linux x86_64 and arm64 (glibc 2.43+), macOS arm64 and Windows x86_64. `ants-node` contains `ants-node` and `ants`; `ants-server` adds `ants-server`. Both Unix packages also hold the pinned [nats-server](https://github.com/nats-io/nats-server) ([pin](crates/ants/nats-server.sha256)), its license, and the API contract:
 
 ```sh
-tag=v0.3.0 target=aarch64-apple-darwin   # or x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu
-curl -fLO "https://github.com/quanghle/ants/releases/download/$tag/ants-$tag-$target.tar.gz"
-gh attestation verify "ants-$tag-$target.tar.gz" --repo quanghle/ants   # optional
-tar -xzf "ants-$tag-$target.tar.gz"
-install "ants-$tag-$target/ants" "ants-$tag-$target/nats-server" ~/.local/bin/
+tag=vX.Y.Z target=aarch64-apple-darwin   # set tag to a release publishing these archives; other targets below
+curl -fLO "https://github.com/quanghle/ants/releases/download/$tag/ants-cli-$tag-$target.tar.gz"
+gh attestation verify "ants-cli-$tag-$target.tar.gz" --repo quanghle/ants   # optional
+tar -xzf "ants-cli-$tag-$target.tar.gz"
+install "ants-cli-$tag-$target/ants" ~/.local/bin/
 ```
 
-Windows takes `ants-$tag-x86_64-pc-windows-msvc.zip`. Once installed, `ants update` replaces the binary, and the nats-server beside it, with the latest release (`ants update --check` only tells whether one is out; see [docs/operations.md](docs/operations.md#updating-from-a-release)). A release needs the same harness CLIs as a build from source (below).
+Use `ants-server-$tag-$target.tar.gz` on a service machine or `ants-node-$tag-$target.tar.gz` on a worker; unpack all binaries together onto `PATH` or `~/.ants/bin`. Windows takes `ants-cli-$tag-x86_64-pc-windows-msvc.zip`; Unix targets also include `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`. `ants update` replaces only the CLI; `ants-server update` and `ants-node update` replace their own packages and the release's bundled NATS server. `--check` only tells whether a newer release is out ([operations](docs/operations.md#updating-from-a-release)). For a machine running v0.17.0's single `ants` binary, do not unpack these archives over its running services: [stop, move and rewrite the units explicitly](docs/operations.md#moving-from-v0170s-single-binary), hub first. A release needs the same harness CLIs as a build from source (below).
 
 After mirroring is in place, cut a release by setting `version` in `Cargo.toml`, merging through the queue, and pushing `v<version>` to anthub (a suffix such as `-rc.1` makes a pre-release). The Release workflow runs on GitHub from the mirrored tag and reruns CI's checks unless GitHub CI already passed on that commit on `main`; running the workflow by hand [checks the final candidate’s notes](docs/operations.md#rehearsing-a-final-release) and builds without publishing. Release notes list the commits landed since the previous published release, those that changed [docs/spec](docs/spec) apart; `scripts/release-notes.sh v<version>` previews the notes with read access to the GitHub mirror through `gh`.
 
 ## Install from source
 
-Requirements: Rust 1.100+, [nats-server](https://github.com/nats-io/nats-server/releases) 2.15.3+ with [JetStream v2 acknowledgments and flow control](docs/transport.md#hub), and at least one harness CLI, an ACP one (`copilot`, `claude-agent-acp`, `codex-acp`, `agy`, or a custom command) or one run on its native protocol (`claude`, `codex`, `agy`, `copilot`; [harness protocols](docs/config/harnesses.md#harness-protocols)) on machines running `ants daemon`. MCP clients and MCP providers must speak `2026-07-28`. Without a nats-server beside `ants`, in `~/.ants/bin` or on `PATH`, `ants setup` downloads the pinned release into `~/.ants/bin`, checked against its pinned SHA-256 digest.
+Requirements: Rust 1.100+; service and worker machines need [nats-server](https://github.com/nats-io/nats-server/releases) 2.15.3+ with [JetStream v2 acknowledgments and flow control](docs/transport.md#hub), and at least one harness CLI on workers, an ACP one (`copilot`, `claude-agent-acp`, `codex-acp`, `agy`, or a custom command) or one run on its native protocol (`claude`, `codex`, `agy`, `copilot`; [harness protocols](docs/config/harnesses.md#harness-protocols)). MCP clients and MCP providers must speak `2026-07-28`. Without a nats-server beside `ants-node` or `ants-server`, in `~/.ants/bin` or on `PATH`, their setup downloads the pinned release into `~/.ants/bin`, checked against its pinned SHA-256 digest. The CLI needs none of these.
 
 ```sh
 # From the public GitHub copy:
@@ -49,7 +49,7 @@ Platform notes (Windows named pipes, cross-builds), automatic binary upgrade dra
 Bring up a local `nats-server`, config, background services, shell completions, and health check on a single machine:
 
 ```sh
-ants setup --ant dev-a --workdir ~/src/some-repo
+ants-node setup --ant dev-a --workdir ~/src/some-repo
 ants ask --wait @dev-a "summarize the open TODOs"
 ants inbox                                          # unread replies across devices
 ants colony                                         # active ants and harness status

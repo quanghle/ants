@@ -1,0 +1,17 @@
+# ants-server serve: the HTTP service. Restart every exit, including upgrade exit 75.
+[Unit]
+Description=ants: HTTP service
+Wants=ants-nats.service
+After=ants-nats.service
+
+[Service]
+ExecStart="@ANTS@" serve --config "@CONFIG@"
+Environment="PATH=@PATH@" NO_COLOR=1
+Restart=always
+RestartSec=10
+SuccessExitStatus=75
+RestartForceExitStatus=75
+TimeoutStopSec=120
+
+[Install]
+WantedBy=default.target

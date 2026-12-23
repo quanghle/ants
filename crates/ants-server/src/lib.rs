@@ -67,10 +67,21 @@ use self::state::{Colony, State};
 type Body = BoxBody<Bytes, Infallible>;
 type ApiResult<T> = std::result::Result<T, Box<Problem>>;
 
+struct ConnectionGuard(Arc<std::sync::atomic::AtomicUsize>, Arc<tokio::sync::Notify>);
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        if self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            self.1.notify_one();
+        }
+    }
+}
+
 struct EventBody {
     input: tokio::sync::mpsc::UnboundedReceiver<String>,
     size: Arc<std::sync::atomic::AtomicUsize>,
     drain: Arc<tokio::sync::Notify>,
+    stop: tokio::sync::watch::Receiver<bool>,
     colony: Arc<Colony>,
     principal: Principal,
     stream: Uuid,
@@ -109,7 +120,17 @@ impl EventBody {
             self.discard();
             return Some(frame);
         }
-        let Some(frame) = self.input.recv().await else {
+        if *self.stop.borrow_and_update() {
+            self.discard();
+            return None;
+        }
+        let frame = tokio::select! {
+            biased;
+            () = stop_set(&mut self.stop) => None,
+            frame = self.input.recv() => frame,
+        };
+        let Some(frame) = frame else {
+            self.discard();
             return self.terminal();
         };
         self.consumed(frame.len());
@@ -143,19 +164,49 @@ fn failure(code: ErrorCode) -> Box<Problem> {
     Box::new(Problem::new(code))
 }
 
+async fn stop_set(stop: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = stop.wait_for(|stopped| *stopped).await;
+}
+
 /// The listener and all colonies served by it.
 #[derive(Clone)]
 pub struct Service {
     state: Arc<State>,
     tls: Option<TlsAcceptor>,
     progress: Arc<tokio::sync::OnceCell<tokio::task::JoinHandle<()>>>,
+    stop: tokio::sync::watch::Sender<bool>,
+    active: Arc<std::sync::atomic::AtomicUsize>,
+    drained: Arc<tokio::sync::Notify>,
 }
 
 impl Service {
     pub fn new(config: Config) -> Result<Self> {
         let tls = config.tls()?;
         let state = State::new(config)?;
-        Ok(Self { state: Arc::new(state), tls, progress: Arc::default() })
+        Ok(Self {
+            state: Arc::new(state),
+            tls,
+            progress: Arc::default(),
+            stop: tokio::sync::watch::channel(false).0,
+            active: Arc::default(),
+            drained: Arc::default(),
+        })
+    }
+
+    /// Stop accepting work and let in-flight HTTP requests and SSE connections close, bounded by the service manager.
+    pub async fn drain(&self) {
+        let _ = self.stop.send_replace(true);
+        let bound = std::time::Duration::from_secs(30);
+        let _ = tokio::time::timeout(bound, async {
+            loop {
+                let notified = self.drained.notified();
+                if self.active.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await;
     }
 
     /// Bind the configured listener before accepting connections.
@@ -259,7 +310,9 @@ impl Service {
         loop {
             let (tcp, peer) = listener.accept().await.context("accepting ants-server connection")?;
             let service = self.clone();
+            service.active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             tokio::spawn(async move {
+                let _guard = ConnectionGuard(service.active.clone(), service.drained.clone());
                 if let Err(error) = service.connection(tcp).await {
                     tracing::debug!(%peer, "ants-server connection: {error:#}");
                 }
@@ -274,16 +327,33 @@ impl Service {
 
     async fn connection(&self, tcp: TcpStream) -> Result<()> {
         let service = self.clone();
+        let mut stop = self.stop.subscribe();
+        let stopped = async move {
+            let _ = stop.wait_for(|stopped| *stopped).await;
+        };
+        tokio::pin!(stopped);
         let handler = service_fn(move |request| {
             let service = service.clone();
             async move { Ok::<_, Infallible>(Box::pin(service.request(request)).await) }
         });
         let builder = Builder::new(TokioExecutor::new());
         if let Some(tls) = &self.tls {
-            let stream = tls.accept(tcp).await.context("TLS handshake")?;
-            builder.serve_connection(TokioIo::new(stream), handler).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            let stream = tokio::select! {
+                biased;
+                () = &mut stopped => return Ok(()),
+                stream = tls.accept(tcp) => stream.context("TLS handshake")?,
+            };
+            let mut connection = std::pin::pin!(builder.serve_connection(TokioIo::new(stream), handler));
+            tokio::select! {
+                result = &mut connection => result.map_err(|e| anyhow::anyhow!("{e}"))?,
+                () = &mut stopped => { connection.as_mut().graceful_shutdown(); connection.await.map_err(|e| anyhow::anyhow!("{e}"))?; }
+            }
         } else {
-            builder.serve_connection(TokioIo::new(tcp), handler).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut connection = std::pin::pin!(builder.serve_connection(TokioIo::new(tcp), handler));
+            tokio::select! {
+                result = &mut connection => result.map_err(|e| anyhow::anyhow!("{e}"))?,
+                () = &mut stopped => { connection.as_mut().graceful_shutdown(); connection.await.map_err(|e| anyhow::anyhow!("{e}"))?; }
+            }
         }
         Ok(())
     }
@@ -780,6 +850,7 @@ impl Service {
             input,
             size: size.clone(),
             drain: drain.clone(),
+            stop: self.stop.subscribe(),
             colony: colony.clone(),
             principal: principal.clone(),
             stream,

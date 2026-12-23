@@ -54,6 +54,7 @@ mod messages;
 pub mod node;
 pub mod people;
 mod release;
+pub use release::upgrade::{UpgradeArgs, exit as upgrade_exit, replaced as executable_replaced};
 pub mod signing;
 mod threads;
 mod trails;
@@ -153,7 +154,7 @@ fn execute(args: Option<Vec<String>>) -> Result<()> {
 async fn run(args: Option<Vec<String>>) -> Result<()> {
     logging();
     #[cfg(windows)]
-    release::update::remove_old();
+    ants_release::remove_old();
     let cli = match args {
         Some(args) => defaults::parse_args(std::iter::once("ants".into()).chain(args.into_iter().map(Into::into))),
         None => defaults::parse(),

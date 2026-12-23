@@ -11,8 +11,8 @@ It exits unsuccessfully when credentials cannot be read or the service is incomp
 ## Platforms and upgrades
 
 - **Linux & macOS:** supported natively with Unix domain sockets (`0600`) for the stdio MCP bridge, `0600` secret file modes, and user services via `systemd --user` or `launchd`.
-- **Windows:** build with MSVC or cross-build `--target x86_64-pc-windows-gnu` (mingw-w64 on `PATH`). Stdio MCP uses a current-user named pipe (`\\.\pipe\ants-mcp-<random>`); bare harness names resolve `.exe`/`.cmd`/`.bat` on `PATH`; `ants daemon` handles Ctrl-C/Ctrl-Break/close/shutdown as `SIGTERM` and auto-reloads edited config files (`webhooks.toml` included). `scripts/install-units.sh` and automatic service reloads in `ants setup`, `ants add`, `ants webhook add`, `ants renew`, `ants leaf config`, `request_ant`, and `ants tools approve --rule` cover launchd and systemd only (printing manual commands on Windows; pass `--upgrade-check 0` under Task Scheduler). Secret files inherit `%USERPROFILE%` ACLs instead of Unix `0600`.
-- **Binary upgrades:** `ants daemon`, `ants channel serve`, `ants webhook serve`, `ants signer`, `ants bridge serve`, and `ants bridge connect` check every `30s` (`--upgrade-check DURATION` / `ANTS_UPGRADE_CHECK`, `0` disables) whether their executable on disk was replaced by a settled, non-empty executable file, then exit with status `75` (`ants daemon` drains prompts in flight first and `ants webhook serve` finishes in-flight requests, as on `SIGTERM`). The daemon takes no messages while it drains, so the drain is limited: after `--upgrade-drain DURATION` / `ANTS_UPGRADE_DRAIN` (`10m` by default, `0` for no limit) prompts still in flight stop as on a second `SIGTERM`, and their messages are redelivered to the new daemon. A task attempt such a stop cuts, like one a restart or a config reload's drain past its grace cuts, ends interrupted and counts no miss ([tasks.md](tasks.md#attempts)). Installed launchd and systemd units restart automatically on status `75`.
+- **Windows:** the release publishes only `ants-cli`; `ants update` replaces only `ants.exe`, without a bus or daemon. Build the CLI with MSVC or cross-build `--target x86_64-pc-windows-gnu` (mingw-w64 on `PATH`). Stdio MCP uses a current-user named pipe (`\\.\pipe\ants-mcp-<random>`); bare harness names resolve `.exe`/`.cmd`/`.bat` on `PATH`. Secret files inherit `%USERPROFILE%` ACLs instead of Unix `0600`. The `ants-node` daemon and `ants-server` services are Unix only: `scripts/install-units.sh` and automatic service reloads use launchd and systemd, not Windows. The node daemon handles `SIGTERM` and auto-reloads edited config files (`webhooks.toml` included) on Linux and macOS.
+- **Binary upgrades:** `ants-server serve`, `ants daemon`, `ants channel serve`, `ants webhook serve`, `ants signer`, `ants bridge serve`, and `ants bridge connect` check every `30s` (`--upgrade-check DURATION` / `ANTS_UPGRADE_CHECK`, `0` disables) whether their executable on disk was replaced by a settled, non-empty executable file, then exit with status `75` (`ants daemon` drains prompts in flight first; `ants-server serve` and `ants webhook serve` finish in-flight requests, as on `SIGTERM`). The daemon takes no messages while it drains, so the drain is limited: after `--upgrade-drain DURATION` / `ANTS_UPGRADE_DRAIN` (`10m` by default, `0` for no limit) prompts still in flight stop as on a second `SIGTERM`, and their messages are redelivered to the new daemon. A task attempt such a stop cuts, like one a restart or a config reload's drain past its grace cuts, ends interrupted and counts no miss ([tasks.md](tasks.md#attempts)). Installed launchd and systemd units restart automatically on status `75`.
 
 - **Forge cutover (accounts in the forge's keys, subjects and members):** upgrade `ants signer` and the bus forge
   together, and have the forge announce `meta.<source>` with its `account` before it publishes events. The signer reads
@@ -45,13 +45,15 @@ It exits unsuccessfully when credentials cannot be read or the service is incomp
 
 ### Updating from a release
 
-`ants update` replaces the running `ants` executable with a [GitHub release](https://github.com/quanghle/ants/releases):
+`ants update` replaces only the independently installed CLI; `ants-node update` and `ants-server update` replace their own packages from a [GitHub release](https://github.com/quanghle/ants/releases):
 
 ```sh
 ants update --check            # exit 0: up to date; exit 10: a newer release is out
 ants update                    # install the latest release when newer
 ants update --version v0.2.0   # install this release, even when not newer
 ants update --pre              # consider pre-releases too
+ants-server update             # service archive: ants-server, ants-node, ants and nats-server
+ants-node update               # worker archive: ants-node, ants and nats-server
 ```
 
 Binary installation does not migrate state. Before starting an upgraded deployment, stop the services and back up the
@@ -61,10 +63,10 @@ Recover pending sense writes before replacing a cache. An incompatible trail sna
 manually migrate the run's records or start a new run. Do not remove a whole store to repair one record.
 
 - **What it does:** resolves the release through the GitHub API, downloads the archive for the compiled target (`x86_64`/`aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`; other targets are refused) and the release's `SHA256SUMS`, checks the archive's SHA-256 digest, unpacks it with the system `tar` (Windows 10+ ships one that reads zip), runs its binaries with `--version`, then renames them over their real paths. `ants-cli` contains only `ants`; `ants-node` contains `ants-node` and `ants`; `ants-server` contains `ants-server`, `ants-node` and `ants`. A failed download, missing asset or binary, digest mismatch or failed `--version` leaves the executables untouched. On Windows the running `ants.exe` is first renamed aside to `ants.exe.old`, deleted by a later run of `ants`.
-- **nats-server:** the [nats-server of the node and service archives](#bundled-nats-server), once its `--version` answers, goes beside the executable first, when none is there or the one there reports an older version; a newer one, or one not telling its version, stays. The CLI archive has no nats-server. On Windows a running `nats-server.exe` is renamed aside to `nats-server.exe.old` the same way.
+- **nats-server:** the [nats-server of the node and service archives](#bundled-nats-server) must report a version. The archive is verified against the published digest and can bundle a different NATS version than the updater was built with, including when rolling back. It goes beside the executable first when none is there or the one there reports an older version; a newer one, or one not telling its version, stays. The CLI archive has no nats-server and never downloads or replaces it. On Windows the CLI has no NATS dependency.
 - **Network:** the requests go through the HTTP CONNECT proxy `HTTPS_PROXY` names (`http://[user:password@]host:port`), except to hosts `NO_PROXY` lists.
-- **Refusals:** an executable under `$CARGO_HOME/bin` (`~/.cargo/bin`) is left to `cargo install --locked --git https://github.com/quanghle/ants ants`; a directory not writable makes it print the command to rerun with `sudo` (an administrator's prompt on Windows).
-- **Services:** running services pick the new executable up through their upgrade check (above); `ants update` prints the restart command of an installed unit whose check is off, and of the `ants.nats` / `ants-nats` unit running a nats-server it replaced. A [managed nats-server](#managed-nats-server) restarts on the new one with its daemon.
+- **Refusals:** an executable under `$CARGO_HOME/bin` (`~/.cargo/bin`) is left to `cargo install --locked --git https://github.com/quanghle/ants PACKAGE`: use `ants`, `ants-node` or `ants-server`, matching the executable being updated. A directory not writable makes it print the command to rerun with `sudo` (an administrator's prompt on Windows).
+- **Services:** running services pick the new executable up through their upgrade check (above); `ants-node update` and `ants-server update` print the restart command of an installed unit whose check is off, and of the `ants.nats` / `ants-nats` unit running a nats-server it replaced. A [managed nats-server](#managed-nats-server) restarts on the new one with its daemon. The CLI updater never restarts a service.
 
 A release raising the permissions version refuses the credentials of the old one, and the old release refuses the
 renewed ones. With the new release, push the accounts, renew or reissue every credential into staged files, restart
@@ -72,6 +74,79 @@ the leaf nodes' nats-servers on reissued uplinks and restart `ants signer`; then
 executable and credentials in one step before it restarts. `ants update` and `auto_update` replace only the
 executable: stop a service, or turn its upgrade check off, until its staged credentials are ready to install with the
 new one ([Credentials across upgrades](auth.md#credentials-across-upgrades)).
+
+### Moving from v0.17.0's single binary
+
+v0.17.0's `ants` runs `daemon`, `signer`, `channel serve`, `webhook serve` and the bridge roles. The split releases
+publish `ants` as a CLI only: it cannot run those commands. The old `ants update` looks for the old archive name, no
+longer published, and leaves the installation untouched. Do not unpack any split archive over a running v0.17.0
+installation or let its upgrade check restart a service: even the CLI archive replaces `ants`, and the old unit then
+starts a command that fails to parse. Moving is a one-time operator step, not an in-place `ants update`.
+
+1. Record the installed units and their paths, binaries and config files; back up the bus, credentials and local homes
+   and read the release's state-migration notes. Stop the old services through their managers before replacing any
+   binary: macOS `launchctl bootout gui/$(id -u)/<label>`; Linux `systemctl --user stop <unit>`. Stop the old daemon,
+   signer, channel manager, webhook and bridge roles where installed, plus the HTTP service if already present. Stop
+   a separate NATS service too when moving that machine's hub or upgrading its bundled NATS; leave a shared hub's NATS
+   to its operator. Use the unit names in [Services](#services), including `ants.daemon.<colony>` /
+   `ants-daemon@<colony>` and `ants.signer.<colony>` / `ants-signer@<colony>` for second colonies.
+2. Download and verify the matching service archive on hub/account-key machines and the node archive on workers;
+   on CLI-only machines use the CLI archive. For Unix, for example:
+
+   ```sh
+   tag=vX.Y.Z target=aarch64-apple-darwin   # set the split release tag and target
+   role=server                             # node on a worker
+   archive="ants-$role-$tag-$target"
+   bin="$HOME/.local/bin"                  # use the directory holding the old ants binary
+   curl -fLO "https://github.com/quanghle/ants/releases/download/$tag/$archive.tar.gz"
+   curl -fLO "https://github.com/quanghle/ants/releases/download/$tag/SHA256SUMS"
+   grep "  $archive.tar.gz$" SHA256SUMS | shasum -a 256 -c   # Linux: sha256sum -c
+   tar -xzf "$archive.tar.gz"
+   mkdir -p "$bin"
+   install -m 0755 "$archive"/ants* "$archive"/nats-server "$bin/"
+   ```
+
+   Unpack all binaries together; keep `ants-node` and `ants-server` at the paths the rewritten units will run. The
+   archive is not a state migration and does not install units. The CLI remains `ants` in every archive; do not run
+   `ants daemon` from it.
+3. Rewrite every old unit, using the same config and credentials paths. The [source checkout](https://github.com/quanghle/ants)
+   supplies `scripts/install-units.sh` and `contrib/`; neither is in the archives. Fetch the matching source tag:
+   `git clone --branch "$tag" https://github.com/quanghle/ants.git` (or use an existing checkout at that tag).
+   Run from that checkout on each machine, naming the installed paths explicitly when not on `PATH`. For example:
+
+   ```sh
+   scripts/install-units.sh --ants "$bin/ants-node" --ants-server "$bin/ants-server" \
+     --nats-server "$bin/nats-server" --nats-conf ~/.config/ants/nats.conf \
+     --server-service --signer --webhook \
+     --channel-manager ~/.config/ants/auth/channel-manager.creds
+   ```
+
+   Choose only the roles the machine had. `--no-daemon` omits the daemon on a service-only machine; `--colony NAME`
+   rewrites the named daemon, NATS and signer units (repeat per colony), not the machine's other units.
+   `--bridge URL` and `--bridge-serve` rewrite the bridge roles, keeping their old token/URL options; Dev Tunnel
+   uses `--devtunnel TUNNEL` or `--devtunnel-host TUNNEL`. The example's `--nats-conf ~/.config/ants/nats.conf`
+   is for a single machine set up by v0.17.0's `ants setup`; select the actual config for a nondefault location.
+   Use `--managed-nats` instead when the daemon already owned NATS. A daemon-only machine that connects to NATS on
+   another machine may have neither local config: remove the old daemon unit with the command setup prints, then
+   rerun `ants-node setup --config FILE --nats URL` (or `ants-server setup` for an old HTTP service). This route
+   does not create a local NATS unit or require a local config. Run the source script on the hub/account-key machine
+   first, then on workers after that machine is verified: the script rewrites and starts the selected units.
+   It runs `ants-node daemon` for the daemon, and `ants-server` for signer, channel manager, webhook and
+   both bridge roles; add `--server-service` for the HTTP service. Recheck `--out DIR` output before installing
+   where desired. `ants-node setup` / `ants-server setup` skip an old unit for another program and print its removal
+   command and `setup` again rather than reporting it installed or starting it; they do not rewrite the signer,
+   channel, webhook or bridge units, so run the script for those explicitly.
+4. Start the hub/account-key machine first, and verify its bus and signer before starting workers; enable and start
+   the rewritten units in that order. Verify `ants-node --version`, `ants-server --version` where installed and
+   `ants --version`; then check the daemon, signer and HTTP service and confirm clients reconnect.
+
+To roll back, stop the split services, put back the old `ants` from the v0.17.0 single archive (and the old
+`nats-server` if changed), then use `scripts/install-units.sh` from the **v0.17.0** source checkout to rewrite units
+back to that old `ants` (pass `--ants /absolute/path/to/old/ants`); select the old roles, including signer,
+channels, webhook and bridges as applicable. Start the hub first, then workers. Do not roll back through
+`ants update`: the new CLI cannot restore operator commands. Roll back state and credentials only if compatible
+with v0.17.0; pre-1.0 releases may require a manual restore from the backup. Keep state and credentials with their
+matching release.
 
 ### Bundled nats-server
 
@@ -140,31 +215,37 @@ candidate’s history. Final releases skip prereleases. The next published relea
 intervening unpublished tags. A lookup failure stops the run. To render a known range offline, use
 `scripts/release-notes.sh --since BASE_TAG REV`. Manual runs show the checked notes in the summary and save
 the release-notes artifact without tagging or publishing.
+For a local packaging rehearsal without publishing, build the three binaries with `cargo build --release --target TARGET`,
+then run `scripts/package-release.sh TARGET NATS_PLATFORM vVERSION-dry release DIST`; for example, use
+`aarch64-apple-darwin darwin-arm64` on macOS arm64. The script packs the actual binaries and pinned NATS, and verifies
+the archives; `python3 scripts/test-release-packaging.py` checks all targets with fixtures.
 
 ## Services
 
-`ants-node setup` installs single-machine `nats` and `daemon` units (the `daemon` unit alone with `--managed-nats`). `ants-server setup` uses the same steps and finds `ants-node` beside `ants-server`, in `~/.ants/bin` or on `PATH` for its daemon unit; service setup fails when no executable node is installed. For multi-machine hubs, workers, and tunnels, `scripts/install-units.sh` renders and starts `contrib/launchd/` (`~/Library/LaunchAgents`) or `contrib/systemd/` (`~/.config/systemd/user`) units:
+`ants-node setup` installs single-machine `nats` and `daemon` units (the `daemon` unit alone with `--managed-nats`). `ants-server setup` uses the same steps and finds `ants-node` beside `ants-server`, in `~/.ants/bin` or on `PATH` for its daemon unit; service setup fails when no executable node is installed. It also installs `ants.server` / `ants-server`, running `ants-server serve --config FILE`: when `[server] colony` is missing, setup reads `account.nk` from the config's top-level `auth_dir` (relative to the config), else `~/.config/ants/auth`; an explicit `auth_dir` without an account key never falls back to the default. If the file's TOML cannot be safely edited, setup leaves it untouched and reports the line to add by hand. Without an account key, it skips installing and starting the service until `[server] colony` (or `colonies` for a hosted service) is set. The service starts again after every exit, including upgrade exit `75`; restart it explicitly with `launchctl kickstart -k gui/$(id -u)/ants.server` or `systemctl --user restart ants-server`. On shutdown or binary replacement it closes event streams at once, so clients reconnect and resume from their cursors; ordinary requests finish within 30 seconds. For multi-machine hubs, workers, and tunnels, `scripts/install-units.sh` renders and starts `contrib/launchd/` (`~/Library/LaunchAgents`) or `contrib/systemd/` (`~/.config/systemd/user`) units:
 
 ```sh
 scripts/install-units.sh                                                                    # nats + daemon
 scripts/install-units.sh --managed-nats                                                     # daemon, running nats-server itself
+scripts/install-units.sh --server-service                                                   # + ants-server serve
 scripts/install-units.sh --devtunnel ants-hub.usw2                                          # + devtunnel connect
 scripts/install-units.sh --no-daemon --channel-manager ~/.config/ants/auth/channel-manager.creds --webhook --signer
 scripts/install-units.sh --bridge https://hub.example/bridge --bridge-token ~/.config/ants/bridge.token
 scripts/install-units.sh --out ./rendered-units                                             # render only
 ```
 
-Options: `--ants PATH` (or `--node PATH`, default `ants-node` on PATH), `--ants-server PATH` (or `--server PATH`, default `ants-server` on PATH), `--nats-server PATH`, `--nats-conf FILE` (default `~/.config/ants/leaf.conf`), `--config FILE` (default `~/.ants/config.toml`), `--colony NAME` ([below](#several-colonies-on-one-machine)), `--managed-nats`, `--no-daemon`, `--channel-manager CREDS`, `--signer`, `--webhook`, `--webhook-config FILE` (default `~/.ants/webhooks.toml`), `--devtunnel TUNNEL`, `--devtunnel-host TUNNEL`, `--devtunnel-bin PATH`, `--devtunnel-token FILE`, `--bridge URL`, `--bridge-serve`, `--bridge-token FILE`, `--bridge-proxy URL`, `--bridge-ca FILE` (`SSL_CERT_FILE`), `--out DIR`. The daemon uses `ants-node`; signer, channel manager, webhook and both bridge roles use `ants-server`. `--devtunnel` and `--bridge` are mutually exclusive (`127.0.0.1:7422`). `--managed-nats` installs no NATS unit, needs a `[nats_server]` table in `--config`, and refuses `--nats-conf`, `--nats-server` and `--no-daemon` ([Managed nats-server](#managed-nats-server)). Shell completion registration is deferred to the independent `ants` CLI.
+Options: `--ants PATH` (or `--node PATH`, default `ants-node` on PATH), `--ants-server PATH` (or `--server PATH`, default `ants-server` on PATH), `--nats-server PATH`, `--nats-conf FILE` (default `~/.config/ants/leaf.conf`), `--config FILE` (default `~/.ants/config.toml`), `--colony NAME` ([below](#several-colonies-on-one-machine)), `--managed-nats`, `--no-daemon`, `--channel-manager CREDS`, `--signer`, `--server-service`, `--webhook`, `--webhook-config FILE` (default `~/.ants/webhooks.toml`), `--devtunnel TUNNEL`, `--devtunnel-host TUNNEL`, `--devtunnel-bin PATH`, `--devtunnel-token FILE`, `--bridge URL`, `--bridge-serve`, `--bridge-token FILE`, `--bridge-proxy URL`, `--bridge-ca FILE` (`SSL_CERT_FILE`), `--out DIR`. The daemon uses `ants-node`; signer, HTTP service, channel manager, webhook and both bridge roles use `ants-server`. `--devtunnel` and `--bridge` are mutually exclusive (`127.0.0.1:7422`). `--managed-nats` installs no NATS unit, needs a `[nats_server]` table in `--config`, and refuses `--nats-conf`, `--nats-server` and `--no-daemon` ([Managed nats-server](#managed-nats-server)). Shell completion registration is deferred to the independent `ants` CLI.
 
 | Service | macOS (`~/Library/Logs/ants/`) | Linux & WSL (`systemd --user`) | Installed when |
 |---|---|---|---|
 | NATS (`nats-server`) | `ants.nats` (`nats.log`) | `ants-nats.service` | Default (omit with `--managed-nats`) |
-| Ant daemon (`ants daemon`) | `ants.daemon` (`daemon.log`) | `ants-daemon.service` | Default (omit with `--no-daemon`) |
-| Channel manager (`ants channel serve`) | `ants.channels` (`channels.log`) | `ants-channels.service` | `--channel-manager CREDS` |
-| Webhook ingress (`ants webhook serve`) | `ants.webhook` (`webhook.log`) | `ants-webhook.service` | `--webhook` |
-| Signer (`ants signer`) | `ants.signer` (`signer.log`) | `ants-signer.service` | `--signer` |
+| Ant daemon (`ants-node daemon`) | `ants.daemon` (`daemon.log`) | `ants-daemon.service` | Default (omit with `--no-daemon`) |
+| HTTP service (`ants-server serve`) | `ants.server` (`server.log`) | `ants-server.service` | `--server-service`; `ants-server setup` when a colony is configured |
+| Channel manager (`ants-server channel serve`) | `ants.channels` (`channels.log`) | `ants-channels.service` | `--channel-manager CREDS` |
+| Webhook ingress (`ants-server webhook serve`) | `ants.webhook` (`webhook.log`) | `ants-webhook.service` | `--webhook` |
+| Signer (`ants-server signer`) | `ants.signer` (`signer.log`) | `ants-signer.service` | `--signer` |
 | Dev Tunnel (`devtunnel connect` / `host`) | `ants.devtunnel[-host]` | `ants-devtunnel[-host].service` | `--devtunnel` / `--devtunnel-host` |
-| HTTPS bridge (`ants bridge connect` / `serve`) | `ants.bridge[-serve]` | `ants-bridge[-serve].service` | `--bridge URL` / `--bridge-serve` |
+| HTTPS bridge (`ants-server bridge connect` / `serve`) | `ants.bridge[-serve]` | `ants-bridge[-serve].service` | `--bridge URL` / `--bridge-serve` |
 | Log rotation (macOS) | `ants.logrotate` (`logrotate.log`) | — (`journald` rotates) | Always on macOS |
 
 - **Restart policy:** every unit but `ants.logrotate` starts its program again after any exit, a clean one included: nats-server, `ants daemon` and the other `ants` services exit `0` on `SIGTERM`, so a `SIGTERM` the service manager did not send (a stray `pkill`, a `kill` by hand) would otherwise leave the machine's leaf node, and with it every ant of the machine, down. launchd agents set `KeepAlive` `true` (at most one start per `ThrottleInterval`: 5 s for `ants.nats`, 10 s for the `ants` services, 30 s for Dev Tunnels), systemd units `Restart=always` (after `RestartSec`). Only a stop through the service manager keeps a service stopped, until the next login loads the agents or starts the enabled units again: `launchctl bootout gui/$(id -u)/<label>`, `systemctl --user stop <unit>`. A daemon whose reload leaves it no ants exits once they drain and, started again, fails on its config file every `ThrottleInterval` / `RestartSec` until it lists an ant or the unit is removed. Reloads (`launchctl kill SIGHUP`, `systemctl --user reload`) leave the process running and restarts (`launchctl kickstart -k`, `systemctl --user restart`) start one new process, as before.

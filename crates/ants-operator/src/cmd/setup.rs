@@ -132,6 +132,59 @@ struct Steps<'a> {
     paths: &'a Paths,
 }
 
+fn switch_hint(service: Service) -> &'static str {
+    match service {
+        Service::Daemon => "scripts/install-units.sh --config FILE",
+        Service::Nats => "scripts/install-units.sh --no-daemon --nats-conf FILE",
+        Service::Server => "scripts/install-units.sh --server-service --config FILE",
+        _ => "scripts/install-units.sh",
+    }
+}
+
+fn insert_config(file: &str, offset: usize, line: &str) -> String {
+    let (before, after) = file.split_at(offset);
+    let newline = if file.contains("\r\n") { "\r\n" } else { "\n" };
+    let separator = if before.is_empty() || before.ends_with('\n') { "" } else { newline };
+    let line = line.replace('\n', newline);
+    format!("{before}{separator}{line}{newline}{after}")
+}
+
+fn server_header(line: &str) -> bool {
+    let line = line.split('#').next().unwrap_or_default().trim();
+    let Some(inner) = line.strip_prefix('[').and_then(|line| line.strip_suffix(']')) else { return false };
+    matches!(inner.trim(), "server" | "\"server\"" | "'server'")
+}
+
+fn replace_config(path: &Path, text: &str) -> Result<()> {
+    use std::io::Write as _;
+    let path = std::fs::canonicalize(path).with_context(|| format!("resolving {}", path.display()))?;
+    let name = path.file_name().context("config names no file")?;
+    let mut temporary = name.to_owned();
+    temporary.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    let temporary = path.with_file_name(temporary);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .with_context(|| format!("creating {}", temporary.display()))?;
+    let written = (|| -> Result<()> {
+        file.set_permissions(std::fs::metadata(&path)?.permissions())?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    let written = written
+        .and_then(|()| std::fs::rename(&temporary, &path).with_context(|| format!("replacing {}", path.display())));
+    if let Err(error) = &written
+        && let Err(cleanup) = std::fs::remove_file(&temporary)
+        && cleanup.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(%error, %cleanup, path = %temporary.display(), "removing temporary setup config");
+    }
+    written
+}
+
 /// The login name of the user running the command, when it is a user name.
 fn login_name() -> Option<UserId> {
     let name = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).ok()?;
@@ -209,6 +262,9 @@ pub async fn run(connection: &Connection<'_>, args: SetupArgs) -> Result<()> {
     steps.host_creds().await;
     let restart = matches!(managed, Managed::New(_));
     let daemon_up = steps.daemon_service(appended, restart);
+    if let Ok(exe) = std::env::current_exe() {
+        steps.server_service(&exe);
+    }
     if after_daemon {
         if daemon_up && !args.dry_run {
             nats::wait_listening(listen.as_deref().unwrap_or_default()).await;
@@ -243,6 +299,117 @@ impl Steps<'_> {
             exe.to_owned()
         };
         Ok(Values { ants, nats_server, path })
+    }
+
+    fn server_service(&mut self, exe: &Path) -> bool {
+        if exe.file_name().and_then(|n| n.to_str()).is_none_or(|n| n != "ants-server" && n != "ants-server.exe") {
+            return false;
+        }
+        let step = "HTTP service";
+        if !self.paths.config.is_file() {
+            self.report.step(
+                Mark::Skip,
+                "HTTP service config",
+                "set [server] colony in the config before starting ants-server serve",
+            );
+            return false;
+        }
+        match std::fs::read_to_string(&self.paths.config)
+            .and_then(|text| toml::from_str::<toml::Value>(&text).map_err(std::io::Error::other))
+        {
+            Ok(file)
+                if !file.get("server").is_some_and(|s| {
+                    s.get("colony").is_some()
+                        || s.get("colonies").and_then(toml::Value::as_table).is_some_and(|c| !c.is_empty())
+                }) =>
+            {
+                let auth = match Summary::load(&self.paths.config) {
+                    Ok(summary) => summary.auth_dir.unwrap_or_else(|| self.paths.home.join(".config/ants/auth")),
+                    Err(error) => {
+                        self.report.step(Mark::Fail, "HTTP service config", format!("{error:#}"));
+                        return false;
+                    }
+                };
+                if auth.join(auth::ACCOUNT_SEED).is_file() {
+                    match self.configure_service_colony(&auth) {
+                        Ok(true) => self.report.step(
+                            Mark::Done,
+                            "HTTP service config",
+                            "set [server] colony to the bus account public key",
+                        ),
+                        Ok(false) => {}
+                        Err(error) => {
+                            self.report.step(Mark::Fail, "HTTP service config", format!("{error:#}"));
+                            return false;
+                        }
+                    }
+                } else {
+                    self.report.step(Mark::Skip, "HTTP service config", "set [server] colony to the bus account public key (or colonies for a hosted service) before starting ants-server serve");
+                    return false;
+                }
+            }
+            Err(error) => {
+                self.report.step(Mark::Fail, "HTTP service config", format!("{error}"));
+                return false;
+            }
+            _ => {}
+        }
+        if self.args.no_services {
+            self.report.step(
+                Mark::Skip,
+                step,
+                format!("--no-services; run it: ants-server serve --config {}", self.paths.config.display()),
+            );
+            return false;
+        }
+        let values = match self.values_for(exe, false) {
+            Ok(values) => values,
+            Err(error) => {
+                self.report.step(Mark::Fail, step, format!("{error:#}"));
+                return false;
+            }
+        };
+        let installed = self.services.install(Service::Server, &self.paths.config, &values, self.args.dry_run);
+        self.installed(step, installed, Service::Server)
+    }
+
+    fn configure_service_colony(&self, auth: &Path) -> Result<bool> {
+        let key = auth::account_key(auth)?;
+        let file = std::fs::read_to_string(&self.paths.config)?;
+        let mut parsed: toml::Value = toml::from_str(&file)?;
+        let root = parsed.as_table_mut().context("config is not a TOML table")?;
+        let had_server = root.contains_key("server");
+        let server = root.entry("server").or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+        let server = server.as_table_mut().context("[server] is not a TOML table")?;
+        if server.contains_key("colony")
+            || server.get("colonies").and_then(toml::Value::as_table).is_some_and(|c| !c.is_empty())
+        {
+            return Ok(false);
+        }
+        let header = |line: &str| line.split('#').next().unwrap_or_default().trim().starts_with('[');
+        let lines = file.split_inclusive('\n');
+        let position = lines.clone().position(server_header);
+        let edited = if let Some(position) = position {
+            let offset = lines.clone().take(position + 1).map(str::len).sum::<usize>();
+            insert_config(&file, offset, &format!("colony = '{key}'"))
+        } else if had_server {
+            let position = lines.clone().position(header);
+            let offset = position.map_or(file.len(), |position| lines.take(position).map(str::len).sum());
+            insert_config(&file, offset, &format!("server.colony = '{key}'"))
+        } else {
+            insert_config(&file, file.len(), &format!("[server]\ncolony = '{key}'"))
+        };
+        let hint = format!("add colony = '{key}' to [server] by hand; the config was left untouched");
+        let parsed: toml::Value = toml::from_str(&edited).with_context(|| hint.clone())?;
+        if parsed.get("server").and_then(|server| server.get("colony")).and_then(toml::Value::as_str)
+            != Some(key.as_str())
+        {
+            bail!(hint);
+        }
+        if !self.args.dry_run {
+            replace_config(&self.paths.config, &edited)?;
+        }
+        Ok(true)
     }
 
     /// The harness of a new config file: --harness, else the only built-in one installed, else one asked for on a
@@ -432,15 +599,28 @@ impl Steps<'_> {
                 false
             }
             Installed::Other(unit) => {
-                let install = match service {
-                    Service::Daemon => "scripts/install-units.sh --config FILE",
-                    Service::Nats => "scripts/install-units.sh --nats-conf FILE",
-                    _ => "scripts/install-units.sh",
-                };
+                let install = switch_hint(service);
                 self.report.step(
                     Mark::Skip,
                     step,
                     format!("{} runs another file; left alone (switch: {install})", unit.display()),
+                );
+                false
+            }
+            Installed::Different { unit, program, expected } => {
+                let old = program.as_deref().map_or_else(
+                    || "does not name a program".to_owned(),
+                    |program| format!("runs {}", program.display()),
+                );
+                self.report.step(
+                    Mark::Skip,
+                    step,
+                    format!(
+                        "{} {old}, not {}; left alone (switch: {})",
+                        unit.display(),
+                        expected.display(),
+                        self.switch_command(service, &expected)
+                    ),
                 );
                 false
             }
@@ -452,6 +632,29 @@ impl Steps<'_> {
                 self.report.step(Mark::Fail, step, format!("`{command}` failed: {e}"));
                 false
             }
+        }
+    }
+
+    fn switch_command(&self, service: Service, expected: &Path) -> String {
+        use std::fmt::Write as _;
+        let binary = match service {
+            Service::Daemon | Service::Server => service::shell_path(expected),
+            _ => "ants-node".to_owned(),
+        };
+        let mut setup = format!("{binary} setup --config {}", service::shell_path(&self.paths.config));
+        if nats::local_listen(self.connection.nats).is_none() {
+            write!(setup, " --nats {}", service::shell_path(Path::new(self.connection.nats))).unwrap();
+        }
+        if self.args.managed_nats {
+            setup.push_str(" --managed-nats");
+        }
+        let nats = if service == Service::Nats { Some(expected) } else { self.args.nats_server.as_deref() };
+        if let Some(nats) = nats.filter(|path| !path.as_os_str().is_empty()) {
+            write!(setup, " --nats-server {}", service::shell_path(nats)).unwrap();
+        }
+        match self.services.removal(service) {
+            Some(remove) => format!("{remove}; then run setup again: {setup}"),
+            None => format!("remove the installed unit; then run setup again: {setup}"),
         }
     }
 
@@ -676,6 +879,21 @@ mod tests {
         ants_test_support::executable(&node, "#!/bin/sh\nexit 0\n");
         assert_eq!(daemon_binary(&service, Some(path), &home).unwrap(), node);
         assert!(steps.daemon_service_with(false, false, &service));
+        let colony = nkeys::KeyPair::new_account().public_key();
+        std::fs::write(&paths.config, format!("[server]\ncolony = '{colony}'\n")).unwrap();
+        assert!(steps.server_service(&service));
+        let server_unit = if cfg!(target_os = "macos") {
+            home.join("Library/LaunchAgents/ants.server.plist")
+        } else {
+            home.join(".config/systemd/user/ants-server.service")
+        };
+        let text = std::fs::read_to_string(server_unit).unwrap();
+        assert!(text.contains(service.to_str().unwrap()) && text.contains("serve"), "{text}");
+        assert!(
+            text.contains(if cfg!(target_os = "macos") { "KeepAlive" } else { "RestartForceExitStatus=75" }),
+            "{text}"
+        );
+        assert!(!steps.server_service(&node));
         let unit = if cfg!(target_os = "macos") {
             home.join("Library/LaunchAgents/ants.daemon.plist")
         } else {
@@ -694,6 +912,359 @@ mod tests {
         assert_eq!(daemon_binary(&service, Some(path), &home).unwrap(), elsewhere);
         assert_eq!(daemon_binary(&node, Some(path), &home).unwrap(), node);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_service_setup_never_installs_without_a_colony_and_uses_an_available_account() {
+        let dir = ants_test_support::scratch_dir("setup-service-colony");
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let service = dir.join("ants-server");
+        std::fs::write(&service, "").unwrap();
+        let paths = paths(&home);
+        let args = managed_args(None);
+        let mut steps = steps(&args, &paths);
+        steps.services = Services::answering(&home, |command| service::Ran {
+            ok: true,
+            stdout: if command == "id -u" { "501\n" } else { "" }.to_owned(),
+            stderr: String::new(),
+        });
+        assert!(!steps.server_service(&service));
+        std::fs::write(&paths.config, "[server]\nlisten = '127.0.0.1:8425'\n").unwrap();
+        assert!(!steps.server_service(&service));
+        assert_eq!(steps.report.failed, 0);
+        assert!(!steps.services.unit(Service::Server).is_some());
+        let auth = home.join(".config/ants/auth");
+        auth::init(&auth).unwrap();
+        let account = auth::account_key(&auth).unwrap();
+        let mut dry = managed_args(None);
+        dry.dry_run = true;
+        steps.args = &dry;
+        assert!(steps.server_service(&service));
+        assert!(!std::fs::read_to_string(&paths.config).unwrap().contains(&account));
+        assert!(!steps.services.unit(Service::Server).is_some());
+        steps.args = &args;
+        assert!(steps.server_service(&service));
+        let text = std::fs::read_to_string(&paths.config).unwrap();
+        assert!(text.contains(&format!("colony = '{account}'")), "{text}");
+        assert!(steps.services.unit(Service::Server).is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_service_setup_uses_the_config_auth_dir_without_falling_back_to_the_machine_colony() {
+        let dir = ants_test_support::scratch_dir("setup-service-colonies");
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let service = dir.join("ants-server");
+        std::fs::write(&service, "").unwrap();
+        let paths = paths(&home);
+        let default = home.join(".config/ants/auth");
+        let work = home.join("work-auth");
+        auth::init(&default).unwrap();
+        auth::init(&work).unwrap();
+        let default_account = auth::account_key(&default).unwrap();
+        let work_account = auth::account_key(&work).unwrap();
+        assert_ne!(default_account, work_account);
+        std::fs::write(&paths.config, "auth_dir = 'work-auth'\n[server]\nlisten = '127.0.0.1:8425'\n").unwrap();
+        let args = managed_args(None);
+        let mut steps = steps(&args, &paths);
+        steps.services = Services::answering(&home, |command| service::Ran {
+            ok: true,
+            stdout: if command == "id -u" { "501\n" } else { "" }.to_owned(),
+            stderr: String::new(),
+        });
+        assert!(steps.server_service(&service));
+        let text = std::fs::read_to_string(&paths.config).unwrap();
+        assert!(text.contains(&work_account) && !text.contains(&default_account), "{text}");
+        assert!(steps.services.unit(Service::Server).is_some());
+
+        std::fs::write(&paths.config, "auth_dir = 'missing-auth'\n[server]\nlisten = '127.0.0.1:8425'\n").unwrap();
+        let other = dir.join("other-home");
+        std::fs::create_dir_all(&other).unwrap();
+        let mut other_steps = self::steps(&args, &paths);
+        other_steps.services = Services::answering(&other, |_| service::Ran {
+            ok: true,
+            stdout: "501\n".to_owned(),
+            stderr: String::new(),
+        });
+        assert!(!other_steps.server_service(&service));
+        assert_eq!(other_steps.report.failed, 0);
+        assert!(other_steps.services.unit(Service::Server).is_none());
+        assert!(default.join(auth::ACCOUNT_SEED).is_file());
+        assert!(!std::fs::read_to_string(&paths.config).unwrap().contains(&default_account));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn service_setup_refuses_inline_table_without_corrupting_the_config() {
+        let dir = ants_test_support::scratch_dir("setup-service-inline");
+        let paths = paths(&dir);
+        let args = managed_args(None);
+        let mut steps = steps(&args, &paths);
+        steps.services =
+            Services::answering(&dir, |_| service::Ran { ok: true, stdout: "501\n".to_owned(), stderr: String::new() });
+        let service = dir.join("ants-server");
+        std::fs::write(&service, "").unwrap();
+        let auth = dir.join(".config/ants/auth");
+        auth::init(&auth).unwrap();
+        let account = auth::account_key(&auth).unwrap();
+        let original = "server = { listen = '127.0.0.1:8425' }\n";
+        std::fs::write(&paths.config, original).unwrap();
+        assert!(!steps.server_service(&service));
+        assert_eq!(steps.report.failed, 1);
+        assert_eq!(std::fs::read_to_string(&paths.config).unwrap(), original);
+        assert!(steps.services.unit(Service::Server).is_none());
+        let mut dry = managed_args(None);
+        dry.dry_run = true;
+        steps.args = &dry;
+        assert!(!steps.server_service(&service));
+        assert_eq!(steps.report.failed, 2);
+        assert_eq!(std::fs::read_to_string(&paths.config).unwrap(), original);
+        assert!(steps.services.unit(Service::Server).is_none());
+        steps.args = &args;
+        let error = steps.configure_service_colony(&auth).unwrap_err();
+        assert!(error.to_string().contains(&format!("colony = '{account}'")), "{error:#}");
+        assert_eq!(std::fs::read_to_string(&paths.config).unwrap(), original);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn service_setup_accepts_spaced_server_headers_and_preserves_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = ants_test_support::scratch_dir("setup-service-header");
+        let paths = paths(&dir);
+        let args = managed_args(None);
+        let steps = steps(&args, &paths);
+        let auth = dir.join(".config/ants/auth");
+        auth::init(&auth).unwrap();
+        let account = auth::account_key(&auth).unwrap();
+        let original = "[ server ] # service\nlisten = '127.0.0.1:8425'\n[other]\nvalue = true\n";
+        std::fs::write(&paths.config, original).unwrap();
+        std::fs::set_permissions(&paths.config, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(steps.configure_service_colony(&auth).unwrap());
+        let edited = std::fs::read_to_string(&paths.config).unwrap();
+        let parsed: toml::Value = toml::from_str(&edited).unwrap();
+        assert_eq!(parsed["server"]["colony"].as_str(), Some(account.as_str()));
+        assert_eq!(parsed["server"]["listen"].as_str(), Some("127.0.0.1:8425"));
+        assert_eq!(parsed["other"]["value"].as_bool(), Some(true));
+        assert_eq!(std::fs::metadata(&paths.config).unwrap().permissions().mode() & 0o777, 0o640);
+        assert!(!steps.configure_service_colony(&auth).unwrap());
+        assert_eq!(std::fs::read_to_string(&paths.config).unwrap(), edited);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn service_setup_replaces_the_target_of_a_config_symlink() {
+        let dir = ants_test_support::scratch_dir("setup-service-symlink");
+        let auth = dir.join(".config/ants/auth");
+        auth::init(&auth).unwrap();
+        let account = auth::account_key(&auth).unwrap();
+        let target = dir.join("shared.toml");
+        let original = "server.listen = '127.0.0.1:8425'\n[other]\nvalue = true\n";
+        std::fs::write(&target, original).unwrap();
+        let paths = paths(&dir);
+        std::os::unix::fs::symlink(&target, &paths.config).unwrap();
+        let args = managed_args(None);
+        assert!(steps(&args, &paths).configure_service_colony(&auth).unwrap());
+        assert!(std::fs::symlink_metadata(&paths.config).unwrap().file_type().is_symlink());
+        let edited = std::fs::read_to_string(&target).unwrap();
+        assert_eq!(edited, std::fs::read_to_string(&paths.config).unwrap());
+        let parsed: toml::Value = toml::from_str(&edited).unwrap();
+        assert_eq!(parsed["server"]["colony"].as_str(), Some(account.as_str()));
+        assert_eq!(parsed["server"]["listen"].as_str(), Some("127.0.0.1:8425"));
+        assert_eq!(parsed["other"]["value"].as_bool(), Some(true));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_existing_http_unit_for_another_config_names_the_switch_command() {
+        let dir = ants_test_support::scratch_dir("setup-service-other");
+        let paths = paths(&dir);
+        let args = managed_args(None);
+        let mut steps = steps(&args, &paths);
+        assert!(!steps.installed("HTTP service", Installed::Other(dir.join("unit")), Service::Server));
+        assert_eq!(switch_hint(Service::Server), "scripts/install-units.sh --server-service --config FILE");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_skips_a_v017_daemon_unit_instead_of_starting_the_old_program() {
+        let dir = ants_test_support::scratch_dir("setup-old-daemon");
+        let paths = paths(&dir);
+        let config = &paths.config;
+        let old = dir.join("ants");
+        let node = dir.join("ants-node");
+        Services::install_for_test(&dir, None, Service::Daemon, old.to_str().unwrap(), config);
+        let unit = if cfg!(target_os = "macos") {
+            dir.join("Library/LaunchAgents/ants.daemon.plist")
+        } else {
+            dir.join(".config/systemd/user/ants-daemon.service")
+        };
+        let original = std::fs::read_to_string(&unit).unwrap();
+        let args = managed_args(None);
+        for dry_run in [false, true] {
+            let mut args = managed_args(None);
+            args.dry_run = dry_run;
+            let mut steps = steps(&args, &paths);
+            steps.services = Services::answering(&dir, |command| service::Ran {
+                ok: command != "systemctl --user is-active --quiet ants-daemon"
+                    && !command.starts_with("launchctl print"),
+                stdout: if command == "id -u" { "501\n" } else { "" }.to_owned(),
+                stderr: String::new(),
+            });
+            assert!(!steps.daemon_service_with(false, false, &node));
+            assert_eq!(std::fs::read_to_string(&unit).unwrap(), original);
+        }
+        let mut steps = steps(&args, &paths);
+        steps.services = Services::running_under(&dir, None);
+        let hint = steps.switch_command(Service::Daemon, &node);
+        assert!(hint.contains("ants.daemon") || hint.contains("ants-daemon"), "{hint}");
+        assert!(hint.contains("then run setup again"), "{hint}");
+        assert!(hint.contains(&format!("{} setup --config {}", node.display(), config.display())), "{hint}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn switch_layout(home: &Path, layout: &str, service: Service) -> (Paths, PathBuf, PathBuf) {
+        std::fs::create_dir_all(home).unwrap();
+        let paths = paths(home);
+        let old = home.join("ants");
+        let expected = home.join(if service == Service::Daemon { "ants-node" } else { "ants-server" });
+        std::fs::write(&expected, "").unwrap();
+        let colony = nkeys::KeyPair::new_account().public_key();
+        let mut config = format!("[server]\ncolony = '{colony}'\n");
+        if layout == "nats.conf only" {
+            std::fs::write(&paths.nats_conf, "listen: 127.0.0.1:4222\n").unwrap();
+        } else if layout == "managed with leaf.conf" {
+            std::fs::write(&paths.leaf_conf, "listen: 127.0.0.1:4222\n").unwrap();
+            config = format!(
+                "{config}[nats_server]\nconfig = {}\n",
+                crate::node::conf::quote(&paths.leaf_conf.to_string_lossy())
+            );
+        }
+        std::fs::write(&paths.config, config).unwrap();
+        Services::install_for_test(home, None, service, old.to_str().unwrap(), &paths.config);
+        let unit = if cfg!(target_os = "macos") {
+            home.join("Library/LaunchAgents").join(if service == Service::Daemon {
+                "ants.daemon.plist"
+            } else {
+                "ants.server.plist"
+            })
+        } else {
+            home.join(".config/systemd/user").join(if service == Service::Daemon {
+                "ants-daemon.service"
+            } else {
+                "ants-server.service"
+            })
+        };
+        (paths, expected, unit)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn printed_switch_removes_old_units_and_setup_reinstalls_for_each_nats_layout() {
+        const REMOTE: Connection<'static> =
+            Connection { nats: "nats://hub.example:4222", creds: None, js_domain: None, human: None };
+        let dir = ants_test_support::scratch_dir("setup-switch").canonicalize().unwrap();
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for name in ["launchctl", "systemctl"] {
+            ants_test_support::executable(
+                &bin.join(name),
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$SWITCH_LOG\"\nif [ \"$1\" = bootout ] && [ \"${SWITCH_UNLOADED:-0}\" = 1 ]; then exit 3; fi\n",
+            );
+        }
+        let shell_path = format!("{}:/usr/bin:/bin", bin.display());
+        for layout in ["nats.conf only", "managed with leaf.conf", "remote without local config"] {
+            for service in [Service::Daemon, Service::Server] {
+                let home = dir.join(format!("machine {layout} '{service:?}'"));
+                let (paths, expected, unit) = switch_layout(&home, layout, service);
+                let mut args = managed_args(None);
+                args.managed_nats = layout == "managed with leaf.conf";
+                let mut steps = steps(&args, &paths);
+                steps.services = Services::running_under(&home, None);
+                if layout == "remote without local config" {
+                    steps.connection = &REMOTE;
+                }
+                let values =
+                    Values { ants: expected.clone(), nats_server: "/bin/nats-server".into(), path: "/bin".into() };
+                let mismatch = steps.services.install(service, &paths.config, &values, false);
+                assert!(matches!(&mismatch, Installed::Different { .. }), "{mismatch:?}");
+                assert!(!steps.installed("test", mismatch, service));
+                assert!(unit.exists());
+                let hint = steps.switch_command(service, &expected);
+                let (remove, setup) = hint.split_once("; then run setup again: ").unwrap();
+                assert_eq!(remove, steps.services.removal(service).unwrap());
+                assert!(remove.contains(&service::shell_path(&unit)), "{remove}");
+                assert!(
+                    setup.starts_with(&format!(
+                        "{} setup --config {}",
+                        service::shell_path(&expected),
+                        service::shell_path(&paths.config)
+                    )),
+                    "{setup}"
+                );
+                assert_eq!(setup.contains("--managed-nats"), args.managed_nats, "{setup}");
+                assert_eq!(
+                    setup.contains("--nats nats://hub.example:4222"),
+                    layout == "remote without local config",
+                    "{setup}"
+                );
+                assert!(!hint.contains("install-units.sh"), "{hint}");
+                assert!(!hint.contains("leaf config"), "{hint}");
+                let log = home.join("manager.log");
+                let output = std::process::Command::new("/bin/sh")
+                    .args(["-c", remove])
+                    .env("PATH", &shell_path)
+                    .env("SWITCH_LOG", &log)
+                    .env("SWITCH_UNLOADED", if layout == "remote without local config" { "1" } else { "0" })
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{:?}", output);
+                assert!(!unit.exists());
+                let called = std::fs::read_to_string(log).unwrap();
+                assert!(
+                    called.contains("ants.daemon")
+                        || called.contains("ants-daemon")
+                        || called.contains("ants.server")
+                        || called.contains("ants-server"),
+                    "{called}"
+                );
+                assert!(if service == Service::Daemon {
+                    steps.daemon_service_with(false, false, &expected)
+                } else {
+                    steps.server_service(&expected)
+                });
+                assert_eq!(steps.services.unit(service).unwrap().args[0], expected.to_str().unwrap());
+                assert!(steps.services.unit(Service::Nats).is_none());
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_nats_program_switch_removes_its_unit_and_preserves_the_explicit_binary() {
+        let dir = ants_test_support::scratch_dir("setup-switch-nats").canonicalize().unwrap();
+        let paths = paths(&dir);
+        let expected = dir.join("new nats-server");
+        let args = managed_args(Some(expected.to_str().unwrap()));
+        let mut steps = steps(&args, &paths);
+        steps.services = Services::running_under(&dir, None);
+        let hint = steps.switch_command(Service::Nats, &expected);
+        assert!(hint.contains("ants.nats") || hint.contains("ants-nats"), "{hint}");
+        assert!(hint.contains("then run setup again: ants-node setup --config"), "{hint}");
+        assert!(hint.contains(&format!("--nats-server {}", service::shell_path(&expected))), "{hint}");
+        assert!(hint.contains("--managed-nats"), "{hint}");
+        assert!(!hint.contains("install-units.sh"), "{hint}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
