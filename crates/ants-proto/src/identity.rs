@@ -206,6 +206,54 @@ pub enum SeedSource {
     Id,
 }
 
+/// Human changes to an ant's public avatar. An omitted field keeps its value; `null` resets it, and a string sets it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AvatarRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "avatar_field")]
+    #[schemars(schema_with = "avatar_field_schema")]
+    pub seed: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "avatar_field")]
+    #[schemars(schema_with = "avatar_field_schema")]
+    pub color: Option<Option<String>>,
+}
+
+fn avatar_field<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Option<String>>, D::Error> {
+    <Option<String> as Deserialize>::deserialize(deserializer).map(Some)
+}
+
+fn avatar_field_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    <Option<String> as schemars::JsonSchema>::json_schema(generator)
+}
+
+impl AvatarRequest {
+    /// Whether a field is named, including a reset.
+    pub fn changes(&self) -> bool {
+        self.seed.is_some() || self.color.is_some()
+    }
+
+    /// Check the chosen colour without needing an identity record.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(Some(color)) = &self.color
+            && hue_named(color).is_none()
+        {
+            return Err(format!("no colour {color}: one of {}", HUE_NAMES.join(", ")));
+        }
+        Ok(())
+    }
+
+    /// Apply only the fields named by the request, keeping every other identity field.
+    pub fn apply(&self, record: &mut AntIdentity) -> Result<(), String> {
+        self.validate()?;
+        if let Some(seed) = &self.seed {
+            record.avatar.clone_from(seed);
+        }
+        if let Some(color) = &self.color {
+            record.color = color.as_deref().and_then(hue_named).map(|i| HUE_NAMES[i].to_owned());
+        }
+        Ok(())
+    }
+}
+
 impl SeedSource {
     pub fn as_str(self) -> &'static str {
         match self {

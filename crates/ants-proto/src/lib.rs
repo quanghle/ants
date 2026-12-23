@@ -110,8 +110,9 @@ pub use grant::{
 };
 pub use humans::{HumanEntry, Humans, writes_human_entries};
 pub use identity::{
-    AntIdentity, Arrived, Avatar, Cell, ClonedFrom, FACE_WIDTH, Frame, Grid, HEAD_COLUMNS, HEAD_ROWS, HUE_NAMES, Heard,
-    MAX_ARRIVALS, Mood, Motion, MovedMark, Moving, Palette, Pixel, Rgb, SeedSource, Side, Stage, Theme, hue_named,
+    AntIdentity, Arrived, Avatar, AvatarRequest, Cell, ClonedFrom, FACE_WIDTH, Frame, Grid, HEAD_COLUMNS, HEAD_ROWS,
+    HUE_NAMES, Heard, MAX_ARRIVALS, Mood, Motion, MovedMark, Moving, Palette, Pixel, Rgb, SeedSource, Side, Stage,
+    Theme, hue_named,
 };
 pub use ids::{
     BuiltinAnt, ChannelId, JsDomain, Machine, Reaction, Role, RunId, ThreadId, TipId, TrailName, UserId,
@@ -158,8 +159,8 @@ pub use memories::{
 };
 pub use memories::{MemoriesOutcome, MemoriesReply, MemoriesRequest, MemoriesShown};
 pub use moves::{
-    LeftWork, MOVE_CHUNK, MOVE_CLOCK_SKEW, MoveAnswer, MoveAsk, MoveError, MoveOffer, MovePackage, MoveRecord,
-    MoveReply, MoveReport, MoveRequest, MoveStep, Moves, NamedPath, moves_key,
+    LeftWork, MOVE_CHUNK, MOVE_CLOCK_SKEW, Move, MoveAnswer, MoveAsk, MoveError, MoveOffer, MovePackage, MoveRecord,
+    MoveReply, MoveReport, MoveRequest, MoveStep, Moves, NamedPath, Stands, merge_moves, moves_key,
 };
 pub use permissions::{
     CARD_KEYS, Destination, FORGE_CONSUMER, FORGE_CURSORS_BUCKET, FORGE_EVENTS, FORGE_INBOX, FORGE_REVOCATIONS,

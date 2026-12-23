@@ -52,7 +52,10 @@ pub(crate) async fn handle(
             crate::assistant::handle(route, path, headers, body, routes).await
         }
         ("GET", "/v1/colonies/{c}/ants") => routes.ants(path).await,
+        ("GET", "/v1/colonies/{c}/ants/moves" | "/v1/colonies/{c}/moves") => routes.moves(path).await,
         ("GET", "/v1/colonies/{c}/ants/{name}") => routes.ant(path).await,
+        ("GET", "/v1/colonies/{c}/ants/{name}/avatar") => routes.avatar(path).await,
+        ("PUT", "/v1/colonies/{c}/ants/{name}/avatar") => routes.set_avatar(path, headers, body).await,
         ("GET", "/v1/colonies/{c}/ants/{name}/memories") => routes.memories(path).await,
         ("GET", "/v1/colonies/{c}/ants/{name}/orders") => routes.orders(path).await,
         ("GET", "/v1/colonies/{c}/humans/{name}") => routes.human(path).await,
@@ -98,6 +101,92 @@ impl Routes<'_> {
             Lookup::NoBucket => return Err(failure(ErrorCode::Unavailable)),
         };
         revision(json(entry)?, rev)
+    }
+
+    async fn moves(&self, path: &str) -> ApiResult<Response<Body>> {
+        if let Some(name) = query(path, "name") {
+            return if name == "moves" { self.ant(path).await } else { Err(failure(ErrorCode::InvalidRequest)) };
+        }
+        let kv = DirectKv::whole(self.js, self.domain, MACHINES_BUCKET).await.map_err(unavailable)?;
+        let mut records = Vec::new();
+        for message in kv.lasts("*.moves").await.map_err(unavailable)?.messages {
+            let Some(bytes) = message.value else { continue };
+            let moves = match serde_json::from_slice::<ants_proto::Moves>(&bytes) {
+                Ok(moves) => moves,
+                Err(error) => {
+                    tracing::warn!(key = %message.key, %error, "skipping a machine's malformed moves");
+                    continue;
+                }
+            };
+            records
+                .extend(moves.moves.into_iter().filter(|record| ants_proto::moves_key(&record.machine) == message.key));
+        }
+        let mut moves = ants_proto::merge_moves(records);
+        moves.retain(ants_proto::Move::in_progress);
+        page(path, moves)
+    }
+
+    async fn avatar(&self, path: &str) -> ApiResult<Response<Body>> {
+        let ant = name(path)?;
+        let kv = DirectKv::whole(self.js, self.domain, IDENTITIES_BUCKET).await.map_err(unavailable)?;
+        let (record, rev) = identity(&kv, &ant).await?;
+        revision(json(record)?, rev)
+    }
+
+    async fn set_avatar(&self, path: &str, headers: &HeaderMap, body: &[u8]) -> ApiResult<Response<Body>> {
+        let ant = name(path)?;
+        let request: ants_proto::AvatarRequest = parse(body)?;
+        if !request.changes() {
+            return Err(failure(ErrorCode::InvalidRequest));
+        }
+        if let Err(error) = request.validate() {
+            let mut problem = failure(ErrorCode::Invalid);
+            problem.detail = Some(error);
+            return Err(problem);
+        }
+        let expected = headers
+            .get(IF_MATCH)
+            .map(|value| {
+                let value = value.to_str().map_err(|_| failure(ErrorCode::InvalidRequest))?;
+                let value = if value.starts_with('"') {
+                    value
+                        .strip_prefix('"')
+                        .and_then(|value| value.strip_suffix('"'))
+                        .ok_or_else(|| failure(ErrorCode::InvalidRequest))?
+                } else {
+                    value
+                };
+                if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(failure(ErrorCode::InvalidRequest));
+                }
+                value.parse::<u64>().map_err(|_| failure(ErrorCode::InvalidRequest))
+            })
+            .transpose()?;
+        let kv = DirectKv::whole(self.js, self.domain, IDENTITIES_BUCKET).await.map_err(unavailable)?;
+        let id = crate::idempotency(headers)?.to_string();
+        for _ in 0..5 {
+            let (mut record, rev) = identity(&kv, &ant).await?;
+            if expected.is_some_and(|expected| expected != rev) {
+                return Err(failure(ErrorCode::Conflict));
+            }
+            let before = record.clone();
+            request.apply(&mut record).map_err(|error| {
+                let mut problem = failure(ErrorCode::Invalid);
+                problem.detail = Some(error);
+                problem
+            })?;
+            if record == before {
+                return revision(json(record)?, rev);
+            }
+            if let Some(written) = kv
+                .update_as_revision(ant.as_str(), serde_json::to_vec(&record).map_err(unavailable)?, rev, &id)
+                .await
+                .map_err(unavailable)?
+            {
+                return revision(json(record)?, written);
+            }
+        }
+        Err(failure(ErrorCode::Conflict))
     }
 
     async fn memories(&self, path: &str) -> ApiResult<Response<Body>> {
@@ -335,6 +424,18 @@ impl Routes<'_> {
         .await
         .map_err(unavailable)?;
         page(path, history.items())
+    }
+}
+
+async fn identity(kv: &DirectKv, ant: &UserId) -> ApiResult<(ants_proto::AntIdentity, u64)> {
+    match kv.lookup_last(ant.as_str()).await.map_err(unavailable)? {
+        (Lookup::Value(bytes), rev) => {
+            let record = serde_json::from_slice::<ants_proto::AntIdentity>(&bytes).map_err(unavailable)?;
+            record.check_key(ant.as_str()).map_err(|_| failure(ErrorCode::NotFound))?;
+            Ok((record, rev))
+        }
+        (Lookup::NoValue, _) => Err(failure(ErrorCode::NotFound)),
+        (Lookup::NoBucket, _) => Err(failure(ErrorCode::Unavailable)),
     }
 }
 

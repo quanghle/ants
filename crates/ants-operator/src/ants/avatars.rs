@@ -9,8 +9,8 @@ use std::time::Duration;
 use ants_daemon::config::Theme as ThemeSetting;
 use ants_daemon::records::direct_kv::DirectKv;
 use ants_proto::{
-    AntIdentity, Avatar, Frame, IDENTITIES_BUCKET, INCARNATION_KEY, JsDomain, Palette, Rgb, SeedSource, Stage, Theme,
-    UserId, hue_named, subject,
+    AntIdentity, Avatar, AvatarRequest, Frame, IDENTITIES_BUCKET, INCARNATION_KEY, JsDomain, Palette, Rgb, SeedSource,
+    Stage, Theme, UserId, subject,
 };
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream;
@@ -252,21 +252,9 @@ pub async fn update(
     seed: Option<Option<String>>,
     color: Option<Option<String>>,
 ) -> Result<AntIdentity> {
-    if let Some(Some(color)) = &color
-        && hue_named(color).is_none()
-    {
-        bail!("no colour {color}: one of {}", ants_proto::HUE_NAMES.join(", "));
-    }
-    change(js, js_domain, ant, |record| {
-        if let Some(seed) = &seed {
-            record.avatar.clone_from(seed);
-        }
-        if let Some(color) = &color {
-            record.color = color.as_deref().and_then(hue_named).map(|i| ants_proto::HUE_NAMES[i].to_owned());
-        }
-        Ok(())
-    })
-    .await
+    let request = AvatarRequest { seed, color };
+    request.validate().map_err(anyhow::Error::msg)?;
+    change(js, js_domain, ant, |record| request.apply(record).map_err(anyhow::Error::msg)).await
 }
 
 /// Make `edit` to `ant`'s identity record by compare-and-set, with a human's credentials, reading the record again

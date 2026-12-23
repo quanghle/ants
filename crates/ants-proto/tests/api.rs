@@ -99,6 +99,61 @@ fn admin_order_history_route_and_page_preserve_optional_decision() {
 }
 
 #[test]
+fn public_avatar_and_move_routes_declare_typed_shapes_and_distinguish_reset() {
+    let avatar = "/v1/colonies/{c}/ants/{name}/avatar";
+    let moves = "/v1/colonies/{c}/ants/moves";
+    let moves_alias = "/v1/colonies/{c}/moves";
+    for (method, path, request, answer) in [
+        ("GET", avatar, None, "AntIdentity"),
+        ("PUT", avatar, Some("AvatarRequest"), "AntIdentity"),
+        ("GET", moves, None, "MovePage"),
+        ("GET", moves_alias, None, "MovePage"),
+    ] {
+        let route = route(method, path).unwrap();
+        assert_eq!(route.request, request);
+        assert_eq!(route.answer, answer);
+    }
+    assert_eq!(route("GET", "/v1/colonies/account/ants/moves").unwrap().path, moves);
+    assert_eq!(route("GET", "/v1/colonies/account/moves").unwrap().path, moves_alias);
+    assert_eq!(route("GET", moves_alias).unwrap().policy, route("GET", moves).unwrap().policy);
+    assert_eq!(route("GET", moves_alias).unwrap().scopes, route("GET", moves).unwrap().scopes);
+    assert_eq!(route("GET", "/v1/colonies/account/ants/dev-a/avatar").unwrap().path, avatar);
+    assert!(route("PUT", avatar).unwrap().allows(Some(Role::Human)));
+    assert!(!route("PUT", avatar).unwrap().allows(Some(Role::Web)));
+    for path in [moves, moves_alias] {
+        assert!(route("GET", path).unwrap().allows(Some(Role::Human)));
+        assert!(route("GET", path).unwrap().allows(Some(Role::Admin)));
+        assert!(!route("GET", path).unwrap().allows(Some(Role::Web)));
+    }
+    assert!(route("GET", avatar).unwrap().allows(Some(Role::Web)));
+    let document = openapi();
+    for method in ["get", "put"] {
+        assert_eq!(
+            document["paths"][avatar][method]["responses"]["200"]["headers"]["ETag"]["schema"],
+            json!({"type":"string"})
+        );
+    }
+    for path in [moves, moves_alias] {
+        let operation = &document["paths"][path]["get"];
+        assert_eq!(
+            operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/MovePage"
+        );
+        assert!(operation["parameters"].as_array().unwrap().iter().any(|v| v["name"] == "limit"));
+        assert_eq!(operation["parameters"].as_array().unwrap().iter().any(|v| v["name"] == "name"), path == moves);
+    }
+    for value in [json!({}), json!({"seed":null}), json!({"color":"red"}), json!({"seed":"new","color":null})] {
+        assert!(validate("AvatarRequest", &value).is_empty(), "{value}");
+        let request: ants_proto::AvatarRequest = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), value);
+    }
+    assert!(!validate("AvatarRequest", &json!({"color":3})).is_empty());
+    let request: ants_proto::AvatarRequest = serde_json::from_value(json!({"seed":null})).unwrap();
+    assert_eq!(request.seed, Some(None));
+    assert_eq!(request.color, None);
+}
+
+#[test]
 fn trail_detail_map_rating_and_tip_routes_declare_authorization_and_wire_shapes() {
     let document = openapi();
     let root = "/v1/colonies/{c}";

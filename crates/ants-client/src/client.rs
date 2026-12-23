@@ -19,9 +19,9 @@ use std::time::Duration;
 
 use ants_proto::forge::{ForgeEvent, ForgeSubject};
 use ants_proto::{
-    ACCOUNT_HOLDER_KEY, AccountHolder, AssistantGrant, ColonyEntry, DeviceId, Envelope, Following, Grants, JsDomain,
-    MACHINES_BUCKET, MemoriesOutcome, MemoriesRequest, Presence, ReadMarker, StatusEvent, ThreadId, UserId, Uuid,
-    subject,
+    ACCOUNT_HOLDER_KEY, AccountHolder, AntIdentity, AssistantGrant, AvatarRequest, ColonyEntry, DeviceId, Envelope,
+    Following, Grants, JsDomain, MACHINES_BUCKET, MemoriesOutcome, MemoriesRequest, Move, Presence, ReadMarker,
+    StatusEvent, ThreadId, UserId, Uuid, subject,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -446,6 +446,71 @@ impl Client {
         }
         entries.sort_by(|a, b| a.ant.cmp(&b.ant));
         Ok(entries)
+    }
+
+    /// The active moves between machines, as the public service reads the machines' records.
+    pub async fn moves(&self) -> Result<Vec<Move>, Error> {
+        const WHAT: &str = "reading the ants' moves";
+        if !self.http() {
+            return Err(Error::invalid(WHAT, "moves require the public HTTP service"));
+        }
+        self.public_page(WHAT, "ants/moves").await
+    }
+
+    /// The public identity of `ant`, including its avatar; none when its daemon has not created a record.
+    pub async fn avatar(&self, ant: &UserId) -> Result<Option<AntIdentity>, Error> {
+        Ok(self.avatar_revision(ant).await?.map(|(record, _)| record))
+    }
+
+    /// The public identity of `ant` and its `ETag`, for a later compare-and-set write.
+    pub async fn avatar_revision(&self, ant: &UserId) -> Result<Option<(AntIdentity, String)>, Error> {
+        const WHAT: &str = "reading the ant's avatar";
+        if !self.http() {
+            return Err(Error::invalid(WHAT, "avatar requires the public HTTP service"));
+        }
+        let path = self.route(WHAT, &format!("ants/{}/avatar", ants_proto::api::encode_query(ant.as_str())))?;
+        let answer = self
+            .transport
+            .call(crate::api::HttpRequest::new("GET", path, Vec::new()))
+            .await
+            .map_err(|e| Error::api(WHAT, e))?;
+        if answer.status == 404 {
+            return Ok(None);
+        }
+        if answer.status >= 400 {
+            return Err(Error::api(WHAT, answer.into_error()));
+        }
+        let revision = answer
+            .header_value("etag")
+            .ok_or_else(|| Error::malformed(WHAT, "service did not return an ETag"))?
+            .to_owned();
+        let record = serde_json::from_slice(&answer.body).map_err(|e| Error::malformed(WHAT, e))?;
+        Ok(Some((record, revision)))
+    }
+
+    /// Set or reset an ant's avatar fields as a human, optionally matching its last `ETag`.
+    pub async fn set_avatar(
+        &self,
+        ant: &UserId,
+        request: &AvatarRequest,
+        revision: Option<&str>,
+        id: Uuid,
+    ) -> Result<AntIdentity, Error> {
+        const WHAT: &str = "changing the ant's avatar";
+        if !self.http() {
+            return Err(Error::invalid(WHAT, "avatar requires the public HTTP service"));
+        }
+        let path = self.route(WHAT, &format!("ants/{}/avatar", ants_proto::api::encode_query(ant.as_str())))?;
+        let body = serde_json::to_vec(request).map_err(|e| Error::invalid(WHAT, e))?;
+        let mut call = crate::api::HttpRequest::new("PUT", path, body).header("Idempotency-Key", id.to_string());
+        if let Some(revision) = revision {
+            call = call.header("If-Match", revision.to_owned());
+        }
+        let answer = self.transport.call(call).await.map_err(|e| Error::api(WHAT, e))?;
+        if answer.status >= 400 {
+            return Err(Error::api(WHAT, answer.into_error()));
+        }
+        serde_json::from_slice(&answer.body).map_err(|e| Error::malformed(WHAT, e))
     }
 
     /// The presence of the human's `device` while it follows the inbox, as a page open on it does: put it with

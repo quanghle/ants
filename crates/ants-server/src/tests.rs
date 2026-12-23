@@ -14,6 +14,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 mod assistant;
+mod colony_moves;
 mod messaging_http;
 mod trails;
 

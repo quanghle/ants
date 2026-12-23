@@ -1401,6 +1401,66 @@ async fn cli_ant_orders_uses_public_http_without_a_bus_and_keeps_json_rows() {
     ants_test_support::remove_scratch(&dir);
 }
 
+#[tokio::test]
+async fn cli_moves_and_avatar_mutations_use_the_real_public_routes() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let account = KeyPair::new_account();
+    let human = KeyPair::new_user();
+    let server = KeyPair::new_user();
+    let dir = ants_test_support::scratch_dir("cli-api-avatar");
+    let user_creds = dir.join("alice.creds");
+    let service_creds = dir.join("server.creds");
+    creds(&user_creds, &jwt(&account, &human, "alice", false), &human);
+    creds(&service_creds, &jwt(&account, &server, "server", true), &server);
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    let identities = js.create_key_value(ants_daemon::hub::identities_config()).await.unwrap();
+    let machines = js.create_key_value(ants_daemon::hub::machines_config()).await.unwrap();
+    let ant = "dev-a".parse().unwrap();
+    let record = ants_proto::AntIdentity::new(ant, "identity".into(), chrono::Utc::now());
+    identities.put("dev-a", serde_json::to_vec(&record).unwrap().into()).await.unwrap();
+    let order = ants_proto::AdminOrder::new(
+        "alice".parse().unwrap(),
+        "m1".parse().unwrap(),
+        "dev-a".parse().unwrap(),
+        ants_proto::AdminOp::Move {
+            to: "m2".parse().unwrap(),
+            settings: Default::default(),
+            check: false,
+            ignore_missing: false,
+        },
+        "credential",
+    );
+    let moves = ants_proto::Moves { moves: vec![ants_proto::MoveRecord::new(order.clone(), "m1".parse().unwrap())] };
+    machines.put("m1.moves", serde_json::to_vec(&moves).unwrap().into()).await.unwrap();
+    let service = Service::new(service_config(&account, &dir, &nats.url, &service_creds)).unwrap();
+    let listener = service.bind().await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let running = tokio::spawn(async move { service.accept(listener).await.unwrap() });
+    let output = cli(port, &user_creds, &["ant", "moves", "--json"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let page: ants_proto::api::Page<ants_proto::Move> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].order, order.id);
+    assert_eq!(page.items[0].source.as_ref().unwrap().step, ants_proto::MoveStep::Checking);
+    let output = cli(port, &user_creds, &["ant", "avatar", "dev-a", "--seed", "new", "--color", "BLUE"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let changed: ants_proto::AntIdentity = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(changed.avatar.as_deref(), Some("new"));
+    assert_eq!(changed.color.as_deref(), Some("blue"));
+    let stored = identities.guarded_get("dev-a").await.unwrap().unwrap();
+    assert_eq!(serde_json::from_slice::<ants_proto::AntIdentity>(&stored).unwrap(), changed);
+    let output = cli(port, &user_creds, &["ant", "avatar", "dev-a", "--reset", "--auto-color"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let changed: ants_proto::AntIdentity = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(changed.avatar.is_none() && changed.color.is_none());
+    let output = cli(port, &user_creds, &["ant", "avatar", "dev-a", "--color", "invalid"]).await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid"));
+    running.abort();
+    let _ = running.await;
+    ants_test_support::remove_scratch(&dir);
+}
+
 async fn registration_exchange(
     listener: &tokio::net::TcpListener,
     status: u16,

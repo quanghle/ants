@@ -962,6 +962,95 @@
           }
         ]
       },
+      "AntIdentity": {
+        "description": "An ant's record in [`IDENTITIES_BUCKET`], under the key of its name: what makes it the same ant on every machine.\nIts daemon creates it on start only when absent, so across machines the first creator wins and later ones keep it;\nthe daemon serving the ant then adds each completed prompt by compare-and-set, keeping the other fields. Humans set\nand clear `avatar` and `color` (`ants ant avatar`), and `moved` (`ants ant export --move`, `ants ant unseal`), by\ncompare-and-set too. A daemon serving the ant with built-in sense names its sense identity in `sense` when the record\nnames none, by compare-and-set, so the first writer wins and every machine opens the same sense identity.\n`ants ant import` creates it on another bus from an export, by a KV create refused when a record holds its name or\nits id, so no bus holds two copies of one ant. `ants auth revoke NAME` of the ant deletes it, so a later ant of that\nname gets a new record, which names the sense identity of the home again. Its daemon keeps `heard`, which a retirement\nclears and no export carries. Readers should treat unknown fields as\nadditions, not errors.",
+        "properties": {
+          "ant": {
+            "$ref": "#/components/schemas/UserId"
+          },
+          "arrived": {
+            "description": "The machines the ant moved to on this bus, the latest last, each added in place of the `moved` mark of its move:\nthe last [`MAX_ARRIVALS`], as a machine it left may hear of its move only after later ones.",
+            "items": {
+              "$ref": "#/components/schemas/Arrived"
+            },
+            "type": "array"
+          },
+          "avatar": {
+            "description": "The avatar's seed a human set, in place of `sense` and `id`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "born": {
+            "description": "When the record was created.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "cloned_from": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ClonedFrom"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The ant this one was cloned from, when it was."
+          },
+          "color": {
+            "description": "The avatar's colour a human set, one of [`HUE_NAMES`], in place of the seed's hue.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "heard": {
+            "$ref": "#/components/schemas/Heard",
+            "description": "Where the ant's consumers of new messages start should the hub lose them while no daemon pulls from them; none\nwhile they are gone on purpose."
+          },
+          "id": {
+            "description": "128 random bits in lowercase hex, set at birth; the avatar's seed unless `avatar` or `sense` sets one.",
+            "type": "string"
+          },
+          "moved": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MovedMark"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set when the ant was moved to another bus, or while it moves to another machine, by whom and when; no daemon serves it while set: the daemon serving it\ndrains it as on a stop and leaves the colony, and a daemon starting it waits for the mark to go."
+          },
+          "prompts": {
+            "description": "The prompts the ant completed since its birth.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sense": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SenseId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The ant's sense identity, once a daemon serving it with built-in sense named it: the avatar's seed unless\n`avatar` sets one, so the ant keeps its face across records of that identity."
+          }
+        },
+        "required": [
+          "ant",
+          "id",
+          "born",
+          "prompts"
+        ],
+        "title": "AntIdentity",
+        "type": "object"
+      },
       "AntModel": {
         "description": "The model settings of an ant's config, as its colony entry reports them ([`ColonyEntry::model`]). A missing\nsetting keeps the harness's default.",
         "properties": {
@@ -1129,6 +1218,28 @@
         "required": [
           "at",
           "after"
+        ],
+        "type": "object"
+      },
+      "Arrived": {
+        "description": "The machine that adopted a moved ant ([`AntIdentity::arrived`]), on which order and when.",
+        "properties": {
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "machine": {
+            "$ref": "#/components/schemas/Machine"
+          },
+          "order": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "machine",
+          "order",
+          "at"
         ],
         "type": "object"
       },
@@ -1659,6 +1770,25 @@
             "type": "object"
           }
         ]
+      },
+      "AvatarRequest": {
+        "description": "Human changes to an ant's public avatar. An omitted field keeps its value; `null` resets it, and a string sets it.",
+        "properties": {
+          "color": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seed": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "AvatarRequest",
+        "type": "object"
       },
       "Away": {
         "description": "Whose escalation or tool request a stand-in got, relayed while that human was away ([`Escalation::away`]).",
@@ -3573,6 +3703,27 @@
           }
         },
         "title": "ChannelWrite",
+        "type": "object"
+      },
+      "ClonedFrom": {
+        "description": "The ant a clone was made from ([`AntIdentity::cloned_from`]): its name and id then, and when.",
+        "properties": {
+          "ant": {
+            "$ref": "#/components/schemas/UserId"
+          },
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ant",
+          "id",
+          "at"
+        ],
         "type": "object"
       },
       "ColonyEntry": {
@@ -8351,6 +8502,28 @@
         "title": "Health",
         "type": "object"
       },
+      "Heard": {
+        "description": "Up to when, by the hub's clock, an ant took the messages of a consumer that starts with new ones\n([`AntIdentity::heard`]): about, as it is written at times, not with each message.",
+        "properties": {
+          "dones": {
+            "description": "The threads marked done ([`crate::done_reader`]).",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "posts": {
+            "description": "The channel posts ([`crate::chan_consumer`]).",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "Hold": {
         "description": "What a daemon holds a message for, after its tools may have run, in a [`MessageMark::Retrying`] mark.",
         "oneOf": [
@@ -12177,6 +12350,69 @@
         ],
         "type": "object"
       },
+      "Move": {
+        "description": "A move as its two machines record it, without their private package or paths.",
+        "properties": {
+          "admin": {
+            "$ref": "#/components/schemas/UserId"
+          },
+          "ant": {
+            "$ref": "#/components/schemas/UserId"
+          },
+          "check": {
+            "type": "boolean"
+          },
+          "from": {
+            "$ref": "#/components/schemas/Machine"
+          },
+          "order": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Stands"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Stands"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "to": {
+            "$ref": "#/components/schemas/Machine"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "order",
+          "ant",
+          "admin",
+          "from",
+          "to",
+          "check",
+          "started_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
       "MoveKind": {
         "description": "The kind of a move ([`LegVia::kind`]).",
         "oneOf": [
@@ -12212,6 +12448,69 @@
           }
         ]
       },
+      "MovePage": {
+        "description": "An opaque continuation token for a list or a bounded message snapshot.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/Move"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "Page",
+        "type": "object"
+      },
+      "MoveStep": {
+        "description": "How far a move is on one machine, in order.",
+        "oneOf": [
+          {
+            "enum": [
+              "done"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "checking",
+            "description": "The target checks that it can take the ant, which the source still serves.",
+            "type": "string"
+          },
+          {
+            "const": "releasing",
+            "description": "The source stops the ant once it is idle and packs it; the target waits for the package.",
+            "type": "string"
+          },
+          {
+            "const": "fetching",
+            "description": "The target fetches the package, which the source keeps.",
+            "type": "string"
+          },
+          {
+            "const": "adopting",
+            "description": "The target restores the ant and has its key signed.",
+            "type": "string"
+          },
+          {
+            "const": "finishing",
+            "description": "The target adopted the ant: the move only goes forward. The target starts the ant, the source removes it.",
+            "type": "string"
+          },
+          {
+            "const": "failed",
+            "description": "It ended before the target adopted the ant, which the source serves as before.",
+            "type": "string"
+          }
+        ]
+      },
       "MovedKey": {
         "description": "The key a change of a close as a duplicate is of.",
         "oneOf": [
@@ -12240,6 +12539,34 @@
             "type": "object"
           }
         ]
+      },
+      "MovedMark": {
+        "description": "When and by whom an ant was moved off its bus, or off its machine ([`AntIdentity::moved`]).",
+        "properties": {
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "by": {
+            "$ref": "#/components/schemas/UserId"
+          },
+          "moving": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Moving"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The move to another machine of this bus under way, the ant leaving no bus. The machine moved to replaces the\nmark with [`AntIdentity::arrived`] by compare-and-set, unless the machine it leaves took it back first."
+          }
+        },
+        "required": [
+          "at",
+          "by"
+        ],
+        "type": "object"
       },
       "Mover": {
         "description": "Who made a move ([`LegVia::by`]).",
@@ -12303,6 +12630,23 @@
             "type": "object"
           }
         ]
+      },
+      "Moving": {
+        "description": "The move order an ant is moving on ([`MovedMark::moving`]) and the machine it moves to.",
+        "properties": {
+          "order": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "to": {
+            "$ref": "#/components/schemas/Machine"
+          }
+        },
+        "required": [
+          "to",
+          "order"
+        ],
+        "type": "object"
       },
       "NativeRegistration": {
         "additionalProperties": false,
@@ -17097,6 +17441,10 @@
         ],
         "type": "object"
       },
+      "SenseId": {
+        "description": "The id of a sense identity: a ULID (26 characters of Crockford's base32, uppercase, the first 0-7), minted by the\ndaemon when an ant first uses sense and kept in the ant's home, `.sense/id`, and in its identity record\n([`crate::AntIdentity::sense`]).",
+        "type": "string"
+      },
       "SequencedMessage": {
         "anyOf": [
           {
@@ -17653,6 +18001,29 @@
           "cost"
         ],
         "title": "Spent",
+        "type": "object"
+      },
+      "Stands": {
+        "description": "Where a move stands on one machine.",
+        "properties": {
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "step": {
+            "$ref": "#/components/schemas/MoveStep"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "step",
+          "updated_at"
+        ],
         "type": "object"
       },
       "Starter": {
@@ -26192,6 +26563,187 @@
         ]
       }
     },
+    "/v1/colonies/{c}/ants/moves": {
+      "get": {
+        "operationId": "get_colonies_c_ants_moves",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Select the colony entry of an ant literally named moves instead of listing moves.",
+            "in": "query",
+            "name": "name",
+            "schema": {
+              "enum": [
+                "moves"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MovePage"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "invalid_request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "unauthenticated",
+            "x-ants-codes": [
+              "unauthenticated",
+              "bad_signature",
+              "clock_skew",
+              "replayed",
+              "expired",
+              "revoked"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "not_found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "fenced"
+          },
+          "426": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "version_mismatch"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "rate_limited"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ],
+        "x-ants-policy": {
+          "auth": "device",
+          "capability": null,
+          "roles": [
+            "human",
+            "admin"
+          ],
+          "row": null
+        }
+      }
+    },
     "/v1/colonies/{c}/ants/{name}": {
       "get": {
         "operationId": "get_colonies_c_ants_name",
@@ -26368,6 +26920,396 @@
         "x-ants-scopes": [
           "colony"
         ]
+      }
+    },
+    "/v1/colonies/{c}/ants/{name}/avatar": {
+      "get": {
+        "operationId": "get_colonies_c_ants_name_avatar",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AntIdentity"
+                }
+              }
+            },
+            "description": "Success",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "invalid_request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "unauthenticated",
+            "x-ants-codes": [
+              "unauthenticated",
+              "bad_signature",
+              "clock_skew",
+              "replayed",
+              "expired",
+              "revoked"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "not_found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "fenced"
+          },
+          "426": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "version_mismatch"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "rate_limited"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ],
+        "x-ants-policy": {
+          "auth": "device",
+          "capability": null,
+          "roles": [
+            "human",
+            "admin",
+            "web",
+            "assistant_of",
+            "ant",
+            "keeper",
+            "server"
+          ],
+          "row": null
+        }
+      },
+      "put": {
+        "operationId": "put_colonies_c_ants_name_avatar",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AvatarRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AntIdentity"
+                }
+              }
+            },
+            "description": "Success",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "invalid_request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "unauthenticated",
+            "x-ants-codes": [
+              "unauthenticated",
+              "bad_signature",
+              "clock_skew",
+              "replayed",
+              "expired",
+              "revoked"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "forbidden",
+            "x-ants-codes": [
+              "forbidden",
+              "not_yours"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "not_found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "conflict",
+            "x-ants-codes": [
+              "conflict",
+              "idempotency_conflict",
+              "fenced",
+              "refused"
+            ]
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "invalid"
+          },
+          "426": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "version_mismatch"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "rate_limited"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ],
+        "x-ants-policy": {
+          "auth": "device",
+          "capability": null,
+          "roles": [
+            "human",
+            "admin"
+          ],
+          "row": null
+        }
       }
     },
     "/v1/colonies/{c}/ants/{name}/memories": {
@@ -34706,6 +35648,176 @@
         "x-ants-scopes": [
           "milestone:<id>"
         ]
+      }
+    },
+    "/v1/colonies/{c}/moves": {
+      "get": {
+        "operationId": "get_colonies_c_moves",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MovePage"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "invalid_request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "unauthenticated",
+            "x-ants-codes": [
+              "unauthenticated",
+              "bad_signature",
+              "clock_skew",
+              "replayed",
+              "expired",
+              "revoked"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "not_found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "fenced"
+          },
+          "426": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "version_mismatch"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "rate_limited"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ],
+        "x-ants-policy": {
+          "auth": "device",
+          "capability": null,
+          "roles": [
+            "human",
+            "admin"
+          ],
+          "row": null
+        }
       }
     },
     "/v1/colonies/{c}/notifications/{human}": {

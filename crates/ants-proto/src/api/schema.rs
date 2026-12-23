@@ -186,6 +186,9 @@ fn thread_parameters(path: &str, params: &mut Vec<Value>) {
 }
 
 fn extra_parameters(route: &super::Route, params: &mut Vec<Value>) {
+    if route.path.ends_with("/ants/moves") {
+        params.push(json!({"name":"name","in":"query","schema":{"type":"string","enum":["moves"]},"description":"Select the colony entry of an ant literally named moves instead of listing moves."}));
+    }
     if route.path.ends_with("/milestones/{id}") || route.path.ends_with("/ants/{name}/memories") {
         params.push(json!({"name":"cursor","in":"query","schema":{"type":"string"}}));
     }
@@ -252,7 +255,7 @@ fn operation_metadata(route: &super::Route, operation: &mut Value) {
     {
         operation["responses"]["200"]["headers"] = json!({"ETag":{"schema":{"type":"string"}}});
     }
-    if route.method == "PUT" && route.assistant() {
+    if route.method == "PUT" && (route.assistant() || route.path.ends_with("/ants/{name}/avatar")) {
         operation["responses"]["200"]["headers"] = json!({"ETag":{"schema":{"type":"string"}}});
     }
     if route.path == "/v1/colonies/{c}/channels/{name}" && route.method == "PUT"
@@ -483,6 +486,7 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
         "TrailRunPage" => page!(crate::TrailRun),
         "ColonyPage" => page!(crate::ColonyEntry),
         "AdminOrderPage" => page!(crate::AdminOrderItem),
+        "MovePage" => page!(crate::Move),
         "MachinePage" => page!(crate::MachineRecord),
         "RegistrationPage" => page!(super::RegistrationPending),
         "DeviceKeyPage" => page!(super::DeviceEntry),
@@ -518,6 +522,7 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
             "TrailRateReply" => super::TrailRateReply, "TipRetireRequest" => super::TipRetireRequest,
             "ColonyEntry" => crate::ColonyEntry, "HumanEntry" => crate::HumanEntry, "TeamDirectory" => crate::TeamDirectory,
             "ChannelEntry" => crate::ChannelEntry, "ChannelWrite" => crate::ChannelWrite, "MachineRecord" => crate::MachineRecord,
+            "AntIdentity" => crate::AntIdentity, "AvatarRequest" => crate::AvatarRequest,
             "ThreadTitle" => crate::ThreadTitle, "ThreadSummary" => crate::ThreadSummary,
             "ThreadMetadata" => super::ThreadMetadata, "NotifyPrefs" => crate::NotifyPrefs,
             "ColonySettings" => crate::ColonySettings, "Attachment" => crate::Attachment,

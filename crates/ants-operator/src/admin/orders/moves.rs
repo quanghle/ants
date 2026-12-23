@@ -5,15 +5,17 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+#[cfg(test)]
+use ants_proto::MoveStep;
 use ants_proto::{
-    AdminOp, AdminOrder, AdminOutcome, LeftWork, MACHINES_BUCKET, Machine, MoveRecord, MoveReport, MoveStep, Moves,
-    OrderState, UserId, Uuid, moves_key, subject,
+    AdminOp, AdminOrder, AdminOutcome, LeftWork, MACHINES_BUCKET, Machine, MoveRecord, MoveReport, Moves, OrderState,
+    UserId, moves_key, subject,
 };
+pub use ants_proto::{Move, Stands};
 use anyhow::{Context as _, Result, bail, ensure};
 use async_nats::jetstream;
 use chrono::{DateTime, Utc};
 use clap_complete::engine::ArgValueCandidates;
-use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::{Admin, POLL};
@@ -263,56 +265,6 @@ fn left_line(work: &LeftWork, from: &Machine) -> String {
     format!("Left on {from}: {} on branch {} with {}.", work.path.display(), work.branch, has.join(" and "))
 }
 
-/// A move as its two machines record it.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Move {
-    pub order: Uuid,
-    pub ant: UserId,
-    pub admin: UserId,
-    pub from: Machine,
-    pub to: Machine,
-    /// Whether it only checks that the ant can move.
-    pub check: bool,
-    pub started_at: DateTime<Utc>,
-    /// When either machine last got further.
-    pub updated_at: DateTime<Utc>,
-    /// Where it stands on the machine the ant leaves; none before that machine's daemon took the order.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source: Option<Stands>,
-    /// Where it stands on the machine the ant moves to.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target: Option<Stands>,
-}
-
-/// Where a move stands on one machine.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Stands {
-    pub step: MoveStep,
-    /// Why it failed, or what the step is tried again for.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    pub updated_at: DateTime<Utc>,
-}
-
-impl Move {
-    /// Whether either machine still has something to do for it.
-    pub fn in_progress(&self) -> bool {
-        self.source.iter().chain(&self.target).any(|stands| !stands.step.ended())
-    }
-
-    /// Its two machines, the one the ant leaves first, with where it stands on each.
-    pub fn sides(&self) -> [(&Machine, Option<&Stands>); 2] {
-        [(&self.from, self.source.as_ref()), (&self.to, self.target.as_ref())]
-    }
-
-    /// What holds it up, as its machines tell.
-    pub fn errors(&self) -> Vec<String> {
-        let error =
-            |(machine, stands): (&Machine, Option<&Stands>)| Some(format!("{machine}: {}", stands?.error.as_ref()?));
-        self.sides().into_iter().filter_map(error).collect()
-    }
-}
-
 /// The step a move stands at on a machine, in a word or two.
 pub fn step(stands: Option<&Stands>) -> &'static str {
     stands.map_or("not taken", |stands| stands.step.as_str())
@@ -332,31 +284,7 @@ pub async fn records(js: &jetstream::Context) -> Result<Vec<MoveRecord>> {
 
 /// The moves `records` are of, oldest first.
 pub fn merged(records: Vec<MoveRecord>) -> Vec<Move> {
-    let mut moves: BTreeMap<Uuid, Move> = BTreeMap::new();
-    for record in records {
-        let AdminOp::Move { to, check, .. } = &record.order.op else { continue };
-        let one = moves.entry(record.order.id).or_insert_with(|| Move {
-            order: record.order.id,
-            ant: record.order.ant.clone(),
-            admin: record.order.admin.clone(),
-            from: record.order.machine.clone(),
-            to: to.clone(),
-            check: *check,
-            started_at: record.started_at,
-            updated_at: record.updated_at,
-            source: None,
-            target: None,
-        });
-        one.started_at = one.started_at.min(record.started_at);
-        one.updated_at = one.updated_at.max(record.updated_at);
-        let stands = Stands { step: record.step, error: record.error, updated_at: record.updated_at };
-        if record.machine == one.from {
-            one.source = Some(stands);
-        } else if record.machine == one.to {
-            one.target = Some(stands);
-        }
-    }
-    moves.into_values().collect()
+    ants_proto::merge_moves(records)
 }
 
 /// `ants ant moves`: the moves in progress, a table or with `json` one per line.

@@ -643,7 +643,10 @@ impl Service {
             (
                 "GET" | "POST" | "PUT",
                 "/v1/colonies/{c}/ants"
+                | "/v1/colonies/{c}/moves"
+                | "/v1/colonies/{c}/ants/moves"
                 | "/v1/colonies/{c}/ants/{name}"
+                | "/v1/colonies/{c}/ants/{name}/avatar"
                 | "/v1/colonies/{c}/ants/{name}/memories"
                 | "/v1/colonies/{c}/ants/{name}/orders"
                 | "/v1/colonies/{c}/humans/{name}"
@@ -1033,6 +1036,7 @@ fn trail_body(path: &str, body: &[u8]) -> Vec<u8> {
     if plain.split('/').nth(4) == Some("trail-map")
         || plain.split('/').nth(4) == Some("trail-runs") && plain.ends_with("/rate")
         || tip_retire
+        || plain.split('/').nth(4) == Some("ants") && plain.ends_with("/avatar")
     {
         let mut effective = plain.as_bytes().to_vec();
         effective.push(0);

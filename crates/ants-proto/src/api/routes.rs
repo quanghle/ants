@@ -184,6 +184,7 @@ const MUTATE: &[Role] = &[Human, Admin, AssistantOf, Ant, Keeper, Server];
 const HUMAN_MUTATE: &[Role] = &[Human, Admin, Keeper, Server];
 const HUMAN_WRITE: &[Role] = &[Human, Admin];
 const CHANNEL_WRITE: &[Role] = &[Human, Admin, Server];
+const MOVE_READ: &[Role] = &[Human, Admin];
 const GRANT_READ: &[Role] = &[Human, Admin, Web, AssistantOf, Ant];
 const HELD_READ: &[Role] = &[Human, Admin, AssistantOf];
 const SPEND: &[Role] = &[Human, Admin, AssistantOf];
@@ -874,7 +875,18 @@ pub const ROUTES: &[Route] = &[
         &["trail-run:<id>"],
     ),
     route("GET", "/v1/colonies/{c}/ants", None, "ColonyPage", d(), &["colony"]),
+    route("GET", "/v1/colonies/{c}/ants/moves", None, "MovePage", policy(Auth::Device, MOVE_READ, None, None), &[]),
+    route("GET", "/v1/colonies/{c}/moves", None, "MovePage", policy(Auth::Device, MOVE_READ, None, None), &[]),
     route("GET", "/v1/colonies/{c}/ants/{name}", None, "ColonyEntry", d(), &["colony"]),
+    route("GET", "/v1/colonies/{c}/ants/{name}/avatar", None, "AntIdentity", d(), &[]),
+    route(
+        "PUT",
+        "/v1/colonies/{c}/ants/{name}/avatar",
+        Some("AvatarRequest"),
+        "AntIdentity",
+        policy(Auth::Device, HUMAN_WRITE, None, None),
+        &[],
+    ),
     route("GET", "/v1/colonies/{c}/ants/{name}/memories", None, "MemoriesReply", d(), &["colony"]),
     route(
         "GET",

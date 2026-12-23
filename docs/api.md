@@ -78,6 +78,21 @@ in the attempts bucket; if no daemon answers, it records it without checking whe
 returns `cancelled: true`. A message not waiting when a daemon answers is `404 not_found`. An assistant's request
 continues to go through the ant's daemon.
 
+`GET …/moves` and `GET …/ants/moves` list only active moves between machines to human and admin devices, including a
+source or target that is still working. They return `Page<Move>` with order, ant, admin, source and target machine,
+check flag, start and last update, and each machine's step and retry error if known. They never include the order's
+signature or package paths. On `…/ants/moves`, `?name=moves` selects the colony entry of an ant literally named
+`moves` instead of listing moves.
+`GET …/ants/{name}/avatar` returns the ant's public `AntIdentity` and its revision as `ETag`, or `404` until
+its daemon creates it. `PUT` on the same path is for human and admin devices: `AvatarRequest` omits a field to keep it,
+sets `seed` or `color` to a string to change it, or to `null` to reset it; an empty request is invalid. Colours are
+the twelve hue names, case-insensitive. It preserves all other identity fields, returns the stored identity and its
+revision as a quoted `ETag` in `200` responses, and accepts `If-Match` for compare-and-set (a quoted or unquoted
+revision). Malformed `If-Match`, including a wildcard or a list, returns `400 invalid_request`; a valid but stale
+revision returns `409 conflict`. `Idempotency-Key` is a UUID: a repeat with the same body and ant returns the first
+response. Web devices can read the avatar but do not mutate it or list moves; MCP tools and doctor need no new
+operation, and the existing admin order remains the move submission surface.
+
 `POST …/tasks/requests` takes a `TaskRequest` whose `id` equals `Idempotency-Key`; its `by` is the authenticated
 sender and `human` names a human or web device, not an ant. The answer is `TaskReply`, including the keeper's stored
 outcome for a repeat. `GET …/tasks/{id}`, `GET …/boards/{b}` and milestone detail carry the stored revision as

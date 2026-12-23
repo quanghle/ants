@@ -10,6 +10,7 @@
 //! - The ant's identity record decides who serves it: the source marks it moving ([`crate::MovedMark::moving`]), and one
 //!   compare-and-set on that mark either hands it to the target ([`crate::Arrived`]) or takes it back.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
@@ -132,6 +133,81 @@ impl MoveStep {
     pub fn ended(self) -> bool {
         matches!(self, Self::Done | Self::Failed)
     }
+}
+
+/// A move as its two machines record it, without their private package or paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Move {
+    pub order: Uuid,
+    pub ant: UserId,
+    pub admin: UserId,
+    pub from: Machine,
+    pub to: Machine,
+    pub check: bool,
+    pub started_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Stands>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<Stands>,
+}
+
+/// Where a move stands on one machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Stands {
+    pub step: MoveStep,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Move {
+    /// Whether either machine still has something to do for it.
+    pub fn in_progress(&self) -> bool {
+        self.source.iter().chain(&self.target).any(|stands| !stands.step.ended())
+    }
+
+    /// Its two machines, the one the ant leaves first, with where it stands on each.
+    pub fn sides(&self) -> [(&Machine, Option<&Stands>); 2] {
+        [(&self.from, self.source.as_ref()), (&self.to, self.target.as_ref())]
+    }
+
+    /// What holds it up, as its machines tell.
+    pub fn errors(&self) -> Vec<String> {
+        self.sides()
+            .into_iter()
+            .filter_map(|(machine, stands)| Some(format!("{machine}: {}", stands?.error.as_ref()?)))
+            .collect()
+    }
+}
+
+/// The moves the records are of, oldest first, with at most one side per machine.
+pub fn merge_moves(records: Vec<MoveRecord>) -> Vec<Move> {
+    let mut moves: BTreeMap<Uuid, Move> = BTreeMap::new();
+    for record in records {
+        let AdminOp::Move { to, check, .. } = &record.order.op else { continue };
+        let one = moves.entry(record.order.id).or_insert_with(|| Move {
+            order: record.order.id,
+            ant: record.order.ant.clone(),
+            admin: record.order.admin.clone(),
+            from: record.order.machine.clone(),
+            to: to.clone(),
+            check: *check,
+            started_at: record.started_at,
+            updated_at: record.updated_at,
+            source: None,
+            target: None,
+        });
+        one.started_at = one.started_at.min(record.started_at);
+        one.updated_at = one.updated_at.max(record.updated_at);
+        let stands = Stands { step: record.step, error: record.error, updated_at: record.updated_at };
+        if record.machine == one.from {
+            one.source = Some(stands);
+        } else if record.machine == one.to {
+            one.target = Some(stands);
+        }
+    }
+    moves.into_values().collect()
 }
 
 /// A moving ant's package: its home without its work, as one file on the source.

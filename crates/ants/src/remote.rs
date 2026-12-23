@@ -102,7 +102,7 @@ command_args!(Trail { #[arg(default_value = "list")] operation: default String, 
 command_args!(Remind { #[arg(default_value = "list", value_parser = ["list", "set"])] operation: default String, #[arg(long)] file: path Option<PathBuf> });
 command_args!(Status {});
 command_args!(Watch { #[arg(long)] scope: list Vec<String>, #[arg(long)] stream: opt Option<String>, #[arg(long)] json: flag bool });
-command_args!(Ant { #[arg(default_value = "list", value_parser = ["list", "show", "memories", "orders"])] operation: default String, name: maybe Option<String>, #[arg(long)] json: flag bool });
+command_args!(Ant { #[arg(default_value = "list", value_parser = ["list", "show", "memories", "orders", "moves", "avatar"])] operation: default String, name: maybe Option<String>, #[arg(long)] json: flag bool, #[arg(long, conflicts_with = "reset")] seed: opt Option<String>, #[arg(long)] reset: flag bool, #[arg(long, conflicts_with = "auto_color")] color: opt Option<String>, #[arg(long)] auto_color: flag bool, #[arg(long)] idempotency_key: opt Option<uuid::Uuid> });
 command_args!(Machines {});
 command_args!(Renew { file: pathpos Option<PathBuf>, #[arg(long)] store_key: flag bool });
 command_args!(Keys { #[arg(default_value = "list", value_parser = ["list"])] operation: default String });
@@ -182,6 +182,14 @@ pub(crate) struct Args {
     use_it: bool,
     #[arg(long, value_name = "UUID")]
     idempotency_key: Option<String>,
+    #[arg(long, value_name = "SEED")]
+    seed: Option<String>,
+    #[arg(long)]
+    reset: bool,
+    #[arg(long, value_name = "COLOR")]
+    color: Option<String>,
+    #[arg(long)]
+    auto_color: bool,
     #[arg(long)]
     peek: bool,
     #[arg(long, value_name = "DURATION")]
@@ -223,6 +231,8 @@ impl Args {
             ("--challenge", self.challenge),
             ("--idempotency-key", self.idempotency_key),
             ("--timeout", self.timeout),
+            ("--seed", self.seed),
+            ("--color", self.color),
         ] {
             if let Some(value) = value {
                 values.extend([name.to_owned(), value]);
@@ -241,6 +251,8 @@ impl Args {
             ("--peek", self.peek),
             ("--wait", self.wait),
             ("--follow", self.follow),
+            ("--reset", self.reset),
+            ("--auto-color", self.auto_color),
         ] {
             if enabled {
                 values.push(name.to_owned());
@@ -683,6 +695,8 @@ fn option_value(arg: &str) -> bool {
         "--challenge",
         "--fresh-creds",
         "--idempotency-key",
+        "--seed",
+        "--color",
     ]
     .contains(&arg)
 }
@@ -1448,10 +1462,33 @@ async fn ant_orders(api: &HttpApi, base: &str, name: &str, json: bool) -> Result
     Ok(())
 }
 
+async fn ant_avatar(api: &HttpApi, base: &str, human: &UserId, args: &[String], name: &str) -> Result<()> {
+    let name = name.parse()?;
+    let client = client(api, base, human);
+    let change = ants_proto::AvatarRequest {
+        seed: if flag(args, "--reset") { Some(None) } else { value(args, "--seed").map(Some) },
+        color: if flag(args, "--auto-color") { Some(None) } else { value(args, "--color").map(Some) },
+    };
+    if change.changes() {
+        let key =
+            value(args, "--idempotency-key").map(|key| key.parse()).transpose()?.unwrap_or_else(uuid::Uuid::now_v7);
+        return output(client.set_avatar(&name, &change, None, key).await?);
+    }
+    output(client.avatar(&name).await?.context("ant has no identity record")?)
+}
+
 async fn dispatch_actions(api: &HttpApi, base: &str, human: &UserId, args: &[String], command: &str) -> Result<()> {
     match command {
         "ant" | "machines" => {
             let words = words(args);
+            if command == "ant" && words.first().is_some_and(|word| word == "moves") {
+                let items = client(api, base, human).moves().await?;
+                return output(ants_proto::api::Page { items, next_cursor: None });
+            }
+            if command == "ant" && words.first().is_some_and(|word| word == "avatar") {
+                let name = words.get(1).context("give an ant for avatar")?;
+                return ant_avatar(api, base, human, args, name).await;
+            }
             if command == "ant" && (words.is_empty() || words.first().is_some_and(|word| word == "list")) {
                 let items = client(api, base, human).colony().await?;
                 return output(ants_proto::api::Page { items, next_cursor: None });
@@ -1466,6 +1503,8 @@ async fn dispatch_actions(api: &HttpApi, base: &str, human: &UserId, args: &[Str
                 let name = id(&words[1]);
                 if words.first().is_some_and(|v| v == "memories") {
                     format!("ants/{name}/memories")
+                } else if name == "moves" {
+                    "ants/moves?name=moves".into()
                 } else {
                     format!("ants/{name}")
                 }
