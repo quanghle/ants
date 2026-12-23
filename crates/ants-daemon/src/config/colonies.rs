@@ -3,49 +3,15 @@
 //! `ants login --colony` make to them in place ([`add`], [`use_colony`], [`remove`]), leaving the text around as it is,
 //! comments included.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use ants_proto::JsDomain;
 use anyhow::{Context as _, Result, bail};
-use serde::Deserialize;
 use toml_edit::{DocumentMut, Item, Table, value};
 
 use super::cli::CliDefaults;
-use super::{home_dir, resolve, write};
-
-/// The longest colony name, in bytes.
-pub const MAX_NAME: usize = 63;
-
-/// One `[colonies.<name>]` table, as written.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Section {
-    nats: Option<String>,
-    server: Option<String>,
-    creds: PathBuf,
-    js_domain: Option<JsDomain>,
-    forge: Option<String>,
-    auth_dir: Option<PathBuf>,
-    config: Option<PathBuf>,
-}
-
-/// What the CLI knows of one colony of the config file, its paths resolved.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Colony {
-    /// The local name, which no JWT carries.
-    pub name: String,
-    pub nats: String,
-    pub server: Option<String>,
-    /// The credentials of the person in this colony.
-    pub creds: PathBuf,
-    pub js_domain: Option<JsDomain>,
-    /// The origin of the colony's anthub, whose pull requests and merge queue `ants chat` shows; none without one.
-    pub forge: Option<String>,
-    /// Where `ants auth`, `ants signer` and `ants doctor` look for the colony's keys without `--dir`.
-    pub auth_dir: Option<PathBuf>,
-    /// The daemon config of this colony on this machine, which `ants doctor` reads without `--config`.
-    pub config: Option<PathBuf>,
-}
+use super::{home_dir, write};
+pub use ants_native::profiles::{Colony, MAX_NAME, check_name};
 
 /// Every colony of a config file, and the one `[cli]` `colony` makes the default.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -68,43 +34,8 @@ impl Profiles {
     /// is no colony name, a key a profile does not take or a profile without `nats` or `creds` is refused; whether
     /// `[cli]` `colony` names a defined colony is not checked here ([`Profiles::select`]).
     pub(super) fn parse(text: &str, path: &Path, home: &Path) -> Result<Self> {
-        #[derive(Deserialize)]
-        struct View {
-            #[serde(default)]
-            colonies: std::collections::BTreeMap<String, Section>,
-            #[serde(default)]
-            cli: Cli,
-        }
-        #[derive(Default, Deserialize)]
-        struct Cli {
-            colony: Option<String>,
-        }
-        let view: View = toml::from_str(text).with_context(|| format!("parsing config {}", path.display()))?;
-        let base = path.parent().unwrap_or(Path::new("."));
-        let mut colonies = std::collections::BTreeMap::new();
-        for (name, section) in view.colonies {
-            check_name(&name).with_context(|| format!("config {}: [colonies.{name}]", path.display()))?;
-            check_forge(section.forge.as_deref())
-                .with_context(|| format!("config {}: [colonies.{name}]", path.display()))?;
-            if section.nats.is_none() && section.server.is_none() {
-                bail!("config {}: [colonies.{name}] needs nats or server", path.display());
-            }
-            if let Some(server) = section.server.as_deref() {
-                super::cli::check_http_server(server)?;
-            }
-            let colony = Colony {
-                nats: section.nats.unwrap_or_default(),
-                server: section.server,
-                creds: resolve(&section.creds, base, home),
-                js_domain: section.js_domain,
-                forge: section.forge,
-                auth_dir: section.auth_dir.map(|dir| resolve(&dir, base, home)),
-                config: section.config.map(|config| resolve(&config, base, home)),
-                name: name.clone(),
-            };
-            colonies.insert(name, colony);
-        }
-        Ok(Self { default: view.cli.colony, colonies })
+        let native = ants_native::profiles::Profiles::parse(text, path, home)?;
+        Ok(Self { default: native.default, colonies: native.colonies })
     }
 
     /// The colony `explicit` names (`--colony`, `ANTS_COLONY`), else the default one; none when neither is named. Fails
@@ -132,27 +63,7 @@ impl Profiles {
 
 /// Whether `forge`, if any, is the origin of a bus forge: `[cli]` `forge` and `[colonies.<name>]` `forge`.
 pub(super) fn check_forge(forge: Option<&str>) -> Result<()> {
-    match forge {
-        Some(forge) if !ants_proto::forge::origin_ok(forge) => {
-            bail!(
-                "forge = {forge:?} is no origin of a forge: an http or https URL of a host, no path, no trailing slash"
-            )
-        }
-        _ => Ok(()),
-    }
-}
-
-/// Whether `name` is a colony name: `[a-z0-9][a-z0-9_-]*`, at most [`MAX_NAME`] bytes.
-pub fn check_name(name: &str) -> Result<()> {
-    let mut bytes = name.bytes();
-    let first_ok = bytes.next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
-    let rest_ok = bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
-    if !first_ok || !rest_ok || name.len() > MAX_NAME {
-        bail!(
-            "{name:?} is not a colony name: lowercase letters, digits, - and _, starting with a letter or digit, at most {MAX_NAME} bytes"
-        );
-    }
-    Ok(())
+    ants_native::profiles::check_forge(forge)
 }
 
 /// A colony to add to the file, by the keys of its table.

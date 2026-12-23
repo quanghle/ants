@@ -490,10 +490,7 @@ pub fn parse(text: &str, path: &Path, home: &Path) -> Result<Loaded> {
 }
 
 pub(crate) fn resolve(path: &Path, base: &Path, home: &Path) -> PathBuf {
-    match path.strip_prefix("~") {
-        Ok(rest) => home.join(rest),
-        Err(_) => base.join(path),
-    }
+    ants_native::resolve(path, base, home)
 }
 
 #[cfg(test)]

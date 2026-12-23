@@ -261,15 +261,7 @@ pub fn with_cli_login(path: &Path, nats: &str, creds: &Path) -> Result<Option<(S
 }
 
 pub(super) fn check_http_server(url: &str) -> Result<()> {
-    let parsed = url::Url::parse(url)?;
-    if !matches!(parsed.scheme(), "http" | "https")
-        || parsed.host_str().is_none()
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        bail!("server = {url:?} is not an HTTP(S) service URL");
-    }
-    Ok(())
+    ants_native::profiles::check_http_server(url)
 }
 
 /// Set HTTP credentials without putting an HTTP URL in the NATS field.

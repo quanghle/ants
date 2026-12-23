@@ -13,6 +13,7 @@ agent-client-protocol = { workspace = true, features = ["unstable_end_turn_token
 ants-process.workspace = true
 ants-proto.workspace = true
 ants-client.workspace = true
+ants-native.workspace = true
 ants-sense.workspace = true
 ants-trail.workspace = true
 anyhow.workspace = true

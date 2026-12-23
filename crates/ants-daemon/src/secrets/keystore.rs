@@ -17,7 +17,7 @@ use anyhow::{Result, bail};
 use crate::sync::MutexExt as _;
 
 /// The service under which seeds are stored.
-pub const SERVICE: &str = "ants";
+pub const SERVICE: &str = ants_native::SERVICE;
 
 /// A credential store of seeds, by public key.
 pub trait Store: Send + Sync {

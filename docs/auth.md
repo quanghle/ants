@@ -27,6 +27,53 @@ ants auth user anthub --forge --js-domain hub            # anthub.creds (the for
 ants auth user alice --human --store-key --js-domain hub  # seed stored in OS credential store
 ```
 
+## Native Anthub device signing
+
+Native Anthub clients can pin `ants-device` and `ants-proto` at the same Ants revision. The standalone fixture
+`cargo run -p ants-device --example consumer -- --creds FILE --origin https://anthub.example` selects a manual file
+and signs locally; it prints only `signed`. `--config FILE [--colony NAME]` selects an Ants managed profile instead.
+Conflicting or repeated selection flags are refused. `--protocol 1` adds the protocol to the proof. The fixture sends
+nothing and is not an Ants CLI command.
+
+```rust
+use ants_device::{Source, select, sign_in};
+
+let selection = select(Source::Managed {
+    config: "/home/alice/.ants/config.toml".into(),
+    colony: Some("work".into()),
+})?;
+// Match the consumer's previously bound issuer/device before signing.
+let proof = sign_in(&selection, "https://anthub.example", Some(1))?;
+// Send proof.jwt(), proof.at(), proof.protocol() and unpadded base64url of proof.signature().
+```
+
+Manual selection is the first specified `--creds`, `ANTHUB_CREDS`, `ANTS_CREDS`, then Anthub's configured default:
+pass exactly that file, including a stored reference. No failure falls back to another file or managed identity.
+Only when all four are absent may the consumer request managed selection: the nonempty `ANTS_CONFIG` or
+`~/.ants/config.toml`, and an explicit local colony name or `ANTS_COLONY`. An explicit name wins over `[cli].colony`;
+without either, `[cli].creds` and `[cli].forge` apply. The config's credential file remains required even when the
+seed is in the OS store. Unknown `[cli]` keys are refused, not ignored. A managed reference must be a human terminal
+device with a device ID and stored signing key;
+inline managed seeds and web device credentials are refused. The store is keyed by public key, not by a human or
+default device: losing the file requires restoring its current reference or enrolling again. No store entries are
+enumerated. A configured forge must exactly match the caller's trusted origin; without one, Anthub establishes trust
+independently. The proof is sensitive: it is not automatically serialized and its debug output is redacted.
+
+Errors are closed and do not expose credential or backend text. A missing key, locked store, denial or unavailable
+backend never prompts or launches login. Unlock the keychain or keyring separately, grant access outside Git, restore
+the matching current reference or enroll again. Renew credentials with Ants; a new device or issuer under the same
+name needs fresh selection. A user JWT with a malformed or future `nbf` (not-before) claim is refused before a stored
+key is read. macOS disables legacy Keychain user interaction for the lookup and restores the previous process setting;
+a locked keychain reports locked when known, while ambiguous authorization failures are unavailable. Linux checks
+Secret Service collections before searching: if none is exposed it reports missing, and if all are locked it reports
+locked without searching or prompting. It reads through one noninteractive D-Bus connection without an external
+helper or an unlock or consent prompt. If an exact search finds no entry and a collection is locked, it reports locked
+rather than guessing that the entry is absent; it never enumerates collection items. Windows uses Credential Manager
+without a prompt.
+Other platforms do not support noninteractive stored references. Manual inline files are available on all platforms.
+Anthub verifies issuer trust, membership and revocation in the issuing colony; signing does not renew Ants access or
+mutate the store. Forge sign-out leaves Ants credentials untouched.
+
 `server.conf` holds what makes the hub's `nats-server` trust the colony: the operator JWT, the system account, the
 store account and the bus's account, `max_control_line: 65536` so permission JWTs fit in `CONNECT`, and the feature
 flags the credentials need, `feature_flags { js_ack_fc_v2: true, js_api_reply_v2: true }`: v2 ack and flow control

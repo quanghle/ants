@@ -6,7 +6,13 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use nkeys::{KeyPair, XKey};
 
 use super::Finding;
-use crate::secrets::keystore::{self, Store};
+#[cfg(test)]
+use crate::secrets::keystore;
+use crate::secrets::keystore::Store;
+use ants_native::creds;
+
+pub use ants_native::creds::Seed;
+pub use ants_native::creds::{seed as seed_of, stored_text, text, xkey as xkey_of, xkey_block};
 
 /// The text of the credentials file at `path`.
 pub(super) fn read(path: &Path) -> Result<String> {
@@ -21,83 +27,7 @@ pub fn jwt(path: &Path) -> Result<String> {
 
 /// The user JWT of a `.creds` file's text: the line after the `BEGIN NATS USER JWT` marker.
 pub(super) fn creds_jwt(creds: &str) -> Option<&str> {
-    creds_block(creds, "BEGIN NATS USER JWT")
-}
-
-const SEED_MARKER: &str = "BEGIN USER NKEY SEED";
-const STORED_MARKER: &str = "BEGIN ANTS STORED NKEY";
-const XKEY_SEED_MARKER: &str = "BEGIN ANTS XKEY SEED";
-const STORED_XKEY_MARKER: &str = "BEGIN ANTS STORED XKEY";
-
-fn creds_block<'a>(creds: &'a str, marker: &str) -> Option<&'a str> {
-    let mut lines = creds.lines().map(str::trim);
-    lines.find(|line| line.starts_with("---") && line.contains(marker))?;
-    lines.find(|line| !line.is_empty()).filter(|line| !line.starts_with("---"))
-}
-
-/// Where the NKey seed of a `.creds` file is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Seed<'a> {
-    /// In the file, as written by `ants auth` and nats tools.
-    File(&'a str),
-    /// In the OS credential store ([`keystore`]), under this public key.
-    Stored(&'a str),
-}
-
-/// Where the seed of a `.creds` file's text is, if it says.
-pub fn seed_of(creds: &str) -> Option<Seed<'_>> {
-    creds_block(creds, SEED_MARKER).map(Seed::File).or_else(|| creds_block(creds, STORED_MARKER).map(Seed::Stored))
-}
-
-/// Where the encryption key seed of a human's `.creds` file text is, if it says: in an `ANTS XKEY SEED` block after
-/// the NKey seed, or in the OS credential store under the public key of an `ANTS STORED XKEY` block.
-pub fn xkey_of(creds: &str) -> Option<Seed<'_>> {
-    creds_block(creds, XKEY_SEED_MARKER)
-        .map(Seed::File)
-        .or_else(|| creds_block(creds, STORED_XKEY_MARKER).map(Seed::Stored))
-}
-
-/// The block keeping an encryption key seed, or the public key of the one stored, appended to the text of a `.creds`
-/// file. nats tools read only a file's first two blocks, the user JWT and the NKey seed, so they ignore it.
-pub fn xkey_block(seed: Seed<'_>) -> String {
-    match seed {
-        Seed::File(seed) => format!(
-            "\n************************* IMPORTANT *************************\n\
-             The XKEY seed below opens the messages sealed for this device: only ants reads it.\n\n\
-             -----BEGIN ANTS XKEY SEED-----\n{seed}\n------END ANTS XKEY SEED------\n"
-        ),
-        Seed::Stored(key) => format!(
-            "\n************************* IMPORTANT *************************\n\
-             The XKEY seed of this device is in the OS credential store under the public key below.\n\n\
-             -----BEGIN ANTS STORED XKEY-----\n{key}\n------END ANTS STORED XKEY------\n"
-        ),
-    }
-}
-
-/// The text of a `.creds` file holding `jwt` and `seed`, as nats tools write it.
-pub fn text(jwt: &str, seed: &str) -> String {
-    format!(
-        "-----BEGIN NATS USER JWT-----\n{jwt}\n------END NATS USER JWT------\n\n\
-         ************************* IMPORTANT *************************\n\
-         NKEY Seed printed below can be used to sign and prove identity.\n\
-         NKEYs are sensitive and should be treated as secrets.\n\n\
-         -----BEGIN USER NKEY SEED-----\n{seed}\n------END USER NKEY SEED------\n\n\
-         *************************************************************\n"
-    )
-}
-
-/// The text of a `.creds` file holding `jwt`, whose seed is in the OS credential store under the public key `key`.
-pub fn stored_text(jwt: &str, key: &str) -> String {
-    format!(
-        "-----BEGIN NATS USER JWT-----\n{jwt}\n------END NATS USER JWT------\n\n\
-         ************************* IMPORTANT *************************\n\
-         The NKEY seed of this user is not in this file but in the OS credential store,\n\
-         under the service \"{service}\" and the public key below: only ants reads it.\n\
-         `ants keys unstore FILE` moves it back into the file.\n\n\
-         -----BEGIN ANTS STORED NKEY-----\n{key}\n------END ANTS STORED NKEY------\n\n\
-         *************************************************************\n",
-        service = keystore::SERVICE
-    )
+    creds::jwt(creds)
 }
 
 /// The user JWT and key of the `.creds` file at `path`, whose seed is in the file or in `store`. A seed stored for

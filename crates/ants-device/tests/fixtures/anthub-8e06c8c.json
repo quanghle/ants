@@ -1,0 +1,14 @@
+[
+  {
+    "origin": "https://hub.example",
+    "at": 1700000000,
+    "protocol": null,
+    "statement": "anthub-sign-in\nhttps://hub.example\n1700000000"
+  },
+  {
+    "origin": "https://hub.example",
+    "at": 1700000000,
+    "protocol": 1,
+    "statement": "anthub-sign-in\nhttps://hub.example\n1700000000\nprotocol=1"
+  }
+]
