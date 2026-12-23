@@ -30,30 +30,43 @@ tests, or a built test binary the script does not parse, fails the check. `I/N` 
 `1/2/3` exit 2), and `-- -p PKG` limits the doc tests, which run in shard 1, to that package. Start and finish
 timestamps in each job's log show its elapsed time. Every shard builds with `ants-server/host` enabled, so shard 1 does not
 compile the service again for the host and CLI tests; the host tests are assigned like any other test. The node E2E
-fixture also uses that feature in CI and the prepared Rust toolchain from Cargo, so it does not trigger separate
-toolchain downloads in concurrent shards. Both test and dev profiles omit debug info, including the nested service
-build, so it does not exhaust the shared target's size bound. The check installs the
+fixture uses the `ants-server` binary beside `ants-node` when `ANTS_E2E_SERVICE_BINARY=1` (exported by the shard script)
+and fails if it is missing; local runs retain their default Cargo build, using `ANTS_E2E_SERVICE_HOST=1` and the prepared
+Rust toolchain when requested. Both test and dev profiles omit debug info, so a nested service build does not exhaust
+the shared target's size bound. The check installs the
 pinned `nats-server` and fails if a test dependency is missing. Its archive is kept in `~/.cache/ants-ci/nats-server`
 (under `ANTS_CI_CACHE`) and used from there while its digest matches the pin, so a runner downloads it from GitHub once;
 a download gives up within four minutes rather than stalling the shard (`scripts/nats-server.sh`, tested by
 `scripts/test-nats-server.sh`).
+On the 8 GB Linux runners, each shard first builds `ants-node`'s binary and the `ants-proto` API and `ants-server` host
+CLI integration targets with the host feature and workspace feature resolution at three Cargo jobs to warm shared
+dependencies, then builds the whole workspace at one job so its large test targets, including `ants-daemon`'s library
+tests, do not compile together. The full build still includes every target and feature; the warmup runs no tests.
+Both phases print their start and sample cgroup `memory.current`, `memory.swap.current` and
+`memory.stat`'s `anon` every second, reporting each maximum separately and logging progress about once a minute,
+including the largest sampled `rustc` process's RSS (KiB) and crate name, so a timed-out phase retains evidence.
+The workspace build sample ends before the tests or doc tests run. `memory.current` includes page cache; use anonymous
+memory and swap to compare build pressure.
+The 30-minute shard and four test threads stay unchanged.
 A shard builds in a persistent workspace of its runner rather than in its fresh checkout: `scripts/ci-workspace.sh`
 (`scripts/ci-test.sh` is the shard's own script) keeps a git clone with its `target` directory under
 `~/.cache/ants-ci` (`ANTS_CI_CACHE`), up to three slots named `test-1` to `test-3` (`ANTS_CI_SLOTS`), each held by one
 job at a time with `flock`, moves it to the commit under test, and so recompiles only the crates that changed or
 depend on one that did. A checkout cannot share its build: tests compile their package directory into their binaries
-(`env!("CARGO_MANIFEST_DIR")`), and a checkout lives at a new path for each job. A `target` above 6 GiB
-(`ANTS_CI_TARGET_MAX_MB`) is removed first, and so is one built by another toolchain (a hash of `rustc -vV`, kept in
-`target/.ants-ci-rustc`): cargo would rebuild every crate beside the old artifacts, about 3.7 GB more, which the
-smallest runners have no room for. A change of `Cargo.lock` keeps the target: cargo rebuilds only the packages that
+(`env!("CARGO_MANIFEST_DIR")`), and a checkout lives at a new path for each job. A `target` above 6 GiB is removed
+first (`ANTS_CI_TARGET_MAX_MB` overrides that bound). A target built by another toolchain (a hash of
+`rustc -vV`, kept in `target/.ants-ci-rustc`) is also removed: cargo would rebuild every crate beside the old
+artifacts, about 3.7 GB more, which the smallest runners have no room for. A change of `Cargo.lock` keeps the target: cargo rebuilds only the packages that
 changed and the crates depending on them, and the size bound covers their growth. The log reports its size before and after the shard and
-the disk left free. A failed shard also reports Linux cgroup v2 memory limits, usage and the `memory.events` counters
-before and after the command when available; `oom` and `oom_kill` increasing together indicate an OOM kill in that
-cgroup, not which process was killed. The files are read from the job's cgroup (`/proc/self/cgroup`, under
-`/sys/fs/cgroup`); when its path is unavailable the mounted root is used. `ANTS_CI_CGROUP_ROOT` and
-`ANTS_CI_CGROUP_FILE` override those paths. Missing counters are reported as unavailable; the disk report does not
-measure memory. Three slots of 6 GiB fit the smallest runners, some of which keep under 5 GiB free: raise the bound
-only on a runner whose logs show the room for three larger slots. With no `flock`, no git or no free slot the shard
+the disk left free. Linux cgroup v2 memory limits, usage and `memory.events` are reported when available, including on
+successful shards; failures report missing counters too. The log includes `memory.current` before and after the command;
+`memory.peak` is the cgroup's lifetime peak, not a per-build reset. The separate build samples above are the
+run-scoped measurements and include all concurrent processes in the cgroup. `oom` and
+`oom_kill` increasing together indicate an OOM kill in that cgroup, not which process was killed. The files are read
+from the job's cgroup (`/proc/self/cgroup`, under `/sys/fs/cgroup`); when its path is unavailable the mounted root is
+used. `ANTS_CI_CGROUP_ROOT` and `ANTS_CI_CGROUP_FILE` override those paths. Missing counters are reported as unavailable;
+the disk report does not measure memory. Three slots of 6 GiB fit the smallest runners, some of which keep under 5 GiB
+free: an override should only raise the bound on a runner whose logs show the room for three larger slots. With no `flock`, no git or no free slot the shard
 builds in the checkout, as it does with `anthub ci run test` on a machine without `flock`. The log's `ci-workspace:`
 line names the host, the slot and the commit of its last run.
 The slots are not a trust boundary: pull request trials and merge queue runs take the same slots, and a job runs as the

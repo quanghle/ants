@@ -10,13 +10,15 @@
 # checkout that runs it, which rewrites only the files that differ from the slot's last commit, and so rebuilds only the
 # crates that changed or depend on one that did. Its target directory is removed first when it is above
 # $ANTS_CI_TARGET_MAX_MB (default 6144), or when the toolchain (`rustc -vV`) changed since its last build, which would
-# rebuild everything beside the old artifacts: this bounds the disk a slot takes. The log reports its size before and
-# after the command, and the space left on the cache's file system. A failed command also reports the Linux cgroup v2
-# memory limits, usage and OOM counters before and after the command when available.
+# rebuild everything beside the old artifacts. The log reports its size before and after the command, and the space left on
+# the cache's file system. Linux cgroup v2 memory limits, usage and OOM counters are reported when available, including
+# for successful commands; failures report missing counters too.
 #
 # Where this cannot be done (no flock or git, an unwritable cache, no free slot) the command runs in the checkout as it
 # is, as it would without this script.
 set -u
+
+. "$(dirname "$0")/ci-memory.sh"
 
 [ $# -ge 2 ] || { echo "usage: scripts/ci-workspace.sh NAME COMMAND [ARG...]" >&2; exit 2; }
 name=$1
@@ -79,28 +81,6 @@ target_mb() {
 free_mb() {
     df -Pk "$cache" | awk 'NR == 2 { print int($4 / 1024) }'
 }
-cgroup_root=${ANTS_CI_CGROUP_ROOT:-/sys/fs/cgroup}
-cgroup_file=${ANTS_CI_CGROUP_FILE:-/proc/self/cgroup}
-cgroup() {
-    if [ -r "$cgroup_file" ]; then
-        while read -r line; do
-            case $line in
-            0::*)
-                path=${line#0::}
-                case /$path/ in
-                */../*) continue ;;
-                esac
-                [ "$path" = / ] && break
-                if [ -d "$cgroup_root/${path#/}" ]; then
-                    echo "$cgroup_root/${path#/}"
-                    return
-                fi
-                ;;
-            esac
-        done <"$cgroup_file"
-    fi
-    echo "$cgroup_root"
-}
 memory_events() {
     if [ -r "$1/memory.events" ]; then
         awk '{ printf "%s%s=%s", sep, $1, $2; sep = "," } END { if (sep) print ""; else print "unavailable" }' "$1/memory.events"
@@ -108,9 +88,13 @@ memory_events() {
         echo unavailable
     fi
 }
-memory_fail() {
+memory_current() {
+    if [ -r "$1/memory.current" ]; then cat "$1/memory.current"; else echo unavailable; fi
+}
+memory_report() {
     group=$1
-    before=$2
+    current_before=$2
+    events_before=$3
     if [ ! -d "$group" ]; then
         echo "ci-workspace: cgroup v2 memory unavailable ($group)" >&2
         return
@@ -122,7 +106,8 @@ memory_fail() {
             printf ' %s=%s' "$key" "$value" >&2
         fi
     done
-    printf ' memory.events.before=%s memory.events.after=%s\n' "$before" "$(memory_events "$group")" >&2
+    printf ' memory.events.before=%s memory.events.after=%s memory.current.before=%s\n' \
+        "$events_before" "$(memory_events "$group")" "$current_before" >&2
 }
 # A new compiler makes every artifact stale: cargo rebuilds them all beside the old ones, which it keeps, doubling a
 # full target. A change of locked packages rebuilds only them and their dependents, which the size bound covers.
@@ -148,9 +133,13 @@ fi
 echo "ci-workspace: $(hostname) $name-$slot at $(git -C "$dir" rev-parse --short HEAD), last at $prev, ready in $(($(date +%s) - start)) s, target $used_mb MB of $max_mb MB, $(free_mb) MB free" >&2
 cd "$dir" || exit 1
 group=$(cgroup)
-before=$(memory_events "$group")
+current_before=$(memory_current "$group")
+events_before=$(memory_events "$group")
 "$@" 9>&-
 status=$?
-[ "$status" -eq 0 ] || memory_fail "$group" "$before"
+if [ "$status" -ne 0 ] || [ -r "$group/memory.current" ] || [ -r "$group/memory.peak" ] ||
+    [ -r "$group/memory.events" ]; then
+    memory_report "$group" "$current_before" "$events_before"
+fi
 echo "ci-workspace: $name-$slot target $(target_mb) MB after the command, $(free_mb) MB free" >&2
 exit "$status"

@@ -2,7 +2,8 @@
 # Tests of scripts/ci-workspace.sh, the persistent workspaces of CI's test shards: a slot keeps its target across runs
 # and across changes of Cargo.lock, removes it when the toolchain changes, keeps it while rustc cannot answer, adopts
 # a target built before the slot recorded its toolchain, and removes one over ANTS_CI_TARGET_MAX_MB, its ready line
-# then giving the size left; failed commands report cgroup v2 memory and the OOM counter change, without changing status.
+# then giving the size left; commands report cgroup v2 memory and the OOM
+# counter change, without changing status.
 # Runs in seconds in a throwaway directory, with a
 # stand-in rustc, and a stand-in flock where the system has none (the locking is not under test).
 set -euo pipefail
@@ -31,6 +32,7 @@ export PATH=$work/bin:$PATH ANTS_CI_CACHE=$work/cache ANTS_CI_SLOTS=1
 unset ANTS_CI_TARGET_MAX_MB
 
 cp "$script" "$work/repo/scripts/ci-workspace.sh"
+cp "$(dirname "$script")/ci-memory.sh" "$work/repo/scripts/ci-memory.sh"
 echo /target >"$work/repo/.gitignore"
 lock() {
     cat >"$work/repo/Cargo.lock" <<EOF
@@ -93,6 +95,10 @@ expect built "a target over the bound"
 grep -q "target is 2 MB, over 1 MB" "$work/log" || fail "the log does not give the size removed"
 grep -q "ready in .*, target 0 MB of 1 MB" "$work/log" || fail "the ready line does not give the size left"
 
+unset ANTS_CI_TARGET_MAX_MB
+expect kept "a target below the default bound"
+grep -q 'target 0 MB of 6144 MB' "$work/log" || fail "the default 6 GiB bound was not reported"
+
 export ANTS_CI_CGROUP_ROOT=$work/cgroup ANTS_CI_CGROUP_FILE=$work/cgroup-list
 mkdir -p "$work/cgroup/runner/job"
 printf '0::/runner/job\n' >"$work/cgroup-list"
@@ -115,8 +121,12 @@ fi
 grep -q 'cgroup v2 memory at .*/runner/job: memory.current=42 memory.peak=42 memory.max=max memory.high=42 memory.swap.current=42 memory.swap.max=max memory.events.before=oom=0,oom_kill=0 memory.events.after=oom=1,oom_kill=1' "$work/log" ||
     fail "the command's cgroup memory and OOM counter change were not reported"
 
-if (cd "$work/repo" && scripts/ci-workspace.sh t sh -c 'exit 0' >"$work/out" 2>"$work/log"); then
-    if grep -q 'cgroup v2 memory' "$work/log"; then fail "successful commands reported memory diagnostics"; fi
+if (cd "$work/repo" && scripts/ci-workspace.sh t sh -c \
+    'printf "64\n" >"$ANTS_CI_CGROUP_ROOT/runner/job/memory.current"' >"$work/out" 2>"$work/log"); then
+    grep -q 'cgroup v2 memory at .*/runner/job: memory.current=64 memory.peak=42' "$work/log" ||
+        fail "a successful command did not report current and peak cgroup memory"
+    grep -q 'memory.current.before=42' "$work/log" || fail "a successful command did not report initial memory"
+    printf '42\n' >"$work/cgroup/runner/job/memory.current"
 else
     fail "a successful command was reported as failed"
 fi

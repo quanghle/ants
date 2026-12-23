@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests shared host builds, debug-free Cargo profiles and doc tests in shard 1 only.
+# Tests the Linux shard's bounded build phases, shared host feature and doc-test assignment without running a real build.
 set -euo pipefail
 
 scripts=$(cd "$(dirname "$0")" && pwd)
@@ -13,7 +13,7 @@ fail() {
 }
 
 mkdir -p "$work/repo/scripts" "$work/repo/crates/ants" "$work/bin"
-cp "$scripts/ci-test.sh" "$scripts/test-shard.sh" "$work/repo/scripts/"
+cp "$scripts/ci-test.sh" "$scripts/ci-memory.sh" "$scripts/test-shard.sh" "$work/repo/scripts/"
 printf 'name = "ants"\n' >"$work/repo/crates/ants/Cargo.toml"
 cat >"$work/repo/scripts/nats-server.sh" <<'EOF'
 #!/bin/sh
@@ -24,14 +24,69 @@ cat >"$work/bin/cargo" <<'EOF'
 #!/bin/sh
 set -eu
 [ "$CARGO_PROFILE_TEST_DEBUG" = 0 ] && [ "$CARGO_PROFILE_DEV_DEBUG" = 0 ] &&
-    [ "$CARGO_INCREMENTAL" = 0 ] && [ "$ANTS_E2E_SERVICE_HOST" = 1 ] ||
+    [ "$CARGO_INCREMENTAL" = 0 ] && [ "$ANTS_E2E_SERVICE_HOST" = 1 ] && [ "$ANTS_E2E_SERVICE_BINARY" = 1 ] ||
     { echo "missing shard Cargo profile or service fixture settings" >&2; exit 1; }
 printf '%s\n' "$*" >>"$work/cargo"
+sample() {
+    phase=$1
+    high=$2
+    swap_high=$3
+    anon_high=$4
+    low=$5
+    swap_low=$6
+    anon_low=$7
+    printf '%s\n' "$high" >"$ANTS_CI_CGROUP_ROOT/runner/job/memory.current"
+    printf '%s\n' "$swap_high" >"$ANTS_CI_CGROUP_ROOT/runner/job/memory.swap.current"
+    printf 'file 999\ninactive_anon 999\nanon %s\n' "$anon_high" >"$ANTS_CI_CGROUP_ROOT/runner/job/memory.stat"
+    if [ "$phase" = warmup ]; then
+        printf '321 warmup_crate\n' >"$work/process"
+    else
+        printf '654 ants_daemon\n' >"$work/process"
+    fi
+    IFS= read -r _ <"$work/ready-$phase"
+    printf 'wake\n' >"$work/wake-$phase"
+    IFS= read -r _ <"$work/ready-$phase"
+    printf '%s\n' "$low" >"$ANTS_CI_CGROUP_ROOT/runner/job/memory.current"
+    printf '%s\n' "$swap_low" >"$ANTS_CI_CGROUP_ROOT/runner/job/memory.swap.current"
+    printf 'file 999\ninactive_anon 999\nanon %s\n' "$anon_low" >"$ANTS_CI_CGROUP_ROOT/runner/job/memory.stat"
+    printf '100 small_crate\n' >"$work/process"
+}
 case " $* " in
-    *" --no-run "*) printf '{"manifest_path":"%s/repo/crates/ants/Cargo.toml","target":{"kind":["test"],"name":"suite"},"profile":{"test":true},"executable":"%s/bin/suite"}\n' "$work" "$work" ;;
-    *" --doc "*) ;;
+    *" --bin ants-node "*)
+        [ "${FAIL_WARMUP:-0}" != 1 ] || exit 23
+        [ "${ANTS_TEST_MEMORY:-0}" = 0 ] || sample warmup 100 11 41 20 2 4 ;;
+    *" --no-run "*)
+        [ "${ANTS_TEST_MEMORY:-0}" = 0 ] || sample workspace 200 22 52 30 3 5
+        printf '{"manifest_path":"%s/repo/crates/ants/Cargo.toml","target":{"kind":["test"],"name":"suite"},"profile":{"test":true},"executable":"%s/bin/suite"}\n' "$work" "$work" ;;
+    *" --doc "*)
+        if [ "${ANTS_TEST_MEMORY:-0}" = 1 ]; then
+            printf '900\n' >"$ANTS_CI_CGROUP_ROOT/runner/job/memory.current"
+            printf '99\n' >"$ANTS_CI_CGROUP_ROOT/runner/job/memory.swap.current"
+            printf 'anon 90\n' >"$ANTS_CI_CGROUP_ROOT/runner/job/memory.stat"
+        fi ;;
     *) echo "unexpected cargo invocation: $*" >&2; exit 1 ;;
 esac
+printf '%s\n' "${CARGO_BUILD_JOBS:-unset}" >>"$work/jobs"
+EOF
+cat >"$work/bin/sleep" <<'EOF'
+#!/usr/bin/env bash
+if [ "${ANTS_TEST_MEMORY:-0}" = 1 ]; then
+    printf 'ready\n' >"$work/ready-$ANTS_CI_MEMORY_PHASE"
+    IFS= read -r -t 1 _ <>"$work/wake-$ANTS_CI_MEMORY_PHASE" || :
+else
+    exec /bin/sleep "$@"
+fi
+EOF
+cat >"$work/bin/ps" <<'EOF'
+#!/bin/sh
+if [ "${ANTS_TEST_MEMORY:-0}" = 1 ]; then
+    if [ -r "$work/process" ]; then
+        read -r rss crate <"$work/process"
+        printf '1 999 /bin/bash --crate-name ignored\n2 900 /bin/rustc --crate-name invalid.crate\n3 %s /bin/rustc --crate-name %s\n' "$rss" "$crate"
+    fi
+else
+    exit 0
+fi
 EOF
 cat >"$work/bin/suite" <<'EOF'
 #!/bin/sh
@@ -43,26 +98,82 @@ case "$1" in
 esac
 EOF
 chmod +x "$work/repo/scripts/"* "$work/bin/"*
-export work PATH="$work/bin:$PATH"
+export work PATH="$work/bin:$PATH" ANTS_CI_CGROUP_ROOT="$work/missing"
 
 for shard in 1/3 2/3 3/3; do
     : >"$work/cargo"
+    : >"$work/jobs"
     (cd "$work/repo" && ANTHUB_SHARD=$shard scripts/ci-test.sh >"$work/out" 2>"$work/log") ||
         fail "$shard exited nonzero"
+    grep -q "^test --locked --no-run --workspace --bin ants-node --test api --test host_cli --features ants-server/host$" "$work/cargo" ||
+        fail "$shard did not warm the daemon, protocol and service dependencies with the host feature"
     grep -q "^test --locked --no-run --message-format=json-render-diagnostics --features ants-server/host$" "$work/cargo" ||
-        fail "$shard did not build once with the host feature"
+        fail "$shard did not build the whole workspace once with the host feature"
+    [ "$(sed -n '1p' "$work/cargo")" = "test --locked --no-run --workspace --bin ants-node --test api --test host_cli --features ants-server/host" ] ||
+        fail "$shard did not warm the shared build before the workspace build"
+    [ "$(sed -n '2p' "$work/cargo")" = "test --locked --no-run --message-format=json-render-diagnostics --features ants-server/host" ] ||
+        fail "$shard did not build the workspace after warming it"
+    [ "$(sed -n '1,2p' "$work/jobs")" = "$(printf '3\n1')" ] ||
+        fail "$shard did not use 3 jobs for the warmup and 1 for the workspace build"
     if [ "$shard" = 1/3 ]; then
         grep -q "^test --locked --doc --workspace --features ants-server/host$" "$work/cargo" ||
             fail "$shard did not run workspace doc tests with the host feature"
-        [ "$(wc -l <"$work/cargo")" -eq 2 ] || fail "$shard built or tested again"
+        [ "$(wc -l <"$work/cargo")" -eq 3 ] || fail "$shard built or tested again"
+        [ "$(sed -n '3p' "$work/jobs")" = 1 ] || fail "$shard did not serialize the doc build"
     else
-        [ "$(wc -l <"$work/cargo")" -eq 1 ] || fail "$shard built or tested again"
+        [ "$(wc -l <"$work/cargo")" -eq 2 ] || fail "$shard built or tested again"
     fi
+    grep -q "Linux test check $shard: build warmup (3 jobs) started" "$work/out" ||
+        fail "$shard did not report the warmup"
+    grep -q "Linux test check $shard: workspace build (1 job) started" "$work/out" ||
+        fail "$shard did not report the workspace build"
     grep -q "Linux test check $shard finished" "$work/out" || fail "$shard did not finish"
+    grep -q 'warmup build peak memory.current=unavailable memory.swap.current=unavailable memory.stat.anon=unavailable rustc.rss_kb=unavailable rustc.crate=unavailable' "$work/log" ||
+        fail "$shard did not report unavailable warmup memory"
+    grep -q 'workspace build peak memory.current=unavailable memory.swap.current=unavailable memory.stat.anon=unavailable rustc.rss_kb=unavailable rustc.crate=unavailable' "$work/log" ||
+        fail "$shard did not report unavailable workspace memory"
 done
 
 [ "$(wc -l <"$work/tests")" -eq 3 ] || fail "not exactly three tests ran"
 for test in suite::a suite::b suite::c; do
     [ "$(grep -c "^$test$" "$work/tests")" -eq 1 ] || fail "$test did not run exactly once"
 done
+
+mkdir -p "$work/cgroup/runner/job"
+printf '0::/runner/job\n' >"$work/cgroup-list"
+printf '10\n' >"$work/cgroup/runner/job/memory.current"
+printf '1\n' >"$work/cgroup/runner/job/memory.swap.current"
+printf 'file 999\ninactive_anon 999\nanon 8\n' >"$work/cgroup/runner/job/memory.stat"
+for phase in warmup workspace; do
+    mkfifo "$work/ready-$phase" "$work/wake-$phase"
+done
+(cd "$work/repo" && ANTHUB_SHARD=1/3 ANTS_TEST_MEMORY=1 ANTS_CI_CGROUP_ROOT=$work/cgroup \
+    ANTS_CI_CGROUP_FILE=$work/cgroup-list ANTS_CI_MEMORY_PROCESS_SAMPLES=1 ANTS_CI_MEMORY_REPORT_SAMPLES=2 \
+    scripts/ci-test.sh >"$work/out" 2>"$work/log") ||
+    fail "sampled shard failed"
+grep -q 'warmup build peak memory.current=100 memory.swap.current=11 memory.stat.anon=41 rustc.rss_kb=321 rustc.crate=warmup_crate' "$work/log" ||
+    fail "the warmup did not sample an intermediate peak"
+grep -q 'workspace build peak memory.current=200 memory.swap.current=22 memory.stat.anon=52 rustc.rss_kb=654 rustc.crate=ants_daemon' "$work/log" ||
+    fail "the workspace build did not sample an intermediate peak separately from the warmup"
+grep -q 'warmup build progress peak memory.current=100 memory.swap.current=11 memory.stat.anon=41 rustc.rss_kb=321 rustc.crate=warmup_crate' "$work/log" ||
+    fail "the warmup did not log progress before finishing"
+grep -q 'workspace build progress peak memory.current=200 memory.swap.current=22 memory.stat.anon=52 rustc.rss_kb=654 rustc.crate=ants_daemon' "$work/log" ||
+    fail "the workspace did not log progress before finishing"
+if grep -q 'peak memory.current=900' "$work/log"; then fail "doc tests were sampled as part of the workspace build"; fi
+if grep -q 'memory.stat.anon=90' "$work/log"; then fail "doc tests changed the anonymous memory peak"; fi
+
+printf 'inactive_anon 99\nanon invalid\n' >"$work/cgroup/runner/job/memory.stat"
+(cd "$work/repo" && ANTHUB_SHARD=2/3 ANTS_CI_CGROUP_ROOT=$work/cgroup \
+    ANTS_CI_CGROUP_FILE=$work/cgroup-list scripts/ci-test.sh >"$work/out" 2>"$work/log") ||
+    fail "a shard with missing anonymous memory failed"
+grep -q 'memory.stat.anon=unavailable' "$work/log" || fail "missing anonymous memory was not reported"
+
+: >"$work/cargo"
+if (cd "$work/repo" && ANTHUB_SHARD=2/3 FAIL_WARMUP=1 scripts/ci-test.sh >"$work/out" 2>"$work/log"); then
+    fail "a failed warmup was reported as successful"
+else
+    [ "$?" -eq 23 ] || fail "a failed warmup did not preserve its status"
+fi
+[ "$(wc -l <"$work/cargo")" -eq 1 ] || fail "the workspace ran after a failed warmup"
+if grep -q 'workspace build (1 job) started' "$work/out"; then fail "a failed warmup started the workspace build"; fi
 echo "test-ci-test: ok"

@@ -50,7 +50,12 @@ BEGIN {
     for (c = 32; c < 127; c++) chars = chars sprintf("%c", c)
 }'
 
-cargo test --locked --no-run --message-format=json-render-diagnostics "$@" >"$tmp/build.json"
+if [ -n "${ANTS_CI_BUILD_PHASE:-}" ]; then
+    . scripts/ci-memory.sh
+    memory_build "$ANTS_CI_BUILD_PHASE" cargo test --locked --no-run --message-format=json-render-diagnostics "$@" >"$tmp/build.json"
+else
+    cargo test --locked --no-run --message-format=json-render-diagnostics "$@" >"$tmp/build.json"
+fi
 
 # One line per test binary: package directory, target kind, target name, executable. A line of cargo's JSON the
 # pattern does not fit (a target with several kinds, reordered fields) is not dropped silently: the parsed lines are

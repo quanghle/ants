@@ -85,6 +85,7 @@ fn main() {
     let tests: [(&str, fn()); _] = [
         ("the_service_fixture_is_beside_the_node_binary", the_service_fixture_is_beside_the_node_binary),
         ("the_service_fixture_checks_an_existing_binary_once", the_service_fixture_checks_an_existing_binary_once),
+        ("service_fixture_requires_existing_binary", service_fixture_requires_existing_binary),
         ("the_service_fixture_uses_the_prepared_toolchain", the_service_fixture_uses_the_prepared_toolchain),
         ("ask_gets_the_reply_of_a_daemon_harness", ask_gets_the_reply_of_a_daemon_harness),
         ("a_daemon_exits_once_its_executable_was_replaced", a_daemon_exits_once_its_executable_was_replaced),
@@ -208,7 +209,8 @@ fn service_for_test(config: &Path) {
 fn service_command(config: &Path) -> Command {
     let node = Path::new(ANTS);
     let profile = node.parent().unwrap();
-    let binary = ensure_service_binary(node, &SERVICE_BUILD, || {
+    let existing = std::env::var_os("ANTS_E2E_SERVICE_BINARY").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let binary = ensure_service_binary(node, &SERVICE_BUILD, existing, || {
         let target = profile
             .ancestors()
             .find(|path| path.join("CACHEDIR.TAG").is_file())
@@ -285,9 +287,17 @@ fn service_cargo(cargo: &Path, host: bool) -> Result<Command, String> {
 fn ensure_service_binary(
     node: &Path,
     checked: &OnceLock<Result<(), String>>,
+    existing: bool,
     build: impl FnOnce() -> Result<(), String>,
 ) -> Result<PathBuf, String> {
     let binary = node.with_file_name(format!("ants-server{}", std::env::consts::EXE_SUFFIX));
+    if existing {
+        return if binary.is_file() {
+            Ok(binary)
+        } else {
+            Err(format!("the workspace-built node E2E service is missing at {}", binary.display()))
+        };
+    }
     checked.get_or_init(build).as_ref().map_err(Clone::clone)?;
     if binary.is_file() {
         Ok(binary)
@@ -313,23 +323,40 @@ fn the_service_fixture_checks_an_existing_binary_once() {
     let checked = OnceLock::new();
     let calls = std::cell::Cell::new(0);
     assert_eq!(
-        ensure_service_binary(&node, &checked, || {
+        ensure_service_binary(&node, &checked, false, || {
             calls.set(calls.get() + 1);
             Ok(())
         }),
         Ok(service.clone())
     );
-    assert_eq!(ensure_service_binary(&node, &checked, || panic!("rechecked a fresh service")), Ok(service));
+    assert_eq!(ensure_service_binary(&node, &checked, false, || panic!("rechecked a fresh service")), Ok(service));
     assert_eq!(calls.get(), 1);
 
     let failed = OnceLock::new();
     assert_eq!(
-        ensure_service_binary(&node, &failed, || Err("build failed".to_owned())),
+        ensure_service_binary(&node, &failed, false, || Err("build failed".to_owned())),
         Err("build failed".to_owned())
     );
     assert_eq!(
-        ensure_service_binary(&node, &failed, || panic!("retried a failed build")),
+        ensure_service_binary(&node, &failed, false, || panic!("retried a failed build")),
         Err("build failed".to_owned())
+    );
+    ants_test_support::remove_scratch(&dir);
+}
+
+fn service_fixture_requires_existing_binary() {
+    let dir = scratch_dir("node-service-existing");
+    let node = dir.join("ants-node");
+    let service = node.with_file_name(format!("ants-server{}", std::env::consts::EXE_SUFFIX));
+    let checked = OnceLock::new();
+    assert_eq!(
+        ensure_service_binary(&node, &checked, true, || panic!("built a missing required service")),
+        Err(format!("the workspace-built node E2E service is missing at {}", service.display()))
+    );
+    std::fs::write(&service, "").unwrap();
+    assert_eq!(
+        ensure_service_binary(&node, &checked, true, || panic!("rebuilt an existing required service")),
+        Ok(service)
     );
     ants_test_support::remove_scratch(&dir);
 }
