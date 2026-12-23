@@ -1,4 +1,5 @@
-//! A daemon run whole ([`run_until`]) against nats-server, its harness an in-process fake ([`crate::harness::fakes`]).
+//! A daemon run whole ([`run_until`]) against nats-server, its harness an in-process fake ([`crate::harness::fakes`]);
+//! among what it shows, a task attempt cut by a restart and two reload drains ends interrupted each time, with no miss.
 
 use std::path::Path;
 use std::sync::Mutex as StdMutex;
@@ -480,4 +481,386 @@ async fn removing_a_replacement_clears_the_reload_deadline_without_a_second_stop
     assert!(deadline().unwrap() < first);
     assert_eq!(since(), started);
     assert!(timeout(Duration::from_millis(10), stop.requested.notified()).await.is_err());
+}
+
+/// Fake harnesses that never end a prompt, counting each one they get.
+fn stalling(prompts: Arc<StdMutex<Vec<String>>>) -> Connector {
+    stalling_unless(prompts, None)
+}
+
+fn stalling_unless(prompts: Arc<StdMutex<Vec<String>>>, answer: Option<&'static str>) -> Connector {
+    Arc::new(move || {
+        let prompts = prompts.clone();
+        DynConnectTo::new(
+            Agent
+                .v1()
+                .name("stalling")
+                .on_receive_request(
+                    async move |init: InitializeRequest, responder, _cx| {
+                        responder.respond(InitializeResponse::new(init.protocol_version))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_: NewSessionRequest, responder, _cx| responder.respond(NewSessionResponse::new("s1")),
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_: LoadSessionRequest, responder, _cx| responder.respond(LoadSessionResponse::new()),
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |prompt: PromptRequest, responder, _cx| {
+                        let ContentBlock::Text(t) = &prompt.prompt[0] else { unreachable!() };
+                        prompts.locked().push(t.text.clone());
+                        if answer.is_some_and(|answer| t.text.contains(answer)) {
+                            return responder.respond(PromptResponse::new(StopReason::EndTurn));
+                        }
+                        std::future::pending::<Result<(), agent_client_protocol::Error>>().await
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                ),
+        )
+    })
+}
+
+/// A task attempt mid-prompt through a restart and two config reloads whose drains pass their grace, the daemon run
+/// whole each time: each stop leaves its note, the daemon run after ends the attempt interrupted with no miss and starts
+/// the task again on its thread, prompted once, one attempt live at each point
+/// (docs/spec/tasks.md, Attempts: Misses).
+#[tokio::test]
+async fn a_task_attempt_through_a_restart_and_two_reload_drains_ends_interrupted_each_time_with_no_miss() {
+    use crate::tasks::keeper::tests::{applied, create, human, with_board};
+
+    let Some(server) = Server::start() else { return };
+    let (client, js) = bus::connect(&server.url, None, None, &ants_test_support::human(), "test").await.unwrap();
+    crate::hub::init(&js, |_| true).await.unwrap();
+    with_board(&js).await;
+    let prompts = Arc::new(StdMutex::new(Vec::new()));
+    let fake = crate::harness::fakes::install("stop-stalling", stalling(prompts.clone()));
+    // dev-b, a member leading no team: its only prompts are its task's.
+    let [dev] = ants(["dev-b"]);
+    let [config] = <[Config; 1]>::try_from(configs(&server.url, fake.name(), server.dir(), &["dev-b"])).unwrap();
+    let lead = crate::tasks::keeper::Asker::local(client.clone(), &js, None).await.unwrap();
+    let assigned = create(&human(), "Port the slider", |d| {
+        // The fake harness enforces no trail gate.
+        d.no_trail = true;
+        d.assignee = Some(ants_proto::Assignee::Ant { ant: dev.clone() });
+    });
+    let (task, _) = applied(lead.ask(&assigned).await.unwrap());
+    let stores = crate::tasks::Stores::served(&js, None, &dev).await.unwrap();
+    let read = async || stores.task(&task).await.unwrap().unwrap();
+    let (restarts, providers, sweeper) =
+        (Restarts::default(), crate::provider::Providers::default(), Sweeper::default());
+
+    let mut fences: Vec<u64> = Vec::new();
+    // A restart (two stop requests, the second cutting the prompt), then two reloads past a short grace.
+    for (n, how) in ["restart", "reload", "reload", "end"].into_iter().enumerate() {
+        let stop = Stop::default();
+        let mut daemon = crate::sync::boxed(|| run_until(config.clone(), &stop, &restarts, &providers, &sweeper));
+        let attempt = async {
+            eventually_every(Duration::from_millis(20), WAIT, "the attempt prompted", async || {
+                prompts.locked().len() > n
+            })
+            .await;
+            read().await
+        };
+        let history = tokio::select! {
+            served = &mut daemon => panic!("the daemon stopped: {served:?}"),
+            history = timeout(WAIT, attempt) => history.expect("an attempt prompted"),
+        };
+        let changes: Vec<&str> = history.events.iter().map(|(_, e)| e.change.name()).collect();
+        let live = history
+            .task
+            .live_attempt()
+            .unwrap_or_else(|| panic!("no attempt live at stop {n}: {changes:?} {:?}", prompts.locked()))
+            .clone();
+        assert!(!fences.contains(&live.fence), "a new attempt after stop {n}");
+        fences.push(live.fence);
+        assert_eq!(
+            (history.task.state, history.task.misses),
+            (ants_proto::TaskState::Active, 0),
+            "at stop {n}: {changes:?}"
+        );
+        let interrupted =
+            history.events.iter().filter(|(_, e)| e.change == ants_proto::TaskChange::AttemptInterrupted).count();
+        let lost = history.events.iter().filter(|(_, e)| e.change == ants_proto::TaskChange::AttemptLost).count();
+        assert_eq!((interrupted, lost), (n, 0), "each stop before interrupted the attempt it cut");
+        assert_eq!(prompts.locked().len(), n + 1, "one prompt per attempt, no duplicate turn");
+        match how {
+            "restart" => {
+                stop.request();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                stop.request();
+            }
+            "reload" => stop.reload(Some((Duration::from_millis(500), requested("same")))),
+            _ => {
+                stop.request();
+                stop.request();
+            }
+        }
+        timeout(WAIT, daemon).await.expect("the daemon stops").unwrap();
+    }
+}
+
+#[tokio::test]
+async fn reload_expiry_waits_for_the_stop_note_even_when_it_was_already_in_flight() {
+    use crate::tasks::keeper::tests::{applied, create, human, with_board};
+
+    let Some(server) = Server::start() else { return };
+    let (client, js) = bus::connect(&server.url, None, None, &ants_test_support::human(), "test").await.unwrap();
+    crate::hub::init(&js, |_| true).await.unwrap();
+    with_board(&js).await;
+    let prompts = Arc::new(StdMutex::new(Vec::new()));
+    let fake = crate::harness::fakes::install("reload-stop-note", stalling(prompts.clone()));
+    let [dev] = ants(["dev-b"]);
+    let [config] = <[Config; 1]>::try_from(configs(&server.url, fake.name(), server.dir(), &["dev-b"])).unwrap();
+    let lead = crate::tasks::keeper::Asker::local(client.clone(), &js, None).await.unwrap();
+    let assigned = create(&human(), "Port the slider", |d| {
+        d.no_trail = true;
+        d.assignee = Some(ants_proto::Assignee::Ant { ant: dev.clone() });
+    });
+    let (task, _) = applied(lead.ask(&assigned).await.unwrap());
+    let stores = crate::tasks::Stores::served(&js, None, &dev).await.unwrap();
+    let (restarts, providers, sweeper) =
+        (Restarts::default(), crate::provider::Providers::default(), Sweeper::default());
+    let stop = Stop::default();
+    stop.delay_stop_note(Duration::from_millis(400));
+    let mut daemon = crate::sync::boxed(|| run_until(config.clone(), &stop, &restarts, &providers, &sweeper));
+    tokio::select! {
+        result = &mut daemon => panic!("the daemon stopped: {result:?}"),
+        () = eventually_every(Duration::from_millis(20), WAIT, "the attempt prompted", async || {
+            !prompts.locked().is_empty()
+        }) => {}
+    }
+    stop.reload(Some((Duration::from_millis(100), requested("same"))));
+    assert!(
+        timeout(Duration::from_millis(250), &mut daemon).await.is_err(),
+        "reload expiry must await the pending note"
+    );
+    timeout(WAIT, daemon).await.expect("the daemon stops with its note").unwrap();
+    let notes = bus::ensure_attempts(&js, None, &dev).await.unwrap();
+    assert!(notes.get(ants_proto::stop_note_key(&dev)).await.unwrap().is_some(), "the note survives expiry");
+
+    let next = Stop::default();
+    let mut daemon = crate::sync::boxed(|| run_until(config, &next, &restarts, &providers, &sweeper));
+    tokio::select! {
+        result = &mut daemon => panic!("the next daemon stopped: {result:?}"),
+        () = eventually_every(Duration::from_millis(20), WAIT, "the next attempt prompted", async || {
+            prompts.locked().len() >= 2
+        }) => {}
+    }
+    let history = stores.task(&task).await.unwrap().unwrap();
+    assert_eq!(history.task.misses, 0);
+    assert_eq!(history.task.attempts, 2);
+    assert!(history.events.iter().any(|(_, e)| e.change == ants_proto::TaskChange::AttemptInterrupted));
+    next.request();
+    next.request();
+    timeout(WAIT, daemon).await.expect("the next daemon stops").unwrap();
+}
+
+/// The real local keeper is held inside a dispatcher's attempt start: from the first stop the inbox takes no new
+/// prompt, and a second stop is still heard while that keeper request is waiting.
+#[tokio::test]
+async fn a_slow_keeper_at_stop_takes_no_new_inbox_prompt_and_a_second_stop_is_heard() {
+    Box::pin(slow_keeper_at_stop(false)).await;
+}
+
+#[tokio::test]
+async fn reload_expiry_with_a_slow_keeper_still_hears_a_second_stop() {
+    Box::pin(slow_keeper_at_stop(true)).await;
+}
+
+#[tokio::test]
+async fn reload_expiry_polls_a_released_keeper_and_names_its_started_fence_without_prompting() {
+    use crate::tasks::keeper::tests::{Gate, applied, create, human, with_board};
+
+    let Some(server) = Server::start() else { return };
+    let (client, js) = bus::connect(&server.url, None, None, &ants_test_support::human(), "test").await.unwrap();
+    crate::hub::init(&js, |_| true).await.unwrap();
+    with_board(&js).await;
+    let prompts = Arc::new(StdMutex::new(Vec::new()));
+    let fake = crate::harness::fakes::install(
+        "reload-release-keeper",
+        stalling_unless(prompts.clone(), Some("new while stopping")),
+    );
+    let [dev] = ants(["dev-b"]);
+    let [config] = <[Config; 1]>::try_from(configs(&server.url, fake.name(), server.dir(), &["dev-b"])).unwrap();
+    let lead = crate::tasks::keeper::Asker::local(client.clone(), &js, None).await.unwrap();
+    let stores = crate::tasks::Stores::served(&js, None, &dev).await.unwrap();
+    let (restarts, providers, sweeper) =
+        (Restarts::default(), crate::provider::Providers::default(), Sweeper::default());
+    let stop = Stop::default();
+    let gate = Gate::default();
+    stop.gate_keeper_start(gate.clone());
+    let mut daemon = crate::sync::boxed(|| run_until(config.clone(), &stop, &restarts, &providers, &sweeper));
+    tokio::select! {
+        result = &mut daemon => panic!("the daemon stopped: {result:?}"),
+        () = eventually_every(Duration::from_millis(20), WAIT, "the daemon accepting", async || {
+            colony_entry(&js, &dev).await.is_some_and(|entry| entry.accepting == Some(true))
+        }) => {}
+    }
+    let assigned = create(&human(), "Release the keeper after expiry", |d| {
+        d.no_trail = true;
+        d.assignee = Some(ants_proto::Assignee::Ant { ant: dev.clone() });
+    });
+    let (task, _) = applied(lead.ask(&assigned).await.unwrap());
+    tokio::select! {
+        result = &mut daemon => panic!("the daemon stopped: {result:?}"),
+        result = timeout(WAIT, gate.entered.notified()) => result.expect("the real keeper receives the start"),
+    }
+    let mut note = gate.note_intake.subscribe();
+    stop.reload(Some((Duration::from_millis(100), requested("same"))));
+    tokio::select! {
+        result = &mut daemon => panic!("the daemon stopped: {result:?}"),
+        result = timeout(WAIT, note.wait_for(Option::is_some)) => {
+            assert!(result.expect("expiry starts leaving the note").unwrap().unwrap(), "inbox intake is closed");
+        }
+    }
+    let message = Envelope::new(ants_test_support::human(), dev.clone(), "new while stopping");
+    let seq = bus::publish_json(&js, message.subject(), &message, None).await.unwrap();
+    assert!(timeout(Duration::from_millis(700), &mut daemon).await.is_err(), "expiry waits for the gated keeper");
+    assert!(prompts.locked().is_empty(), "new inbox work is not prompted");
+    let release = tokio::time::Instant::now();
+    gate.release.add_permits(1);
+    timeout(Duration::from_secs(5), daemon).await.expect("the released keeper publishes the note promptly").unwrap();
+    assert!(release.elapsed() < Duration::from_secs(5), "no 12-second in-flight start timeout");
+    let history = stores.task(&task).await.unwrap().unwrap();
+    assert_eq!((history.task.state, history.task.misses, history.task.attempts), (ants_proto::TaskState::Active, 0, 1));
+    let attempt = history.task.live_attempt().expect("the keeper stored the start");
+    let (fence, thread) = (attempt.fence, attempt.thread.clone());
+    let notes = bus::ensure_attempts(&js, None, &dev).await.unwrap();
+    let stored = notes.get(ants_proto::stop_note_key(&dev)).await.unwrap().expect("the note was published");
+    let stored: crate::tasks::attempts::lost::StopNote = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(stored.fences, [fence], "the note names exactly the start the keeper answered");
+    assert!(prompts.locked().is_empty(), "neither the attempt nor the new inbox message prompted after intake closed");
+    let stream = bus::open_stream(&js, &dev).await.unwrap();
+    let mut consumer: PullConsumer = stream.get_consumer(&ants_proto::inbox_consumer(&dev)).await.unwrap();
+    assert!(consumer.info().await.unwrap().ack_floor.stream_sequence < seq, "the new inbox message remains unacked");
+
+    let next = Stop::default();
+    let mut daemon = crate::sync::boxed(|| run_until(config, &next, &restarts, &providers, &sweeper));
+    tokio::select! {
+        result = &mut daemon => panic!("the next daemon stopped: {result:?}"),
+        () = eventually_every(Duration::from_millis(20), WAIT, "the task and inbox message prompted", async || {
+            let prompts = prompts.locked();
+            prompts.iter().any(|p| p.contains(&format!("Task {task}")))
+                && prompts.iter().any(|p| p.contains("new while stopping"))
+        }) => {}
+    }
+    tokio::select! {
+        result = &mut daemon => panic!("the next daemon stopped: {result:?}"),
+        () = eventually_every(Duration::from_millis(20), WAIT, "the inbox message acknowledged", async || {
+            consumer.info().await.unwrap().ack_floor.stream_sequence >= seq
+        }) => {}
+    }
+    let history = stores.task(&task).await.unwrap().unwrap();
+    assert_eq!((history.task.state, history.task.misses, history.task.attempts), (ants_proto::TaskState::Active, 0, 2));
+    let live = history.task.live_attempt().expect("one replacement attempt is live");
+    assert_ne!(live.fence, fence);
+    assert_eq!(live.thread, thread, "the replacement uses the same attempt thread");
+    assert_eq!(
+        history.events.iter().filter(|(_, e)| e.change == ants_proto::TaskChange::AttemptInterrupted).count(),
+        1
+    );
+    assert!(!history.events.iter().any(|(_, e)| e.change == ants_proto::TaskChange::AttemptLost));
+    {
+        let prompts = prompts.locked();
+        assert_eq!(prompts.iter().filter(|p| p.contains(&format!("Task {task}"))).count(), 1, "one task prompt");
+        assert_eq!(prompts.iter().filter(|p| p.contains("new while stopping")).count(), 1, "one inbox prompt");
+        assert_eq!(prompts.len(), 2, "no duplicate prompt on restart");
+    }
+    next.request();
+    next.request();
+    timeout(WAIT, daemon).await.expect("the next daemon stops").unwrap();
+}
+
+async fn slow_keeper_at_stop(reload: bool) {
+    use crate::tasks::keeper::tests::{Gate, applied, create, human, with_board};
+
+    let Some(server) = Server::start() else { return };
+    let (client, js) = bus::connect(&server.url, None, None, &ants_test_support::human(), "test").await.unwrap();
+    crate::hub::init(&js, |_| true).await.unwrap();
+    with_board(&js).await;
+    let prompts = Arc::new(StdMutex::new(Vec::new()));
+    let fake = crate::harness::fakes::install("slow-keeper-stop", stalling(prompts.clone()));
+    let [dev] = ants(["dev-b"]);
+    let [config] = <[Config; 1]>::try_from(configs(&server.url, fake.name(), server.dir(), &["dev-b"])).unwrap();
+    let lead = crate::tasks::keeper::Asker::local(client.clone(), &js, None).await.unwrap();
+    let stores = crate::tasks::Stores::served(&js, None, &dev).await.unwrap();
+    let (restarts, providers, sweeper) =
+        (Restarts::default(), crate::provider::Providers::default(), Sweeper::default());
+    let stop = Stop::default();
+    let gate = Gate::default();
+    stop.gate_keeper_start(gate.clone());
+    let mut daemon = crate::sync::boxed(|| run_until(config.clone(), &stop, &restarts, &providers, &sweeper));
+    tokio::select! {
+        result = &mut daemon => panic!("the daemon stopped: {result:?}"),
+        () = eventually_every(Duration::from_millis(20), WAIT, "the daemon accepting", async || {
+            colony_entry(&js, &dev).await.is_some_and(|entry| entry.accepting == Some(true))
+        }) => {}
+    }
+    let assigned = create(&human(), "Wait for the keeper", |d| {
+        d.no_trail = true;
+        d.assignee = Some(ants_proto::Assignee::Ant { ant: dev.clone() });
+    });
+    let (task, _) = applied(lead.ask(&assigned).await.unwrap());
+    tokio::select! {
+        result = &mut daemon => panic!("the daemon stopped: {result:?}"),
+        result = timeout(WAIT, gate.entered.notified()) => result.expect("the real keeper receives the start"),
+    }
+    assert!(prompts.locked().is_empty(), "the keeper has not stored the attempt start");
+    if reload {
+        stop.reload(Some((Duration::from_millis(100), requested("same"))));
+    } else {
+        stop.request();
+    }
+    let mut note = gate.note_intake.subscribe();
+    let closed = tokio::select! {
+        result = &mut daemon => panic!("the daemon stopped: {result:?}"),
+        result = timeout(WAIT, note.wait_for(Option::is_some)) => {
+            result.expect("the first stop starts leaving the note").unwrap().unwrap()
+        }
+    };
+    let message = Envelope::new(ants_test_support::human(), dev.clone(), "new while stopping");
+    let seq = bus::publish_json(&js, message.subject(), &message, None).await.unwrap();
+    assert!(timeout(Duration::from_millis(700), &mut daemon).await.is_err(), "the first stop waits for the keeper");
+    assert!(prompts.locked().is_empty(), "no prompt for new inbox work after the first stop");
+    assert!(closed, "the first stop closes inbox intake while the keeper waits");
+    let second = tokio::time::Instant::now();
+    stop.request();
+    assert!(
+        timeout(Duration::from_secs(5), &mut daemon)
+            .await
+            .expect("the second stop is heard while the keeper waits")
+            .is_ok(),
+        "the second stop exits after its grace, not the keeper's longer wait"
+    );
+    assert!(second.elapsed() >= Duration::from_secs(1), "the second stop gives the note a short grace");
+    assert!(prompts.locked().is_empty());
+    let history = stores.task(&task).await.unwrap().unwrap();
+    assert_eq!((history.task.state, history.task.misses), (ants_proto::TaskState::Open, 0));
+    assert_eq!(history.task.attempts, 0, "the gated keeper never stored its start");
+    assert!(history.task.live_attempt().is_none());
+    let stream = bus::open_stream(&js, &dev).await.unwrap();
+    let mut consumer: PullConsumer = stream.get_consumer(&ants_proto::inbox_consumer(&dev)).await.unwrap();
+    assert!(consumer.info().await.unwrap().ack_floor.stream_sequence < seq, "the new inbox message remains unacked");
+    gate.release.add_permits(1);
+
+    let next = Stop::default();
+    let mut daemon = crate::sync::boxed(|| run_until(config, &next, &restarts, &providers, &sweeper));
+    tokio::select! {
+        result = &mut daemon => panic!("the next daemon stopped: {result:?}"),
+        () = eventually_every(Duration::from_millis(20), WAIT, "the next daemon starts the task", async || {
+            prompts.locked().iter().any(|prompt| prompt.contains(&format!("Task {task}")))
+        }) => {}
+    }
+    let history = stores.task(&task).await.unwrap().unwrap();
+    assert_eq!((history.task.state, history.task.misses), (ants_proto::TaskState::Active, 0));
+    assert_eq!(history.task.attempts, 1);
+    assert!(history.task.live_attempt().is_some());
+    assert!(!history.events.iter().any(|(_, e)| e.change == ants_proto::TaskChange::AttemptLost));
+    next.request();
+    next.request();
+    timeout(WAIT, daemon).await.expect("the next daemon stops").unwrap();
 }

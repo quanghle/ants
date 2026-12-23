@@ -128,9 +128,9 @@ pub use keys::{
     mention_key, message_mark_key, notes_consumer, notify_consumer, owner_key, owner_outbox, owner_record_id,
     parse_daily_spend_key, parse_link_key, parse_reaction_key, parse_thread_spend_key, parse_trail_run_key,
     parse_webhook_marker_key, reaction_key, reactions_to, reminders_key, sent_reader, session_key, spare_readers,
-    storage_warning_key, summary_key, thread_origin_key, thread_spend_key, title_key, trail_answering_key,
-    trail_call_key, trail_dump_key, trail_run_key, trail_runs_index_key, trail_runs_reader, trail_session_key,
-    trail_step_key, unserved_key, webhook_marker_key, webhook_seen_key,
+    stop_note_key, storage_warning_key, summary_key, thread_origin_key, thread_spend_key, title_key,
+    trail_answering_key, trail_call_key, trail_dump_key, trail_run_key, trail_runs_index_key, trail_runs_reader,
+    trail_session_key, trail_step_key, unserved_key, webhook_marker_key, webhook_seen_key,
 };
 pub use keys::{
     MAP_CREDIT, MAP_DREAM, MAP_HUMAN_CREDIT, MAP_MARK, MAP_RETIRED, trail_map_credit_key, trail_map_human_credit_key,

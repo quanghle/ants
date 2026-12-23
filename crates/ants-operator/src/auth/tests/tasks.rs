@@ -610,6 +610,7 @@ async fn woken_on_attempt(stores: &Stores, ant: &UserId, task: &TaskId, wake: &E
 }
 
 #[tokio::test]
+#[expect(clippy::too_many_lines, reason = "one scenario against one server, each step building on the ones before")]
 async fn the_dispatcher_of_an_ant_starts_its_tasks_under_its_own_credentials() {
     let Some(server) = Server::start() else { return };
     let (human, dev_a) = (ants_test_support::human(), p("dev-a"));
@@ -663,6 +664,7 @@ async fn the_dispatcher_of_an_ant_starts_its_tasks_under_its_own_credentials() {
         retry: Duration::from_hours(1),
         entries: None,
         channels: ants_daemon::chanadm::nats_admin(a_client.clone(), a_js.clone()),
+        starts: Default::default(),
     };
     let stream = bus::open_stream(&a_js, &dev_a).await.unwrap();
     let mut inbox = bus::inbox_consumer(&stream, &dev_a, WAIT, 5, 2).await.unwrap();
@@ -918,9 +920,9 @@ async fn the_daemon_of_an_ant_keeps_and_ends_its_attempts_under_its_own_credenti
     let a_colony = bus::ensure_colony(&a_js, ants_proto::COLONY_TTL).await.unwrap();
     a_colony.put(theirs.key(), serde_json::to_vec(&theirs).unwrap().into()).await.unwrap();
     theirs.instance = "run-2".to_owned();
-    let read = attempts::lost::Before::read(&a_js, &theirs).await;
+    let read = before_leaving_a_stop_note(&a_js, &dev_a, &theirs, fence).await;
     assert!(read.colony.is_some(), "the colony opened");
-    assert_eq!(read.entry.map(|e| (e.machine, e.instance)), Some(("m2".to_owned(), "run-1".to_owned())));
+    assert_eq!(read.entry.as_ref().map(|e| (&*e.machine, &*e.instance)), Some(("m2", "run-1")));
     let before = attempts::lost::Before::none("run-2");
     let kept = Attempts {
         ant: &dev_a,
@@ -969,7 +971,7 @@ async fn the_daemon_of_an_ant_keeps_and_ends_its_attempts_under_its_own_credenti
         until_task(&a_js, &stores, &checked, "fired", |t| t.wait.as_ref().is_some_and(|w| w.fired.is_some())).await;
 
         // A message never answered on its thread: the attempt ends lost.
-        events.send(Event::Gone { thread });
+        events.send(Event::gone(thread));
         until_task(&a_js, &stores, &checked, "lost", |t| t.live_attempt().is_none()).await;
 
         waits_fire(&h_client, &a_client, &stores, &events, &human, &dev_a).await;
@@ -1137,4 +1139,21 @@ async fn a_credentialed_lead_uses_the_keeper_for_the_blocker_ledger() {
         TaskOutcome::BlockerLedger { ledger } if ledger.receipts.len() == 1 && ledger.receipts[0].key == item.key
     ));
     serving.abort();
+}
+
+/// What the colony and the stop notes say of the daemon before, read with `ant`'s credentials as the daemon run `ours`
+/// starts, once those credentials left a stop note naming `fence` and read it back.
+async fn before_leaving_a_stop_note(
+    js: &async_nats::jetstream::Context,
+    ant: &UserId,
+    ours: &ants_proto::ColonyEntry,
+    fence: u64,
+) -> ants_daemon::tasks::attempts::lost::Before {
+    let notes = bus::ensure_attempts(js, None, ant).await.unwrap();
+    let stops = ants_daemon::tasks::attempts::lost::StopNotes::read(notes.clone(), ours).await;
+    let read = ants_daemon::tasks::attempts::lost::Before::read(js, ours, stops).await;
+    read.stopping(vec![fence]).await;
+    let again = ants_daemon::tasks::attempts::lost::StopNotes::read(notes, ours).await;
+    assert_eq!(again.known().map(|(note, _)| note.fences), Some(vec![fence]), "the stop note left and read");
+    read
 }

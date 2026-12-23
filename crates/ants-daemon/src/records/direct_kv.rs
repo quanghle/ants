@@ -385,6 +385,27 @@ impl DirectKv {
         }
     }
 
+    /// [`DirectKv::update`] as message `id`, so a retry of a lost ack cannot publish twice.
+    pub async fn update_as(
+        &self,
+        key: impl AsRef<str>,
+        value: impl Into<Vec<u8>>,
+        last: u64,
+        id: &str,
+    ) -> Result<bool> {
+        let key = key.as_ref();
+        let mut headers = HeaderMap::new();
+        headers.insert(EXPECTED_LAST_SUBJECT_SEQUENCE, last.to_string().as_str());
+        headers.insert("Nats-Msg-Id", id);
+        let stored =
+            async { self.js.publish_with_headers(self.put_subject(key), headers, value.into().into()).await?.await };
+        match stored.await {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == PublishErrorKind::WrongLastSequence => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("storing {key}")),
+        }
+    }
+
     /// [`DirectKv::update`] for `ttl` (at least a second), as [`DirectKv::put_for`] puts: whether it stored the value.
     pub async fn update_for(
         &self,

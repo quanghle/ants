@@ -61,6 +61,21 @@ fn every_user_reads_the_tasks_and_only_the_keeper_writes_the_log() {
 }
 
 #[test]
+fn the_task_keeper_reads_only_exact_loss_and_gone_evidence_before_an_interruption() {
+    let keeper = Permissions::for_task_keeper();
+    let team = Permissions::for_team_keeper();
+    for key in ["dev-a.stopping.lost.42", "dev-b.stopping.gone.thread", "dev-a.stopping"] {
+        let read = format!("$JS.API.DIRECT.GET.KV_ants_attempts.$KV.ants_attempts.{key}");
+        assert!(keeper.publishes(&read));
+        assert!(!team.publishes(&read));
+        assert!(!keeper.publishes(&format!("$KV.ants_attempts.{key}")));
+    }
+    for key in ["dev-a.stopping.fences", "dev-a.msg.42"] {
+        assert!(!keeper.publishes(&format!("$JS.API.DIRECT.GET.KV_ants_attempts.$KV.ants_attempts.{key}")));
+    }
+}
+
+#[test]
 fn ants_and_humans_ask_the_keeper_each_on_its_own_subject() {
     let human = Permissions::for_user(&p("alice"), Role::Human);
     let ant = Permissions::for_user(&p("dev-a"), Role::Ant);

@@ -10,6 +10,7 @@ use std::time::Duration;
 use ants_proto::{BuiltinAnt, Envelope, Role, TIMELINE_EVERY, UserId, subject};
 use anyhow::{Context as _, Result};
 use async_nats::jetstream;
+use futures::FutureExt as _;
 use futures::stream::Stream;
 
 use crate::admin::restart::Restarts;
@@ -130,6 +131,10 @@ pub async fn run(config: Config) -> Result<()> {
 pub struct Stop {
     requested: Arc<tokio::sync::Notify>,
     reload: tokio::sync::watch::Sender<Option<Drain>>,
+    #[cfg(test)]
+    note_delay: Arc<std::sync::Mutex<Option<Duration>>>,
+    #[cfg(test)]
+    keeper_start_gate: Arc<std::sync::Mutex<Option<crate::tasks::keeper::tests::Gate>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +154,25 @@ impl Stop {
     /// Ask the daemon to stop, also before it started serving.
     pub fn request(&self) {
         self.requested.notify_one();
+    }
+
+    #[cfg(test)]
+    pub(super) fn delay_stop_note(&self, delay: Duration) {
+        *self.note_delay.lock().unwrap() = Some(delay);
+    }
+
+    #[cfg(test)]
+    fn gate_keeper_start(&self, gate: crate::tasks::keeper::tests::Gate) {
+        *self.keeper_start_gate.lock().unwrap() = Some(gate);
+    }
+
+    fn gate_tasks(&self, _tasks: Option<&setup::Tasks>) {
+        #[cfg(test)]
+        if let Some(gate) = self.keeper_start_gate.lock().unwrap().clone()
+            && let Some(tasks) = _tasks
+        {
+            tasks.keeping.gate_starts(gate);
+        }
     }
 
     /// Drain for a replacement within its grace period, or to completion for a removal.
@@ -405,7 +429,8 @@ async fn serve(
     let (messages, channels, window) = boxed(|| inbox_messages(&js, &stream, config, &services)).await?;
     let provider = services.provider(providers.sense_of(&config.provider));
     // Read before entering the colony: whether another daemon served the ant, holding its attempts.
-    let before = boxed(|| crate::tasks::attempts::lost::Before::read(&js, &entry)).await;
+    let stops = crate::tasks::attempts::lost::StopNotes::read(services.attempts_kv.clone(), &entry).await;
+    let before = boxed(|| crate::tasks::attempts::lost::Before::read(&js, &entry, stops)).await;
     let open = config.connection.creds.is_none();
     let enter =
         || enter_colony(&js, &config.connection.nats_url, entry.clone(), claimed, &workload, provider.sense, open);
@@ -521,6 +546,7 @@ fn dispatcher<'a>(
     tasks: &setup::Tasks,
     wakes: &wake::OwnWakes,
     entries: tokio::sync::watch::Sender<Vec<ants_proto::TaskDue>>,
+    starts: crate::tasks::attempts::lost::Starts,
 ) -> crate::tasks::dispatch::follow::Dispatcher<'a> {
     crate::tasks::dispatch::follow::Dispatcher {
         ant: &config.ant,
@@ -536,6 +562,7 @@ fn dispatcher<'a>(
         retry: crate::tasks::dispatch::follow::RETRY,
         entries: Some(entries),
         channels: crate::chanadm::nats_admin(inbox.client.clone(), inbox.js.clone()),
+        starts,
     }
 }
 
@@ -696,12 +723,33 @@ where
         sense.schedule(config, inbox.machine, dreaming(inbox, config), inbox.workload.clone(), watching(inbox))
     });
     let (ended, released, mut asked) = (std::cell::Cell::new(None), tokio::sync::Notify::new(), 0);
-    // The first stop is Ctrl-C, a stop request, the hand-over or the move, after which the prompts in flight finish;
-    // the second only Ctrl-C or a stop request.
+    let memories = memories::Shown {
+        client: inbox.client,
+        ant: &config.ant,
+        core: &config.harness.core,
+        remote: config.policy.remote_admin,
+        humans: inbox.humans,
+        provider: async || {
+            let identity = match inbox.provider.identity {
+                Some(identity) => identity.id().await.ok().flatten(),
+                None => None,
+            };
+            (providers.of(&config.ant).await, identity)
+        },
+    };
+    let (entries, entries_read) = tokio::sync::watch::channel(Vec::new());
+    stop.gate_tasks(tasks);
+    let dispatcher = tasks.map(|tasks| dispatcher(inbox, config, tasks, wakes, entries, before.starts.clone()));
+    let attempts = tasks.map(|tasks| attempts(inbox, config, tasks, wakes, before));
+    let attempt_events = tasks.and_then(|tasks| crate::sync::MutexExt::locked(&tasks.receiver).take());
+    let waits = attempts.as_ref().map(|attempts| waits(inbox, config, attempts, entries_read));
+    let leads = tasks.map(|tasks| leads(inbox, config, tasks, wakes));
+    let (_swept, answers) = sweeping(inbox, config, sweeper, tasks);
+    // The first stop is Ctrl-C, a stop request, the hand-over or the move, after which the prompts in flight finish
+    // while the stop is told; the second only Ctrl-C or a stop request.
     let stop_or_hand_over = || {
         asked += 1;
         let (first, ended, released) = (asked == 1, &ended, &released);
-        let scheduler = scheduler.as_ref();
         async move {
             let moved = async {
                 match inbox.provider.identity {
@@ -723,39 +771,18 @@ where
                     ended.set(Some(Served::Leaving));
                 }
             }
-            if let Some(scheduler) = scheduler {
-                scheduler.stop().await;
-            }
         }
     };
-    let memories = memories::Shown {
-        client: inbox.client,
-        ant: &config.ant,
-        core: &config.harness.core,
-        remote: config.policy.remote_admin,
-        humans: inbox.humans,
-        provider: async || {
-            let identity = match inbox.provider.identity {
-                Some(identity) => identity.id().await.ok().flatten(),
-                None => None,
-            };
-            (providers.of(&config.ant).await, identity)
-        },
-    };
-    let (entries, entries_read) = tokio::sync::watch::channel(Vec::new());
-    let dispatcher = tasks.map(|tasks| dispatcher(inbox, config, tasks, wakes, entries));
-    let attempts = tasks.map(|tasks| attempts(inbox, config, tasks, wakes, before));
-    let attempt_events = tasks.and_then(|tasks| crate::sync::MutexExt::locked(&tasks.receiver).take());
-    let waits = attempts.as_ref().map(|attempts| waits(inbox, config, attempts, entries_read));
-    let leads = tasks.map(|tasks| leads(inbox, config, tasks, wakes));
-    let (_swept, answers) = sweeping(inbox, config, sweeper, tasks);
+    let leave = leave_stop_note(inbox, registration, before, attempts.as_ref(), scheduler.as_ref(), stop)
+        .boxed_local()
+        .shared();
+    // Reload expiry drops inbox prompts, not a dispatcher's in-flight start that the stop note must wait for.
+    let mut dispatching = dispatcher.as_ref().map(|d| Box::pin(d.run_monitored(|| inbox.task_hold(), inbox.workload)));
     tokio::select! {
         () = stop.reload_expired(inbox.workload) => {
-            ended.set(Some(Served::Stopped));
-            inbox.metrics.reload_expired();
-            tracing::warn!(ant = %inbox.ant, "reload grace expired, stopping mid-prompt for redelivery");
+            expire_reload(inbox, stop, leave.clone(), dispatching, &ended).await;
         }
-        () = boxed(|| inbox.serve(messages, channels, config.pooling.idle_timeout, stop_or_hand_over)) => {}
+        () = boxed(|| inbox.serve(messages, channels, config.pooling.idle_timeout, stop_or_hand_over, leave.clone())) => {}
         () = or_pending(inbox.wake_progress.map(|progress| boxed(|| progress.persist_starts()))) => {}
         () = boxed(|| inbox.escalator.deadlines()) => {}
         () = answers.serve(inbox.pool) => {}
@@ -773,7 +800,7 @@ where
         () = events::done::hear(inbox.js, inbox.ant, inbox.provider.identity, inbox.provider.lifecycle, async |thread| {
             inbox.pool.has_session(thread).await
         }) => {}
-        () = or_pending(dispatcher.as_ref().map(|d| Box::pin(d.run_monitored(|| inbox.task_hold(), inbox.workload)))) => {}
+        () = or_pending(dispatching.as_mut()) => {}
         () = or_pending(attempts.as_ref().zip(attempt_events).map(|(a, events)| Box::pin(a.run(events)))) => {}
         () = or_pending(waits.as_ref().map(|w| Box::pin(w.run()))) => {}
         () = or_pending(leads.as_ref().map(|l| Box::pin(l.run()))) => {}
@@ -786,6 +813,67 @@ where
     }
     let unasked = if registration.is_lost() { Served::HandedOver } else { Served::Stopped };
     Ok(ended.take().unwrap_or(unasked))
+}
+
+async fn expire_reload(
+    inbox: &Inbox<'_>,
+    stop: &Stop,
+    leave: impl Future<Output = ()>,
+    dispatching: Option<impl Future<Output = ()>>,
+    ended: &std::cell::Cell<Option<Served>>,
+) {
+    ended.set(Some(Served::Stopped));
+    inbox.workload.stop_taking();
+    inbox.metrics.reload_expired();
+    tracing::warn!(ant = %inbox.ant, "reload grace expired, stopping mid-prompt for redelivery");
+    let leave = async {
+        tokio::select! {
+            () = leave => {}
+            () = or_pending(dispatching) => {}
+        }
+    };
+    tokio::pin!(leave);
+    tokio::select! {
+        () = &mut leave => {}
+        () = stopped(stop) => {
+            if tokio::time::timeout(queue::LEAVE_FORCED, &mut leave).await.is_err() {
+                tracing::warn!("stopping before the stop note is left; the attempts it cuts end lost");
+            }
+        }
+    }
+}
+
+/// Hold the dispatcher from starting attempts and stop the scheduler, so no dream or check starts while the note is
+/// written, then leave the note of the daemon's orderly stop, on its first stop unless another daemon took the ant
+/// over (`registration` lost): once the inbox takes no more messages, beside the prompts in flight
+/// finishing and a second stop still heard, so a kill past the service manager's stop timeout still leaves it, and the
+/// attempts the stop cuts end interrupted, not lost ([`crate::tasks::attempts::lost`]), none starting after it.
+async fn leave_stop_note(
+    inbox: &Inbox<'_>,
+    registration: &colony::Registration,
+    before: &crate::tasks::attempts::lost::Before,
+    attempts: Option<&crate::tasks::attempts::Attempts<'_>>,
+    scheduler: Option<&crate::sense::Serving>,
+    _stop: &Stop,
+) {
+    #[cfg(test)]
+    if let Some(gate) = _stop.keeper_start_gate.lock().unwrap().as_ref() {
+        gate.note_intake.send_replace(Some(inbox.workload.taking_stopped()));
+    }
+    inbox.holds.stopping.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(scheduler) = scheduler {
+        scheduler.stop().await;
+    }
+    #[cfg(test)]
+    {
+        let delay = _stop.note_delay.lock().unwrap().take();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+    }
+    if let Some(attempts) = attempts.filter(|_| !registration.is_lost()) {
+        before.stopping(attempts.stop_cuts().await).await;
+    }
 }
 
 /// `work` when there is some, else nothing, ever: what a service the ant may lack does beside its inbox.

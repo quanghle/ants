@@ -64,6 +64,8 @@ const WAIT_TRIES: usize = 10;
 
 /// How often turn-end events whose task evidence remains transiently unavailable are tried again.
 const EVENT_RETRY: Duration = Duration::from_secs(1);
+/// An empty scoped loss scan is refreshed independently of an index that can stay empty after a failed publication.
+const LOSS_SCAN: Duration = Duration::from_secs(5);
 
 /// How long after a review wait fired an earlier turn's end may leave the attempt to the wait's wake
 /// ([`Attempts::review_wake_pending`]): past it, the turn-end rule applies as if no wake were coming.
@@ -87,7 +89,7 @@ pub enum Event {
     },
     /// The thread's message can never be answered (a dead letter, a context window no session holds): its attempt,
     /// if any, is lost.
-    Gone { thread: ThreadId },
+    Gone { thread: ThreadId, at: chrono::DateTime<chrono::Utc> },
     /// A message for the person `from`, stored at `published`, prompts the ant on the thread at `at`: sent by `from`
     /// itself, or by `from`'s assistant when `assisted`.
     Prompted { thread: ThreadId, from: UserId, assisted: bool, at: SystemTime, published: SystemTime },
@@ -103,11 +105,16 @@ impl Event {
     fn thread(&self) -> &ThreadId {
         match self {
             Self::TurnEnded { thread, .. }
-            | Self::Gone { thread }
+            | Self::Gone { thread, .. }
             | Self::Prompted { thread, .. }
             | Self::Background { thread, .. }
             | Self::Published { thread, .. } => thread,
         }
+    }
+
+    /// A dead letter or lost session made the message of `thread` unanswerable now.
+    pub fn gone(thread: ThreadId) -> Self {
+        Self::Gone { thread, at: chrono::Utc::now() }
     }
 
     /// A message by `from`, sent for the human `on_behalf_of` by an honoured assistant, prompts the ant on `thread` now.
@@ -212,9 +219,14 @@ impl Attempts<'_> {
             let mut pending = VecDeque::new();
             let mut running = HashSet::new();
             let mut work = FuturesUnordered::<BoxFuture<'_, (Event, bool)>>::new();
+            let mut retrying = FuturesUnordered::<BoxFuture<'_, ()>>::new();
             let mut closed = false;
             let mut retry = tokio::time::interval_at(tokio::time::Instant::now() + EVENT_RETRY, EVENT_RETRY);
             retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut stops = tokio::time::interval_at(tokio::time::Instant::now() + EVENT_RETRY, EVENT_RETRY);
+            stops.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut losses = tokio::time::interval_at(tokio::time::Instant::now() + LOSS_SCAN, LOSS_SCAN);
+            losses.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let start = |event: Event| {
                 crate::sync::boxed(|| async move {
                     let settled = self.handle(&event).await;
@@ -257,9 +269,31 @@ impl Attempts<'_> {
                                 work.push(start(event));
                             }
                         }
+                    },
+                    () = self.before.takeover_changed.notified() => {}
+                    _ = stops.tick(), if self.before.takeover_pending() || self.before.stops.index_pending() || self.before.stops.known_pending().iter().any(|p| self.before.stops.unresolved(p)) => {
+                        if retrying.is_empty() {
+                            retrying.push(crate::sync::boxed(|| async {
+                                self.retry_takeover().await;
+                                self.retry_named().await;
+                                self.resolve_pending().await;
+                                self.before.forget_stop().await;
+                            }));
+                        }
                     }
+                    _ = losses.tick(), if self.before.stops.loss_scan_due() => {
+                        if retrying.is_empty() {
+                            retrying.push(crate::sync::boxed(|| self.retry_named()));
+                        }
+                    }
+                    Some(()) = futures::StreamExt::next(&mut retrying), if !retrying.is_empty() => {}
                 }
-                if closed && pending.is_empty() && work.is_empty() {
+                if closed
+                    && pending.is_empty()
+                    && work.is_empty()
+                    && retrying.is_empty()
+                    && !self.before.takeover_pending()
+                {
                     break;
                 }
             }
@@ -275,9 +309,29 @@ impl Attempts<'_> {
             Event::TurnEnded { thread, started, wake, end, background, harness } => {
                 return self.turn_ended(thread, *started, wake.as_deref(), end.clone(), background, *harness).await;
             }
-            Event::Gone { thread } => {
-                if let Some(held) = self.held_on(thread).await {
-                    self.end_lost(&held).await;
+            Event::Gone { thread, at } => {
+                self.before.failed_gone(thread, *at).await;
+                match self.held_on_checked(thread).await {
+                    Ok(Some(held)) => {
+                        if held.task().live_attempt().is_some_and(|a| *at <= a.started_at) {
+                            self.before.clear_gone(thread, *at).await;
+                            return true;
+                        }
+                        self.before.failed_loss(held.fence);
+                        self.before.leave_loss(held.fence).await;
+                        return self.end_lost_at(&held, Some(*at)).await;
+                    }
+                    Ok(None) => {
+                        self.before.clear_gone(thread, *at).await;
+                        return true;
+                    }
+                    Err(e) => {
+                        tracing::warn!(%thread, error = format!("{e:#}"), "reading the attempt of a gone thread");
+                        if super::transient(&e) {
+                            return false;
+                        }
+                        return true;
+                    }
                 }
             }
             Event::Prompted { thread, from, assisted, at, published } => {
@@ -425,12 +479,83 @@ impl Attempts<'_> {
         }
     }
 
-    /// End `held` as lost, its branch recorded first: the task is due again to the ant, on its thread.
-    pub(super) async fn end_lost(&self, held: &Held) {
+    /// End `held` as lost, its branch recorded first: the task is due again to the ant, on its thread. Whether it
+    /// ended, including when the keeper stored it without answering.
+    pub(super) async fn end_lost(&self, held: &Held) -> bool {
+        let at = match super::read_again("the task of a loss before clearing Gone evidence", || {
+            self.stores.task(&held.task().id)
+        })
+        .await
+        {
+            Ok(Some(history)) => history.task.live_attempt().and_then(|attempt| {
+                (attempt.fence == held.fence && attempt.thread == held.thread && attempt.ant == *self.ant)
+                    .then(|| self.before.gone_at(&held.thread))
+                    .flatten()
+                    .filter(|at| *at > attempt.started_at)
+            }),
+            Ok(None) => None,
+            Err(e) => {
+                tracing::warn!(task = %held.task().id, error = format!("{e:#}"), "checking the task before clearing Gone evidence");
+                None
+            }
+        };
+        self.end_lost_at(held, at).await
+    }
+
+    async fn end_lost_at(&self, held: &Held, at: Option<chrono::DateTime<chrono::Utc>>) -> bool {
         self.record_branch(held).await;
         if let Some(sequence) = self.ask(held, TaskChange::AttemptLost).await {
             self.pool.forget_background_watch_before(&held.thread, sequence);
             tracing::info!(task = %held.task().id, thread = %held.thread, fence = held.fence, "the attempt is lost");
+            self.before.stops.forget_lost(held.fence).await;
+            if let Some(at) = at {
+                self.before.clear_gone(&held.thread, at).await;
+            }
+            return true;
+        }
+        let ended = self.end_checked(held, "lost").await;
+        if ended {
+            self.before.stops.forget_lost(held.fence).await;
+            if let Some(at) = at {
+                self.before.clear_gone(&held.thread, at).await;
+            }
+        } else {
+            self.before.failed_loss(held.fence);
+            self.before.leave_loss(held.fence).await;
+        }
+        ended
+    }
+
+    /// End `held` as interrupted by its daemon's orderly stop, its branch recorded first: the task is due again to the
+    /// ant, on its thread, and no miss is counted.
+    pub(super) async fn end_interrupted(&self, held: &Held) -> bool {
+        self.record_branch(held).await;
+        if let Some(sequence) = self.ask(held, TaskChange::AttemptInterrupted).await {
+            self.pool.forget_background_watch_before(&held.thread, sequence);
+            let (task, thread, fence) = (&held.task().id, &held.thread, held.fence);
+            tracing::info!(%task, %thread, fence, "the attempt's orderly stop was settled");
+            return true;
+        }
+        self.end_checked(held, "interrupted").await
+    }
+
+    async fn end_checked(&self, held: &Held, end: &str) -> bool {
+        match self.held_checked(held.due.clone()).await {
+            Ok(None) => {
+                match super::read_again("the ended attempt's task", || self.stores.task(&held.task().id)).await {
+                    Ok(Some(history)) => history.task.live_attempt().is_none_or(|a| a.fence != held.fence),
+                    Ok(None) => true,
+                    Err(e) => {
+                        tracing::warn!(task = %held.task().id, end, error = format!("{e:#}"), "checking the ended attempt in its log");
+                        false
+                    }
+                }
+            }
+            Ok(Some(current)) => current.fence != held.fence,
+            Err(e) => {
+                tracing::warn!(task = %held.task().id, end, error = format!("{e:#}"), "checking whether the attempt ended after its change was not answered");
+                false
+            }
         }
     }
 
@@ -517,11 +642,54 @@ impl Attempts<'_> {
     }
 
     async fn held_on_checked(&self, thread: &ThreadId) -> anyhow::Result<Option<Held>> {
+        self.held_on_by(thread, false, None).await
+    }
+
+    async fn held_on_by(&self, thread: &ThreadId, takeover: bool, known: Option<u64>) -> anyhow::Result<Option<Held>> {
         let due = super::read_again("the ant's tasks", || self.stores.due_checked(self.ant)).await?;
-        let Some(entry) = due.into_iter().find(|d| d.fence.is_some() && d.thread.as_ref() == Some(thread)) else {
+        let Some(entry) = due
+            .iter()
+            .find(|d| d.fence.is_some() && d.thread.as_ref() == Some(thread))
+            .or_else(|| due.iter().find(|d| d.reason == DueReason::Ready && d.thread.as_ref() == Some(thread)))
+        else {
+            if takeover && let Some(fence) = known {
+                return self.missing_held(thread, fence).await;
+            }
+            if !takeover && let Some(fence) = self.before.takeover_fence(thread) {
+                return self.gone_held(thread, fence).await;
+            }
+            if !takeover {
+                return self.named_gone(thread).await;
+            }
             return Ok(None);
         };
-        self.held_checked(entry).await
+        if takeover {
+            return self.held_for_takeover(entry).await;
+        }
+        let held = self.held_checked(entry.clone()).await?;
+        if held.is_none() {
+            let latest =
+                super::read_again("the task behind a stale attempt queue entry", || self.stores.task(&entry.task))
+                    .await?;
+            if latest.as_ref().is_some_and(|history| {
+                history
+                    .task
+                    .live_attempt()
+                    .is_some_and(|a| a.ant == *self.ant && a.thread == *thread && Some(a.fence) != entry.fence)
+            }) {
+                anyhow::bail!("503 task queue names an old attempt or Ready row of {thread}");
+            }
+        }
+        Ok(held)
+    }
+
+    async fn held_for_takeover(&self, entry: &TaskDue) -> anyhow::Result<Option<Held>> {
+        if entry.fence.is_some()
+            && let Some(held) = self.held_checked(entry.clone()).await?
+        {
+            return Ok(Some(held));
+        }
+        self.held_replacement(entry).await
     }
 
     /// The live attempts of the ant.

@@ -232,6 +232,7 @@ fn task_events_and_every_change() {
         TaskChange::AttemptTrailRun { run: run() },
         TaskChange::AttemptNoTrail { reason: "read the diff".to_owned() },
         TaskChange::AttemptLost,
+        TaskChange::AttemptInterrupted,
         TaskChange::AttemptBranch { branch: Branch { name: "nav/tab-bar".to_owned(), unpushed: false } },
         TaskChange::WaitSet { wait: wait_spec() },
         TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None, answered_by: None },

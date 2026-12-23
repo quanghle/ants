@@ -6,6 +6,8 @@
 //! writing the queue again from it as the signer does; it makes the review tasks a board's policy names, and keeps
 //! the trail rule of an attempt.
 
+use std::sync::Arc;
+
 use ants_proto::{
     AntIdentity, DepKind, Dependency, DueReason, HumanEntry, NotReady, Requester, Resolution, TaskDraft, TaskDue,
     TaskState, Team,
@@ -54,7 +56,8 @@ pub(crate) async fn until_queued(client: &async_nats::Client, what: &str, mut ho
     assert!(tokio::time::timeout(bound, looking).await.is_ok(), "{what} did not happen within {bound:?}");
 }
 
-/// Make the stores and records of [`bus_with_board`] on `js`.
+/// Make the stores and records of [`bus_with_board`] on `js`, keeping the humans and identities buckets a hub's
+/// initialization made.
 pub(crate) async fn with_board(js: &jetstream::Context) {
     for config in [
         crate::hub::tasks_config(),
@@ -64,10 +67,14 @@ pub(crate) async fn with_board(js: &jetstream::Context) {
     ] {
         js.create_stream(config).await.unwrap();
     }
-    let humans = js.create_key_value(crate::hub::humans_config()).await.unwrap();
+    let kv = async |config: jetstream::kv::Config| match js.get_key_value(&config.bucket).await {
+        Ok(kv) => kv,
+        Err(_) => js.create_key_value(config).await.unwrap(),
+    };
+    let humans = kv(crate::hub::humans_config()).await;
     let entry = HumanEntry::new(ants_test_support::human());
     humans.put(entry.key(), serde_json::to_vec(&entry).unwrap().into()).await.unwrap();
-    let identities = js.create_key_value(crate::hub::identities_config()).await.unwrap();
+    let identities = kv(crate::hub::identities_config()).await;
     for ant in ["boss", "dev-a", "dev-b", "dev-c"] {
         let record = AntIdentity::new(p(ant), format!("{ant}-id"), Utc::now());
         identities.put(ant, serde_json::to_vec(&record).unwrap().into()).await.unwrap();
@@ -125,6 +132,24 @@ pub(crate) fn applied(outcome: Option<TaskOutcome>) -> (TaskId, u64) {
     }
 }
 
+/// Hold a dispatcher's start at the real local keeper until the test releases it.
+#[derive(Debug, Clone)]
+pub(crate) struct Gate {
+    pub entered: Arc<tokio::sync::Notify>,
+    pub release: Arc<tokio::sync::Semaphore>,
+    pub note_intake: tokio::sync::watch::Sender<Option<bool>>,
+}
+
+impl Default for Gate {
+    fn default() -> Self {
+        Self {
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Semaphore::new(0)),
+            note_intake: tokio::sync::watch::channel(None).0,
+        }
+    }
+}
+
 /// How a local keeping's ask goes wrong, as a keeper whose reply is late or lost makes it go
 /// ([`Keeping::fail_next`]).
 #[derive(Clone)]
@@ -133,6 +158,8 @@ pub(crate) enum Fault {
     Lost,
     /// No keeper answers yet: the request is kept here, for the test to have it answered later, a late answer.
     Unanswered(Arc<std::sync::Mutex<Vec<TaskRequest>>>),
+    /// The dispatcher is still awaiting the keeper: hold its request and release the ask when told.
+    Blocked(Arc<std::sync::Mutex<Vec<TaskRequest>>>, Arc<tokio::sync::Notify>),
     /// The keeper answers that the request expired, storing nothing.
     Expired,
 }
@@ -143,6 +170,11 @@ impl Fault {
             Self::Lost => asker.ask(request).await.map(|_| None),
             Self::Unanswered(held) => {
                 held.lock().unwrap().push(request.clone());
+                Ok(None)
+            }
+            Self::Blocked(held, release) => {
+                held.lock().unwrap().push(request.clone());
+                release.notified().await;
                 Ok(None)
             }
             Self::Expired => Ok(Some(TaskOutcome::Refused { refusal: TaskRefusal::Expired })),

@@ -391,6 +391,18 @@ impl Bus {
     }
 
     async fn serve_timed(&self, pool: &Pool, ctrl_c: &Arc<Semaphore>, progress_every: Duration, ack_wait: Duration) {
+        Box::pin(self.serve_leaving(pool, ctrl_c, progress_every, ack_wait, std::future::ready(()))).await;
+    }
+
+    /// Serve as [`Bus::serve_timed`] does, `leave` run once the first stop takes no more messages, as the stop note is.
+    async fn serve_leaving(
+        &self,
+        pool: &Pool,
+        ctrl_c: &Arc<Semaphore>,
+        progress_every: Duration,
+        ack_wait: Duration,
+        leave: impl Future<Output = ()>,
+    ) {
         let stream = self.js.get_stream_no_info(ants_proto::STREAM).await.unwrap();
         let window = Window::new(stream, self.dev.clone(), ack_wait, IN_HAND).keeping(self.identity.as_ref());
         let open = async || window.open(true).await;
@@ -468,7 +480,7 @@ impl Bus {
             async move { ctrl_c.acquire().await.unwrap().forget() }
         };
         tokio::select! {
-            () = inbox.serve(messages, channels, IDLE, stop) => {}
+            () = inbox.serve(messages, channels, IDLE, stop, leave) => {}
             () = wake_progress.persist_starts() => {}
             () = escalator.deadlines() => {}
             () = inbox.hear_cancels() => {}

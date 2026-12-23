@@ -30,6 +30,29 @@ fn lost(task: &Task, minute: u32, fence: u64) -> Task {
     Task::apply(Some(task), &fenced(event(task.id.as_str(), "dev-b", minute, TaskChange::AttemptLost), fence)).unwrap()
 }
 
+fn interrupted(task: &Task, minute: u32, fence: u64) -> Task {
+    let change = TaskChange::AttemptInterrupted;
+    Task::apply(Some(task), &fenced(event(task.id.as_str(), "dev-b", minute, change), fence)).unwrap()
+}
+
+#[test]
+fn attempts_their_daemon_s_orderly_stop_interrupted_count_no_miss_while_lost_ones_still_stall() {
+    let open = task("sq-a", "alice", 1, 1, Some(ant("dev-b")));
+    let first = lost(&started(&open, 2, 10), 3, 10);
+    let mut task = first;
+    for (i, fence) in [20, 30, 40].into_iter().enumerate() {
+        let minute = 4 + 2 * u32::try_from(i).unwrap();
+        task = interrupted(&started(&task, minute, fence), minute + 1, fence);
+        assert_eq!((task.state, task.misses, task.assignee.clone()), (TaskState::Open, 1, Some(ant("dev-b"))));
+        let attempt = task.attempt.as_ref().unwrap();
+        assert_eq!(attempt.ended.as_ref().map(|e| e.end), Some(AttemptEnd::Interrupted));
+    }
+    let second = lost(&started(&task, 20, 50), 21, 50);
+    assert_eq!((second.state, second.misses), (TaskState::Open, 2));
+    let third = lost(&started(&second, 22, 60), 23, 60);
+    assert_eq!((third.state, third.misses), (TaskState::Stalled, MAX_MISSES), "a lost attempt still counts");
+}
+
 #[test]
 fn the_third_attempt_ending_lost_or_stalled_stalls_the_task_until_reopened_or_assigned() {
     let open = task("sq-a", "alice", 1, 1, Some(ant("dev-b")));

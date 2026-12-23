@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use ants_client::tasks::{self as reading, BoardTasks, KeyMessage, StoredTask, TaskHistory};
 use ants_proto::{
-    BOARDS_BUCKET, Board, BoardPrefix, HUMANS_BUCKET, IDENTITIES_BUCKET, JsDomain, TASK_QUEUE_BUCKET, TASKS_BUCKET,
-    TaskDue, TaskId, UserId,
+    ATTEMPTS_BUCKET, BOARDS_BUCKET, Board, BoardPrefix, HUMANS_BUCKET, IDENTITIES_BUCKET, JsDomain, TASK_QUEUE_BUCKET,
+    TASKS_BUCKET, TaskDue, TaskId, UserId,
 };
 use anyhow::{Context as _, Result};
 use async_nats::jetstream;
@@ -82,6 +82,7 @@ pub struct Stores {
     pub teams: DirectKv,
     pub identities: DirectKv,
     pub humans: DirectKv,
+    attempts: DirectKv,
     #[cfg(test)]
     faults: tests::ReadFaults,
 }
@@ -97,9 +98,14 @@ impl Stores {
             teams: crate::teams::open(js, js_domain).await?,
             identities: DirectKv::whole(js, js_domain, IDENTITIES_BUCKET).await?,
             humans: DirectKv::new(js, js_domain, HUMANS_BUCKET).await?,
+            attempts: DirectKv::new(js, js_domain, ATTEMPTS_BUCKET).await?,
             #[cfg(test)]
             faults: tests::ReadFaults::default(),
         })
+    }
+
+    pub(crate) async fn loss_evidence(&self, attempt: &ants_proto::Attempt) -> Result<bool> {
+        attempts::lost::loss_evidence(&self.attempts, attempt).await
     }
 
     /// The stores of `js` for `ant`'s daemon, None when they cannot be named or the bus keeps no

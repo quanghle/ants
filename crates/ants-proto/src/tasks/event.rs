@@ -318,6 +318,9 @@ pub enum TaskChange {
     /// The live attempt's daemon or session went: the attempt ends lost, the task is open again with its assignee
     /// kept, and counts a miss.
     AttemptLost,
+    /// The live attempt's daemon stopped in order (a restart, an upgrade, a stop, a config reload's drain) while it
+    /// ran: the attempt ends interrupted, the task is open again with its assignee kept, and no miss is counted.
+    AttemptInterrupted,
     /// The live attempt's branch, and whether it holds commits its remote lacks.
     AttemptBranch {
         branch: Branch,
@@ -465,11 +468,17 @@ impl TaskChange {
         )
     }
 
+    /// Whether the change ends the live attempt as cut from under its ant: lost, or interrupted by its daemon's stop.
+    pub fn cuts_attempt(&self) -> bool {
+        matches!(self, Self::AttemptLost | Self::AttemptInterrupted)
+    }
+
     /// Whether the change is made only under the live attempt and so names its fence.
     pub fn needs_fence(&self) -> bool {
         matches!(
             self,
             Self::AttemptLost
+                | Self::AttemptInterrupted
                 | Self::AttemptBranch { .. }
                 | Self::AttemptTrailRun { .. }
                 | Self::AttemptNoTrail { .. }
@@ -494,6 +503,7 @@ impl TaskChange {
             Self::Undeferred => "undeferred",
             Self::AttemptStarted { .. } => "attempt_started",
             Self::AttemptLost => "attempt_lost",
+            Self::AttemptInterrupted => "attempt_interrupted",
             Self::AttemptBranch { .. } => "attempt_branch",
             Self::AttemptTrailRun { .. } => "attempt_trail_run",
             Self::AttemptNoTrail { .. } => "attempt_no_trail",
@@ -862,6 +872,27 @@ impl Task {
         }
     }
 
+    /// End the live attempt as `lost`, counting a miss and stalling the task at the last, or as interrupted, counting
+    /// none: the task is open again either way.
+    fn end_cut(&mut self, lost: bool, at: DateTime<Utc>) {
+        self.end_attempt(if lost { AttemptEnd::Lost } else { AttemptEnd::Interrupted }, at);
+        self.state = TaskState::Open;
+        if lost && self.misses >= MAX_MISSES {
+            self.state = TaskState::Stalled;
+            self.defer_until = None;
+            self.reason = Some(format!("{} attempts ended lost or stalled", self.misses));
+        }
+    }
+
+    fn unlink(&mut self, link: &Link) -> Result<(), TaskRefusal> {
+        let before = self.links.len();
+        self.links.retain(|l| l != link);
+        if self.links.len() == before {
+            return Err(TaskRefusal::Invalid { why: "the task has no such link".to_owned() });
+        }
+        Ok(())
+    }
+
     fn change(&mut self, event: &TaskEvent) -> Result<(), TaskRefusal> {
         let invalid = |why: String| TaskRefusal::Invalid { why };
         let at = event.at;
@@ -917,6 +948,7 @@ impl Task {
             }
             TaskChange::AttemptStarted { .. }
             | TaskChange::AttemptLost
+            | TaskChange::AttemptInterrupted
             | TaskChange::AttemptBranch { .. }
             | TaskChange::AttemptTrailRun { .. }
             | TaskChange::AttemptNoTrail { .. }
@@ -928,13 +960,7 @@ impl Task {
             | TaskChange::Closed { .. }
             | TaskChange::Reopened { .. } => self.change_work(event)?,
             TaskChange::Linked { link } => self.link(link)?,
-            TaskChange::Unlinked { link } => {
-                let before = self.links.len();
-                self.links.retain(|l| l != link);
-                if self.links.len() == before {
-                    return Err(invalid("the task has no such link".to_owned()));
-                }
-            }
+            TaskChange::Unlinked { link } => self.unlink(link)?,
             TaskChange::LinkReplaced { from, to } => self.replace_link(from, to)?,
             TaskChange::ReferenceRemoved { url } => self.remove_reference(url)?,
             TaskChange::Noted { note } => check_reason(note).map_err(invalid)?,
@@ -1242,14 +1268,8 @@ impl Task {
             TaskChange::AttemptStarted { ant, thread, machine, trails, channel, .. } => {
                 self.start(ant, (thread, channel.as_ref()), machine, *trails, at)?;
             }
-            TaskChange::AttemptLost => {
-                self.end_attempt(AttemptEnd::Lost, at);
-                self.state = TaskState::Open;
-                if self.misses >= MAX_MISSES {
-                    self.state = TaskState::Stalled;
-                    self.defer_until = None;
-                    self.reason = Some(format!("{} attempts ended lost or stalled", self.misses));
-                }
+            TaskChange::AttemptLost | TaskChange::AttemptInterrupted => {
+                self.end_cut(event.change == TaskChange::AttemptLost, at);
             }
             TaskChange::AttemptBranch { branch } => {
                 check_field("branch name", &branch.name).map_err(invalid)?;

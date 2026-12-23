@@ -115,6 +115,11 @@ impl Workload {
         self.set(|s| &mut s.stopping, Some(Utc::now()));
     }
 
+    #[cfg(test)]
+    pub(crate) fn taking_stopped(&self) -> bool {
+        self.shown.locked().stopping.is_some()
+    }
+
     pub(crate) fn draining(&self) -> bool {
         self.shown.locked().draining.is_some()
     }

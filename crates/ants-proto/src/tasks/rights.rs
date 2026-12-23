@@ -192,7 +192,7 @@ impl Rights<'_> {
             | TaskChange::AttemptNoTrail { .. }
             | TaskChange::WaitSet { .. }
             | TaskChange::WaitFired { .. } => return self.may_change_attempt(by, task, change, admin),
-            TaskChange::AttemptLost if by.ant().is_some() && by.ant() == live_ant => return Ok(()),
+            _ if change.cuts_attempt() && by.ant().is_some() && by.ant() == live_ant => return Ok(()),
             TaskChange::InputSupplied { .. } => {
                 let wait = task.input_wait().ok_or_else(|| task.wrong_state("no delegable input wait is armed"))?;
                 if wait.on.as_deref() == Some(id.as_str())
@@ -260,7 +260,7 @@ impl Rights<'_> {
                 let target = target.map_or_else(|| "none".to_owned(), |t| t.to_string());
                 Err(not_allowed(id, &format!("release {} but to {target}", task.id)))
             }
-            TaskChange::AttemptLost => Err(not_allowed(id, "end the attempt of another ant")),
+            _ if change.cuts_attempt() => Err(not_allowed(id, "end the attempt of another ant")),
             TaskChange::Recovered { .. } => {
                 Err(not_allowed(id, &format!("move {} back to the pool; the board's leads do", task.id)))
             }

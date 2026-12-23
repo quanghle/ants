@@ -24,7 +24,7 @@ macro_rules! named_as_on_the_wire {
 #[test]
 fn every_wire_enum_s_as_str_is_the_name_serde_writes() {
     named_as_on_the_wire!(Activity: Idle, Working, Unknown);
-    named_as_on_the_wire!(AttemptEnd: Done, Failed, Released, Lost, Stalled);
+    named_as_on_the_wire!(AttemptEnd: Done, Failed, Released, Lost, Interrupted, Stalled);
     named_as_on_the_wire!(ChannelNotify: All, Humans, Mentions);
     named_as_on_the_wire!(DecidedBy: Human, Chain, Expiry, Cancelled);
     named_as_on_the_wire!(DepKind: Blocks, ParentChild, DiscoveredFrom, Related);

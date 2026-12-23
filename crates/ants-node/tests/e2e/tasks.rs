@@ -680,7 +680,11 @@ pub(super) fn read_turns(dir: &Path) -> Vec<stub::Turn> {
 fn ends_attempt(event: &TaskEvent) -> bool {
     matches!(
         event.change,
-        TaskChange::AttemptLost | TaskChange::Released { .. } | TaskChange::Stalled { .. } | TaskChange::Closed { .. }
+        TaskChange::AttemptLost
+            | TaskChange::AttemptInterrupted
+            | TaskChange::Released { .. }
+            | TaskChange::Stalled { .. }
+            | TaskChange::Closed { .. }
     )
 }
 
@@ -881,7 +885,10 @@ fn check_wakes(histories: &[History], turns: &[stub::Turn], kills: &[(String, i6
             // The ant's own declaration, or the daemon's turn-end rule acting for it, comes of a turn.
             let own = next.fence == Some(fence)
                 && next.by.as_str() == ant
-                && !matches!(next.change, TaskChange::AttemptLost | TaskChange::AttemptStarted { .. });
+                && !matches!(
+                    next.change,
+                    TaskChange::AttemptLost | TaskChange::AttemptInterrupted | TaskChange::AttemptStarted { .. }
+                );
             if woken || cut {
                 continue;
             }

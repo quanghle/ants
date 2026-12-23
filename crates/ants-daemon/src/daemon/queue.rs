@@ -29,6 +29,10 @@ use super::{EVICT_EVERY, InHand, Inbox, Incoming, Steered, is_post, sleep_until,
 /// answer.
 const QUEUE_READ: Duration = Duration::from_secs(2);
 
+/// How long a second stop still lets the first one leave its stop note, the prompts in flight cut at once: the note
+/// most often needs one keeper read and one put, and a note left saves the attempts it names their miss.
+pub(super) const LEAVE_FORCED: Duration = Duration::from_secs(2);
+
 /// The messages of one thread in hand: one in flight at most, and those joining its prompt, the rest waiting their
 /// turn.
 #[derive(Default)]
@@ -178,17 +182,20 @@ impl Inbox<'_> {
     }
 
     /// Handle messages, from the inbox and channel posts, until they end or `stop` resolves, then finish the prompts in
-    /// flight unless it resolves again. `channels` says which posts are meant for the ant.
-    pub(super) async fn serve<S, E, F>(
+    /// flight unless it resolves again. `channels` says which posts are meant for the ant. Once `stop` resolved, taking
+    /// no more messages, `leave` runs beside the prompts in flight, a second stop cutting it short too.
+    pub(super) async fn serve<S, E, F, L>(
         &self,
         mut messages: S,
         mut channels: Channels,
         idle_timeout: Duration,
         mut stop: impl FnMut() -> F,
+        leave: L,
     ) where
         S: Stream<Item = Result<jetstream::Message, E>> + Unpin,
         E: Display,
         F: Future<Output = ()>,
+        L: Future<Output = ()>,
     {
         let mut threads: HashMap<ThreadId, Thread> = HashMap::new();
         let mut running = FuturesUnordered::new();
@@ -205,7 +212,7 @@ impl Inbox<'_> {
         let mut drift = self.settings.drift.subscribe();
         let mut widening: Waiting<'_> = Fuse::terminated();
         self.workload.set_accepting(!self.holds_messages(paused.borrow().is_some()));
-        loop {
+        let stopped = loop {
             let junk_waits = !self.holds.junk.is_empty() && waits.stalling.is_terminated();
             let retry_deadline = threads.values().filter_map(|t| t.retry.as_ref().map(|r| r.until)).min();
             let worktree_deadline = threads.values().filter_map(|t| t.worktree_wait).min();
@@ -215,7 +222,7 @@ impl Inbox<'_> {
             let limit_deadline = self.holds.throttle.until();
             let mut ready = Ready::None;
             tokio::select! {
-                () = &mut shutdown => break,
+                () = &mut shutdown => break true,
                 () = &mut finishing => {}
                 () = channels.changed() => {}
                 // Each tick also has the loop look again at what no event tells, such as a pause from the start.
@@ -263,7 +270,7 @@ impl Inbox<'_> {
                     ready = Ready::Thread(thread);
                 }
                 next = messages.next() => match next {
-                    None => break,
+                    None => break false,
                     Some(Err(e)) => tracing::warn!(error = %e, "inbox stream"),
                     Some(Ok(msg)) => {
                         let taken = crate::sync::boxed(|| self.take_in(msg, &mut channels, &mut threads)).await;
@@ -283,14 +290,15 @@ impl Inbox<'_> {
                     widening = widen.boxed().fuse();
                 }
             }
-        }
+        };
 
         self.workload.stop_taking();
         bus::hand_back(messages).await;
-        self.finish(running, stop, threads, asks, answering).await;
+        let leave = futures::future::OptionFuture::from(stopped.then_some(leave)).map(drop);
+        self.finish(running, stop, threads, asks, answering, leave).await;
     }
 
-    /// Keep answering queue requests until the last prompt finishes or a second stop arrives.
+    /// Keep answering queue requests until the last prompt finishes and `leave` resolves, or a second stop arrives.
     async fn finish<'a, P, F>(
         &'a self,
         mut running: FuturesUnordered<P>,
@@ -298,23 +306,30 @@ impl Inbox<'_> {
         mut threads: HashMap<ThreadId, Thread>,
         mut asks: impl Stream<Item = async_nats::Message> + Unpin,
         mut answering: FuturesUnordered<BoxFuture<'a, ()>>,
+        leave: impl Future<Output = ()>,
     ) where
         P: Future<Output = (ThreadId, Handled, Option<Uuid>)>,
         F: Future<Output = ()>,
     {
         hand_back_waiting(&mut threads).await;
-        if running.is_empty() {
-            return;
+        if !running.is_empty() {
+            tracing::info!(prompts = running.len(), "finishing prompts in flight; Ctrl-C again stops now");
         }
-        tracing::info!(prompts = running.len(), "finishing prompts in flight; Ctrl-C again stops now");
         let force = stop();
-        tokio::pin!(force);
-        while !running.is_empty() {
+        let leaving = leave.fuse();
+        tokio::pin!(force, leaving);
+        while !running.is_empty() || !leaving.is_terminated() {
             let (thread, handled, joiner) = tokio::select! {
                 () = &mut force => {
-                    tracing::warn!("stopping mid-prompt; those messages are redelivered");
+                    if !running.is_empty() {
+                        tracing::warn!("stopping mid-prompt; those messages are redelivered");
+                    }
+                    if !leaving.is_terminated() && tokio::time::timeout(LEAVE_FORCED, &mut leaving).await.is_err() {
+                        tracing::warn!("stopping before the stop note is left; the attempts it cuts end lost");
+                    }
                     break;
                 }
+                () = &mut leaving, if !leaving.is_terminated() => continue,
                 Some(ask) = asks.next() => {
                     if let Some(request) = queue_request(&ask) {
                         answering.push(self.answer_queue(request, in_hand(&threads)).boxed());
@@ -322,7 +337,7 @@ impl Inbox<'_> {
                     continue;
                 }
                 Some(()) = answering.next(), if !answering.is_empty() => continue,
-                Some(done) = running.next() => done,
+                Some(done) = running.next(), if !running.is_empty() => done,
             };
             if let Some(t) = threads.get_mut(&thread) {
                 t.completed(joiner);

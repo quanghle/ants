@@ -209,6 +209,39 @@ async fn ctrl_c_finishes_prompts_in_flight_and_a_restart_resumes() {
     assert_eq!(bus.unacked().await, 0);
 }
 
+/// A keeper too slow to answer the stop note's read: from the first stop the inbox takes no message, and a second stop
+/// ends the daemon, the note still being left given only a short grace (`LEAVE_FORCED`).
+#[tokio::test]
+async fn while_a_slow_stop_note_is_left_no_message_is_taken_and_a_second_stop_is_heard() {
+    let Some((bus, _)) = Bus::start().await else { return };
+    let mut replies = bus.replies().await;
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let (t1, t2) = (ThreadId::generate(), ThreadId::generate());
+    bus.send(&t1, "a").await;
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let leaving = std::sync::atomic::AtomicBool::new(false);
+    let leave = async {
+        leaving.store(true, std::sync::atomic::Ordering::Relaxed);
+        std::future::pending::<()>().await;
+    };
+    let stop_while_leaving = async {
+        assert_eq!(next_reply(&mut replies).await, (t1.clone(), "a".to_owned()));
+        ctrl_c.add_permits(1);
+        until("the stop note to be left", || leaving.load(std::sync::atomic::Ordering::Relaxed)).await;
+        bus.send(&t2, "b").await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(log.locked().answered, ["a"], "b is not taken once the stop began");
+        ctrl_c.add_permits(1);
+    };
+    let served = async {
+        let serving = bus.serve_leaving(&pool, &ctrl_c, PROGRESS_EVERY, ACK_WAIT, leave);
+        Box::pin(tokio::time::timeout(WAIT, serving)).await.expect("the second stop is heard while the note is left");
+    };
+    tokio::join!(served, stop_while_leaving);
+    assert_eq!(log.locked().answered, ["a"]);
+}
+
 #[tokio::test]
 async fn progress_acks_keep_messages_in_hand_past_the_ack_wait() {
     let Some((bus, _)) = Bus::start().await else { return };

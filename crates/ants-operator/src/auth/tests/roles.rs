@@ -3,6 +3,39 @@
 use super::*;
 
 #[tokio::test]
+async fn an_ant_reads_only_its_own_separate_attempt_losses() {
+    let Some(server) = Server::start() else { return };
+    let (human, ant, other) = (ants_test_support::human(), p("dev-a"), p("dev-b"));
+    let (_, h_js) = server.connect(&human).await;
+    let (_, a_js) = server.connect(&ant).await;
+    let (_, b_js) = server.connect(&other).await;
+    bus::init_own_buckets(&h_js).await.unwrap();
+    let notes = bus::ensure_attempts(&a_js, None, &ant).await.unwrap();
+    let own = format!("{}.lost.1", ants_proto::stop_note_key(&ant));
+    let theirs = format!("{}.lost.2", ants_proto::stop_note_key(&other));
+    notes.put(&own, b"own".to_vec()).await.unwrap();
+    let other_notes = bus::ensure_attempts(&b_js, None, &other).await.unwrap();
+    other_notes.put(&theirs, b"theirs".to_vec()).await.unwrap();
+    assert_eq!(notes.get(&own).await.unwrap().as_deref(), Some(&b"own"[..]));
+    assert!(denied(notes.get(&theirs)).await);
+    assert!(denied(notes.lasts(&format!("{}.lost.*", ants_proto::stop_note_key(&other)))).await);
+    ants_daemon::hub::ensure_bucket(&h_js, ants_daemon::hub::Object::Tasks).await.unwrap();
+    let stores = ants_daemon::tasks::Stores::open(&a_js, None).await.unwrap();
+    assert!(stores.tasks.lasts(">").await.unwrap().messages.is_empty());
+    assert!(stores.tasks.entries_after(">", 0).await.unwrap().is_empty());
+    let creds = server.dir().join("keeper-loss.creds");
+    issue_keeper(&server.dir().join("auth"), None, &creds).unwrap();
+    let (_, k_js) = bus::connect(&server.url, Some(&creds), None, &UserId::keeper(), "test").await.unwrap();
+    let keeper_notes = DirectKv::new(&k_js, None, ants_proto::ATTEMPTS_BUCKET).await.unwrap();
+    assert_eq!(keeper_notes.get(&own).await.unwrap().as_deref(), Some(&b"own"[..]));
+    assert_eq!(keeper_notes.get(&theirs).await.unwrap().as_deref(), Some(&b"theirs"[..]));
+    assert!(keeper_notes.get(ants_proto::stop_note_key(&ant)).await.unwrap().is_none());
+    assert!(denied(keeper_notes.get(format!("{}.stopping.fences", ant))).await);
+    notes.delete(&own).await.unwrap();
+    assert!(notes.get(&own).await.unwrap().is_none());
+}
+
+#[tokio::test]
 #[expect(clippy::too_many_lines, reason = "every role checked in turn against one server")]
 async fn credentials_confine_each_user_to_its_role() {
     let Some(server) = Server::start() else { return };

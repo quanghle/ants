@@ -16,17 +16,19 @@
 //! is passed over, the keeper deleting it; a start whose answer is lost or late, or never comes until the request
 //! expired unstored, starts one attempt and wakes the ant once; an assignment the queue's watch never tells of starts
 //! its attempt within a retry, and one made while the hub's JetStream is out of a leaf's reach starts once it is back.
+//! A start the keeper stores once the daemon's stop began wakes no ant on that daemon and ends interrupted, not lost.
 
 use ants_proto::{
     Assignee, AttemptTrails, DueReason, Envelope, MilestoneOp, Requester, Resolution, TaskChange, TaskDue, TaskId,
     TaskOp, TaskOutcome, TaskRequest, TrailExemption, TrailRule, WaitKind, WaitOutcome, WaitSpec,
 };
-use ants_test_support::{NatsServer, user as p};
+use ants_test_support::{NatsServer, colony_entry, user as p};
 
 use super::super::Fallbacks;
 use super::*;
 use crate::bus;
 use crate::pool::SessionStore;
+use crate::tasks::attempts::lost::{Before, StopNote, StopNotes};
 use crate::tasks::attempts::tests::{Sent, quiet};
 use crate::tasks::keeper::Asker;
 use crate::tasks::keeper::tests::{Fault, add_board, applied, bus_with_board, create, create_on, human};
@@ -49,6 +51,8 @@ struct Daemon {
     sent: Sent,
     /// What holds its harness, and the fallbacks answering meanwhile, as the dispatcher reads it.
     hold: std::cell::Cell<Hold>,
+    /// The attempts its dispatcher starts, which its stop waits for and names.
+    starts: crate::tasks::attempts::lost::Starts,
 }
 
 impl Daemon {
@@ -79,6 +83,7 @@ impl Daemon {
             wakes,
             sent,
             hold: std::cell::Cell::default(),
+            starts: crate::tasks::attempts::lost::Starts::default(),
         }
     }
 
@@ -115,6 +120,21 @@ impl Daemon {
             retry: RETRY,
             entries: None,
             channels: crate::chanadm::nats_admin(self.client.clone(), self.js.clone()),
+            starts: self.starts.clone(),
+        }
+    }
+
+    fn attempts<'a>(&'a self, before: &'a Before, pool: &'a crate::pool::Pool) -> crate::tasks::attempts::Attempts<'a> {
+        crate::tasks::attempts::Attempts {
+            ant: &self.ant,
+            stores: self.stores.clone(),
+            keeping: self.keeping.clone(),
+            machine: "m1".parse().unwrap(),
+            wakes: self.wakes.clone(),
+            pool,
+            events: crate::tasks::attempts::Events::default(),
+            command_wait: Duration::from_secs(60),
+            before,
         }
     }
 
@@ -315,6 +335,78 @@ async fn a_start_unanswered_until_it_expired_unstored_starts_afresh_once() {
     assert_eq!(asked.len(), 1, "the first start went unanswered");
     assert_eq!(starts.len(), 1, "one start stored");
     assert_ne!(starts[0], asked[0].id, "a fresh request, the expired one never stored");
+}
+
+#[tokio::test]
+async fn a_start_left_unanswered_as_the_daemon_stops_wakes_no_ant_there_however_the_keeper_stores_it() {
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let keeper = Asker::local(client, &js, None).await.unwrap();
+    let stores = Stores::open(&js, None).await.unwrap();
+    let dev_b = Daemon::of(&server, "dev-b", &[]).await;
+    let unanswered = Arc::default();
+    dev_b.keeping.fail_next(vec![Fault::Unanswered(Arc::clone(&unanswered))]);
+    let dispatcher = dev_b.dispatcher(running());
+    let mut memory = Memory::default();
+    let task = make(&keeper, assigned_to("dev-b", "Port the slider")).await;
+    dispatcher.take_up(&[], &Hold::default, &mut memory).await.unwrap();
+    let request = unanswered.lock().unwrap().first().cloned().expect("one start left unanswered");
+    assert_eq!(memory.pending.len(), 1, "the start is pending before the stop");
+    let notes = bus::ensure_attempts(&js, None, &p("dev-b")).await.unwrap();
+    let key = ants_proto::stop_note_key(&p("dev-b"));
+    let mut ours = colony_entry("dev-b", "m1");
+    ours.instance = "run-1".to_owned();
+    let stops = StopNotes::read(notes.clone(), &ours).await;
+    let before = Before { stops, starts: dev_b.starts.clone(), ..Before::none("run-1") };
+    let (launch, _, _) = crate::pool::fake::launch();
+    let pool = crate::pool::Pool::new(launch, SessionStore::memory(), 1, Duration::from_secs(60));
+    let fences =
+        tokio::time::timeout(Duration::from_secs(10), dev_b.attempts(&before, &pool).stop_cuts()).await.unwrap();
+    assert!(fences.is_empty(), "the queue had no attempt when the stop read it");
+    before.stopping(fences).await;
+    let note: StopNote = serde_json::from_slice(&notes.get(&key).await.unwrap().unwrap()).unwrap();
+    assert_eq!(note.pending.len(), 1);
+    assert_eq!((note.pending[0].task.clone(), note.pending[0].request), (task.clone(), request.id));
+    assert!(dev_b.starts.stopping());
+    dispatcher.take_up(&[], &Hold::default, &mut memory).await.unwrap();
+    assert!(dev_b.sent().is_empty(), "no wake on the stopping daemon: {:?}", dev_b.sent());
+    assert_eq!(memory.pending.len(), 1, "the stop leaves the start pending");
+
+    ours.instance = "run-2".to_owned();
+    let stops = StopNotes::read(notes.clone(), &ours).await;
+    let next = Before { stops, ..Before::none("run-2") };
+    dev_b.attempts(&next, &pool).settle_held().await;
+    assert!(notes.get(&key).await.unwrap().is_some(), "the pending start keeps the note even before it is stored");
+
+    // The keeper stores it after the stop's queue read and after the next daemon started. No wake on the stopping
+    // daemon; the next daemon must find it in the task log and end it interrupted, not lost.
+    applied(keeper.ask(&request).await.unwrap());
+    dispatcher.take_up(&[], &Hold::default, &mut memory).await.unwrap();
+    assert!(dev_b.sent().is_empty(), "no wake on the stopping daemon: {:?}", dev_b.sent());
+    assert!(memory.pending.is_empty(), "the task log settled the stopping daemon's pending start");
+    let (_, events) = tokio::sync::mpsc::unbounded_channel();
+    let next_attempts = dev_b.attempts(&next, &pool);
+    tokio::select! {
+        () = next_attempts.run(events) => unreachable!(),
+        () = async {
+            tokio::time::timeout(crate::tasks::attempts::tests::BOUND, async {
+                loop {
+                    let history = stores.task(&task).await.unwrap().unwrap();
+                    if history.task.attempt.as_ref().unwrap().ended.is_some()
+                        && notes.get(&key).await.unwrap().is_none()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.unwrap();
+        } => {}
+    }
+    let history = stores.task(&task).await.unwrap().unwrap();
+    assert_eq!(history.task.attempts, 1, "stored once, by the keeper");
+    assert_eq!(history.task.attempt.unwrap().ended.unwrap().end, ants_proto::AttemptEnd::Interrupted);
+    assert_eq!(history.task.misses, 0);
+    assert!(notes.get(&key).await.unwrap().is_none());
 }
 
 #[tokio::test]

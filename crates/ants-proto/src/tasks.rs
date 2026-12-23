@@ -643,6 +643,9 @@ pub enum AttemptEnd {
     Released,
     /// The daemon or the session holding it went: the task is open again, its assignee kept.
     Lost,
+    /// Its daemon's orderly stop cut it (a restart, an upgrade, a stop, a config reload's drain): the task is open again,
+    /// its assignee kept, and no miss is counted.
+    Interrupted,
     /// The task stalled under it.
     Stalled,
 }
@@ -654,6 +657,7 @@ impl AttemptEnd {
             Self::Failed => "failed",
             Self::Released => "released",
             Self::Lost => "lost",
+            Self::Interrupted => "interrupted",
             Self::Stalled => "stalled",
         }
     }

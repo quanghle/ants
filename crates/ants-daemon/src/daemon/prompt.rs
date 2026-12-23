@@ -658,7 +658,7 @@ impl Inbox<'_> {
         if e.is::<ContextOverflow>() || e.is::<AntsUnreachable>() {
             let reason =
                 if e.is::<ContextOverflow>() { EscalationReason::ContextWindow } else { EscalationReason::Harness };
-            self.attempts.send(Event::Gone { thread: envelope.thread_id.clone() });
+            self.attempts.send(Event::gone(envelope.thread_id.clone()));
             self.escalate(incoming, &e.to_string(), reason, seq, None).await?;
             self.abandon_blocker_batch(incoming).await?;
             bus::double_ack(self.client, msg).await?;

@@ -113,6 +113,9 @@ expression: value
     "op": "attempt_lost"
   },
   {
+    "op": "attempt_interrupted"
+  },
+  {
     "op": "attempt_branch",
     "branch": {
       "name": "nav/tab-bar",

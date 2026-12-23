@@ -43,6 +43,9 @@ pub(super) struct Holds {
     pub(super) uncounted: Uncounted,
     /// The messages in hand whose thread's git worktree could not be made.
     pub(super) worktree: NoWorktree,
+    /// Whether the daemon's first orderly stop began: the dispatcher starts no attempt from then, so none starts after
+    /// the stop note ([`crate::tasks::attempts::lost`]) is left without it.
+    pub(super) stopping: std::sync::atomic::AtomicBool,
 }
 
 impl Holds {
@@ -389,7 +392,7 @@ impl Inbox<'_> {
     }
 
     pub(super) fn task_hold(&self) -> Hold {
-        if self.workload.draining() {
+        if self.workload.draining() || self.holds.stopping.load(std::sync::atomic::Ordering::Relaxed) {
             return Hold { held: Some(Held::Paused), fallbacks: Fallbacks::Down };
         }
         self.holds.task_hold(self.pool.fallback_count(), |i| self.pool.fallback_enforces_gate(i))

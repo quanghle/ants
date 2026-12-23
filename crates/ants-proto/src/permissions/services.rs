@@ -3,16 +3,16 @@
 //! key.
 
 use super::{Permissions, ack_subject, kv_stream, ordered_consumer_subjects};
+use crate::{
+    ATTEMPTS_BUCKET, BOARDS_BUCKET, CHANNELS_BUCKET, COLONY_BUCKET, DEVICES_BUCKET, ENROLL_INBOX, FILES_STREAM,
+    HUMANS_BUCKET, IDENTITIES_BUCKET, INTAKE_STREAM, KEEPER_INBOX, LINKS_BUCKET, PRESENCE_BUCKET, REACTIONS_BUCKET,
+    STREAM, TASK_QUEUE_BUCKET, TASKS_BUCKET, TEAM_DIRECTORY_KEY, TEAMS_BUCKET, THREADS_BUCKET, TRAIL_RUNS_BUCKET,
+    TRAILS_BUCKET, UserId, chan_consumer, done_reader, inbox_consumer, inbox_prefix, subject,
+};
 #[cfg(doc)]
 use crate::{
     AntRequest, MACHINES_BUCKET, ReactionsRequest, SaveTrailRequest, TaskRequest, TeamAdminRequest,
     channel_manager_serving_key, keeper_serving_key,
-};
-use crate::{
-    BOARDS_BUCKET, CHANNELS_BUCKET, COLONY_BUCKET, DEVICES_BUCKET, ENROLL_INBOX, FILES_STREAM, HUMANS_BUCKET,
-    IDENTITIES_BUCKET, INTAKE_STREAM, KEEPER_INBOX, LINKS_BUCKET, PRESENCE_BUCKET, REACTIONS_BUCKET, STREAM,
-    TASK_QUEUE_BUCKET, TASKS_BUCKET, TEAM_DIRECTORY_KEY, TEAMS_BUCKET, THREADS_BUCKET, TRAIL_RUNS_BUCKET,
-    TRAILS_BUCKET, UserId, chan_consumer, done_reader, inbox_consumer, inbox_prefix, subject,
 };
 
 pub const FORGE_EVENTS: &str = "ants.forge.>";
@@ -284,7 +284,8 @@ impl Permissions {
     /// stream info, which lists its keys, to start its view from the last record of each, and the humans' entries by
     /// direct gets naming their key, to check who may make a change and that an assignee is an ant, a team
     /// or a human; putting the records of the task log and the queue's entries, which only it does, once it checked
-    /// the change; reading [`FORGE_STATE_BUCKET`] by direct gets (batched ones naming no subject too), looking its stream up and watching it through
+    /// the change; reading exact separate loss and Gone keys of attempts before committing an interruption; reading
+    /// [`FORGE_STATE_BUCKET`] by direct gets (batched ones naming no subject too), looking its stream up and watching it through
     /// ordered consumers, writing none of it; and answering on the asker's own [`subject::taskadm_reply`]. The replies of its JetStream requests
     /// come under [`KEEPER_INBOX`].
     pub fn for_task_keeper() -> Self {
@@ -300,6 +301,9 @@ impl Permissions {
                 format!("$JS.API.DIRECT.GET.{}", kv_stream(TEAMS_BUCKET)),
                 format!("$JS.API.DIRECT.GET.{}", kv_stream(IDENTITIES_BUCKET)),
                 subject::kv_get(HUMANS_BUCKET, "*"),
+                subject::kv_get(ATTEMPTS_BUCKET, "*.stopping.lost.*"),
+                subject::kv_get(ATTEMPTS_BUCKET, "*.stopping.gone.*"),
+                subject::kv_get(ATTEMPTS_BUCKET, "*.stopping"),
                 subject::kv_all(TASKS_BUCKET),
                 subject::kv_all(TASK_QUEUE_BUCKET),
                 subject::ALL_TASKADM_REPLIES.to_owned(),

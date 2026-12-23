@@ -591,7 +591,62 @@ meanwhile; nothing to retry").
   The replacement starts with no linked trail. Let a turn that was running under the lost attempt finish; `run_trail`
   from a fresh turn on the same thread links to the replacement and opens its gate. The task's start wake names the
   replacement fence; an ordinary message binds to it once the latest queue entry shows it.
-- **Misses:** attempts ending lost or stalled count; the third stalls the task.
+- **Interrupted** when its daemon's orderly stop cut it: a stop (`SIGTERM`, Ctrl-C, a service restart), a binary
+  upgrade, a config reload's drain past its grace, or the ant moved or leaving the machine. As its first stop begins,
+  taking no more messages and beside the prompts in flight finishing (a second stop cuts them at once and gives the
+  note 2 s more), a daemon leaves a stop note under the ant's own keys of `ants_attempts`, so a
+  `SIGKILL` past the service manager's stop timeout still leaves it. The note names the live attempts the machine
+  started by their fences, so no clocks are compared and a note left before a later crash names no newer attempt; nor
+  does it name an attempt a crashed run left that the stopping daemon has not taken over yet, whose crash still counts. The
+  daemon after reads it as it starts, retrying an unread note rather than treating it as absent. It ends as interrupted
+  the running attempts it names and deletes it only after their lookups and changes settle; a failed change keeps the
+  note for the next daemon. If the stopping daemon still heartbeats, the named attempts are retried until it exits.
+  A named fence missing from the queue is recovered from its start in the task log; when its start cannot yet be
+  found, the note stays and the lookup is retried. If a known takeover fence loses its queue row after it was seen,
+  its evidence and retry stay until the task log confirms absence or a replacement, or the row returns. A takeover
+  never adopts a replacement its own dispatcher started on the same thread, including a start still
+  awaiting the keeper: the task log matches its task, thread and request. A stale Ready row whose history could not
+  be read does not make a later restored Running fence stoppable while its takeover still has no known fence.
+  A failed loss write leaves a crashed attempt unsettled, so an orderly replacement stop
+  does not claim it; the next daemon can still end it lost and count the miss. A failed loss from a dead letter or
+  lost session is likewise excluded, even if an earlier stop note named it. Known loss fences are recovered across
+  restarts even when their queue row is missing, from the primary note or the separate loss index. The daemon also
+  reads its own separate loss keys for live attempts found in the task log when the index cannot account for them,
+  including when it is missing or malformed. The log is scanned once and then followed incrementally while running,
+  so a loss published after an empty scan is still found if its index write failed; a present queue row alone does
+  not settle a known loss. The daemon never needs to list another ant's attempt keys. If the attempt lookup itself is
+  transiently unavailable, the Gone event is retried and its thread is preserved before the lookup so an orderly stop or a
+  concurrent takeover cannot claim its attempt.
+  The keeper rechecks separate and primary loss and Gone evidence before committing an interruption; a genuine loss recorded
+  while it was being published wins and counts once. An unanswered start still leaves a live predecessor's attempt
+  alone until takeover confirms it is gone.
+  A known takeover whose queue row disappeared keeps the Gone event until the row returns or authoritative history
+  confirms absence or a replacement; it never applies to an attempt started at or after the event, and confirmed
+  absence clears its evidence.
+  A stale queue fence or Ready row is retried, including at takeover; takeover reads the task log for a live
+  replacement on the same thread, and cleanup never clears a newer event for that thread: a loss only clears evidence
+  when the current task log confirms the handled attempt is still live.
+  A replacement found after the takeover window is checked for its own stop and loss evidence before it is ended.
+  Primary stop notes are refreshed with bounded reads and their observed fences merged; failed takeover lookups and
+  separate fence, loss or Gone reads are retried by the same daemon without holding up other events or retries,
+  including when the loss belongs to an unanswered start.
+  If the prior note stays unread when the
+  stop collects its fences, it is never overwritten,
+  even if a retry reads it before publication: the stopping daemon leaves separate evidence for each fence it knows,
+  indexed so the next daemon can find it without the due list. A failed takeover lookup keeps that fence and its
+  evidence for retry and for the next daemon if needed; a separate-only fence seen in the queue is indexed even when
+  the note was left separately, and a restart keeps its takeover pending until the row returns. A retry refreshes an
+  absent separate note, which a stopping daemon can publish after the first read. A malformed index can be repaired
+  from known evidence; an index write failure does not stop valid evidence from settling. An unanswered dispatcher start is
+  named by task and request: if the keeper stores
+  it after the stop read the queue, the next daemon finds its fence in the task log and ends it interrupted, not lost. It keeps the note
+  until the request is found or expires with no record; a replacement attempt from another request is not held back by
+  it. Publishing compares and sets the note revision; a concurrent
+  writer's fences and requests are merged and retried rather than overwritten. Transient failures publishing the note
+  are retried, and a reload's grace expiry waits for the note even if it was already in flight. The task returns to
+  `open` with its assignee kept and is started again on the same thread, as for a lost attempt, but counts no miss.
+  With no note, as after a crash or a kill before any stop began, the attempt ends lost.
+- **Misses:** attempts ending lost or stalled count, interrupted ones not; the third stalls the task.
 - **One thread per assignee:** every attempt, wake and wait of the task for that ant goes to its thread, with its
   session and worktree.
 - **Trails:** an attempt at a task of kind `task`, `bug`, `epic` or `review` uses a trail, unless a switch says
@@ -1089,7 +1144,8 @@ one running.
 
 - **Spend:** an attempt runs within the thread's caps (`max_thread_tokens`, `max_thread_cost`, the turn budget); a
   turn a cap cuts stalls the task.
-- **Misses:** three attempts ending lost or stalled stall the task; only the board's lead or a human assigns or reopens
+- **Misses:** three attempts ending lost or stalled stall the task (one its daemon's orderly stop interrupted is
+  none); only the board's lead or a human assigns or reopens
   it, which counts again from none.
 - **Slots:** `max_building`, `max_parked_on_review`, `max_held` and `max_harnesses` per ant, and the hourly cap of wakes
   ([config.md](config/tasks.md#starting-tasks)).

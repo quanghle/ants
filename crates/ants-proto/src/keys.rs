@@ -122,6 +122,12 @@ pub fn attempt_key(ant: &UserId, seq: LogSeq) -> String {
     format!("{ant}.{seq}")
 }
 
+/// Key in [`ATTEMPTS_BUCKET`] of the note a daemon leaves as its orderly stop begins, naming the attempts of `ant`
+/// its stop cuts. Keys start with the ant, so its credentials can be confined to its own.
+pub fn stop_note_key(ant: &UserId) -> String {
+    format!("{ant}.stopping")
+}
+
 /// Key in [`ATTEMPTS_BUCKET`] of the [`MessageMark`] of message `message` ([`Envelope::id`]) to `ant`: the daemon
 /// creates it as it starts the message, a human as it withdraws it, so exactly one of them does; a message awaiting a
 /// retry has it `retrying`, which one of them swaps by compare-and-set. Keys start with the

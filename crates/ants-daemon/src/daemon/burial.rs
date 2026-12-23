@@ -93,7 +93,7 @@ impl Inbox<'_> {
         self.abandon_blocker_batch(incoming).await?;
         let post = incoming.post.as_ref().map(|posted| &posted.post);
         // Never answered: an attempt on its thread holds no prompt any more.
-        self.attempts.send(crate::tasks::attempts::Event::Gone { thread: incoming.envelope.thread_id.clone() });
+        self.attempts.send(crate::tasks::attempts::Event::gone(incoming.envelope.thread_id.clone()));
         let burying = Burying { js: self.js, humans: self.humans, escalator: Some(self.escalator) };
         let buried = match letter {
             Letter::Kept => burying.bury_kept(msg, dead, post).await,

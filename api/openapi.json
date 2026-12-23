@@ -1318,6 +1318,11 @@
             "type": "string"
           },
           {
+            "const": "interrupted",
+            "description": "Its daemon's orderly stop cut it (a restart, an upgrade, a stop, a config reload's drain): the task is open again,\nits assignee kept, and no miss is counted.",
+            "type": "string"
+          },
+          {
             "const": "stalled",
             "description": "The task stalled under it.",
             "type": "string"
@@ -18076,6 +18081,19 @@
             "properties": {
               "op": {
                 "const": "attempt_lost",
+                "type": "string"
+              }
+            },
+            "required": [
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The live attempt's daemon stopped in order (a restart, an upgrade, a stop, a config reload's drain) while it\nran: the attempt ends interrupted, the task is open again with its assignee kept, and no miss is counted.",
+            "properties": {
+              "op": {
+                "const": "attempt_interrupted",
                 "type": "string"
               }
             },

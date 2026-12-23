@@ -66,6 +66,8 @@ pub struct Dispatcher<'a> {
     pub entries: Option<tokio::sync::watch::Sender<Vec<TaskDue>>>,
     /// How it asks the channel manager to add the ant to the channel of a task's board.
     pub channels: Arc<dyn crate::chanadm::Admin>,
+    /// The attempts this daemon run starts, which its stop names ([`crate::tasks::attempts::lost::Starts`]).
+    pub starts: crate::tasks::attempts::lost::Starts,
 }
 
 /// What the dispatcher remembers between two reads of the queue, none of which decides a start: the fired waits it
@@ -115,6 +117,8 @@ struct PendingStart {
     trails: AttemptTrails,
     /// The task as read before the start, whose wake tells of it.
     task: Task,
+    /// The start remains guarded while its keeper answer is unknown, even if the stop no longer waits for that ask.
+    start: crate::tasks::attempts::lost::Start,
 }
 
 /// How a start asked of the keeper stands.
@@ -223,6 +227,9 @@ impl Dispatcher<'_> {
         let stores = &self.stores;
         memory.ungated.clear();
         crate::sync::boxed(|| self.settle_pending(memory)).await;
+        if self.starts.stopping() {
+            return Ok(());
+        }
         self.send_unsent(memory).await;
         self.forget_resumed(memory).await;
         let mut steps = 0;
@@ -368,16 +375,31 @@ impl Dispatcher<'_> {
         };
         let request =
             TaskRequest::new(&Requester::Ant(self.ant.clone()), TaskOp::Change { task: due.task.clone(), change });
+        let Some(mut start) = self.starts.begin() else {
+            tracing::debug!(task = %due.task, "the daemon stops; starting no attempt");
+            return Ok(Step::Later);
+        };
+        start.track(&due.task, &request);
         let outcome = self.keeping.ask(&request).await;
-        let pending = PendingStart { due: due.clone(), request, opening, trails, task };
+        let mut pending = PendingStart { due: due.clone(), request, opening, trails, task, start };
         match self.decide(&pending.due, outcome, memory) {
             Started::At(fence) => {
-                self.queue_wake(pending, fence, memory).await;
-                Ok(if self.send_unsent(memory).await { Step::Again } else { Step::Later })
+                pending.start.started(fence);
+                pending.start.settled();
+                if self.starts.stopping() {
+                    Ok(Step::Later)
+                } else {
+                    self.queue_wake(pending, fence, memory).await;
+                    Ok(if self.send_unsent(memory).await { Step::Again } else { Step::Later })
+                }
             }
-            Started::Not(step) => Ok(step),
+            Started::Not(step) => {
+                pending.start.settled();
+                Ok(step)
+            }
             Started::Unknown => {
                 tracing::warn!(task = %due.task, "no keeper answered starting an attempt; settling it by the task's log");
+                pending.start.pending(&due.task, &pending.request);
                 memory.pending.push(pending);
                 Ok(Step::Later)
             }
@@ -418,10 +440,24 @@ impl Dispatcher<'_> {
 
     /// Settle the starts no answer settled yet, queueing the wakes of those that started.
     async fn settle_pending(&self, memory: &mut Memory) {
-        for pending in std::mem::take(&mut memory.pending) {
-            match self.settle(&pending, memory).await {
-                Ok(Started::At(fence)) => self.queue_wake(pending, fence, memory).await,
-                Ok(Started::Not(_)) => {}
+        for mut pending in std::mem::take(&mut memory.pending) {
+            let stopped = self.starts.stopping();
+            let settled = if stopped {
+                self.logged(&pending).await.map(|started| started.unwrap_or(Started::Unknown))
+            } else {
+                self.settle(&pending, memory).await
+            };
+            match settled {
+                Ok(Started::At(fence)) => {
+                    pending.start.started(fence);
+                    pending.start.settled();
+                    if !self.starts.stopping() {
+                        self.queue_wake(pending, fence, memory).await;
+                    }
+                }
+                Ok(Started::Not(_)) => {
+                    pending.start.settled();
+                }
                 Ok(Started::Unknown) => memory.pending.push(pending),
                 Err(e) => {
                     tracing::warn!(task = %pending.due.task, error = format!("{e:#}"), "settling an attempt's start");
@@ -486,6 +522,9 @@ impl Dispatcher<'_> {
     /// whose daemon stopped before its wake went is found lost by the daemon serving the ant next
     /// ([`crate::tasks::attempts::lost`]), and started again on its thread.
     async fn send_unsent(&self, memory: &mut Memory) -> bool {
+        if self.starts.stopping() {
+            return false;
+        }
         let mut kept = Vec::new();
         for mut unsent in std::mem::take(&mut memory.unsent) {
             if let Some(root) = &unsent.root {

@@ -91,6 +91,8 @@ pub struct Keeper {
     #[cfg(test)]
     rival: std::sync::Mutex<Option<milestones::Put>>,
     #[cfg(test)]
+    interrupted_gate: std::sync::Mutex<Option<tests::Gate>>,
+    #[cfg(test)]
     review_rival: std::sync::Mutex<Option<(TaskId, milestones::Put)>>,
     /// A write another keeper wins the race with: stored right before this keeper's next write settling a milestone
     /// change.
@@ -152,6 +154,8 @@ impl Keeper {
             previews: milestones::Previews::default(),
             #[cfg(test)]
             rival: std::sync::Mutex::default(),
+            #[cfg(test)]
+            interrupted_gate: std::sync::Mutex::default(),
             #[cfg(test)]
             review_rival: std::sync::Mutex::default(),
             #[cfg(test)]
@@ -495,7 +499,6 @@ impl Keeper {
             }
             let task = write.record.task.id.clone();
             let upto = view.upto;
-            let payload = serde_json::to_vec(&write.record)?;
             #[cfg(test)]
             {
                 let rival = self.rival.lock().unwrap().take();
@@ -503,6 +506,8 @@ impl Keeper {
                     assert!(self.stores.tasks.append(&put.key, put.payload, upto, put.key_last).await?);
                 }
             }
+            self.loss_before_interruption(view, &mut write, request).await?;
+            let payload = serde_json::to_vec(&write.record)?;
             if self.stores.tasks.append(&write.key, payload, upto, write.key_last).await? {
                 self.forge_wake.notify_one();
                 if let Ok(moved) = self.catch_up(view).await? {
@@ -535,6 +540,30 @@ impl Keeper {
         }
         let task = busy.expect("a task decided on");
         refused(TaskRefusal::Busy { task })
+    }
+
+    async fn loss_before_interruption(&self, view: &View, write: &mut Write, request: &TaskRequest) -> Result<()> {
+        if !matches!(write.record.event.change, TaskChange::AttemptInterrupted) {
+            return Ok(());
+        }
+        #[cfg(test)]
+        {
+            let gate = self.interrupted_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.entered.notify_one();
+                gate.release.acquire().await.unwrap().forget();
+            }
+        }
+        // A Gone event can be durably recorded while this change waits to commit.
+        let task = view.task(&write.record.task.id)?;
+        if let Some(attempt) = task.live_attempt().filter(|a| Some(a.fence) == request.fence)
+            && self.stores.loss_evidence(attempt).await?
+        {
+            write.record.event.change = TaskChange::AttemptLost;
+            write.record.task =
+                Task::apply(Some(task), &write.record.event).map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+        }
+        Ok(())
     }
 
     async fn review_request(
@@ -1529,6 +1558,8 @@ struct LocalKeeping {
     asker: tokio::sync::OnceCell<Asker>,
     #[cfg(test)]
     faults: std::sync::Mutex<std::collections::VecDeque<tests::Fault>>,
+    #[cfg(test)]
+    start_gate: std::sync::Mutex<Option<tests::Gate>>,
 }
 
 impl Keeping {
@@ -1547,6 +1578,8 @@ impl Keeping {
             asker,
             #[cfg(test)]
             faults: std::sync::Mutex::default(),
+            #[cfg(test)]
+            start_gate: std::sync::Mutex::default(),
         })))
     }
 
@@ -1554,12 +1587,35 @@ impl Keeping {
     pub async fn ask(&self, request: &TaskRequest) -> Result<Option<TaskOutcome>> {
         #[cfg(test)]
         if let Way::Local(local) = &self.0 {
+            if matches!(&request.op, TaskOp::Change { change: TaskChange::AttemptStarted { .. }, .. }) {
+                let gate = local.start_gate.lock().unwrap().take();
+                if let Some(gate) = gate {
+                    self.asker().await?;
+                    gate.entered.notify_one();
+                    gate.release.acquire().await.unwrap().forget();
+                }
+            }
             let fault = local.faults.lock().unwrap().pop_front();
             if let Some(fault) = fault {
                 return fault.ask(self.asker().await?, request).await;
             }
         }
         self.asker().await?.ask(request).await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gate_starts(&self, gate: tests::Gate) {
+        let Way::Local(local) = &self.0 else { panic!("a start gate is for a local keeper") };
+        *local.start_gate.lock().unwrap() = Some(gate);
+    }
+
+    /// Hold an interruption at the local keeper's commit, after its change was checked.
+    #[cfg(test)]
+    pub(crate) async fn gate_interruptions(&self, gate: tests::Gate) {
+        let Some(keeper) = &self.asker().await.unwrap().local else {
+            panic!("an interruption gate is for a local keeper")
+        };
+        *keeper.interrupted_gate.lock().unwrap() = Some(gate);
     }
 
     /// Make the next asks of a local keeping go as `faults` say, one each, in order.
