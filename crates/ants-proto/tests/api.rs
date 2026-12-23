@@ -506,6 +506,39 @@ fn routes_and_policy_match_the_v5_surfaces() {
 }
 
 #[test]
+fn messaging_metadata_channels_notifications_and_search_have_explicit_policies() {
+    let routes = |method, path| route(method, path).unwrap();
+    assert_eq!(routes("GET", "/v1/colonies/A/messages/search").path, "/v1/colonies/{c}/messages/search");
+    assert_eq!(routes("GET", "/v1/colonies/A/threads/search").path, "/v1/colonies/{c}/threads/{t}");
+    assert_eq!(routes("GET", "/v1/colonies/A/threads/search").answer, "ThreadMetadata");
+    assert_eq!(routes("GET", "/v1/colonies/A/threads/search/title").answer, "ThreadTitle");
+    assert_eq!(routes("GET", "/v1/colonies/A/threads/t1").path, "/v1/colonies/{c}/threads/{t}");
+    assert!(routes("GET", "/v1/colonies/A/threads/t1/title").allows(Some(Role::Ant)));
+    assert!(!routes("PUT", "/v1/colonies/A/threads/t1/title").allows(Some(Role::Ant)));
+    assert!(routes("PUT", "/v1/colonies/A/threads/t1/title").allows(Some(Role::AssistantOf)));
+    assert!(!routes("GET", "/v1/colonies/A/threads/t1/summary").allows(Some(Role::Ant)));
+    assert!(routes("GET", "/v1/colonies/A/threads/t1/summary").allows(Some(Role::Web)));
+    assert!(!routes("PUT", "/v1/colonies/A/threads/t1/summary").allows(Some(Role::Web)));
+    assert!(routes("GET", "/v1/colonies/A/channels").allows(Some(Role::Ant)));
+    assert!(routes("GET", "/v1/colonies/A/notifications/alice").allows(Some(Role::Web)));
+    assert!(!routes("PUT", "/v1/colonies/A/notifications/alice").allows(Some(Role::Web)));
+    assert!(!routes("PUT", "/v1/colonies/A/notifications/alice").allows(Some(Role::AssistantOf)));
+    assert!(routes("GET", "/v1/colonies/A/messages/search").errors.contains(&ErrorCode::InvalidCursor));
+    assert!(routes("GET", "/v1/colonies/A/threads").errors.contains(&ErrorCode::InvalidCursor));
+    assert!(routes("GET", "/v1/colonies/A/notifications/alice").errors.contains(&ErrorCode::NotYours));
+    let document = openapi();
+    let params = document["paths"]["/v1/colonies/{c}/messages"]["get"]["parameters"].as_array().unwrap();
+    assert!(!params.iter().any(|param| param["name"] == "from"));
+    let params = document["paths"]["/v1/colonies/{c}/messages/search"]["get"]["parameters"].as_array().unwrap();
+    for name in ["from", "to", "channel", "type", "grep", "since", "until"] {
+        assert!(params.iter().any(|param| param["name"] == name), "{name}");
+    }
+    assert!(!params.iter().any(|param| param["name"] == "kind" || param["name"] == "kinds"));
+    assert!(document["paths"]["/v1/colonies/{c}/threads/{t}"]["get"]["responses"]["200"].get("headers").is_none());
+    assert!(document["paths"]["/v1/colonies/{c}/threads/{t}/title"]["delete"]["responses"].get("204").is_some());
+}
+
+#[test]
 fn admin_order_outcome_reads_allow_humans_without_changing_writes() {
     let get = route("GET", "/v1/colonies/A/admin-orders/id").unwrap();
     let post = route("POST", "/v1/colonies/A/admin-orders").unwrap();

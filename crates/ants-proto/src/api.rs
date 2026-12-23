@@ -249,6 +249,55 @@ pub struct ThreadState {
     pub done: Option<crate::ThreadDone>,
 }
 
+/// Shared metadata of a thread. Missing values are not an error on the aggregate read.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct ThreadMetadata {
+    pub thread_id: crate::ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<crate::ThreadTitle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<crate::ThreadSummary>,
+}
+
+/// A thread in the list, from the stored messages the caller can read.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct ThreadListItem {
+    pub thread_id: crate::ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<crate::UserId>,
+    pub users: Vec<crate::UserId>,
+    pub channels: Vec<crate::ChannelId>,
+    pub first_at: chrono::DateTime<chrono::Utc>,
+    pub last_at: chrono::DateTime<chrono::Utc>,
+    pub messages: u64,
+    pub opening: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalated: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<crate::ThreadTitle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<ThreadTitleSuggestion>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sealed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new_activity: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done: Option<crate::ThreadDone>,
+}
+
+/// The first title an ant suggested on a thread, in the stored messages the reader can see.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct ThreadTitleSuggestion {
+    pub ant: crate::UserId,
+    pub text: String,
+}
+
 /// Ordered lifecycle records delivered by the hosted directory.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(transparent)]

@@ -95,9 +95,42 @@ their counts and task rows agree with default detail at the same log sequence. F
 milestones, including a milestone losing focus, without requiring another task write. The queue scope emits live
 changes when a task becomes due to or stops being due to that holder.
 Messaging reads use `GET …/messages/{id}`, `GET …/threads/{t}/messages?after=&limit=` and `GET …/inbox?cursor=&limit=`.
-An inbox is confined to its authenticated recipient; human, admin and web reads may traverse the colony. A message
+An inbox is confined to its authenticated recipient; human, admin, web and assistant reads may traverse the colony. A message
 write pins its sender to the authenticated principal and its id to `Idempotency-Key`. The service keeps the first
 successful response for repeated writes with the same key and bytes; a changed body returns `409 idempotency_conflict`.
+`GET …/messages` remains history, with its own cursor and limit. `GET …/messages/search` searches stored messages by `from`, `to`, `channel`, `type` (repeat
+or comma-separate `message`, `escalation`, `mention`, `post`, `note`, `approval`, `decision`, `dead`), `grep`,
+`since` and `until`. Times are RFC 3339 or UTC dates, or durations back from now such as `2h`; `0` removes the bound.
+Resolved dates and default bounds must be from 0000-01-01 inclusive to 10000-01-01 exclusive; an out-of-range parameter returns HTTP 400
+`invalid_request`, and an out-of-range cursor timestamp returns HTTP 400 `invalid_cursor`. The upper bound is
+exclusive: `9999-12-31T23:59:60Z` is refused, but `9999-12-31T23:59:59.999999999Z` and ordinary leap seconds
+such as `2016-12-31T23:59:60Z` are valid. Malformed cursor encodings also return `invalid_cursor`.
+The default window is 24 hours before `until` when supplied, otherwise before now; `since` is inclusive and `until` exclusive. The latest matches are returned
+oldest first, at most `limit` (default 50, maximum 1000); continue older matches with the opaque `cursor`.
+The aggregate history's `before`/`after` and search's `cursor` are separate continuations: do not combine
+them. The cursor fixes the window for subsequent pages, explicit or default; repeated `since` and `until` are validated
+but the cursor's window takes precedence. Sealed messages are returned unchanged and their plaintext cannot be searched. `GET …/threads` lists threads
+from readable stored messages, with `ant`, `owner`, `grep`, `escalated`, `pinned`, `archived`, `since`, `limit` and
+an opaque `cursor`. It defaults to 24 hours, except `pinned` and `archived` read all retained history; `0` also
+removes the bound. The cursor fixes this window too, even when `since` is repeated. Pins and archives belong to the authenticated human, include those of a verified assistant, and
+never allow cross-human access. Forged inbox messages and channel posts are omitted from search and thread listing.
+`GET …/threads/search` addresses the valid thread ID `search`; message search uses `GET …/messages/search`.
+`GET …/threads` puts pinned threads first, then newest activity, then thread ID, descending. Its opaque cursor
+continues below the last item's place; a thread that moves ahead during a walk belongs to the next fresh read.
+Thread items carry the stored `ThreadTitle` (including ciphertext), the first ant's `suggestion` (`ant`, `text`),
+and a `sealed` flag for a sealed human-to-human message; any reader with a key may open a title itself.
+`GET …/threads/{t}` returns shared `ThreadMetadata`; `GET`/`PUT`/`DELETE …/threads/{t}/title` and
+`…/threads/{t}/summary` address the title and TL;DR separately. A missing individual value is `404`; a missing
+aggregate field is omitted. `PUT` takes the owning wire type, checks its thread and attribution, and accepts
+`If-Match`; deletes use `If-Match` and return `204`. The aggregate has no `ETag`; individual values give their own
+revisions. Ants may read titles, but not summaries; assistants may set
+metadata for their human, and web devices read only. Titles on sealed threads must be sealed and can only be set by
+one of the humans on that thread; any human or assistant may delete a title under the existing bus rights. The service never decrypts titles.
+`GET …/channels` lists channel entries in channel order and `GET …/channels/{name}` returns the named entry and its
+revision; a missing channel is `404`. `GET`/`PUT …/notifications/{human}` reads and replaces that human's
+`NotifyPrefs`: global `snoozed_until`, muted thread deadlines and channel notify levels. Only that human's devices
+may write; web devices may read their own preferences. `If-Match` protects concurrent writes, and `ETag` returns the
+stored revision. The existing thread-state snoozes remain distinct: they hide threads from Home, not notifications.
 Thread-state reads and writes use `If-Match` for compare-and-set. Missing reminders and marks return their typed
 defaults, missing snoozes return an empty object, and missing done returns `404 not_found`. Sealed message and attachment content is stored and returned unchanged;
 the service never decrypts it. `GET …/dead?cursor=&limit=` lists valid dead letters oldest first without a bus

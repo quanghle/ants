@@ -659,6 +659,16 @@ impl Service {
     }
 
     async fn history(&self, route: &Route, path: &str, principal: &Principal) -> ApiResult<Response<Body>> {
+        if route.path == "/v1/colonies/{c}/messages"
+            && path.split_once('?').is_some_and(|(_, params)| {
+                params.split('&').any(|part| {
+                    !["before", "after", "cursor", "limit"]
+                        .contains(&decode(part.split('=').next().unwrap_or_default()).as_str())
+                })
+            })
+        {
+            return Err(failure(ErrorCode::InvalidRequest));
+        }
         let parts = path.split('?').next().unwrap_or_default().split('/').collect::<Vec<_>>();
         let scope = match route.path {
             "/v1/colonies/{c}/threads/{t}/messages" => format!("thread:{}", parts[5]),
@@ -1043,6 +1053,7 @@ fn path_human(path: &str) -> Option<&str> {
     let parts: Vec<_> = path.split('/').collect();
     if parts.get(4) == Some(&"home")
         || parts.get(4) == Some(&"thread-states")
+        || parts.get(4) == Some(&"notifications")
         || parts.get(4) == Some(&"humans") && parts.get(6) == Some(&"assistant")
     {
         parts.get(5).copied()

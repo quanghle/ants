@@ -186,6 +186,10 @@ const HUMAN_WRITE: &[Role] = &[Human, Admin];
 const GRANT_READ: &[Role] = &[Human, Admin, Web, AssistantOf, Ant];
 const HELD_READ: &[Role] = &[Human, Admin, AssistantOf];
 const SPEND: &[Role] = &[Human, Admin, AssistantOf];
+const METADATA_WRITE: &[Role] = &[Human, Admin, AssistantOf, Server];
+const SUMMARY_READ: &[Role] = &[Human, Admin, Web, AssistantOf, Server];
+const NOTIFY_READ: &[Role] = &[Human, Admin, Web, Server];
+const NOTIFY_WRITE: &[Role] = &[Human, Admin, Server];
 const WEB_MUTATE: &[Role] = &[Human, Admin, Web, AssistantOf, Ant, Keeper, Server];
 const SAVED_MUTATE: &[Role] = &[Human, Admin, AssistantOf, Ant, Keeper, Server];
 const TASK_READ: &[Role] = &[Human, Admin, Web, AssistantOf, Ant, Forge, Keeper, Server];
@@ -253,6 +257,38 @@ const DEAD_ERRORS: &[super::ErrorCode] = &[
     Expired,
     Revoked,
     Forbidden,
+    NotFound,
+    Fenced,
+    VersionMismatch,
+    RateLimited,
+    Unavailable,
+];
+const SEARCH_ERRORS: &[super::ErrorCode] = &[
+    InvalidRequest,
+    InvalidCursor,
+    Unauthenticated,
+    BadSignature,
+    ClockSkew,
+    Replayed,
+    Expired,
+    Revoked,
+    Forbidden,
+    NotFound,
+    Fenced,
+    VersionMismatch,
+    RateLimited,
+    Unavailable,
+];
+const NOTIFY_ERRORS: &[super::ErrorCode] = &[
+    InvalidRequest,
+    Unauthenticated,
+    BadSignature,
+    ClockSkew,
+    Replayed,
+    Expired,
+    Revoked,
+    Forbidden,
+    NotYours,
     NotFound,
     Fenced,
     VersionMismatch,
@@ -348,6 +384,12 @@ const fn route(
         EVENT_ERRORS
     } else if method.as_bytes()[0] == b'G' && same_path(path, "/v1/colonies/{c}/dead") {
         DEAD_ERRORS
+    } else if method.as_bytes()[0] == b'G'
+        && (same_path(path, "/v1/colonies/{c}/messages/search") || same_path(path, "/v1/colonies/{c}/threads"))
+    {
+        SEARCH_ERRORS
+    } else if method.as_bytes()[0] == b'G' && same_path(path, "/v1/colonies/{c}/notifications/{human}") {
+        NOTIFY_ERRORS
     } else if method.as_bytes()[0] == b'G'
         && (same_path(path, "/v1/colonies/{c}/messages")
             || same_path(path, "/v1/colonies/{c}/messages/{id}")
@@ -454,9 +496,55 @@ pub const ROUTES: &[Route] = &[
     ),
     route("POST", "/v1/colonies/{c}/messages", Some("WritableMessage"), "Message", wm(), &["messages"]),
     route("GET", "/v1/colonies/{c}/messages", None, "MessagePage", d(), &["messages"]),
+    route("GET", "/v1/colonies/{c}/messages/search", None, "MessagePage", d(), &["messages"]),
     route("GET", "/v1/colonies/{c}/messages/{id}", None, "Message", d(), &["messages"]),
+    route("GET", "/v1/colonies/{c}/threads", None, "ThreadPage", d(), &["messages"]),
+    route("GET", "/v1/colonies/{c}/threads/{t}", None, "ThreadMetadata", d(), &["thread:<id>"]),
+    route("GET", "/v1/colonies/{c}/threads/{t}/title", None, "ThreadTitle", d(), &["thread:<id>"]),
+    route(
+        "PUT",
+        "/v1/colonies/{c}/threads/{t}/title",
+        Some("ThreadTitle"),
+        "ThreadTitle",
+        policy(Auth::Device, METADATA_WRITE, None, None),
+        &["thread:<id>"],
+    ),
+    route(
+        "DELETE",
+        "/v1/colonies/{c}/threads/{t}/title",
+        None,
+        "ThreadTitle",
+        policy(Auth::Device, METADATA_WRITE, None, None),
+        &["thread:<id>"],
+    ),
+    route(
+        "GET",
+        "/v1/colonies/{c}/threads/{t}/summary",
+        None,
+        "ThreadSummary",
+        policy(Auth::Device, SUMMARY_READ, None, None),
+        &["thread:<id>"],
+    ),
+    route(
+        "PUT",
+        "/v1/colonies/{c}/threads/{t}/summary",
+        Some("ThreadSummary"),
+        "ThreadSummary",
+        policy(Auth::Device, METADATA_WRITE, None, None),
+        &["thread:<id>"],
+    ),
+    route(
+        "DELETE",
+        "/v1/colonies/{c}/threads/{t}/summary",
+        None,
+        "ThreadSummary",
+        policy(Auth::Device, METADATA_WRITE, None, None),
+        &["thread:<id>"],
+    ),
     route("GET", "/v1/colonies/{c}/threads/{t}/messages", None, "MessagePage", d(), &["thread:<id>"]),
     route("GET", "/v1/colonies/{c}/channels/{name}/messages", None, "MessagePage", d(), &["channel:<name>"]),
+    route("GET", "/v1/colonies/{c}/channels", None, "ChannelPage", d(), &["channels"]),
+    route("GET", "/v1/colonies/{c}/channels/{name}", None, "ChannelEntry", d(), &["channels"]),
     route("GET", "/v1/colonies/{c}/inbox", None, "MessagePage", d(), &["inbox:<name>"]),
     route(
         "GET",
@@ -465,6 +553,22 @@ pub const ROUTES: &[Route] = &[
         "ReadMarker",
         policy(Auth::Device, MARK_MUTATE, Some(SelfOnly), None),
         &["messages"],
+    ),
+    route(
+        "GET",
+        "/v1/colonies/{c}/notifications/{human}",
+        None,
+        "NotifyPrefs",
+        policy(Auth::Device, NOTIFY_READ, Some(HumanRow), None),
+        &[],
+    ),
+    route(
+        "PUT",
+        "/v1/colonies/{c}/notifications/{human}",
+        Some("NotifyPrefs"),
+        "NotifyPrefs",
+        policy(Auth::Device, NOTIFY_WRITE, Some(HumanRow), None),
+        &[],
     ),
     route(
         "PUT",
@@ -825,12 +929,13 @@ pub fn find(method: &str, path: &str) -> Option<&'static Route> {
         return Some(r);
     }
     let path = path.split('?').next()?;
-    ROUTES.iter().find(|r| {
+    let matches = |r: &&Route| {
         r.method == method
             && r.path
                 .split('/')
                 .zip(path.split('/'))
                 .all(|(a, b)| a == b || (a.starts_with('{') && a.ends_with('}') && !b.is_empty()))
             && r.path.split('/').count() == path.split('/').count()
-    })
+    };
+    ROUTES.iter().filter(matches).max_by_key(|r| r.path.split('/').filter(|part| !part.starts_with('{')).count())
 }

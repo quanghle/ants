@@ -30,6 +30,9 @@ use tokio::sync::{Notify, watch};
 
 use crate::{ApiResult, Body, decode, failure, json, listener_auth::Principal, query, state::State};
 
+mod metadata;
+mod search;
+
 pub(crate) async fn handle(
     route: &Route,
     path: &str,
@@ -50,8 +53,17 @@ pub(crate) async fn handle(
     };
     let domain = state.bus.as_ref().and_then(|bus| bus.js_domain.as_ref());
     let (method, route_path) = (route.method, route.path);
-    let request = MessagingRequest { js, domain, path, headers, body, principal, route };
+    let colony = state.colonies.get(&crate::routes::colony_account(path)?).map(AsRef::as_ref);
+    let request = MessagingRequest { js, domain, path, headers, body, principal, route, colony };
     match (method, route_path) {
+        ("GET", "/v1/colonies/{c}/threads") => search::threads(&request).await,
+        ("GET", "/v1/colonies/{c}/messages/search") => search::messages(&request).await,
+        ("GET", "/v1/colonies/{c}/threads/{t}") => metadata::thread(&request).await,
+        ("GET" | "PUT" | "DELETE", "/v1/colonies/{c}/threads/{t}/title" | "/v1/colonies/{c}/threads/{t}/summary") => {
+            metadata::thread_value(&request).await
+        }
+        ("GET", "/v1/colonies/{c}/channels" | "/v1/colonies/{c}/channels/{name}") => metadata::channels(&request).await,
+        ("GET" | "PUT", "/v1/colonies/{c}/notifications/{human}") => metadata::notifications(&request).await,
         ("POST", "/v1/colonies/{c}/messages") => message_write(&request).await,
         ("GET", "/v1/colonies/{c}/messages/{id}") => {
             let id = uuid(5)?;
@@ -60,29 +72,7 @@ pub(crate) async fn handle(
             let (rev, value) = message.into_iter().next().ok_or_else(|| failure(ErrorCode::NotFound))?;
             with_rev(json(value)?, rev)
         }
-        ("GET", "/v1/colonies/{c}/threads/{t}/messages") => {
-            let thread =
-                part(5).and_then(|s| s.parse::<ThreadId>().ok()).ok_or_else(|| failure(ErrorCode::InvalidRequest))?;
-            let limit = limit(path)?;
-            let after = query(path, "after")
-                .first()
-                .copied()
-                .or_else(|| query(path, "cursor").first().copied())
-                .map(|s| decode(s).parse::<u64>())
-                .transpose()
-                .map_err(|_| failure(ErrorCode::InvalidRequest))?;
-            let messages = find_message(
-                js,
-                principal,
-                None,
-                Some(&thread),
-                MessageRange { after, through: None },
-                limit,
-                MessageMode::Messages,
-            )
-            .await?;
-            page(messages)
-        }
+        ("GET", "/v1/colonies/{c}/threads/{t}/messages") => thread_messages(&request).await,
         ("GET", "/v1/colonies/{c}/inbox") => {
             let limit = limit(path)?;
             let after = query(path, "cursor")
@@ -137,6 +127,35 @@ pub(crate) async fn handle(
     }
 }
 
+async fn thread_messages(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
+    let thread = r
+        .path
+        .split('/')
+        .nth(5)
+        .map(decode)
+        .and_then(|s| s.parse::<ThreadId>().ok())
+        .ok_or_else(|| failure(ErrorCode::InvalidRequest))?;
+    let limit = limit(r.path)?;
+    let after = query(r.path, "after")
+        .first()
+        .copied()
+        .or_else(|| query(r.path, "cursor").first().copied())
+        .map(|s| decode(s).parse::<u64>())
+        .transpose()
+        .map_err(|_| failure(ErrorCode::InvalidRequest))?;
+    let messages = find_message(
+        r.js,
+        r.principal,
+        None,
+        Some(&thread),
+        MessageRange { after, through: None },
+        limit,
+        MessageMode::Messages,
+    )
+    .await?;
+    page(messages)
+}
+
 async fn connection(state: &State) -> ApiResult<&jetstream::Context> {
     if let Some(js) = state.js.get() {
         return Ok(js);
@@ -152,6 +171,7 @@ struct MessagingRequest<'a> {
     body: &'a [u8],
     principal: &'a Principal,
     route: &'a Route,
+    colony: Option<&'a crate::state::Colony>,
 }
 
 async fn message_write(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
@@ -163,6 +183,17 @@ async fn message_write(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
             || envelope.check_subject(&envelope.subject()).is_err()
         {
             return Err(failure(ErrorCode::InvalidRequest));
+        }
+        if envelope.sealed.is_some()
+            && (!matches!(
+                principal.role,
+                api::Role::Human | api::Role::Admin | api::Role::Web | api::Role::AssistantOf
+            ) || (principal.role == api::Role::AssistantOf && envelope.on_behalf_of.is_none())
+                || (principal.role != api::Role::AssistantOf && !metadata::human(js, domain, &envelope.from).await?)
+                || envelope.webhook
+                || !metadata::human(js, domain, &envelope.to).await?)
+        {
+            return Err(failure(ErrorCode::NotYours));
         }
         if let Some(on_behalf) = &envelope.on_behalf_of
             && principal.assistant_of.as_ref() != Some(on_behalf)
@@ -818,7 +849,12 @@ async fn stored<T: serde::Serialize>(js: &jetstream::Context, subject: &str, val
 fn can_read(principal: &Principal, subject: &str) -> bool {
     if matches!(
         principal.role,
-        api::Role::Human | api::Role::Admin | api::Role::Web | api::Role::Server | api::Role::Keeper
+        api::Role::Human
+            | api::Role::Admin
+            | api::Role::Web
+            | api::Role::AssistantOf
+            | api::Role::Server
+            | api::Role::Keeper
     ) {
         return true;
     }
@@ -1491,6 +1527,9 @@ async fn home_inputs(
     let mut keys = humans.keys(">").await.map_err(unavailable)?;
     keys.sort();
     for key in keys {
+        if key.parse::<UserId>().is_err() {
+            continue;
+        }
         let (value, rev) = humans.lookup_last(&key).await.map_err(unavailable)?;
         add(fingerprint, &key, rev);
         if let Lookup::Value(value) = value {
@@ -2125,8 +2164,9 @@ async fn authority(
     now: DateTime<Utc>,
 ) -> ApiResult<(api::AssistantBasis, api::HomeEvidence, Option<DateTime<Utc>>)> {
     let kv = DirectKv::new(js, domain, DEVICES_BUCKET).await.map_err(unavailable)?;
+    let humans = DirectKv::new(js, domain, HUMANS_BUCKET).await.map_err(unavailable)?;
     let grant_key = assistant_grant_key(human);
-    let grant = lookup(&kv, &grant_key, colony).await?;
+    let grant = lookup(&humans, &grant_key, colony).await?;
     let mut evidence = api::HomeEvidence {
         grant,
         record: api::Lookup::NotQueried,

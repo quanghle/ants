@@ -14,6 +14,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 mod assistant;
+mod messaging_http;
 mod trails;
 
 #[tokio::test]
@@ -4147,7 +4148,7 @@ async fn home_source_end_is_terminal_and_reconnect_recovers_both_readers() {
     for (_, _, body, _) in &mut readers {
         assert!(tokio::time::timeout(std::time::Duration::from_secs(10), wire_frame(body)).await.unwrap().is_none());
     }
-    let kv = ants_daemon::records::direct_kv::DirectKv::new(js, None, ants_proto::DEVICES_BUCKET).await.unwrap();
+    let kv = ants_daemon::records::direct_kv::DirectKv::new(js, None, ants_proto::HUMANS_BUCKET).await.unwrap();
     let mut grant = ants_proto::AssistantGrant::new("alice".parse().unwrap(), None, Utc::now(), jwt.clone());
     grant.signature = BASE64URL_NOPAD.encode(&key.sign(&grant.signed()).unwrap());
     kv.put(&grant.key(), serde_json::to_vec(&grant).unwrap()).await.unwrap();
@@ -4241,10 +4242,10 @@ async fn delayed_home_get_does_not_supersede_a_new_grant() {
         messaging::handle(route, &path, &HeaderMap::new(), &[], &who, &state).await.unwrap()
     });
     let js = service.state.bus.as_ref().unwrap().connect().await.unwrap();
-    let devices = ants_daemon::records::direct_kv::DirectKv::new(js, None, ants_proto::DEVICES_BUCKET).await.unwrap();
+    let humans = ants_daemon::records::direct_kv::DirectKv::new(js, None, ants_proto::HUMANS_BUCKET).await.unwrap();
     let mut grant = ants_proto::AssistantGrant::new("alice".parse().unwrap(), None, Utc::now(), jwt.clone());
     grant.signature = BASE64URL_NOPAD.encode(&human.sign(&grant.signed()).unwrap());
-    devices.put(&grant.key(), serde_json::to_vec(&grant).unwrap()).await.unwrap();
+    humans.put(&grant.key(), serde_json::to_vec(&grant).unwrap()).await.unwrap();
     drop(held);
     let response = get.await.unwrap();
     let fresh: api::Home = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();

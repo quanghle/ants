@@ -45,19 +45,8 @@ pub fn openapi() -> Value {
             if route.answer.ends_with("Page") {
                 page_parameters(route.path, &mut params);
             }
-            if route.path.ends_with("/milestones/{id}") || route.path.ends_with("/ants/{name}/memories") {
-                params.push(json!({"name":"cursor","in":"query","schema":{"type":"string"}}));
-            }
-            review_selectors(route, &mut params);
-            if route.path.ends_with("/registrations") && route.method == "GET" {
-                params.push(json!({"name":"state","in":"query","schema":{"type":"string","enum":["pending"]}}));
-            }
-            if route.path.ends_with("/device-keys") {
-                params.push(json!({"name":"human","in":"query","schema":{"type":"string"}}));
-            }
-            if route.path.ends_with("/spend") || route.path.ends_with("/spend/{ant}") {
-                spend_parameters(&mut params);
-            }
+            thread_parameters(route.path, &mut params);
+            extra_parameters(route, &mut params);
             if !params.is_empty() {
                 operation["parameters"] = json!(params);
             }
@@ -75,7 +64,10 @@ pub fn openapi() -> Value {
             operation["parameters"] = {
                 let mut params = operation["parameters"].as_array().cloned().unwrap_or_default();
                 params.push(json!({"name":"Idempotency-Key","in":"header","required":true,"schema":{"type":"string","format":"uuid"}}));
-                if route.method == "PUT" {
+                if route.method == "PUT"
+                    || (route.method == "DELETE"
+                        && (route.path.ends_with("/title") || route.path.ends_with("/summary")))
+                {
                     params.push(json!({"name":"If-Match","in":"header","schema":{"type":"string"}}));
                 }
                 params.into()
@@ -129,6 +121,12 @@ fn message_parameters(path: &str, params: &mut Vec<Value>) {
     if path.ends_with("/messages") || path.ends_with("/inbox") {
         params.push(json!({"name":"before","in":"query","schema":{"type":"string","format":"uuid"}}));
     }
+    if path.ends_with("/messages/search") {
+        for name in ["from", "to", "channel", "grep", "since", "until"] {
+            params.push(json!({"name":name,"in":"query","schema":{"type":"string"}}));
+        }
+        params.push(json!({"name":"type","in":"query","style":"form","explode":true,"schema":{"type":"array","items":{"type":"string","enum":["message","escalation","mention","post","note","approval","decision","dead"]}}}));
+    }
 }
 
 /// The keeper's missing-review evidence, which has no revision to answer as an `ETag`.
@@ -144,6 +142,33 @@ fn review_selectors(route: &super::Route, params: &mut Vec<Value>) {
         json!({"name":"board","in":"query","description":"Only the tasks of this board.","schema":{"$ref":"#/components/schemas/BoardPrefix"}}),
         json!({"name":"task","in":"query","description":"Only this task, on `board` when both are given.","schema":{"$ref":"#/components/schemas/TaskId"}}),
     ]);
+}
+
+fn thread_parameters(path: &str, params: &mut Vec<Value>) {
+    if path.ends_with("/threads") {
+        for name in ["ant", "owner", "grep", "since"] {
+            params.push(json!({"name":name,"in":"query","schema":{"type":"string"}}));
+        }
+        for name in ["escalated", "pinned", "archived"] {
+            params.push(json!({"name":name,"in":"query","schema":{"type":"boolean"}}));
+        }
+    }
+}
+
+fn extra_parameters(route: &super::Route, params: &mut Vec<Value>) {
+    if route.path.ends_with("/milestones/{id}") || route.path.ends_with("/ants/{name}/memories") {
+        params.push(json!({"name":"cursor","in":"query","schema":{"type":"string"}}));
+    }
+    review_selectors(route, params);
+    if route.path.ends_with("/registrations") && route.method == "GET" {
+        params.push(json!({"name":"state","in":"query","schema":{"type":"string","enum":["pending"]}}));
+    }
+    if route.path.ends_with("/device-keys") {
+        params.push(json!({"name":"human","in":"query","schema":{"type":"string"}}));
+    }
+    if route.path.ends_with("/spend") || route.path.ends_with("/spend/{ant}") {
+        spend_parameters(params);
+    }
 }
 
 fn attachment_upload(route: &super::Route) -> bool {
@@ -191,6 +216,7 @@ fn operation_metadata(route: &super::Route, operation: &mut Value) {
         && !route.events()
         && !route.answer.ends_with("Page")
         && route.path != "/v1/version"
+        && route.path != "/v1/colonies/{c}/threads/{t}"
         && !route.path.ends_with("/assistant/held")
         && !review_blockers(route)
     {
@@ -198,6 +224,10 @@ fn operation_metadata(route: &super::Route, operation: &mut Value) {
     }
     if route.method == "PUT" && route.assistant() {
         operation["responses"]["200"]["headers"] = json!({"ETag":{"schema":{"type":"string"}}});
+    }
+    if route.method == "DELETE" && (route.path.ends_with("/title") || route.path.ends_with("/summary")) {
+        operation["responses"].as_object_mut().unwrap().remove("200");
+        operation["responses"]["204"] = json!({"description":"Deleted"});
     }
     if route.method == "POST" && route.path == "/v1/colonies/{c}/registrations" {
         operation["responses"]["200"]["headers"] = json!({
@@ -309,6 +339,12 @@ fn legacy_components(components: &mut BTreeMap<String, Value>) {
     add::<crate::TaskReadRequest>(components);
     add::<crate::AdminOrder>(components);
     add::<crate::ChannelAdminRequest>(components);
+    add::<crate::ThreadDone>(components);
+    add::<crate::ThreadTitle>(components);
+    add::<crate::ThreadSummary>(components);
+    add::<super::ThreadListItem>(components);
+    add::<super::ThreadTitleSuggestion>(components);
+    add::<super::ThreadMetadata>(components);
     add::<crate::TeamAdminRequest>(components);
     add::<crate::TrailRequest>(components);
     add::<crate::SaveTrailRequest>(components);
@@ -396,6 +432,8 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
         "MessagePage" => page!(super::SequencedMessage),
         "DeadLetterPage" => page!(super::DeadLetterRow),
         "DeadLetterRow" => add::<super::DeadLetterRow>(components),
+        "ThreadPage" => page!(super::ThreadListItem),
+        "ChannelPage" => page!(crate::ChannelEntry),
         "BoardPage" => page!(crate::Board),
         "TaskPage" => page!(crate::Task),
         "QueuePage" => page!(crate::TaskDue),
@@ -433,6 +471,8 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
             "SavedTrail" => crate::SavedTrail, "TrailRun" => crate::TrailRun, "TrailTip" => crate::TrailTip,
             "ColonyEntry" => crate::ColonyEntry, "HumanEntry" => crate::HumanEntry, "TeamDirectory" => crate::TeamDirectory,
             "ChannelEntry" => crate::ChannelEntry, "MachineRecord" => crate::MachineRecord,
+            "ThreadTitle" => crate::ThreadTitle, "ThreadSummary" => crate::ThreadSummary,
+            "ThreadMetadata" => super::ThreadMetadata, "NotifyPrefs" => crate::NotifyPrefs,
             "ColonySettings" => crate::ColonySettings, "Attachment" => crate::Attachment,
             "Reminders" => crate::Reminders, "ThreadSnoozes" => crate::ThreadSnoozes,
             "ThreadMarks" => crate::ThreadMarks, "ThreadDone" => crate::ThreadDone, "ThreadState" => super::ThreadState,
