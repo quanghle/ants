@@ -1144,7 +1144,8 @@ alone, never by title; the signer supplies just stack parent, state and conflict
 state. Missing-review evidence is read through the keeper, not from the forge bucket.
 The public task read `review_blockers` takes an optional `board` and `task`; its `review_blockers` outcome carries
 `reviews`, each with `task`, optional `episode`, `pull_request`, `head`, `verified_nanos`, `status`, `cause_code`, `cause`
-and `next_safe_action`. The statuses are `gap`, `unknown`, `held` and `resolved`.
+and `next_safe_action`. The statuses are `gap`, `unknown`, `held` and `resolved`. Over HTTP it is
+`GET …/review-blockers?board=&task=` ([api.md](api.md)).
 
 ## Tasks for a person
 

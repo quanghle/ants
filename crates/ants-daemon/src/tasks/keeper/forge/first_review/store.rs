@@ -209,8 +209,10 @@ pub(in crate::tasks::keeper) async fn projections(
         Ok(())
     };
     if let Some(task) = task {
-        if let Lookup::Value(value) = kv.lookup(record_key(task)).await? {
-            add(&record_key(task), &value)?;
+        match kv.lookup(record_key(task)).await? {
+            Lookup::Value(value) => add(&record_key(task), &value)?,
+            Lookup::NoValue => {}
+            Lookup::NoBucket => anyhow::bail!("first review store is missing"),
         }
     } else {
         let mut error = None;

@@ -1234,6 +1234,48 @@ fn queue_http_and_sse_share_the_keeper_task_due_record() {
 }
 
 #[test]
+fn every_device_route_documents_the_fence_of_a_replaced_role() {
+    let doc = openapi();
+    for route in ROUTES {
+        let conflict = &doc["paths"][route.path][route.method.to_ascii_lowercase()]["responses"]["409"];
+        let fenced = conflict["x-ants-code"] == "fenced"
+            || conflict["x-ants-codes"].as_array().is_some_and(|codes| codes.contains(&json!("fenced")));
+        match route.policy.auth {
+            Auth::Device => assert!(fenced, "{} {}", route.method, route.path),
+            Auth::Directory => assert!(!fenced, "{} {}", route.method, route.path),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn review_blockers_are_one_read_selected_by_board_and_task() {
+    let doc = openapi();
+    let read = &doc["paths"]["/v1/colonies/{c}/review-blockers"]["get"];
+    let selectors: Vec<_> = read["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|param| param["in"] == "query")
+        .map(|param| (param["name"].as_str().unwrap(), param["schema"]["$ref"].as_str().unwrap(), &param["required"]))
+        .collect();
+    assert_eq!(
+        selectors,
+        [
+            ("board", "#/components/schemas/BoardPrefix", &Value::Null),
+            ("task", "#/components/schemas/TaskId", &Value::Null)
+        ]
+    );
+    let ok = &read["responses"]["200"];
+    assert_eq!(ok["content"]["application/json"]["schema"]["$ref"], "#/components/schemas/TaskReadReply");
+    // The evidence has no revision and no event tells of its change: neither is promised.
+    assert!(ok.get("headers").is_none() && read.get("x-ants-scopes").is_none(), "{read}");
+    let why = &doc["paths"]["/v1/colonies/{c}/tasks/{id}/why"]["get"];
+    assert_eq!(read["x-ants-policy"], why["x-ants-policy"]);
+    assert!(doc["paths"].as_object().unwrap().keys().all(|path| !path.contains("stacks")));
+}
+
+#[test]
 fn attachments_bind_signed_message_subject_and_transfer_raw_bytes() {
     let doc = openapi();
     let upload = &doc["paths"]["/v1/colonies/{c}/attachments"]["post"];

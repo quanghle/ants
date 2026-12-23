@@ -79,7 +79,6 @@ impl Client {
     }
 
     /// Public missing first-approval evidence for a task, a board, or all boards; never private forge data.
-    /// The keeper answers this on the bus; there is no public HTTP route.
     pub async fn review_blockers(
         &self,
         board: Option<&ants_proto::BoardPrefix>,
@@ -163,8 +162,14 @@ impl Client {
                     ("GET", format!("tasks/{}/why", ants_proto::api::encode_query(task.as_str())))
                 }
                 TaskReadOp::RemovalPreview { .. } => ("POST", "milestones/removal-preview".to_owned()),
-                TaskReadOp::ReviewBlockers { .. } => {
-                    return Err(Error::invalid(READING, "review blockers are not available over HTTP"));
+                TaskReadOp::ReviewBlockers { board, task } => {
+                    let board = board.as_ref().map(|board| ("board", board.as_str()));
+                    let task = task.as_ref().map(|task| ("task", task.as_str()));
+                    let query: Vec<_> = (board.into_iter().chain(task))
+                        .map(|(name, value)| format!("{name}={}", ants_proto::api::encode_query(value)))
+                        .collect();
+                    let mark = if query.is_empty() { "" } else { "?" };
+                    ("GET", format!("review-blockers{mark}{}", query.join("&")))
                 }
                 TaskReadOp::ResultStacks { .. } => {
                     return Err(Error::invalid(READING, "result stacks are not available over HTTP"));

@@ -47,17 +47,15 @@ pub fn openapi() -> Value {
                 params.push(json!({"name":"limit","in":"query","schema":{"type":"integer","minimum":1}}));
                 message_parameters(route.path, &mut params);
             }
-            if route.path.ends_with("/milestones/{id}") {
+            if route.path.ends_with("/milestones/{id}") || route.path.ends_with("/ants/{name}/memories") {
                 params.push(json!({"name":"cursor","in":"query","schema":{"type":"string"}}));
             }
+            review_selectors(route, &mut params);
             if route.path.ends_with("/registrations") && route.method == "GET" {
                 params.push(json!({"name":"state","in":"query","schema":{"type":"string","enum":["pending"]}}));
             }
             if route.path.ends_with("/device-keys") {
                 params.push(json!({"name":"human","in":"query","schema":{"type":"string"}}));
-            }
-            if route.path.ends_with("/ants/{name}/memories") {
-                params.push(json!({"name":"cursor","in":"query","schema":{"type":"string"}}));
             }
             if route.path.ends_with("/spend") || route.path.ends_with("/spend/{ant}") {
                 spend_parameters(&mut params);
@@ -125,6 +123,21 @@ fn message_parameters(path: &str, params: &mut Vec<Value>) {
     }
 }
 
+/// The keeper's missing-review evidence, which has no revision to answer as an `ETag`.
+fn review_blockers(route: &super::Route) -> bool {
+    route.path == "/v1/colonies/{c}/review-blockers"
+}
+
+fn review_selectors(route: &super::Route, params: &mut Vec<Value>) {
+    if !review_blockers(route) {
+        return;
+    }
+    params.extend([
+        json!({"name":"board","in":"query","description":"Only the tasks of this board.","schema":{"$ref":"#/components/schemas/BoardPrefix"}}),
+        json!({"name":"task","in":"query","description":"Only this task, on `board` when both are given.","schema":{"$ref":"#/components/schemas/TaskId"}}),
+    ]);
+}
+
 fn attachment_upload(route: &super::Route) -> bool {
     route.method == "POST" && route.path == "/v1/colonies/{c}/attachments"
 }
@@ -171,6 +184,7 @@ fn operation_metadata(route: &super::Route, operation: &mut Value) {
         && !route.answer.ends_with("Page")
         && route.path != "/v1/version"
         && !route.path.ends_with("/assistant/held")
+        && !review_blockers(route)
     {
         operation["responses"]["200"]["headers"] = json!({"ETag":{"schema":{"type":"string"}}});
     }

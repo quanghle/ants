@@ -95,6 +95,12 @@ async fn each_read_is_answered_through_the_client_on_its_route_or_denied_for_goo
         let preview = reader.removal_preview(&milestone(), std::slice::from_ref(&blocked), false).await.unwrap();
         assert_eq!(denied(preview), not_found);
 
+        // Missing reviews of a board or a task the keeper does not hold are not found, never an empty answer.
+        let reviews = reader.review_blockers(Some(&"zz".parse().unwrap()), None).await.unwrap();
+        assert_eq!(denied(reviews), TaskReadDenial::NotFound { what: "board zz".into() });
+        let reviews = reader.review_blockers(None, Some(&"sq-zzz".parse().unwrap())).await.unwrap();
+        assert_eq!(denied(reviews), TaskReadDenial::NotFound { what: "task sq-zzz".into() });
+
         // Why a task waits names its blocker as the log holds it; an unknown task is not found.
         let why = read(reader.task_why(&blocked).await.unwrap());
         assert_eq!((&why.task, why.board.as_str()), (&blocked, "sq"));

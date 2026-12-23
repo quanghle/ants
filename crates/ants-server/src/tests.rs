@@ -4430,6 +4430,125 @@ async fn task_routes_keep_the_keeper_and_read_bus_snapshots() {
     let _ = running.await;
 }
 
+/// A keeper's stored record of a first approval missing for over ten verified minutes, private fields included.
+fn missing_review_record(task: &ants_proto::TaskId) -> Value {
+    json!({
+        "assessment": {
+            "key": {
+                "task": task, "origin": "https://hub.example", "account": "quang", "repo": "ants", "number": 7,
+                "head": "abcdef"
+            },
+            "disposition": "gap", "reason": "missing_aspects",
+            "missing": [{"aspect": "code", "reason": "private-reason"}],
+            "lost_approval": null, "approval_only": null, "covered_at": null, "source": "private-source"
+        },
+        "episode": "episode-1", "ended": false, "duration": ants_proto::REVIEW_BLOCKER_AFTER_NS + 1,
+        "last_sample": null, "last_server": null, "session": "private-session", "task_cursor": 1, "board_cursor": 1,
+        "task_revision": 1, "board_revision": 1, "child_revisions": {}, "forge_revision": 1, "aliases_revision": 0,
+        "watermark": null, "timer_evidence": {"private-timer": "x"}, "receipts": {"private-receipt": "x"},
+        "dispatch_obstacles": {"code": {"reason": "private-obstacle", "inputs": "private-inputs"}}
+    })
+}
+
+#[tokio::test]
+async fn review_blockers_are_read_for_a_task_a_board_or_all_and_refused_by_name() {
+    use ants_proto::{
+        Requester, TaskDraft, TaskId, TaskOp, TaskReadDenial, TaskReadOutcome, TaskReadReply, TaskRequest,
+    };
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = Fixture::new().await;
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    task_stores(&js).await;
+    let boards = js.get_key_value(ants_proto::BOARDS_BUCKET).await.unwrap();
+    let mut other: Value = serde_json::from_slice(&boards.guarded_get("demo").await.unwrap().unwrap()).unwrap();
+    other["prefix"] = "other".into();
+    boards.put("other", serde_json::to_vec(&other).unwrap().into()).await.unwrap();
+    let (port, running) = task_service(&f, &nats.url).await;
+    let key = KeyPair::new_user();
+    let issued = u64::try_from(Utc::now().timestamp()).unwrap() - 20;
+    let jwt = f.jwt_at(&key, "alice", "human", issued);
+    let get = async |jwt: &str, key: &KeyPair, tail: &str| {
+        let (status, headers, value) =
+            task_call(port, jwt, key, "GET", &f.path(&format!("/review-blockers{tail}")), b"").await;
+        (status, headers.contains_key("etag"), value)
+    };
+    let create = async |board: &str| {
+        let op = TaskOp::Create { board: board.parse().unwrap(), parent: None, draft: TaskDraft::new("first", 2) };
+        let request = TaskRequest::new(&Requester::Human("alice".parse().unwrap()), op);
+        let body = serde_json::to_vec(&request).unwrap();
+        let (status, _, value) = task_call(port, &jwt, &key, "POST", &f.path("/tasks/requests"), &body).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        match serde_json::from_value::<ants_proto::TaskReply>(value).unwrap().outcome {
+            ants_proto::TaskOutcome::Applied { task, .. } => task,
+            refused => panic!("{refused:?}"),
+        }
+    };
+    let (task, elsewhere) = (create("demo").await, create("other").await);
+
+    // Evidence that cannot be read is unavailable, never an empty answer.
+    for tail in [String::new(), "?board=demo".into(), format!("?task={task}")] {
+        let (status, _, value) = get(&jwt, &key, &tail).await;
+        assert_eq!((status, &value["code"]), (StatusCode::SERVICE_UNAVAILABLE, &json!("unavailable")), "{tail}");
+    }
+
+    let bucket =
+        async_nats::jetstream::kv::Config { bucket: ants_proto::FORGE_CURSORS_BUCKET.into(), ..Default::default() };
+    let evidence = js.create_key_value(bucket).await.unwrap();
+    for task in [&task, &elsewhere] {
+        let record = serde_json::to_vec(&missing_review_record(task)).unwrap();
+        evidence.put(format!("first_review.{}", task.key()), record.into()).await.unwrap();
+    }
+    let read = async |tail: &str| {
+        let (status, etag, value) = get(&jwt, &key, tail).await;
+        assert_eq!((status, etag), (StatusCode::OK, false), "{tail}: {value}");
+        assert!(!value.to_string().contains("private-"), "{value}");
+        let reply: TaskReadReply = serde_json::from_value(value).unwrap();
+        assert_eq!((reply.by.as_str(), reply.route), ("alice", ants_proto::TaskReadRoute::Person));
+        reply.outcome
+    };
+    let tasks = async |tail: &str| match read(tail).await {
+        TaskReadOutcome::ReviewBlockers { reviews } => reviews.into_iter().map(|r| r.task).collect::<Vec<TaskId>>(),
+        other => panic!("{tail}: {other:?}"),
+    };
+    assert_eq!(tasks("").await, [task.clone(), elsewhere.clone()]);
+    assert_eq!(tasks("?board=demo").await, std::slice::from_ref(&task));
+    assert_eq!(tasks(&format!("?task={elsewhere}")).await, std::slice::from_ref(&elsewhere));
+    assert_eq!(tasks(&format!("?board=demo&task={task}")).await, std::slice::from_ref(&task));
+    let (_, _, value) = get(&jwt, &key, &format!("?task={task}")).await;
+    assert_eq!(value["outcome"], "review_blockers");
+    assert_eq!(
+        value["reviews"],
+        json!([{
+            "task": task, "episode": "episode-1", "pull_request": "https://hub.example/quang/ants#7",
+            "head": "abcdef", "verified_nanos": ants_proto::REVIEW_BLOCKER_AFTER_NS + 1, "status": "gap",
+            "cause_code": "missing_aspects", "cause": "first approval still missing; missing: code",
+            "next_safe_action":
+                format!("Check `ants task show {task}` and the pull request; request or reopen the missing review")
+        }])
+    );
+
+    // The keeper names what it does not hold, as for why a task waits; a malformed selector never reaches it.
+    let missing = |what: &str| TaskReadOutcome::Denied(TaskReadDenial::NotFound { what: what.into() });
+    assert_eq!(read("?board=absent").await, missing("board absent"));
+    assert_eq!(read("?task=demo-zzz").await, missing("task demo-zzz"));
+    let mismatch = read(&format!("?board=other&task={task}")).await;
+    assert!(matches!(mismatch, TaskReadOutcome::Denied(TaskReadDenial::Invalid { .. })), "{mismatch:?}");
+    for tail in ["?board=Not%20a%20board", "?board=", "?task=demo"] {
+        let (status, _, value) = get(&jwt, &key, tail).await;
+        assert_eq!((status, &value["code"]), (StatusCode::BAD_REQUEST, &json!("invalid_request")), "{tail}");
+    }
+
+    // The device's newer role fences the credentials it replaced.
+    let device = principal(&f, &key, &jwt).device.unwrap();
+    let renewed = KeyPair::new_user();
+    let web = f.jwt_device(&renewed, "alice", "web", issued + 10, device);
+    assert_eq!(get(&web, &renewed, "?board=demo").await.0, StatusCode::OK);
+    let (status, _, value) = get(&jwt, &key, "?board=demo").await;
+    assert_eq!((status, &value["code"]), (StatusCode::CONFLICT, &json!("fenced")), "{value}");
+    running.abort();
+    let _ = running.await;
+}
+
 #[tokio::test]
 async fn task_milestone_and_queue_scopes_keep_populated_snapshots_and_live_changes() {
     use ants_proto::{MilestoneOp, Requester, TaskDraft, TaskOp, TaskRequest};

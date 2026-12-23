@@ -31,6 +31,7 @@ pub(crate) fn is_route(route: &ants_proto::api::Route) -> bool {
             | "/v1/colonies/{c}/boards/{b}/tasks"
             | "/v1/colonies/{c}/queue/{holder}"
             | "/v1/colonies/{c}/tasks/{id}/why"
+            | "/v1/colonies/{c}/review-blockers"
             | "/v1/colonies/{c}/milestones"
             | "/v1/colonies/{c}/milestones/{id}"
             | "/v1/colonies/{c}/milestones/removal-preview"
@@ -295,6 +296,13 @@ pub(crate) async fn route(
                 return etag(json(reply)?, revision);
             }
             json(reply)
+        }
+        ("GET", "/v1/colonies/{c}/review-blockers") => {
+            let op = TaskReadOp::ReviewBlockers {
+                board: parameter(path, "board").map(|value| board_id(&crate::decode(value))).transpose()?,
+                task: parameter(path, "task").map(|value| task_id(&crate::decode(value))).transpose()?,
+            };
+            json(read(keeper, &read_request(principal, op)).await?)
         }
         ("GET", "/v1/colonies/{c}/milestones")
         | ("GET", "/v1/colonies/{c}/milestones/{id}")

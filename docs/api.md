@@ -78,7 +78,12 @@ sender and `human` names a human or web device, not an ant. The answer is `TaskR
 outcome for a repeat. `GET …/tasks/{id}`, `GET …/boards/{b}` and milestone detail carry the stored revision as
 `ETag`. Board, board-task and queue lists return `Page` with an opaque, principal-bound `next_cursor`; `limit` is
 100 by default and at most 500. Task `why` and removal preview return `TaskReadReply`; milestone list and detail return
-their keeper snapshots, and a missing milestone returns `404 not_found`. The task scopes are `boards`, `board:<b>`,
+their keeper snapshots, and a missing milestone returns `404 not_found`. `GET …/review-blockers?board=&task=` returns
+the keeper's [missing-review evidence](tasks.md#blocked-work) in a `TaskReadReply`: of one task, of one board, or of
+every board with neither. Like task `why`, it answers `200` with a `denied` outcome for a task or board the keeper does
+not hold, and for a task that is not on the board given; a malformed id is `400 invalid_request`, and evidence that
+cannot be read is `503`, never an empty list. Missing-review evidence has no revision and no event scope, so it carries no
+`ETag` and a client reads it again to see it change. The task scopes are `boards`, `board:<b>`,
 `task:<id>`, `queue:<holder>`, `milestones` and `milestone:<id>`; each carries the owning wire type. Milestone detail
 can select `board` and `task_scope=all` (the default is `open`). Both milestone scopes carry detail snapshots, so
 their counts and task rows agree with default detail at the same log sequence. Focus and policy writes update affected

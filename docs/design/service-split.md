@@ -182,7 +182,7 @@ table is the shape.
 | Events | `GET /v1/colonies/{c}/events?stream=…&scope=…` (SSE, [below](#events-sse)) |
 | Hosted directory | `GET /v1/host/directory/events?stream=…` (signed snapshot and resumable SSE for a [directory reader](#hosted-directory)) |
 | Messaging | `POST …/messages` (ask, reply, post, notes, answer: an `Envelope`) · `GET …/messages/{id}` · `GET …/threads/{t}/messages?after=&limit=` · `GET …/inbox` · `GET`/`PUT …/read-marks/{name}` (`If-Match: rev` on `PUT`) · `POST …/reactions` · `POST …/attachments`, `GET …/attachments/{id}` · `POST …/tool-requests/{id}/decision` · `GET`/`PUT …/thread-states/{human}/…` (reminders, snoozes, marks, done) · `GET …/home/{human}` ([Home](#home)) · `POST …/dead/{id}/replay`, `…/drop` · `POST …/queue` (cancel, withdraw) · `POST …/channels/{name}/admin` |
-| Tasks | `POST …/tasks/requests` (`TaskRequest`: create, change, blocker ops, milestone and focus ops) · `GET …/tasks/{id}` · `GET …/boards`, `…/boards/{b}`, `…/boards/{b}/tasks?cursor=` · `GET …/queue/{holder}` · `GET …/tasks/{id}/why` |
+| Tasks | `POST …/tasks/requests` (`TaskRequest`: create, change, blocker ops, milestone and focus ops) · `GET …/tasks/{id}` · `GET …/boards`, `…/boards/{b}`, `…/boards/{b}/tasks?cursor=` · `GET …/queue/{holder}` · `GET …/tasks/{id}/why` · `GET …/review-blockers?board=&task=` ([below](#missing-review-evidence)) |
 | Jobs (planned, [jobs.md](jobs.md#surfaces)) | `GET`, `POST …/jobs` · `GET …/jobs/{id}` · `POST …/jobs/{id}/cancel` · `GET …/jobs/{id}/log` and a human's `POST …/jobs` (forwarded to the job's daemon) · `GET …/runners` |
 | Milestones | `GET …/milestones` · `GET …/milestones/{id}?cursor=` · `POST …/milestones/removal-preview`. Each answer is one keeper snapshot at one `log_seq`, as `TaskReadReply` is today |
 | Trails | `GET …/trails`, `PUT`/`DELETE …/trails/{name}`, `GET …/trails/{name}/tips` · `GET …/trail-runs`, `GET …/trail-runs/{id}` · `POST …/trail-runs` (start) · `POST …/trail-runs/{id}/stop`, `…/resume`, `…/credit` |
@@ -203,6 +203,26 @@ table is the shape.
   gets `409 idempotency_conflict`. This is sql-storage's invariant 8 at the edge.
 - **Pages.** Lists page with an opaque `cursor` and `limit`, and answer `next_cursor`. A read of one entity answers its
   `rev` as `ETag`. A compare-and-set write takes `If-Match`.
+
+#### Missing-review evidence
+
+`GET …/review-blockers` (ants-13t) carries the keeper's `review_blockers` read, so a client shows missing first
+approvals on a task and a board without the bus. The independent `ants` commands below take it up with the other
+remaining user commands (ants-jbg.19).
+
+- **One route, two optional selectors.** It maps one to one onto `TaskReadOp::ReviewBlockers`: `task` for
+  `ants task show` and `why`, `board` for `ants board show`, neither for `ants board blockers`. Routes under
+  `…/tasks/{id}` and `…/boards/{b}` would need a third for every board.
+- **The answer is `TaskReadReply`, unpaged,** as for `why`: one keeper reading, at most one entry per task. Paging a
+  list that changes between pages could skip a blocker. A denial stays in the reply, naming what was not found.
+- **Same rights as `why`.** Roles, row rule and capability are those of the other task reads, and the service's
+  revocation and role fences apply to the pending answer. An entry holds the task, episode, pull request, head,
+  verified time, status, cause and next safe action. The keeper's record, receipts and dispatch inputs stay private.
+- **No `ETag`, no scope.** The evidence lives beside the task log and its elapsed time grows without a write, so
+  neither could be honest. Clients read it again when they show it.
+- **Unknown is never empty.** Evidence that cannot be read answers `503`, and a board or task the keeper does not hold
+  is denied, on the bus too.
+- **`result_stacks` gets no route.** Only a daemon asks it.
 
 ### Authentication
 

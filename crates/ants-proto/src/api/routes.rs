@@ -202,6 +202,7 @@ const ERRORS: &[super::ErrorCode] = &[
     Revoked,
     Forbidden,
     NotFound,
+    Fenced,
     VersionMismatch,
     RateLimited,
     Unavailable,
@@ -236,6 +237,7 @@ const RETAINED_ERRORS: &[super::ErrorCode] = &[
     Revoked,
     Forbidden,
     NotFound,
+    Fenced,
     Gone,
     VersionMismatch,
     RateLimited,
@@ -258,6 +260,40 @@ const UPLOAD_ERRORS: &[super::ErrorCode] = &[
     Refused,
     PayloadTooLarge,
     Invalid,
+    VersionMismatch,
+    RateLimited,
+    Unavailable,
+];
+const EVENT_ERRORS: &[super::ErrorCode] = &[
+    InvalidRequest,
+    InvalidCursor,
+    Unauthenticated,
+    BadSignature,
+    ClockSkew,
+    Replayed,
+    Expired,
+    Revoked,
+    Forbidden,
+    CapabilityMissing,
+    NotFound,
+    Fenced,
+    VersionMismatch,
+    RateLimited,
+    Unavailable,
+];
+/// A directory reader signs as a service: it has no device role to fence.
+const DIRECTORY_ERRORS: &[super::ErrorCode] = &[
+    InvalidRequest,
+    InvalidCursor,
+    Unauthenticated,
+    BadSignature,
+    ClockSkew,
+    Replayed,
+    Expired,
+    Revoked,
+    Forbidden,
+    CapabilityMissing,
+    NotFound,
     VersionMismatch,
     RateLimited,
     Unavailable,
@@ -290,23 +326,10 @@ const fn route(
         } else {
             WRITE_ERRORS
         }
+    } else if same_path(path, "/v1/host/directory/events") {
+        DIRECTORY_ERRORS
     } else if method.as_bytes()[0] == b'G' && events_path(path) {
-        &[
-            InvalidRequest,
-            InvalidCursor,
-            Unauthenticated,
-            BadSignature,
-            ClockSkew,
-            Replayed,
-            Expired,
-            Revoked,
-            Forbidden,
-            CapabilityMissing,
-            NotFound,
-            VersionMismatch,
-            RateLimited,
-            Unavailable,
-        ]
+        EVENT_ERRORS
     } else if method.as_bytes()[0] == b'G'
         && (same_path(path, "/v1/colonies/{c}/messages")
             || same_path(path, "/v1/colonies/{c}/messages/{id}")
@@ -534,6 +557,8 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/v1/colonies/{c}/boards/{b}/tasks", None, "TaskPage", tasks(), &["board:<b>"]),
     route("GET", "/v1/colonies/{c}/queue/{holder}", None, "QueuePage", tasks(), &["queue:<holder>"]),
     route("GET", "/v1/colonies/{c}/tasks/{id}/why", None, "TaskReadReply", tasks(), &["task:<id>"]),
+    // No scope: the evidence is the keeper's, not a record of the task log, so no event says it changed.
+    route("GET", "/v1/colonies/{c}/review-blockers", None, "TaskReadReply", tasks(), &[]),
     route("GET", "/v1/colonies/{c}/milestones", None, "MilestoneListSnapshot", tasks(), &["milestones"]),
     route("GET", "/v1/colonies/{c}/milestones/{id}", None, "MilestoneSnapshot", tasks(), &["milestone:<id>"]),
     route(

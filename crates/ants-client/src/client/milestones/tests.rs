@@ -344,6 +344,48 @@ fn missing_review_blockers_are_a_typed_public_read() {
 }
 
 #[test]
+fn review_blockers_over_http_ask_one_route_for_a_task_a_board_or_all() {
+    #[derive(Clone, Default)]
+    struct Http(Rc<RefCell<Vec<String>>>);
+    impl Api for Http {
+        fn http(&self) -> bool {
+            true
+        }
+        fn call(&self, request: HttpRequest) -> Pending<'_, Result<HttpAnswer, ApiError>> {
+            assert_eq!((request.method.as_str(), request.body.len()), ("GET", 0));
+            let outcome = if request.path.ends_with("board=zz") {
+                TaskReadOutcome::Denied(TaskReadDenial::NotFound { what: "board zz".into() })
+            } else {
+                TaskReadOutcome::ReviewBlockers { reviews: Vec::new() }
+            };
+            self.0.borrow_mut().push(request.path);
+            let (request_id, by) = (Uuid::now_v7(), p("alice"));
+            let reply = TaskReadReply { request_id, by, route: TaskReadRoute::Person, outcome };
+            Box::pin(std::future::ready(Ok(HttpAnswer::new(200, serde_json::to_vec(&reply).unwrap()))))
+        }
+        fn stream(&self, _: HttpRequest) -> Pending<'_, Result<Box<dyn Events>, ApiError>> {
+            panic!("a read opens no stream");
+        }
+    }
+    let http = Http::default();
+    let session = Session { account: Some("ACOLONY".into()), ..session("alice", false, Capabilities::all()) };
+    let client = Client::new(Rc::new(http.clone()), session);
+    let (board, id) = ("sq".parse().unwrap(), task("sq-one.2"));
+    for (board, task) in [(None, None), (Some(&board), None), (None, Some(&id)), (Some(&board), Some(&id))] {
+        assert!(ok(block_on(client.review_blockers(board, task)).unwrap()).is_empty());
+    }
+    let denied = block_on(client.review_blockers(Some(&"zz".parse().unwrap()), None)).unwrap();
+    assert_eq!(denied, ReadOutcome::Denied(TaskReadDenial::NotFound { what: "board zz".into() }));
+    let asked: Vec<_> = http
+        .0
+        .borrow()
+        .iter()
+        .map(|path| path.strip_prefix("/v1/colonies/ACOLONY/review-blockers").unwrap().to_owned())
+        .collect();
+    assert_eq!(asked, ["", "?board=sq", "?task=sq-one.2", "?board=sq&task=sq-one.2", "?board=zz"]);
+}
+
+#[test]
 fn keeper_only_reads_are_explicitly_unavailable_over_http() {
     struct Http;
     impl Api for Http {
@@ -358,13 +400,8 @@ fn keeper_only_reads_are_explicitly_unavailable_over_http() {
         }
     }
     let http = Client::new(Rc::new(Http), session("alice", true, Capabilities::all()));
-    for (op, message) in [
-        (TaskReadOp::ReviewBlockers { board: None, task: None }, "review blockers are not available over HTTP"),
-        (TaskReadOp::ResultStacks { urls: vec![] }, "result stacks are not available over HTTP"),
-    ] {
-        let error = block_on(http.read_tasks(op)).unwrap_err();
-        assert_eq!(error.kind, ErrorKind::Invalid(message.into()));
-    }
+    let error = block_on(http.read_tasks(TaskReadOp::ResultStacks { urls: vec![] })).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid("result stacks are not available over HTTP".into()));
 
     let keeper = Keeper::answering(|request| {
         assert_eq!(request.op, TaskReadOp::ResultStacks { urls: vec!["https://hub.example/quang/ants#42".into()] });
