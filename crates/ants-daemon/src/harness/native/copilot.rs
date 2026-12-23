@@ -575,42 +575,49 @@ impl CopilotSession {
     /// Have the session's ants MCP servers connected before a prompt, so the turn has their tools. The CLI never
     /// retries a server whose connection failed, leaving its tools out for the rest of the session: one it reports
     /// failed, or does not list, is restarted once with its configuration. One still connecting is waited for. All of
-    /// it within [`ANTS_CONNECTING`], calls included; servers not connected by then fail the prompt unsent
-    /// ([`ants_unreachable`]), which the daemon retries once in a new session.
+    /// it within [`ANTS_CONNECTING`], calls included; a listing that never answers or servers not connected by then
+    /// fail the prompt unsent ([`ants_unreachable`]), which the daemon retries once in a new session. An error answer
+    /// to the listing, such as an unsupported method, lets the prompt go on.
     async fn reach_ants(&self) -> Result<(), Error> {
         if self.ants.is_empty() {
             return Ok(());
         }
         let harness = self.shared.cli.name();
         let deadline = tokio::time::Instant::now() + ANTS_CONNECTING;
-        let within = async |method: &str, params: Value| match tokio::time::timeout_at(
-            deadline,
-            self.call(method, params),
-        )
-        .await
-        {
-            Ok(answer) => answer,
-            Err(_) => Err(failed(format!("{method} did not answer within {}s", ANTS_CONNECTING.as_secs()))),
+        let poll = std::time::Duration::from_millis(100);
+        let within = async |method: &str, params: Value| {
+            tokio::time::timeout_at(deadline, self.call(method, params))
+                .await
+                .map_err(|_| failed(format!("{method} did not answer within {}s", ANTS_CONNECTING.as_secs())))
         };
         let mut restarted = HashSet::new();
         loop {
             let list = match within("session.mcp.list", json!({})).await {
-                Ok(list) => list,
-                Err(e) => {
+                Ok(Ok(list)) => list,
+                Ok(Err(e)) => {
                     tracing::warn!(harness, error = %e, "listing the Copilot CLI's MCP servers before a prompt");
                     return Ok(());
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        harness,
+                        error = %e,
+                        session = %self.session.id(),
+                        "the session's ants MCP servers did not connect: the prompt is not sent"
+                    );
+                    return Err(ants_unreachable(e));
                 }
             };
             // A CLI listing no servers at all says nothing of them.
             let Some(servers) = list["servers"].as_array() else { return Ok(()) };
-            let (mut connecting, mut lost) = (false, Vec::new());
+            let (mut connecting, mut lost) = (Vec::new(), Vec::new());
             for (name, config) in &self.ants {
                 let server = servers.iter().find(|server| server["name"] == name.as_str());
                 let status = server.and_then(|server| server["status"].as_str()).unwrap_or("absent");
                 let error = server.and_then(|server| server["error"].as_str()).unwrap_or_default();
                 match status {
                     "connected" => {}
-                    "pending" => connecting = true,
+                    "pending" => connecting.push(name),
                     _ if restarted.insert(name.clone()) => {
                         tracing::warn!(
                             harness,
@@ -621,25 +628,36 @@ impl CopilotSession {
                             "restarting the session's ants MCP server before a prompt"
                         );
                         let restart = json!({ "serverName": name, "config": config });
-                        match within("session.mcp.restartServer", restart).await {
-                            Ok(_) => connecting = true,
+                        match within("session.mcp.restartServer", restart).await.unwrap_or_else(Err) {
+                            Ok(_) => connecting.push(name),
                             Err(e) => lost.push(format!("{name}: restart failed: {e}")),
                         }
                     }
                     _ => lost.push(format!("{name}: {status} {error}").trim_end().to_owned()),
                 }
             }
-            if lost.is_empty() && !connecting {
+            if lost.is_empty() && connecting.is_empty() {
                 return Ok(());
             }
-            if lost.is_empty() && tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(std::time::Duration::from_millis(100).min(deadline - tokio::time::Instant::now()))
-                    .await;
-                continue;
+            if lost.is_empty() {
+                let now = tokio::time::Instant::now();
+                if now < deadline {
+                    tokio::time::sleep_until(deadline.min(now + poll)).await;
+                    let now = tokio::time::Instant::now();
+                    if now < deadline {
+                        // A pending listing is more useful than one with less than a poll left to answer.
+                        if deadline.saturating_duration_since(now) >= poll {
+                            continue;
+                        }
+                        tokio::time::sleep_until(deadline).await;
+                    }
+                }
             }
-            if connecting {
-                lost.push(format!("still connecting after {}s", ANTS_CONNECTING.as_secs()));
-            }
+            lost.extend(
+                connecting
+                    .into_iter()
+                    .map(|name| format!("{name}: still connecting after {}s", ANTS_CONNECTING.as_secs())),
+            );
             let lost = lost.join("; ");
             tracing::warn!(
                 harness,

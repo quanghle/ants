@@ -31,9 +31,11 @@ mod mcp_startup;
 mod sign_in;
 
 /// How the played server answers a request: its result or error message (none when `silent`, a CLI hanging on it), the
-/// notifications it sends next, and whether it then closes its output, as a CLI exiting does.
+/// delay before answering, the notifications it sends next, and whether it then closes its output, as a CLI exiting does.
 struct Answer {
     result: Result<Value, String>,
+    error_code: i32,
+    delay: Option<Duration>,
     then: Vec<Value>,
     close: bool,
     wait_for: Option<PathBuf>,
@@ -42,12 +44,25 @@ struct Answer {
 
 impl Answer {
     fn ok(result: Value) -> Self {
-        Self { result: Ok(result), then: Vec::new(), close: false, wait_for: None, silent: false }
+        Self {
+            result: Ok(result),
+            error_code: -32603,
+            delay: None,
+            then: Vec::new(),
+            close: false,
+            wait_for: None,
+            silent: false,
+        }
     }
 
     /// No answer at all.
     fn silent() -> Self {
         Self { silent: true, ..Self::ok(Value::Null) }
+    }
+
+    fn after(mut self, delay: Duration) -> Self {
+        self.delay = Some(delay);
+        self
     }
 
     fn then(mut self, notifications: Vec<Value>) -> Self {
@@ -145,9 +160,14 @@ async fn serve(dir: PathBuf, run: usize, script: Arc<Mutex<Script>>, requests: R
         if answer.silent {
             continue;
         }
+        if let Some(delay) = answer.delay {
+            tokio::time::sleep(delay).await;
+        }
         let response = match answer.result {
             Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-            Err(message) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": message } }),
+            Err(message) => {
+                json!({ "jsonrpc": "2.0", "id": id, "error": { "code": answer.error_code, "message": message } })
+            }
         };
         write_frame(&mut sender, &response).await;
         if let Some(gate) = answer.wait_for {
@@ -778,6 +798,8 @@ async fn a_copilot_prompt_is_cancelled_at_once_when_the_cli_refuses_a_permission
             )])),
             "session.permissions.handlePendingPermissionRequest" => Some(Answer {
                 result: Err("ENOSPC: no space left on device, append events.jsonl".into()),
+                error_code: -32603,
+                delay: None,
                 then: Vec::new(),
                 close: false,
                 wait_for: None,
@@ -809,6 +831,8 @@ async fn a_copilot_prompt_is_cancelled_at_once_when_the_cli_refuses_a_permission
 async fn a_copilot_prompt_fails_when_the_cli_refuses_a_permission_decision_and_the_abort() {
     let refuse = || Answer {
         result: Err("ENOSPC: no space left on device".into()),
+        error_code: -32603,
+        delay: None,
         then: Vec::new(),
         close: false,
         wait_for: None,

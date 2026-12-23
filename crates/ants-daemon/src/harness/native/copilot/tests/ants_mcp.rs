@@ -142,6 +142,260 @@ async fn a_session_whose_ants_server_stays_down_or_whose_restart_hangs_gives_the
     }
 }
 
+/// The CLI hangs on listing ants for the first `silent` sessions, then reports it connected; a prompt is answered at
+/// once when sent.
+fn silent_listings(name: &str, silent: usize) -> Played {
+    let sessions = Arc::new(Mutex::new(0));
+    Played::new(name, "", move |method, params| match method {
+        "session.create" | "session.resume" => {
+            *sessions.lock().unwrap() += 1;
+            None
+        }
+        "session.mcp.list" => {
+            if *sessions.lock().unwrap() <= silent {
+                Some(Answer::silent())
+            } else {
+                Some(Answer::ok(json!({ "servers": [{ "name": "ants", "status": "connected" }] })))
+            }
+        }
+        "session.send" => {
+            let id = &params["sessionId"];
+            let mut events = vec![event(id, "assistant.message", json!({ "messageId": "a1", "content": "done" }))];
+            events.extend(idle(id, false));
+            Some(default_answer(method, params).then(events))
+        }
+        _ => None,
+    })
+}
+
+/// The listing answers for each session in order; the last answer repeats, and `None` never answers.
+fn scripted_listings(name: &str, sessions: &'static [&'static [Option<&'static str>]]) -> Played {
+    assert!(!sessions.is_empty() && sessions.iter().all(|answers| !answers.is_empty()));
+    let (opened, listed) = (Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
+    Played::new(name, "", move |method, params| match method {
+        "session.create" | "session.resume" => {
+            *opened.lock().unwrap() += 1;
+            *listed.lock().unwrap() = 0;
+            None
+        }
+        "session.mcp.list" => {
+            let opened = *opened.lock().unwrap();
+            let mut listed = listed.lock().unwrap();
+            let answers = sessions[(opened - 1).min(sessions.len() - 1)];
+            let status = answers[(*listed).min(answers.len() - 1)];
+            *listed += 1;
+            match status {
+                Some(status) => Some(Answer::ok(json!({ "servers": [{ "name": "ants", "status": status }] }))),
+                None => Some(Answer::silent()),
+            }
+        }
+        "session.send" => {
+            let id = &params["sessionId"];
+            let mut events = vec![event(id, "assistant.message", json!({ "messageId": "a1", "content": "done" }))];
+            events.extend(idle(id, false));
+            Some(default_answer(method, params).then(events))
+        }
+        _ => None,
+    })
+}
+
+#[tokio::test]
+async fn a_session_whose_ants_listing_never_answers_gives_the_prompt_to_a_new_one() {
+    for resume in [false, true] {
+        let played = silent_listings(&format!("copilot-ants-list-hang-{resume}"), if resume { 2 } else { 1 });
+        let launch = over_http(&played);
+        let id = if resume {
+            let created = Session::start(&launch, None).await.unwrap();
+            let id = created.id();
+            created.close().await;
+            Some(id)
+        } else {
+            None
+        };
+        let session = Session::start(&launch, id.clone()).await.unwrap();
+        let original = session.id();
+        played.requests.lock().unwrap().clear();
+        let began = std::time::Instant::now();
+        let (reply, ..) = run(&session, Prompt::new("go")).await;
+        assert_eq!(reply.unwrap(), "done", "resumed {resume}");
+        assert!(began.elapsed() < ANTS_CONNECTING * 3, "resumed {resume}: {:?}", began.elapsed());
+        let of = ["session.mcp.list", "session.mcp.restartServer", "session.create", "session.send"];
+        assert_eq!(asked(&played, &of), ["session.mcp.list", "session.create", "session.mcp.list", "session.send"]);
+        let listed = played.requests("session.mcp.list");
+        assert_eq!(listed[0]["sessionId"], json!(original.0), "resumed {resume}");
+        let sent = &played.requests("session.send")[0];
+        let created = &played.requests("session.create")[0];
+        assert_eq!(sent["sessionId"], created["sessionId"], "the prompt goes to the new session");
+        assert_eq!(listed[1]["sessionId"], sent["sessionId"]);
+        let prompt = sent["prompt"].as_str().unwrap();
+        assert!(prompt.contains("could not reach the ants tools"), "{prompt}");
+        assert!(prompt.ends_with("go"), "{prompt}");
+        session.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_prompt_whose_ants_listing_never_answers_in_either_session_fails_unsent_saying_why() {
+    let played = silent_listings("copilot-ants-list-gone", usize::MAX);
+    let session = Session::start(&over_http(&played), None).await.unwrap();
+    played.requests.lock().unwrap().clear();
+    let (reply, ..) = run(&session, Prompt::new("go")).await;
+    let error = reply.unwrap_err();
+    let unreachable =
+        error.downcast_ref::<crate::harness::native::AntsUnreachable>().unwrap_or_else(|| panic!("{error:#}"));
+    assert!(unreachable.to_string().contains("session.mcp.list did not answer within 2s"), "{unreachable}");
+    let of = ["session.mcp.list", "session.mcp.restartServer", "session.create", "session.send"];
+    assert_eq!(asked(&played, &of), ["session.mcp.list", "session.create", "session.mcp.list"]);
+    let listed = played.requests("session.mcp.list");
+    assert_ne!(listed[0]["sessionId"], listed[1]["sessionId"]);
+    session.close().await;
+}
+
+#[tokio::test]
+async fn a_pending_ants_listing_that_never_answers_again_retries_in_a_new_session() {
+    let played = scripted_listings("copilot-ants-list-pending-hang", &[&[Some("pending"), None], &[Some("connected")]]);
+    let session = Session::start(&over_http(&played), None).await.unwrap();
+    played.requests.lock().unwrap().clear();
+    let (reply, ..) = run(&session, Prompt::new("go")).await;
+    assert_eq!(reply.unwrap(), "done");
+    let of = ["session.mcp.list", "session.mcp.restartServer", "session.create", "session.send"];
+    assert_eq!(
+        asked(&played, &of),
+        ["session.mcp.list", "session.mcp.list", "session.create", "session.mcp.list", "session.send"]
+    );
+    let listed = played.requests("session.mcp.list");
+    assert_eq!(listed[0]["sessionId"], listed[1]["sessionId"]);
+    let sent = &played.requests("session.send")[0];
+    assert_ne!(sent["sessionId"], listed[0]["sessionId"]);
+    assert_eq!(sent["sessionId"], played.requests("session.create")[0]["sessionId"]);
+    assert_eq!(sent["sessionId"], listed[2]["sessionId"]);
+    let prompt = sent["prompt"].as_str().unwrap();
+    assert!(prompt.contains("could not reach the ants tools"), "{prompt}");
+    assert!(prompt.ends_with("go"), "{prompt}");
+    session.close().await;
+}
+
+#[tokio::test]
+async fn a_pending_ants_listing_that_never_answers_again_in_either_session_reports_the_timed_out_method() {
+    let played = scripted_listings("copilot-ants-list-pending-gone", &[&[Some("pending"), None]]);
+    let session = Session::start(&over_http(&played), None).await.unwrap();
+    played.requests.lock().unwrap().clear();
+    let (reply, ..) = run(&session, Prompt::new("go")).await;
+    let error = reply.unwrap_err();
+    let unreachable = error.downcast_ref::<crate::harness::native::AntsUnreachable>().unwrap();
+    assert!(unreachable.to_string().contains("session.mcp.list did not answer within 2s"), "{unreachable}");
+    assert!(played.requests("session.send").is_empty());
+    let listed = played.requests("session.mcp.list");
+    assert_eq!(listed.len(), 4, "{listed:?}");
+    assert_eq!(listed[0]["sessionId"], listed[1]["sessionId"]);
+    assert_ne!(listed[1]["sessionId"], listed[2]["sessionId"]);
+    assert_eq!(listed[2]["sessionId"], listed[3]["sessionId"]);
+    session.close().await;
+}
+
+#[tokio::test]
+async fn an_ants_server_pending_on_every_listing_gives_the_prompt_to_a_new_session() {
+    let played = scripted_listings("copilot-ants-always-pending-retry", &[&[Some("pending")], &[Some("connected")]]);
+    let session = Session::start(&over_http(&played), None).await.unwrap();
+    played.requests.lock().unwrap().clear();
+    let (reply, ..) = run(&session, Prompt::new("go")).await;
+    assert_eq!(reply.unwrap(), "done");
+    let of = ["session.mcp.list", "session.mcp.restartServer", "session.create", "session.send"];
+    let methods = asked(&played, &of);
+    assert!(methods.iter().filter(|method| *method == "session.mcp.list").count() > 2, "{methods:?}");
+    assert_eq!(
+        methods.iter().filter(|method| *method != "session.mcp.list").collect::<Vec<_>>(),
+        ["session.create", "session.send"].iter().collect::<Vec<_>>()
+    );
+    let listed = played.requests("session.mcp.list");
+    let sent = &played.requests("session.send")[0];
+    assert!(listed.iter().take(listed.len() - 1).all(|list| list["sessionId"] != sent["sessionId"]));
+    assert_eq!(listed.last().unwrap()["sessionId"], sent["sessionId"]);
+    assert_eq!(sent["sessionId"], played.requests("session.create")[0]["sessionId"]);
+    let prompt = sent["prompt"].as_str().unwrap();
+    assert!(prompt.contains("could not reach the ants tools"), "{prompt}");
+    assert!(prompt.ends_with("go"), "{prompt}");
+    session.close().await;
+}
+
+#[tokio::test]
+async fn an_ants_server_pending_on_every_listing_in_both_sessions_fails_saying_it_is_still_connecting() {
+    let played = scripted_listings("copilot-ants-always-pending-gone", &[&[Some("pending")]]);
+    let session = Session::start(&over_http(&played), None).await.unwrap();
+    played.requests.lock().unwrap().clear();
+    let (reply, ..) = run(&session, Prompt::new("go")).await;
+    let error = reply.unwrap_err();
+    let unreachable = error.downcast_ref::<crate::harness::native::AntsUnreachable>().unwrap();
+    assert!(unreachable.to_string().contains("ants: still connecting after 2s"), "{unreachable}");
+    assert!(played.requests("session.send").is_empty());
+    let listed = played.requests("session.mcp.list");
+    assert!(listed.len() > 2, "{listed:?}");
+    let created = &played.requests("session.create")[0];
+    assert_eq!(listed.last().unwrap()["sessionId"], created["sessionId"]);
+    assert_ne!(listed[0]["sessionId"], created["sessionId"]);
+    session.close().await;
+}
+
+#[tokio::test]
+async fn a_pending_ants_listing_near_the_deadline_is_not_polled_again() {
+    let listed = Arc::new(Mutex::new(false));
+    let played = Played::new("copilot-ants-pending-deadline", "", move |method, _| match method {
+        "session.create" | "session.resume" => {
+            *listed.lock().unwrap() = false;
+            None
+        }
+        "session.mcp.list" => {
+            let mut listed = listed.lock().unwrap();
+            if *listed {
+                Some(Answer::silent())
+            } else {
+                *listed = true;
+                Some(
+                    Answer::ok(json!({ "servers": [{ "name": "ants", "status": "pending" }] }))
+                        .after(ANTS_CONNECTING - Duration::from_millis(180)),
+                )
+            }
+        }
+        _ => None,
+    });
+    let session = Session::start(&over_http(&played), None).await.unwrap();
+    played.requests.lock().unwrap().clear();
+    let (reply, ..) = run(&session, Prompt::new("go")).await;
+    let error = reply.unwrap_err();
+    let unreachable =
+        error.downcast_ref::<crate::harness::native::AntsUnreachable>().unwrap_or_else(|| panic!("{error:#}"));
+    assert!(unreachable.to_string().contains("ants: still connecting after 2s"), "{unreachable}");
+    assert!(!unreachable.to_string().contains("session.mcp.list"), "{unreachable}");
+    assert!(played.requests("session.send").is_empty());
+    let listed = played.requests("session.mcp.list");
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert_ne!(listed[0]["sessionId"], listed[1]["sessionId"]);
+    session.close().await;
+}
+
+#[tokio::test]
+async fn an_unsupported_ants_listing_still_sends_the_prompt() {
+    let played = Played::new("copilot-ants-list-unsupported", "", |method, params| match method {
+        "session.mcp.list" => {
+            Some(Answer { result: Err("Method not found".to_owned()), error_code: -32601, ..Answer::ok(Value::Null) })
+        }
+        "session.send" => {
+            let id = &params["sessionId"];
+            let mut events = vec![event(id, "assistant.message", json!({ "messageId": "a1", "content": "done" }))];
+            events.extend(idle(id, false));
+            Some(default_answer(method, params).then(events))
+        }
+        _ => None,
+    });
+    let session = Session::start(&over_http(&played), None).await.unwrap();
+    played.requests.lock().unwrap().clear();
+    let (reply, ..) = run(&session, Prompt::new("go")).await;
+    assert_eq!(reply.unwrap(), "done");
+    let of = ["session.mcp.list", "session.mcp.restartServer", "session.create", "session.send"];
+    assert_eq!(asked(&played, &of), ["session.mcp.list", "session.send"]);
+    session.close().await;
+}
+
 #[tokio::test]
 async fn a_prompt_reaching_the_ants_tools_in_no_session_fails_unsent_saying_why() {
     let played = listing("copilot-ants-gone", &[Some("failed")], Some("failed"));
@@ -149,7 +403,8 @@ async fn a_prompt_reaching_the_ants_tools_in_no_session_fails_unsent_saying_why(
     played.requests.lock().unwrap().clear();
     let (reply, ..) = run(&session, Prompt::new("go")).await;
     let error = reply.unwrap_err();
-    let unreachable = error.downcast_ref::<crate::harness::native::AntsUnreachable>().expect("{error:#}");
+    let unreachable =
+        error.downcast_ref::<crate::harness::native::AntsUnreachable>().unwrap_or_else(|| panic!("{error:#}"));
     assert!(unreachable.to_string().contains("ants: failed refused"), "{unreachable}");
     let of = ["session.mcp.restartServer", "session.create", "session.send"];
     assert_eq!(asked(&played, &of), ["session.mcp.restartServer", "session.create", "session.mcp.restartServer"]);
