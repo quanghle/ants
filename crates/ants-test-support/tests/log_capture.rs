@@ -1,5 +1,5 @@
 //! A test's scoped log capture sees its own events even when another thread, with no subscriber, first reaches the
-//! same callsite while the capture is the only one registered (tokio-rs/tracing#3611).
+//! same callsite while or before the capture is registered (tokio-rs/tracing#3611).
 //!
 //! Alone in its test binary, so no other test's subscriber hides the race.
 
@@ -44,11 +44,22 @@ fn warn(what: &str) {
     tracing::warn!("{what}");
 }
 
+fn warn_before_capture(what: &str) {
+    tracing::warn!("{what}");
+}
+
 #[test]
 fn a_capture_sees_its_event_after_a_thread_without_a_subscriber_reached_the_callsite_first() {
     let captured = Captured::default();
-    let _guard = ants_test_support::capture_logs(captured.clone());
+    let guard = ants_test_support::capture_logs(captured.clone());
     std::thread::spawn(|| warn("elsewhere")).join().unwrap();
     warn("here");
     assert_eq!(*captured.0.lock().unwrap(), ["here"]);
+    drop(guard);
+
+    std::thread::spawn(|| warn_before_capture("before capture")).join().unwrap();
+    let captured = Captured::default();
+    let _guard = ants_test_support::capture_logs(captured.clone());
+    warn_before_capture("after capture");
+    assert_eq!(*captured.0.lock().unwrap(), ["after capture"]);
 }

@@ -43,13 +43,15 @@ pub fn have(tool: &str) -> bool {
 ///
 /// Use it instead of `tracing::subscriber::set_default`: while that test's subscriber is the only one registered,
 /// another test's thread without a subscriber that first reaches a callsite caches it as disabled for every thread
-/// (tokio-rs/tracing#3611), and the test misses the event. A second subscriber registered for good, enabling nothing,
-/// keeps tracing from taking that shortcut.
+/// (tokio-rs/tracing#3611), and the test misses the event. Two subscribers registered for good, enabling nothing,
+/// keep tracing from taking that shortcut even when no test currently has a subscriber.
 pub fn capture_logs(subscriber: impl tracing::Subscriber + Send + Sync + 'static) -> tracing::subscriber::DefaultGuard {
-    static BYSTANDER: LazyLock<tracing::Dispatch> =
-        LazyLock::new(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
-    LazyLock::force(&BYSTANDER);
-    tracing::subscriber::set_default(subscriber)
+    static BYSTANDERS: LazyLock<[tracing::Dispatch; 2]> =
+        LazyLock::new(|| std::array::from_fn(|_| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())));
+    LazyLock::force(&BYSTANDERS);
+    let guard = tracing::subscriber::set_default(subscriber);
+    tracing::callsite::rebuild_interest_cache();
+    guard
 }
 
 /// The directory under `target/` holding the files of tests.

@@ -45,6 +45,7 @@ async fn optional_mcp_refusal_keeps_the_session_usable_and_the_next_session_retr
         log.lines().filter(|line| line.contains("ACP session opened without optional MCP servers")).collect::<Vec<_>>();
     assert_eq!(warning.len(), 1, "{log}");
     assert!(warning[0].contains("WARN") && warning[0].contains("optional"), "{log}");
+    assert!(warning[0].contains("harness=custom") && warning[0].contains("code=-32603"), "{log}");
 }
 
 #[tokio::test]

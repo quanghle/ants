@@ -10,6 +10,7 @@ use agent_client_protocol::{Agent, Client};
 use ants_proto::{HarnessAgent, StatusUpdate};
 use anyhow::{Context as _, Result, anyhow, bail};
 use tokio::sync::{mpsc, oneshot};
+use tracing::instrument::WithSubscriber as _;
 
 use super::background::{Background, Work};
 use super::connection::serve;
@@ -262,7 +263,7 @@ impl Session {
         let shared = (id.clone(), background.clone());
         let (guard, cleanup) = mpsc::channel(1);
         let connection = serve(launch.clone(), resume, rebuild, shared, opened_tx, turns_rx);
-        let task = tokio::spawn(CLEANUP.scope(guard, connection));
+        let task = tokio::spawn(CLEANUP.scope(guard, connection).with_current_subscriber());
         // Given up on before the session opens (a timed-out probe), the harness stops.
         let mut abort = AbortOnDrop(Some(task.abort_handle()));
         let opened =
