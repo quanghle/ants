@@ -3,6 +3,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
+mod completions;
 mod http;
 mod remote;
 
@@ -16,7 +17,7 @@ struct Cli {
     #[arg(long, global = true, env = "ANTS_CREDS")]
     creds: Option<std::path::PathBuf>,
     /// The colony profile to use.
-    #[arg(long, global = true, env = "ANTS_COLONY")]
+    #[arg(long, global = true, env = "ANTS_COLONY", add = clap_complete::engine::ArgValueCompleter::new(completions::colonies))]
     colony: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
@@ -96,17 +97,31 @@ enum Command {
     Renew(remote::Renew),
     /// Manage this device's keys.
     Keys(remote::Keys),
+    /// Print or install dynamic shell completions for the independent CLI.
+    Completions {
+        /// Shell (default: the one $SHELL names).
+        #[arg(required_unless_present = "install")]
+        shell: Option<ants_native::completions::Shell>,
+        /// Write the script where the shell loads it from.
+        #[arg(long)]
+        install: bool,
+    },
     /// Replace only the CLI with a release checked against SHA256SUMS.
     Update(ants_release::UpdateArgs),
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    completions::answer();
     #[cfg(windows)]
     ants_release::remove_old();
+    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(run())
+}
+
+async fn run() -> Result<()> {
     let cli = Cli::parse();
     let command = cli.command;
     match command {
+        Some(Command::Completions { shell, install }) => ants_native::completions::run(shell, install),
         Some(Command::Update(args)) => {
             let (nats, available, _) = ants_release::run(args).await?;
             anyhow::ensure!(nats.is_none(), "the CLI never installs nats-server");
@@ -162,7 +177,7 @@ async fn main() -> Result<()> {
                 Command::Machines(a) => ("machines", a.into()),
                 Command::Renew(a) => ("renew", a.into()),
                 Command::Keys(a) => ("keys", a.into()),
-                Command::Version | Command::Update(_) => unreachable!(),
+                Command::Version | Command::Completions { .. } | Command::Update(_) => unreachable!(),
             };
             remote::run(name, args, cli.server.as_deref(), cli.creds.as_deref(), cli.colony.as_deref()).await
         }

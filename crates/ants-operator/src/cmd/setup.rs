@@ -14,9 +14,11 @@ mod pick;
 
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use ants_daemon::config::Summary;
 use ants_daemon::harness;
+use ants_native::completions::Shell;
 use ants_proto::UserId;
 use anyhow::{Context as _, Result, bail};
 
@@ -658,17 +660,42 @@ impl Steps<'_> {
         }
     }
 
-    /// Leave CLI shell registration to the independent CLI once it supplies completions.
+    /// Register through `ants`, never the node or service binary that is running setup.
     fn shell_completions(&mut self) {
         let step = "completions";
         if self.args.no_completions {
             return self.report.step(Mark::Skip, step, "--no-completions");
         }
-        self.report.step(
-            Mark::Skip,
-            step,
-            "deferred to the independent ants CLI; node and service do not register its shell completions",
-        );
+        let Some(shell) = Shell::login() else {
+            return self.report.step(
+                Mark::Skip,
+                step,
+                "$SHELL is not bash, zsh or fish; run ants completions --install SHELL",
+            );
+        };
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(error) => return self.report.step(Mark::Fail, step, format!("locating ants: {error}")),
+        };
+        let binary = cli_binary(&exe, std::env::var_os("PATH").as_deref(), &self.paths.home);
+        let Some(binary) = binary else {
+            return self.report.step(
+                Mark::Skip,
+                step,
+                "independent ants CLI not found; install ants beside this binary, in ~/.ants/bin or on PATH, then run ants completions --install",
+            );
+        };
+        if self.args.dry_run {
+            return self.report.step(Mark::Done, step, format!("{} completions --install {shell}", binary.display()));
+        }
+        match run_cli_completions(&binary, Some(shell), true) {
+            Ok(output) => self.report.step(
+                if output.contains("completions up to date") { Mark::Exists } else { Mark::Done },
+                step,
+                output.trim(),
+            ),
+            Err(error) => self.report.step(Mark::Fail, step, format!("{error:#}")),
+        }
     }
 
     /// The address of the local server --no-services left to start, when it does not listen yet, and the command that
@@ -723,6 +750,57 @@ impl Steps<'_> {
             (n, _) => bail!("{n} setup steps failed"),
         }
     }
+}
+
+/// The independent CLI shipped beside the node/service, in the user's bin, or on PATH.
+fn cli_binary(exe: &Path, path: Option<&std::ffi::OsStr>, home: &Path) -> Option<PathBuf> {
+    let name = if cfg!(windows) { "ants.exe" } else { "ants" };
+    let mut candidates = Vec::new();
+    if let Some(dir) = exe.parent() {
+        candidates.push(dir.join(name));
+    }
+    if let Ok(real) = exe.canonicalize()
+        && let Some(dir) = real.parent()
+    {
+        candidates.push(dir.join(name));
+    }
+    candidates.push(home.join(".ants/bin").join(name));
+    if let Some(path) = path {
+        candidates.extend(std::env::split_paths(path).map(|dir| dir.join(name)));
+    }
+    candidates.into_iter().find(|path| path.is_file() && executable(path) && independent_cli(path))
+}
+
+fn independent_cli(path: &Path) -> bool {
+    let Ok(output) = Command::new(path).arg("--help").env_remove("ANTS_COMPLETE").output() else { return false };
+    if !output.status.success() {
+        return false;
+    }
+    let help = String::from_utf8_lossy(&output.stdout);
+    help.contains("--server") && !help.contains("--nats")
+}
+
+fn run_cli_completions(binary: &Path, shell: Option<Shell>, install: bool) -> Result<String> {
+    let mut command = Command::new(binary);
+    command.arg("completions").stdin(Stdio::null()).env_remove("ANTS_COMPLETE");
+    if install {
+        command.arg("--install");
+    }
+    if let Some(shell) = shell {
+        command.arg(shell.name());
+    }
+    let output = command.output().with_context(|| format!("running {} completions", binary.display()))?;
+    if !output.status.success() {
+        let error = String::from_utf8_lossy(&output.stderr);
+        let error = error.trim();
+        bail!(
+            "{} completions failed ({}): {}",
+            binary.display(),
+            output.status,
+            if error.is_empty() { "no error output" } else { error }
+        );
+    }
+    String::from_utf8(output.stdout).context("decoding ants completions output")
 }
 
 /// The daemon is always `ants-node`, even when `ants-server setup` installs it. The service archive puts it beside
@@ -832,16 +910,10 @@ mod tests {
     }
 
     #[test]
-    fn setup_defers_shell_registration_instead_of_writing_node_or_service_completions() {
-        let dir = ants_test_support::scratch_dir("setup-deferred-completions");
+    fn setup_skips_registration_when_explicitly_disabled() {
+        let dir = ants_test_support::scratch_dir("setup-disabled-completions");
         let paths = paths(&dir);
         let mut args = managed_args(None);
-        args.no_completions = false;
-        {
-            let mut steps = steps(&args, &paths);
-            steps.shell_completions();
-            assert_eq!(steps.report.failed, 0);
-        }
         assert!(!dir.join(".local/share/bash-completion/completions/ants").exists());
         assert!(!dir.join(".local/share/zsh/site-functions/_ants").exists());
         assert!(!dir.join(".config/fish/completions/ants.fish").exists());
@@ -849,6 +921,51 @@ mod tests {
         let mut steps = steps(&args, &paths);
         steps.shell_completions();
         assert_eq!(steps.report.failed, 0);
+        ants_test_support::remove_scratch(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_finds_the_independent_cli_beside_the_operator_or_on_path_and_calls_it() {
+        let dir = ants_test_support::scratch_dir("setup-cli-completions");
+        let binaries = dir.join("binaries");
+        let path = dir.join("path");
+        let home = dir.join("home");
+        for dir in [&binaries, &path, &home] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let node = binaries.join("ants-node");
+        let service = binaries.join("ants-server");
+        std::fs::write(&node, "").unwrap();
+        std::fs::write(&service, "").unwrap();
+        assert!(cli_binary(&node, Some(path.as_os_str()), &home).is_none());
+        let binary = binaries.join("ants");
+        ants_test_support::executable(
+            &binary,
+            "#!/bin/sh\nif [ \"$1\" = '--help' ]; then printf '%s\\n' '--server'; exit 0; fi\nprintf '%s\\n' \"$*\"\n",
+        );
+        assert_eq!(cli_binary(&node, Some(path.as_os_str()), &home), Some(binary.clone()));
+        assert_eq!(cli_binary(&service, Some(path.as_os_str()), &home), Some(binary.clone()));
+        assert_eq!(run_cli_completions(&binary, Some(Shell::Fish), true).unwrap(), "completions --install fish\n");
+        assert_eq!(run_cli_completions(&binary, Some(Shell::Zsh), false).unwrap(), "completions zsh\n");
+        std::fs::remove_file(&binary).unwrap();
+        let binary = home.join(".ants/bin/ants");
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        ants_test_support::executable(&binary, "#!/bin/sh\nprintf '%s\\n' '--server'\n");
+        assert_eq!(cli_binary(&node, Some(path.as_os_str()), &home), Some(binary.clone()));
+        std::fs::remove_file(&binary).unwrap();
+        let binary = path.join("ants");
+        ants_test_support::executable(
+            &binary,
+            "#!/bin/sh\nif [ \"$1\" = '--help' ]; then printf '%s\\n' '--nats --server'; exit 0; fi\nexit 1\n",
+        );
+        assert!(cli_binary(&service, Some(path.as_os_str()), &home).is_none(), "an older monolith is not the CLI");
+        ants_test_support::executable(
+            &binary,
+            "#!/bin/sh\nif [ \"$1\" = '--help' ]; then printf '%s\\n' '--server'; exit 0; fi\nexit 1\n",
+        );
+        assert_eq!(cli_binary(&service, Some(path.as_os_str()), &home), Some(binary.clone()));
+        assert!(run_cli_completions(&binary, Some(Shell::Bash), true).unwrap_err().to_string().contains("failed"));
         ants_test_support::remove_scratch(&dir);
     }
 

@@ -40,7 +40,7 @@ const QUEUE: &str = "reactions";
 /// Reactions requests one process answers at once.
 const CONCURRENT: usize = 4;
 /// The reactions shown as suggestions, such as in completions; any other token is taken too.
-pub const SUGGESTED: [&str; 6] = ["check", "eyes", "heart", "rocket", "thumbsup", "x"];
+pub const SUGGESTED: [&str; 6] = ants_proto::SUGGESTED_REACTIONS;
 const MISSING: &str = "there is no bucket ants_reactions: `ants init` as a human creates it";
 
 /// The reactions bucket as `by`'s credentials reach it: its own keys only.

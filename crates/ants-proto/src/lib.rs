@@ -180,6 +180,7 @@ pub use queue::{
 };
 pub use reactions::{
     Reacted, ReactionChange, ReactionEntry, ReactionsOutcome, ReactionsReply, ReactionsRequest, ReactionsResponder,
+    SUGGESTED_REACTIONS,
 };
 pub use roles::{
     ADMIN_TAG, AdminRole, AssistantOf, JwtClaims, JwtError, SERVER_TAG, SIGNER_TAG, VerifiedUser, is_admin,

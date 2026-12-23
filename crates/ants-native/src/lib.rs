@@ -1,5 +1,6 @@
 //! Native Ants file and config conventions shared by the CLI, daemon and device consumers.
 
+pub mod completions;
 pub mod creds;
 pub mod profiles;
 

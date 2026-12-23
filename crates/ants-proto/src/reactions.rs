@@ -12,6 +12,9 @@ use crate::{Acting, Error, Reaction, UserId, reaction_key, subject};
 #[cfg(doc)]
 use crate::{Envelope, REACTIONS_BUCKET, REACTIONS_REPEAT};
 
+/// The reactions offered by clients; any other token of the same syntax is also accepted.
+pub const SUGGESTED_REACTIONS: [&str; 6] = ["check", "eyes", "heart", "rocket", "thumbsup", "x"];
+
 /// A reaction in [`REACTIONS_BUCKET`], under its [`reaction_key`]: `by` reacted `reaction` to message `message`
 /// ([`Envelope::id`]). Readers take the reactor, message and reaction from the key, which credentials pin to the
 /// reactor, not from the entry, which says when as well.

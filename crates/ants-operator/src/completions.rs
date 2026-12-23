@@ -1,12 +1,10 @@
-//! Shell completions: `ants completions SHELL` prints the script registering them for bash, zsh or fish, and
-//! `--install` writes it where the shell loads it from. The script asks `ants` itself for the candidates (clap's
-//! dynamic completion, with `ANTS_COMPLETE` set), so they follow the installed version: subcommands and flags, and
-//! values looked up as the command line is completed: ants, channels, recent threads and messages, pending tool
-//! requests and dead letters. A lookup gives up after [`TIMEOUT`], and on any error completes nothing: it never
-//! prints an error or asks for a password, and reads no seed from the OS credential store.
+//! Legacy node shell registration and dynamic candidates: subcommands, flags and values over NATS.
+//! Operator setup registers through the independent CLI instead.
+//! A lookup gives up after [`TIMEOUT`], and on any error completes nothing: it never prints an error or asks for a
+//! password, and reads no seed from the OS credential store.
 
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use ants_daemon::config::{CliDefaults, Summary};
@@ -14,19 +12,18 @@ use ants_daemon::delivery::dead;
 use ants_daemon::secrets::keystore::Store;
 use ants_daemon::{bus, colony};
 use ants_proto::{CHANNELS_BUCKET, COLONY_BUCKET, JsDomain, STREAM, UserId};
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use async_nats::jetstream;
 use clap::CommandFactory as _;
 use clap_complete::engine::CompletionCandidate;
-use clap_complete::env::{CompleteEnv, Shells};
+use clap_complete::env::CompleteEnv;
 use futures::TryStreamExt as _;
 
 use crate::people::humans;
 use crate::threads::{thread, thread_meta};
 use crate::{defaults, tools};
 
-/// The environment variable the scripts set to ask `ants` for completions.
-pub const VAR: &str = "ANTS_COMPLETE";
+pub use ants_native::completions::{Shell, VAR};
 
 /// How long a lookup of values over NATS may take.
 const TIMEOUT: Duration = Duration::from_secs(2);
@@ -34,168 +31,9 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 /// How many messages a completion of a message id offers at most.
 const MESSAGES: usize = 50;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-pub enum Shell {
-    Bash,
-    Zsh,
-    Fish,
-}
-
-impl Shell {
-    fn name(self) -> &'static str {
-        match self {
-            Shell::Bash => "bash",
-            Shell::Zsh => "zsh",
-            Shell::Fish => "fish",
-        }
-    }
-
-    /// The shell `$SHELL` names, if one of these.
-    pub fn login() -> Option<Self> {
-        let shell = PathBuf::from(std::env::var_os("SHELL")?);
-        match shell.file_name()?.to_str()? {
-            "bash" => Some(Shell::Bash),
-            "zsh" => Some(Shell::Zsh),
-            "fish" => Some(Shell::Fish),
-            _ => None,
-        }
-    }
-
-    /// The script registering the completions of `ants`, which runs `bin` for the candidates.
-    pub fn script(self, bin: &str) -> Result<String> {
-        let mut out = Vec::new();
-        let shells = Shells::builtins();
-        let completer = shells.completer(self.name()).ok_or_else(|| anyhow!("no completer for {}", self.name()))?;
-        completer.write_registration(VAR, "ants", "ants", bin, &mut out)?;
-        let mut script = String::from_utf8(out)?;
-        if self == Shell::Zsh {
-            // Loaded from fpath, the file is the body of `_ants`, run on the first completion: it defines and
-            // registers the completer then, and must also complete.
-            script.push_str("[[ $funcstack[1] == _ants ]] && _clap_dynamic_completer_ants \"$@\"\n");
-        }
-        Ok(script)
-    }
-
-    /// Where the shell loads the completions of `ants` from, for a user whose home is `home` and whose environment
-    /// variables `env` reads.
-    fn target(self, home: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
-        let xdg = |var: &str, default: &str| match env(var).map(PathBuf::from) {
-            Some(dir) if dir.is_absolute() => dir,
-            _ => home.join(default),
-        };
-        match self {
-            Shell::Bash => xdg("XDG_DATA_HOME", ".local/share").join("bash-completion/completions/ants"),
-            Shell::Zsh => xdg("XDG_DATA_HOME", ".local/share").join("zsh/site-functions/_ants"),
-            Shell::Fish => xdg("XDG_CONFIG_HOME", ".config").join("fish/completions/ants.fish"),
-        }
-    }
-
-    /// What to do so the shell loads the file at `target`, when it may not by itself.
-    fn hint(self, home: &Path, target: &Path) -> Option<String> {
-        match self {
-            Shell::Bash => Some(format!(
-                "bash-completion 2 loads it; without bash-completion, add `source {}` to ~/.bashrc",
-                target.display()
-            )),
-            Shell::Zsh => {
-                let dir = target.parent()?;
-                let zshrc = std::fs::read_to_string(home.join(".zshrc")).unwrap_or_default();
-                let named = |d: &Path| d.to_str().is_some_and(|d| zshrc.contains(d));
-                let tilde = dir.strip_prefix(home).ok().map(|rest| Path::new("~").join(rest));
-                if named(dir) || tilde.as_deref().is_some_and(named) {
-                    return None;
-                }
-                Some(format!("add `fpath=({} $fpath)` to ~/.zshrc, before compinit", dir.display()))
-            }
-            Shell::Fish => None,
-        }
-    }
-}
-
-impl std::fmt::Display for Shell {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.name())
-    }
-}
-
-/// What [`install`] did with the script.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Installed {
-    New,
-    Updated,
-    Unchanged,
-}
-
-/// The installed completions of one shell: where, what was done, and what else the shell may need.
-pub struct Install {
-    pub shell: Shell,
-    pub path: PathBuf,
-    pub installed: Installed,
-    pub hint: Option<String>,
-}
-
-impl std::fmt::Display for Install {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let done = match self.installed {
-            Installed::New => "installed",
-            Installed::Updated => "updated",
-            Installed::Unchanged => "up to date",
-        };
-        write!(f, "{} completions {done}: {}", self.shell, self.path.display())?;
-        if let Some(hint) = &self.hint {
-            write!(f, "\n  {hint}")?;
-        }
-        Ok(())
-    }
-}
-
-/// `ants completions`: print the script of `shell` (default: the login shell's), or install it.
+/// Print or install legacy registration for an explicit operator invocation.
 pub fn run(shell: Option<Shell>, install: bool) -> Result<()> {
-    let shell = match shell.or_else(Shell::login) {
-        Some(shell) => shell,
-        None => bail!("$SHELL is not bash, zsh or fish: name the shell"),
-    };
-    if install {
-        println!("{}", self::install(shell, &std::env::home_dir().context("no home directory")?, false)?);
-    } else {
-        print!("{}", shell.script(&bin())?);
-    }
-    Ok(())
-}
-
-/// Write the completions script of `shell` where the shell of a user whose home is `home` loads it from, unless
-/// it is there already; with `dry_run`, only say what would be done.
-pub fn install(shell: Shell, home: &Path, dry_run: bool) -> Result<Install> {
-    install_in(shell, home, &|var| std::env::var_os(var), dry_run)
-}
-
-fn install_in(shell: Shell, home: &Path, env: &dyn Fn(&str) -> Option<OsString>, dry_run: bool) -> Result<Install> {
-    let path = shell.target(home, env);
-    let script = shell.script(&bin())?;
-    let installed = match std::fs::read_to_string(&path) {
-        Ok(text) if text == script => Installed::Unchanged,
-        Ok(_) => Installed::Updated,
-        Err(_) => Installed::New,
-    };
-    if installed != Installed::Unchanged && !dry_run {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::write(&path, &script)?;
-    }
-    let hint = shell.hint(home, &path);
-    Ok(Install { shell, path, installed, hint })
-}
-
-/// How the scripts run `ants`: as invoked, when found on PATH by name, else by its absolute path, as clap's
-/// [`CompleteEnv`] does.
-pub fn bin() -> String {
-    let arg0 = std::env::args_os().next().map_or_else(|| "ants".into(), PathBuf::from);
-    let path = match arg0.components().count() {
-        1 => arg0,
-        _ => std::path::absolute(&arg0).unwrap_or(arg0),
-    };
-    path.to_string_lossy().into_owned()
+    ants_native::completions::run(shell, install)
 }
 
 /// When a script asks for completions, print them and exit; otherwise return. Runs before anything else may print.
@@ -470,28 +308,5 @@ mod tests {
         assert_eq!(flags.creds, Some(PathBuf::from("other.creds")));
         assert_eq!(flags.js_domain.as_ref().map(JsDomain::as_str), Some("hub"));
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn scripts_run_ants_for_the_candidates_and_install_once() {
-        let home = ants_test_support::scratch_dir("complete-install");
-        let install = |shell, dry_run| install_in(shell, &home, &|_| None, dry_run);
-        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
-            let script = shell.script("/opt/ants dir/ants").unwrap();
-            assert!(script.contains(&format!("{VAR}=")) || script.contains(VAR), "{shell}: {script}");
-            assert!(script.contains("'/opt/ants dir/ants'"), "{shell}: {script}");
-        }
-        assert!(Shell::Zsh.script("ants").unwrap().starts_with("#compdef ants"));
-
-        let dry = install(Shell::Fish, true).unwrap();
-        assert_eq!(dry.installed, Installed::New);
-        assert!(!dry.path.exists(), "a dry run writes nothing");
-        assert_eq!(install(Shell::Fish, false).unwrap().installed, Installed::New);
-        assert_eq!(install(Shell::Fish, false).unwrap().installed, Installed::Unchanged);
-        let zsh = install(Shell::Zsh, false).unwrap();
-        assert!(zsh.path.ends_with("_ants") && zsh.hint.is_some_and(|h| h.contains("fpath=(")));
-        std::fs::write(home.join(".zshrc"), "fpath=(~/.local/share/zsh/site-functions $fpath)\n").unwrap();
-        assert!(install(Shell::Zsh, false).unwrap().hint.is_none(), "already on fpath");
-        std::fs::remove_dir_all(&home).unwrap();
     }
 }

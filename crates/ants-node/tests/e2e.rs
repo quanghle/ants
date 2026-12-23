@@ -1266,24 +1266,26 @@ fn a_configured_adapter_serves_ants_the_messenger_and_the_cli() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-fn assert_no_setup_shell_completions(home: &Path) {
+fn assert_setup_shell_completions(home: &Path, available: bool) {
     for script in [
         ".local/share/bash-completion/completions/ants",
         ".local/share/zsh/site-functions/_ants",
         ".config/fish/completions/ants.fish",
     ] {
-        assert!(!home.join(script).exists(), "{script}");
+        assert_eq!(home.join(script).exists(), available && script.contains("bash-completion"), "{script}");
     }
 }
 
-/// `ants setup` against a running server, in a scratch home and without services, twice: the second run keeps what
-/// the first wrote and leaves shell registration deferred. Legacy node completions still read the written config.
-fn setup_brings_a_machine_up_once_and_completions_name_its_ants_channels_and_threads() {
-    let Some(server) = NatsServer::start() else { return };
-    let home = scratch_dir("setup");
-    let workdir = home.join("work");
-    std::fs::create_dir_all(&workdir).unwrap();
-    // A PATH with codex-acp the only built-in harness on it.
+fn independent_cli(path: &Path) -> bool {
+    let Ok(output) = Command::new(path).arg("--help").env_remove("ANTS_COMPLETE").output() else { return false };
+    if !output.status.success() {
+        return false;
+    }
+    let help = String::from_utf8_lossy(&output.stdout);
+    help.contains("--server") && !help.contains("--nats")
+}
+
+fn setup_completion_paths(home: &Path) -> (std::ffi::OsString, std::ffi::OsString) {
     let bin = home.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::write(bin.join(if cfg!(windows) { "codex-acp.exe" } else { "codex-acp" }), "").unwrap();
@@ -1296,6 +1298,22 @@ fn setup_brings_a_machine_up_once_and_completions_name_its_ants_channels_and_thr
         .collect();
     let none = std::env::join_paths(&others).unwrap();
     let codex = std::env::join_paths(std::iter::once(bin).chain(others)).unwrap();
+    (none, codex)
+}
+
+/// `ants setup` against a running server, in a scratch home and without services, twice: the second run keeps what
+/// the first wrote and leaves shell registration to the independent CLI. Legacy node completions still read the written config.
+fn setup_brings_a_machine_up_once_and_completions_name_its_ants_channels_and_threads() {
+    let Some(server) = NatsServer::start() else { return };
+    let home = scratch_dir("setup");
+    let workdir = home.join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let (none, codex) = setup_completion_paths(&home);
+    let cli = Path::new(ANTS).parent().unwrap().join(if cfg!(windows) { "ants.exe" } else { "ants" });
+    let available = independent_cli(&cli)
+        || independent_cli(&home.join(".ants/bin").join(if cfg!(windows) { "ants.exe" } else { "ants" }))
+        || ants_daemon::harness::on_path(std::ffi::OsStr::new("ants"), &codex)
+            .is_some_and(|path| independent_cli(&path));
     let ants_on = |path: &std::ffi::OsStr, args: &[&str]| {
         let mut command = ants_command(ANTS);
         command.args(args).env("HOME", &home).env("PATH", path).env("SHELL", "/bin/bash").current_dir(&home);
@@ -1329,27 +1347,24 @@ fn setup_brings_a_machine_up_once_and_completions_name_its_ants_channels_and_thr
         "done   nats-server config",
         "done   ants init",
         "done   config",
-        "skip   completions: deferred to the independent ants CLI; node and service do not register its shell completions",
         "ok    config",
     ] {
         assert!(first.contains(line), "{line:?} in:\n{first}");
     }
+    assert!(first.contains(if available { "done   completions:" } else { "skip   completions:" }), "{first}");
     let written = std::fs::read_to_string(&config).unwrap();
     assert!(written.contains("\nharness = \"codex\"\n"), "{written}");
     assert!(written.contains(&format!("nats = \"{}\"", server.url)), "{written}");
     assert!(written.contains("messenger = true\n") && written.contains("name = \"dev\""), "{written}");
     assert!(std::fs::read_to_string(home.join(".config/ants/nats.conf")).unwrap().contains("jetstream {"));
-    assert_no_setup_shell_completions(&home);
+    assert_setup_shell_completions(&home, available);
 
     let again = setup("dev");
-    for line in [
-        "exists nats-server config",
-        "exists config",
-        "skip   completions: deferred to the independent ants CLI; node and service do not register its shell completions",
-    ] {
+    for line in ["exists nats-server config", "exists config"] {
         assert!(again.contains(line), "{line:?} in:\n{again}");
     }
-    assert_no_setup_shell_completions(&home);
+    assert!(again.contains(if available { "exists completions:" } else { "skip   completions:" }), "{again}");
+    assert_setup_shell_completions(&home, available);
     assert_eq!(std::fs::read_to_string(&config).unwrap(), written, "a re-run keeps the config file");
     assert!(setup("qa").contains("done   config"), "a new ant is added");
     assert!(std::fs::read_to_string(&config).unwrap().starts_with(&written));
@@ -1369,6 +1384,10 @@ fn setup_brings_a_machine_up_once_and_completions_name_its_ants_channels_and_thr
         assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect::<Vec<_>>()
     };
+    let output = run(ants(&["completions", "bash"]));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let script = String::from_utf8(output.stdout).unwrap();
+    assert!(script.contains("ANTS_COMPLETE") && script.contains("ants-node"), "{script}");
     assert_eq!(complete(&["ants", "post", "o"]), ["ops"]);
     assert_eq!(complete(&["ants", "ask", "@"]), ["@dev", "@qa", "@system-messenger"]);
     assert_eq!(complete(&["ants", "thread", "show", &thread[..8]]), [thread.as_str()]);

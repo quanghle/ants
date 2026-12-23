@@ -59,7 +59,7 @@
 #
 # The daemon gets the PATH of this shell, so it finds the harness and configured tools. Logs: ~/Library/Logs/ants on
 # macOS, rotated by the agent ants.logrotate (over 10 MiB, 5 gzipped copies kept), the journal on Linux
-# (journalctl --user -u ants-daemon). Shell completions are deferred to the independent ants CLI.
+# (journalctl --user -u ants-daemon). Register shell completions with ants completions --install.
 set -eu
 
 die() {

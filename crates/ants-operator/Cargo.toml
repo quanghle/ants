@@ -11,6 +11,7 @@ description = "Shared legacy operator commands for the ants node and service"
 [dependencies]
 ants-proto.workspace = true
 ants-client.workspace = true
+ants-native.workspace = true
 ants-sense.workspace = true
 ants-trail.workspace = true
 ants-daemon.workspace = true

@@ -10,6 +10,7 @@ use ants_client::api::{Api, ApiError, Event, Events, HttpRequest};
 use ants_proto::api::{ChangeOp, EntityKind, WritableMessage};
 use ants_proto::{ChannelPost, NotesPost, TaskDraft, TaskOp, TaskRequest, UserId};
 use anyhow::{Context, Result, bail};
+use clap_complete::engine::ArgValueCompleter;
 use nkeys::{KeyPair, XKey};
 use serde::Serialize;
 
@@ -87,40 +88,40 @@ async fn tools_list(api: &HttpApi, base: &str, args: &[String]) -> Result<()> {
 }
 
 command_args!(Doctor { #[arg(long)] json: flag bool });
-command_args!(Login { operation: maybe Option<String>, target: maybe Option<String>, #[arg(long)] name: opt Option<String>, #[arg(long)] account: opt Option<String>, #[arg(long)] admin: flag bool, #[arg(long)] grant: opt Option<String>, #[arg(long)] label: opt Option<String>, #[arg(long)] challenge: opt Option<String>, #[arg(long)] fresh_creds: path Option<PathBuf>, #[arg(long)] store_key: flag bool, #[arg(long = "use")] use_it: flag bool, #[arg(long)] idempotency_key: opt Option<uuid::Uuid> });
+command_args!(Login { #[arg(add = ArgValueCompleter::new(crate::completions::login_operations))] operation: maybe Option<String>, target: maybe Option<String>, #[arg(long)] name: opt Option<String>, #[arg(long)] account: opt Option<String>, #[arg(long)] admin: flag bool, #[arg(long)] grant: opt Option<String>, #[arg(long)] label: opt Option<String>, #[arg(long)] challenge: opt Option<String>, #[arg(long)] fresh_creds: path Option<PathBuf>, #[arg(long)] store_key: flag bool, #[arg(long = "use")] use_it: flag bool, #[arg(long)] idempotency_key: opt Option<uuid::Uuid> });
 command_args!(Chat {});
-command_args!(Ask { recipient: maybe Option<String>, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long)] thread: opt Option<String>, #[arg(long)] reply_to: opt Option<uuid::Uuid>, #[arg(long)] queue: flag bool, #[arg(long)] json: flag bool, #[arg(long)] wait: flag bool, #[arg(long)] follow: flag bool, #[arg(long)] timeout: opt Option<String>, #[arg(long)] attach: pathlist Vec<PathBuf>, #[arg(long)] file: path Option<PathBuf> });
+command_args!(Ask { #[arg(add = ArgValueCompleter::new(crate::completions::mentions))] recipient: maybe Option<String>, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::threads))] thread: opt Option<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::messages))] reply_to: opt Option<uuid::Uuid>, #[arg(long)] queue: flag bool, #[arg(long)] json: flag bool, #[arg(long)] wait: flag bool, #[arg(long)] follow: flag bool, #[arg(long)] timeout: opt Option<String>, #[arg(long)] attach: pathlist Vec<PathBuf>, #[arg(long)] file: path Option<PathBuf> });
 command_args!(Reply { task: pos String, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long)] json: flag bool, #[arg(long)] wait: flag bool, #[arg(long)] follow: flag bool, #[arg(long)] timeout: opt Option<String> });
-command_args!(Inbox { #[arg(long)] thread: opt Option<String>, #[arg(long)] peek: flag bool, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
-command_args!(Thread { #[arg(default_value = "list")] operation: default String, id: maybe Option<String>, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long)] ant: opt Option<String>, #[arg(long)] owner: opt Option<String>, #[arg(long)] grep: opt Option<String>, #[arg(long)] from: opt Option<String>, #[arg(long)] to: opt Option<String>, #[arg(long)] channel: opt Option<String>, #[arg(long = "type")] kind: opt Option<String>, #[arg(long)] since: opt Option<String>, #[arg(long)] until: opt Option<String>, #[arg(long)] escalated: flag bool, #[arg(long)] pinned: flag bool, #[arg(long)] archived: flag bool, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool, #[arg(long, alias = "clear")] remove: flag bool, #[arg(long = "for")] for_duration: opt Option<String> });
-command_args!(Post { channel: pos String, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long)] thread: opt Option<String>, #[arg(long)] json: flag bool, #[arg(long)] attach: pathlist Vec<PathBuf> });
-command_args!(Notes { thread: pos String, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool, #[arg(long)] attach: pathlist Vec<PathBuf> });
-command_args!(React { message: pos uuid::Uuid, reaction: pos String, #[arg(long)] remove: flag bool });
-command_args!(Answer { message: pos uuid::Uuid, #[arg(num_args = 0..)] picks: many Vec<String>, #[arg(long)] json: flag bool });
+command_args!(Inbox { #[arg(long, add = ArgValueCompleter::new(crate::completions::threads))] thread: opt Option<String>, #[arg(long)] peek: flag bool, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
+command_args!(Thread { #[arg(default_value = "list", add = ArgValueCompleter::new(crate::completions::thread_operations))] operation: default String, #[arg(add = ArgValueCompleter::new(crate::completions::thread_target))] id: maybe Option<String>, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::ants))] ant: opt Option<String>, #[arg(long)] owner: opt Option<String>, #[arg(long)] grep: opt Option<String>, #[arg(long)] from: opt Option<String>, #[arg(long)] to: opt Option<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::channels))] channel: opt Option<String>, #[arg(long = "type")] kind: opt Option<String>, #[arg(long)] since: opt Option<String>, #[arg(long)] until: opt Option<String>, #[arg(long)] escalated: flag bool, #[arg(long)] pinned: flag bool, #[arg(long)] archived: flag bool, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool, #[arg(long, alias = "clear")] remove: flag bool, #[arg(long = "for")] for_duration: opt Option<String> });
+command_args!(Post { #[arg(add = ArgValueCompleter::new(crate::completions::channels))] channel: pos String, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::threads))] thread: opt Option<String>, #[arg(long)] json: flag bool, #[arg(long)] attach: pathlist Vec<PathBuf> });
+command_args!(Notes { #[arg(add = ArgValueCompleter::new(crate::completions::threads))] thread: pos String, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool, #[arg(long)] attach: pathlist Vec<PathBuf> });
+command_args!(React { #[arg(add = ArgValueCompleter::new(crate::completions::messages))] message: pos uuid::Uuid, #[arg(add = ArgValueCompleter::new(crate::completions::reactions))] reaction: pos String, #[arg(long)] remove: flag bool });
+command_args!(Answer { #[arg(add = ArgValueCompleter::new(crate::completions::messages))] message: pos uuid::Uuid, #[arg(num_args = 0..)] picks: many Vec<String>, #[arg(long)] json: flag bool });
 command_args!(Questions { #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
 command_args!(Tools { #[arg(default_value = "list", value_parser = ["list", "show", "decide", "approve", "reject"])] operation: default String, id: maybe Option<String>, verdict: maybe Option<String>, #[arg(long)] always: flag bool, #[arg(long)] rule: flag bool, #[arg(long)] config: path Option<PathBuf>, #[arg(long)] note: opt Option<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
 command_args!(Dead { #[arg(default_value = "list", value_parser = ["list", "replay", "drop"])] operation: default String, id: maybe Option<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
-command_args!(Queue { ant: pos String, #[arg(long)] json: flag bool });
-command_args!(Cancel { ant: pos String, thread: pos String });
-command_args!(Withdraw { ant: pos String, target: pos String, message: maybe Option<String>, #[arg(long)] thread: opt Option<String> });
-command_args!(Channel { #[arg(default_value = "list")] operation: default String, name: maybe Option<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool, #[arg(long)] member: list Vec<String>, #[arg(long)] messenger: opt Option<String>, #[arg(long)] default_messenger: flag bool, #[arg(long)] owner: opt Option<String>, #[arg(long)] no_owner: flag bool, #[arg(long)] description: opt Option<String>, #[arg(long)] no_description: flag bool });
-command_args!(Colony { operation: maybe Option<String>, name: maybe Option<String>, #[arg(long)] config: path Option<PathBuf>, #[arg(long = "use")] use_it: flag bool, #[arg(long)] team: opt Option<String>, #[arg(long)] trails: opt Option<String>, #[arg(long)] navigator: opt Option<String>, #[arg(long)] json: flag bool });
+command_args!(Queue { #[arg(add = ArgValueCompleter::new(crate::completions::ants))] ant: pos String, #[arg(long)] json: flag bool });
+command_args!(Cancel { #[arg(add = ArgValueCompleter::new(crate::completions::ants))] ant: pos String, #[arg(add = ArgValueCompleter::new(crate::completions::threads))] thread: pos String });
+command_args!(Withdraw { #[arg(add = ArgValueCompleter::new(crate::completions::ants))] ant: pos String, #[arg(add = ArgValueCompleter::new(crate::completions::withdraw_targets))] target: pos String, #[arg(add = ArgValueCompleter::new(crate::completions::messages))] message: maybe Option<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::threads))] thread: opt Option<String> });
+command_args!(Channel { #[arg(default_value = "list", add = ArgValueCompleter::new(crate::completions::channel_operations))] operation: default String, #[arg(add = ArgValueCompleter::new(crate::completions::channels))] name: maybe Option<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool, #[arg(long)] member: list Vec<String>, #[arg(long)] messenger: opt Option<String>, #[arg(long)] default_messenger: flag bool, #[arg(long)] owner: opt Option<String>, #[arg(long)] no_owner: flag bool, #[arg(long)] description: opt Option<String>, #[arg(long)] no_description: flag bool });
+command_args!(Colony { #[arg(value_parser = ["list", "use", "add", "remove", "set"])] operation: maybe Option<String>, #[arg(add = ArgValueCompleter::new(crate::completions::colonies))] name: maybe Option<String>, #[arg(long)] config: path Option<PathBuf>, #[arg(long = "use")] use_it: flag bool, #[arg(long, add = ArgValueCompleter::new(crate::completions::teams))] team: opt Option<String>, #[arg(long)] trails: opt Option<String>, #[arg(long)] navigator: opt Option<String>, #[arg(long)] json: flag bool });
 command_args!(Attachment { #[arg(value_parser = ["get"])] operation: pos String, handle: pos String, #[arg(short = 'o', long)] output: path Option<PathBuf> });
-command_args!(Team { #[arg(default_value = "list")] operation: default String, name: maybe Option<String>, #[arg(num_args = 0..)] members: many Vec<String>, #[arg(long)] json: flag bool, #[arg(long)] lead: opt Option<String>, #[arg(long)] no_lead: flag bool, #[arg(long)] member: list Vec<String>, #[arg(long)] description: opt Option<String>, #[arg(long)] no_description: flag bool });
-command_args!(Task { #[arg(default_value = "list")] operation: default String, id: maybe Option<String>, #[arg(num_args = 0..)] words: many Vec<String>, #[arg(long)] board: opt Option<String>, #[arg(long)] title: opt Option<String>, #[arg(long)] body: opt Option<String>, #[arg(long)] acceptance: opt Option<String>, #[arg(long)] kind: opt Option<String>, #[arg(long)] area: opt Option<String>, #[arg(long)] assignee: opt Option<String>, #[arg(long)] priority: opt Option<String>, #[arg(long)] parent: opt Option<String>, #[arg(long)] reason: opt Option<String>, #[arg(long)] failed: flag bool, #[arg(long)] recoverable: flag bool, #[arg(long)] all: flag bool, #[arg(long)] state: opt Option<String>, #[arg(long)] json: flag bool });
-command_args!(Board { #[arg(default_value = "list", value_parser = ["list", "show", "tasks", "blockers"])] operation: default String, name: maybe Option<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
+command_args!(Team { #[arg(default_value = "list", add = ArgValueCompleter::new(crate::completions::team_operations))] operation: default String, #[arg(add = ArgValueCompleter::new(crate::completions::teams))] name: maybe Option<String>, #[arg(num_args = 0..)] members: many Vec<String>, #[arg(long)] json: flag bool, #[arg(long)] lead: opt Option<String>, #[arg(long)] no_lead: flag bool, #[arg(long)] member: list Vec<String>, #[arg(long)] description: opt Option<String>, #[arg(long)] no_description: flag bool });
+command_args!(Task { #[arg(default_value = "list", add = ArgValueCompleter::new(crate::completions::task_operations))] operation: default String, id: maybe Option<String>, #[arg(num_args = 0..)] words: many Vec<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::boards))] board: opt Option<String>, #[arg(long)] title: opt Option<String>, #[arg(long)] body: opt Option<String>, #[arg(long)] acceptance: opt Option<String>, #[arg(long)] kind: opt Option<String>, #[arg(long)] area: opt Option<String>, #[arg(long)] assignee: opt Option<String>, #[arg(long)] priority: opt Option<String>, #[arg(long)] parent: opt Option<String>, #[arg(long)] reason: opt Option<String>, #[arg(long)] failed: flag bool, #[arg(long)] recoverable: flag bool, #[arg(long)] all: flag bool, #[arg(long)] state: opt Option<String>, #[arg(long)] json: flag bool });
+command_args!(Board { #[arg(default_value = "list", add = ArgValueCompleter::new(crate::completions::board_operations))] operation: default String, #[arg(add = ArgValueCompleter::new(crate::completions::boards))] name: maybe Option<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
 command_args!(Milestone { #[arg(default_value = "list", value_parser = ["list", "show"])] operation: default String, id: maybe Option<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
-command_args!(Trail { #[arg(default_value = "list")] operation: default String, name: maybe Option<String>, #[arg(long)] file: path Option<PathBuf>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
-command_args!(Remind { #[arg(default_value = "list", value_parser = ["list", "set", "clear"])] operation: default String, target: maybe Option<String>, when: maybe Option<String>, #[arg(num_args = 0..)] note: many Vec<String>, #[arg(long)] file: path Option<PathBuf>, #[arg(long)] json: flag bool });
-command_args!(Notify { #[arg(default_value = "status")] operation: default String, when: maybe Option<String>, #[arg(long)] json: flag bool });
-command_args!(Spend { ant: maybe Option<String>, #[arg(long)] thread: opt Option<String>, #[arg(long)] days: opt Option<String>, #[arg(long)] json: flag bool });
+command_args!(Trail { #[arg(default_value = "list", add = ArgValueCompleter::new(crate::completions::trail_operations))] operation: default String, name: maybe Option<String>, #[arg(long)] file: path Option<PathBuf>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
+command_args!(Remind { #[arg(default_value = "list", value_parser = ["list", "set", "clear"])] operation: default String, #[arg(add = ArgValueCompleter::new(crate::completions::withdraw_targets))] target: maybe Option<String>, when: maybe Option<String>, #[arg(num_args = 0..)] note: many Vec<String>, #[arg(long)] file: path Option<PathBuf>, #[arg(long)] json: flag bool });
+command_args!(Notify { #[arg(default_value = "status", value_parser = ["status", "show", "snooze", "resume"])] operation: default String, when: maybe Option<String>, #[arg(long)] json: flag bool });
+command_args!(Spend { #[arg(add = ArgValueCompleter::new(crate::completions::ants))] ant: maybe Option<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::threads))] thread: opt Option<String>, #[arg(long)] days: opt Option<String>, #[arg(long)] json: flag bool });
 command_args!(Digest { #[arg(long)] since: opt Option<String>, #[arg(long)] json: flag bool });
 command_args!(Status {});
 command_args!(Watch { #[arg(long)] scope: list Vec<String>, #[arg(long)] stream: opt Option<String>, #[arg(long)] json: flag bool });
-command_args!(Ant { #[arg(default_value = "list", value_parser = ["list", "show", "memories", "orders", "moves", "avatar"])] operation: default String, name: maybe Option<String>, #[arg(long)] json: flag bool, #[arg(long, conflicts_with = "reset")] seed: opt Option<String>, #[arg(long)] reset: flag bool, #[arg(long, conflicts_with = "auto_color")] color: opt Option<String>, #[arg(long)] auto_color: flag bool, #[arg(long)] idempotency_key: opt Option<uuid::Uuid> });
+command_args!(Ant { #[arg(default_value = "list", value_parser = ["list", "show", "memories", "orders", "moves", "avatar"])] operation: default String, #[arg(add = ArgValueCompleter::new(crate::completions::ants))] name: maybe Option<String>, #[arg(long)] json: flag bool, #[arg(long, conflicts_with = "reset")] seed: opt Option<String>, #[arg(long)] reset: flag bool, #[arg(long, conflicts_with = "auto_color")] color: opt Option<String>, #[arg(long)] auto_color: flag bool, #[arg(long)] idempotency_key: opt Option<uuid::Uuid> });
 command_args!(Machines {});
 command_args!(Renew { file: pathpos Option<PathBuf>, #[arg(long)] store_key: flag bool });
-command_args!(Keys { #[arg(default_value = "list")] operation: default String, #[arg(num_args = 0..)] files: many Vec<String> });
+command_args!(Keys { #[arg(default_value = "list", value_parser = ["list", "store", "unstore", "remove"])] operation: default String, #[arg(num_args = 0..)] files: many Vec<String> });
 
 #[derive(clap::Args, Debug, Default)]
 pub(crate) struct Args {
@@ -633,11 +634,15 @@ fn keys_local(op: &str, path: &Path) -> Result<()> {
 }
 
 fn device(path: Option<&Path>, colony: Option<&str>) -> Result<Device> {
+    device_in(path, colony, false)
+}
+
+fn device_in(path: Option<&Path>, colony: Option<&str>, completing: bool) -> Result<Device> {
     let path = match path {
         Some(path) => explicit_path(path)?,
         None => {
             if let Some(path) = configured_path(colony, "creds", false)? {
-                return device(Some(&path), colony);
+                return device_in(Some(&path), colony, completing);
             }
             let home =
                 std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).context("no home directory")?;
@@ -671,6 +676,7 @@ fn device(path: Option<&Path>, colony: Option<&str>) -> Result<Device> {
     let text = std::fs::read_to_string(&path).with_context(|| format!("reading credentials {}", path.display()))?;
     let jwt = block(&text, "NATS USER JWT").context("no user JWT in credentials")?;
     let seed = if let Some(stored) = block(&text, "ANTS STORED NKEY") {
+        anyhow::ensure!(!completing, "completion does not read OS-keystore seeds");
         store_read(&stored)?.with_context(|| {
             format!("{} names a seed missing from the OS credential store ({stored})", path.display())
         })?
@@ -685,6 +691,25 @@ fn device(path: Option<&Path>, colony: Option<&str>) -> Result<Device> {
         bail!("credentials do not match the device key");
     }
     Ok(Device { human: user.id, account: claims.iss, jwt, key, path })
+}
+
+pub(crate) fn completion_config() -> Result<toml::Table> {
+    config()
+}
+
+pub(crate) fn completion_api(
+    server: Option<&str>,
+    creds: Option<&Path>,
+    colony: Option<&str>,
+) -> Result<(HttpApi, String)> {
+    let colony_default = configured(None, "colony", false)?;
+    let colony = colony.or(colony_default.as_deref());
+    let server = server
+        .map(str::to_owned)
+        .or(configured(colony, "server", false)?)
+        .unwrap_or_else(|| "http://127.0.0.1:8425".into());
+    let device = device_in(creds, colony, true)?;
+    Ok((HttpApi::new(&server)?.with_device(device.jwt, device.key), device.account))
 }
 
 fn configured_path(colony: Option<&str>, key: &str, registering: bool) -> Result<Option<PathBuf>> {

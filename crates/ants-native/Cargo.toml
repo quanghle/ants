@@ -11,6 +11,8 @@ description = "Shared native Ants credential blocks, store conventions and CLI s
 [dependencies]
 ants-proto.workspace = true
 anyhow.workspace = true
+clap = { version = "4.6.10", features = ["derive"] }
+clap_complete = { version = "4.6.12", features = ["unstable-dynamic"] }
 serde.workspace = true
 toml.workspace = true
 url.workspace = true

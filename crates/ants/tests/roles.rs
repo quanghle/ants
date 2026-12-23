@@ -52,6 +52,7 @@ fn cli_exposes_user_commands_without_operator_roles() {
         "keys",
         "doctor",
         "chat",
+        "completions",
         "update",
     ] {
         assert!(
@@ -84,13 +85,12 @@ fn chat_names_the_follow_up_instead_of_shipping_a_partial_screen() {
 fn unshipped_commands_are_absent_and_chat_names_its_split_task() {
     let help = Command::new(env!("CARGO_BIN_EXE_ants")).arg("--help").output().unwrap();
     let help = String::from_utf8(help.stdout).unwrap();
-    for command in ["assistant", "completions"] {
-        assert!(
-            !help.lines().any(|line| line.trim_start().starts_with(command)
-                && line.trim_start()[command.len()..].starts_with(char::is_whitespace)),
-            "{command}: {help}"
-        );
-    }
+    let command = "assistant";
+    assert!(
+        !help.lines().any(|line| line.trim_start().starts_with(command)
+            && line.trim_start()[command.len()..].starts_with(char::is_whitespace)),
+        "{command}: {help}"
+    );
     for args in [vec![], vec!["chat"]] {
         let result = Command::new(env!("CARGO_BIN_EXE_ants")).args(args).output().unwrap();
         assert!(!result.status.success());

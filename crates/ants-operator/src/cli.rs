@@ -461,13 +461,11 @@ pub(crate) enum Command {
     Doctor(doctor::DoctorArgs),
     /// Bring up ants on this machine, each step skipped when already done: write a local nats-server configuration
     /// with JetStream (~/.config/ants/nats.conf) and install its service, run `ants init`, write the config file with
-    /// the messenger and the ant of --ant, check the harness, install the daemon service and the shell completions,
+    /// the messenger and the ant of --ant, check the harness, install the daemon service and the independent CLI's shell completions,
     /// then run `ants doctor`. Never overwrites a file; one already there is reported and kept. Exits with status 1
     /// when a step or a check fails.
     Setup(Box<setup::SetupArgs>),
-    /// Print the script registering shell completions of ants for SHELL, or write it where the shell loads it from.
-    /// Besides commands and flags, it completes ants, channels, recent threads, pending tool requests and dead
-    /// letters, looked up over NATS as the command line being completed would connect, for up to 2 seconds.
+    /// Print or install legacy node shell completions for SHELL; the independent CLI registers its own commands.
     Completions {
         /// The shell (default with --install: the one $SHELL names).
         #[arg(required_unless_present = "install")]

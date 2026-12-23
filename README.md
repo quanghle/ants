@@ -66,7 +66,9 @@ ants                                                # full-screen chat with mous
 The independent `ants` CLI selects the HTTP service with `--server URL` (or `ANTS_SERVER`), defaulting to
 `http://127.0.0.1:8425`; it never connects to NATS. `ants --server https://ants.example version` reads the service
 version, and `ants --server https://ants.example doctor` checks that it answers. The `--creds FILE` and `--colony NAME`
-global options are also available (`ANTS_CREDS` and `ANTS_COLONY`). The remaining user commands, including `ants chat`,
+global options are also available (`ANTS_CREDS` and `ANTS_COLONY`). `ants completions --install` registers dynamic
+bash, zsh or fish completions per user for `$SHELL`; `ants completions SHELL` prints the script instead
+([CLI](docs/cli.md#identity-setup-completions-and-doctor)). The remaining user commands, including `ants chat`,
 are moving to this CLI separately; the existing NATS-based operator commands are still available in `ants-node` and
 `ants-server` ([CLI](docs/cli.md#service-connection)). The operator examples below retain the legacy `ants` spelling;
 use `ants-node` for worker commands or `ants-server` for hub commands when running the split binaries.
