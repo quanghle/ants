@@ -35,6 +35,8 @@ fn cli_exposes_user_commands_without_operator_roles() {
         "cancel",
         "withdraw",
         "channel",
+        "attachment",
+        "colony",
         "team",
         "task",
         "board",
@@ -81,7 +83,7 @@ fn chat_names_the_follow_up_instead_of_shipping_a_partial_screen() {
 fn unshipped_commands_are_absent_and_chat_names_its_split_task() {
     let help = Command::new(env!("CARGO_BIN_EXE_ants")).arg("--help").output().unwrap();
     let help = String::from_utf8(help.stdout).unwrap();
-    for command in ["digest", "notify", "assistant", "spend", "completions", "attachment", "colony"] {
+    for command in ["digest", "notify", "assistant", "spend", "completions"] {
         assert!(
             !help.lines().any(|line| line.trim_start().starts_with(command)
                 && line.trim_start()[command.len()..].starts_with(char::is_whitespace)),
@@ -146,5 +148,69 @@ fn doctor_refuses_invalid_configuration_before_connecting() {
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8(output.stderr).unwrap().contains("configuration: fail parsing"));
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn colony_profiles_are_local_and_keep_the_config_comments() {
+    let directory = std::env::temp_dir().join(format!("ants-cli-colony-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let config = directory.join("config.toml");
+    let creds = directory.join("alice.creds");
+    let key = nkeys::KeyPair::new_user();
+    let account = nkeys::KeyPair::new_account();
+    let header = data_encoding::BASE64URL_NOPAD.encode(br#"{"typ":"JWT","alg":"ed25519-nkey"}"#);
+    let permissions = ants_proto::Permissions::for_user(&"alice".parse().unwrap(), ants_proto::Role::Human);
+    let payload = serde_json::json!({"iss":account.public_key(),"sub":key.public_key(),"name":"alice","nats":{"type":"user","tags":[],"version":2,"pub":{"allow":permissions.publish}}});
+    let signed = format!("{header}.{}", data_encoding::BASE64URL_NOPAD.encode(payload.to_string().as_bytes()));
+    let jwt = format!("{signed}.{}", data_encoding::BASE64URL_NOPAD.encode(&account.sign(signed.as_bytes()).unwrap()));
+    std::fs::write(&creds, format!("-----BEGIN NATS USER JWT-----\n{jwt}\n------END NATS USER JWT------\n")).unwrap();
+    std::fs::write(
+        &config,
+        "# keep this\n[cli]\ncolony = 'old'\n[colonies.old]\nserver = 'http://old'\ncreds = 'old.creds'\n",
+    )
+    .unwrap();
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ants")).env("ANTS_CONFIG", &config).args(args).output().unwrap()
+    };
+    let listed = cli(&["colony", "list", "--json"]);
+    assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
+    let row: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(row["name"], "old");
+    assert_eq!(row["active"], true);
+    let added = cli(&[
+        "--server",
+        "https://example.test",
+        "--creds",
+        creds.to_str().unwrap(),
+        "colony",
+        "add",
+        "work",
+        "--use",
+    ]);
+    assert!(added.status.success(), "{}", String::from_utf8_lossy(&added.stderr));
+    let listed = cli(&["colony", "list", "--json"]);
+    assert!(listed.status.success());
+    let rows: Vec<serde_json::Value> =
+        String::from_utf8(listed.stdout).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let work = rows.iter().find(|row| row["name"] == "work").unwrap();
+    assert_eq!(work["active"], true);
+    assert_eq!(work["server"], "https://example.test");
+    assert_eq!(work["human"], "alice");
+    assert_eq!(work["role"], "human");
+    assert_eq!(work["account"], account.public_key());
+    let duplicate =
+        cli(&["--server", "https://example.test", "--creds", creds.to_str().unwrap(), "colony", "add", "work"]);
+    assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("already exists"));
+    let removed = cli(&["colony", "remove", "work"]);
+    assert!(removed.status.success(), "{}", String::from_utf8_lossy(&removed.stderr));
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.starts_with("# keep this"));
+    assert!(!text.contains("[colonies.work]") && !text.contains("colony ="));
+    assert!(creds.exists());
+    let used = cli(&["colony", "use", "missing"]);
+    assert!(!used.status.success());
+    assert!(String::from_utf8_lossy(&used.stderr).contains("not defined"));
     std::fs::remove_dir_all(directory).unwrap();
 }

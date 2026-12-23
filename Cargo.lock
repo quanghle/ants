@@ -156,6 +156,7 @@ version = "0.17.0"
 dependencies = [
  "ants-client",
  "ants-daemon",
+ "ants-native",
  "ants-proto",
  "ants-release",
  "ants-server",

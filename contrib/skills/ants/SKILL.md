@@ -56,7 +56,8 @@ Quote the message text as one shell argument. For a multiline message, write it 
 context nor files outside its own `workdir`.
 
 To send files (up to 8, 8 MiB each), add `--attach PATH` per file to `ants ask`. Sending attachments from `ants post`
-or `ants notes`, and retrieving received attachments, are tracked in `ants-jbg.19`.
+or `ants notes` is tracked in `ants-jbg.19`. Retrieve a received attachment with `ants attachment get HANDLE -o PATH`;
+its size and SHA-256 are checked and an existing path is not overwritten.
 
 ## Receive
 
@@ -150,7 +151,7 @@ ants thread show <thread>                           # read the thread
 ```
 
 Scripts read `--json` rather than the text, which changes: `ants channel show` and `ants notes` take it.
-`dead list`, `enroll` and `assistant` commands are tracked in `ants-jbg.19`.
+`enroll` and `assistant` commands are tracked in `ants-jbg.19`.
 
 Quote `'#channel'` or omit `#` (`ops`): an unquoted `#` starts a shell comment. Mutating channels
 (`ants channel create/set` with `--member <user>`, `ants channel add/remove <channel> <user>...`,
@@ -213,6 +214,16 @@ ants tools show <id> [--json]         # full tool input, state and decision comm
 
 Do not answer requests (`ants tools approve <id> [--always]`, `ants tools reject <id>`) unless the user explicitly
 asks; report them instead.
+
+## Task and board blockers
+
+`ants task show ID`, `ants task why ID`, `ants board show PREFIX` and `ants board blockers [PREFIX]` show the
+keeper's public missing-review evidence. Their JSON includes `reviews`, `blockers` and `unknown_detectors`;
+`review_error` names evidence that could not be read, never an empty result. `ants board blockers` without a prefix
+asks for all boards. The pull request and exact head are public; private forge evidence is never included.
+`ants withdraw ANT MESSAGE [--thread THREAD]` withdraws a queued message; the thread is read from the message when omitted.
+`ants colony list [--json]`, `ants colony use NAME`, `ants --server URL --creds FILE colony add NAME [--use]`,
+and `ants colony remove NAME` read and edit local profiles; `--config FILE` selects a file for these commands.
 
 ## Trails
 

@@ -10,6 +10,7 @@ description = "ants: agent teams messaging from the terminal"
 
 [dependencies]
 ants-client.workspace = true
+ants-native.workspace = true
 ants-proto.workspace = true
 ants-release.workspace = true
 anyhow.workspace = true

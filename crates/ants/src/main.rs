@@ -62,6 +62,10 @@ enum Command {
     Withdraw(remote::Withdraw),
     /// Read and manage channels.
     Channel(remote::Channel),
+    /// Read colony settings or manage local colony profiles.
+    Colony(remote::Colony),
+    /// Download an attachment.
+    Attachment(remote::Attachment),
     /// Read and manage teams.
     Team(remote::Team),
     /// Read and manage tasks.
@@ -135,6 +139,8 @@ async fn main() -> Result<()> {
                 Command::Cancel(a) => ("cancel", a.into()),
                 Command::Withdraw(a) => ("withdraw", a.into()),
                 Command::Channel(a) => ("channel", a.into()),
+                Command::Colony(a) => ("colony", a.into()),
+                Command::Attachment(a) => ("attachment", a.into()),
                 Command::Team(a) => ("team", a.into()),
                 Command::Task(a) => ("task", a.into()),
                 Command::Board(a) => ("board", a.into()),

@@ -371,8 +371,16 @@ async fn assert_queue_controls(
     assert!(String::from_utf8_lossy(&failed.stderr).contains("no running prompt"));
     relay.await.unwrap();
     let output = cli(address.port(), creds, &["withdraw", "dev-a", thread.as_str(), &message.to_string()]).await;
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("ants-jbg.19"));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let reply: ants_proto::CancelReply = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(reply.cancelled);
+    let kv = ants_daemon::records::direct_kv::DirectKv::new(js, None, ants_proto::ATTEMPTS_BUCKET).await.unwrap();
+    let mark = ants_daemon::delivery::queue::mark(&kv, &ant, &message).await.unwrap().unwrap();
+    assert!(matches!(mark, ants_proto::MessageMark::Withdrawn { by, .. } if by.as_str() == "alice"));
+    let output =
+        cli(address.port(), creds, &["withdraw", "dev-a", &message.to_string(), "--thread", thread.as_str()]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(serde_json::from_slice::<ants_proto::CancelReply>(&output.stdout).unwrap().cancelled);
 }
 
 async fn assert_reminders(address: std::net::SocketAddr, creds: &std::path::Path, js: &async_nats::jetstream::Context) {
@@ -511,11 +519,18 @@ async fn assert_thread_cursor_and_missing_write(address: std::net::SocketAddr, c
             (vec!["ask", "@alice", "private"], "ants-jbg.19"),
             (vec!["ask", "@bob", "private"], "ants-jbg.19"),
             (vec!["ask", "@backend", "private"], "ants-jbg.19"),
-            (vec!["thread", "search", "text"], "ants-jbg.19"),
         ] {
             let output = run(&args);
             assert!(!output.status.success());
             assert!(String::from_utf8_lossy(&output.stderr).contains(expected), "{args:?}");
+        }
+        for args in
+            [vec!["thread", "list", "--ant", "dev-a"], vec!["thread", "search", "--grep", "hello", "--type", "message"]]
+        {
+            let output = run(&args);
+            assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+            let page: ants_proto::api::Page<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+            assert!(!page.items.is_empty(), "{args:?}");
         }
     })
     .await
@@ -538,6 +553,10 @@ async fn assert_dead_controls(
     );
     let ack = js.publish(dead.subject(), serde_json::to_vec(&dead).unwrap().into()).await.unwrap().await.unwrap();
     let creds = creds.to_owned();
+    let list = cli(address.port(), &creds, &["dead", "list"]).await;
+    assert!(list.status.success(), "{}", String::from_utf8_lossy(&list.stderr));
+    let page: ants_proto::api::DeadLetterPage = serde_json::from_slice(&list.stdout).unwrap();
+    assert!(page.items.iter().any(|item| item.seq == ack.sequence));
     let raw = ants_proto::DeadLetter::of_payload(
         "dev-a".parse().unwrap(),
         ants_proto::LogSeq::of_stream(1),
@@ -595,6 +614,9 @@ async fn messaging_stores(js: &async_nats::jetstream::Context) {
         ants_proto::DEVICES_BUCKET,
         ants_proto::REACTIONS_BUCKET,
         ants_proto::TRAIL_RUNS_BUCKET,
+        ants_proto::CHANNELS_BUCKET,
+        ants_proto::ATTEMPTS_BUCKET,
+        ants_proto::COLONY_BUCKET,
     ] {
         js.create_key_value(async_nats::jetstream::kv::Config {
             bucket: bucket.into(),
@@ -604,6 +626,16 @@ async fn messaging_stores(js: &async_nats::jetstream::Context) {
         .await
         .unwrap();
     }
+    js.create_stream(ants_daemon::hub::colony_settings_config()).await.unwrap();
+    ants_daemon::hub::apply(
+        js,
+        &ants_daemon::hub::Finding {
+            object: ants_daemon::hub::Object::Files,
+            problem: ants_daemon::hub::Problem::Missing,
+        },
+    )
+    .await
+    .unwrap();
 }
 
 async fn reconnect_proxy(
@@ -663,6 +695,56 @@ async fn reconnect_proxy(
             break;
         }
     }
+}
+
+async fn assert_attachment_and_colony(
+    address: std::net::SocketAddr,
+    creds: &std::path::Path,
+    js: &async_nats::jetstream::Context,
+    envelope: &ants_proto::Envelope,
+    dir: &std::path::Path,
+) {
+    let handle = envelope.attachment_handle(envelope.attachments[0].id).to_string();
+    let target = dir.join("download.txt");
+    let output = cli(address.port(), creds, &["attachment", "get", &handle, "-o", target.to_str().unwrap()]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(std::fs::read(&target).unwrap(), b"attachment data");
+    let output =
+        cli(address.port(), creds, &["attachment", "get", &handle, "--output", target.to_str().unwrap()]).await;
+    assert!(!output.status.success());
+    assert_eq!(std::fs::read(&target).unwrap(), b"attachment data");
+    let channels = cli(address.port(), creds, &["channel", "list"]).await;
+    assert!(channels.status.success(), "{}", String::from_utf8_lossy(&channels.stderr));
+    let page: ants_proto::api::Page<ants_proto::ChannelEntry> = serde_json::from_slice(&channels.stdout).unwrap();
+    assert!(page.items.is_empty());
+    let colony = cli(address.port(), creds, &["colony", "--json"]).await;
+    assert!(colony.status.success(), "{}", String::from_utf8_lossy(&colony.stderr));
+    let initial: serde_json::Value = serde_json::from_slice(&colony.stdout).unwrap();
+    assert_eq!(initial["settings"]["trails"], "required");
+    let changed =
+        cli(address.port(), creds, &["colony", "set", "--trails", "optional", "--navigator", "dev-a", "--json"]).await;
+    assert!(changed.status.success(), "{}", String::from_utf8_lossy(&changed.stderr));
+    let changed: serde_json::Value = serde_json::from_slice(&changed.stdout).unwrap();
+    assert_eq!(changed["settings"]["trails"], "optional");
+    assert_eq!(changed["settings"]["navigator"], "dev-a");
+    assert_eq!(changed["settings"]["by"], "alice");
+    let changed = cli(address.port(), creds, &["colony", "set", "--navigator", "none", "--json"]).await;
+    assert!(changed.status.success(), "{}", String::from_utf8_lossy(&changed.stderr));
+    let changed: serde_json::Value = serde_json::from_slice(&changed.stdout).unwrap();
+    assert_eq!(changed["settings"]["trails"], "optional");
+    assert!(changed["settings"].get("navigator").is_none());
+    let settings = js
+        .get_key_value(ants_proto::COLONY_SETTINGS_BUCKET)
+        .await
+        .unwrap()
+        .guarded_get(ants_proto::COLONY_SETTINGS_KEY)
+        .await
+        .unwrap()
+        .unwrap();
+    let stored: ants_proto::ColonySettings = serde_json::from_slice(&settings).unwrap();
+    assert_eq!(stored.trails, ants_proto::TrailRule::Optional);
+    assert_eq!(stored.by, Some("alice".parse().unwrap()));
+    assert!(stored.navigator.is_none());
 }
 
 #[tokio::test]
@@ -869,6 +951,9 @@ async fn cli_writes_messages_and_notes_to_a_real_service_without_a_bus_address()
     let running = service.clone();
     let listener = tokio::spawn(async move { running.accept(listener).await.unwrap() });
     let ask_creds = user_creds.clone();
+    let source = dir.join("attached.txt");
+    std::fs::write(&source, b"attachment data").unwrap();
+    let attached = source.clone();
     let output = tokio::task::spawn_blocking(move || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ants"));
         command.args([
@@ -879,6 +964,8 @@ async fn cli_writes_messages_and_notes_to_a_real_service_without_a_bus_address()
             "ask",
             "@dev-a",
             "hello",
+            "--attach",
+            attached.to_str().unwrap(),
         ]);
         command.output().unwrap()
     })
@@ -895,6 +982,8 @@ async fn cli_writes_messages_and_notes_to_a_real_service_without_a_bus_address()
     let envelope: ants_proto::Envelope = serde_json::from_slice(&stored.payload).unwrap();
     assert_eq!(envelope.text, "hello");
     assert_eq!(envelope.to.as_str(), "dev-a");
+    assert_eq!(envelope.attachments.len(), 1);
+    assert_attachment_and_colony(address, &user_creds, &js, &envelope, &dir).await;
     assert_reaction(address, &user_creds, &js, &envelope.from, envelope.id).await;
     assert_tool_decision(address, &user_creds, &js).await;
     assert_trail_controls(address, &user_creds, &js).await;
@@ -1120,6 +1209,12 @@ async fn task_stores(js: &async_nats::jetstream::Context) {
         .put("demo", serde_json::to_vec(&board).unwrap().into())
         .await
         .unwrap();
+    js.get_key_value(ants_proto::TEAMS_BUCKET)
+        .await
+        .unwrap()
+        .put(ants_proto::TEAM_DIRECTORY_KEY, serde_json::to_vec(&ants_proto::TeamDirectory::default()).unwrap().into())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1159,9 +1254,7 @@ async fn cli_task_create_and_change_persist_in_a_real_service() {
         tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok()
     })
     .await;
-    let unknown_board = cli(port, &user_creds, &["board", "show", "missing"]).await;
-    assert!(!unknown_board.status.success());
-    assert!(String::from_utf8_lossy(&unknown_board.stderr).contains("not found"));
+    assert_unknown_board(port, &user_creds).await;
     let milestones = cli(port, &user_creds, &["milestone", "list", "--limit", "1"]).await;
     assert!(milestones.status.success(), "{}", String::from_utf8_lossy(&milestones.stderr));
     let invalid_limit = cli(port, &user_creds, &["milestone", "list", "--limit", "no"]).await;
@@ -1198,6 +1291,7 @@ async fn cli_task_create_and_change_persist_in_a_real_service() {
     };
     let id = task.clone();
     assert_task_history_unavailable(port, &user_creds, &id).await;
+    assert_review_evidence(port, &user_creds, &js, &id).await;
     let output = cli(port, &user_creds, &["task", "update", task.as_str(), "--title", "changed"]).await;
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert!(matches!(serde_json::from_slice(&output.stdout).unwrap(), TaskOutcome::Applied { last: 2, .. }));
@@ -1223,6 +1317,79 @@ async fn cli_task_create_and_change_persist_in_a_real_service() {
     running.abort();
     let _ = running.await;
     ants_test_support::remove_scratch(&dir);
+}
+
+async fn assert_unknown_board(port: u16, creds: &std::path::Path) {
+    let unknown_board = cli(port, creds, &["board", "show", "missing"]).await;
+    assert!(!unknown_board.status.success());
+    assert!(String::from_utf8_lossy(&unknown_board.stderr).contains("not found"));
+    let blockers = cli(port, creds, &["board", "blockers", "missing"]).await;
+    assert!(blockers.status.success(), "{}", String::from_utf8_lossy(&blockers.stderr));
+    let blockers: serde_json::Value = serde_json::from_slice(&blockers.stdout).unwrap();
+    assert!(blockers["review_error"].as_str().unwrap().contains("board missing"));
+    assert_eq!(blockers["unknown_detectors"][0]["kind"], "missing_review");
+    assert_eq!(blockers["reviews"], serde_json::Value::Null);
+}
+
+async fn assert_review_evidence(
+    port: u16,
+    creds: &std::path::Path,
+    js: &async_nats::jetstream::Context,
+    id: &ants_proto::TaskId,
+) {
+    for (args, primary) in [
+        (vec!["task", "show", id.as_str()], "task"),
+        (vec!["task", "why", id.as_str()], "status"),
+        (vec!["board", "show", "demo"], "prefix"),
+        (vec!["board", "blockers"], "reviews"),
+        (vec!["board", "blockers", "demo"], "reviews"),
+    ] {
+        let output = cli(port, creds, &args).await;
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(value.get(primary).is_some(), "{args:?}: {value}");
+        assert!(value["review_error"].as_str().unwrap().contains("unavailable"), "{args:?}: {value}");
+        assert_eq!(value["unknown_detectors"][0]["kind"], "missing_review", "{args:?}: {value}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("could not be read"), "{args:?}");
+    }
+    let bucket =
+        async_nats::jetstream::kv::Config { bucket: ants_proto::FORGE_CURSORS_BUCKET.into(), ..Default::default() };
+    let evidence = js.create_key_value(bucket).await.unwrap();
+    let record = json!({
+        "assessment": {
+            "key": {"task":id,"origin":"https://hub.example","account":"quang","repo":"ants","number":7,"head":"abcdef"},
+            "disposition":"gap","reason":"missing_aspects","missing":[{"aspect":"code","reason":"private-reason"}],
+            "lost_approval":null,"approval_only":null,"covered_at":null,"source":"private-source"
+        },
+        "episode":"episode-1","ended":false,"duration":ants_proto::REVIEW_BLOCKER_AFTER_NS+1,
+        "last_sample":null,"last_server":null,"session":"private-session","task_cursor":1,"board_cursor":1,
+        "task_revision":1,"board_revision":1,"child_revisions":{},"forge_revision":1,"aliases_revision":0,
+        "watermark":null,"timer_evidence":{"private-timer":"x"},"receipts":{"private-receipt":"x"},
+        "dispatch_obstacles":{"code":{"reason":"private-obstacle","inputs":"private-inputs"}}
+    });
+    evidence.put(format!("first_review.{}", id.key()), serde_json::to_vec(&record).unwrap().into()).await.unwrap();
+    for (args, primary) in [
+        (vec!["task", "show", id.as_str()], "task"),
+        (vec!["task", "why", id.as_str()], "status"),
+        (vec!["board", "show", "demo"], "prefix"),
+        (vec!["board", "blockers"], "reviews"),
+        (vec!["board", "blockers", "demo"], "reviews"),
+    ] {
+        let output = cli(port, creds, &args).await;
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(value.get(primary).is_some(), "{args:?}: {value}");
+        assert!(value.get("review_error").is_none(), "{args:?}: {value}");
+        assert_eq!(value["reviews"][0]["task"], id.as_str(), "{args:?}: {value}");
+        assert_eq!(value["reviews"][0]["status"], "gap", "{args:?}: {value}");
+        assert_eq!(value["reviews"][0]["verified_nanos"], ants_proto::REVIEW_BLOCKER_AFTER_NS + 1);
+        assert_eq!(value["blockers"][0]["kind"], "missing_review", "{args:?}: {value}");
+        assert_eq!(value["blockers"][0]["pull_request"], "https://hub.example/quang/ants#7");
+        assert_eq!(value["blockers"][0]["head"], "abcdef");
+        assert_eq!(value["blockers"][0]["owner"]["board"], "demo");
+        assert!(value["unknown_detectors"].as_array().unwrap().is_empty(), "{args:?}: {value}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("private-"), "{args:?}: {value}");
+    }
 }
 
 async fn cli(port: u16, creds: &std::path::Path, args: &[&str]) -> std::process::Output {

@@ -18,6 +18,7 @@ const STREAM_OPEN_WAIT: Duration = Duration::from_secs(5);
 const CALL_BODY_LIMIT: usize = 16 * 1024 * 1024;
 const CALL_BODY_WAIT: Duration = Duration::from_secs(30);
 const CALL_HEADER_WAIT: Duration = Duration::from_secs(5);
+const QUEUE_HEADER_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub(crate) struct HttpApi {
@@ -184,7 +185,12 @@ impl Api for HttpApi {
     fn call(&self, request: HttpRequest) -> Pending<'_, Result<HttpAnswer, ApiError>> {
         Box::pin(async move {
             let deadline = tokio::time::Instant::now() + CALL_BODY_WAIT;
-            let response = self.send(request, CALL_HEADER_WAIT, deadline).await.map_err(api_error)?;
+            let header_wait = if request.method == "POST" && request.path.ends_with("/queue") {
+                QUEUE_HEADER_WAIT
+            } else {
+                CALL_HEADER_WAIT
+            };
+            let response = self.send(request, header_wait, deadline).await.map_err(api_error)?;
             let (mut answer, body) = answer(response);
             let (limit, wait) = if answer.status >= 400 {
                 (ERROR_BODY_LIMIT, ERROR_BODY_WAIT)

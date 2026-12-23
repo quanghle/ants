@@ -26,8 +26,11 @@ the GitHub release's `SHA256SUMS`; `--check` exits `10` when a newer release is 
 accepts `--wait`, `--follow`, `--timeout`, `--reply-to` and `--attach`; unknown flags are refused. `--wait` waits
 without a default timeout and exits 1 when `--timeout` expires without a reply; `--follow` uses the same scoped
 stream and prints only subsequent replies, never earlier messages.
-`ants ask @TEAM` and direct `ants ask @HUMAN` refuse and name `ants-jbg.19`; use an ant recipient. `ants thread list`
-and `ants thread search` also refuse and name `ants-jbg.19`.
+`ants ask @TEAM` and direct `ants ask @HUMAN` refuse and name `ants-jbg.19`; use an ant recipient.
+`ants thread list` and `ants thread search` use the public filtered history; `ants channel list` and `ants dead list`
+read their public directories. `ants attachment get HANDLE [-o PATH]` verifies the reference's size and SHA-256
+before creating the destination; an existing destination is never overwritten. `ants withdraw ANT MESSAGE [--thread THREAD]`
+withdraws a queued message; the thread is read from the message when omitted.
 The CLI reads seeds from the OS credential store when the credentials name them; `ants login --store-key` stores
 both device seeds there and writes only their public keys. `ants renew` preserves an existing encryption seed, including
 one stored in the file when only the NKey is stored by the OS.
@@ -43,6 +46,10 @@ Commands returning service records or pages (`inbox`, `thread show`, `notes` rea
 JSON even without `--json`; plain output for those commands is tracked in `ants-jbg.19`. Commands with explicit text
 output, such as `ask`, `post`, `answer`, `doctor` and `watch`, select machine-readable output with `--json`.
 JSON preserves stored text, escaping unsafe characters rather than removing them.
+`ants task show ID`, `ants task why ID`, `ants board show PREFIX` and `ants board blockers [PREFIX]` include
+the keeper's public missing-review evidence as `reviews`, `blockers` and `unknown_detectors`. Without a prefix,
+`ants board blockers` asks for all boards. Unavailable evidence is reported explicitly as `review_error` and as
+an unknown `missing_review` detector, never as an empty result; the primary task or board read remains available.
 
 ## Commands
 
@@ -54,6 +61,7 @@ JSON preserves stored text, escaping unsafe characters rather than removing them
 | `ants colony set [--trails required\|optional] [--navigator ANT\|none] [--json]` | Change the [colony's settings](#colony-settings) by compare-and-set, as the CLI's human (human credentials), and print them as stored (`--json`: the `{"settings": …}` object). `--trails optional` exempts the task attempts of every ant from the trail rule; `--trails required`, the default, leaves the rule to each ant's `trails` key ([config.md](config/tasks.md#starting-tasks)) and each task's flag. `--navigator ANT` makes the ant the navigator of every trail run, in place of each run's conductor ([trails.md](trails.md#navigation)); `--navigator none` gives the runs back to their conductors. At least one of the two is given. Refuses a record a later version wrote that this one cannot read. |
 | `ants colony list [--json]` | List the colonies of the config file's `[colonies]` ([Several colonies](#several-colonies)): the active one marked `*`, then name, server, the human and role the credentials name and the first characters of the bus account that signed them (`unreadable credentials` for a file that cannot be read). `--json` prints one object a line: `name`, `active`, `nats`, `creds`, `js_domain`, `human`, `role`, `account`, `auth_dir`, `config`. Reads the file only. |
 | `ants colony use NAME` | Make `NAME` the default colony: set `[cli]` `colony`, leaving the file's comments. Refuses a name the file does not define, listing those it does. |
+| `ants --server URL --creds FILE colony add NAME [--use]` | The independent CLI defines an HTTP service profile locally. `--config FILE` on `colony list`, `use`, `add` or `remove` selects a file for that command; `--use` makes the new colony the default. The credential file must be readable and may not be a web device's. |
 | `ants colony add NAME --nats URL --creds FILE [--js-domain DOMAIN] [--auth-dir DIR] [--config FILE] [--use]` | Define `[colonies.NAME]` in the config file, leaving its comments (paths are written absolute). Refuses a name already defined (`ants colony remove` first), a URL carrying a user and password, credentials that cannot be read, and web credentials ([auth.md](auth.md#web-devices)). `--use` makes it the default colony. |
 | `ants colony remove NAME` | Remove `[colonies.NAME]`, and `[cli]` `colony` where it names `NAME`. The credentials files stay. |
 | `ants ant show ANT [--json] [--config FILE]` | Show one ant at a glance, matching the ant view of `ants chat`: colony entry (machine, harness, model, workdir, capabilities, escalation chain, `turn budget` (the turns a thread gets from a human's message, as the serving daemon resolves the ant's `turn_budget`), `sage`, version, `whoami`, and the `profile` the ant wrote of itself), active holds (a daemon unable to serve the ant, with why and when serving is tried again, and sense keeping none of its data, with why, among them), waiting queue, spend that UTC day, latest 10 threads, machine `config.toml` settings (secrets hidden; read afresh via `read_settings` admin order with admin creds, else as last read), shared settings (marked `NOT VERIFIED` with the reason when verification fails), latest 10 admin orders, and the ant's `team` (`backend (lead), within eng`, `none` on no team; in `--json` as `team` `{team, lead, within}`, absent on no team or a bus without `ants_teams`). |
