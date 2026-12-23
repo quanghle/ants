@@ -351,13 +351,13 @@ async fn answers_to_an_ant_held_for_capacity_neither_grow_its_queue_nor_climb() 
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         bus::publish_json(&bus.js, first.subject(), &first, None).await.unwrap();
-        listed_until(&[(first.id, true)]).await;
+        listed_until(&[(first.id, false)]).await;
         for message in [&second, &third] {
             bus::publish_json(&bus.js, message.subject(), message, None).await.unwrap();
         }
         // The queue counts the messages waiting behind the one held for a slot: one, the latest answer. The second is
         // acked unprompted, the peer's message and the two answers left in hand.
-        let listed = timeout(WAIT, listed_until(&[(first.id, true), (third.id, false)])).await.unwrap();
+        let listed = timeout(WAIT, listed_until(&[(first.id, false), (third.id, false)])).await.unwrap();
         assert_eq!(listed.inbox.unwrap().ack_pending, 3, "the second answer was superseded");
         let withdrawal = crate::delivery::attempts::withdraw(&bus.markers, &bus.dev, &third.id, &human, None).await;
         assert_eq!(withdrawal.unwrap(), None);

@@ -254,6 +254,7 @@ mod tests {
             sent_at: Utc::now() - chrono::Duration::minutes(3),
             seq: 1,
             running,
+            harness_wait: None,
             ahead,
             delivered,
             redelivery: false,
@@ -279,6 +280,10 @@ mod tests {
         redelivered.redelivery = true;
         let mut signed_out = row(9, "t4", false, 0, true);
         (signed_out.retry, signed_out.held) = (true, Some(ants_proto::Hold::SignIn));
+        let mut capacity = row(10, "t5", false, 0, true);
+        capacity.harness_wait = Some(ants_proto::WakeCapacityHold::PoolAtCapacity);
+        let mut watched = row(11, "t6", false, 0, true);
+        watched.harness_wait = Some(ants_proto::WakeCapacityHold::WatchedBackground);
         let rows = [
             row(1, "t1", true, 0, true),
             row(2, "t1", false, 1, true),
@@ -289,6 +294,8 @@ mod tests {
             redelivered,
             started,
             signed_out,
+            capacity,
+            watched,
         ];
         let table = table(&rows, Utc::now());
         let states: Vec<&str> = table.lines().skip(1).map(|l| l.split("  ").last().unwrap().trim()).collect();
@@ -306,6 +313,8 @@ mod tests {
                 "1 ahead, awaiting redelivery",
                 "2 ahead, awaiting redelivery (started; not withdrawable)",
                 "next, held for a sign-in",
+                "waiting for a harness: harness pool at capacity",
+                "waiting for a harness: watched background work holds a harness",
             ]
         );
     }
@@ -323,6 +332,14 @@ mod tests {
         let ants: Vec<&str> = table.lines().map(|l| l.split_whitespace().next().unwrap()).collect();
         assert_eq!(ants, ["ANT", "dev-a", "dev-a", "dev-c"], "{table}");
         assert!(table.lines().nth(3).unwrap().ends_with("next, in the stream"), "{table}");
+    }
+
+    #[test]
+    fn a_handled_message_without_a_known_hold_is_waiting_not_running() {
+        let message = row(1, "t1", false, 0, true);
+        assert_eq!(state(&message), "waiting for a harness");
+        assert!(!message.running);
+        assert_eq!(state(&Waiting { running: true, ..message }), "running");
     }
 
     #[tokio::test]

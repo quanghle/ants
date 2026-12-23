@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 #[cfg(doc)]
 use crate::{ATTEMPTS_BUCKET, Envelope, message_mark_key};
-use crate::{ChannelId, Error, LogSeq, ThreadId, UserId, subject};
+use crate::{ChannelId, Error, LogSeq, ThreadId, UserId, WakeCapacityHold, subject};
 
 /// A human asking the daemons of `ant` to cancel the prompt running on `thread_id`, on [`subject::cancel`] with
 /// core NATS: never stored, so only daemons connected at the time hear it. Each one answers with a [`CancelReply`].
@@ -236,8 +236,11 @@ pub struct QueuedMessage {
     pub sent_at: DateTime<Utc>,
     /// Its place in the messaging log.
     pub seq: LogSeq,
-    /// Whether the daemon is handling it now.
+    /// Whether its harness took the prompt; a message handled while waiting for a harness is not running.
     pub running: bool,
+    /// What keeps the prompt waiting for a harness, when known; absent also while no pool claim has reported a hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_wait: Option<WakeCapacityHold>,
     /// How many messages of its thread go before it: 0 for the one running, or next.
     pub ahead: usize,
     /// Whether it awaits redelivery after a failed attempt, which started it: the rest of its thread waits for it.

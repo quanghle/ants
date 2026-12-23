@@ -5192,6 +5192,7 @@ async fn human_queue_http_withdraws_directly_and_refuses_existing_marks_and_forg
                         sent_at: Utc::now(),
                         seq: ants_proto::LogSeq::of_stream(1),
                         running: false,
+                        harness_wait: None,
                         ahead: 0,
                         redelivery: false,
                     });

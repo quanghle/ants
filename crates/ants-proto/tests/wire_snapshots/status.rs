@@ -32,6 +32,12 @@ fn status() {
             },
         ),
         ("queued", StatusUpdate::Queued { message: id(1), ahead: 2 }),
+        ("harness_wait", StatusUpdate::HarnessWait { message: id(1), hold: Some(WakeCapacityHold::PoolAtCapacity) }),
+        (
+            "harness_wait_watched",
+            StatusUpdate::HarnessWait { message: id(1), hold: Some(WakeCapacityHold::WatchedBackground) },
+        ),
+        ("harness_wait_unknown", StatusUpdate::HarnessWait { message: id(1), hold: None }),
         ("approval", StatusUpdate::Approval { request_id: id(10) }),
         ("escalated", StatusUpdate::Escalated { to: user("lead"), escalation: escalation() }),
         (
@@ -301,10 +307,14 @@ fn cancel_and_queue() {
         sent_at: at(0),
         seq: seq(4211),
         running: true,
+        harness_wait: None,
         ahead: 0,
         redelivery: false,
     };
     snap("queued_message", &queued);
+    let capacity =
+        QueuedMessage { running: false, harness_wait: Some(WakeCapacityHold::PoolAtCapacity), ..queued.clone() };
+    snap("queued_message_harness_wait", &capacity);
     let reply =
         QueueReply { request_id: id(1), ant: user("dev-a"), messages: vec![queued.clone()], inbox: None, posts: None };
     snap("queue_reply", &reply);

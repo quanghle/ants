@@ -706,6 +706,7 @@ async fn the_assistant_lists_cancels_and_withdraws_for_its_human_on_requests_nam
         sent_at: chrono::Utc::now(),
         seq: ants_proto::LogSeq::of_stream(seq),
         running,
+        harness_wait: None,
         ahead: 0,
         redelivery: false,
     };

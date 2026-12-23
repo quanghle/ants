@@ -8,7 +8,7 @@ use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 use ants_daemon::sync::MutexExt as _;
-use ants_proto::{State, StatusEvent, StatusUpdate, UserId, Uuid};
+use ants_proto::{State, StatusEvent, StatusUpdate, UserId, Uuid, WakeCapacityHold};
 use futures::StreamExt as _;
 
 const CLEAR: &str = "\r\x1b[2K";
@@ -197,6 +197,8 @@ pub enum Stand {
     Unserved,
     /// The message sent waits on the thread behind this many others.
     Queued(usize),
+    /// The handled message waits for a harness, for the pool's reason when known.
+    HarnessWait(Option<WakeCapacityHold>),
     Working,
     Thinking,
     Writing,
@@ -284,7 +286,13 @@ impl Status {
         let view = &mut self.ants[at];
         if let StatusUpdate::Queued { message, ahead } = &event.update {
             if self.mine.contains(message) {
-                view.stand = if *ahead == 0 { Stand::Working } else { Stand::Queued(*ahead) };
+                view.stand = if *ahead == 0 { Stand::Waiting } else { Stand::Queued(*ahead) };
+            }
+            return;
+        }
+        if let StatusUpdate::HarnessWait { message, hold } = &event.update {
+            if self.mine.is_empty() || self.mine.contains(message) {
+                view.stand = Stand::HarnessWait(*hold);
             }
             return;
         }
@@ -326,6 +334,7 @@ impl Status {
             }
             StatusUpdate::Plan { .. }
             | StatusUpdate::Queued { .. }
+            | StatusUpdate::HarnessWait { .. }
             | StatusUpdate::Escalated { .. }
             | StatusUpdate::Asked { .. }
             | StatusUpdate::Decided { .. }
@@ -346,6 +355,7 @@ impl Status {
             // A signed-out harness is told for a message held until it is signed in again.
             StatusUpdate::State { state } => *state != State::Idle,
             StatusUpdate::Queued { message, .. } => self.mine.contains(message),
+            StatusUpdate::HarnessWait { message, .. } => self.mine.is_empty() || self.mine.contains(message),
             StatusUpdate::Approval { .. }
             | StatusUpdate::Message { .. }
             | StatusUpdate::Thought { .. }
@@ -398,6 +408,13 @@ fn describe(view: &View) -> String {
         Stand::Waiting => "waiting".to_owned(),
         Stand::Unserved => "not served: the message waits for a daemon".to_owned(),
         Stand::Queued(ahead) => format!("queued behind {ahead}"),
+        Stand::HarnessWait(None) => "waiting for a harness".to_owned(),
+        Stand::HarnessWait(Some(WakeCapacityHold::PoolAtCapacity)) => {
+            "waiting for a harness: pool at capacity".to_owned()
+        }
+        Stand::HarnessWait(Some(WakeCapacityHold::WatchedBackground)) => {
+            "waiting for a harness: watched background work holds a slot".to_owned()
+        }
         Stand::Working => "working".to_owned(),
         Stand::Thinking => "thinking".to_owned(),
         Stand::Writing => "writing".to_owned(),
@@ -551,8 +568,29 @@ mod tests {
         assert_eq!(line(&mut status, before), "dev-b: queued behind 1");
         assert_eq!(line(&mut status, [state(State::SignedOut)]), "dev-b: harness signed out, queued behind 1");
         assert_eq!(line(&mut status, [state(State::Working)]), "dev-b: queued behind 1");
-        assert_eq!(line(&mut status, [queued(mine, 0)]), "dev-b: working");
+        assert_eq!(line(&mut status, [queued(mine, 0)]), "dev-b: waiting");
+        assert_eq!(line(&mut status, [state(State::Working)]), "dev-b: working");
         assert_eq!(line(&mut status, [state(State::Failed)]), "dev-b: attempt failed, may be retried");
+    }
+
+    #[test]
+    fn harness_waits_name_the_hold_without_claiming_the_prompt_runs() {
+        let (mine, other) = (Uuid::now_v7(), Uuid::now_v7());
+        let wait = |message, hold| StatusUpdate::HarnessWait { message, hold };
+        let mut status = Status::new(vec![mine]);
+        assert_eq!(line(&mut status, [wait(other, Some(WakeCapacityHold::PoolAtCapacity))]), "");
+        assert_eq!(line(&mut status, [wait(mine, None)]), "dev-b: waiting for a harness");
+        assert_eq!(
+            line(&mut status, [wait(mine, Some(WakeCapacityHold::PoolAtCapacity))]),
+            "dev-b: waiting for a harness: pool at capacity"
+        );
+        assert_eq!(
+            line(&mut status, [wait(mine, Some(WakeCapacityHold::WatchedBackground))]),
+            "dev-b: waiting for a harness: watched background work holds a slot"
+        );
+        assert_eq!(status.busy().count(), 0);
+        assert_eq!(line(&mut status, [state(State::Working)]), "dev-b: working");
+        assert_eq!(status.busy().count(), 1);
     }
 
     #[test]

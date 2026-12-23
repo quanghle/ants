@@ -162,11 +162,12 @@ impl Thread {
 /// Where a message in hand stands on its thread.
 #[derive(Clone, Copy)]
 pub(super) enum Place {
-    Running,
+    /// A message handled in flight, not necessarily admitted to a harness yet.
+    Handling,
+    /// A message joining a prompt already in its harness.
+    Joining,
     /// Waiting with `ahead` messages of its thread before it.
-    Waiting {
-        ahead: usize,
-    },
+    Waiting { ahead: usize },
     /// Awaiting its redelivery after a failed attempt.
     Retry,
 }
@@ -261,7 +262,7 @@ impl Inbox<'_> {
                 () = sleep_until(fallback_up), if fallback_up.is_some() => ready = Ready::All,
                 Some(ask) = asks.next() => {
                     if let Some(request) = queue_request(&ask) {
-                        answering.push(self.answer_queue(request, in_hand(&threads)).boxed());
+                        answering.push(self.answer_queue(request, in_hand(&threads, self.workload)).boxed());
                     }
                 }
                 Some(()) = answering.next(), if !answering.is_empty() => {}
@@ -335,7 +336,7 @@ impl Inbox<'_> {
                 () = &mut leaving, if !leaving.is_terminated() => continue,
                 Some(ask) = asks.next() => {
                     if let Some(request) = queue_request(&ask) {
-                        answering.push(self.answer_queue(request, in_hand(&threads)).boxed());
+                        answering.push(self.answer_queue(request, in_hand(&threads, self.workload)).boxed());
                     }
                     continue;
                 }
@@ -709,7 +710,7 @@ fn next_turn(threads: &mut HashMap<ThreadId, Thread>, thread: ThreadId, ant: &Us
     let joins = t.waiting.front().is_some_and(|(waiting, _)| waiting.steered == Steered::Joining);
     if t.busy && joins {
         let (incoming, msg) = t.waiting.pop_front()?;
-        let queued = queued_message(&incoming, &msg, Place::Running);
+        let queued = queued_message(&incoming, &msg, Place::Joining);
         t.joining.push(Joiner { id: incoming.envelope.id, seq: stream_seq(&msg), queued });
         return Some((incoming, msg));
     }
@@ -724,7 +725,7 @@ fn next_turn(threads: &mut HashMap<ThreadId, Thread>, thread: ThreadId, ant: &Us
             let incoming = Incoming { steered, ..incoming };
             t.busy = true;
             t.in_flight = stream_seq(&msg);
-            t.running = queued_message(&incoming, &msg, Place::Running);
+            t.running = queued_message(&incoming, &msg, Place::Handling);
             let envelope = &incoming.envelope;
             t.running_wake = crate::tasks::wake_progress::envelope_id(envelope, ant)
                 .map(str::to_owned)
@@ -757,7 +758,7 @@ fn over(threads: &HashMap<ThreadId, Thread>) -> Over {
 }
 
 /// The messages in hand on every thread, as `ants queue` lists them, by stream sequence.
-fn in_hand(threads: &HashMap<ThreadId, Thread>) -> Vec<QueuedMessage> {
+fn in_hand(threads: &HashMap<ThreadId, Thread>, workload: &crate::colony::Workload) -> Vec<QueuedMessage> {
     let mut messages: Vec<_> = threads
         .values()
         .flat_map(|t| {
@@ -769,7 +770,14 @@ fn in_hand(threads: &HashMap<ThreadId, Thread>) -> Vec<QueuedMessage> {
             let retry = t.retry.as_ref().and_then(|r| r.queued.clone());
             let retry = retry.map(|queued| QueuedMessage { ahead: usize::from(t.busy), ..queued });
             let joining = t.joining.iter().filter_map(|joiner| joiner.queued.clone());
-            t.running.clone().into_iter().chain(joining).chain(retry).chain(waiting)
+            let running = t.running.clone().map(|mut message| {
+                if let Some((running, hold)) = workload.prompt_place(&message.thread_id, message.id) {
+                    message.running = running;
+                    message.harness_wait = hold;
+                }
+                message
+            });
+            running.into_iter().chain(joining).chain(retry).chain(waiting)
         })
         .collect();
     messages.sort_by_key(|m| m.seq);
@@ -779,7 +787,8 @@ fn in_hand(threads: &HashMap<ThreadId, Thread>) -> Vec<QueuedMessage> {
 pub(super) fn queued_message(incoming: &Incoming, msg: &jetstream::Message, place: Place) -> Option<QueuedMessage> {
     let envelope = &incoming.envelope;
     let (running, ahead) = match place {
-        Place::Running => (true, 0),
+        Place::Joining => (true, 0),
+        Place::Handling => (false, 0),
         Place::Waiting { ahead } => (false, ahead),
         Place::Retry => (false, 0),
     };
@@ -791,6 +800,7 @@ pub(super) fn queued_message(incoming: &Incoming, msg: &jetstream::Message, plac
         sent_at: envelope.sent_at,
         seq: LogSeq::of_stream(stream_seq(msg)?),
         running,
+        harness_wait: None,
         ahead,
         redelivery: matches!(place, Place::Retry),
     })

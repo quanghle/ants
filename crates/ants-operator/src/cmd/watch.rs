@@ -254,10 +254,16 @@ impl Printer {
                 return self.line(&format!("[{thread}] {named}{forged} plan: {}", steps.join("; ")));
             }
             StatusUpdate::Queued { message, ahead: 0 } => {
-                return self.line(&format!("[{thread}] {named}{forged}: message {message} starts"));
+                return self.line(&format!("[{thread}] {named}{forged}: message {message} takes its turn"));
             }
             StatusUpdate::Queued { message, ahead } => {
                 return self.line(&format!("[{thread}] {named}{forged}: message {message} queued behind {ahead}"));
+            }
+            StatusUpdate::HarnessWait { message, hold } => {
+                return self.line(&format!(
+                    "[{thread}] {named}{forged}: message {message} waiting for a harness{}",
+                    hold_suffix(*hold)
+                ));
             }
             StatusUpdate::Approval { request_id } => {
                 return self.line(&format!("[{thread}] {named}{forged} waits for approval {who}/{request_id}"));
@@ -281,14 +287,7 @@ impl Printer {
             }
             StatusUpdate::Decided { request_id, verdict, by, decider, via } => {
                 let verdict = spelling(*verdict);
-                let outcome = match (by, decider, via) {
-                    (DecidedBy::Expiry, ..) => format!("expired: {verdict}"),
-                    (DecidedBy::Cancelled, ..) => "gone: its prompt was cancelled".to_owned(),
-                    (DecidedBy::Human, Some(decider), Some(via)) => format!("decided {verdict} by {decider} via {via}"),
-                    (_, Some(decider), _) => format!("decided {verdict} by {decider}"),
-                    (DecidedBy::Human, None, _) => format!("decided {verdict} by a human"),
-                    (DecidedBy::Chain, None, _) => format!("decided {verdict} by its chain"),
-                };
+                let outcome = decision_suffix(*by, decider.as_ref(), via.as_ref(), verdict);
                 return self.line(&format!("[{thread}] {named}{forged}: approval {who}/{request_id} {outcome}"));
             }
             StatusUpdate::Step { run, call, label, to, step_thread, stage, .. } => {
@@ -325,6 +324,25 @@ impl Printer {
         let start = self.line(&format!("[{thread}] {named} {verb}: "));
         self.streaming = Some(key);
         format!("{}{}", start.trim_end_matches('\n'), crate::text::printable(text))
+    }
+}
+
+fn hold_suffix(hold: Option<ants_proto::WakeCapacityHold>) -> &'static str {
+    match hold {
+        Some(ants_proto::WakeCapacityHold::PoolAtCapacity) => ": pool at capacity",
+        Some(ants_proto::WakeCapacityHold::WatchedBackground) => ": watched background work holds a slot",
+        None => "",
+    }
+}
+
+fn decision_suffix(by: DecidedBy, decider: Option<&UserId>, via: Option<&UserId>, verdict: &str) -> String {
+    match (by, decider, via) {
+        (DecidedBy::Expiry, ..) => format!("expired: {verdict}"),
+        (DecidedBy::Cancelled, ..) => "gone: its prompt was cancelled".to_owned(),
+        (DecidedBy::Human, Some(decider), Some(via)) => format!("decided {verdict} by {decider} via {via}"),
+        (_, Some(decider), _) => format!("decided {verdict} by {decider}"),
+        (DecidedBy::Human, None, _) => format!("decided {verdict} by a human"),
+        (DecidedBy::Chain, None, _) => format!("decided {verdict} by its chain"),
     }
 }
 
@@ -398,6 +416,26 @@ mod tests {
             "[t1] dev-a says: Hello\n[t1] dev-a thinks: hmm\n[t1] dev-a tool cargo test (execute): in_progress\n\
              [t1] dev-a says: done\n[t1] dev-a: idle\n"
         );
+    }
+
+    #[test]
+    fn a_harness_wait_names_the_pool_hold_but_not_another_thread() {
+        let (ant, thread): (UserId, ThreadId) = ("dev-a".parse().unwrap(), "t1".parse().unwrap());
+        let message = ants_proto::Uuid::now_v7();
+        let mut printer = Printer::default();
+        for (hold, suffix) in [
+            (None, ""),
+            (Some(ants_proto::WakeCapacityHold::PoolAtCapacity), ": pool at capacity"),
+            (Some(ants_proto::WakeCapacityHold::WatchedBackground), ": watched background work holds a slot"),
+        ] {
+            let event = StatusEvent::new(ant.clone(), thread.clone(), StatusUpdate::HarnessWait { message, hold });
+            assert_eq!(
+                printer.status(&event, ""),
+                format!("[t1] dev-a: message {message} waiting for a harness{suffix}\n")
+            );
+        }
+        let queued = StatusEvent::new(ant, thread, StatusUpdate::Queued { message, ahead: 0 });
+        assert_eq!(printer.status(&queued, ""), format!("[t1] dev-a: message {message} takes its turn\n"));
     }
 
     #[test]

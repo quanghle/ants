@@ -102,6 +102,7 @@ mod tests {
             sent_at: envelope.sent_at,
             seq,
             running: false,
+            harness_wait: None,
             ahead: 0,
             redelivery: false,
         };

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use ants_proto::{
     CHANNELS_BUCKET, ChannelEntry, ChannelId, ChannelPost, ConsumerPlace, Envelope, Hold, Humans, MessageMark,
-    QueueReply, QueueRequest, QueuedMessage, ThreadId, UserId, Uuid, message_mark_key, subject,
+    QueueReply, QueueRequest, QueuedMessage, ThreadId, UserId, Uuid, WakeCapacityHold, message_mark_key, subject,
 };
 use anyhow::{Context as _, Result};
 use async_nats::jetstream::consumer::DeliverPolicy;
@@ -34,6 +34,9 @@ pub struct Waiting {
     pub sent_at: DateTime<Utc>,
     pub seq: u64,
     pub running: bool,
+    /// What keeps this handled message waiting for a harness, when the pool knows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness_wait: Option<WakeCapacityHold>,
     /// How many messages of its thread go before it.
     pub ahead: usize,
     /// Whether the ant's daemon holds it, taken from the stream.
@@ -217,6 +220,7 @@ pub fn held_waiting(m: QueuedMessage) -> Waiting {
         sent_at: m.sent_at,
         seq: m.seq.get(),
         running: m.running,
+        harness_wait: m.harness_wait,
         ahead: m.ahead,
         delivered: !m.redelivery,
         redelivery: m.redelivery,
@@ -235,6 +239,13 @@ pub fn state(m: &Waiting) -> String {
     if m.running {
         return "running".to_owned();
     }
+    if let Some(hold) = m.harness_wait {
+        let reason = match hold {
+            WakeCapacityHold::PoolAtCapacity => "harness pool at capacity",
+            WakeCapacityHold::WatchedBackground => "watched background work holds a harness",
+        };
+        return format!("waiting for a harness: {reason}");
+    }
     if let Some(by) = &m.withdrawn_by {
         return format!("withdrawn by {}", withdrawer(by, m.withdrawn_for.as_ref()));
     }
@@ -247,6 +258,8 @@ pub fn state(m: &Waiting) -> String {
         format!("{place}, awaiting a retry after a failed attempt")
     } else if m.redelivery {
         format!("{place}, awaiting redelivery")
+    } else if m.delivered && m.ahead == 0 {
+        "waiting for a harness".to_owned()
     } else if m.delivered {
         place
     } else {
@@ -292,6 +305,7 @@ fn to_waiting(seq: u64, message: Unheld, ahead: &mut HashMap<ThreadId, usize>) -
         sent_at: message.sent_at,
         seq,
         running: false,
+        harness_wait: None,
         ahead: *before,
         delivered: false,
         redelivery: false,
@@ -467,6 +481,7 @@ mod tests {
             sent_at: running.sent_at,
             seq: seq(1),
             running: true,
+            harness_wait: None,
             ahead: 0,
             redelivery: false,
         };

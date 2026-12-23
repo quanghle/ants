@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::ToolCall;
 use crate::{
     AdminOutcome, Error, Escalation, Machine, OrderState, Questions, RunId, RunLimit, RunState, Team, TeamDirectory,
-    ThreadId, TrailName, TrailRun, UserId, Verdict, subject,
+    ThreadId, TrailName, TrailRun, UserId, Verdict, WakeCapacityHold, subject,
 };
 
 /// The most paths a tool call carries, in [`StatusUpdate::Tool`] and in timeline records.
@@ -221,6 +221,12 @@ pub enum StatusUpdate {
     Queued {
         message: Uuid,
         ahead: usize,
+    },
+    /// A handled prompt waits for a harness; `hold` names the pool's reason when known, and nothing of another thread.
+    HarnessWait {
+        message: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hold: Option<WakeCapacityHold>,
     },
     /// The tool request `<ant>/<request_id>` waits for a decision, as `ants tools` names it; sent just before the
     /// [`State::WaitingApproval`] state.

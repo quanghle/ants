@@ -309,7 +309,7 @@ async fn progress_streams_to_the_status_subject() {
     let t1 = ThreadId::generate();
     let mut statuses = bus.client.subscribe(subject::status(&bus.dev, &t1)).await.unwrap();
     bus.client.flush().await.unwrap();
-    bus.send(&t1, "tools 1").await;
+    let (sent, _) = bus.send(&t1, "tools 1").await;
 
     let ctrl_c = Arc::new(Semaphore::new(0));
     let check = async {
@@ -335,6 +335,7 @@ async fn progress_streams_to_the_status_subject() {
         assert_eq!(
             updates,
             [
+                StatusUpdate::HarnessWait { message: sent.id, hold: None },
                 StatusUpdate::State { state: State::Working },
                 tool,
                 StatusUpdate::Message { text: "s1: tools 1".to_owned() },

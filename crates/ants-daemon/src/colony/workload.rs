@@ -37,6 +37,7 @@ struct Running {
     wake: Option<String>,
     progress_at: Option<DateTime<Utc>>,
     held_since: Option<DateTime<Utc>>,
+    capacity: Option<ants_proto::WakeCapacityHold>,
 }
 
 /// The fields of a [`ColonyEntry`] a [`Workload`] holds as they are shown, each named as in the entry.
@@ -165,7 +166,9 @@ impl Workload {
     fn start(&self, thread: Option<ThreadId>, message: Option<Uuid>, wake: Option<String>) -> Working<'_> {
         let key = thread.zip(message);
         if let Some(key) = &key {
-            self.running.locked().insert(key.clone(), Running { wake, progress_at: None, held_since: None });
+            self.running
+                .locked()
+                .insert(key.clone(), Running { wake, progress_at: None, held_since: None, capacity: None });
         }
         if self.handling.fetch_add(1, Ordering::Relaxed) == 0 {
             self.changed.notify_one();
@@ -176,16 +179,36 @@ impl Workload {
     /// The pool admitted the prompt, so it can hold a later wake behind it.
     pub(crate) fn admitted(&self, thread: &ThreadId, message: Uuid) {
         if let Some(turn) = self.running.locked().get_mut(&(thread.clone(), message)) {
-            turn.progress_at = Some(Utc::now());
+            turn.progress_at.get_or_insert_with(Utc::now);
+            turn.capacity = None;
         }
+    }
+
+    /// The pool's latest hold on `message`, cleared when a harness takes it.
+    pub(crate) fn waiting_for(&self, thread: &ThreadId, message: Uuid, capacity: Option<ants_proto::WakeCapacityHold>) {
+        if let Some(turn) = self.running.locked().get_mut(&(thread.clone(), message))
+            && turn.progress_at.is_none()
+        {
+            turn.capacity = capacity;
+        }
+    }
+
+    /// Whether `message` reached a harness and what holds it if it has not; none for a message no longer handled.
+    pub(crate) fn prompt_place(
+        &self,
+        thread: &ThreadId,
+        message: Uuid,
+    ) -> Option<(bool, Option<ants_proto::WakeCapacityHold>)> {
+        let running = self.running.locked();
+        let turn = running.get(&(thread.clone(), message))?;
+        Some((turn.progress_at.is_some(), turn.capacity))
     }
 
     /// The harness made progress: a tool call's start or change, text, a thought or a plan.
     pub(crate) fn progressed(&self, thread: &ThreadId, message: Uuid) {
-        if let Some(turn) = self.running.locked().get_mut(&(thread.clone(), message))
-            && turn.progress_at.is_some()
-        {
+        if let Some(turn) = self.running.locked().get_mut(&(thread.clone(), message)) {
             turn.progress_at = Some(Utc::now());
+            turn.capacity = None;
         }
     }
 
@@ -435,6 +458,32 @@ mod tests {
         workload.stamp(&mut stamped);
         assert!(stamped.wake_telemetry.is_none());
         assert_eq!(stamped.unserved, Some(drain));
+    }
+
+    #[test]
+    fn a_prompt_keeps_its_first_harness_progress_when_admission_is_observed_later() {
+        let workload = Workload::default();
+        let thread = ThreadId::generate();
+        let envelope = ants_proto::Envelope::on_thread(
+            thread.clone(),
+            ants_test_support::human(),
+            ants_test_support::user("dev-a"),
+            "go",
+        );
+        let working = workload.working_on(&envelope);
+        assert_eq!(workload.prompt_place(&thread, envelope.id), Some((false, None)));
+        workload.waiting_for(&thread, envelope.id, Some(ants_proto::WakeCapacityHold::PoolAtCapacity));
+        assert_eq!(
+            workload.prompt_place(&thread, envelope.id),
+            Some((false, Some(ants_proto::WakeCapacityHold::PoolAtCapacity)))
+        );
+        workload.progressed(&thread, envelope.id);
+        assert_eq!(workload.prompt_place(&thread, envelope.id), Some((true, None)));
+        let latest = workload.running.locked().get(&(thread.clone(), envelope.id)).unwrap().progress_at;
+        workload.admitted(&thread, envelope.id);
+        assert_eq!(workload.running.locked().get(&(thread.clone(), envelope.id)).unwrap().progress_at, latest);
+        drop(working);
+        assert_eq!(workload.prompt_place(&thread, envelope.id), None);
     }
 
     #[test]

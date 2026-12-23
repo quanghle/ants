@@ -298,7 +298,14 @@ impl Inbox<'_> {
 
         tracing::info!(%thread, from = %envelope.from, cut_off, own, "prompting");
         self.note_prompted(envelope, msg);
-        status::state(self.client, self.ant, thread, State::Working);
+        if !joining {
+            status::publish(
+                self.client,
+                self.ant,
+                thread,
+                StatusUpdate::HarnessWait { message: envelope.id, hold: None },
+            );
+        }
 
         // A message joining a running prompt takes over the turn of the message it started with.
         let started = std::time::SystemTime::now();
@@ -899,7 +906,7 @@ impl Inbox<'_> {
         let reply = loop {
             tokio::select! {
                 r = &mut prompt => break r,
-                event = wake.event(&mut measured) => wake.record(event, &mut measured, &mut stall).await,
+                event = wake.event(&mut measured) => wake.record(event, &mut measured, &mut stall, self.client, self.ant).await,
                 Some(update) = updates.recv() => {
                     if stall::shows_progress(&update) {
                         self.workload.progressed(thread, envelope.id);
@@ -975,7 +982,13 @@ impl Inbox<'_> {
         };
         let cancelled = cancelled_by.as_ref().filter(|_| cut_by_cancel);
         let outcome = attempt_outcome(cancelled, reached.is_some(), &reply);
-        wake.finish(&mut measured, streamed.worked || matches!(outcome, PromptOutcome::Succeeded)).await;
+        wake.finish(
+            &mut measured,
+            streamed.worked || matches!(outcome, PromptOutcome::Succeeded),
+            self.client,
+            self.ant,
+        )
+        .await;
         measured.end(&streamed.calls);
         self.metrics.prompt_ended(outcome, measured.took, measured.time_to_first_output());
         self.finish_stream(thread, &mut streamed).await;
@@ -1331,10 +1344,19 @@ impl<'a> WakePrompt<'a> {
         takeover: Option<&'a str>,
     ) -> (Self, Option<crate::pool::CapacityReporter>) {
         let wake = progress.and_then(|progress| progress.envelope_id(envelope));
-        let (sender, capacity) = wake.map(|_| tokio::sync::watch::channel(None)).unzip();
+        let (sender, capacity) = tokio::sync::watch::channel(None);
         (
-            Self { progress, wake, takeover, workload, envelope, capacity, admission_seen: false, start_seen: false },
-            sender,
+            Self {
+                progress,
+                wake,
+                takeover,
+                workload,
+                envelope,
+                capacity: Some(capacity),
+                admission_seen: false,
+                start_seen: false,
+            },
+            Some(sender),
         )
     }
 
@@ -1358,36 +1380,59 @@ impl<'a> WakePrompt<'a> {
         admission.ok().map(WakeEvent::Admitted)
     }
 
-    async fn record(&self, event: Option<WakeEvent>, measured: &mut Measured, stall: &mut Stall) {
+    async fn record(
+        &self,
+        event: Option<WakeEvent>,
+        measured: &mut Measured,
+        stall: &mut Stall,
+        client: &async_nats::Client,
+        ant: &UserId,
+    ) {
         use crate::tasks::wake_progress::Stage;
         match event {
             Some(WakeEvent::Capacity(hold)) => {
+                self.workload.waiting_for(&self.envelope.thread_id, self.envelope.id, hold);
+                if hold.is_some() {
+                    status::publish(
+                        client,
+                        ant,
+                        &self.envelope.thread_id,
+                        StatusUpdate::HarnessWait { message: self.envelope.id, hold },
+                    );
+                }
                 if let (Some(progress), Some(id)) = (self.progress, self.wake) {
                     progress.note(id, Stage::Capacity(hold), chrono::Utc::now()).await;
                 }
             }
             Some(WakeEvent::Admitted(at)) => {
                 stall.admit(at);
-                self.admitted(measured, at).await;
+                self.admitted(measured, at, client, ant).await;
             }
             None => {}
         }
     }
 
-    async fn admitted(&self, measured: &mut Measured, at: tokio::time::Instant) {
+    async fn admitted(
+        &self,
+        measured: &mut Measured,
+        at: tokio::time::Instant,
+        client: &async_nats::Client,
+        ant: &UserId,
+    ) {
         measured.admitted(at);
         self.workload.admitted(&self.envelope.thread_id, self.envelope.id);
+        status::state(client, ant, &self.envelope.thread_id, State::Working);
         if let (Some(progress), Some(id)) = (self.progress, self.wake) {
             progress.note(id, crate::tasks::wake_progress::Stage::Admitted, wall_time_of(at)).await;
         }
     }
 
-    async fn finish(&mut self, measured: &mut Measured, worked: bool) {
+    async fn finish(&mut self, measured: &mut Measured, worked: bool, client: &async_nats::Client, ant: &UserId) {
         self.observe_start(measured, worked);
         if !self.admission_seen
             && let Ok(at) = measured.harnessed.try_recv()
         {
-            self.admitted(measured, at).await;
+            self.admitted(measured, at, client, ant).await;
         }
     }
 

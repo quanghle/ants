@@ -14570,6 +14570,17 @@
           "from": {
             "$ref": "#/components/schemas/UserId"
           },
+          "harness_wait": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WakeCapacityHold"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What keeps the prompt waiting for a harness, when known; absent also while no pool claim has reported a hold."
+          },
           "id": {
             "description": "The message's [`Envelope::id`], or a channel post's id.",
             "format": "uuid",
@@ -14580,7 +14591,7 @@
             "type": "boolean"
           },
           "running": {
-            "description": "Whether the daemon is handling it now.",
+            "description": "Whether its harness took the prompt; a message handled while waiting for a harness is not running.",
             "type": "boolean"
           },
           "sent_at": {
@@ -17916,6 +17927,34 @@
               "type",
               "message",
               "ahead"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A handled prompt waits for a harness; `hold` names the pool's reason when known, and nothing of another thread.",
+            "properties": {
+              "hold": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/WakeCapacityHold"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "message": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": {
+                "const": "harness_wait",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "message"
             ],
             "type": "object"
           },
@@ -25126,7 +25165,7 @@
         "type": "object"
       },
       "WakeCapacityHold": {
-        "description": "Why the pool could not admit a delivered task wake.",
+        "description": "Why the pool could not admit a prompt, including a delivered task wake.",
         "oneOf": [
           {
             "const": "pool_at_capacity",

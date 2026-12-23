@@ -674,6 +674,7 @@ mod tests {
             sent_at: at(1),
             seq: 7,
             running: false,
+            harness_wait: None,
             ahead,
             delivered: true,
             redelivery: false,
@@ -882,7 +883,7 @@ mod tests {
         m.ant_event(Event::Queue(user("dev-a"), Queue::Read(queued, 3)));
         let shown = screen(&m, 160, 36, at(3));
         assert!(shown.contains("queue (5)") && shown.contains("and 3 more in the stream"), "{shown}");
-        assert!(shown.contains("next") && shown.contains("1 ahead"), "{shown}");
+        assert!(shown.contains("waiting for a harness") && shown.contains("1 ahead"), "{shown}");
         assert!(shown.contains("Enter open · Esc back · ↑↓ message · ←→ pane"), "{shown}");
         m.key(Key::Down, at(3));
         assert_eq!(m.key(Key::Enter, at(3)), Some(Action::Open(thread)));

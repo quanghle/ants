@@ -26,15 +26,40 @@ async fn a_prompt_waiting_for_pool_capacity_starts_its_stall_clock_at_admission(
     let (launch, log, gate) = fake::launch();
     let pool = Pool::new(launch, SessionStore::memory(), 1, IDLE);
     let (thread, peer) = (ThreadId::generate(), ThreadId::generate());
+    let mut statuses = bus.client.subscribe(subject::status(&bus.dev, &thread)).await.unwrap();
+    bus.client.flush().await.unwrap();
     let stop = Arc::new(Semaphore::new(0));
     let check = async {
         bus.send(&peer, "hold with progress").await;
         until("the peer to take the sole slot", || log.locked().prompted == 1).await;
-        let (_, seq) = bus.send(&thread, "hold forever").await;
+        let (sent, seq) = bus.send(&thread, "hold forever").await;
         eventually_every(Duration::from_millis(10), WAIT, "the waiting prompt to be handled", async || {
             bus.marked(seq).await
         })
         .await;
+        eventually_every(Duration::from_millis(10), WAIT, "the pool to report the capacity hold", async || {
+            let listed = queue_with(&bus, QueueRequest::new(bus.dev.clone(), ants_test_support::human())).await;
+            listed
+                .messages
+                .iter()
+                .find(|m| m.id == sent.id)
+                .is_some_and(|m| !m.running && m.harness_wait == Some(ants_proto::WakeCapacityHold::PoolAtCapacity))
+        })
+        .await;
+        let mut wait = StatusUpdate::HarnessWait { message: sent.id, hold: None };
+        while wait
+            != (StatusUpdate::HarnessWait {
+                message: sent.id,
+                hold: Some(ants_proto::WakeCapacityHold::PoolAtCapacity),
+            })
+        {
+            let msg = timeout(WAIT, statuses.next()).await.expect("no capacity status").unwrap();
+            wait = serde_json::from_slice::<StatusEvent>(&msg.payload).unwrap().update;
+        }
+        assert_eq!(
+            wait,
+            StatusUpdate::HarnessWait { message: sent.id, hold: Some(ants_proto::WakeCapacityHold::PoolAtCapacity) }
+        );
         let quiet = cancel_after + Duration::from_secs(1);
         assert!(timeout(quiet, to_human.next()).await.is_err(), "a prompt waiting for a slot cannot stall");
         assert_eq!(log.locked().prompted, 1);
@@ -48,6 +73,16 @@ async fn a_prompt_waiting_for_pool_capacity_starts_its_stall_clock_at_admission(
         assert!(report.text.contains("no progress for 1s"), "{}", report.text);
         assert!(released.elapsed() >= report_after, "silence before admission counted toward the report");
         assert_eq!(log.locked().prompted, 2);
+        let mut admitted = false;
+        while !admitted {
+            let msg = timeout(WAIT, statuses.next()).await.expect("no admission status").unwrap();
+            admitted = serde_json::from_slice::<StatusEvent>(&msg.payload).unwrap().update
+                == StatusUpdate::State { state: State::Working };
+        }
+        let listed = queue_with(&bus, QueueRequest::new(bus.dev.clone(), ants_test_support::human())).await;
+        let running = listed.messages.iter().find(|m| m.id == sent.id).unwrap();
+        assert!(running.running);
+        assert_eq!(running.harness_wait, None);
 
         let reply = next_envelope(&mut to_human).await;
         assert_eq!(reply.thread_id, thread);
@@ -56,6 +91,40 @@ async fn a_prompt_waiting_for_pool_capacity_starts_its_stall_clock_at_admission(
         stop.add_permits(1);
     };
     timeout(WAIT, async { tokio::join!(bus.serve(&pool, &stop), check) }).await.unwrap();
+    assert_eq!(bus.unacked().await, 0);
+}
+
+#[tokio::test]
+async fn a_scheduled_turn_with_no_harness_activity_is_reported_and_cut_on_its_thread() {
+    let Some((mut bus, mut to_human)) = Bus::start().await else { return };
+    bus.limits.stall_report = Some(Duration::from_secs(1));
+    bus.limits.stall_cancel = Some(Duration::from_secs(2));
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 1, IDLE);
+    let owner = ants_test_support::human();
+    let firing = Envelope::new("web-audit".parse().unwrap(), bus.dev.clone(), "stall")
+        .with_owner(Some(owner.clone()))
+        .from_webhook();
+    let seq = bus::publish_json(&bus.js, firing.subject(), &firing, None).await.unwrap();
+    let stop = Arc::new(Semaphore::new(0));
+    let check = async {
+        let report = next_envelope(&mut to_human).await;
+        assert_eq!((&report.thread_id, &report.to), (&firing.thread_id, &owner));
+        assert!(report.text.contains("no progress for 1s"), "{}", report.text);
+        assert!(report.escalation.is_some(), "a schedule is an ant-originated message");
+        assert_eq!(log.locked().cancelled, 0);
+        let cap = next_envelope(&mut to_human).await;
+        assert_eq!((&cap.thread_id, &cap.to), (&firing.thread_id, &owner));
+        assert!(cap.text.contains("No progress for 2s; needs a decision."), "{}", cap.text);
+        let reply = next_envelope(&mut to_human).await;
+        assert_eq!((reply.thread_id, reply.in_reply_to), (firing.thread_id.clone(), Some(firing.id)));
+        assert_eq!(reply.text, "partial\n\n[ants] No progress for 2s; the prompt was cancelled.");
+        assert_eq!(ends_on(&bus, &firing.thread_id, 1).await[0].1.how, PromptEnd::Capped);
+        bus.until_acked(seq).await;
+        stop.add_permits(1);
+    };
+    timeout(WAIT, async { tokio::join!(bus.serve(&pool, &stop), check) }).await.unwrap();
+    assert_eq!(log.locked().cancelled, 1);
     assert_eq!(bus.unacked().await, 0);
 }
 

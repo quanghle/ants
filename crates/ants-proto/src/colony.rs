@@ -214,7 +214,7 @@ pub struct WakeRecord {
     pub reconciled_at: Option<DateTime<Utc>>,
 }
 
-/// Why the pool could not admit a delivered task wake.
+/// Why the pool could not admit a prompt, including a delivered task wake.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WakeCapacityHold {
