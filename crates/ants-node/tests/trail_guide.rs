@@ -23,6 +23,7 @@ mod host;
 mod pr_watch;
 
 const FAILED: &str = "the fake host failed this step";
+const REVIEW_HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 
 /// The legs of a run so far: each leg's trail and the waypoint it entered, if any.
 type Route = [(String, Option<String>)];
@@ -394,10 +395,10 @@ async fn common_trails_report_drift_and_partial_completion() {
     }
 
     for (name, label, change, forbidden, want) in [
-        ("review-pr", "checks", json!({"head": "different"}), "post", "retry"),
+        ("review-pr", "ci", json!({"head": "different"}), "post", "retry"),
         ("review-pr", "diff", json!({"head": "different"}), "post", "retry"),
         ("review-pr", "post", json!({"head": "different"}), "", "retry"),
-        ("review-pr", "checks", json!({"failures": ["test failed"]}), "", "changes"),
+        ("review-pr", "ci", json!({"state": "failure", "failures": ["test failed"]}), "", "changes"),
         ("docs-change", "publish", json!({"head": "different"}), "", "head-moved"),
         ("ci-config-change", "measure", json!({"head": "different"}), "publish", "head-moved"),
         ("ci-config-change", "publish", json!({"head": "different"}), "", "head-moved"),
@@ -422,6 +423,17 @@ async fn common_trails_report_drift_and_partial_completion() {
         let overwrite = |call: &Call, value: &mut Value| {
             let step = call.args["label"].as_str().unwrap();
             assert_ne!(step, forbidden, "{name}: must stop before {step}");
+            if name == "review-pr" && value.get("head").is_some() {
+                value["head"] = json!(REVIEW_HEAD);
+            }
+            if name == "review-pr" && step == "checks" {
+                value["started"] = json!(true);
+            }
+            if name == "review-pr" && step == "checks wait 1" {
+                value["exited"] = json!(true);
+                value["exit_code"] = json!(1);
+                value["failures"] = json!(["test failed"]);
+            }
             if step == label {
                 value.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
             }
@@ -438,12 +450,11 @@ async fn common_trails_report_drift_and_partial_completion() {
                 }
             }
             if name == "review-pr" && step == "post" {
-                let command = if want == "changes" {
-                    "anthub pr reject N BODY --commit head 1"
-                } else {
-                    "anthub pr approve N --commit head 1"
-                };
-                assert!(call.args["prompt"].as_str().unwrap().contains(command));
+                let command = format!(
+                    "anthub pr {} --commit {REVIEW_HEAD}",
+                    if want == "changes" { "reject N BODY" } else { "approve N" }
+                );
+                assert!(call.args["prompt"].as_str().unwrap().contains(&command));
             }
         };
         let mut drive = Drive::new(&worker, &trails, None);
@@ -1067,5 +1078,259 @@ fn code_change_publication_hold_change(call: &Call, value: &mut Value, hold: Opt
     } else {
         value["checkout"] = json!("");
         value["pushed"] = json!(true);
+    }
+}
+
+/// A pending CI is read once more, without waiting or progress notes; a second pending answer ends the review.
+#[tokio::test]
+async fn review_pr_ci_wait_rechecks_once_without_blocking() {
+    use std::cell::RefCell;
+
+    let worker = Worker::new(env!("CARGO_BIN_EXE_ants-node"));
+    let (script, mut args) =
+        common_trails().into_iter().find(|(script, _)| script.contains("\"name\": \"review-pr\"")).unwrap();
+    args["check_waits"] = json!(6);
+    args["head"] = json!(REVIEW_HEAD);
+    let trails = HashMap::from([("review-pr".to_owned(), script)]);
+    for (initial, again, want, labels) in [
+        ("pending", "pending", "checks-unfinished", vec!["ci", "ci wait 1"]),
+        ("pending", "success", "approve", vec!["ci", "ci wait 1"]),
+        ("pending", "different", "retry", vec!["ci", "ci wait 1"]),
+        ("pending", "failure", "checks-unfinished", vec!["ci", "ci wait 1", "checks"]),
+        ("pending", "missing", "checks-unfinished", vec!["ci", "ci wait 1", "checks"]),
+        ("success", "", "approve", vec!["ci"]),
+        ("failure", "", "checks-unfinished", vec!["ci", "checks"]),
+        ("missing", "", "checks-unfinished", vec!["ci", "checks"]),
+        ("different", "", "retry", vec!["ci"]),
+    ] {
+        let seen = RefCell::new(Vec::new());
+        let overwrite = |call: &Call, value: &mut Value| {
+            let step = call.args["label"].as_str().unwrap();
+            if step == "ci" || step.starts_with("ci wait") || step == "checks" {
+                seen.borrow_mut().push(step.to_owned());
+            }
+            if value.get("head").is_some() {
+                value["head"] = json!(REVIEW_HEAD);
+            }
+            if step == "post" {
+                assert_eq!(want, "approve", "{initial}/{again}: no verdict while CI is unsettled");
+            }
+            if step == "ci" || step.starts_with("ci wait") {
+                let state = if step == "ci" { initial } else { again };
+                assert!(!state.is_empty(), "{initial}: unexpected extra CI step {step}");
+                if state == "different" {
+                    value["head"] = json!("different");
+                } else {
+                    value["state"] = json!(state);
+                }
+                value["checks"] = json!(["lint: running"]);
+                let prompt = call.args["prompt"].as_str().unwrap();
+                assert!(prompt.contains(REVIEW_HEAD), "{prompt}");
+                if step == "ci" {
+                    assert!(!prompt.contains("sleep"), "{prompt}");
+                    assert!(!prompt.contains("note"), "{prompt}");
+                }
+                if step == "ci wait 1" {
+                    for text in [
+                        "one non-blocking current-state query",
+                        "read the CI status once now, then reply at once",
+                        "Do not sleep, wait, poll repeatedly, or post progress notes.",
+                        "Reply with one JSON object and nothing else (no prose, no code fence)",
+                    ] {
+                        assert!(prompt.contains(text), "{text}: {prompt}");
+                    }
+                    assert!(!prompt.contains("sleep 30"));
+                    assert!(!prompt.contains("at most eight minutes"));
+                }
+            }
+            if step == "checks" {
+                value["started"] = json!(false);
+            }
+        };
+        let mut drive = Drive::new(&worker, &trails, None);
+        drive.well = true;
+        drive.override_reply = Some(&overwrite);
+        let Status::Done { result } = drive.run("review-pr", args.clone(), &[]).await else {
+            panic!("review-pr did not end")
+        };
+        assert_eq!(result["outcome"], want, "{initial}/{again}: {result}");
+        assert_eq!(*seen.borrow(), labels, "{initial}/{again}: {result}");
+        if initial == "pending" && again == "pending" {
+            assert_eq!(result["pending"], json!({"ci": format!("pull request 64 at {REVIEW_HEAD}")}));
+            assert_eq!(result["not_run"], format!("CI still running at {REVIEW_HEAD}: lint: running"));
+        }
+        if want == "approve" {
+            assert_eq!(result["head"], REVIEW_HEAD);
+            assert!(result["reason"].as_str().unwrap().contains("CI at"));
+            assert!(result["reason"].as_str().unwrap().contains(REVIEW_HEAD));
+        }
+    }
+}
+
+/// A CI failure starts the detached local check; its exit status and failures decide the verdict.
+#[tokio::test]
+async fn review_pr_ci_failure_runs_the_local_check() {
+    use std::cell::RefCell;
+
+    let worker = Worker::new(env!("CARGO_BIN_EXE_ants-node"));
+    let (script, mut args) =
+        common_trails().into_iter().find(|(script, _)| script.contains("\"name\": \"review-pr\"")).unwrap();
+    args["head"] = json!(REVIEW_HEAD);
+    args["check_waits"] = json!(1);
+    let trails = HashMap::from([("review-pr".to_owned(), script)]);
+    for (local, failures, want) in [(0, vec![], "approve"), (1, vec!["lint failed"], "changes"), (1, vec![], "changes")]
+    {
+        let seen = RefCell::new(Vec::new());
+        let overwrite = |call: &Call, value: &mut Value| {
+            let step = call.args["label"].as_str().unwrap();
+            if value.get("head").is_some() {
+                value["head"] = json!(REVIEW_HEAD);
+            }
+            match step {
+                "ci" => {
+                    value["state"] = json!("failure");
+                    value["checks"] = json!(["lint: failure"]);
+                    value["failures"] = json!(["CI lint failed"]);
+                }
+                "checks" => {
+                    let prompt = call.args["prompt"].as_str().unwrap();
+                    assert!(prompt.contains("CI lint failed"), "{prompt}");
+                    assert!(prompt.contains("detached, then reply at once"), "{prompt}");
+                    assert!(prompt.contains("scripts/check.sh"), "{prompt}");
+                    assert!(prompt.contains("~/.local/bin/ants-build"), "{prompt}");
+                    value["started"] = json!(true);
+                    value["workdir"] = json!("/tmp/review");
+                    value["log"] = json!("/tmp/review/output.log");
+                    value["exit_file"] = json!("/tmp/review/exit");
+                }
+                "checks wait 1" => {
+                    let prompt = call.args["prompt"].as_str().unwrap();
+                    assert!(prompt.contains("/tmp/review/output.log"), "{prompt}");
+                    assert!(prompt.contains("/tmp/review/exit"), "{prompt}");
+                    value["exited"] = json!(true);
+                    value["exit_code"] = json!(local);
+                    value["failures"] = json!(failures);
+                }
+                "post" => {
+                    let prompt = call.args["prompt"].as_str().unwrap();
+                    assert!(prompt.contains(&format!("--commit {REVIEW_HEAD}")), "{prompt}");
+                }
+                _ => {}
+            }
+            seen.borrow_mut().push(step.to_owned());
+        };
+        let mut drive = Drive::new(&worker, &trails, None);
+        drive.well = true;
+        drive.override_reply = Some(&overwrite);
+        let Status::Done { result } = drive.run("review-pr", args.clone(), &[]).await else {
+            panic!("review-pr did not end");
+        };
+        assert_eq!(result["outcome"], want, "{local}/{failures:?}: {result}");
+        let seen = seen.borrow();
+        assert_eq!(seen.iter().filter(|step| step.as_str() == "understand").count(), 1);
+        assert_eq!(seen.iter().filter(|step| step.as_str() == "diff").count(), 1);
+        assert_eq!(
+            seen.iter()
+                .filter(|step| ["ci", "checks", "checks wait 1", "post"].contains(&step.as_str()))
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["ci", "checks", "checks wait 1", "post"],
+            "{local}/{failures:?}: {result}"
+        );
+        assert_eq!(result["head"], REVIEW_HEAD);
+        if local == 0 {
+            assert!(result["reason"].as_str().unwrap().contains("CI at"));
+        } else if failures.is_empty() {
+            assert_eq!(result["reason"], "checks exited 1; log /tmp/review/output.log");
+        } else {
+            assert_eq!(result["reason"], "lint failed");
+        }
+    }
+}
+
+/// A URL and a number share one safe worktree; an unfinished local check can be found on a later run.
+#[tokio::test]
+async fn review_pr_url_reuses_the_unfinished_local_check() {
+    use std::cell::RefCell;
+
+    let worker = Worker::new(env!("CARGO_BIN_EXE_ants-node"));
+    let (script, mut args) =
+        common_trails().into_iter().find(|(script, _)| script.contains("\"name\": \"review-pr\"")).unwrap();
+    args["head"] = json!(REVIEW_HEAD);
+    args["check_waits"] = json!(1);
+    let trails = HashMap::from([("review-pr".to_owned(), script)]);
+    let work = format!("/tmp/review-64-{REVIEW_HEAD}");
+    for pr in ["64", "https://anthub.quangle.net/quang/ants#64", "https://github.com/quanghle/ants/pull/64?x=1"] {
+        args["pr"] = json!(pr);
+        for exited in [false, true] {
+            let seen = RefCell::new(Vec::new());
+            let overwrite = |call: &Call, value: &mut Value| {
+                let step = call.args["label"].as_str().unwrap();
+                if value.get("head").is_some() {
+                    value["head"] = json!(REVIEW_HEAD);
+                }
+                match step {
+                    "ci" => {
+                        value["state"] = json!("failure");
+                        value["failures"] = json!([]);
+                    }
+                    "checks" => {
+                        let prompt = call.args["prompt"].as_str().unwrap();
+                        assert!(prompt.contains(&format!("{work} already holds a check of that head")), "{prompt}");
+                        assert!(prompt.contains("instead of starting another"), "{prompt}");
+                        assert!(
+                            prompt.contains(&format!("git worktree add --detach {work} {REVIEW_HEAD}")),
+                            "{prompt}"
+                        );
+                        if pr.contains("://") {
+                            assert!(!prompt.contains(&format!("/tmp/review-{pr}")), "{prompt}");
+                        }
+                        value["started"] = json!(true);
+                        value["workdir"] = json!(work);
+                        value["log"] = json!(format!("{work}/output.log"));
+                        value["exit_file"] = json!(format!("{work}/exit"));
+                        value["ran"] = json!(["scripts/check.sh"]);
+                    }
+                    "checks wait 1" => {
+                        let prompt = call.args["prompt"].as_str().unwrap();
+                        assert!(prompt.contains(&format!("{work}/output.log")), "{prompt}");
+                        assert!(prompt.contains(&format!("{work}/exit")), "{prompt}");
+                        value["exited"] = json!(exited);
+                        value["exit_code"] = json!(if exited { 0 } else { -1 });
+                    }
+                    "post" => assert!(exited, "no verdict while a local check runs"),
+                    _ => {}
+                }
+                seen.borrow_mut().push(step.to_owned());
+            };
+            let mut drive = Drive::new(&worker, &trails, None);
+            drive.well = true;
+            drive.override_reply = Some(&overwrite);
+            let Status::Done { result } = drive.run("review-pr", args.clone(), &[]).await else {
+                panic!("review-pr did not end")
+            };
+            let seen = seen.borrow();
+            assert_eq!(
+                seen.iter()
+                    .filter(|step| ["ci", "checks", "checks wait 1", "post"].contains(&step.as_str()))
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                if exited {
+                    vec!["ci", "checks", "checks wait 1", "post"]
+                } else {
+                    vec!["ci", "checks", "checks wait 1"]
+                },
+                "{pr}/{exited}: {result}"
+            );
+            assert_eq!(result["outcome"], if exited { "approve" } else { "checks-unfinished" });
+            assert_eq!(result["head"], REVIEW_HEAD);
+            if !exited {
+                assert_eq!(
+                    result["pending"],
+                    json!({"workdir": work, "log": format!("{work}/output.log"), "exit_file": format!("{work}/exit")})
+                );
+                assert!(result["not_run"].as_str().unwrap().contains(&format!("{work}/exit")));
+            }
+        }
     }
 }

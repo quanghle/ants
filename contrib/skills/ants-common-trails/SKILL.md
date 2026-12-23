@@ -142,7 +142,7 @@ open the task for the spec's owners rather than running this trail on it.
 Read the task and design, review the diff, run the checks that matter, have each finding refuted or confirmed by a
 skeptic, and post the verdict on the pull request.
 
-> Review a pull request or the code of a review task and post the verdict. Args: pr (number or URL, required), repo, task, head, ant, skeptic. Reads the task and design, reviews the diff while a second step runs the checks that matter on the exact head, a skeptic tries to refute each blocking finding, then posts approve or changes as the reviewer's own account. Outcome: approve or changes (reason, head, url; the conductor closes the review task with it), checks-unfinished, retry (head drift), not-posted or step-failed.
+> Review a pull request or the code of a review task and post the verdict. Args: pr (number or URL, required), repo, task, head, ant, skeptic, check_waits (6). Reads the task and design, reviews the diff while it reads CI on the exact head (one non-blocking current-state recheck if pending) and only when CI is missing or failed runs the repository's whole check locally, its check script as is (no CI or FORAGE_CHECK_NOLOCK, so its own lock applies), detached and one at a time per machine (steps wait on its exit file up to 8 minutes each, check_waits times), a skeptic tries to refute each blocking finding, then posts approve or changes as the reviewer's own account. Outcome: approve or changes (reason, head, url; the conductor closes the review task with it), checks-unfinished (with pending: CI still running, or the detached local run's log and exit file, to wait on and run again), retry (head drift), not-posted or step-failed.
 
 The script is [trails/review-pr.py](trails/review-pr.py).
 
@@ -154,7 +154,9 @@ Args, as the tests run it:
 
 The conductor, on `approve` or `changes`: close the review task with `task_done`, `verdict` the outcome and `reason`
 saying what to change. On `not-posted`, the verdict was not delivered: post it by hand before closing the task. On
-`retry`, confirm the current head and run the trail again before closing the review.
+`retry`, confirm the current head and run the trail again before closing the review. On `checks-unfinished`, wait on
+the named CI or detached check and run the trail again. If CI initially reports pending, one step rechecks its current
+state once without waiting, polling repeatedly or posting progress notes; if it is still pending, it returns at once.
 
 ## code-change
 
