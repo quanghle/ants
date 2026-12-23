@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use ants_proto::api::*;
+use data_encoding::BASE64URL_NOPAD;
 use serde_json::{Value, json};
 
 fn principal() -> CursorPrincipal {
@@ -445,6 +446,23 @@ fn home_evidence_fences_exclusion_unavailability_and_independent_verification() 
     assert_eq!(bad.available_count(&account, now), Ok(None));
     bad.count = Some(7);
     assert_eq!(bad.available_count(&account, now), Ok(Some(7)));
+    for bytes in [b"not JSON".as_slice(), b"{}", br#"{"human":"alice"}"#] {
+        bad.evidence.grant =
+            Lookup::Present { key: "alice.assistant".into(), revision: 2, value: BASE64URL_NOPAD.encode(bytes) };
+        assert_eq!(bad.verify(&account, now), Ok(AssistantBasis::Excluded));
+        assert_eq!(bad.available_count(&account, now), Ok(Some(7)));
+        bad.evidence.record = Lookup::Absent { key: "asst.assistant".into(), revision: 2 };
+        assert!(bad.verify(&account, now).is_err());
+        bad.evidence.record = Lookup::NotQueried;
+        bad.evidence.key_status = KeyStatus::Unavailable { key: "Uwrong".into() };
+        assert!(bad.verify(&account, now).is_err());
+        bad.evidence.key_status = KeyStatus::NotQueried;
+    }
+    bad.evidence.grant = Lookup::Present { key: "alice.assistant".into(), revision: 3, value: "!".into() };
+    assert_eq!(bad.verify(&account, now), Err("invalid evidence encoding"));
+    bad.evidence.grant =
+        Lookup::Present { key: "bob.assistant".into(), revision: 3, value: BASE64URL_NOPAD.encode(b"{}") };
+    assert_eq!(bad.verify(&account, now), Err("invalid grant lookup"));
     bad.evidence.grant = Lookup::Unavailable { key: "alice.assistant".into() };
     bad.basis = AssistantBasis::Unavailable;
     assert_eq!(bad.verify(&account, now), Ok(AssistantBasis::Unavailable));

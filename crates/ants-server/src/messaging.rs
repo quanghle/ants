@@ -1527,7 +1527,7 @@ async fn home_inputs(
     revision: &mut u64,
     fingerprint: &mut u64,
 ) -> ApiResult<()> {
-    let mut keys = humans.keys(">").await.map_err(unavailable)?;
+    let mut keys = humans.keys("*").await.map_err(unavailable)?;
     keys.sort();
     for key in keys {
         if key.parse::<UserId>().is_err() {
@@ -2166,8 +2166,8 @@ async fn authority(
     human: &UserId,
     now: DateTime<Utc>,
 ) -> ApiResult<(api::AssistantBasis, api::HomeEvidence, Option<DateTime<Utc>>)> {
-    let kv = DirectKv::new(js, domain, DEVICES_BUCKET).await.map_err(unavailable)?;
     let humans = DirectKv::new(js, domain, HUMANS_BUCKET).await.map_err(unavailable)?;
+    let devices = DirectKv::new(js, domain, DEVICES_BUCKET).await.map_err(unavailable)?;
     let grant_key = assistant_grant_key(human);
     let grant = lookup(&humans, &grant_key, colony).await?;
     let mut evidence = api::HomeEvidence {
@@ -2179,7 +2179,9 @@ async fn authority(
     let grant = match &evidence.grant {
         api::Lookup::Present { value, .. } => {
             let bytes = data_encoding::BASE64URL_NOPAD.decode(value.as_bytes()).map_err(unavailable)?;
-            let grant: AssistantGrant = serde_json::from_slice(&bytes).map_err(unavailable)?;
+            let Ok(grant) = serde_json::from_slice::<AssistantGrant>(&bytes) else {
+                return Ok((api::AssistantBasis::Excluded, evidence, None));
+            };
             match grant.verify(&grant_key, &colony.key, now) {
                 Ok(g) => g,
                 Err(_) => return Ok((api::AssistantBasis::Excluded, evidence, None)),
@@ -2192,7 +2194,7 @@ async fn authority(
         return Ok((api::AssistantBasis::Excluded, evidence, None));
     };
     let key = assistant_record_key(&ant);
-    evidence.record = lookup(&kv, &key, colony).await?;
+    evidence.record = lookup(&devices, &key, colony).await?;
     let record = match &evidence.record {
         api::Lookup::Present { value, .. } => {
             let bytes = data_encoding::BASE64URL_NOPAD.decode(value.as_bytes()).map_err(unavailable)?;
@@ -2211,7 +2213,7 @@ async fn authority(
     }
     let expiry = user.expires_at.and_then(|at| i64::try_from(at).ok()).and_then(|at| DateTime::from_timestamp(at, 0));
     let key = revoked_device_key(&user.public_key);
-    match kv.lookup_last(&key).await {
+    match devices.lookup_last(&key).await {
         Ok((Lookup::Value(_), revision)) => {
             evidence.key_status = api::KeyStatus::Revoked { key: user.public_key, revision, epoch: colony.epoch() };
             Ok((api::AssistantBasis::Excluded, evidence, None))

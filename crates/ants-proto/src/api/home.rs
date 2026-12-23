@@ -108,7 +108,21 @@ impl Home {
         let human: crate::UserId = self.human.parse().map_err(|_| "invalid home human")?;
         let grant_key = crate::assistant_grant_key(&human);
         let grant = match &self.evidence.grant {
-            Lookup::Present { key, value, .. } if key == &grant_key => decode_record::<crate::AssistantGrant>(value)?,
+            Lookup::Present { key, value, .. } if key == &grant_key => {
+                let bytes = decode_evidence(value)?;
+                match serde_json::from_slice::<crate::AssistantGrant>(&bytes) {
+                    Ok(grant) => grant,
+                    Err(_) => {
+                        return if self.evidence.record == Lookup::NotQueried
+                            && self.evidence.key_status == KeyStatus::NotQueried
+                        {
+                            Ok(AssistantBasis::Excluded)
+                        } else {
+                            Err("lookup after malformed grant")
+                        };
+                    }
+                }
+            }
             Lookup::Absent { key, .. } if key == &grant_key => {
                 return if self.evidence.record == Lookup::NotQueried
                     && self.evidence.key_status == KeyStatus::NotQueried
@@ -182,6 +196,10 @@ impl Home {
 }
 
 fn decode_record<T: serde::de::DeserializeOwned>(value: &str) -> Result<T, &'static str> {
-    let bytes = data_encoding::BASE64URL_NOPAD.decode(value.as_bytes()).map_err(|_| "invalid evidence encoding")?;
+    let bytes = decode_evidence(value)?;
     serde_json::from_slice(&bytes).map_err(|_| "invalid evidence record")
+}
+
+fn decode_evidence(value: &str) -> Result<Vec<u8>, &'static str> {
+    data_encoding::BASE64URL_NOPAD.decode(value.as_bytes()).map_err(|_| "invalid evidence encoding")
 }

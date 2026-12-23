@@ -637,12 +637,14 @@ T6 assigns computation to ants-server and leaves independent verification with e
   restore epoch, Home revision, authorization epoch, observation time, result and evidence. The result names its
   assistant basis (`included` with ant and key, `excluded`, or `unavailable` with no count). Each named lookup
   distinguishes present, confirmed absent and unavailable. Include only this human's standing `AssistantGrant`,
-  the designated ant's current `AssistantRecord` and the revocation lookup for that record's exact public key.
+  read from `ants_humans`, and the designated ant's current `AssistantRecord` and the revocation lookup for that
+  record's exact public key, both read from `ants_devices`.
   Carry original signed records as unpadded base64url bytes. Use a tagged key status with the queried key and
   observation revision. Require the observation to match the envelope's authorization epoch. Use only a
   current authenticated response or live stream for key status. Never reuse evidence across revisions.
-  No listings, separate human device key lookups or writes. Stop at the first conclusive
-  exclusion. Never turn a failed lookup into absence.
+  No listings, separate human device key lookups or writes. Stop at the first conclusive exclusion; a malformed
+  stored grant excludes marks without querying the assistant record or key and preserves the original bytes.
+  Never turn a failed lookup into absence.
 - **Reader checks.** Use the colony account already trusted by the device and the authenticated service origin
   for current named reads and their absence. Never take a new trust root from Home. Independently verify the
   grant JWT at issuance, device signature, human, designation and grant ordering under `AssistantGrant` and
@@ -652,7 +654,8 @@ T6 assigns computation to ants-server and leaves independent verification with e
   A missing required proof, uncertain read or disagreement makes the count unavailable. Never infer zero.
 - **Freshness.** Read inputs at one consistent revision or retry if they change during computation. Invalidate
   on thread, state or task changes and independently on designation, record, expiry, key status or verification
-  availability changes, including recovery. Advance the Home revision even for evidence-only changes. Fence
+  availability changes, including recovery. Watch `ants_humans` and `ants_devices` for grant-only and
+  assistant-record or revocation writes. Advance the Home revision even for evidence-only changes. Fence
   pending replies immediately. Coalesce recomputation to once per second per watched human. Do no background
   work for unwatched humans. Discard superseded replies and pending verification results across GET and SSE.
   At expiry or disconnect hide the affected count. On every reopen send a fresh Home snapshot before display,
@@ -970,9 +973,11 @@ by hand) stays a drill tool. Time budgets are on the job, and a job over its bud
   `scope_revoked` purges the scope. A renewal keeps the cursor.
 - **Home (ants-jbg.11/.13/.15 and web-2x5.3).** Use one recorded colony across ants-client, GET, SSE snapshots
   and changes, CLI, chat and headless Web. Check valid, absent, withdrawn, invalid, wrong-human, expired and
-  revoked authority, mismatched basis, outage and recovery. Change only the grant, record or revocation while
-  connected and disconnected. Reopen, race a late GET and require identical results or unavailability. Check
-  another human gets 403 and a sealed preview stays unread.
+  revoked authority, mismatched basis, outage and recovery. Store a signed grant in `ants_humans` alongside human
+  directory entries and dotted non-human keys, with its matching current `AssistantRecord` in `ants_devices`;
+  verify GET and SSE include its snoozes without overriding the human's own. Change only the grant, record or
+  revocation while connected and disconnected; a withdrawal stops the assistant's snoozes. Reopen, race a late GET
+  and require identical results or unavailability. Check another human gets 403 and a sealed preview stays unread.
 - **Dependency guard:** `ants` has no async-nats, ants-daemon, ants-sense, ants-trail, rusqlite or sqlx. `ants-tui` has
   no workspace crate but ants-proto and ants-client, and no bus, store or HTTP crate
   ([its guard](#the-chat-crate-and-its-hosts)).

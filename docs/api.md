@@ -252,8 +252,11 @@ are discarded in that case. An unaffected revocation feed that falls behind rece
 `reason: slow_consumer`, followed by EOF, and reconnects for a fresh snapshot. Role changes use `reason: role_changed`
 on the terminal event. Revoked devices are refused on reconnect and on later requests.
 The grant, designated assistant record and exact key revocation stop at the first conclusive exclusion; a failed
-lookup is unavailable, not absence. The `Home::available_count` helper independently verifies the evidence and its
-authorization epoch before returning the service's count. The detailed [service split design](design/service-split.md#the-contract)
+lookup is unavailable, not absence. A malformed stored grant excludes assistant marks, preserves its original bytes
+in the evidence and does not query the record or key. The `Home::available_count` helper independently verifies the
+evidence and its authorization epoch before returning the service's count. Home reads the grant under `<human>.assistant` in
+`ants_humans`; the designated assistant's current record and exact key revocation are read from `ants_devices`.
+A grant or withdrawal in `ants_humans` refreshes an open Home stream. The detailed [service split design](design/service-split.md#the-contract)
 defines replay, source generations, restore epochs and the migration order.
 
 The service uses JetStream sequence positions for durable scopes until their SQL logs are ready. A reconnect with

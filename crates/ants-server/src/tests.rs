@@ -1,8 +1,8 @@
 //! Listener, HTTP authorization, CORS and revocation-fence tests against real signed requests.
 
 use super::*;
-use ants_daemon::bus::relayed::GuardedKv as _;
-use ants_proto::{TeamAdminRequest, TeamOp};
+use ants_daemon::{bus::relayed::GuardedKv as _, records::direct_kv::DirectKv};
+use ants_proto::{AssistantGrant, AssistantRecord, HumanEntry, Reminders, TeamAdminRequest, TeamOp, ThreadId, UserId};
 use data_encoding::BASE64URL_NOPAD;
 use http_body_util::Empty;
 use hyper::client::conn::http1;
@@ -977,6 +977,10 @@ async fn home_http(
 
 fn home_value(value: &Value) -> api::Home {
     serde_json::from_value(value.clone()).unwrap()
+}
+
+fn home_grant(key: &KeyPair, jwt: &str, assistant: Option<&str>) -> AssistantGrant {
+    signed_home_grant(&"alice".parse().unwrap(), assistant.map(|name| name.parse().unwrap()), jwt, key)
 }
 
 fn history_record(name: &str, id: Uuid, threads: &[String], text: String) -> Value {
@@ -4222,8 +4226,7 @@ async fn home_source_end_is_terminal_and_reconnect_recovers_both_readers() {
         assert!(tokio::time::timeout(std::time::Duration::from_secs(10), wire_frame(body)).await.unwrap().is_none());
     }
     let kv = ants_daemon::records::direct_kv::DirectKv::new(js, None, ants_proto::HUMANS_BUCKET).await.unwrap();
-    let mut grant = ants_proto::AssistantGrant::new("alice".parse().unwrap(), None, Utc::now(), jwt.clone());
-    grant.signature = BASE64URL_NOPAD.encode(&key.sign(&grant.signed()).unwrap());
+    let grant = home_grant(&key, &jwt, None);
     kv.put(&grant.key(), serde_json::to_vec(&grant).unwrap()).await.unwrap();
     for (path, cursor, _, connection) in readers {
         connection.abort();
@@ -4286,6 +4289,272 @@ async fn home_tracks_message_sequences_independently_from_kv_and_human_changes()
     let _ = task.await;
 }
 
+fn signed_home_grant(human: &UserId, assistant: Option<UserId>, jwt: &str, key: &KeyPair) -> AssistantGrant {
+    let mut grant = AssistantGrant::new(human.clone(), assistant, Utc::now(), jwt);
+    grant.signature = BASE64URL_NOPAD.encode(&key.sign(&grant.signed()).unwrap());
+    grant
+}
+
+fn home_assistant_jwt(f: &Fixture, key: &KeyPair, assistant: &UserId, human: &UserId) -> String {
+    let header = BASE64URL_NOPAD.encode(br#"{"typ":"JWT","alg":"ed25519-nkey"}"#);
+    let permissions = ants_proto::Permissions::for_assistant(assistant, human);
+    let claims = json!({
+        "iss": f.account.public_key(), "sub": key.public_key(), "name": assistant.as_str(),
+        "iat": Utc::now().timestamp() - 10,
+        "nats": { "type": "user", "version": 2, "tags": [ants_proto::AssistantOf::tag(human)],
+            "pub": {"allow": permissions.publish}, "sub": {"allow": permissions.subscribe} }
+    });
+    let signed = format!("{header}.{}", BASE64URL_NOPAD.encode(claims.to_string().as_bytes()));
+    let signature = BASE64URL_NOPAD.encode(&f.account.sign(signed.as_bytes()).unwrap());
+    format!("{signed}.{signature}")
+}
+
+async fn put_home_grant(humans: &DirectKv, grant: &AssistantGrant) {
+    humans.put(grant.key(), serde_json::to_vec(grant).unwrap()).await.unwrap();
+}
+
+async fn get_home(address: std::net::SocketAddr, path: &str, jwt: &str, key: &KeyPair) -> api::Home {
+    let (response, connection) = home_http(address, path, jwt, key, None).await;
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    connection.abort();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    serde_json::from_slice(&body).unwrap()
+}
+
+fn assert_home_grant(home: &api::Home, grant: &AssistantGrant) {
+    assert!(matches!(&home.evidence.grant, api::Lookup::Present { key, value, .. }
+        if key == &grant.key() && serde_json::from_slice::<AssistantGrant>(&BASE64URL_NOPAD.decode(value.as_bytes()).unwrap()).unwrap() == *grant));
+}
+
+fn assert_home_record(home: &api::Home, record: &AssistantRecord, assistant: &UserId, key: &KeyPair) {
+    assert_eq!(home.basis, api::AssistantBasis::Included { ant: assistant.to_string(), key: key.public_key() });
+    assert!(matches!(&home.evidence.record, api::Lookup::Present { key, value, .. }
+        if key == &ants_proto::assistant_record_key(assistant) && serde_json::from_slice::<AssistantRecord>(&BASE64URL_NOPAD.decode(value.as_bytes()).unwrap()).unwrap() == *record));
+    assert!(
+        matches!(&home.evidence.key_status, api::KeyStatus::Unrevoked { key: public_key, .. } if public_key == &key.public_key())
+    );
+}
+
+fn assert_home_threads(home: &api::Home, threads: &[&ThreadId]) {
+    assert_eq!(home.count, Some(u64::try_from(threads.len()).unwrap()));
+    assert_eq!(home.items.len(), threads.len());
+    assert!(threads.iter().all(|thread| home.items.iter().any(|item| item.thread == thread.to_string())));
+}
+
+async fn home_assistant_inputs(
+    f: &Fixture,
+    js: &async_nats::jetstream::Context,
+    human: &UserId,
+    assistant: &UserId,
+    assistant_key: &KeyPair,
+    jwt: &str,
+    key: &KeyPair,
+) -> (AssistantGrant, AssistantRecord, [ThreadId; 3]) {
+    let humans = DirectKv::new(js, None, ants_proto::HUMANS_BUCKET).await.unwrap();
+    let devices = DirectKv::new(js, None, ants_proto::DEVICES_BUCKET).await.unwrap();
+    let threads = DirectKv::new(js, None, ants_proto::THREADS_BUCKET).await.unwrap();
+    let now = Utc::now();
+    let record = AssistantRecord { jwt: home_assistant_jwt(f, assistant_key, assistant, human) };
+    devices.put(ants_proto::assistant_record_key(assistant), serde_json::to_vec(&record).unwrap()).await.unwrap();
+    let bob = HumanEntry::new("bob".parse().unwrap());
+    humans.put(bob.key(), serde_json::to_vec(&bob).unwrap()).await.unwrap();
+    let stored = signed_home_grant(human, Some(assistant.clone()), jwt, key);
+    put_home_grant(&humans, &stored).await;
+
+    let (assisted, own_wins, own) = (ThreadId::generate(), ThreadId::generate(), ThreadId::generate());
+    for (thread, text) in [(&assisted, "assistant snooze"), (&own_wins, "own snooze wins"), (&own, "own snooze")] {
+        let envelope = ants_proto::Envelope::on_thread(thread.clone(), bob.human.clone(), human.clone(), text);
+        js.publish(envelope.subject(), serde_json::to_vec(&envelope).unwrap().into()).await.unwrap().await.unwrap();
+    }
+    let mut own_reminders = Reminders::default();
+    own_reminders.snoozed.snooze(&own_wins, now - chrono::Duration::minutes(1), now + chrono::Duration::hours(1));
+    own_reminders.snoozed.snooze(&own, Utc::now(), now + chrono::Duration::hours(1));
+    threads.put(ants_proto::reminders_key(human), serde_json::to_vec(&own_reminders).unwrap()).await.unwrap();
+    let mut assisted_reminders = Reminders::default();
+    for thread in [&assisted, &own_wins] {
+        assisted_reminders.snoozed.snooze(thread, Utc::now(), now + chrono::Duration::hours(1));
+    }
+    threads
+        .put(ants_proto::assisted_reminders_key(human, assistant), serde_json::to_vec(&assisted_reminders).unwrap())
+        .await
+        .unwrap();
+    humans.put("alice.profile", b"not a human entry".to_vec()).await.unwrap();
+    (stored, record, [assisted, own_wins, own])
+}
+
+#[tokio::test]
+async fn home_reads_human_grants_and_refreshes_assistant_snoozes() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = Fixture::new().await;
+    let service_key = KeyPair::new_user();
+    let creds = f.state.join("messaging.creds");
+    credentials(&creds, &f.jwt(&service_key, "server", "server"), &service_key);
+    let (service, address, task) = messaging_service(&f, &nats, &creds).await;
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let human: UserId = "alice".parse().unwrap();
+    let assistant: UserId = "asst".parse().unwrap();
+    let assistant_key = KeyPair::new_user();
+    let js = service.state.bus.as_ref().unwrap().connect().await.unwrap();
+    let humans = DirectKv::new(js, None, ants_proto::HUMANS_BUCKET).await.unwrap();
+    let devices = DirectKv::new(js, None, ants_proto::DEVICES_BUCKET).await.unwrap();
+    let (stored, record, [assisted, own_wins, _]) =
+        home_assistant_inputs(&f, js, &human, &assistant, &assistant_key, &jwt, &key).await;
+    let get_path = f.path("/home/alice");
+    let first = get_home(address, &get_path, &jwt, &key).await;
+    assert_home_grant(&first, &stored);
+    assert_home_record(&first, &record, &assistant, &assistant_key);
+    assert_eq!(first.available_count(&f.account.public_key(), Utc::now()), Ok(Some(1)));
+    assert_home_threads(&first, &[&own_wins]);
+
+    let path = f.path(&format!("/events?stream={}&scope=home%3Aalice", Uuid::new_v4()));
+    let (response, connection) = home_http(address, &path, &jwt, &key, None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let (cursor, kind, snapshot) = initial_event(&mut body).await;
+    assert!(cursor.is_some());
+    assert_eq!(kind, "snapshot");
+    let initial = home_value(&snapshot["entities"][0]["body"]);
+    assert_eq!(initial, first);
+
+    let changed = signed_home_grant(&human, Some(assistant.clone()), &jwt, &key);
+    put_home_grant(&humans, &changed).await;
+    let (cursor, kind, event) = initial_event(&mut body).await;
+    assert!(cursor.is_some());
+    assert_eq!(kind, "change");
+    let updated = home_value(&event["body"]);
+    assert!(updated.revision > initial.revision);
+    assert_eq!(updated.basis, initial.basis);
+    assert_home_grant(&updated, &changed);
+    assert_eq!(updated.available_count(&f.account.public_key(), Utc::now()), Ok(Some(1)));
+    assert_home_threads(&updated, &[&own_wins]);
+    assert_eq!(get_home(address, &get_path, &jwt, &key).await, updated);
+
+    let withdrawal = signed_home_grant(&human, None, &jwt, &key);
+    put_home_grant(&humans, &withdrawal).await;
+    let (cursor, kind, event) = initial_event(&mut body).await;
+    assert!(cursor.is_some());
+    assert_eq!(kind, "change");
+    let withdrawn = home_value(&event["body"]);
+    assert!(withdrawn.revision > updated.revision);
+    assert_eq!(withdrawn.basis, api::AssistantBasis::Excluded);
+    assert_home_grant(&withdrawn, &withdrawal);
+    assert_eq!(withdrawn.evidence.record, api::Lookup::NotQueried);
+    assert_eq!(withdrawn.evidence.key_status, api::KeyStatus::NotQueried);
+    assert_eq!(withdrawn.available_count(&f.account.public_key(), Utc::now()), Ok(Some(2)));
+    assert_home_threads(&withdrawn, &[&assisted, &own_wins]);
+    assert_eq!(get_home(address, &get_path, &jwt, &key).await, withdrawn);
+    connection.abort();
+    ants_test_support::eventually("Home watcher detached", async || {
+        service.colony(&f.account.public_key()).unwrap().home_watcher(&human).is_none()
+    })
+    .await;
+
+    let (response, connection) = home_http(address, &path, &jwt, &key, cursor.as_deref()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let (_, kind, snapshot) = initial_event(&mut body).await;
+    assert_eq!(kind, "snapshot");
+    let reconnected = home_value(&snapshot["entities"][0]["body"]);
+    assert_eq!(reconnected, get_home(address, &get_path, &jwt, &key).await);
+    assert_eq!(reconnected.revision, withdrawn.revision);
+    assert_eq!(reconnected.evidence, withdrawn.evidence);
+    assert_home_threads(&reconnected, &[&assisted, &own_wins]);
+
+    put_home_grant(&humans, &signed_home_grant(&human, Some(assistant.clone()), &jwt, &key)).await;
+    let (_, kind, event) = initial_event(&mut body).await;
+    assert_eq!(kind, "change");
+    let restored = home_value(&event["body"]);
+    assert_eq!(restored.basis, initial.basis);
+    assert_home_threads(&restored, &[&own_wins]);
+    let revocation = ants_proto::DeviceRevocation {
+        key: assistant_key.public_key(),
+        revoked_at: u64::try_from(Utc::now().timestamp()).unwrap(),
+        ..Default::default()
+    };
+    devices
+        .put(ants_proto::revoked_device_key(&revocation.key), serde_json::to_vec(&revocation).unwrap())
+        .await
+        .unwrap();
+    let (_, kind, event) = initial_event(&mut body).await;
+    assert_eq!(kind, "change");
+    let revoked = home_value(&event["body"]);
+    assert!(revoked.revision > restored.revision);
+    assert_eq!(revoked.basis, api::AssistantBasis::Excluded);
+    assert!(matches!(&revoked.evidence.key_status, api::KeyStatus::Revoked { key, .. } if key == &revocation.key));
+    assert_eq!(revoked.available_count(&f.account.public_key(), Utc::now()), Ok(Some(2)));
+    assert_home_threads(&revoked, &[&assisted, &own_wins]);
+    assert_eq!(get_home(address, &get_path, &jwt, &key).await, revoked);
+    connection.abort();
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn home_excludes_malformed_grants_without_failing_get_or_sse() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = Fixture::new().await;
+    let service_key = KeyPair::new_user();
+    let creds = f.state.join("messaging.creds");
+    credentials(&creds, &f.jwt(&service_key, "server", "server"), &service_key);
+    let (service, address, task) = messaging_service(&f, &nats, &creds).await;
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let human: UserId = "alice".parse().unwrap();
+    let assistant: UserId = "asst".parse().unwrap();
+    let assistant_key = KeyPair::new_user();
+    let js = service.state.bus.as_ref().unwrap().connect().await.unwrap();
+    let humans = DirectKv::new(js, None, ants_proto::HUMANS_BUCKET).await.unwrap();
+    let (grant, _, [assisted, own_wins, _]) =
+        home_assistant_inputs(&f, js, &human, &assistant, &assistant_key, &jwt, &key).await;
+    let grant_key = ants_proto::assistant_grant_key(&human);
+    let get_path = f.path("/home/alice");
+    let path = f.path(&format!("/events?stream={}&scope=home%3Aalice", Uuid::new_v4()));
+    let excluded = |home: &api::Home, bytes: &[u8]| {
+        assert_eq!(home.basis, api::AssistantBasis::Excluded);
+        assert_home_threads(home, &[&assisted, &own_wins]);
+        assert!(matches!(&home.evidence.grant, api::Lookup::Present { key, value, .. }
+            if key == &grant_key && BASE64URL_NOPAD.decode(value.as_bytes()).unwrap() == bytes));
+        assert_eq!(home.evidence.record, api::Lookup::NotQueried);
+        assert_eq!(home.evidence.key_status, api::KeyStatus::NotQueried);
+        assert_eq!(home.available_count(&f.account.public_key(), Utc::now()), Ok(Some(2)));
+    };
+    let malformed: &[&[u8]] = &[b"not JSON", b"{}", br#"{"human":"alice"}"#];
+    humans.put(&grant_key, malformed[0].to_vec()).await.unwrap();
+    let first = get_home(address, &get_path, &jwt, &key).await;
+    excluded(&first, malformed[0]);
+    let (response, connection) = home_http(address, &path, &jwt, &key, None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let (_, kind, snapshot) = initial_event(&mut body).await;
+    assert_eq!(kind, "snapshot");
+    let initial = home_value(&snapshot["entities"][0]["body"]);
+    assert_eq!(initial, first);
+    let mut prior = initial.revision;
+    for bytes in &malformed[1..] {
+        humans.put(&grant_key, bytes.to_vec()).await.unwrap();
+        let (_, kind, event) = initial_event(&mut body).await;
+        assert_eq!(kind, "change");
+        let changed = home_value(&event["body"]);
+        assert!(changed.revision > prior);
+        excluded(&changed, bytes);
+        assert_eq!(get_home(address, &get_path, &jwt, &key).await, changed);
+        prior = changed.revision;
+    }
+    put_home_grant(&humans, &grant).await;
+    let (_, kind, event) = initial_event(&mut body).await;
+    assert_eq!(kind, "change");
+    let restored = home_value(&event["body"]);
+    assert!(restored.revision > prior);
+    assert!(matches!(restored.basis, api::AssistantBasis::Included { .. }));
+    assert_home_threads(&restored, &[&own_wins]);
+    assert_eq!(restored.available_count(&f.account.public_key(), Utc::now()), Ok(Some(1)));
+    connection.abort();
+    task.abort();
+    let _ = task.await;
+}
+
 #[tokio::test]
 async fn delayed_home_get_does_not_supersede_a_new_grant() {
     let Some(nats) = ants_test_support::NatsServer::start() else { return };
@@ -4316,8 +4585,7 @@ async fn delayed_home_get_does_not_supersede_a_new_grant() {
     });
     let js = service.state.bus.as_ref().unwrap().connect().await.unwrap();
     let humans = ants_daemon::records::direct_kv::DirectKv::new(js, None, ants_proto::HUMANS_BUCKET).await.unwrap();
-    let mut grant = ants_proto::AssistantGrant::new("alice".parse().unwrap(), None, Utc::now(), jwt.clone());
-    grant.signature = BASE64URL_NOPAD.encode(&human.sign(&grant.signed()).unwrap());
+    let grant = home_grant(&human, &jwt, None);
     humans.put(&grant.key(), serde_json::to_vec(&grant).unwrap()).await.unwrap();
     drop(held);
     let response = get.await.unwrap();
@@ -4329,6 +4597,94 @@ async fn delayed_home_get_does_not_supersede_a_new_grant() {
     let second = home(&second[0]);
     assert_eq!(second.revision, fresh.revision);
     assert_eq!(second.evidence, fresh.evidence);
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn home_reads_assistant_authority_and_refreshes_snoozes_from_humans() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = Fixture::new().await;
+    let service_key = KeyPair::new_user();
+    let creds = f.state.join("messaging.creds");
+    credentials(&creds, &f.jwt(&service_key, "server", "server"), &service_key);
+    let (service, address, task) = messaging_service(&f, &nats, &creds).await;
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let assistant_key = KeyPair::new_user();
+    let human: UserId = "alice".parse().unwrap();
+    let assistant: UserId = "asst".parse().unwrap();
+    let record = AssistantRecord { jwt: home_assistant_jwt(&f, &assistant_key, &assistant, &human) };
+    let js = service.state.bus.as_ref().unwrap().connect().await.unwrap();
+    let humans = DirectKv::new(js, None, ants_proto::HUMANS_BUCKET).await.unwrap();
+    let devices = DirectKv::new(js, None, ants_proto::DEVICES_BUCKET).await.unwrap();
+    let threads = DirectKv::new(js, None, ants_proto::THREADS_BUCKET).await.unwrap();
+    devices.put(ants_proto::assistant_record_key(&assistant), serde_json::to_vec(&record).unwrap()).await.unwrap();
+    let grant = home_grant(&key, &jwt, Some("asst"));
+    let grant_key = grant.key();
+    let mut request = test_approval(&ThreadId::generate());
+    request.human = Some(human.clone());
+    js.publish(request.subject(), serde_json::to_vec(&request).unwrap().into()).await.unwrap().await.unwrap();
+    let at = Utc::now();
+    let mut snoozes = ants_proto::ThreadSnoozes::default();
+    snoozes.snooze(&request.thread_id, at, at + chrono::Duration::hours(1));
+    let reminders = Reminders { snoozed: snoozes, ..Default::default() };
+    threads
+        .put(ants_proto::assisted_reminders_key(&human, &assistant), serde_json::to_vec(&reminders).unwrap())
+        .await
+        .unwrap();
+    let scope = [api::Scope::new("home:alice").unwrap()];
+    let snapshot = || async {
+        let who = principal(&f, &key, &jwt);
+        let colony = service.colony(&f.account.public_key()).unwrap();
+        let frames = messaging::snapshots(&service.state, &who, &colony, &scope, None).await.unwrap();
+        let data = frames[0].lines().find_map(|line| line.strip_prefix("data: ")).unwrap();
+        let snapshot: api::Snapshot = serde_json::from_str(data).unwrap();
+        home_value(&snapshot.entities[0].body.clone().unwrap())
+    };
+    let get_path = f.path("/home/alice");
+    let initial = get_home(address, &get_path, &jwt, &key).await;
+    assert_eq!(initial.basis, api::AssistantBasis::Excluded);
+    assert_home_threads(&initial, &[&request.thread_id]);
+    assert!(matches!(&initial.evidence.grant, api::Lookup::Absent { key, .. } if key == &grant_key));
+    assert!(matches!(initial.evidence.record, api::Lookup::NotQueried));
+    devices.put(&grant_key, serde_json::to_vec(&grant).unwrap()).await.unwrap();
+    let wrong_bucket = snapshot().await;
+    assert_eq!(wrong_bucket.basis, api::AssistantBasis::Excluded);
+    assert_home_threads(&wrong_bucket, &[&request.thread_id]);
+    assert!(matches!(wrong_bucket.evidence.grant, api::Lookup::Absent { .. }));
+    let path = f.path(&format!("/events?stream={}&scope=home%3Aalice", Uuid::new_v4()));
+    let (response, connection) = home_http(address, &path, &jwt, &key, None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let (_, kind, initial) = initial_event(&mut body).await;
+    assert_eq!(kind, "snapshot");
+    let initial = home_value(&initial["entities"][0]["body"]);
+    put_home_grant(&humans, &grant).await;
+    let (_, kind, change) = initial_event(&mut body).await;
+    assert_eq!(kind, "change");
+    let included = home_value(&change["body"]);
+    assert_home_record(&included, &record, &assistant, &assistant_key);
+    assert_home_threads(&included, &[]);
+    assert!(included.revision > initial.revision);
+    assert_home_grant(&included, &grant);
+    assert_eq!(included.verify(&f.account.public_key(), Utc::now()), Ok(included.basis.clone()));
+    assert_eq!(get_home(address, &get_path, &jwt, &key).await, included);
+    assert_eq!(snapshot().await, included);
+    let withdrawal = home_grant(&key, &jwt, None);
+    put_home_grant(&humans, &withdrawal).await;
+    let (_, kind, change) = initial_event(&mut body).await;
+    assert_eq!(kind, "change");
+    let withdrawn = home_value(&change["body"]);
+    assert_eq!(withdrawn.basis, api::AssistantBasis::Excluded);
+    assert_home_threads(&withdrawn, &[&request.thread_id]);
+    assert!(withdrawn.revision > included.revision);
+    assert_home_grant(&withdrawn, &withdrawal);
+    assert!(matches!(withdrawn.evidence.record, api::Lookup::NotQueried));
+    assert_eq!(withdrawn.verify(&f.account.public_key(), Utc::now()), Ok(withdrawn.basis.clone()));
+    assert_eq!(get_home(address, &get_path, &jwt, &key).await, withdrawn);
+    assert_eq!(snapshot().await, withdrawn);
+    connection.abort();
     task.abort();
     let _ = task.await;
 }
