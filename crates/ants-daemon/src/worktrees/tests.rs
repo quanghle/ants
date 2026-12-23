@@ -200,6 +200,70 @@ async fn a_failed_checkout_leaves_no_branch() {
     std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
 }
 
+#[tokio::test]
+async fn a_failed_add_keeps_a_branch_checked_out_in_another_worktree() {
+    let Some(repo) = repo("worktrees-failed-linked") else { return };
+    let root = repo.parent().unwrap();
+    let home = root.join("home");
+    let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap();
+    let owner = thread("b");
+    let owned = worktrees.checkout(&owner).await.unwrap().cwd;
+    let branch = worktrees.branch(&owner);
+    let tip = run(&repo, &["rev-parse", &branch]);
+    let external = root.join("external");
+    run(&repo, &["worktree", "add", "--quiet", "--force", external.to_str().unwrap(), &branch]);
+    std::fs::write(external.join("unsaved"), "external work").unwrap();
+    run(&repo, &["worktree", "remove", "--force", owned.to_str().unwrap()]);
+    assert!(worktrees.owns_branch(&branch).await.unwrap());
+
+    let failing = thread("a");
+    let path = worktrees.path(&failing);
+    let error = worktrees.add_on(&failing, &path, &branch, Some("HEAD")).await.unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("already used") || message.contains("already checked out"), "{message}");
+    assert!(!path.exists(), "the failed checkout is cleaned");
+    let listed = run(&repo, &["worktree", "list", "--porcelain"]);
+    assert!(!listed.contains(path.to_str().unwrap()), "{listed}");
+    assert_eq!(run(&repo, &["rev-parse", &format!("refs/heads/{branch}")]), tip);
+    assert_eq!(run(&external, &["symbolic-ref", "HEAD"]).trim(), format!("refs/heads/{branch}"));
+    assert_eq!(run(&external, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(std::fs::read_to_string(external.join("unsaved")).unwrap(), "external work");
+
+    hook(&repo, "exit 1");
+    let unclaimed = thread("c");
+    assert!(worktrees.checkout(&unclaimed).await.is_err());
+    assert!(!worktrees.path(&unclaimed).exists());
+    assert!(!worktrees.has_branch(&worktrees.branch(&unclaimed)).await, "an unclaimed failed add's branch goes");
+    assert_eq!(run(&external, &["rev-parse", "HEAD"]), tip);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn failed_add_cleanup_keeps_its_own_branch_checked_out_in_another_worktree() {
+    let Some(repo) = repo("worktrees-failed-add-linked") else { return };
+    let root = repo.parent().unwrap();
+    let worktrees = Worktrees::find(&ant(), &repo, &root.join("home")).await.unwrap();
+    let a = thread("a");
+    let path = worktrees.checkout(&a).await.unwrap().cwd;
+    let branch = worktrees.branch(&a);
+    std::fs::remove_dir_all(&path).unwrap();
+    run(&repo, &["worktree", "prune"]);
+    let other = root.join("other");
+    run(&repo, &["worktree", "add", "--quiet", other.to_str().unwrap(), &branch]);
+    std::fs::write(other.join("unsaved"), "external work").unwrap();
+    let tip = run(&other, &["rev-parse", "HEAD"]);
+    let error = worktrees.add_on(&a, &path, &branch, Some("HEAD")).await.unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("already used") || message.contains("already checked out"), "{message}");
+    assert!(!path.exists());
+    assert!(worktrees.owns_branch(&branch).await.unwrap());
+    assert_eq!(run(&repo, &["rev-parse", &branch]), tip);
+    assert_eq!(run(&other, &["symbolic-ref", "HEAD"]).trim(), format!("refs/heads/{branch}"));
+    assert_eq!(run(&other, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(std::fs::read_to_string(other.join("unsaved")).unwrap(), "external work");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn failed_native_checkout_removes_only_its_partial_files_and_registration() {

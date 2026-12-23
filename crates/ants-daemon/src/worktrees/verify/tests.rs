@@ -611,6 +611,50 @@ async fn removing_a_safe_worktree_deletes_it_and_its_branch_and_notes_the_branch
 }
 
 #[tokio::test]
+async fn verified_removal_keeps_a_branch_checked_out_in_another_worktree_but_deletes_an_unclaimed_own_branch() {
+    let Some(fx) = fixture("verify-remove-linked", true).await else { return };
+    let w = fx.checkout("a").await;
+    let branch = "ants/dev-a/a";
+    let tip = head(&w);
+    let external = fx.home.join("external");
+    run(&fx.repo, &["worktree", "add", "--quiet", "--force", external.to_str().unwrap(), branch]);
+    std::fs::write(external.join("unsaved"), "external work").unwrap();
+    run(&w, &["switch", "--quiet", "-c", "fix/custom"]);
+    let verified = fx.safe("a").await;
+    assert_eq!(fx.remove("a", &verified).await, Outcome::Removed);
+    assert!(!w.exists());
+    assert!(fx.branches().contains(&branch.to_owned()));
+    assert_eq!(run(&fx.repo, &["rev-parse", &format!("refs/heads/{branch}")]).trim(), tip);
+    assert_eq!(run(&external, &["symbolic-ref", "HEAD"]).trim(), format!("refs/heads/{branch}"));
+    assert_eq!(head(&external), tip);
+    assert_eq!(std::fs::read_to_string(external.join("unsaved")).unwrap(), "external work");
+    assert!(fx.branches().contains(&"fix/custom".to_owned()), "the branch the removed checkout was on stays");
+
+    let unclaimed = fx.checkout("b").await;
+    let verified = fx.safe("b").await;
+    assert_eq!(fx.remove("b", &verified).await, Outcome::Removed);
+    assert!(!unclaimed.exists());
+    assert!(!fx.branches().contains(&"ants/dev-a/b".to_owned()), "an unclaimed own branch goes");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn verified_removal_does_not_wait_on_an_unrelated_registration_gitdir_fifo() {
+    let Some(fx) = fixture("verify-remove-fifo", true).await else { return };
+    let w = fx.checkout("a").await;
+    let verified = fx.safe("a").await;
+    let stuck = fx.repo.join(".git/worktrees/stuck");
+    std::fs::create_dir_all(&stuck).unwrap();
+    std::fs::write(stuck.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    assert!(Command::new("mkfifo").arg(stuck.join("gitdir")).status().unwrap().success());
+    let result = tokio::time::timeout(Duration::from_secs(15), fx.remove("a", &verified)).await;
+    assert!(matches!(result, Ok(Outcome::Removed)), "{result:?}");
+    assert!(!w.exists());
+    assert!(!fx.branches().contains(&"ants/dev-a/a".to_owned()));
+    assert!(stuck.join("gitdir").exists(), "an unrelated registration stays");
+}
+
+#[tokio::test]
 async fn work_that_came_since_the_check_keeps_the_worktree() {
     let Some(fx) = fixture("verify-since", true).await else { return };
     let w = fx.checkout("a").await;

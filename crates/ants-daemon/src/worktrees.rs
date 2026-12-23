@@ -659,7 +659,7 @@ impl Worktrees {
     }
 
     /// Create the thread's worktree at `path`, on its branch, made when missing. Tried again once failed, alone, after
-    /// forgetting the worktrees whose directory is gone; a branch the add made is deleted when that fails too.
+    /// forgetting the worktrees whose directory is gone; an unclaimed branch the add made is deleted when that fails too.
     async fn add(&self, thread: &ThreadId, path: &Path) -> Result<()> {
         let branch = self.branch(thread);
         let existed = self.has_branch(&branch).await;
@@ -716,8 +716,9 @@ impl Worktrees {
         if e.is::<PartialCheckout>() && new.is_some() && !locked && self.has_branch(branch).await {
             match self.owns_branch(branch).await {
                 Ok(true) => {
-                    // Left by the failed add, the branch would otherwise outlive the thread: no worktree tells of it.
-                    if let Err(e) = self.delete_branch(branch).await {
+                    if let Err(e) = self.branch_unclaimed(thread, branch).await {
+                        tracing::warn!(%thread, %branch, error = format!("{e:#}"), "keeping the branch of a failed worktree");
+                    } else if let Err(e) = self.delete_branch(branch).await {
                         tracing::warn!(%thread, %branch, error = format!("{e:#}"), "deleting the branch of a failed worktree");
                     }
                 }

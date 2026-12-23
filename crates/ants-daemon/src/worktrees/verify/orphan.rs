@@ -46,7 +46,7 @@ impl Worktrees {
         tokio::task::spawn_blocking(move || unclaimed(&common, &root, &reference, &heads)).await?
     }
 
-    /// Orphan branch cleanup checks HEADs, not unrelated `gitdir` backlinks that Git itself can wait on.
+    /// Branch cleanup checks HEADs, not unrelated `gitdir` backlinks that Git itself can wait on.
     pub(in crate::worktrees) async fn branch_unclaimed(
         &self,
         thread: &ants_proto::ThreadId,

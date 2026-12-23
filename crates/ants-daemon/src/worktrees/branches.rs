@@ -331,7 +331,7 @@ impl Worktrees {
     }
 
     /// Delete `branch`, whatever commits it holds, with its reflog, config (its description) and ownership, unless the
-    /// repository's `HEAD` is on it. An orphan caller checks linked worktree claims separately before deletion.
+    /// repository's `HEAD` is on it. Callers that protect linked checkout claims check them separately before deletion.
     pub(super) async fn delete_branch(&self, branch: &str) -> Result<()> {
         self.delete_branch_at(branch, None).await
     }

@@ -330,18 +330,31 @@ Once a worktree `W` passes all checks:
 - Remove `W` and its git worktree registration (`Worktrees::unregister`, falling back to `git worktree remove --force`
   + `git worktree prune` as today).
 - Delete `refs/heads/ants/<ant>/<thread>` (`Worktrees::delete_branch`), which is guaranteed safe because every commit on
-  it was verified on a fetched remote or in a merged PR. The orphan sweep independently checks that the daemon created
-  that exact branch for that thread and that no repository worktree still uses it. The stale registration of the
-  orphan's own missing checkout is ignored; another linked checkout still claiming the branch is kept even when offline.
-  The repository's HEAD and linked worktree claims are checked without a global `git worktree list` scan that can wait
-  on an unrelated registration. Reftable repositories use a timed Git lookup per worktree whose HEAD file is only a
-  placeholder; an unreadable HEAD keeps the branch. Only Git's detached exit status 1 proceeds to checking the commit.
-  An external Git can check out the branch between the claim check and deletion; the ref transaction does not lock
-  linked worktree HEADs, so this external race cannot be fully closed here.
+  it was verified on a fetched remote or in a merged PR, only if no other checkout claims it. Check `branch_unclaimed`
+  after clearing the thread's own checkout and registration, so its former registration cannot keep an unclaimed own
+  branch. The orphan sweep independently checks that the daemon created that exact branch for that thread and retains
+  its checkout and tip verification; a stale registration of the orphan's own missing checkout is ignored there too.
+  A surviving linked checkout still claiming the branch is kept even when offline; if removal cannot check or delete
+  the branch, the checkout still goes and the branch stays. The later orphan sweep can delete that branch once no
+  checkout claims it, the session has expired, the daemon created it and it holds no commit outside the repository's
+  `HEAD` or the default remote's default branch; otherwise it needs removal by hand.
+- `branch_unclaimed` checks the HEAD of the repository and of each registration without a global `git worktree list`
+  scan, and reads the `gitdir` backlink only of a registration that claims the branch. An unrelated registration with
+  an unreadable backlink therefore does not block failed-add cleanup or the removal of a registered checkout. A
+  checkout whose own registration is gone is stricter: `check_orphan` -> `unclaimed` reads every backlink, as any could
+  claim the directory, and an unreadable one keeps the checkout. Reftable repositories use a timed Git lookup per
+  worktree whose HEAD file is only a placeholder; an unreadable HEAD keeps the branch. Only Git's detached exit status
+  1 proceeds to checking the commit. An orphan's branch deletion still requires the verified tip to match in the ref
+  transaction. An external Git can check out the branch between the claim check and deletion; the ref transaction does
+  not lock linked worktree HEADs, so this external race cannot be fully closed here.
 - Do **not** delete custom local branches `B != ants/<ant>/<thread>` checked out in `W`: only `W` and its registration
   are removed, while `B` is recorded in `worktrees.json`'s `removed` map for recreation (below).
 - Because worktrees holding unpushed commits are now kept rather than deleted, `tell_kept_branches` on worktree removal
   is retired; kept worktrees are reported in `ants doctor` instead.
+
+A failed add clears its partial checkout and registration before calling `branch_unclaimed` on an owned branch it may
+delete: a retry can find that another checkout has since claimed that branch. An unclaimed daemon-owned branch left by a
+failed add is still deleted.
 
 ---
 

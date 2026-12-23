@@ -283,10 +283,14 @@ impl Worktrees {
             return Err(e);
         }
         let expected = (local.kind == Kind::Orphan).then(|| local.tips[0].sha.as_str());
-        if self.has_branch(&own).await
-            && let Err(e) = self.delete_branch_at(&own, expected).await
-        {
-            tracing::info!(%thread, branch = own, error = format!("{e:#}"), "keeping the removed worktree's branch");
+        if self.has_branch(&own).await {
+            let deletion = async {
+                self.branch_unclaimed(thread, &own).await?;
+                self.delete_branch_at(&own, expected).await
+            };
+            if let Err(e) = deletion.await {
+                tracing::info!(%thread, branch = own, error = format!("{e:#}"), "keeping the removed worktree's branch");
+            }
         }
         tracing::info!(%thread, worktree = %path.display(), "removed the thread's git worktree, nothing being lost");
         Ok(Outcome::Removed)
