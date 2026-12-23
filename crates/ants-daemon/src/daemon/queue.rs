@@ -45,6 +45,8 @@ pub(super) struct Thread {
     in_flight: Option<u64>,
     /// The message in flight, as `ants queue` lists it.
     running: Option<QueuedMessage>,
+    /// The task wake the running prompt can hand to a steering message, even through another steer.
+    running_wake: Option<String>,
     /// The level and sender of the escalation the message in flight carries, if any ([`superseded`]).
     running_escalation: Option<(u32, UserId)>,
     /// A failed message that is to be redelivered. Until it is back (or the deadline passes) the rest of the thread
@@ -127,6 +129,7 @@ impl Thread {
                 self.busy = false;
                 self.in_flight = None;
                 self.running = None;
+                self.running_wake = None;
                 self.running_escalation = None;
                 self.retry = None;
             }
@@ -383,7 +386,7 @@ impl Inbox<'_> {
         };
         let mut turns = Vec::new();
         for thread in ready {
-            while let Some((incoming, msg)) = next_turn(threads, thread.clone()) {
+            while let Some((incoming, msg)) = next_turn(threads, thread.clone(), self.ant) {
                 if let Some(t) = threads.get_mut(&thread) {
                     self.queue_moved(&thread, t, incoming.envelope.id);
                 }
@@ -443,8 +446,9 @@ impl Inbox<'_> {
         } else if !settled && let Some(steered) = self.steer(&incoming, &thread, t) {
             let at = t.steered_at(None);
             let joins = steered == Steered::Joining;
+            let takeover = t.running_wake.clone();
             tracing::info!(%thread, by = %incoming.envelope.from, ahead = at, joins, "a message steers the thread");
-            t.waiting.insert(at, (Incoming { steered, ..incoming }, msg));
+            t.waiting.insert(at, (Incoming { steered, takeover, ..incoming }, msg));
             let behind = t.waiting.iter().map(|(waiting, _)| waiting.envelope.id).enumerate().skip(at + 1);
             for (before, message) in behind.filter(|(_, message)| t.queued.contains(message)) {
                 status::publish(self.client, self.ant, &thread, StatusUpdate::Queued { message, ahead: before + 1 });
@@ -696,7 +700,7 @@ fn superseded(ant: &UserId, incoming: &Incoming, t: &Thread) -> Option<usize> {
 
 /// The thread's next message to prompt, unless one is in flight, being answered by the prompt it joined, or waiting
 /// for a redelivery; a message joining the prompt in flight starts at once. Forgets a thread with nothing left in hand.
-fn next_turn(threads: &mut HashMap<ThreadId, Thread>, thread: ThreadId) -> Option<InHand> {
+fn next_turn(threads: &mut HashMap<ThreadId, Thread>, thread: ThreadId, ant: &UserId) -> Option<InHand> {
     let Entry::Occupied(mut entry) = threads.entry(thread) else { return None };
     let t = entry.get_mut();
     if t.retry.is_some() || t.gated || t.worktree_wait.is_some() {
@@ -722,6 +726,9 @@ fn next_turn(threads: &mut HashMap<ThreadId, Thread>, thread: ThreadId) -> Optio
             t.in_flight = stream_seq(&msg);
             t.running = queued_message(&incoming, &msg, Place::Running);
             let envelope = &incoming.envelope;
+            t.running_wake = crate::tasks::wake_progress::envelope_id(envelope, ant)
+                .map(str::to_owned)
+                .or_else(|| incoming.takeover.clone());
             t.running_escalation = envelope.escalation.as_ref().map(|e| (e.level, envelope.from.clone()));
             Some((incoming, msg))
         }

@@ -52,6 +52,13 @@ pub(crate) enum Stage {
     Reconciled,
 }
 
+pub(crate) fn envelope_id<'a>(envelope: &'a Envelope, ant: &UserId) -> Option<&'a str> {
+    if envelope.to != *ant || envelope.wake_provider() != Some(crate::provider::ANTS) {
+        return None;
+    }
+    envelope.wake_id().filter(|id| wake_attempt(id).is_some())
+}
+
 impl Progress {
     pub(crate) fn new(kv: DirectKv, ant: UserId) -> Self {
         Self { kv, ant, changed: Arc::default(), reconciled: Arc::default(), starts: Arc::default() }
@@ -70,10 +77,7 @@ impl Progress {
     }
 
     pub(crate) fn envelope_id<'a>(&self, envelope: &'a Envelope) -> Option<&'a str> {
-        if envelope.to != self.ant || envelope.wake_provider() != Some(crate::provider::ANTS) {
-            return None;
-        }
-        envelope.wake_id().filter(|id| wake_attempt(id).is_some())
+        envelope_id(envelope, &self.ant)
     }
 
     pub(crate) async fn note(&self, id: &str, stage: Stage, at: DateTime<Utc>) {

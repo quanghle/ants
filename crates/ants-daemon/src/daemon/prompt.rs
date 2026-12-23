@@ -888,7 +888,8 @@ impl Inbox<'_> {
         let mut reported = None;
         let attempt = self.mcp.and_then(|mcp| mcp.task_attempt(thread));
         let fallback = self.prompt_fallback(thread, attempt.as_deref());
-        let (mut wake, waiting) = WakePrompt::new(self.wake_progress, self.workload, envelope);
+        let (mut wake, waiting) =
+            WakePrompt::new(self.wake_progress, self.workload, envelope, incoming.takeover.as_deref());
         let checkout_succeeded = || self.holds.worktree.checkout_succeeded(thread);
         let run = self.pool.run_for(thread, prompt, fallback, attempt, waiting, Some(&checkout_succeeded));
         let prompt = self.telling_mcp_sign_ins(incoming, run);
@@ -1307,7 +1308,9 @@ fn limit_of(cut: Option<String>, reached: Option<Limit>) -> Option<Limit> {
 }
 
 struct WakePrompt<'a> {
-    wake: Option<(&'a crate::tasks::wake_progress::Progress, &'a str)>,
+    progress: Option<&'a crate::tasks::wake_progress::Progress>,
+    wake: Option<&'a str>,
+    takeover: Option<&'a str>,
     workload: &'a crate::colony::Workload,
     envelope: &'a Envelope,
     capacity: Option<tokio::sync::watch::Receiver<Option<ants_proto::WakeCapacityHold>>>,
@@ -1325,10 +1328,14 @@ impl<'a> WakePrompt<'a> {
         progress: Option<&'a crate::tasks::wake_progress::Progress>,
         workload: &'a crate::colony::Workload,
         envelope: &'a Envelope,
+        takeover: Option<&'a str>,
     ) -> (Self, Option<crate::pool::CapacityReporter>) {
-        let wake = progress.and_then(|progress| Some((progress, progress.envelope_id(envelope)?)));
+        let wake = progress.and_then(|progress| progress.envelope_id(envelope));
         let (sender, capacity) = wake.map(|_| tokio::sync::watch::channel(None)).unzip();
-        (Self { wake, workload, envelope, capacity, admission_seen: false, start_seen: false }, sender)
+        (
+            Self { progress, wake, takeover, workload, envelope, capacity, admission_seen: false, start_seen: false },
+            sender,
+        )
     }
 
     async fn event(&mut self, measured: &mut Measured) -> Option<WakeEvent> {
@@ -1355,7 +1362,7 @@ impl<'a> WakePrompt<'a> {
         use crate::tasks::wake_progress::Stage;
         match event {
             Some(WakeEvent::Capacity(hold)) => {
-                if let Some((progress, id)) = self.wake {
+                if let (Some(progress), Some(id)) = (self.progress, self.wake) {
                     progress.note(id, Stage::Capacity(hold), chrono::Utc::now()).await;
                 }
             }
@@ -1370,7 +1377,7 @@ impl<'a> WakePrompt<'a> {
     async fn admitted(&self, measured: &mut Measured, at: tokio::time::Instant) {
         measured.admitted(at);
         self.workload.admitted(&self.envelope.thread_id, self.envelope.id);
-        if let Some((progress, id)) = self.wake {
+        if let (Some(progress), Some(id)) = (self.progress, self.wake) {
             progress.note(id, crate::tasks::wake_progress::Stage::Admitted, wall_time_of(at)).await;
         }
     }
@@ -1385,10 +1392,18 @@ impl<'a> WakePrompt<'a> {
     }
 
     fn observe_start(&mut self, measured: &Measured, worked: bool) {
-        let Some((progress, id)) = self.wake.filter(|_| !self.start_seen) else { return };
+        let Some(progress) = self.progress.filter(|_| !self.start_seen) else { return };
+        if self.wake.is_none() && self.takeover.is_none() {
+            return;
+        }
         if let Some(at) = measured.first_progress(worked) {
             self.start_seen = true;
-            progress.observe_start(id, at);
+            if let Some(id) = self.wake {
+                progress.observe_start(id, at);
+            }
+            if let Some(id) = self.takeover.filter(|id| Some(*id) != self.wake) {
+                progress.observe_start(id, at);
+            }
         }
     }
 }

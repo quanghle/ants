@@ -213,7 +213,15 @@ impl Inbox<'_> {
             Some(late) => late,
             None => return None,
         };
-        Some(Incoming { envelope, post: None, resume: None, task_channel: None, steered: Steered::No, late })
+        Some(Incoming {
+            envelope,
+            post: None,
+            resume: None,
+            task_channel: None,
+            steered: Steered::No,
+            takeover: None,
+            late,
+        })
     }
 
     /// Check the `on_behalf_of` of `envelope`, which arrived on its sender's subject: a forged one is cleared, so the
@@ -322,7 +330,15 @@ impl Inbox<'_> {
         }
         let envelope = channel::as_envelope(&post, self.ant);
         let posted = Some(Box::new(Posted { post, triage, owned, description, task }));
-        Some(Incoming { envelope, post: posted, resume: None, task_channel: None, steered: Steered::No, late: false })
+        Some(Incoming {
+            envelope,
+            post: posted,
+            resume: None,
+            task_channel: None,
+            steered: Steered::No,
+            takeover: None,
+            late: false,
+        })
     }
 
     /// What `post`, in `msg`, asks of the ant, [`channel::wake`] having said `woken`, given the channel's `entry`: a

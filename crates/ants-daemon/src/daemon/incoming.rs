@@ -27,6 +27,8 @@ pub(super) struct Incoming {
     pub(super) task_channel: Option<ChannelId>,
     /// How the message steered its thread.
     pub(super) steered: Steered,
+    /// The task wake a prompt this message steered had yet to start; a later steer can carry it on.
+    pub(super) takeover: Option<String>,
     /// Whether it is a reply to an `ask_ant` or `route` call that gave up ([`crate::mcp::Claim::Late`]).
     pub(super) late: bool,
 }

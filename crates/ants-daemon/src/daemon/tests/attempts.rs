@@ -180,6 +180,120 @@ impl Attempted {
     }
 }
 
+async fn fired_wake(attempted: &Attempted, bus: &Bus) -> (Envelope, String) {
+    attempted.start_settled(&bus.dev).await;
+    let fence = attempted.task().await.live_attempt().unwrap().fence;
+    let wait = WaitSpec { kind: WaitKind::Time, on: None, deadline: chrono::Utc::now() + chrono::TimeDelta::hours(1) };
+    let change = |change| {
+        let mut request =
+            TaskRequest::new(&Requester::Ant(bus.dev.clone()), TaskOp::Change { task: attempted.task.clone(), change });
+        request.fence = Some(fence);
+        request
+    };
+    applied(attempted.keeping.ask(&change(TaskChange::WaitSet { wait })).await.unwrap());
+    let fire = TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None, answered_by: None };
+    applied(attempted.keeping.ask(&change(fire)).await.unwrap());
+    let task = attempted.task().await;
+    let id = task.wait.as_ref().unwrap().wake_id(&attempted.task);
+    let envelope =
+        Envelope::on_thread(attempted.thread.clone(), bus.dev.clone(), bus.dev.clone(), "hold:\nsilent-cancel")
+            .woken_by(crate::provider::ANTS)
+            .waking(id.clone());
+    (envelope, id)
+}
+
+async fn admitted_unstarted(progress: &crate::tasks::wake_progress::Progress, id: &str) -> ants_proto::WakeRecord {
+    eventually_every(Duration::from_millis(10), WAIT, "the wake was not admitted without output", async || {
+        progress.get(id).await.unwrap().is_some_and(|r| r.admitted_at.is_some())
+    })
+    .await;
+    let record = progress.get(id).await.unwrap().unwrap();
+    assert!(record.started_at.is_none(), "{record:?}");
+    record
+}
+
+#[tokio::test]
+async fn a_wake_steered_before_output_starts_when_its_takeover_progresses_and_the_takeover_ends_normally() {
+    let Some((mut bus, _)) = Bus::start().await else { return };
+    let (attempted, events) = Attempted::on(&mut bus).await;
+    let (launch, log, gate) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let progress = crate::tasks::wake_progress::Progress::new(bus.markers.clone(), bus.dev.clone());
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let (_trace, steered) = observe_retry("ants_daemon::daemon::prompt", "cancelling the prompt", None);
+    let check = async {
+        let (wake, id) = fired_wake(&attempted, &bus).await;
+        bus::publish(&bus.js, &wake).await.unwrap();
+        admitted_unstarted(&progress, &id).await;
+        bus.send_ant_steering(&attempted.thread, "tools 1\nhold-again\nsilent-end").await;
+        timeout(WAIT, steered.notified()).await.expect("the steering message to cut the wake");
+        gate.add_permits(1);
+        let record = until_wake_started(&progress, &id).await;
+        assert!(record.admitted_at.is_some() && record.admitted_at <= record.started_at);
+        assert_eq!(record.reconcile_attempts, 0);
+        assert!(!attempted.reminded_or_stalled().await, "the steered turn itself needs no declaration");
+        let task = attempted.task().await;
+        bus.workload.wake_telemetry(Some(ants_proto::WakeTelemetry {
+            version: 1,
+            truncated: false,
+            wakes: vec![record],
+            queue: None,
+        }));
+        let mut worker = ants_test_support::colony_entry(bus.dev.as_str(), "m");
+        bus.workload.stamp(&mut worker);
+        let resume = ants_client::tasks::Resume::of(&task, &[worker], chrono::Utc::now()).unwrap();
+        assert_eq!(resume.state, ants_client::tasks::ResumeState::Started);
+        assert!(resume.turn_started_at.is_some());
+        assert!(resume.label(chrono::Utc::now()).contains("resume started"));
+        gate.add_permits(1);
+        attempted.until_sent(1).await;
+        assert!(attempted.reminded_or_stalled().await, "the takeover that declared nothing needs the reminder");
+        assert_eq!(log.locked().cancelled, 0);
+        ctrl_c.add_permits(1);
+    };
+    let kept = attempted.attempts(&bus, &pool);
+    tokio::select! {
+        ((), ()) = async { tokio::join!(bus.serve(&pool, &ctrl_c), check) } => {}
+        () = kept.run(events) => unreachable!("the attempts are kept until dropped"),
+    }
+}
+
+#[tokio::test]
+async fn a_silent_takeover_neither_starts_its_steered_wake_nor_bypasses_the_turn_end_rule() {
+    let Some((mut bus, _)) = Bus::start().await else { return };
+    let (attempted, events) = Attempted::on(&mut bus).await;
+    let (launch, log, gate) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let progress = crate::tasks::wake_progress::Progress::new(bus.markers.clone(), bus.dev.clone());
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let (_trace, steered) = observe_retry("ants_daemon::daemon::prompt", "cancelling the prompt", None);
+    let check = async {
+        let (wake, id) = fired_wake(&attempted, &bus).await;
+        bus::publish(&bus.js, &wake).await.unwrap();
+        admitted_unstarted(&progress, &id).await;
+        bus.send_ant_steering(&attempted.thread, "hold:\nsilent-cancel").await;
+        timeout(WAIT, steered.notified()).await.expect("the steering message to cut the wake");
+        gate.add_permits(1);
+        until("the takeover to reach the harness", || log.locked().prompted == 2).await;
+        assert!(progress.get(&id).await.unwrap().unwrap().started_at.is_none());
+        assert!(!attempted.reminded_or_stalled().await);
+        gate.add_permits(1);
+        attempted.until_sent(1).await;
+        assert!(attempted.reminded_or_stalled().await);
+        assert!(progress.get(&id).await.unwrap().unwrap().started_at.is_none());
+        bus.send(&attempted.thread, "silent-cancel").await;
+        attempted.until(TaskState::Stalled).await;
+        assert_eq!(attempted.sent.locked().len(), 1, "only the one reminder, then a stall");
+        assert!(progress.get(&id).await.unwrap().unwrap().started_at.is_none());
+        ctrl_c.add_permits(1);
+    };
+    let kept = attempted.attempts(&bus, &pool);
+    tokio::select! {
+        ((), ()) = async { tokio::join!(bus.serve(&pool, &ctrl_c), check) } => {}
+        () = kept.run(events) => unreachable!("the attempts are kept until dropped"),
+    }
+}
+
 #[tokio::test]
 async fn a_task_attempt_read_timeout_waits_without_spending_a_delivery_attempt() {
     let stall = super::super::holds::Stall::default();

@@ -793,7 +793,9 @@ show the resume separately from task state:
 - **Delivered** means the daemon observed delivery of the matching wake. The age starts at delivery.
 - **Admitted** means the wake reached an available harness slot. The age starts at admission.
 - **Started** means the daemon observed turn activity or successful completion for the matching wake. The time is
-  an observation of that turn and carries no claim about whether the turn is still running.
+  an observation of that turn and carries no claim about whether the turn is still running. A steering message that
+  cuts the wake before it produces output can take that turn over: its progress starts the same resume. A takeover
+  that has not started does not mark the wake started, and its own end still follows the turn-end rule.
 - **Unknown** means the worker's current snapshot has no usable evidence for this wait. This includes older
   daemons, expired or omitted observations, and person replies with no matching synthetic wake.
 
