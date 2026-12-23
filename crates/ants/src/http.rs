@@ -12,6 +12,13 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsConnector, rustls};
 
+const ERROR_BODY_LIMIT: usize = 64 * 1024;
+const ERROR_BODY_WAIT: Duration = Duration::from_secs(2);
+const STREAM_OPEN_WAIT: Duration = Duration::from_secs(5);
+const CALL_BODY_LIMIT: usize = 16 * 1024 * 1024;
+const CALL_BODY_WAIT: Duration = Duration::from_secs(30);
+const CALL_HEADER_WAIT: Duration = Duration::from_secs(5);
+
 #[derive(Clone)]
 pub(crate) struct HttpApi {
     server: String,
@@ -50,32 +57,38 @@ impl HttpApi {
         serde_json::from_slice(&answer.body).context("invalid service version")
     }
 
-    async fn send(&self, request: HttpRequest) -> Result<Response<Incoming>> {
-        let response = tokio::time::timeout(Duration::from_secs(15), self.send_once(request.clone()))
-            .await
-            .context("service headers timed out")??;
-        if response.status() != hyper::StatusCode::UNAUTHORIZED {
-            return Ok(response);
-        }
-        let status = response.status().as_u16();
-        let headers = response
-            .headers()
-            .iter()
-            .map(|(name, value)| (name.to_string(), String::from_utf8_lossy(value.as_bytes()).into_owned()))
-            .collect();
-        let body = body(response.into_body()).await?;
-        let answer = HttpAnswer { status, headers, body };
-        if let Ok(Some(problem)) = answer.problem()
-            && problem.code == ants_proto::api::ErrorCode::ClockSkew
-            && let Some(time) = problem.server_time
-        {
-            let offset = time.signed_duration_since(chrono::Utc::now());
-            *self.clock.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(offset);
-            return tokio::time::timeout(Duration::from_secs(15), self.send_once(request))
+    async fn send(
+        &self,
+        request: HttpRequest,
+        header_wait: Duration,
+        deadline: tokio::time::Instant,
+    ) -> Result<Response<Incoming>> {
+        let mut retried = false;
+        loop {
+            let header_deadline = (tokio::time::Instant::now() + header_wait).min(deadline);
+            let response = tokio::time::timeout_at(header_deadline, self.send_once(request.clone()))
                 .await
-                .context("service headers timed out")?;
+                .map_err(|_| ApiError::TimedOut)??;
+            if response.status() != hyper::StatusCode::UNAUTHORIZED {
+                return Ok(response);
+            }
+            let (mut answer, incoming) = answer(response);
+            let wait = ERROR_BODY_WAIT.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+            let (body, failure) = read_body(incoming, ERROR_BODY_LIMIT, wait).await;
+            answer.body = body;
+            answer.body_error = failure;
+            if !retried
+                && let Ok(Some(problem)) = answer.problem()
+                && problem.code == ants_proto::api::ErrorCode::ClockSkew
+                && let Some(time) = problem.server_time
+            {
+                let offset = time.signed_duration_since(chrono::Utc::now());
+                *self.clock.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(offset);
+                retried = true;
+                continue;
+            }
+            return Err(answer.into_error().into());
         }
-        Err(answer.into_error().into())
     }
 
     async fn send_once(&self, request: HttpRequest) -> Result<Response<Incoming>> {
@@ -170,30 +183,40 @@ impl Api for HttpApi {
 
     fn call(&self, request: HttpRequest) -> Pending<'_, Result<HttpAnswer, ApiError>> {
         Box::pin(async move {
-            let response = self.send(request).await.map_err(api_error)?;
-            let status = response.status().as_u16();
-            let headers = response
-                .headers()
-                .iter()
-                .map(|(name, value)| (name.to_string(), String::from_utf8_lossy(value.as_bytes()).into_owned()))
-                .collect();
-            let body = body(response.into_body()).await.map_err(api_error)?;
-            Ok(HttpAnswer { status, headers, body })
+            let deadline = tokio::time::Instant::now() + CALL_BODY_WAIT;
+            let response = self.send(request, CALL_HEADER_WAIT, deadline).await.map_err(api_error)?;
+            let (mut answer, body) = answer(response);
+            let (limit, wait) = if answer.status >= 400 {
+                (ERROR_BODY_LIMIT, ERROR_BODY_WAIT)
+            } else {
+                (CALL_BODY_LIMIT, CALL_BODY_WAIT)
+            };
+            let wait = wait.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+            let (body, failure) = read_body(body, limit, wait).await;
+            if answer.status < 400
+                && let Some(failure) = failure
+            {
+                return Err(other(failure));
+            }
+            answer.body = body;
+            if answer.status >= 400 {
+                answer.body_error = failure;
+            }
+            Ok(answer)
         })
     }
 
     fn stream(&self, request: HttpRequest) -> Pending<'_, Result<Box<dyn Events>, ApiError>> {
         Box::pin(async move {
-            let response = self.send(request).await.map_err(api_error)?;
+            let deadline = tokio::time::Instant::now() + STREAM_OPEN_WAIT;
+            let response = self.send(request, STREAM_OPEN_WAIT, deadline).await.map_err(api_error)?;
             if response.status() != hyper::StatusCode::OK {
-                let status = response.status().as_u16();
-                let headers = response
-                    .headers()
-                    .iter()
-                    .map(|(name, value)| (name.to_string(), String::from_utf8_lossy(value.as_bytes()).into_owned()))
-                    .collect();
-                let body = body(response.into_body()).await.map_err(api_error)?;
-                return Err(HttpAnswer { status, headers, body }.into_error());
+                let (mut answer, body) = answer(response);
+                let wait = ERROR_BODY_WAIT.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+                let (body, failure) = read_body(body, ERROR_BODY_LIMIT, wait).await;
+                answer.body = body;
+                answer.body_error = failure;
+                return Err(answer.into_error());
             }
             Ok(Box::new(Stream {
                 body: response.into_body(),
@@ -206,17 +229,43 @@ impl Api for HttpApi {
     }
 }
 
-fn other(error: impl std::fmt::Display) -> ApiError {
-    ApiError::Other(error.to_string())
+fn answer(response: Response<Incoming>) -> (HttpAnswer, Incoming) {
+    let (parts, body) = response.into_parts();
+    let mut answer = HttpAnswer::new(parts.status.as_u16(), Vec::new());
+    answer.headers = parts
+        .headers
+        .iter()
+        .map(|(name, value)| (name.to_string(), String::from_utf8_lossy(value.as_bytes()).into_owned()))
+        .collect();
+    (answer, body)
 }
 
-async fn body(body: Incoming) -> Result<Vec<u8>> {
-    tokio::time::timeout(Duration::from_secs(15), body.collect())
-        .await
-        .context("service body timed out")?
-        .map_err(transport)
-        .map_err(anyhow::Error::from)
-        .map(|body| body.to_bytes().to_vec())
+async fn read_body(mut body: Incoming, limit: usize, wait: Duration) -> (Vec<u8>, Option<String>) {
+    let mut bytes = Vec::new();
+    let result = tokio::time::timeout(wait, async {
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(transport)?;
+            if let Ok(data) = frame.into_data() {
+                if data.len() > limit - bytes.len() {
+                    bytes.extend_from_slice(&data[..limit - bytes.len()]);
+                    return Err(other(format!("HTTP response body exceeded {limit} bytes")));
+                }
+                bytes.extend_from_slice(&data);
+            }
+        }
+        Ok(())
+    })
+    .await;
+    let failure = match result {
+        Ok(Ok(())) => None,
+        Ok(Err(failure)) => Some(failure.to_string()),
+        Err(_) => Some("HTTP response body timed out".to_owned()),
+    };
+    (bytes, failure)
+}
+
+fn other(error: impl std::fmt::Display) -> ApiError {
+    ApiError::Other(error.to_string())
 }
 
 fn transport(error: hyper::Error) -> ApiError {
@@ -366,10 +415,23 @@ fn frame(frame: &str) -> Result<Option<(Event, Option<String>)>, ApiError> {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
 
     fn parse(frame: &str) -> Result<Option<Event>, ApiError> {
         super::frame(frame).map(|value| value.map(|(event, _)| event))
+    }
+
+    async fn request(socket: &mut TcpStream) {
+        let mut bytes = Vec::new();
+        while !bytes.ends_with(b"\r\n\r\n") {
+            bytes.push(socket.read_u8().await.unwrap());
+        }
+    }
+
+    async fn chunk(socket: &mut TcpStream, data: &[u8]) -> std::io::Result<()> {
+        socket.write_all(format!("{:x}\r\n", data.len()).as_bytes()).await?;
+        socket.write_all(data).await?;
+        socket.write_all(b"\r\n").await
     }
 
     #[test]
@@ -761,6 +823,338 @@ mod tests {
                 );
             }
         }
+        fake.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_endless_failed_stream_open_keeps_the_prefix_and_headers_and_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        let fake = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            request(&mut socket).await;
+            socket
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nTransfer-Encoding: chunked\r\nRetry-After: 13\r\nX-Upstream: edge\r\n\r\n")
+                .await
+                .unwrap();
+            chunk(&mut socket, b"gateway: ").await.unwrap();
+            let mut ticks = tokio::time::interval(Duration::from_millis(100));
+            ticks.tick().await;
+            loop {
+                tokio::select! {
+                    _ = &mut stopped => break,
+                    _ = ticks.tick() => if chunk(&mut socket, b"x").await.is_err() { break; },
+                }
+            }
+        });
+        let api = HttpApi::new(&server).unwrap();
+        let start = std::time::Instant::now();
+        let error = tokio::time::timeout(
+            Duration::from_secs(6),
+            api.stream(HttpRequest::new("GET", "/v1/colonies/test/events", Vec::new())),
+        )
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+        let elapsed = start.elapsed();
+        stop.send(()).unwrap();
+        fake.await.unwrap();
+        assert!(elapsed >= ERROR_BODY_WAIT && elapsed < Duration::from_secs(5), "{elapsed:?}");
+        assert!(matches!(&error, ApiError::Http(_)));
+        assert_eq!(error.to_string(), "HTTP 502");
+        let raw = error.http_answer().unwrap();
+        assert_eq!(raw.status, 502);
+        assert_eq!(raw.header_value("retry-after"), Some("13"));
+        assert_eq!(raw.header_value("x-upstream"), Some("edge"));
+        assert!(raw.body.starts_with(b"gateway: "));
+        assert!(raw.body.len() < ERROR_BODY_LIMIT);
+        assert_eq!(raw.body_error.as_deref(), Some("HTTP response body timed out"));
+    }
+
+    #[tokio::test]
+    async fn a_delayed_failed_stream_open_uses_the_deadline_from_the_request_start() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let fake = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            request(&mut socket).await;
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            socket
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nTransfer-Encoding: chunked\r\nRetry-After: 23\r\n\r\n")
+                .await
+                .unwrap();
+            chunk(&mut socket, b"gateway").await.unwrap();
+            stopped.await.unwrap();
+        });
+        let api = HttpApi::new(&server).unwrap();
+        let start = std::time::Instant::now();
+        let error = tokio::time::timeout(
+            STREAM_OPEN_WAIT + Duration::from_millis(750),
+            api.stream(HttpRequest::new("GET", "/v1/colonies/test/events", Vec::new())),
+        )
+        .await
+        .expect("delayed failed headers must not restart the stream-open deadline")
+        .err()
+        .unwrap();
+        assert!(start.elapsed() >= Duration::from_secs(4));
+        let raw = error.http_answer().unwrap();
+        assert_eq!(raw.status, 502);
+        assert_eq!(raw.header_value("retry-after"), Some("23"));
+        assert_eq!(raw.body, b"gateway");
+        assert_eq!(raw.body_error.as_deref(), Some("HTTP response body timed out"));
+        stop.send(()).unwrap();
+        fake.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_delayed_401_keeps_its_status_headers_and_prefix_for_streams_and_calls() {
+        for stream in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let server = format!("http://{}", listener.local_addr().unwrap());
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let fake = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                request(&mut socket).await;
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                socket
+                    .write_all(b"HTTP/1.1 401 Unauthorized\r\nTransfer-Encoding: chunked\r\nRetry-After: 23\r\nX-Upstream: edge\r\n\r\n")
+                    .await
+                    .unwrap();
+                chunk(&mut socket, b"partial").await.unwrap();
+                stopped.await.unwrap();
+            });
+            let api = HttpApi::new(&server).unwrap();
+            let start = std::time::Instant::now();
+            let error = tokio::time::timeout(Duration::from_secs(7), async {
+                if stream {
+                    api.stream(HttpRequest::new("GET", "/v1/colonies/test/events", Vec::new())).await.err().unwrap()
+                } else {
+                    api.call(HttpRequest::new("GET", "/v1/version", Vec::new())).await.unwrap_err()
+                }
+            })
+            .await
+            .expect("delayed 401 must retain its own bounded body deadline");
+            let elapsed = start.elapsed();
+            if stream {
+                assert!(elapsed >= Duration::from_millis(4900) && elapsed < Duration::from_millis(6500), "{elapsed:?}");
+            } else {
+                assert!(elapsed >= Duration::from_millis(5900) && elapsed < Duration::from_millis(7000), "{elapsed:?}");
+            }
+            let raw = error.http_answer().expect("delayed 401 must retain the HTTP answer");
+            assert_eq!(raw.status, 401);
+            assert_eq!(raw.header_value("retry-after"), Some("23"));
+            assert_eq!(raw.header_value("x-upstream"), Some("edge"));
+            assert_eq!(raw.body, b"partial");
+            assert_eq!(raw.body_error.as_deref(), Some("HTTP response body timed out"));
+            stop.send(()).unwrap();
+            fake.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_open_without_response_headers_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let (ready, received) = tokio::sync::oneshot::channel();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let fake = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            request(&mut socket).await;
+            ready.send(()).unwrap();
+            stopped.await.unwrap();
+        });
+        let api = HttpApi::new(&server).unwrap();
+        let (received, error) = tokio::join!(received, async {
+            tokio::time::timeout(
+                STREAM_OPEN_WAIT + Duration::from_secs(2),
+                api.stream(HttpRequest::new("GET", "/v1/colonies/test/events", Vec::new())),
+            )
+            .await
+            .unwrap()
+            .err()
+            .unwrap()
+        });
+        received.unwrap();
+        assert_eq!(error, ApiError::TimedOut);
+        assert_eq!(error.http_answer(), None);
+        stop.send(()).unwrap();
+        fake.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_call_without_response_headers_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let (ready, received) = tokio::sync::oneshot::channel();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let fake = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            request(&mut socket).await;
+            ready.send(()).unwrap();
+            stopped.await.unwrap();
+        });
+        let api = HttpApi::new(&server).unwrap();
+        let (received, error) = tokio::join!(received, async {
+            tokio::time::timeout(Duration::from_secs(6), api.call(HttpRequest::new("GET", "/v1/version", Vec::new())))
+                .await
+                .expect("ordinary HTTP calls must bound the wait for headers")
+                .unwrap_err()
+        });
+        received.unwrap();
+        assert_eq!(error, ApiError::TimedOut);
+        assert_eq!(error.http_answer(), None);
+        stop.send(()).unwrap();
+        fake.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_failed_call_with_a_stalled_body_keeps_the_prefix_and_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let fake = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            request(&mut socket).await;
+            socket
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nTransfer-Encoding: chunked\r\nRetry-After: 19\r\nX-Upstream: edge\r\n\r\n")
+                .await
+                .unwrap();
+            chunk(&mut socket, b"partial").await.unwrap();
+            stopped.await.unwrap();
+        });
+        let api = HttpApi::new(&server).unwrap();
+        let answer =
+            tokio::time::timeout(Duration::from_secs(4), api.call(HttpRequest::new("GET", "/v1/version", Vec::new())))
+                .await
+                .expect("ordinary failed bodies must have a deadline")
+                .unwrap();
+        assert_eq!(answer.status, 503);
+        assert_eq!(answer.header_value("retry-after"), Some("19"));
+        assert_eq!(answer.header_value("x-upstream"), Some("edge"));
+        assert_eq!(answer.body, b"partial");
+        assert_eq!(answer.body_error.as_deref(), Some("HTTP response body timed out"));
+        stop.send(()).unwrap();
+        fake.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_streams_accept_exactly_the_bounded_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let fake = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            request(&mut socket).await;
+            socket
+                .write_all(
+                    format!("HTTP/1.1 502 Bad Gateway\r\nContent-Length: {ERROR_BODY_LIMIT}\r\nRetry-After: 7\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+            socket.write_all(&vec![b'x'; ERROR_BODY_LIMIT]).await.unwrap();
+        });
+        let api = HttpApi::new(&server).unwrap();
+        let error = api.stream(HttpRequest::new("GET", "/v1/colonies/test/events", Vec::new())).await.err().unwrap();
+        let raw = error.http_answer().unwrap();
+        assert_eq!(raw.status, 502);
+        assert_eq!(raw.header_value("retry-after"), Some("7"));
+        assert_eq!(raw.body, vec![b'x'; ERROR_BODY_LIMIT]);
+        assert_eq!(raw.body_error, None);
+        fake.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_streams_and_calls_keep_only_the_bounded_prefix_and_a_broken_body_is_reported() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let fake = tokio::spawn(async move {
+            for (status, kind) in [
+                ("502 Bad Gateway", "oversize"),
+                ("503 Service Unavailable", "oversize"),
+                ("502 Bad Gateway", "broken"),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                request(&mut socket).await;
+                socket
+                    .write_all(
+                        format!("HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\nRetry-After: 17\r\n\r\n")
+                            .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                if kind == "oversize" {
+                    let data = vec![b'x'; 4096];
+                    for _ in 0..(ERROR_BODY_LIMIT / data.len() + 1) {
+                        if chunk(&mut socket, &data).await.is_err() {
+                            break;
+                        }
+                    }
+                } else {
+                    chunk(&mut socket, b"partial").await.unwrap();
+                    socket.shutdown().await.unwrap();
+                }
+            }
+        });
+        let api = HttpApi::new(&server).unwrap();
+        let stream = api.stream(HttpRequest::new("GET", "/v1/colonies/test/events", Vec::new())).await.err().unwrap();
+        assert!(matches!(&stream, ApiError::Http(_)));
+        let call = api.call(HttpRequest::new("GET", "/v1/version", Vec::new())).await.unwrap();
+        for (raw, status) in [(stream.http_answer().unwrap(), 502), (&call, 503)] {
+            assert_eq!(raw.status, status);
+            assert_eq!(raw.header_value("Retry-After"), Some("17"));
+            assert_eq!(raw.body, vec![b'x'; ERROR_BODY_LIMIT]);
+            assert_eq!(raw.body_error, Some(format!("HTTP response body exceeded {ERROR_BODY_LIMIT} bytes")));
+        }
+        let broken = api.stream(HttpRequest::new("GET", "/v1/colonies/test/events", Vec::new())).await.err().unwrap();
+        let raw = broken.http_answer().unwrap();
+        assert_eq!(raw.status, 502);
+        assert_eq!(raw.header_value("retry-after"), Some("17"));
+        assert_eq!(raw.body, b"partial");
+        assert!(raw.body_error.as_ref().is_some_and(|error| !error.is_empty()));
+        fake.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn successful_calls_allow_an_entire_attachment_and_refuse_oversized_bodies() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let fake = tokio::spawn(async move {
+            for size in
+                [usize::try_from(ants_proto::MAX_ATTACHMENT_SIZE).unwrap(), CALL_BODY_LIMIT, CALL_BODY_LIMIT + 1]
+            {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                request(&mut socket).await;
+                socket
+                    .write_all(
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n").as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                let data = vec![b'y'; 64 * 1024];
+                for offset in (0..size).step_by(data.len()) {
+                    if socket.write_all(&data[..data.len().min(size - offset)]).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let api = HttpApi::new(&server).unwrap();
+        let path = "/v1/colonies/test/attachments/test";
+        let answer = api.call(HttpRequest::new("GET", path, Vec::new())).await.unwrap();
+        assert_eq!(answer.status, 200);
+        assert_eq!(answer.body.len(), usize::try_from(ants_proto::MAX_ATTACHMENT_SIZE).unwrap());
+        assert!(answer.body.iter().all(|byte| *byte == b'y'));
+        assert_eq!(answer.body_error, None);
+        let answer = api.call(HttpRequest::new("GET", path, Vec::new())).await.unwrap();
+        assert_eq!(answer.status, 200);
+        assert_eq!(answer.body.len(), CALL_BODY_LIMIT);
+        assert!(answer.body.iter().all(|byte| *byte == b'y'));
+        assert_eq!(answer.body_error, None);
+        let error = api.call(HttpRequest::new("GET", path, Vec::new())).await.unwrap_err();
+        assert_eq!(error.to_string(), format!("HTTP response body exceeded {CALL_BODY_LIMIT} bytes"));
         fake.await.unwrap();
     }
 }

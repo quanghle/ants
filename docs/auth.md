@@ -403,9 +403,11 @@ Relative file paths resolve beside the configuration. Use a distinct read-only d
 for each signer shard. The signer consumes the signed directory feed and refreshes its per-colony cache from KV.
 A hosted human's renewal checks the current signed JWT, local revocation status and membership in the last
 verified directory snapshot. An accounts service or directory outage leaves that snapshot available for renewals.
-`server_url` is the ants-server origin for revocation acknowledgements. The signer waits for ants-server to record
-each revocation and close affected streams; an unavailable endpoint or unsuccessful acknowledgement makes revocation
-retryable. Operator and directory propagation still run; retry the same request after restoring the endpoint.
+`server_url` is the ants-server origin for revocation acknowledgements: HTTPS (or HTTP on `127.0.0.1` or `[::1]`
+for tests), with no path other than `/`, query, fragment or user information. The signer refuses invalid URLs at
+startup without printing them. It waits for ants-server to record each revocation and close affected streams; an
+unavailable endpoint or unsuccessful acknowledgement makes revocation retryable. Operator and directory propagation
+still run; retry the same request after restoring the endpoint.
 
 The kernel supplies each Unix peer's UID. For accounts peers on separate hosts, add the same `[mtls]` and
 `[[mtls.peers]]` settings as for the operator, with each accounts peer assigned the `accounts` role. For an operator

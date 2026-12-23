@@ -90,7 +90,7 @@ impl Config {
             tls.resolve(dir);
         }
         if let Some(url) = &config.server_url {
-            crate::credentials::check_revocation_url(url).context("ants-server revocation endpoint")?;
+            check_server_url(url).context("ants-server revocation endpoint")?;
         }
         ants_daemon::bus::check_url(&config.nats)?;
         ants_daemon::bus::check_url(&config.directory_nats)?;
@@ -105,6 +105,19 @@ impl Config {
         );
         Ok(config)
     }
+}
+
+fn check_server_url(url: &str) -> Result<()> {
+    ensure!(!url.contains('?'), "server_url must be an origin without a query");
+    ensure!(!url.contains('#'), "server_url must be an origin without a fragment");
+    crate::credentials::check_revocation_url(url)?;
+    let uri: hyper::Uri = url.parse().context("not a URL")?;
+    ensure!(
+        uri.authority().is_none_or(|authority| !authority.as_str().contains('@')),
+        "server_url must be an origin without user information"
+    );
+    ensure!(uri.path() == "/", "server_url must be an origin with no path other than /");
+    Ok(())
 }
 
 fn jitter(attempt: usize) -> Duration {

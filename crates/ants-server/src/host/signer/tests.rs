@@ -699,12 +699,26 @@ fn revocation_endpoint_uses_the_shared_url_policy() {
     let dir = Scratch::new();
     let file = dir.0.join("signer.toml");
     let pin = KeyPair::new_user().public_key();
-    for (url, valid) in [
-        ("https://service.example", true),
-        ("http://127.0.0.1:8425", true),
-        ("http://[::1]:8425", true),
-        ("http://service.example", false),
-        ("nats://service.example", false),
+    for (url, error_part) in [
+        ("https://service.example", None),
+        ("https://service.example/", None),
+        ("https://service.example:443/", None),
+        ("http://127.0.0.1:8425", None),
+        ("http://127.0.0.1:8425/", None),
+        ("http://[::1]:8425", None),
+        ("http://[::1]:8425/", None),
+        ("http://service.example", Some("plain http://")),
+        ("nats://service.example", Some("not an https://")),
+        ("https://service.example/prefix", Some("path")),
+        ("https://service.example//", Some("path")),
+        ("https://service.example/.", Some("path")),
+        ("https://service.example/x/..", Some("path")),
+        ("https://service.example/%2F", Some("path")),
+        ("https://service.example?x=private", Some("query")),
+        ("https://service.example?", Some("query")),
+        ("https://service.example#private", Some("fragment")),
+        ("https://service.example#", Some("fragment")),
+        ("https://user:private@service.example", Some("user information")),
     ] {
         let uid = config(&dir.0, "nats://localhost:4222", socket_path("operator")).accounts_uids[0];
         std::fs::write(
@@ -718,11 +732,14 @@ fn revocation_endpoint_uses_the_shared_url_policy() {
         )
         .unwrap();
         let result = Config::load(&file);
-        assert_eq!(result.is_ok(), valid, "{url}: {:?}", result.as_ref().err());
-        if valid {
-            assert_eq!(result.unwrap().server_url.as_deref(), Some(url));
+        assert_eq!(result.is_ok(), error_part.is_none(), "{url}: {:?}", result.as_ref().err());
+        if let Some(part) = error_part {
+            let error = format!("{:#}", result.err().unwrap());
+            assert!(error.contains("ants-server revocation endpoint"), "{error}");
+            assert!(!error.contains(url), "{error}");
+            assert!(error.contains(part), "{error}");
         } else {
-            assert!(format!("{:#}", result.err().unwrap()).contains("ants-server revocation endpoint"));
+            assert_eq!(result.unwrap().server_url.as_deref(), Some(url));
         }
     }
 }
@@ -758,7 +775,7 @@ async fn lifecycle_retries_over_a_private_socket_and_bootstraps_the_shared_hub()
     ));
     let mut http = RevocationHttp::start().await;
     let mut config = config(&dir.0, &server.url, operator_path.clone());
-    config.server_url = Some(http.url.clone());
+    config.server_url = Some(format!("{}/", http.url));
     let socket = config.socket.clone();
     envelope::init(&config.kek, 1).unwrap();
     let signer = Signer::open(config).await.unwrap();

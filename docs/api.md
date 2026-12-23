@@ -121,8 +121,13 @@ share a KV cut, so a concurrent write cannot be skipped by a later revision in a
 separately fresh scoped snapshot on reconnect, even when the cursor is valid. `Home` binds its result to independently verifiable authority evidence;
 it never asks Web to recompute the count. An included or conclusively excluded basis can provide a count, including
 a verified zero; uncertainty never supplies a count.
-If opening a stream fails, the native client's API error retains the HTTP status, headers and raw body, including
-`Retry-After` on 429 and 503 and upstream gateway failures that are not RFC 9457 problems. RFC 9457 errors remain typed.
+If opening a stream fails, the native client's API error retains the HTTP status, headers and at most 64 KiB of the
+raw body, including `Retry-After` on 429 and 503 and upstream gateway failures that are not RFC 9457 problems.
+The native client waits at most five seconds for the open, and at most two seconds for that body after headers;
+it reports a timeout, size limit or read failure in `body_error` without discarding the status, headers or bytes
+read. RFC 9457 errors remain typed when complete.
+Ordinary calls bound unsuccessful bodies in the same way, wait at most five seconds for headers and at most
+30 seconds overall; successful bodies may be up to 16 MiB, including the largest attachment (8 MiB).
 An affected stream's final frame is `event: revoked` followed by EOF, even when the stream was slow; queued frames
 are discarded in that case. An unaffected revocation feed that falls behind receives `resync_required` with
 `reason: slow_consumer`, followed by EOF, and reconnects for a fresh snapshot. Role changes use `reason: role_changed`

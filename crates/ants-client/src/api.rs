@@ -65,11 +65,14 @@ pub struct HttpAnswer {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// Why a native client's unsuccessful response body is incomplete, if it could not be read in full.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_error: Option<String>,
 }
 
 impl HttpAnswer {
     pub fn new(status: u16, body: impl Into<Vec<u8>>) -> Self {
-        Self { status, headers: Vec::new(), body: body.into() }
+        Self { status, headers: Vec::new(), body: body.into(), body_error: None }
     }
 
     #[must_use]
@@ -289,7 +292,7 @@ pub enum ApiError {
     #[error("HTTP {}: {}", .0.problem.status, .0.problem.title)]
     Problem(Box<ApiProblem>),
     /// An unsuccessful HTTP response that is not an RFC 9457 problem, including a gateway's original answer.
-    #[error("event stream answered HTTP {}", .0.status)]
+    #[error("HTTP {}", .0.status)]
     Http(Box<HttpAnswer>),
     #[error("{0}")]
     Other(String),
@@ -396,6 +399,7 @@ mod tests {
         let error = raw.clone().into_error();
         assert_eq!(error.http_answer(), Some(&raw));
         assert!(matches!(error, ApiError::Http(_)));
+        assert_eq!(error.to_string(), "HTTP 502");
         assert_eq!(ApiError::Closed.http_answer(), None);
 
         let problem = ants_proto::api::Problem::new(ants_proto::api::ErrorCode::RateLimited);
@@ -403,5 +407,16 @@ mod tests {
         let error = raw.clone().into_error();
         assert_eq!(error.http_answer(), Some(&raw));
         assert!(matches!(error, ApiError::Problem(typed) if typed.problem == problem && typed.code == problem.code));
+    }
+
+    #[test]
+    fn an_incomplete_http_body_keeps_its_diagnostic_without_changing_complete_answers() {
+        let mut raw = HttpAnswer::new(502, "gateway").header("Retry-After", "7");
+        assert!(serde_json::to_value(&raw).unwrap().get("body_error").is_none());
+        raw.body_error = Some("HTTP response body timed out".to_owned());
+        let error = raw.clone().into_error();
+        assert_eq!(error.http_answer(), Some(&raw));
+        assert_eq!(serde_json::from_value::<HttpAnswer>(serde_json::to_value(&raw).unwrap()).unwrap(), raw);
+        assert_eq!(error.to_string(), "HTTP 502");
     }
 }
