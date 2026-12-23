@@ -267,6 +267,7 @@ impl Hub {
             TeamAdminOutcome::Changed => {
                 Err(format!("team {team} was not changed: the teams kept changing meanwhile; try again"))
             }
+            TeamAdminOutcome::Repair { .. } => Err("an ant cannot repair the team directory".to_owned()),
             TeamAdminOutcome::Refused { refusal } => Err(format!("team {team} was not changed: {refusal}")),
         }
     }
@@ -308,7 +309,7 @@ fn ops(args: &ManageTeam) -> Result<Vec<TeamOp>, String> {
     if let Some(new) = &args.create {
         let description = new.description.clone().filter(|d| !d.trim().is_empty());
         let lead = new.lead.as_deref().map(name).transpose()?;
-        ops.push(TeamOp::CreateTeam { team: name(&new.team)?, lead, description });
+        ops.push(TeamOp::CreateTeam { team: name(&new.team)?, lead, description, owner: None });
     }
     for added in &args.add {
         ops.push(TeamOp::AddMember { member: name(added)? });

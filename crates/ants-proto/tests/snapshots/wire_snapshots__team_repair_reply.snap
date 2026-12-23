@@ -1,0 +1,12 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "outcome": "repair",
+  "last": 43,
+  "broken": [
+    "member listed twice"
+  ],
+  "applied": true
+}

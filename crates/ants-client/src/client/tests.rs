@@ -37,7 +37,7 @@ fn public_http_client_routes_task_and_team_reads_without_bus_operations() {
             } else {
                 b"{\"items\":[]}".to_vec()
             };
-            Box::pin(async move { Ok(HttpAnswer::new(200, body)) })
+            Box::pin(async move { Ok(HttpAnswer::new(200, body).header("ETag", "\"7\"")) })
         }
         fn stream(&self, _: HttpRequest) -> Pending<'_, Result<Box<dyn Events>, ApiError>> {
             panic!("public reads must not subscribe to the bus")
@@ -58,11 +58,108 @@ fn public_http_client_routes_task_and_team_reads_without_bus_operations() {
     );
     block_on(client.connect()).unwrap();
     assert!(block_on(client.boards()).unwrap().is_empty());
-    assert!(block_on(client.teams()).unwrap().directory.teams.is_empty());
+    let teams = block_on(client.teams()).unwrap();
+    assert!(teams.directory.teams.is_empty());
+    assert_eq!(teams.revision, 7);
     assert!(block_on(client.colony()).unwrap().is_empty());
     assert_eq!(
         calls.borrow().iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
         ["/v1/colonies/A/boards", "/v1/colonies/A/teams", "/v1/colonies/A/ants", "/v1/colonies/A/ants?cursor=next"]
+    );
+}
+
+#[test]
+fn public_http_team_owner_and_repair_keep_revisions_and_typed_refusals() {
+    use ants_proto::{TeamAdminOutcome, TeamAdminReply, TeamAdminRequest, TeamOp, TeamRefusal};
+
+    struct Http(Rc<RefCell<Vec<HttpRequest>>>);
+    impl Api for Http {
+        fn http(&self) -> bool {
+            true
+        }
+        fn call(&self, request: HttpRequest) -> Pending<'_, Result<HttpAnswer, ApiError>> {
+            self.0.borrow_mut().push(request.clone());
+            let answer = if request.method == "GET" && request.path.ends_with("/teams/repair") {
+                HttpAnswer::new(
+                    200,
+                    serde_json::to_vec(&TeamAdminOutcome::Repair {
+                        last: 12,
+                        broken: vec!["member listed twice".to_owned()],
+                        applied: false,
+                    })
+                    .unwrap(),
+                )
+            } else if request.method == "GET" {
+                HttpAnswer::new(200, serde_json::to_vec(&ants_proto::TeamDirectory::default()).unwrap())
+                    .header("ETag", "\"12\"")
+            } else {
+                assert_eq!(
+                    request.headers.iter().find(|(name, _)| name == "Idempotency-Key").unwrap().1,
+                    serde_json::from_slice::<TeamAdminRequest>(&request.body).unwrap().id.to_string()
+                );
+                let asked: TeamAdminRequest = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(asked.last, 12);
+                let outcome = match &asked.ops[0] {
+                    TeamOp::SetOwner { owner } if owner.as_str() == "ghost" => {
+                        let problem = ants_proto::api::Problem::new(ants_proto::api::ErrorCode::Refused);
+                        let problem = ants_proto::api::Problem {
+                            refusal: Some(ants_proto::api::Refusal::Team {
+                                reason: TeamRefusal::UnknownHuman { name: p("ghost") },
+                            }),
+                            ..problem
+                        };
+                        return Box::pin(
+                            async move { Ok(HttpAnswer::new(409, serde_json::to_vec(&problem).unwrap())) },
+                        );
+                    }
+                    TeamOp::Repair { apply: true } => TeamAdminOutcome::Repair {
+                        last: 13,
+                        broken: vec!["member listed twice".to_owned()],
+                        applied: true,
+                    },
+                    _ => TeamAdminOutcome::Applied { last: 12, changed: Vec::new() },
+                };
+                HttpAnswer::new(
+                    200,
+                    serde_json::to_vec(&TeamAdminReply { request_id: asked.id, ant: asked.ant, outcome }).unwrap(),
+                )
+            };
+            Box::pin(async move { Ok(answer) })
+        }
+        fn stream(&self, _: HttpRequest) -> Pending<'_, Result<Box<dyn Events>, ApiError>> {
+            panic!("no stream")
+        }
+    }
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let client = Client::new(
+        Rc::new(Http(calls.clone())),
+        Session {
+            human: p("alice"),
+            domain: None,
+            account: Some("A".into()),
+            name: "cli".into(),
+            capabilities: crate::device::Capabilities::all(),
+            web: false,
+        },
+    );
+    let request = TeamAdminRequest::new(p("alice"), p("eng"), vec![TeamOp::SetOwner { owner: p("ghost") }], 12);
+    assert_eq!(
+        block_on(client.team_admin(request)),
+        Err(crate::teams::TeamError::Refused(TeamRefusal::UnknownHuman { name: p("ghost") }))
+    );
+    let preview = block_on(client.team_repair(false)).unwrap();
+    assert!(matches!(preview, TeamAdminOutcome::Repair { last: 12, applied: false, .. }));
+    let applied = block_on(client.team_repair(true)).unwrap();
+    assert!(matches!(applied, TeamAdminOutcome::Repair { last: 13, applied: true, .. }));
+    let calls = calls.borrow();
+    assert_eq!(
+        calls.iter().map(|request| (request.method.as_str(), request.path.as_str())).collect::<Vec<_>>(),
+        [
+            ("POST", "/v1/colonies/A/teams"),
+            ("GET", "/v1/colonies/A/teams/repair"),
+            ("GET", "/v1/colonies/A/teams/repair"),
+            ("POST", "/v1/colonies/A/teams/repair"),
+        ]
     );
 }
 

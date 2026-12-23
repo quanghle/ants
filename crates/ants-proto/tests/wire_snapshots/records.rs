@@ -311,8 +311,9 @@ fn teams() {
             team: user("infra"),
             lead: Some(user("dev-d")),
             description: Some("Machines.".to_owned()),
+            owner: None,
         },
-        TeamOp::CreateTeam { team: user("cache"), lead: None, description: None },
+        TeamOp::CreateTeam { team: user("cache"), lead: None, description: None, owner: None },
         TeamOp::DeleteTeam { team: user("infra") },
     ];
     snap(
@@ -338,4 +339,40 @@ fn teams() {
     ] {
         snap(name, &TeamAdminReply { request_id: id(1), ant: user("lead"), outcome });
     }
+    snap(
+        "team_owner_request",
+        &TeamAdminRequest {
+            id: id(1),
+            ant: user("alice"),
+            team: user("eng"),
+            last: 42,
+            thread_id: None,
+            requested_at: at(0),
+            expires_at: at(1),
+            ops: vec![
+                TeamOp::SetOwner { owner: user("alice") },
+                TeamOp::ClearOwner,
+                TeamOp::CreateTeam { team: user("db"), lead: None, description: None, owner: Some(user("alice")) },
+            ],
+        },
+    );
+    snap(
+        "team_repair_request",
+        &TeamAdminRequest {
+            id: id(1),
+            ant: user("alice"),
+            team: user("alice"),
+            last: 42,
+            thread_id: None,
+            requested_at: at(0),
+            expires_at: at(1),
+            ops: vec![TeamOp::Repair { apply: true }],
+        },
+    );
+    snap(
+        "team_repair_reply",
+        &TeamAdminOutcome::Repair { last: 43, broken: vec!["member listed twice".to_owned()], applied: true },
+    );
+    snap("team_owner_refusal", &TeamRefusal::UnknownHuman { name: user("ghost") });
+    snap("team_human_only_refusal", &TeamRefusal::HumanOnly);
 }

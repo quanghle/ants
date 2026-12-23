@@ -215,6 +215,22 @@ const ERRORS: &[super::ErrorCode] = &[
     RateLimited,
     Unavailable,
 ];
+const TEAM_READ_ERRORS: &[super::ErrorCode] = &[
+    InvalidRequest,
+    Unauthenticated,
+    BadSignature,
+    ClockSkew,
+    Replayed,
+    Expired,
+    Revoked,
+    Forbidden,
+    NotFound,
+    Fenced,
+    Refused,
+    VersionMismatch,
+    RateLimited,
+    Unavailable,
+];
 const TRAIL_PAGE_ERRORS: &[super::ErrorCode] = &[
     InvalidRequest,
     InvalidCursor,
@@ -405,6 +421,10 @@ const fn route(
         EVENT_ERRORS
     } else if method.as_bytes()[0] == b'G' && same_path(path, "/v1/colonies/{c}/dead") {
         DEAD_ERRORS
+    } else if method.as_bytes()[0] == b'G'
+        && (same_path(path, "/v1/colonies/{c}/teams") || same_path(path, "/v1/colonies/{c}/teams/repair"))
+    {
+        TEAM_READ_ERRORS
     } else if method.as_bytes()[0] == b'G'
         && (same_path(path, "/v1/colonies/{c}/messages/search")
             || same_path(path, "/v1/colonies/{c}/threads")
@@ -970,6 +990,15 @@ pub const ROUTES: &[Route] = &[
         Some("TeamAdminRequest"),
         "TeamAdminReply",
         policy(Auth::Device, &[Human, Admin, Web, AssistantOf, Ant, Keeper, Server], Some(SelfOnly), Some(TeamsWrite)),
+        &["teams"],
+    ),
+    route("GET", "/v1/colonies/{c}/teams/repair", None, "TeamAdminOutcome", d(), &["teams"]),
+    route(
+        "POST",
+        "/v1/colonies/{c}/teams/repair",
+        Some("TeamAdminRequest"),
+        "TeamAdminReply",
+        policy(Auth::Device, &[Human, Admin, Web], Some(SelfOnly), Some(TeamsWrite)),
         &["teams"],
     ),
     route("GET", "/v1/colonies/{c}/machines", None, "MachinePage", d(), &["colony"]),

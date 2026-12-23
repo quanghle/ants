@@ -11,8 +11,8 @@ use ants_proto::api::{self, ErrorCode, Page, Refusal, Role, Route};
 use ants_proto::{
     ACCOUNT_HOLDER_KEY, AdminOrder, AdminOrderHistory, AdminOutcome, COLONY_BUCKET, ColonySettings, HUMANS_BUCKET,
     HumanEntry, IDENTITIES_BUCKET, JsDomain, MACHINES_BUCKET, MachineRecord, MemoriesOutcome, MemoriesReply,
-    MemoriesRequest, OrderState, Team, TeamAdminOutcome, TeamAdminReply, TeamAdminRequest, TeamOp, TeamRefusal, UserId,
-    subject,
+    MemoriesRequest, OrderState, Team, TeamAdminOutcome, TeamAdminReply, TeamAdminRequest, TeamChange, TeamOp,
+    TeamRefusal, UserId, subject,
 };
 use anyhow::Result;
 use async_nats::{
@@ -60,7 +60,10 @@ pub(crate) async fn handle(
         ("GET", "/v1/colonies/{c}/ants/{name}/orders") => routes.orders(path).await,
         ("GET", "/v1/colonies/{c}/humans/{name}") => routes.human(path).await,
         ("GET", "/v1/colonies/{c}/teams") => routes.teams().await,
-        ("POST", "/v1/colonies/{c}/teams") => routes.team(headers, body).await,
+        ("POST", "/v1/colonies/{c}/teams" | "/v1/colonies/{c}/teams/repair") => {
+            routes.team(headers, body, route.path.ends_with("/repair")).await
+        }
+        ("GET", "/v1/colonies/{c}/teams/repair") => routes.team_repair().await,
         ("GET", "/v1/colonies/{c}/machines") => routes.machines(path).await,
         ("GET", "/v1/colonies/{c}/settings") => routes.settings().await,
         ("PUT", "/v1/colonies/{c}/settings") => routes.set_settings(headers, body).await,
@@ -246,7 +249,18 @@ impl Routes<'_> {
         revision(json(directory)?, read.last)
     }
 
-    async fn team(&self, headers: &HeaderMap, body: &[u8]) -> ApiResult<Response<Body>> {
+    async fn team_repair(&self) -> ApiResult<Response<Body>> {
+        let kv = teams::open(self.js, self.domain).await.map_err(unavailable)?;
+        let request = TeamAdminRequest::repair(self.principal.user.id.clone(), false, 0);
+        let outcome = repair_team(&kv, self.client, &request, false, None).await?;
+        match outcome {
+            TeamAdminOutcome::Repair { last, .. } => revision(json(outcome)?, last),
+            TeamAdminOutcome::Refused { refusal } => Err(team_refusal(refusal)),
+            _ => Err(failure(ErrorCode::Unavailable)),
+        }
+    }
+
+    async fn team(&self, headers: &HeaderMap, body: &[u8], repair: bool) -> ApiResult<Response<Body>> {
         let js = self.js;
         let domain = self.domain;
         let client = self.client;
@@ -255,13 +269,19 @@ impl Routes<'_> {
         if request.id != crate::idempotency(headers)? {
             return Err(failure(ErrorCode::InvalidRequest));
         }
+        if repair && !matches!(request.ops.as_slice(), [TeamOp::Repair { .. }]) {
+            return Err(team_refusal(TeamRefusal::Invalid { why: "give only the repair operation".to_owned() }));
+        }
         let kv = teams::open(js, domain).await.map_err(unavailable)?;
         let identities = DirectKv::whole(js, domain, IDENTITIES_BUCKET).await.map_err(unavailable)?;
         let humans = DirectKv::whole(js, domain, HUMANS_BUCKET).await.map_err(unavailable)?;
         let outcome = if matches!(principal.role, Role::Ant | Role::AssistantOf) {
             keeper::answer(&kv, Some(&identities), Some(&humans), &request).await.map_err(unavailable)?
         } else {
-            human_team(&kv, &identities, &humans, &request).await?
+            if request.check_human(matches!(principal.role, Role::Human | Role::Admin | Role::Web)).is_err() {
+                return Err(team_refusal(TeamRefusal::HumanOnly));
+            }
+            human_team(&kv, &identities, &humans, client, &request).await?
         };
         match &outcome {
             TeamAdminOutcome::Refused { refusal } => return Err(team_refusal(refusal.clone())),
@@ -272,6 +292,7 @@ impl Routes<'_> {
                 }
             }
             TeamAdminOutcome::Applied { .. } => {}
+            TeamAdminOutcome::Repair { .. } => {}
         }
         let reply = TeamAdminReply { request_id: request.id, ant: request.ant, outcome };
         json(reply)
@@ -443,6 +464,7 @@ async fn human_team(
     kv: &DirectKv,
     identities: &DirectKv,
     humans: &DirectKv,
+    client: &Client,
     request: &TeamAdminRequest,
 ) -> ApiResult<TeamAdminOutcome> {
     if request.is_expired(Utc::now()) {
@@ -450,6 +472,9 @@ async fn human_team(
     }
     if let Err(refusal) = request.check_ops() {
         return Ok(TeamAdminOutcome::Refused { refusal });
+    }
+    if let Some(TeamOp::Repair { apply }) = request.ops.first() {
+        return repair_team(kv, client, request, *apply, Some(request.last)).await;
     }
     let Some(read) = teams::read(kv).await.map_err(unavailable)? else {
         return Ok(TeamAdminOutcome::Refused { refusal: TeamRefusal::NoDirectory });
@@ -465,6 +490,9 @@ async fn human_team(
         Ok(changed) => changed,
         Err(refusal) => return Ok(TeamAdminOutcome::Refused { refusal }),
     };
+    if let Err(refusal) = directory.check() {
+        return Ok(TeamAdminOutcome::Refused { refusal });
+    }
     if changed.is_empty() {
         return Ok(TeamAdminOutcome::Applied { last: read.last, changed });
     }
@@ -519,38 +547,42 @@ async fn team_changes(
                     changed.push(format!("team {} has no lead of its own", request.team));
                 }
             }
-            TeamOp::SetDescription { description } => {
-                let Some(team) = directory.team(&request.team) else {
-                    return Ok(Err(TeamRefusal::NoSuchTeam { team: request.team.clone() }));
+            TeamOp::SetDescription { .. } | TeamOp::ClearDescription => {
+                let description = match op {
+                    TeamOp::SetDescription { description } => Some(description.as_str()),
+                    _ => None,
                 };
-                let mut updated = team.clone();
-                if let Err(error) = updated.set_description(Some(description)) {
-                    return Ok(Err(TeamRefusal::Invalid { why: error.to_string() }));
-                }
-                if team != &updated {
-                    if let Some(team) = directory.teams.iter_mut().find(|t| t.team == request.team) {
-                        *team = updated;
-                    }
-                    changed.push(format!("described team {}", request.team));
-                }
-            }
-            TeamOp::ClearDescription => {
-                if let Some(team) = directory.teams.iter_mut().find(|t| t.team == request.team) {
-                    let changed_description = match team.set_description(None) {
-                        Ok(changed) => changed,
-                        Err(error) => return Ok(Err(TeamRefusal::Invalid { why: error.to_string() })),
-                    };
-                    if changed_description {
-                        changed.push(format!("cleared the description of team {}", request.team));
-                    }
-                } else {
-                    return Ok(Err(TeamRefusal::NoSuchTeam { team: request.team.clone() }));
+                if match team_description(directory, &request.team, description) {
+                    Ok(changed) => changed,
+                    Err(refusal) => return Ok(Err(refusal)),
+                } {
+                    changed.push(if description.is_some() {
+                        format!("described team {}", request.team)
+                    } else {
+                        format!("cleared the description of team {}", request.team)
+                    });
                 }
             }
-            TeamOp::CreateTeam { team, lead, description } => {
-                match create_team(directory, identities, humans, request, team, lead.as_ref(), description.as_deref())
-                    .await?
-                {
+            TeamOp::SetOwner { owner } => {
+                if match team_owner(directory, humans, &request.team, Some(owner)).await? {
+                    Ok(changed) => changed,
+                    Err(refusal) => return Ok(Err(refusal)),
+                } {
+                    changed.push(format!("{owner} owns team {}", request.team));
+                }
+            }
+            TeamOp::ClearOwner => {
+                if match team_owner(directory, humans, &request.team, None).await? {
+                    Ok(changed) => changed,
+                    Err(refusal) => return Ok(Err(refusal)),
+                } {
+                    changed.push(format!("team {} has no owner", request.team));
+                }
+            }
+            TeamOp::CreateTeam { team, lead, description, owner } => {
+                let new =
+                    NewTeam { team, lead: lead.as_ref(), description: description.as_deref(), owner: owner.as_ref() };
+                match create_team(directory, identities, humans, request, new).await? {
                     Ok(lines) => changed.extend(lines),
                     Err(refusal) => return Ok(Err(refusal)),
                 };
@@ -564,12 +596,53 @@ async fn team_changes(
                     Err(refusal) => return Ok(Err(refusal)),
                 }
             }
+            TeamOp::Repair { .. } => {
+                return Ok(Err(TeamRefusal::Invalid { why: "repair must be the only operation".to_owned() }));
+            }
         }
     }
-    if let Err(refusal) = directory.check() {
-        return Ok(Err(refusal));
-    }
     Ok(Ok(changed))
+}
+
+fn team_description(
+    directory: &mut ants_proto::TeamDirectory,
+    team: &UserId,
+    description: Option<&str>,
+) -> std::result::Result<bool, TeamRefusal> {
+    let entry = directory
+        .teams
+        .iter_mut()
+        .find(|t| t.team == *team)
+        .ok_or_else(|| TeamRefusal::NoSuchTeam { team: team.clone() })?;
+    entry.set_description(description).map_err(|error| TeamRefusal::Invalid { why: error.to_string() })
+}
+
+async fn team_owner(
+    directory: &mut ants_proto::TeamDirectory,
+    humans: &DirectKv,
+    team: &UserId,
+    owner: Option<&UserId>,
+) -> ApiResult<std::result::Result<bool, TeamRefusal>> {
+    if let Some(owner) = owner
+        && !known_human(humans, owner).await.map_err(unavailable)?
+    {
+        return Ok(Err(TeamRefusal::UnknownHuman { name: owner.clone() }));
+    }
+    let Some(entry) = directory.teams.iter_mut().find(|t| t.team == *team) else {
+        return Ok(Err(TeamRefusal::NoSuchTeam { team: team.clone() }));
+    };
+    if entry.owner.as_ref() == owner {
+        return Ok(Ok(false));
+    }
+    entry.owner = owner.cloned();
+    Ok(Ok(true))
+}
+
+struct NewTeam<'a> {
+    team: &'a UserId,
+    lead: Option<&'a UserId>,
+    description: Option<&'a str>,
+    owner: Option<&'a UserId>,
 }
 
 async fn create_team(
@@ -577,10 +650,9 @@ async fn create_team(
     identities: &DirectKv,
     humans: &DirectKv,
     request: &TeamAdminRequest,
-    team: &UserId,
-    lead: Option<&UserId>,
-    description: Option<&str>,
+    new: NewTeam<'_>,
 ) -> ApiResult<std::result::Result<Vec<String>, TeamRefusal>> {
+    let NewTeam { team, lead, description, owner } = new;
     if team.is_reserved()
         || known(identities, team).await.map_err(unavailable)?
         || known(humans, team).await.map_err(unavailable)?
@@ -593,6 +665,11 @@ async fn create_team(
     {
         return Ok(Err(TeamRefusal::UnknownAnt { name: lead.clone() }));
     }
+    if let Some(owner) = owner
+        && !known_human(humans, owner).await.map_err(unavailable)?
+    {
+        return Ok(Err(TeamRefusal::UnknownHuman { name: owner.clone() }));
+    }
     let mut created = match lead {
         Some(lead) => Team::new(team.clone(), lead.clone(), request.ant.clone()),
         None => Team::unled(team.clone(), request.ant.clone()),
@@ -600,12 +677,68 @@ async fn create_team(
     if let Err(error) = created.set_description(description) {
         return Ok(Err(TeamRefusal::Invalid { why: error.to_string() }));
     }
+    created.owner = owner.cloned();
     let parent = if request.team == *team && !directory.is_team(team) { None } else { Some(&request.team) };
     Ok(directory.create(created, parent))
 }
 
+async fn repair_team(
+    kv: &DirectKv,
+    client: &Client,
+    request: &TeamAdminRequest,
+    apply: bool,
+    initial: Option<u64>,
+) -> ApiResult<TeamAdminOutcome> {
+    let (found, last) = kv.lookup_last(ants_proto::TEAM_DIRECTORY_KEY).await.map_err(unavailable)?;
+    if initial.is_some_and(|revision| revision != last) {
+        return Ok(TeamAdminOutcome::Changed);
+    }
+    let bytes = match found {
+        Lookup::NoBucket => return Ok(TeamAdminOutcome::Refused { refusal: TeamRefusal::NoDirectory }),
+        Lookup::NoValue => return Ok(TeamAdminOutcome::Repair { last, broken: Vec::new(), applied: false }),
+        Lookup::Value(bytes) => bytes,
+    };
+    let directory: ants_proto::TeamDirectory = match serde_json::from_slice(&bytes) {
+        Ok(directory) => directory,
+        Err(error) => {
+            return Ok(TeamAdminOutcome::Refused { refusal: TeamRefusal::Unreadable { why: error.to_string() } });
+        }
+    };
+    let repaired = ants_client::teams::repair::repair(directory.clone());
+    let broken = repaired.broken.iter().map(ToString::to_string).collect();
+    if !apply || repaired.broken.is_empty() {
+        return Ok(TeamAdminOutcome::Repair { last, broken, applied: false });
+    }
+    if !teams::write(kv, &repaired.directory, last).await.map_err(unavailable)? {
+        return Ok(TeamAdminOutcome::Changed);
+    }
+    let (_, last) = kv.lookup_last(ants_proto::TEAM_DIRECTORY_KEY).await.map_err(unavailable)?;
+    let changed = repaired.directory.teams.iter()
+        .filter(|team| directory.team(&team.team) != Some(*team)
+            || repaired.broken.iter().any(|broken| matches!(broken, ants_client::teams::repair::Broken::TeamTwice { team: id, .. } if *id == team.team)))
+        .map(|team| (team.team.clone(), TeamChange::Changed))
+        .collect::<Vec<_>>();
+    teams::tell(client, &request.ant, &repaired.directory, &changed);
+    Ok(TeamAdminOutcome::Repair { last, broken, applied: true })
+}
+
 async fn known(kv: &DirectKv, name: &UserId) -> Result<bool> {
     Ok(matches!(kv.lookup(name.as_str()).await?, Lookup::Value(_)))
+}
+
+async fn known_human(kv: &DirectKv, name: &UserId) -> Result<bool> {
+    let Lookup::Value(bytes) = kv.lookup(name.as_str()).await? else { return Ok(false) };
+    match serde_json::from_slice::<HumanEntry>(&bytes) {
+        Ok(entry) if entry.check_key(name.as_str()).is_ok() => Ok(true),
+        Ok(entry) => {
+            tracing::warn!(key = %name, human = %entry.human, "skipping a human entry naming another key");
+            Ok(false)
+        }
+        Err(error) => {
+            tracing::warn!(key = %name, %error, "skipping a malformed human entry");
+            Ok(false)
+        }
+    }
 }
 
 async fn outcome(

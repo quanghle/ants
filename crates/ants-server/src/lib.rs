@@ -651,6 +651,7 @@ impl Service {
                 | "/v1/colonies/{c}/ants/{name}/orders"
                 | "/v1/colonies/{c}/humans/{name}"
                 | "/v1/colonies/{c}/teams"
+                | "/v1/colonies/{c}/teams/repair"
                 | "/v1/colonies/{c}/machines"
                 | "/v1/colonies/{c}/settings"
                 | "/v1/colonies/{c}/admin-orders"

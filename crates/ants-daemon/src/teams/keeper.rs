@@ -74,6 +74,9 @@ pub async fn answer(
     if let Err(refusal) = request.check_ops() {
         return refused(refusal);
     }
+    if let Err(refusal) = request.check_human(false) {
+        return refused(refusal);
+    }
     let Some(read) = super::read(kv).await? else { return refused(TeamRefusal::NoDirectory) };
     if read.last != request.last {
         return Ok(TeamAdminOutcome::Changed);

@@ -651,6 +651,7 @@ async fn colony_routes_teams_enforce_authority_and_revisions() {
             team: "eng".parse().unwrap(),
             lead: Some("lead".parse().unwrap()),
             description: None,
+            owner: None,
         }],
         0,
     );
@@ -680,6 +681,278 @@ async fn colony_routes_teams_enforce_authority_and_revisions() {
     let stale =
         TeamAdminRequest::new("alice".parse().unwrap(), "eng".parse().unwrap(), vec![TeamOp::ClearDescription], 0);
     assert_eq!(request(&f, "POST", &path, &jwt, &key, &stale, (stale.id, None)).await.2["code"], "conflict");
+}
+
+#[tokio::test]
+async fn public_team_owners_are_human_only_and_stored() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    f.with_bus(&nats).await;
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    js.create_stream(ants_daemon::hub::teams_config()).await.unwrap();
+    let identities = js.create_key_value(ants_daemon::hub::identities_config()).await.unwrap();
+    let humans = js.create_key_value(ants_daemon::hub::humans_config()).await.unwrap();
+    for name in ["alice", "bob"] {
+        put(&humans, name, &ants_proto::HumanEntry::new(name.parse().unwrap())).await;
+    }
+    put(&identities, "lead", &ants_proto::AntIdentity::new("lead".parse().unwrap(), "id".into(), Utc::now())).await;
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let lead = KeyPair::new_user();
+    let lead_jwt = f.jwt(&lead, "lead", "ant");
+    let path = f.path("/teams");
+    let ant = |name: &str| name.parse().unwrap();
+    let create = TeamAdminRequest::new(
+        ant("alice"),
+        ant("eng"),
+        vec![TeamOp::CreateTeam {
+            team: ant("eng"),
+            lead: Some(ant("lead")),
+            description: None,
+            owner: Some(ant("bob")),
+        }],
+        0,
+    );
+    let (status, _, value) = request(&f, "POST", &path, &jwt, &key, &create, (create.id, None)).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let mut rev = value["outcome"]["last"].as_u64().unwrap();
+    let kv = ants_daemon::teams::open(&js, None).await.unwrap();
+    assert_eq!(
+        ants_daemon::teams::read_checked(&kv).await.unwrap().0.team(&ant("eng")).unwrap().owner,
+        Some(ant("bob"))
+    );
+
+    let create = TeamAdminRequest::new(ant("alice"), ant("eng"), vec![TeamOp::SetOwner { owner: ant("alice") }], rev);
+    let (status, _, value) = request(&f, "POST", &path, &jwt, &key, &create, (create.id, None)).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    rev = value["outcome"]["last"].as_u64().unwrap();
+    assert_eq!(
+        ants_daemon::teams::read_checked(&kv).await.unwrap().0.team(&ant("eng")).unwrap().owner,
+        Some(ant("alice"))
+    );
+
+    let denied = TeamAdminRequest::new(ant("lead"), ant("eng"), vec![TeamOp::ClearOwner], rev);
+    let (status, _, value) = request(&f, "POST", &path, &lead_jwt, &lead, &denied, (denied.id, None)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{value}");
+    assert_eq!(value["refusal"]["reason"]["refusal"], "human_only");
+    assert_eq!(ants_daemon::teams::read_checked(&kv).await.unwrap().1, rev);
+
+    let helper = KeyPair::new_user();
+    let helper_jwt = f.jwt(&helper, "helper", "assistant");
+    let denied = TeamAdminRequest::new(ant("helper"), ant("eng"), vec![TeamOp::ClearOwner], rev);
+    let (status, _, value) = request(&f, "POST", &path, &helper_jwt, &helper, &denied, (denied.id, None)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{value}");
+    assert_eq!(value["refusal"]["reason"]["refusal"], "human_only");
+
+    let wrong = TeamAdminRequest::new(ant("bob"), ant("eng"), vec![TeamOp::ClearOwner], rev);
+    assert_eq!(request(&f, "POST", &path, &jwt, &key, &wrong, (wrong.id, None)).await.2["code"], "not_yours");
+
+    let admin = KeyPair::new_user();
+    let admin_jwt = f.jwt(&admin, "alice", "admin");
+    let set = TeamAdminRequest::new(ant("alice"), ant("eng"), vec![TeamOp::SetOwner { owner: ant("bob") }], rev);
+    let (status, _, value) = request(&f, "POST", &path, &admin_jwt, &admin, &set, (set.id, None)).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    rev = value["outcome"]["last"].as_u64().unwrap();
+    assert_eq!(
+        ants_daemon::teams::read_checked(&kv).await.unwrap().0.team(&ant("eng")).unwrap().owner,
+        Some(ant("bob"))
+    );
+
+    let web = KeyPair::new_user();
+    let web_jwt = f.jwt(&web, "alice", "web");
+    let clear = TeamAdminRequest::new(ant("alice"), ant("eng"), vec![TeamOp::ClearOwner], rev);
+    let (status, _, value) = request(&f, "POST", &path, &web_jwt, &web, &clear, (clear.id, None)).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["outcome"]["changed"], json!(["team eng has no owner"]));
+    assert_eq!(ants_daemon::teams::read_checked(&kv).await.unwrap().0.team(&ant("eng")).unwrap().owner, None);
+}
+
+#[tokio::test]
+async fn public_team_owner_refusals_do_not_store_changes() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    f.with_bus(&nats).await;
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    js.create_stream(ants_daemon::hub::teams_config()).await.unwrap();
+    js.create_key_value(ants_daemon::hub::identities_config()).await.unwrap();
+    let humans = js.create_key_value(ants_daemon::hub::humans_config()).await.unwrap();
+    put(&humans, "bob", &ants_proto::HumanEntry::new("bob".parse().unwrap())).await;
+    let kv = ants_daemon::teams::open(&js, None).await.unwrap();
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let path = f.path("/teams");
+    let id = |name: &str| name.parse().unwrap();
+    let team = ants_proto::Team::unled(id("eng"), id("alice"));
+    let directory = ants_proto::TeamDirectory { teams: vec![team] };
+    assert!(ants_daemon::teams::write(&kv, &directory, 0).await.unwrap());
+    let rev = ants_daemon::teams::read_checked(&kv).await.unwrap().1;
+
+    let unknown = TeamAdminRequest::new(id("alice"), id("eng"), vec![TeamOp::SetOwner { owner: id("ghost") }], rev);
+    let (status, _, value) = request(&f, "POST", &path, &jwt, &key, &unknown, (unknown.id, None)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{value}");
+    assert_eq!(value["refusal"]["reason"]["refusal"], "unknown_human");
+    let stale = TeamAdminRequest::new(id("alice"), id("eng"), vec![TeamOp::SetOwner { owner: id("bob") }], 0);
+    let (status, _, value) = request(&f, "POST", &path, &jwt, &key, &stale, (stale.id, None)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{value}");
+    assert_eq!(value["code"], "conflict");
+    let unknown = TeamAdminRequest::new(
+        id("alice"),
+        id("eng"),
+        vec![TeamOp::CreateTeam { team: id("missing"), lead: None, description: None, owner: Some(id("ghost")) }],
+        rev,
+    );
+    let (status, _, value) = request(&f, "POST", &path, &jwt, &key, &unknown, (unknown.id, None)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{value}");
+    assert_eq!(value["refusal"]["reason"]["refusal"], "unknown_human");
+    for op in [TeamOp::SetOwner { owner: id("bob") }, TeamOp::ClearOwner] {
+        let missing = TeamAdminRequest::new(id("alice"), id("missing"), vec![op], rev);
+        let (status, _, value) = request(&f, "POST", &path, &jwt, &key, &missing, (missing.id, None)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["refusal"]["reason"]["refusal"], "no_such_team");
+    }
+    let (stored, last) = ants_daemon::teams::read_checked(&kv).await.unwrap();
+    assert_eq!(last, rev);
+    assert_eq!(stored, directory);
+}
+
+#[tokio::test]
+async fn public_team_repair_previews_raw_rules_and_only_apply_writes() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    f.with_bus(&nats).await;
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    js.create_stream(ants_daemon::hub::teams_config()).await.unwrap();
+    js.create_key_value(ants_daemon::hub::identities_config()).await.unwrap();
+    js.create_key_value(ants_daemon::hub::humans_config()).await.unwrap();
+    let kv = ants_daemon::teams::open(&js, None).await.unwrap();
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let path = f.path("/teams/repair");
+    let generic = f.path("/teams");
+    let id = |name: &str| name.parse().unwrap();
+    let team = |name: &str, members: &[&str]| {
+        let mut team = ants_proto::Team::unled(id(name), id("alice"));
+        team.members = members.iter().map(|name| id(name)).collect();
+        team
+    };
+    let initial = f.signed("GET", &path, &jwt, &key, b"").await;
+    assert_eq!(initial.0, StatusCode::OK, "{:?}", initial.2);
+    assert_eq!(initial.1["etag"], "\"0\"");
+    assert_eq!(initial.2, json!({"outcome":"repair","last":0,"broken":[],"applied":false}));
+    let broken =
+        ants_proto::TeamDirectory { teams: vec![team("eng", &["worker", "worker"]), team("web", &["worker"])] };
+    let rev = kv.update(ants_proto::TEAM_DIRECTORY_KEY, serde_json::to_vec(&broken).unwrap(), 0).await.unwrap();
+    assert!(rev);
+    let rev = ants_daemon::teams::read(&kv).await.unwrap().unwrap().last;
+    assert_eq!(f.signed("GET", &generic, &jwt, &key, b"").await.2["refusal"]["reason"]["refusal"], "unreadable");
+    let (status, headers, preview) = f.signed("GET", &path, &jwt, &key, b"").await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(headers["etag"], format!("\"{rev}\""));
+    assert_eq!(preview["last"], rev);
+    assert_eq!(preview["broken"].as_array().unwrap().len(), 2);
+    assert_eq!(preview["applied"], false);
+    assert_eq!(ants_daemon::teams::read(&kv).await.unwrap().unwrap().last, rev);
+
+    let stale = TeamAdminRequest::repair(id("alice"), true, 0);
+    assert_eq!(request(&f, "POST", &path, &jwt, &key, &stale, (stale.id, None)).await.2["code"], "conflict");
+    let dry = TeamAdminRequest::repair(id("alice"), false, rev);
+    let (status, _, value) = request(&f, "POST", &generic, &jwt, &key, &dry, (dry.id, None)).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["outcome"], preview);
+    assert_eq!(ants_daemon::teams::read(&kv).await.unwrap().unwrap().last, rev);
+
+    let ant = KeyPair::new_user();
+    let ant_jwt = f.jwt(&ant, "worker", "ant");
+    let denied = TeamAdminRequest::repair(id("worker"), true, rev);
+    assert_eq!(
+        request(&f, "POST", &generic, &ant_jwt, &ant, &denied, (denied.id, None)).await.2["refusal"]["reason"]["refusal"],
+        "human_only"
+    );
+    assert_eq!(f.signed("GET", &path, &ant_jwt, &ant, b"").await.0, StatusCode::OK);
+    assert_eq!(f.signed("GET", &path, &ant_jwt, &ant, b"").await.2, preview);
+    let helper = KeyPair::new_user();
+    let helper_jwt = f.jwt(&helper, "helper", "assistant");
+    assert_eq!(f.signed("GET", &path, &helper_jwt, &helper, b"").await.2, preview);
+
+    let client = async_nats::connect(&nats.url).await.unwrap();
+    let mut updates =
+        ants_daemon::bus::relayed::subscribe(&client, ants_proto::subject::status_of(&id("alice"))).await.unwrap();
+    client.flush().await.unwrap();
+    let apply = TeamAdminRequest::repair(id("alice"), true, rev);
+    let (status, _, value) = request(&f, "POST", &path, &jwt, &key, &apply, (apply.id, None)).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["outcome"]["applied"], true);
+    assert_eq!(value["outcome"]["broken"], preview["broken"]);
+    let stored = ants_daemon::teams::read_checked(&kv).await.unwrap();
+    assert_ne!(stored.1, rev);
+    assert_eq!(stored.0.teams[0].members, [id("worker")]);
+    assert!(stored.0.teams[1].members.is_empty());
+    let mut notices = Vec::new();
+    for _ in 0..2 {
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), futures::StreamExt::next(&mut updates)).await;
+        let event: ants_proto::StatusEvent = serde_json::from_slice(&msg.unwrap().unwrap().payload).unwrap();
+        let ants_proto::StatusUpdate::TeamChanged { team, change, entry, parent } = event.update else {
+            panic!("{event:?}")
+        };
+        assert_eq!(event.thread_id.as_str(), team.as_str());
+        assert_eq!(change, ants_proto::TeamChange::Changed);
+        assert_eq!(entry.as_deref(), stored.0.team(&team));
+        assert!(parent.is_none());
+        notices.push(team);
+    }
+    notices.sort();
+    assert_eq!(notices, [id("eng"), id("web")]);
+    assert_eq!(request(&f, "POST", &path, &jwt, &key, &apply, (apply.id, None)).await.2, value);
+    let clean = f.signed("GET", &path, &jwt, &key, b"").await;
+    assert_eq!(clean.2["broken"], json!([]));
+    assert_eq!(clean.2["applied"], false);
+
+    kv.update(ants_proto::TEAM_DIRECTORY_KEY, b"not a directory".to_vec(), stored.1).await.unwrap();
+    let invalid = f.signed("GET", &path, &jwt, &key, b"").await;
+    assert_eq!(invalid.0, StatusCode::CONFLICT);
+    assert_eq!(invalid.2["refusal"]["reason"]["refusal"], "unreadable");
+    let rev = kv.lookup_last(ants_proto::TEAM_DIRECTORY_KEY).await.unwrap().1;
+    let apply = TeamAdminRequest::repair(id("alice"), true, rev);
+    assert_eq!(
+        request(&f, "POST", &generic, &jwt, &key, &apply, (apply.id, None)).await.2["refusal"]["reason"]["refusal"],
+        "unreadable"
+    );
+    assert_eq!(kv.lookup_last(ants_proto::TEAM_DIRECTORY_KEY).await.unwrap().1, rev);
+}
+
+#[tokio::test]
+async fn public_team_repair_refuses_mixed_operations_and_accepts_admin_and_web() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    f.with_bus(&nats).await;
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    js.create_stream(ants_daemon::hub::teams_config()).await.unwrap();
+    js.create_key_value(ants_daemon::hub::identities_config()).await.unwrap();
+    js.create_key_value(ants_daemon::hub::humans_config()).await.unwrap();
+    let kv = ants_daemon::teams::open(&js, None).await.unwrap();
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let path = f.path("/teams/repair");
+    let generic = f.path("/teams");
+    let id = |name: &str| name.parse().unwrap();
+    let invalid = TeamAdminRequest::new(id("alice"), id("eng"), vec![TeamOp::ClearOwner], 0);
+    let (status, _, value) = request(&f, "POST", &path, &jwt, &key, &invalid, (invalid.id, None)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{value}");
+    assert_eq!(value["refusal"]["reason"]["refusal"], "invalid");
+    let mixed =
+        TeamAdminRequest::new(id("alice"), id("eng"), vec![TeamOp::Repair { apply: true }, TeamOp::ClearOwner], 0);
+    let (status, _, value) = request(&f, "POST", &generic, &jwt, &key, &mixed, (mixed.id, None)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{value}");
+    assert_eq!(value["refusal"]["reason"]["refusal"], "invalid");
+    assert_eq!(kv.lookup_last(ants_proto::TEAM_DIRECTORY_KEY).await.unwrap().1, 0);
+    for role in ["admin", "web"] {
+        let key = KeyPair::new_user();
+        let jwt = f.jwt(&key, "alice", role);
+        let apply = TeamAdminRequest::repair(id("alice"), true, 0);
+        let (status, _, value) = request(&f, "POST", &path, &jwt, &key, &apply, (apply.id, None)).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["outcome"], json!({"outcome":"repair","last":0,"broken":[],"applied":false}));
+    }
 }
 
 #[tokio::test]

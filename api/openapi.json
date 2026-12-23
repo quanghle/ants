@@ -22122,6 +22122,36 @@
             "type": "object"
           },
           {
+            "description": "The rules the whole directory broke, with `applied` true only when the repaired directory was stored.",
+            "properties": {
+              "applied": {
+                "type": "boolean"
+              },
+              "broken": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "last": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "outcome": {
+                "const": "repair",
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcome",
+              "last",
+              "broken",
+              "applied"
+            ],
+            "type": "object"
+          },
+          {
             "properties": {
               "outcome": {
                 "const": "refused",
@@ -22162,11 +22192,11 @@
         "type": "object"
       },
       "TeamAdminRequest": {
-        "description": "An ant's request to change a team it manages, on [`subject::teamadm`]: core NATS, not stored. Only `ants signer`\nanswers, on [`subject::teamadm_reply`], which only the ant reads, and writes [`TEAMS_BUCKET`] for the ant only when\nthe directory is still the one the ant read (at stream sequence `last`), else answers\n[`TeamAdminOutcome::Changed`]. The ant repeats the request with the same id while no answer arrives\n([`TEAMADM_REPEAT`]); the signer answers a repeat with its first answer.",
+        "description": "An ant's request to change a team it manages, on [`subject::teamadm`]: core NATS, not stored. Only `ants signer`\nanswers, on [`subject::teamadm_reply`], which only the ant reads, and writes [`TEAMS_BUCKET`] for the ant only when\nthe directory is still the one the ant read (at stream sequence `last`), else answers\n[`TeamAdminOutcome::Changed`]. The ant repeats the request with the same id while no answer arrives\n([`TEAMADM_REPEAT`]); the signer answers a repeat with its first answer. The public service also takes this type\nfrom a human's device, including the owner and repair operations ants cannot perform.",
         "properties": {
           "ant": {
             "$ref": "#/components/schemas/UserId",
-            "description": "The ant asking, which must manage `team`."
+            "description": "The caller: an ant which must manage `team`, or the authenticated human on the public service."
           },
           "expires_at": {
             "format": "date-time",
@@ -22195,7 +22225,7 @@
           },
           "team": {
             "$ref": "#/components/schemas/UserId",
-            "description": "The team changed."
+            "description": "The team changed; ignored for a sole [`TeamOp::Repair`]."
           },
           "thread_id": {
             "anyOf": [
@@ -22366,6 +22396,36 @@
             "type": "object"
           },
           {
+            "description": "Set the owner to a human; only a human may do this.",
+            "properties": {
+              "op": {
+                "const": "set_owner",
+                "type": "string"
+              },
+              "owner": {
+                "$ref": "#/components/schemas/UserId"
+              }
+            },
+            "required": [
+              "op",
+              "owner"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Clear the owner; only a human may do this.",
+            "properties": {
+              "op": {
+                "const": "clear_owner",
+                "type": "string"
+              }
+            },
+            "required": [
+              "op"
+            ],
+            "type": "object"
+          },
+          {
             "description": "Create the team `team` as a member of the request's team, led by `lead`, if given: an ant of the bus on no team,\nor a direct member of the request's team, which moves down into the new team. Without one, the new team takes\nthe lead of the request's team, or of the nearest team above with one.",
             "properties": {
               "description": {
@@ -22387,6 +22447,17 @@
               "op": {
                 "const": "create_team",
                 "type": "string"
+              },
+              "owner": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/UserId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "A human; only a human may set it."
               },
               "team": {
                 "$ref": "#/components/schemas/UserId"
@@ -22412,6 +22483,24 @@
             "required": [
               "op",
               "team"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Inspect or repair the whole directory, ignoring `team`; only a human may do this. It must be the sole operation.",
+            "properties": {
+              "apply": {
+                "description": "Write the repaired directory; otherwise only report what breaks the rules.",
+                "type": "boolean"
+              },
+              "op": {
+                "const": "repair",
+                "type": "string"
+              }
+            },
+            "required": [
+              "op",
+              "apply"
             ],
             "type": "object"
           }
@@ -22637,6 +22726,34 @@
             "required": [
               "refusal",
               "name"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "name": {
+                "$ref": "#/components/schemas/UserId"
+              },
+              "refusal": {
+                "const": "unknown_human",
+                "type": "string"
+              }
+            },
+            "required": [
+              "refusal",
+              "name"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "refusal": {
+                "const": "human_only",
+                "type": "string"
+              }
+            },
+            "required": [
+              "refusal"
             ],
             "type": "object"
           },
@@ -40192,7 +40309,11 @@
               }
             },
             "description": "Problem",
-            "x-ants-code": "fenced"
+            "x-ants-code": "fenced",
+            "x-ants-codes": [
+              "fenced",
+              "refused"
+            ]
           },
           "426": {
             "content": {
@@ -40463,6 +40584,377 @@
             "ant",
             "keeper",
             "server"
+          ],
+          "row": "self_only"
+        },
+        "x-ants-scopes": [
+          "teams"
+        ]
+      }
+    },
+    "/v1/colonies/{c}/teams/repair": {
+      "get": {
+        "operationId": "get_colonies_c_teams_repair",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TeamAdminOutcome"
+                }
+              }
+            },
+            "description": "Success",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "invalid_request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "unauthenticated",
+            "x-ants-codes": [
+              "unauthenticated",
+              "bad_signature",
+              "clock_skew",
+              "replayed",
+              "expired",
+              "revoked"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "not_found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "fenced",
+            "x-ants-codes": [
+              "fenced",
+              "refused"
+            ]
+          },
+          "426": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "version_mismatch"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "rate_limited"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ],
+        "x-ants-policy": {
+          "auth": "device",
+          "capability": null,
+          "roles": [
+            "human",
+            "admin",
+            "web",
+            "assistant_of",
+            "ant",
+            "keeper",
+            "server"
+          ],
+          "row": null
+        },
+        "x-ants-scopes": [
+          "teams"
+        ]
+      },
+      "post": {
+        "operationId": "post_colonies_c_teams_repair",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TeamAdminRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TeamAdminReply"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "invalid_request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "unauthenticated",
+            "x-ants-codes": [
+              "unauthenticated",
+              "bad_signature",
+              "clock_skew",
+              "replayed",
+              "expired",
+              "revoked"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "forbidden",
+            "x-ants-codes": [
+              "forbidden",
+              "not_yours"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "not_found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "conflict",
+            "x-ants-codes": [
+              "conflict",
+              "idempotency_conflict",
+              "fenced",
+              "refused"
+            ]
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "invalid"
+          },
+          "426": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "version_mismatch"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "rate_limited"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ],
+        "x-ants-policy": {
+          "auth": "device",
+          "capability": "teams_write",
+          "roles": [
+            "human",
+            "admin",
+            "web"
           ],
           "row": "self_only"
         },

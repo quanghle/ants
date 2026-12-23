@@ -154,12 +154,12 @@ fn a_lead_changes_the_teams_it_manages_only() {
     assert!(directory.apply_for_ant(&p("boss"), &p("backend"), &ops[..2], colony).unwrap().is_empty());
 
     // Teams beneath: created with an ant on no team or a member moved down, deleted only from the team holding them.
-    let create = [TeamOp::CreateTeam { team: p("db"), lead: Some(p("dev-b")), description: None }];
+    let create = [TeamOp::CreateTeam { team: p("db"), lead: Some(p("dev-b")), description: None, owner: None }];
     let changed = directory.apply_for_ant(&p("dev-a"), &p("backend"), &create, colony).unwrap();
     assert_eq!(changed[1], "moved dev-b from team backend to team db");
     assert_eq!(directory.holder(&p("db")).unwrap().team, p("backend"));
     assert_eq!(directory.team(&p("db")).unwrap().created_by, p("dev-a"));
-    let unled = [TeamOp::CreateTeam { team: p("cache"), lead: None, description: None }];
+    let unled = [TeamOp::CreateTeam { team: p("cache"), lead: None, description: None, owner: None }];
     let changed = directory.apply_for_ant(&p("dev-a"), &p("backend"), &unled, colony).unwrap();
     assert_eq!(changed[0], "created team cache, without a lead of its own");
     assert_eq!(directory.lead_of(&p("cache")), Ok(&p("dev-a")), "a team created without a lead takes its creator's");
@@ -167,7 +167,7 @@ fn a_lead_changes_the_teams_it_manages_only() {
     assert!(
         directory.apply_for_ant(&p("dev-a"), &p("cache"), &[TeamOp::AddMember { member: p("dev-f") }], colony).is_ok()
     );
-    let elsewhere = [TeamOp::CreateTeam { team: p("cache2"), lead: Some(p("dev-c")), description: None }];
+    let elsewhere = [TeamOp::CreateTeam { team: p("cache2"), lead: Some(p("dev-c")), description: None, owner: None }];
     assert_eq!(
         directory.apply_for_ant(&p("dev-a"), &p("backend"), &elsewhere, colony),
         Err(TeamRefusal::OnTeam { member: p("dev-c"), team: p("web") })
@@ -234,6 +234,31 @@ fn team_change_requests_match_their_subject() {
     assert!(TeamAdminRequest { ops: Vec::new(), ..request.clone() }.check_ops().is_err());
     let reply = TeamAdminReply { request_id: request.id, ant: p("lead"), outcome: TeamAdminOutcome::Changed };
     assert!(reply.check_subject("_INBOX.lead.teamadm").is_ok() && reply.check_subject("_INBOX.x.teamadm").is_err());
+}
+
+#[test]
+fn team_owner_and_repair_are_human_operations_and_repair_is_alone() {
+    let owner = p("alice");
+    let create = TeamOp::CreateTeam { team: p("new"), lead: None, description: None, owner: Some(owner.clone()) };
+    assert!(create.human_only());
+    assert!(!TeamOp::CreateTeam { team: p("new"), lead: None, description: None, owner: None }.human_only());
+    assert!(TeamOp::SetOwner { owner: owner.clone() }.human_only());
+    assert!(TeamOp::ClearOwner.human_only());
+    assert!(TeamOp::Repair { apply: false }.human_only());
+    let request = TeamAdminRequest::repair(owner.clone(), false, 7);
+    assert_eq!(request.team, owner);
+    assert_eq!(request.last, 7);
+    assert_eq!(request.check_ops(), Ok(()));
+    assert_eq!(request.check_human(false), Err(TeamRefusal::HumanOnly));
+    assert_eq!(request.check_human(true), Ok(()));
+    let mixed = TeamAdminRequest::new(owner, p("eng"), vec![TeamOp::ClearOwner, TeamOp::Repair { apply: true }], 7);
+    assert!(matches!(mixed.check_ops(), Err(TeamRefusal::Invalid { .. })));
+    let mut directory = forest();
+    assert_eq!(
+        directory.apply_for_ant(&p("boss"), &p("eng"), &[TeamOp::SetOwner { owner: p("alice") }], colony),
+        Err(TeamRefusal::HumanOnly)
+    );
+    assert!(directory.team(&p("eng")).unwrap().owner.is_none());
 }
 
 #[test]

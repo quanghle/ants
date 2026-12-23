@@ -133,6 +133,10 @@ pub enum TeamRefusal {
     NotBeneath { team: UserId, parent: UserId },
     #[error("{name} is no ant of the bus")]
     UnknownAnt { name: UserId },
+    #[error("{name} is no human of the bus: a team's owner is a human")]
+    UnknownHuman { name: UserId },
+    #[error("only a human may change a team's owner or repair the team directory")]
+    HumanOnly,
     #[error("the name {name} is taken by an ant or a human")]
     NameTaken { name: UserId },
     #[error("the bus keeps no ants_teams (`ants init` creates it)")]
@@ -470,6 +474,9 @@ impl TeamDirectory {
         if !self.manages(ant, team) {
             return Err(TeamRefusal::NotManager { ant: ant.clone(), team: team.clone() });
         }
+        if ops.iter().any(TeamOp::human_only) {
+            return Err(TeamRefusal::HumanOnly);
+        }
         let mut next = self.clone();
         let mut changed = Vec::new();
         for op in ops {
@@ -512,7 +519,7 @@ impl TeamDirectory {
                         changed.push(format!("cleared the description of team {team}"));
                     }
                 }
-                TeamOp::CreateTeam { team: new, lead, description } => {
+                TeamOp::CreateTeam { team: new, lead, description, .. } => {
                     if let Some(lead) = lead
                         && !known_ant(lead)
                         && next.holder(lead).is_none_or(|t| t.team != *team)
@@ -534,6 +541,9 @@ impl TeamDirectory {
                         return Err(TeamRefusal::NotBeneath { team: gone.clone(), parent: team.clone() });
                     }
                     changed.extend(next.delete(gone)?);
+                }
+                TeamOp::SetOwner { .. } | TeamOp::ClearOwner | TeamOp::Repair { .. } => {
+                    return Err(TeamRefusal::HumanOnly);
                 }
             }
         }

@@ -184,7 +184,16 @@ These reads, plus `GET …/teams` and `GET …/settings`, use the internal bus; 
 absence. `GET …/ants/{name}/memories` forwards a human or web request to the serving daemon; its read or refusal
 is returned, and no reply is `503`. `GET …/teams` returns the directory, and `POST …/teams` takes `TeamAdminRequest`
 with the request id in `Idempotency-Key`. Ants and assistants may change only teams they lead; humans and web
-credentials may change teams directly. A stale `last` is `409 conflict`; a typed refusal is `409 refused`.
+credentials may change teams directly. `SetOwner` takes a known human, `ClearOwner` clears it, and `CreateTeam`
+may set an owner. Only human, admin and web credentials may set or clear an owner or apply a repair; ants and
+assistants get the typed `human_only` refusal for those writes. `GET …/teams/repair` previews the raw directory, even
+when it breaks the forest rules, and returns `TeamAdminOutcome::Repair` (`last`, `broken` as diagnostic lines, `applied: false`)
+with its `ETag`. `POST …/teams/repair` (or `POST …/teams`) takes `TeamAdminRequest::repair` with `Repair { apply }`
+as its sole operation and `last` from the preview; `team` is ignored. A preview is read-only; apply stores the repaired
+directory and returns `applied: true` only when it wrote, or an empty `broken` list when nothing needed repair. A
+directory that is not decodable is not repaired (`unreadable`). A stale `last`, including a concurrent write after
+the read, is `409 conflict`; a typed refusal is `409 refused`. Preview is available to the same readers as `GET …/teams`;
+only human, admin and web credentials may apply a repair.
 `GET …/settings` returns `ColonySettings`, with defaults when absent; `PUT …/settings` writes it with the
 authenticated human's attribution and optional `If-Match` revision. Named records and the settings and teams
 directory return a quoted `ETag` revision. Lists use an opaque `cursor` and `limit` (default 100, maximum 1000).

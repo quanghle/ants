@@ -33,6 +33,40 @@ fn queue_union_keeps_withdrawal_distinct_from_inspection() {
 }
 
 #[test]
+fn public_team_owner_and_repair_operations_are_typed() {
+    let document = openapi();
+    let root = "/v1/colonies/{c}/teams";
+    let general = route("POST", "/v1/colonies/A/teams").unwrap();
+    assert_eq!(general.request, Some("TeamAdminRequest"));
+    assert!(general.allows(Some(Role::Ant)));
+    let directory = route("GET", "/v1/colonies/A/teams").unwrap();
+    let preview = route("GET", "/v1/colonies/A/teams/repair").unwrap();
+    assert_eq!(preview.answer, "TeamAdminOutcome");
+    assert!(preview.allows(Some(Role::Human)) && preview.allows(Some(Role::Web)));
+    assert!(preview.allows(Some(Role::Ant)) && preview.allows(Some(Role::AssistantOf)));
+    assert_eq!(preview.policy, directory.policy);
+    for path in [root.to_owned(), format!("{root}/repair")] {
+        let errors = document["paths"][path.as_str()]["get"]["responses"]["409"]["x-ants-codes"].as_array().unwrap();
+        assert!(errors.contains(&json!("refused")), "{path}: {errors:?}");
+    }
+    let repair = route("POST", "/v1/colonies/A/teams/repair").unwrap();
+    assert_eq!((repair.request, repair.answer), (Some("TeamAdminRequest"), "TeamAdminReply"));
+    assert!(!repair.allows(Some(Role::Ant)));
+    assert!(document["paths"][format!("{root}/repair")]["get"]["responses"]["200"]["headers"].get("ETag").is_some());
+    let owner = json!({"op":"set_owner","owner":"alice"});
+    let clear = json!({"op":"clear_owner"});
+    let repair = json!({"op":"repair","apply":true});
+    assert!(validate("TeamOp", &owner).is_empty());
+    assert!(validate("TeamOp", &clear).is_empty());
+    assert!(validate("TeamOp", &repair).is_empty());
+    assert!(!validate("TeamOp", &json!({"op":"set_owner","owner":3})).is_empty());
+    assert!(!validate("TeamOp", &json!({"op":"repair"})).is_empty());
+    let reply = json!({"outcome":"repair","last":3,"broken":["a rule broke"],"applied":true});
+    assert!(validate("TeamAdminOutcome", &reply).is_empty());
+    assert!(!validate("TeamAdminOutcome", &json!({"outcome":"repair","last":3,"applied":true})).is_empty());
+}
+
+#[test]
 fn dead_letter_page_exposes_stream_sequences_and_preserves_the_flattened_wire() {
     let dead = ants_proto::DeadLetter::of_payload(
         "dev-a".parse().unwrap(),

@@ -32,6 +32,12 @@ pub enum TeamOp {
         description: String,
     },
     ClearDescription,
+    /// Set the owner to a human; only a human may do this.
+    SetOwner {
+        owner: UserId,
+    },
+    /// Clear the owner; only a human may do this.
+    ClearOwner,
     /// Create the team `team` as a member of the request's team, led by `lead`, if given: an ant of the bus on no team,
     /// or a direct member of the request's team, which moves down into the new team. Without one, the new team takes
     /// the lead of the request's team, or of the nearest team above with one.
@@ -41,14 +47,28 @@ pub enum TeamOp {
         lead: Option<UserId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         description: Option<String>,
+        /// A human; only a human may set it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<UserId>,
     },
     /// Delete `team`, a member of the request's team; its members are on no team after.
     DeleteTeam {
         team: UserId,
     },
+    /// Inspect or repair the whole directory, ignoring `team`; only a human may do this. It must be the sole operation.
+    Repair {
+        /// Write the repaired directory; otherwise only report what breaks the rules.
+        apply: bool,
+    },
 }
 
 impl TeamOp {
+    /// Whether only a human may ask for this operation.
+    pub fn human_only(&self) -> bool {
+        matches!(self, Self::SetOwner { .. } | Self::ClearOwner | Self::Repair { .. })
+            || matches!(self, Self::CreateTeam { owner: Some(_), .. })
+    }
+
     /// The ant the operation brings onto a team, if any: a member added (or a team, which the directory tells) or a new
     /// team's lead.
     pub fn ant_added(&self) -> Option<&UserId> {
@@ -60,7 +80,10 @@ impl TeamOp {
             | Self::ClearLead
             | Self::SetDescription { .. }
             | Self::ClearDescription
-            | Self::DeleteTeam { .. } => None,
+            | Self::SetOwner { .. }
+            | Self::ClearOwner
+            | Self::DeleteTeam { .. }
+            | Self::Repair { .. } => None,
         }
     }
 
@@ -77,13 +100,14 @@ impl TeamOp {
 /// answers, on [`subject::teamadm_reply`], which only the ant reads, and writes [`TEAMS_BUCKET`] for the ant only when
 /// the directory is still the one the ant read (at stream sequence `last`), else answers
 /// [`TeamAdminOutcome::Changed`]. The ant repeats the request with the same id while no answer arrives
-/// ([`TEAMADM_REPEAT`]); the signer answers a repeat with its first answer.
+/// ([`TEAMADM_REPEAT`]); the signer answers a repeat with its first answer. The public service also takes this type
+/// from a human's device, including the owner and repair operations ants cannot perform.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TeamAdminRequest {
     pub id: Uuid,
-    /// The ant asking, which must manage `team`.
+    /// The caller: an ant which must manage `team`, or the authenticated human on the public service.
     pub ant: UserId,
-    /// The team changed.
+    /// The team changed; ignored for a sole [`TeamOp::Repair`].
     pub team: UserId,
     /// What to change, in order: 1 to [`MAX_TEAM_OPS`] operations.
     pub ops: Vec<TeamOp>,
@@ -102,6 +126,11 @@ impl TeamAdminRequest {
         let requested_at = Utc::now();
         let expires_at = requested_at + chrono::TimeDelta::from_std(TEAMADM_TTL).expect("a short duration");
         Self { id: Uuid::now_v7(), ant, team, ops, last, thread_id: None, requested_at, expires_at }
+    }
+
+    /// Inspect or repair the directory, not a named team; `ant` is also the unused team field.
+    pub fn repair(ant: UserId, apply: bool, last: u64) -> Self {
+        Self::new(ant.clone(), ant, vec![TeamOp::Repair { apply }], last)
     }
 
     pub fn subject(&self) -> String {
@@ -125,13 +154,25 @@ impl TeamAdminRequest {
         now >= self.expires_at
     }
 
-    /// Why the request is malformed, if it is: no operation, or more than [`MAX_TEAM_OPS`].
+    /// Why the request is malformed, if it is: no operation, more than [`MAX_TEAM_OPS`], or repair mixed with
+    /// another operation.
     pub fn check_ops(&self) -> Result<(), TeamRefusal> {
         match self.ops.len() {
             0 => Err(TeamRefusal::Invalid { why: "no change asked for".to_owned() }),
             n if n > MAX_TEAM_OPS => Err(TeamRefusal::Invalid { why: format!("{n} changes; at most {MAX_TEAM_OPS}") }),
+            n if n > 1 && self.ops.iter().any(|op| matches!(op, TeamOp::Repair { .. })) => {
+                Err(TeamRefusal::Invalid { why: "repair must be the only operation".to_owned() })
+            }
             _ => Ok(()),
         }
+    }
+
+    /// Whether `human` may ask for all of these operations; the signer never performs a human-only operation for an ant.
+    pub fn check_human(&self, human: bool) -> Result<(), TeamRefusal> {
+        if !human && self.ops.iter().any(TeamOp::human_only) {
+            return Err(TeamRefusal::HumanOnly);
+        }
+        Ok(())
     }
 }
 
@@ -169,6 +210,12 @@ pub enum TeamAdminOutcome {
     },
     /// The directory is no longer the one the ant read: nothing changed, and the ant reads it again.
     Changed,
+    /// The rules the whole directory broke, with `applied` true only when the repaired directory was stored.
+    Repair {
+        last: u64,
+        broken: Vec<String>,
+        applied: bool,
+    },
     Refused {
         refusal: TeamRefusal,
     },
