@@ -400,13 +400,10 @@ async fn task_in_attempt(
 }
 
 async fn read_forge(js: &jetstream::Context, source: &str, sequence: u64) {
-    timeout(Duration::from_secs(20), async {
-        while forge_cursor(js, source).await < sequence {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+    ants_test_support::eventually(&format!("the keeper to read forge event {source}#{sequence}"), async || {
+        forge_cursor(js, source).await >= sequence
     })
-    .await
-    .expect("the keeper to read the event");
+    .await;
 }
 
 #[tokio::test]
