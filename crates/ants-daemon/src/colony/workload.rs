@@ -1,10 +1,12 @@
 //! What the daemon is doing, as its colony entry shows it.
 
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ants_proto::{
-    Activity, ColonyEntry, HarnessAgent, HarnessFailing, HarnessLimit, MemoryLow, Paused, ServingFallback, SignInNeeded,
+    Activity, ColonyEntry, HarnessAgent, HarnessFailing, HarnessLimit, MemoryLow, Paused, ServingFallback,
+    SignInNeeded, ThreadId, Uuid, WakeQueue, WakeQueueTurn,
 };
 use chrono::{DateTime, Utc};
 use tokio::sync::Notify;
@@ -20,6 +22,7 @@ pub struct Workload {
     handling: AtomicUsize,
     harnesses: AtomicUsize,
     shown: Mutex<Shown>,
+    running: Mutex<BTreeMap<(ThreadId, Uuid), Running>>,
     /// When the last message handled ended.
     worked: Mutex<Option<DateTime<Utc>>>,
     /// Wakes the heartbeats when the ant turns idle or working, its harness signed out or in or started with another
@@ -27,6 +30,13 @@ pub struct Workload {
     /// starts or stops answering, memory turns low or recovers, the ant is paused or resumed, or its drift, profile or
     /// why sense keeps none of its data changes, so the colony shows it before the next beat.
     changed: Notify,
+}
+
+#[derive(Debug)]
+struct Running {
+    wake: Option<String>,
+    progress_at: Option<DateTime<Utc>>,
+    held_since: Option<DateTime<Utc>>,
 }
 
 /// The fields of a [`ColonyEntry`] a [`Workload`] holds as they are shown, each named as in the entry.
@@ -48,6 +58,8 @@ struct Shown {
     profile: Option<String>,
     sense_unkept: Option<String>,
     wake_telemetry: Option<ants_proto::WakeTelemetry>,
+    wake_capacity: Option<u32>,
+    wake_stall: Option<u64>,
 }
 
 impl Shown {
@@ -69,6 +81,8 @@ impl Shown {
             profile,
             sense_unkept,
             wake_telemetry,
+            wake_capacity: _,
+            wake_stall: _,
         } = self;
         entry.accepting = if draining.is_some() { Some(false) } else { accepting };
         entry.stopping = stopping;
@@ -93,6 +107,15 @@ impl Shown {
 impl Workload {
     pub(crate) fn wake_telemetry(&self, telemetry: Option<ants_proto::WakeTelemetry>) {
         self.set(|s| &mut s.wake_telemetry, telemetry);
+    }
+
+    pub(crate) fn set_wake_capacity(&self, capacity: usize) {
+        self.set(|s| &mut s.wake_capacity, Some(u32::try_from(capacity).unwrap_or(u32::MAX)));
+    }
+
+    pub(crate) fn set_wake_stall(&self, stall: Option<std::time::Duration>) {
+        let ms = stall.map(|limit| u64::try_from(limit.as_millis()).unwrap_or(u64::MAX));
+        self.set(|s| &mut s.wake_stall, ms);
     }
 
     pub(crate) fn drain(&self, status: ants_proto::Unserved) {
@@ -126,10 +149,57 @@ impl Workload {
 
     /// Count a message as handled until the returned guard drops.
     pub fn working(&self) -> Working<'_> {
+        self.start(None, None, None)
+    }
+
+    /// Count `envelope` as handled, naming its task wake when it is the daemon's own.
+    pub(crate) fn working_on(&self, envelope: &ants_proto::Envelope) -> Working<'_> {
+        let wake = envelope
+            .wake_id()
+            .filter(|_| envelope.wake_provider() == Some(crate::provider::ANTS))
+            .filter(|id| crate::tasks::dispatch::wake_attempt(id).is_some())
+            .map(str::to_owned);
+        self.start(Some(envelope.thread_id.clone()), Some(envelope.id), wake)
+    }
+
+    fn start(&self, thread: Option<ThreadId>, message: Option<Uuid>, wake: Option<String>) -> Working<'_> {
+        let key = thread.zip(message);
+        if let Some(key) = &key {
+            self.running.locked().insert(key.clone(), Running { wake, progress_at: None, held_since: None });
+        }
         if self.handling.fetch_add(1, Ordering::Relaxed) == 0 {
             self.changed.notify_one();
         }
-        Working(self)
+        Working { workload: self, key }
+    }
+
+    /// The pool admitted the prompt, so it can hold a later wake behind it.
+    pub(crate) fn admitted(&self, thread: &ThreadId, message: Uuid) {
+        if let Some(turn) = self.running.locked().get_mut(&(thread.clone(), message)) {
+            turn.progress_at = Some(Utc::now());
+        }
+    }
+
+    /// The harness made progress: a tool call's start or change, text, a thought or a plan.
+    pub(crate) fn progressed(&self, thread: &ThreadId, message: Uuid) {
+        if let Some(turn) = self.running.locked().get_mut(&(thread.clone(), message))
+            && turn.progress_at.is_some()
+        {
+            turn.progress_at = Some(Utc::now());
+        }
+    }
+
+    /// Exclude only the time the daemon holds the prompt, including overlapping holds.
+    pub(crate) fn held(&self, thread: &ThreadId, message: Uuid, held: bool) {
+        if let Some(turn) = self.running.locked().get_mut(&(thread.clone(), message)) {
+            if held {
+                turn.held_since.get_or_insert_with(Utc::now);
+            } else if let Some(since) = turn.held_since.take()
+                && let Some(progress) = turn.progress_at.as_mut()
+            {
+                *progress += Utc::now() - since.max(*progress);
+            }
+        }
     }
 
     pub fn set_harnesses(&self, live: usize) {
@@ -265,7 +335,32 @@ impl Workload {
         entry.handling = count(self.handling());
         entry.harnesses = count(self.harnesses());
         let shown = self.shown.locked().clone();
+        let capacity = shown.wake_capacity;
+        let stall = shown.wake_stall;
         shown.stamp(entry);
+        self.stamp_queue(entry, capacity, stall);
+    }
+
+    fn stamp_queue(&self, entry: &mut ColonyEntry, capacity: Option<u32>, stall_report_ms: Option<u64>) {
+        if let Some(telemetry) = &mut entry.wake_telemetry {
+            telemetry.queue = Some(WakeQueue {
+                capacity,
+                stall_report_ms,
+                running: self
+                    .running
+                    .locked()
+                    .iter()
+                    .filter_map(|((thread, _), turn)| {
+                        Some(WakeQueueTurn {
+                            thread: thread.clone(),
+                            wake: turn.wake.clone(),
+                            progress_at: turn.progress_at?,
+                            held: turn.held_since.is_some(),
+                        })
+                    })
+                    .collect(),
+            });
+        }
     }
 
     /// Whether `entry` shows the current activity and every field a change of which wakes the heartbeats; the counts
@@ -273,7 +368,10 @@ impl Workload {
     pub(super) fn shown_by(&self, entry: &ColonyEntry) -> bool {
         let mut stamped = entry.clone();
         let shown = self.shown.locked().clone();
+        let capacity = shown.wake_capacity;
+        let stall = shown.wake_stall;
         shown.stamp(&mut stamped);
+        self.stamp_queue(&mut stamped, capacity, stall);
         entry.activity == self.activity() && stamped == *entry
     }
 
@@ -284,13 +382,20 @@ impl Workload {
 }
 
 /// A message being handled, counted in its [`Workload`] while alive.
-pub struct Working<'a>(&'a Workload);
+pub struct Working<'a> {
+    workload: &'a Workload,
+    key: Option<(ThreadId, Uuid)>,
+}
 
 impl Drop for Working<'_> {
     fn drop(&mut self) {
-        *self.0.worked.locked() = Some(Utc::now());
-        if self.0.handling.fetch_sub(1, Ordering::Relaxed) == 1 {
-            self.0.changed.notify_one();
+        let workload = self.workload;
+        if let Some(key) = &self.key {
+            workload.running.locked().remove(key);
+        }
+        *workload.worked.locked() = Some(Utc::now());
+        if workload.handling.fetch_sub(1, Ordering::Relaxed) == 1 {
+            workload.changed.notify_one();
         }
     }
 }
@@ -304,7 +409,7 @@ mod tests {
     fn drain_health_and_wake_evidence_share_the_heartbeat() {
         let workload = Workload::default();
         let mut stamped = entry("dev-a", &[]);
-        let telemetry = ants_proto::WakeTelemetry { version: 1, truncated: false, wakes: Vec::new() };
+        let telemetry = ants_proto::WakeTelemetry { version: 1, truncated: false, wakes: Vec::new(), queue: None };
         workload.wake_telemetry(Some(telemetry.clone()));
         let since = Utc::now();
         let drain = ants_proto::Unserved {
@@ -315,7 +420,13 @@ mod tests {
         };
         workload.drain(drain.clone());
         workload.stamp(&mut stamped);
-        assert_eq!(stamped.wake_telemetry, Some(telemetry));
+        assert_eq!(
+            stamped.wake_telemetry,
+            Some(ants_proto::WakeTelemetry {
+                queue: Some(WakeQueue { capacity: None, stall_report_ms: None, running: Vec::new() }),
+                ..telemetry
+            })
+        );
         assert_eq!(stamped.unserved.as_ref(), Some(&drain));
         assert!(workload.shown_by(&stamped));
 
@@ -324,6 +435,83 @@ mod tests {
         workload.stamp(&mut stamped);
         assert!(stamped.wake_telemetry.is_none());
         assert_eq!(stamped.unserved, Some(drain));
+    }
+
+    #[test]
+    fn wake_queue_tracks_threads_once_and_keeps_progress_until_the_last_handler_ends() {
+        let workload = Workload::default();
+        let mut stamped = entry("dev-a", &[]);
+        workload.set_wake_capacity(2);
+        workload.wake_telemetry(Some(ants_proto::WakeTelemetry {
+            version: 1,
+            truncated: false,
+            wakes: Vec::new(),
+            queue: None,
+        }));
+        let thread = ThreadId::generate();
+        let other = ThreadId::generate();
+        let envelope = |thread: &ThreadId, wake: Option<&str>| {
+            let e = ants_proto::Envelope::on_thread(
+                thread.clone(),
+                ants_test_support::user("dev-a"),
+                ants_test_support::user("dev-a"),
+                String::new(),
+            );
+            match wake {
+                Some(wake) => e.woken_by(crate::provider::ANTS).waking(wake.to_owned()),
+                None => e,
+            }
+        };
+        let first_envelope = envelope(&thread, Some("task:sq-run:3:start"));
+        let second_envelope = envelope(&thread, None);
+        let first = workload.working_on(&first_envelope);
+        let second = workload.working_on(&second_envelope);
+        workload.stamp(&mut stamped);
+        let queue = stamped.wake_telemetry.as_ref().unwrap().queue.as_ref().unwrap();
+        assert_eq!(queue.capacity, Some(2));
+        assert!(queue.running.is_empty(), "slot waiters are not running work");
+        workload.admitted(&thread, first_envelope.id);
+        workload.admitted(&thread, second_envelope.id);
+        workload.stamp(&mut stamped);
+        let queue = stamped.wake_telemetry.as_ref().unwrap().queue.as_ref().unwrap();
+        assert_eq!(queue.running.len(), 2);
+        assert!(queue.running.iter().any(|turn| turn.wake.as_deref() == Some("task:sq-run:3:start")));
+        assert!(queue.running.iter().any(|turn| turn.wake.is_none()));
+        workload.progressed(&other, first_envelope.id);
+        workload.stamp(&mut stamped);
+        let queue = stamped.wake_telemetry.as_ref().unwrap().queue.as_ref().unwrap();
+        assert_eq!(queue.running.len(), 2);
+        workload.progressed(&thread, first_envelope.id);
+        workload.stamp(&mut stamped);
+        let latest = stamped
+            .wake_telemetry
+            .as_ref()
+            .unwrap()
+            .queue
+            .as_ref()
+            .unwrap()
+            .running
+            .iter()
+            .find(|turn| turn.wake.is_none())
+            .unwrap()
+            .progress_at;
+        assert!(workload.shown_by(&stamped));
+        drop(first);
+        workload.stamp(&mut stamped);
+        assert_eq!(stamped.wake_telemetry.as_ref().unwrap().queue.as_ref().unwrap().running[0].progress_at, latest);
+        drop(second);
+        workload.stamp(&mut stamped);
+        assert!(stamped.wake_telemetry.as_ref().unwrap().queue.as_ref().unwrap().running.is_empty());
+        assert!(workload.shown_by(&stamped));
+        let held = workload.working_on(&first_envelope);
+        workload.admitted(&thread, first_envelope.id);
+        workload.held(&thread, first_envelope.id, true);
+        workload.stamp(&mut stamped);
+        assert!(stamped.wake_telemetry.as_ref().unwrap().queue.as_ref().unwrap().running[0].held);
+        workload.held(&thread, first_envelope.id, false);
+        workload.stamp(&mut stamped);
+        assert!(!stamped.wake_telemetry.as_ref().unwrap().queue.as_ref().unwrap().running[0].held);
+        drop(held);
     }
 
     #[test]

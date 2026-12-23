@@ -1040,7 +1040,14 @@ line, told once, until it serves again. The digest also names the pool tasks no 
 under the pool's team are idle. To the board's lead it also names each wake of a live attempt that never started its
 turn: the start, fired wait, supplied input, failing checks or reminder wake that the ant's daemon records on its
 colony entry as queued, delivered or admitted but not started, after one try of that daemon to recover it, past 5 min
-(15 min delivered to an ant busy with other work). Each line names the attempt, the stage it stopped at
+(15 min delivered to an ant busy with other work). A wake still queued or delivered but not admitted behind a turn
+progressing on its own thread, or behind progressing work at the ant's harness cap, is not named as undelivered.
+The worker reports admitted handlers and their latest progress (or admission); a handler waiting for a slot, or the
+wake's own handler, does not excuse it. The worker's prompt silence limit applies (10 min by default, at least 5 min),
+and a daemon-held prompt does not count as silent. Temporary progress does not withdraw a digest naming the wake. If
+other new work replaces an unread digest that named it, it can be told again when silence returns; a digest already
+taken up counts as told once.
+Each line names the attempt, the stage it stopped at
 (`wake_not_queued`, `wake_queued_undelivered`, `wake_waiting_capacity`, `wake_delivered_not_admitted`,
 `wake_admitted_not_started`), how long and `ants queue <ant>` to look closer. A wake is told once, whatever stage it
 moves to, and a new wake of the task once more; a started turn, however long, an armed wait and a wake whose turn

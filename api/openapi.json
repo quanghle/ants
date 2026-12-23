@@ -23430,6 +23430,66 @@
           }
         ]
       },
+      "WakeQueue": {
+        "description": "What can keep an ant's task wakes queued, as its worker observes it.",
+        "properties": {
+          "capacity": {
+            "description": "The effective maximum of concurrent harnesses; absent when not known.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "running": {
+            "description": "Admitted handlers, including the task wake they handle when it is one; slot waiters are absent.",
+            "items": {
+              "$ref": "#/components/schemas/WakeQueueTurn"
+            },
+            "type": "array"
+          },
+          "stall_report_ms": {
+            "description": "The worker's prompt silence report limit in milliseconds, when enabled.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "WakeQueueTurn": {
+        "description": "A running thread that can hold a task wake in its inbox or on its own thread.",
+        "properties": {
+          "held": {
+            "description": "The daemon currently holds the prompt for a decision or another external wait.",
+            "type": "boolean"
+          },
+          "progress_at": {
+            "description": "The last tool call, text, thought or plan, or when admitted if none has come yet.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "thread": {
+            "$ref": "#/components/schemas/ThreadId"
+          },
+          "wake": {
+            "description": "The task wake handled on this thread, if it is one, so it does not hold itself up.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "thread",
+          "progress_at"
+        ],
+        "type": "object"
+      },
       "WakeRecord": {
         "description": "The earliest observed times for one task wake.",
         "properties": {
@@ -23508,6 +23568,17 @@
       "WakeTelemetry": {
         "description": "Bounded wake lifecycle evidence, including receipts for current wakes that started.",
         "properties": {
+          "queue": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WakeQueue"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The worker's running threads and harness capacity, when it reports what can hold a queued wake."
+          },
           "truncated": {
             "type": "boolean"
           },

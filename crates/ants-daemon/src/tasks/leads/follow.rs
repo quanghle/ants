@@ -15,7 +15,7 @@ use futures::StreamExt as _;
 use tokio::time::Instant;
 
 use super::{Clocks, Concern, Item, Key, Look, Plan, Watched, chain, digest_thread, plan};
-use crate::provider::wake::OwnWakes;
+use crate::provider::wake::{OwnWakes, Replaced};
 use crate::records::direct_kv::DirectKv;
 use crate::tasks::Stores;
 use crate::tasks::keeper::Keeping;
@@ -48,7 +48,7 @@ pub struct Leads<'a> {
 /// What the loop keeps between two looks: what it told.
 #[derive(Default)]
 struct Memory {
-    /// What the last digest sent held, less what has since gone.
+    /// What was told and still waits, was taken up, or remains unconfirmed.
     told: BTreeSet<Key>,
     /// The wake id of the last digest sent, which the next replaces while unread.
     digest: Option<(String, BTreeSet<Key>)>,
@@ -543,12 +543,18 @@ impl Leads<'_> {
                 || (*concern == Concern::FocusHold && plan.focus_unconfirmed)
         };
         let listed = plan.digest.keys();
-        memory.told.retain(|key| listed.contains(key) || unconfirmed(key));
+        memory.told.retain(|key| listed.contains(key) || unconfirmed(key) || plan.queued_wakes.contains(key));
         memory.review_changes.retain(|key, _| listed.contains(key) || unconfirmed(key));
         memory.verified.retain(|key| listed.contains(key) || unconfirmed(key));
         memory.pending.retain(|key, _| listed.contains(key) || unconfirmed(key));
         let has_new = !listed.is_subset(&memory.told);
-        let expected = plan.digest.wake_id(self.me);
+        let expected = match digest_id(&plan.digest, self.me, &self.wakes).await {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::warn!(error = %e, "reading withdrawn overdue-wake digests");
+                return;
+            }
+        };
         if !self.review_alerts(&plan.digest.items, memory, false, Some(&expected)).await {
             return;
         }
@@ -595,11 +601,12 @@ impl Leads<'_> {
         if cleared && listed.is_empty() && replaceable {
             self.clear_digest(plan, memory, listed).await;
         } else if (has_new || updated || cleared) && self.wakes.has_room() && replaceable {
-            let id = plan.digest.wake_id(self.me);
+            let id = expected;
             let text = plan.digest.text();
             let replacing = memory.digest.as_ref().map(|(id, _)| id.as_str());
-            match self.wakes.wake_replacing(&id, digest_thread(self.me), &text, replacing).await {
-                Ok(_) => {
+            match self.wakes.wake_replacing_outcome(&id, digest_thread(self.me), &text, replacing).await {
+                Ok((_, replaced)) => {
+                    forget_unread_wakes(memory, &listed, replaced);
                     memory.told.extend(listed.iter().filter(|key| key.0 != Concern::MissingReview).cloned());
                     memory.digest = Some((id.clone(), listed));
                     memory.review_changes = changes;
@@ -632,7 +639,8 @@ impl Leads<'_> {
         if let Some((id, _)) = &memory.digest {
             if plan.digest.notes.is_empty() {
                 match self.wakes.withdraw_own(id).await {
-                    Ok(()) => {
+                    Ok(replaced) => {
+                        forget_unread_wakes(memory, &listed, Some(replaced));
                         memory.digest = None;
                         if !plan.unconfirmed.iter().any(|(concern, _)| *concern == Concern::MissingReview) {
                             self.mark_reviews(None).await;
@@ -643,15 +651,16 @@ impl Leads<'_> {
             } else {
                 let next = plan.digest.wake_id(self.me);
                 let result = if next == *id {
-                    Ok(())
+                    Ok(None)
                 } else {
                     self.wakes
-                        .wake_replacing(&next, digest_thread(self.me), &plan.digest.text(), Some(id))
+                        .wake_replacing_outcome(&next, digest_thread(self.me), &plan.digest.text(), Some(id))
                         .await
-                        .map(|_| ())
+                        .map(|(_, replaced)| replaced)
                 };
                 match result {
-                    Ok(()) => {
+                    Ok(replaced) => {
+                        forget_unread_wakes(memory, &listed, replaced);
                         memory.digest = Some((next, listed));
                         if !plan.unconfirmed.iter().any(|(concern, _)| *concern == Concern::MissingReview) {
                             self.mark_reviews(None).await;
@@ -914,6 +923,36 @@ impl Leads<'_> {
         }
         ok
     }
+}
+
+/// Forget only overdue wakes an unread replacement actually removed from the digest.
+fn forget_unread_wakes(memory: &mut Memory, listed: &BTreeSet<Key>, replaced: Option<Replaced>) {
+    if matches!(replaced, Some(Replaced::Withdrawn { .. }))
+        && let Some((_, previous)) = &memory.digest
+    {
+        for key in previous.iter().filter(|key| key.0 == Concern::OverdueWake && !listed.contains(key)) {
+            memory.told.remove(key);
+        }
+    }
+}
+
+/// The usual digest id, changed only for an overdue wake that an unread digest lost before it could be read.
+async fn digest_id(
+    digest: &super::Digest,
+    lead: &UserId,
+    wakes: &OwnWakes,
+) -> Result<String, ants_proto::provider::RpcError> {
+    let base = digest.wake_id(lead);
+    if !digest.items.iter().any(|item| item.concern == Concern::OverdueWake) {
+        return Ok(base);
+    }
+    let mut id = base.clone();
+    let mut retry = 0u64;
+    while wakes.withdrawn(&id).await? {
+        retry += 1;
+        id = format!("{base}:wake-retry:{retry}");
+    }
+    Ok(id)
 }
 
 #[cfg(test)]
@@ -1557,6 +1596,238 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unread_overdue_wake_stays_in_the_digest_through_progress_until_silence_returns() {
+        let Some(fixture) = Fixture::start().await else { return };
+        let lead = fixture.lead();
+        let task = "sq-run".parse::<TaskId>().unwrap();
+        let wake = (Concern::OverdueWake, task.clone(), Some("wake".to_owned()));
+        let item = Item {
+            concern: Concern::OverdueWake,
+            task,
+            priority: 2,
+            episode: wake.2.clone(),
+            change: None,
+            line: "a silent turn".to_owned(),
+        };
+        let mut memory = Memory::default();
+        lead.act(
+            Plan { digest: super::super::Digest { items: vec![item.clone()], notes: Vec::new() }, ..Plan::default() },
+            &mut memory,
+        )
+        .await;
+        assert_eq!(fixture.sent.locked().len(), 1);
+        lead.act(Plan { queued_wakes: BTreeSet::from([wake.clone()]), ..Plan::default() }, &mut memory).await;
+        assert!(memory.told.contains(&wake), "progress is affirmative but does not forget a prior alert");
+        assert_eq!(fixture.sent.locked().len(), 1);
+        assert!(memory.digest.is_some(), "the unread digest stays available to the lead");
+        lead.act(
+            Plan { digest: super::super::Digest { items: vec![item], notes: Vec::new() }, ..Plan::default() },
+            &mut memory,
+        )
+        .await;
+        assert_eq!(fixture.sent.locked().len(), 1, "the waiting digest already names the wake");
+        let message = fixture.sent.locked()[0].id;
+        assert!(crate::delivery::queue::mark(&fixture.marks, &fixture.me, &message).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_unread_overdue_wake_replaced_by_other_work_is_told_again_when_silence_returns() {
+        let Some(fixture) = Fixture::start().await else { return };
+        let lead = fixture.lead();
+        let task = "sq-run".parse::<TaskId>().unwrap();
+        let wake = (Concern::OverdueWake, task.clone(), Some("wake".to_owned()));
+        let item = Item {
+            concern: Concern::OverdueWake,
+            task,
+            priority: 2,
+            episode: wake.2.clone(),
+            change: None,
+            line: "a silent turn".to_owned(),
+        };
+        let other = |task: &str| Item {
+            concern: Concern::Held,
+            task: task.parse().unwrap(),
+            priority: 2,
+            episode: None,
+            change: None,
+            line: "held".to_owned(),
+        };
+        let mut memory = Memory::default();
+        lead.act(
+            Plan { digest: super::super::Digest { items: vec![item.clone()], notes: Vec::new() }, ..Plan::default() },
+            &mut memory,
+        )
+        .await;
+        lead.act(Plan { queued_wakes: BTreeSet::from([wake.clone()]), ..Plan::default() }, &mut memory).await;
+        let new = Item {
+            concern: Concern::Held,
+            task: "sq-other".parse().unwrap(),
+            priority: 2,
+            episode: None,
+            change: None,
+            line: "held".to_owned(),
+        };
+        lead.act(
+            Plan {
+                digest: super::super::Digest { items: vec![new], notes: Vec::new() },
+                queued_wakes: BTreeSet::from([wake.clone()]),
+                ..Plan::default()
+            },
+            &mut memory,
+        )
+        .await;
+        assert_eq!(fixture.sent.locked().len(), 2, "progress does not block a digest for other work");
+        assert!(!memory.told.contains(&wake), "the unread digest naming it was withdrawn");
+        let old = fixture.sent.locked()[0].id;
+        assert!(matches!(
+            crate::delivery::queue::mark(&fixture.marks, &fixture.me, &old).await.unwrap(),
+            Some(ants_proto::MessageMark::Withdrawn { .. })
+        ));
+        lead.act(
+            Plan { digest: super::super::Digest { items: vec![item.clone()], notes: Vec::new() }, ..Plan::default() },
+            &mut memory,
+        )
+        .await;
+        assert_eq!(fixture.sent.locked().len(), 3, "the wake needs a new digest once silence returns");
+        let (initial, resent) = {
+            let sent = fixture.sent.locked();
+            (sent[0].wake_id().map(str::to_owned), sent[2].wake_id().map(str::to_owned))
+        };
+        assert_ne!(initial, resent);
+        assert!(fixture.sent.locked()[2].text.contains("a silent turn"));
+        lead.act(
+            Plan { digest: super::super::Digest { items: vec![item.clone()], notes: Vec::new() }, ..Plan::default() },
+            &mut memory,
+        )
+        .await;
+        assert_eq!(fixture.sent.locked().len(), 3, "the resent digest is also told only once");
+        lead.act(
+            Plan {
+                digest: super::super::Digest { items: vec![other("sq-next")], notes: Vec::new() },
+                queued_wakes: BTreeSet::from([wake.clone()]),
+                ..Plan::default()
+            },
+            &mut memory,
+        )
+        .await;
+        memory = Memory::default();
+        lead.act(
+            Plan { digest: super::super::Digest { items: vec![item], notes: Vec::new() }, ..Plan::default() },
+            &mut memory,
+        )
+        .await;
+        assert_eq!(fixture.sent.locked().len(), 5);
+        let (retry, restarted) = {
+            let sent = fixture.sent.locked();
+            (sent[2].wake_id().map(str::to_owned), sent[4].wake_id().map(str::to_owned))
+        };
+        assert_ne!(retry, restarted, "restart still sees the withdrawn retry");
+    }
+
+    #[tokio::test]
+    async fn a_taken_up_overdue_wake_is_not_told_again_after_replacement_and_silence() {
+        let Some(fixture) = Fixture::start().await else { return };
+        let lead = fixture.lead();
+        let task = "sq-run".parse::<TaskId>().unwrap();
+        let wake = (Concern::OverdueWake, task.clone(), Some("wake".to_owned()));
+        let item = Item {
+            concern: Concern::OverdueWake,
+            task,
+            priority: 2,
+            episode: wake.2.clone(),
+            change: None,
+            line: "silent".to_owned(),
+        };
+        let new = Item {
+            concern: Concern::Held,
+            task: "sq-other".parse().unwrap(),
+            priority: 2,
+            episode: None,
+            change: None,
+            line: "held".to_owned(),
+        };
+        let mut memory = Memory::default();
+        lead.act(
+            Plan { digest: super::super::Digest { items: vec![item.clone()], notes: Vec::new() }, ..Plan::default() },
+            &mut memory,
+        )
+        .await;
+        let message = fixture.sent.locked()[0].clone();
+        let attempts = crate::delivery::attempts::Attempts::new(fixture.marks.clone(), fixture.me.clone());
+        assert!(matches!(
+            attempts.take_up(&message, std::time::SystemTime::now()).await.unwrap(),
+            crate::delivery::attempts::TakenUp::Started(_)
+        ));
+        lead.act(Plan { queued_wakes: BTreeSet::from([wake.clone()]), ..Plan::default() }, &mut memory).await;
+        lead.act(
+            Plan {
+                digest: super::super::Digest { items: vec![new], notes: Vec::new() },
+                queued_wakes: BTreeSet::from([wake.clone()]),
+                ..Plan::default()
+            },
+            &mut memory,
+        )
+        .await;
+        assert!(memory.told.contains(&wake), "a digest taken up counts as told");
+        lead.act(
+            Plan { digest: super::super::Digest { items: vec![item], notes: Vec::new() }, ..Plan::default() },
+            &mut memory,
+        )
+        .await;
+        assert_eq!(fixture.sent.locked().len(), 2);
+        assert!(matches!(
+            crate::delivery::queue::mark(&fixture.marks, &fixture.me, &message.id).await.unwrap(),
+            Some(ants_proto::MessageMark::Started { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn progress_of_one_told_wake_does_not_wake_for_the_remaining_digest() {
+        let Some(fixture) = Fixture::start().await else { return };
+        let lead = fixture.lead();
+        let task = "sq-run".parse::<TaskId>().unwrap();
+        let wake = (Concern::OverdueWake, task.clone(), Some("wake".to_owned()));
+        let item = Item {
+            concern: Concern::OverdueWake,
+            task,
+            priority: 2,
+            episode: wake.2.clone(),
+            change: None,
+            line: "silent".to_owned(),
+        };
+        let remaining = Item {
+            concern: Concern::Held,
+            task: "sq-other".parse().unwrap(),
+            priority: 2,
+            episode: None,
+            change: None,
+            line: "held".to_owned(),
+        };
+        let mut memory = Memory::default();
+        lead.act(
+            Plan {
+                digest: super::super::Digest { items: vec![item, remaining.clone()], notes: Vec::new() },
+                ..Plan::default()
+            },
+            &mut memory,
+        )
+        .await;
+        lead.act(
+            Plan {
+                digest: super::super::Digest { items: vec![remaining], notes: Vec::new() },
+                queued_wakes: BTreeSet::from([wake.clone()]),
+                ..Plan::default()
+            },
+            &mut memory,
+        )
+        .await;
+        assert_eq!(fixture.sent.locked().len(), 1, "nothing new was added");
+        assert!(memory.told.contains(&wake));
+        let message = fixture.sent.locked()[0].id;
+        assert!(crate::delivery::queue::mark(&fixture.marks, &fixture.me, &message).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn a_cleared_item_does_not_block_a_new_digest_when_its_holder_later_fails() {
         let Some(fixture) = Fixture::start().await else { return };
         let lead = fixture.lead();
@@ -2038,6 +2309,7 @@ mod tests {
         worker.wake_telemetry = Some(ants_proto::WakeTelemetry {
             version: 1,
             truncated: false,
+            queue: None,
             wakes: vec![ants_proto::WakeRecord {
                 task: id.clone(),
                 fence: 3,

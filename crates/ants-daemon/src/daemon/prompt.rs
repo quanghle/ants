@@ -884,10 +884,11 @@ impl Inbox<'_> {
         let mut reached = None;
         let prompting = self.metrics.prompting();
         let (mut stall, mut held) = self.watching_stall(thread).await;
+        self.workload.held(thread, envelope.id, held.is_held());
         let mut reported = None;
         let attempt = self.mcp.and_then(|mcp| mcp.task_attempt(thread));
         let fallback = self.prompt_fallback(thread, attempt.as_deref());
-        let (mut wake, waiting) = WakePrompt::new(self.wake_progress, envelope);
+        let (mut wake, waiting) = WakePrompt::new(self.wake_progress, self.workload, envelope);
         let checkout_succeeded = || self.holds.worktree.checkout_succeeded(thread);
         let run = self.pool.run_for(thread, prompt, fallback, attempt, waiting, Some(&checkout_succeeded));
         let prompt = self.telling_mcp_sign_ins(incoming, run);
@@ -899,6 +900,9 @@ impl Inbox<'_> {
                 r = &mut prompt => break r,
                 event = wake.event(&mut measured) => wake.record(event, &mut measured, &mut stall).await,
                 Some(update) = updates.recv() => {
+                    if stall::shows_progress(&update) {
+                        self.workload.progressed(thread, envelope.id);
+                    }
                     if stall.saw(&update)
                         && let Some(report) = reported.take()
                     {
@@ -934,7 +938,10 @@ impl Inbox<'_> {
                     }
                 }
                 _ = progress.tick() => bus::progress(msg).await,
-                () = held.changed() => stall.hold(held.is_held()),
+                () = held.changed() => {
+                    stall.hold(held.is_held());
+                    self.workload.held(thread, envelope.id, held.is_held());
+                },
                 stalled = stall.next(), if reached.is_none() && stop_deadline.is_none() => match stalled {
                     Stalled::Report(after, n) => reported = self.report_stall(incoming, seq, after, n).await,
                     Stalled::Cancel(after) => {
@@ -954,6 +961,9 @@ impl Inbox<'_> {
             None => (reply, state.first),
         };
         let went_on = streamed.drain(&mut updates, &mut stall);
+        if went_on {
+            self.workload.progressed(thread, envelope.id);
+        }
         let terminal_report = match reported {
             Some(Reported { id, human: None }) if cancelled_for_stall && !went_on => Some(id),
             Some(report) => {
@@ -1298,6 +1308,8 @@ fn limit_of(cut: Option<String>, reached: Option<Limit>) -> Option<Limit> {
 
 struct WakePrompt<'a> {
     wake: Option<(&'a crate::tasks::wake_progress::Progress, &'a str)>,
+    workload: &'a crate::colony::Workload,
+    envelope: &'a Envelope,
     capacity: Option<tokio::sync::watch::Receiver<Option<ants_proto::WakeCapacityHold>>>,
     admission_seen: bool,
     start_seen: bool,
@@ -1311,11 +1323,12 @@ enum WakeEvent {
 impl<'a> WakePrompt<'a> {
     fn new(
         progress: Option<&'a crate::tasks::wake_progress::Progress>,
+        workload: &'a crate::colony::Workload,
         envelope: &'a Envelope,
     ) -> (Self, Option<crate::pool::CapacityReporter>) {
         let wake = progress.and_then(|progress| Some((progress, progress.envelope_id(envelope)?)));
         let (sender, capacity) = wake.map(|_| tokio::sync::watch::channel(None)).unzip();
-        (Self { wake, capacity, admission_seen: false, start_seen: false }, sender)
+        (Self { wake, workload, envelope, capacity, admission_seen: false, start_seen: false }, sender)
     }
 
     async fn event(&mut self, measured: &mut Measured) -> Option<WakeEvent> {
@@ -1356,6 +1369,7 @@ impl<'a> WakePrompt<'a> {
 
     async fn admitted(&self, measured: &mut Measured, at: tokio::time::Instant) {
         measured.admitted(at);
+        self.workload.admitted(&self.envelope.thread_id, self.envelope.id);
         if let Some((progress, id)) = self.wake {
             progress.note(id, crate::tasks::wake_progress::Stage::Admitted, wall_time_of(at)).await;
         }

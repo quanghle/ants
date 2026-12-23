@@ -318,5 +318,5 @@ pub(super) fn snapshot(mut wakes: Vec<WakeRecord>, truncated: bool) -> WakeTelem
     });
     let truncated = truncated || wakes.len() > MAX_WAKE_RECORDS;
     wakes.truncate(MAX_WAKE_RECORDS);
-    WakeTelemetry { version: 1, truncated, wakes }
+    WakeTelemetry { version: 1, truncated, wakes, queue: None }
 }

@@ -1,0 +1,34 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "version": 1,
+  "truncated": true,
+  "wakes": [
+    {
+      "task": "sq-run",
+      "fence": 3,
+      "wake_id": "task:sq-run:3:start",
+      "queued_at": "2025-01-01T12:00:00Z",
+      "delivered_at": "2025-01-01T12:01:00Z",
+      "admitted_at": "2025-01-01T12:02:00Z",
+      "started_at": "2025-01-01T12:03:00Z",
+      "reconcile_attempts": 1,
+      "capacity_hold": "pool_at_capacity",
+      "reconciled_at": "2025-01-01T12:04:00Z"
+    }
+  ],
+  "queue": {
+    "capacity": 2,
+    "stall_report_ms": 600000,
+    "running": [
+      {
+        "thread": "019a7d2c-0000-7000-8000-000000000001",
+        "wake": "task:sq-run:3:start",
+        "progress_at": "2025-01-01T12:05:00Z",
+        "held": true
+      }
+    ]
+  }
+}

@@ -358,6 +358,7 @@ impl Pool {
     /// Tell `workload` the agent each harness starts with ([`Workload::set_agent`]).
     #[must_use]
     pub fn reporting_to(self, workload: Arc<Workload>) -> Self {
+        workload.set_wake_capacity(self.max_live);
         Self { workload: Some(workload), ..self }
     }
 
@@ -705,6 +706,7 @@ impl Pool {
         let low = gauge.locked().check(chrono::Utc::now(), *cap);
         if let Some(workload) = &self.workload {
             let max_harnesses = u32::try_from(*cap).unwrap_or(u32::MAX);
+            workload.set_wake_capacity(if low.is_some() { *cap } else { self.max_live });
             workload.set_memory_low(low.map(|low| ants_proto::MemoryLow {
                 since: low.since,
                 available: low.available,

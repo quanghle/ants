@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(doc)]
 use crate::{ANTS_VERSION, COLONY_BUCKET, COLONY_HEARTBEAT, COLONY_TTL, PERMISSIONS_VERSION};
-use crate::{DEFAULT_TURN_BUDGET, Error, PermissionsVersion, UserId};
+use crate::{DEFAULT_TURN_BUDGET, Error, PermissionsVersion, ThreadId, UserId};
 
 pub use settings::{ColonySettings, TrailRule};
 
@@ -158,6 +158,37 @@ pub struct WakeTelemetry {
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wakes: Vec<WakeRecord>,
+    /// The worker's running threads and harness capacity, when it reports what can hold a queued wake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<WakeQueue>,
+}
+
+/// What can keep an ant's task wakes queued, as its worker observes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WakeQueue {
+    /// The effective maximum of concurrent harnesses; absent when not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<u32>,
+    /// The worker's prompt silence report limit in milliseconds, when enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall_report_ms: Option<u64>,
+    /// Admitted handlers, including the task wake they handle when it is one; slot waiters are absent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub running: Vec<WakeQueueTurn>,
+}
+
+/// A running thread that can hold a task wake in its inbox or on its own thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WakeQueueTurn {
+    pub thread: ThreadId,
+    /// The task wake handled on this thread, if it is one, so it does not hold itself up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake: Option<String>,
+    /// The last tool call, text, thought or plan, or when admitted if none has come yet.
+    pub progress_at: DateTime<Utc>,
+    /// The daemon currently holds the prompt for a decision or another external wait.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
 }
 
 /// The earliest observed times for one task wake.
@@ -596,5 +627,16 @@ mod tests {
         assert_eq!((entry.activity, entry.harnesses), (Activity::Unknown, 3));
         assert_eq!(entry.signed_out.and_then(|s| s.sign_in).as_deref(), Some("x login"));
         assert_eq!(entry.limited.map(|l| l.kind), Some(LimitKind::Unknown));
+    }
+
+    #[test]
+    fn wake_queue_is_optional_for_older_workers() {
+        let old = r#"{"version":1,"wakes":[]}"#;
+        assert_eq!(serde_json::from_str::<WakeTelemetry>(old).unwrap().queue, None);
+        let queue = WakeQueue { capacity: None, stall_report_ms: None, running: Vec::new() };
+        let telemetry = WakeTelemetry { version: 1, truncated: false, wakes: Vec::new(), queue: Some(queue) };
+        let json = serde_json::to_string(&telemetry).unwrap();
+        assert_eq!(json, r#"{"version":1,"queue":{}}"#);
+        assert_eq!(serde_json::from_str::<WakeTelemetry>(&json).unwrap(), telemetry);
     }
 }

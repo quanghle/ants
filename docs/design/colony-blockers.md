@@ -355,6 +355,22 @@ pub struct WakeTelemetry {
     /// then oldest `queued_at` / `wake_id` so unstarted wakes are never crowded out by receipts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wakes: Vec<WakeRecord>,
+    /// Running threads and effective harness capacity, when the worker reports queued-wake evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<WakeQueue>,
+}
+
+pub struct WakeQueue {
+    pub capacity: Option<u32>,
+    pub stall_report_ms: Option<u64>,
+    pub running: Vec<WakeQueueTurn>,
+}
+
+pub struct WakeQueueTurn {
+    pub thread: ThreadId,
+    pub wake: Option<String>,
+    pub progress_at: DateTime<Utc>,
+    pub held: bool,
 }
 
 /// Lifecycle state for one exact current wake on a live attempt, retained while `wake_is_current`.
@@ -428,7 +444,18 @@ pub wake_telemetry: Option<WakeTelemetry>,
   - `wake_not_queued`: worker reconciled `(task, fence, wake_id)` from `due(ant)`/`TaskHistory` with `queued_at: None`
     past `clocks.wake_start`.
   - `wake_queued_undelivered`: `queued_at` present, `delivered_at` absent (cross-references Case 2 if worker unserved).
-  - `wake_waiting_capacity`: `delivered_at` present, `admitted_at` absent, worker actively handling other work.
+    Exclude a wake still queued or delivered but not admitted behind a progressing turn on its own attempt's thread,
+    or behind a progressing turn while the worker reports a full harness cap. `WakeTelemetry.queue` reports the effective
+    capacity, prompt silence limit and admitted handlers, naming each one's wake and whether the daemon holds it;
+    a handler waiting for a slot or handling the wake itself is not ahead. The configured silence limit (10 min by
+    default, at least 5 min) applies, held prompts do not age, and age uses the worker heartbeat's clock. A running
+    thread below the cap does not excuse another thread's wake. Older workers not reporting queue evidence still use
+    the queued/undelivered stage. A fresh queued-behind-progress observation does not withdraw a prior unread digest
+    or forget a wake it names; absent queue evidence does not itself clear one. If other new work replaces that unread
+    digest, it can report the wake again when silence returns, under a new digest id; a digest already taken up counts
+    as told once.
+  - `wake_waiting_capacity`: `delivered_at` present, `admitted_at` absent, worker actively handling other work;
+    the queued-behind-progress exclusion below also applies here.
   - `wake_admitted_not_started`: `admitted_at` present, `started_at` absent (harness startup/checkout hung).
 - **Legitimate turns, waits, and races excluded.** Healthy long-running turns (e.g., 20-minute `Running` or
   `WaitFired` turns) carry a retained `WakeRecord { started_at: Some(...) }` while `wake_is_current`, so leads starting

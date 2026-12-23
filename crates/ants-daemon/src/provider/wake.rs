@@ -138,6 +138,16 @@ impl OwnWakes {
         Ok(waker.marks.get(&message_key).await.map_err(storing)?.map(|_| at))
     }
 
+    /// Whether a sent own wake was withdrawn without being taken up; a retry can use a fresh id.
+    pub(crate) async fn withdrawn(&self, id: &str) -> Result<bool, RpcError> {
+        let waker = &self.0;
+        let Some(mark) = waker.mark(&mark_key(&waker.ant, ANTS, id)).await?.0 else { return Ok(false) };
+        let message_key = ants_proto::message_mark_key(&waker.ant, &mark.message);
+        let Some(value) = waker.marks.get(&message_key).await.map_err(storing)? else { return Ok(false) };
+        let message: MessageMark = serde_json::from_slice(&value).map_err(|e| storing(e.into()))?;
+        Ok(matches!(message, MessageMark::Withdrawn { .. }))
+    }
+
     /// Wake the ant with `text` on `thread`, which may be one it holds no session of yet, a new one: the thread the
     /// wake went to. `id` makes it idempotent as a provider's request id does, across restarts and the machines
     /// serving the ant: a repeat within [`WAKE_DEDUP`] sends nothing and names the thread of the first.
@@ -154,6 +164,17 @@ impl OwnWakes {
         text: &str,
         replaces: Option<&str>,
     ) -> Result<ThreadId, RpcError> {
+        self.wake_replacing_outcome(id, thread, text, replaces).await.map(|(thread, _)| thread)
+    }
+
+    /// As [`Self::wake_replacing`], also reporting whether the earlier message was still waiting.
+    pub(crate) async fn wake_replacing_outcome(
+        &self,
+        id: &str,
+        thread: ThreadId,
+        text: &str,
+        replaces: Option<&str>,
+    ) -> Result<(ThreadId, Option<Replaced>), RpcError> {
         let wait_wake = is_wait_wake(id);
         let publishing = if wait_wake {
             Some(self.0.begin_wait_publish(id).ok_or_else(|| unavailable("the wait wake publish is in progress"))?)
@@ -181,12 +202,12 @@ impl OwnWakes {
         {
             self.progress().note(id, Stage::Interrupted, chrono::Utc::now()).await;
         }
-        woken.map(|woken| woken.thread)
+        woken.map(|(woken, replaced)| (woken.thread, replaced))
     }
 
     /// Withdraw an own wake still queued, without sending another wake; a wake already taken up is left alone.
-    pub(crate) async fn withdraw_own(&self, id: &str) -> Result<(), RpcError> {
-        self.0.withdraw(ANTS, id).await.map(|_| ()).ok_or_else(|| unavailable("the own wake could not be withdrawn"))
+    pub(crate) async fn withdraw_own(&self, id: &str) -> Result<Replaced, RpcError> {
+        self.0.withdraw(ANTS, id).await.ok_or_else(|| unavailable("the own wake could not be withdrawn"))
     }
 
     pub(crate) fn progress(&self) -> Progress {
@@ -338,7 +359,7 @@ struct Mark {
 /// What became of the message of the request a wake request replaces ([`WakeRequest::replaces`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-enum Replaced {
+pub(crate) enum Replaced {
     /// This daemon withdrew it, message `message`, from the ant's queue before the ant took it up.
     Withdrawn { message: Uuid },
     /// It goes on: taken up already, withdrawn by someone else, or no message of the provider's known.
@@ -378,12 +399,17 @@ impl Waker {
         if self.provider.as_deref() != Some(provider) {
             return Err(invalid(&format!("ant {} has another provider than {provider}", self.ant)));
         }
-        self.wake_as(provider, request, true).await
+        self.wake_as(provider, request, true).await.map(|(woken, _)| woken)
     }
 
     /// Wake the ant as `by`, a provider or [`ANTS`], with `request`, checking that a thread it names is one the ant
     /// has a session for when `known_thread`.
-    async fn wake_as(&self, by: &str, request: WakeRequest, known_thread: bool) -> Result<Woken, RpcError> {
+    async fn wake_as(
+        &self,
+        by: &str,
+        request: WakeRequest,
+        known_thread: bool,
+    ) -> Result<(Woken, Option<Replaced>), RpcError> {
         if request.id.is_empty() {
             return Err(invalid("a wake request needs an id"));
         }
@@ -475,10 +501,16 @@ impl Waker {
 
     /// Send the message of `mark`, the request's of `by` under `key`, unless it was sent, and record it sent: after
     /// withdrawing the message of the request it replaces, unless a try before did, the outcome recorded with it.
-    async fn send(&self, by: &str, key: &str, mut mark: Mark, request: &WakeRequest) -> Result<Woken, RpcError> {
+    async fn send(
+        &self,
+        by: &str,
+        key: &str,
+        mut mark: Mark,
+        request: &WakeRequest,
+    ) -> Result<(Woken, Option<Replaced>), RpcError> {
         let thread = mark.thread.clone();
         if mark.sent {
-            return Ok(Woken { thread });
+            return Ok((Woken { thread }, mark.replaced));
         }
         let mut replaced = mark.replaced;
         if let (None, Some(earlier)) = (replaced, &request.replaces) {
@@ -523,7 +555,7 @@ impl Waker {
         if by == ANTS && crate::tasks::dispatch::wake_attempt(&request.id).is_some() {
             self.progress.note(&request.id, Stage::Queued, chrono::Utc::now()).await;
         }
-        Ok(Woken { thread })
+        Ok((Woken { thread }, replaced))
     }
 
     async fn put_mark(&self, key: &str, mark: &Mark) -> Result<(), RpcError> {

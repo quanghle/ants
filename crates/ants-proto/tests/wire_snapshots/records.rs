@@ -106,6 +106,39 @@ fn colony() {
 }
 
 #[test]
+fn wake_queue() {
+    snap(
+        "wake_queue",
+        &WakeTelemetry {
+            version: 1,
+            truncated: true,
+            wakes: vec![WakeRecord {
+                task: "sq-run".parse().unwrap(),
+                fence: 3,
+                wake_id: "task:sq-run:3:start".to_owned(),
+                queued_at: Some(at(0)),
+                delivered_at: Some(at(1)),
+                admitted_at: Some(at(2)),
+                started_at: Some(at(3)),
+                reconcile_attempts: 1,
+                capacity_hold: Some(WakeCapacityHold::PoolAtCapacity),
+                reconciled_at: Some(at(4)),
+            }],
+            queue: Some(WakeQueue {
+                capacity: Some(2),
+                stall_report_ms: Some(600_000),
+                running: vec![WakeQueueTurn {
+                    thread: thread(),
+                    wake: Some("task:sq-run:3:start".to_owned()),
+                    progress_at: at(5),
+                    held: true,
+                }],
+            }),
+        },
+    );
+}
+
+#[test]
 fn reminders() {
     snap(
         "reminders",

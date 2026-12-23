@@ -118,7 +118,7 @@ impl Inbox<'_> {
 
     /// [`Inbox::handle`], but for forgetting the deliveries of the message that were no attempt once it is done.
     async fn handle_delivery(&self, mut incoming: Incoming, msg: jetstream::Message) -> (ThreadId, Handled) {
-        let _working = self.workload.working();
+        let _working = self.workload.working_on(&incoming.envelope);
         let arrived = incoming.clone();
         let thread = incoming.envelope.thread_id.clone();
         let (delivered, seq, stored) = match msg.info() {

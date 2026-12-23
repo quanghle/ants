@@ -158,6 +158,7 @@ pub(super) fn workload(config: &Config) -> std::sync::Arc<colony::Workload> {
     let workload = std::sync::Arc::new(colony::Workload::default());
     workload.set_paused(config.pause.get());
     workload.set_drift(config.drift.get());
+    workload.set_wake_stall(config.harness.limits.stall_report);
     workload
 }
 

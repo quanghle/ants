@@ -86,7 +86,7 @@ pub use channels::{ChannelEntry, ChannelPost, TeamMention, TeamPostRefusal, Thre
 pub use colony::{
     Activity, AntModel, ColonyEntry, ColonySettings, HarnessAgent, HarnessFailing, HarnessLimit, LimitKind,
     MAX_WAKE_RECORDS, MemoryLow, Paused, ReloadDrain, RequestedWorker, ServingFallback, SignInNeeded, SilentPrompt,
-    TrailRule, Unserved, WakeCapacityHold, WakeRecord, WakeTelemetry,
+    TrailRule, Unserved, WakeCapacityHold, WakeQueue, WakeQueueTurn, WakeRecord, WakeTelemetry,
 };
 pub use consent::{
     Act, ActAnswer, CONFIRMATIONS, Confirmations, ConfirmedAct, ConsentApplied, ConsentError, ConsentKey, Consents,

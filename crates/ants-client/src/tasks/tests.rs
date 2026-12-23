@@ -95,7 +95,8 @@ fn resume_requires_current_wake_evidence_and_keeps_each_milestone_independent() 
     assert_eq!(unknown.state, ResumeState::Unknown);
     assert_eq!(unknown.fired_at, at(4));
     assert!(unknown.queued_at.is_none());
-    worker.wake_telemetry = Some(WakeTelemetry { version: 1, truncated: false, wakes: vec![queued.clone()] });
+    worker.wake_telemetry =
+        Some(WakeTelemetry { version: 1, truncated: false, wakes: vec![queued.clone()], queue: None });
     let resume = observe(&task, &worker).unwrap();
     assert_eq!(resume.state, ResumeState::Queued);
     assert_eq!(resume.label(now), "resume queued for 23m (review finished)");

@@ -356,6 +356,7 @@ async fn supply_input_with_human_credentials(nats: &Nats<'_>, as_ant: &Nats<'_>)
     entry.wake_telemetry = Some(ants_proto::WakeTelemetry {
         version: 1,
         truncated: false,
+        queue: None,
         wakes: vec![ants_proto::WakeRecord {
             task: waiting.parse().unwrap(),
             fence,

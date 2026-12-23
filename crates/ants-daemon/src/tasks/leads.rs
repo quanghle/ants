@@ -169,6 +169,7 @@ pub struct Plan {
     /// A failed observation leaves any earlier digest item of this board or task unconfirmed.
     pub(super) unreadable_boards: BTreeSet<BoardPrefix>,
     pub(super) unconfirmed: BTreeSet<(Concern, TaskId)>,
+    pub(super) queued_wakes: BTreeSet<Key>,
     pub(super) boards: BTreeSet<BoardPrefix>,
     pub(super) linked_reviews: bool,
     /// The global policy or tasks were not read, so previous focus pairs are unconfirmed even across boards.
@@ -699,7 +700,8 @@ fn look_at_workers(look: &Look<'_>, watched: &Watched, entries: &[&TaskDue], pla
 /// The wakes of the board's live attempts that never started their turn, as the wake records on the colony entry of
 /// each attempt's ant show them: named only on a record of the exact wake, current for its attempt, that its ant's
 /// daemon tried once to recover and that is past [`WAKE_START`] ([`WAKE_CAPACITY`] queued behind busy slots), its ant
-/// held by nothing a held item names. Missing, cut or uncertain evidence names nothing and clears nothing told.
+/// held by nothing a held item names. A queued wake behind a progressing turn on its thread or at the harness cap is
+/// not overdue. Missing, cut or uncertain evidence names nothing and clears nothing told.
 fn look_at_wakes(look: &Look<'_>, watched: &Watched, entries: &[&TaskDue], colony: &[ColonyEntry], plan: &mut Plan) {
     let now = look.now;
     for stored in watched.tasks.iter().filter(|s| !s.task.state.is_closed() && s.task.state != TaskState::Stalled) {
@@ -737,6 +739,13 @@ fn look_at_wakes(look: &Look<'_>, watched: &Watched, entries: &[&TaskDue], colon
         }
         for (record, what) in records {
             if record.started_at.is_some() {
+                continue;
+            }
+            if record.queued_at.is_some()
+                && record.admitted_at.is_none()
+                && queued_behind_progress(worker, &attempt.thread, &record.wake_id)
+            {
+                plan.queued_wakes.insert((Concern::OverdueWake, task.id.clone(), Some(record.wake_id.clone())));
                 continue;
             }
             let overdue = (record.reconcile_attempts >= 1 && record.reconciled_at.is_some())
@@ -817,6 +826,30 @@ fn overdue_wake(
         }
     };
     Some((event_at + bound, event_at, cause))
+}
+
+/// The worker knows which running turn could hold this wake: its own thread first, otherwise the harness cap.
+fn queued_behind_progress(worker: &ColonyEntry, thread: &ThreadId, wake: &str) -> bool {
+    let Some(queue) = worker.wake_telemetry.as_ref().and_then(|telemetry| telemetry.queue.as_ref()) else {
+        return false;
+    };
+    let limit = queue
+        .stall_report_ms
+        .and_then(|ms| i64::try_from(ms).ok())
+        .and_then(TimeDelta::try_milliseconds)
+        .unwrap_or(WAKE_START);
+    let progressing =
+        |turn: &ants_proto::WakeQueueTurn| turn.held || worker.heartbeat_at - turn.progress_at < limit.max(WAKE_START);
+    let ahead = |turn: &&ants_proto::WakeQueueTurn| turn.wake.as_deref() != Some(wake);
+    let own = queue.running.iter().filter(ahead).filter(|turn| turn.thread == *thread).collect::<Vec<_>>();
+    if !own.is_empty() {
+        return own.iter().any(|turn| progressing(turn));
+    }
+    let threads = queue.running.iter().filter(ahead).map(|turn| &turn.thread).collect::<BTreeSet<_>>();
+    queue
+        .capacity
+        .is_some_and(|capacity| capacity > 0 && threads.len() >= usize::try_from(capacity).unwrap_or(usize::MAX))
+        && queue.running.iter().filter(ahead).any(progressing)
 }
 
 fn wake_name(what: AttemptWake) -> &'static str {

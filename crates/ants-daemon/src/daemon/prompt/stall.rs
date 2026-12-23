@@ -30,7 +30,7 @@ fn settle(report: Duration) -> Duration {
 
 /// Whether `update` shows the harness at work: a tool call starting or changing, text, a thought or a plan. State
 /// changes, queue positions, approvals and escalations are the daemon's own doing, not the harness's.
-fn shows_progress(update: &StatusUpdate) -> bool {
+pub(super) fn shows_progress(update: &StatusUpdate) -> bool {
     matches!(
         update,
         StatusUpdate::Tool { .. }

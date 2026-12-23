@@ -4,7 +4,7 @@
 //! on anything else, is its own item; missing, cut or unreconciled records and an ant its daemon does not serve name
 //! nothing and clear nothing told; a wake moving between stages keeps its one item, and a new wake gets its own.
 
-use ants_proto::{WaitFiring, WaitOutcome, WakeCapacityHold, WakeRecord, WakeTelemetry};
+use ants_proto::{WaitFiring, WaitOutcome, WakeCapacityHold, WakeQueue, WakeQueueTurn, WakeRecord, WakeTelemetry};
 
 use super::super::super::dispatch::start_wake_id;
 use super::*;
@@ -32,7 +32,7 @@ fn running(minutes: i64) -> Case {
 
 fn telemetry(case: &mut Case, wakes: Vec<WakeRecord>, truncated: bool) {
     let entry = case.colony.iter_mut().find(|e| e.ant == p("dev-a")).unwrap();
-    entry.wake_telemetry = Some(WakeTelemetry { version: 1, truncated, wakes });
+    entry.wake_telemetry = Some(WakeTelemetry { version: 1, truncated, wakes, queue: None });
 }
 
 fn start() -> String {
@@ -115,6 +115,126 @@ fn a_started_wake_and_a_healthy_long_turn_name_nothing() {
     let plan = case.plan();
     assert!(overdue(&plan).is_empty());
     assert!(!unknown(&plan), "a started wake clears what was told");
+}
+
+fn queue(case: &mut Case, capacity: Option<u32>, running: Vec<WakeQueueTurn>) {
+    let entry = case.colony.iter_mut().find(|e| e.ant == p("dev-a")).unwrap();
+    let telemetry = entry.wake_telemetry.as_mut().unwrap();
+    let stall_report_ms = telemetry.queue.as_ref().and_then(|queue| queue.stall_report_ms);
+    telemetry.queue = Some(WakeQueue { capacity, stall_report_ms, running });
+}
+
+fn turn(thread: ThreadId, progress: i64) -> WakeQueueTurn {
+    WakeQueueTurn { thread, wake: None, progress_at: ago(progress), held: false }
+}
+
+fn attempt_thread(case: &Case) -> ThreadId {
+    case.boards[0].tasks[0].task.live_attempt().unwrap().thread.clone()
+}
+
+#[test]
+fn a_queued_wake_behind_progress_on_its_own_thread_is_not_undelivered() {
+    let mut case = running(30);
+    let own = attempt_thread(&case);
+    telemetry(&mut case, vec![record(start(), Some(30))], false);
+    queue(&mut case, Some(4), vec![turn(own.clone(), 1)]);
+    let plan = case.plan();
+    assert!(overdue(&plan).is_empty(), "the earlier turn on the task's thread is progressing");
+    assert!(!unknown(&plan), "the worker knows the wake is queued behind a progressing turn");
+
+    queue(&mut case, Some(1), vec![turn(own.clone(), 10), turn(ThreadId::generate(), 1)]);
+    let named = overdue(&case.plan());
+    assert_eq!(named.len(), 1, "an unrelated progressing turn does not excuse a silent turn on the same thread");
+    assert!(named[0].1.contains("wake_queued_undelivered"));
+
+    queue(&mut case, Some(1), vec![turn(own, 1), turn(ThreadId::generate(), 10)]);
+    assert!(overdue(&case.plan()).is_empty(), "a progressing own turn is still ahead even with a silent peer");
+}
+
+#[test]
+fn a_queued_wake_at_the_harness_cap_waits_only_for_progressing_work() {
+    let mut case = running(30);
+    telemetry(&mut case, vec![record(start(), Some(30))], false);
+    let peer = ThreadId::generate();
+    queue(&mut case, Some(1), vec![turn(peer.clone(), 1)]);
+    assert!(overdue(&case.plan()).is_empty(), "a full harness cap has a progressing turn ahead");
+    queue(&mut case, Some(2), vec![turn(peer.clone(), 1)]);
+    assert_eq!(overdue(&case.plan()).len(), 1, "an unrelated running turn below the cap is not ahead");
+    queue(&mut case, Some(1), vec![turn(peer.clone(), 10)]);
+    assert_eq!(overdue(&case.plan()).len(), 1, "the full cap has no progress ahead");
+    queue(&mut case, Some(1), vec![turn(peer, 10), turn(ThreadId::generate(), 1)]);
+    assert!(overdue(&case.plan()).is_empty(), "one progressing turn can free a slot");
+    queue(&mut case, Some(1), Vec::new());
+    assert_eq!(overdue(&case.plan()).len(), 1, "no running turn is ahead");
+    queue(&mut case, None, Vec::new());
+    assert_eq!(overdue(&case.plan()).len(), 1, "no running turn with an unknown cap");
+}
+
+#[test]
+fn delivered_wakes_wait_for_earlier_progress_on_their_thread_or_at_the_cap() {
+    for delivered in [false, true] {
+        let mut case = running(30);
+        let own = attempt_thread(&case);
+        let mut wake = record(start(), Some(30));
+        wake.delivered_at = delivered.then(|| ago(20));
+        telemetry(&mut case, vec![wake], false);
+        queue(&mut case, Some(1), vec![turn(own.clone(), 1)]);
+        assert!(overdue(&case.plan()).is_empty(), "delivered {delivered}: earlier own-thread progress");
+        queue(&mut case, Some(1), vec![turn(own.clone(), 10), turn(ThreadId::generate(), 1)]);
+        let named = overdue(&case.plan());
+        assert_eq!(named.len(), 1, "delivered {delivered}: silent own-thread work still reports");
+        assert!(named[0].1.contains(if delivered { "wake_waiting_capacity" } else { "wake_queued_undelivered" }));
+        queue(&mut case, Some(1), vec![turn(ThreadId::generate(), 1)]);
+        assert!(overdue(&case.plan()).is_empty(), "delivered {delivered}: a peer progresses at full cap");
+        queue(&mut case, Some(1), vec![turn(ThreadId::generate(), 10)]);
+        assert_eq!(overdue(&case.plan()).len(), 1, "delivered {delivered}: a silent peer still reports");
+        queue(
+            &mut case,
+            Some(1),
+            vec![WakeQueueTurn { wake: Some(start()), ..turn(own.clone(), 1) }, turn(ThreadId::generate(), 10)],
+        );
+        assert_eq!(
+            overdue(&case.plan()).len(),
+            1,
+            "delivered {delivered}: its own progress cannot excuse a silent peer"
+        );
+        queue(&mut case, Some(1), vec![WakeQueueTurn { wake: Some(start()), ..turn(own, 1) }]);
+        assert_eq!(overdue(&case.plan()).len(), 1, "delivered {delivered}: its own handler is not ahead");
+    }
+}
+
+#[test]
+fn a_held_turn_and_the_worker_stall_limit_excuse_only_healthy_queues() {
+    let mut case = running(30);
+    let own = attempt_thread(&case);
+    let mut wake = record(start(), Some(30));
+    wake.delivered_at = Some(ago(20));
+    telemetry(&mut case, vec![wake], false);
+    queue(&mut case, Some(1), vec![turn(own.clone(), 7)]);
+    assert_eq!(overdue(&case.plan()).len(), 1, "five minutes is the fallback for older queue evidence");
+    let worker = case.colony.iter_mut().find(|e| e.ant == p("dev-a")).unwrap();
+    worker.wake_telemetry.as_mut().unwrap().queue.as_mut().unwrap().stall_report_ms = Some(600_000);
+    assert!(overdue(&case.plan()).is_empty(), "the configured ten-minute stall clock still considers it healthy");
+    queue(&mut case, Some(1), vec![WakeQueueTurn { held: true, ..turn(own.clone(), 30) }]);
+    assert!(overdue(&case.plan()).is_empty(), "the daemon is holding the prompt for an external wait");
+    queue(&mut case, Some(1), vec![turn(own, 11)]);
+    assert_eq!(overdue(&case.plan()).len(), 1, "past the configured silence bound it is still reported");
+}
+
+#[test]
+fn progress_age_uses_the_workers_heartbeat_clock() {
+    let mut case = running(30);
+    let own = attempt_thread(&case);
+    let mut wake = record(start(), Some(30));
+    wake.delivered_at = Some(ago(20));
+    telemetry(&mut case, vec![wake], false);
+    queue(&mut case, Some(1), vec![turn(own, -1)]);
+    let worker = case.colony.iter_mut().find(|e| e.ant == p("dev-a")).unwrap();
+    worker.heartbeat_at = ago(-10);
+    assert_eq!(overdue(&case.plan()).len(), 1, "the entry's clock sees nine minutes of silence");
+    let worker = case.colony.iter_mut().find(|e| e.ant == p("dev-a")).unwrap();
+    worker.heartbeat_at = ago(-1);
+    assert!(overdue(&case.plan()).is_empty());
 }
 
 #[test]
@@ -226,7 +346,8 @@ fn a_fired_wait_of_kind_wake_is_its_own_episode(kind: WaitKind) {
 fn only_the_boards_lead_hears_of_an_overdue_wake() {
     let mut case = Case::new("dev-c", "web", vec![task("run")], vec![due("run", ant("dev-d"), DueReason::Running, 30)]);
     let entry = case.colony.iter_mut().find(|e| e.ant == p("dev-d")).unwrap();
-    entry.wake_telemetry = Some(WakeTelemetry { version: 1, truncated: false, wakes: vec![record(start(), Some(30))] });
+    entry.wake_telemetry =
+        Some(WakeTelemetry { version: 1, truncated: false, wakes: vec![record(start(), Some(30))], queue: None });
     assert_eq!(concerns(&case.plan()), [(Concern::OverdueWake, "sq-run".to_owned())]);
     let text = case.plan().digest.text();
     assert!(text.contains("Woken, but the turn never started:"), "{text}");
