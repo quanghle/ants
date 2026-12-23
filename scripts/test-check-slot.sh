@@ -4,8 +4,9 @@
 # holder's slot is reclaimed, a signal releases a slot and a queue entry, also a signal to the process group while it
 # takes the lock, and ends a waiter at once while a live process holds the lock, a waiter with another TZ and locale sees
 # a live holder alive, the gate stops where ps cannot run, a nested run takes no second slot, and ANTS_CHECK_SLOTS=0
-# skips the gate. The slot directory's lock: an older gate's owner-less lock directory is broken within seconds, a
-# waiter that finds a holder dead after its lock changed hands leaves the new holder's lock alone, the lock of a dead or
+# skips the gate; a command keeps SIGINT and ends with its process group. The slot directory's lock: an older gate's
+# owner-less lock directory is broken within seconds, a waiter that finds a holder dead after its lock changed hands
+# leaves the new holder's lock alone, the lock of a dead or
 # reused PID is broken, a waiter on a live holder stuck with the lock names it once, a taker whose link of the lock
 # fails leaves none, a taker whose link went into an older gate's lock directory replaced by a live lock file meanwhile
 # neither takes that lock nor ends, a stale owner file of a taker's PID is replaced, dead processes' owner files are
@@ -22,9 +23,11 @@ gate=$(cd "$(dirname "$0")" && pwd)/check-slot.sh
 work=$(mktemp -d)
 pids=()
 locking_pid=
+group_child=
 cleanup() {
     for f in "$work"/*.started; do [ -f "$f" ] && { touch "${f%.started}.done" 2>/dev/null || true; }; done
     [ -z "$locking_pid" ] || kill -9 "$locking_pid" 2>/dev/null || true
+    [ -z "$group_child" ] || kill -9 "$group_child" 2>/dev/null || true
     for p in "${pids[@]}"; do kill -9 "$p" 2>/dev/null || true; done
     [ ! -f "$work/orphan" ] || kill -9 "$(cat "$work/orphan")" 2>/dev/null || true
     if [ -n "$failed" ]; then echo "test-check-slot: work directory kept: $work" >&2; else rm -rf "$work"; fi
@@ -64,6 +67,7 @@ started() { [ -f "$work/$1.started" ]; }
 finish() { touch "$work/$1.done"; }
 queued() { [ "$(ls "$ANTS_CHECK_SLOT_DIR/queue" 2>/dev/null | wc -l)" -eq "$1" ]; }
 held() { [ "$(ls "$ANTS_CHECK_SLOT_DIR/slots" 2>/dev/null | wc -l)" -eq "$1" ]; }
+gone() { ! kill -0 "$1" 2>/dev/null; }
 
 # Disabled: no slot directory is made.
 ANTS_CHECK_SLOTS=0 "$gate" true || fail "ANTS_CHECK_SLOTS=0 does not run the command"
@@ -91,6 +95,12 @@ finish b
 until_true started d || fail "the fourth run did not start when a slot freed"
 finish a; finish c; finish d
 until_true held 0 || fail "finished runs left slots behind"
+
+# The gate leaves SIGINT at its default for the command, although it starts it asynchronously. A shell cannot trap a
+# signal ignored on entry; the command must be able to interrupt itself.
+status=0
+"$gate" sh -c 'trap "exit 42" INT; kill -INT "$$"; exit 99' || status=$?
+[ "$status" -eq 42 ] || fail "the gate left SIGINT ignored for its command (exit $status)"
 
 # First-come, first-served: with one slot, waiters start in arrival order.
 export ANTS_CHECK_SLOTS=1
@@ -156,6 +166,19 @@ until_true held 0 || fail "a holder's SIGTERM left its slot"
 until_true eval '! pgrep -f "$work/t.done" >/dev/null' || fail "SIGTERM did not stop the holder's command"
 started q && fail "the terminated waiter ran its command"
 
+# The command's process group gets SIGTERM too, including a child it started, without ending the gate's own group.
+"$gate" sh -c 'sleep 600 & echo $! > "$1"; wait' sh "$work/group.pid" >"$work/group.log" 2>&1 &
+group_gate=$!
+pids+=($group_gate)
+until_true test -s "$work/group.pid" || fail "the group holder did not start its command"
+group_child=$(cat "$work/group.pid")
+kill -TERM "$group_gate"
+status=0
+wait "$group_gate" 2>/dev/null || status=$?
+[ "$status" -eq 143 ] || fail "a signalled gate exited $status, not 143"
+until_true gone "$group_child" || fail "SIGTERM did not stop the command's child"
+group_child=
+
 # A signal while the lock is being taken, to the gate or to its whole process group (a Ctrl-C or hangup at a terminal,
 # which also kills the command taking the lock), leaves no lock and no queue entry, and the gate exits at once. Each
 # command taking the lock (mkdir, mv, ln) is wrapped to publish its case and PID, before or after doing its work, and
@@ -185,7 +208,6 @@ EOF
         chmod +x "$work/slow-$when/$cmd"
     done
 done
-gone() { ! kill -0 "$1" 2>/dev/null; }
 nolock() { [ ! -e "$ANTS_CHECK_SLOT_DIR/lock" ]; }
 signal_failure() {
     local name=$1 pid=$2 seen=$3 last=$4 reason=$5

@@ -402,14 +402,21 @@ esac
 [ $# -gt 0 ] || { slot_say "no command given"; exit 2; }
 
 slot_acquire "$PWD: $*"
-# The command runs in the background, keeping stdin, so that a signal ends the wait at once; the command gets SIGTERM
-# (a background command ignores SIGINT).
+# The command runs in the background, keeping stdin, so that a signal ends the wait at once. Job control gives it its
+# own process group and leaves SIGINT at its default, as for a foreground command: tests can interrupt their children
+# with it. Turn it off again once started so Bash does not print a job notification on completion.
 child=
-trap '[ -z "$child" ] || kill -TERM "$child" 2>/dev/null; exit 143' TERM
-trap '[ -z "$child" ] || kill -TERM "$child" 2>/dev/null; exit 130' INT
-trap '[ -z "$child" ] || kill -TERM "$child" 2>/dev/null; exit 129' HUP
+slot_stop() {
+    [ -n "$child" ] || return 0
+    kill -TERM -- "-$child" 2>/dev/null || kill -TERM "$child" 2>/dev/null || true
+}
+trap 'slot_stop; exit 143' TERM
+trap 'slot_stop; exit 130' INT
+trap 'slot_stop; exit 129' HUP
+set -m
 "$@" <&0 &
 child=$!
+set +m
 status=0
 wait "$child" || status=$?
 child=
