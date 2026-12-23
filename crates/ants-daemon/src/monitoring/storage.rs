@@ -7,7 +7,9 @@
 //! level-0 [`EscalationReason::Storage`] escalation so that `ants webhook serve` pushes it, and names the streams
 //! using most ([`largest`]). One warning goes out per crossing, whichever daemons see it and however often they
 //! restart: the daemon that creates the shared note [`storage_warning_key`] warns, and the note is deleted once usage
-//! falls [`HYSTERESIS`] points below the share, so that the next crossing warns again.
+//! falls [`HYSTERESIS`] points below the share, measured against the limit and share the note records, so that the next
+//! crossing warns again even when daemons configure different limits. A higher threshold replaces the note once
+//! crossed; a failed warning stays pending and any daemon retries under the same message and thread IDs.
 //!
 //! A store's limit is the account's, when it has one; else, for the hub, `max_file_store` and `max_memory_store` of
 //! [`Settings`], and for a leaf node the limits `ants leaf config` writes. With no limit known, the usage is only
@@ -18,11 +20,11 @@ use std::fmt;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use ants_proto::{Envelope, Escalation, EscalationReason, JsDomain, UserId, storage_warning_key};
+use ants_proto::{Envelope, Escalation, EscalationReason, JsDomain, UserId, Uuid, storage_warning_key};
 use anyhow::{Context as _, Result};
 use async_nats::jetstream::{self, account::Account, stream::StorageType};
 use futures::TryStreamExt as _;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio::time::Instant;
 
 use crate::bus;
@@ -413,6 +415,82 @@ pub struct Watcher {
     pub server: String,
 }
 
+/// The limit and share that made a warning cross, so another daemon's fallback limit cannot reset it, and the
+/// pending notice any ant may retry if publishing it failed.
+#[derive(Default, Deserialize, Serialize)]
+struct Crossing {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    by: Option<UserId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    percent: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warn_percent: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notice: Option<Envelope>,
+    #[serde(default)]
+    pending: bool,
+}
+
+impl Crossing {
+    fn new(usage: &Usage, warn_percent: u8, notice: &Envelope) -> Self {
+        Self {
+            by: Some(notice.from.clone()),
+            percent: usage.percent(),
+            at: Some(notice.sent_at),
+            limit: usage.limit,
+            warn_percent: Some(warn_percent),
+            notice: Some(notice.clone()),
+            pending: true,
+        }
+    }
+
+    fn read(key: &str, note: &[u8]) -> Self {
+        match serde_json::from_slice::<Self>(note) {
+            Ok(crossing) if !crossing.pending || crossing.notice.is_some() => return crossing,
+            Ok(_) => tracing::warn!(key, "ignoring a pending storage warning lock with no notice"),
+            Err(error) => tracing::warn!(key, %error, "ignoring an unreadable storage warning lock"),
+        }
+        Self::default()
+    }
+
+    fn under(&self, usage: &Usage, warn_percent: u8) -> bool {
+        if warn_percent == 0 {
+            return false;
+        }
+        match (self.limit.filter(|limit| *limit > 0), self.warn_percent.filter(|percent| *percent > 0)) {
+            (Some(limit), Some(warn_percent)) => Usage { limit: Some(limit), ..usage.clone() }.under(warn_percent),
+            // Notes written before the crossing was recorded use the reading daemon's threshold.
+            _ => usage.under(warn_percent),
+        }
+    }
+
+    fn over(&self, usage: &Usage, warn_percent: u8) -> bool {
+        match (self.limit.filter(|limit| *limit > 0), self.warn_percent.filter(|percent| *percent > 0)) {
+            (Some(limit), Some(warn_percent)) => Usage { limit: Some(limit), ..usage.clone() }.over(warn_percent),
+            _ => usage.over(warn_percent),
+        }
+    }
+
+    fn higher(&self, usage: &Usage, warn_percent: u8) -> bool {
+        let (Some(limit), Some(recorded), Some(share)) =
+            (usage.limit.filter(|limit| *limit > 0), self.limit.filter(|limit| *limit > 0), self.warn_percent)
+        else {
+            return false;
+        };
+        usage.over(warn_percent)
+            && share > 0
+            && u128::from(limit) * u128::from(warn_percent) > u128::from(recorded) * u128::from(share)
+    }
+
+    fn pending(&self) -> Option<&Envelope> {
+        self.notice.as_ref().filter(|_| self.pending)
+    }
+}
+
 impl Watcher {
     /// Check every `every`, while no other ant of the process does.
     pub async fn watch(&self, every: Duration) {
@@ -445,41 +523,80 @@ impl Watcher {
 
     async fn settle(&self, usage: &Usage) -> Result<()> {
         let percent = self.settings.warn_percent;
+        if percent == 0 {
+            return Ok(());
+        }
         let key = storage_warning_key(usage.domain.as_deref(), usage.store.as_str());
-        if usage.over(percent) {
-            if let (Lookup::Value(_), _) = self.notes.lookup_last(&key).await? {
+        if let (Lookup::Value(note), last) = self.notes.lookup_last(&key).await? {
+            let crossing = Crossing::read(&key, &note);
+            if crossing.under(usage, percent) {
+                tracing::info!("{usage}; back under the warning share of {key}");
+                if !self.notes.delete_expecting(&key, last, None).await? {
+                    return Ok(());
+                }
+            } else if crossing.higher(usage, percent) {
+                let notice = self.notice(usage).await;
+                let note = Crossing::new(usage, percent, &notice);
+                if !self.notes.update(&key, serde_json::to_vec(&note)?, last).await? {
+                    return Ok(());
+                }
+                return self.warn(&key, &notice).await;
+            } else {
+                if crossing.over(usage, percent)
+                    && let Some(notice) = crossing.pending()
+                {
+                    return self.warn(&key, notice).await;
+                }
                 return Ok(());
             }
-            let note = serde_json::json!({ "by": self.ant, "percent": usage.percent(), "at": chrono::Utc::now() });
+        }
+        if usage.over(percent) {
+            let notice = self.notice(usage).await;
+            let note = Crossing::new(usage, percent, &notice);
             if !self.notes.create(&key, serde_json::to_vec(&note)?).await? {
                 return Ok(());
             }
-            tracing::warn!("{usage}; warning {}", self.human);
-            if let Err(e) = self.warn(usage).await {
-                if let Err(deleting) = self.notes.delete(&key).await {
-                    tracing::warn!(
-                        error = format!("{deleting:#}"),
-                        "{usage}; {key} not deleted, so no human is warned while it stays"
-                    );
-                }
-                return Err(e);
-            }
-        } else if usage.under(percent) && matches!(self.notes.lookup(&key).await?, Lookup::Value(_)) {
-            tracing::info!("{usage}; back under {percent}%");
-            self.notes.delete(&key).await?;
+            return self.warn(&key, &notice).await;
         }
         Ok(())
     }
 
-    async fn warn(&self, usage: &Usage) -> Result<()> {
+    async fn notice(&self, usage: &Usage) -> Envelope {
         let largest = largest(&self.js, usage, LARGEST).await.unwrap_or_else(|e| {
             tracing::debug!(error = format!("{e:#}"), "naming the largest streams");
             Vec::new()
         });
         let notice = Envelope::new(self.ant.clone(), self.human.clone(), usage.warning(&largest));
         let escalation = Escalation::new(self.ant.clone(), notice.thread_id.clone(), EscalationReason::Storage);
-        let notice = notice.with_escalation(Some(escalation));
-        bus::publish_json(&self.js, notice.subject(), &notice, None).await.context("warning a human")?;
+        notice.with_escalation(Some(escalation))
+    }
+
+    async fn warn(&self, key: &str, notice: &Envelope) -> Result<()> {
+        tracing::warn!("{key}; warning {}", self.human);
+        // The sender subject is pinned to the publishing ant's credentials. The shared message ID still
+        // deduplicates a retry under another sender, and the thread ID keeps it on the same thread.
+        let mut notice = notice.clone();
+        if notice.from != self.ant {
+            notice.from = self.ant.clone();
+            notice.escalation =
+                Some(Box::new(Escalation::new(self.ant.clone(), notice.thread_id.clone(), EscalationReason::Storage)));
+        }
+        bus::publish_json(&self.js, notice.subject(), &notice, Some(&notice.id.to_string()))
+            .await
+            .context("warning a human")?;
+        self.complete(key, &notice.id).await
+    }
+
+    async fn complete(&self, key: &str, id: &Uuid) -> Result<()> {
+        let (Lookup::Value(note), last) = self.notes.lookup_last(key).await? else {
+            return Ok(());
+        };
+        let mut crossing = Crossing::read(key, &note);
+        if crossing.pending && crossing.notice.as_ref().is_some_and(|notice| &notice.id == id) {
+            crossing.pending = false;
+            crossing.notice = None;
+            self.notes.update(key, serde_json::to_vec(&crossing)?, last).await?;
+        }
         Ok(())
     }
 }
@@ -572,5 +689,42 @@ mod tests {
         let leaf = Usage { domain: Some("m1".to_owned()), leaf: true, ..usage(85) };
         assert!(leaf.warning(&[]).contains("of the leaf node (domain m1)"));
         assert!(leaf.fix().contains("uplink"));
+    }
+
+    #[test]
+    fn another_daemon_resets_only_against_the_limit_and_share_that_warned() {
+        let usage = |used, limit: Option<u64>| Usage { domain: None, leaf: false, store: Store::File, used, limit };
+        let crossing = Crossing { limit: Some(100), warn_percent: Some(80), ..Default::default() };
+        assert!(!crossing.under(&usage(90, Some(1000)), 80), "a different fallback limit is not a reset");
+        assert!(!crossing.under(&usage(75, Some(1000)), 80), "exactly five points below is still in hysteresis");
+        assert!(!crossing.under(&usage(78, Some(100)), 90), "the reading daemon's different share is not a reset");
+        assert!(crossing.under(&usage(74, Some(1000)), 80));
+        assert!(
+            crossing.under(&usage(74, Some(100)), 70),
+            "the recorded share may reset while this daemon is over its own"
+        );
+        assert!(crossing.under(&usage(74, None), 80), "the shared limit also works when none is configured");
+        assert!(!crossing.under(&usage(74, Some(1000)), 0), "disabled warnings do not reset");
+        assert!(crossing.over(&usage(80, Some(1000)), 80), "a pending warning still retries at its recorded limit");
+        let legacy = serde_json::from_slice::<Crossing>(br#"{"percent":90,"by":"dev-a"}"#).unwrap();
+        assert!(legacy.under(&usage(74, Some(100)), 80));
+        assert!(legacy.under(&usage(74, Some(1000)), 80), "legacy notes use the reading daemon's limit");
+        assert!(!legacy.under(&usage(900, Some(1000)), 80), "legacy notes do not reset above that limit");
+    }
+
+    #[test]
+    fn only_a_higher_threshold_replaces_a_standing_warning() {
+        let usage = |used, limit| Usage { domain: None, leaf: false, store: Store::File, used, limit };
+        let crossing = Crossing { limit: Some(100), warn_percent: Some(80), ..Default::default() };
+        assert!(!crossing.higher(&usage(90, Some(100)), 80), "equal limit and share");
+        assert!(!crossing.higher(&usage(90, Some(90)), 80), "a lower limit");
+        assert!(!crossing.higher(&usage(90, Some(100)), 70), "a lower share");
+        assert!(crossing.higher(&usage(90, Some(100)), 90), "a higher share");
+        assert!(crossing.higher(&usage(160, Some(200)), 80), "a higher limit");
+        assert!(!crossing.higher(&usage(90, Some(200)), 80), "not yet over the higher limit");
+        assert!(!crossing.higher(&usage(90, Some(200)), 40), "equal threshold in bytes");
+        assert!(!crossing.higher(&usage(90, None), 80), "no configured limit");
+        let large = Crossing { limit: Some(u64::MAX), warn_percent: Some(99), ..Default::default() };
+        assert!(!large.higher(&usage(u64::MAX, Some(u64::MAX)), 99), "the byte threshold does not overflow");
     }
 }

@@ -41,6 +41,36 @@ fn a_js_domain_adds_the_domain_form_of_the_jetstream_api() {
     }
 }
 
+#[test]
+fn ants_and_leaf_uplinks_can_read_and_write_the_shared_storage_locks() {
+    use crate::{SESSIONS_BUCKET, storage_warning_key};
+
+    let (ant, m1, hub) = (p("dev-a"), "m1".parse::<Machine>().unwrap(), "hub".parse::<JsDomain>().unwrap());
+    for domain in [None, Some("hub"), Some("m1")] {
+        for store in ["file", "memory"] {
+            let key = storage_warning_key(domain, store);
+            let get = subject::kv_get(SESSIONS_BUCKET, &key);
+            let put = subject::kv(SESSIONS_BUCKET, &key);
+            let ant = Permissions::for_user(&ant, Role::Ant);
+            let leaf = Permissions::for_leaf(&m1, [(&p("dev-a"), Role::Ant)]);
+            for rights in [ant.clone(), leaf.clone()] {
+                assert!(rights.publishes(&get), "{get}: {rights:?}");
+                assert!(rights.publishes(&put), "{put}: {rights:?}");
+            }
+            for rights in [ant.with_js_domain(Some(&hub)), leaf.with_uplink_js_domain(Some(&hub))] {
+                assert!(rights.publishes(&get.replacen("$JS.API.", "$JS.hub.API.", 1)), "{get}: {rights:?}");
+                assert!(rights.publishes(&format!("$JS.hub.API.{put}")), "{put}: {rights:?}");
+            }
+        }
+    }
+    let ant = Permissions::for_user(&ant, Role::Ant);
+    for invalid in ["_storage.hub.file.other", "_storage.hub.file.warned.more", "_storage.hub.warned"] {
+        let put = subject::kv(SESSIONS_BUCKET, invalid);
+        assert!(!ant.publishes(&put), "{put}");
+        assert!(!ant.publishes(&subject::kv_get(SESSIONS_BUCKET, invalid)), "{invalid}");
+    }
+}
+
 /// The store account maps a domain form of the JetStream API onto the plain one past the team account's import, where
 /// no user permissions are checked: every domain form credentials hold is one of a plain right they hold too.
 #[test]

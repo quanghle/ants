@@ -20,6 +20,70 @@ async fn answered<T>(what: &str, mut attempt: impl AsyncFnMut() -> Result<T, Str
     }
 }
 
+fn leaf_with_jetstream(leaf_port: u16, team: &Path, m1: &Machine, domain: &JsDomain, leaf_creds: &Path) -> NatsServer {
+    let (server_conf, listen) = (team.join(SERVER_CONF), format!("127.0.0.1:{}", free_port()));
+    let system_creds = leaf_system_creds(leaf_creds);
+    NatsServer::spawn_with(|dir| {
+        let uplinks = [format!("nats-leaf://127.0.0.1:{leaf_port}")];
+        let config = crate::node::leaf::Leaf {
+            machine: m1,
+            hub_domain: Some(domain),
+            uplinks: &uplinks,
+            creds: leaf_creds,
+            system_creds: Some(&system_creds),
+            shared: false,
+            server_conf: &server_conf,
+            ca_file: None,
+            proxy: None,
+            listen: &listen,
+        };
+        crate::node::leaf::write(&config, &dir.join("leaf.conf")).unwrap();
+        "include \"leaf.conf\"\n".to_owned()
+    })
+    .unwrap()
+}
+
+async fn check_storage_watchers(watchers: &[&ants_daemon::monitoring::storage::Watcher]) {
+    for _ in 0..3 {
+        for watcher in watchers {
+            watcher.check().await;
+        }
+    }
+}
+
+fn storage_hub() -> Option<(NatsServer, u16)> {
+    let leaf_port = free_port();
+    let hub = NatsServer::spawn_with(|dir| {
+        init(&dir.join("auth")).unwrap();
+        format!(
+            "jetstream {{ store_dir: {:?}, domain: hub }}\ninclude \"auth/{SERVER_CONF}\"\n\
+             resolver {{ type: full, dir: {:?} }}\nleafnodes {{ listen: \"127.0.0.1:{leaf_port}\", no_advertise: true }}\n",
+            dir.join("js"),
+            dir.join("jwt"),
+        )
+    })?;
+    Some((hub, leaf_port))
+}
+
+async fn storage_watcher(
+    js: &jetstream::Context,
+    domain: &JsDomain,
+    ant: &UserId,
+    human: &UserId,
+    max: u64,
+) -> ants_daemon::monitoring::storage::Watcher {
+    use ants_daemon::monitoring::storage::{Settings, Watcher};
+    Watcher {
+        notes: bus::ensure_sessions(js, Some(domain), ant).await.unwrap(),
+        js: js.clone(),
+        hub_domain: Some(domain.clone()),
+        ant: ant.clone(),
+        human: human.clone(),
+        settings: Settings { max_file_store: Some(max), ..Settings::default() },
+        server: String::new(),
+    }
+}
+
 #[tokio::test]
 async fn the_forge_watches_only_revocations_and_publishes_events_through_its_leaf() {
     use ants_daemon::hub::{Finding, Object, Problem, apply};
@@ -514,6 +578,117 @@ async fn clients_on_a_leaf_node_reach_the_hub_stream_through_its_domain() {
     // drains whatever the leaf queued for it behind that.
     b_client.flush().await.unwrap();
     assert!(futures::FutureExt::now_or_never(b_live.next()).is_none(), "nothing for dev-b crosses");
+}
+
+/// The shared warning lock is read and written across an uplink, even once the hub takes an account update.
+#[tokio::test]
+async fn storage_warning_locks_cross_a_leaf_uplink_after_an_account_update() {
+    use ants_daemon::monitoring::storage::{self, Settings};
+
+    let Some((hub, leaf_port)) = storage_hub() else { return };
+    let (domain, m1) = ("hub".parse::<JsDomain>().unwrap(), "m1".parse::<Machine>().unwrap());
+    let (human, dev_a, dev_b) = (ants_test_support::human(), p("dev-a"), p("dev-b"));
+    let team = hub.dir().join("auth");
+    let creds = |user: &UserId| {
+        let out = hub.dir().join(format!("{user}.creds"));
+        let role = if user == &human { Role::Human } else { Role::Ant };
+        issue(&team, user, role, Some(&domain), &out).unwrap();
+        out
+    };
+    let h = creds(&human);
+    let (h_client, h_js) = bus::connect(&hub.url, Some(&h), Some(&domain), &human, "test").await.unwrap();
+    bus::ensure_stream(&h_js).await.unwrap();
+    bus::init_own_buckets(&h_js).await.unwrap();
+    let data = h_js.publish(subject::inbox(&dev_a, &human), vec![b'x'; 4096].into()).await.unwrap().await.unwrap();
+    let used = storage::measure(&h_js, Some(&domain), &Settings::default()).await.unwrap()[0].used;
+    let leaf_creds = hub.dir().join("leaf-m1.creds");
+    let on_m1 = members(std::slice::from_ref(&dev_b), &[]);
+    issue_leaf(&team, &m1, &on_m1, &[], EnrollApprover::Without, Some(&domain), &leaf_creds).unwrap();
+    let leaf = leaf_with_jetstream(leaf_port, &team, &m1, &domain, &leaf_creds);
+    let a_js = connect_to(&hub.url, &creds(&dev_a), Some(&domain), &dev_a).await;
+    let b_js = connect_to(&leaf.url, &creds(&dev_b), Some(&domain), &dev_b).await;
+    let watcher =
+        async |js: &jetstream::Context, ant: &UserId, max: u64| storage_watcher(js, &domain, ant, &human, max).await;
+    let mut b = None;
+    ants_test_support::eventually("dev-b reaches the sessions bucket on the hub", async || {
+        b = bus::ensure_sessions(&b_js, Some(&domain), &dev_b).await.ok();
+        b.is_some()
+    })
+    .await;
+    let a = watcher(&a_js, &dev_a, used + used / 10).await;
+    let b = watcher(&b_js, &dev_b, used + used / 10).await;
+    let note = ants_proto::storage_warning_key(Some(domain.as_str()), "file");
+    let mut warnings = h_client.subscribe(subject::inbox_of(&human)).await.unwrap();
+    subscribed(&h_js, &human).await;
+
+    // An account update withdraws the hub's interest, then sends it again through the leaf's permissions.
+    creds(&p("carol"));
+    crate::credentials::revoke::revoke(&team, Some("carol"), &[]).unwrap();
+    crate::credentials::push::push(&hub.url, &team).await.unwrap();
+    let probe = ants_proto::storage_warning_key(Some(domain.as_str()), "memory");
+    let probe_value = answered("the leaf writes a warning key after an account update", async || {
+        b.notes.create(&probe, "probe").await.map_err(|e| e.to_string())
+    })
+    .await;
+    assert!(probe_value, "the leaf writes a warning key after an update");
+    b.notes.delete(&probe).await.unwrap();
+
+    b.check().await;
+    assert!(b.notes.get(&note).await.unwrap().is_some(), "the leaf stores the shared warning lock");
+    assert!(a.notes.get(&note).await.unwrap().is_some(), "the hub reads the leaf's warning lock");
+    let got = timeout(WAIT, warnings.next()).await.unwrap().unwrap();
+    let warning: Envelope = serde_json::from_slice(&got.payload).unwrap();
+    assert_eq!(warning.escalation.map(|e| e.reason), Some(ants_proto::EscalationReason::Storage));
+    assert!(warning.text.contains("domain hub"), "{}", warning.text);
+    // A daemon with a different fallback limit cannot reset the crossing another daemon observed.
+    watcher(&b_js, &dev_b, used * 100).await.check().await;
+    assert!(a.notes.get(&note).await.unwrap().is_some(), "another daemon's limit cannot reset the shared lock");
+    check_storage_watchers(&[&a, &b]).await;
+    assert!(timeout(Duration::from_millis(300), warnings.next()).await.is_err(), "only one warning across daemons");
+
+    // Raising the limits does not itself warn, nor does a daemon still configured with the old limit repeat it.
+    let base = storage::measure(&h_js, Some(&domain), &Settings::default()).await.unwrap()[0].used;
+    let raised_limit = base * 3 / 2;
+    let a_raised = watcher(&a_js, &dev_a, raised_limit).await;
+    let b_raised = watcher(&b_js, &dev_b, raised_limit).await;
+    check_storage_watchers(&[&a_raised, &b_raised, &a, &b]).await;
+    assert!(timeout(Duration::from_millis(300), warnings.next()).await.is_err(), "raising the limit is not a crossing");
+    let stored = a.notes.get(&note).await.unwrap().unwrap();
+    let stored: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(stored["limit"], used + used / 10, "the old limit still holds while under the raised threshold");
+
+    let growth = h_js
+        .publish(subject::inbox(&dev_a, &human), vec![b'x'; (raised_limit / 4) as usize].into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let grown = storage::measure(&h_js, Some(&domain), &Settings::default()).await.unwrap()[0].used;
+    assert!(grown >= raised_limit * 80 / 100, "the new limit is crossed");
+    tokio::join!(a_raised.check(), b_raised.check());
+    let got = timeout(WAIT, warnings.next()).await.expect("one warning at the raised limit").unwrap();
+    let warning: Envelope = serde_json::from_slice(&got.payload).unwrap();
+    assert_eq!(warning.escalation.map(|e| e.reason), Some(ants_proto::EscalationReason::Storage));
+    assert!(warning.text.contains(&storage::show_size(raised_limit)), "{}", warning.text);
+    check_storage_watchers(&[&a, &b, &a_raised, &b_raised]).await;
+    assert!(timeout(Duration::from_millis(300), warnings.next()).await.is_err(), "no repeats at the raised limit");
+    let stored = b.notes.get(&note).await.unwrap().unwrap();
+    let stored: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(stored["limit"], raised_limit);
+    assert_eq!(stored["warn_percent"], 80);
+    h_js.get_stream(STREAM).await.unwrap().delete_message(growth.sequence).await.unwrap();
+
+    h_js.get_stream(STREAM).await.unwrap().delete_message(data.sequence).await.unwrap();
+    a.check().await;
+    assert!(b.notes.get(&note).await.unwrap().is_none());
+    h_js.publish(subject::inbox(&dev_a, &human), vec![b'x'; 4096].into()).await.unwrap().await.unwrap();
+    b.check().await;
+    let got = timeout(WAIT, warnings.next()).await.unwrap().unwrap();
+    let warning: Envelope = serde_json::from_slice(&got.payload).unwrap();
+    assert_eq!(warning.escalation.map(|e| e.reason), Some(ants_proto::EscalationReason::Storage));
+    a.check().await;
+    b.check().await;
+    assert!(timeout(Duration::from_millis(300), warnings.next()).await.is_err(), "only one warning on recrossing");
 }
 
 /// A human whose CLI goes through a leaf node decides approval requests, the signer's included, on which nothing on

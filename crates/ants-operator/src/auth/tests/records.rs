@@ -50,7 +50,7 @@ async fn ants_warn_a_human_once_per_crossing_of_a_storage_limit() {
     let (h_client, h_js) = server.connect(&human).await;
     bus::ensure_stream(&h_js).await.unwrap();
     bus::init_own_buckets(&h_js).await.unwrap();
-    h_js.publish(subject::inbox(&dev_a, &human), vec![b'x'; 4096].into()).await.unwrap().await.unwrap();
+    let data = h_js.publish(subject::inbox(&dev_a, &human), vec![b'x'; 4096].into()).await.unwrap().await.unwrap();
     let used = storage::measure(&h_js, None, &Settings::default()).await.unwrap()[0].used;
     let watcher = async |ant: &UserId, max_file_store: u64| {
         let (_, js) = server.connect(ant).await;
@@ -71,18 +71,143 @@ async fn ants_warn_a_human_once_per_crossing_of_a_storage_limit() {
 
     tokio::join!(a.check(), b.check());
     a.check().await;
+    b.check().await;
     let got = timeout(WAIT, warnings.next()).await.unwrap().unwrap();
     let warning: Envelope = serde_json::from_slice(&got.payload).unwrap();
     assert_eq!(warning.escalation.map(|e| e.reason), Some(ants_proto::EscalationReason::Storage));
     assert!(warning.text.contains("JetStream file store of the hub") && warning.text.contains("Using most: "));
+    for _ in 0..3 {
+        a.check().await;
+        b.check().await;
+    }
     assert!(timeout(Duration::from_millis(300), warnings.next()).await.is_err(), "one warning per crossing");
-    assert!(a.notes.get(&note).await.unwrap().is_some());
+    let stored = a.notes.get(&note).await.unwrap().unwrap();
+    let stored: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(stored["limit"], used + used / 10);
+    assert_eq!(stored["warn_percent"], 80);
 
     // Well under the share the note goes, and the next crossing warns again.
-    watcher(&dev_a, used * 100).await.check().await;
+    h_js.get_stream(STREAM).await.unwrap().delete_message(data.sequence).await.unwrap();
+    a.check().await;
     assert!(a.notes.get(&note).await.unwrap().is_none());
+    h_js.publish(subject::inbox(&dev_a, &human), vec![b'x'; 4096].into()).await.unwrap().await.unwrap();
     b.check().await;
-    timeout(WAIT, warnings.next()).await.expect("a warning of the next crossing");
+    let got = timeout(WAIT, warnings.next()).await.unwrap().unwrap();
+    let warning: Envelope = serde_json::from_slice(&got.payload).unwrap();
+    assert_eq!(warning.escalation.map(|e| e.reason), Some(ants_proto::EscalationReason::Storage));
+    a.check().await;
+    b.check().await;
+    assert!(timeout(Duration::from_millis(300), warnings.next()).await.is_err(), "only once on the next crossing");
+
+    a.notes.put(&note, b"not-json".to_vec()).await.unwrap();
+    b.check().await;
+    assert!(
+        timeout(Duration::from_millis(300), warnings.next()).await.is_err(),
+        "an unreadable legacy lock still suppresses"
+    );
+    watcher(&dev_a, used * 100).await.check().await;
+    assert!(a.notes.get(&note).await.unwrap().is_none(), "an unreadable lock can reset at the reading daemon's share");
+    b.check().await;
+    timeout(WAIT, warnings.next()).await.expect("a crossing after an unreadable legacy lock");
+}
+
+#[tokio::test]
+async fn a_failed_storage_warning_retries_with_the_same_ids_and_a_lost_ack_stores_no_repeat() {
+    use ants_daemon::monitoring::storage::{self, Settings, Watcher};
+    let Some(server) = Server::start() else { return };
+    let (human, dev_a, dev_b) = (ants_test_support::human(), p("dev-a"), p("dev-b"));
+    let (h_client, h_js) = server.connect(&human).await;
+    let stream = bus::ensure_stream(&h_js).await.unwrap();
+    bus::init_own_buckets(&h_js).await.unwrap();
+    let data = h_js.publish(subject::inbox(&dev_a, &human), vec![b'x'; 4096].into()).await.unwrap().await.unwrap();
+    let used = storage::measure(&h_js, None, &Settings::default()).await.unwrap()[0].used;
+    let watcher = async |ant: &UserId| {
+        let (_, mut js) = server.connect(ant).await;
+        js.set_timeout(WAIT);
+        Watcher {
+            notes: bus::ensure_sessions(&js, None, ant).await.unwrap(),
+            js,
+            hub_domain: None,
+            ant: ant.clone(),
+            human: human.clone(),
+            settings: Settings { max_file_store: Some(used + used / 10), ..Settings::default() },
+            server: String::new(),
+        }
+    };
+    let (a, b) = (watcher(&dev_a).await, watcher(&dev_b).await);
+    let note = ants_proto::storage_warning_key(None, "file");
+    let mut warnings = h_client.subscribe(subject::inbox_of(&human)).await.unwrap();
+    subscribed(&h_js, &human).await;
+    h_client.flush().await.unwrap();
+    let config = stream.cached_info().config.clone();
+    let mut stopped = config.clone();
+    stopped.subjects = vec![subject::ALL_NOTES.to_owned()];
+    h_js.update_stream(stopped).await.unwrap();
+    a.check().await;
+    let pending = a.notes.get(&note).await.unwrap().expect("a failed publish leaves the shared lock");
+    let pending: serde_json::Value = serde_json::from_slice(&pending).unwrap();
+    assert_eq!(pending["pending"], true);
+    let notice: Envelope = serde_json::from_value(pending["notice"].clone()).unwrap();
+    assert_eq!(notice.from, dev_a);
+    assert!(timeout(Duration::from_millis(300), warnings.next()).await.is_ok(), "the uncaptured publish is core only");
+    b.check().await;
+    let got = timeout(WAIT, warnings.next()).await.unwrap().unwrap();
+    let retry: Envelope = serde_json::from_slice(&got.payload).unwrap();
+    assert_eq!((retry.id, retry.thread_id, retry.from), (notice.id, notice.thread_id.clone(), dev_b.clone()));
+    assert_eq!(retry.text, notice.text);
+    let escalation = retry.escalation.unwrap();
+    assert_eq!((escalation.stuck, escalation.thread_id), (dev_b.clone(), notice.thread_id.clone()));
+    let pending = b.notes.get(&note).await.unwrap().unwrap();
+    let pending: serde_json::Value = serde_json::from_slice(&pending).unwrap();
+    assert_eq!(pending["pending"], true, "another ant's failed publish keeps the lock pending");
+    warnings.unsubscribe().await.unwrap();
+
+    h_js.update_stream(config).await.unwrap();
+    // The first publish may have been stored even though its ack did not arrive. Store that exact notice before retry.
+    let stored = bus::publish_json(&h_js, notice.subject(), &notice, Some(&notice.id.to_string())).await.unwrap();
+    b.check().await;
+    a.check().await;
+    let stream = h_js.get_stream(STREAM).await.unwrap();
+    let got = stream.get_last_raw_message_by_subject(&notice.subject()).await.unwrap();
+    assert_eq!(got.sequence, stored, "another ant's retry did not store a second copy");
+    let got: Envelope = serde_json::from_slice(&got.payload).unwrap();
+    assert_eq!((got.id, got.thread_id), (notice.id, notice.thread_id));
+    assert!(stream.get_last_raw_message_by_subject(&subject::inbox(&human, &dev_b)).await.is_err());
+    let completed = a.notes.get(&note).await.unwrap().unwrap();
+    let completed: serde_json::Value = serde_json::from_slice(&completed).unwrap();
+    assert_eq!(completed["pending"], false);
+    warnings = h_client.subscribe(subject::inbox_of(&human)).await.unwrap();
+    h_client.flush().await.unwrap();
+    for _ in 0..3 {
+        a.check().await;
+        b.check().await;
+    }
+    assert!(timeout(Duration::from_millis(300), warnings.next()).await.is_err(), "completed warnings do not retry");
+
+    // The first ant goes away, and a different ant alone must be able to deliver the next failed crossing.
+    stream.delete_message(data.sequence).await.unwrap();
+    a.check().await;
+    assert!(a.notes.get(&note).await.unwrap().is_none());
+    h_js.publish(subject::inbox(&dev_a, &human), vec![b'x'; 4096].into()).await.unwrap().await.unwrap();
+    let config = stream.cached_info().config.clone();
+    let mut stopped = config.clone();
+    stopped.subjects = vec![subject::ALL_NOTES.to_owned()];
+    h_js.update_stream(stopped).await.unwrap();
+    a.check().await;
+    let pending = a.notes.get(&note).await.unwrap().unwrap();
+    let pending: serde_json::Value = serde_json::from_slice(&pending).unwrap();
+    let notice: Envelope = serde_json::from_value(pending["notice"].clone()).unwrap();
+    drop(a);
+    h_js.update_stream(config).await.unwrap();
+    b.check().await;
+    let stream = h_js.get_stream(STREAM).await.unwrap();
+    let got = stream.get_last_raw_message_by_subject(&subject::inbox(&human, &dev_b)).await.unwrap();
+    let got: Envelope = serde_json::from_slice(&got.payload).unwrap();
+    assert_eq!((got.id, got.thread_id, got.from), (notice.id, notice.thread_id, dev_b.clone()));
+    assert_eq!(got.escalation.unwrap().stuck, dev_b);
+    let completed = b.notes.get(&note).await.unwrap().unwrap();
+    let completed: serde_json::Value = serde_json::from_slice(&completed).unwrap();
+    assert_eq!(completed["pending"], false);
 }
 
 #[tokio::test]
