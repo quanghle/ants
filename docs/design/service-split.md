@@ -66,24 +66,207 @@ Read at main 53df6994f (v0.17.0). Research spikes by rauru-wire, rauru-daemon, r
 |---|---|---|
 | `ants-proto` | Wire types, plus `api`: routes, request and answer types, the error codes, the event envelope and the test vectors | serde, schemars |
 | `ants-client` | Sans-IO client logic, unchanged in kind. Its NATS-shaped `Transport` (connect, publish, subscribe, request) becomes `Api`: `call(HttpRequest) -> HttpAnswer` and `stream(HttpRequest) -> Events`. It still builds for wasm32 | ants-proto |
-| `ants` | **The CLI**: user commands, `ants chat`, `ants login`, `ants doctor` (client half), `ants update` (itself), completions. A native `Api` over hyper and rustls | ants-proto, ants-client, hyper, rustls, ratatui |
+| `ants` | **The CLI**: user commands, `ants chat`, `ants login`, `ants doctor` (client half), `ants update` (itself), completions. A native `Api` over hyper and rustls, and the HTTP host of `ants chat` | ants-proto, ants-client, ants-tui, hyper, rustls |
+| `ants-tui` (new) | **The chat UI**: the model, views, keys, slash commands and terminal of `ants chat`, with their tests. It reaches a colony only through its [host](#the-chat-crate-and-its-hosts). Used by `ants`, and by `ants-operator` while it has legacy user commands | ants-proto, ants-client, ratatui, ratatui-image, image, clap, tokio |
 | `ants-server` (new) | **The service**: `serve` (API, SSE, authz, keeper, outbox, ingester, SQL), the signer, and the hub's operator roles | ants-proto, ants-client, ants-daemon (shared parts), async-nats, sqlx |
 | `ants-node` (new) | **The worker node**: the daemon, harnesses, MCP, leaf and the machine's operator roles. No HTTP API server, no SSE engine and no SQL | ants-proto, ants-client, ants-daemon, ants-sense, ants-trail, async-nats |
-| `ants-operator` (shared legacy implementation) | The node and service entry points share existing operator commands and config without depending on each other. It owns no SQL; the service itself owns the hosted signer's SQLite-backed implementation behind `ants-server --features host`. | ants-proto, ants-client, ants-daemon, ants-sense, ants-trail, async-nats |
+| `ants-operator` (shared legacy implementation) | The node and service entry points share existing operator commands and config without depending on each other. It owns no SQL; the service itself owns the hosted signer's SQLite-backed implementation behind `ants-server --features host`. Until the legacy chat goes, it also holds that chat's bus host. | ants-proto, ants-client, ants-tui (while it has legacy user commands), ants-daemon, ants-sense, ants-trail, async-nats |
 | `ants-daemon`, `ants-sense`, `ants-trail`, `ants-process` | Unchanged libraries of ants-server and ants-node | as today |
 
 - **The dependency guard.** A test fails when `ants` (the CLI crate) depends, directly or transitively, on
   async-nats, ants-daemon, ants-sense, ants-trail, rusqlite or sqlx. ants-client's guard
   (`crates/ants-client/src/lib.rs`) is the precedent. A second guard keeps sqlx and the API server out of `ants-node`;
   neither it nor `ants-operator` may own SQLite directly. The worker's local `ants-sense` database is the only
-  existing SQLite dependency; the hosted signer's database belongs to `ants-server`.
+  existing SQLite dependency; the hosted signer's database belongs to `ants-server`. A third guard covers
+  [`ants-tui`](#the-chat-crate-and-its-hosts).
 - **Three packages**, as the joint recommendation to quang said (#colony 01a27cea): a worker node stays small and
   links nothing of the service's.
 - **How it gets there.** Today's `ants` crate is split by role into `ants-server` and `ants-node`, each keeping its
   commands' names, so operators lose nothing. The new `ants` crate is written over ants-client one area at a time. 134
   files of today's CLI use async-nats directly and only 4 go through `Client` (rauru-cli), so this is a rewrite of the
-  user commands, not a re-link. The CLI's create-on-connect of streams and buckets (`connection.rs:160`) moves to
+  user commands, not a re-link. `ants chat` is the exception: its code moves to `ants-tui` and is not written again
+  (ants-jbg.18.1). The CLI's create-on-connect of streams and buckets (`connection.rs:160`) moves to
   `ants-server init`.
+
+### The chat crate and its hosts
+
+The legacy chat (`crates/ants-operator/src/tui`, 43,000 lines with its tests) already keeps its model and views apart
+from its connection: keys and reads change the `Model`, which returns `Action`s, and four sources (`Feed`, `Reads`,
+`Exec`, `Watched`) perform them and are waited on in turn. `ants-tui` takes everything on the model's side of that line.
+Each side of the split supplies a **host** for the other: `ants` over HTTP and SSE, `ants-operator` over the bus. So
+both chats have the same views, keys and commands, and a change to one is a change to both.
+
+```
+  ants-tui:       terminal ⇄ Chat<H: Host> ⇄ Model, views, keys, commands
+                        │ watch(Wanted), start(Request)      ▲ next() -> Update
+  hosts:          HttpHost (ants): ants-client Api, SSE      BusHost (ants-operator, legacy): Feed, Reads, Exec, Watched
+```
+
+**The seam** is one trait, `Host`, with one value per colony session, used by static dispatch on one thread. The trait
+and its types (`Wanted`, `Request`, `Update`, `Part`) are defined in `ants-tui`, before the model moves there, and each
+host crate implements it. Nothing in it names a subject, bucket, route or scope.
+
+- **`watch(&Wanted)`: reads.** After each change the UI says what is on screen: the open thread, ant pane, board,
+  milestone, delegation tree, runs, images and the messages whose reactions show. Each call replaces the one before. The
+  host decides how to keep that current: `BusHost` polls and watches as today, and `HttpHost` maps it to the stream's
+  scopes and to GETs, reopening the stream only when the set of scopes changed.
+- **`start(Request)`: writes and exec.** A request is an `Action` that needs the colony: a send, answer, decision, mark,
+  order, search, summary or slash command. It returns at once. Each request ends in exactly one `Update` carrying its
+  outcome: the lines to show, warnings and what to read again. The host generates the idempotency key and keeps it
+  across its own retries. A disconnected write fails at once (T3).
+- **`next() -> Update`: the live feed and every result.** It is cancel-safe, as the UI waits on it beside the terminal.
+  - Every read names the **part** it covers: the feed, one thread, one channel, one inbox, one board, one ant's pane and
+    so on. It replaces that part and nothing else.
+  - It also names the part's **opening**, a number the model puts in `Wanted` and changes each time it opens the part
+    anew, after closing it or after `Gone`. The model drops an update of any other opening. So a read that ends late
+    neither brings back a part that is gone nor fills one opened since.
+  - Messages come as `Stored`, which adds to a part, or `Snapshot`, which replaces one between two sequences: from the
+    first of a bounded window, else from the start, as after `resync_required`; and up to the last it covers, which is
+    the scope's `watermark`, or the last message read where there is none. Later messages, heard while it was being
+    read, stay. The model keeps which parts hold each message and drops it when none does. So a resync of one thread
+    leaves the feed and the other threads as they were.
+  - `Gone(part)` says the human may no longer read the part. The model drops what only that part held, and its view
+    says so. It is never sent as an empty `Snapshot`, so a thread with no messages and a lost right do not look alike.
+    `HttpHost` sends it for `scope_revoked`.
+  - `Link` says connected, down since, or unreached since. While it is not connected the views stay and are marked
+    stale.
+  - `Ended` closes the session for good, naming why: revoked, or an upgrade needed (`426`).
+  - A failed read is `Unanswered` (keep what shows, the host retries) or `Failed(text)`. No NATS or HTTP error type
+    crosses the seam.
+- **Each message counts once.** What the model derives from messages is a function of the set held by the parts below,
+  in sequence order. How often, in what order and through which part they came makes no difference.
+
+  | Derived | From the messages held by |
+  |---|---|
+  | Thread list and summaries, inbox and other facts of a thread, DMs | the feed; for the facts, also ends with no reply from any part |
+  | A channel's posts, reply counts, activity and unread count | the feed and the channel |
+  | A thread's page | any part, those on that thread |
+  | Delegation tree, tool calls | any part |
+
+  - **Identity.** A stored message is known by its log sequence. Entries read from timeline records are not, as one
+    record can hold several calls: a tool call is known by its ant, prompt message and call id, an end with no reply by
+    its ant and prompt message, and a rejected request by its ant and request id, as in `Timelines` today. The latest
+    record telling of one wins, and gives it its sequence. A call heard ended live stays ended.
+  - **A part comes to hold a message.** Each row that part feeds counts the message if it did not already, exactly once.
+    So a message first read with a thread enters the thread list, inbox facts and DMs when the feed first holds it, and
+    its channel's posts, replies and activity when the feed or the channel first does. A row the part does not feed, or
+    that counts the message already, does not change.
+  - **A part drops a message.** It leaves a row when none of the parts feeding that row holds it any more. A snapshot is
+    applied as the difference from what its part held.
+  - Marking an open thread read follows from the first arrival in the feed of a message to the human, also when another
+    part held it before, and never from another part or a repeat.
+  - Closing a page is not `Gone`: the tree and the tool calls keep what it told them, as today, until a `Gone` names
+    that thread or its channel.
+  - A message newer than the rest is added in place, as today. An older one or a removal recomputes its thread's or
+    channel's state. `HttpHost` needs that, as it fills the feed's window backwards with `GET …/messages?before=`.
+  - `BusHost` sends the feed as `Stored` and a thread's history as that thread's `Snapshot`, so loading a history
+    changes no list or count, as today. One thing does change: today an old end with no reply, read with a history, can
+    move back an ant's last answer and so bring back an item already answered. In sequence order it cannot.
+- **Home.** `HttpHost` passes on the server's `Home` once `Home::available_count` has checked its evidence
+  ([Home](#home)), and the UI takes the items, their order and the count from it. `BusHost` sends none, and the UI
+  derives home with `ants_client::home` as today. That branch goes with the legacy chat.
+
+**Who owns what else:**
+
+| Concern | Owner |
+|---|---|
+| Raw mode, screen, mouse, paste, focus, bell and notifications, tab title, clipboard, links, image drawing | ants-tui |
+| Editor, pager, suspend, opening a file with the system's viewer | ants-tui |
+| Reading files to attach, writing saved ones | ants-tui, which passes and receives plain bytes |
+| Chat state, bar history and drafts on disk | ants-tui, in the directory the host names, in today's files and format |
+| Removing terminal control characters from others' text | ants-tui, at drawing, whatever the host sent |
+| Config file, colony profiles, `[cli]` options | host, which passes the options and the colonies' names |
+| Credentials, signing, sealing and opening sealed content, checking `on_behalf_of` claims | host. No seed or key crosses the seam |
+| Connecting, retry, backoff, cursors, dedupe by revision, presence | host |
+| Switching colony | ants-tui ends the session with the name chosen; the host opens the next one or says why not |
+
+Local I/O is in `ants-tui` because it is the same whichever host runs; in the hosts it would be written twice.
+
+**Where shared code goes.** What the views need from `ants-operator` or `ants-daemon` moves down once, and its old users
+import it from there:
+
+- a wire type goes to `ants-proto`: `links::Passed` moves there, and `caps::Spent` gives way to `api::Spent`. So does
+  the one reading of times (`when::parse`), beside `duration`, over any zone: named zones stay in ants-sense with their
+  time zone database, and the machine's local clock is ants-tui's. The queue's `Waiting` moves there as well;
+- what any client derives or does alike (thread summaries and markings, the search filter, tool request states and
+  updates, reactions, spend totals, where a waiting message stands, attachment ids with `files::distinct`) goes to
+  `ants-client`, still free of I/O and building for wasm32 (One logic). `distinct` hashes with sha2 there instead of
+  ring, for the same ids;
+- terminal text, live view state and the clap types of the slash commands (`TaskCommand`, `BoardCommand`,
+  `MilestoneCommand` and the like), with their value parsers, go to `ants-tui`. `ants-operator`'s CLI parses with the
+  same types, and the independent CLI should too as its commands are ported (ants-jbg.19);
+- the other types a request carries (channel and team changes, forward sources, moves) go with it to
+  `ants-tui`, with their pure methods. Their methods that read or write the bus become functions of `ants-operator`.
+
+The rest is not moved. The host turns the config's `Notify` and `Profiles` into the chat's own options and list of
+colonies, and setting values into text (`config::edit`). The parity test gets the MCP tools' names (`mcp::own_names`)
+from the host crate running it. Of the operator's progress module only `Status` and `Stand` move, not its log writer.
+
+Besides `Exec` and `Reads`, 18 modules of the chat mix state with bus reads: acts, ant, attach, cards, cards/followed,
+catchup, credentials, faces, held, images, mcp, memories, people, search, settings, status, steps and tree/io. In each,
+the state, what it asks and what it was answered move; the fetching stays in `ants-operator` behind `BusHost`.
+
+Running a command stays with the host. `ants dash` (until ants-oki removes it) and the legacy `ants status` take the
+live state, home and styles they share with the chat from `ants-tui`.
+
+**The guard** is a test beside the two above, in `crates/ants/tests/dependencies.rs`:
+
+- Of the workspace's crates, `ants-tui` reaches exactly `ants-proto` and `ants-client`, directly or transitively. An
+  allowlist, so a new crate is refused until someone decides. It rules out ants-daemon, ants-sense, ants-trail,
+  ants-operator, ants-node, ants-server, ants-process, ants-native and ants-device.
+- It reaches none of async-nats, rusqlite, libsqlite3-sys, sqlx, hyper, reqwest, rustls or tokio-rustls, directly or
+  transitively, and has no direct dependency on nkeys.
+- Both hold for its dev-dependencies too, so its tests run on a scripted host with no server. The guard therefore
+  follows `ants-tui`'s own dev edges, which the two guards above leave out.
+- The tests both hosts must pass are in `ants-tui` under a `test-support` feature that adds no dependency, as in
+  ants-sense. `ants` and `ants-operator` turn it on in their dev-dependencies and run them on their own host.
+  `ants-tui` never depends on a host, not even for tests.
+- `ants` must reach `ants-tui`. Its own guard is unchanged and now covers `ants-tui`'s closure as well. It still leaves
+  out dev edges, so `ants` keeps ants-daemon as a dev-dependency for the parity test.
+- `ants-operator` reaches it only while legacy user commands remain there: the chat, `ants dash`, `ants status`, and
+  those parsing with its clap types. The pull request removing the last of them drops the dependency, and from then on
+  the guard refuses `ants-tui` to `ants-operator`, `ants-node` and `ants-server`.
+
+#### What the HTTP host still lacks
+
+The legacy chat reads these from the bus, and no public route or scope served them on 2026-12-23. Each blocks the slice
+named (of [item 10](#work-breakdown)) on its task.
+
+| The chat shows or does | Contract to add | Slice | Task |
+|---|---|---|---|
+| Live titles and TL;DRs | `thread-states:<human>` also carries them, TL;DRs only for roles that may read them. They do not recompute Home | 4 | ants-l86 |
+| Reactions, live and on any message the human reads | `GET …/reactions?message=ID…`. `POST …/reactions` takes a human's on any message it may read, not by the ant's rule. Ephemeral scope `reactions`: the client reads the shown messages again on each open | 4 | ants-l86 |
+| Who passed a thread's link on (delegation tree) | `GET …/threads/{t}/links`, read again when a message of the tree arrives | 4 | ants-l86 |
+| Trail runs and steps on a thread | `GET …/threads/{t}/trail-runs`, computed with ants-client's `trails::read_on`, read again when `trail-runs` or a step's status tells of one | 4 | ants-90y |
+| This device's own presence, which holds back pushes the chat already shows | `following=inbox` and `following=approvals` on the events request: ants-server keeps the device's `Presence` while the stream is open | 4 | ants-v5oy |
+| Humans already online | Opening `presence` first sends each presence held. It stays ephemeral, with no `id` | 5 | ants-v5oy |
+| The messages waiting for an ant, and which can be withdrawn | `GET …/ants/{name}/queue`, [below](#an-ants-queue). Withdrawing works over `POST …/queue` | 5 | ants-bch |
+| Channel posts read | `GET`/`PUT …/channel-marks/{human}` (`If-Match` on `PUT`), and the scope `read-marks:<human>` with the inbox marker as well | 5 | ants-l86 |
+| The humans | `GET …/humans` and the scope `humans`: `HumanEntry` only, never the grants and consents of the same bucket | 5 | ants-bch |
+| Ants' avatars and moved marks | `GET …/identities` and the scope `identities` (`AntIdentity`) | 5 | ants-bch |
+| Moves in progress | `GET …/moves`, and `admin:<machine>` also carries that machine's moves | 5 | ants-bch |
+| When a schedule last fired | In the answer to the `ReadSchedules` admin order, which already lists them over HTTP | 5 | ants-bch |
+| Where credentials needing the account key are approved | `GET …/machines` names the machine holding it | 6 | ants-bch |
+
+Spend needs no new route. The thread panel, the tree and the cards read `GET …/spend?thread=T` for the threads on
+screen only, again when one of them gets a message, and the day's total is `GET …/spend?days=1`. Status and trail-run
+progress events exist. A gap found later gets its own task and blocks the slice that needs it in the same way.
+
+##### An ant's queue
+
+Neither queue route of today gives what the ant pane shows. `GET …/queue/{holder}` lists tasks. `POST …/queue` with a
+`QueueRequest` passes on the first daemon's raw `QueueReply`: only what that daemon holds and where its consumers stand.
+
+- `GET …/ants/{name}/queue` answers what `ants queue` computes today, with the same code (ants-daemon's
+  `delivery::queue`): it asks every daemon of the ant, takes the furthest consumer positions, adds the messages awaiting
+  redelivery and up to 100 not delivered yet, and reads each one's mark in `ants_attempts`.
+- The answer is either `read`, with `waiting` (`Waiting` as `ants queue --json` prints it: `running`, `ahead`,
+  `delivered`, `redelivery`, `retry`, `held`, `started`, `withdrawn_by`, `withdrawn_for`) and `more`, how many wait
+  unlisted; or `unanswered`, when no daemon of the ant answered within 5 s. Both are 200, so an ant that is away, an
+  empty queue and a failing service (`503`) do not look alike.
+- For the human and admin roles, as `ants queue` is for humans only. It has no scope: the pane reads it on opening, on
+  `R` and every 10 s, as today.
+- `POST …/queue` stays as it is. The independent `ants queue` takes this route too (ants-jbg.19).
 
 ### Binaries and commands
 
@@ -186,7 +369,7 @@ table is the shape.
 | Jobs (planned, [jobs.md](jobs.md#surfaces)) | `GET`, `POST …/jobs` · `GET …/jobs/{id}` · `POST …/jobs/{id}/cancel` · `GET …/jobs/{id}/log` and a human's `POST …/jobs` (forwarded to the job's daemon) · `GET …/runners` |
 | Milestones | `GET …/milestones` · `GET …/milestones/{id}?cursor=` · `POST …/milestones/removal-preview`. Each answer is one keeper snapshot at one `log_seq`, as `TaskReadReply` is today |
 | Trails | `GET …/trails`, `GET`/`PUT`/`DELETE …/trails/{name}`, `GET …/trails/{name}/tips`, `GET …/trails/{name}/ratings`, `POST …/trails/{name}/tips/{id}/retire` · `GET …/trail-map`, `POST …/trail-map/edges`, `PUT …/trail-map/edges/{id}`, `PUT …/trail-map/places/{place}` (plus `/pin`, `/ban`, `/unpin`, `/retire`, `/restore` POST aliases) · `GET …/trail-runs`, `GET …/trail-runs/{id}` · `POST …/trail-runs` (start) · `POST …/trail-runs/{id}/stop`, `…/resume`, `…/credit`, `…/rate` |
-| Colony | `GET …/ants`, `…/ants/{name}` · `GET …/ants/{name}/memories` (forwarded to the ant's daemon) · `GET …/humans/{name}` · `GET`, `POST …/teams` (`TeamAdminRequest`) · `GET …/machines` · `GET`, `PUT …/settings` |
+| Colony | `GET …/ants`, `…/ants/{name}` · `GET …/ants/{name}/memories` (forwarded to the ant's daemon) · `GET …/ants/{name}/queue` ([its answer](#an-ants-queue)) · `GET …/humans/{name}` · `GET`, `POST …/teams` (`TeamAdminRequest`) · `GET …/machines` · `GET`, `PUT …/settings` |
 | Assistant and spend | `GET`, `PUT …/humans/{human}/assistant` (`AssistantGrant`) · `GET …/assistants/{human}` (`AssistantStanding`) · `GET`, `PUT …/humans/{human}/assistant/pre-allow` (`PreAllow`) and `…/assistant/confirmations` (`Confirmations`) · `GET …/humans/{human}/assistant/held` (`AssistantHeld`) · `GET …/spend` and `…/spend/{ant}` (`SpendPage`). Grants, pre-allow and confirmations are readable by human, admin, Web, ant and assistant credentials; only human/admin devices write their own rows. Held acts are human/admin plus the designated assistant of that human only; spend is human/admin and designated assistants. |
 | Admin | `POST …/admin-orders` (`AdminOrder` with the admin's `AdminProof`) · `GET …/admin-orders/{id}` · `POST …/revocations` (signer and `server` roles) · `POST …/forge/events` and `PUT …/forge/state/{key}` (forge role, stage 7) |
 | Devices | `POST …/registrations`, `GET …/registrations/{id}` (unsigned, rate-limited) · `POST …/registrations/{id}/redeem` (new web key proof) · `GET …/registrations?state=pending` and `POST …/registrations/{id}/decision` (device-signed: [Approval](#devices-and-registration)) · `POST …/renewals` · `GET …/device-keys?human=` · `PUT …/device-keys/{human}/{device}` |
@@ -790,7 +973,34 @@ by hand) stays a drill tool. Time budgets are on the job, and a job over its bud
   revoked authority, mismatched basis, outage and recovery. Change only the grant, record or revocation while
   connected and disconnected. Reopen, race a late GET and require identical results or unavailability. Check
   another human gets 403 and a sealed preview stays unread.
-- **Dependency guard:** `ants` has no async-nats, ants-daemon, ants-sense, ants-trail, rusqlite or sqlx.
+- **Dependency guard:** `ants` has no async-nats, ants-daemon, ants-sense, ants-trail, rusqlite or sqlx. `ants-tui` has
+  no workspace crate but ants-proto and ants-client, and no bus, store or HTTP crate
+  ([its guard](#the-chat-crate-and-its-hosts)).
+- **Chat:**
+  - The model, view, key and command tests move to `ants-tui` with the code, unweakened, and run on a scripted host. The
+    tests of bus reads and writes stay with `BusHost` until it goes.
+  - One set of host tests, written in `ants-tui` against the trait, runs on both hosts: each request ends in one
+    outcome, `next` loses nothing when cancelled, a snapshot removes what its part lacks, a disconnected write fails at
+    once.
+  - Parts, on the model: with the feed, two threads and a channel holding messages, a snapshot of one thread changes
+    that thread alone, also for a message the feed holds too. `Gone` for the channel clears only what it alone held and
+    leaves the inbox and its counts. An empty snapshot shows an empty thread, not a lost right.
+  - Counting once, on the model: a post reaches the feed, its thread and its channel in each of the six orders. After
+    each arrival exactly the rows fed so far count it, and at the end it is one post or one reply, with one activity
+    entry and one unread. A message to the human on an open thread marks it read once, when it reaches the feed, before
+    or after the thread's part. The same messages in any order, with any repeats, give the same model.
+  - Late history, on the model: a thread's history that ends late, with a second part already holding its messages,
+    changes no count and leaves the inbox as it was. It keeps what was heard meanwhile, once. One that ends after
+    `Gone`, or after the thread was closed and opened again, changes nothing. With a notice that an ant cannot serve,
+    then that ant's later answer, an older end with no reply arriving with the thread's history does not bring the
+    notice back.
+  - Timeline entries, on the model: one record with two calls, held by the feed and by the thread in either order, shows
+    both calls, each once. A later record of one of them updates that one alone. Rejected requests of two ants with the
+    same request id stay two.
+  - `HttpHost` runs against a real ants-server and against recorded transcripts: reconnect with the view marked stale,
+    `resync_required`, revocation and colony switching.
+  - The parity table moves to `ants-tui`. `ants` checks it against its own commands and the MCP tools' names (it has
+    ants-daemon as a dev-dependency), and `ants-operator` against the legacy commands until they go.
 - **SSE engine, in process** (ants-server's tests against ants-test-support's NATS, as the daemon's tests run today):
   - reconnect at seeded random points of a snapshot and of a live tail under writes: after the resume, every entity's
     last `rev` equals an authoritative full read, with no gap or duplicate after dedupe;
@@ -866,7 +1076,7 @@ it publishes; at most 45 min):
 | Surface | After the split |
 |---|---|
 | CLI | The command list above, over HTTP. `--server` replaces `--nats` and `--js-domain` for user commands. Operator commands move with their names to `ants-server` (hub roles) or `ants-node` (worker roles), by role. |
-| `ants chat` | Unchanged views. Its feed is one SSE stream per colony (ants-n78). Its credentials view applies the per-device approval rules over HTTP (`…/registrations/{id}/decision`); the signer alone signs. |
+| `ants chat` | Unchanged views, from [`ants-tui`](#the-chat-crate-and-its-hosts). Its feed is one SSE stream per colony (ants-n78). Its credentials view applies the per-device approval rules over HTTP (`…/registrations/{id}/decision`); the signer alone signs. |
 | Web client | Signing-only redemption and independent Home evidence checks over the API and SSE (web-2x5). No bus, no WebSocket and no bootstrap credentials. Forge views read Anthub. |
 | MCP tools | None new and none changed. They may answer `fenced`, `not_yours` or `unavailable` once their domain is on SQL, as sql-storage says. |
 | Admin orders | Sent with `POST …/admin-orders`. The proof is the admin device's own, verified by the machine. The ops are the same. |
@@ -895,6 +1105,34 @@ owners are proposals; ganondorf assigns.
 | 12 | CI: the per-PR tier's jobs and budgets, `e2e.yml` (CLI-only install, version pairs with the pinned previous release and the N+1 test build, upgrade recovery, reconnect under load), release.yml calling it, the Windows transcripts | ganondorf-ci | 4-10 |
 | 13 | Stage 5 switch: the permissions version without client bus rights, closing the page listener, the gate's metric and doctor check, runbook and rollback | ganondorf-auth | 10, web-2x5 |
 | 14 | Docs (docs/api.md, docs/cli.md, docs/transport.md, docs/auth.md) and contrib/skills, with each item above carrying its own part | each owner | each |
+
+**Item 10's chat (ants-jbg.18)** lands in this order. Each slice is its own pull request or several, compiles, and
+keeps the legacy chat working with its tests.
+
+1. **The crate** (ants-jbg.18.2, as are 2 and 3). `ants-tui` with its guard, the slash grammar, which ants-jbg.19 waits
+   for, and the leaves that name no connection: styles, text, markdown, input, selection, the key table.
+   `ants-operator` uses them from there.
+2. **The seam.** `Host`, `Wanted`, `Request`, `Update` and `Part` in `ants-tui`, with the shared types they carry moved
+   down as above. `ants-operator` implements `BusHost` around today's `Feed`, `Reads`, `Exec` and `Watched`. The model
+   and views, still in `ants-operator`, go through it and stop naming async-nats, ants-daemon and `connection::Nats`.
+   The model counts each message once from here on, with the tests of parts and of counting once. No behaviour changes
+   but the one named there.
+3. **The move.** The model, views, commands, loop and terminal go to `ants-tui` as file moves, with their tests.
+   `ants-operator` keeps `BusHost` and its tests.
+4. **`HttpHost`** in `ants` (ants-jbg.18.3): the stream, Home, threads, question and tool cards, the command bar and
+   colony switching, with their reads and writes.
+5. **The other views over it:** channels, teams, people and ants (ants-jbg.18.4), and work, boards, milestones and
+   trails (ants-jbg.18.5), with their reads and writes.
+6. **Parity** (ants-jbg.18.6): the credentials view, settings and what is left. The parity test passes for `ants`, every
+   `Request` and `Wanted` has its HTTP operation, and the tasks of
+   [what the HTTP host still lacks](#what-the-http-host-still-lacks) are done. Only then does `ants chat` open.
+7. **The legacy chat goes** (ants-jbg.20). `BusHost` and the `chat` and bare-command entries of `ants-operator`
+   (today's `ants-node chat`) are deleted, after a release has shipped slice 6 and before item 13. Who still needs the
+   bus keeps that release's `ants-node`.
+
+Until slice 6, `ants chat` and bare `ants` in the independent CLI keep refusing and name ants-jbg.18. One constant in
+`ants` holds the refusal, so slices 4 and 5 compile and lint while only their tests reach them, and slice 6 removes it.
+There is no preview flag and no partial screen, and a view whose route is missing is never dropped.
 
 On other boards: web-2x5 (mipha) for the TypeScript client and its tests against the released ants-server, and hub-f6r
 (daruk, purah, sidon) for Anthub's side of the conventions.
