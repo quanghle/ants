@@ -2277,6 +2277,10 @@ async fn a_slow_revocation_feed_receives_its_own_terminal_event() {
     let connection = tokio::spawn(conn);
     let mut response = sender.send_request(signed("GET", &path, &forge_jwt, &forge, b"")).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(wire_frame(response.body_mut()).await.unwrap(), "retry: 1000\n\n");
+    let (_, event, snapshot) = initial_event(response.body_mut()).await;
+    assert_eq!(event, "snapshot");
+    assert_eq!(snapshot["scope"], "revocations");
     let local_principal = principal(&f, &forge, &forge_jwt);
     let mut local = colony.stream(&local_principal, Uuid::new_v4(), true).unwrap();
     for _ in 0..40 {
@@ -2284,24 +2288,93 @@ async fn a_slow_revocation_feed_receives_its_own_terminal_event() {
             .revoke(DeviceRevocation { key: KeyPair::new_user().public_key(), revoked_at: 1, ..Default::default() })
             .unwrap();
     }
+    let resync = local.try_recv().unwrap().unwrap();
+    assert!(resync.starts_with("event: resync_required\n"));
+    assert!(resync.contains("\"reason\":\"slow_consumer\""));
     let revocation = DeviceRevocation {
         key: forge.public_key(),
         revoked_at: u64::try_from(Utc::now().timestamp()).unwrap(),
         ..Default::default()
     };
+    // The producer must not see the queued slow-consumer notice before its own revocation.
+    colony.revoke(revocation.clone()).unwrap();
     let body = serde_json::to_vec(&revocation).unwrap();
     assert_eq!(f.signed("POST", &f.path("/revocations"), &server_jwt, &server, &body).await.0, StatusCode::OK);
     assert_eq!(local.try_recv().unwrap().unwrap(), "event: revoked\ndata: {\"reason\":\"revoked\"}\n\n");
     assert!(local.try_recv().unwrap().is_none());
     let mut saw_terminal = false;
-    while let Some(frame) = tokio::time::timeout(Duration::from_secs(2), response.body_mut().frame()).await.unwrap() {
+    let mut frames = Vec::new();
+    while let Some(frame) = wire_frame(response.body_mut()).await {
         assert!(!saw_terminal, "frames followed revoked");
-        if frame.unwrap().into_data().unwrap() == "event: revoked\ndata: {\"reason\":\"revoked\"}\n\n" {
+        let text = std::str::from_utf8(&frame).unwrap();
+        frames.push(text.lines().filter(|line| line.starts_with("event:")).collect::<Vec<_>>().join(","));
+        if frame == "event: revoked\ndata: {\"reason\":\"revoked\"}\n\n" {
             saw_terminal = true;
         }
     }
-    assert!(saw_terminal);
+    assert!(saw_terminal, "revocation feed ended without its terminal event: {frames:?}");
     connection.abort();
+}
+
+#[tokio::test]
+async fn revocation_http_post_closes_its_open_sse_feed_with_terminal_and_eof() {
+    let f = Fixture::new().await;
+    let (forge, server) = (KeyPair::new_user(), KeyPair::new_user());
+    let (forge_jwt, server_jwt) = (f.jwt(&forge, "anthub", "forge"), f.jwt(&server, "server", "server"));
+    let colony = f.service.colony(&f.account.public_key()).unwrap();
+    let stream = Uuid::new_v4();
+    let mut response = sse(&f, &forge, &forge_jwt, "&scope=revocations", stream, None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(wire_frame(response.body_mut()).await.unwrap(), "retry: 1000\n\n");
+    let (_, event, snapshot) = initial_event(response.body_mut()).await;
+    assert_eq!(event, "snapshot");
+    assert_eq!(snapshot["scope"], "revocations");
+    assert!(snapshot["entities"].as_array().unwrap().is_empty());
+    assert!(colony.has_stream(&principal(&f, &forge, &forge_jwt), stream));
+
+    let report = DeviceRevocation {
+        key: forge.public_key(),
+        revoked_at: u64::try_from(Utc::now().timestamp()).unwrap(),
+        ..Default::default()
+    };
+    let (status, _, value) =
+        f.signed("POST", &f.path("/revocations"), &server_jwt, &server, &serde_json::to_vec(&report).unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["key"], report.key);
+    assert_eq!(value["epoch"], 1);
+    assert_eq!(colony.epoch(), 1);
+    assert_eq!(wire_frame(response.body_mut()).await.unwrap(), "event: revoked\ndata: {\"reason\":\"revoked\"}\n\n");
+    assert!(wire_frame(response.body_mut()).await.is_none());
+    assert!(!colony.has_stream(&principal(&f, &forge, &forge_jwt), stream));
+}
+
+#[tokio::test]
+async fn revocation_sse_terminal_can_span_http_data_frames() {
+    let (client, server) = tokio::io::duplex(1024);
+    let server = tokio::spawn(async move {
+        let service = hyper::service::service_fn(|_| async {
+            let chunks = ["event: revoked\n", "data: {\"reason\":\"revoked\"}\n\n"];
+            let body = Body::new(http_body_util::StreamBody::new(futures::stream::iter(
+                chunks.into_iter().map(|chunk| Ok::<_, Infallible>(Frame::data(Bytes::from_static(chunk.as_bytes())))),
+            )));
+            Ok::<_, Infallible>(Response::new(body))
+        });
+        hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(server), service).await.unwrap();
+    });
+    let (mut sender, conn) = http1::handshake(TokioIo::new(client)).await.unwrap();
+    let connection = tokio::spawn(conn);
+    let mut raw = sender.send_request(unsigned("/")).await.unwrap();
+    assert_eq!(raw.body_mut().frame().await.unwrap().unwrap().into_data().unwrap(), "event: revoked\n");
+    assert_eq!(
+        raw.body_mut().frame().await.unwrap().unwrap().into_data().unwrap(),
+        "data: {\"reason\":\"revoked\"}\n\n"
+    );
+    assert!(raw.body_mut().frame().await.is_none());
+    let mut response = sender.send_request(unsigned("/")).await.unwrap();
+    assert_eq!(wire_frame(response.body_mut()).await.unwrap(), "event: revoked\ndata: {\"reason\":\"revoked\"}\n\n");
+    assert!(wire_frame(response.body_mut()).await.is_none());
+    connection.abort();
+    server.abort();
 }
 
 #[tokio::test]
