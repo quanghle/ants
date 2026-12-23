@@ -334,8 +334,12 @@ impl Hub {
     }
 
     async fn ask_task_request(&self, request: &TaskRequest, declaring: bool) -> Result<(TaskId, u64), String> {
-        let outcome = self.task_access()?.ask(request).await.map_err(|e| format!("the change was not asked: {e:#}"))?;
+        let outcome = self.ask_task_outcome(request).await?;
         self.settled(request, outcome, declaring)
+    }
+
+    async fn ask_task_outcome(&self, request: &TaskRequest) -> Result<Option<TaskOutcome>, String> {
+        self.task_access()?.ask(request).await.map_err(|e| format!("the change was not asked: {e:#}"))
     }
 
     /// The task and record `outcome` of `request` stored, or the sentence saying why it was not.

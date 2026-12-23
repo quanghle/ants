@@ -350,8 +350,14 @@ A run is started three ways; each names a conductor, an owner and a thread to re
   and the answer adds `It is linked to the live attempt at task TASK on this thread, as its trail.` The child runs a run
   starts with `trail()` count through it, as only the run started on the attempt's thread is linked; a run started from
   any other thread, a step's thread included, counts for no attempt. A link the keeper refuses, or one that cannot be
-  asked, leaves the run going and the answer explains why no link was made. Development stays blocked on a required
-  attempt until a run from its live fence links, or, for a task of untrusted origin only, `task(action: "no_trail", reason: "...")` records a skip before work.
+  asked, leaves the run going and the answer explains why no link was made. A replacement attempt, including a reopened
+  review, needs a fresh run even on the same thread: an older turn still running cannot authorize it, and a run that
+  turn starts is not linked. When the keeper names a live replacement, the refusal gives its fence and tells the old
+  turn to finish before calling `run_trail` from a fresh turn on the task's thread.
+  A named task wake checks its fence in the task log; an ordinary message uses the latest queue entry and cannot bind
+  a replacement while that entry still names the old fence. Development stays blocked on a required attempt until a
+  run from its live fence links, or, for a task of untrusted origin only, `task(action: "no_trail", reason: "...")`
+  records a skip before work.
 
   Once an inline script works and its steps will recur, **`save_trail(name, script?, run?, replace?, finding?)`** saves
   it for the colony as the ant's: a `script`, or the script of a finished `run` of an inline script the ant conducted

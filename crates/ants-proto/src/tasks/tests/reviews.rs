@@ -89,6 +89,46 @@ fn a_review_closed_as_done_carries_its_verdict_and_one_failed_was_not_made() {
 }
 
 #[test]
+fn reopening_a_review_clears_its_current_verdict_but_its_prior_close_and_trail_stay_in_history() {
+    let review = review_task(Some("aaa1111"));
+    let start = TaskChange::AttemptStarted {
+        ant: p("dev-b"),
+        thread: thread(),
+        machine: machine(),
+        trails: AttemptTrails::Required,
+        channel: None,
+        focus_seq: None,
+    };
+    let draft = TaskDraft {
+        kind: TaskKind::Review,
+        assignee: Some(ant("dev-b")),
+        review: review.review.map(Box::new),
+        ..TaskDraft::new("Review code of sq-a", 1)
+    };
+    let fenced = |fence, minute, change| TaskEvent { fence: Some(fence), ..event("sq-a.1", "dev-b", minute, change) };
+    let events = [
+        (1, event("sq-a.1", "dev-a", 1, TaskChange::Created { draft })),
+        (2, event("sq-a.1", "dev-b", 2, start.clone())),
+        (3, fenced(2, 3, TaskChange::AttemptTrailRun { run: run(1) })),
+        (4, fenced(2, 4, TaskChange::closed(Resolution::Done, "rename it", Some(ReviewVerdict::Changes)))),
+        (5, event("sq-a.1", "dev-a", 5, TaskChange::Reopened { reason: None })),
+        (6, event("sq-a.1", "dev-b", 6, start)),
+    ];
+    let fold = |count| Task::fold(events[..count].iter().map(|(seq, e)| (*seq, e))).unwrap().unwrap();
+    let closed = fold(4);
+    assert_eq!(closed.verdict, Some(ReviewVerdict::Changes));
+    assert_eq!(closed.attempt.as_ref().unwrap().trail_runs, [run(1)]);
+    let reopened = fold(5);
+    assert_eq!((reopened.state, reopened.verdict), (TaskState::Open, None));
+    assert_eq!(reopened.attempt.as_ref().unwrap().trail_runs, [run(1)]);
+    let fresh = fold(6);
+    assert!(fresh.attempt.as_ref().unwrap().lacks_trail());
+    assert_eq!(fresh.verdict, None);
+    assert!(matches!(&events[3].1.change, TaskChange::Closed { verdict: Some(ReviewVerdict::Changes), .. }));
+    assert_eq!(fold(4).attempt.unwrap().trail_runs, [run(1)]);
+}
+
+#[test]
 fn an_open_review_asked_in_its_round_learns_the_pull_request_and_keeps_its_state() {
     let url = "https://dev.example/acme/nav/pulls/951";
     let review = review_task(Some("aaa1111"));

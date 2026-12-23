@@ -149,6 +149,51 @@ async fn the_gate_reads_the_latest_queue_entry_not_the_history_of_its_holder() {
 }
 
 #[tokio::test]
+async fn a_replacement_attempt_on_the_same_thread_recovers_after_its_stale_queue_entry_is_replaced() {
+    let Some((_server, stores, asker, task, thread, old_fence)) = started().await else { return };
+    let ant = p("dev-b");
+    let mut old = stores.due(&ant).await.unwrap().into_iter().find(|d| d.task == task).unwrap();
+    old.since = chrono::Utc::now() - chrono::TimeDelta::seconds(1);
+    let mut lost = TaskRequest::new(
+        &Requester::Ant(ant.clone()),
+        TaskOp::Change { task: task.clone(), change: TaskChange::AttemptLost },
+    );
+    lost.fence = Some(old_fence);
+    applied(asker.ask(&lost).await.unwrap());
+    let start = TaskChange::AttemptStarted {
+        ant: ant.clone(),
+        thread: thread.clone(),
+        machine: "m1".parse().unwrap(),
+        trails: AttemptTrails::Required,
+        channel: None,
+        focus_seq: None,
+    };
+    let (_, fresh_fence) = applied(
+        asker
+            .ask(&TaskRequest::new(&Requester::Ant(ant.clone()), TaskOp::Change { task: task.clone(), change: start }))
+            .await
+            .unwrap(),
+    );
+    let mut fresh = stores.due(&ant).await.unwrap().into_iter().find(|d| d.task == task).unwrap();
+    assert_ne!(old_fence, fresh_fence);
+    assert_eq!(fresh.fence, Some(fresh_fence));
+    fresh.since = old.since;
+    stores.queue.put(&old.key(), serde_json::to_vec(&old).unwrap()).await.unwrap();
+    let latest = stores.due_checked(&ant).await.unwrap();
+    assert_eq!(latest[0].fence, Some(old_fence), "latest queue entry, not the history");
+    let ordinary = Envelope::on_thread(thread.clone(), ant.clone(), ant.clone(), "new turn");
+    let error = AttemptGate::of(Some(&stores), &ant, &ordinary).await.unwrap_err();
+    assert!(error.to_string().contains("attempt has changed"), "{error:#}");
+    let wake = ordinary.clone().woken_by(crate::provider::ANTS).waking(dispatch::start_wake_id(&task, fresh_fence));
+    let named = AttemptGate::of(Some(&stores), &ant, &wake).await.unwrap().unwrap();
+    assert_eq!(named.fence, fresh_fence, "a named wake checks the task log even while the queue is stale");
+    stores.queue.put(&fresh.key(), serde_json::to_vec(&fresh).unwrap()).await.unwrap();
+    let recovered = AttemptGate::of(Some(&stores), &ant, &ordinary).await.unwrap().unwrap();
+    assert_eq!((recovered.task.clone(), recovered.fence), (task, fresh_fence));
+    assert!(recovered.refusal(true).await.unwrap().contains("requires a trail"));
+}
+
+#[tokio::test]
 async fn a_slow_lookup_is_retried_and_a_persistent_timeout_never_opens_the_gate() {
     let calls = Cell::new(0);
     let timeout = Duration::from_millis(2);

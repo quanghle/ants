@@ -919,6 +919,112 @@ async fn a_run_started_from_the_attempt_s_thread_is_linked_to_it_and_one_from_an
     assert!(attempt.lacks_trail(), "{attempt:?}");
 }
 
+#[tokio::test]
+async fn a_reopened_review_links_a_fresh_turn_s_run_on_its_reused_thread_not_an_old_turn_s() {
+    use ants_proto::{ReviewVerdict, TaskState};
+
+    let Some(server) = NatsServer::start() else { return };
+    let (mcp, asker, stores) = serving(&home("tasks-reopened-review"), "dev-a", &server).await;
+    let (trails, _) = super::saving::conducting(&server).await;
+    mcp.with_trails(trails);
+    let current = from_human();
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+    let create = create_on("sq", &crate::tasks::keeper::tests::human(), "Review the parser", |draft| {
+        draft.kind = ants_proto::TaskKind::Review;
+        draft.assignee = Some(Assignee::Ant { ant: user("dev-a") });
+    });
+    let (task, _) = applied(asker.ask(&create).await.unwrap());
+    start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
+    let old_turn = mcp.begin_checked(&current).await.unwrap();
+    let old_fence = mcp.task_attempt(&current.thread_id).unwrap().fence;
+    let script =
+        serde_json::json!({"script": "meta = {\"name\": \"t\", \"description\": \"a test\", \"phases\": []}\n1\n"});
+    let run = |text: &str| {
+        text.strip_prefix("Started run ").unwrap().split_once(' ').unwrap().0.parse::<ants_proto::RunId>().unwrap()
+    };
+    let (ok, text) = call(&client, "run_trail", script.clone()).await;
+    assert!(ok && text.contains("It is linked"), "{text}");
+    let old_run = run(&text);
+    let (ok, text) =
+        call(&client, "task_done", serde_json::json!({"reason": "rename the module", "verdict": "changes"})).await;
+    assert!(ok && text.contains("asking for changes"), "{text}");
+    let closed = stores.task(&task).await.unwrap().unwrap();
+    assert_eq!((closed.task.state, closed.task.verdict), (TaskState::Done, Some(ReviewVerdict::Changes)));
+    assert_eq!(closed.task.attempt.as_ref().unwrap().trail_runs, std::slice::from_ref(&old_run));
+
+    let reopen = TaskOp::Change { task: task.clone(), change: TaskChange::Reopened { reason: Some("recheck".into()) } };
+    applied(asker.ask(&TaskRequest::new(&crate::tasks::keeper::tests::human(), reopen)).await.unwrap());
+    let reopened = stores.task(&task).await.unwrap().unwrap();
+    assert_eq!((reopened.task.state, reopened.task.verdict), (TaskState::Open, None));
+    assert_eq!(reopened.task.attempt.as_ref().unwrap().trail_runs, std::slice::from_ref(&old_run));
+    assert!(
+        reopened
+            .events
+            .iter()
+            .any(|(_, e)| matches!(            &e.change, TaskChange::Closed { verdict: Some(ReviewVerdict::Changes), .. } if e.fence == Some(old_fence)))
+    );
+    assert!(
+        !mcp.can_join_attempt(&current).await.unwrap(),
+        "the old turn cannot join the reopened task before a replacement starts"
+    );
+    let (ok, text) = call(&client, "run_trail", script.clone()).await;
+    assert!(
+        ok && text.contains("The run is not linked")
+            && text.contains("Run run_trail again from the live attempt")
+            && !text.contains("fresh turn"),
+        "without a replacement there is no fresh turn to take up: {text}"
+    );
+
+    start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
+    let fresh = stores.last(&task).await.unwrap().unwrap().attempt.unwrap();
+    assert_ne!(fresh.fence, old_fence);
+    assert_eq!(fresh.thread, current.thread_id);
+    assert!(fresh.lacks_trail());
+    assert!(!mcp.can_join_attempt(&current).await.unwrap(), "the old turn cannot join the replacement");
+    let (ok, text) = call(&client, "run_trail", script.clone()).await;
+    assert!(
+        ok && text.contains("The run is not linked") && text.contains(&format!("attempt of fence {old_fence}")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("live attempt of fence {}", fresh.fence))
+            && text.contains("Let this turn finish, then call run_trail from a fresh turn on this thread"),
+        "a stale turn must tell how to recover without retrying it: {text}"
+    );
+    let stale_run = run(&text);
+    assert_ne!(stale_run, old_run);
+    let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "old turn", "verdict": "approve"})).await;
+    assert!(!ok && text.contains("has ended meanwhile"), "{text}");
+    assert!(stores.last(&task).await.unwrap().unwrap().attempt.unwrap().lacks_trail());
+
+    drop(old_turn);
+    let _fresh_turn = mcp.begin_checked(&current).await.unwrap();
+    assert_eq!(mcp.task_attempt(&current.thread_id).unwrap().fence, fresh.fence);
+    assert!(mcp.can_join_attempt(&current).await.unwrap());
+    let (ok, text) = call(&client, "run_trail", script).await;
+    assert!(ok && text.contains("It is linked"), "{text}");
+    let fresh_run = run(&text);
+    assert_ne!(fresh_run, stale_run);
+    let (ok, text) =
+        call(&client, "task_done", serde_json::json!({"reason": "looks good", "verdict": "approve"})).await;
+    assert!(ok && text.contains("approving the work"), "{text}");
+    let history = stores.task(&task).await.unwrap().unwrap();
+    assert_eq!(history.task.verdict, Some(ReviewVerdict::Approve));
+    assert_eq!(history.task.attempt.unwrap().trail_runs, std::slice::from_ref(&fresh_run));
+    assert_eq!(
+        history
+            .events
+            .iter()
+            .filter_map(|(_, e)| match &e.change {
+                TaskChange::AttemptTrailRun { run } => Some((e.fence, run.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        [(Some(old_fence), old_run), (Some(fresh.fence), fresh_run)]
+    );
+}
+
 /// A POST of `body` to `{url}/gate`, the path answering agy's `PreToolUse` hook, with `auth` as its Authorization
 /// header: the status and the body of the answer.
 async fn gate_post(url: &str, auth: Option<&str>, body: &str) -> (u16, String) {

@@ -663,7 +663,13 @@ meanwhile; nothing to retry").
   1–500 character reason before development, on the live attempt's thread; the tool and the keeper both refuse it
   for any other attempt, naming `find_trails`, `run_trail` with a script and `run_trail(goal: …)`. An attempt that
   recorded a skip under an earlier rule keeps it. A wait, a human's reply and a daemon restart keep the same gate state while the
-  attempt stays live. A new attempt starts with no evidence, even on the same thread.
+  attempt stays live. A new attempt starts with no evidence, even on the same thread. If a review was closed asking for
+  changes and reopened, its earlier verdict and trail stay in its history, not in the replacement attempt. A turn
+  already running under the old attempt cannot join or authorize the replacement; a new trail it starts still runs
+  unlinked. When the keeper names a live replacement, `run_trail` gives its fence and tells the old turn to finish;
+  start a fresh turn on the task's thread and call `run_trail` there. If an ordinary message arrives while the queue
+  still shows the old fence, it is not bound to the replacement; a task wake naming the new fence checks the task log
+  directly, and an ordinary message can bind once the queue catches up.
   `task_done` done (either verdict on a review) checks the stored evidence again. `failed`, `task_wait`,
   `task_release` and a human's close do not require a trail. A merge of the task's result closes the task only once
   the attempt has a run or, at an untrusted task, a skip; otherwise the merge wakes the ant to finish the task.

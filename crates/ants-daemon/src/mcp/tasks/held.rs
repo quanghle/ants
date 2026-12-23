@@ -3,7 +3,7 @@
 //!
 //! [`Stores::due`]: crate::tasks::Stores::due
 
-use ants_proto::{RunId, TaskChange, TaskDue, TaskOp, ThreadId};
+use ants_proto::{Requester, RunId, TaskChange, TaskDue, TaskOp, TaskOutcome, TaskRefusal, TaskRequest, ThreadId};
 
 use super::task_id;
 use crate::mcp::Hub;
@@ -74,15 +74,22 @@ impl Hub {
         let Some(attempt) = attempt else { return String::new() };
         let change = TaskChange::AttemptTrailRun { run: run.clone() };
         let op = TaskOp::Change { task: attempt.task.clone(), change };
-        match self.ask_task_as(thread, op, Some(attempt.fence), false).await {
+        let mut request = TaskRequest::new(&Requester::Ant(self.ant.clone()), op);
+        request.fence = Some(attempt.fence);
+        request.thread_id = Some(thread.clone());
+        let outcome = self.ask_task_outcome(&request).await;
+        let recovery = match &outcome {
+            Ok(Some(TaskOutcome::Refused { refusal: TaskRefusal::Stale { live: Some(live), .. } })) => format!(
+                "Run run_trail again from the live attempt. The live attempt of fence {live} needs a fresh run. \
+                 Let this turn finish, then call run_trail from a fresh turn on this thread."
+            ),
+            _ => "Run run_trail again from the live attempt.".to_owned(),
+        };
+        match outcome.and_then(|outcome| self.settled(&request, outcome, false)) {
             Ok((task, _)) => format!(" It is linked to the live attempt at task {task} on this thread, as its trail."),
             Err(e) => {
                 tracing::warn!(task = %attempt.task, %thread, %run, error = e, "linking a trail run to its attempt");
-                format!(
-                    " The run is not linked to the attempt at task {}: {e}. Run run_trail again from the live \
-                     attempt.",
-                    attempt.task
-                )
+                format!(" The run is not linked to the attempt at task {}: {e}. {recovery}", attempt.task)
             }
         }
     }
