@@ -66,6 +66,139 @@ pub struct Page<T> {
     pub next_cursor: Option<String>,
 }
 
+/// An edge as the shared map listing ranks it, with its selector and weighted worked share.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct TrailMapEdge {
+    #[serde(flatten)]
+    pub summary: crate::EdgeSummary,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate: Option<f64>,
+}
+
+/// The map's edges and human retirements; `edges` and `items` contain the same ranked page.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct TrailMapPage {
+    pub items: Vec<TrailMapEdge>,
+    pub edges: Vec<TrailMapEdge>,
+    pub retired: Vec<crate::PlaceRetired>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// A place selector accepts its wire object or its `trail@waypoint` spelling; `start` means no from place.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum TrailMapSelector {
+    Place(crate::Place),
+    Name(String),
+}
+
+impl TrailMapSelector {
+    pub fn place(&self) -> Option<crate::Place> {
+        match self {
+            Self::Place(place) => Some(place.clone()),
+            Self::Name(name) => name.parse().ok(),
+        }
+    }
+
+    pub fn from(&self) -> Option<Option<crate::Place>> {
+        if matches!(self, Self::Name(name) if name == "start") { Some(None) } else { self.place().map(Some) }
+    }
+}
+
+/// The explicit edge of a map request, with object or string place selectors.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct TrailMapEdgeSelector {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<TrailMapSelector>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    pub to: TrailMapSelector,
+}
+
+/// Select a map edge by id in the path, or explicitly by `edge` or `to` (and optional `from` and `outcome`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct TrailMapMarkRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<TrailMapEdgeSelector>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<TrailMapSelector>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<TrailMapSelector>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<crate::EdgeMark>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "reason")]
+    pub why: Option<String>,
+}
+
+/// The mark now stored for an edge; none means it was unpinned.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct TrailMapMarkReply {
+    pub edge: crate::MapEdge,
+    pub id: String,
+    pub mark: Option<crate::MapMark>,
+}
+
+/// Retire a saved place, or restore it with `retired: false`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct TrailMapPlaceRequest {
+    pub retired: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "reason")]
+    pub why: Option<String>,
+}
+
+/// The action supplies the retirement state when omitted; an explicit value must agree with it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct TrailMapPlaceActionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "map_retired")]
+    #[schemars(schema_with = "map_retired_schema")]
+    pub retired: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "reason")]
+    pub why: Option<String>,
+}
+
+fn map_retired<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
+    <bool as serde::Deserialize>::deserialize(deserializer).map(Some)
+}
+
+fn map_retired_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    <bool as schemars::JsonSchema>::json_schema(generator)
+}
+
+/// The retirement now stored for a place; none means it was restored.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct TrailMapPlaceReply {
+    pub place: crate::Place,
+    pub retired: Option<crate::PlaceRetired>,
+}
+
+/// A conductor's rating of the saved trails its own run took.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct TrailRateRequest {
+    pub id: uuid::Uuid,
+    pub outcome: crate::RatingOutcome,
+    pub task: String,
+    pub why: String,
+}
+
+/// The trails rated by a run, and those it took that are no longer saved.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct TrailRateReply {
+    pub run: crate::RunId,
+    pub trails: Vec<crate::TrailName>,
+    pub unsaved: Vec<crate::TrailName>,
+}
+
+/// An optional writer disambiguates a tip id shared by several ants.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct TipRetireRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer: Option<crate::UserId>,
+}
+
 /// A stored message, preserving the wire type of channels and thread notes.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]

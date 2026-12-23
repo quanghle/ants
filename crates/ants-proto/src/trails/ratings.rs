@@ -42,6 +42,20 @@ pub const MAX_FIND_TRAILS: usize = 20;
 /// Most of a trail's latest ratings a [`RatingSummary`] keeps.
 pub const LATEST_RATINGS: usize = 3;
 
+/// The saved trails `run` took, each with the script hash of its last leg, in route order.
+pub fn route_trails(run: &crate::TrailRun) -> Vec<(TrailName, String)> {
+    let mut trails: Vec<(TrailName, String)> = Vec::new();
+    for leg in &run.route {
+        let Some(trail) = &leg.trail else { continue };
+        let script = super::tips::script_sha256(&leg.script);
+        match trails.iter_mut().find(|(name, _)| name == trail) {
+            Some(taken) => taken.1 = script,
+            None => trails.push((trail.clone(), script)),
+        }
+    }
+    trails
+}
+
 /// Whether a run served the task it was run for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]

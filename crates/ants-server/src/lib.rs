@@ -466,7 +466,7 @@ impl Service {
     ) -> ApiResult<Response<Body>> {
         let idempotency = if matches!(head.method, Method::POST | Method::PUT | Method::DELETE) {
             let key = idempotency(&head.headers)?;
-            colony.idempotency(principal, key, body)?;
+            colony.idempotency(principal, key, &trail_body(path, body))?;
             Some(key)
         } else {
             None
@@ -474,7 +474,7 @@ impl Service {
         let held = idempotency.map(|key| colony.inflight(key));
         let _held = if let Some(held) = held { Some(held.lock_owned().await) } else { None };
         if let Some(key) = idempotency {
-            colony.idempotency(principal, key, body)?;
+            colony.idempotency(principal, key, &trail_body(path, body))?;
         }
         if let Some(key) = idempotency
             && !tasks::is_route(route)
@@ -502,7 +502,8 @@ impl Service {
         {
             return Err(failure(ErrorCode::NotYours));
         }
-        let prior = prior_trail_answer(colony, principal, idempotency, path, body, trail_route(path))?;
+        let prior =
+            prior_trail_answer(colony, principal, idempotency, path, &trail_body(path, body), trail_route(path))?;
         if let Some(value) = prior {
             return json(value);
         }
@@ -516,7 +517,15 @@ impl Service {
             Err(value) => return Err(value),
         };
         colony.fence(principal, epoch)?;
-        remember_idempotency(colony, principal, idempotency, path, body, &result, trail_route(path))?;
+        remember_idempotency(
+            colony,
+            principal,
+            idempotency,
+            path,
+            &trail_body(path, body),
+            &result,
+            trail_route(path),
+        )?;
         if let Some(key) = idempotency {
             if !tasks::is_route(route) {
                 let (parts, result_body) = result.into_parts();
@@ -527,12 +536,12 @@ impl Service {
                     || (400..500).contains(&result.status().as_u16())
                         && result.status() != StatusCode::TOO_MANY_REQUESTS
                 {
-                    colony.remember_response(principal, key, &result, response_body.to_vec(), body).map_err(
-                        |error| {
+                    colony
+                        .remember_response(principal, key, &result, response_body.to_vec(), &trail_body(path, body))
+                        .map_err(|error| {
                             tracing::error!(%error, "persisting service response");
                             failure(ErrorCode::Unavailable)
-                        },
-                    )?;
+                        })?;
                 }
             } else {
                 colony.remember_idempotency(principal, key, body).map_err(|error| {
@@ -1003,7 +1012,32 @@ fn idempotency(headers: &HeaderMap) -> ApiResult<Uuid> {
 }
 
 fn trail_route(path: &str) -> bool {
-    path.split('?').next().unwrap_or(path).split('/').nth(4).is_some_and(|area| matches!(area, "trails" | "trail-runs"))
+    path.split('?')
+        .next()
+        .unwrap_or(path)
+        .split('/')
+        .nth(4)
+        .is_some_and(|area| matches!(area, "trails" | "trail-runs" | "trail-map"))
+}
+
+fn trail_body(path: &str, body: &[u8]) -> Vec<u8> {
+    let (plain, _) = path.split_once('?').unwrap_or((path, ""));
+    let tip_retire = plain.split('/').nth(4) == Some("trails") && plain.ends_with("/retire");
+    if plain.split('/').nth(4) == Some("trail-map")
+        || plain.split('/').nth(4) == Some("trail-runs") && plain.ends_with("/rate")
+        || tip_retire
+    {
+        let mut effective = plain.as_bytes().to_vec();
+        effective.push(0);
+        if tip_retire {
+            effective.extend_from_slice(query(path, "writer").first().unwrap_or(&"").as_bytes());
+            effective.push(0);
+        }
+        effective.extend_from_slice(body);
+        effective
+    } else {
+        body.to_vec()
+    }
 }
 
 fn prior_trail_answer(

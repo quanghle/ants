@@ -5,6 +5,32 @@ use ants_proto::{RunId, TrailAction, TrailRequest};
 use chrono::DateTime;
 use std::time::Duration;
 
+struct TrailHttpFixture {
+    f: Fixture,
+    js: async_nats::jetstream::Context,
+    address: std::net::SocketAddr,
+    key: KeyPair,
+    jwt: String,
+    now: DateTime<Utc>,
+}
+
+#[test]
+fn trail_route_idempotency_distinguishes_map_operations_and_tip_writers() {
+    assert!(crate::trail_route("/v1/colonies/A/trail-map/edges/new"));
+    assert_ne!(
+        crate::trail_body("/v1/colonies/A/trail-map/edges/id/pin", b"{}"),
+        crate::trail_body("/v1/colonies/A/trail-map/edges/id/ban", b"{}")
+    );
+    assert_ne!(
+        crate::trail_body("/v1/colonies/A/trails/t/tips/tip/retire?writer=dev-a", b""),
+        crate::trail_body("/v1/colonies/A/trails/t/tips/tip/retire?writer=dev-b", b"")
+    );
+    assert_eq!(
+        crate::trail_body("/v1/colonies/A/trails/t/tips/tip/retire?writer=dev-a", b""),
+        crate::trail_body("/v1/colonies/A/trails/t/tips/tip/retire?writer=dev-a", b"")
+    );
+}
+
 #[tokio::test]
 async fn trail_routes_read_saved_runs_and_refuse_foreign_controls() {
     let Some(nats) = ants_test_support::NatsServer::start() else { return };
@@ -17,7 +43,13 @@ async fn trail_routes_read_saved_runs_and_refuse_foreign_controls() {
     credentials(&creds, &service_jwt, &server);
     let client = async_nats::connect(&nats.url).await.unwrap();
     let js = async_nats::jetstream::new(client);
-    for bucket in [ants_proto::TRAILS_BUCKET, ants_proto::TRAIL_RUNS_BUCKET, ants_proto::TRAIL_TIPS_BUCKET] {
+    for bucket in [
+        ants_proto::TRAILS_BUCKET,
+        ants_proto::TRAIL_RUNS_BUCKET,
+        ants_proto::TRAIL_TIPS_BUCKET,
+        ants_proto::TRAIL_MAP_BUCKET,
+        ants_proto::TRAIL_RATINGS_BUCKET,
+    ] {
         js.create_key_value(async_nats::jetstream::kv::Config {
             bucket: bucket.into(),
             history: 10,
@@ -39,11 +71,26 @@ async fn trail_routes_read_saved_runs_and_refuse_foreign_controls() {
     let address = listener.local_addr().unwrap();
     let serving = service.clone();
     let task = tokio::spawn(async move { serving.accept(listener).await.unwrap() });
+    let h = TrailHttpFixture { f, js, address, key, jwt, now: Utc::now() };
+    saved_trail_routes(&h).await;
+    map_edge_routes(&h).await;
+    map_place_routes(&h).await;
+    tip_routes(&h).await;
+    run_routes(&h).await;
+    task.abort();
+}
+
+async fn saved_trail_routes(h: &TrailHttpFixture) {
+    let f = &h.f;
+    let jwt = &h.jwt;
+    let key = &h.key;
+    let address = h.address;
+    let js = &h.js;
+    let now = h.now;
     let path = f.path("/trails");
-    let (status, _, value) = call_at(address, signed("GET", &path, &jwt, &key, b"")).await;
+    let (status, _, value) = call_at(address, signed("GET", &path, jwt, key, b"")).await;
     assert_eq!(status, StatusCode::OK, "{value}");
     assert_eq!(value, json!({"items":[]}));
-    let now = Utc::now();
     let trail = ants_proto::SavedTrail {
         name: "service-trail".parse().unwrap(),
         description: "A service trail".into(),
@@ -55,8 +102,24 @@ async fn trail_routes_read_saved_runs_and_refuse_foreign_controls() {
         saved_at: now,
     };
     let store = js.get_key_value(ants_proto::TRAILS_BUCKET).await.unwrap();
-    store.put("service-trail", serde_json::to_vec(&trail).unwrap().into()).await.unwrap();
-    let (status, _, value) = call_at(address, signed("GET", &path, &jwt, &key, b"")).await;
+    let rev = store.put("service-trail", serde_json::to_vec(&trail).unwrap().into()).await.unwrap();
+    let detail = f.path("/trails/service-trail");
+    let (status, headers, value) = call_at(address, signed("GET", &detail, jwt, key, b"")).await;
+    assert_eq!((status, value["script"].as_str()), (StatusCode::OK, Some("1")));
+    assert_eq!(headers[header::ETAG].to_str().unwrap(), rev.to_string());
+    for name in ["missing", "bad!", "00000000-0000-4000-8000-000000000001"] {
+        let (status, _, value) =
+            call_at(address, signed("GET", &f.path(&format!("/trails/{name}")), jwt, key, b"")).await;
+        assert_eq!(
+            (status, value["code"].as_str()),
+            if name == "missing" {
+                (StatusCode::NOT_FOUND, Some("not_found"))
+            } else {
+                (StatusCode::BAD_REQUEST, Some("invalid_request"))
+            }
+        );
+    }
+    let (status, _, value) = call_at(address, signed("GET", &path, jwt, key, b"")).await;
     assert_eq!((status, value["items"][0]["name"].as_str()), (StatusCode::OK, Some("service-trail")));
     let mut saved = trail.clone();
     saved.name = "http-trail".parse().unwrap();
@@ -66,45 +129,341 @@ async fn trail_routes_read_saved_runs_and_refuse_foreign_controls() {
     );
     let body = serde_json::to_vec(&save).unwrap();
     let path = f.path("/trails/http-trail");
-    let mut req = signed("PUT", &path, &jwt, &key, &body);
+    let mut req = signed("PUT", &path, jwt, key, &body);
     req.headers_mut().insert("idempotency-key", save.id.to_string().parse().unwrap());
     let (status, _, value) = call_at(address, req).await;
     assert_eq!((status, value["outcome"]["outcome"].as_str()), (StatusCode::OK, Some("done")));
-    let mut req = signed("PUT", &path, &jwt, &key, &body);
+    let mut req = signed("PUT", &path, jwt, key, &body);
     req.headers_mut().insert("idempotency-key", save.id.to_string().parse().unwrap());
     assert_eq!(call_at(address, req).await.2["outcome"]["outcome"], "done");
     let path = f.path("/trails/http-trail/tips");
-    let (status, _, value) = call_at(address, signed("GET", &path, &jwt, &key, b"")).await;
+    let (status, _, value) = call_at(address, signed("GET", &path, jwt, key, b"")).await;
     assert_eq!((status, value["items"].as_array().unwrap().len()), (StatusCode::OK, 0));
+    let map = f.path("/trail-map");
+    let (status, _, value) = call_at(address, signed("GET", &map, jwt, key, b"")).await;
+    assert_eq!((status, value["items"].as_array().unwrap().len()), (StatusCode::OK, 0));
+    for query in ["limit=0", "limit=1001", "limit=1&limit=2", "cursor=!", "outcome=bad!", "from=bad!"] {
+        let path = f.path(&format!("/trail-map?{query}"));
+        assert_eq!(call_at(address, signed("GET", &path, jwt, key, b"")).await.0, StatusCode::BAD_REQUEST);
+    }
+}
+
+async fn map_edge_routes(h: &TrailHttpFixture) {
+    let f = &h.f;
+    let jwt = &h.jwt;
+    let key = &h.key;
+    let address = h.address;
+    let js = &h.js;
+    let map = f.path("/trail-map");
+    let edge = ants_proto::MapEdge {
+        from: None,
+        outcome: None,
+        to: ants_proto::Place { trail: "http-trail".parse().unwrap(), at: None },
+    };
+    let mark = json!({"edge":edge,"mark":"pinned","why":"start here"});
+    let body = serde_json::to_vec(&mark).unwrap();
+    let path = f.path("/trail-map/edges/new");
+    let mut req = signed("PUT", &path, jwt, key, &body);
+    let id = Uuid::new_v4();
+    req.headers_mut().insert("idempotency-key", id.to_string().parse().unwrap());
+    assert_eq!(call_at(address, req).await.0, StatusCode::OK);
+    let mut req = signed("PUT", &path, jwt, key, &body);
+    req.headers_mut().insert("idempotency-key", id.to_string().parse().unwrap());
+    assert_eq!(call_at(address, req).await.2["mark"]["mark"], "pinned");
+    let (status, _, value) = call_at(address, signed("GET", &map, jwt, key, b"")).await;
+    assert_eq!((status, value["items"][0]["pinned"].as_bool()), (StatusCode::OK, Some(true)));
+    let map_store = js.get_key_value(ants_proto::TRAIL_MAP_BUCKET).await.unwrap();
+    let stored = map_store.guarded_entry(&ants_proto::trail_map_mark_key(&edge)).await.unwrap().unwrap();
+    let stored: ants_proto::MapMark = serde_json::from_slice(&stored.value).unwrap();
+    assert_eq!((stored.edge, stored.mark), (edge.clone(), ants_proto::EdgeMark::Pinned));
+    let edge_path = f.path(&format!("/trail-map/edges/{}", edge.id()));
+    for (action, expected) in [("pin", "pinned"), ("ban", "banned"), ("pin", "pinned")] {
+        let path = format!("{edge_path}/{action}");
+        let mut req = signed("POST", &path, jwt, key, b"");
+        req.headers_mut().insert("idempotency-key", Uuid::new_v4().to_string().parse().unwrap());
+        let (status, _, value) = call_at(address, req).await;
+        assert_eq!((status, value["mark"]["mark"].as_str()), (StatusCode::OK, Some(expected)));
+        assert_eq!(value["mark"]["why"], json!(null));
+    }
+    let path = format!("{edge_path}/ban");
+    assert_repeated(
+        address,
+        ("POST", &path),
+        jwt,
+        key,
+        b"{\"mark\":\"pinned\"}",
+        Uuid::new_v4(),
+        (StatusCode::BAD_REQUEST, "invalid_request"),
+    )
+    .await;
+    let invalid = json!({"mark":"pinned","why":"x".repeat(501)});
+    let mut req = signed("PUT", &edge_path, jwt, key, &serde_json::to_vec(&invalid).unwrap());
+    req.headers_mut().insert("idempotency-key", Uuid::new_v4().to_string().parse().unwrap());
+    assert_eq!(call_at(address, req).await.0, StatusCode::BAD_REQUEST);
+    assert_repeated(
+        address,
+        ("PUT", &edge_path),
+        jwt,
+        key,
+        b"",
+        Uuid::new_v4(),
+        (StatusCode::BAD_REQUEST, "invalid_request"),
+    )
+    .await;
+    let ban = json!({"mark":"banned"});
+    let mut req = signed("PUT", &edge_path, jwt, key, &serde_json::to_vec(&ban).unwrap());
+    req.headers_mut().insert("idempotency-key", Uuid::new_v4().to_string().parse().unwrap());
+    assert_eq!(call_at(address, req).await.2["mark"]["mark"], "banned");
+    let (status, _, value) = call_at(address, signed("GET", &map, jwt, key, b"")).await;
+    assert_eq!((status, value["items"][0]["banned"].as_bool()), (StatusCode::OK, Some(true)));
+    let path = format!("{edge_path}/unpin");
+    let mut req = signed("POST", &path, jwt, key, b"");
+    req.headers_mut().insert("idempotency-key", Uuid::new_v4().to_string().parse().unwrap());
+    assert_eq!(call_at(address, req).await.2["mark"], json!(null));
+}
+
+async fn map_place_routes(h: &TrailHttpFixture) {
+    let f = &h.f;
+    let jwt = &h.jwt;
+    let key = &h.key;
+    let address = h.address;
+    let map = f.path("/trail-map");
+    let place = f.path("/trail-map/places/http-trail");
+    let retire = json!({"retired":true,"why":"not yet"});
+    let mut req = signed("PUT", &place, jwt, key, &serde_json::to_vec(&retire).unwrap());
+    req.headers_mut().insert("idempotency-key", Uuid::new_v4().to_string().parse().unwrap());
+    assert_eq!(call_at(address, req).await.2["retired"]["place"]["trail"], "http-trail");
+    let (status, _, value) = call_at(address, signed("GET", &map, jwt, key, b"")).await;
+    assert_eq!((status, value["retired"][0]["place"]["trail"].as_str()), (StatusCode::OK, Some("http-trail")));
+    let mut req = signed("PUT", &place, jwt, key, b"{\"retired\":false}");
+    req.headers_mut().insert("idempotency-key", Uuid::new_v4().to_string().parse().unwrap());
+    assert_eq!(call_at(address, req).await.2["retired"], json!(null));
+    for body in [&b""[..], &b"{\"why\":\"because\"}"[..], &b"{\"retired\":null}"[..]] {
+        assert_repeated(
+            address,
+            ("PUT", &place),
+            jwt,
+            key,
+            body,
+            Uuid::new_v4(),
+            (StatusCode::BAD_REQUEST, "invalid_request"),
+        )
+        .await;
+    }
+    for (action, body, expected) in [
+        ("retire", &b""[..], Some(None)),
+        ("restore", &b"{\"why\":\"restored\"}"[..], None),
+        ("retire", &b"{\"why\":\"later\"}"[..], Some(Some("later"))),
+        ("restore", &b""[..], None),
+    ] {
+        let path = format!("{place}/{action}");
+        let mut req = signed("POST", &path, jwt, key, body);
+        req.headers_mut().insert("idempotency-key", Uuid::new_v4().to_string().parse().unwrap());
+        let (status, _, value) = call_at(address, req).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        match expected {
+            Some(why) => {
+                assert_eq!(value["retired"]["place"]["trail"], "http-trail");
+                assert_eq!(value["retired"]["why"], json!(why));
+            }
+            None => assert_eq!(value["retired"], json!(null)),
+        }
+    }
+    for (action, body) in [
+        ("retire", &b"{\"retired\":false}"[..]),
+        ("restore", &b"{\"retired\":true}"[..]),
+        ("retire", &b"{\"retired\":null}"[..]),
+    ] {
+        let path = format!("{place}/{action}");
+        assert_repeated(
+            address,
+            ("POST", &path),
+            jwt,
+            key,
+            body,
+            Uuid::new_v4(),
+            (StatusCode::BAD_REQUEST, "invalid_request"),
+        )
+        .await;
+    }
+}
+
+async fn tip_routes(h: &TrailHttpFixture) {
+    let f = &h.f;
+    let jwt = &h.jwt;
+    let key = &h.key;
+    let address = h.address;
+    let js = &h.js;
+    let now = h.now;
+    let map = f.path("/trail-map");
+    let place = f.path("/trail-map/places/http-trail");
+    let retire = json!({"retired":true,"why":"not yet"});
+    let ratings = f.path("/trails/http-trail/ratings");
+    let (status, _, value) = call_at(address, signed("GET", &ratings, jwt, key, b"")).await;
+    assert_eq!((status, value["items"].as_array().unwrap().len()), (StatusCode::OK, 0));
+    let tip_store = js.get_key_value(ants_proto::TRAIL_TIPS_BUCKET).await.unwrap();
+    let tip_id = ants_proto::TipId::generate();
+    for writer in ["dev-a", "dev-b"] {
+        let tip = ants_proto::TrailTip {
+            trail: "http-trail".parse().unwrap(),
+            id: tip_id.clone(),
+            writer: writer.parse().unwrap(),
+            text: format!("tip by {writer}"),
+            tip_key: None,
+            run: RunId::generate(),
+            script: ants_proto::script_sha256("1"),
+            written_at: now,
+            retired: None,
+        };
+        tip_store.put(tip.key(), serde_json::to_vec(&tip).unwrap().into()).await.unwrap();
+    }
+    let tip_path = f.path(&format!("/trails/http-trail/tips/{tip_id}/retire"));
+    assert_repeated(address, ("POST", &tip_path), jwt, key, b"", Uuid::new_v4(), (StatusCode::CONFLICT, "conflict"))
+        .await;
+    let ant_key = KeyPair::new_user();
+    let ant_jwt = f.jwt(&ant_key, "dev-a", "ant");
+    let mut req = signed("PUT", &place, &ant_jwt, &ant_key, &serde_json::to_vec(&retire).unwrap());
+    req.headers_mut().insert("idempotency-key", Uuid::new_v4().to_string().parse().unwrap());
+    assert_eq!(call_at(address, req).await.0, StatusCode::FORBIDDEN);
+    let web_key = KeyPair::new_user();
+    let web_jwt = f.jwt(&web_key, "alice", "web");
+    assert_eq!(call_at(address, signed("GET", &map, &web_jwt, &web_key, b"")).await.0, StatusCode::OK);
+    let mut req = signed("PUT", &place, &web_jwt, &web_key, &serde_json::to_vec(&retire).unwrap());
+    req.headers_mut().insert("idempotency-key", Uuid::new_v4().to_string().parse().unwrap());
+    assert_eq!(call_at(address, req).await.0, StatusCode::FORBIDDEN);
+    let mut req = signed("POST", &tip_path, &ant_jwt, &ant_key, b"");
+    req.headers_mut().insert("idempotency-key", Uuid::new_v4().to_string().parse().unwrap());
+    assert_eq!(call_at(address, req).await.0, StatusCode::FORBIDDEN);
+    let tip_path = format!("{tip_path}?writer=dev-a");
+    let mut req = signed("POST", &tip_path, jwt, key, b"");
+    let tip_request = Uuid::new_v4();
+    req.headers_mut().insert("idempotency-key", tip_request.to_string().parse().unwrap());
+    let (status, _, value) = call_at(address, req).await;
+    assert_eq!((status, value["retired"]["by"].as_str()), (StatusCode::OK, Some("alice")));
+    let mut req = signed("POST", &tip_path, jwt, key, b"");
+    req.headers_mut().insert("idempotency-key", tip_request.to_string().parse().unwrap());
+    assert_eq!(call_at(address, req).await.2["writer"], "dev-a");
+    assert!(
+        tip_store
+            .guarded_entry(&ants_proto::trail_tip_retired_key(
+                &"http-trail".parse().unwrap(),
+                &"dev-a".parse().unwrap(),
+                &tip_id
+            ))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let tips = f.path("/trails/http-trail/tips");
+    let (status, _, value) = call_at(address, signed("GET", &tips, jwt, key, b"")).await;
+    assert_eq!((status, value["items"][0]["writer"].as_str()), (StatusCode::OK, Some("dev-b")));
+}
+
+async fn run_routes(h: &TrailHttpFixture) {
+    let f = &h.f;
+    let jwt = &h.jwt;
+    let key = &h.key;
+    let address = h.address;
+    let js = &h.js;
+    let now = h.now;
+    let ant_key = KeyPair::new_user();
+    let ant_jwt = f.jwt(&ant_key, "dev-a", "ant");
+    let ratings = f.path("/trails/http-trail/ratings");
     let run = RunId::generate();
     let path = f.path(&format!("/trail-runs/{run}"));
-    let (status, _, value) = call_at(address, signed("GET", &path, &jwt, &key, b"")).await;
+    let (status, _, value) = call_at(address, signed("GET", &path, jwt, key, b"")).await;
     assert_eq!((status, value["code"].as_str()), (StatusCode::NOT_FOUND, Some("not_found")));
-    let record = run_record(run.clone(), now);
+    let mut record = run_record(run.clone(), now);
+    record.state = ants_proto::RunState::Done { result: json!(null) };
+    record.ended_at = Some(now);
+    record.route.push(ants_proto::TrailLeg {
+        trail: Some("http-trail".parse().unwrap()),
+        local: false,
+        at: None,
+        phases: vec![],
+        script: "1".into(),
+        args: json!(null),
+        first_call: 0,
+        started_at: now,
+        steps: 0,
+        via: ants_proto::LegVia::default(),
+        outcome: None,
+    });
     let kv = js.get_key_value(ants_proto::TRAIL_RUNS_BUCKET).await.unwrap();
     let rev = kv.put(&record.key(), serde_json::to_vec(&record).unwrap().into()).await.unwrap();
-    let (status, headers, value) = call_at(address, signed("GET", &path, &jwt, &key, b"")).await;
+    let (status, headers, value) = call_at(address, signed("GET", &path, jwt, key, b"")).await;
     assert_eq!((status, value["run"].as_str()), (StatusCode::OK, Some(run.as_str())));
     assert_eq!(headers[header::ETAG].to_str().unwrap(), rev.to_string());
     let list = f.path("/trail-runs?limit=1");
-    let (status, _, value) = call_at(address, signed("GET", &list, &jwt, &key, b"")).await;
+    let (status, _, value) = call_at(address, signed("GET", &list, jwt, key, b"")).await;
     assert_eq!((status, value["items"][0]["run"].as_str()), (StatusCode::OK, Some(run.as_str())));
+    let rate_path = f.path(&format!("/trail-runs/{run}/rate"));
+    let rate = api::TrailRateRequest {
+        id: Uuid::new_v4(),
+        outcome: ants_proto::RatingOutcome::Worked,
+        task: "test routes".into(),
+        why: "passed".into(),
+    };
+    let rate_body = serde_json::to_vec(&rate).unwrap();
+    let mut req = signed("POST", &rate_path, jwt, key, &rate_body);
+    req.headers_mut().insert("idempotency-key", rate.id.to_string().parse().unwrap());
+    assert_eq!(call_at(address, req).await.0, StatusCode::FORBIDDEN);
+    let mut req = signed("POST", &rate_path, &ant_jwt, &ant_key, &rate_body);
+    req.headers_mut().insert("idempotency-key", rate.id.to_string().parse().unwrap());
+    let (status, _, value) = call_at(address, req).await;
+    assert_eq!((status, value["trails"][0].as_str()), (StatusCode::OK, Some("http-trail")));
+    let mut req = signed("POST", &rate_path, &ant_jwt, &ant_key, &rate_body);
+    req.headers_mut().insert("idempotency-key", rate.id.to_string().parse().unwrap());
+    assert_eq!(call_at(address, req).await.2["trails"][0], "http-trail");
+    let (status, _, value) = call_at(address, signed("GET", &ratings, jwt, key, b"")).await;
+    assert_eq!((status, value["items"][0]["outcome"].as_str()), (StatusCode::OK, Some("worked")));
+    let mut replacement = rate.clone();
+    replacement.id = Uuid::new_v4();
+    replacement.outcome = ants_proto::RatingOutcome::Failed;
+    let mut req = signed("POST", &rate_path, &ant_jwt, &ant_key, &serde_json::to_vec(&replacement).unwrap());
+    req.headers_mut().insert("idempotency-key", replacement.id.to_string().parse().unwrap());
+    assert_eq!(call_at(address, req).await.0, StatusCode::OK);
+    let (status, _, value) = call_at(address, signed("GET", &ratings, jwt, key, b"")).await;
+    assert_eq!((status, value["items"][0]["outcome"].as_str()), (StatusCode::OK, Some("failed")));
+    assert_eq!(value["items"].as_array().unwrap().len(), 1);
+    let rating_store = js.get_key_value(ants_proto::TRAIL_RATINGS_BUCKET).await.unwrap();
+    let rating = rating_store
+        .guarded_entry(&ants_proto::trail_rating_key(&"http-trail".parse().unwrap(), &"dev-a".parse().unwrap(), &run))
+        .await
+        .unwrap()
+        .unwrap();
+    let stored: ants_proto::TrailRating = serde_json::from_slice(&rating.value).unwrap();
+    assert_eq!(stored.outcome, ants_proto::RatingOutcome::Failed);
+    let map_store = js.get_key_value(ants_proto::TRAIL_MAP_BUCKET).await.unwrap();
+    let credit = map_store
+        .guarded_entry(&ants_proto::trail_map_credit_key(&"dev-a".parse().unwrap(), &run))
+        .await
+        .unwrap()
+        .unwrap();
+    let credit: ants_proto::MapCredit = serde_json::from_slice(&credit.value).unwrap();
+    assert_eq!(credit.source, ants_proto::CreditSource::Own);
+    foreign_controls(h, run).await;
+}
+
+async fn foreign_controls(h: &TrailHttpFixture, run: RunId) {
+    let f = &h.f;
+    let jwt = &h.jwt;
+    let key = &h.key;
+    let address = h.address;
     let path = f.path(&format!("/trail-runs/{run}/stop"));
     let request = TrailRequest::new("dev-a".parse().unwrap(), "bob".parse().unwrap(), TrailAction::Stop { run });
     let body = serde_json::to_vec(&request).unwrap();
-    assert_repeated(address, ("POST", &path), &jwt, &key, &body, request.id, (StatusCode::FORBIDDEN, "not_yours"))
-        .await;
+    assert_repeated(address, ("POST", &path), jwt, key, &body, request.id, (StatusCode::FORBIDDEN, "not_yours")).await;
     assert_repeated(
         address,
         ("DELETE", &f.path("/trails/missing")),
-        &jwt,
-        &key,
+        jwt,
+        key,
         b"",
         Uuid::new_v4(),
         (StatusCode::NOT_FOUND, "not_found"),
     )
     .await;
-    task.abort();
 }
 
 async fn assert_repeated(

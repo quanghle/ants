@@ -41,12 +41,7 @@ pub fn openapi() -> Value {
             }
             operation["parameters"] = json!(params);
         } else {
-            let mut params = path_parameters(route.path);
-            if route.answer.ends_with("Page") {
-                page_parameters(route.path, &mut params);
-            }
-            thread_parameters(route.path, &mut params);
-            extra_parameters(route, &mut params);
+            let params = route_parameters(route);
             if !params.is_empty() {
                 operation["parameters"] = json!(params);
             }
@@ -76,8 +71,12 @@ pub fn openapi() -> Value {
         if let Some(name) = route.request {
             legacy(name, &mut components);
             let media = if attachment_upload(route) { "application/octet-stream" } else { "application/json" };
-            operation["requestBody"] =
-                json!({"required":true,"content":{(media):{"schema":{"$ref":format!("#/components/schemas/{name}")}}}});
+            let required = name != "TipRetireRequest"
+                && name != "TrailMapPlaceActionRequest"
+                && !(route.method == "POST"
+                    && route.path.starts_with("/v1/colonies/{c}/trail-map/edges/{id}/")
+                    && matches!(route.path.rsplit('/').next(), Some("pin" | "ban" | "unpin")));
+            operation["requestBody"] = json!({"required":required,"content":{(media):{"schema":{"$ref":format!("#/components/schemas/{name}")}}}});
         }
         attachment_operation(route, &mut operation);
         legacy(route.answer, &mut components);
@@ -97,6 +96,31 @@ pub fn openapi() -> Value {
     });
     document.sort_all_objects();
     document
+}
+
+fn route_parameters(route: &super::Route) -> Vec<Value> {
+    let mut params = path_parameters(route.path);
+    if route.answer.ends_with("Page") {
+        page_parameters(route.path, &mut params);
+    }
+    thread_parameters(route.path, &mut params);
+    extra_parameters(route, &mut params);
+    trail_parameters(route.path, &mut params);
+    params
+}
+
+fn trail_parameters(path: &str, params: &mut Vec<Value>) {
+    if path.ends_with("/trail-map") {
+        if let Some(limit) = params.iter_mut().find(|param| param["name"] == "limit") {
+            limit["schema"]["maximum"] = json!(1000);
+        }
+        params.push(json!({"name":"from","in":"query","schema":{"type":"string"},"description":"A place or start; place is an alias."}));
+        params.push(json!({"name":"place","in":"query","schema":{"type":"string"},"description":"Alias for from."}));
+        params.push(json!({"name":"outcome","in":"query","schema":{"type":"string"}}));
+    }
+    if path.ends_with("/tips/{id}/retire") {
+        params.push(json!({"name":"writer","in":"query","schema":{"type":"string"},"description":"Disambiguates tips with the same id."}));
+    }
 }
 
 fn spend_parameters(params: &mut Vec<Value>) {
@@ -439,6 +463,7 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
         "QueuePage" => page!(crate::TaskDue),
         "TrailPage" => page!(crate::SavedTrail),
         "TrailTipPage" => page!(crate::TrailTip),
+        "TrailRatingPage" => page!(crate::TrailRating),
         "TrailRunPage" => page!(crate::TrailRun),
         "ColonyPage" => page!(crate::ColonyEntry),
         "MachinePage" => page!(crate::MachineRecord),
@@ -469,6 +494,11 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
             "TrailRequest" => crate::TrailRequest, "TrailReply" => crate::TrailReply,
             "SaveTrailRequest" => crate::SaveTrailRequest, "SaveTrailReply" => crate::SaveTrailReply,
             "SavedTrail" => crate::SavedTrail, "TrailRun" => crate::TrailRun, "TrailTip" => crate::TrailTip,
+            "TrailMapPage" => super::TrailMapPage, "TrailMapMarkRequest" => super::TrailMapMarkRequest,
+            "TrailMapMarkReply" => super::TrailMapMarkReply, "TrailMapPlaceRequest" => super::TrailMapPlaceRequest,
+            "TrailMapPlaceActionRequest" => super::TrailMapPlaceActionRequest,
+            "TrailMapPlaceReply" => super::TrailMapPlaceReply, "TrailRateRequest" => super::TrailRateRequest,
+            "TrailRateReply" => super::TrailRateReply, "TipRetireRequest" => super::TipRetireRequest,
             "ColonyEntry" => crate::ColonyEntry, "HumanEntry" => crate::HumanEntry, "TeamDirectory" => crate::TeamDirectory,
             "ChannelEntry" => crate::ChannelEntry, "MachineRecord" => crate::MachineRecord,
             "ThreadTitle" => crate::ThreadTitle, "ThreadSummary" => crate::ThreadSummary,

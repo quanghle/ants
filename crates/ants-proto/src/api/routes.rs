@@ -192,6 +192,8 @@ const NOTIFY_READ: &[Role] = &[Human, Admin, Web, Server];
 const NOTIFY_WRITE: &[Role] = &[Human, Admin, Server];
 const WEB_MUTATE: &[Role] = &[Human, Admin, Web, AssistantOf, Ant, Keeper, Server];
 const SAVED_MUTATE: &[Role] = &[Human, Admin, AssistantOf, Ant, Keeper, Server];
+const MAP_MUTATE: &[Role] = &[Human, Admin, Server];
+const RATE: &[Role] = &[Ant, AssistantOf, Server];
 const TASK_READ: &[Role] = &[Human, Admin, Web, AssistantOf, Ant, Forge, Keeper, Server];
 const MARK_MUTATE: &[Role] = &[Human, Admin, Web, AssistantOf, Keeper, Server];
 const ADMIN: &[Role] = &[Admin, Server];
@@ -205,6 +207,23 @@ const ERRORS: &[super::ErrorCode] = &[
     Expired,
     Revoked,
     Forbidden,
+    NotFound,
+    Fenced,
+    VersionMismatch,
+    RateLimited,
+    Unavailable,
+];
+const TRAIL_PAGE_ERRORS: &[super::ErrorCode] = &[
+    InvalidRequest,
+    InvalidCursor,
+    Unauthenticated,
+    BadSignature,
+    ClockSkew,
+    Replayed,
+    Expired,
+    Revoked,
+    Forbidden,
+    CapabilityMissing,
     NotFound,
     Fenced,
     VersionMismatch,
@@ -390,6 +409,13 @@ const fn route(
         SEARCH_ERRORS
     } else if method.as_bytes()[0] == b'G' && same_path(path, "/v1/colonies/{c}/notifications/{human}") {
         NOTIFY_ERRORS
+    } else if method.as_bytes()[0] == b'G'
+        && (same_path(path, "/v1/colonies/{c}/trails")
+            || same_path(path, "/v1/colonies/{c}/trails/{name}/tips")
+            || same_path(path, "/v1/colonies/{c}/trails/{name}/ratings")
+            || same_path(path, "/v1/colonies/{c}/trail-map"))
+    {
+        TRAIL_PAGE_ERRORS
     } else if method.as_bytes()[0] == b'G'
         && (same_path(path, "/v1/colonies/{c}/messages")
             || same_path(path, "/v1/colonies/{c}/messages/{id}")
@@ -693,6 +719,7 @@ pub const ROUTES: &[Route] = &[
         &["milestones"],
     ),
     route("GET", "/v1/colonies/{c}/trails", None, "TrailPage", trails(), &["trail-runs"]),
+    route("GET", "/v1/colonies/{c}/trails/{name}", None, "SavedTrail", trails(), &["trail-runs"]),
     route(
         "PUT",
         "/v1/colonies/{c}/trails/{name}",
@@ -710,8 +737,90 @@ pub const ROUTES: &[Route] = &[
         &["trail-runs"],
     ),
     route("GET", "/v1/colonies/{c}/trails/{name}/tips", None, "TrailTipPage", trails(), &["trail-runs"]),
+    route("GET", "/v1/colonies/{c}/trails/{name}/ratings", None, "TrailRatingPage", trails(), &["trail-runs"]),
+    route(
+        "POST",
+        "/v1/colonies/{c}/trails/{name}/tips/{id}/retire",
+        Some("TipRetireRequest"),
+        "TrailTip",
+        policy(Auth::Device, MAP_MUTATE, Some(HumanRow), Some(TrailsRead)),
+        &["trail-runs"],
+    ),
+    route("GET", "/v1/colonies/{c}/trail-map", None, "TrailMapPage", trails(), &["trail-runs"]),
+    route(
+        "POST",
+        "/v1/colonies/{c}/trail-map/edges",
+        Some("TrailMapMarkRequest"),
+        "TrailMapMarkReply",
+        policy(Auth::Device, MAP_MUTATE, Some(HumanRow), Some(TrailsRead)),
+        &["trail-runs"],
+    ),
+    route(
+        "PUT",
+        "/v1/colonies/{c}/trail-map/edges/{id}",
+        Some("TrailMapMarkRequest"),
+        "TrailMapMarkReply",
+        policy(Auth::Device, MAP_MUTATE, Some(HumanRow), Some(TrailsRead)),
+        &["trail-runs"],
+    ),
+    route(
+        "POST",
+        "/v1/colonies/{c}/trail-map/edges/{id}/pin",
+        Some("TrailMapMarkRequest"),
+        "TrailMapMarkReply",
+        policy(Auth::Device, MAP_MUTATE, Some(HumanRow), Some(TrailsRead)),
+        &["trail-runs"],
+    ),
+    route(
+        "POST",
+        "/v1/colonies/{c}/trail-map/edges/{id}/ban",
+        Some("TrailMapMarkRequest"),
+        "TrailMapMarkReply",
+        policy(Auth::Device, MAP_MUTATE, Some(HumanRow), Some(TrailsRead)),
+        &["trail-runs"],
+    ),
+    route(
+        "POST",
+        "/v1/colonies/{c}/trail-map/edges/{id}/unpin",
+        Some("TrailMapMarkRequest"),
+        "TrailMapMarkReply",
+        policy(Auth::Device, MAP_MUTATE, Some(HumanRow), Some(TrailsRead)),
+        &["trail-runs"],
+    ),
+    route(
+        "PUT",
+        "/v1/colonies/{c}/trail-map/places/{place}",
+        Some("TrailMapPlaceRequest"),
+        "TrailMapPlaceReply",
+        policy(Auth::Device, MAP_MUTATE, Some(HumanRow), Some(TrailsRead)),
+        &["trail-runs"],
+    ),
+    route(
+        "POST",
+        "/v1/colonies/{c}/trail-map/places/{place}/retire",
+        Some("TrailMapPlaceActionRequest"),
+        "TrailMapPlaceReply",
+        policy(Auth::Device, MAP_MUTATE, Some(HumanRow), Some(TrailsRead)),
+        &["trail-runs"],
+    ),
+    route(
+        "POST",
+        "/v1/colonies/{c}/trail-map/places/{place}/restore",
+        Some("TrailMapPlaceActionRequest"),
+        "TrailMapPlaceReply",
+        policy(Auth::Device, MAP_MUTATE, Some(HumanRow), Some(TrailsRead)),
+        &["trail-runs"],
+    ),
     route("GET", "/v1/colonies/{c}/trail-runs", None, "TrailRunPage", trails(), &["trail-runs"]),
     route("GET", "/v1/colonies/{c}/trail-runs/{id}", None, "TrailRun", trails(), &["trail-run:<id>"]),
+    route(
+        "POST",
+        "/v1/colonies/{c}/trail-runs/{id}/rate",
+        Some("TrailRateRequest"),
+        "TrailRateReply",
+        policy(Auth::Device, RATE, Some(SelfOnly), Some(TrailsRead)),
+        &["trail-run:<id>"],
+    ),
     route("POST", "/v1/colonies/{c}/trail-runs", Some("TrailRequest"), "TrailReply", m(), &["trail-runs"]),
     route(
         "POST",

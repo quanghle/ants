@@ -21,12 +21,28 @@ daemon's part), and every command and setting in [cli.md](cli.md#commands) and [
 
 ## HTTP and live progress
 
-The CLI and Web use the same signed colony routes. `GET /v1/colonies/{c}/trails` lists saved trails,
-`PUT` and `DELETE /v1/colonies/{c}/trails/{name}` save or remove them, and `GET` at
-`/v1/colonies/{c}/trails/{name}/tips` lists live tips. `GET /v1/colonies/{c}/trail-runs` lists runs;
+The CLI and Web use the same signed colony routes. `GET /v1/colonies/{c}/trails` lists saved trails;
+`GET`, `PUT` and `DELETE /v1/colonies/{c}/trails/{name}` read, save or remove one. Detail returns the
+stored revision as `ETag`; an absent trail is `404`. `GET /v1/colonies/{c}/trails/{name}/tips` lists live
+tips; `POST /v1/colonies/{c}/trails/{name}/tips/{id}/retire` retires one as a human, with optional
+`writer` when different ants left tips of that id. `GET /v1/colonies/{c}/trails/{name}/ratings` lists
+the conductor ratings, latest first. `GET /v1/colonies/{c}/trail-runs` lists runs;
 `GET /v1/colonies/{c}/trail-runs/{id}` reads one and returns its JetStream revision as `ETag`.
 `POST /v1/colonies/{c}/trail-runs` starts a run; `/trail-runs/{id}/stop`, `/resume` and `/credit`
-take the corresponding `TrailRequest`. Mutations carry the request's UUID as `Idempotency-Key`; an
+take the corresponding `TrailRequest`. `POST /trail-runs/{id}/rate` takes `TrailRateRequest`; only the
+conductor may rate its ended or stopped run. Ratings replace earlier ones, and a conductor's own map
+credit never replaces a stronger human or task credit.
+
+`GET /v1/colonies/{c}/trail-map` lists ranked edges and retirements; `from` (or `place`) selects a place
+or `start`, and `outcome` filters by the outcome the place ended with. The page uses `cursor` and `limit`.
+`PUT /trail-map/edges/{id}` takes `TrailMapMarkRequest`: `mark` is `pinned`, `banned` or null (unpin).
+An edge no run took may be named with `new` and explicit `edge` or `to`, optional `from` and `outcome`,
+or posted to `/trail-map/edges`.
+`PUT /trail-map/places/{place}` takes `TrailMapPlaceRequest`: `retired: true` retires, `false` restores;
+the field is required. The `/pin`, `/ban`, `/unpin`, `/retire` and `/restore` POST aliases also work without
+a body. The place aliases accept `TrailMapPlaceActionRequest`: `why` alone suffices, and an explicit `retired`
+must agree with the action. Human/admin credentials
+may mark edges, retire places or tips; Web reads but cannot mutate them. Mutations carry a UUID as `Idempotency-Key`; an
 identical repeat returns the stored answer, and different bytes under that key are refused.
 
 `GET /v1/colonies/{c}/events?stream=ID&scope=trail-runs&scope=trail-run%3AID` is a signed SSE

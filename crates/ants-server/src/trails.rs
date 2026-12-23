@@ -30,6 +30,35 @@ use crate::{ApiResult, Body, Service, decode, failure, idempotency, json, query}
 const WAIT: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_millis(250);
 
+struct TrailHttp<'a> {
+    js: &'a async_nats::jetstream::Context,
+    domain: Option<&'a ants_proto::JsDomain>,
+    path: &'a str,
+    headers: &'a HeaderMap,
+    body: &'a [u8],
+    principal: &'a Principal,
+}
+
+impl<'a> TrailHttp<'a> {
+    fn parts(&self) -> Vec<&'a str> {
+        self.path.split('?').next().unwrap_or(self.path).split('/').collect()
+    }
+
+    fn name(&self) -> Option<String> {
+        let parts = self.parts();
+        if parts.get(4) == Some(&"trail-map") {
+            parts.get(6).map(|part| decode(part))
+        } else {
+            parts.get(5).map(|part| decode(part))
+        }
+    }
+
+    fn op(&self) -> Option<&'a str> {
+        let parts = self.parts();
+        if parts.get(4) == Some(&"trail-map") { parts.get(7).copied() } else { parts.get(6).copied() }
+    }
+}
+
 pub(super) fn is_trail_scope(name: &str) -> bool {
     name == "trail-runs" || name.starts_with("trail-run:")
 }
@@ -141,80 +170,214 @@ impl Service {
         principal: &Principal,
         _colony: &Colony,
     ) -> ApiResult<Response<Body>> {
-        let parts: Vec<_> = path.split('?').next().unwrap_or(path).split('/').collect();
-        let name = parts.get(5).map(|part| decode(part));
-        let op = parts.get(6).copied();
         let (client, js) = self.bus()?.connection().await.map_err(internal)?;
-        let js_domain = self.state.bus.as_ref().and_then(|bus| bus.js_domain.as_ref());
-        match (route.method, route.path) {
-            ("GET", "/v1/colonies/{c}/trails") => {
-                let kv = DirectKv::whole(js, js_domain, TRAILS_BUCKET).await.map_err(internal)?;
-                let entries = kv.lasts("*").await.map_err(internal)?;
-                let mut items = Vec::new();
-                for message in entries.messages {
-                    let Some(value) = message.value else { continue };
-                    if let Some(trail) =
-                        checked::<SavedTrail>(&message.key, &value, |trail| trail.check_key(&message.key))
-                    {
-                        items.push(trail);
-                    }
-                }
-                items.sort_by(|a, b| a.name.cmp(&b.name));
-                page(items, path)
-            }
-            ("PUT", "/v1/colonies/{c}/trails/{name}") => {
-                save(js, js_domain, &trail_name(name.as_deref())?, headers, body, principal).await
-            }
-            ("DELETE", "/v1/colonies/{c}/trails/{name}") => {
-                remove(js, js_domain, &trail_name(name.as_deref())?, headers, principal).await
-            }
-            ("GET", "/v1/colonies/{c}/trails/{name}/tips") => {
-                let name = trail_name(name.as_deref())?;
-                let kv = DirectKv::whole(js, js_domain, TRAIL_TIPS_BUCKET).await.map_err(internal)?;
-                let entries = kv.lasts(&format!("{name}.>")).await.map_err(internal)?;
-                let board = ants_proto::TipBoard::new(
-                    name,
-                    entries
-                        .messages
-                        .into_iter()
-                        .filter_map(|message| Some((message.key, message.value?)))
-                        .collect::<Vec<_>>(),
-                );
-                let now = Utc::now();
-                let items = board
-                    .ranked(now, None)
-                    .into_iter()
-                    .filter(|tip| tip.status.is_live())
-                    .map(|tip| tip.tip.clone())
-                    .collect();
-                page(items, path)
-            }
-            ("GET", "/v1/colonies/{c}/trail-runs") => {
-                let runs = list(js, js_domain).await.map_err(internal)?;
-                page(runs, path)
-            }
-            ("GET", "/v1/colonies/{c}/trail-runs/{id}") => {
-                let run = run_id(name.as_deref())?;
-                let found = find(js, js_domain, &run).await.map_err(internal)?;
-                let Some((run, rev)) = found else {
-                    return Err(failure(ErrorCode::NotFound));
-                };
-                let mut response = json(run)?;
-                if let Ok(value) = HeaderValue::from_str(&rev.to_string()) {
-                    response.headers_mut().insert(header::ETAG, value);
-                }
-                Ok(response)
-            }
-            ("POST", "/v1/colonies/{c}/trail-runs")
-            | ("POST", "/v1/colonies/{c}/trail-runs/{id}/stop")
-            | ("POST", "/v1/colonies/{c}/trail-runs/{id}/resume")
-            | ("POST", "/v1/colonies/{c}/trail-runs/{id}/credit") => {
-                control(client, js, js_domain, (name.as_deref(), op), headers, body, principal).await
-            }
-            _ => Err(failure(ErrorCode::NotFound)),
+        let domain = self.state.bus.as_ref().and_then(|bus| bus.js_domain.as_ref());
+        let http = TrailHttp { js, domain, path, headers, body, principal };
+        if route.path.starts_with("/v1/colonies/{c}/trails") {
+            saved_routes(route, &http).await
+        } else if route.path.starts_with("/v1/colonies/{c}/trail-map") {
+            map_routes(route, &http).await
+        } else if route.path.starts_with("/v1/colonies/{c}/trail-runs") {
+            run_routes(route, &http, client).await
+        } else {
+            Err(failure(ErrorCode::NotFound))
         }
     }
+}
 
+async fn saved_routes(route: &api::Route, http: &TrailHttp<'_>) -> ApiResult<Response<Body>> {
+    let TrailHttp { js, domain: js_domain, path, headers, body, principal } = *http;
+    let name = http.name();
+    let parts = http.parts();
+    match (route.method, route.path) {
+        ("GET", "/v1/colonies/{c}/trails") => {
+            let mut items = saved(js, js_domain).await.map_err(internal)?;
+            items.sort_by(|a, b| a.name.cmp(&b.name));
+            page(items, path)
+        }
+        ("GET", "/v1/colonies/{c}/trails/{name}") => {
+            let name = trail_name(name.as_deref())?;
+            let kv = DirectKv::whole(js, js_domain, TRAILS_BUCKET).await.map_err(internal)?;
+            let (found, rev) = kv.lookup_last(name.as_str()).await.map_err(internal)?;
+            let value = match found {
+                Lookup::Value(value) => value,
+                Lookup::NoValue => return Err(failure(ErrorCode::NotFound)),
+                Lookup::NoBucket => return Err(failure(ErrorCode::Unavailable)),
+            };
+            let trail = checked::<SavedTrail>(name.as_str(), &value, |trail| trail.check_key(name.as_str()))
+                .ok_or_else(|| failure(ErrorCode::NotFound))?;
+            let mut response = json(trail)?;
+            if let Ok(value) = HeaderValue::from_str(&rev.to_string()) {
+                response.headers_mut().insert(header::ETAG, value);
+            }
+            Ok(response)
+        }
+        ("PUT", "/v1/colonies/{c}/trails/{name}") => {
+            save(js, js_domain, &trail_name(name.as_deref())?, headers, body, principal).await
+        }
+        ("DELETE", "/v1/colonies/{c}/trails/{name}") => {
+            remove(js, js_domain, &trail_name(name.as_deref())?, headers, principal).await
+        }
+        ("GET", "/v1/colonies/{c}/trails/{name}/tips") => {
+            let name = trail_name(name.as_deref())?;
+            let board = tip_board(js, js_domain, &name).await.map_err(internal)?;
+            let now = Utc::now();
+            let items = board
+                .ranked(now, None)
+                .into_iter()
+                .filter(|tip| tip.status.is_live())
+                .map(|tip| tip.tip.clone())
+                .collect();
+            page(items, path)
+        }
+        ("GET", "/v1/colonies/{c}/trails/{name}/ratings") => {
+            let name = trail_name(name.as_deref())?;
+            ratings(js, js_domain, &name, path).await
+        }
+        ("POST", "/v1/colonies/{c}/trails/{name}/tips/{id}/retire") => {
+            let name = trail_name(name.as_deref())?;
+            let tip = parts
+                .get(7)
+                .map(|part| decode(part))
+                .and_then(|id| id.parse().ok())
+                .ok_or_else(|| failure(ErrorCode::InvalidRequest))?;
+            let supplied: api::TipRetireRequest = if body.is_empty() {
+                Default::default()
+            } else {
+                serde_json::from_slice(body).map_err(|_| failure(ErrorCode::InvalidRequest))?
+            };
+            let writers = query(path, "writer");
+            if writers.len() > 1 {
+                return Err(failure(ErrorCode::InvalidRequest));
+            }
+            let writer = writers
+                .first()
+                .map(|value| decode(value).parse().map_err(|_| failure(ErrorCode::InvalidRequest)))
+                .transpose()?;
+            if supplied.writer.is_some() && writer.is_some() && supplied.writer != writer {
+                return Err(failure(ErrorCode::InvalidRequest));
+            }
+            retire_tip(js, js_domain, &name, &tip, writer.as_ref().or(supplied.writer.as_ref()), principal).await
+        }
+        _ => Err(failure(ErrorCode::NotFound)),
+    }
+}
+
+async fn ratings(
+    js: &async_nats::jetstream::Context,
+    domain: Option<&ants_proto::JsDomain>,
+    name: &TrailName,
+    path: &str,
+) -> ApiResult<Response<Body>> {
+    let kv = DirectKv::whole(js, domain, ants_proto::TRAIL_RATINGS_BUCKET).await.map_err(internal)?;
+    let entries = kv.lasts(&format!("{name}.>")).await.map_err(internal)?;
+    let now = Utc::now();
+    let mut items = Vec::new();
+    for message in entries.messages {
+        let Some(value) = message.value else { continue };
+        if let Some(rating) =
+            checked::<ants_proto::TrailRating>(&message.key, &value, |rating| rating.check_key(&message.key))
+            && rating.trail == *name
+            && rating.dated(now)
+        {
+            items.push(rating);
+        }
+    }
+    items.sort_by(|a, b| (b.at, &b.run, &b.conductor).cmp(&(a.at, &a.run, &a.conductor)));
+    page(items, path)
+}
+
+async fn map_routes(route: &api::Route, http: &TrailHttp<'_>) -> ApiResult<Response<Body>> {
+    let TrailHttp { js, domain: js_domain, path, body, principal, .. } = *http;
+    let name = http.name();
+    let op = http.op();
+    match (route.method, route.path) {
+        ("GET", "/v1/colonies/{c}/trail-map") => map(js, js_domain, path).await,
+        ("POST", "/v1/colonies/{c}/trail-map/edges") => {
+            let request = serde_json::from_slice(body).map_err(|_| failure(ErrorCode::InvalidRequest))?;
+            mark(js, js_domain, "new", None, request, principal).await
+        }
+        ("PUT", "/v1/colonies/{c}/trail-map/edges/{id}")
+        | ("POST", "/v1/colonies/{c}/trail-map/edges/{id}/pin")
+        | ("POST", "/v1/colonies/{c}/trail-map/edges/{id}/ban")
+        | ("POST", "/v1/colonies/{c}/trail-map/edges/{id}/unpin") => {
+            let id = name
+                .as_deref()
+                .filter(|id| *id == "new" || ants_client::trails::map::is_edge_id(id))
+                .ok_or_else(|| failure(ErrorCode::InvalidRequest))?;
+            let request: api::TrailMapMarkRequest = if body.is_empty() && op.is_some() {
+                api::TrailMapMarkRequest { edge: None, from: None, to: None, outcome: None, mark: None, why: None }
+            } else {
+                serde_json::from_slice(body).map_err(|_| failure(ErrorCode::InvalidRequest))?
+            };
+            mark(js, js_domain, id, op, request, principal).await
+        }
+        ("PUT", "/v1/colonies/{c}/trail-map/places/{place}")
+        | ("POST", "/v1/colonies/{c}/trail-map/places/{place}/retire")
+        | ("POST", "/v1/colonies/{c}/trail-map/places/{place}/restore") => {
+            let selected: ants_proto::Place =
+                name.as_deref().and_then(|name| name.parse().ok()).ok_or_else(|| failure(ErrorCode::InvalidRequest))?;
+            let request = if let Some(op) = op {
+                let request: api::TrailMapPlaceActionRequest = if body.is_empty() {
+                    api::TrailMapPlaceActionRequest::default()
+                } else {
+                    serde_json::from_slice(body).map_err(|_| failure(ErrorCode::InvalidRequest))?
+                };
+                api::TrailMapPlaceRequest { retired: request.retired.unwrap_or(op == "retire"), why: request.why }
+            } else {
+                serde_json::from_slice(body).map_err(|_| failure(ErrorCode::InvalidRequest))?
+            };
+            place(js, js_domain, &selected, op, request, principal).await
+        }
+        _ => Err(failure(ErrorCode::NotFound)),
+    }
+}
+
+async fn run_routes(
+    route: &api::Route,
+    http: &TrailHttp<'_>,
+    client: &async_nats::Client,
+) -> ApiResult<Response<Body>> {
+    let TrailHttp { js, domain: js_domain, path, headers, body, principal } = *http;
+    let name = http.name();
+    let op = http.op();
+    match (route.method, route.path) {
+        ("GET", "/v1/colonies/{c}/trail-runs") => {
+            let runs = list(js, js_domain).await.map_err(internal)?;
+            page(runs, path)
+        }
+        ("GET", "/v1/colonies/{c}/trail-runs/{id}") => {
+            let run = run_id(name.as_deref())?;
+            let found = find(js, js_domain, &run).await.map_err(internal)?;
+            let Some((run, rev)) = found else {
+                return Err(failure(ErrorCode::NotFound));
+            };
+            let mut response = json(run)?;
+            if let Ok(value) = HeaderValue::from_str(&rev.to_string()) {
+                response.headers_mut().insert(header::ETAG, value);
+            }
+            Ok(response)
+        }
+        ("POST", "/v1/colonies/{c}/trail-runs/{id}/rate") => {
+            let run = run_id(name.as_deref())?;
+            let request: api::TrailRateRequest =
+                serde_json::from_slice(body).map_err(|_| failure(ErrorCode::InvalidRequest))?;
+            if request.id != idempotency(headers)? {
+                return Err(failure(ErrorCode::InvalidRequest));
+            }
+            rate(js, js_domain, &run, request, principal).await
+        }
+        ("POST", "/v1/colonies/{c}/trail-runs")
+        | ("POST", "/v1/colonies/{c}/trail-runs/{id}/stop")
+        | ("POST", "/v1/colonies/{c}/trail-runs/{id}/resume")
+        | ("POST", "/v1/colonies/{c}/trail-runs/{id}/credit") => {
+            control(client, js, js_domain, (name.as_deref(), op), headers, body, principal).await
+        }
+        _ => Err(failure(ErrorCode::NotFound)),
+    }
+}
+
+impl Service {
     pub(crate) async fn trail_events(
         &self,
         path: &str,
@@ -730,7 +893,9 @@ fn internal(error: impl std::fmt::Display) -> Box<api::Problem> {
 }
 
 fn trail_name(name: Option<&str>) -> ApiResult<TrailName> {
-    name.and_then(|name| name.parse().ok()).ok_or_else(|| failure(ErrorCode::InvalidRequest))
+    name.and_then(|name| name.parse::<TrailName>().ok())
+        .filter(|name| Uuid::try_parse(name.as_str()).is_err())
+        .ok_or_else(|| failure(ErrorCode::InvalidRequest))
 }
 
 fn run_id(name: Option<&str>) -> ApiResult<RunId> {
@@ -750,8 +915,414 @@ fn checked<T: serde::de::DeserializeOwned>(
     Some(value)
 }
 
+async fn saved(js: &async_nats::jetstream::Context, domain: Option<&ants_proto::JsDomain>) -> Result<Vec<SavedTrail>> {
+    let kv = DirectKv::whole(js, domain, TRAILS_BUCKET).await?;
+    let entries = kv.lasts("*").await?;
+    Ok(entries
+        .messages
+        .into_iter()
+        .filter_map(|message| {
+            let value = message.value?;
+            checked::<SavedTrail>(&message.key, &value, |trail| trail.check_key(&message.key))
+        })
+        .collect())
+}
+
+async fn tip_board(
+    js: &async_nats::jetstream::Context,
+    domain: Option<&ants_proto::JsDomain>,
+    name: &TrailName,
+) -> Result<ants_proto::TipBoard> {
+    let kv = DirectKv::whole(js, domain, TRAIL_TIPS_BUCKET).await?;
+    let entries = kv.lasts(&format!("{name}.>")).await?;
+    Ok(ants_proto::TipBoard::new(
+        name.clone(),
+        entries.messages.into_iter().filter_map(|message| Some((message.key, message.value?))),
+    ))
+}
+
+async fn map(
+    js: &async_nats::jetstream::Context,
+    domain: Option<&ants_proto::JsDomain>,
+    path: &str,
+) -> ApiResult<Response<Body>> {
+    let from = query(path, "from").into_iter().chain(query(path, "place")).map(decode).collect::<Vec<_>>();
+    if from.len() > 1 {
+        return Err(failure(ErrorCode::InvalidRequest));
+    }
+    let from = from
+        .first()
+        .map(|from| from.parse::<ants_client::trails::map::Leaving>().map_err(|_| failure(ErrorCode::InvalidRequest)))
+        .transpose()?;
+    let outcomes = query(path, "outcome");
+    if outcomes.len() > 1 {
+        return Err(failure(ErrorCode::InvalidRequest));
+    }
+    let outcome = outcomes.first().map(|value| decode(value));
+    if outcome.as_deref().is_some_and(|outcome| !ants_proto::is_outcome_name(outcome)) {
+        return Err(failure(ErrorCode::InvalidRequest));
+    }
+    let colony = saved(js, domain).await.map_err(internal)?;
+    if let Some(ants_client::trails::map::Leaving::Place(place)) = &from {
+        validate_place(place, outcome.as_deref(), &colony, false)?;
+    }
+    let kv = DirectKv::whole(js, domain, TRAIL_MAP_BUCKET).await.map_err(internal)?;
+    let entries = kv.lasts(">").await.map_err(internal)?;
+    let mut map = ants_client::trails::map::read(
+        Utc::now(),
+        entries.messages.into_iter().filter_map(|message| Some((message.key, message.value?))),
+    );
+    map.saved(colony.iter().map(|trail| trail.name.clone()));
+    let listed = ants_client::trails::map::listed(&map, from.as_ref(), outcome.as_deref());
+    let items = listed
+        .into_iter()
+        .map(|listed| api::TrailMapEdge { summary: listed.summary, id: listed.id, rate: listed.rate })
+        .collect();
+    let page: api::Page<api::TrailMapEdge> = page_value(items, path)?;
+    json(api::TrailMapPage {
+        edges: page.items.clone(),
+        items: page.items,
+        retired: map.retired().cloned().collect(),
+        next_cursor: page.next_cursor,
+    })
+}
+
+fn validate_place(
+    place: &ants_proto::Place,
+    outcome: Option<&str>,
+    colony: &[SavedTrail],
+    known: bool,
+) -> ApiResult<()> {
+    if Uuid::try_parse(place.trail.as_str()).is_ok() {
+        return Err(failure(ErrorCode::InvalidRequest));
+    }
+    if let Some(trail) = colony.iter().find(|trail| trail.name == place.trail) {
+        ants_client::trails::map::check(place, outcome, &trail.name, &trail.description, &trail.places)
+            .map_err(|_| failure(ErrorCode::InvalidRequest))
+    } else if known {
+        Err(failure(ErrorCode::NotFound))
+    } else {
+        Ok(())
+    }
+}
+
+fn map_reason(why: Option<String>) -> ApiResult<Option<String>> {
+    let why = why.as_deref().map(str::trim).filter(|why| !why.is_empty());
+    if why.is_some_and(|why| why.chars().count() > ants_proto::MAX_CREDIT_WHY) {
+        return Err(failure(ErrorCode::InvalidRequest));
+    }
+    Ok(why.map(|why| ants_proto::one_line(why, ants_proto::MAX_CREDIT_WHY)))
+}
+
+fn trail_refusal(reason: &str) -> Box<api::Problem> {
+    let mut problem = failure(ErrorCode::Refused);
+    problem.refusal = Some(Refusal::Trail { reason: reason.to_owned() });
+    problem
+}
+
+fn human(principal: &Principal) -> ApiResult<()> {
+    if matches!(principal.role, api::Role::Human | api::Role::Admin | api::Role::Server) {
+        Ok(())
+    } else {
+        Err(failure(ErrorCode::Forbidden))
+    }
+}
+
+fn trail_problem(code: ErrorCode, detail: String) -> Box<api::Problem> {
+    let mut problem = failure(code);
+    problem.detail = Some(detail);
+    problem
+}
+
+async fn mark(
+    js: &async_nats::jetstream::Context,
+    domain: Option<&ants_proto::JsDomain>,
+    id: &str,
+    op: Option<&str>,
+    request: api::TrailMapMarkRequest,
+    principal: &Principal,
+) -> ApiResult<Response<Body>> {
+    human(principal)?;
+    let explicit = request.edge.is_some() || request.to.is_some();
+    let edge = if let Some(edge) = request.edge {
+        if request.from.is_some() || request.to.is_some() || request.outcome.is_some() {
+            return Err(failure(ErrorCode::InvalidRequest));
+        }
+        ants_proto::MapEdge {
+            from: edge
+                .from
+                .map(|from| from.from().ok_or_else(|| failure(ErrorCode::InvalidRequest)))
+                .transpose()?
+                .flatten(),
+            outcome: edge.outcome,
+            to: edge.to.place().ok_or_else(|| failure(ErrorCode::InvalidRequest))?,
+        }
+    } else if let Some(to) = request.to {
+        ants_proto::MapEdge {
+            from: request
+                .from
+                .map(|from| from.from().ok_or_else(|| failure(ErrorCode::InvalidRequest)))
+                .transpose()?
+                .flatten(),
+            outcome: request.outcome,
+            to: to.place().ok_or_else(|| failure(ErrorCode::InvalidRequest))?,
+        }
+    } else {
+        if id == "new" || request.from.is_some() || request.outcome.is_some() {
+            return Err(failure(ErrorCode::InvalidRequest));
+        }
+        let kv = DirectKv::whole(js, domain, TRAIL_MAP_BUCKET).await.map_err(internal)?;
+        let entries = kv.lasts(">").await.map_err(internal)?;
+        let map = ants_client::trails::map::read(
+            Utc::now(),
+            entries.messages.into_iter().filter_map(|message| Some((message.key, message.value?))),
+        );
+        ants_client::trails::map::by_id(&map, id).ok_or_else(|| failure(ErrorCode::NotFound))?
+    };
+    if edge.to.to_string().parse::<ants_proto::Place>().as_ref() != Ok(&edge.to)
+        || edge.from.as_ref().is_some_and(|from| from.to_string().parse::<ants_proto::Place>().as_ref() != Ok(from))
+        || edge.check().is_err()
+        || (id != "new" && id != edge.id())
+    {
+        return Err(failure(ErrorCode::InvalidRequest));
+    }
+    let colony = saved(js, domain).await.map_err(internal)?;
+    if explicit {
+        if let Some(from) = &edge.from {
+            validate_place(from, edge.outcome.as_deref(), &colony, true)?;
+        }
+        validate_place(&edge.to, None, &colony, true)?;
+    }
+    let mark = match op {
+        Some("pin") if request.mark.is_none_or(|mark| mark == ants_proto::EdgeMark::Pinned) => {
+            Some(ants_proto::EdgeMark::Pinned)
+        }
+        Some("ban") if request.mark.is_none_or(|mark| mark == ants_proto::EdgeMark::Banned) => {
+            Some(ants_proto::EdgeMark::Banned)
+        }
+        Some("unpin") if request.mark.is_none() => None,
+        Some(_) => return Err(failure(ErrorCode::InvalidRequest)),
+        None => request.mark,
+    };
+    let why = map_reason(request.why)?;
+    let kv = DirectKv::whole(js, domain, TRAIL_MAP_BUCKET).await.map_err(internal)?;
+    let key = ants_proto::trail_map_mark_key(&edge);
+    let (found, last) = kv.lookup_last(&key).await.map_err(internal)?;
+    let earlier = match found {
+        Lookup::Value(value) => checked::<ants_proto::MapMark>(&key, &value, |mark| mark.check_key(&key)),
+        Lookup::NoValue => None,
+        Lookup::NoBucket => return Err(failure(ErrorCode::Unavailable)),
+    };
+    let stored = match mark {
+        Some(mark) => {
+            Some(ants_proto::MapMark { edge: edge.clone(), mark, by: principal.user.id.clone(), why, at: Utc::now() })
+        }
+        None if earlier.is_none() => return Err(trail_refusal(&format!("edge {edge} is neither pinned nor banned"))),
+        None => None,
+    };
+    let updated = if let Some(stored) = &stored {
+        kv.update(&key, serde_json::to_vec(stored).map_err(internal)?, last).await.map_err(internal)?
+    } else {
+        kv.delete_expecting(&key, last, None).await.map_err(internal)?
+    };
+    if !updated {
+        return Err(failure(ErrorCode::Conflict));
+    }
+    json(api::TrailMapMarkReply { id: edge.id(), edge, mark: stored })
+}
+
+async fn place(
+    js: &async_nats::jetstream::Context,
+    domain: Option<&ants_proto::JsDomain>,
+    place: &ants_proto::Place,
+    op: Option<&str>,
+    request: api::TrailMapPlaceRequest,
+    principal: &Principal,
+) -> ApiResult<Response<Body>> {
+    human(principal)?;
+    if place.to_string().parse::<ants_proto::Place>().as_ref() != Ok(place) {
+        return Err(failure(ErrorCode::InvalidRequest));
+    }
+    if matches!((op, request.retired), (Some("retire"), false) | (Some("restore"), true)) {
+        return Err(failure(ErrorCode::InvalidRequest));
+    }
+    let colony = saved(js, domain).await.map_err(internal)?;
+    if request.retired {
+        validate_place(place, None, &colony, true)?;
+    }
+    let why = map_reason(request.why)?;
+    let kv = DirectKv::whole(js, domain, TRAIL_MAP_BUCKET).await.map_err(internal)?;
+    let key = ants_proto::trail_map_retired_key(place);
+    let (found, last) = kv.lookup_last(&key).await.map_err(internal)?;
+    let earlier = match found {
+        Lookup::Value(value) => checked::<ants_proto::PlaceRetired>(&key, &value, |retired| retired.check_key(&key)),
+        Lookup::NoValue => None,
+        Lookup::NoBucket => return Err(failure(ErrorCode::Unavailable)),
+    };
+    let stored = if request.retired {
+        Some(ants_proto::PlaceRetired { place: place.clone(), by: principal.user.id.clone(), why, at: Utc::now() })
+    } else if earlier.is_some() {
+        None
+    } else {
+        return Err(trail_refusal(&format!("place {place} is not retired")));
+    };
+    let updated = if let Some(stored) = &stored {
+        kv.update(&key, serde_json::to_vec(stored).map_err(internal)?, last).await.map_err(internal)?
+    } else {
+        kv.delete_expecting(&key, last, None).await.map_err(internal)?
+    };
+    if !updated {
+        return Err(failure(ErrorCode::Conflict));
+    }
+    json(api::TrailMapPlaceReply { place: place.clone(), retired: stored })
+}
+
+async fn retire_tip(
+    js: &async_nats::jetstream::Context,
+    domain: Option<&ants_proto::JsDomain>,
+    name: &TrailName,
+    id: &ants_proto::TipId,
+    writer: Option<&UserId>,
+    principal: &Principal,
+) -> ApiResult<Response<Body>> {
+    human(principal)?;
+    let board = tip_board(js, domain, name).await.map_err(internal)?;
+    let now = Utc::now();
+    let mut tip = match board.tip(id, writer, now, None) {
+        Ok(ranked) if ranked.status.is_live() => ranked.tip.clone(),
+        Ok(_) => return Err(trail_refusal(&format!("tip {id} of trail {name} is retired already"))),
+        Err(writers) if writers.is_empty() => return Err(failure(ErrorCode::NotFound)),
+        Err(_) if writer.is_some() => return Err(failure(ErrorCode::NotFound)),
+        Err(writers) => {
+            let writers = writers.iter().map(ToString::to_string).collect::<Vec<_>>();
+            return Err(trail_problem(
+                ErrorCode::Conflict,
+                format!("tips of {} on trail {name} share id {id}: name the tip's writer", writers.join(", ")),
+            ));
+        }
+    };
+    let retired = ants_proto::TipRetired { by: Some(principal.user.id.clone()), at: now };
+    let kv = DirectKv::whole(js, domain, TRAIL_TIPS_BUCKET).await.map_err(internal)?;
+    let key = tip.retired_key();
+    let (found, last) = kv.lookup_last(&key).await.map_err(internal)?;
+    match found {
+        Lookup::Value(_) => return Err(trail_refusal(&format!("tip {id} of trail {name} is retired already"))),
+        Lookup::NoValue => {}
+        Lookup::NoBucket => return Err(failure(ErrorCode::Unavailable)),
+    }
+    if !kv.update(&key, serde_json::to_vec(&retired).map_err(internal)?, last).await.map_err(internal)? {
+        return Err(failure(ErrorCode::Conflict));
+    }
+    tip.retired = Some(retired);
+    json(tip)
+}
+
+async fn rate(
+    js: &async_nats::jetstream::Context,
+    domain: Option<&ants_proto::JsDomain>,
+    id: &RunId,
+    request: api::TrailRateRequest,
+    principal: &Principal,
+) -> ApiResult<Response<Body>> {
+    let (run, _) = find(js, domain, id).await.map_err(internal)?.ok_or_else(|| failure(ErrorCode::NotFound))?;
+    if principal.user.id != run.conductor {
+        return Err(failure(ErrorCode::NotYours));
+    }
+    if matches!(run.state, ants_proto::RunState::Running | ants_proto::RunState::Waiting) {
+        return Err(trail_refusal(&format!("run {id} is still {}", run.state.name())));
+    }
+    if request.task.trim().is_empty()
+        || request.task.chars().count() > ants_proto::MAX_RATING_TASK
+        || request.why.trim().is_empty()
+        || request.why.chars().count() > ants_proto::MAX_RATING_WHY
+    {
+        return Err(failure(ErrorCode::InvalidRequest));
+    }
+    let colony = saved(js, domain).await.map_err(internal)?;
+    let mut ratings = Vec::new();
+    let mut unsaved = Vec::new();
+    for (trail, script) in ants_proto::route_trails(&run) {
+        if !colony.iter().any(|saved| saved.name == trail) {
+            unsaved.push(trail);
+        } else {
+            ratings.push((trail, script));
+        }
+    }
+    for trail in &colony {
+        if matches!(&trail.saved_by, Saver::Ant { user } if *user == run.conductor)
+            && trail.saved_from.as_ref() == Some(id)
+            && !ratings.iter().any(|(name, _)| name == &trail.name)
+        {
+            ratings.push((trail.name.clone(), ants_proto::script_sha256(&trail.script)));
+        }
+    }
+    let kv = DirectKv::whole(js, domain, ants_proto::TRAIL_RATINGS_BUCKET).await.map_err(internal)?;
+    let mut trails = Vec::new();
+    for (trail, script) in ratings {
+        let rating = ants_proto::TrailRating {
+            trail,
+            conductor: principal.user.id.clone(),
+            run: id.clone(),
+            outcome: request.outcome,
+            task: request.task.trim().to_owned(),
+            why: request.why.trim().to_owned(),
+            script,
+            untrusted: !run.origin.trusted(),
+            at: Utc::now(),
+        };
+        rating.check().map_err(|_| failure(ErrorCode::InvalidRequest))?;
+        kv.put(rating.key(), serde_json::to_vec(&rating).map_err(internal)?).await.map_err(internal)?;
+        trails.push(rating.trail);
+    }
+    if run.route.iter().any(|leg| ants_proto::leg_place(leg).is_some()) {
+        let credit = MapCredit {
+            conductor: run.conductor.clone(),
+            run: id.clone(),
+            outcome: request.outcome,
+            source: CreditSource::Own,
+            by: principal.user.id.clone(),
+            task: Some(request.task.trim().to_owned()),
+            why: Some(request.why.trim().to_owned()),
+            at: Utc::now(),
+        };
+        let kv = DirectKv::whole(js, domain, TRAIL_MAP_BUCKET).await.map_err(internal)?;
+        let mut updated = false;
+        for _ in 0..8 {
+            let (found, last) = kv.lookup_last(credit.key()).await.map_err(internal)?;
+            let earlier = match found {
+                Lookup::Value(value) => {
+                    checked::<MapCredit>(&credit.key(), &value, |credit| credit.check_key(&credit.key()))
+                }
+                Lookup::NoValue => None,
+                Lookup::NoBucket => return Err(failure(ErrorCode::Unavailable)),
+            };
+            if earlier.as_ref().is_some_and(|earlier| !credit.outweighs(earlier)) {
+                updated = true;
+                break;
+            }
+            if kv.update(credit.key(), serde_json::to_vec(&credit).map_err(internal)?, last).await.map_err(internal)? {
+                updated = true;
+                break;
+            }
+        }
+        if !updated {
+            return Err(failure(ErrorCode::Conflict));
+        }
+    }
+    json(api::TrailRateReply { run: id.clone(), trails, unsaved })
+}
+
 fn page<T: Serialize>(items: Vec<T>, path: &str) -> ApiResult<Response<Body>> {
-    let limit = query(path, "limit")
+    json(page_value(items, path)?)
+}
+
+fn page_value<T>(items: Vec<T>, path: &str) -> ApiResult<api::Page<T>> {
+    let limits = query(path, "limit");
+    let cursors = query(path, "cursor");
+    if limits.len() > 1 || cursors.len() > 1 {
+        return Err(failure(ErrorCode::InvalidRequest));
+    }
+    let limit = limits
         .first()
         .map(|value| value.parse::<usize>().map_err(|_| failure(ErrorCode::InvalidRequest)))
         .transpose()?
@@ -759,7 +1330,7 @@ fn page<T: Serialize>(items: Vec<T>, path: &str) -> ApiResult<Response<Body>> {
     if !(1..=1000).contains(&limit) {
         return Err(failure(ErrorCode::InvalidRequest));
     }
-    let cursor = query(path, "cursor")
+    let cursor = cursors
         .first()
         .map(|value| {
             let bytes = data_encoding::BASE64URL_NOPAD
@@ -775,7 +1346,7 @@ fn page<T: Serialize>(items: Vec<T>, path: &str) -> ApiResult<Response<Body>> {
         .filter(|next| *next < items.len())
         .map(|next| data_encoding::BASE64URL_NOPAD.encode(next.to_string().as_bytes()));
     let items = items.into_iter().skip(cursor).take(limit).collect::<Vec<_>>();
-    json(api::Page { items, next_cursor: next })
+    Ok(api::Page { items, next_cursor: next })
 }
 
 fn save_reply(request: &SaveTrailRequest, outcome: SaveTrailOutcome) -> ApiResult<Response<Body>> {

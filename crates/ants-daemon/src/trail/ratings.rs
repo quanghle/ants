@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use ants_proto::{
     Counts, CreditSource, Finder, Found, JsDomain, Query, RatingOutcome, SavedTrail, Saver, TRAIL_RATINGS_BUCKET,
-    TRAILS_BUCKET, ThreadId, TrailName, TrailRating, TrailRun, UserId, script_sha256, serves,
+    TRAILS_BUCKET, ThreadId, TrailName, TrailRating, TrailRun, UserId, route_trails, serves,
 };
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream;
@@ -119,21 +119,6 @@ pub struct RatedTrail {
     pub replaced: Option<RatingOutcome>,
     /// Whether the trail was saved from the run's script rather than taken by the run.
     pub saved_from: bool,
-}
-
-/// The saved trails `run` took, each with the [`script_sha256`] of the script its last leg of the trail ran, in the
-/// order the route first took them.
-pub(crate) fn route_trails(run: &TrailRun) -> Vec<(TrailName, String)> {
-    let mut trails: Vec<(TrailName, String)> = Vec::new();
-    for leg in &run.route {
-        let Some(trail) = &leg.trail else { continue };
-        let script = script_sha256(&leg.script);
-        match trails.iter_mut().find(|(name, _)| name == trail) {
-            Some(taken) => taken.1 = script,
-            None => trails.push((trail.clone(), script)),
-        }
-    }
-    trails
 }
 
 impl Trails {
@@ -267,7 +252,7 @@ impl Trails {
 
 #[cfg(test)]
 mod tests {
-    use ants_proto::RunId;
+    use ants_proto::{RunId, script_sha256};
     use ants_test_support::NatsServer;
     use chrono::{DateTime, Duration};
 

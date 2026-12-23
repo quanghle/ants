@@ -73,6 +73,109 @@ fn validate(name: &str, instance: &Value) -> Vec<String> {
     validator.iter_errors(instance).map(|e| e.to_string()).collect()
 }
 
+#[test]
+fn trail_detail_map_rating_and_tip_routes_declare_authorization_and_wire_shapes() {
+    let document = openapi();
+    let root = "/v1/colonies/{c}";
+    for (method, path, request, answer) in [
+        ("GET", "/trails/{name}", None, "SavedTrail"),
+        ("GET", "/trail-map", None, "TrailMapPage"),
+        ("POST", "/trail-map/edges", Some("TrailMapMarkRequest"), "TrailMapMarkReply"),
+        ("PUT", "/trail-map/edges/{id}", Some("TrailMapMarkRequest"), "TrailMapMarkReply"),
+        ("POST", "/trail-map/edges/{id}/pin", Some("TrailMapMarkRequest"), "TrailMapMarkReply"),
+        ("POST", "/trail-map/edges/{id}/ban", Some("TrailMapMarkRequest"), "TrailMapMarkReply"),
+        ("POST", "/trail-map/edges/{id}/unpin", Some("TrailMapMarkRequest"), "TrailMapMarkReply"),
+        ("PUT", "/trail-map/places/{place}", Some("TrailMapPlaceRequest"), "TrailMapPlaceReply"),
+        ("POST", "/trail-map/places/{place}/retire", Some("TrailMapPlaceActionRequest"), "TrailMapPlaceReply"),
+        ("POST", "/trail-map/places/{place}/restore", Some("TrailMapPlaceActionRequest"), "TrailMapPlaceReply"),
+        ("GET", "/trails/{name}/ratings", None, "TrailRatingPage"),
+        ("POST", "/trail-runs/{id}/rate", Some("TrailRateRequest"), "TrailRateReply"),
+        ("POST", "/trails/{name}/tips/{id}/retire", Some("TipRetireRequest"), "TrailTip"),
+    ] {
+        let route = route(method, &format!("{root}{path}")).unwrap();
+        assert_eq!((route.request, route.answer), (request, answer));
+        assert!(!route.allows(Some(Role::Forge)));
+        assert!(!route.allows(Some(Role::Observer)));
+        let op = &document["paths"][format!("{root}{path}")][method.to_ascii_lowercase()];
+        assert_eq!(
+            op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            format!("#/components/schemas/{answer}")
+        );
+        if let Some(request) = request {
+            assert_eq!(
+                op["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+                format!("#/components/schemas/{request}")
+            );
+            let optional = request == "TipRetireRequest"
+                || request == "TrailMapPlaceActionRequest"
+                || (method == "POST" && matches!(path.rsplit('/').next(), Some("pin" | "ban" | "unpin")));
+            assert_eq!(op["requestBody"]["required"], !optional, "{method} {path}");
+        }
+        if path.contains("trail-map") || path.ends_with("/retire") {
+            assert!(route.allows(Some(Role::Human)));
+            assert!(route.allows(Some(Role::Admin)));
+            assert!(route.allows(Some(Role::Server)));
+            assert!(!route.allows(Some(Role::Ant)) || method == "GET");
+            assert!(!route.allows(Some(Role::Web)) || method == "GET");
+        }
+        if path.ends_with("/rate") {
+            assert!(route.allows(Some(Role::Ant)));
+            assert!(!route.allows(Some(Role::Human)));
+        }
+    }
+    assert!(
+        document["paths"][format!("{root}/trails/{{name}}")]["get"]["responses"]["200"]["headers"]
+            .get("ETag")
+            .is_some()
+    );
+    assert!(
+        document["paths"][format!("{root}/trail-map")]["get"]["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|param| param["name"] == "from")
+    );
+    assert!(
+        document["paths"][format!("{root}/trails/{{name}}/tips/{{id}}/retire")]["post"]["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|param| param["name"] == "writer")
+    );
+    assert!(validate("TrailMapMarkRequest", &json!({"edge":{"to":{"trail":"fix"}},"mark":"pinned"})).is_empty());
+    assert!(validate("TrailMapMarkRequest", &json!({"from":"start","to":"fix","mark":"pinned"})).is_empty());
+    assert!(!validate("TrailMapMarkRequest", &json!({"mark":"wrong"})).is_empty());
+    assert!(
+        validate(
+            "TrailRateRequest",
+            &json!({"id":"00000000-0000-4000-8000-000000000001","outcome":"worked","task":"test","why":"passed"})
+        )
+        .is_empty()
+    );
+    assert!(!validate("TrailRateRequest", &json!({"outcome":"worked","task":"test","why":"passed"})).is_empty());
+}
+
+#[test]
+fn trail_map_action_bodies_are_optional_but_put_retirement_is_explicit() {
+    for request in [json!({}), json!({"why":"because"}), json!({"retired":true}), json!({"retired":false})] {
+        assert!(validate("TrailMapPlaceActionRequest", &request).is_empty(), "{request}");
+        assert!(serde_json::from_value::<TrailMapPlaceActionRequest>(request).is_ok());
+    }
+    for request in [json!({"retired":null}), json!({"retired":"true"})] {
+        assert!(!validate("TrailMapPlaceActionRequest", &request).is_empty(), "{request}");
+        assert!(serde_json::from_value::<TrailMapPlaceActionRequest>(request).is_err());
+    }
+    for request in [json!({}), json!({"why":"because"}), json!({"retired":null})] {
+        assert!(!validate("TrailMapPlaceRequest", &request).is_empty(), "{request}");
+        assert!(serde_json::from_value::<TrailMapPlaceRequest>(request).is_err());
+    }
+    for retired in [true, false] {
+        let request = json!({"retired":retired});
+        assert!(validate("TrailMapPlaceRequest", &request).is_empty(), "{request}");
+        assert!(serde_json::from_value::<TrailMapPlaceRequest>(request).is_ok());
+    }
+}
+
 fn snapshot(name: &str) -> Value {
     let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/snapshots")

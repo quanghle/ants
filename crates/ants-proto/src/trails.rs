@@ -54,7 +54,7 @@ pub use navigation::{
 };
 pub use ratings::{
     Counts, FIND_TRAILS_LIMIT, Finder, Found, LATEST_RATINGS, MAX_FIND_TRAILS, MAX_RATING_TASK, MAX_RATING_WHY, Query,
-    RATING_FULL_WEIGHT, RATING_MATCH_WORDS, RatingOutcome, RatingSummary, TrailRating, serves, stem,
+    RATING_FULL_WEIGHT, RATING_MATCH_WORDS, RatingOutcome, RatingSummary, TrailRating, route_trails, serves, stem,
 };
 pub use runs::{
     CallAnswer, JournalEntry, PendingCall, QueuedCall, RunLimit, RunState, TrailFunction, TrailLeg, TrailLimits,

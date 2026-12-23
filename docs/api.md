@@ -198,6 +198,20 @@ data. Local-only operations are key generation and seed access, config/registry 
 account-key provisioning; remote `enable --on` uses the existing admin-order route, and retirement still needs its
 admin/account-key path.
 
+Trail detail is `GET …/trails/{name}` (`SavedTrail`, revision `ETag`, missing `404`). The map is
+`GET …/trail-map` (`TrailMapPage`, filters `from`/`place` and `outcome`, `cursor` and `limit`).
+`PUT …/trail-map/edges/{id}` takes `TrailMapMarkRequest` (`mark`: `pinned`, `banned`, null); an unseen edge
+uses `new` and explicit `edge` or `to` plus optional `from` and `outcome`, or `POST …/trail-map/edges`.
+`PUT …/trail-map/places/{place}` takes `TrailMapPlaceRequest` and requires an explicit `retired` boolean.
+The `/pin`, `/ban`, `/unpin`, `/retire` and `/restore` POST aliases are equivalent and accept no body.
+The place aliases take `TrailMapPlaceActionRequest`: `retired` may be omitted or must agree with the action;
+`why` alone is enough. Human and admin credentials mark edges and retire places or tips; Web reads
+the map but cannot mutate it. `GET …/trails/{name}/ratings` returns `TrailRatingPage`; `POST …/trail-runs/{id}/rate`
+takes `TrailRateRequest` (`id`, `outcome`, `task`, `why`) and is confined to the conductor of an ended or
+stopped run. `POST …/trails/{name}/tips/{id}/retire` takes optional `writer` in the query or `TipRetireRequest`;
+an ambiguous shared id is `409 conflict`, a missing tip `404`, and an already retired tip `409 refused`.
+All mutations are idempotent; map and tip selectors distinguish path and writer when checking retries.
+
 The one colony SSE connection is `GET …/events?stream=ID&scope=…`. It carries `snapshot`, `change`, `resync_required`,
 `revoked`, and the ephemeral `status` and `presence` events. Only a change and the last part of a snapshot carry an
 `id`: a cursor authenticated by the service. Dedupe each `(kind,key,rev)` per scope; a resync discards the scope and
