@@ -39,7 +39,7 @@ zeroize = { workspace = true, optional = true }
 [dev-dependencies]
 ants-test-support.workspace = true
 hyper = { workspace = true, features = ["client", "http1", "http2"] }
-rcgen = "0.13"
+rcgen = "0.14"
 tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "test-util"] }
 
 [features]
