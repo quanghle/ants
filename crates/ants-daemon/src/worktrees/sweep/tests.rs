@@ -622,8 +622,10 @@ async fn ants_of_one_connection_share_the_queue_read_and_a_dropped_registration_
 async fn a_branch_left_without_a_worktree_goes_once_its_session_is_gone_and_the_file_tells_what_was_found() {
     let Some(fx) = fixture("sweep-orphans") else { return };
     let rig = Rig::new(&fx.sweeper, &fx.repo, "dev-a", None, 5 << 20).await;
-    run(&fx.repo, &["branch", "ants/dev-a/orphan"]);
-    run(&fx.repo, &["branch", "ants/dev-a/alive"]);
+    for name in ["orphan", "alive"] {
+        std::fs::remove_dir_all(rig.worktree(name, 0).await).unwrap();
+    }
+    run(&fx.repo, &["branch", "ants/dev-a/hand"]);
     rig.pool.expire("orphan");
     let kept = rig.worktree("kept", 1).await;
     weigh(&kept);
@@ -631,7 +633,7 @@ async fn a_branch_left_without_a_worktree_goes_once_its_session_is_gone_and_the_
     rig.pool.expire("kept");
     fx.sweeper.sweep_once().await;
     let branches = run(&fx.repo, &["branch", "--list", "ants/*", "--format=%(refname:short)"]);
-    assert_eq!(branches.lines().collect::<Vec<_>>(), ["ants/dev-a/alive", "ants/dev-a/kept"]);
+    assert_eq!(branches.lines().collect::<Vec<_>>(), ["ants/dev-a/alive", "ants/dev-a/hand", "ants/dev-a/kept"]);
     let state = rig.state();
     assert!(state.swept_at.is_some() && state.cap_bytes == 5 << 20);
     let worktree = &state.worktrees[&thread("kept")];

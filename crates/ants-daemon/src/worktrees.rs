@@ -34,8 +34,9 @@
 //! an ordinary Git failure, so the daemon can keep messages waiting without spending attempts. Fetches of one repository
 //! go one at a time, apart from those changes, so they do not clash on the remote's refs while other ants' worktrees
 //! need not wait for the remote. Concurrent upstream requests for the same remote and Git environment share a fetch.
-//! A branch of the ant left without a worktree, as by a daemon killed while adding one, is deleted once its thread has
-//! no session, unless it holds commits ([`Worktrees::prune_orphans`]).
+//! A branch created by the daemon for a thread and left without a worktree, as by a daemon killed while adding one, is
+//! deleted once its thread has no session, unless it holds commits or a checkout still uses it
+//! ([`Worktrees::prune_orphans`]).
 
 use std::ffi::OsStr;
 use std::io;
@@ -562,25 +563,65 @@ impl Worktrees {
     /// thread has no session: one left by an add cut short, as when the daemon was killed. `expired` is asked with no
     /// lock held, as it may take long; the branch is checked again under the worktree lock before it goes.
     pub async fn prune_orphans(&self, mut expired: impl AsyncFnMut(&ThreadId) -> bool) {
-        let threads = self.threads();
-        for thread in self.branched().await.into_iter().filter(|t| !threads.contains(t)) {
+        for thread in self.branched().await {
             // Counted first, so a branch kept for its commits is never taken for an expired thread again.
-            if self.path(&thread).exists() || !self.count(&thread).await.is_ok_and(|b| b.commits == 0) {
+            if !self.count(&thread).await.is_ok_and(|b| b.commits == 0) {
                 continue;
             }
             if !expired(&thread).await {
                 continue;
             }
             let _changing = self.changing.alone().await;
-            if self.path(&thread).exists() || !self.count(&thread).await.is_ok_and(|b| b.commits == 0) {
+            let branch = self.branch(&thread);
+            match branches::empty_checkout(&self.path(&thread)) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    tracing::warn!(%thread, %branch, error = format!("{e:#}"), "keeping the branch: could not check its checkout");
+                    continue;
+                }
+            }
+            let tip = match git(&self.repo, ["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).await
+            {
+                Ok(tip) => tip.trim().to_owned(),
+                Err(e) => {
+                    tracing::warn!(%thread, %branch, error = format!("{e:#}"), "reading the orphan's branch tip");
+                    continue;
+                }
+            };
+            if !self.count(&thread).await.is_ok_and(|b| b.commits == 0) {
                 continue;
             }
-            let branch = self.branch(&thread);
             let _alone = self.repository.changes.alone().await;
-            match self.delete_branch(&branch).await {
+            match self.owns_branch(&branch).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    tracing::warn!(%thread, %branch, error = format!("{e:#}"), "keeping a branch whose ownership cannot be read");
+                    continue;
+                }
+            }
+            if let Err(e) = self.branch_unclaimed(&thread, &branch).await {
+                tracing::warn!(%thread, %branch, error = format!("{e:#}"), "keeping the thread's branch with an uncertain checkout claim");
+                continue;
+            }
+            if let Err(e) = self.remove_empty_checkout(&thread) {
+                tracing::warn!(%thread, %branch, error = format!("{e:#}"), "keeping the branch: could not remove its empty checkout");
+                continue;
+            }
+            match self.delete_branch_at(&branch, Some(&tip)).await {
                 Ok(()) => tracing::info!(%thread, %branch, "deleted the thread's branch left without a worktree"),
                 Err(e) => tracing::warn!(%thread, %branch, error = format!("{e:#}"), "deleting the thread's branch"),
             }
+        }
+    }
+
+    fn remove_empty_checkout(&self, thread: &ThreadId) -> Result<()> {
+        let path = self.path(thread);
+        match std::fs::remove_dir(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("removing empty checkout {}", path.display())),
         }
     }
 
@@ -673,9 +714,17 @@ impl Worktrees {
             }
         }
         if e.is::<PartialCheckout>() && new.is_some() && !locked && self.has_branch(branch).await {
-            // Left by the failed add, the branch would otherwise outlive the thread: no worktree tells of it.
-            if let Err(e) = self.delete_branch(branch).await {
-                tracing::warn!(%thread, %branch, error = format!("{e:#}"), "deleting the branch of a failed worktree");
+            match self.owns_branch(branch).await {
+                Ok(true) => {
+                    // Left by the failed add, the branch would otherwise outlive the thread: no worktree tells of it.
+                    if let Err(e) = self.delete_branch(branch).await {
+                        tracing::warn!(%thread, %branch, error = format!("{e:#}"), "deleting the branch of a failed worktree");
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(%thread, %branch, error = format!("{e:#}"), "checking ownership of the branch of a failed worktree");
+                }
             }
         }
         // The first failure can name the host condition even when the retry failed while cleaning it up.
@@ -709,6 +758,7 @@ impl Worktrees {
         if partial.is_some() {
             self.forget_failed(path);
         }
+        // A failed by-hand checkout may already have created the branch: retry as an existing branch with Git.
         let exists = self.has_branch(branch).await;
         self.try_add(path, branch, (!exists).then_some(start)).await
     }
@@ -744,14 +794,35 @@ impl Worktrees {
             self.forget_cut_short(&dir.join(name));
         }
         let result = async {
+            let owned = if let Some(start) = new
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.parse::<ThreadId>().ok())
+                    .is_some_and(|thread| self.branch(&thread) == branch)
+            {
+                self.create_owned_branch(branch, start).await?;
+                true
+            } else {
+                false
+            };
             let args: Vec<&OsStr> = match new {
-                Some(start) if self.by_hand => return self.register(path, branch, start).await,
+                Some(start) if self.by_hand => return self.register(path, branch, start, owned).await,
                 None => vec!["worktree".as_ref(), "add".as_ref(), "--quiet".as_ref(), path.as_ref(), branch.as_ref()],
+                Some(_) if owned => {
+                    // The branch was just created exclusively; skip Git's checked-out-elsewhere refusal.
+                    vec![
+                        "worktree".as_ref(),
+                        "add".as_ref(),
+                        "--quiet".as_ref(),
+                        "--force".as_ref(),
+                        path.as_ref(),
+                        branch.as_ref(),
+                    ]
+                }
                 Some(start) => {
                     let path = path.as_os_str();
-                    // No upstream for the branch, which starting from a remote branch would otherwise set. Forced,
-                    // which spares git looking through every worktree for one with the branch checked out: none has
-                    // a branch this add makes.
+                    // No upstream for a custom branch made from a remote branch.
                     let args = ["worktree", "add", "--quiet", "--force", "--no-track", "-b", branch].map(OsStr::new);
                     args.into_iter().chain([path, OsStr::new(start)]).collect()
                 }

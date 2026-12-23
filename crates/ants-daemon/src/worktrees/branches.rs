@@ -7,7 +7,7 @@ use ants_proto::ThreadId;
 use anyhow::{Context as _, Result, bail};
 
 use super::{Base, FETCH_TIMEOUT, Worktrees};
-use crate::process::git;
+use crate::process::{git, run_with_input};
 
 /// A thread's branch holding commits not in the repository's `HEAD`, nor in the default remote's default branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,13 +64,111 @@ impl Branch {
 }
 
 impl Worktrees {
-    /// The threads of the ant with a branch in the repository.
+    /// The threads of the ant whose branch the daemon created and still exists.
     pub(super) async fn branched(&self) -> Vec<ThreadId> {
-        let prefix = format!("refs/heads/ants/{}/", self.ant);
-        let Ok(refs) = git(&self.repo, ["for-each-ref", "--format=%(refname)", &prefix]).await else {
-            return Vec::new();
+        let prefix = format!("refs/ants-worktree-ownership/{}/", self.ant);
+        let refs = match git(&self.repo, ["for-each-ref", "--format=%(refname)", &prefix]).await {
+            Ok(refs) => refs,
+            Err(e) => {
+                tracing::warn!(error = format!("{e:#}"), "finding the ant's owned worktree branches");
+                return Vec::new();
+            }
         };
-        refs.lines().filter_map(|name| name.strip_prefix(&prefix)?.parse().ok()).collect()
+        let mut threads = Vec::new();
+        for name in refs.lines() {
+            let Some(thread) = name.strip_prefix(&prefix).and_then(|name| name.parse::<ThreadId>().ok()) else {
+                continue;
+            };
+            match empty_checkout(&self.path(&thread)) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    tracing::warn!(%thread, error = format!("{e:#}"), "checking whether the thread's checkout is empty");
+                    continue;
+                }
+            }
+            let branch = self.branch(&thread);
+            if !self.has_branch(&branch).await {
+                continue;
+            }
+            match self.owns_branch(&branch).await {
+                Ok(true) => threads.push(thread),
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(%thread, %branch, error = format!("{e:#}"), "checking worktree branch ownership");
+                }
+            }
+        }
+        threads
+    }
+
+    /// The private ref proving which branch the daemon created for this exact thread, not a task's hand-named branch.
+    fn ownership_ref(&self, branch: &str) -> Option<String> {
+        let prefix = format!("ants/{}/", self.ant);
+        let suffix = branch.strip_prefix(&prefix)?;
+        suffix.parse::<ThreadId>().ok()?;
+        Some(format!("refs/ants-worktree-ownership/{}/{}", self.ant, suffix))
+    }
+
+    fn creation_message(branch: &str) -> String {
+        format!("ants worktree: {branch}")
+    }
+
+    /// Record ownership before Git can create the branch, then create it exclusively with a recognizable reflog.
+    /// The latter distinguishes a branch another Git created in between, or deleted and recreated by hand.
+    pub(super) async fn create_owned_branch(&self, branch: &str, start: &str) -> Result<()> {
+        let owned = self.ownership_ref(branch).context("not a thread's own branch")?;
+        let commit =
+            git(&self.repo, ["rev-parse", "--verify", "--end-of-options", &format!("{start}^{{commit}}")]).await?;
+        let full = format!("refs/heads/{branch}");
+        let mut no_hooks = std::ffi::OsString::from("core.hooksPath=");
+        no_hooks.push(self.common.join("ants-worktree-no-hooks"));
+        let args = [
+            "-c".as_ref(),
+            no_hooks.as_os_str(),
+            "update-ref".as_ref(),
+            "--no-deref".as_ref(),
+            owned.as_ref(),
+            commit.trim().as_ref(),
+        ];
+        self.git_env.git(&self.repo, args, self.add_timeout).await?;
+        let input = format!("start\ncreate {full} {}\nprepare\ncommit\n", commit.trim());
+        run_with_input(
+            "git",
+            &self.repo,
+            [
+                "-c",
+                "core.logAllRefUpdates=always",
+                "update-ref",
+                "--no-deref",
+                "-m",
+                &Self::creation_message(branch),
+                "--stdin",
+            ],
+            &self.git_env.remote(),
+            Some(self.add_timeout),
+            input.as_bytes(),
+        )
+        .await
+        .map(drop)
+    }
+
+    /// An old private ref alone does not claim a hand-recreated branch. If its reflog cannot prove creation, keep it.
+    pub(super) async fn owns_branch(&self, branch: &str) -> Result<bool> {
+        let Some(owned) = self.ownership_ref(branch) else { return Ok(false) };
+        let refs = git(&self.repo, ["for-each-ref", "--format=%(refname)", &owned]).await?;
+        if !refs.lines().any(|name| name == owned) {
+            return Ok(false);
+        }
+        let full = format!("refs/heads/{branch}");
+        let log = git(&self.repo, ["reflog", "show", "--format=%gs", &full]).await;
+        match log {
+            Ok(log) => Ok(log.lines().last() == Some(Self::creation_message(branch).as_str())),
+            Err(e) => {
+                tracing::warn!(%branch, error = format!("{e:#}"), "keeping a worktree branch whose creation cannot be proven");
+                Ok(false)
+            }
+        }
     }
 
     /// The thread's branch, when it holds commits not in the repository's `HEAD`, nor in the default remote's default
@@ -232,10 +330,8 @@ impl Worktrees {
         git(&self.repo, ["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).await.is_ok()
     }
 
-    /// Delete `branch`, whatever commits it holds, with its reflog and its config (its description), unless the
-    /// repository's `HEAD` is on it. As `git branch --delete --force`, but without git first reading every worktree of
-    /// the repository for one on the branch, which takes the longer the more worktrees it has: the others are the
-    /// threads' worktrees, each on a branch of its own.
+    /// Delete `branch`, whatever commits it holds, with its reflog, config (its description) and ownership, unless the
+    /// repository's `HEAD` is on it. An orphan caller checks linked worktree claims separately before deletion.
     pub(super) async fn delete_branch(&self, branch: &str) -> Result<()> {
         self.delete_branch_at(branch, None).await
     }
@@ -246,11 +342,34 @@ impl Worktrees {
         if git(&self.repo, ["symbolic-ref", "--quiet", "HEAD"]).await.is_ok_and(|head| head.trim() == full) {
             bail!("branch {branch} is checked out at {}", self.repo.display());
         }
-        let args = ["update-ref", "--no-deref", "-d", &full].into_iter().chain(expected);
-        git(&self.repo, args).await?;
+        if let Some(owned) = self.ownership_ref(branch) {
+            let old = expected.map_or_else(String::new, |old| format!(" {old}"));
+            let input = format!("start\ndelete {full}{old}\ndelete {owned}\nprepare\ncommit\n");
+            run_with_input("git", &self.repo, ["update-ref", "--no-deref", "--stdin"], &[], None, input.as_bytes())
+                .await?;
+        } else {
+            let args = ["update-ref", "--no-deref", "-d", &full].into_iter().chain(expected);
+            git(&self.repo, args).await?;
+        }
         // Fails when the branch has no config.
         let _ = git(&self.repo, ["config", "--remove-section", &format!("branch.{branch}")]).await;
         Ok(())
+    }
+}
+
+/// An absent or empty checkout can be left when a daemon dies between branch creation and registration.
+pub(super) fn empty_checkout(path: &std::path::Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            anyhow::ensure!(meta.is_dir(), "not a checkout directory: {}", path.display());
+            let mut entries = std::fs::read_dir(path)?;
+            match entries.next().transpose()? {
+                Some(_) => Ok(false),
+                None => Ok(true),
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
 }
 

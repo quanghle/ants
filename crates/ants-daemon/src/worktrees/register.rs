@@ -3,8 +3,9 @@
 //! thousands of threads in one repository would pay at each new one.
 //!
 //! The registration is the files git writes in `<common dir>/worktrees/<name>`: `gitdir`, naming the worktree's `.git`
-//! file, `commondir`, `HEAD` on the new branch and `locked` while it is made, so no `git worktree prune` takes it for
-//! gone. One `git checkout -b` then makes the branch, checks it out and runs the repository's `post-checkout` hook, as
+//! file, `commondir`, `HEAD` (on the new branch, or an unborn placeholder until an owned branch is checked out) and
+//! `locked` while it is made, so no `git worktree prune` takes it for gone. One `git checkout` then checks out the
+//! branch and runs the repository's `post-checkout` hook, as
 //! `git worktree add` does, and the worktree's `.git` file is written last: a worktree whose making was cut short has
 //! none, and is made again, its registration replaced. Git reads such a worktree as any other (`git worktree list`,
 //! `remove`, `prune`). A repository whose refs are not files (reftable), with per-worktree config or a sparse checkout,
@@ -29,9 +30,13 @@ const LOCKED: &str = "initializing";
 impl Worktrees {
     /// Make the worktree `path` of the thread on its new branch `branch`, started from `start`. Nothing is left of it
     /// but the branch when that fails, or does not end within [`Worktrees::add_timeout`].
-    pub(super) async fn register(&self, path: &Path, branch: &str, start: &str) -> Result<()> {
-        let commit = format!("{start}^{{commit}}");
-        let commit = git(&self.repo, ["rev-parse", "--verify", "--end-of-options", &commit]).await?;
+    pub(super) async fn register(&self, path: &Path, branch: &str, start: &str, owned: bool) -> Result<()> {
+        let commit = if owned {
+            None
+        } else {
+            let commit = format!("{start}^{{commit}}");
+            Some(git(&self.repo, ["rev-parse", "--verify", "--end-of-options", &commit]).await?)
+        };
         if let Err(e) = std::fs::create_dir_all(path) {
             let e = anyhow::Error::new(e).context(format!("creating {}", path.display()));
             return Err(cleanup(path, e));
@@ -43,14 +48,23 @@ impl Worktrees {
                 return Err(cleanup(path, e));
             }
         };
-        let admin = match self.registration(&path, branch) {
+        let admin = match self.registration(&path, branch, owned) {
             Ok(admin) => admin,
             Err(e) => return Err(cleanup(&path, e)),
         };
         let made = async {
-            let checkout = ["checkout", "--quiet", "--no-track", "-b", branch, commit.trim()];
+            let checkout: Vec<std::ffi::OsString> = match commit {
+                Some(commit) => ["checkout", "--quiet", "--no-track", "-b", branch, commit.trim()]
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+                // The branch was just created exclusively; do not scan other worktrees to find it.
+                None => {
+                    ["checkout", "--quiet", "--ignore-other-worktrees", branch].into_iter().map(Into::into).collect()
+                }
+            };
             let dirs = [arg("--git-dir=", &admin), arg("--work-tree=", &path)];
-            let args = dirs.into_iter().chain(checkout.map(Into::into));
+            let args = dirs.into_iter().chain(checkout);
             self.git_env.git(&path, args, self.add_timeout).await?;
             std::fs::remove_file(admin.join("locked")).context("unlocking the worktree")?;
             std::fs::write(path.join(".git"), format!("gitdir: {}\n", admin.display()))
@@ -66,7 +80,7 @@ impl Worktrees {
 
     /// Register the worktree `path` on `branch`, locked, in the first directory of `<common dir>/worktrees` free under
     /// a name git would give it, and return that directory.
-    fn registration(&self, path: &Path, branch: &str) -> Result<PathBuf> {
+    fn registration(&self, path: &Path, branch: &str, owned: bool) -> Result<PathBuf> {
         let worktrees = self.common.join("worktrees");
         std::fs::create_dir_all(&worktrees).with_context(|| format!("creating {}", worktrees.display()))?;
         let name = path.file_name().context("a worktree's directory has a name")?.to_string_lossy();
@@ -83,10 +97,16 @@ impl Worktrees {
             let file = admin.join(file);
             std::fs::write(&file, text).with_context(|| format!("writing {}", file.display()))
         };
+        let head = if owned {
+            // The branch already exists atomically; checkout still starts from an unborn HEAD, as git worktree add does.
+            format!("ref: refs/heads/ants-worktree-initializing/{}\n", uuid::Uuid::new_v4())
+        } else {
+            format!("ref: refs/heads/{branch}\n")
+        };
         let written = write("gitdir", format!("{}\n", path.join(".git").display()))
             .and_then(|()| write("locked", format!("{LOCKED}\n")))
             .and_then(|()| write("commondir", "../..\n".to_owned()))
-            .and_then(|()| write("HEAD", format!("ref: refs/heads/{branch}\n")))
+            .and_then(|()| write("HEAD", head))
             .and_then(|()| std::fs::create_dir(admin.join("refs")).context("creating the worktree's refs"));
         if let Err(e) = written {
             return Err(cleanup(&admin, e));
@@ -160,7 +180,7 @@ impl Worktrees {
     }
 }
 
-fn normalize(path: &Path) -> PathBuf {
+pub(super) fn normalize(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         if component == std::path::Component::ParentDir && normalized.file_name().is_some() {

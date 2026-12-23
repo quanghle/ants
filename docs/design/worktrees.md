@@ -97,8 +97,15 @@ Each sweep executes four phases across all currently registered ants:
    - Enforce the machine disk floor ([`[worktree_sweep]`](#machine-disk-floor-worktree_sweep)) per filesystem/mount
      across all registered ants on that mount: on one below its floor now, the build-output step once more, then
      eviction (idlest clean non-protected worktrees first).
-   - Clean up orphaned branches `refs/heads/ants/<ant>/<thread>` that have no worktree directory on disk and hold no
-     unpushed commits once their attempt ended or session expired.
+   - Clean up only daemon-created orphaned branches `refs/heads/ants/<ant>/<thread>` that have no worktree directory
+     on disk and hold no unpushed commits once their attempt ended or session expired. A private Git ref records
+     ownership before creation; the branch reflog proves creation and distinguishes a hand-recreated branch. Check the
+     main and linked worktree HEADs and detached rebase/bisect claims before deletion, without waiting for unrelated
+     registrations' `gitdir` files. Reftable HEADs are resolved per worktree through Git with a timeout; their
+     placeholder HEAD files do not prove a branch unclaimed. An unreadable claim is kept, as is a hand-named branch
+     or an existing branch checked out but never created by the daemon. An empty thread directory left between
+     creation and registration is removable without touching nonempty directories. Branches made before ownership was
+     recorded, or whose creation reflog entry expires (90 days by default), need removal by hand if orphaned.
    - Immediately before each removal, refresh the harness's background work. Then acquire `Worktrees::changing`,
      recheck for work in flight using the recorded background work, release any idle harness on that thread,
      re-verify git cleanliness, record the branch in `<home>/worktrees.json` (`removed`), and delete the worktree
@@ -323,7 +330,14 @@ Once a worktree `W` passes all checks:
 - Remove `W` and its git worktree registration (`Worktrees::unregister`, falling back to `git worktree remove --force`
   + `git worktree prune` as today).
 - Delete `refs/heads/ants/<ant>/<thread>` (`Worktrees::delete_branch`), which is guaranteed safe because every commit on
-  it was verified on a fetched remote or in a merged PR.
+  it was verified on a fetched remote or in a merged PR. The orphan sweep independently checks that the daemon created
+  that exact branch for that thread and that no repository worktree still uses it. The stale registration of the
+  orphan's own missing checkout is ignored; another linked checkout still claiming the branch is kept even when offline.
+  The repository's HEAD and linked worktree claims are checked without a global `git worktree list` scan that can wait
+  on an unrelated registration. Reftable repositories use a timed Git lookup per worktree whose HEAD file is only a
+  placeholder; an unreadable HEAD keeps the branch. Only Git's detached exit status 1 proceeds to checking the commit.
+  An external Git can check out the branch between the claim check and deletion; the ref transaction does not lock
+  linked worktree HEADs, so this external race cannot be fully closed here.
 - Do **not** delete custom local branches `B != ants/<ant>/<thread>` checked out in `W`: only `W` and its registration
   are removed, while `B` is recorded in `worktrees.json`'s `removed` map for recreation (below).
 - Because worktrees holding unpushed commits are now kept rather than deleted, `tell_kept_branches` on worktree removal

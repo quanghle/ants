@@ -5,10 +5,16 @@
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 
 use super::{STATUS_TIMEOUT, Worktrees, run};
+use crate::process::LOCAL_GIT;
+use crate::worktrees::register::normalize;
+
+const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+type Heads = std::collections::BTreeMap<PathBuf, String>;
 
 impl Worktrees {
     pub(super) async fn check_orphan(&self, path: &Path, branch: &str, sha: &str) -> Result<()> {
@@ -36,8 +42,88 @@ impl Worktrees {
             ensure!(hashes.lines().eq(batch.iter().map(|(_, hash)| *hash)), "uncommitted changes");
         }
         let reference = format!("refs/heads/{branch}");
-        tokio::task::spawn_blocking(move || unclaimed(&common, &root, &reference)).await?
+        let heads = self.registration_heads().await?;
+        tokio::task::spawn_blocking(move || unclaimed(&common, &root, &reference, &heads)).await?
     }
+
+    /// Orphan branch cleanup checks HEADs, not unrelated `gitdir` backlinks that Git itself can wait on.
+    pub(in crate::worktrees) async fn branch_unclaimed(
+        &self,
+        thread: &ants_proto::ThreadId,
+        branch: &str,
+    ) -> Result<()> {
+        let common = self.common.clone();
+        let reference = format!("refs/heads/{branch}");
+        let path = self.path(thread);
+        let heads = self.registration_heads().await?;
+        tokio::task::spawn_blocking(move || branch_unclaimed(&common, &path, &reference, &heads)).await?
+    }
+
+    /// Reftable writes a placeholder HEAD file; Git resolves each checkout's real HEAD from its own admin directory.
+    async fn registration_heads(&self) -> Result<Heads> {
+        let common = self.common.clone();
+        let mut heads = tokio::task::spawn_blocking(move || registration_heads(&common)).await??;
+        for (admin, head) in &mut heads {
+            if head.trim() != "ref: refs/heads/.invalid" {
+                continue;
+            }
+            let mut git_dir = std::ffi::OsString::from("--git-dir=");
+            git_dir.push(admin);
+            let symbolic = [git_dir.clone(), "symbolic-ref".into(), "--quiet".into(), "HEAD".into()];
+            match git_head(&self.repo, symbolic).await? {
+                Some(target) => {
+                    let target = target.trim();
+                    ensure!(target.starts_with("refs/heads/"), "invalid resolved HEAD at {}", admin.display());
+                    *head = format!("ref: {target}");
+                }
+                None => {
+                    let args = [git_dir, "rev-parse".into(), "--verify".into(), "HEAD".into()];
+                    *head = run("git", &self.repo, args, &LOCAL_GIT, Some(HEAD_TIMEOUT))
+                        .await
+                        .with_context(|| format!("resolving detached HEAD at {}", admin.display()))?;
+                }
+            }
+        }
+        Ok(heads)
+    }
+}
+
+/// Only exit 1 means detached; errors, including an unreadable offline HEAD or timeout, are uncertainty.
+async fn git_head(repo: &Path, args: [std::ffi::OsString; 4]) -> Result<Option<String>> {
+    use std::process::Stdio;
+
+    let mut command = tokio::process::Command::new("git");
+    crate::process::daemon_environment(&mut command, LOCAL_GIT);
+    command.args(["-c", "credential.interactive=false"]).args(args).current_dir(repo);
+    command.stdin(Stdio::null()).kill_on_drop(true);
+    let out = tokio::time::timeout(HEAD_TIMEOUT, crate::process::output(command))
+        .await
+        .with_context(|| format!("resolving HEAD in {} timed out", repo.display()))??;
+    match out.status.code() {
+        Some(0) => Ok(Some(String::from_utf8(out.stdout).context("symbolic HEAD is not UTF-8")?)),
+        Some(1) => Ok(None),
+        _ => anyhow::bail!(
+            "resolving HEAD in {}: {}: {}",
+            repo.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
+}
+
+fn registration_heads(common: &Path) -> Result<Heads> {
+    let mut heads = Heads::new();
+    heads.insert(common.to_owned(), registration_file(&common.join("HEAD"))?);
+    let entries = match fs::read_dir(common.join("worktrees")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(heads),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in entries {
+        let admin = entry?.path();
+        heads.insert(admin.clone(), registration_file(&admin.join("HEAD"))?);
+    }
+    Ok(heads)
 }
 
 fn registration_file(path: &Path) -> Result<String> {
@@ -69,14 +155,23 @@ fn present(path: &Path) -> Result<bool> {
 }
 
 /// Rebase and bisect can detach HEAD while retaining a claim on the original branch.
-fn check_head(admin: &Path, reference: &str) -> Result<()> {
-    let head = registration_file(&admin.join("HEAD"))?;
+fn check_head(admin: &Path, reference: &str, heads: &Heads) -> Result<()> {
+    if let Some(reason) = head_claim(admin, reference, heads)? {
+        anyhow::bail!("{reason} {reference}");
+    }
+    Ok(())
+}
+
+fn head_claim(admin: &Path, reference: &str, heads: &Heads) -> Result<Option<&'static str>> {
+    let head = heads.get(admin).with_context(|| format!("missing HEAD at {}", admin.display()))?;
     if let Some(target) = head.strip_prefix("ref:") {
         ensure!(
             target.trim().starts_with("refs/heads/") && target.split_whitespace().count() == 1,
             "invalid symbolic HEAD"
         );
-        ensure!(target.trim() != reference, "another checkout uses {reference}");
+        if target.trim() == reference {
+            return Ok(Some("another checkout uses"));
+        }
     } else {
         let sha = head.trim();
         ensure!(matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()), "invalid HEAD");
@@ -92,11 +187,15 @@ fn check_head(admin: &Path, reference: &str) -> Result<()> {
             (name.starts_with("refs/heads/") && name.split_whitespace().count() == 1) || name == "detached HEAD",
             "unknown rebase branch"
         );
-        ensure!(name != reference, "rebase uses {reference}");
+        if name == reference {
+            return Ok(Some("rebase uses"));
+        }
         let updates = dir.join("update-refs");
         if present(&updates)? {
             let refs = registration_file(&updates)?;
-            ensure!(!refs.lines().any(|line| line.trim() == reference), "rebase updates {reference}");
+            if refs.lines().any(|line| line.trim() == reference) {
+                return Ok(Some("rebase updates"));
+            }
         }
     }
     let start = admin.join("BISECT_START");
@@ -104,22 +203,44 @@ fn check_head(admin: &Path, reference: &str) -> Result<()> {
         let name = registration_file(&start)?;
         ensure!(name.split_whitespace().count() == 1, "invalid bisect start");
         let short = reference.strip_prefix("refs/heads/").unwrap_or(reference);
-        ensure!(name.trim() != short && name.trim() != reference, "bisect uses {reference}");
+        if name.trim() == short || name.trim() == reference {
+            return Ok(Some("bisect uses"));
+        }
+    }
+    Ok(None)
+}
+
+fn branch_unclaimed(common: &Path, own: &Path, reference: &str, heads: &Heads) -> Result<()> {
+    check_head(common, reference, heads)?;
+    let own = own
+        .parent()
+        .and_then(|parent| parent.canonicalize().ok())
+        .zip(own.file_name())
+        .map_or_else(|| own.join(".git"), |(parent, name)| parent.join(name).join(".git"));
+    for admin in heads.keys().filter(|admin| admin.as_path() != common) {
+        let Some(reason) = head_claim(admin, reference, heads)? else { continue };
+        let link = registration_file(&admin.join("gitdir"))?;
+        let target = admin.join(link.trim());
+        ensure!(target.file_name().is_some_and(|name| name == ".git"), "invalid gitdir backlink");
+        let checkout = target.parent().context("a worktree backlink has no checkout")?;
+        match fs::metadata(checkout) {
+            Ok(meta) => {
+                ensure!(meta.is_dir(), "not a checkout directory: {}", checkout.display());
+                anyhow::bail!("{reason} {reference}");
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && normalize(&target) == own => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => anyhow::bail!("{reason} {reference} (offline)"),
+            Err(e) => return Err(e.into()),
+        }
     }
     Ok(())
 }
 
 /// A surviving registration may claim either the directory or the now available thread branch.
-fn unclaimed(common: &Path, path: &Path, reference: &str) -> Result<()> {
-    check_head(common, reference)?;
+fn unclaimed(common: &Path, path: &Path, reference: &str, heads: &Heads) -> Result<()> {
+    check_head(common, reference, heads)?;
     let git = path.join(".git").canonicalize()?;
-    let entries = match fs::read_dir(common.join("worktrees")) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
-    };
-    for entry in entries {
-        let admin = entry?.path();
+    for admin in heads.keys().filter(|admin| admin.as_path() != common) {
         let link = registration_file(&admin.join("gitdir"))?;
         let target = admin.join(link.trim());
         ensure!(target.file_name().is_some_and(|name| name == ".git"), "invalid gitdir backlink");
@@ -129,7 +250,7 @@ fn unclaimed(common: &Path, path: &Path, reference: &str) -> Result<()> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && target != git => {}
             Err(e) => return Err(e.into()),
         }
-        check_head(&admin, reference)?;
+        check_head(admin, reference, heads)?;
     }
     Ok(())
 }

@@ -713,14 +713,16 @@ async fn a_branch_left_without_a_worktree_goes_once_its_thread_has_no_session() 
     let Some(repo) = repo("worktrees-orphans") else { return };
     let home = repo.parent().unwrap().join("home");
     let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap();
-    // As left by a daemon killed between git making the branch and the worktree.
+    // A daemon checkout left without its directory, as after a daemon restart.
     for t in ["a", "b", "c"] {
-        run(&repo, &["branch", &format!("ants/dev-a/{t}")]);
+        let path = worktrees.checkout(&thread(t)).await.unwrap().cwd;
+        if t == "c" {
+            commit(&path, "work of c");
+        }
+        std::fs::remove_dir_all(path).unwrap();
     }
+    run(&repo, &["branch", "ants/dev-a/hand"]);
     run(&repo, &["branch", "ants/dev-b/a"]);
-    run(&repo, &["switch", "--quiet", "ants/dev-a/c"]);
-    commit(&repo, "work of c");
-    run(&repo, &["switch", "--quiet", "main"]);
     let mut asked = Vec::new();
     let pruned = worktrees
         .prune(async |t: &ThreadId| {
@@ -733,11 +735,219 @@ async fn a_branch_left_without_a_worktree_goes_once_its_thread_has_no_session() 
     let branches = run(&repo, &["branch", "--list", "ants/*", "--format=%(refname:short)"]);
     assert_eq!(
         branches.lines().collect::<Vec<_>>(),
-        ["ants/dev-a/b", "ants/dev-a/c", "ants/dev-b/a"],
-        "a's goes; b's thread has a session, c's holds a commit, and another ant's is not this ant's"
+        ["ants/dev-a/b", "ants/dev-a/c", "ants/dev-a/hand", "ants/dev-b/a"],
+        "a's goes; b's thread has a session, c's holds a commit, and hand-named and another ant's branches stay"
     );
     let path = worktrees.checkout(&thread("b")).await.unwrap().cwd;
     assert_eq!(run(&path, &["branch", "--show-current"]).trim(), "ants/dev-a/b", "the branch is checked out");
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn orphan_sweep_keeps_hand_named_branches_and_linked_checkouts_but_deletes_only_a_daemon_orphan() {
+    let Some(repo) = repo("worktrees-orphan-linked") else { return };
+    let root = repo.parent().unwrap();
+    let home = root.join("home");
+    let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap();
+    let live = worktrees.checkout(&thread("live")).await.unwrap().cwd;
+    let task = "ants/dev-a/ants-task";
+    run(&live, &["switch", "--quiet", "-c", task]);
+    std::fs::write(live.join("unsaved"), "work on the hand-named task branch").unwrap();
+    let unowned = "ants/dev-a/existing";
+    run(&repo, &["branch", unowned]);
+    let existing = worktrees.checkout(&thread("existing")).await.unwrap().cwd;
+    assert_eq!(run(&existing, &["branch", "--show-current"]).trim(), unowned);
+    std::fs::remove_dir_all(&existing).unwrap();
+    let linked = thread("linked");
+    let linked_path = worktrees.checkout(&linked).await.unwrap().cwd;
+    std::fs::remove_dir_all(&linked_path).unwrap();
+    run(&repo, &["worktree", "prune"]);
+    let linked_branch = worktrees.branch(&linked);
+    let other = root.join("other-checkout");
+    run(&repo, &["worktree", "add", "--quiet", other.to_str().unwrap(), &linked_branch]);
+    let orphan = thread("orphan");
+    let orphan_path = worktrees.checkout(&orphan).await.unwrap().cwd;
+    std::fs::remove_dir_all(&orphan_path).unwrap();
+    let head = run(&repo, &["rev-parse", "HEAD"]);
+    let mut asked = Vec::new();
+    worktrees
+        .prune_orphans(async |t: &ThreadId| {
+            asked.push(t.clone());
+            true
+        })
+        .await;
+    assert_eq!(asked, [linked, orphan.clone()], "unowned branches are never considered orphans");
+    assert_eq!(run(&live, &["symbolic-ref", "HEAD"]).trim(), format!("refs/heads/{task}"));
+    assert_eq!(run(&live, &["rev-parse", "HEAD"]), head);
+    assert_eq!(std::fs::read_to_string(live.join("unsaved")).unwrap(), "work on the hand-named task branch");
+    assert_eq!(run(&other, &["symbolic-ref", "HEAD"]).trim(), format!("refs/heads/{linked_branch}"));
+    assert_eq!(run(&other, &["rev-parse", "HEAD"]), head);
+    assert!(worktrees.has_branch(unowned).await, "an existing branch checked out by the daemon stays unowned");
+    assert!(!worktrees.has_branch(&worktrees.branch(&orphan)).await, "only the true orphan goes");
+    std::fs::rename(&other, root.join("offline")).unwrap();
+    worktrees.prune_orphans(async |_: &ThreadId| true).await;
+    assert!(worktrees.has_branch(&linked_branch).await, "an offline linked checkout still claims its branch");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn orphan_sweep_keeps_reftable_linked_checkouts_but_deletes_a_true_orphan() {
+    if !ants_test_support::have("git") {
+        return;
+    }
+    let root = ants_test_support::scratch_dir("worktrees-orphan-reftable").canonicalize().unwrap();
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let output = Command::new("git")
+        .args(["init", "--quiet", "--initial-branch=main", "--ref-format=reftable"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    if !output.status.success() && String::from_utf8_lossy(&output.stderr).contains("unknown option") {
+        std::fs::remove_dir_all(root).unwrap();
+        return;
+    }
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    std::fs::write(repo.join("file"), "one").unwrap();
+    run(&repo, &["add", "."]);
+    commit(&repo, "first");
+    let worktrees = Worktrees::find(&ant(), &repo, &root.join("home")).await.unwrap();
+    let linked = thread("linked");
+    let linked_path = worktrees.checkout(&linked).await.unwrap().cwd;
+    std::fs::remove_dir_all(&linked_path).unwrap();
+    run(&repo, &["worktree", "prune"]);
+    let linked_branch = worktrees.branch(&linked);
+    let other = root.join("other");
+    run(&repo, &["worktree", "add", "--quiet", other.to_str().unwrap(), &linked_branch]);
+    std::fs::write(other.join("unsaved"), "work on the linked branch").unwrap();
+    let orphan = thread("orphan");
+    let orphan_path = worktrees.checkout(&orphan).await.unwrap().cwd;
+    std::fs::remove_dir_all(&orphan_path).unwrap();
+    let tip = run(&repo, &["rev-parse", "HEAD"]);
+    let mut asked = Vec::new();
+    worktrees
+        .prune_orphans(async |t: &ThreadId| {
+            asked.push(t.clone());
+            true
+        })
+        .await;
+    assert_eq!(asked, [linked, orphan.clone()]);
+    assert_eq!(run(&other, &["symbolic-ref", "HEAD"]).trim(), format!("refs/heads/{linked_branch}"));
+    assert_eq!(run(&other, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(std::fs::read_to_string(other.join("unsaved")).unwrap(), "work on the linked branch");
+    assert!(worktrees.has_branch(&linked_branch).await);
+    assert!(!worktrees.has_branch(&worktrees.branch(&orphan)).await, "only the true orphan goes");
+    run(&other, &["checkout", "--quiet", "--detach"]);
+    worktrees.prune_orphans(async |_: &ThreadId| true).await;
+    assert!(!worktrees.has_branch(&linked_branch).await, "a detached reftable HEAD no longer claims the branch");
+    assert_eq!(run(&other, &["rev-parse", "HEAD"]), tip);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn orphan_sweep_keeps_an_offline_reftable_checkout_with_unreadable_head() {
+    if !ants_test_support::have("git") {
+        return;
+    }
+    let root = ants_test_support::scratch_dir("worktrees-orphan-reftable-unreadable").canonicalize().unwrap();
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let output = Command::new("git")
+        .args(["init", "--quiet", "--initial-branch=main", "--ref-format=reftable"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    if !output.status.success() && String::from_utf8_lossy(&output.stderr).contains("unknown option") {
+        std::fs::remove_dir_all(root).unwrap();
+        return;
+    }
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    std::fs::write(repo.join("file"), "one").unwrap();
+    run(&repo, &["add", "."]);
+    commit(&repo, "first");
+    let worktrees = Worktrees::find(&ant(), &repo, &root.join("home")).await.unwrap();
+    let orphan = thread("orphan");
+    let path = worktrees.checkout(&orphan).await.unwrap().cwd;
+    std::fs::remove_dir_all(&path).unwrap();
+    run(&repo, &["worktree", "prune"]);
+    let branch = worktrees.branch(&orphan);
+    let other = root.join("other");
+    run(&repo, &["worktree", "add", "--quiet", other.to_str().unwrap(), &branch]);
+    let offline = root.join("offline");
+    std::fs::rename(&other, &offline).unwrap();
+    let table = repo.join(".git/worktrees/other/reftable/tables.list");
+    let saved = table.with_extension("saved");
+    std::fs::rename(&table, &saved).unwrap();
+    std::fs::write(&table, "invalid\n").unwrap();
+    worktrees.prune_orphans(async |_: &ThreadId| true).await;
+    assert!(worktrees.has_branch(&branch).await, "an unreadable offline HEAD must not lose its branch");
+    std::fs::rename(&saved, &table).unwrap();
+    std::fs::rename(&offline, &other).unwrap();
+    assert_eq!(run(&other, &["symbolic-ref", "HEAD"]).trim(), format!("refs/heads/{branch}"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn orphan_sweep_recovers_an_empty_checkout_left_between_branch_creation_and_registration() {
+    let Some(repo) = repo("worktrees-orphan-empty-checkout") else { return };
+    let home = repo.parent().unwrap().join("home");
+    let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap();
+    let (empty, nonempty) = (thread("empty"), thread("nonempty"));
+    for t in [&empty, &nonempty] {
+        std::fs::create_dir_all(worktrees.path(t)).unwrap();
+        worktrees.create_owned_branch(&worktrees.branch(t), "HEAD").await.unwrap();
+    }
+    std::fs::write(worktrees.path(&nonempty).join("unsaved"), "work").unwrap();
+    worktrees.prune_orphans(async |t: &ThreadId| *t != empty).await;
+    assert!(worktrees.path(&empty).is_dir(), "a live session keeps its interrupted checkout");
+    assert!(worktrees.has_branch(&worktrees.branch(&empty)).await);
+    worktrees.prune_orphans(async |_: &ThreadId| true).await;
+    assert!(!worktrees.path(&empty).exists(), "an expired empty checkout is safely removed");
+    assert!(!worktrees.has_branch(&worktrees.branch(&empty)).await);
+    assert!(worktrees.path(&nonempty).is_dir());
+    assert_eq!(std::fs::read_to_string(worktrees.path(&nonempty).join("unsaved")).unwrap(), "work");
+    assert!(worktrees.has_branch(&worktrees.branch(&nonempty)).await);
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn orphan_sweep_keeps_a_daemon_branch_deleted_and_recreated_by_hand() {
+    let Some(repo) = repo("worktrees-orphan-recreated") else { return };
+    let home = repo.parent().unwrap().join("home");
+    let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap();
+    let thread = thread("a");
+    let path = worktrees.checkout(&thread).await.unwrap().cwd;
+    std::fs::remove_dir_all(path).unwrap();
+    run(&repo, &["worktree", "prune"]);
+    let branch = worktrees.branch(&thread);
+    run(&repo, &["branch", "-D", &branch]);
+    run(&repo, &["branch", &branch]);
+    let tip = run(&repo, &["rev-parse", &branch]);
+    worktrees.prune_orphans(async |_: &ThreadId| true).await;
+    assert_eq!(run(&repo, &["rev-parse", &branch]), tip, "a hand-recreated branch is no longer daemon-owned");
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn orphan_sweep_does_not_wait_on_an_unrelated_registration() {
+    let Some(repo) = repo("worktrees-orphan-registration") else { return };
+    let home = repo.parent().unwrap().join("home");
+    let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap();
+    let orphan = thread("orphan");
+    let path = worktrees.checkout(&orphan).await.unwrap().cwd;
+    std::fs::remove_dir_all(path).unwrap();
+    let stuck = repo.join(".git/worktrees/stuck");
+    std::fs::create_dir(&stuck).unwrap();
+    assert!(Command::new("mkfifo").arg(stuck.join("gitdir")).status().unwrap().success());
+    std::fs::write(stuck.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let list = tokio::time::timeout(Duration::from_secs(1), git(&repo, ["worktree", "list"])).await;
+    assert!(list.is_err(), "git worktree list waits on the unrelated registration: {list:?}");
+    tokio::time::timeout(Duration::from_secs(5), worktrees.prune_orphans(async |_: &ThreadId| true))
+        .await
+        .expect("an unrelated registration must not block orphan cleanup");
+    assert!(!worktrees.has_branch(&worktrees.branch(&orphan)).await);
+    std::fs::remove_dir_all(&stuck).unwrap();
     std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
 }
 
@@ -1112,6 +1322,46 @@ async fn a_worktree_registered_by_hand_is_one_to_git() {
     assert!(run(&repo, &["worktree", "list", "--porcelain"]).contains("prunable"));
     run(&repo, &["worktree", "prune"]);
     assert_eq!(run(&repo, &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 1);
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn making_a_worktree_by_hand_reads_no_other_worktree_of_the_repository() {
+    let Some(repo) = repo("worktrees-register-alone") else { return };
+    let home = repo.parent().unwrap().join("home");
+    let worktrees = Worktrees::find(&ant(), &repo, &home).await.unwrap();
+    assert!(worktrees.by_hand);
+    let stuck = repo.join(".git/worktrees/stuck");
+    std::fs::create_dir_all(&stuck).unwrap();
+    assert!(Command::new("mkfifo").arg(stuck.join("gitdir")).status().unwrap().success());
+    std::fs::write(stuck.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let list = tokio::time::timeout(Duration::from_secs(1), git(&repo, ["worktree", "list"])).await;
+    assert!(list.is_err(), "git worktree list reads every registration: {list:?}");
+    let t = thread("new");
+    let checkout = tokio::time::timeout(Duration::from_secs(5), worktrees.checkout(&t)).await;
+    std::fs::remove_dir_all(&stuck).unwrap();
+    if checkout.is_err() {
+        std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+    }
+    let path = checkout.expect("a new checkout reads another worktree's registration").unwrap().cwd;
+    assert_eq!(path, home.join("worktrees/new"));
+    assert_eq!(run(&path, &["branch", "--show-current"]).trim(), "ants/dev-a/new");
+    assert_eq!(run(&path, &["status", "--porcelain"]), "");
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn making_an_owned_worktree_with_git_checks_out_the_new_branch() {
+    let Some(repo) = repo("worktrees-native-register") else { return };
+    let home = repo.parent().unwrap().join("home");
+    let worktrees = Worktrees { by_hand: false, ..Worktrees::find(&ant(), &repo, &home).await.unwrap() };
+    let t = thread("new");
+    let path = worktrees.checkout(&t).await.unwrap().cwd;
+    assert_eq!(path, home.join("worktrees/new"));
+    assert_eq!(run(&path, &["branch", "--show-current"]).trim(), "ants/dev-a/new");
+    assert_eq!(run(&path, &["status", "--porcelain"]), "");
     std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
 }
 

@@ -809,6 +809,7 @@ async fn a_pruned_checkout_never_waits_for_a_writer_to_a_registration_fifo() {
     let stuck = fx.repo.join(".git/worktrees/stuck");
     std::fs::create_dir_all(&stuck).unwrap();
     assert!(Command::new("mkfifo").arg(stuck.join("gitdir")).status().unwrap().success());
+    std::fs::write(stuck.join("HEAD"), "ref: refs/heads/main\n").unwrap();
     let result = tokio::time::timeout(Duration::from_secs(30), fx.remove("a", &verified)).await;
     assert!(matches!(result.unwrap(), Outcome::Kept(why) if why.contains("not a regular registration file")));
     assert!(fx.home.join("worktrees/a").exists());
