@@ -22,6 +22,12 @@ pub(super) struct Turn<'a> {
     pub(super) model: Option<String>,
     /// The reply: messages streamed as deltas, by id, are not sent again whole.
     reply: Reply,
+    /// The assistant message whose events are coming, when Claude Code names it.
+    message: Option<String>,
+    /// Messages whose thoughts came as deltas and are not sent again whole.
+    thoughts: HashSet<String>,
+    /// The next text after a result belongs to another turn, such as a steer, if any comes.
+    next_part: bool,
     /// TodoWrite calls, sent as the plan rather than as tool calls.
     todos: HashSet<String>,
     /// Tokens in the context window as of the turn's last model call.
@@ -32,8 +38,6 @@ pub(super) struct Turn<'a> {
     pub(super) synthetic: Option<String>,
     /// The last rate limit state reported.
     pub(super) limit: Option<Value>,
-    /// The results so far: a steer's turn follows one, its reply then parted from what came before by a blank line.
-    pub(super) part: u64,
 }
 
 impl<'a> Turn<'a> {
@@ -44,12 +48,14 @@ impl<'a> Turn<'a> {
             updates,
             model: None,
             reply: Reply::default(),
+            message: None,
+            thoughts: HashSet::new(),
+            next_part: false,
             todos: HashSet::new(),
             used: 0,
             error: None,
             synthetic: None,
             limit: None,
-            part: 0,
         }
     }
 
@@ -75,14 +81,22 @@ impl<'a> Turn<'a> {
         match event["type"].as_str() {
             Some("message_start") => {
                 if let Some(id) = event["message"]["id"].as_str() {
-                    self.reply.streams(id);
+                    self.message = Some(id.to_owned());
                 }
             }
             Some("content_block_delta") => {
                 let delta = &event["delta"];
                 match (delta["type"].as_str(), delta["text"].as_str(), delta["thinking"].as_str()) {
-                    (Some("text_delta"), Some(text), _) if !text.is_empty() => self.say(text),
+                    (Some("text_delta"), Some(text), _) if !text.is_empty() => {
+                        if let Some(id) = &self.message {
+                            self.reply.streams(id);
+                        }
+                        self.say(text);
+                    }
                     (Some("thinking_delta"), _, Some(thinking)) if !thinking.is_empty() => {
+                        if let Some(id) = &self.message {
+                            self.thoughts.insert(id.clone());
+                        }
                         self.updates.thought(thinking);
                     }
                     _ => {}
@@ -104,12 +118,17 @@ impl<'a> Turn<'a> {
             self.error = Some(kind.to_owned());
         }
         let synthetic = message["model"] == "<synthetic>";
-        let streamed = message["id"].as_str().is_some_and(|id| self.reply.streamed(id));
+        let id = message["id"].as_str();
+        if let Some(id) = id {
+            self.message = Some(id.to_owned());
+        }
+        let streamed = id.is_some_and(|id| self.reply.streamed(id));
+        let thought = id.is_some_and(|id| self.thoughts.contains(id));
         for block in message["content"].as_array().into_iter().flatten() {
             match (block["type"].as_str(), block["text"].as_str()) {
                 (Some("text"), Some(text)) if synthetic => self.synthetic = Some(text.to_owned()),
                 (Some("text"), Some(text)) if !streamed && !text.is_empty() => self.say(text),
-                (Some("thinking"), _) if !streamed => {
+                (Some("thinking"), _) if !thought => {
                     if let Some(thinking) = block["thinking"].as_str().filter(|thinking| !thinking.is_empty()) {
                         self.updates.thought(thinking);
                     }
@@ -121,7 +140,17 @@ impl<'a> Turn<'a> {
     }
 
     fn say(&mut self, text: &str) {
-        self.reply.say(self.updates, &self.part.to_string(), text);
+        if self.next_part && !text.is_empty() {
+            self.updates.message("\n\n");
+            self.next_part = false;
+        }
+        self.reply.say(self.updates, self.message.as_deref().unwrap_or_default(), text);
+    }
+
+    /// A steer's turn follows a result of its own, with a blank line between their replies.
+    pub(super) fn next_part(&mut self) {
+        self.message = None;
+        self.next_part = self.reply.said();
     }
 
     fn tool_use(&mut self, block: &Value) {

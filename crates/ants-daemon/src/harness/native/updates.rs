@@ -4,9 +4,9 @@
 use agent_client_protocol::Client;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    ContentBlock, ContentChunk, Cost, PermissionOption, PermissionOptionKind, Plan, RequestPermissionOutcome,
-    RequestPermissionRequest, SessionId, SessionNotification, SessionUpdate, TextContent, ToolCall, ToolCallUpdate,
-    UsageUpdate,
+    ContentBlock, ContentChunk, Cost, MessageId, PermissionOption, PermissionOptionKind, Plan,
+    RequestPermissionOutcome, RequestPermissionRequest, SessionId, SessionNotification, SessionUpdate, TextContent,
+    ToolCall, ToolCallUpdate, UsageUpdate,
 };
 
 use super::Cli;
@@ -34,6 +34,16 @@ impl Updates {
     /// A piece of the reply.
     pub(crate) fn message(&self, text: impl Into<String>) {
         self.send(SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(text)))));
+    }
+
+    /// A piece of reply message `id`, where the CLI names it; an empty id leaves the chunks untagged.
+    pub(crate) fn message_of(&self, id: &str, text: &str) {
+        if id.is_empty() {
+            self.message(text);
+            return;
+        }
+        let chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(text))).message_id(MessageId::new(id));
+        self.send(SessionUpdate::AgentMessageChunk(chunk));
     }
 
     /// A piece of the agent's reasoning.

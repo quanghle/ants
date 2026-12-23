@@ -193,7 +193,7 @@ async fn an_agy_turn_streams_its_steps_and_runs_with_the_ant_settings() {
     let (progress, mut status) = mpsc::channel(32);
     let (spend, mut spent) = mpsc::unbounded_channel();
     let prompt = Prompt { progress: Some(progress), spend: Some(spend), ..Prompt::new("/go") };
-    assert_eq!(session.run(prompt).await.unwrap().text, "Hello\nthere\n");
+    assert_eq!(session.run(prompt).await.unwrap().text, "Hello\n\nthere\n");
     session.close().await;
 
     let args = agy.cli.args(2);

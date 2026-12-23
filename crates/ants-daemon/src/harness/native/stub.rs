@@ -4,7 +4,7 @@
 //! The CLI answers `initialize` with `{name, version, fork, steer}`, `new` and `fork` with `{id}`, `load` with anything,
 //! `prompt` with `{stop, tokens}` and `steer`, which adds `{session, text}` to the running prompt, with `{accepted}`,
 //! failing as [`mapped`] reads. It notifies `update` with `{kind, text}` (`message`,
-//! `thought`), `{kind: "tool", id, title}` or `{kind: "cost", usd}`, and may ask `approve` with `{id, tool}`, answered
+//! `thought`; a `message` may name its `messageId`), `{kind: "tool", id, title}` or `{kind: "cost", usd}`, and may ask `approve` with `{id, tool}`, answered
 //! `{approved}`: asked of the client when the ant asks ants about its tools, else denied. `cancel`
 //! and `close` are notified to it. `mcp` is answered with `{servers}`, each an [`McpServerState`], and `mcp_sign_in`
 //! with `{url}`, the address to sign in at, if any; the browser's return is requested on the loopback.
@@ -111,7 +111,10 @@ async fn route(
                 let Some(updates) = shared.current.locked().clone() else { continue };
                 let text = params["text"].as_str().unwrap_or_default();
                 match params["kind"].as_str() {
-                    Some("message") => updates.message(text),
+                    Some("message") => match params["messageId"].as_str() {
+                        Some(id) => updates.message_of(id, text),
+                        None => updates.message(text),
+                    },
                     Some("thought") => updates.thought(text),
                     Some("tool") => {
                         let id = params["id"].as_str().unwrap_or_default();

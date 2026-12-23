@@ -661,7 +661,7 @@ impl ClaudeSession {
                     let Some(result) = turn.event(event) else { continue };
                     counts.add(token_counts(&result));
                     last = Some(result);
-                    turn.part += 1;
+                    turn.next_part();
                     !states
                 }
             };

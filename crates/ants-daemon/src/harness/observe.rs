@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use agent_client_protocol::v1::schema::{
-    ContentBlock, SessionNotification, SessionUpdate, ToolCall, ToolCallId, ToolCallLocation, ToolCallUpdate,
+    ContentBlock, MessageId, SessionNotification, SessionUpdate, ToolCall, ToolCallId, ToolCallLocation, ToolCallUpdate,
 };
 use ants_proto::{MAX_TOOL_PATHS, PlanStep, StatusUpdate};
 use tokio::sync::{Notify, mpsc};
@@ -14,6 +14,12 @@ use super::Spend;
 /// The prompt in flight, as the session's notifications fill it in.
 pub(super) struct Current {
     pub(super) text: String,
+    /// Whether a nonempty text chunk came, including leading harness notices.
+    pub(super) has_text: bool,
+    /// The last message that supplied nonempty answer text, when ACP named it.
+    pub(super) message: Option<MessageId>,
+    /// A tool call started since that text; it parts untagged messages when their harness gives no IDs.
+    pub(super) tool_since_text: bool,
     /// Whether every piece of the text so far reads as the harness's error or notice
     /// ([`crate::limits::ratelimit::is_error_chunk`]).
     pub(super) errors_only: bool,
@@ -27,6 +33,56 @@ pub(super) struct Current {
     pub(super) spend: Option<mpsc::UnboundedSender<Spend>>,
     pub(super) progress: Option<mpsc::Sender<StatusUpdate>>,
     pub(super) first_output: Option<Arc<OnceLock<tokio::time::Instant>>>,
+}
+
+impl Current {
+    /// Add text of `message` to the reply, returning a separator to stream as progress when it starts another message.
+    fn message(&mut self, message: Option<MessageId>, text: &str) -> Option<&'static str> {
+        let error = crate::limits::ratelimit::is_error_chunk(text);
+        let mut separator = None;
+        if !text.trim().is_empty() {
+            let different = self.message.as_ref().zip(message.as_ref()).is_some_and(|(last, next)| last != next);
+            let untagged = self.message.is_none() || message.is_none();
+            if self.has_text && (different || (untagged && self.tool_since_text)) {
+                separator = separate(&self.text, text);
+                if let Some(separator) = separator {
+                    self.text.push_str(separator);
+                }
+            }
+            if !error {
+                self.errors_only = false;
+                if let Some(first) = self.first_output.take() {
+                    let _ = first.set(tokio::time::Instant::now());
+                }
+            }
+            self.has_text = true;
+            self.message = message;
+            self.tool_since_text = false;
+        }
+        self.text.push_str(text);
+        if self.errors_only && error {
+            self.notices = self.text.len();
+        }
+        separator
+    }
+}
+
+/// The missing line breaks between two messages; a line break supplied by either side is kept as it came.
+fn separate(before: &str, after: &str) -> Option<&'static str> {
+    fn end(text: &str) -> Option<&str> {
+        text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n'))
+    }
+    fn start(text: &str) -> Option<&str> {
+        text.strip_prefix("\r\n").or_else(|| text.strip_prefix('\n'))
+    }
+    let trailing = end(before).map_or(0, |rest| if end(rest).is_some() { 2 } else { 1 });
+    let leading = start(after).map_or(0, |rest| if start(rest).is_some() { 2 } else { 1 });
+    match trailing + leading {
+        0 => Some("\n\n"),
+        1 if before.ends_with("\r\n") || after.starts_with("\r\n") => Some("\r\n"),
+        1 => Some("\n"),
+        _ => None,
+    }
 }
 
 #[derive(Default)]
@@ -49,31 +105,21 @@ impl Observed {
             return;
         }
         let Some(current) = self.current.as_mut() else { return };
-        if let Some(tx) = &current.progress
-            && let Some(update) = progress(&n.update)
-        {
-            // Progress is a hint: one the prompt is too far behind to take is dropped.
-            let _ = tx.try_send(update);
-        }
+        let update = progress(&n.update);
         match n.update {
             SessionUpdate::AgentMessageChunk(chunk) => {
-                if let ContentBlock::Text(t) = chunk.content {
-                    let error = crate::limits::ratelimit::is_error_chunk(&t.text);
-                    if !t.text.trim().is_empty() && !error {
-                        current.errors_only = false;
-                        if let Some(first) = current.first_output.take() {
-                            let _ = first.set(tokio::time::Instant::now());
-                        }
-                    }
-                    current.text.push_str(&t.text);
-                    if current.errors_only && error {
-                        current.notices = current.text.len();
-                    }
+                if let ContentBlock::Text(t) = chunk.content
+                    && let Some(separator) = current.message(chunk.message_id, &t.text)
+                    && let Some(tx) = &current.progress
+                {
+                    let _ = tx.try_send(StatusUpdate::Message { text: separator.to_owned() });
                 }
             }
             SessionUpdate::ToolCall(mut call) => {
                 strip(&mut call);
-                current.tool_calls.insert(call.tool_call_id.clone(), call);
+                if current.tool_calls.insert(call.tool_call_id.clone(), call).is_none() && current.has_text {
+                    current.tool_since_text = true;
+                }
                 if current.max_tool_calls.is_some_and(|max| current.tool_calls.len() > max) {
                     current.too_many.notify_one();
                 }
@@ -85,6 +131,12 @@ impl Observed {
                 }
             }
             _ => {}
+        }
+        if let Some(tx) = &current.progress
+            && let Some(update) = update
+        {
+            // Progress is a hint: one the prompt is too far behind to take is dropped.
+            let _ = tx.try_send(update);
         }
     }
 

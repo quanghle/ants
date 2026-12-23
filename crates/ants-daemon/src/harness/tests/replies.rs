@@ -1,4 +1,7 @@
-//! A reply made only of the error lines a harness prints of a provider limit is a limit, not an answer.
+//! Harness reply segments, streaming, and error lines that are a provider limit rather than an answer.
+
+use agent_client_protocol::v1::schema::MessageId;
+use ants_proto::StatusUpdate;
 
 use super::*;
 
@@ -21,6 +24,171 @@ fn echoing() -> Launch {
         ))
     });
     Launch::with_transport(connect, PathBuf::from("/"), Default::default())
+}
+
+fn message(id: Option<&str>, text: &str) -> SessionUpdate {
+    let chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(text)));
+    let chunk = if let Some(id) = id { chunk.message_id(MessageId::new(id)) } else { chunk };
+    SessionUpdate::AgentMessageChunk(chunk)
+}
+
+fn segmented(updates: Vec<SessionUpdate>) -> Launch {
+    let connect: Connector = Arc::new(move || {
+        let updates = updates.clone();
+        DynConnectTo::new(plain("segments").on_receive_request(
+            async move |prompt: PromptRequest, responder, cx| {
+                for update in &updates {
+                    cx.send_notification(SessionNotification::new(prompt.session_id.clone(), update.clone()))?;
+                }
+                responder.respond(PromptResponse::new(StopReason::EndTurn))
+            },
+            agent_client_protocol::on_receive_request!(),
+        ))
+    });
+    Launch::with_transport(connect, PathBuf::from("/"), Default::default())
+}
+
+fn tool() -> SessionUpdate {
+    SessionUpdate::ToolCall(ToolCall::new("t1", "Read"))
+}
+
+fn tool_end() -> SessionUpdate {
+    SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+        "t1",
+        ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
+    ))
+}
+
+#[tokio::test]
+async fn a_harness_reply_separates_messages_but_keeps_their_chunks_together() {
+    let session = Session::start(
+        &segmented(vec![
+            message(Some("a"), "I will "),
+            message(Some("a"), "read it."),
+            tool(),
+            tool_end(),
+            message(Some("b"), "{"),
+            message(Some("b"), "\"ok\":true}"),
+            message(Some("c"), "After."),
+        ]),
+        None,
+    )
+    .await
+    .unwrap();
+    let (progress, mut updates) = tokio::sync::mpsc::channel(16);
+    let reply = session.run(Prompt { progress: Some(progress), ..Prompt::new("go") }).await.unwrap();
+    assert_eq!(reply.text, "I will read it.\n\n{\"ok\":true}\n\nAfter.");
+    let mut text = String::new();
+    while let Ok(update) = updates.try_recv() {
+        if let StatusUpdate::Message { text: chunk } = update {
+            text.push_str(&chunk);
+        }
+    }
+    assert_eq!(text, reply.text, "streamed progress has the same message boundaries");
+    assert_eq!(session.prompt("again").await.unwrap(), reply.text, "the next prompt starts fresh");
+    session.close().await;
+}
+
+#[tokio::test]
+async fn untagged_chunks_separate_after_a_tool_but_a_known_message_can_continue_through_it() {
+    let session = Session::start(
+        &segmented(vec![
+            message(None, "Before"),
+            message(None, "."),
+            tool(),
+            tool_end(),
+            message(None, "After"),
+            message(None, "."),
+        ]),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(session.prompt("go").await.unwrap(), "Before.\n\nAfter.");
+    session.close().await;
+
+    let session = Session::start(
+        &segmented(vec![
+            message(Some("a"), "Be"),
+            tool(),
+            tool_end(),
+            message(Some("a"), "fore"),
+            message(Some("b"), "\n\nAfter"),
+        ]),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(session.prompt("go").await.unwrap(), "Before\n\nAfter");
+    session.close().await;
+
+    let session =
+        Session::start(&segmented(vec![message(None, " \n"), tool(), tool_end(), message(None, "After")]), None)
+            .await
+            .unwrap();
+    assert_eq!(session.prompt("go").await.unwrap(), " \nAfter", "whitespace before any text is not a segment");
+    session.close().await;
+}
+
+#[tokio::test]
+async fn only_missing_newlines_are_added_to_a_harness_reply() {
+    for (before, after, expected) in [
+        ("Before\n", "After", "Before\n\nAfter"),
+        ("Before", "\nAfter", "Before\n\nAfter"),
+        ("Before\r\n", "After", "Before\r\n\r\nAfter"),
+        ("Before\r\n", "\r\nAfter", "Before\r\n\r\nAfter"),
+        ("Before\n\n", "After", "Before\n\nAfter"),
+    ] {
+        let session = Session::start(&segmented(vec![message(Some("a"), before), message(Some("b"), after)]), None)
+            .await
+            .unwrap();
+        assert_eq!(session.prompt("go").await.unwrap(), expected);
+        session.close().await;
+    }
+}
+
+#[tokio::test]
+async fn error_like_chunks_are_ordinary_text_after_an_answer_begins() {
+    for error in ["Error: the build failed.", "Info: a detail.", "API Error: a detail.", "⚠ a detail."] {
+        let session = Session::start(
+            &segmented(vec![message(Some("a"), "Checking."), message(Some("b"), error), message(Some("b"), " More.")]),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(session.prompt("go").await.unwrap(), format!("Checking.\n\n{error} More."));
+        session.close().await;
+    }
+    let session = Session::start(
+        &segmented(vec![
+            message(Some("a"), "Checking."),
+            message(Some("b"), "Error:"),
+            message(Some("b"), " handling in Rust uses Result."),
+        ]),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(session.prompt("go").await.unwrap(), "Checking.\n\nError: handling in Rust uses Result.");
+    session.close().await;
+}
+
+#[tokio::test]
+async fn leading_error_like_messages_are_separated_without_breaking_retry_notice_stripping() {
+    for (leading, expected) in [
+        ("Error: build failed", "Error: build failed\n\nFixed."),
+        ("Info: Request failed due to a transient API error. Retrying...", "Fixed."),
+        ("⚠ API error (attempt 1): Resource exhausted.\n", "Fixed."),
+    ] {
+        let session = Session::start(
+            &segmented(vec![message(Some("a"), leading), tool(), tool_end(), message(Some("b"), "Fixed.")]),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(session.prompt("go").await.unwrap(), expected);
+        session.close().await;
+    }
 }
 
 #[tokio::test]

@@ -9,14 +9,14 @@ use serde_json::Value;
 
 use super::Updates;
 
-/// A turn's reply and thoughts: a message or thought whose text came in pieces is not sent again whole, and each
-/// message of the reply is set apart from the one before by a blank line.
+/// A turn's reply and thoughts: a message or thought whose text came in pieces is not sent again whole; reply chunks
+/// name their message so the daemon can set it apart from the one before.
 #[derive(Debug, Default)]
 pub(crate) struct Reply {
     /// The messages and thoughts whose text came in pieces, by id.
     streamed: HashSet<String>,
-    /// The message the reply last came from, if any.
-    last: Option<String>,
+    /// Whether any text of the reply was sent.
+    said: bool,
 }
 
 impl Reply {
@@ -30,23 +30,18 @@ impl Reply {
         self.streamed.contains(id)
     }
 
-    /// Add `text` of message `id` to the reply, after a blank line when it starts another message.
+    /// Add `text` of message `id` to the reply.
     pub(crate) fn say(&mut self, updates: &Updates, id: &str, text: &str) {
         if text.is_empty() {
             return;
         }
-        if self.last.as_deref() != Some(id) {
-            if self.last.is_some() {
-                updates.message("\n\n");
-            }
-            self.last = Some(id.to_owned());
-        }
-        updates.message(text);
+        self.said = true;
+        updates.message_of(id, text);
     }
 
     /// Whether the reply said anything yet.
     pub(crate) fn said(&self) -> bool {
-        self.last.is_some()
+        self.said
     }
 
     /// A piece of the text of message `id`.

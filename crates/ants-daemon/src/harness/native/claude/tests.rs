@@ -303,6 +303,46 @@ async fn a_claude_session_streams_its_turn_and_reports_spend() {
 }
 
 #[tokio::test]
+async fn a_claude_turn_separates_assistant_messages_around_a_tool() {
+    let native = Fixture::new("claude-reply-segments", "");
+    let call = json!({ "type": "tool_use", "id": "t1", "name": "Read", "input": { "file_path": "/w/a" } });
+    let turn = vec![
+        init(),
+        message_start("m1"),
+        text("I will "),
+        text("read it."),
+        assistant("m1", json!({ "type": "text", "text": "I will read it." })),
+        assistant("m1", call),
+        tool_result("t1", false),
+        message_start("m2"),
+        text("Found"),
+        text(" it."),
+        assistant("m2", json!({ "type": "text", "text": "Found it." })),
+        assistant("m3", json!({ "type": "text", "text": "More." })),
+        message_start("m4"),
+        thinking("private"),
+        assistant("m4", json!({ "type": "thinking", "thinking": "private" })),
+        assistant("m4", json!({ "type": "text", "text": "Whole." })),
+        result(0.1, json!({})),
+    ];
+    native.script(None, &[vec![signed_in()], turn]);
+    let session = Session::start(&native.launch(ModelSettings::default()), None).await.unwrap();
+    let (reply, updates, _) = run(&session, Prompt::new("go")).await;
+    assert_eq!(reply.unwrap(), "I will read it.\n\nFound it.\n\nMore.\n\nWhole.");
+    let thoughts = updates.iter().filter(|update| matches!(update, StatusUpdate::Thought { .. })).count();
+    assert_eq!(thoughts, 1, "a thought streamed is not sent again whole");
+    let streamed: String = updates
+        .into_iter()
+        .filter_map(|update| match update {
+            StatusUpdate::Message { text } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(streamed, "I will read it.\n\nFound it.\n\nMore.\n\nWhole.");
+    session.close().await;
+}
+
+#[tokio::test]
 async fn a_claude_turn_takes_steers_and_ends_once_idle_with_each_replayed() {
     let native = Fixture::new("claude-steer", "");
     let replay = "!echo {\"isReplay\":true,";

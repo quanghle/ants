@@ -48,6 +48,10 @@ fn message(text: &str) -> String {
     update(json!({ "kind": "message", "text": text }))
 }
 
+fn message_of(id: &str, text: &str) -> String {
+    update(json!({ "kind": "message", "messageId": id, "text": text }))
+}
+
 /// The answer to `initialize`, request 1.
 fn hello() -> String {
     ok(1, json!({ "name": "stub-cli", "version": "1.2.3", "fork": true }))
@@ -207,9 +211,9 @@ async fn a_native_cli_answers_prompts_through_the_translator() {
     let native = Fixture::new("native-prompt", "args = [\"--def\"]\nenv = { DEF = \"def\", SHARED = \"def\" }");
     let usage = vec![
         update(json!({ "kind": "thought", "text": "hmm" })),
-        message("Hello"),
+        message_of("m1", "Hello"),
         update(json!({ "kind": "tool", "id": "t1", "title": "Run tests" })),
-        message(" there"),
+        message_of("m1", " there"),
         update(json!({ "kind": "cost", "usd": 0.25 })),
         end_turn(3, 42),
     ];

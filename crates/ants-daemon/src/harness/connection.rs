@@ -344,6 +344,9 @@ impl Connected<'_> {
         }
         observed.current = Some(Current {
             text: String::new(),
+            has_text: false,
+            message: None,
+            tool_since_text: false,
             errors_only: true,
             notices: 0,
             tool_calls: HashMap::new(),
