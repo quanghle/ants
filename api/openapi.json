@@ -40984,6 +40984,195 @@
       }
     },
     "/v1/colonies/{c}/thread-states/{human}/done": {
+      "delete": {
+        "operationId": "delete_colonies_c_thread_states_human_done",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "human",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "invalid_request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "unauthenticated",
+            "x-ants-codes": [
+              "unauthenticated",
+              "bad_signature",
+              "clock_skew",
+              "replayed",
+              "expired",
+              "revoked"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "forbidden",
+            "x-ants-codes": [
+              "forbidden",
+              "not_yours"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "not_found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "conflict",
+            "x-ants-codes": [
+              "conflict",
+              "idempotency_conflict",
+              "fenced",
+              "refused"
+            ]
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "invalid"
+          },
+          "426": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "version_mismatch"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "rate_limited"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ],
+        "x-ants-policy": {
+          "auth": "device",
+          "capability": null,
+          "roles": [
+            "human",
+            "admin",
+            "keeper",
+            "server"
+          ],
+          "row": "human"
+        },
+        "x-ants-scopes": [
+          "thread-states:<human>"
+        ]
+      },
       "get": {
         "operationId": "get_colonies_c_thread_states_human_done",
         "parameters": [

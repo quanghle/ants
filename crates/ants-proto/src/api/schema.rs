@@ -269,7 +269,8 @@ fn operation_metadata(route: &super::Route, operation: &mut Value) {
     if route.method == "DELETE"
         && (route.path.ends_with("/title")
             || route.path.ends_with("/summary")
-            || route.path == "/v1/colonies/{c}/channels/{name}")
+            || route.path == "/v1/colonies/{c}/channels/{name}"
+            || route.path.ends_with("/done"))
     {
         operation["responses"].as_object_mut().unwrap().remove("200");
         operation["responses"]["204"] = json!({"description":"Deleted"});

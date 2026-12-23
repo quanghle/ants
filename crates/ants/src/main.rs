@@ -78,6 +78,12 @@ enum Command {
     Trail(remote::Trail),
     /// Manage reminders.
     Remind(remote::Remind),
+    /// Read or change notification preferences.
+    Notify(remote::Notify),
+    /// Read token and cost spend.
+    Spend(remote::Spend),
+    /// Ask the configured summary ant for a digest.
+    Digest(remote::Digest),
     /// Show the home status.
     Status(remote::Status),
     /// Watch live progress.
@@ -147,6 +153,9 @@ async fn main() -> Result<()> {
                 Command::Milestone(a) => ("milestone", a.into()),
                 Command::Trail(a) => ("trail", a.into()),
                 Command::Remind(a) => ("remind", a.into()),
+                Command::Notify(a) => ("notify", a.into()),
+                Command::Spend(a) => ("spend", a.into()),
+                Command::Digest(a) => ("digest", a.into()),
                 Command::Status(a) => ("status", a.into()),
                 Command::Watch(a) => ("watch", a.into()),
                 Command::Ant(a) => ("ant", a.into()),

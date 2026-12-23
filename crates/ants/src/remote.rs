@@ -39,6 +39,9 @@ macro_rules! command_args {
     (@put $args:ident, $field:expr, opt, kind) => {
         if let Some(value) = $field { $args.values.extend(["--type".to_owned(), value.to_string()]); }
     };
+    (@put $args:ident, $field:expr, opt, for_duration) => {
+        if let Some(value) = $field { $args.values.extend(["--for".to_owned(), value.to_string()]); }
+    };
     (@put $args:ident, $field:expr, opt, $name:ident) => {
         if let Some(value) = $field { $args.values.extend([format!("--{}", stringify!($name).replace('_', "-")), value.to_string()]); }
     };
@@ -54,6 +57,9 @@ macro_rules! command_args {
     (@put $args:ident, $field:expr, flag, use_it) => { if $field { $args.values.push("--use".to_owned()); } };
     (@put $args:ident, $field:expr, flag, $name:ident) => {
         if $field { $args.values.push(format!("--{}", stringify!($name).replace('_', "-"))); }
+    };
+    (@put $args:ident, $field:expr, opt, kind) => {
+        if let Some(value) = $field { $args.values.extend(["--type".to_owned(), value.to_string()]); }
     };
     (@put $args:ident, $field:expr, list, $name:ident) => {
         for value in $field { $args.values.extend([format!("--{}", stringify!($name).replace('_', "-")), value.to_string()]); }
@@ -86,32 +92,35 @@ command_args!(Chat {});
 command_args!(Ask { recipient: maybe Option<String>, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long)] thread: opt Option<String>, #[arg(long)] reply_to: opt Option<uuid::Uuid>, #[arg(long)] queue: flag bool, #[arg(long)] json: flag bool, #[arg(long)] wait: flag bool, #[arg(long)] follow: flag bool, #[arg(long)] timeout: opt Option<String>, #[arg(long)] attach: pathlist Vec<PathBuf>, #[arg(long)] file: path Option<PathBuf> });
 command_args!(Reply { task: pos String, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long)] json: flag bool, #[arg(long)] wait: flag bool, #[arg(long)] follow: flag bool, #[arg(long)] timeout: opt Option<String> });
 command_args!(Inbox { #[arg(long)] thread: opt Option<String>, #[arg(long)] peek: flag bool, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
-command_args!(Thread { #[arg(default_value = "list")] operation: default String, id: maybe Option<String>, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long)] ant: opt Option<String>, #[arg(long)] owner: opt Option<String>, #[arg(long)] grep: opt Option<String>, #[arg(long)] from: opt Option<String>, #[arg(long)] to: opt Option<String>, #[arg(long)] channel: opt Option<String>, #[arg(long = "type")] kind: opt Option<String>, #[arg(long)] since: opt Option<String>, #[arg(long)] until: opt Option<String>, #[arg(long)] escalated: flag bool, #[arg(long)] pinned: flag bool, #[arg(long)] archived: flag bool, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
-command_args!(Post { channel: pos String, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long)] thread: opt Option<String>, #[arg(long)] json: flag bool });
-command_args!(Notes { thread: pos String, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
+command_args!(Thread { #[arg(default_value = "list")] operation: default String, id: maybe Option<String>, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long)] ant: opt Option<String>, #[arg(long)] owner: opt Option<String>, #[arg(long)] grep: opt Option<String>, #[arg(long)] from: opt Option<String>, #[arg(long)] to: opt Option<String>, #[arg(long)] channel: opt Option<String>, #[arg(long = "type")] kind: opt Option<String>, #[arg(long)] since: opt Option<String>, #[arg(long)] until: opt Option<String>, #[arg(long)] escalated: flag bool, #[arg(long)] pinned: flag bool, #[arg(long)] archived: flag bool, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool, #[arg(long, alias = "clear")] remove: flag bool, #[arg(long = "for")] for_duration: opt Option<String> });
+command_args!(Post { channel: pos String, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long)] thread: opt Option<String>, #[arg(long)] json: flag bool, #[arg(long)] attach: pathlist Vec<PathBuf> });
+command_args!(Notes { thread: pos String, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool, #[arg(long)] attach: pathlist Vec<PathBuf> });
 command_args!(React { message: pos uuid::Uuid, reaction: pos String, #[arg(long)] remove: flag bool });
 command_args!(Answer { message: pos uuid::Uuid, #[arg(num_args = 0..)] picks: many Vec<String>, #[arg(long)] json: flag bool });
 command_args!(Questions { #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
-command_args!(Tools { #[arg(default_value = "list", value_parser = ["list", "show", "decide", "approve", "reject"])] operation: default String, id: maybe Option<String>, verdict: maybe Option<String>, #[arg(long)] always: flag bool, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
+command_args!(Tools { #[arg(default_value = "list", value_parser = ["list", "show", "decide", "approve", "reject"])] operation: default String, id: maybe Option<String>, verdict: maybe Option<String>, #[arg(long)] always: flag bool, #[arg(long)] rule: flag bool, #[arg(long)] config: path Option<PathBuf>, #[arg(long)] note: opt Option<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
 command_args!(Dead { #[arg(default_value = "list", value_parser = ["list", "replay", "drop"])] operation: default String, id: maybe Option<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
 command_args!(Queue { ant: pos String, #[arg(long)] json: flag bool });
 command_args!(Cancel { ant: pos String, thread: pos String });
 command_args!(Withdraw { ant: pos String, target: pos String, message: maybe Option<String>, #[arg(long)] thread: opt Option<String> });
-command_args!(Channel { #[arg(default_value = "list", value_parser = ["list", "show"])] operation: default String, name: maybe Option<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
+command_args!(Channel { #[arg(default_value = "list")] operation: default String, name: maybe Option<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool, #[arg(long)] member: list Vec<String>, #[arg(long)] messenger: opt Option<String>, #[arg(long)] default_messenger: flag bool, #[arg(long)] owner: opt Option<String>, #[arg(long)] no_owner: flag bool, #[arg(long)] description: opt Option<String>, #[arg(long)] no_description: flag bool });
 command_args!(Colony { operation: maybe Option<String>, name: maybe Option<String>, #[arg(long)] config: path Option<PathBuf>, #[arg(long = "use")] use_it: flag bool, #[arg(long)] team: opt Option<String>, #[arg(long)] trails: opt Option<String>, #[arg(long)] navigator: opt Option<String>, #[arg(long)] json: flag bool });
 command_args!(Attachment { #[arg(value_parser = ["get"])] operation: pos String, handle: pos String, #[arg(short = 'o', long)] output: path Option<PathBuf> });
-command_args!(Team { #[arg(default_value = "list", value_parser = ["list", "show"])] operation: default String, name: maybe Option<String>, #[arg(long)] json: flag bool });
+command_args!(Team { #[arg(default_value = "list")] operation: default String, name: maybe Option<String>, #[arg(num_args = 0..)] members: many Vec<String>, #[arg(long)] json: flag bool, #[arg(long)] lead: opt Option<String>, #[arg(long)] no_lead: flag bool, #[arg(long)] member: list Vec<String>, #[arg(long)] description: opt Option<String>, #[arg(long)] no_description: flag bool });
 command_args!(Task { #[arg(default_value = "list")] operation: default String, id: maybe Option<String>, #[arg(num_args = 0..)] words: many Vec<String>, #[arg(long)] board: opt Option<String>, #[arg(long)] title: opt Option<String>, #[arg(long)] body: opt Option<String>, #[arg(long)] acceptance: opt Option<String>, #[arg(long)] kind: opt Option<String>, #[arg(long)] area: opt Option<String>, #[arg(long)] assignee: opt Option<String>, #[arg(long)] priority: opt Option<String>, #[arg(long)] parent: opt Option<String>, #[arg(long)] reason: opt Option<String>, #[arg(long)] failed: flag bool, #[arg(long)] recoverable: flag bool, #[arg(long)] all: flag bool, #[arg(long)] state: opt Option<String>, #[arg(long)] json: flag bool });
 command_args!(Board { #[arg(default_value = "list", value_parser = ["list", "show", "tasks", "blockers"])] operation: default String, name: maybe Option<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
 command_args!(Milestone { #[arg(default_value = "list", value_parser = ["list", "show"])] operation: default String, id: maybe Option<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
 command_args!(Trail { #[arg(default_value = "list")] operation: default String, name: maybe Option<String>, #[arg(long)] file: path Option<PathBuf>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
-command_args!(Remind { #[arg(default_value = "list", value_parser = ["list", "set"])] operation: default String, #[arg(long)] file: path Option<PathBuf> });
+command_args!(Remind { #[arg(default_value = "list", value_parser = ["list", "set", "clear"])] operation: default String, target: maybe Option<String>, when: maybe Option<String>, #[arg(num_args = 0..)] note: many Vec<String>, #[arg(long)] file: path Option<PathBuf>, #[arg(long)] json: flag bool });
+command_args!(Notify { #[arg(default_value = "status")] operation: default String, when: maybe Option<String>, #[arg(long)] json: flag bool });
+command_args!(Spend { ant: maybe Option<String>, #[arg(long)] thread: opt Option<String>, #[arg(long)] days: opt Option<String>, #[arg(long)] json: flag bool });
+command_args!(Digest { #[arg(long)] since: opt Option<String>, #[arg(long)] json: flag bool });
 command_args!(Status {});
 command_args!(Watch { #[arg(long)] scope: list Vec<String>, #[arg(long)] stream: opt Option<String>, #[arg(long)] json: flag bool });
 command_args!(Ant { #[arg(default_value = "list", value_parser = ["list", "show", "memories", "orders", "moves", "avatar"])] operation: default String, name: maybe Option<String>, #[arg(long)] json: flag bool, #[arg(long, conflicts_with = "reset")] seed: opt Option<String>, #[arg(long)] reset: flag bool, #[arg(long, conflicts_with = "auto_color")] color: opt Option<String>, #[arg(long)] auto_color: flag bool, #[arg(long)] idempotency_key: opt Option<uuid::Uuid> });
 command_args!(Machines {});
 command_args!(Renew { file: pathpos Option<PathBuf>, #[arg(long)] store_key: flag bool });
-command_args!(Keys { #[arg(default_value = "list", value_parser = ["list"])] operation: default String });
+command_args!(Keys { #[arg(default_value = "list")] operation: default String, #[arg(num_args = 0..)] files: many Vec<String> });
 
 #[derive(clap::Args, Debug, Default)]
 pub(crate) struct Args {
@@ -308,6 +317,24 @@ fn stored_credential_text_names_both_public_keys_without_their_seeds() {
     let mixed = credential_text("jwt", &key, &xkey, true, false).unwrap();
     assert_eq!(block(&mixed, "ANTS STORED NKEY").as_deref(), Some(key.public_key().as_str()));
     assert_eq!(block(&mixed, "ANTS XKEY SEED"), Some(xkey.seed().unwrap()));
+}
+
+#[test]
+fn key_removal_is_local_and_natural_reminders_reject_invalid_times() {
+    let directory = std::env::temp_dir().join(format!("ants-cli-keys-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir(&directory).unwrap();
+    let credentials = directory.join("invalid.creds");
+    std::fs::write(&credentials, [0xff]).unwrap();
+    assert!(keys_local("remove", &credentials).is_ok());
+    assert!(!credentials.exists());
+    std::fs::remove_dir(directory).unwrap();
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-23T23:00:00Z").unwrap().with_timezone(&chrono::Utc);
+    assert_eq!(reminder_due(now, "2h").unwrap(), now + chrono::Duration::hours(2));
+    assert_eq!(reminder_due(now, "tomorrow").unwrap().to_rfc3339(), "2026-12-24T09:00:00+00:00");
+    assert_eq!(reminder_due(now, "2026-12-25T10:00:00+01:00").unwrap().to_rfc3339(), "2026-12-25T09:00:00+00:00");
+    assert!(reminder_due(now, "09:15").unwrap() > now);
+    assert!(reminder_due(now, "2026-12-26T09:15").unwrap() > now);
+    assert!(reminder_due(now, "not-a-time").is_err());
 }
 
 #[test]
@@ -550,6 +577,61 @@ fn store_write(key: &str, seed: &str) -> Result<()> {
     Ok(())
 }
 
+fn keys_local(op: &str, path: &Path) -> Result<()> {
+    anyhow::ensure!(matches!(op, "store" | "unstore" | "remove"), "unsupported keys operation {op}");
+    if op == "remove" {
+        std::fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?;
+        println!("removed {}", path.display());
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let jwt = block(&text, "NATS USER JWT").context("no user JWT in credentials")?;
+    let (claims, _) = ants_proto::verified_jwt(&jwt)?;
+    let nkey = if let Some(stored) = block(&text, "ANTS STORED NKEY") {
+        anyhow::ensure!(stored == claims.sub, "stored NKey does not match the credentials");
+        (stored, None)
+    } else {
+        let seed = block(&text, "USER NKEY SEED").context("no NKey seed in credentials")?;
+        let key = KeyPair::from_seed(&seed)?;
+        anyhow::ensure!(key.public_key() == claims.sub, "NKey does not match the credentials");
+        (key.public_key(), Some(seed))
+    };
+    let xkey_record = if let Some(stored) = block(&text, "ANTS STORED XKEY") {
+        (stored, None)
+    } else if let Some(seed) = block(&text, "ANTS XKEY SEED") {
+        (nkeys::XKey::from_seed(&seed)?.public_key(), Some(seed))
+    } else {
+        bail!("no device encryption seed in credentials")
+    };
+    let mut resolved = Vec::new();
+    for (public, seed) in [&nkey, &xkey_record] {
+        let found = if let Some(seed) = seed {
+            seed.clone()
+        } else {
+            store_read(public)?.with_context(|| format!("OS credential store has no {public}"))?
+        };
+        resolved.push(found);
+    }
+    let key = KeyPair::from_seed(&resolved[0])?;
+    let xkey = nkeys::XKey::from_seed(&resolved[1])?;
+    anyhow::ensure!(
+        key.public_key() == nkey.0 && xkey.public_key() == xkey_record.0,
+        "credential keys do not match the stored public keys"
+    );
+    if op == "store" {
+        if nkey.1.is_some() {
+            store_write(&key.public_key(), &resolved[0])?;
+        }
+        if block(&text, "ANTS STORED XKEY").is_none() {
+            store_write(&xkey.public_key(), &resolved[1])?;
+        }
+    }
+    let text = credential_text(&jwt, &key, &xkey, op == "store", op == "store")?;
+    atomic_write(path, &text, true)?;
+    println!("{} {}", op, path.display());
+    Ok(())
+}
+
 fn device(path: Option<&Path>, colony: Option<&str>) -> Result<Device> {
     let path = match path {
         Some(path) => explicit_path(path)?,
@@ -722,6 +804,13 @@ fn option_value(arg: &str) -> bool {
         "--team",
         "--trails",
         "--navigator",
+        "--member",
+        "--messenger",
+        "--description",
+        "--lead",
+        "--days",
+        "--for",
+        "--note",
     ]
     .contains(&arg)
 }
@@ -1043,6 +1132,25 @@ pub(crate) async fn run(
         let words = words(&args);
         if matches!(words.first().map(String::as_str), Some("list" | "use" | "add" | "remove")) {
             return colony_profiles(&args, colony);
+        }
+    }
+    if command == "keys" {
+        let words = words(&args);
+        if let Some(op) = words.first().filter(|op| matches!(op.as_str(), "store" | "unstore" | "remove")) {
+            let paths = if words.len() > 1 {
+                words[1..].iter().map(PathBuf::from).collect()
+            } else if let Some(path) = creds {
+                vec![explicit_path(path)?]
+            } else {
+                vec![match configured_path(colony, "creds", false)? {
+                    Some(path) => path,
+                    None => device(None, colony)?.path,
+                }]
+            };
+            for path in paths {
+                keys_local(op, &path)?;
+            }
+            return Ok(());
         }
     }
     let colony_default = configured(None, "colony", false)?;
@@ -1413,12 +1521,17 @@ async fn dispatch(api: &HttpApi, base: &str, human: &UserId, args: &[String], co
             let channel = channel.trim_start_matches('#').parse()?;
             let text = words.join(" ");
             let thread = value(args, "--thread").map(|v| v.parse()).transpose()?;
-            let post = match thread {
+            let mut post = match thread {
                 Some(thread) => ChannelPost::on_thread(channel, thread, human.clone(), text),
                 None => ChannelPost::new(channel, human.clone(), text),
             };
             let id = post.id;
-            output(client(api, base, human).http_write_message(WritableMessage::Channel(Box::new(post)), &id).await?)
+            let client = client(api, base, human);
+            for (attachment, bytes) in attachments(args)? {
+                client.http_attachment(&post.attachment_handle(attachment.id), &attachment, bytes).await?;
+                post.attachments.push(attachment);
+            }
+            output(client.http_write_message(WritableMessage::Channel(Box::new(post)), &id).await?)
         }
         _ => dispatch_threads(api, base, human, args, command).await,
     }
@@ -1439,9 +1552,14 @@ async fn dispatch_threads(api: &HttpApi, base: &str, human: &UserId, args: &[Str
                 .await?;
                 return output(page);
             }
-            let post = NotesPost::new(thread.parse()?, human.clone(), words.join(" "));
+            let mut post = NotesPost::new(thread.parse()?, human.clone(), words.join(" "));
             let id = post.id;
-            output(client(api, base, human).http_write_message(WritableMessage::Notes(post), &id).await?)
+            let client = client(api, base, human);
+            for (attachment, bytes) in attachments(args)? {
+                client.http_attachment(&post.attachment_handle(attachment.id), &attachment, bytes).await?;
+                post.attachments.push(attachment);
+            }
+            output(client.http_write_message(WritableMessage::Notes(post), &id).await?)
         }
         "thread" => {
             let words = words(args);
@@ -1509,6 +1627,10 @@ async fn dispatch_threads(api: &HttpApi, base: &str, human: &UserId, args: &[Str
                     )
                     .await?,
                 ),
+                "title" | "done" | "undone" | "pin" | "unpin" | "archive" | "unarchive" | "mute" | "unmute"
+                | "tldr" => {
+                    thread_change(api, base, human, args, op, target.context("give a thread")?, &words[2..]).await
+                }
                 _ => bail!("unsupported thread operation {op}"),
             }
         }
@@ -1577,6 +1699,9 @@ async fn dispatch_reads(api: &HttpApi, base: &str, human: &UserId, args: &[Strin
         }
         "team" => {
             let words = words(args);
+            if words.first().is_some_and(|v| !matches!(v.as_str(), "list" | "show")) {
+                return team_change(api, base, human, args, &words).await;
+            }
             if words.first().is_some_and(|v| v == "list") || words.is_empty() {
                 return output(client(api, base, human).teams().await?);
             }
@@ -1850,6 +1975,9 @@ async fn dispatch_actions(api: &HttpApi, base: &str, human: &UserId, args: &[Str
         }
         "channel" => {
             let words = words(args);
+            if words.first().is_some_and(|v| !matches!(v.as_str(), "list" | "show")) {
+                return channel_change(api, base, human, args, &words).await;
+            }
             if words.is_empty() || words.first().is_some_and(|v| v == "list") {
                 return output(
                     call(api, request("GET", format!("{}{}", path(base, "channels"), query(args)), None::<()>, None)?)
@@ -1915,6 +2043,16 @@ async fn dispatch_misc(api: &HttpApi, base: &str, human: &UserId, args: &[String
                 anyhow::ensure!(words.len() == 2, "tools show takes only a request");
                 return output(tool_request(api, base, &target).await?);
             }
+            anyhow::ensure!(
+                !flag(args, "--rule") && value(args, "--config").is_none(),
+                "tools --rule needs local config and daemon reload; no public route exists"
+            );
+            if let Some(note) = value(args, "--note") {
+                anyhow::ensure!(
+                    op == "reject" && !note.trim().is_empty(),
+                    "--note takes nonempty text on tools reject"
+                );
+            }
             let verdict = match op {
                 "decide" => {
                     anyhow::ensure!(words.len() == 3, "tools decide takes a request and verdict");
@@ -1943,28 +2081,85 @@ async fn dispatch_misc(api: &HttpApi, base: &str, human: &UserId, args: &[String
                 id: target.clone(),
                 decision: serde_json::json!({"request_id":target,"verdict":verdict}),
             };
-            output(
-                call(
-                    api,
-                    request(
-                        "POST",
-                        path(base, &format!("tool-requests/{}/decision", id(&target))),
-                        Some(body),
-                        Some(&key),
-                    )?,
-                )
-                .await?,
+            let result = call(
+                api,
+                request(
+                    "POST",
+                    path(base, &format!("tool-requests/{}/decision", id(&target))),
+                    Some(body),
+                    Some(&key),
+                )?,
             )
+            .await?;
+            if let Some(note) = value(args, "--note") {
+                tool_note(api, base, human, &target, note).await?;
+            }
+            output(result)
         }
         "queue" | "cancel" | "withdraw" => queue(api, base, human, args, command).await,
         "remind" => reminders(api, base, human, args).await,
-        "keys" => {
-            let tail = format!("device-keys?human={human}");
-            output(call(api, request("GET", path(base, &tail), None::<()>, None)?).await?)
-        }
+        "notify" => notify(api, base, human, args).await,
+        "spend" => spend(api, base, args).await,
+        "digest" => digest(api, base, human, args).await,
+        "keys" => keys(api, base, human, args).await,
         "attachment" => attachment(api, base, args).await,
         _ => bail!("unknown command {command}"),
     }
+}
+
+async fn tool_note(api: &HttpApi, base: &str, human: &UserId, target: &str, note: String) -> Result<()> {
+    let request = tool_request(api, base, target).await?;
+    let ant = request.get("ant").and_then(serde_json::Value::as_str).context("tool request has no ant")?;
+    let thread = request.get("thread_id").and_then(serde_json::Value::as_str).context("tool request has no thread")?;
+    let args = vec!["--thread".to_owned(), thread.to_owned(), format!("@{ant}"), note];
+    send(api, base, human, &args, &words(&args)).await
+}
+
+async fn keys(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> Result<()> {
+    let words = words(args);
+    let op = words.first().map_or("list", String::as_str);
+    if op == "list" {
+        let tail = format!("device-keys?human={human}");
+        return output(call(api, request("GET", path(base, &tail), None::<()>, None)?).await?);
+    }
+    let paths = if words.len() > 1 {
+        words[1..].iter().map(PathBuf::from).collect()
+    } else {
+        let path = value(args, "--creds")
+            .map(PathBuf::from)
+            .or(configured_path(value(args, "--colony").as_deref(), "creds", false)?)
+            .context("give credentials file(s) or select --creds")?;
+        vec![path]
+    };
+    for path in paths {
+        keys_local(op, &path)?;
+    }
+    Ok(())
+}
+
+async fn spend(api: &HttpApi, base: &str, args: &[String]) -> Result<()> {
+    let words = words(args);
+    let tail = words.first().map_or_else(|| "spend".to_owned(), |ant| format!("spend/{}", id(ant)));
+    let mut params = Vec::new();
+    for (key, flag) in [("days", "--days"), ("thread", "--thread")] {
+        if let Some(value) = value(args, flag) {
+            params.push(format!("{key}={}", id(&value)));
+        }
+    }
+    let suffix = if params.is_empty() { String::new() } else { format!("?{}", params.join("&")) };
+    output(call(api, request("GET", path(base, &format!("{tail}{suffix}")), None::<()>, None)?).await?)
+}
+
+async fn digest(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> Result<()> {
+    let mut params = vec!["limit=50".to_owned()];
+    if let Some(since) = value(args, "--since") {
+        params.push(format!("since={}", id(&since)));
+    }
+    let threads =
+        call(api, request("GET", path(base, &format!("threads?{}", params.join("&"))), None::<()>, None)?).await?;
+    let ant = configured(None, "summary_ant", false)?.unwrap_or_else(|| "system-messenger".to_owned());
+    let text = format!("Digest of active threads in 120 words or fewer:\n{}", safe_json(threads)?);
+    send(api, base, human, args, &[format!("@{ant}"), text]).await
 }
 
 async fn queue(api: &HttpApi, base: &str, human: &UserId, args: &[String], command: &str) -> Result<()> {
@@ -2042,14 +2237,424 @@ async fn attachment(api: &HttpApi, base: &str, args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn attachments(args: &[String]) -> Result<Vec<(ants_proto::Attachment, Vec<u8>)>> {
+    use sha2::Digest as _;
+    let mut attachments = Vec::new();
+    for path in args.windows(2).filter(|pair| pair[0] == "--attach").map(|pair| Path::new(&pair[1])) {
+        let bytes = std::fs::read(path)?;
+        let name = path.file_name().and_then(|n| n.to_str()).context("attachment needs a UTF-8 file name")?;
+        let digest = data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(&bytes));
+        let size = u64::try_from(bytes.len())?;
+        attachments.push((ants_proto::Attachment::new(name, ants_proto::guess_mime(name), size, digest)?, bytes));
+    }
+    ants_proto::check_attachments(&attachments.iter().map(|(attachment, _)| attachment.clone()).collect::<Vec<_>>())?;
+    Ok(attachments)
+}
+
+async fn revision_read<T: serde::de::DeserializeOwned>(api: &HttpApi, tail: &str) -> Result<(T, Option<String>)> {
+    let answer = api.call(request("GET", tail.to_owned(), None::<()>, None)?).await?;
+    if answer.status >= 400 {
+        return Err(answer.into_error().into());
+    }
+    let rev = answer.header_value("etag").map(str::to_owned);
+    Ok((serde_json::from_slice(&answer.body)?, rev))
+}
+
+async fn revision_write<T: Serialize>(
+    api: &HttpApi,
+    tail: &str,
+    body: &T,
+    revision: Option<String>,
+) -> Result<serde_json::Value> {
+    let key = uuid::Uuid::now_v7().to_string();
+    let mut request = request("PUT", tail.to_owned(), Some(body), Some(&key))?;
+    if let Some(rev) = revision {
+        request = request.header("If-Match", rev);
+    }
+    call(api, request).await
+}
+
+async fn thread_change(
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    args: &[String],
+    op: &str,
+    target: &str,
+    text: &[String],
+) -> Result<()> {
+    let thread: ants_proto::ThreadId = target.parse()?;
+    if op == "tldr" {
+        let tail = path(base, &format!("threads/{}/summary", id(target)));
+        return output(call(api, request("GET", tail, None::<()>, None)?).await?);
+    }
+    if op == "title" {
+        return thread_title(api, base, human, args, &thread, text).await;
+    }
+    if matches!(op, "mute" | "unmute") {
+        return notify_thread(api, base, human, args, &thread, op).await;
+    }
+    if matches!(op, "done" | "undone") {
+        let tail = path(base, &format!("thread-states/{human}/done?thread={}", id(target)));
+        if op == "undone" {
+            let answer = api.call(request("GET", tail.clone(), None::<()>, None)?).await?;
+            if answer.status == 404 {
+                return Ok(());
+            }
+            if answer.status >= 400 {
+                return Err(answer.into_error().into());
+            }
+            let rev = answer.header_value("etag").map(str::to_owned);
+            let mut req = request("DELETE", tail, None::<()>, Some(&uuid::Uuid::now_v7().to_string()))?;
+            if let Some(rev) = rev {
+                req = req.header("If-Match", rev);
+            }
+            let answer = api.call(req).await?;
+            if answer.status >= 400 {
+                return Err(answer.into_error().into());
+            }
+            return Ok(());
+        }
+        let after = latest_thread_seq(api, base, target).await?;
+        let rev = match revision_read::<serde_json::Value>(api, &tail).await {
+            Ok((_, rev)) => rev,
+            Err(error)
+                if error
+                    .downcast_ref::<ApiError>()
+                    .is_some_and(|error| error.http_answer().is_some_and(|answer| answer.status == 404)) =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        return output(
+            revision_write(api, &tail, &ants_proto::ThreadDone::new(thread, human.clone(), after), rev).await?,
+        );
+    }
+    let tail = path(base, &format!("thread-states/{human}/marks"));
+    for _ in 0..3 {
+        let (mut marks, rev): (ants_proto::ThreadMarks, _) = revision_read(api, &tail).await?;
+        let after =
+            if op == "archive" { latest_thread_seq(api, base, target).await? } else { ants_proto::LogSeq::ZERO };
+        match op {
+            "pin" => {
+                marks.pin(&thread);
+            }
+            "unpin" => {
+                marks.unpin(&thread);
+            }
+            "archive" => {
+                marks.archive(&thread, after);
+            }
+            "unarchive" => {
+                marks.unarchive(&thread);
+            }
+            _ => unreachable!(),
+        }
+        match revision_write(api, &tail, &marks, rev).await {
+            Err(error)
+                if error
+                    .downcast_ref::<ApiError>()
+                    .is_some_and(|error| error.http_answer().is_some_and(|answer| answer.status == 409)) =>
+            {
+                continue;
+            }
+            result => return output(result?),
+        }
+    }
+    bail!("thread marks changed repeatedly; try again")
+}
+
+async fn latest_thread_seq(api: &HttpApi, base: &str, target: &str) -> Result<ants_proto::LogSeq> {
+    let tail = path(base, &format!("threads/{}/messages?limit=1", id(target)));
+    let page: ants_proto::api::Page<serde_json::Value> =
+        serde_json::from_value(call(api, request("GET", tail, None::<()>, None)?).await?)?;
+    Ok(ants_proto::LogSeq::of_stream(
+        page.items.iter().filter_map(|item| item.get("seq").and_then(serde_json::Value::as_u64)).max().unwrap_or(0),
+    ))
+}
+
+async fn thread_title(
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    args: &[String],
+    thread: &ants_proto::ThreadId,
+    text: &[String],
+) -> Result<()> {
+    let tail = path(base, &format!("threads/{}/title", id(thread.as_str())));
+    if text.is_empty() {
+        if flag(args, "--remove") {
+            let (_, rev) = revision_read::<serde_json::Value>(api, &tail).await?;
+            let mut req = request("DELETE", tail, None::<()>, Some(&uuid::Uuid::now_v7().to_string()))?;
+            if let Some(rev) = rev {
+                req = req.header("If-Match", rev);
+            }
+            let answer = api.call(req).await?;
+            if answer.status >= 400 {
+                return Err(answer.into_error().into());
+            }
+            return Ok(());
+        }
+        return output(call(api, request("GET", tail, None::<()>, None)?).await?);
+    }
+    let title = ants_proto::ThreadTitle::new(thread.clone(), &text.join(" "), human.clone())?;
+    let rev = match revision_read::<serde_json::Value>(api, &tail).await {
+        Ok((_, rev)) => rev,
+        Err(error)
+            if error
+                .downcast_ref::<ApiError>()
+                .is_some_and(|error| error.http_answer().is_some_and(|answer| answer.status == 404)) =>
+        {
+            None
+        }
+        Err(error) => return Err(error),
+    };
+    output(revision_write(api, &tail, &title, rev).await?)
+}
+
+async fn team_change(api: &HttpApi, base: &str, human: &UserId, args: &[String], words: &[String]) -> Result<()> {
+    let op = words[0].as_str();
+    let name = words.get(1).context("give a team")?.parse::<UserId>()?;
+    let mut ops = Vec::new();
+    match op {
+        "create" => ops.push(ants_proto::TeamOp::CreateTeam {
+            team: name.clone(),
+            lead: value(args, "--lead").map(|v| v.parse()).transpose()?,
+            description: value(args, "--description"),
+            owner: None,
+        }),
+        "delete" => ops.push(ants_proto::TeamOp::DeleteTeam { team: name.clone() }),
+        "set" => {
+            if let Some(lead) = value(args, "--lead") {
+                ops.push(ants_proto::TeamOp::SetLead { ant: lead.parse()? });
+            }
+            if flag(args, "--no-lead") {
+                ops.push(ants_proto::TeamOp::ClearLead);
+            }
+            if let Some(description) = value(args, "--description") {
+                ops.push(ants_proto::TeamOp::SetDescription { description });
+            }
+            if flag(args, "--no-description") {
+                ops.push(ants_proto::TeamOp::ClearDescription);
+            }
+        }
+        "add" | "remove" => {
+            let mut members = words[2..].to_vec();
+            members.extend(args.windows(2).filter(|p| p[0] == "--member").map(|p| p[1].clone()));
+            anyhow::ensure!(!members.is_empty(), "give a member");
+            for member in members {
+                let member = member.parse()?;
+                ops.push(if op == "add" {
+                    ants_proto::TeamOp::AddMember { member }
+                } else {
+                    ants_proto::TeamOp::RemoveMember { member }
+                });
+            }
+        }
+        _ => bail!("unsupported team operation {op}"),
+    }
+    anyhow::ensure!(!ops.is_empty(), "give a team change");
+    let tail = path(base, "teams");
+    for _ in 0..3 {
+        let (directory, rev): (ants_proto::TeamDirectory, _) = revision_read(api, &tail).await?;
+        let last = rev.and_then(|rev| rev.trim_matches('"').parse().ok()).context("team directory has no revision")?;
+        let parent = if op == "delete" {
+            directory.holder(&name).map_or_else(|| name.clone(), |team| team.team.clone())
+        } else {
+            name.clone()
+        };
+        let req = ants_proto::TeamAdminRequest::new(human.clone(), parent, ops.clone(), last);
+        let key = req.id.to_string();
+        let result: ants_proto::TeamAdminReply =
+            serde_json::from_value(call(api, request("POST", tail.clone(), Some(req), Some(&key))?).await?)?;
+        match result.outcome {
+            ants_proto::TeamAdminOutcome::Changed => continue,
+            ants_proto::TeamAdminOutcome::Refused { refusal } => return Err(anyhow::Error::msg(refusal.to_string())),
+            ants_proto::TeamAdminOutcome::Applied { .. } => return output(result),
+            ants_proto::TeamAdminOutcome::Repair { .. } => bail!("unexpected team repair outcome"),
+        }
+    }
+    bail!("team directory changed repeatedly; try again")
+}
+
+async fn channel_change(api: &HttpApi, base: &str, human: &UserId, args: &[String], words: &[String]) -> Result<()> {
+    let op = words[0].as_str();
+    let name = words.get(1).context("give a channel")?.trim_start_matches('#').parse()?;
+    if matches!(op, "create" | "delete") {
+        bail!("no public channel {op} route; human channel creation and deletion remain unavailable");
+    }
+    if op == "notify" {
+        let level = words.get(2).map(|v| v.parse()).transpose().map_err(anyhow::Error::msg)?;
+        return notify_channel(api, base, human, &name, level).await;
+    }
+    let mut ops = Vec::new();
+    match op {
+        "create" | "set" | "add" | "remove" => {
+            if let Some(messenger) = value(args, "--messenger") {
+                ops.push(ants_proto::ChannelOp::SetMessenger { ant: messenger.parse()? });
+            }
+            if flag(args, "--default-messenger") {
+                ops.push(ants_proto::ChannelOp::ClearMessenger);
+            }
+            if let Some(description) = value(args, "--description") {
+                ops.push(ants_proto::ChannelOp::SetDescription { description });
+            }
+            if flag(args, "--no-description") {
+                ops.push(ants_proto::ChannelOp::ClearDescription);
+            }
+            for member in args.windows(2).filter(|p| p[0] == "--member") {
+                let ant = member[1].parse()?;
+                ops.push(if op == "remove" {
+                    ants_proto::ChannelOp::RemoveMember { ant }
+                } else {
+                    ants_proto::ChannelOp::AddMember { ant }
+                });
+            }
+        }
+        _ => bail!("unsupported channel operation {op}"),
+    }
+    anyhow::ensure!(!ops.is_empty(), "give a channel change");
+    let req = ants_proto::ChannelAdminRequest::new(name, human.clone(), ants_proto::ThreadId::generate(), ops);
+    let tail = path(base, &format!("channels/{}/admin", id(req.channel.as_str())));
+    let key = req.id.to_string();
+    let result: ants_proto::ChannelAdminReply =
+        serde_json::from_value(call(api, request("POST", tail, Some(req), Some(&key))?).await?)?;
+    if let ants_proto::ChannelAdminOutcome::Refused { refusal } = &result.outcome {
+        bail!("{refusal}");
+    }
+    output(result)
+}
+
+async fn notify(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> Result<()> {
+    let words = words(args);
+    let op = words.first().map_or("status", String::as_str);
+    let tail = path(base, &format!("notifications/{human}"));
+    if matches!(op, "show" | "status") {
+        return output(call(api, request("GET", tail, None::<()>, None)?).await?);
+    }
+    anyhow::ensure!(matches!(op, "snooze" | "resume"), "unsupported notify operation {op}");
+    for _ in 0..3 {
+        let (mut prefs, rev): (ants_proto::NotifyPrefs, _) = revision_read(api, &tail).await?;
+        prefs.snoozed_until = if op == "snooze" {
+            Some(chrono::Utc::now() + chrono::Duration::from_std(duration(words.get(1).context("give a duration")?)?)?)
+        } else {
+            None
+        };
+        match revision_write(api, &tail, &prefs, rev).await {
+            Err(error)
+                if error
+                    .downcast_ref::<ApiError>()
+                    .is_some_and(|error| error.http_answer().is_some_and(|answer| answer.status == 409)) =>
+            {
+                continue;
+            }
+            result => return output(result?),
+        }
+    }
+    bail!("notification preferences changed repeatedly; try again")
+}
+
+async fn notify_channel(
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    channel: &ants_proto::ChannelId,
+    level: Option<ants_proto::ChannelNotify>,
+) -> Result<()> {
+    let tail = path(base, &format!("notifications/{human}"));
+    for _ in 0..3 {
+        let (mut prefs, rev): (ants_proto::NotifyPrefs, _) = revision_read(api, &tail).await?;
+        if let Some(level) = level {
+            if level == ants_proto::ChannelNotify::default() {
+                prefs.channels.remove(channel);
+            } else {
+                prefs.channels.insert(channel.clone(), level);
+            }
+        } else {
+            return output(
+                serde_json::json!({"channel":channel,"human":human,"level":prefs.channels.get(channel).copied().unwrap_or_default()}),
+            );
+        }
+        match revision_write(api, &tail, &prefs, rev).await {
+            Err(error)
+                if error
+                    .downcast_ref::<ApiError>()
+                    .is_some_and(|error| error.http_answer().is_some_and(|answer| answer.status == 409)) =>
+            {
+                continue;
+            }
+            result => return output(result?),
+        }
+    }
+    bail!("notification preferences changed repeatedly; try again")
+}
+
+async fn notify_thread(
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    args: &[String],
+    thread: &ants_proto::ThreadId,
+    op: &str,
+) -> Result<()> {
+    let tail = path(base, &format!("notifications/{human}"));
+    for _ in 0..3 {
+        let (mut prefs, rev): (ants_proto::NotifyPrefs, _) = revision_read(api, &tail).await?;
+        if op == "mute" {
+            let words = words(args);
+            let until = value(args, "--for").or_else(|| words.get(2).cloned()).unwrap_or_else(|| "30d".to_owned());
+            prefs.muted.insert(thread.clone(), chrono::Utc::now() + chrono::Duration::from_std(duration(&until)?)?);
+        } else {
+            prefs.muted.remove(thread);
+        }
+        match revision_write(api, &tail, &prefs, rev).await {
+            Err(error)
+                if error
+                    .downcast_ref::<ApiError>()
+                    .is_some_and(|error| error.http_answer().is_some_and(|answer| answer.status == 409)) =>
+            {
+                continue;
+            }
+            result => return output(result?),
+        }
+    }
+    bail!("notification preferences changed repeatedly; try again")
+}
+
 async fn reminders(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> Result<()> {
     let tail = format!("thread-states/{human}/reminders");
     let words = words(args);
     if words.first().is_none_or(|w| w == "list") {
         return output(call(api, request("GET", path(base, &tail), None::<()>, None)?).await?);
     }
-    let file = value(args, "--file").context("give --file holding the reminders JSON")?;
-    let changes: ants_proto::Reminders = serde_json::from_reader(std::fs::File::open(file)?)?;
+    let changes = if let Some(file) = value(args, "--file") {
+        serde_json::from_reader(std::fs::File::open(file)?)?
+    } else {
+        let thread = words.get(1).context("give a thread or message")?;
+        let (thread, message) = if let Ok(thread) = thread.parse::<ants_proto::ThreadId>() {
+            (thread, None)
+        } else {
+            let message = thread.parse::<uuid::Uuid>()?;
+            let stored = client(api, base, human).http_message(&message).await?.context("message not found")?;
+            let thread = match stored {
+                ants_proto::api::Message::Envelope(value) => value.thread_id,
+                ants_proto::api::Message::Channel(value) => value.thread_id,
+                ants_proto::api::Message::Notes(value) => value.thread_id,
+                _ => bail!("message has no thread"),
+            };
+            (thread, Some(message))
+        };
+        let mut changes = ants_proto::Reminders::default();
+        if words[0] == "clear" {
+            return clear_reminder(api, base, human, &thread).await;
+        }
+        let when = words.get(2).context("give when to remind")?;
+        let at = chrono::Utc::now();
+        let due = reminder_due(at, when)?;
+        changes.remind(&thread, ants_proto::Reminder { at, due, message, note: words[3..].join(" "), pushed: false });
+        changes
+    };
     for _ in 0..3 {
         let answer = api.call(request("GET", path(base, &tail), None::<()>, None)?).await?;
         if answer.status >= 400 {
@@ -2065,6 +2670,52 @@ async fn reminders(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -
             request = request.header("If-Match", rev.to_owned());
         }
         match call(api, request).await {
+            Err(error)
+                if error
+                    .downcast_ref::<ApiError>()
+                    .is_some_and(|error| error.http_answer().is_some_and(|answer| answer.status == 409)) =>
+            {
+                continue;
+            }
+            result => return output(result?),
+        }
+    }
+    bail!("reminders changed repeatedly; try again")
+}
+
+fn reminder_due(at: chrono::DateTime<chrono::Utc>, when: &str) -> Result<chrono::DateTime<chrono::Utc>> {
+    use chrono::{Local, NaiveDateTime, NaiveTime};
+    if when == "tomorrow" {
+        Ok((at + chrono::Duration::days(1)).date_naive().and_hms_opt(9, 0, 0).context("invalid time")?.and_utc())
+    } else if let Ok(date) = chrono::DateTime::parse_from_rfc3339(when) {
+        Ok(date.with_timezone(&chrono::Utc))
+    } else if let Ok(time) = NaiveTime::parse_from_str(when, "%H:%M") {
+        let local = at.with_timezone(&Local);
+        let today =
+            local.date_naive().and_time(time).and_local_timezone(Local).earliest().context("invalid local time")?;
+        let due = if today <= local {
+            (local.date_naive() + chrono::Duration::days(1))
+                .and_time(time)
+                .and_local_timezone(Local)
+                .earliest()
+                .context("invalid local time")?
+        } else {
+            today
+        };
+        Ok(due.with_timezone(&chrono::Utc))
+    } else if let Ok(date) = NaiveDateTime::parse_from_str(when, "%Y-%m-%dT%H:%M") {
+        Ok(date.and_local_timezone(Local).earliest().context("invalid local time")?.with_timezone(&chrono::Utc))
+    } else {
+        Ok(at + chrono::Duration::from_std(duration(when)?)?)
+    }
+}
+
+async fn clear_reminder(api: &HttpApi, base: &str, human: &UserId, thread: &ants_proto::ThreadId) -> Result<()> {
+    let tail = path(base, &format!("thread-states/{human}/reminders"));
+    for _ in 0..3 {
+        let (mut reminders, rev): (ants_proto::Reminders, _) = revision_read(api, &tail).await?;
+        reminders.clear(thread);
+        match revision_write(api, &tail, &reminders, rev).await {
             Err(error)
                 if error
                     .downcast_ref::<ApiError>()
@@ -2122,24 +2773,14 @@ async fn send(api: &HttpApi, base: &str, human: &UserId, args: &[String], words:
     if flag(args, "--queue") && thread.is_none() {
         bail!("--queue requires --thread");
     }
-    if let Some(who) = &to {
-        check_recipient(api, base, human, who).await?;
-    }
-    let mut attachments = Vec::new();
-    for path in args.windows(2).filter(|pair| pair[0] == "--attach").map(|pair| Path::new(&pair[1])) {
-        use sha2::Digest as _;
-        let bytes = std::fs::read(path)?;
-        let name = path.file_name().and_then(|n| n.to_str()).context("attachment needs a UTF-8 file name")?;
-        let digest = data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(&bytes));
-        let size = u64::try_from(bytes.len())?;
-        let attachment = ants_proto::Attachment::new(name, ants_proto::guess_mime(name), size, digest)?;
-        attachments.push((attachment, bytes));
-    }
+    let team = if let Some(who) = &mut to { check_recipient(api, base, human, who).await? } else { None };
+    let attachments = attachments(args)?;
     let id = uuid::Uuid::now_v7();
     let thread = thread.unwrap_or_else(ants_proto::ThreadId::generate);
     let send = ants_client::sending::Send {
         id: Some(id),
         to,
+        team,
         thread: Some(thread.clone()),
         text,
         reply_to,
@@ -2161,8 +2802,8 @@ async fn send(api: &HttpApi, base: &str, human: &UserId, args: &[String], words:
     Ok(())
 }
 
-async fn check_recipient(api: &HttpApi, base: &str, human: &UserId, who: &UserId) -> Result<()> {
-    if who == human {
+async fn check_recipient(api: &HttpApi, base: &str, human: &UserId, who: &mut UserId) -> Result<Option<UserId>> {
+    if *who == *human {
         bail!("ask @HUMAN: sending to humans is tracked by ants-jbg.19; use an ant recipient");
     }
     let person: Option<ants_proto::HumanEntry> = ants_client::api::http_json(
@@ -2187,10 +2828,12 @@ async fn check_recipient(api: &HttpApi, base: &str, human: &UserId, who: &UserId
     } else {
         let directory: ants_proto::TeamDirectory = serde_json::from_slice(&teams.body)?;
         if directory.is_team(who) {
-            bail!("ask @TEAM: team routing is tracked by ants-jbg.19; name the ant recipient");
+            let addressed = ants_client::sending::addressed(&directory, |_| false, who.clone())?;
+            *who = addressed.to;
+            return Ok(addressed.team);
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 async fn send_envelope(

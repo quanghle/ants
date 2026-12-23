@@ -67,9 +67,10 @@ fn cli_exposes_user_commands_without_operator_roles() {
             "operator command {command}: {help}"
         );
     }
-    for command in ["digest", "notify", "assistant", "spend"] {
-        assert!(!help.lines().any(|line| line.trim_start().starts_with(command)), "split command {command}: {help}");
-    }
+    assert!(!help.lines().any(|line| line.trim_start().starts_with("assistant")), "split assistant: {help}");
+    assert!(help.lines().any(|line| line.trim_start().starts_with("notify")));
+    assert!(help.lines().any(|line| line.trim_start().starts_with("spend")));
+    assert!(help.lines().any(|line| line.trim_start().starts_with("digest")));
 }
 
 #[test]
@@ -83,7 +84,7 @@ fn chat_names_the_follow_up_instead_of_shipping_a_partial_screen() {
 fn unshipped_commands_are_absent_and_chat_names_its_split_task() {
     let help = Command::new(env!("CARGO_BIN_EXE_ants")).arg("--help").output().unwrap();
     let help = String::from_utf8(help.stdout).unwrap();
-    for command in ["digest", "notify", "assistant", "spend", "completions"] {
+    for command in ["assistant", "completions"] {
         assert!(
             !help.lines().any(|line| line.trim_start().starts_with(command)
                 && line.trim_start()[command.len()..].starts_with(char::is_whitespace)),
@@ -133,6 +134,30 @@ fn ask_help_names_flags_and_refuses_unknown_options() {
         Command::new(env!("CARGO_BIN_EXE_ants")).args(["ask", "--not-a-real-option", "@dev-a", "hi"]).output().unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8(output.stderr).unwrap().contains("unexpected argument"));
+}
+
+#[test]
+fn independent_command_families_refuse_unknown_flags() {
+    for command in ["thread", "notify", "spend", "digest", "team", "channel", "remind", "keys", "tools"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ants")).args([command, "--unknown-option"]).output().unwrap();
+        assert!(!output.status.success(), "{command}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected argument"), "{command}");
+    }
+}
+
+#[test]
+fn removing_an_explicit_local_key_needs_no_valid_credentials_or_service() {
+    let directory = std::env::temp_dir().join(format!("ants-cli-remove-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir(&directory).unwrap();
+    let credentials = directory.join("invalid.creds");
+    std::fs::write(&credentials, [0xff]).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ants"))
+        .args(["--server", "http://127.0.0.1:1", "--creds", credentials.to_str().unwrap(), "keys", "remove"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(!credentials.exists());
+    std::fs::remove_dir(directory).unwrap();
 }
 
 #[test]

@@ -19,18 +19,24 @@ The CLI exposes user commands, including `ask`, `inbox`, `thread`, `post`, `note
 home snapshot once without a stream. A disconnected client fails writes immediately and labels cached reads stale.
 Reconnects carry the opaque cursor, retry with backoff and `Retry-After`, and discard a scope on a resync; revoked
 credentials end the stream. `ants chat` is not shipped by this independent CLI; it refuses and names `ants-jbg.18`.
-The remaining commands, including attachment retrieval and profile management, are tracked in `ants-jbg.19`; shell completions
+The remaining commands are tracked in `ants-jbg.19`; shell completions
 remain in `ants-uow`. `ants update [--check] [--version TAG] [--pre]` replaces only the independent CLI, verified against
 the GitHub release's `SHA256SUMS`; `--check` exits `10` when a newer release is out, and no bus, daemon or NATS is required.
 `ants ask`
 accepts `--wait`, `--follow`, `--timeout`, `--reply-to` and `--attach`; unknown flags are refused. `--wait` waits
 without a default timeout and exits 1 when `--timeout` expires without a reply; `--follow` uses the same scoped
 stream and prints only subsequent replies, never earlier messages.
-`ants ask @TEAM` and direct `ants ask @HUMAN` refuse and name `ants-jbg.19`; use an ant recipient.
+`ants ask @TEAM` routes to its lead, carrying the team; a team without a lead refuses. Direct `ants ask @HUMAN`
+refuses and names `ants-jbg.19`; use an ant recipient.
 `ants thread list` and `ants thread search` use the public filtered history; `ants channel list` and `ants dead list`
 read their public directories. `ants attachment get HANDLE [-o PATH]` verifies the reference's size and SHA-256
 before creating the destination; an existing destination is never overwritten. `ants withdraw ANT MESSAGE [--thread THREAD]`
 withdraws a queued message; the thread is read from the message when omitted.
+`ants thread title`, `done`, `undone`, `pin`, `unpin`, `archive`, `unarchive`, `mute` and `unmute` write public
+thread or notification state. `ants thread tldr` reads a stored summary; generation and refresh remain unported.
+`ants notify status|snooze|resume` changes public notification preferences; `ants spend [ANT] [--days N] [--thread THREAD]`
+reads spend without local caps; `ants digest [--since DUR]` asks the configured `summary_ant` (default
+`system-messenger`) to summarize active threads.
 The CLI reads seeds from the OS credential store when the credentials name them; `ants login --store-key` stores
 both device seeds there and writes only their public keys. `ants renew` preserves an existing encryption seed, including
 one stored in the file when only the NKey is stored by the OS.
@@ -50,6 +56,20 @@ JSON preserves stored text, escaping unsafe characters rather than removing them
 the keeper's public missing-review evidence as `reviews`, `blockers` and `unknown_detectors`. Without a prefix,
 `ants board blockers` asks for all boards. Unavailable evidence is reported explicitly as `review_error` and as
 an unknown `missing_review` detector, never as an empty result; the primary task or board read remains available.
+
+Team `create`, `set`, `add`, `remove` and `delete` use the public directory. Team owner/repair and member lists on
+create remain outside the public request. `ants channel create` and `delete` explicitly refuse: the public API
+currently forwards only ant-owned channel admin requests, not human directory creation/deletion (blocking task
+`ants-fgv`). `ants channel set/add/remove` use that existing route and require a matching owner/manager; human owner
+assignment has no public route. `ants post` and `ants notes` accept repeated `--attach PATH` and store each file before
+publishing. `ants remind set TARGET WHEN [NOTE...]` accepts a thread or message id and a relative duration, RFC 3339
+time or `tomorrow` (09:00 UTC); `ants remind clear TARGET` removes that thread's reminder. The next local `HH:MM` and local `YYYY-MM-DDTHH:MM` are also accepted. The public API does not
+expose `ants schedule list`'s local configuration, `ants ant import/export`'s machine files or `ants assistant key`'s
+local key/seed access; they remain local/operator-owned. Assistant grant/consent and other remaining operations
+wait for the shared CLI grammar in `ants-jbg.18.2`.
+`ants tools approve --rule` explicitly refuses: the public API answers approvals but cannot edit a machine's config or
+reload its daemon; it remains a local/operator operation. `ants tools reject --note TEXT` sends the note after the public
+rejection succeeds.
 
 ## Commands
 

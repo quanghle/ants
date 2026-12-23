@@ -17,11 +17,13 @@ NAME` pairs a human device without NATS bootstrap credentials; a service with se
 A...`. A human device renews with `ants renew --server URL`. A failed service connection fails writes immediately;
 report the error, rather than guessing another service or queueing a message.
 The independent binary currently ships `ask`, `reply`, `inbox`, `thread`, `post`, `notes`, `react`, `answer`,
-`questions`, `tools`, `dead`, `queue`, `cancel`, `channel`, `team`, `task`, `board`, `milestone`,
-`trail`, `remind`, `status`, `watch`, `ant`, `machines`, `renew` and `keys`. `chat` is tracked in
-`ants-jbg.18`; the remaining user commands and profile management are in `ants-jbg.19`. Commands not shipped
-are absent from the independent binary; the operator's `ants-node` and `ants-server` are separate. `ants withdraw`
-explicitly refuses and names `ants-jbg.19`.
+`questions`, `tools`, `dead`, `queue`, `cancel`, `withdraw`, `channel`, `team`, `task`, `board`, `milestone`,
+`trail`, `remind`, `notify`, `spend`, `digest`, `status`, `watch`, `ant`, `machines`, `renew`, `keys`,
+`attachment` and `colony`. `chat` is tracked in `ants-jbg.18`; remaining commands and public route gaps are
+in `ants-jbg.19`. Operator commands remain in `ants-node` and `ants-server`. `ants channel create` and `delete`
+explicitly refuse without a public route; `ants-fgv` tracks it.
+`ants tools approve --rule` explicitly refuses: the public API cannot edit local config or reload a daemon.
+`ants tools reject ID --note TEXT` sends a note after the rejection succeeds.
 
 ## Find a recipient
 
@@ -39,7 +41,7 @@ match, omit `@ant` so `system-messenger` routes by capability if no personal ass
 
 ```sh
 ants ask @dev-a "summarize the open TODOs in crates/ants-daemon"
-ants ask @dev-a "triage the failing login test"  # use an ant recipient; team routing is in ants-jbg.19
+ants ask @dev-a "triage the failing login test"  # or @TEAM to route to its lead
 ants ask "which ant knows the transport layer?" # goes to the human's assistant, else system-messenger
 ants ask --thread <thread> @dev-a "follow-up on the same thread"
 ants ask --thread <thread> --queue @dev-a "run this after the current prompt finishes"
@@ -55,8 +57,8 @@ Quote the message text as one shell argument. For a multiline message, write it 
 `--file` too. Do not use `--edit`, which opens an interactive editor. Make requests self-contained: the ant shares neither this session's
 context nor files outside its own `workdir`.
 
-To send files (up to 8, 8 MiB each), add `--attach PATH` per file to `ants ask`. Sending attachments from `ants post`
-or `ants notes` is tracked in `ants-jbg.19`. Retrieve a received attachment with `ants attachment get HANDLE -o PATH`;
+To send files (up to 8, 8 MiB each), add `--attach PATH` per file to `ants ask`, `ants post` or `ants notes`.
+Retrieve a received attachment with `ants attachment get HANDLE -o PATH`;
 its size and SHA-256 are checked and an existing path is not overwritten.
 
 ## Receive
@@ -93,6 +95,10 @@ ants watch --scope thread:<thread>  # live state on a thread
 ants watch                  # status scope only; use --scope for other traffic
 ants notes <thread>         # passive shared board for <thread>; posts there wake nobody; --json one post per line
 ants thread show <thread>   # the thread's whole stored history, with how each prompt ended; reads without consuming anything
+ants thread title <thread> "A title" # set; --clear removes it
+ants thread done <thread>   # shared done mark; undone clears it
+ants thread pin <thread>    # personal pin; unpin, archive and unarchive also work
+ants notify status          # global snooze and channel notification levels
 ```
 
 `ants watch` never exits on its own: start it in the background and stop it when done. `ants notes <thread> "<text>"`

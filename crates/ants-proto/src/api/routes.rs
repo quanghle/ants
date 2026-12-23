@@ -713,6 +713,7 @@ pub const ROUTES: &[Route] = &[
         w(),
         &["thread-states:<human>"],
     ),
+    route("DELETE", "/v1/colonies/{c}/thread-states/{human}/done", None, "ThreadDone", w(), &["thread-states:<human>"]),
     route(
         "GET",
         "/v1/colonies/{c}/home/{human}",

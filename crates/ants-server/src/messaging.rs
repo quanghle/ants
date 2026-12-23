@@ -25,7 +25,7 @@ use ants_proto::{
 use async_nats::jetstream::{self, consumer::DeliverPolicy};
 use chrono::{DateTime, Utc};
 use futures::StreamExt as _;
-use hyper::{HeaderMap, Response, header};
+use hyper::{HeaderMap, Response, StatusCode, header};
 use tokio::sync::{Notify, watch};
 
 use crate::{ApiResult, Body, decode, failure, json, listener_auth::Principal, query, state::State};
@@ -100,7 +100,7 @@ pub(crate) async fn handle(
         ("POST", "/v1/colonies/{c}/attachments") => attachment_write(&request).await,
         ("GET", "/v1/colonies/{c}/attachments/{id}") => attachment_read(&request).await,
         (
-            "GET" | "PUT",
+            "GET" | "PUT" | "DELETE",
             "/v1/colonies/{c}/thread-states/{human}/reminders"
             | "/v1/colonies/{c}/thread-states/{human}/snoozes"
             | "/v1/colonies/{c}/thread-states/{human}/marks"
@@ -661,13 +661,7 @@ async fn thread_state(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
         return Err(failure(ErrorCode::NotYours));
     }
     let selector = query(path, "thread");
-    if selector.len() > 1
-        || path.split_once('?').is_some_and(|(_, query)| {
-            query.split('&').any(|pair| decode(pair.split('=').next().unwrap_or_default()) != "thread")
-        })
-    {
-        return Err(failure(ErrorCode::InvalidRequest));
-    }
+    validate_thread_selector(path, selector.len())?;
     let state_key = if let Some(thread) = selector.first() {
         if parts.get(6) != Some(&"done") {
             return Err(failure(ErrorCode::InvalidRequest));
@@ -705,13 +699,16 @@ async fn thread_state(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
         };
         return with_rev(json(value)?, rev);
     }
-    let (_, rev) = kv.lookup_last(&state_key).await.map_err(unavailable)?;
+    let (found, rev) = kv.lookup_last(&state_key).await.map_err(unavailable)?;
     let expected = headers
         .get(header::IF_MATCH)
         .map(|v| v.to_str().ok().and_then(|s| s.parse::<u64>().ok()).ok_or_else(|| failure(ErrorCode::InvalidRequest)))
         .transpose()?;
     if expected.is_some_and(|e| e != rev) {
         return Err(failure(ErrorCode::Conflict));
+    }
+    if method == "DELETE" {
+        return clear_done(&kv, &state_key, found, rev, parts.get(6).copied()).await;
     }
     let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| failure(ErrorCode::InvalidRequest))?;
     let value = match parts.get(6).copied() {
@@ -736,6 +733,7 @@ async fn thread_state(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
             if done.by != principal.user.id || done_key(&done.thread_id) != state_key {
                 return Err(failure(ErrorCode::NotYours));
             }
+            mark_done(&kv, &done).await?;
             serde_json::to_value(done).map_err(unavailable)?
         }
         _ => return Err(failure(ErrorCode::NotFound)),
@@ -749,6 +747,41 @@ async fn thread_state(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
         value
     };
     with_rev(json(answer)?, rev)
+}
+
+async fn mark_done(kv: &DirectKv, done: &ThreadDone) -> ApiResult<()> {
+    let marking = done_mark_key(&done.thread_id, &Uuid::now_v7());
+    let bytes = serde_json::to_vec(done).map_err(unavailable)?;
+    kv.put_for(&marking, bytes, ants_daemon::provider::events::done::MARKING_KEPT).await.map_err(unavailable)
+}
+
+fn validate_thread_selector(path: &str, count: usize) -> ApiResult<()> {
+    if count > 1
+        || path.split_once('?').is_some_and(|(_, query)| {
+            query.split('&').any(|pair| decode(pair.split('=').next().unwrap_or_default()) != "thread")
+        })
+    {
+        return Err(failure(ErrorCode::InvalidRequest));
+    }
+    Ok(())
+}
+
+async fn clear_done(
+    kv: &DirectKv,
+    key: &str,
+    found: Lookup,
+    rev: u64,
+    selector: Option<&str>,
+) -> ApiResult<Response<Body>> {
+    if selector != Some("done") {
+        return Err(failure(ErrorCode::NotFound));
+    }
+    if matches!(found, Lookup::Value(_))
+        && !kv.delete_with_marker(key, rev, Some(bus::RETENTION), THREAD_UNDONE).await.map_err(unavailable)?
+    {
+        return Err(failure(ErrorCode::Conflict));
+    }
+    Ok(crate::empty(StatusCode::NO_CONTENT))
 }
 
 async fn update(kv: &DirectKv, key: &str, bytes: &[u8], last: u64) -> ApiResult<Option<u64>> {

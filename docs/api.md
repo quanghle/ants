@@ -166,7 +166,8 @@ reusing it for another channel or method returns `409 idempotency_conflict`. An 
 may write; web devices may read their own preferences. `If-Match` protects concurrent writes, and `ETag` returns the
 stored revision. The existing thread-state snoozes remain distinct: they hide threads from Home, not notifications.
 Thread-state reads and writes use `If-Match` for compare-and-set. Missing reminders and marks return their typed
-defaults, missing snoozes return an empty object, and missing done returns `404 not_found`. Sealed message and attachment content is stored and returned unchanged;
+defaults, missing snoozes return an empty object, and missing done returns `404 not_found`. `DELETE …/thread-states/{human}/done?thread=…`
+clears a done mark with `If-Match` and returns `204`, including when it was already clear. Sealed message and attachment content is stored and returned unchanged;
 the service never decrypts it. `GET …/dead?cursor=&limit=` lists valid dead letters oldest first without a bus
 client. Each `DeadLetterRow` flattens `DeadLetter` alongside `seq`, the stored stream sequence used by
 `POST …/dead/{id}/replay` and `POST …/dead/{id}/drop`. The default limit is 100, with 1000 maximum; an empty page

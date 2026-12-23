@@ -42,7 +42,8 @@ async fn messaging_metadata_channels_and_notifications_enforce_roles_and_revisio
     })
     .await
     .unwrap();
-    for bucket in [ants_proto::THREADS_BUCKET, ants_proto::CHANNELS_BUCKET, ants_proto::NOTIFY_BUCKET] {
+    js.create_stream(ants_daemon::hub::threads_config()).await.unwrap();
+    for bucket in [ants_proto::CHANNELS_BUCKET, ants_proto::NOTIFY_BUCKET] {
         js.create_key_value(async_nats::jetstream::kv::Config {
             bucket: bucket.to_owned(),
             history: 5,
@@ -62,6 +63,7 @@ async fn messaging_metadata_channels_and_notifications_enforce_roles_and_revisio
     let web_jwt = f.jwt(&web, "alice", "web");
     let assistant_jwt = f.jwt(&assistant, "pa", "assistant");
     let thread = ThreadId::generate();
+    assert_done_marking_and_undo(&f, &js, &alice, &alice_jwt, &thread).await;
     let title_path = f.path(&format!("/threads/{thread}/title"));
     let summary_path = f.path(&format!("/threads/{thread}/summary"));
     let aggregate = f.path(&format!("/threads/{thread}"));
@@ -130,6 +132,45 @@ async fn messaging_metadata_channels_and_notifications_enforce_roles_and_revisio
     );
 
     channels_and_notifications(f, js, &thread).await;
+}
+
+async fn assert_done_marking_and_undo(
+    f: &Fixture,
+    js: &async_nats::jetstream::Context,
+    alice: &KeyPair,
+    jwt: &str,
+    thread: &ThreadId,
+) {
+    let path = f.path(&format!("/thread-states/alice/done?thread={thread}"));
+    let done = ants_proto::ThreadDone::new(thread.clone(), "alice".parse().unwrap(), LogSeq::ZERO);
+    let body = serde_json::to_vec(&done).unwrap();
+    let kv = DirectKv::new(js, None, ants_proto::THREADS_BUCKET).await.unwrap();
+    assert_eq!(call(f, "PUT", &path, jwt, alice, &body, Some("99")).await.0, StatusCode::CONFLICT);
+    assert!(kv.keys(&format!("done.{}.*", thread)).await.unwrap().is_empty());
+    let (status, headers, _) = call(f, "PUT", &path, jwt, alice, &body, Some("0")).await;
+    assert_eq!(status, StatusCode::OK);
+    let revision = headers["etag"].to_str().unwrap().to_owned();
+    let marking = kv.keys(&format!("done.{}.*", thread)).await.unwrap();
+    assert_eq!(marking.len(), 1);
+    let (stored, _) = kv.lookup_last(&marking[0]).await.unwrap();
+    let ants_daemon::records::direct_kv::Lookup::Value(stored) = stored else { panic!("missing marking") };
+    assert_eq!(serde_json::from_slice::<ants_proto::ThreadDone>(&stored).unwrap(), done);
+    assert_eq!(call(f, "DELETE", &path, jwt, alice, b"", Some("0")).await.0, StatusCode::CONFLICT);
+    assert_eq!(call(f, "GET", &path, jwt, alice, b"", None).await.0, StatusCode::OK);
+    assert_eq!(call(f, "DELETE", &path, jwt, alice, b"", Some(&revision)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(call(f, "GET", &path, jwt, alice, b"", None).await.0, StatusCode::NOT_FOUND);
+    let (entry, at) = kv.lookup_marked(ants_proto::done_key(thread), ants_proto::THREAD_UNDONE).await.unwrap();
+    assert!(matches!(entry, ants_daemon::records::direct_kv::Lookup::NoValue));
+    assert!(at.is_some());
+    assert!(at.unwrap().elapsed().unwrap() < std::time::Duration::from_secs(10));
+    let (_, undone_revision) = kv.lookup_last(ants_proto::done_key(thread)).await.unwrap();
+    assert_eq!(call(f, "DELETE", &path, jwt, alice, b"", None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(kv.lookup_last(ants_proto::done_key(thread)).await.unwrap().1, undone_revision);
+    assert_eq!(
+        call(f, "DELETE", &path, jwt, alice, b"", Some(&undone_revision.to_string())).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(kv.lookup_last(ants_proto::done_key(thread)).await.unwrap().1, undone_revision);
 }
 
 async fn channels_and_notifications(f: Fixture, js: async_nats::jetstream::Context, thread: &ThreadId) {

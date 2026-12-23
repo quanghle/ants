@@ -52,6 +52,33 @@ impl Client {
             .ok_or_else(|| Error::invalid("writing the message", "service returned no stored message"))
     }
 
+    /// Store an attachment under its message's subject before publishing the reference.
+    pub async fn http_attachment(
+        &self,
+        handle: &ants_proto::AttachmentHandle,
+        attachment: &ants_proto::Attachment,
+        bytes: Vec<u8>,
+    ) -> Result<(), Error> {
+        const WHAT: &str = "storing the attachment";
+        if !self.http() {
+            return Err(Error::invalid(WHAT, "HTTP is required"));
+        }
+        let id = attachment.id.to_string();
+        let tail = format!(
+            "attachments?id={id}&message={}&name={}&mime={}",
+            ants_proto::api::encode_query(&handle.message_subject()),
+            ants_proto::api::encode_query(&attachment.name),
+            ants_proto::api::encode_query(&attachment.mime)
+        );
+        let request =
+            crate::api::HttpRequest::new("POST", self.route(WHAT, &tail)?, bytes).header("Idempotency-Key", id);
+        let answer = self.transport.call(request).await.map_err(|e| Error::api(WHAT, e))?;
+        if answer.status >= 400 {
+            return Err(Error::api(WHAT, answer.into_error()));
+        }
+        Ok(())
+    }
+
     /// A reader of the stored messages of `thread` alone, from where it started: the stream is read from the time the
     /// thread started ([`ThreadBounds`]) by the batched direct gets a web device may make, not from its first message,
     /// and the entries of other threads in that window are dropped. The stream has no index of a thread's messages,

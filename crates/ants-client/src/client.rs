@@ -375,20 +375,7 @@ impl Client {
         let mut envelope = sending::compose(me, to, send)?;
         if self.http() {
             for (attachment, bytes) in &attachments {
-                let id = attachment.id.to_string();
-                let subject = envelope.attachment_handle(attachment.id).message_subject();
-                let tail = format!(
-                    "attachments?id={id}&message={}&name={}&mime={}",
-                    ants_proto::api::encode_query(&subject),
-                    ants_proto::api::encode_query(&attachment.name),
-                    ants_proto::api::encode_query(&attachment.mime)
-                );
-                let request = crate::api::HttpRequest::new("POST", self.route(WHAT, &tail)?, bytes.clone())
-                    .header("Idempotency-Key", id);
-                let answer = self.transport.call(request).await.map_err(|e| Error::api(WHAT, e))?;
-                if answer.status >= 400 {
-                    return Err(Error::api(WHAT, answer.into_error()));
-                }
+                self.http_attachment(&envelope.attachment_handle(attachment.id), attachment, bytes.clone()).await?;
             }
             envelope.attachments = attachments.into_iter().map(|(attachment, _)| attachment).collect();
             let id = envelope.id.to_string();
