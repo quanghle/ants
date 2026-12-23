@@ -1297,6 +1297,55 @@ pub struct Board {
     pub channel: Option<ChannelId>,
 }
 
+/// A human's board directory write. Creation requires `prefix`, `title` and `team`; on set a supplied `prefix`
+/// must match the path. Omitted fields stay unchanged on set; explicit `null` clears description or channel, and
+/// `reviews: []` or `null` clears the policy.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct BoardWrite {
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<BoardPrefix>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub team: Option<UserId>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub owner: Option<UserId>,
+    #[serde(default, deserialize_with = "explicit", skip_serializing_if = "Option::is_none")]
+    pub description: Option<Option<String>>,
+    #[serde(default, deserialize_with = "explicit", skip_serializing_if = "Option::is_none")]
+    pub reviews: Option<Option<Vec<ReviewRule>>>,
+    #[serde(default, deserialize_with = "explicit", skip_serializing_if = "Option::is_none")]
+    pub channel: Option<Option<ChannelId>>,
+}
+
+fn explicit<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+impl BoardWrite {
+    /// Whether no field changes the directory entry.
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none()
+            && self.team.is_none()
+            && self.owner.is_none()
+            && self.description.is_none()
+            && self.reviews.is_none()
+            && self.channel.is_none()
+    }
+}
+
 /// Who paused a board, and since when.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct BoardPause {

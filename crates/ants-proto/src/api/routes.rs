@@ -183,7 +183,7 @@ const HUMAN: &[Role] = &[Human, Admin, Web, AssistantOf, Ant, Keeper, Server];
 const MUTATE: &[Role] = &[Human, Admin, AssistantOf, Ant, Keeper, Server];
 const HUMAN_MUTATE: &[Role] = &[Human, Admin, Keeper, Server];
 const HUMAN_WRITE: &[Role] = &[Human, Admin];
-const CHANNEL_WRITE: &[Role] = &[Human, Admin, Server];
+const DIRECTORY_WRITE: &[Role] = &[Human, Admin, Server];
 const MOVE_READ: &[Role] = &[Human, Admin];
 const GRANT_READ: &[Role] = &[Human, Admin, Web, AssistantOf, Ant];
 const HELD_READ: &[Role] = &[Human, Admin, AssistantOf];
@@ -600,7 +600,7 @@ pub const ROUTES: &[Route] = &[
         "/v1/colonies/{c}/channels",
         Some("ChannelWrite"),
         "ChannelEntry",
-        policy(Auth::Device, CHANNEL_WRITE, None, None),
+        policy(Auth::Device, DIRECTORY_WRITE, None, None),
         &["channels"],
     ),
     route("GET", "/v1/colonies/{c}/channels/{name}", None, "ChannelEntry", d(), &["channels"]),
@@ -609,7 +609,7 @@ pub const ROUTES: &[Route] = &[
         "/v1/colonies/{c}/channels/{name}",
         Some("ChannelWrite"),
         "ChannelEntry",
-        policy(Auth::Device, CHANNEL_WRITE, None, None),
+        policy(Auth::Device, DIRECTORY_WRITE, None, None),
         &["channels"],
     ),
     route(
@@ -617,7 +617,7 @@ pub const ROUTES: &[Route] = &[
         "/v1/colonies/{c}/channels/{name}",
         None,
         "ChannelEntry",
-        policy(Auth::Device, CHANNEL_WRITE, None, None),
+        policy(Auth::Device, DIRECTORY_WRITE, None, None),
         &["channels"],
     ),
     route("GET", "/v1/colonies/{c}/inbox", None, "MessagePage", d(), &["inbox:<name>"]),
@@ -753,7 +753,39 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/v1/colonies/{c}/tasks/{id}", None, "Task", tasks(), &["task:<id>"]),
     route("GET", "/v1/colonies/{c}/tasks/{id}/history", None, "TaskHistoryPage", tasks(), &["task:<id>"]),
     route("GET", "/v1/colonies/{c}/boards", None, "BoardPage", tasks(), &["boards"]),
+    route(
+        "POST",
+        "/v1/colonies/{c}/boards",
+        Some("BoardWrite"),
+        "Board",
+        policy(Auth::Device, DIRECTORY_WRITE, None, None),
+        &["boards"],
+    ),
     route("GET", "/v1/colonies/{c}/boards/{b}", None, "Board", tasks(), &["boards"]),
+    route(
+        "PUT",
+        "/v1/colonies/{c}/boards/{b}",
+        Some("BoardWrite"),
+        "Board",
+        policy(Auth::Device, DIRECTORY_WRITE, None, None),
+        &["boards"],
+    ),
+    route(
+        "POST",
+        "/v1/colonies/{c}/boards/{b}/pause",
+        None,
+        "Board",
+        policy(Auth::Device, DIRECTORY_WRITE, None, None),
+        &["boards"],
+    ),
+    route(
+        "POST",
+        "/v1/colonies/{c}/boards/{b}/resume",
+        None,
+        "Board",
+        policy(Auth::Device, DIRECTORY_WRITE, None, None),
+        &["boards"],
+    ),
     route("GET", "/v1/colonies/{c}/boards/{b}/tasks", None, "TaskPage", tasks(), &["board:<b>"]),
     route("GET", "/v1/colonies/{c}/queue/{holder}", None, "QueuePage", tasks(), &["queue:<holder>"]),
     route("GET", "/v1/colonies/{c}/tasks/{id}/why", None, "TaskReadReply", tasks(), &["task:<id>"]),

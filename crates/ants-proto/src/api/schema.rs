@@ -85,6 +85,9 @@ pub fn openapi() -> Value {
             if route.method == "POST" && route.path == "/v1/colonies/{c}/channels" {
                 schema = json!({"allOf":[schema, {"type":"object","required":["channel"],"properties":{"channel":{"$ref":"#/components/schemas/ChannelId"}}}]});
             }
+            if route.method == "POST" && route.path == "/v1/colonies/{c}/boards" {
+                schema = json!({"allOf":[schema, {"type":"object","required":["prefix","title","team"]}]});
+            }
             operation["requestBody"] = json!({"required":required,"content":{(media):{"schema":schema}}});
         }
         attachment_operation(route, &mut operation);
@@ -266,8 +269,17 @@ fn operation_metadata(route: &super::Route, operation: &mut Value) {
     }
     if route.path == "/v1/colonies/{c}/channels/{name}" && route.method == "PUT"
         || route.path == "/v1/colonies/{c}/channels" && route.method == "POST"
+        || route.path == "/v1/colonies/{c}/boards" && route.method == "POST"
+        || route.path == "/v1/colonies/{c}/boards/{b}" && route.method == "PUT"
+        || matches!(route.path, "/v1/colonies/{c}/boards/{b}/pause" | "/v1/colonies/{c}/boards/{b}/resume")
     {
         operation["responses"]["200"]["headers"] = json!({"ETag":{"schema":{"type":"string"}}});
+    }
+    if matches!(route.path, "/v1/colonies/{c}/boards/{b}/pause" | "/v1/colonies/{c}/boards/{b}/resume") {
+        operation["parameters"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"If-Match","in":"header","schema":{"type":"string"}}));
     }
     if route.method == "DELETE"
         && (route.path.ends_with("/title")
@@ -479,6 +491,16 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
         };
     }
     match name {
+        "BoardWrite" => {
+            add::<crate::BoardWrite>(components);
+            let properties = &mut components.get_mut(name).unwrap()["properties"];
+            for (field, wire) in [("prefix", "BoardPrefix"), ("team", "UserId"), ("owner", "UserId")] {
+                properties[field] = json!({"$ref":format!("#/components/schemas/{wire}")});
+            }
+            properties["title"] = json!({"type":"string","minLength":1,"maxLength":crate::MAX_TASK_TITLE});
+            properties["description"] = json!({"type":["string","null"],"maxLength":crate::MAX_TASK_ACCEPTANCE});
+            properties["reviews"]["maxItems"] = json!(crate::MAX_REVIEW_RULES);
+        }
         "MessagePage" => page!(super::SequencedMessage),
         "DeadLetterPage" => page!(super::DeadLetterRow),
         "DeadLetterRow" => add::<super::DeadLetterRow>(components),
@@ -512,7 +534,7 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
             "QueueOperation" => super::QueueOperation, "QueueOperationReply" => super::QueueOperationReply,
             "Envelope" => crate::Envelope, "TaskRequest" => crate::TaskRequest, "TaskReadRequest" => crate::TaskReadRequest,
             "TaskReadReply" => crate::TaskReadReply, "TaskReply" => crate::TaskReply, "Task" => crate::Task,
-            "Board" => crate::Board, "ReadMarker" => crate::ReadMarker, "AdminOrder" => crate::AdminOrder,
+            "Board" => crate::Board, "BoardWrite" => crate::BoardWrite, "ReadMarker" => crate::ReadMarker, "AdminOrder" => crate::AdminOrder,
             "AdminOutcome" => crate::AdminOutcome, "ChannelAdminRequest" => crate::ChannelAdminRequest,
             "ChannelAdminReply" => crate::ChannelAdminReply, "TeamAdminRequest" => crate::TeamAdminRequest,
             "TeamAdminReply" => crate::TeamAdminReply, "TeamAdminOutcome" => crate::TeamAdminOutcome,

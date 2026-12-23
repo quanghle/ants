@@ -199,8 +199,8 @@ pub use status::{
 };
 pub use tasks::{
     Acceptance, AnsweredFor, Assignee, Attempt, AttemptEnd, AttemptTrails, BlockerBatchDraft, BlockerBatchItem,
-    BlockerBatchState, BlockerLedger, BlockerReceipt, BlockerReceiptKey, Board, BoardPause, BoardPrefix, Branch,
-    DepKind, Dependency, DueReason, Ending, Link, MAX_BLOCKER_BATCH_ITEMS, MAX_CHILD, MAX_MISSES, MAX_NO_TRAIL,
+    BlockerBatchState, BlockerLedger, BlockerReceipt, BlockerReceiptKey, Board, BoardPause, BoardPrefix, BoardWrite,
+    Branch, DepKind, Dependency, DueReason, Ending, Link, MAX_BLOCKER_BATCH_ITEMS, MAX_CHILD, MAX_MISSES, MAX_NO_TRAIL,
     MAX_PRIORITY, MAX_REVIEW_RULES, MAX_TASK_ACCEPTANCE, MAX_TASK_BODY, MAX_TASK_DEPS, MAX_TASK_DEPTH, MAX_TASK_FIELD,
     MAX_TASK_LINKS, MAX_TASK_REASON, MAX_TASK_THREADS, MAX_TASK_TITLE, MAX_TRAIL_RUNS, MergedPull, NoTrail, NotReady,
     PendingBlockerBatch, REVIEW_BLOCKER_AFTER_NS, Requester, Resolution, ResultAction, ResultHold, ResultIndex,

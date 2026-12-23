@@ -117,6 +117,30 @@ can select `board` and `task_scope=all` (the default is `open`). Both milestone 
 their counts and task rows agree with default detail at the same log sequence. Focus and policy writes update affected
 milestones, including a milestone losing focus, without requiring another task write. The queue scope emits live
 changes when a task becomes due to or stops being due to that holder.
+
+Human and admin devices and internal server credentials may write the public board directory: `POST …/boards`
+creates, `PUT …/boards/{b}` sets, and `POST …/boards/{b}/pause` and `…/resume` change the pause state. Web, ant,
+assistant and other credentials cannot use these direct writes. `BoardWrite` requires `prefix`, `title` and `team`
+on creation; an omitted `owner` defaults to the authenticated human and must be an explicit known human for a server
+credential. On set, `prefix`, when present, must match the path; omitted fields stay, `description: null` and
+`channel: null` clear, and `reviews: []` or `reviews: null` clears the policy. An empty set is `400 invalid_request`.
+The team must exist; owner and human reviewers must be registered; ant and team reviewers and a named channel must
+exist. Unknown references return `409 refused` with a detail. An invalid title, description or review policy is
+`400 invalid_request`. A duplicate prefix, stale `If-Match`, an already paused board or a resume of a board not paused
+returns `409 conflict`; a missing board on set, pause or resume is `404 not_found`. Missing or unreadable stores and
+failed writes return `503 unavailable` without claiming success. `If-Match` is optional and accepts a quoted or unquoted
+revision; malformed values are `400 invalid_request`. Every write returns the stored `Board` and its quoted `ETag`.
+Board list, detail and `boards` SSE snapshots and changes show the writes. Naming a channel on creation or set adds
+the ants under the board's team to it; a membership failure is warned of after the board is stored, and the channel
+manager adds an ant still missing when it starts a task. `Idempotency-Key` is a UUID scoped to the authenticated
+credential, method, named path and body. Identical retries return the stored response; conflicting reuse is
+`409 idempotency_conflict`. If an acknowledgement is lost before the answer is cached, a retry recognizes the latest
+stored mutation only for the same authenticated device key and returns its original revision without writing twice;
+the board, revision and retry marker come from one stored snapshot. Once another writer changes the board, a retry
+without a cached answer must satisfy the current state and revision.
+Another device of the same human is an independent credential when no response is cached. The independent CLI's
+board commands use these operations; task mutations still go through `POST …/tasks/requests`.
+
 Messaging reads use `GET …/messages/{id}`, `GET …/threads/{t}/messages?after=&limit=` and `GET …/inbox?cursor=&limit=`.
 An inbox is confined to its authenticated recipient; human, admin, web and assistant reads may traverse the colony. A message
 write pins its sender to the authenticated principal and its id to `Idempotency-Key`. The service keeps the first

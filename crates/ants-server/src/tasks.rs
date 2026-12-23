@@ -6,8 +6,9 @@ use ants_daemon::records::direct_kv::Lookup;
 use ants_daemon::tasks::keeper::Keeper;
 use ants_proto::api::{Entity, EntityKind, ErrorCode, Page, Scope};
 use ants_proto::{
-    BoardPrefix, ListMilestonesQuery, MilestoneId, ShowMilestoneQuery, TaskId, TaskReadOp, TaskReadOutcome,
-    TaskReadReply, TaskReadRequest, TaskReadRoute, TaskReply, TaskRequest, UserId,
+    Board, BoardPause, BoardPrefix, BoardWrite, ChannelId, HumanEntry, ListMilestonesQuery, MilestoneId,
+    ShowMilestoneQuery, TaskId, TaskReadOp, TaskReadOutcome, TaskReadReply, TaskReadRequest, TaskReadRoute, TaskReply,
+    TaskRequest, TeamDirectory, UserId,
 };
 use anyhow::Context as _;
 use chrono::Utc;
@@ -20,6 +21,7 @@ use crate::{ApiResult, Body, Service, failure, json, query};
 
 const LIMIT: usize = 100;
 const MAX_LIMIT: usize = 500;
+const BOARD_ATTEMPTS: usize = 10;
 
 pub(crate) fn is_route(route: &ants_proto::api::Route) -> bool {
     matches!(
@@ -29,6 +31,8 @@ pub(crate) fn is_route(route: &ants_proto::api::Route) -> bool {
             | "/v1/colonies/{c}/tasks/{id}/history"
             | "/v1/colonies/{c}/boards"
             | "/v1/colonies/{c}/boards/{b}"
+            | "/v1/colonies/{c}/boards/{b}/pause"
+            | "/v1/colonies/{c}/boards/{b}/resume"
             | "/v1/colonies/{c}/boards/{b}/tasks"
             | "/v1/colonies/{c}/queue/{holder}"
             | "/v1/colonies/{c}/tasks/{id}/why"
@@ -36,6 +40,19 @@ pub(crate) fn is_route(route: &ants_proto::api::Route) -> bool {
             | "/v1/colonies/{c}/milestones"
             | "/v1/colonies/{c}/milestones/{id}"
             | "/v1/colonies/{c}/milestones/removal-preview"
+    )
+}
+
+pub(crate) fn keeper_route(route: &ants_proto::api::Route) -> bool {
+    is_route(route) && !board_write(route)
+}
+
+fn board_write(route: &ants_proto::api::Route) -> bool {
+    matches!(
+        (route.method, route.path),
+        ("POST", "/v1/colonies/{c}/boards")
+            | ("PUT", "/v1/colonies/{c}/boards/{b}")
+            | ("POST", "/v1/colonies/{c}/boards/{b}/pause" | "/v1/colonies/{c}/boards/{b}/resume")
     )
 }
 
@@ -75,7 +92,8 @@ fn parts(path: &str) -> Vec<&str> {
     path.split('?').next().unwrap_or_default().split('/').skip(4).collect()
 }
 
-fn unavailable(error: anyhow::Error) -> Box<ants_proto::api::Problem> {
+fn unavailable(error: impl Into<anyhow::Error>) -> Box<ants_proto::api::Problem> {
+    let error = error.into();
     tracing::warn!(error = format!("{error:#}"), "reading or changing the service task stores");
     failure(ErrorCode::Unavailable)
 }
@@ -253,6 +271,9 @@ pub(crate) async fn route(
     let keeper = keeper(service)?;
     let stores = keeper.stores();
     let parts = parts(path);
+    if board_write(route) {
+        return board_route(service, route, path, headers, body, principal, &parts).await;
+    }
     match (route.method, route.path) {
         ("POST", "/v1/colonies/{c}/tasks/requests") => {
             let request: TaskRequest = serde_json::from_slice(body).map_err(|_| invalid())?;
@@ -296,28 +317,7 @@ pub(crate) async fn route(
             etag(json(board)?, rev)
         }
         ("GET", "/v1/colonies/{c}/boards/{b}/tasks") => {
-            let board = board_id(parts[1])?;
-            if stores.board(&board).await.map_err(unavailable)?.is_none() {
-                return Err(not_found());
-            }
-            let tasks = stores.board_tasks(&board).await.map_err(unavailable)?;
-            if tasks
-                .unreadable
-                .iter()
-                .any(|refusal| !matches!(refusal, ants_proto::TaskRefusal::Unreadable { why, .. } if why == "deleted"))
-            {
-                return Err(failure(ErrorCode::Unavailable));
-            }
-            let mut tasks = tasks.tasks;
-            tasks.sort_by(|a, b| a.task.id.cmp(&b.task.id));
-            page(
-                service,
-                principal,
-                colony,
-                &format!("board:{board}"),
-                path,
-                tasks.into_iter().map(|stored| stored.task).collect(),
-            )
+            board_tasks(service, principal, colony, stores, path, parts[1]).await
         }
         ("GET", "/v1/colonies/{c}/queue/{holder}") => {
             let holder: UserId = parts[1].parse().map_err(|_| invalid())?;
@@ -347,6 +347,378 @@ pub(crate) async fn route(
         }
         _ => Err(not_found()),
     }
+}
+
+async fn board_tasks(
+    service: &Service,
+    principal: &Principal,
+    colony: &Colony,
+    stores: &ants_daemon::tasks::Stores,
+    path: &str,
+    board: &str,
+) -> ApiResult<Response<Body>> {
+    let board = board_id(board)?;
+    if stores.board(&board).await.map_err(unavailable)?.is_none() {
+        return Err(not_found());
+    }
+    let tasks = stores.board_tasks(&board).await.map_err(unavailable)?;
+    if tasks
+        .unreadable
+        .iter()
+        .any(|refusal| !matches!(refusal, ants_proto::TaskRefusal::Unreadable { why, .. } if why == "deleted"))
+    {
+        return Err(failure(ErrorCode::Unavailable));
+    }
+    let mut tasks = tasks.tasks;
+    tasks.sort_by(|a, b| a.task.id.cmp(&b.task.id));
+    page(
+        service,
+        principal,
+        colony,
+        &format!("board:{board}"),
+        path,
+        tasks.into_iter().map(|stored| stored.task).collect(),
+    )
+}
+
+fn revision(headers: &HeaderMap) -> ApiResult<Option<u64>> {
+    headers
+        .get(header::IF_MATCH)
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|value| {
+                    if value.starts_with('"') && value.ends_with('"') && value.len() >= 2 {
+                        value.get(1..value.len() - 1)
+                    } else {
+                        Some(value)
+                    }
+                })
+                .filter(|value| !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit()))
+                .and_then(|value| value.parse().ok())
+                .ok_or_else(invalid)
+        })
+        .transpose()
+}
+
+fn refusal(detail: impl Into<String>) -> Box<ants_proto::api::Problem> {
+    let mut problem = failure(ErrorCode::Refused);
+    problem.detail = Some(detail.into());
+    problem
+}
+
+async fn board_current(
+    stores: &ants_daemon::tasks::Stores,
+    board: &BoardPrefix,
+) -> ApiResult<(Option<Board>, u64, Option<String>)> {
+    let (value, rev, id) = stores.boards.lookup_last_with_id(board.as_str()).await.map_err(unavailable)?;
+    match value {
+        Lookup::NoBucket => Err(failure(ErrorCode::Unavailable)),
+        Lookup::NoValue => Ok((None, rev, id)),
+        Lookup::Value(value) => {
+            let stored: Board = serde_json::from_slice(&value).map_err(unavailable)?;
+            if stored.prefix != *board {
+                return Err(unavailable(anyhow::anyhow!("board names another prefix")));
+            }
+            Ok((Some(stored), rev, id))
+        }
+    }
+}
+
+async fn directory(stores: &ants_daemon::tasks::Stores) -> ApiResult<TeamDirectory> {
+    let (value, _) = stores.teams.lookup_last(ants_proto::TEAM_DIRECTORY_KEY).await.map_err(unavailable)?;
+    match value {
+        Lookup::NoBucket => Err(failure(ErrorCode::Unavailable)),
+        Lookup::NoValue => Ok(TeamDirectory::default()),
+        Lookup::Value(value) => TeamDirectory::read(&value)
+            .map_err(|error| unavailable(anyhow::anyhow!("reading the board's team directory: {error}"))),
+    }
+}
+
+async fn human(stores: &ants_daemon::tasks::Stores, user: &UserId) -> ApiResult<bool> {
+    let value = stores.humans.lookup(user.as_str()).await.map_err(unavailable)?;
+    match value {
+        Lookup::NoBucket => Err(failure(ErrorCode::Unavailable)),
+        Lookup::NoValue => Ok(false),
+        Lookup::Value(value) => {
+            let entry: HumanEntry = serde_json::from_slice(&value).map_err(unavailable)?;
+            if let Err(error) = entry.check_key(user.as_str()) {
+                tracing::warn!(%user, %error, "skipping a human entry naming another human");
+                return Ok(false);
+            }
+            Ok(true)
+        }
+    }
+}
+
+async fn channel(service: &Service, channel: &ChannelId) -> ApiResult<Option<ants_proto::ChannelEntry>> {
+    let js = service.state.js.get().ok_or_else(|| failure(ErrorCode::Unavailable))?;
+    let domain = service.state.bus.as_ref().and_then(|bus| bus.js_domain.as_ref());
+    let kv = ants_daemon::records::direct_kv::DirectKv::whole(js, domain, ants_proto::CHANNELS_BUCKET)
+        .await
+        .map_err(unavailable)?;
+    let value = kv.lookup(channel.as_str()).await.map_err(unavailable)?;
+    match value {
+        Lookup::NoBucket => Err(failure(ErrorCode::Unavailable)),
+        Lookup::NoValue => Ok(None),
+        Lookup::Value(value) => {
+            let entry: ants_proto::ChannelEntry = serde_json::from_slice(&value).map_err(unavailable)?;
+            if let Err(error) = entry.check_key(channel.as_str()) {
+                tracing::warn!(%channel, %error, "skipping a channel naming another key");
+                return Ok(None);
+            }
+            Ok(Some(entry))
+        }
+    }
+}
+
+async fn check_board(stores: &ants_daemon::tasks::Stores, service: &Service, board: &Board) -> ApiResult<()> {
+    board.check(board.prefix.as_str()).map_err(|error| {
+        let mut problem = invalid();
+        problem.detail = Some(error.to_string());
+        problem
+    })?;
+    let teams = directory(stores).await?;
+    if !teams.is_team(&board.team) {
+        return Err(refusal(format!("no team {}", board.team)));
+    }
+    if !human(stores, &board.owner).await? {
+        return Err(refusal(format!("no human {}: a board's owner is a human", board.owner)));
+    }
+    for rule in &board.reviews {
+        for reviewer in std::iter::once(&rule.by).chain(&rule.alternate) {
+            let known = match reviewer {
+                ants_proto::Assignee::Ant { ant } => {
+                    match stores.identities.lookup(ant.as_str()).await.map_err(unavailable)? {
+                        Lookup::Value(_) => true,
+                        Lookup::NoValue => false,
+                        Lookup::NoBucket => return Err(failure(ErrorCode::Unavailable)),
+                    }
+                }
+                ants_proto::Assignee::Team { team } => teams.is_team(team),
+                ants_proto::Assignee::Human { human: reviewer } => human(stores, reviewer).await?,
+            };
+            if !known {
+                return Err(refusal(format!(
+                    "the review of {} names {reviewer}, which the bus does not know",
+                    rule.aspect
+                )));
+            }
+        }
+    }
+    if let Some(channel) = &board.channel
+        && self::channel(service, channel).await?.is_none()
+    {
+        return Err(refusal(format!("no channel #{channel}")));
+    }
+    Ok(())
+}
+
+async fn join_team(stores: &ants_daemon::tasks::Stores, service: &Service, board: &Board) {
+    let Some(channel) = &board.channel else { return };
+    let result = async {
+        let js = service.state.js.get().ok_or_else(|| failure(ErrorCode::Unavailable))?;
+        let domain = service.state.bus.as_ref().and_then(|bus| bus.js_domain.as_ref());
+        let kv = ants_daemon::records::direct_kv::DirectKv::whole(js, domain, ants_proto::CHANNELS_BUCKET)
+            .await
+            .map_err(unavailable)?;
+        let ants = directory(stores).await?.ants_under(&board.team);
+        for _ in 0..BOARD_ATTEMPTS {
+            let (value, rev) = kv.lookup_last(channel.as_str()).await.map_err(unavailable)?;
+            let value = match value {
+                Lookup::Value(value) => value,
+                Lookup::NoValue => return Ok(()),
+                Lookup::NoBucket => return Err(failure(ErrorCode::Unavailable)),
+            };
+            let mut entry: ants_proto::ChannelEntry = serde_json::from_slice(&value).map_err(unavailable)?;
+            if entry.channel != *channel {
+                return Ok(());
+            }
+            let mut changed = false;
+            for ant in &ants {
+                changed |= entry.add_member(ant.clone());
+            }
+            if !changed {
+                return Ok(());
+            }
+            let value = serde_json::to_vec(&entry).map_err(unavailable)?;
+            if kv.update(channel.as_str(), value, rev).await.map_err(unavailable)? {
+                return Ok(());
+            }
+        }
+        Err(failure(ErrorCode::Conflict))
+    }
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(%channel, board = %board.prefix, ?error, "adding the board's team to its channel; the channel manager adds each ant as it starts a task");
+    }
+}
+
+fn board_action(route: &ants_proto::api::Route) -> &'static str {
+    if route.path.ends_with("/pause") {
+        "pause"
+    } else if route.path.ends_with("/resume") {
+        "resume"
+    } else {
+        route.method
+    }
+}
+
+fn board_marker(id: uuid::Uuid, credential: &str, action: &str, board: &BoardPrefix, body: &[u8]) -> (String, String) {
+    let prefix = format!("{id}-{credential}-{action}-{board}-");
+    let digest = data_encoding::HEXLOWER.encode(ring::digest::digest(&ring::digest::SHA256, body).as_ref());
+    let exact = format!("{prefix}{digest}-");
+    (prefix, exact)
+}
+
+async fn board_change(
+    stores: &ants_daemon::tasks::Stores,
+    service: &Service,
+    current: Option<Board>,
+    board: &BoardPrefix,
+    write: &BoardWrite,
+    action: &str,
+    principal: &Principal,
+) -> ApiResult<Board> {
+    let mut board = if let Some(current) = current {
+        current
+    } else {
+        Board {
+            prefix: board.clone(),
+            title: write.title.clone().unwrap_or_default(),
+            description: None,
+            team: write.team.clone().ok_or_else(invalid)?,
+            owner: write.owner.clone().unwrap_or_else(|| principal.user.id.clone()),
+            created_by: principal.user.id.clone(),
+            created_at: Utc::now(),
+            paused: None,
+            reviews: Vec::new(),
+            channel: None,
+        }
+    };
+    if action == "PUT" {
+        if let Some(title) = &write.title {
+            board.title.clone_from(title);
+        }
+        if let Some(team) = &write.team {
+            board.team.clone_from(team);
+        }
+        if let Some(owner) = &write.owner {
+            board.owner.clone_from(owner);
+        }
+    }
+    if matches!(action, "POST" | "PUT") {
+        if let Some(description) = &write.description {
+            board.description.clone_from(description);
+        }
+        if let Some(reviews) = &write.reviews {
+            board.reviews = reviews.clone().unwrap_or_default();
+        }
+        if let Some(channel) = &write.channel {
+            board.channel.clone_from(channel);
+        }
+        check_board(stores, service, &board).await?;
+    } else if action == "pause" {
+        if board.paused.is_some() {
+            return Err(failure(ErrorCode::Conflict));
+        }
+        board.paused = Some(BoardPause { by: principal.user.id.clone(), at: Utc::now() });
+    } else if board.paused.take().is_none() {
+        return Err(failure(ErrorCode::Conflict));
+    }
+    Ok(board)
+}
+
+async fn board_route(
+    service: &Service,
+    route: &ants_proto::api::Route,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: &Principal,
+    parts: &[&str],
+) -> ApiResult<Response<Body>> {
+    if path.contains('?') {
+        return Err(invalid());
+    }
+    let action = board_action(route);
+    let write = if matches!(action, "POST" | "PUT") {
+        serde_json::from_slice::<BoardWrite>(body).map_err(|_| invalid())?
+    } else {
+        if !body.is_empty()
+            && !serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(body)
+                .map_err(|_| invalid())?
+                .is_empty()
+        {
+            return Err(invalid());
+        }
+        BoardWrite::default()
+    };
+    let board = if route.method == "POST" && route.path == "/v1/colonies/{c}/boards" {
+        if write.prefix.is_none() || write.title.is_none() || write.team.is_none() {
+            return Err(invalid());
+        }
+        if principal.role == ants_proto::api::Role::Server && write.owner.is_none() {
+            return Err(invalid());
+        }
+        write.prefix.clone().ok_or_else(invalid)?
+    } else {
+        let board = board_id(parts.get(1).ok_or_else(invalid)?)?;
+        if write.prefix.as_ref().is_some_and(|prefix| prefix != &board) {
+            return Err(invalid());
+        }
+        if action == "PUT" && write.is_empty() {
+            return Err(invalid());
+        }
+        board
+    };
+    let stores = keeper(service)?.stores();
+    let expected = revision(headers)?;
+    let id = crate::idempotency(headers)?;
+    let (prefix, exact) = board_marker(id, &principal.user.public_key, action, &board, body);
+    for _ in 0..BOARD_ATTEMPTS {
+        let (current, rev, marker) = board_current(stores, &board).await?;
+        #[cfg(test)]
+        service.state.board_gate("snapshot").await;
+        if let Some(marker) = marker.as_deref().filter(|marker| marker.starts_with(&prefix)) {
+            #[cfg(test)]
+            service.state.board_gate("marker").await;
+            if !marker.starts_with(&exact) {
+                return Err(failure(ErrorCode::IdempotencyConflict));
+            }
+            if let Some(board) = current {
+                return etag(json(board)?, rev);
+            }
+        }
+        if action == "POST" && current.is_some() {
+            return Err(failure(ErrorCode::Conflict));
+        }
+        if action != "POST" && current.is_none() {
+            return Err(not_found());
+        }
+        if expected.is_some_and(|expected| expected != rev) {
+            return Err(failure(ErrorCode::Conflict));
+        }
+        let board_value = board_change(stores, service, current, &board, &write, action, principal).await?;
+        let value = serde_json::to_vec(&board_value).map_err(unavailable)?;
+        let message_id = format!("{exact}{rev}");
+        let written = stores
+            .boards
+            .update_as_revision_checked(board.as_str(), value, rev, &message_id)
+            .await
+            .map_err(unavailable)?;
+        if let Some((rev, false)) = written {
+            if matches!(action, "POST" | "PUT") && write.channel.as_ref().is_some_and(Option::is_some) {
+                join_team(stores, service, &board_value).await;
+            }
+            return etag(json(board_value)?, rev);
+        }
+        if matches!(written, Some((_, true))) {
+            continue;
+        }
+    }
+    Err(failure(ErrorCode::Conflict))
 }
 
 async fn milestone_route(

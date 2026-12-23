@@ -221,6 +221,16 @@ impl DirectKv {
         Ok((found, last, own))
     }
 
+    /// [`DirectKv::lookup_last`], also returning the last stored message's `Nats-Msg-Id` from the same read.
+    pub async fn lookup_last_with_id(&self, key: impl AsRef<str>) -> Result<(Lookup, u64, Option<String>)> {
+        let (found, last, _, id) = self
+            .lookup_matching(key, |headers, _| {
+                headers.get(async_nats::header::NATS_MESSAGE_ID).map(|id| id.as_str().to_owned())
+            })
+            .await?;
+        Ok((found, last, id))
+    }
+
     async fn lookup_with_marker(
         &self,
         key: impl AsRef<str>,
@@ -234,11 +244,11 @@ impl DirectKv {
         .await
     }
 
-    async fn lookup_matching(
+    async fn lookup_matching<T: Default>(
         &self,
         key: impl AsRef<str>,
-        matches: impl FnOnce(&HeaderMap, &[u8]) -> bool,
-    ) -> Result<(Lookup, u64, Option<SystemTime>, bool)> {
+        matches: impl FnOnce(&HeaderMap, &[u8]) -> T,
+    ) -> Result<(Lookup, u64, Option<SystemTime>, T)> {
         let key = key.as_ref();
         let unanswered = |got: &Result<StreamMessage, DirectGetError>| {
             let kind = got.as_ref().err().map(DirectGetError::kind);
@@ -255,14 +265,14 @@ impl DirectKv {
         }
         let msg = match got {
             Ok(msg) => msg,
-            Err(e) if e.kind() == DirectGetErrorKind::NotFound => return Ok((Lookup::NoValue, 0, None, false)),
+            Err(e) if e.kind() == DirectGetErrorKind::NotFound => return Ok((Lookup::NoValue, 0, None, T::default())),
             Err(e) if matches!(e.kind(), DirectGetErrorKind::ErrorResponse(StatusCode::NO_RESPONDERS, _)) => {
-                return Ok((Lookup::NoBucket, 0, None, false));
+                return Ok((Lookup::NoBucket, 0, None, T::default()));
             }
             // Through a leaf node with its uplink up, the hub drops a direct get no stream answers, so a missing bucket
             // times out rather than answering no responders: a stream list naming no stream for the key tells.
             Err(e) if e.kind() == DirectGetErrorKind::TimedOut && self.listed(key).await == Some(false) => {
-                return Ok((Lookup::NoBucket, 0, None, false));
+                return Ok((Lookup::NoBucket, 0, None, T::default()));
             }
             Err(e) => return Err(e).with_context(|| format!("reading {key}")),
         };
@@ -276,7 +286,7 @@ impl DirectKv {
             Some(Put { payload: msg.payload.to_vec(), headers: msg.headers, time: msg.time.into() })
         };
         // The sequence stays the key's last message's, a relayed one too, which a write expecting it expects.
-        let Some(put) = put else { return Ok((Lookup::NoValue, msg.sequence, None, false)) };
+        let Some(put) = put else { return Ok((Lookup::NoValue, msg.sequence, None, T::default())) };
         let matched = matches(&put.headers, &put.payload);
         let found = if is_deleted(&put.headers) { Lookup::NoValue } else { Lookup::Value(put.payload) };
         Ok((found, msg.sequence, Some(put.time), matched))

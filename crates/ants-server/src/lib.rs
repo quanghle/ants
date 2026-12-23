@@ -478,7 +478,7 @@ impl Service {
             colony.idempotency(principal, key, &fingerprint)?;
         }
         if let Some(key) = idempotency
-            && !tasks::is_route(route)
+            && !tasks::keeper_route(route)
             && let Some(mut result) = colony.response(key)
         {
             colony.fence(principal, colony.epoch())?;
@@ -519,7 +519,7 @@ impl Service {
         colony.fence(principal, epoch)?;
         remember_idempotency(colony, principal, idempotency, path, &fingerprint, &result, trail_route(path))?;
         if let Some(key) = idempotency {
-            if !tasks::is_route(route) {
+            if !tasks::keeper_route(route) {
                 let (parts, result_body) = result.into_parts();
                 let response_body =
                     result_body.collect().await.map_err(|_| failure(ErrorCode::Unavailable))?.to_bytes();
@@ -1025,7 +1025,9 @@ fn trail_route(path: &str) -> bool {
 
 fn idempotency_body(method: &str, path: &str, body: &[u8]) -> Vec<u8> {
     let plain = path.split('?').next().unwrap_or(path);
-    if plain.split('/').nth(4) == Some("channels") {
+    if plain.split('/').nth(4) == Some("channels")
+        || plain.split('/').nth(4) == Some("boards") && matches!(method, "POST" | "PUT")
+    {
         let mut effective = method.as_bytes().to_vec();
         effective.push(0);
         effective.extend_from_slice(plain.as_bytes());

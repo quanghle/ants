@@ -126,6 +126,59 @@ fn validate(name: &str, instance: &Value) -> Vec<String> {
 }
 
 #[test]
+fn public_board_writes_declare_roles_schemas_and_revisions() {
+    let root = "/v1/colonies/{c}/boards";
+    let item = format!("{root}/{{b}}");
+    let document = openapi();
+    for (method, path, request) in [
+        ("POST", root.to_owned(), Some("BoardWrite")),
+        ("PUT", item.clone(), Some("BoardWrite")),
+        ("POST", format!("{item}/pause"), None),
+        ("POST", format!("{item}/resume"), None),
+    ] {
+        let route = route(method, &path).unwrap();
+        assert_eq!((route.request, route.answer), (request, "Board"));
+        assert_eq!(route.policy.roles, &[Role::Human, Role::Admin, Role::Server]);
+        assert_eq!(route.scopes, &["boards"]);
+        let op = &document["paths"][path][method.to_ascii_lowercase()];
+        assert_eq!(op["responses"]["200"]["headers"]["ETag"]["schema"], json!({"type":"string"}));
+        assert!(op["responses"]["409"]["x-ants-codes"].as_array().unwrap().contains(&json!("conflict")));
+        assert!(
+            op["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["name"] == "Idempotency-Key" && p["required"] == true)
+        );
+        if method == "PUT" {
+            assert!(op["parameters"].as_array().unwrap().iter().any(|p| p["name"] == "If-Match"));
+        }
+    }
+    for value in [
+        json!({"prefix":"a","title":"A","team":"team"}),
+        json!({"title":"A","description":null,"reviews":[],"channel":null}),
+    ] {
+        assert!(validate("BoardWrite", &value).is_empty(), "{value}");
+    }
+    for value in [
+        json!({"prefix":3}),
+        json!({"reviews":"bad"}),
+        json!({"channel":3}),
+        json!({"title":null}),
+        json!({"owner":null}),
+        json!({"title":""}),
+        json!({"title":"a".repeat(201)}),
+        json!({"description":"a".repeat(4001)}),
+    ] {
+        assert!(!validate("BoardWrite", &value).is_empty(), "{value}");
+    }
+    assert_eq!(
+        document["paths"][root]["post"]["requestBody"]["content"]["application/json"]["schema"]["allOf"][1]["required"],
+        json!(["prefix", "title", "team"])
+    );
+}
+
+#[test]
 fn admin_order_history_route_and_page_preserve_optional_decision() {
     let path = "/v1/colonies/{c}/ants/{name}/orders";
     let route = route("GET", path).unwrap();

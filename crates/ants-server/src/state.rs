@@ -23,6 +23,9 @@ use crate::{ApiResult, failure};
 
 type Streams = HashMap<(String, Uuid), Stream>;
 
+#[cfg(test)]
+type BoardGate = (&'static str, tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>);
+
 pub(crate) struct State {
     pub listen: SocketAddr,
     pub origins: HashSet<String>,
@@ -35,6 +38,8 @@ pub(crate) struct State {
     pub replay_window: Duration,
     pub metrics: Arc<Metrics>,
     pub metrics_listen: Option<SocketAddr>,
+    #[cfg(test)]
+    board_gate: Mutex<Option<BoardGate>>,
 }
 
 pub(crate) struct Bus {
@@ -158,7 +163,33 @@ impl State {
                 .unwrap_or(ants_proto::api::REPLAY_WINDOW),
             metrics: Arc::new(Metrics::default()),
             metrics_listen: config.metrics,
+            #[cfg(test)]
+            board_gate: Mutex::new(None),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_board_gate(
+        &self,
+        stage: &'static str,
+    ) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+        let (reached, reached_rx) = tokio::sync::oneshot::channel();
+        let (proceed, proceed_rx) = tokio::sync::oneshot::channel();
+        let old = self.board_gate.lock().unwrap().replace((stage, reached, proceed_rx));
+        assert!(old.is_none());
+        (reached_rx, proceed)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn board_gate(&self, stage: &'static str) {
+        let gate = {
+            let mut held = self.board_gate.lock().unwrap();
+            if held.as_ref().is_some_and(|(waiting, _, _)| *waiting == stage) { held.take() } else { None }
+        };
+        if let Some((_, reached, proceed)) = gate {
+            reached.send(()).unwrap();
+            proceed.await.unwrap();
+        }
     }
 }
 
