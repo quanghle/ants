@@ -26,6 +26,7 @@ pub(crate) fn is_route(route: &ants_proto::api::Route) -> bool {
         route.path,
         "/v1/colonies/{c}/tasks/requests"
             | "/v1/colonies/{c}/tasks/{id}"
+            | "/v1/colonies/{c}/tasks/{id}/history"
             | "/v1/colonies/{c}/boards"
             | "/v1/colonies/{c}/boards/{b}"
             | "/v1/colonies/{c}/boards/{b}/tasks"
@@ -132,8 +133,19 @@ fn page<T: serde::Serialize>(
     colony: &Colony,
     scope: &str,
     path: &str,
-    mut items: Vec<T>,
+    items: Vec<T>,
 ) -> ApiResult<Response<Body>> {
+    json(page_value(service, principal, colony, scope, path, items)?)
+}
+
+fn page_value<T>(
+    service: &Service,
+    principal: &Principal,
+    colony: &Colony,
+    scope: &str,
+    path: &str,
+    mut items: Vec<T>,
+) -> ApiResult<Page<T>> {
     let limit = limit(path)?;
     let start = match parameter(path, "cursor") {
         None => 0,
@@ -176,7 +188,7 @@ fn page<T: serde::Serialize>(
         })
         .transpose()?;
     items = items.into_iter().skip(start).take(limit).collect();
-    json(Page { items, next_cursor })
+    Ok(Page { items, next_cursor })
 }
 
 fn read_request(principal: &Principal, op: TaskReadOp) -> TaskReadRequest {
@@ -206,6 +218,27 @@ fn denial(outcome: &TaskReadOutcome) -> Option<Box<ants_proto::api::Problem>> {
         TaskReadOutcome::Denied(ants_proto::TaskReadDenial::Invalid { .. }) => Some(invalid()),
         _ => None,
     }
+}
+
+async fn history(
+    service: &Service,
+    keeper: &Keeper,
+    path: &str,
+    principal: &Principal,
+    colony: &Colony,
+    id: &str,
+) -> ApiResult<Response<Body>> {
+    let id = task_id(id)?;
+    let stored = keeper.stores().task(&id).await.map_err(unavailable)?.ok_or_else(not_found)?;
+    let scope = format!("task:{id}");
+    let page = page_value(service, principal, colony, &scope, path, stored.events)?;
+    json(ants_proto::api::TaskHistoryPage {
+        task: stored.task,
+        last: stored.last,
+        events: page.items.clone(),
+        items: page.items.into_iter().map(Into::into).collect(),
+        next_cursor: page.next_cursor,
+    })
 }
 
 pub(crate) async fn route(
@@ -245,6 +278,9 @@ pub(crate) async fn route(
             }
             let stored = stores.task(&id).await.map_err(unavailable)?.ok_or_else(not_found)?;
             etag(json(stored.task)?, stored.last)
+        }
+        ("GET", "/v1/colonies/{c}/tasks/{id}/history") => {
+            history(service, keeper, path, principal, colony, parts[1]).await
         }
         ("GET", "/v1/colonies/{c}/boards") => {
             let mut boards = stores.boards().await.map_err(unavailable)?;

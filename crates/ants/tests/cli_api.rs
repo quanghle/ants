@@ -1511,7 +1511,7 @@ async fn cli_task_create_and_change_persist_in_a_real_service() {
         panic!("{}", String::from_utf8_lossy(&output.stdout));
     };
     let id = task.clone();
-    assert_task_history_unavailable(port, &user_creds, &id).await;
+    assert_task_history(port, &user_creds, &id).await;
     assert_review_evidence(port, &user_creds, &js, &id).await;
     let output = cli(port, &user_creds, &["task", "update", task.as_str(), "--title", "changed"]).await;
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -1963,11 +1963,15 @@ async fn cli_login_checks_the_default_target_before_registering_or_storing_seeds
     ants_test_support::remove_scratch(&dir);
 }
 
-async fn assert_task_history_unavailable(port: u16, creds: &std::path::Path, id: &ants_proto::TaskId) {
+async fn assert_task_history(port: u16, creds: &std::path::Path, id: &ants_proto::TaskId) {
     let output = cli(port, creds, &["task", "show", id.as_str()]).await;
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let history: ants_client::tasks::TaskHistory = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(history.history_unavailable && history.events.is_empty());
+    assert!(!history.history_unavailable);
+    assert_eq!(history.last, 1);
+    assert!(
+        matches!(&history.events[..], [(1, event)] if matches!(event.change, ants_proto::TaskChange::Created { .. }))
+    );
 }
 
 async fn assert_task_reply(

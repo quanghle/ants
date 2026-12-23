@@ -150,6 +150,66 @@ fn admin_order_history_route_and_page_preserve_optional_decision() {
 }
 
 #[test]
+fn task_history_route_uses_task_read_roles_and_a_typed_cursor_page() {
+    let path = "/v1/colonies/{c}/tasks/{id}/history";
+    let history_route = route("GET", "/v1/colonies/account/tasks/demo-a/history").unwrap();
+    assert_eq!(history_route.path, path);
+    assert_eq!(history_route.answer, "TaskHistoryPage");
+    assert_eq!(history_route.policy, route("GET", "/v1/colonies/{c}/tasks/{id}").unwrap().policy);
+    assert_eq!(history_route.scopes, &["task:<id>"]);
+    for role in
+        [Role::Human, Role::Admin, Role::Web, Role::AssistantOf, Role::Ant, Role::Forge, Role::Keeper, Role::Server]
+    {
+        assert!(history_route.allows(Some(role)), "{role:?}");
+    }
+    for role in [Role::Signer, Role::Webhook, Role::Observer, Role::DirectoryReader, Role::Host] {
+        assert!(!history_route.allows(Some(role)), "{role:?}");
+    }
+    let document = openapi();
+    let operation = &document["paths"][path]["get"];
+    assert_eq!(
+        operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/TaskHistoryPage"
+    );
+    assert_eq!(
+        document["components"]["schemas"]["TaskHistoryPage"]["properties"]["items"]["items"]["$ref"],
+        "#/components/schemas/TaskHistoryItem"
+    );
+    assert_eq!(document["components"]["schemas"]["TaskHistoryItem"]["required"], json!(["seq", "event"]));
+    let params = operation["parameters"].as_array().unwrap();
+    assert!(params.iter().any(|param| param["name"] == "cursor"));
+    assert!(params.iter().any(|param| param["name"] == "limit" && param["schema"]["maximum"] == 500));
+    assert!(operation["responses"]["400"]["x-ants-codes"].as_array().unwrap().contains(&json!("invalid_cursor")));
+    assert_eq!(operation["responses"]["404"]["x-ants-code"], "not_found");
+    assert_eq!(operation["responses"]["503"]["x-ants-code"], "unavailable");
+    let event = ants_proto::TaskEvent {
+        task: "demo-a".parse().unwrap(),
+        by: "alice".parse().unwrap(),
+        at: chrono::Utc::now(),
+        fence: None,
+        request: None,
+        change: ants_proto::TaskChange::Created { draft: ants_proto::TaskDraft::new("first", 2) },
+    };
+    let task = ants_proto::Task::apply(None, &event).unwrap();
+    let page = TaskHistoryPage {
+        task,
+        last: 1,
+        items: vec![(1, event.clone()).into()],
+        events: vec![(1, event)],
+        next_cursor: Some("opaque".into()),
+    };
+    let value = serde_json::to_value(page).unwrap();
+    assert!(validate("TaskHistoryPage", &value).is_empty());
+    let mut bad = value.clone();
+    bad["items"][0]["seq"] = json!(0);
+    assert!(!validate("TaskHistoryPage", &bad).is_empty());
+    let mut bad = value;
+    bad["items"][0].as_object_mut().unwrap().remove("event");
+    assert!(!validate("TaskHistoryPage", &bad).is_empty());
+    assert!(!validate("TaskHistoryPage", &json!({"items":[]})).is_empty());
+}
+
+#[test]
 fn public_avatar_and_move_routes_declare_typed_shapes_and_distinguish_reset() {
     let avatar = "/v1/colonies/{c}/ants/{name}/avatar";
     let moves = "/v1/colonies/{c}/ants/moves";

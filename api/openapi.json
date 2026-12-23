@@ -20178,6 +20178,118 @@
         ],
         "type": "object"
       },
+      "TaskEvent": {
+        "description": "One change of task `task`, made by `by` at `at`, under the attempt of fence `fence` when it names one.",
+        "properties": {
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "by": {
+            "$ref": "#/components/schemas/UserId",
+            "description": "Who asked for the change: the ant, or the human, the keeper checked."
+          },
+          "change": {
+            "$ref": "#/components/schemas/TaskChange"
+          },
+          "fence": {
+            "description": "The attempt the change was made under, which must be the live one ([`Task::check_fence`]).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "request": {
+            "description": "The request the keeper stored it for ([`crate::TaskRequest::id`]): a repeat of the request, to whichever keeper,\nis answered with this record rather than stored again.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "task": {
+            "$ref": "#/components/schemas/TaskId"
+          }
+        },
+        "required": [
+          "task",
+          "by",
+          "at",
+          "change"
+        ],
+        "type": "object"
+      },
+      "TaskHistoryItem": {
+        "description": "One event of a task's log and the stored stream sequence of its record.",
+        "properties": {
+          "event": {
+            "$ref": "#/components/schemas/TaskEvent"
+          },
+          "seq": {
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seq",
+          "event"
+        ],
+        "type": "object"
+      },
+      "TaskHistoryPage": {
+        "description": "A task and its stored revision, with a page of sequenced events, oldest first.\n`events` is the task history reader's alias of `items`.",
+        "properties": {
+          "events": {
+            "default": [],
+            "items": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "$ref": "#/components/schemas/TaskEvent"
+                }
+              ],
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "items": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/TaskHistoryItem"
+            },
+            "type": "array"
+          },
+          "last": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "task": {
+            "$ref": "#/components/schemas/Task"
+          }
+        },
+        "required": [
+          "task",
+          "last"
+        ],
+        "title": "TaskHistoryPage",
+        "type": "object"
+      },
       "TaskId": {
         "description": "A task's id: its board's prefix, `-`, a base of 1-16 of `a-z` and `0-9` the keeper picks, then up to\n[`MAX_TASK_DEPTH`] child numbers, each `.` and 1 to [`MAX_CHILD`]: `sq-1rm`, its child `sq-1rm.2`. A dotted id is a\nchild of the id without its last number, which waits for it ([`TaskSet::why`]).\n\nIds order by board, then base, then child numbers compared as numbers, so `sq-a.2` comes before `sq-a.10`.",
         "type": "string"
@@ -39980,6 +40092,198 @@
             },
             "description": "Problem",
             "x-ants-code": "gone"
+          },
+          "426": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "version_mismatch"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "rate_limited"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ],
+        "x-ants-policy": {
+          "auth": "device",
+          "capability": "tasks_read",
+          "roles": [
+            "human",
+            "admin",
+            "web",
+            "assistant_of",
+            "ant",
+            "forge",
+            "keeper",
+            "server"
+          ],
+          "row": "keeper"
+        },
+        "x-ants-scopes": [
+          "task:<id>"
+        ]
+      }
+    },
+    "/v1/colonies/{c}/tasks/{id}/history": {
+      "get": {
+        "operationId": "get_colonies_c_tasks_id_history",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "maximum": 500,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskHistoryPage"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "invalid_request",
+            "x-ants-codes": [
+              "invalid_request",
+              "invalid_cursor"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "unauthenticated",
+            "x-ants-codes": [
+              "unauthenticated",
+              "bad_signature",
+              "clock_skew",
+              "replayed",
+              "expired",
+              "revoked"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "not_found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "fenced"
           },
           "426": {
             "content": {

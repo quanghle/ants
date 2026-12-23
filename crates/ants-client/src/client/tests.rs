@@ -197,6 +197,82 @@ fn public_http_pages_fail_on_later_404_or_repeated_cursor() {
 }
 
 #[test]
+fn public_http_task_reads_the_history_pages_and_refuses_repeated_or_missing_pages() {
+    use ants_proto::{Task, TaskChange, TaskDraft, TaskEvent, api::TaskHistoryPage};
+    struct Http {
+        requests: Rc<RefCell<Vec<String>>>,
+        failure: Option<&'static str>,
+    }
+    impl Api for Http {
+        fn http(&self) -> bool {
+            true
+        }
+        fn call(&self, request: HttpRequest) -> Pending<'_, Result<HttpAnswer, ApiError>> {
+            self.requests.borrow_mut().push(request.path.clone());
+            let second = request.path.contains("cursor=");
+            if self.failure == Some("missing") && second {
+                return Box::pin(async { Ok(HttpAnswer::new(404, b"{}".to_vec())) });
+            }
+            let event = |change| TaskEvent {
+                task: "demo-a".parse().unwrap(),
+                by: p("alice"),
+                at: "2026-12-23T12:00:00Z".parse().unwrap(),
+                fence: None,
+                request: None,
+                change,
+            };
+            let first = event(TaskChange::Created { draft: TaskDraft::new("first", 2) });
+            let task = Task::apply(None, &first).unwrap();
+            let second_event = event(TaskChange::Noted { note: "later".into() });
+            let task = Task::apply(Some(&task), &second_event).unwrap();
+            let page = TaskHistoryPage {
+                task,
+                last: 2,
+                items: if second { vec![(2, second_event.clone()).into()] } else { vec![(1, first.clone()).into()] },
+                events: if second { vec![(2, second_event)] } else { vec![(1, first)] },
+                next_cursor: if !second || self.failure == Some("repeat") { Some("next".into()) } else { None },
+            };
+            Box::pin(async move { Ok(HttpAnswer::new(200, serde_json::to_vec(&page).unwrap())) })
+        }
+        fn stream(&self, _: HttpRequest) -> Pending<'_, Result<Box<dyn Events>, ApiError>> {
+            panic!("no stream")
+        }
+    }
+    for failure in [None, Some("missing"), Some("repeat")] {
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let client = Client::new(
+            Rc::new(Http { requests: requests.clone(), failure }),
+            Session {
+                human: p("alice"),
+                domain: None,
+                account: Some("A".into()),
+                name: "cli".into(),
+                capabilities: crate::device::Capabilities::all(),
+                web: false,
+            },
+        );
+        let id = "demo-a".parse().unwrap();
+        let result = block_on(client.task(&id));
+        match failure {
+            None => {
+                let history = result.unwrap().unwrap();
+                assert_eq!(history.task.id, id);
+                assert_eq!(history.last, 2);
+                assert!(!history.history_unavailable);
+                assert_eq!(history.events.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), [1, 2]);
+            }
+            Some("missing") => assert!(result.unwrap_err().to_string().contains("not found")),
+            Some("repeat") => assert!(result.unwrap_err().to_string().contains("repeated")),
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            *requests.borrow(),
+            ["/v1/colonies/A/tasks/demo-a/history", "/v1/colonies/A/tasks/demo-a/history?cursor=next"]
+        );
+    }
+}
+
+#[test]
 fn public_http_send_stores_attachments_before_publishing_the_envelope() {
     #[derive(Default)]
     struct Http(Rc<RefCell<Vec<HttpRequest>>>);

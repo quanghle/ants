@@ -143,6 +143,9 @@ fn page_parameters(path: &str, params: &mut Vec<Value>) {
     if path.ends_with("/dead") {
         limit["schema"]["maximum"] = json!(1000);
     }
+    if path.ends_with("/tasks/{id}/history") {
+        limit["schema"]["maximum"] = json!(500);
+    }
     params.push(limit);
     message_parameters(path, params);
 }
@@ -484,6 +487,8 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
         "BoardPage" => page!(crate::Board),
         "TaskPage" => page!(crate::Task),
         "QueuePage" => page!(crate::TaskDue),
+        "TaskHistoryPage" => add::<super::TaskHistoryPage>(components),
+        "TaskHistoryItem" => add::<super::TaskHistoryItem>(components),
         "TrailPage" => page!(crate::SavedTrail),
         "TrailTipPage" => page!(crate::TrailTip),
         "TrailRatingPage" => page!(crate::TrailRating),

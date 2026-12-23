@@ -67,6 +67,40 @@ pub struct Page<T> {
     pub next_cursor: Option<String>,
 }
 
+/// One event of a task's log and the stored stream sequence of its record.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct TaskHistoryItem {
+    #[schemars(range(min = 1))]
+    pub seq: u64,
+    pub event: crate::TaskEvent,
+}
+
+impl From<(u64, crate::TaskEvent)> for TaskHistoryItem {
+    fn from((seq, event): (u64, crate::TaskEvent)) -> Self {
+        Self { seq, event }
+    }
+}
+
+impl From<TaskHistoryItem> for (u64, crate::TaskEvent) {
+    fn from(item: TaskHistoryItem) -> Self {
+        (item.seq, item.event)
+    }
+}
+
+/// A task and its stored revision, with a page of sequenced events, oldest first.
+/// `events` is the task history reader's alias of `items`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct TaskHistoryPage {
+    pub task: crate::Task,
+    pub last: u64,
+    #[serde(default)]
+    pub items: Vec<TaskHistoryItem>,
+    #[serde(default)]
+    pub events: Vec<(u64, crate::TaskEvent)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
 /// An edge as the shared map listing ranks it, with its selector and weighted worked share.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct TrailMapEdge {

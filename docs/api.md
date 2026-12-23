@@ -96,9 +96,17 @@ operation, and the existing admin order remains the move submission surface.
 `POST …/tasks/requests` takes a `TaskRequest` whose `id` equals `Idempotency-Key`; its `by` is the authenticated
 sender and `human` names a human or web device, not an ant. The answer is `TaskReply`, including the keeper's stored
 outcome for a repeat. `GET …/tasks/{id}`, `GET …/boards/{b}` and milestone detail carry the stored revision as
-`ETag`. Board, board-task and queue lists return `Page` with an opaque, principal-bound `next_cursor`; `limit` is
-100 by default and at most 500. Task `why` and removal preview return `TaskReadReply`; milestone list and detail return
-their keeper snapshots, and a missing milestone returns `404 not_found`. `GET …/review-blockers?board=&task=` returns
+`ETag`. `GET …/tasks/{id}/history` returns `TaskHistoryPage`: `task`, its stored revision `last`, and `items`,
+oldest first, each `{seq, event}` with the stored stream sequence and `TaskEvent`; `events` contains the same page
+as sequence/event pairs for the task history reader. Human, admin, web, assistant, ant, forge, keeper and server
+credentials may read it; other roles are denied. A missing task is `404 not_found`, a malformed task id is
+`400 invalid_request`, and unreadable stored history is `503 unavailable`; an unreadable earlier event is
+omitted without hiding a failure to read the latest record. Its opaque, principal- and task-bound `next_cursor`
+continues the page; `limit` defaults to 100 and is at most 500. Invalid limits are `400 invalid_request`; invalid
+or foreign cursors are `400 invalid_cursor`. Board, board-task and queue lists return `Page` with an opaque,
+principal-bound `next_cursor`; `limit` is 100 by default and at most 500. Task `why` and removal preview return
+`TaskReadReply`; milestone list and detail return their keeper snapshots, and a missing milestone returns
+`404 not_found`. `GET …/review-blockers?board=&task=` returns
 the keeper's [missing-review evidence](tasks.md#blocked-work) in a `TaskReadReply`: of one task, of one board, or of
 every board with neither. Like task `why`, it answers `200` with a `denied` outcome for a task or board the keeper does
 not hold, and for a task that is not on the board given; a malformed id is `400 invalid_request`, and evidence that

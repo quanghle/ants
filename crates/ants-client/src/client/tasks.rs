@@ -59,20 +59,68 @@ impl Client {
 
     /// Task `id` with its history, None when the log holds no such task. Refused as
     /// [`ants_proto::TaskRefusal::Unreadable`], in [`crate::error::ErrorKind::Invalid`], when its last record cannot be
-    /// read. HTTP currently exposes the task only; `history_unavailable` marks that its events were not read.
+    /// read.
     pub async fn task(&self, id: &TaskId) -> Result<Option<TaskHistory>, Error> {
         const WHAT: &str = "reading the task";
         if self.http() {
-            let task: Option<ants_proto::Task> = self
-                .public(
-                    WHAT,
-                    "GET",
-                    &format!("tasks/{}", ants_proto::api::encode_query(id.as_str())),
-                    None::<&()>,
-                    None,
-                )
-                .await?;
-            return Ok(task.map(|task| TaskHistory { task, last: 0, events: Vec::new(), history_unavailable: true }));
+            let tail = format!("tasks/{}/history", ants_proto::api::encode_query(id.as_str()));
+            let mut cursor: Option<String> = None;
+            let mut seen = std::collections::BTreeSet::new();
+            let mut history = None;
+            loop {
+                let path = match &cursor {
+                    Some(cursor) => format!("{tail}?cursor={}", ants_proto::api::encode_query(cursor)),
+                    None => tail.clone(),
+                };
+                let page: Option<ants_proto::api::TaskHistoryPage> =
+                    self.public(WHAT, "GET", &path, None::<&()>, None).await?;
+                let Some(page) = page else {
+                    return if cursor.is_some() {
+                        Err(Error::invalid(WHAT, "service route not found"))
+                    } else {
+                        Ok(None)
+                    };
+                };
+                let items: Vec<(u64, ants_proto::TaskEvent)> = if page.items.is_empty() {
+                    page.events.clone()
+                } else {
+                    page.items.iter().cloned().map(Into::into).collect()
+                };
+                let mut previous = history.as_ref().and_then(|h: &TaskHistory| h.events.last().map(|(seq, _)| *seq));
+                if items.iter().any(|(seq, event)| {
+                    let valid = *seq > 0
+                        && *seq <= page.last
+                        && event.task == *id
+                        && previous.is_none_or(|previous| *seq > previous);
+                    previous = Some(*seq);
+                    !valid
+                }) {
+                    return Err(Error::invalid(WHAT, "service returned inconsistent task history"));
+                }
+                if page.task.id != *id
+                    || page.last == 0
+                    || history.as_ref().is_some_and(|h: &TaskHistory| page.last < h.last)
+                    || (!page.items.is_empty() && !page.events.is_empty() && items != page.events)
+                {
+                    return Err(Error::invalid(WHAT, "service returned inconsistent task history"));
+                }
+                let h = history.get_or_insert_with(|| TaskHistory {
+                    task: page.task.clone(),
+                    last: page.last,
+                    events: Vec::new(),
+                    history_unavailable: false,
+                });
+                h.task = page.task;
+                h.last = page.last;
+                h.events.extend(items);
+                if page.next_cursor.as_ref().is_some_and(|next| !seen.insert(next.clone())) {
+                    return Err(Error::invalid(WHAT, "service returned a repeated page cursor"));
+                }
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    return Ok(history);
+                }
+            }
         }
         let messages = self.messages(WHAT, TASKS_BUCKET, &id.key()).await?;
         tasks::history_of(id, messages).map_err(|e| Error::invalid(WHAT, e))

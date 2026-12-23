@@ -40,7 +40,7 @@ pub struct TaskHistory {
     pub task: ants_proto::Task,
     pub last: u64,
     pub events: Vec<(u64, TaskEvent)>,
-    /// The HTTP task route has no event history; an empty event list is not evidence that the log is empty.
+    /// An unavailable history is not an empty log.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub history_unavailable: bool,
 }

@@ -215,6 +215,7 @@ impl Fixture {
             "server" => (ants_proto::Permissions::for_server(), vec![ants_proto::SERVER_TAG.into()]),
             "signer" => (ants_proto::Permissions::for_enroll_approver(), vec![ants_proto::SIGNER_TAG.into()]),
             "forge" => (ants_proto::Permissions::for_forge(), Vec::new()),
+            "keeper" => (ants_proto::Permissions::for_task_keeper(), Vec::new()),
             _ => panic!("unknown test role"),
         };
         tags.push(ants_proto::PERMISSIONS_VERSION.tag());
@@ -5665,6 +5666,182 @@ async fn task_routes_keep_the_keeper_and_read_bus_snapshots() {
     let stored = ants_proto::TaskRecord::read(&value, &task.key(), 2).unwrap();
     assert!(matches!(&stored.event.change, ants_proto::TaskChange::Noted { note } if note == "bus"));
     task_streams(&f, port, &human_jwt, &human_key, &by, task, &path).await;
+    running.abort();
+    let _ = running.await;
+}
+
+async fn task_history_records(f: &Fixture, port: u16, jwt: &str, key: &KeyPair) -> ants_proto::TaskId {
+    use ants_proto::{Requester, TaskChange, TaskDraft, TaskOp, TaskRequest};
+    let request = TaskRequest::new(
+        &Requester::Human("alice".parse().unwrap()),
+        TaskOp::Create { board: "demo".parse().unwrap(), parent: None, draft: TaskDraft::new("history", 2) },
+    );
+    let (status, _, value) =
+        task_call(port, jwt, key, "POST", &f.path("/tasks/requests"), &serde_json::to_vec(&request).unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let reply: ants_proto::TaskReply = serde_json::from_value(value).unwrap();
+    let ants_proto::TaskOutcome::Applied { task, .. } = reply.outcome else { panic!("{reply:?}") };
+    for note in ["one", "two"] {
+        let request = TaskRequest::new(
+            &Requester::Human("alice".parse().unwrap()),
+            TaskOp::Change { task: task.clone(), change: TaskChange::Noted { note: note.into() } },
+        );
+        let (status, _, value) =
+            task_call(port, jwt, key, "POST", &f.path("/tasks/requests"), &serde_json::to_vec(&request).unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+    }
+    task
+}
+
+async fn assert_task_history_roles(f: &Fixture, port: u16, task: &ants_proto::TaskId) {
+    let history = f.path(&format!("/tasks/{task}/history"));
+    for (name, role) in [
+        ("bob", "human"),
+        ("admin", "admin"),
+        ("web", "web"),
+        ("dev-a", "ant"),
+        ("assistant", "assistant"),
+        ("forge", "forge"),
+        ("keeper", "keeper"),
+        ("server", "server"),
+    ] {
+        let reader = KeyPair::new_user();
+        let jwt = f.jwt(&reader, name, role);
+        let (status, _, value) = task_call(port, &jwt, &reader, "GET", &history, b"").await;
+        assert_eq!(status, StatusCode::OK, "{role}: {value}");
+        assert_eq!(value["items"].as_array().unwrap().len(), 3);
+    }
+    let signer = KeyPair::new_user();
+    let jwt = f.jwt(&signer, "signer", "signer");
+    assert_eq!(task_call(port, &jwt, &signer, "GET", &history, b"").await.0, StatusCode::FORBIDDEN);
+}
+
+async fn assert_task_history_limits(f: &Fixture, port: u16, jwt: &str, key: &KeyPair, task: &ants_proto::TaskId) {
+    let path = f.path(&format!("/tasks/{task}/history"));
+    let (status, _, value) = task_call(port, jwt, key, "GET", &format!("{path}?limit=2"), b"").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let cursor = value["next_cursor"].as_str().unwrap();
+    let (status, _, value) = task_call(port, jwt, key, "GET", &format!("{path}?cursor={cursor}&limit=500"), b"").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["items"].as_array().unwrap().len(), 1);
+    assert_eq!(value["items"][0]["seq"], 3);
+    assert!(value.get("next_cursor").is_none());
+    let (status, _, value) = task_call(port, jwt, key, "GET", &f.path("/boards/demo/tasks?limit=1"), b"").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(value.get("next_cursor").is_none());
+    for (id, expected) in [("demo-missing", StatusCode::NOT_FOUND), ("not_a_task", StatusCode::BAD_REQUEST)] {
+        let (status, _, value) = task_call(port, jwt, key, "GET", &f.path(&format!("/tasks/{id}/history")), b"").await;
+        assert_eq!(status, expected, "{value}");
+    }
+}
+
+async fn assert_task_history_foreign_page(f: &Fixture, port: u16, jwt: &str, key: &KeyPair, task: &ants_proto::TaskId) {
+    let (status, _, value) = task_call(port, jwt, key, "GET", &f.path("/boards/demo/tasks?limit=1"), b"").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let cursor = value["next_cursor"].as_str().unwrap();
+    let path = f.path(&format!("/tasks/{task}/history?cursor={cursor}"));
+    let (status, _, value) = task_call(port, jwt, key, "GET", &path, b"").await;
+    assert_eq!((status, value["code"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_cursor")));
+}
+
+#[tokio::test]
+async fn task_history_pages_stored_events_for_task_readers_and_fence_cursors() {
+    use ants_proto::{Requester, TaskChange, TaskDraft, TaskEvent, TaskOp, TaskRequest, api::TaskHistoryPage};
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = Fixture::new().await;
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    task_stores(&js).await;
+    let (port, running) = task_service(&f, &nats.url).await;
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let task = task_history_records(&f, port, &jwt, &key).await;
+    let history = format!("/tasks/{task}/history");
+    let get = async |jwt: &str, key: &KeyPair, suffix: &str| {
+        task_call(port, jwt, key, "GET", &f.path(&format!("{history}{suffix}")), b"").await
+    };
+    let (status, _, value) = get(&jwt, &key, "?limit=1").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let first: TaskHistoryPage = serde_json::from_value(value).unwrap();
+    assert_eq!((first.task.id, first.last), (task.clone(), 3));
+    assert!(matches!(&first.items[0].event, TaskEvent { change: TaskChange::Created { .. }, .. }));
+    assert_eq!(first.items[0].seq, 1);
+    assert_eq!(first.events, first.items.iter().cloned().map(Into::into).collect::<Vec<_>>());
+    let cursor = first.next_cursor.unwrap();
+    let (status, _, value) = get(&jwt, &key, &format!("?limit=1&cursor={cursor}")).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let second: TaskHistoryPage = serde_json::from_value(value).unwrap();
+    assert_eq!(second.items[0].seq, 2);
+    assert!(matches!(&second.items[0].event, TaskEvent { change: TaskChange::Noted { note }, .. } if note == "one"));
+    let cursor = second.next_cursor.unwrap();
+    let (status, _, value) = get(&jwt, &key, &format!("?limit=1&cursor={cursor}")).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let third: TaskHistoryPage = serde_json::from_value(value).unwrap();
+    assert_eq!(third.items[0].seq, 3);
+    assert!(matches!(&third.items[0].event, TaskEvent { change: TaskChange::Noted { note }, .. } if note == "two"));
+    assert!(third.next_cursor.is_none());
+    let (status, _, value) = get(&jwt, &key, "").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["items"].as_array().unwrap().len(), 3);
+    assert!(value.get("next_cursor").is_none());
+    assert_task_history_roles(&f, port, &task).await;
+    assert_task_history_limits(&f, port, &jwt, &key, &task).await;
+    for suffix in ["?limit=0", "?limit=501", "?limit=no"] {
+        let (status, _, value) = get(&f.jwt(&key, "alice", "human"), &key, suffix).await;
+        assert_eq!((status, value["code"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_request")));
+    }
+    let (status, _, value) = get(&f.jwt(&key, "alice", "human"), &key, "?cursor=invalid").await;
+    assert_eq!((status, value["code"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_cursor")));
+    let (status, _, value) = get(&f.jwt(&key, "alice", "human"), &key, &format!("?cursor={cursor}")).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let other = KeyPair::new_user();
+    let jwt = f.jwt(&other, "alice", "human");
+    assert_eq!(get(&jwt, &other, &format!("?cursor={cursor}")).await.0, StatusCode::BAD_REQUEST);
+    let (status, _, value) = task_call(
+        port,
+        &f.jwt(&key, "alice", "human"),
+        &key,
+        "GET",
+        &f.path(&format!("/tasks/demo-other/history?cursor={cursor}")),
+        b"",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
+    let request = TaskRequest::new(
+        &Requester::Human("alice".parse().unwrap()),
+        TaskOp::Create { board: "demo".parse().unwrap(), parent: None, draft: TaskDraft::new("second", 2) },
+    );
+    let (status, _, value) = task_call(
+        port,
+        &f.jwt(&key, "alice", "human"),
+        &key,
+        "POST",
+        &f.path("/tasks/requests"),
+        &serde_json::to_vec(&request).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let reply: ants_proto::TaskReply = serde_json::from_value(value).unwrap();
+    let ants_proto::TaskOutcome::Applied { task: other, .. } = reply.outcome else { panic!("{reply:?}") };
+    let (status, _, value) = task_call(
+        port,
+        &f.jwt(&key, "alice", "human"),
+        &key,
+        "GET",
+        &f.path(&format!("/tasks/{other}/history?cursor={cursor}")),
+        b"",
+    )
+    .await;
+    assert_eq!((status, value["code"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_cursor")));
+    assert_task_history_foreign_page(&f, port, &f.jwt(&key, "alice", "human"), &key, &task).await;
+    let kv = js.get_key_value(ants_proto::TASKS_BUCKET).await.unwrap();
+    kv.put(task.key(), b"broken".as_slice().into()).await.unwrap();
+    let (status, _, value) = get(&f.jwt(&key, "alice", "human"), &key, "").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{value}");
+    js.delete_stream(ants_proto::subject::kv_stream(ants_proto::TASKS_BUCKET)).await.unwrap();
+    let (status, _, value) =
+        task_call(port, &f.jwt(&key, "alice", "human"), &key, "GET", &f.path(&format!("/tasks/{other}/history")), b"")
+            .await;
+    assert_eq!((status, value["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("unavailable")));
     running.abort();
     let _ = running.await;
 }

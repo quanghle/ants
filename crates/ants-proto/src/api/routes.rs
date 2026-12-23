@@ -428,7 +428,8 @@ const fn route(
     } else if method.as_bytes()[0] == b'G'
         && (same_path(path, "/v1/colonies/{c}/messages/search")
             || same_path(path, "/v1/colonies/{c}/threads")
-            || same_path(path, "/v1/colonies/{c}/ants/{name}/orders"))
+            || same_path(path, "/v1/colonies/{c}/ants/{name}/orders")
+            || same_path(path, "/v1/colonies/{c}/tasks/{id}/history"))
     {
         SEARCH_ERRORS
     } else if method.as_bytes()[0] == b'G' && same_path(path, "/v1/colonies/{c}/notifications/{human}") {
@@ -750,6 +751,7 @@ pub const ROUTES: &[Route] = &[
         &["boards", "board:<b>", "task:<id>", "queue:<holder>"],
     ),
     route("GET", "/v1/colonies/{c}/tasks/{id}", None, "Task", tasks(), &["task:<id>"]),
+    route("GET", "/v1/colonies/{c}/tasks/{id}/history", None, "TaskHistoryPage", tasks(), &["task:<id>"]),
     route("GET", "/v1/colonies/{c}/boards", None, "BoardPage", tasks(), &["boards"]),
     route("GET", "/v1/colonies/{c}/boards/{b}", None, "Board", tasks(), &["boards"]),
     route("GET", "/v1/colonies/{c}/boards/{b}/tasks", None, "TaskPage", tasks(), &["board:<b>"]),
