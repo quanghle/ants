@@ -11,7 +11,7 @@ use std::time::Duration;
 use ants_client::{facts::Facts, home, parser::Parser};
 use ants_daemon::{
     bus,
-    delivery::dead,
+    delivery::{attempts, dead, queue as delivery_queue},
     records::{
         direct_kv::{DirectKv, Lookup},
         reactions,
@@ -129,6 +129,7 @@ pub(crate) async fn handle(
             json(home)
         }
         ("POST", "/v1/colonies/{c}/tool-requests/{id}/decision") => decision(&request).await,
+        ("GET", "/v1/colonies/{c}/dead") => dead_page(&request).await,
         ("POST", "/v1/colonies/{c}/dead/{id}/replay" | "/v1/colonies/{c}/dead/{id}/drop") => dead(&request).await,
         ("POST", "/v1/colonies/{c}/queue") => queue(&request).await,
         ("POST", "/v1/colonies/{c}/channels/{name}/admin") => channel_admin(&request).await,
@@ -417,6 +418,12 @@ async fn queue(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
         if request.by != principal.user.id || request.id != crate::idempotency(headers)? {
             return Err(failure(ErrorCode::NotYours));
         }
+        if request.withdraw.is_some() && matches!(principal.role, api::Role::Human | api::Role::Admin) {
+            if request.on_behalf_of.is_some() {
+                return Err(failure(ErrorCode::NotYours));
+            }
+            return human_withdrawal(r, &request).await;
+        }
         if request.on_behalf_of.as_ref().is_some_and(|h| principal.assistant_of.as_ref() != Some(h))
             || (request.on_behalf_of.is_none() && principal.role == api::Role::AssistantOf)
         {
@@ -476,6 +483,63 @@ async fn queue(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
     .unwrap_or(None)
     .ok_or_else(|| failure(ErrorCode::Unavailable))?;
     json(reply)
+}
+
+async fn human_withdrawal(r: &MessagingRequest<'_>, request: &CancelRequest) -> ApiResult<Response<Body>> {
+    let message = request.withdraw.ok_or_else(|| failure(ErrorCode::InvalidRequest))?;
+    let kv = DirectKv::new(r.js, r.domain, ATTEMPTS_BUCKET).await.map_err(unavailable)?;
+    let found = delivery_queue::mark(&kv, &request.ant, &message).await.map_err(unavailable)?;
+    if let Some(
+        MessageMark::Started { thread_id, .. }
+        | MessageMark::Finished { thread_id, .. }
+        | MessageMark::Retrying { thread_id, .. },
+    ) = &found
+        && thread_id != &request.thread_id
+    {
+        return Err(failure(ErrorCode::NotFound));
+    }
+    if let Some(mark @ (MessageMark::Withdrawn { .. } | MessageMark::Finished { .. } | MessageMark::Started { .. })) =
+        found
+    {
+        return withdrawal_mark(request, mark);
+    }
+    let query = QueueRequest::new(request.ant.clone(), request.by.clone());
+    let answers = delivery_queue::ask(&r.js.client(), &query).await.map_err(unavailable)?;
+    if let Some(answers) = &answers {
+        let humans = queue_humans(r.js, r.domain).await?;
+        let (waiting, _) =
+            delivery_queue::waiting(r.js, &kv, &request.ant, humans, answers, usize::MAX).await.map_err(unavailable)?;
+        if !waiting.iter().any(|m| m.id == message && m.thread_id == request.thread_id) {
+            return Err(failure(ErrorCode::NotFound));
+        }
+    }
+    match attempts::withdraw(&kv, &request.ant, &message, &request.by, None).await.map_err(unavailable)? {
+        Some(mark) => withdrawal_mark(request, mark),
+        None => json(request.answer(true)),
+    }
+}
+
+fn withdrawal_mark(request: &CancelRequest, mark: MessageMark) -> ApiResult<Response<Body>> {
+    if let MessageMark::Withdrawn { by, on_behalf_of: None, .. } = &mark
+        && by == &request.by
+    {
+        return json(request.answer(true));
+    }
+    json(request.found(mark))
+}
+
+async fn queue_humans(js: &jetstream::Context, domain: Option<&JsDomain>) -> ApiResult<Humans> {
+    let kv = DirectKv::whole(js, domain, HUMANS_BUCKET).await.map_err(unavailable)?;
+    let keys = kv.keys(">").await.map_err(unavailable)?;
+    let mut humans = Humans::default();
+    for key in keys.into_iter().filter(|key| !key.contains('.')) {
+        let (Lookup::Value(value), _) = kv.lookup_last(&key).await.map_err(unavailable)? else { continue };
+        let entry: HumanEntry = serde_json::from_slice(&value).map_err(unavailable)?;
+        if let Err(error) = humans.add(&key, entry) {
+            tracing::warn!(%key, %error, "skipping a human entry naming another human");
+        }
+    }
+    Ok(humans)
 }
 
 async fn channel_admin(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
@@ -665,6 +729,49 @@ async fn update(kv: &DirectKv, key: &str, bytes: &[u8], last: u64) -> ApiResult<
     Ok(stored.then_some(sequence))
 }
 
+async fn dead_page(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
+    let cursor = query(r.path, "cursor");
+    if r.path.split_once('?').is_some_and(|(_, query)| {
+        query
+            .split('&')
+            .any(|pair| !matches!(decode(pair.split('=').next().unwrap_or_default()).as_str(), "cursor" | "limit"))
+    }) || query(r.path, "limit").len() > 1
+    {
+        return Err(failure(ErrorCode::InvalidRequest));
+    }
+    if cursor.len() > 1 {
+        return Err(failure(ErrorCode::InvalidCursor));
+    }
+    let from = match cursor.first() {
+        Some(cursor) => decode(cursor)
+            .parse::<u64>()
+            .ok()
+            .filter(|seq| *seq != 0)
+            .ok_or_else(|| failure(ErrorCode::InvalidCursor))?
+            .checked_add(1),
+        None => Some(1),
+    };
+    let limit = limit(r.path)?;
+    let own = subject::dead(&r.principal.user.id);
+    let subject = if matches!(
+        r.principal.role,
+        api::Role::Human | api::Role::Admin | api::Role::Web | api::Role::Keeper | api::Role::Server
+    ) {
+        subject::DEAD_ALL
+    } else {
+        &own
+    };
+    let stream = r.js.get_stream(STREAM).await.map_err(unavailable)?;
+    let (letters, next) = match from {
+        Some(from) => dead::page(&stream, subject, from, limit).await.map_err(unavailable)?,
+        None => (Vec::new(), None),
+    };
+    json(api::DeadLetterPage {
+        items: letters.into_iter().map(|(seq, dead)| api::DeadLetterRow { seq, dead }).collect(),
+        next_cursor: next.map(|seq| seq.to_string()),
+    })
+}
+
 async fn dead(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
     let (js, route_path, path) = (r.js, r.route.path, r.path);
     let parts: Vec<_> = path.split('?').next().unwrap_or(path).split('/').collect();
@@ -676,13 +783,23 @@ async fn dead(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
         .ok_or_else(|| failure(ErrorCode::InvalidRequest))?;
     let stream = js.get_stream(STREAM).await.map_err(unavailable)?;
     if route_path.ends_with("/replay") {
-        json(dead::replay(js, &stream, id).await.map_err(unavailable)?)
+        json(dead::replay(js, &stream, id).await.map_err(dead_error)?)
     } else {
-        let dead = dead::discard(&stream, id).await.map_err(unavailable)?;
+        let dead = dead::discard(&stream, id).await.map_err(dead_error)?;
         match dead.envelope {
             Some(envelope) => json(envelope),
             None => Ok(crate::empty(hyper::StatusCode::NO_CONTENT)),
         }
+    }
+}
+
+fn dead_error(error: anyhow::Error) -> Box<api::Problem> {
+    if dead::missing(&error) {
+        failure(ErrorCode::NotFound)
+    } else if dead::refused(&error) {
+        failure(ErrorCode::Refused)
+    } else {
+        unavailable(error)
     }
 }
 

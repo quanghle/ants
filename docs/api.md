@@ -71,7 +71,12 @@ authorization. The service rechecks rights on request, replay and live delivery.
 protocol are advertised by the version route; a mismatch names the appropriate upgrade.
 `GET …/queue/{holder}` and `queue:<holder>` SSE both carry keeper `TaskDue` records, including the holder, task,
 reason, priority and optional attempt fence and wait. The messaging `POST …/queue` remains the separate cancel and
-withdraw operation.
+withdraw operation. For a human or admin, a `CancelRequest` with `withdraw` names a message UUIDv7 and its thread;
+the request id is `Idempotency-Key`. The service checks the daemon's queue when one answers and records the withdrawal
+in the attempts bucket; if no daemon answers, it records it without checking whether the message waits. An existing
+`started` or `finished` mark is returned in `CancelReply.mark` with `cancelled: false`; a repeat by the same human
+returns `cancelled: true`. A message not waiting when a daemon answers is `404 not_found`. An assistant's request
+continues to go through the ant's daemon.
 
 `POST …/tasks/requests` takes a `TaskRequest` whose `id` equals `Idempotency-Key`; its `by` is the authenticated
 sender and `human` names a human or web device, not an ant. The answer is `TaskReply`, including the keeper's stored
@@ -95,8 +100,16 @@ write pins its sender to the authenticated principal and its id to `Idempotency-
 successful response for repeated writes with the same key and bytes; a changed body returns `409 idempotency_conflict`.
 Thread-state reads and writes use `If-Match` for compare-and-set. Missing reminders and marks return their typed
 defaults, missing snoozes return an empty object, and missing done returns `404 not_found`. Sealed message and attachment content is stored and returned unchanged;
-the service never decrypts it. Dropping a dead letter returns its envelope when present and `204 No Content`
-when the dead letter held no envelope.
+the service never decrypts it. `GET …/dead?cursor=&limit=` lists valid dead letters oldest first without a bus
+client. Each `DeadLetterRow` flattens `DeadLetter` alongside `seq`, the stored stream sequence used by
+`POST …/dead/{id}/replay` and `POST …/dead/{id}/drop`. The default limit is 100, with 1000 maximum; an empty page
+has `items: []`, and `next_cursor` is present only when another row follows. Human, admin, web, keeper and server
+readers may list all ants' dead letters; an ant or assistant sees only its own subject. Replay and drop remain
+human/admin/keeper/server operations. Missing and non-dead sequences, including a letter whose payload does not
+match its stored subject, return `404 not_found`; a store failure is `503 unavailable`. Dropping a dead letter
+returns its envelope when present and `204 No Content` when it held no envelope. Replay requires an envelope
+addressed to the ant that buried it; no envelope or a different recipient returns `409 refused`. Refusals leave the
+letter stored.
 
 `GET …/ants` and `GET …/machines` list the current colony entries and machine records, sorted by ant and machine
 name. `GET …/ants/{name}` and `GET …/humans/{name}` return the named record; a foreign or absent record is `404`.

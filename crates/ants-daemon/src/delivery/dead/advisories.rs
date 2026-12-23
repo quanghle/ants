@@ -222,7 +222,7 @@ fn genuine<T: DeserializeOwned>(msg: &StreamMessage, on_subject: impl Fn(&T) -> 
 /// The sequence of the dead letter of `ant` kept for stream sequence `seq`, if there is one.
 async fn find(stream: &stream::Stream, ant: &UserId, seq: u64) -> Result<Option<u64>> {
     let subject = subject::dead(ant);
-    let mut letters = pin!(letters_on(stream, &subject));
+    let mut letters = pin!(letters_on(stream, &subject, 1));
     while let Some((dead_seq, letter)) = letters.try_next().await? {
         if letter.is_ok_and(|dead| dead.log_seq == LogSeq::of_stream(seq)) {
             return Ok(Some(dead_seq));

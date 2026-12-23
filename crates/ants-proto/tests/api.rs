@@ -31,6 +31,41 @@ fn queue_union_keeps_withdrawal_distinct_from_inspection() {
     assert_eq!(operation, QueueOperation::Queue(inspection));
 }
 
+#[test]
+fn dead_letter_page_exposes_stream_sequences_and_preserves_the_flattened_wire() {
+    let dead = ants_proto::DeadLetter::of_payload(
+        "dev-a".parse().unwrap(),
+        ants_proto::LogSeq::of_stream(8),
+        3,
+        "bad",
+        b"bad",
+    );
+    let mut flat = serde_json::to_value(&dead).unwrap();
+    flat["seq"] = json!(42);
+    let page = json!({"items":[flat], "next_cursor":"42"});
+    assert!(validate("DeadLetterPage", &page).is_empty(), "{:?}", validate("DeadLetterPage", &page));
+    assert!(!validate("DeadLetterPage", &json!({"items":[{"seq":0,"ant":"dev-a"}]})).is_empty());
+    let page: Page<DeadLetterRow> = serde_json::from_value(page).unwrap();
+    assert_eq!(page.items[0].seq, 42);
+    assert_eq!(page.items[0].dead, dead);
+    let document = openapi();
+    let operation = &document["paths"]["/v1/colonies/{c}/dead"]["get"];
+    assert_eq!(
+        operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/DeadLetterPage"
+    );
+    assert!(operation["parameters"].as_array().unwrap().iter().any(|v| v["name"] == "cursor"));
+    assert!(operation["parameters"].as_array().unwrap().iter().any(|v| v["name"] == "limit"));
+    assert!(operation["responses"]["400"]["x-ants-codes"].as_array().unwrap().contains(&json!("invalid_cursor")));
+    assert_eq!(
+        document["paths"]["/v1/colonies/{c}/dead/{id}/drop"]["post"]["responses"]["204"]["description"],
+        "The dead letter held no envelope"
+    );
+    let policy = route("GET", "/v1/colonies/account/dead").unwrap().policy;
+    assert!(policy.roles.contains(&Role::Human) && policy.roles.contains(&Role::Ant));
+    assert!(policy.roles.contains(&Role::Web));
+}
+
 fn validate(name: &str, instance: &Value) -> Vec<String> {
     let document = openapi();
     let schema = json!({"$schema":"https://json-schema.org/draft/2020-12/schema","$ref":format!("#/components/schemas/{name}"),"components":{"schemas":document["components"]["schemas"]}});

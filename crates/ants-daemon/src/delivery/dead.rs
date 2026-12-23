@@ -58,7 +58,7 @@ mod letters;
 
 pub use self::advisories::{MaxDeliveries, bury_undelivered, watch};
 use self::letters::letter;
-pub use self::letters::{discard, get, list, replay};
+pub use self::letters::{discard, get, list, missing, page, refused, replay};
 
 /// How long a dead letter reader left behind by an interrupted read lives on.
 const INACTIVE: Duration = Duration::from_secs(30);

@@ -43,9 +43,7 @@ pub fn openapi() -> Value {
         } else {
             let mut params = path_parameters(route.path);
             if route.answer.ends_with("Page") {
-                params.push(json!({"name":"cursor","in":"query","schema":{"type":"string"}}));
-                params.push(json!({"name":"limit","in":"query","schema":{"type":"integer","minimum":1}}));
-                message_parameters(route.path, &mut params);
+                page_parameters(route.path, &mut params);
             }
             if route.path.ends_with("/milestones/{id}") || route.path.ends_with("/ants/{name}/memories") {
                 params.push(json!({"name":"cursor","in":"query","schema":{"type":"string"}}));
@@ -112,6 +110,16 @@ pub fn openapi() -> Value {
 fn spend_parameters(params: &mut Vec<Value>) {
     params.push(json!({"name":"days","in":"query","schema":{"type":"integer","minimum":1,"maximum":366},"description":"UTC days through today, default 7; exclusive of thread."}));
     params.push(json!({"name":"thread","in":"query","schema":{"type":"string"},"description":"Thread id (or the exact selector supported by the CLI); exclusive of days."}));
+}
+
+fn page_parameters(path: &str, params: &mut Vec<Value>) {
+    params.push(json!({"name":"cursor","in":"query","schema":{"type":"string"}}));
+    let mut limit = json!({"name":"limit","in":"query","schema":{"type":"integer","minimum":1}});
+    if path.ends_with("/dead") {
+        limit["schema"]["maximum"] = json!(1000);
+    }
+    params.push(limit);
+    message_parameters(path, params);
 }
 
 fn message_parameters(path: &str, params: &mut Vec<Value>) {
@@ -195,6 +203,9 @@ fn operation_metadata(route: &super::Route, operation: &mut Value) {
         operation["responses"]["200"]["headers"] = json!({
             "Location":{"schema":{"type":"string"},"description":"The polling path for the opaque registration id in the body"}
         });
+    }
+    if route.method == "POST" && route.path == "/v1/colonies/{c}/dead/{id}/drop" {
+        operation["responses"]["204"] = json!({"description":"The dead letter held no envelope"});
     }
 }
 
@@ -383,6 +394,8 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
     }
     match name {
         "MessagePage" => page!(super::SequencedMessage),
+        "DeadLetterPage" => page!(super::DeadLetterRow),
+        "DeadLetterRow" => add::<super::DeadLetterRow>(components),
         "BoardPage" => page!(crate::Board),
         "TaskPage" => page!(crate::Task),
         "QueuePage" => page!(crate::TaskDue),
@@ -402,6 +415,7 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
         "ServiceCreds" => add_named::<crate::accounts::SignedRecord<crate::accounts::ServiceCreds>>(name, components),
         _ => wire! {
             "Message" => super::Message, "WritableMessage" => super::WritableMessage,
+            "DeadLetter" => crate::DeadLetter,
             "QueueOperation" => super::QueueOperation, "QueueOperationReply" => super::QueueOperationReply,
             "Envelope" => crate::Envelope, "TaskRequest" => crate::TaskRequest, "TaskReadRequest" => crate::TaskReadRequest,
             "TaskReadReply" => crate::TaskReadReply, "TaskReply" => crate::TaskReply, "Task" => crate::Task,
@@ -435,7 +449,13 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
 fn path_parameters(path: &str) -> Vec<Value> {
     path.split('/')
         .filter_map(|part| part.strip_prefix('{')?.strip_suffix('}'))
-        .map(|name| json!({"name":name,"in":"path","required":true,"schema":{"type":"string"}}))
+        .map(|name| {
+            if name == "id" && path.contains("/dead/{id}/") {
+                json!({"name":name,"in":"path","required":true,"schema":{"type":"integer","minimum":1}})
+            } else {
+                json!({"name":name,"in":"path","required":true,"schema":{"type":"string"}})
+            }
+        })
         .collect()
 }
 

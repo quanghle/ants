@@ -1,7 +1,6 @@
 //! `ants queue` and `ants withdraw`: the messages waiting for an ant, and withdrawing one before the ant is prompted
 //! with it.
 
-use ants_daemon::bus::relayed;
 use std::time::Duration;
 
 pub use ants_daemon::delivery::queue::{Waiting, state};
@@ -10,13 +9,10 @@ use ants_daemon::records::direct_kv::DirectKv;
 use ants_proto::{ATTEMPTS_BUCKET, MessageMark, QueueReply, QueueRequest, UserId, Uuid};
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
-use futures::StreamExt as _;
 use serde::Serialize;
 
 /// How long `ants queue` and `ants withdraw` wait for a daemon of the ant to answer.
 const QUEUE_WAIT: Duration = Duration::from_secs(5);
-/// How long they wait on after a first answer, for another daemon of the same ant.
-const QUEUE_GRACE: Duration = Duration::from_millis(500);
 /// The most messages `ants queue` lists of those its daemon has not taken yet.
 const UNDELIVERED_SHOWN: usize = 100;
 
@@ -208,34 +204,7 @@ fn refused(ant: &UserId, message: &Uuid, found: MessageMark, redelivery: bool) -
 /// The answers of the daemons of `ant` to a queue request from `me`, None when none answers.
 async fn ask(client: &async_nats::Client, ant: &UserId, me: &UserId) -> Result<Option<Vec<QueueReply>>> {
     let request = QueueRequest::new(ant.clone(), me.clone());
-    let answers = relayed::subscribe(client, request.reply_subject()).await?;
-    client.publish(request.subject(), serde_json::to_vec(&request)?.into()).await?;
-    client.flush().await?;
-    let answers = answers.map(|msg| (msg.subject.to_string(), msg.payload.to_vec()));
-    let answers = collect(&request, answers, QUEUE_WAIT, QUEUE_GRACE).await;
-    Ok((!answers.is_empty()).then_some(answers))
-}
-
-/// The answers to `request` that come within `wait`, and within `grace` of the first.
-async fn collect(
-    request: &QueueRequest,
-    mut answers: impl futures::Stream<Item = (String, Vec<u8>)> + Unpin,
-    wait: Duration,
-    grace: Duration,
-) -> Vec<QueueReply> {
-    let mut deadline = tokio::time::Instant::now() + wait;
-    let mut collected: Vec<QueueReply> = Vec::new();
-    while let Ok(Some((subject, payload))) = tokio::time::timeout_at(deadline, answers.next()).await {
-        let Ok(answer) = serde_json::from_slice::<QueueReply>(&payload) else { continue };
-        if answer.request_id != request.id || answer.check_subject(&subject).is_err() {
-            continue;
-        }
-        if collected.is_empty() {
-            deadline = deadline.min(tokio::time::Instant::now() + grace);
-        }
-        collected.push(answer);
-    }
-    collected
+    ants_daemon::delivery::queue::ask(client, &request).await
 }
 
 pub fn table(waiting: &[Waiting], now: DateTime<Utc>) -> String {
@@ -270,7 +239,9 @@ fn grid(rows: impl Iterator<Item = Vec<String>>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use ants_daemon::delivery::queue::collect;
     use ants_proto::subject;
+    use futures::StreamExt as _;
 
     use super::*;
 

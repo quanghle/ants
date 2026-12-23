@@ -4349,6 +4349,384 @@ async fn messaging_http_round_trips_messages_and_thread_state() {
     let _ = task.await;
 }
 
+async fn dead_http(f: &Fixture, method: &str, path: &str, jwt: &str, key: &KeyPair) -> (StatusCode, HeaderMap, Value) {
+    let path = f.path(path);
+    let mut request = signed(method, &path, jwt, key, b"");
+    if method == "POST" {
+        request.headers_mut().insert("idempotency-key", Uuid::now_v7().to_string().parse().unwrap());
+    }
+    f.call(request).await
+}
+
+async fn publish_dead(js: &async_nats::jetstream::Context, letter: &ants_proto::DeadLetter) -> u64 {
+    js.publish(letter.subject(), serde_json::to_vec(letter).unwrap().into()).await.unwrap().await.unwrap().sequence
+}
+
+#[tokio::test]
+async fn dead_http_pages_are_ordered_filtered_and_replay_and_drop_by_stream_sequence() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    f.with_bus(&nats).await;
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    js.create_stream(ants_daemon::hub::stream_config()).await.unwrap();
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let (status, _, value) = dead_http(&f, "GET", "/dead", &jwt, &key).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value, json!({"items":[]}));
+    let ant = "dev-a".parse().unwrap();
+    let other = "dev-b".parse().unwrap();
+    let envelope = ants_proto::Envelope::new("alice".parse().unwrap(), ant, "original");
+    let first = ants_proto::DeadLetter::of_envelope(
+        envelope.to.clone(),
+        ants_proto::LogSeq::of_stream(1),
+        2,
+        "first",
+        envelope.clone(),
+    );
+    let second = ants_proto::DeadLetter::of_payload(other, ants_proto::LogSeq::of_stream(2), 3, "second", b"bad");
+    let third = ants_proto::DeadLetter::of_payload(
+        "dev-a".parse().unwrap(),
+        ants_proto::LogSeq::of_stream(3),
+        4,
+        "third",
+        b"other",
+    );
+    let ordinary = ants_proto::Envelope::new("alice".parse().unwrap(), "dev-a".parse().unwrap(), "ordinary");
+    let ordinary_seq = js
+        .publish(ordinary.subject(), serde_json::to_vec(&ordinary).unwrap().into())
+        .await
+        .unwrap()
+        .await
+        .unwrap()
+        .sequence;
+    let first_seq = publish_dead(&js, &first).await;
+    let forged = ants_proto::DeadLetter::of_payload(
+        "dev-b".parse().unwrap(),
+        ants_proto::LogSeq::of_stream(8),
+        1,
+        "forged",
+        b"bad",
+    );
+    js.publish(ants_proto::subject::dead(&"dev-a".parse().unwrap()), serde_json::to_vec(&forged).unwrap().into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let second_seq = publish_dead(&js, &second).await;
+    let third_seq = publish_dead(&js, &third).await;
+    let (status, _, value) = dead_http(&f, "GET", "/dead?limit=2", &jwt, &key).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["items"].as_array().unwrap().len(), 2);
+    assert_eq!(value["items"][0]["seq"], first_seq);
+    assert_eq!(value["items"][1]["seq"], second_seq);
+    let mut flat = serde_json::to_value(&first).unwrap();
+    flat["seq"] = json!(first_seq);
+    assert_eq!(value["items"][0], flat);
+    let cursor = value["next_cursor"].as_str().unwrap();
+    let (status, _, value) = dead_http(&f, "GET", &format!("/dead?limit=2&cursor={cursor}"), &jwt, &key).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["items"][0]["seq"], third_seq);
+    assert!(value.get("next_cursor").is_none());
+    dead_http_filters_and_missing(&f, &jwt, &key, [first_seq, second_seq, third_seq, ordinary_seq]).await;
+    let (status, _, value) = dead_http(&f, "POST", &format!("/dead/{first_seq}/replay"), &jwt, &key).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value, serde_json::to_value(&envelope).unwrap());
+    let stream = js.get_stream(ants_proto::STREAM).await.unwrap();
+    let replayed = stream.get_last_raw_message_by_subject(&envelope.subject()).await.unwrap();
+    assert_eq!(serde_json::from_slice::<ants_proto::Envelope>(&replayed.payload).unwrap(), envelope);
+    let (status, _, value) = dead_http(&f, "POST", &format!("/dead/{second_seq}/drop"), &jwt, &key).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{value}");
+    assert_eq!(value, Value::Null);
+    let (status, _, value) = dead_http(&f, "GET", "/dead", &jwt, &key).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["items"][0]["seq"], third_seq);
+    assert_eq!(value["items"].as_array().unwrap().len(), 1);
+    let (status, _, value) = dead_http(&f, "POST", &format!("/dead/{third_seq}/drop"), &jwt, &key).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{value}");
+}
+
+async fn dead_http_filters_and_missing(f: &Fixture, jwt: &str, key: &KeyPair, seqs: [u64; 4]) {
+    let [first_seq, second_seq, third_seq, ordinary_seq] = seqs;
+    let (status, _, value) = dead_http(f, "GET", "/dead?cursor=bad", jwt, key).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(value["code"], "invalid_cursor");
+    for query in ["limit=0", "limit=1001", "limit=2&limit=3"] {
+        let (status, _, value) = dead_http(f, "GET", &format!("/dead?{query}"), jwt, key).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        assert_eq!(value["code"], "invalid_request");
+    }
+    let ant_key = KeyPair::new_user();
+    let ant_jwt = f.jwt(&ant_key, "dev-a", "ant");
+    let (status, _, value) = dead_http(f, "GET", "/dead", &ant_jwt, &ant_key).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(
+        value["items"].as_array().unwrap().iter().map(|v| v["seq"].as_u64().unwrap()).collect::<Vec<_>>(),
+        [first_seq, third_seq]
+    );
+    let web_key = KeyPair::new_user();
+    let web_jwt = f.jwt(&web_key, "alice", "web");
+    let (status, _, value) = dead_http(f, "GET", "/dead", &web_jwt, &web_key).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["items"].as_array().unwrap().len(), 3);
+    let (status, _, value) = dead_http(f, "POST", &format!("/dead/{second_seq}/drop"), &ant_jwt, &ant_key).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+    for seq in [ordinary_seq, 9999] {
+        for action in ["replay", "drop"] {
+            let (status, _, value) = dead_http(f, "POST", &format!("/dead/{seq}/{action}"), jwt, key).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
+            assert_eq!(value["code"], "not_found");
+        }
+    }
+}
+
+#[tokio::test]
+async fn dead_http_refuses_permanent_replay_and_subject_failures_without_removing_the_letter() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    f.with_bus(&nats).await;
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    js.create_stream(ants_daemon::hub::stream_config()).await.unwrap();
+    let stream = js.get_stream(ants_proto::STREAM).await.unwrap();
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let ant: ants_proto::UserId = "dev-a".parse().unwrap();
+    let other: ants_proto::UserId = "dev-b".parse().unwrap();
+    let junk = ants_proto::DeadLetter::of_payload(ant.clone(), ants_proto::LogSeq::of_stream(1), 1, "junk", b"bad");
+    let wrong_recipient = ants_proto::DeadLetter::of_envelope(
+        ant.clone(),
+        ants_proto::LogSeq::of_stream(2),
+        1,
+        "wrong recipient",
+        ants_proto::Envelope::new("alice".parse().unwrap(), other.clone(), "not for dev-a"),
+    );
+    let forged = ants_proto::DeadLetter::of_payload(other, ants_proto::LogSeq::of_stream(3), 1, "forged", b"bad");
+    let junk_seq = publish_dead(&js, &junk).await;
+    let recipient_seq = publish_dead(&js, &wrong_recipient).await;
+    let forged_seq = js
+        .publish(ants_proto::subject::dead(&ant), serde_json::to_vec(&forged).unwrap().into())
+        .await
+        .unwrap()
+        .await
+        .unwrap()
+        .sequence;
+    for (seq, expected) in [(junk_seq, &junk), (recipient_seq, &wrong_recipient)] {
+        let (status, _, value) = dead_http(&f, "POST", &format!("/dead/{seq}/replay"), &jwt, &key).await;
+        assert_eq!((status, value["code"].as_str()), (StatusCode::CONFLICT, Some("refused")), "{value}");
+        assert_eq!(ants_daemon::delivery::dead::get(&stream, seq).await.unwrap(), *expected);
+    }
+    for action in ["replay", "drop"] {
+        let (status, _, value) = dead_http(&f, "POST", &format!("/dead/{forged_seq}/{action}"), &jwt, &key).await;
+        assert_eq!((status, value["code"].as_str()), (StatusCode::NOT_FOUND, Some("not_found")), "{value}");
+        let stored = stream.get_raw_message(forged_seq).await.unwrap();
+        assert_eq!(stored.subject.as_str(), ants_proto::subject::dead(&ant));
+        assert_eq!(serde_json::from_slice::<ants_proto::DeadLetter>(&stored.payload).unwrap(), forged);
+    }
+}
+
+async fn queue_http(
+    f: &Fixture,
+    request: &ants_proto::CancelRequest,
+    jwt: &str,
+    key: &KeyPair,
+) -> (StatusCode, HeaderMap, Value) {
+    let path = f.path("/queue");
+    let body = serde_json::to_vec(request).unwrap();
+    let mut http = signed("POST", &path, jwt, key, &body);
+    http.headers_mut().insert("idempotency-key", request.id.to_string().parse().unwrap());
+    f.call(http).await
+}
+
+#[tokio::test]
+async fn human_queue_http_withdraws_directly_and_refuses_existing_marks_and_forged_requests() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    f.with_bus(&nats).await;
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    js.create_stream(ants_daemon::hub::stream_config()).await.unwrap();
+    js.create_key_value(ants_daemon::hub::kept_config(ants_proto::ATTEMPTS_BUCKET)).await.unwrap();
+    js.create_key_value(ants_daemon::hub::humans_config()).await.unwrap();
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let ant = "dev-a".parse().unwrap();
+    let human = "alice".parse().unwrap();
+    let thread = ants_proto::ThreadId::generate();
+    let envelope = ants_proto::Envelope::on_thread(thread.clone(), human, ant, "waiting");
+    let ant = &envelope.to;
+    let human = &envelope.from;
+    let kv = ants_daemon::records::direct_kv::DirectKv::new(&js, None, ants_proto::ATTEMPTS_BUCKET).await.unwrap();
+    let request = ants_proto::CancelRequest::new(ant.clone(), thread.clone(), human.clone()).withdrawing(envelope.id);
+    let (status, _, value) = queue_http(&f, &request, &jwt, &key).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["cancelled"], true);
+    let stored: ants_proto::MessageMark =
+        serde_json::from_slice(&kv.get(ants_proto::message_mark_key(ant, &envelope.id)).await.unwrap().unwrap())
+            .unwrap();
+    assert!(matches!(stored, ants_proto::MessageMark::Withdrawn { by, on_behalf_of: None, .. } if by == *human));
+    let duplicate = ants_proto::CancelRequest { id: Uuid::now_v7(), ..request.clone() };
+    let (status, _, value) = queue_http(&f, &duplicate, &jwt, &key).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["cancelled"], true);
+    let (status, _, value) = queue_http(&f, &request, &jwt, &key).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["cancelled"], true);
+    let forged = ants_proto::CancelRequest { by: "bob".parse().unwrap(), id: Uuid::now_v7(), ..request.clone() };
+    let (status, _, value) = queue_http(&f, &forged, &jwt, &key).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+    assert_eq!(value["code"], "not_yours");
+    let retry_id = Uuid::now_v7();
+    let client = js.client();
+    let mut requests = ants_daemon::bus::relayed::subscribe(&client, ants_proto::subject::queue(ant)).await.unwrap();
+    let mut answers = ants_daemon::bus::relayed::subscribe(&client, ants_proto::subject::queued(ant)).await.unwrap();
+    client.flush().await.unwrap();
+    let daemon = tokio::spawn({
+        let client = client.clone();
+        let ant = ant.clone();
+        let thread = thread.clone();
+        async move {
+            for n in 0..2 {
+                let message = requests.next().await.unwrap();
+                let request: ants_proto::QueueRequest = serde_json::from_slice(&message.payload).unwrap();
+                assert_eq!(request.check_subject(&message.subject), Ok(()));
+                let mut answer = request.answer(Vec::new(), None, None);
+                client
+                    .publish(
+                        ants_proto::subject::queued(&"dev-b".parse().unwrap()),
+                        serde_json::to_vec(&answer).unwrap().into(),
+                    )
+                    .await
+                    .unwrap();
+                answer.ant = "dev-b".parse().unwrap();
+                client.publish(request.reply_subject(), serde_json::to_vec(&answer).unwrap().into()).await.unwrap();
+                answer.ant = ant.clone();
+                if n == 1 {
+                    answer.messages.push(ants_proto::QueuedMessage {
+                        id: retry_id,
+                        thread_id: thread.clone(),
+                        from: "alice".parse().unwrap(),
+                        channel: None,
+                        sent_at: Utc::now(),
+                        seq: ants_proto::LogSeq::of_stream(1),
+                        running: false,
+                        ahead: 0,
+                        redelivery: false,
+                    });
+                }
+                client.publish(request.reply_subject(), serde_json::to_vec(&answer).unwrap().into()).await.unwrap();
+                client.flush().await.unwrap();
+            }
+        }
+    });
+    let missing = ants_proto::CancelRequest::new(ant.clone(), thread, human.clone()).withdrawing(Uuid::now_v7());
+    let (status, _, value) = queue_http(&f, &missing, &jwt, &key).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
+    assert_eq!(value["code"], "not_found");
+    assert!(kv.get(ants_proto::message_mark_key(ant, &missing.withdraw.unwrap())).await.unwrap().is_none());
+    while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(50), answers.next()).await {}
+    queue_http_existing_marks(&f, &kv, &jwt, &key, &request, retry_id).await;
+    daemon.await.unwrap();
+}
+
+async fn queue_http_existing_marks(
+    f: &Fixture,
+    kv: &ants_daemon::records::direct_kv::DirectKv,
+    jwt: &str,
+    key: &KeyPair,
+    request: &ants_proto::CancelRequest,
+    retry_id: Uuid,
+) {
+    let ant = &request.ant;
+    let human = &request.by;
+    let thread = &request.thread_id;
+    for (name, mark) in [
+        ("started", ants_proto::MessageMark::Started { thread_id: thread.clone(), at: Utc::now() }),
+        ("finished", ants_proto::MessageMark::Finished { thread_id: thread.clone(), at: Utc::now() }),
+        (
+            "retrying",
+            ants_proto::MessageMark::Retrying {
+                thread_id: thread.clone(),
+                at: Utc::now(),
+                held: Some(ants_proto::Hold::ProviderLimit),
+            },
+        ),
+    ] {
+        let id = if name == "retrying" { retry_id } else { Uuid::now_v7() };
+        kv.put(ants_proto::message_mark_key(ant, &id), serde_json::to_vec(&mark).unwrap()).await.unwrap();
+        let req = ants_proto::CancelRequest::new(ant.clone(), thread.clone(), human.clone()).withdrawing(id);
+        let (status, _, value) = queue_http(f, &req, jwt, key).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {value}");
+        if name == "retrying" {
+            assert_eq!(value["cancelled"], true);
+            let stored: ants_proto::MessageMark =
+                serde_json::from_slice(&kv.get(ants_proto::message_mark_key(ant, &id)).await.unwrap().unwrap())
+                    .unwrap();
+            assert!(matches!(
+                stored,
+                ants_proto::MessageMark::Withdrawn { held: Some(ants_proto::Hold::ProviderLimit), .. }
+            ));
+            continue;
+        }
+        assert_eq!(value["cancelled"], false, "{name}");
+        assert_eq!(value["mark"], serde_json::to_value(&mark).unwrap(), "{name}");
+        assert_eq!(
+            serde_json::from_slice::<ants_proto::MessageMark>(
+                &kv.get(ants_proto::message_mark_key(ant, &id)).await.unwrap().unwrap()
+            )
+            .unwrap(),
+            mark
+        );
+    }
+}
+
+#[tokio::test]
+async fn assistant_queue_http_forwards_withdrawals_and_checks_the_reply_subject() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    f.with_bus(&nats).await;
+    let client = async_nats::connect(&nats.url).await.unwrap();
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "pa", "assistant");
+    let ant = "dev-a".parse().unwrap();
+    let thread = ants_proto::ThreadId::generate();
+    let request = ants_proto::CancelRequest::new(ant, thread.clone(), "pa".parse().unwrap())
+        .for_human("alice".parse().unwrap())
+        .withdrawing(Uuid::now_v7());
+    let mut calls = ants_daemon::bus::relayed::subscribe(&client, request.subject()).await.unwrap();
+    client.flush().await.unwrap();
+    let daemon = tokio::spawn({
+        let client = client.clone();
+        let request = request.clone();
+        async move {
+            let message = calls.next().await.unwrap();
+            let received: ants_proto::CancelRequest = serde_json::from_slice(&message.payload).unwrap();
+            assert_eq!(received, request);
+            assert_eq!(received.check_subject(&message.subject), Ok(()));
+            let mut forged = request.answer(true);
+            forged.ant = "dev-b".parse().unwrap();
+            client.publish(request.reply_subject(), serde_json::to_vec(&forged).unwrap().into()).await.unwrap();
+            client
+                .publish(
+                    ants_proto::subject::cancelled(&"dev-b".parse().unwrap(), &thread),
+                    serde_json::to_vec(&request.answer(true)).unwrap().into(),
+                )
+                .await
+                .unwrap();
+            let answer = request.answer(true);
+            client.publish(answer.subject(), serde_json::to_vec(&answer).unwrap().into()).await.unwrap();
+            client.flush().await.unwrap();
+        }
+    });
+    let (status, _, value) = queue_http(&f, &request, &jwt, &key).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["cancelled"], true);
+    daemon.await.unwrap();
+    let forged =
+        ants_proto::CancelRequest { id: Uuid::now_v7(), on_behalf_of: Some("bob".parse().unwrap()), ..request };
+    let (status, _, value) = queue_http(&f, &forged, &jwt, &key).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+    assert_eq!(value["code"], "not_yours");
+}
+
 #[tokio::test]
 async fn task_routes_keep_the_keeper_and_read_bus_snapshots() {
     use ants_proto::{Requester, TaskDraft, TaskOp, TaskReadReply, TaskReply, TaskRequest};

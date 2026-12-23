@@ -243,6 +243,22 @@ const RETAINED_ERRORS: &[super::ErrorCode] = &[
     RateLimited,
     Unavailable,
 ];
+const DEAD_ERRORS: &[super::ErrorCode] = &[
+    InvalidRequest,
+    InvalidCursor,
+    Unauthenticated,
+    BadSignature,
+    ClockSkew,
+    Replayed,
+    Expired,
+    Revoked,
+    Forbidden,
+    NotFound,
+    Fenced,
+    VersionMismatch,
+    RateLimited,
+    Unavailable,
+];
 const UPLOAD_ERRORS: &[super::ErrorCode] = &[
     InvalidRequest,
     Unauthenticated,
@@ -330,6 +346,8 @@ const fn route(
         DIRECTORY_ERRORS
     } else if method.as_bytes()[0] == b'G' && events_path(path) {
         EVENT_ERRORS
+    } else if method.as_bytes()[0] == b'G' && same_path(path, "/v1/colonies/{c}/dead") {
+        DEAD_ERRORS
     } else if method.as_bytes()[0] == b'G'
         && (same_path(path, "/v1/colonies/{c}/messages")
             || same_path(path, "/v1/colonies/{c}/messages/{id}")
@@ -525,6 +543,7 @@ pub const ROUTES: &[Route] = &[
         policy(Auth::Device, &[Human, Admin, Web, Server], Some(HumanRow), Some(HomeRead)),
         &["home:<human>"],
     ),
+    route("GET", "/v1/colonies/{c}/dead", None, "DeadLetterPage", d(), &["messages"]),
     route("POST", "/v1/colonies/{c}/dead/{id}/replay", None, "Envelope", w(), &["messages"]),
     route("POST", "/v1/colonies/{c}/dead/{id}/drop", None, "Envelope", w(), &["messages"]),
     route(

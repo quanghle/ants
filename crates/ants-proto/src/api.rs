@@ -88,6 +88,18 @@ pub struct SequencedMessage {
     pub seq: u64,
 }
 
+/// A dead letter with its stream sequence, used by replay and drop.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct DeadLetterRow {
+    #[schemars(range(min = 1))]
+    pub seq: u64,
+    #[serde(flatten)]
+    pub dead: crate::DeadLetter,
+}
+
+/// A page of dead letters, oldest first.
+pub type DeadLetterPage = Page<DeadLetterRow>;
+
 /// The writable message types; read-only message classes are never accepted by POST.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]

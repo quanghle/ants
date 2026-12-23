@@ -4152,6 +4152,87 @@
         ],
         "type": "object"
       },
+      "DeadLetterPage": {
+        "description": "An opaque continuation token for a list or a bounded message snapshot.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/DeadLetterRow"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "Page",
+        "type": "object"
+      },
+      "DeadLetterRow": {
+        "description": "A dead letter with its stream sequence, used by replay and drop.",
+        "properties": {
+          "ant": {
+            "$ref": "#/components/schemas/UserId",
+            "description": "The ant whose inbox held the message."
+          },
+          "deliveries": {
+            "description": "Deliveries the message got.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "died_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "envelope": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Envelope"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The original message, ready to replay; `None` when the payload was not an envelope."
+          },
+          "error": {
+            "description": "Why it was given up on.",
+            "type": "string"
+          },
+          "log_seq": {
+            "$ref": "#/components/schemas/LogSeq",
+            "description": "The original message's place in the messaging log."
+          },
+          "payload": {
+            "description": "The start of a payload that was not an envelope, for inspection.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seq": {
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seq",
+          "ant",
+          "log_seq",
+          "deliveries",
+          "error",
+          "died_at"
+        ],
+        "type": "object"
+      },
       "DecidedBy": {
         "description": "Who settled a tool request ([`StatusUpdate::Decided`]).",
         "oneOf": [
@@ -26952,6 +27033,189 @@
         ]
       }
     },
+    "/v1/colonies/{c}/dead": {
+      "get": {
+        "operationId": "get_colonies_c_dead",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeadLetterPage"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "invalid_request",
+            "x-ants-codes": [
+              "invalid_request",
+              "invalid_cursor"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "unauthenticated",
+            "x-ants-codes": [
+              "unauthenticated",
+              "bad_signature",
+              "clock_skew",
+              "replayed",
+              "expired",
+              "revoked"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "not_found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "fenced"
+          },
+          "426": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "version_mismatch"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "rate_limited"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ],
+        "x-ants-policy": {
+          "auth": "device",
+          "capability": null,
+          "roles": [
+            "human",
+            "admin",
+            "web",
+            "assistant_of",
+            "ant",
+            "keeper",
+            "server"
+          ],
+          "row": null
+        },
+        "x-ants-scopes": [
+          "messages"
+        ]
+      }
+    },
     "/v1/colonies/{c}/dead/{id}/drop": {
       "post": {
         "operationId": "post_colonies_c_dead_id_drop",
@@ -26969,7 +27233,8 @@
             "name": "id",
             "required": true,
             "schema": {
-              "type": "string"
+              "minimum": 1,
+              "type": "integer"
             }
           },
           {
@@ -26992,6 +27257,9 @@
               }
             },
             "description": "Success"
+          },
+          "204": {
+            "description": "The dead letter held no envelope"
           },
           "400": {
             "content": {
@@ -27167,7 +27435,8 @@
             "name": "id",
             "required": true,
             "schema": {
-              "type": "string"
+              "minimum": 1,
+              "type": "integer"
             }
           },
           {

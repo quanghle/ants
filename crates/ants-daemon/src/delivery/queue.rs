@@ -1,21 +1,24 @@
 //! The messages waiting for an ant, as `ants queue` and the assistant tool `queue_for_human` list them: those its
-//! daemons hold, as their answers to a [`QueueRequest`](ants_proto::QueueRequest) tell, those awaiting redelivery, and
+//! daemons hold, as their answers to a [`QueueRequest`] tell, those awaiting redelivery, and
 //! the inbox messages and channel posts waking it still in the stream, read from where the answers say its consumers
 //! stand.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
+use std::time::Duration;
 
 use ants_proto::{
     CHANNELS_BUCKET, ChannelEntry, ChannelId, ChannelPost, ConsumerPlace, Envelope, Hold, Humans, MessageMark,
-    QueueReply, QueuedMessage, ThreadId, UserId, Uuid, message_mark_key, subject,
+    QueueReply, QueueRequest, QueuedMessage, ThreadId, UserId, Uuid, message_mark_key, subject,
 };
 use anyhow::{Context as _, Result};
 use async_nats::jetstream::consumer::DeliverPolicy;
 use async_nats::jetstream::kv;
 use chrono::{DateTime, Utc};
+use futures::StreamExt as _;
 use serde::Serialize;
 
+use crate::bus::relayed;
 use crate::channel::{self, Stored, Wake};
 use crate::records::direct_kv::DirectKv;
 use crate::stream::reading::{self, Reading};
@@ -58,6 +61,38 @@ pub struct Waiting {
 
 /// Messages waiting for an ant, and how many more wait in the stream unlisted.
 pub type Listed = (Vec<Waiting>, usize);
+
+/// The answers of daemons of the requested ant, waiting 5 s and 500 ms after the first valid answer.
+pub async fn ask(client: &async_nats::Client, request: &QueueRequest) -> Result<Option<Vec<QueueReply>>> {
+    let answers = relayed::subscribe(client, request.reply_subject()).await?;
+    client.publish(request.subject(), serde_json::to_vec(request)?.into()).await?;
+    client.flush().await?;
+    let answers = answers.map(|msg| (msg.subject.to_string(), msg.payload.to_vec()));
+    let answers = collect(request, answers, Duration::from_secs(5), Duration::from_millis(500)).await;
+    Ok((!answers.is_empty()).then_some(answers))
+}
+
+/// The answers to `request` on their own subject, within `wait` and `grace` of the first valid answer.
+pub async fn collect(
+    request: &QueueRequest,
+    mut answers: impl futures::Stream<Item = (String, Vec<u8>)> + Unpin,
+    wait: Duration,
+    grace: Duration,
+) -> Vec<QueueReply> {
+    let mut deadline = tokio::time::Instant::now() + wait;
+    let mut collected = Vec::new();
+    while let Ok(Some((subject, payload))) = tokio::time::timeout_at(deadline, answers.next()).await {
+        let Ok(answer) = serde_json::from_slice::<QueueReply>(&payload) else { continue };
+        if answer.request_id != request.id || answer.check_subject(&subject).is_err() {
+            continue;
+        }
+        if collected.is_empty() {
+            deadline = deadline.min(tokio::time::Instant::now() + grace);
+        }
+        collected.push(answer);
+    }
+    collected
+}
 
 /// The messages waiting for `ant`: those its daemons hold, as `answers` list them; those awaiting redelivery, back
 /// with the server after a delivery not acked; then up to `undelivered` of the inbox messages and channel posts for it
