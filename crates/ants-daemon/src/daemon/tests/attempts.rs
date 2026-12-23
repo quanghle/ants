@@ -1233,7 +1233,7 @@ enum Waited {
 async fn a_person_wait_ends_with_the_post(who: Waited, text: &str) {
     let Some((mut bus, _)) = Bus::start().await else { return };
     let (attempted, events) = Attempted::on(&mut bus).await;
-    let (launch, _log, _) = fake::launch();
+    let (launch, log, _) = fake::launch();
     let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
     let (waited, key_from, forger) = match who {
         Waited::Assisted => {
@@ -1255,19 +1255,24 @@ async fn a_person_wait_ends_with_the_post(who: Waited, text: &str) {
         let elsewhere = ChannelPost::new(ops.clone(), waited.clone(), "another thread").on_behalf(behalf.clone());
         bus.post(&elsewhere).await;
         let by_an_ant = ChannelPost::on_thread(ops.clone(), thread.clone(), other_ant, "@dev-a not the person");
-        bus.post(&by_an_ant).await;
+        let mut last = bus.post(&by_an_ant).await;
         if let Some(pb) = &forger {
             let forged =
                 ChannelPost::on_thread(ops.clone(), thread.clone(), pb.clone(), text).on_behalf(behalf.clone());
-            bus.post(&forged).await;
+            last = bus.post(&forged).await;
         }
-        ants_test_support::quiet_for(Duration::from_millis(500), "what is no key, taken, would end the wait").await;
+        // In particular, finish the other ant's prompt before the key can steer it.
+        bus.until_posts_acked(last).await;
         let task = attempted.task().await;
         assert_eq!(task.state, TaskState::Waiting, "a post that is no key of the wait ends nothing");
         assert!(task.wait.is_some_and(|w| w.is_armed()));
+        assert_eq!(log.locked().prompts.len(), 1, "only the ant's mention prompted, not the other posts");
 
         let key = ChannelPost::on_thread(ops.clone(), thread.clone(), key_from.clone(), text).on_behalf(behalf.clone());
-        bus.post(&key).await;
+        let seq = bus.post(&key).await;
+        bus.until_posts_acked(seq).await;
+        assert_eq!(log.locked().prompts.len(), 2, "the waited person's post prompted the ant");
+        assert!(log.locked().prompts[1].contains(text), "the key itself prompted");
         let fired = attempted.until(TaskState::Active).await;
         assert_eq!(fired.wait.unwrap().fired.unwrap().outcome, WaitOutcome::Answered);
         ctrl_c.add_permits(1);
