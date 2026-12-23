@@ -86,7 +86,7 @@ enum Arrival {
 enum TaskWake {
     /// A wake whose turn passed, acked unprompted.
     Passed,
-    /// Any other message, with the channel of the task's thread for a current wake on one.
+    /// Any other message, with the channel of a current wake or a forge notice on a live task's channel thread.
     Current(Option<ChannelId>),
     /// The task evidence was unavailable, so its wake cannot yet be judged.
     Unavailable(anyhow::Error),
@@ -358,14 +358,29 @@ impl Inbox<'_> {
     /// a wait, a wait's wake after it set another. The wake is judged once the attempts held as the daemon started are
     /// settled ([`crate::tasks::attempts::lost`]), as until then an attempt the daemon before held is still live.
     /// Failing to tell transiently, it waits for evidence; a definitive failure is prompted. A current wake comes with
-    /// the channel its thread started in, if it did, where its answer is posted ([`Incoming::task_channel`]).
+    /// the channel its thread started in, if it did, where its answer is posted ([`Incoming::task_channel`]). A forge
+    /// notice, which can start or join a turn, takes that channel from the ant's live attempt on its thread.
     async fn task_wake(&self, Handling { incoming, msg, seq }: Handling<'_>) -> TaskWake {
         use crate::tasks::attempts::lost::SETTLE_LONGEST;
         let envelope = &incoming.envelope;
         let Some(stores) = &self.tasks else { return TaskWake::Current(None) };
         let wake = envelope.wake_id().filter(|_| envelope.wake_provider() == Some(crate::provider::ANTS));
         let Some((task, fence, what)) = wake.and_then(crate::tasks::dispatch::wake_attempt) else {
-            return TaskWake::Current(None);
+            return if incoming.forge_notice() {
+                let channel = (incoming.steered == Steered::Joining)
+                    .then(|| self.running.steers.task_channel(&envelope.thread_id))
+                    .flatten();
+                match self.forge_task_channel(stores, &envelope.thread_id).await {
+                    Ok(current) => TaskWake::Current(current.or(channel)),
+                    Err(e) if channel.is_some() => {
+                        tracing::warn!(thread = %envelope.thread_id, error = format!("{e:#}"), "reading the task of a forge notice; keeping the running task wake's channel");
+                        TaskWake::Current(channel)
+                    }
+                    Err(e) => TaskWake::Unavailable(e),
+                }
+            } else {
+                TaskWake::Current(None)
+            };
         };
         let thread = &envelope.thread_id;
         if !self.takeover.wait(SETTLE_LONGEST).await {
@@ -408,6 +423,30 @@ impl Inbox<'_> {
             Err(e) => tracing::warn!(%thread, error = format!("{e:#}"), "acking the wake of an attempt that moved on"),
         }
         TaskWake::Passed
+    }
+
+    /// The channel recorded for `thread` by a task this ant holds live, if any. The queue identifies the attempt;
+    /// the task log verifies its fence and ant before its recorded thread channel is used.
+    async fn forge_task_channel(&self, stores: &crate::tasks::Stores, thread: &ThreadId) -> Result<Option<ChannelId>> {
+        let due =
+            crate::tasks::read_again("the ant's tasks for a forge notice", || stores.due_checked(self.ant)).await?;
+        let Some(due) = due.iter().find(|due| {
+            due.fence.is_some()
+                && due.thread.as_ref() == Some(thread)
+                && matches!(
+                    due.reason,
+                    ants_proto::DueReason::Running | ants_proto::DueReason::Parked | ants_proto::DueReason::WaitFired
+                )
+        }) else {
+            return Ok(None);
+        };
+        let task = crate::tasks::read_again("the task of a forge notice", || stores.last(&due.task)).await?;
+        Ok(task.and_then(|task| {
+            let attempt = task.live_attempt()?;
+            (attempt.ant == *self.ant && attempt.thread == *thread && Some(attempt.fence) == due.fence)
+                .then(|| task.thread_channel(thread).cloned())
+                .flatten()
+        }))
     }
 
     /// Handle the message at stream sequence `seq`, taken up: answer it, or bury it when overdue, unless an earlier

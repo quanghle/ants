@@ -280,8 +280,12 @@ that are not members yet. A task's thread started while its board names a channe
 The task records the channel of each of its threads (`TaskThread.channel`, from `attempt_started`), and a thread keeps
 it whatever the board names later, its session and worktree with it: a channel set or changed applies to the threads
 started after. The answers of the ant's turns on its wakes from `ants` (the start, reminders, fired waits) are posted
-on the channel thread, where their @mentions wake and notify members as any post's do. A human's or a webhook's post
-mentioning nobody on that thread prompts the ant that started it, while a member, rather than the messenger's triage;
+on the channel thread. A forge notice from `keeper` follows the same route while the task attempt is live, whether it
+starts a turn or joins a running prompt; a notice joining a task wake takes the final answer, and the wake posts no
+duplicate. The prompt tells the ant that the answer goes to the channel, where @mentions wake or notify channel members
+as any post's do. Outside a live task's channel thread, a forge notice's answer goes to its recorded human owner, or
+stays on the thread with no reply when it has none; it never goes to `keeper`. A human's or a webhook's post mentioning
+nobody on a task's channel thread prompts the ant that started it, while a member, rather than the messenger's triage;
 a post mentioning someone works as on any thread.
 
 When the channel does not exist, or the manager refuses or does not answer, the thread is an ordinary one, the ant's

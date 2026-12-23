@@ -23,7 +23,7 @@ pub(super) struct Incoming {
     /// escalation leader's reply that renewed it ([`super::Inbox::arrived`]).
     pub(super) resume: Option<ChannelId>,
     /// The channel the answer is posted to instead of left on the thread: that of the task's thread, when the message
-    /// is ants' wake of an attempt on a thread that started in a channel ([`ants_proto::TaskThread::channel`]).
+    /// is ants' wake or a forge notice on a live attempt's channel thread ([`ants_proto::TaskThread::channel`]).
     pub(super) task_channel: Option<ChannelId>,
     /// How the message steered its thread.
     pub(super) steered: Steered,
@@ -59,7 +59,8 @@ impl Incoming {
     }
 
     /// The channel of the thread the message came on, as its origin names it: a post's, the channel of a thread it
-    /// renewed ([`Incoming::resume`]), or that of the task's thread it wakes ([`Incoming::task_channel`]).
+    /// renewed ([`Incoming::resume`]), or that of the task's thread a wake or forge notice is on
+    /// ([`Incoming::task_channel`]).
     pub(super) fn channel(&self) -> Option<&ChannelId> {
         let post = self.post.as_ref().map(|posted| &posted.post.channel);
         post.or(self.resume.as_ref()).or(self.task_channel.as_ref())

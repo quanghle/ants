@@ -1,7 +1,8 @@
 //! Handling a message: retries, withdrawals before the prompt, wakes of an attempt at a task whose turn passed dropped
 //! before it (the attempt ended, or moved past them, or ended by the takeover they wait for), and attempts cut off,
 //! recorded or leaving the harness's answer on the machine before a crash, or answered before their consumer was lost;
-//! the answer to the wake of a task's thread started in a channel posted on that thread.
+//! the answer to the wake of a task's thread started in a channel posted on that thread, also when a forge notice
+//! starts or joins the turn.
 
 use super::*;
 
@@ -1447,5 +1448,141 @@ async fn the_answer_to_the_wake_of_a_task_s_thread_started_in_a_channel_is_poste
     tokio::join!(bus.serve(&pool, &ctrl_c), check);
     let prompts = log.locked().prompts.clone();
     assert!(prompts[0].contains(&crate::channel::task_note(&ops, &thread)), "{prompts:?}");
+    assert_eq!(bus.unacked().await, 0);
+}
+
+pub(super) async fn task_channel_attempt(
+    bus: &Bus,
+    channel: Option<&ChannelId>,
+) -> (ants_proto::TaskId, ThreadId, u64) {
+    use ants_proto::{Assignee, Requester, TaskChange, TaskOp, TaskRequest};
+
+    use crate::tasks::keeper::tests::{applied, create, human, with_board};
+
+    with_board(&bus.js).await;
+    let stores = crate::tasks::Stores::open(&bus.js, None).await.unwrap();
+    if let Some(channel) = channel {
+        let mut board = stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
+        board.channel = Some(channel.clone());
+        stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
+    }
+    let keeping = crate::tasks::keeper::Keeping::local(bus.client.clone(), bus.js.clone(), None);
+    let assigned = create(&human(), "Fix the build", |d| d.assignee = Some(Assignee::Ant { ant: bus.dev.clone() }));
+    let (task, _) = applied(keeping.ask(&assigned).await.unwrap());
+    let thread = ThreadId::generate();
+    let change = TaskChange::AttemptStarted {
+        ant: bus.dev.clone(),
+        thread: thread.clone(),
+        machine: "m".parse().unwrap(),
+        trails: Default::default(),
+        channel: channel.cloned(),
+        focus_seq: None,
+    };
+    let change = TaskOp::Change { task: task.clone(), change };
+    let (_, fence) = applied(keeping.ask(&TaskRequest::new(&Requester::Ant(bus.dev.clone()), change)).await.unwrap());
+    (task, thread, fence)
+}
+
+#[tokio::test]
+async fn a_standalone_forge_notice_on_a_live_task_channel_posts_its_answer_and_notifies_a_human_mention() {
+    let Some((bus, _)) = Bus::start().await else { return };
+    let (ops, mut posts) = bus.channel("ops", &["dev-a", "human"]).await;
+    let (_, thread, _) = task_channel_attempt(&bus, Some(&ops)).await;
+    let keeper = UserId::keeper();
+    let mut to_keeper = bus.client.subscribe(subject::inbox_of(&keeper)).await.unwrap();
+    bus.client.flush().await.unwrap();
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let (_, seq) = bus.send_from(keeper, &thread, "@human the pull is ready").await;
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        let post = next_post(&mut posts).await;
+        assert_eq!((&post.channel, &post.thread_id, post.creator.as_ref()), (&ops, &thread, Some(&bus.dev)));
+        assert!(post.mentions(&ants_test_support::human()));
+        assert!(post.text.contains("@human the pull is ready"), "{}", post.text);
+        assert!(post.text.contains(&crate::channel::task_note(&ops, &thread)), "{}", post.text);
+        bus.until_acked(seq).await;
+        eventually_every(Duration::from_millis(20), WAIT, "the human's channel mention", async || {
+            bus.stored(&subject::inbox(&ants_test_support::human(), &bus.dev)).await == 1
+        })
+        .await;
+        let raw = bus
+            .stream
+            .get_last_raw_message_by_subject(&subject::inbox(&ants_test_support::human(), &bus.dev))
+            .await
+            .unwrap();
+        let mention: Envelope = serde_json::from_slice(&raw.payload).unwrap();
+        assert_eq!(mention.mention.unwrap().post, post.id);
+        assert!(timeout(QUIET, posts.next()).await.is_err());
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert_eq!(log.locked().prompts.len(), 1);
+    assert!(timeout(QUIET, to_keeper.next()).await.is_err());
+}
+
+#[tokio::test]
+async fn a_forge_notice_starting_a_task_turn_posts_to_its_channel_but_another_thread_stays_unowned() {
+    use ants_proto::{
+        NoReplyWhy, Requester, TaskChange, TaskOp, TaskRequest, TimelineEntry, WaitKind, WaitOutcome, WaitSpec,
+    };
+
+    use crate::tasks::keeper::tests::applied;
+
+    let Some((bus, mut to_human)) = Bus::start().await else { return };
+    let (ops, mut posts) = bus.channel("ops", &["dev-a", "human"]).await;
+    let (task, thread, fence) = task_channel_attempt(&bus, Some(&ops)).await;
+    let keeping = crate::tasks::keeper::Keeping::local(bus.client.clone(), bus.js.clone(), None);
+    let change = |change| {
+        let mut request =
+            TaskRequest::new(&Requester::Ant(bus.dev.clone()), TaskOp::Change { task: task.clone(), change });
+        request.fence = Some(fence);
+        request.thread_id = Some(thread.clone());
+        request
+    };
+    let wait =
+        WaitSpec { kind: WaitKind::Time, on: None, deadline: chrono::Utc::now() + chrono::TimeDelta::minutes(1) };
+    applied(keeping.ask(&change(TaskChange::WaitSet { wait })).await.unwrap());
+    let keeper = UserId::keeper();
+    let mut to_keeper = bus.client.subscribe(subject::inbox_of(&keeper)).await.unwrap();
+    bus.client.flush().await.unwrap();
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let (_, seq) = bus.send_from(keeper.clone(), &thread, "@human the forge changed").await;
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        let post = next_post(&mut posts).await;
+        assert_eq!((&post.channel, &post.thread_id, &post.from), (&ops, &thread, &bus.dev));
+        assert_eq!(post.creator.as_ref(), Some(&bus.dev));
+        assert!(post.mentions.contains(&ants_test_support::human()), "{post:?}");
+        assert!(post.text.contains("the forge changed"), "{}", post.text);
+        bus.until_acked(seq).await;
+        let mention = next_envelope(&mut to_human).await;
+        assert_eq!(mention.mention.as_ref().map(|mention| mention.post), Some(post.id));
+        assert!(log.locked().prompts[0].contains(&crate::channel::task_note(&ops, &thread)));
+
+        let fire = TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None, answered_by: None };
+        applied(keeping.ask(&change(fire)).await.unwrap());
+        let (_, seq) = bus.send_from(keeper.clone(), &thread, "the wait fired").await;
+        let post = next_post(&mut posts).await;
+        assert_eq!((&post.channel, &post.thread_id), (&ops, &thread));
+        assert!(post.text.contains("the wait fired"), "{}", post.text);
+        assert!(log.locked().prompts[1].contains(&crate::channel::task_note(&ops, &thread)));
+        bus.until_acked(seq).await;
+
+        let other = ThreadId::generate();
+        let (outside, seq) = bus.send_from(keeper, &other, "outside the task").await;
+        let (message, entry) = no_reply_on(&bus, &other).await;
+        assert_eq!(message, outside.id);
+        assert!(matches!(entry, TimelineEntry::NoReply { why: NoReplyWhy::Unowned, .. }), "{entry:?}");
+        bus.until_acked(seq).await;
+        assert!(!log.locked().prompts[2].contains(&crate::channel::task_note(&ops, &thread)));
+        assert!(timeout(Duration::from_millis(200), to_keeper.next()).await.is_err(), "nothing goes to keeper");
+        assert!(timeout(Duration::from_millis(200), to_human.next()).await.is_err(), "no direct answer to human");
+        assert!(timeout(Duration::from_millis(200), posts.next()).await.is_err(), "no post outside the task");
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
     assert_eq!(bus.unacked().await, 0);
 }

@@ -99,7 +99,10 @@ impl Inbox<'_> {
         let text = prompt_text(&text, cut_off, late);
         match incoming.steered {
             Steered::Interrupted => format!("{}\n\n{text}", steer_note(&envelope.from)),
-            Steered::Joining => format!("{}\n\n{text}", join_note(&envelope.from)),
+            Steered::Joining => {
+                let channel = incoming.task_channel.as_ref().filter(|_| incoming.forge_notice());
+                format!("{}\n\n{text}", join_note(&envelope.from, channel))
+            }
             Steered::No | Steered::Ahead => text,
         }
     }
@@ -134,8 +137,8 @@ impl Inbox<'_> {
     }
 
     /// What the prompt for `incoming`, on a channel's thread, adds should it be the first of a session: the channel's
-    /// description, as the post's entry said, or as stored now for the escalation leader's answer and ants' wake of a
-    /// task's attempt.
+    /// description, as the post's entry said, or as stored now for the escalation leader's answer, ants' wake and
+    /// forge notices on a task's attempt.
     pub(super) async fn channel_note(&self, incoming: &Incoming) -> Option<String> {
         let (channel, description) = match &incoming.post {
             Some(posted) => (&posted.post.channel, posted.description.clone()),

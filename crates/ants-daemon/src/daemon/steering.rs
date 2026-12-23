@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use ants_proto::{AttachmentHandle, ChannelPost, NoReplyWhy, NoticeKind};
+use ants_proto::{AttachmentHandle, ChannelId, ChannelPost, NoReplyWhy, NoticeKind};
 use chrono::{DateTime, Utc};
 use tokio::sync::{mpsc, oneshot};
 
@@ -26,7 +26,13 @@ use super::{Handling, Inbox, Incoming};
 
 /// The prompts running on threads whose harness takes steers, and where to send the messages joining each.
 #[derive(Default)]
-pub(super) struct Steers(std::sync::Mutex<HashMap<ThreadId, mpsc::UnboundedSender<Join>>>);
+pub(super) struct Steers(std::sync::Mutex<HashMap<ThreadId, Running>>);
+
+struct Running {
+    sender: mpsc::UnboundedSender<Join>,
+    /// The task's explicitly recorded channel, when the prompt began with a wake or forge notice on it.
+    task_channel: Option<ChannelId>,
+}
 
 /// A message joining the prompt running on its thread.
 pub(super) struct Join {
@@ -55,21 +61,30 @@ pub(super) enum Joined {
 
 impl Steers {
     /// Take the messages joining the prompt about to run on `thread` until the guard drops; they arrive on the receiver.
-    pub(super) fn register<'a>(&'a self, thread: &ThreadId) -> (Joinable<'a>, mpsc::UnboundedReceiver<Join>) {
+    pub(super) fn register<'a>(
+        &'a self,
+        thread: &ThreadId,
+        task_channel: Option<ChannelId>,
+    ) -> (Joinable<'a>, mpsc::UnboundedReceiver<Join>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.0.locked().insert(thread.clone(), tx);
+        self.0.locked().insert(thread.clone(), Running { sender: tx, task_channel });
         (Joinable { steers: self, thread: thread.clone() }, rx)
     }
 
     /// Whether the prompt running on `thread` takes messages joining it.
     pub(super) fn takes(&self, thread: &ThreadId) -> bool {
-        self.0.locked().get(thread).is_some_and(|tx| !tx.is_closed())
+        self.0.locked().get(thread).is_some_and(|running| !running.sender.is_closed())
+    }
+
+    /// The channel explicitly recorded for the task wake or forge notice whose prompt is running on `thread`.
+    pub(super) fn task_channel(&self, thread: &ThreadId) -> Option<ChannelId> {
+        self.0.locked().get(thread).and_then(|running| running.task_channel.clone())
     }
 
     /// Send `join` to the prompt running on its thread: false when none takes it.
     pub(super) fn join(&self, join: Join) -> bool {
         let steers = self.0.locked();
-        steers.get(&join.envelope.thread_id).is_some_and(|tx| tx.send(join).is_ok())
+        steers.get(&join.envelope.thread_id).is_some_and(|running| running.sender.send(join).is_ok())
     }
 }
 
@@ -290,8 +305,15 @@ pub(super) fn steer_note(by: &UserId) -> String {
     )
 }
 
-/// The line starting a steering message that joined the prompt running on its thread.
-pub(super) fn join_note(by: &UserId) -> String {
+/// The line starting a steering message that joined the prompt running on its thread, with the channel a forge notice
+/// takes the answer to when it joins a task's channel thread.
+pub(super) fn join_note(by: &UserId, channel: Option<&ChannelId>) -> String {
+    if let Some(channel) = channel {
+        return format!(
+            "[ants] {by} sent this message while the prompt ran, to steer it. The final answer is posted to #{channel} \
+             on this thread, so it answers this message together with what came before it."
+        );
+    }
     format!(
         "[ants] {by} sent this message while the prompt ran, to steer it. The final answer goes in reply to this \
          message, so it answers this message together with what came before it."

@@ -706,6 +706,38 @@ async fn forge_notices_keep_an_active_task_thread_writable_and_do_not_reply_to_t
 }
 
 #[tokio::test]
+async fn a_forge_notice_on_a_channel_thread_with_no_live_attempt_stays_unowned() {
+    use ants_proto::{NoReplyWhy, Requester, TaskChange, TaskOp, TaskRequest, TimelineEntry};
+
+    let Some((bus, _)) = Bus::start().await else { return };
+    let (ops, mut posts) = bus.channel("ops", &["dev-a"]).await;
+    let (task, thread, fence) = super::handling::task_channel_attempt(&bus, Some(&ops)).await;
+    let keeping = crate::tasks::keeper::Keeping::local(bus.client.clone(), bus.js.clone(), None);
+    let change = TaskOp::Change { task, change: TaskChange::Released { reason: "released".to_owned(), to: None } };
+    let mut request = TaskRequest::new(&Requester::Ant(bus.dev.clone()), change);
+    request.fence = Some(fence);
+    crate::tasks::keeper::tests::applied(keeping.ask(&request).await.unwrap());
+    let keeper = UserId::keeper();
+    let mut to_keeper = bus.client.subscribe(subject::inbox_of(&keeper)).await.unwrap();
+    bus.client.flush().await.unwrap();
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let (notice, seq) = bus.send_from(keeper, &thread, "the pull merged").await;
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        let (message, entry) = no_reply_on(&bus, &thread).await;
+        assert_eq!(message, notice.id);
+        assert!(matches!(entry, TimelineEntry::NoReply { why: NoReplyWhy::Unowned, .. }), "{entry:?}");
+        bus.until_acked(seq).await;
+        assert!(timeout(QUIET, posts.next()).await.is_err(), "the old channel is not the live attempt's");
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert!(!log.locked().prompts[0].contains(&crate::channel::task_note(&ops, &thread)));
+    assert!(timeout(QUIET, to_keeper.next()).await.is_err());
+}
+
+#[tokio::test]
 async fn a_member_s_answers_to_an_ant_s_replies_to_its_own_post_are_not_posted() {
     use super::super::prompt::text::own_reply_note;
     use ants_proto::{NoReplyWhy, TimelineEntry};

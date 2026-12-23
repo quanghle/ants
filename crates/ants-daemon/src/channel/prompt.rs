@@ -95,8 +95,8 @@ pub fn resume_note(channel: &ChannelId, thread: &ThreadId, left: u32) -> String 
     )
 }
 
-/// What the prompt of ants' wake of a task's attempt on `thread`, started in `channel`, adds: the answer is posted on
-/// that thread, whose humans see it and may answer there.
+/// What the prompt of ants' wake or a forge notice on a task's attempt on `thread`, started in `channel`, adds: the
+/// answer is posted on that thread, whose humans see it and may answer there.
 pub fn task_note(channel: &ChannelId, thread: &ThreadId) -> String {
     format!(
         "[ants] This task's thread {thread} is a thread of #{channel}: the final answer of this turn is posted there, \

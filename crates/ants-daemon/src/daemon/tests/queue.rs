@@ -630,6 +630,102 @@ async fn a_forge_notice_a_joining_message_took_the_answer_from_gets_no_notice_to
 }
 
 #[tokio::test]
+async fn a_forge_notice_joining_a_task_wake_posts_once_to_its_channel_and_notifies_a_human_mention() {
+    use ants_proto::{NoReplyWhy, TimelineEntry};
+
+    let Some((bus, mut to_human)) = Bus::start().await else { return };
+    let (ops, mut posts) = bus.channel("ops", &["dev-a", "human"]).await;
+    let (task, thread, fence) = super::handling::task_channel_attempt(&bus, Some(&ops)).await;
+    let keeper = UserId::keeper();
+    let mut to_keeper = bus.client.subscribe(subject::inbox_of(&keeper)).await.unwrap();
+    bus.client.flush().await.unwrap();
+    let (launch, log, gate) = fake::launch();
+    log.locked().knobs.steers = true;
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let wake = Envelope::on_thread(thread.clone(), bus.dev.clone(), bus.dev.clone(), "hold: task wake")
+        .woken_by(crate::provider::ANTS)
+        .waking(crate::tasks::dispatch::start_wake_id(&task, fence));
+    let wake_seq = bus::publish_json(&bus.js, wake.subject(), &wake, None).await.unwrap();
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        until("the task wake prompt to run", || log.locked().prompted == 1).await;
+        let (_, seq) = bus.send_from(keeper, &thread, "@human the pull merged").await;
+        until("the forge notice to join", || log.locked().steered.len() == 1).await;
+        assert!(log.locked().steered[0].contains(&crate::channel::task_note(&ops, &thread)));
+        assert!(log.locked().steered[0].contains("The final answer is posted to #ops on this thread"));
+        assert!(!log.locked().steered[0].contains("goes in reply to this message"));
+        gate.add_permits(1);
+        let post = next_post(&mut posts).await;
+        assert_eq!(
+            (&post.channel, &post.thread_id, &post.from, post.creator.as_ref()),
+            (&ops, &thread, &bus.dev, Some(&bus.dev))
+        );
+        assert!(post.mentions(&ants_test_support::human()));
+        assert!(post.text.contains("hold: task wake") && post.text.contains("@human the pull merged"), "{}", post.text);
+        assert_eq!(post.in_reply_to, None);
+        let (message, entry) = no_reply_on(&bus, &thread).await;
+        assert_eq!(message, wake.id);
+        assert!(matches!(entry, TimelineEntry::NoReply { why: NoReplyWhy::Steered, .. }), "{entry:?}");
+        bus.until_acked(seq).await;
+        bus.until_acked(wake_seq).await;
+        eventually_every(Duration::from_millis(20), WAIT, "the human's channel mention", async || {
+            bus.stored(&subject::inbox(&ants_test_support::human(), &bus.dev)).await == 1
+        })
+        .await;
+        let raw = bus
+            .stream
+            .get_last_raw_message_by_subject(&subject::inbox(&ants_test_support::human(), &bus.dev))
+            .await
+            .unwrap();
+        let mention: Envelope = serde_json::from_slice(&raw.payload).unwrap();
+        assert_eq!(mention.mention.unwrap().post, post.id);
+        let mention = next_envelope(&mut to_human).await;
+        assert_eq!(mention.mention.as_ref().map(|mention| mention.post), Some(post.id));
+        assert!(timeout(QUIET, to_human.next()).await.is_err(), "no direct answer to human");
+        assert!(timeout(QUIET, posts.next()).await.is_err(), "the superseded wake posts no duplicate");
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert_eq!(log.locked().prompted, 1);
+    assert!(log.locked().prompts[0].contains(&crate::channel::task_note(&ops, &thread)));
+    assert!(timeout(QUIET, to_keeper.next()).await.is_err(), "nothing goes to keeper");
+    assert_eq!(bus.unacked().await, 0);
+}
+
+#[tokio::test]
+async fn a_forge_notice_keeps_the_explicit_channel_of_the_task_wake_it_supersedes() {
+    let Some((bus, _)) = Bus::start().await else { return };
+    let (ops, mut posts) = bus.channel("ops", &["dev-a"]).await;
+    let (task, thread, fence) = super::handling::task_channel_attempt(&bus, Some(&ops)).await;
+    let stores = crate::tasks::Stores::open(&bus.js, None).await.unwrap();
+    let (launch, log, gate) = fake::launch();
+    log.locked().knobs.steers = true;
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let wake = Envelope::on_thread(thread.clone(), bus.dev.clone(), bus.dev.clone(), "hold: task wake")
+        .woken_by(crate::provider::ANTS)
+        .waking(crate::tasks::dispatch::start_wake_id(&task, fence));
+    let wake_seq = bus::publish_json(&bus.js, wake.subject(), &wake, None).await.unwrap();
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        until("the task wake prompt to run", || log.locked().prompted == 1).await;
+        let row = stores.due(&bus.dev).await.unwrap().into_iter().find(|row| row.task == task).unwrap();
+        stores.queue.delete(&row.key()).await.unwrap();
+        let (_, seq) = bus.send_from(UserId::keeper(), &thread, "the pull merged").await;
+        until("the forge notice to join", || log.locked().steered.len() == 1).await;
+        assert!(log.locked().steered[0].contains(&crate::channel::task_note(&ops, &thread)));
+        gate.add_permits(1);
+        let post = next_post(&mut posts).await;
+        assert_eq!((&post.channel, &post.thread_id), (&ops, &thread));
+        assert!(post.text.contains("the pull merged"), "{}", post.text);
+        bus.until_acked(seq).await;
+        bus.until_acked(wake_seq).await;
+        assert!(timeout(QUIET, posts.next()).await.is_err());
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+}
+
+#[tokio::test]
 async fn a_human_reply_marked_queue_waits_behind_the_running_prompt() {
     let Some((bus, _)) = Bus::start().await else { return };
     let mut replies = bus.replies().await;

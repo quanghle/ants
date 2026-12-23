@@ -179,7 +179,7 @@ impl Inbox<'_> {
                 let post = post.with_owner(envelope.owner.clone()).with_creator(envelope.creator.clone());
                 Reply::Post(Box::new(post.spend(envelope.turn_budget)?))
             }
-            // Ants' wake of a task's attempt on a thread the ant started in a channel, with the task's root post.
+            // Ants' wake or a forge notice on a task's attempt in a channel, with the task's root post.
             _ if let Some(channel) = &incoming.task_channel => {
                 let post = ChannelPost::on_thread(channel.clone(), thread.clone(), self.ant.clone(), text);
                 let post = post.with_owner(envelope.owner.clone()).with_creator(Some(self.ant.clone()));

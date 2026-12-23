@@ -924,7 +924,7 @@ impl Inbox<'_> {
                         crate::monitoring::timeline::store(self.js, record);
                     }
                 }
-                Ok(()) = &mut ready => joins = Some(self.running.steers.register(thread)),
+                Ok(()) = &mut ready => joins = Some(self.running.steers.register(thread, incoming.task_channel.clone())),
                 Some(join) = next_join(&mut joins) => taking.extend(steer(&steer_tx, join, envelope)),
                 Some((took, join)) = futures::StreamExt::next(&mut taking) => self.took(took, join, &mut joined),
                 () = super::sleep_until(stop_deadline) => {
