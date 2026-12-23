@@ -36,6 +36,8 @@ pub(crate) struct DoctorArgs {
     /// websocket listener is checked too.
     #[arg(long, value_name = "FILE")]
     pub(crate) nats_conf: Option<PathBuf>,
+    #[arg(long, hide = true)]
+    pub(crate) service_role: bool,
 }
 
 /// The leaf node configuration `ants doctor` checks without `--leaf-config`: the one the daemon of the config file
@@ -46,7 +48,7 @@ fn leaf_of(config: &Path) -> Result<PathBuf> {
 }
 
 pub(crate) async fn run(conn: &Connection<'_>, args: DoctorArgs) -> Result<()> {
-    let DoctorArgs { config, leaf_config, no_harness, json, team, webhook_config, nats_conf } = args;
+    let DoctorArgs { config, leaf_config, no_harness, json, team, webhook_config, nats_conf, service_role } = args;
     let config_path = match config {
         Some(path) => path,
         None => crate::defaults::config_file()?,
@@ -72,7 +74,9 @@ pub(crate) async fn run(conn: &Connection<'_>, args: DoctorArgs) -> Result<()> {
         home: std::env::home_dir(),
         worker: doctor::trail_worker(std::env::home_dir(), crate::service::active_colony()),
     };
-    let checks = Box::pin(doctor::run(&setup)).await;
+    let checks =
+        if service_role { Box::pin(doctor::run_service(&setup)).await } else { Box::pin(doctor::run(&setup)).await };
+    let checks = checks.into_iter().filter(|check| local_role(check, service_role)).collect::<Vec<_>>();
     for check in &checks {
         if json { println!("{}", serde_json::to_string(check)?) } else { println!("{check}") }
     }
@@ -83,9 +87,76 @@ pub(crate) async fn run(conn: &Connection<'_>, args: DoctorArgs) -> Result<()> {
     }
 }
 
+fn local_role(check: &doctor::Check, service: bool) -> bool {
+    let name = check.check.as_str();
+    if service {
+        !["ants", "harness", "workdir", "leaf", "outbox", "trail worker", "open files", "mcp"]
+            .iter()
+            .any(|part| name.starts_with(part))
+    } else {
+        ![
+            "hub",
+            "resolver",
+            "store account",
+            "account keys",
+            "account revocations",
+            "webhooks",
+            "tunnel",
+            "devtunnel",
+            "bridge",
+        ]
+        .iter()
+        .any(|part| name.starts_with(part))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doctor_separates_service_and_worker_machine_checks() {
+        let worker = doctor::Check {
+            check: "harness dev".into(),
+            status: doctor::Status::Ok,
+            detail: String::new(),
+            fix: Vec::new(),
+        };
+        let service = doctor::Check {
+            check: "hub stream".into(),
+            status: doctor::Status::Ok,
+            detail: String::new(),
+            fix: Vec::new(),
+        };
+        assert!(local_role(&worker, false) && !local_role(&worker, true));
+        assert!(local_role(&service, true) && !local_role(&service, false));
+        for name in [
+            "store account",
+            "account keys backup",
+            "account revocations bus",
+            "devtunnel service",
+            "devtunnel host service",
+            "devtunnel token",
+            "devtunnel login",
+            "bridge service",
+            "bridge serve service",
+        ] {
+            let check = doctor::Check {
+                check: name.into(),
+                status: doctor::Status::Ok,
+                detail: String::new(),
+                fix: Vec::new(),
+            };
+            assert!(local_role(&check, true) && !local_role(&check, false), "{name}");
+        }
+        let storage = doctor::Check {
+            check: "storage".into(),
+            status: doctor::Status::Ok,
+            detail: String::new(),
+            fix: Vec::new(),
+        };
+        assert!(local_role(&storage, false), "node checks storage");
+    }
 
     #[test]
     fn the_leaf_node_checked_is_the_one_the_config_files_daemon_inspects() {

@@ -155,17 +155,31 @@ name = "ants"
 version = "0.17.0"
 dependencies = [
  "ants-client",
+ "ants-daemon",
  "ants-proto",
+ "ants-server",
+ "ants-test-support",
  "anyhow",
+ "async-nats",
+ "chrono",
  "clap",
+ "data-encoding",
+ "futures",
  "http-body-util",
  "hyper",
  "hyper-util",
  "libc",
+ "nkeys 0.6.0",
  "rustls-native-certs",
+ "security-framework",
+ "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tokio",
  "tokio-rustls",
+ "toml",
+ "toml_edit",
+ "uuid",
 ]
 
 [[package]]

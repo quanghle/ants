@@ -1,5 +1,11 @@
 # Credentials and ACLs
 
+The independent CLI pairs a device with `ants login --server URL --name NAME`. The NKey and encryption seed stay on
+the device; signed HTTP requests carry a per-request timestamp and nonce, and renewal is `ants renew --server URL`.
+An admin approval requires an explicit grant and fresh proof. The service and signer, not the CLI, hold colony keys.
+The CLI reads standard NATS credential blocks and refuses to replace a file signed by another colony account. It
+creates credential files at mode `0600` and renames them into place; OS-stored seeds must be exported before use.
+
 `ants auth` manages decentralized NATS NKey/JWT credentials in `~/.config/ants/auth` (`--dir` / `ANTS_AUTH_DIR`; keep `*.nk` seeds private):
 
 ```sh

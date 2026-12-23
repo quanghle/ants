@@ -79,6 +79,7 @@ impl Client {
     }
 
     /// Public missing first-approval evidence for a task, a board, or all boards; never private forge data.
+    /// The keeper answers this on the bus; there is no public HTTP route.
     pub async fn review_blockers(
         &self,
         board: Option<&ants_proto::BoardPrefix>,
@@ -106,13 +107,86 @@ impl Client {
 
     /// Ask the keeper for `op`, answered within [`TASKREAD_WAIT`] or failed as [`ApiError::TimedOut`]. Refused
     /// before anything is sent when the credentials do not allow it ([`ErrorKind::CapabilityMissing`]) or `op` is
-    /// malformed ([`TaskReadOp::check`]).
+    /// malformed ([`TaskReadOp::check`]). Keeper-only reads without a public HTTP route are refused in HTTP mode.
     pub async fn read_tasks(&self, op: TaskReadOp) -> Result<TaskReadOutcome, Error> {
         if !self.session.capabilities.taskread {
             let missing = ErrorKind::CapabilityMissing { capability: "taskread".to_owned() };
             return Err(Error::new(READING, missing));
         }
         op.check().map_err(|denial| Error::invalid(READING, denial))?;
+        if self.http() {
+            let (method, tail) = match &op {
+                TaskReadOp::ListMilestones(q) => {
+                    let mut tail = "milestones".to_owned();
+                    let mut query = Vec::new();
+                    if let Some(board) = &q.board {
+                        query.push(format!("board={}", ants_proto::api::encode_query(board.as_str())));
+                    }
+                    if let Some(phase) = &q.phase {
+                        query.push(format!("phase={}", ants_proto::api::encode_query(phase.as_str())));
+                    }
+                    if q.include_completed {
+                        query.push("all=true".into());
+                    }
+                    if let Some(cursor) = &q.cursor {
+                        query.push(format!("cursor={}", ants_proto::api::encode_query(cursor.as_str())));
+                    }
+                    if let Some(limit) = q.limit {
+                        query.push(format!("limit={limit}"));
+                    }
+                    if !query.is_empty() {
+                        tail = format!("{tail}?{}", query.join("&"));
+                    }
+                    ("GET", tail)
+                }
+                TaskReadOp::ShowMilestone(q) => {
+                    let mut tail = format!("milestones/{}", ants_proto::api::encode_query(q.milestone.as_str()));
+                    let mut query = Vec::new();
+                    if let Some(board) = &q.board {
+                        query.push(format!("board={}", ants_proto::api::encode_query(board.as_str())));
+                    }
+                    if q.task_scope != ants_proto::MilestoneTaskScope::Open {
+                        query.push("all=true".into());
+                    }
+                    if let Some(cursor) = &q.cursor {
+                        query.push(format!("cursor={}", ants_proto::api::encode_query(cursor)));
+                    }
+                    if let Some(limit) = q.limit {
+                        query.push(format!("limit={limit}"));
+                    }
+                    if !query.is_empty() {
+                        tail = format!("{tail}?{}", query.join("&"));
+                    }
+                    ("GET", tail)
+                }
+                TaskReadOp::TaskWhy { task } => {
+                    ("GET", format!("tasks/{}/why", ants_proto::api::encode_query(task.as_str())))
+                }
+                TaskReadOp::RemovalPreview { .. } => ("POST", "milestones/removal-preview".to_owned()),
+                TaskReadOp::ReviewBlockers { .. } => {
+                    return Err(Error::invalid(READING, "review blockers are not available over HTTP"));
+                }
+                TaskReadOp::ResultStacks { .. } => {
+                    return Err(Error::invalid(READING, "result stacks are not available over HTTP"));
+                }
+            };
+            let body = (method == "POST").then(|| self.read_request(op));
+            if tail.starts_with("milestones?") || tail == "milestones" {
+                let reply: Option<MilestoneListSnapshot> =
+                    self.public(READING, method, &tail, None::<&()>, None).await?;
+                return reply
+                    .map(|v| TaskReadOutcome::Milestones(Box::new(v)))
+                    .ok_or_else(|| Error::invalid(READING, "no milestone list"));
+            }
+            if tail.starts_with("milestones/") && method == "GET" {
+                let reply: Option<MilestoneSnapshot> = self.public(READING, method, &tail, None::<&()>, None).await?;
+                return reply
+                    .map(|v| TaskReadOutcome::Milestone(Box::new(v)))
+                    .ok_or_else(|| Error::invalid(READING, "no milestone"));
+            }
+            let reply: Option<TaskReadReply> = self.public(READING, method, &tail, body.as_ref(), None).await?;
+            return reply.map(|r| r.outcome).ok_or_else(|| Error::invalid(READING, "no task read result"));
+        }
         self.ask_read(&self.read_request(op)).await
     }
 

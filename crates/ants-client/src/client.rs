@@ -13,6 +13,7 @@
 //! not ack fails, with no outbox to keep it.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -173,8 +174,72 @@ impl Client {
         self.session.capabilities
     }
 
+    fn http(&self) -> bool {
+        self.transport.http()
+    }
+
+    fn route(&self, what: &str, tail: &str) -> Result<String, Error> {
+        let colony =
+            self.session.account.as_deref().ok_or_else(|| Error::invalid(what, "HTTP requires a colony account"))?;
+        Ok(format!("/v1/colonies/{}/{tail}", ants_proto::api::encode_query(colony)))
+    }
+
+    async fn public<T: serde::de::DeserializeOwned>(
+        &self,
+        what: &str,
+        method: &str,
+        tail: &str,
+        body: Option<&impl Serialize>,
+        id: Option<&str>,
+    ) -> Result<Option<T>, Error> {
+        let path = self.route(what, tail)?;
+        let body = body.map(serde_json::to_vec).transpose().map_err(|e| Error::invalid(what, e))?.unwrap_or_default();
+        let mut request = crate::api::HttpRequest::new(method, path, body);
+        if let Some(id) = id {
+            request = request.header("Idempotency-Key", id.to_owned());
+        }
+        let Some(value) = crate::api::http_json(&*self.transport, request).await.map_err(|e| Error::api(what, e))?
+        else {
+            return Ok(None);
+        };
+        serde_json::from_value(value).map(Some).map_err(|e| Error::malformed(what, e))
+    }
+
+    async fn public_page<T: serde::de::DeserializeOwned>(&self, what: &str, tail: &str) -> Result<Vec<T>, Error> {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen = BTreeSet::new();
+        loop {
+            let route = if let Some(cursor) = cursor.as_ref() {
+                format!(
+                    "{tail}{}cursor={}",
+                    if tail.contains('?') { "&" } else { "?" },
+                    ants_proto::api::encode_query(cursor)
+                )
+            } else {
+                tail.to_owned()
+            };
+            let page: Option<ants_proto::api::Page<T>> = self.public(what, "GET", &route, None::<&()>, None).await?;
+            let Some(page) = page else {
+                return Err(Error::invalid(what, "service route not found"));
+            };
+            all.extend(page.items);
+            if page.next_cursor.as_ref().is_some_and(|next| !seen.insert(next.clone())) {
+                return Err(Error::invalid(what, "service returned a repeated page cursor"));
+            }
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
     /// Connect under the reply subjects of the human, the only ones its rights let it hear answers on.
     pub async fn connect(&self) -> Result<(), Error> {
+        if self.http() {
+            return Ok(());
+        }
         let Session { name, human, .. } = &*self.session;
         let options = Connect { name: name.clone(), inbox_prefix: ants_proto::inbox_prefix(human) };
         Bus(&*self.transport).connect(options).await.map_err(|e| Error::api("connecting", e))
@@ -257,6 +322,9 @@ impl Client {
     /// verify it by, without a grant, or with one that cannot be read or does not verify.
     pub async fn assistant(&self) -> Option<UserId> {
         const WHAT: &str = "reading the assistant grant";
+        if self.http() {
+            return self.assistant_checked().await.ok().flatten();
+        }
         let Session { human, account, .. } = &*self.session;
         let account = account.as_deref()?;
         let answer = self.request(WHAT, requests::grant_get(self.domain(), human)).await.ok()?;
@@ -265,20 +333,84 @@ impl Client {
         sending::designated(&grant, account, human, Utc::now()).ok()?
     }
 
+    /// The HTTP assistant lookup; an unsuccessful read is not evidence that no assistant exists.
+    pub async fn assistant_checked(&self) -> Result<Option<UserId>, Error> {
+        let what = "reading the assistant grant";
+        let home: Option<ants_proto::api::Home> =
+            self.public(what, "GET", &format!("home/{}", self.session.human), None::<&()>, None).await?;
+        match home.map(|home| home.basis) {
+            Some(ants_proto::api::AssistantBasis::Included { ant, .. }) => {
+                Ok(Some(ant.parse().map_err(|e| Error::invalid(what, e))?))
+            }
+            Some(ants_proto::api::AssistantBasis::Unavailable) => {
+                Err(Error::invalid(what, "assistant authority is unavailable"))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Send `send` as `ants ask` does: to whom it names, else to the human's assistant while its grant stands, else
     /// to the messenger; the human recorded as the thread's owner for the recipient first; then the envelope
     /// published under its id. Resolves once the stream acked it.
     pub async fn send(&self, send: Send) -> Result<Sent, Error> {
+        self.send_with_attachments(send, Vec::new()).await
+    }
+
+    /// Send with references whose bytes are stored before publishing the envelope on the public API.
+    pub async fn send_with_attachments(
+        &self,
+        send: Send,
+        attachments: Vec<(ants_proto::Attachment, Vec<u8>)>,
+    ) -> Result<Sent, Error> {
         const WHAT: &str = "sending the message";
         let me = &self.session.human;
         let (to, unaddressed) = match send.to.clone() {
             Some(to) => (to, None),
             None => {
-                let recipient = sending::unaddressed(me, self.assistant().await);
+                let assistant = if self.http() { self.assistant_checked().await? } else { self.assistant().await };
+                let recipient = sending::unaddressed(me, assistant);
                 (recipient.to.clone(), Some(recipient))
             }
         };
-        let envelope = sending::compose(me, to, send)?;
+        let mut envelope = sending::compose(me, to, send)?;
+        if self.http() {
+            for (attachment, bytes) in &attachments {
+                let id = attachment.id.to_string();
+                let subject = envelope.attachment_handle(attachment.id).message_subject();
+                let tail = format!(
+                    "attachments?id={id}&message={}&name={}&mime={}",
+                    ants_proto::api::encode_query(&subject),
+                    ants_proto::api::encode_query(&attachment.name),
+                    ants_proto::api::encode_query(&attachment.mime)
+                );
+                let request = crate::api::HttpRequest::new("POST", self.route(WHAT, &tail)?, bytes.clone())
+                    .header("Idempotency-Key", id);
+                let answer = self.transport.call(request).await.map_err(|e| Error::api(WHAT, e))?;
+                if answer.status >= 400 {
+                    return Err(Error::api(WHAT, answer.into_error()));
+                }
+            }
+            envelope.attachments = attachments.into_iter().map(|(attachment, _)| attachment).collect();
+            let id = envelope.id.to_string();
+            let answer: Option<ants_proto::api::Message> = self
+                .public(
+                    WHAT,
+                    "POST",
+                    "messages",
+                    Some(&ants_proto::api::WritableMessage::Envelope(Box::new(envelope.clone()))),
+                    Some(&id),
+                )
+                .await?;
+            let Some(ants_proto::api::Message::Envelope(stored)) = answer else {
+                return Err(Error::malformed(WHAT, "missing stored envelope"));
+            };
+            return Ok(Sent {
+                envelope: *stored,
+                unaddressed,
+                ack: Ack { seq: 0, stream: String::new(), domain: None, duplicate: false },
+                owner_unrecorded: None,
+            });
+        }
         let message = requests::publish(&envelope)?;
         let owner_unrecorded = self.record_owner(&envelope).await.err().map(|e| e.to_string());
         let ack = requests::stored(WHAT, &self.request(WHAT, message).await?)?;
@@ -296,6 +428,9 @@ impl Client {
     /// each. Entries that do not parse are passed over.
     pub async fn colony(&self) -> Result<Vec<ColonyEntry>, Error> {
         const WHAT: &str = "reading the colony";
+        if self.http() {
+            return self.public_page(WHAT, "ants").await;
+        }
         let reply = format!("{}.{}", ants_proto::inbox_prefix(&self.session.human), Uuid::now_v7().simple());
         let mut answers = self.subscribe(WHAT, reply.clone()).await?;
         let get = requests::colony_get(self.domain(), reply);

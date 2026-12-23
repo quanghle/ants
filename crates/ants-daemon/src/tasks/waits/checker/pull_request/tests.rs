@@ -443,7 +443,7 @@ fn what_the_ant_was_told_of_a_pull_request_is_its_attempt_s_last_firing_on_it() 
     fires(2, None, WaitOutcome::Fired, Some("its own"));
     fires(2, Some(other), WaitOutcome::Fired, Some("another's"));
     fires(2, Some(url), WaitOutcome::Deadline, None);
-    let history = TaskHistory { task, last: 0, events };
+    let history = TaskHistory { task, last: 0, events, history_unavailable: false };
     assert_eq!(told(&history, 2, "https://github.com/o/r/pull/7/files"), Some("its own"));
     assert_eq!(told(&history, 2, other), Some("another's"));
     assert_eq!(told(&history, 3, url), None);

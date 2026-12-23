@@ -4,6 +4,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 mod http;
+mod remote;
 
 #[derive(Parser)]
 #[command(name = "ants", version, about = "Agent teams messaging from the terminal")]
@@ -24,31 +25,123 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// The client and the service it reaches.
-    Doctor,
+    Doctor(remote::Doctor),
     /// Read the unsigned service version.
     Version,
     /// Pair this device with a service.
-    Login,
+    Login(remote::Login),
     /// The human's terminal UI.
-    Chat,
+    Chat(remote::Chat),
+    /// Send a message as the CLI's human.
+    Ask(remote::Ask),
+    /// Reply on the thread of a task waiting on the human.
+    Reply(remote::Reply),
+    /// Read unread messages.
+    Inbox(remote::Inbox),
+    /// Read and manage threads.
+    Thread(remote::Thread),
+    /// Post to a channel.
+    Post(remote::Post),
+    /// Read or write shared thread notes.
+    Notes(remote::Notes),
+    /// React to a message.
+    React(remote::React),
+    /// Answer a human question.
+    Answer(remote::Answer),
+    /// List unanswered questions.
+    Questions(remote::Questions),
+    /// List or decide tool requests.
+    Tools(remote::Tools),
+    /// Read or replay dead letters.
+    Dead(remote::Dead),
+    /// Read an ant's queue.
+    Queue(remote::Queue),
+    /// Cancel a running prompt.
+    Cancel(remote::Cancel),
+    /// Withdraw a queued message.
+    Withdraw(remote::Withdraw),
+    /// Read and manage channels.
+    Channel(remote::Channel),
+    /// Read and manage teams.
+    Team(remote::Team),
+    /// Read and manage tasks.
+    Task(remote::Task),
+    /// Read boards.
+    Board(remote::Board),
+    /// Read and manage milestones.
+    Milestone(remote::Milestone),
+    /// Read and manage trails.
+    Trail(remote::Trail),
+    /// Manage reminders.
+    Remind(remote::Remind),
+    /// Show the home status.
+    Status(remote::Status),
+    /// Watch live progress.
+    Watch(remote::Watch),
+    /// Read an ant or send an admin order.
+    Ant(remote::Ant),
+    /// List machines.
+    Machines(remote::Machines),
+    /// Renew this device's credentials.
+    Renew(remote::Renew),
+    /// Manage this device's keys.
+    Keys(remote::Keys),
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    match cli.command {
-        Some(Command::Doctor | Command::Version) => {
-            let server = cli.server.as_deref().unwrap_or("http://127.0.0.1:8425");
-            let api = http::HttpApi::new(server)?;
-            let answer = api.version().await?;
-            println!("{}", serde_json::to_string(&answer)?);
-            Ok(())
+    let command = cli.command;
+    match command {
+        Some(Command::Version) => {
+            remote::run(
+                "version",
+                remote::Args::default(),
+                cli.server.as_deref(),
+                cli.creds.as_deref(),
+                cli.colony.as_deref(),
+            )
+            .await
         }
-        Some(Command::Login) => {
-            anyhow::bail!("HTTP device registration is implemented with the service's registration routes")
+        Some(command) => {
+            let (name, args) = match command {
+                Command::Doctor(a) => ("doctor", a.into()),
+                Command::Login(a) => ("login", a.into()),
+                Command::Chat(a) => ("chat", a.into()),
+                Command::Ask(a) => ("ask", a.into()),
+                Command::Reply(a) => ("reply", a.into()),
+                Command::Inbox(a) => ("inbox", a.into()),
+                Command::Thread(a) => ("thread", a.into()),
+                Command::Post(a) => ("post", a.into()),
+                Command::Notes(a) => ("notes", a.into()),
+                Command::React(a) => ("react", a.into()),
+                Command::Answer(a) => ("answer", a.into()),
+                Command::Questions(a) => ("questions", a.into()),
+                Command::Tools(a) => ("tools", a.into()),
+                Command::Dead(a) => ("dead", a.into()),
+                Command::Queue(a) => ("queue", a.into()),
+                Command::Cancel(a) => ("cancel", a.into()),
+                Command::Withdraw(a) => ("withdraw", a.into()),
+                Command::Channel(a) => ("channel", a.into()),
+                Command::Team(a) => ("team", a.into()),
+                Command::Task(a) => ("task", a.into()),
+                Command::Board(a) => ("board", a.into()),
+                Command::Milestone(a) => ("milestone", a.into()),
+                Command::Trail(a) => ("trail", a.into()),
+                Command::Remind(a) => ("remind", a.into()),
+                Command::Status(a) => ("status", a.into()),
+                Command::Watch(a) => ("watch", a.into()),
+                Command::Ant(a) => ("ant", a.into()),
+                Command::Machines(a) => ("machines", a.into()),
+                Command::Renew(a) => ("renew", a.into()),
+                Command::Keys(a) => ("keys", a.into()),
+                Command::Version => unreachable!(),
+            };
+            remote::run(name, args, cli.server.as_deref(), cli.creds.as_deref(), cli.colony.as_deref()).await
         }
-        Some(Command::Chat) => anyhow::bail!("the SSE terminal UI is implemented with the CLI user commands"),
-        None => anyhow::bail!("ants chat: the SSE terminal UI is implemented with the CLI user commands"),
+        None => {
+            anyhow::bail!("ants chat: the SSE terminal UI is tracked by ants-jbg.18")
+        }
     }
 }
 

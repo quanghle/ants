@@ -1585,8 +1585,10 @@ async fn sse_message_history_uses_real_colony_boundaries_and_never_widens_scope(
             assert_eq!(page["items"].as_array().unwrap().len(), 1, "{scope}: {page}");
             assert_eq!(page["items"][0]["id"], ids[index - 1][1].to_string());
             assert!(page["next_cursor"].is_string());
-            let typed: ants_proto::api::Page<ants_proto::api::Message> = serde_json::from_value(page).unwrap();
-            match (index, &typed.items[0]) {
+            let typed: ants_proto::api::Page<ants_proto::api::SequencedMessage> = serde_json::from_value(page).unwrap();
+            assert!(typed.items[0].seq > 0);
+            assert_eq!(typed.next_cursor, Some(ids[index - 1][1].to_string()));
+            match (index, &typed.items[0].message) {
                 (1, ants_proto::api::Message::Notes(_)) => {}
                 (2, ants_proto::api::Message::Channel(_)) => {}
                 (3, ants_proto::api::Message::Envelope(_)) => {}
@@ -1746,18 +1748,27 @@ async fn assert_message_role(f: &Fixture, key: &KeyPair, jwt: &str, broad: bool,
     assert!(entities.iter().any(|entity| entity["body"]["request_id"] == ids.approval.to_string()));
     let (status, _, page) = f.signed("GET", &f.path("/messages"), jwt, key, b"").await;
     assert_eq!(status, StatusCode::OK);
-    let page: ants_proto::api::Page<ants_proto::api::Message> = serde_json::from_value(page).unwrap();
+    let page: ants_proto::api::Page<ants_proto::api::SequencedMessage> = serde_json::from_value(page).unwrap();
+    assert!(page.items.iter().all(|item| item.seq > 0));
     assert_eq!(
-        page.items.iter().any(|item| matches!(item, ants_proto::api::Message::Envelope(e) if e.id == ids.private)),
+        page.items
+            .iter()
+            .any(|item| matches!(&item.message, ants_proto::api::Message::Envelope(e) if e.id == ids.private)),
         broad
     );
-    assert!(page.items.iter().any(|item| matches!(item, ants_proto::api::Message::Notes(p) if p.id == ids.notes)));
-    assert!(page.items.iter().any(|item| matches!(item, ants_proto::api::Message::Channel(p) if p.id == ids.channel)));
-    assert!(page.items.iter().any(|item| matches!(item, ants_proto::api::Message::ApprovalRequest(_))));
-    assert!(page.items.iter().any(|item| matches!(item, ants_proto::api::Message::ApprovalDecision(_))));
-    assert!(page.items.iter().any(|item| matches!(item, ants_proto::api::Message::Dead(_))));
-    assert!(page.items.iter().any(|item| matches!(item, ants_proto::api::Message::Timeline(_))));
-    assert_eq!(page.items.iter().any(|item| matches!(item, ants_proto::api::Message::Admin(_))), broad);
+    assert!(
+        page.items.iter().any(|item| matches!(&item.message, ants_proto::api::Message::Notes(p) if p.id == ids.notes))
+    );
+    assert!(
+        page.items
+            .iter()
+            .any(|item| matches!(&item.message, ants_proto::api::Message::Channel(p) if p.id == ids.channel))
+    );
+    assert!(page.items.iter().any(|item| matches!(&item.message, ants_proto::api::Message::ApprovalRequest(_))));
+    assert!(page.items.iter().any(|item| matches!(&item.message, ants_proto::api::Message::ApprovalDecision(_))));
+    assert!(page.items.iter().any(|item| matches!(&item.message, ants_proto::api::Message::Dead(_))));
+    assert!(page.items.iter().any(|item| matches!(&item.message, ants_proto::api::Message::Timeline(_))));
+    assert_eq!(page.items.iter().any(|item| matches!(&item.message, ants_proto::api::Message::Admin(_))), broad);
     let mut thread = sse(f, key, jwt, &format!("&scope=thread:{}", ids.thread), Uuid::new_v4(), None).await;
     let (_, _, snapshot) = initial_event(thread.body_mut()).await;
     assert_eq!(snapshot["entities"].as_array().unwrap().iter().any(|e| e["key"] == ids.private.to_string()), broad);
@@ -2827,11 +2838,12 @@ async fn messaging_snapshots_replay_101_messages_and_cumulative_cursors() {
     let js = service.state.bus.as_ref().unwrap().connect().await.unwrap();
     let scopes = [api::Scope::new("messages").unwrap(), api::Scope::new("inbox:alice").unwrap()];
     let mut messages = Vec::new();
+    let mut seqs = Vec::new();
     for n in 0..101 {
         let envelope =
             ants_proto::Envelope::new("bob".parse().unwrap(), "alice".parse().unwrap(), format!("message-{n}"));
         let ack = js.publish(envelope.subject(), serde_json::to_vec(&envelope).unwrap().into()).await.unwrap();
-        ack.await.unwrap();
+        seqs.push(ack.await.unwrap().sequence);
         messages.push(envelope);
     }
     let frames = messaging::snapshots(&service.state, &who, &colony, &scopes, None).await.unwrap();
@@ -2849,10 +2861,11 @@ async fn messaging_snapshots_replay_101_messages_and_cumulative_cursors() {
         messaging::handle(route, "/v1/colonies/account/inbox?cursor=2", &HeaderMap::new(), &[], &who, &service.state)
             .await
             .unwrap();
-    let page: api::Page<api::Message> =
+    let page: api::Page<api::SequencedMessage> =
         serde_json::from_slice(&page.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(page.items.len(), 1);
-    assert!(matches!(&page.items[0], api::Message::Envelope(e) if e.id == messages[0].id));
+    assert!(matches!(&page.items[0].message, api::Message::Envelope(e) if e.id == messages[0].id));
+    assert_eq!(page.items[0].seq, seqs[0]);
     let cursor = frames[0].lines().find_map(|line| line.strip_prefix("id: ")).unwrap();
     let codec = colony.cursor_codec().unwrap();
     let decoded = codec.decode_colony(cursor, "ants-server", &colony.key, &who.cursor()).unwrap();
@@ -3356,18 +3369,20 @@ async fn messaging_pages_descend_and_general_scope_covers_all_message_classes() 
     let route = api::route("GET", "/v1/colonies/account/threads/{t}/messages").unwrap();
     let path = format!("/v1/colonies/account/threads/{thread}/messages?limit=2");
     let page = messaging::handle(route, &path, &HeaderMap::new(), &[], &who, &service.state).await.unwrap();
-    let first: api::Page<api::Message> =
+    let first: api::Page<api::SequencedMessage> =
         serde_json::from_slice(&page.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(first.items.len(), 2);
-    assert!(matches!(&first.items[0], api::Message::Envelope(e) if e.id == messages[2].1.id));
-    assert!(matches!(&first.items[1], api::Message::Envelope(e) if e.id == messages[1].1.id));
+    assert!(matches!(&first.items[0].message, api::Message::Envelope(e) if e.id == messages[2].1.id));
+    assert!(matches!(&first.items[1].message, api::Message::Envelope(e) if e.id == messages[1].1.id));
+    assert_eq!(first.items.iter().map(|item| item.seq).collect::<Vec<_>>(), vec![messages[2].0, messages[1].0]);
     assert_eq!(first.next_cursor, Some(messages[1].0.to_string()));
     let path = format!("{path}&after={}", first.next_cursor.unwrap());
     let page = messaging::handle(route, &path, &HeaderMap::new(), &[], &who, &service.state).await.unwrap();
-    let second: api::Page<api::Message> =
+    let second: api::Page<api::SequencedMessage> =
         serde_json::from_slice(&page.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(second.items.len(), 1);
-    assert!(matches!(&second.items[0], api::Message::Envelope(e) if e.id == messages[0].1.id));
+    assert!(matches!(&second.items[0].message, api::Message::Envelope(e) if e.id == messages[0].1.id));
+    assert_eq!(second.items[0].seq, messages[0].0);
     let notes = ants_proto::NotesPost::new(thread.clone(), "bob".parse().unwrap(), "notes");
     let channel =
         ants_proto::ChannelPost::on_thread("ops".parse().unwrap(), thread.clone(), "bob".parse().unwrap(), "channel");
@@ -3415,13 +3430,13 @@ async fn messaging_pages_descend_and_general_scope_covers_all_message_classes() 
     }
     let path = format!("/v1/colonies/account/threads/{thread}/messages?limit=100");
     let page = messaging::handle(route, &path, &HeaderMap::new(), &[], &who, &service.state).await.unwrap();
-    let page: api::Page<api::Message> =
+    let page: api::Page<api::SequencedMessage> =
         serde_json::from_slice(&page.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert!(page.items.iter().any(|i| matches!(i, api::Message::Notes(_))));
-    assert!(page.items.iter().any(|i| matches!(i, api::Message::Channel(_))));
-    assert!(page.items.iter().any(|i| matches!(i, api::Message::ApprovalRequest(_))));
-    assert!(page.items.iter().any(|i| matches!(i, api::Message::Dead(_))));
-    assert!(page.items.iter().any(|i| matches!(i, api::Message::Timeline(_))));
+    assert!(page.items.iter().any(|i| matches!(&i.message, api::Message::Notes(_))));
+    assert!(page.items.iter().any(|i| matches!(&i.message, api::Message::Channel(_))));
+    assert!(page.items.iter().any(|i| matches!(&i.message, api::Message::ApprovalRequest(_))));
+    assert!(page.items.iter().any(|i| matches!(&i.message, api::Message::Dead(_))));
+    assert!(page.items.iter().any(|i| matches!(&i.message, api::Message::Timeline(_))));
     task.abort();
     let _ = task.await;
 }
@@ -3472,37 +3487,39 @@ async fn signed_message_pages_preserve_thread_and_inbox_cursors() {
     for (suffix, param) in [(format!("/threads/{thread}/messages"), "after"), ("/inbox".into(), "cursor")] {
         let (status, page) = get(format!("{suffix}?limit=2")).await;
         assert_eq!(status, StatusCode::OK);
-        let first: api::Page<api::Message> = serde_json::from_value(page).unwrap();
+        let first: api::Page<api::SequencedMessage> = serde_json::from_value(page).unwrap();
         assert_eq!(
             first
                 .items
                 .iter()
-                .map(|i| match i {
+                .map(|i| match &i.message {
                     api::Message::Envelope(e) => e.id,
                     _ => panic!(),
                 })
                 .collect::<Vec<_>>(),
             vec![ids[2], ids[1]]
         );
+        assert_eq!(first.items.iter().map(|item| item.seq).collect::<Vec<_>>(), vec![seqs[2], seqs[1]]);
         assert_eq!(first.next_cursor, Some(seqs[1].to_string()));
         let (status, page) = get(format!("{suffix}?limit=2&{param}={}", first.next_cursor.unwrap())).await;
         assert_eq!(status, StatusCode::OK);
-        let second: api::Page<api::Message> = serde_json::from_value(page).unwrap();
+        let second: api::Page<api::SequencedMessage> = serde_json::from_value(page).unwrap();
         assert_eq!(
             second
                 .items
                 .iter()
-                .map(|i| match i {
+                .map(|i| match &i.message {
                     api::Message::Envelope(e) => e.id,
                     _ => panic!(),
                 })
                 .collect::<Vec<_>>(),
             vec![ids[0]]
         );
+        assert_eq!(second.items[0].seq, seqs[0]);
         assert_eq!(second.next_cursor, Some(seqs[0].to_string()));
         let (status, page) = get(format!("{suffix}?limit=2&{param}={}", second.next_cursor.unwrap())).await;
         assert_eq!(status, StatusCode::OK);
-        let end: api::Page<api::Message> = serde_json::from_value(page).unwrap();
+        let end: api::Page<api::SequencedMessage> = serde_json::from_value(page).unwrap();
         assert!(end.items.is_empty());
         assert!(end.next_cursor.is_none());
         for invalid in [

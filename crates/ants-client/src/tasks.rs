@@ -40,6 +40,9 @@ pub struct TaskHistory {
     pub task: ants_proto::Task,
     pub last: u64,
     pub events: Vec<(u64, TaskEvent)>,
+    /// The HTTP task route has no event history; an empty event list is not evidence that the log is empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub history_unavailable: bool,
 }
 
 /// The tasks of a board, by id, and why the last record of any other key under it cannot be read.
@@ -259,7 +262,7 @@ fn read_history(
     }
     let Some(last) = last else { return Ok(None) };
     let StoredTask { task, last } = last?;
-    Ok(Some(TaskHistory { task, last, events }))
+    Ok(Some(TaskHistory { task, last, events, history_unavailable: false }))
 }
 
 /// The tasks the last messages of their keys hold, `messages` holding at least those, oldest first, in the id order.

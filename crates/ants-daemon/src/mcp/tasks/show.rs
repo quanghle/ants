@@ -526,7 +526,7 @@ mod tests {
         draft.body = "Read the report".into();
         draft.acceptance = "Verified".into();
         let task = draft.task(id(), &"dev-b".parse().unwrap(), Utc::now()).unwrap();
-        let history = TaskHistory { task, last: 1, events: vec![] };
+        let history = TaskHistory { task, last: 1, events: vec![], history_unavailable: false };
         let budget = Duration::ZERO;
         tokio::time::timeout(Duration::from_secs(1), async {
             let text = show_with_details(&history, |_| pending(), pending(), pending(), budget).await;

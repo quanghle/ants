@@ -11,10 +11,36 @@ The independently installed `ants` CLI selects the HTTP service with the global 
 reads the unsigned service version, and `ants --server https://ants.example doctor` checks that the service answers.
 IPv6 literals use brackets, for example `--server 'http://[::1]:8425'`.
 The global `--creds FILE` (`ANTS_CREDS`) names the device's credentials file, and `--colony NAME` (`ANTS_COLONY`) names
-the colony profile. The CLI currently exposes `doctor`, `version`, `login` and `chat`; `login` and `chat` are skeletons
-until their HTTP implementations land. The existing NATS-based operator commands and their `--nats`/`--js-domain`
-options are in `ants-node` (worker and machine roles) and `ants-server` (service and hub roles), not in the independent
-CLI. The command reference below retains their existing behavior during migration.
+the colony profile. `ants login --name NAME [--account A...]` registers a device over HTTP; the account is discovered
+from a single-colony service. The device signs each authenticated request and stores its NKey and encryption seed
+locally in a `0600` credentials file. `ants renew` reaches the service; no NATS bootstrap is required.
+The CLI exposes user commands, including `ask`, `inbox`, `thread`, `post`, `notes`, `task`, `board`, `milestone`,
+`team` and `trail`. `ants watch` uses a scoped event stream per colony; `ants status` reads the
+home snapshot once without a stream. A disconnected client fails writes immediately and labels cached reads stale.
+Reconnects carry the opaque cursor, retry with backoff and `Retry-After`, and discard a scope on a resync; revoked
+credentials end the stream. `ants chat` is not shipped by this independent CLI; it refuses and names `ants-jbg.18`.
+The remaining commands, including attachment retrieval and profile management, are tracked in `ants-jbg.19`; shell completions
+remain in `ants-uow` and `ants update` in `ants-jbg.10`. `ants ask`
+accepts `--wait`, `--follow`, `--timeout`, `--reply-to` and `--attach`; unknown flags are refused. `--wait` waits
+without a default timeout and exits 1 when `--timeout` expires without a reply; `--follow` uses the same scoped
+stream and prints only subsequent replies, never earlier messages.
+`ants ask @TEAM` and direct `ants ask @HUMAN` refuse and name `ants-jbg.19`; use an ant recipient. `ants thread list`
+and `ants thread search` also refuse and name `ants-jbg.19`.
+The CLI reads seeds from the OS credential store when the credentials name them; `ants login --store-key` stores
+both device seeds there and writes only their public keys. `ants renew` preserves an existing encryption seed, including
+one stored in the file when only the NKey is stored by the OS.
+`ANTS_CONFIG` (default `~/.ants/config.toml`) selects the default `[cli]` credentials and service; `ants login --use`
+selects the resulting credentials and, when named, colony. Login preserves existing configuration comments and formatting.
+An explicitly selected colony must be defined (except for registration with `ants login`) and never falls back to the
+global `[cli]` credentials or service when its own table omits them.
+Operator commands and their `--nats`/`--js-domain` options remain in `ants-node` and `ants-server`.
+Public reads accept `--cursor` where a command returns an opaque page cursor. `ants watch` accepts repeated `--scope`
+and an optional `--stream` id; watch keeps that id and opaque event cursors for reconnects.
+Commands returning service records or pages (`inbox`, `thread show`, `notes` reads, `questions`, `tools`, `team`,
+`task`, `board`, `milestone`, `trail`, `ant`, `channel`, `queue`, `machines`, `keys` and `remind`) currently print
+JSON even without `--json`; plain output for those commands is tracked in `ants-jbg.19`. Commands with explicit text
+output, such as `ask`, `post`, `answer`, `doctor` and `watch`, select machine-readable output with `--json`.
+JSON preserves stored text, escaping unsafe characters rather than removing them.
 
 ## Commands
 
@@ -116,7 +142,7 @@ CLI. The command reference below retains their existing behavior during migratio
 | `ants enroll list [--json]` / `approve NAME [...]` / `reject NAME [--reason TEXT]` | List, sign (`--webhook --to/--channel/--board` for webhooks; host creds included unless `--no-host`), or reject `ants add --enroll` requests. `list --json` prints one request a line: `ant`, `public_key`, `host`, `sent_at`, and the machine of its `leaf` and `host_creds` where it has them. |
 | `ants enroll renewals [--json]` / `renew NAME [--public-key KEY]` / `renew --auto` | List or sign over-NATS `ants renew` requests (excluding `ants login` devices, which `ants signer` renews) ([auth.md](auth.md#renewing-over-nats)). `renewals --json` prints one request a line: `name`, `holder`, `public_key`, `host`, `sent_at`. |
 | `ants login --server URL --name NAME [--account A...] [--admin]` | Register a human device over HTTP without bootstrap credentials or NATS. A service with several colonies requires `--account`. `--admin` asks for an explicit fresh grant; `--label`, `--store-key`, `--github-url`, `--colony` and `--use` also apply. With `--colony COLONY` (or `ANTS_COLONY`), credentials go to `~/.config/ants/colonies/COLONY/NAME.creds`; a file signed by another colony account is never replaced ([auth.md](auth.md#registering-humans)). |
-| `ants login --server URL list [--json]` / `approve ID --grant device\|web\|admin` / `reject ID --reason TEXT` | An existing member lists pending HTTP registrations and decides them with its `--creds` or configured `[cli] creds`. The list includes colony, target key fingerprint, and verified GitHub login and ID when present; approval is explicitly for a device or web privilege. Admin first asks for a signer challenge, then repeats with `--challenge CHALLENGE --fresh-creds FILE` naming distinct, previously bound admin credentials of the same human. `--idempotency-key UUID` selects the in-process creation retry key or retries the same decision after a lost response ([auth.md](auth.md#registration-policy)). |
+| `ants login --server URL list [--json]` / `approve ID --grant device\|web\|admin` / `reject ID --reason TEXT` | An existing member lists pending HTTP registrations and decides them with its `--creds` or configured `[cli] creds`. The list includes colony, target key fingerprint, and verified GitHub login and ID when present; approval is explicitly for a device or web privilege. Admin first asks for a signer challenge, then repeats with `--challenge CHALLENGE --fresh-creds FILE` naming distinct, previously bound admin credentials of the same human. `--idempotency-key UUID` retries the same decision after a lost response; it is not supported for a new login ([auth.md](auth.md#registration-policy)). |
 | `ants renew [FILE] [--config FILE] [--leaf-config FILE] [--server URL]` | Rotate `.creds` over NATS and reload the daemon or reconnect the leaf uplink ([auth.md](auth.md#renewing-over-nats)). For a human device, `--server URL` (or the selected colony's or `[cli]` `server`) renews and rotates its key over HTTP without NATS. |
 | `ants keys store` / `unstore` / `remove [FILE...]` | Move NKey and device encryption seeds into/out of the OS credential store, or remove local credentials ([auth.md](auth.md#private-keys-in-the-os-credential-store)). |
 | `ants harness check` / `prompt TEXT` | Verify harness installation and sign-in, or run one standalone prompt (`--harness NAME`, `--config FILE`). |

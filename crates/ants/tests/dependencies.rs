@@ -96,7 +96,7 @@ fn the_service_owns_host_sql_without_depending_on_the_worker() {
 }
 
 #[test]
-fn real_service_fixtures_are_only_an_operator_test_dependency() {
+fn real_service_fixtures_are_only_test_dependencies() {
     let output = Command::new(env!("CARGO"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args(["metadata", "--locked", "--offline", "--format-version", "1"])
@@ -106,7 +106,8 @@ fn real_service_fixtures_are_only_an_operator_test_dependency() {
     let metadata: Value = serde_json::from_slice(&output.stdout).unwrap();
     let packages = metadata["packages"].as_array().unwrap();
     let package = |name| packages.iter().find(|entry| entry["name"] == name).unwrap()["id"].as_str().unwrap();
-    let (operator, node, server) = (package("ants-operator"), package("ants-node"), package("ants-server"));
+    let (operator, node, server, cli) =
+        (package("ants-operator"), package("ants-node"), package("ants-server"), package("ants"));
     let nodes = metadata["resolve"]["nodes"].as_array().unwrap();
     let dependencies = |id| {
         nodes.iter().find(|entry| entry["id"] == id).unwrap()["deps"].as_array().unwrap().iter().collect::<Vec<_>>()
@@ -115,4 +116,9 @@ fn real_service_fixtures_are_only_an_operator_test_dependency() {
     let edge = dependencies(operator).into_iter().find(|edge| edge["pkg"] == server).unwrap();
     let kinds = edge["dep_kinds"].as_array().unwrap();
     assert!(kinds.iter().all(|kind| kind["kind"] == "dev"), "only operator tests use the real service");
+    let edge = dependencies(cli).into_iter().find(|edge| edge["pkg"] == server).unwrap();
+    assert!(
+        edge["dep_kinds"].as_array().unwrap().iter().all(|kind| kind["kind"] == "dev"),
+        "only CLI integration tests use the real service"
+    );
 }

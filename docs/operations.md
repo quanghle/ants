@@ -1,5 +1,13 @@
 # Operations, services, monitoring and footprint
 
+The independently installed CLI's `ants doctor` checks service reachability, device credentials, API versions and
+colony health. It does not inspect a local bus or worker. Use `ants-server doctor` for service diagnostics and
+`ants-node doctor` for a worker machine's bus, daemons, listeners and storage.
+The CLI doctor reports configuration, service and API versions, device credentials, clock skew and colony health.
+`ants-server doctor` reports service-local checks, while `ants-node doctor` reports worker and machine checks; neither
+substitutes for the independent CLI's credential and HTTP checks.
+It exits unsuccessfully when credentials cannot be read or the service is incompatible.
+
 ## Platforms and upgrades
 
 - **Linux & macOS:** supported natively with Unix domain sockets (`0600`) for the stdio MCP bridge, `0600` secret file modes, and user services via `systemd --user` or `launchd`.

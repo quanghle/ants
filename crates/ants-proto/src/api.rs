@@ -80,6 +80,14 @@ pub enum Message {
     Admin(crate::AdminOrder),
 }
 
+/// A stored message and its stream sequence on any message history path, for selective read marking.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct SequencedMessage {
+    #[serde(flatten)]
+    pub message: Message,
+    pub seq: u64,
+}
+
 /// The writable message types; read-only message classes are never accepted by POST.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]

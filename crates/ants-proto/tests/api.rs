@@ -102,7 +102,22 @@ fn emitted_schemas_validate_owning_wire_snapshots_and_reject_ambiguous_events() 
 fn message_pages_declare_and_decode_each_stored_record_shape() {
     let document = openapi();
     let page = &document["components"]["schemas"]["MessagePage"];
-    assert_eq!(page["properties"]["items"]["items"]["$ref"], "#/components/schemas/Message");
+    assert_eq!(page["properties"]["items"]["items"]["$ref"], "#/components/schemas/SequencedMessage");
+    for name in ["InboxItem", "InboxPage", "SequencedMessagePage"] {
+        assert!(document["components"]["schemas"].get(name).is_none(), "{name}");
+    }
+    for path in [
+        "/v1/colonies/{c}/messages",
+        "/v1/colonies/{c}/threads/{t}/messages",
+        "/v1/colonies/{c}/channels/{name}/messages",
+        "/v1/colonies/{c}/inbox",
+    ] {
+        assert_eq!(
+            document["paths"][path]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/MessagePage"
+        );
+    }
+    assert!(!validate("MessagePage", &json!({"items":[{"seq":4,"id":"missing"}]})).is_empty());
     let variants = document["components"]["schemas"]["Message"]["anyOf"].as_array().unwrap();
     for name in [
         "Envelope",
@@ -117,10 +132,15 @@ fn message_pages_declare_and_decode_each_stored_record_shape() {
         assert!(variants.iter().any(|variant| variant["$ref"] == format!("#/components/schemas/{name}")), "{name}");
     }
     let post = ants_proto::ChannelPost::new("ops".parse().unwrap(), "dev-a".parse().unwrap(), "message");
+    let mut sequenced = serde_json::to_value(&post).unwrap();
+    sequenced["seq"] = json!(4);
+    assert!(validate("MessagePage", &json!({"items":[sequenced]})).is_empty());
+    let page: Page<SequencedMessage> = serde_json::from_value(json!({"items":[sequenced]})).unwrap();
+    assert_eq!(page.items[0].seq, 4);
+    assert!(matches!(&page.items[0].message, Message::Channel(value) if value.as_ref() == &post));
     let value = json!({"items":[post]});
-    assert!(validate("MessagePage", &value).is_empty());
-    let page: Page<Message> = serde_json::from_value(value).unwrap();
-    assert!(matches!(&page.items[0], Message::Channel(value) if value.as_ref() == &post));
+    assert!(!validate("MessagePage", &value).is_empty());
+    assert!(serde_json::from_value::<Page<SequencedMessage>>(value).is_err());
 }
 
 fn signed_home() -> (String, Home) {

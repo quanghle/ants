@@ -610,7 +610,9 @@ impl Service {
         let inbox = route.path == "/v1/colonies/{c}/inbox";
         if (thread || inbox)
             && before.is_empty()
-            && ((thread && cursor.is_empty() && after.iter().all(|value| value.parse::<u64>().is_ok()))
+            && ((thread
+                && cursor.iter().all(|value| value.parse::<u64>().is_ok())
+                && after.iter().all(|value| value.parse::<u64>().is_ok()))
                 || (inbox && after.is_empty() && cursor.iter().all(|value| value.parse::<u64>().is_ok())))
         {
             let _ = messaging::limit(path)?;

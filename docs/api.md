@@ -11,6 +11,15 @@ The cursor codec is service-only; a browser treats cursors as opaque.
 Each release includes `api/` in its archives and publishes `openapi.json` and `api-vectors.tar.gz` as standalone
 assets.
 
+The independent CLI uses these public routes, never a NATS address. It signs authenticated calls with the device
+key, opens one scoped SSE connection per colony and fails writes immediately when the service cannot be reached.
+Question answers are ordinary message writes on the question's thread; tool decisions use `tool-requests/{id}/decision`
+with a `request_id` and verdict. Reactions and trail operations use their owning wire types and stable request ids.
+The inbox returns each message with its `seq` stream sequence. The signed `GET /v1/colonies/{c}/read-marks/{name}`
+returns the current read marker, and `PUT` writes it; the CLI uses both for `inbox` and `--peek`. A message fetched
+by id carries its stream revision as `ETag`; `ask --wait` uses it to ignore earlier messages on a scoped thread
+stream and marks subsequent replies to the human read.
+
 All colony paths start at `/v1/colonies/{c}`, where `{c}` is the public account key. The separate host directory
 stream is `/v1/host/directory/events`. `GET /v1/version` is unsigned and never refuses a client. Other requests are
 device-signed, except registration creation and polling; web redemption uses its distinct signing proof. A request

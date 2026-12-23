@@ -163,6 +163,35 @@ async fn check_changes(ants: &[config::Ant], setup: &Setup) -> Vec<Check> {
     [teams, tasks].concat()
 }
 
+/// The service's own diagnostics; the node's daemon, harnesses and per-ant files are not service checks.
+pub async fn run_service(setup: &Setup) -> Vec<Check> {
+    let now = auth::now().unwrap_or_default();
+    let mut checks = Vec::new();
+    let loaded = check_config(&setup.config, &mut checks);
+    checks.extend(check_service_config(&setup.config));
+    let identity = check_cli_creds(setup, now, &mut checks);
+    let leaf = Leaf::read(&setup.leaf_config);
+    let managed = loaded.as_ref().and_then(|l| l.nats_server.as_ref()).map(|n| n.config.as_path());
+    let through_leaf =
+        leaf.as_ref().and_then(|l| l.as_ref().ok()).is_some_and(|l| same_address(&setup.nats, &l.listen));
+    let (reached, connected) =
+        reach(setup, identity.as_ref(), leaf.as_ref().and_then(|l| l.as_ref().ok()), managed).await;
+    checks.extend(reached);
+    checks.extend(check_storage(connected.as_ref(), setup, loaded.as_ref().map_or_default(|l| l.storage)).await);
+    checks.push(check_resolver(setup, through_leaf).await);
+    checks.push(check_store_account(setup, through_leaf).await);
+    checks.extend(check_backup(&setup.team));
+    checks.extend(check_revocations(&setup.team, now));
+    let mut services = Services::under(setup.home.clone()).colony(crate::service::active_colony());
+    let local = check_services(setup, &mut services, managed);
+    let transports = installed_transports(&mut services);
+    checks.extend(local.into_iter().filter(|check| check.check != "daemon service"));
+    checks.extend(check_web_listeners(setup, managed));
+    checks.extend(check_webhooks(&setup.webhooks).await);
+    checks.extend(check_transports(transports, now).await);
+    checks
+}
+
 /// Run every check, in order: the config file, the CLI's credentials, the server, JetStream, the hub's stream and
 /// buckets, the versions of ants running across the colony, the JetStream storage, each ant's credentials, harness,
 /// workdir, reactions responder, trail saves, team changes and task changes, the moves of ants between
@@ -368,5 +397,78 @@ fn check_config(path: &Path, checks: &mut Vec<Check>) -> Option<config::Loaded> 
     }
 }
 
+fn check_service_config(path: &Path) -> Vec<Check> {
+    let mut checks = Vec::new();
+    let Ok(text) = std::fs::read_to_string(path) else { return checks };
+    let Ok(config) = toml::from_str::<toml::Table>(&text) else { return checks };
+    let Some(server) = config.get("server") else { return checks };
+    let Some(server) = server.as_table() else {
+        checks.push(Check::fail("service config", "[server] must be a table", vec!["correct [server]".into()]));
+        return checks;
+    };
+    if let Some(listen) = server.get("listen").and_then(toml::Value::as_str) {
+        if listen.parse::<std::net::SocketAddr>().is_err() {
+            checks.push(Check::fail(
+                "service listener",
+                format!("invalid listener {listen}"),
+                vec!["set [server] listen to an IP:port".into()],
+            ));
+        } else {
+            checks.push(Check::ok("service listener", listen.to_owned()));
+        }
+    }
+    for key in ["tls_cert", "tls_key"] {
+        if let Some(value) = server.get(key).and_then(toml::Value::as_str) {
+            let file = Path::new(value);
+            let file = if file.is_absolute() {
+                file.to_path_buf()
+            } else {
+                path.parent().unwrap_or_else(|| Path::new(".")).join(file)
+            };
+            if file.is_file() {
+                checks.push(Check::ok(format!("service {key}"), file.display().to_string()));
+            } else {
+                checks.push(Check::fail(
+                    format!("service {key}"),
+                    format!("{} is missing", file.display()),
+                    vec![format!("install [server] {key}")],
+                ));
+            }
+        }
+    }
+    if let Some(origins) = server.get("allowed_origins").and_then(toml::Value::as_array) {
+        let mut seen = std::collections::BTreeSet::new();
+        for origin in origins.iter().filter_map(toml::Value::as_str) {
+            if !origin.starts_with("http://") && !origin.starts_with("https://")
+                || origin.split_once("://").is_none_or(|(_, rest)| rest.is_empty() || rest.contains(['/', '?', '#']))
+                || !seen.insert(origin)
+            {
+                checks.push(Check::fail(
+                    "service allowed origins",
+                    format!("invalid or repeated origin {origin}"),
+                    vec!["use distinct http(s) origins without a path".into()],
+                ));
+            }
+        }
+    }
+    checks
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod service_config_tests {
+    use super::*;
+
+    #[test]
+    fn service_config_checks_listener_certificate_key_and_origins() {
+        let dir = ants_test_support::scratch_dir("doctor-service-config");
+        let file = dir.join("service.toml");
+        std::fs::write(&file, "[server]\nlisten = 'not-an-address'\ntls_cert = 'missing.crt'\ntls_key = 'missing.key'\nallowed_origins = ['https://good.example', 'https://bad.example/path']\n").unwrap();
+        let checks = check_service_config(&file);
+        assert_eq!(checks.len(), 4);
+        assert!(checks.iter().all(|check| check.status == Status::Fail));
+        ants_test_support::remove_scratch(&dir);
+    }
+}

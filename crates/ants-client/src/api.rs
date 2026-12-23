@@ -131,12 +131,35 @@ pub trait Events {
     fn cursor(&self) -> Option<&str> {
         None
     }
+    /// Time since a native transport observed bytes, including SSE comments; other transports may omit it.
+    fn since_activity(&self) -> Option<Duration> {
+        None
+    }
 }
 
 /// The HTTP seam: one call and one event stream. No client here connects to NATS or names a runtime.
 pub trait Api {
     fn call(&self, request: HttpRequest) -> Pending<'_, Result<HttpAnswer, ApiError>>;
     fn stream(&self, request: HttpRequest) -> Pending<'_, Result<Box<dyn Events>, ApiError>>;
+    /// Whether this is a public HTTP adapter rather than the internal bus adapter.
+    fn http(&self) -> bool {
+        false
+    }
+}
+
+/// Call a public route and decode its JSON, preserving typed service errors and absent responses.
+pub async fn http_json(api: &dyn Api, request: HttpRequest) -> Result<Option<serde_json::Value>, ApiError> {
+    let answer = api.call(request).await?;
+    if answer.status == 404 {
+        return Ok(None);
+    }
+    if answer.status >= 400 {
+        return Err(answer.into_error());
+    }
+    if answer.body.is_empty() {
+        return Ok(Some(serde_json::Value::Null));
+    }
+    serde_json::from_slice(&answer.body).map(Some).map_err(|error| ApiError::Other(error.to_string()))
 }
 
 /// The internal adapter for node and test code that still speaks core NATS. It is not the public HTTP contract.

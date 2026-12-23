@@ -13,3 +13,137 @@ fn cli_help_and_version_name_the_cli_without_operator_flags() {
     assert!(output.status.success());
     assert!(String::from_utf8(output.stdout).unwrap().starts_with("ants "));
 }
+
+#[test]
+fn cli_exposes_user_commands_without_operator_roles() {
+    let output = Command::new(env!("CARGO_BIN_EXE_ants")).arg("--help").output().unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    for command in [
+        "ask",
+        "reply",
+        "inbox",
+        "thread",
+        "post",
+        "notes",
+        "react",
+        "answer",
+        "questions",
+        "tools",
+        "dead",
+        "queue",
+        "cancel",
+        "withdraw",
+        "channel",
+        "team",
+        "task",
+        "board",
+        "milestone",
+        "trail",
+        "remind",
+        "status",
+        "watch",
+        "ant",
+        "machines",
+        "login",
+        "renew",
+        "keys",
+        "doctor",
+        "chat",
+    ] {
+        assert!(
+            help.lines().any(|line| line.trim_start().starts_with(command)
+                && line.trim_start()[command.len()..].starts_with(char::is_whitespace)),
+            "missing {command}: {help}"
+        );
+    }
+    for command in ["daemon", "harness", "mcp", "signer", "leaf", "hook", "setup", "init"] {
+        assert!(
+            !help.lines().any(|line| line.trim_start().starts_with(command)
+                && line.trim_start()[command.len()..].starts_with(char::is_whitespace)),
+            "operator command {command}: {help}"
+        );
+    }
+    for command in ["digest", "notify", "assistant", "spend", "update"] {
+        assert!(!help.lines().any(|line| line.trim_start().starts_with(command)), "split command {command}: {help}");
+    }
+}
+
+#[test]
+fn chat_names_the_follow_up_instead_of_shipping_a_partial_screen() {
+    let output = Command::new(env!("CARGO_BIN_EXE_ants")).arg("chat").output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8(output.stderr).unwrap().contains("ants-jbg.18"));
+}
+
+#[test]
+fn unshipped_commands_are_absent_and_chat_names_its_split_task() {
+    let help = Command::new(env!("CARGO_BIN_EXE_ants")).arg("--help").output().unwrap();
+    let help = String::from_utf8(help.stdout).unwrap();
+    for command in ["digest", "notify", "assistant", "spend", "update", "completions", "attachment", "colony"] {
+        assert!(
+            !help.lines().any(|line| line.trim_start().starts_with(command)
+                && line.trim_start()[command.len()..].starts_with(char::is_whitespace)),
+            "{command}: {help}"
+        );
+    }
+    for args in [vec![], vec!["chat"]] {
+        let result = Command::new(env!("CARGO_BIN_EXE_ants")).args(args).output().unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8(result.stderr).unwrap().contains("ants-jbg.18"));
+    }
+}
+
+#[test]
+fn cli_writes_fail_at_once_without_a_service() {
+    let directory = std::env::temp_dir().join(format!("ants-cli-offline-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let key = nkeys::KeyPair::new_user();
+    let account = nkeys::KeyPair::new_account();
+    let header = data_encoding::BASE64URL_NOPAD.encode(br#"{"typ":"JWT","alg":"ed25519-nkey"}"#);
+    let payload = serde_json::json!({"iss":account.public_key(),"sub":key.public_key(),"name":"alice","iat":u64::try_from(chrono::Utc::now().timestamp()).unwrap(),"nats":{"type":"user","tags":[],"version":2}});
+    let signed = format!("{header}.{}", data_encoding::BASE64URL_NOPAD.encode(payload.to_string().as_bytes()));
+    let jwt = format!("{signed}.{}", data_encoding::BASE64URL_NOPAD.encode(&account.sign(signed.as_bytes()).unwrap()));
+    let creds = directory.join("alice.creds");
+    std::fs::write(&creds, format!("-----BEGIN NATS USER JWT-----\n{jwt}\n------END NATS USER JWT------\n\n-----BEGIN USER NKEY SEED-----\n{}\n------END USER NKEY SEED------\n",key.seed().unwrap())).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ants"))
+        .args(["--server", "http://127.0.0.1:1", "--creds", creds.to_str().unwrap(), "ask", "@dev-a", "hello"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("127.0.0.1:1"), "{error}");
+    assert!(!error.contains("reading service version"), "{error}");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn ask_help_names_flags_and_refuses_unknown_options() {
+    let output = Command::new(env!("CARGO_BIN_EXE_ants")).args(["ask", "--help"]).output().unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    for flag in ["--wait", "--follow", "--attach", "--reply-to", "--timeout"] {
+        assert!(help.contains(flag), "{flag}: {help}");
+    }
+
+    let output =
+        Command::new(env!("CARGO_BIN_EXE_ants")).args(["ask", "--not-a-real-option", "@dev-a", "hi"]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8(output.stderr).unwrap().contains("unexpected argument"));
+}
+
+#[test]
+fn doctor_refuses_invalid_configuration_before_connecting() {
+    let directory = std::env::temp_dir().join(format!("ants-cli-doctor-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let config = directory.join("config.toml");
+    std::fs::write(&config, "[cli\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ants"))
+        .env("ANTS_CONFIG", &config)
+        .args(["--server", "http://127.0.0.1:1", "doctor"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8(output.stderr).unwrap().contains("configuration: fail parsing"));
+    std::fs::remove_dir_all(directory).unwrap();
+}

@@ -1,0 +1,1555 @@
+//! The CLI binary against a real HTTP service, with no bus address in the CLI, and a local HTTP boundary for retries.
+
+use std::process::Command;
+
+use ants_daemon::bus::relayed::GuardedKv as _;
+use ants_server::{Config, Service};
+use futures::StreamExt as _;
+use nkeys::KeyPair;
+use serde_json::json;
+
+fn jwt(account: &KeyPair, key: &KeyPair, name: &str, service: bool) -> String {
+    let header = data_encoding::BASE64URL_NOPAD.encode(br#"{"typ":"JWT","alg":"ed25519-nkey"}"#);
+    let device = uuid::Uuid::new_v4();
+    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
+    let user = name.parse().unwrap();
+    let (permissions, tags) = if service {
+        (ants_proto::Permissions::for_server(), vec![ants_proto::SERVER_TAG.to_owned()])
+    } else {
+        (ants_proto::Permissions::for_user(&user, ants_proto::Role::Human), vec![format!("ants-device:{device}")])
+    };
+    let mut tags = tags;
+    tags.push(ants_proto::PERMISSIONS_VERSION.tag());
+    let payload = json!({"iss":account.public_key(),"sub":key.public_key(),"name":name,"iat":now,"nats":{"type":"user","tags":tags,"version":2,"pub":{"allow":permissions.publish},"sub":{"allow":permissions.subscribe}}});
+    let signed = format!("{header}.{}", data_encoding::BASE64URL_NOPAD.encode(payload.to_string().as_bytes()));
+    format!("{signed}.{}", data_encoding::BASE64URL_NOPAD.encode(&account.sign(signed.as_bytes()).unwrap()))
+}
+
+fn creds(path: &std::path::Path, jwt: &str, key: &KeyPair) {
+    std::fs::write(path, format!("-----BEGIN NATS USER JWT-----\n{jwt}\n------END NATS USER JWT------\n\n-----BEGIN USER NKEY SEED-----\n{}\n------END USER NKEY SEED------\n",key.seed().unwrap())).unwrap();
+}
+
+fn service_config(account: &KeyPair, dir: &std::path::Path, url: &str, creds: &std::path::Path) -> Config {
+    Config::parse(&format!(
+        "[server]\nlisten = \"127.0.0.1:0\"\ncolony = \"{}\"\nstate_dir = \"{}\"\nnats = \"{}\"\ncreds = \"{}\"",
+        account.public_key(),
+        dir.display(),
+        url,
+        creds.display()
+    ))
+    .unwrap()
+}
+
+async fn assert_reaction(
+    address: std::net::SocketAddr,
+    creds: &std::path::Path,
+    js: &async_nats::jetstream::Context,
+    human: &ants_proto::UserId,
+    id: uuid::Uuid,
+) {
+    let creds = creds.to_owned();
+    let command_creds = creds.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_ants"))
+            .args([
+                "--server",
+                &format!("http://{address}"),
+                "--creds",
+                command_creds.to_str().unwrap(),
+                "react",
+                &id.to_string(),
+                "eyes",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let key = ants_proto::reaction_key(human, &id, &"eyes".parse().unwrap());
+    let entry =
+        js.get_key_value(ants_proto::REACTIONS_BUCKET).await.unwrap().guarded_entry(&key).await.unwrap().unwrap();
+    let entry: ants_proto::ReactionEntry = serde_json::from_slice(&entry.value).unwrap();
+    assert_eq!(entry.by, *human);
+    assert_eq!(entry.message, id);
+    let missing = uuid::Uuid::now_v7();
+    let output = cli(address.port(), &creds, &["react", &missing.to_string(), "eyes"]).await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not found"));
+}
+
+async fn assert_renewal(address: std::net::SocketAddr, creds: &std::path::Path, nats: &str, account: &KeyPair) {
+    let client = async_nats::connect(nats).await.unwrap();
+    let mut requests =
+        ants_daemon::bus::relayed::subscribe(&client, ants_proto::subject::renew("alice")).await.unwrap();
+    client.flush().await.unwrap();
+    let account = KeyPair::from_seed(&account.seed().unwrap()).unwrap();
+    let relay = tokio::spawn(async move {
+        let message = requests.next().await.unwrap();
+        let request: ants_proto::RenewRequest = serde_json::from_slice(&message.payload).unwrap();
+        assert_eq!(request.name, "alice");
+        let requested = KeyPair::from_public_key(&request.public_key).unwrap();
+        let signed = jwt(&account, &requested, "alice", false);
+        let reply = ants_proto::RenewReply::signed("alice", &request.public_key, signed);
+        client.publish(reply.subject(), serde_json::to_vec(&reply).unwrap().into()).await.unwrap();
+        client.flush().await.unwrap();
+        request.public_key
+    });
+    let creds = creds.to_owned();
+    let renew_creds = creds.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_ants"))
+            .args(["--server", &format!("http://{address}"), "--creds", renew_creds.to_str().unwrap(), "renew"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let requested = relay.await.unwrap();
+    let text = std::fs::read_to_string(&creds).unwrap();
+    let signed = text.lines().nth(1).unwrap();
+    assert_eq!(ants_proto::verified_jwt(signed).unwrap().0.sub, requested);
+}
+
+async fn assert_tool_decision(
+    address: std::net::SocketAddr,
+    creds: &std::path::Path,
+    js: &async_nats::jetstream::Context,
+) {
+    let request = ants_proto::ApprovalRequest::new(
+        "dev-a".parse().unwrap(),
+        ants_proto::ThreadId::generate(),
+        ants_proto::ToolCall {
+            kind: "execute".into(),
+            title: "ls".into(),
+            input: Some("  unsafe\u{7f}\u{9b}\u{202e}  ".into()),
+            ..Default::default()
+        },
+        vec![ants_proto::Verdict::AllowOnce],
+        std::time::Duration::from_secs(60),
+    );
+    js.publish(request.subject(), serde_json::to_vec(&request).unwrap().into()).await.unwrap().await.unwrap();
+    let creds = creds.to_owned();
+    let id = request.id;
+    let listed = cli(address.port(), &creds, &["tools", "list"]).await;
+    assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
+    assert!(String::from_utf8_lossy(&listed.stdout).contains(&id.to_string()));
+    assert_tool_output(address, &creds, &request).await;
+    let invalid = cli(address.port(), &creds, &["tools", "reject", &id.to_string(), "allow-once"]).await;
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("takes only a request"));
+    let key = uuid::Uuid::now_v7().to_string();
+    let invalid_login = cli(address.port(), &creds, &["login", "--idempotency-key", &key]).await;
+    assert!(!invalid_login.status.success());
+    assert!(String::from_utf8_lossy(&invalid_login.stderr).contains("not supported for a new login"));
+    let command_creds = creds.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_ants"))
+            .args([
+                "--server",
+                &format!("http://{address}"),
+                "--creds",
+                command_creds.to_str().unwrap(),
+                "tools",
+                "decide",
+                &id.to_string(),
+                "allow-once",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stored = js
+        .get_stream(ants_proto::STREAM)
+        .await
+        .unwrap()
+        .get_last_raw_message_by_subject(&request.decision_subject())
+        .await
+        .unwrap();
+    let decision: ants_proto::ApprovalDecision = serde_json::from_slice(&stored.payload).unwrap();
+    assert_eq!(decision.request_id, id);
+    assert_eq!(decision.verdict, ants_proto::Verdict::AllowOnce);
+    assert_eq!(decision.by, Some("alice".parse().unwrap()));
+    let listed = cli(address.port(), &creds, &["tools", "list"]).await;
+    assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
+    assert!(!String::from_utf8_lossy(&listed.stdout).contains(&id.to_string()));
+    for (operation, flags, verdict) in [
+        ("approve", Vec::new(), ants_proto::Verdict::AllowOnce),
+        ("approve", vec!["--always"], ants_proto::Verdict::AllowAlways),
+        ("reject", Vec::new(), ants_proto::Verdict::Reject),
+    ] {
+        let request = ants_proto::ApprovalRequest {
+            id: uuid::Uuid::now_v7(),
+            options: vec![
+                ants_proto::Verdict::AllowOnce,
+                ants_proto::Verdict::AllowAlways,
+                ants_proto::Verdict::Reject,
+            ],
+            ..request.clone()
+        };
+        js.publish(request.subject(), serde_json::to_vec(&request).unwrap().into()).await.unwrap().await.unwrap();
+        let id = request.id.to_string();
+        let mut args = vec!["tools", operation, &id];
+        args.extend(flags);
+        let output = cli(address.port(), &creds, &args).await;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let stored = js
+            .get_stream(ants_proto::STREAM)
+            .await
+            .unwrap()
+            .get_last_raw_message_by_subject(&request.decision_subject())
+            .await
+            .unwrap();
+        let decision: ants_proto::ApprovalDecision = serde_json::from_slice(&stored.payload).unwrap();
+        assert_eq!(decision.request_id, request.id);
+        assert_eq!(decision.verdict, verdict);
+    }
+}
+
+async fn assert_tool_output(
+    address: std::net::SocketAddr,
+    creds: &std::path::Path,
+    request: &ants_proto::ApprovalRequest,
+) {
+    let id = request.id.to_string();
+    let shown = cli(address.port(), creds, &["tools", "show", &id]).await;
+    assert!(shown.status.success(), "{}", String::from_utf8_lossy(&shown.stderr));
+    let value: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(value["id"], id);
+    assert!(String::from_utf8_lossy(&shown.stdout).contains("\\u007f\\u009b\\u202e"));
+    assert_eq!(value["tool"]["input"], request.tool.input.as_deref().unwrap());
+    let json = cli(address.port(), creds, &["tools", "show", &id, "--json"]).await;
+    assert!(json.status.success(), "{}", String::from_utf8_lossy(&json.stderr));
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&json.stdout).unwrap(), value);
+}
+
+fn trail_record() -> ants_proto::TrailRun {
+    let now = chrono::Utc::now();
+    ants_proto::TrailRun {
+        run: ants_proto::RunId::generate(),
+        conductor: "dev-a".parse().unwrap(),
+        route: vec![],
+        returns: vec![],
+        detours: vec![],
+        navigation: None,
+        goal: None,
+        explored: 0,
+        owner: Some("alice".parse().unwrap()),
+        thread: ants_proto::ThreadId::generate(),
+        parent: None,
+        spends_from: None,
+        grants: vec![],
+        origin: ants_proto::provider::Origin {
+            by: ants_proto::provider::Starter::Human { user: "alice".parse().unwrap() },
+            channel: None,
+        },
+        work_branch: None,
+        limits: ants_proto::TrailLimits::DEFAULT,
+        state: ants_proto::RunState::Running,
+        phase: None,
+        steps: 0,
+        turns: 0,
+        started_at: now,
+        updated_at: now,
+        ended_at: None,
+        stopped_at: None,
+    }
+}
+
+async fn assert_trail_controls(
+    address: std::net::SocketAddr,
+    creds: &std::path::Path,
+    js: &async_nats::jetstream::Context,
+) {
+    use ants_proto::{RunState, TrailAction, TrailOutcome, TrailRequest};
+    let record = trail_record();
+    let kv = js.get_key_value(ants_proto::TRAIL_RUNS_BUCKET).await.unwrap();
+    kv.put(record.key(), serde_json::to_vec(&record).unwrap().into()).await.unwrap();
+    let client = js.client();
+    let mut requests =
+        ants_daemon::bus::relayed::subscribe(&client, ants_proto::subject::trail(&record.conductor)).await.unwrap();
+    client.flush().await.unwrap();
+    let conductor = record.conductor.clone();
+    let fixture = record.clone();
+    let relay = tokio::spawn(async move {
+        for index in 0..2 {
+            let message = requests.next().await.unwrap();
+            let request: TrailRequest = serde_json::from_slice(&message.payload).unwrap();
+            assert_eq!(request.ant, conductor);
+            assert_eq!(request.by.as_str(), "alice");
+            let (outcome, state) = match request.action.clone() {
+                TrailAction::Stop { run } if index == 0 => {
+                    (TrailOutcome::Stopped { run, waiting: vec![] }, RunState::Stopped { by: request.by.clone() })
+                }
+                TrailAction::Resume { run, limits: None } if index == 1 => {
+                    (TrailOutcome::Resumed { run }, RunState::Running)
+                }
+                action => panic!("unexpected {action:?}"),
+            };
+            let mut stored = fixture.clone();
+            stored.state = state;
+            kv.put(stored.key(), serde_json::to_vec(&stored).unwrap().into()).await.unwrap();
+            let reply = request.answer(outcome);
+            client.publish(reply.subject(), serde_json::to_vec(&reply).unwrap().into()).await.unwrap();
+            client.flush().await.unwrap();
+        }
+    });
+    for (op, expected) in [("stop", "stopped"), ("resume", "resumed")] {
+        let creds = creds.to_owned();
+        let run = record.run.to_string();
+        let output = tokio::task::spawn_blocking(move || {
+            Command::new(env!("CARGO_BIN_EXE_ants"))
+                .args(["--server", &format!("http://{address}"), "--creds", creds.to_str().unwrap(), "trail", op, &run])
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["outcome"], expected);
+    }
+    relay.await.unwrap();
+    let kv = js.get_key_value(ants_proto::TRAIL_RUNS_BUCKET).await.unwrap();
+    let stored = kv.guarded_get(&record.key()).await.unwrap().unwrap();
+    assert_eq!(serde_json::from_slice::<ants_proto::TrailRun>(&stored).unwrap().state, RunState::Running);
+}
+
+async fn assert_queue_controls(
+    address: std::net::SocketAddr,
+    creds: &std::path::Path,
+    js: &async_nats::jetstream::Context,
+) {
+    use ants_proto::{CancelRequest, QueueRequest};
+    let ant = "dev-a".parse().unwrap();
+    let thread = ants_proto::ThreadId::generate();
+    let message = uuid::Uuid::now_v7();
+    let client = js.client();
+    let mut queues = ants_daemon::bus::relayed::subscribe(&client, ants_proto::subject::queue(&ant)).await.unwrap();
+    let mut cancellations =
+        ants_daemon::bus::relayed::subscribe(&client, ants_proto::subject::cancel(&ant, &thread)).await.unwrap();
+    client.flush().await.unwrap();
+    let requested_thread = thread.clone();
+    let relay = tokio::spawn(async move {
+        let request: QueueRequest = serde_json::from_slice(&queues.next().await.unwrap().payload).unwrap();
+        assert_eq!(request.by.as_str(), "alice");
+        let reply = request.answer(vec![], None, None);
+        client.publish(reply.subject(), serde_json::to_vec(&reply).unwrap().into()).await.unwrap();
+        let request: CancelRequest = serde_json::from_slice(&cancellations.next().await.unwrap().payload).unwrap();
+        assert_eq!(request.thread_id, requested_thread);
+        assert!(request.withdraw.is_none());
+        let reply = request.answer(true);
+        client.publish(reply.subject(), serde_json::to_vec(&reply).unwrap().into()).await.unwrap();
+        let request: CancelRequest = serde_json::from_slice(&cancellations.next().await.unwrap().payload).unwrap();
+        let reply = request.answer(false);
+        client.publish(reply.subject(), serde_json::to_vec(&reply).unwrap().into()).await.unwrap();
+        client.flush().await.unwrap();
+    });
+    for args in [vec!["queue", "dev-a"], vec!["cancel", "dev-a", thread.as_str()]] {
+        let creds = creds.to_owned();
+        let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        let output = tokio::task::spawn_blocking(move || {
+            Command::new(env!("CARGO_BIN_EXE_ants"))
+                .args(["--server", &format!("http://{address}"), "--creds", creds.to_str().unwrap()])
+                .args(args)
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(serde_json::from_slice::<serde_json::Value>(&output.stdout).is_ok());
+    }
+    let failed = cli(address.port(), creds, &["cancel", "dev-a", thread.as_str()]).await;
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("no running prompt"));
+    relay.await.unwrap();
+    let output = cli(address.port(), creds, &["withdraw", "dev-a", thread.as_str(), &message.to_string()]).await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("ants-jbg.19"));
+}
+
+async fn assert_reminders(address: std::net::SocketAddr, creds: &std::path::Path, js: &async_nats::jetstream::Context) {
+    let thread = ants_proto::ThreadId::generate();
+    let file = creds.with_file_name("reminders.json");
+    let now = chrono::Utc::now();
+    let mut reminders = ants_proto::Reminders::default();
+    reminders.remind(
+        &thread,
+        ants_proto::Reminder {
+            at: now,
+            due: now + chrono::Duration::hours(1),
+            message: None,
+            note: "later".into(),
+            pushed: false,
+        },
+    );
+    std::fs::write(&file, serde_json::to_vec(&reminders).unwrap()).unwrap();
+    let creds = creds.to_owned();
+    let input = file.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_ants"))
+            .args([
+                "--server",
+                &format!("http://{address}"),
+                "--creds",
+                creds.to_str().unwrap(),
+                "remind",
+                "set",
+                "--file",
+                input.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let kv = js.get_key_value(ants_proto::THREADS_BUCKET).await.unwrap();
+    let key = ants_proto::reminders_key(&"alice".parse().unwrap());
+    let stored = kv.guarded_get(&key).await.unwrap().unwrap();
+    assert_eq!(serde_json::from_slice::<ants_proto::Reminders>(&stored).unwrap(), reminders);
+}
+
+async fn assert_inbox_mark(
+    address: std::net::SocketAddr,
+    creds: &std::path::Path,
+    js: &async_nats::jetstream::Context,
+) {
+    let human: ants_proto::UserId = "alice".parse().unwrap();
+    let envelope = ants_proto::Envelope::new("dev-a".parse().unwrap(), human.clone(), "older");
+    let older =
+        js.publish(envelope.subject(), serde_json::to_vec(&envelope).unwrap().into()).await.unwrap().await.unwrap();
+    let envelope = ants_proto::Envelope::new("dev-a".parse().unwrap(), human, "newer");
+    let ack =
+        js.publish(envelope.subject(), serde_json::to_vec(&envelope).unwrap().into()).await.unwrap().await.unwrap();
+    let first = creds.to_owned();
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_ants"))
+            .args([
+                "--server",
+                &format!("http://{address}"),
+                "--creds",
+                first.to_str().unwrap(),
+                "inbox",
+                "--limit",
+                "1",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let page: ants_proto::api::Page<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0]["text"], "newer");
+    assert!(page.next_cursor.is_some());
+    let kv = js.get_key_value(ants_proto::READ_BUCKET).await.unwrap();
+    let stored = kv.guarded_get("alice").await.unwrap().unwrap();
+    let marker: ants_proto::ReadMarker = serde_json::from_slice(&stored).unwrap();
+    assert!(marker.is_read(ants_proto::LogSeq::of_stream(ack.sequence)));
+    assert!(!marker.is_read(ants_proto::LogSeq::of_stream(older.sequence)));
+    let creds = creds.to_owned();
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_ants"))
+            .args([
+                "--server",
+                &format!("http://{address}"),
+                "--creds",
+                creds.to_str().unwrap(),
+                "inbox",
+                "--limit",
+                "1",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let page: ants_proto::api::Page<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0]["text"], "older");
+    let stored = kv.guarded_get("alice").await.unwrap().unwrap();
+    let marker: ants_proto::ReadMarker = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(marker.below, ants_proto::LogSeq::of_stream(ack.sequence));
+}
+
+async fn assert_thread_cursor_and_missing_write(address: std::net::SocketAddr, creds: &std::path::Path, thread: &str) {
+    let creds = creds.to_owned();
+    let thread = thread.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let run = |args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_ants"))
+                .args(["--server", &format!("http://{address}"), "--creds", creds.to_str().unwrap()])
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let output = run(&["thread", "show", &thread, "--limit", "1"]);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let page: ants_proto::api::Page<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert!(page.items[0]["seq"].as_u64().is_some());
+        let cursor = page.next_cursor.unwrap();
+        let output = run(&["thread", "show", &thread, "--cursor", &cursor]);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let next: ants_proto::api::Page<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(!next.items.iter().any(|item| item["id"] == page.items[0]["id"]));
+        let id = uuid::Uuid::now_v7().to_string();
+        let output = run(&["tools", "decide", &id, "allow-once"]);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("not found"));
+        for (args, expected) in [
+            (vec!["ask", "@alice", "private"], "ants-jbg.19"),
+            (vec!["ask", "@bob", "private"], "ants-jbg.19"),
+            (vec!["ask", "@backend", "private"], "ants-jbg.19"),
+            (vec!["thread", "search", "text"], "ants-jbg.19"),
+        ] {
+            let output = run(&args);
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains(expected), "{args:?}");
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn assert_dead_controls(
+    address: std::net::SocketAddr,
+    creds: &std::path::Path,
+    js: &async_nats::jetstream::Context,
+) {
+    let ant = "dev-a".parse().unwrap();
+    let envelope = ants_proto::Envelope::new("alice".parse().unwrap(), ant, "replay");
+    let dead = ants_proto::DeadLetter::of_envelope(
+        envelope.to.clone(),
+        ants_proto::LogSeq::of_stream(1),
+        1,
+        "failed",
+        envelope.clone(),
+    );
+    let ack = js.publish(dead.subject(), serde_json::to_vec(&dead).unwrap().into()).await.unwrap().await.unwrap();
+    let creds = creds.to_owned();
+    let raw = ants_proto::DeadLetter::of_payload(
+        "dev-a".parse().unwrap(),
+        ants_proto::LogSeq::of_stream(1),
+        1,
+        "bad",
+        b"bad",
+    );
+    let drop = js.publish(raw.subject(), serde_json::to_vec(&raw).unwrap().into()).await.unwrap().await.unwrap();
+    for (op, seq) in [("replay", ack.sequence), ("drop", drop.sequence)] {
+        let creds = creds.clone();
+        let output = tokio::task::spawn_blocking(move || {
+            Command::new(env!("CARGO_BIN_EXE_ants"))
+                .args([
+                    "--server",
+                    &format!("http://{address}"),
+                    "--creds",
+                    creds.to_str().unwrap(),
+                    "dead",
+                    op,
+                    &seq.to_string(),
+                ])
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let stream = js.get_stream(ants_proto::STREAM).await.unwrap();
+        assert!(stream.get_raw_message(seq).await.is_err());
+    }
+    let stored = js
+        .get_stream(ants_proto::STREAM)
+        .await
+        .unwrap()
+        .get_last_raw_message_by_subject(&envelope.subject())
+        .await
+        .unwrap();
+    let replayed: ants_proto::Envelope = serde_json::from_slice(&stored.payload).unwrap();
+    assert_eq!(replayed.id, envelope.id);
+}
+
+async fn messaging_stores(js: &async_nats::jetstream::Context) {
+    js.create_stream(async_nats::jetstream::stream::Config {
+        name: ants_proto::STREAM.into(),
+        subjects: vec!["ants.>".into()],
+        allow_direct: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    for bucket in [
+        ants_proto::THREADS_BUCKET,
+        ants_proto::READ_BUCKET,
+        ants_proto::HUMANS_BUCKET,
+        ants_proto::DEVICES_BUCKET,
+        ants_proto::REACTIONS_BUCKET,
+        ants_proto::TRAIL_RUNS_BUCKET,
+    ] {
+        js.create_key_value(async_nats::jetstream::kv::Config {
+            bucket: bucket.into(),
+            history: 5,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+}
+
+async fn reconnect_proxy(
+    proxy: tokio::net::TcpListener,
+    address: std::net::SocketAddr,
+    ready: tokio::sync::mpsc::UnboundedSender<(u8, Option<String>)>,
+    drop: tokio::sync::oneshot::Receiver<()>,
+) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut drop = Some(drop);
+    for index in 0..2 {
+        let (mut input, _) = proxy.accept().await.unwrap();
+        let mut output = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            input.read_exact(&mut byte).await.unwrap();
+            head.push(byte[0]);
+        }
+        let text = String::from_utf8(head.clone()).unwrap();
+        let cursor = text.lines().find_map(|line| {
+            line.to_ascii_lowercase().strip_prefix("last-event-id:").map(str::trim).map(str::to_owned)
+        });
+        output.write_all(&head).await.unwrap();
+        if index == 0 {
+            ready.send((0, cursor)).unwrap();
+            let stop = drop.take().unwrap();
+            let mut service_data = Vec::new();
+            let mut buffer = [0; 4096];
+            while !String::from_utf8_lossy(&service_data).contains("event: snapshot") {
+                let n = output.read(&mut buffer).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                service_data.extend_from_slice(&buffer[..n]);
+                input.write_all(&buffer[..n]).await.unwrap();
+            }
+            tokio::select! {
+                _ = stop => {}
+                _ = tokio::io::copy_bidirectional(&mut input, &mut output) => {}
+            }
+        } else {
+            let mut data = Vec::new();
+            let mut buffer = [0; 4096];
+            while !String::from_utf8_lossy(&data).contains("event: resync_required")
+                || !String::from_utf8_lossy(&data).contains("event: snapshot")
+            {
+                let n = output.read(&mut buffer).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buffer[..n]);
+                input.write_all(&buffer[..n]).await.unwrap();
+            }
+            assert!(String::from_utf8_lossy(&data).contains("event: resync_required"));
+            ready.send((1, cursor)).unwrap();
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn cli_watch_exits_immediately_when_a_real_service_revokes_the_device() {
+    use http_body_util::{BodyExt as _, Full};
+    use hyper::{Request, body::Bytes, client::conn::http1};
+    use hyper_util::rt::TokioIo;
+    let account = KeyPair::new_account();
+    let user = KeyPair::new_user();
+    let service_key = KeyPair::new_user();
+    let dir = ants_test_support::scratch_dir("cli-api-revoked");
+    let user_creds = dir.join("alice.creds");
+    creds(&user_creds, &jwt(&account, &user, "alice", false), &user);
+    let service = Service::new(
+        Config::parse(&format!(
+            "[server]\nlisten = \"127.0.0.1:0\"\ncolony = \"{}\"\nstate_dir = \"{}\"",
+            account.public_key(),
+            dir.display()
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let listener = service.bind().await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let running = service.clone();
+    let listener = tokio::spawn(async move { running.accept(listener).await.unwrap() });
+    let revocation = ants_proto::DeviceRevocation {
+        key: user.public_key(),
+        revoked_at: u64::try_from(chrono::Utc::now().timestamp()).unwrap(),
+        name: None,
+        device: None,
+        role: None,
+        epoch: None,
+    };
+    let body = serde_json::to_vec(&revocation).unwrap();
+    let path = format!("/v1/colonies/{}/revocations", account.public_key());
+    let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let signature = data_encoding::BASE64URL_NOPAD
+        .encode(&service_key.sign(&ants_proto::api::signing_bytes("POST", &path, &body, &timestamp, &nonce)).unwrap());
+    let request = Request::post(&path)
+        .header("authorization", format!("Ants-Device {}", jwt(&account, &service_key, "server", true)))
+        .header("x-ants-timestamp", timestamp)
+        .header("x-ants-nonce", nonce)
+        .header("x-ants-signature", signature)
+        .header("idempotency-key", uuid::Uuid::now_v7().to_string())
+        .body(Full::new(Bytes::from(body)))
+        .unwrap();
+    let (mut sender, conn) =
+        http1::handshake(TokioIo::new(tokio::net::TcpStream::connect(address).await.unwrap())).await.unwrap();
+    let connection = tokio::spawn(conn);
+    let answer = sender.send_request(request).await.unwrap();
+    assert!(answer.status().is_success(), "{:?}", answer.collect().await.unwrap().to_bytes());
+    connection.abort();
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_ants"))
+            .args([
+                "--server",
+                &format!("http://{address}"),
+                "--creds",
+                user_creds.to_str().unwrap(),
+                "watch",
+                "--scope",
+                "inbox:alice",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8(output.stderr).unwrap().contains("access revoked"));
+    listener.abort();
+    ants_test_support::remove_scratch(&dir);
+}
+
+#[tokio::test]
+async fn cli_login_then_authenticated_read_against_a_real_service() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let account = KeyPair::new_account();
+    let service_key = KeyPair::new_user();
+    let dir = ants_test_support::scratch_dir("cli-api-login");
+    let service_creds = dir.join("server.creds");
+    let user_creds = dir.join("alice.creds");
+    let config = dir.join("config.toml");
+    creds(&service_creds, &jwt(&account, &service_key, "server", true), &service_key);
+    let service = Service::new(service_config(&account, &dir, &nats.url, &service_creds)).unwrap();
+    let listener = service.bind().await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let running = service.clone();
+    let listener = tokio::spawn(async move { running.accept(listener).await.unwrap() });
+    let client = async_nats::connect(&nats.url).await.unwrap();
+    let mut calls = ants_daemon::bus::relayed::subscribe(&client, ants_proto::subject::REGISTRATION_API).await.unwrap();
+    client.flush().await.unwrap();
+    let signer = KeyPair::from_seed(&account.seed().unwrap()).unwrap();
+    let relay = tokio::spawn(async move {
+        let message = calls.next().await.unwrap();
+        let call: ants_proto::api::RegistrationCall = serde_json::from_slice(&message.payload).unwrap();
+        let registration: ants_proto::api::RegistrationRequest = serde_json::from_slice(&call.body).unwrap();
+        let ants_proto::api::RegistrationRequest::Native(native) = registration else { panic!("not native") };
+        let response = ants_proto::api::RegistrationResponse::json(200, json!({"id":"registration","state":"pending"}));
+        client.publish(message.reply.unwrap(), serde_json::to_vec(&response).unwrap().into()).await.unwrap();
+        let message = calls.next().await.unwrap();
+        let call: ants_proto::api::RegistrationCall = serde_json::from_slice(&message.payload).unwrap();
+        assert!(call.path.ends_with("/registrations/registration"));
+        let requested = KeyPair::from_public_key(&native.request.public_key).unwrap();
+        let signed = jwt(&signer, &requested, "alice", false);
+        let sender = nkeys::XKey::new();
+        let recipient = nkeys::XKey::from_public_key(&native.request.reply_xkey).unwrap();
+        let sealed = sender
+            .seal(&serde_json::to_vec(&ants_proto::LoginAnswer::Signed { jwt: signed }).unwrap(), &recipient)
+            .unwrap();
+        let reply = ants_proto::LoginReply {
+            name: native.request.name,
+            public_key: native.request.public_key,
+            sender: sender.public_key(),
+            sealed: data_encoding::BASE64URL_NOPAD.encode(&sealed),
+        };
+        let response = ants_proto::api::RegistrationResponse::json(
+            200,
+            json!({"id":"registration","state":"native","reply":reply}),
+        );
+        client.publish(message.reply.unwrap(), serde_json::to_vec(&response).unwrap().into()).await.unwrap();
+        client.flush().await.unwrap();
+    });
+    let login_creds = user_creds.clone();
+    let login_config = config.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_ants"))
+            .env("ANTS_CONFIG", &login_config)
+            .args([
+                "--server",
+                &format!("http://{address}"),
+                "--creds",
+                login_creds.to_str().unwrap(),
+                "login",
+                "--use",
+                "--name",
+                "alice",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    relay.await.unwrap();
+    assert!(std::fs::read_to_string(&config).unwrap().contains("creds ="));
+    let doctor_creds = user_creds.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_ants"))
+            .env("ANTS_CONFIG", &config)
+            .args([
+                "--server",
+                &format!("http://{address}"),
+                "--creds",
+                doctor_creds.to_str().unwrap(),
+                "doctor",
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.lines().any(|line| serde_json::from_str::<serde_json::Value>(line)
+            .is_ok_and(|value| value["check"] == "session" && value["status"] == "ok")),
+        "{stdout}"
+    );
+    assert_renewal(address, &user_creds, &nats.url, &account).await;
+    listener.abort();
+    ants_test_support::remove_scratch(&dir);
+}
+
+#[tokio::test]
+async fn cli_writes_messages_and_notes_to_a_real_service_without_a_bus_address() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let account = KeyPair::new_account();
+    let key = KeyPair::new_user();
+    let service_key = KeyPair::new_user();
+    let dir = ants_test_support::scratch_dir("cli-api-bus");
+    let user_creds = dir.join("alice.creds");
+    let service_creds = dir.join("server.creds");
+    creds(&user_creds, &jwt(&account, &key, "alice", false), &key);
+    creds(&service_creds, &jwt(&account, &service_key, "server", true), &service_key);
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    messaging_stores(&js).await;
+    let service = Service::new(
+        Config::parse(&format!(
+            "[server]\nlisten = \"127.0.0.1:0\"\ncolony = \"{}\"\nstate_dir = \"{}\"\nnats = \"{}\"\ncreds = \"{}\"",
+            account.public_key(),
+            dir.display(),
+            nats.url,
+            service_creds.display()
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let listener = service.bind().await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let running = service.clone();
+    let listener = tokio::spawn(async move { running.accept(listener).await.unwrap() });
+    let ask_creds = user_creds.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ants"));
+        command.args([
+            "--server",
+            &format!("http://{address}"),
+            "--creds",
+            ask_creds.to_str().unwrap(),
+            "ask",
+            "@dev-a",
+            "hello",
+        ]);
+        command.output().unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stored = js
+        .get_stream(ants_proto::STREAM)
+        .await
+        .unwrap()
+        .get_last_raw_message_by_subject("ants.inbox.dev-a.alice")
+        .await
+        .unwrap();
+    let envelope: ants_proto::Envelope = serde_json::from_slice(&stored.payload).unwrap();
+    assert_eq!(envelope.text, "hello");
+    assert_eq!(envelope.to.as_str(), "dev-a");
+    assert_reaction(address, &user_creds, &js, &envelope.from, envelope.id).await;
+    assert_tool_decision(address, &user_creds, &js).await;
+    assert_trail_controls(address, &user_creds, &js).await;
+    assert_queue_controls(address, &user_creds, &js).await;
+    assert_reminders(address, &user_creds, &js).await;
+    assert_inbox_mark(address, &user_creds, &js).await;
+    assert_dead_controls(address, &user_creds, &js).await;
+    let notes_subject = ants_proto::subject::notes(&envelope.thread_id, &envelope.from);
+    let notes_creds = user_creds.clone();
+    let notes_thread = envelope.thread_id.clone();
+    recipient_stores(&js).await;
+    let output = tokio::task::spawn_blocking(move || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ants"));
+        command.args([
+            "--server",
+            &format!("http://{address}"),
+            "--creds",
+            notes_creds.to_str().unwrap(),
+            "notes",
+            notes_thread.as_str(),
+            "shared",
+        ]);
+        command.output().unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stored =
+        js.get_stream(ants_proto::STREAM).await.unwrap().get_last_raw_message_by_subject(&notes_subject).await.unwrap();
+    let post: ants_proto::NotesPost = serde_json::from_slice(&stored.payload).unwrap();
+    assert_eq!(post.text, "shared");
+    assert_thread_cursor_and_missing_write(address, &user_creds, envelope.thread_id.as_str()).await;
+    assert_unanswered(address, &user_creds, &js).await;
+    listener.abort();
+    ants_test_support::remove_scratch(&dir);
+}
+
+async fn recipient_stores(js: &async_nats::jetstream::Context) {
+    let bob = ants_proto::HumanEntry::new("bob".parse().unwrap());
+    js.get_key_value(ants_proto::HUMANS_BUCKET)
+        .await
+        .unwrap()
+        .put("bob", serde_json::to_vec(&bob).unwrap().into())
+        .await
+        .unwrap();
+    let teams = js
+        .create_key_value(async_nats::jetstream::kv::Config {
+            bucket: ants_proto::TEAMS_BUCKET.into(),
+            history: 5,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut directory = ants_proto::TeamDirectory::default();
+    directory
+        .create(
+            ants_proto::Team::new("backend".parse().unwrap(), "dev-a".parse().unwrap(), "alice".parse().unwrap()),
+            None,
+        )
+        .unwrap();
+    teams.put(ants_proto::TEAM_DIRECTORY_KEY, serde_json::to_vec(&directory).unwrap().into()).await.unwrap();
+}
+
+async fn assert_unanswered(
+    address: std::net::SocketAddr,
+    creds: &std::path::Path,
+    js: &async_nats::jetstream::Context,
+) {
+    let thread = ants_proto::ThreadId::generate();
+    let question = ants_proto::Question {
+        text: "continue?".into(),
+        header: None,
+        options: vec![
+            ants_proto::QuestionOption { label: "yes".into(), description: None },
+            ants_proto::QuestionOption { label: "no".into(), description: None },
+        ],
+        multi_select: false,
+        free_text: false,
+    };
+    let envelope = ants_proto::Envelope::asking(thread, "dev-a".parse().unwrap(), "alice".parse().unwrap(), question);
+    js.publish(envelope.subject(), serde_json::to_vec(&envelope).unwrap().into()).await.unwrap().await.unwrap();
+    let read = || {
+        let creds = creds.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let output = Command::new(env!("CARGO_BIN_EXE_ants"))
+                .args(["--server", &format!("http://{address}"), "--creds", creds.to_str().unwrap(), "questions"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            serde_json::from_slice::<ants_proto::api::Page<serde_json::Value>>(&output.stdout).unwrap()
+        })
+    };
+    assert!(read().await.unwrap().items.iter().any(|item| item["id"] == envelope.id.to_string()));
+    let answer =
+        ants_proto::Envelope::answering(&envelope, "alice".parse().unwrap(), vec![ants_proto::Pick::Options(vec![1])])
+            .unwrap();
+    js.publish(answer.subject(), serde_json::to_vec(&answer).unwrap().into()).await.unwrap().await.unwrap();
+    assert!(!read().await.unwrap().items.iter().any(|item| item["id"] == envelope.id.to_string()));
+}
+
+#[tokio::test]
+async fn cli_wait_ignores_history_and_exits_unsuccessfully_without_a_new_reply() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let account = KeyPair::new_account();
+    let key = KeyPair::new_user();
+    let service_key = KeyPair::new_user();
+    let dir = ants_test_support::scratch_dir("cli-api-wait");
+    let user_creds = dir.join("alice.creds");
+    let service_creds = dir.join("server.creds");
+    creds(&user_creds, &jwt(&account, &key, "alice", false), &key);
+    creds(&service_creds, &jwt(&account, &service_key, "server", true), &service_key);
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    messaging_stores(&js).await;
+    let service = Service::new(service_config(&account, &dir, &nats.url, &service_creds)).unwrap();
+    let listener = service.bind().await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let running = service.clone();
+    let listener = tokio::spawn(async move { running.accept(listener).await.unwrap() });
+    let thread = ants_proto::ThreadId::generate();
+    let old =
+        ants_proto::Envelope::on_thread(thread.clone(), "dev-a".parse().unwrap(), "alice".parse().unwrap(), "old");
+    js.publish(old.subject(), serde_json::to_vec(&old).unwrap().into()).await.unwrap().await.unwrap();
+    let file = user_creds.clone();
+    let thread_id = thread.to_string();
+    let args = move || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ants"));
+        command.args(["--server", &format!("http://{address}"), "--creds", file.to_str().unwrap(), "ask", "@dev-a"]);
+        command.args(["--thread", &thread_id, "--wait", "--timeout", "1s", "--", "- item", "--wait"]);
+        command
+    };
+    let command = args();
+    let output = tokio::task::spawn_blocking(move || {
+        let mut command = command;
+        command.output().unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(!output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(!stdout.contains("old"), "{stdout}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no reply on thread"), "{stdout}");
+    let stored = js
+        .get_stream(ants_proto::STREAM)
+        .await
+        .unwrap()
+        .get_last_raw_message_by_subject("ants.inbox.dev-a.alice")
+        .await
+        .unwrap();
+    let sent: ants_proto::Envelope = serde_json::from_slice(&stored.payload).unwrap();
+    assert_eq!(sent.text, "- item --wait");
+    let command = args();
+    let waiting = tokio::task::spawn_blocking(move || {
+        let mut command = command;
+        command.output().unwrap()
+    });
+    let mut interval = tokio::time::interval(std::time::Duration::from_millis(20));
+    let sent = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            interval.tick().await;
+            let stream = js.get_stream(ants_proto::STREAM).await.unwrap();
+            if let Ok(stored) = stream.get_last_raw_message_by_subject("ants.inbox.dev-a.alice").await {
+                let envelope: ants_proto::Envelope = serde_json::from_slice(&stored.payload).unwrap();
+                if envelope.id != sent.id {
+                    break envelope;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let fresh =
+        ants_proto::Envelope::on_thread(thread, "dev-a".parse().unwrap(), "alice".parse().unwrap(), "new reply");
+    js.publish(fresh.subject(), serde_json::to_vec(&fresh).unwrap().into()).await.unwrap().await.unwrap();
+    let output = waiting.await.unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("new reply") && !stdout.contains("old"), "{stdout}");
+    assert_ne!(sent.id, fresh.id);
+    let kv = js.get_key_value(ants_proto::READ_BUCKET).await.unwrap();
+    let marker = kv.guarded_get("alice").await.unwrap().unwrap();
+    let marker: ants_proto::ReadMarker = serde_json::from_slice(&marker).unwrap();
+    let fresh = js
+        .get_stream(ants_proto::STREAM)
+        .await
+        .unwrap()
+        .get_last_raw_message_by_subject("ants.inbox.alice.dev-a")
+        .await
+        .unwrap();
+    assert!(marker.is_read(ants_proto::LogSeq::of_stream(fresh.sequence)));
+    listener.abort();
+    ants_test_support::remove_scratch(&dir);
+}
+
+async fn task_stores(js: &async_nats::jetstream::Context) {
+    for (bucket, history) in [
+        (ants_proto::DEVICES_BUCKET, 2),
+        (ants_proto::TASKS_BUCKET, 64),
+        (ants_proto::BOARDS_BUCKET, 2),
+        (ants_proto::TASK_QUEUE_BUCKET, 2),
+        (ants_proto::TEAMS_BUCKET, 2),
+        (ants_proto::IDENTITIES_BUCKET, 2),
+        (ants_proto::HUMANS_BUCKET, 2),
+    ] {
+        js.create_key_value(async_nats::jetstream::kv::Config { bucket: bucket.into(), history, ..Default::default() })
+            .await
+            .unwrap();
+    }
+    let board = ants_proto::Board {
+        prefix: "demo".parse().unwrap(),
+        title: "Demo".into(),
+        description: None,
+        team: "team".parse().unwrap(),
+        owner: "alice".parse().unwrap(),
+        created_by: "alice".parse().unwrap(),
+        created_at: chrono::Utc::now(),
+        paused: None,
+        reviews: Vec::new(),
+        channel: None,
+    };
+    js.get_key_value(ants_proto::BOARDS_BUCKET)
+        .await
+        .unwrap()
+        .put("demo", serde_json::to_vec(&board).unwrap().into())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn cli_task_create_and_change_persist_in_a_real_service() {
+    use ants_proto::{TaskChange, TaskOutcome, TaskRecord};
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let account = KeyPair::new_account();
+    let human = KeyPair::new_user();
+    let server = KeyPair::new_user();
+    let dir = ants_test_support::scratch_dir("cli-api-tasks");
+    let user_creds = dir.join("alice.creds");
+    let service_creds = dir.join("server.creds");
+    creds(&user_creds, &jwt(&account, &human, "alice", false), &human);
+    creds(&service_creds, &jwt(&account, &server, "server", true), &server);
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    js.create_stream(async_nats::jetstream::stream::Config {
+        name: ants_proto::STREAM.into(),
+        subjects: vec!["ants.>".into()],
+        allow_direct: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    task_stores(&js).await;
+    let port = ants_test_support::free_port();
+    let config = Config::parse(&format!(
+        "[server]\nlisten = \"127.0.0.1:{port}\"\ncolony = \"{}\"\nstate_dir = \"{}\"\nnats = \"{}\"\ncreds = \"{}\"",
+        account.public_key(),
+        dir.display(),
+        nats.url,
+        service_creds.display()
+    ))
+    .unwrap();
+    let service = Service::new(config).unwrap();
+    let running = tokio::spawn(async move { service.run().await.unwrap() });
+    ants_test_support::eventually("service task listener", async || {
+        tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok()
+    })
+    .await;
+    let unknown_board = cli(port, &user_creds, &["board", "show", "missing"]).await;
+    assert!(!unknown_board.status.success());
+    assert!(String::from_utf8_lossy(&unknown_board.stderr).contains("not found"));
+    let milestones = cli(port, &user_creds, &["milestone", "list", "--limit", "1"]).await;
+    assert!(milestones.status.success(), "{}", String::from_utf8_lossy(&milestones.stderr));
+    let invalid_limit = cli(port, &user_creds, &["milestone", "list", "--limit", "no"]).await;
+    assert!(!invalid_limit.status.success());
+    let doctor = cli(port, &dir.join("missing"), &["doctor", "--json"]).await;
+    assert!(!doctor.status.success());
+    assert!(String::from_utf8_lossy(&doctor.stdout).contains("\"check\":\"credentials\""));
+    assert!(String::from_utf8_lossy(&doctor.stdout).contains("\"status\":\"fail\""));
+    let doctor = cli(ants_test_support::free_port(), &user_creds, &["doctor", "--json"]).await;
+    assert!(!doctor.status.success());
+    assert!(String::from_utf8_lossy(&doctor.stdout).contains("\"check\":\"service\""));
+    let config = dir.join("selected.toml");
+    std::fs::write(&config, format!("[cli]\nserver = \"http://127.0.0.1:{port}\"\ncreds = \"{}\"\n[colonies.partial]\nserver = \"http://127.0.0.1:{port}\"\n", user_creds.display())).unwrap();
+    for colony in ["undefined", "partial"] {
+        let output = tokio::task::spawn_blocking({
+            let config = config.clone();
+            move || {
+                Command::new(env!("CARGO_BIN_EXE_ants"))
+                    .env("ANTS_CONFIG", config)
+                    .args(["--colony", colony, "task", "list"])
+                    .output()
+                    .unwrap()
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(colony));
+    }
+    let output = cli(port, &user_creds, &["task", "create", "--board", "demo", "--title", "first"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let TaskOutcome::Applied { task, last: 1 } = serde_json::from_slice(&output.stdout).unwrap() else {
+        panic!("{}", String::from_utf8_lossy(&output.stdout));
+    };
+    let id = task.clone();
+    assert_task_history_unavailable(port, &user_creds, &id).await;
+    let output = cli(port, &user_creds, &["task", "update", task.as_str(), "--title", "changed"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(matches!(serde_json::from_slice(&output.stdout).unwrap(), TaskOutcome::Applied { last: 2, .. }));
+    let kv = ants_daemon::records::direct_kv::DirectKv::whole(&js, None, ants_proto::TASKS_BUCKET).await.unwrap();
+    let (ants_daemon::records::direct_kv::Lookup::Value(value), _) = kv.lookup_last(&id.key()).await.unwrap() else {
+        panic!("missing task")
+    };
+    let stored = TaskRecord::read(&value, &id.key(), 2).unwrap();
+    assert!(matches!(&stored.event.change, TaskChange::Edited { title: Some(title), .. } if title == "changed"));
+    assert_eq!(stored.task.title, "changed");
+    let missing = cli(port, &user_creds, &["task", "close", "demo-missing", "--reason", "done"]).await;
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("no task demo-missing"));
+    let output = cli(port, &user_creds, &["task", "close", id.as_str(), "--reason", "done"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    for op in ["list", "ready"] {
+        let output = cli(port, &user_creds, &["task", op]).await;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let page: ants_client::tasks::BoardTasks = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(page.tasks.is_empty(), "{op}: {page:?}");
+    }
+    assert_task_reply(&js, port, &user_creds, &id, stored).await;
+    running.abort();
+    let _ = running.await;
+    ants_test_support::remove_scratch(&dir);
+}
+
+async fn cli(port: u16, creds: &std::path::Path, args: &[&str]) -> std::process::Output {
+    let creds = creds.to_owned();
+    let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+    tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_ants"))
+            .args(["--server", &format!("http://127.0.0.1:{port}"), "--creds", creds.to_str().unwrap()])
+            .args(args)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+async fn registration_exchange(
+    listener: &tokio::net::TcpListener,
+    status: u16,
+    body: &str,
+) -> (String, String, Vec<u8>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let mut input = Vec::new();
+    let mut byte = [0];
+    while !input.ends_with(b"\r\n\r\n") {
+        socket.read_exact(&mut byte).await.unwrap();
+        input.push(byte[0]);
+    }
+    let headers = String::from_utf8(input).unwrap();
+    let header = |key: &str| {
+        headers.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case(key).then(|| value.trim().to_owned())
+        })
+    };
+    let length = header("content-length").map_or(0, |value| value.parse::<usize>().unwrap());
+    let mut body_in = vec![0; length];
+    socket.read_exact(&mut body_in).await.unwrap();
+    let reason = if status == 200 { "OK" } else { "Service Unavailable" };
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    socket.write_all(response.as_bytes()).await.unwrap();
+    (headers.lines().next().unwrap().to_owned(), header("idempotency-key").unwrap_or_default(), body_in)
+}
+
+#[tokio::test]
+async fn cli_login_retries_transient_post_and_poll_without_changing_keys() {
+    let dir = ants_test_support::scratch_dir("cli-login-retry");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let fake = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for (status, body) in [
+            (503, ""),
+            (200, r#"{"id":"reg","state":"pending"}"#),
+            (503, ""),
+            (200, r#"{"id":"reg","state":"refused","reason":"done"}"#),
+        ] {
+            requests.push(registration_exchange(&listener, status, body).await);
+        }
+        requests
+    });
+    let config = dir.join("config.toml");
+    let home = dir.join("home");
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_ants"))
+            .env("ANTS_CONFIG", config)
+            .env("HOME", home)
+            .args(["--server", &format!("http://{address}"), "login", "--name", "alice", "--account", "A"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let requests = tokio::time::timeout(std::time::Duration::from_secs(10), fake).await.unwrap().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("registration reg: approval needed"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("registration refused: done"));
+    assert_eq!(requests[0].0, requests[1].0);
+    assert!(!requests[0].1.is_empty());
+    assert_eq!(requests[0].1, requests[1].1);
+    assert_eq!(requests[0].2, requests[1].2);
+    assert!(requests[2].0.contains("/registrations/reg"));
+    assert_eq!(requests[2].0, requests[3].0);
+    ants_test_support::remove_scratch(&dir);
+}
+
+#[tokio::test]
+async fn cli_login_checks_the_default_target_before_registering_or_storing_seeds() {
+    let dir = ants_test_support::scratch_dir("cli-login-target");
+    let home = dir.join("home");
+    let target = home.join(".config/ants/auth/alice.creds");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let wrong = KeyPair::new_account();
+    let account = KeyPair::new_account();
+    let key = KeyPair::new_user();
+    creds(&target, &jwt(&wrong, &key, "alice", false), &key);
+    let config = dir.join("config.toml");
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_ants"))
+            .env("ANTS_CONFIG", config)
+            .env("HOME", home)
+            .args([
+                "--server",
+                "http://127.0.0.1:1",
+                "login",
+                "--name",
+                "alice",
+                "--account",
+                &account.public_key(),
+                "--store-key",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("signed by another colony account"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(std::fs::read_to_string(target).unwrap().contains(&key.seed().unwrap()));
+    ants_test_support::remove_scratch(&dir);
+}
+
+async fn assert_task_history_unavailable(port: u16, creds: &std::path::Path, id: &ants_proto::TaskId) {
+    let output = cli(port, creds, &["task", "show", id.as_str()]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let history: ants_client::tasks::TaskHistory = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(history.history_unavailable && history.events.is_empty());
+}
+
+async fn assert_task_reply(
+    js: &async_nats::jetstream::Context,
+    port: u16,
+    user_creds: &std::path::Path,
+    id: &ants_proto::TaskId,
+    mut stored: ants_proto::TaskRecord,
+) {
+    use ants_proto::TaskChange;
+    let thread = ants_proto::ThreadId::generate();
+    let now = chrono::Utc::now();
+    stored.task.state = ants_proto::TaskState::Waiting;
+    stored.task.attempt = Some(ants_proto::Attempt {
+        fence: 3,
+        ant: "dev-a".parse().unwrap(),
+        thread: thread.clone(),
+        machine: "machine".parse().unwrap(),
+        started_at: now,
+        branch: None,
+        ended: None,
+        trails: ants_proto::AttemptTrails::Required,
+        trail_runs: Vec::new(),
+        no_trail: None,
+    });
+    stored.task.wait = Some(ants_proto::Wait {
+        kind: ants_proto::WaitKind::Person,
+        on: Some("bob".into()),
+        deadline: now + chrono::Duration::hours(1),
+        fence: 3,
+        set_at: now,
+        revision: None,
+        fired: None,
+    });
+    stored.event.change = TaskChange::WaitSet {
+        wait: ants_proto::WaitSpec {
+            kind: ants_proto::WaitKind::Person,
+            on: Some("bob".into()),
+            deadline: now + chrono::Duration::hours(1),
+        },
+    };
+    let kv = js.get_key_value(ants_proto::TASKS_BUCKET).await.unwrap();
+    let rev = kv.put(id.key(), serde_json::to_vec(&stored).unwrap().into()).await.unwrap();
+    let output = cli(port, user_creds, &["reply", id.as_str(), "--", "- item"]).await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not waiting on this human"));
+    stored.task.wait.as_mut().unwrap().on = Some("alice".into());
+    stored.event.change = TaskChange::WaitSet {
+        wait: ants_proto::WaitSpec {
+            kind: ants_proto::WaitKind::Person,
+            on: Some("alice".into()),
+            deadline: now + chrono::Duration::hours(1),
+        },
+    };
+    kv.update(id.key(), serde_json::to_vec(&stored).unwrap().into(), rev).await.unwrap();
+    let output = cli(port, user_creds, &["reply", id.as_str(), "--", "- item"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let message = js
+        .get_stream(ants_proto::STREAM)
+        .await
+        .unwrap()
+        .get_last_raw_message_by_subject("ants.inbox.dev-a.alice")
+        .await
+        .unwrap();
+    let sent: ants_proto::Envelope = serde_json::from_slice(&message.payload).unwrap();
+    assert_eq!(sent.to.as_str(), "dev-a");
+    assert_eq!(sent.thread_id, thread);
+    assert_eq!(sent.text, "- item");
+}
+
+#[tokio::test]
+async fn cli_watch_reconnects_to_a_real_service_with_its_scoped_cursor() {
+    use std::io::{BufRead as _, BufReader};
+    use std::process::Stdio;
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let account = KeyPair::new_account();
+    let user = KeyPair::new_user();
+    let service_key = KeyPair::new_user();
+    let dir = ants_test_support::scratch_dir("cli-api-reconnect");
+    let user_creds = dir.join("alice.creds");
+    let service_creds = dir.join("server.creds");
+    creds(&user_creds, &jwt(&account, &user, "alice", false), &user);
+    creds(&service_creds, &jwt(&account, &service_key, "server", true), &service_key);
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    js.create_stream(async_nats::jetstream::stream::Config {
+        name: ants_proto::STREAM.into(),
+        subjects: vec!["ants.>".into()],
+        allow_direct: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    for bucket in
+        [ants_proto::THREADS_BUCKET, ants_proto::READ_BUCKET, ants_proto::HUMANS_BUCKET, ants_proto::DEVICES_BUCKET]
+    {
+        js.create_key_value(async_nats::jetstream::kv::Config {
+            bucket: bucket.into(),
+            history: 5,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+    let service = Service::new(service_config(&account, &dir, &nats.url, &service_creds)).unwrap();
+    let listener = service.bind().await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let running = service.clone();
+    let listener = tokio::spawn(async move { running.accept(listener).await.unwrap() });
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_address = proxy.local_addr().unwrap();
+    let (ready_tx, mut ready_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (drop_tx, drop_rx) = tokio::sync::oneshot::channel();
+    let proxy = tokio::spawn(reconnect_proxy(proxy, address, ready_tx, drop_rx));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ants"))
+        .args([
+            "--server",
+            &format!("http://{proxy_address}"),
+            "--creds",
+            user_creds.to_str().unwrap(),
+            "watch",
+            "--scope",
+            "home:alice",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if line_tx.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let (index, cursor) =
+        tokio::time::timeout(std::time::Duration::from_secs(10), ready_rx.recv()).await.unwrap().unwrap();
+    assert_eq!((index, cursor), (0, None));
+    let home = tokio::time::timeout(std::time::Duration::from_secs(10), line_rx.recv()).await.unwrap().unwrap();
+    assert!(home.contains("alice"), "{home}");
+    service.restore(&account.public_key()).unwrap();
+    drop_tx.send(()).unwrap();
+    let (index, cursor) =
+        tokio::time::timeout(std::time::Duration::from_secs(10), ready_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(index, 1);
+    assert!(cursor.is_some_and(|cursor| !cursor.is_empty()));
+    let home = tokio::time::timeout(std::time::Duration::from_secs(10), line_rx.recv()).await.unwrap().unwrap();
+    assert!(home.contains("alice"), "{home}");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    reader.join().unwrap();
+    proxy.await.unwrap();
+    listener.abort();
+    ants_test_support::remove_scratch(&dir);
+}
+
+#[tokio::test]
+async fn cli_reads_a_real_service_session_with_standard_device_credentials() {
+    let account = KeyPair::new_account();
+    let key = KeyPair::new_user();
+    let directory = std::env::temp_dir().join(format!("ants-cli-api-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let service = Service::new(
+        Config::parse(&format!(
+            "[server]\nlisten = \"127.0.0.1:0\"\ncolony = \"{}\"\nstate_dir = \"{}\"",
+            account.public_key(),
+            directory.display()
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let listener = service.bind().await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let running = service.clone();
+    let listener = tokio::spawn(async move { running.accept(listener).await.unwrap() });
+    let header = data_encoding::BASE64URL_NOPAD.encode(br#"{"typ":"JWT","alg":"ed25519-nkey"}"#);
+    let device = uuid::Uuid::new_v4();
+    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
+    let payload = json!({"iss":account.public_key(),"sub":key.public_key(),"name":"alice","iat":now,"nats":{"type":"user","tags":[format!("ants-device:{device}"),ants_proto::PERMISSIONS_VERSION.tag()],"version":2}});
+    let signed = format!("{header}.{}", data_encoding::BASE64URL_NOPAD.encode(payload.to_string().as_bytes()));
+    let signature = data_encoding::BASE64URL_NOPAD.encode(&account.sign(signed.as_bytes()).unwrap());
+    let jwt = format!("{signed}.{signature}");
+    let creds = directory.join("alice.creds");
+    std::fs::write(&creds, format!("-----BEGIN NATS USER JWT-----\n{jwt}\n------END NATS USER JWT------\n\n-----BEGIN USER NKEY SEED-----\n{}\n------END USER NKEY SEED------\n", key.seed().unwrap())).unwrap();
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_ants"))
+            .args(["--server", &format!("http://{address}"), "--creds", creds.to_str().unwrap(), "doctor"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("credentials: ok alice") && stdout.contains("session: ok alice"), "{stdout}");
+    listener.abort();
+    std::fs::remove_dir_all(directory).unwrap();
+}

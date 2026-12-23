@@ -39,6 +39,12 @@ impl Client {
     /// directory breaks the rules.
     pub async fn teams(&self) -> Result<Directory, TeamError> {
         const WHAT: &str = "reading the team directory";
+        if self.http() {
+            let directory: Option<TeamDirectory> = self.public(WHAT, "GET", "teams", None::<&()>, None).await?;
+            return directory
+                .map(|directory| Directory { directory, revision: 0 })
+                .ok_or_else(|| TeamRefusal::NoDirectory.into());
+        }
         let get = requests::kv_last(self.domain(), TEAMS_BUCKET, TEAM_DIRECTORY_KEY);
         let answer = match Bus(&*self.transport).request(get, REQUEST_WAIT).await {
             Ok(answer) => answer,

@@ -84,6 +84,35 @@ fn a_check_renders_on_one_line_with_its_fixes_indented() {
     );
 }
 
+#[tokio::test]
+async fn service_doctor_never_inspects_node_daemons_harnesses_or_trail_workers() {
+    let home = ants_test_support::scratch_dir("doctor-service-role").canonicalize().unwrap();
+    let setup = Setup {
+        nats: "nats://127.0.0.1:1".into(),
+        creds: None,
+        js_domain: None,
+        human: None,
+        config: home.join("missing.toml"),
+        leaf_config: home.join("missing.conf"),
+        hub_config: home.join("nats.conf"),
+        nats_conf: None,
+        harnesses: true,
+        team: home.join("missing-team"),
+        webhooks: home.join("missing-webhooks.toml"),
+        home: Some(home.clone()),
+        worker: Some(home.join("missing-worker")),
+    };
+    let checks = run_service(&setup).await;
+    assert!(named(&checks, "server").iter().any(|check| check.status == Status::Skip));
+    assert!(named(&checks, "storage").iter().any(|check| check.status == Status::Skip));
+    assert!(
+        !checks
+            .iter()
+            .any(|check| ["ants", "daemon service", "harness", "trail worker"].contains(&check.check.as_str()))
+    );
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 #[cfg(unix)]
 /// The unit files scripts/install-units.sh writes for `args`, installed under `home` for this platform's
 /// manager; false where it has none.

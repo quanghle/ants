@@ -342,7 +342,7 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
         };
     }
     match name {
-        "MessagePage" => page!(super::Message),
+        "MessagePage" => page!(super::SequencedMessage),
         "BoardPage" => page!(crate::Board),
         "TaskPage" => page!(crate::Task),
         "QueuePage" => page!(crate::TaskDue),

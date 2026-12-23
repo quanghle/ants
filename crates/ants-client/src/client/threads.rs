@@ -30,6 +30,28 @@ pub struct ThreadBounds {
 }
 
 impl Client {
+    /// One stored message over HTTP, preserving its wire type.
+    pub async fn http_message(&self, id: &ants_proto::Uuid) -> Result<Option<ants_proto::api::Message>, Error> {
+        if !self.http() {
+            return Err(Error::invalid("reading the message", "HTTP is required"));
+        }
+        self.public("reading the message", "GET", &format!("messages/{id}"), None::<&()>, None).await
+    }
+
+    /// Write a typed message to the HTTP service, returning the stored message.
+    pub async fn http_write_message(
+        &self,
+        message: ants_proto::api::WritableMessage,
+        id: &ants_proto::Uuid,
+    ) -> Result<ants_proto::api::WritableMessage, Error> {
+        if !self.http() {
+            return Err(Error::invalid("writing the message", "HTTP is required"));
+        }
+        self.public("writing the message", "POST", "messages", Some(&message), Some(&id.to_string()))
+            .await?
+            .ok_or_else(|| Error::invalid("writing the message", "service returned no stored message"))
+    }
+
     /// A reader of the stored messages of `thread` alone, from where it started: the stream is read from the time the
     /// thread started ([`ThreadBounds`]) by the batched direct gets a web device may make, not from its first message,
     /// and the entries of other threads in that window are dropped. The stream has no index of a thread's messages,

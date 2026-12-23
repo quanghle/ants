@@ -461,7 +461,7 @@ pub(crate) async fn history(
     before: Option<Uuid>,
     after: Option<Uuid>,
     limit: usize,
-) -> Result<ants_proto::api::Page<Message>> {
+) -> Result<ants_proto::api::Page<ants_proto::api::SequencedMessage>> {
     let head = head(js, Source::Messages).await?;
     let mut rows = Rows::open(js, Source::Messages, 0, head.pos).await?;
     let mut page = VecDeque::new();
@@ -479,7 +479,7 @@ pub(crate) async fn history(
             continue;
         }
         let Some(body) = serde_json::from_slice::<Message>(&row.payload).ok() else { continue };
-        page.push_back((entity.key, body));
+        page.push_back((entity.key, entity.rev, body));
         if after.is_some() && page.len() > limit {
             break;
         }
@@ -500,14 +500,17 @@ pub(crate) async fn history(
     }
     let next_cursor = if more {
         if after.is_some() {
-            page.back().map(|(key, _)| format!("after:{key}"))
+            page.back().map(|(key, _, _)| format!("after:{key}"))
         } else {
-            page.front().map(|(key, _)| key.clone())
+            page.front().map(|(key, _, _)| key.clone())
         }
     } else {
         None
     };
-    Ok(ants_proto::api::Page { items: page.into_iter().map(|(_, body)| body).collect(), next_cursor })
+    Ok(ants_proto::api::Page {
+        items: page.into_iter().map(|(_, seq, message)| ants_proto::api::SequencedMessage { message, seq }).collect(),
+        next_cursor,
+    })
 }
 
 fn frame(

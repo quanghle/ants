@@ -1,6 +1,6 @@
 //! The native HTTP and SSE adapter for the CLI's sans-I/O API seam.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ants_client::api::{Api, ApiError, Event, Events, HttpAnswer, HttpRequest, Pending};
@@ -12,17 +12,33 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsConnector, rustls};
 
+#[derive(Clone)]
 pub(crate) struct HttpApi {
     server: String,
+    device: Option<(String, nkeys::KeyPair)>,
+    clock: Arc<Mutex<Option<chrono::TimeDelta>>>,
 }
 
 impl HttpApi {
+    pub(crate) fn url(&self) -> &str {
+        &self.server
+    }
+
     pub(crate) fn new(server: &str) -> Result<Self> {
         let uri: Uri = server.parse().context("invalid service URL")?;
-        if uri.host().is_none() || !matches!(uri.scheme_str(), Some("http" | "https")) {
+        if uri.host().is_none()
+            || !matches!(uri.scheme_str(), Some("http" | "https"))
+            || uri.query().is_some()
+            || server.contains('#')
+        {
             bail!("the service URL must be http:// or https://");
         }
-        Ok(Self { server: server.trim_end_matches('/').to_owned() })
+        Ok(Self { server: server.trim_end_matches('/').to_owned(), device: None, clock: Arc::new(Mutex::new(None)) })
+    }
+
+    pub(crate) fn with_device(mut self, jwt: String, key: nkeys::KeyPair) -> Self {
+        self.device = Some((jwt, key));
+        self
     }
 
     pub(crate) async fn version(&self) -> Result<ants_proto::api::Version> {
@@ -35,18 +51,70 @@ impl HttpApi {
     }
 
     async fn send(&self, request: HttpRequest) -> Result<Response<Incoming>> {
+        let response = tokio::time::timeout(Duration::from_secs(15), self.send_once(request.clone()))
+            .await
+            .context("service headers timed out")??;
+        if response.status() != hyper::StatusCode::UNAUTHORIZED {
+            return Ok(response);
+        }
+        let status = response.status().as_u16();
+        let headers = response
+            .headers()
+            .iter()
+            .map(|(name, value)| (name.to_string(), String::from_utf8_lossy(value.as_bytes()).into_owned()))
+            .collect();
+        let body = body(response.into_body()).await?;
+        let answer = HttpAnswer { status, headers, body };
+        if let Ok(Some(problem)) = answer.problem()
+            && problem.code == ants_proto::api::ErrorCode::ClockSkew
+            && let Some(time) = problem.server_time
+        {
+            let offset = time.signed_duration_since(chrono::Utc::now());
+            *self.clock.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(offset);
+            return tokio::time::timeout(Duration::from_secs(15), self.send_once(request))
+                .await
+                .context("service headers timed out")?;
+        }
+        Err(answer.into_error().into())
+    }
+
+    async fn send_once(&self, request: HttpRequest) -> Result<Response<Incoming>> {
         let uri: Uri = format!("{}{}", self.server, request.path).parse().context("invalid service URL")?;
         let host = uri.host().context("the service URL has no host")?;
         let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("https") { 443 } else { 80 });
-        let tcp = TcpStream::connect((connect_host(host), port))
+        let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((connect_host(host), port)))
             .await
-            .with_context(|| format!("connecting to {host}:{port}"))?;
+            .with_context(|| format!("connecting to service {}: timed out", self.server))?
+            .with_context(|| format!("connecting to service {} ({host}:{port})", self.server))?;
         let mut builder = Request::builder()
             .method(Method::from_bytes(request.method.as_bytes())?)
             .uri(uri.path_and_query().map_or("/", |path| path.as_str()))
             .header("Host", uri.authority().context("the service URL has no authority")?.as_str());
+        let content_type = request.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type"));
         for (name, value) in request.headers {
             builder = builder.header(name, value);
+        }
+        if let Some((jwt, key)) = &self.device
+            && request.path.starts_with("/v1/colonies/")
+            && ants_proto::api::route(&request.method, &request.path)
+                .is_some_and(|route| route.policy.auth == ants_proto::api::Auth::Device)
+        {
+            let offset = *self.clock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = chrono::Utc::now() + offset.unwrap_or_default();
+            let timestamp = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let nonce = uuid::Uuid::new_v4().to_string();
+            let bytes =
+                ants_proto::api::signing_bytes(&request.method, &request.path, &request.body, &timestamp, &nonce);
+            let signature = data_encoding::BASE64URL_NOPAD.encode(&key.sign(&bytes)?);
+            builder = builder
+                .header("Authorization", format!("Ants-Device {jwt}"))
+                .header("X-Ants-Timestamp", timestamp)
+                .header("X-Ants-Nonce", nonce)
+                .header("X-Ants-Signature", signature);
+        }
+        builder = builder.header("Ants-Protocol", ants_proto::api::PROTOCOL);
+        if !request.body.is_empty() && !content_type {
+            builder = builder.header("Content-Type", "application/json");
         }
         let request = builder.body(Full::new(Bytes::from(request.body)))?;
         if uri.scheme_str() == Some("https") {
@@ -96,23 +164,27 @@ fn tls() -> Result<TlsConnector> {
 }
 
 impl Api for HttpApi {
+    fn http(&self) -> bool {
+        true
+    }
+
     fn call(&self, request: HttpRequest) -> Pending<'_, Result<HttpAnswer, ApiError>> {
         Box::pin(async move {
-            let response = self.send(request).await.map_err(other)?;
+            let response = self.send(request).await.map_err(api_error)?;
             let status = response.status().as_u16();
             let headers = response
                 .headers()
                 .iter()
                 .map(|(name, value)| (name.to_string(), String::from_utf8_lossy(value.as_bytes()).into_owned()))
                 .collect();
-            let body = response.into_body().collect().await.map_err(other)?.to_bytes().to_vec();
+            let body = body(response.into_body()).await.map_err(api_error)?;
             Ok(HttpAnswer { status, headers, body })
         })
     }
 
     fn stream(&self, request: HttpRequest) -> Pending<'_, Result<Box<dyn Events>, ApiError>> {
         Box::pin(async move {
-            let response = self.send(request).await.map_err(other)?;
+            let response = self.send(request).await.map_err(api_error)?;
             if response.status() != hyper::StatusCode::OK {
                 let status = response.status().as_u16();
                 let headers = response
@@ -120,7 +192,7 @@ impl Api for HttpApi {
                     .iter()
                     .map(|(name, value)| (name.to_string(), String::from_utf8_lossy(value.as_bytes()).into_owned()))
                     .collect();
-                let body = response.into_body().collect().await.map_err(other)?.to_bytes().to_vec();
+                let body = body(response.into_body()).await.map_err(api_error)?;
                 return Err(HttpAnswer { status, headers, body }.into_error());
             }
             Ok(Box::new(Stream {
@@ -128,6 +200,7 @@ impl Api for HttpApi {
                 pending: String::new(),
                 partial: Vec::new(),
                 cursor: None,
+                activity: std::time::Instant::now(),
             }) as Box<dyn Events>)
         })
     }
@@ -137,11 +210,69 @@ fn other(error: impl std::fmt::Display) -> ApiError {
     ApiError::Other(error.to_string())
 }
 
+async fn body(body: Incoming) -> Result<Vec<u8>> {
+    tokio::time::timeout(Duration::from_secs(15), body.collect())
+        .await
+        .context("service body timed out")?
+        .map_err(transport)
+        .map_err(anyhow::Error::from)
+        .map(|body| body.to_bytes().to_vec())
+}
+
+fn transport(error: hyper::Error) -> ApiError {
+    if transient_hyper(&error) { ApiError::Other(format!("transport: {error}")) } else { other(error) }
+}
+
+fn transient_hyper(error: &hyper::Error) -> bool {
+    error.is_closed()
+        || error.is_incomplete_message()
+        || error.is_timeout()
+        || error.is_canceled()
+        || std::error::Error::source(error).is_some_and(|source| source.downcast_ref::<std::io::Error>().is_some())
+}
+
+fn api_error(error: anyhow::Error) -> ApiError {
+    match error.downcast::<ApiError>() {
+        Ok(error) => error,
+        Err(error) => {
+            if error.downcast_ref::<tokio::time::error::Elapsed>().is_some() {
+                return ApiError::Other(format!("transport: {error:#}"));
+            }
+            if let Some(io) = error.downcast_ref::<std::io::Error>()
+                && matches!(
+                    io.kind(),
+                    std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::NotConnected
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::AddrNotAvailable
+                        | std::io::ErrorKind::HostUnreachable
+                        | std::io::ErrorKind::NetworkUnreachable
+                )
+            {
+                return ApiError::Other(format!("transport: {error:#}"));
+            }
+            if let Some(hyper) = error.downcast_ref::<hyper::Error>()
+                && transient_hyper(hyper)
+            {
+                return ApiError::Other(format!("transport: {error:#}"));
+            }
+            other(format!("{error:#}"))
+        }
+    }
+}
+
 struct Stream {
     body: Incoming,
     pending: String,
     partial: Vec<u8>,
     cursor: Option<String>,
+    activity: std::time::Instant,
 }
 
 impl Events for Stream {
@@ -166,7 +297,10 @@ impl Events for Stream {
                         }
                         return Err(ApiError::Closed);
                     };
-                    let data = frame.map_err(other)?.into_data().unwrap_or_default();
+                    let data = frame.map_err(transport)?.into_data().unwrap_or_default();
+                    if !data.is_empty() {
+                        self.activity = std::time::Instant::now();
+                    }
                     self.partial.extend_from_slice(&data);
                     match std::str::from_utf8(&self.partial) {
                         Ok(text) => {
@@ -192,6 +326,10 @@ impl Events for Stream {
 
     fn cursor(&self) -> Option<&str> {
         self.cursor.as_deref()
+    }
+
+    fn since_activity(&self) -> Option<Duration> {
+        Some(self.activity.elapsed())
     }
 }
 
@@ -461,6 +599,112 @@ mod tests {
         let result = api.stream(HttpRequest::new("GET", "/v1/colonies/test/events", Vec::new())).await.err().unwrap();
         assert!(matches!(&result, ApiError::Problem(problem) if problem.code == ants_proto::api::ErrorCode::NotYours));
         assert_eq!(result.http_answer().unwrap().status, 403);
+        fake.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn authenticated_calls_sign_the_exact_path_query_and_body_with_the_device_key() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let key = nkeys::KeyPair::new_user();
+        let public = key.public_key();
+        let fake = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            let headers = String::from_utf8(request).unwrap();
+            let original = headers.clone();
+            assert!(headers.starts_with("POST /prefix/v1/colonies/test/messages?scope=task%3Aa-1 HTTP/1.1\r\n"));
+            let header = |name: &str| {
+                original
+                    .lines()
+                    .find_map(|line| {
+                        line.split_once(": ")
+                            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                            .map(|(_, value)| value.to_owned())
+                    })
+                    .unwrap()
+            };
+            let timestamp = header("x-ants-timestamp");
+            let nonce = header("x-ants-nonce");
+            let signature = header("x-ants-signature");
+            let signing = ants_proto::api::signing_bytes(
+                "POST",
+                "/v1/colonies/test/messages?scope=task%3Aa-1",
+                b"{}",
+                &timestamp,
+                &nonce,
+            );
+            let signature = data_encoding::BASE64URL_NOPAD.decode(signature.as_bytes()).unwrap();
+            nkeys::KeyPair::from_public_key(&public).unwrap().verify(&signing, &signature).unwrap();
+            assert!(header("authorization").starts_with("Ants-Device "));
+            assert_eq!(header("idempotency-key"), "stable");
+            let body = b"{}";
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
+            assert_eq!(body, b"{}");
+        });
+        let api = HttpApi::new(&format!("{server}/prefix")).unwrap().with_device("jwt".into(), key);
+        let request = HttpRequest::new("POST", "/v1/colonies/test/messages?scope=task%3Aa-1", b"{}".to_vec())
+            .header("Idempotency-Key", "stable");
+        assert_eq!(api.call(request).await.unwrap().body, b"{}");
+        fake.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_clock_skew_adopts_the_service_time_and_retries_with_the_same_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let key = nkeys::KeyPair::new_user();
+        let public = key.public_key();
+        let service_time = chrono::Utc::now() + chrono::Duration::hours(1);
+        let fake = tokio::spawn(async move {
+            let mut timestamps = Vec::new();
+            for index in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                let request = String::from_utf8(request).unwrap();
+                let header = |name: &str| {
+                    request
+                        .lines()
+                        .find_map(|line| {
+                            line.split_once(": ")
+                                .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                                .map(|(_, value)| value.to_owned())
+                        })
+                        .unwrap()
+                };
+                let timestamp = header("x-ants-timestamp");
+                let nonce = header("x-ants-nonce");
+                let signature = header("x-ants-signature");
+                let bytes = ants_proto::api::signing_bytes("GET", "/v1/colonies/test/session", b"", &timestamp, &nonce);
+                let signature = data_encoding::BASE64URL_NOPAD.decode(signature.as_bytes()).unwrap();
+                nkeys::KeyPair::from_public_key(&public).unwrap().verify(&bytes, &signature).unwrap();
+                timestamps.push(chrono::DateTime::parse_from_rfc3339(&timestamp).unwrap().to_utc());
+                if index == 0 {
+                    let body = serde_json::json!({"type":"about:blank","status":401,"title":"clock_skew","code":"clock_skew","server_time":service_time});
+                    let body = body.to_string();
+                    let response = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/problem+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                } else {
+                    socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                        .await
+                        .unwrap();
+                }
+            }
+            assert!(timestamps[1].signed_duration_since(timestamps[0]).num_seconds() >= 3599);
+        });
+        let api = HttpApi::new(&server).unwrap().with_device("jwt".into(), key);
+        let request = HttpRequest::new("GET", "/v1/colonies/test/session", Vec::new());
+        assert_eq!(api.call(request).await.unwrap().status, 200);
         fake.await.unwrap();
     }
 

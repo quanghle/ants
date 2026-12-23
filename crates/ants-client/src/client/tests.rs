@@ -19,6 +19,137 @@ use crate::error::ErrorKind;
 use crate::p;
 use crate::sealed::State;
 
+#[test]
+fn public_http_client_routes_task_and_team_reads_without_bus_operations() {
+    #[derive(Default)]
+    struct Http(Rc<RefCell<Vec<HttpRequest>>>);
+    impl Api for Http {
+        fn http(&self) -> bool {
+            true
+        }
+
+        fn call(&self, request: HttpRequest) -> Pending<'_, Result<HttpAnswer, ApiError>> {
+            self.0.borrow_mut().push(request.clone());
+            let body = if request.path.ends_with("/teams") {
+                serde_json::to_vec(&ants_proto::TeamDirectory::default()).unwrap()
+            } else if request.path.ends_with("/ants") {
+                br#"{"items":[],"next_cursor":"next"}"#.to_vec()
+            } else {
+                b"{\"items\":[]}".to_vec()
+            };
+            Box::pin(async move { Ok(HttpAnswer::new(200, body)) })
+        }
+        fn stream(&self, _: HttpRequest) -> Pending<'_, Result<Box<dyn Events>, ApiError>> {
+            panic!("public reads must not subscribe to the bus")
+        }
+    }
+    let http = Http::default();
+    let calls = http.0.clone();
+    let client = Client::new(
+        Rc::new(http),
+        Session {
+            human: p("alice"),
+            domain: None,
+            account: Some("A".into()),
+            name: "cli".into(),
+            capabilities: crate::device::Capabilities::all(),
+            web: false,
+        },
+    );
+    block_on(client.connect()).unwrap();
+    assert!(block_on(client.boards()).unwrap().is_empty());
+    assert!(block_on(client.teams()).unwrap().directory.teams.is_empty());
+    assert!(block_on(client.colony()).unwrap().is_empty());
+    assert_eq!(
+        calls.borrow().iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+        ["/v1/colonies/A/boards", "/v1/colonies/A/teams", "/v1/colonies/A/ants", "/v1/colonies/A/ants?cursor=next"]
+    );
+}
+
+#[test]
+fn public_http_pages_fail_on_later_404_or_repeated_cursor() {
+    struct Http(bool);
+    impl Api for Http {
+        fn http(&self) -> bool {
+            true
+        }
+        fn call(&self, request: HttpRequest) -> Pending<'_, Result<HttpAnswer, ApiError>> {
+            let status = if request.path.contains("cursor=") && self.0 { 404 } else { 200 };
+            Box::pin(async move { Ok(HttpAnswer::new(status, br#"{"items":[],"next_cursor":"next"}"#.to_vec())) })
+        }
+        fn stream(&self, _: HttpRequest) -> Pending<'_, Result<Box<dyn Events>, ApiError>> {
+            panic!("no stream")
+        }
+    }
+    for missing in [true, false] {
+        let client = Client::new(
+            Rc::new(Http(missing)),
+            Session {
+                human: p("alice"),
+                domain: None,
+                account: Some("A".into()),
+                name: "cli".into(),
+                capabilities: crate::device::Capabilities::all(),
+                web: false,
+            },
+        );
+        let error = block_on(client.boards()).unwrap_err();
+        assert!(matches!(error.kind, ErrorKind::Invalid(_)));
+        assert!(error.to_string().contains(if missing { "not found" } else { "repeated" }));
+    }
+}
+
+#[test]
+fn public_http_send_stores_attachments_before_publishing_the_envelope() {
+    #[derive(Default)]
+    struct Http(Rc<RefCell<Vec<HttpRequest>>>);
+    impl Api for Http {
+        fn http(&self) -> bool {
+            true
+        }
+        fn call(&self, request: HttpRequest) -> Pending<'_, Result<HttpAnswer, ApiError>> {
+            self.0.borrow_mut().push(request.clone());
+            let body = if request.path.ends_with("/messages") {
+                let message: ants_proto::api::WritableMessage = serde_json::from_slice(&request.body).unwrap();
+                serde_json::to_vec(&message).unwrap()
+            } else {
+                b"{}".to_vec()
+            };
+            Box::pin(async move { Ok(HttpAnswer::new(200, body)) })
+        }
+        fn stream(&self, _: HttpRequest) -> Pending<'_, Result<Box<dyn Events>, ApiError>> {
+            panic!("no stream")
+        }
+    }
+    let http = Http::default();
+    let calls = http.0.clone();
+    let client = Client::new(
+        Rc::new(http),
+        Session {
+            human: p("alice"),
+            domain: None,
+            account: Some("A".into()),
+            name: "cli".into(),
+            capabilities: crate::device::Capabilities::all(),
+            web: false,
+        },
+    );
+    let attachment = ants_proto::Attachment::new("a.txt", "text/plain", 3, "0".repeat(64)).unwrap();
+    let sent = block_on(client.send_with_attachments(
+        Send { to: Some(p("dev-a")), text: "x".into(), ..Send::default() },
+        vec![(attachment.clone(), b"abc".to_vec())],
+    ))
+    .unwrap();
+    assert_eq!(sent.envelope.attachments.as_slice(), std::slice::from_ref(&attachment));
+    let requests = calls.borrow();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].path.contains("attachments?id="));
+    assert!(requests[0].path.contains("message=ants.inbox.dev-a.alice"));
+    assert_eq!(requests[0].body, b"abc");
+    assert_eq!(requests[0].headers.iter().find(|(k, _)| k == "Idempotency-Key").unwrap().1, attachment.id.to_string());
+    assert!(requests[1].path.ends_with("/messages"));
+}
+
 /// A message a stream of the [`Server`] stored.
 struct Kept {
     stream: String,

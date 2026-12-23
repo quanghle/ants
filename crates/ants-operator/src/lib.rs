@@ -126,7 +126,12 @@ pub fn service_args(args: Vec<String>) -> Result<()> {
     if matches!(command, Some("serve" | "keeper" | "db")) {
         anyhow::bail!("{}: the service implementation is owned by a later service task", command.unwrap());
     }
+    let service_doctor = command == Some("doctor");
     drop(options);
+    let mut args = args;
+    if service_doctor {
+        args.push("--service-role".into());
+    }
     execute(Some(args))
 }
 

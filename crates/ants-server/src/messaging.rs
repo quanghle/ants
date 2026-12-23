@@ -66,6 +66,8 @@ pub(crate) async fn handle(
             let limit = limit(path)?;
             let after = query(path, "after")
                 .first()
+                .copied()
+                .or_else(|| query(path, "cursor").first().copied())
                 .map(|s| decode(s).parse::<u64>())
                 .transpose()
                 .map_err(|_| failure(ErrorCode::InvalidRequest))?;
@@ -100,7 +102,7 @@ pub(crate) async fn handle(
             .await?;
             page(messages)
         }
-        ("PUT", "/v1/colonies/{c}/read-marks/{name}") => read_mark(&request).await,
+        ("GET" | "PUT", "/v1/colonies/{c}/read-marks/{name}") => read_mark(&request).await,
         ("POST", "/v1/colonies/{c}/reactions") => reaction(&request).await,
         ("POST", "/v1/colonies/{c}/attachments") => attachment_write(&request).await,
         ("GET", "/v1/colonies/{c}/attachments/{id}") => attachment_read(&request).await,
@@ -525,13 +527,16 @@ async fn read_mark(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
     if !principal.owns(user.as_str()) {
         return Err(failure(ErrorCode::NotYours));
     }
-    let value: ReadMarker = serde_json::from_slice(body).map_err(|_| failure(ErrorCode::InvalidRequest))?;
     let kv = DirectKv::new(js, domain, READ_BUCKET).await.map_err(unavailable)?;
     let (current, rev) = kv.lookup_last(user.as_str()).await.map_err(unavailable)?;
-    let previous = match current {
+    let previous: ReadMarker = match current {
         Lookup::Value(bytes) => serde_json::from_slice(&bytes).map_err(unavailable)?,
         _ => ReadMarker::default(),
     };
+    if r.route.method == "GET" {
+        return with_rev(json(previous)?, rev);
+    }
+    let value: ReadMarker = serde_json::from_slice(body).map_err(|_| failure(ErrorCode::InvalidRequest))?;
     if rev != 0 && value == previous {
         return with_rev(json(value)?, rev);
     }
@@ -882,7 +887,18 @@ async fn find_message(
 
 fn page(messages: Vec<(u64, serde_json::Value)>) -> ApiResult<Response<Body>> {
     let next_cursor = messages.last().map(|(seq, _)| seq.to_string());
-    json(api::Page { items: messages.into_iter().map(|(_, e)| e).collect::<Vec<_>>(), next_cursor })
+    json(api::Page {
+        items: messages
+            .into_iter()
+            .map(|(seq, mut value)| {
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("seq".into(), seq.into());
+                }
+                value
+            })
+            .collect::<Vec<_>>(),
+        next_cursor,
+    })
 }
 
 fn with_rev(mut response: Response<Body>, rev: u64) -> ApiResult<Response<Body>> {

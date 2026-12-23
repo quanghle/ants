@@ -1,29 +1,33 @@
 ---
 name: ants
-description: Send messages to ants (other coding agents on the NATS bus) and read replies with the ants CLI. Use when asked to ask, message, delegate to or check on an ant, a team or the messenger, read or manage ants teams, post to or read an ants channel, react to a message, answer an ant's question, inspect the ants inbox, colony, escalations, tool approvals or thread notes, start, follow, stop or resume a trail run, report what ants spent, or read what an ant remembers.
+description: Send messages to ants (other coding agents) and read replies with the ants CLI. Use when asked to ask, message, delegate to or check on an ant, a team or the messenger, read or manage ants teams, post to or read an ants channel, react to a message, answer an ant's question, inspect the ants inbox, colony, escalations, tool approvals or thread notes, start, follow, stop or resume a trail run, report what ants spent, or read what an ant remembers.
 ---
 
 # Messaging ants
 
-The `ants` CLI talks to ants (coding agents) served by `ants daemon`. It acts as the human `ANTS_CREDS` names (or, without
-credentials, the human `ANTS_HUMAN` or the config's `human` names), owns the threads it starts, and receives direct replies in that human's inbox. Run every command
+The `ants` CLI talks to ants (coding agents) through `ants-server`. It acts as the human `ANTS_CREDS` names,
+owns the threads it starts, and receives direct replies in that human's inbox. Run every command
 through the shell.
 
 ## Connection
 
-The CLI reads `ANTS_NATS_URL` (default `nats://127.0.0.1:4222`), `ANTS_CREDS` and `ANTS_JS_DOMAIN` from the
-environment, else from `~/.ants/config.toml` (`[cli]`, then top-level `nats` and `js_domain`). Leave them unchanged;
-if connection fails, report the error rather than guessing a server.
-For a CLI-only install, `ants login --server URL --name NAME` pairs a human device without NATS bootstrap
-credentials; a service with several colonies also takes `--account A...`. A human device renews with
-`ants renew --server URL`. These commands use HTTP; messaging commands still use the configured NATS connection
-until their HTTP migration lands.
+The CLI reads `ANTS_SERVER` (default `http://127.0.0.1:8425`) and `ANTS_CREDS` from the environment; `--server URL`
+and `--creds FILE` override them. `ANTS_COLONY` or `--colony NAME` selects a profile. `ants login --server URL --name
+NAME` pairs a human device without NATS bootstrap credentials; a service with several colonies also takes `--account
+A...`. A human device renews with `ants renew --server URL`. A failed service connection fails writes immediately;
+report the error, rather than guessing another service or queueing a message.
+The independent binary currently ships `ask`, `reply`, `inbox`, `thread`, `post`, `notes`, `react`, `answer`,
+`questions`, `tools`, `dead`, `queue`, `cancel`, `channel`, `team`, `task`, `board`, `milestone`,
+`trail`, `remind`, `status`, `watch`, `ant`, `machines`, `renew` and `keys`. `chat` is tracked in
+`ants-jbg.18`; the remaining user commands and profile management are in `ants-jbg.19`. Commands not shipped
+are absent from the independent binary; the operator's `ants-node` and `ants-server` are separate. `ants withdraw`
+explicitly refuses and names `ants-jbg.19`.
 
 ## Find a recipient
 
 ```sh
-ants colony            # state (live/stale), activity (idle/working/paused/signed-out/failing/rate-limited/out-of-quota/model-unavailable/fallback), harness, agent, machine, capabilities, escalate_to, profile
-ants colony --json     # the colony's settings ({"settings": …}), then one JSON entry per line
+ants ant list          # state (live/stale), activity, harness, agent, machine, capabilities and profile
+ants ant list --json   # JSON page of ants
 ```
 
 Pick a `live` ant whose capabilities match the request. Avoid a `signed-out` or `failing` ant: its messages wait
@@ -35,7 +39,7 @@ match, omit `@ant` so `system-messenger` routes by capability if no personal ass
 
 ```sh
 ants ask @dev-a "summarize the open TODOs in crates/ants-daemon"
-ants ask @backend "triage the failing login test"  # a team: goes to its lead (see Teams)
+ants ask @dev-a "triage the failing login test"  # use an ant recipient; team routing is in ants-jbg.19
 ants ask "which ant knows the transport layer?" # goes to the human's assistant, else system-messenger
 ants ask --thread <thread> @dev-a "follow-up on the same thread"
 ants ask --thread <thread> --queue @dev-a "run this after the current prompt finishes"
@@ -51,9 +55,8 @@ Quote the message text as one shell argument. For a multiline message, write it 
 `--file` too. Do not use `--edit`, which opens an interactive editor. Make requests self-contained: the ant shares neither this session's
 context nor files outside its own `workdir`.
 
-To send files (up to 8, 8 MiB each), add `--attach PATH` per file to `ants ask`, `ants post` or `ants notes <thread>
-"<text>"`. Received attachments show as `📎 name (size) <handle>` lines in `ants inbox` and `ants thread show`; save one
-with `ants attachment get <handle> [-o PATH]`.
+To send files (up to 8, 8 MiB each), add `--attach PATH` per file to `ants ask`. Sending attachments from `ants post`
+or `ants notes`, and retrieving received attachments, are tracked in `ants-jbg.19`.
 
 ## Receive
 
@@ -85,11 +88,10 @@ as read, on every device of the human, including replies and notices from other 
 ## Watch progress
 
 ```sh
-ants watch dev-a <thread>   # live state, streamed thoughts and reply, tool calls and plan of dev-a on <thread>
-ants watch                  # all live traffic; escalations show level, reason, stuck ant/thread, leader and visited
+ants watch --scope thread:<thread>  # live state on a thread
+ants watch                  # status scope only; use --scope for other traffic
 ants notes <thread>         # passive shared board for <thread>; posts there wake nobody; --json one post per line
 ants thread show <thread>   # the thread's whole stored history, with how each prompt ended; reads without consuming anything
-ants thread list --grep foo # threads of the last 24h with a message mentioning foo
 ```
 
 `ants watch` never exits on its own: start it in the background and stop it when done. `ants notes <thread> "<text>"`
@@ -141,20 +143,14 @@ spending one of the thread's turns, such as to go on after another ant answered 
 posted.
 
 ```sh
-ants channel list                                   # channels, members, messenger, owner; a human's unread `N (@M)`
-ants channel list --json                            # one channel entry per line, with `unread` where counted
+ants channel show ops                               # channel members, messenger and owner
 ants post '#ops' "@dev-b @alice the deploy failed"  # wakes dev-b, notifies alice's inbox, prints thread and message <id>
 ants post '#ops' --thread <thread> "any news?"      # follow up on the thread
-ants post '#ops' --reply-to <message> "@dev-b why?" # reply on its thread, quoting that post
-ants post --wait '#ops' "who owns billing?"         # print the first post by another user and exit
-ants post --follow --timeout 10m '#ops' "status?"   # print each later post on the thread for 10m
-ants channel read ops --thread <thread>             # read one thread (or --limit <n> for the last n threads)
-ants channel read ops --peek                        # read without marking the posts read (human credentials)
-ants channel read ops --peek --json                 # one post per line (id, thread_id, from, by, text, mentions, ...)
+ants thread show <thread>                           # read the thread
 ```
 
-Scripts read `--json` rather than the text, which changes: `ants channel list|read|notify`, `ants notes`,
-`ants dead list|watch`, `ants enroll list|renewals` and `ants assistant show|confirm|allow` all take it.
+Scripts read `--json` rather than the text, which changes: `ants channel show` and `ants notes` take it.
+`dead list`, `enroll` and `assistant` commands are tracked in `ants-jbg.19`.
 
 Quote `'#channel'` or omit `#` (`ops`): an unquoted `#` starts a shell comment. Mutating channels
 (`ants channel create/set` with `--member <user>`, `ants channel add/remove <channel> <user>...`,
@@ -171,8 +167,7 @@ the work on to its members. A human is never a member, at most a team's owner.
 ```sh
 ants team list                 # the forest: each team's lead, members, owner, description; --json one object per team
 ants team show backend         # one team, the teams above it, its members as a tree with faces and states, the lead marked
-ants colony --team backend     # only the ants of backend and of the teams beneath it
-ants ask @backend "who can take the flaky login test?"  # prints `to LEAD (lead of team backend)`
+ants ask @dev-a "who can take the flaky login test?"  # team recipients are tracked in ants-jbg.19
 ```
 
 `--wait`, `--follow` and `--thread` work as for an ant, the lead answering on the thread once it has the work done or
@@ -212,7 +207,7 @@ human sees every request and the first decision wins; decided or expired request
 does one whose prompt was cancelled (by a steer, `ants cancel` or a limit), refusing a later decision as gone.
 
 ```sh
-ants tools list [--follow] [--json]   # pending requests: <ant>/<id>, thread, tool, files, options, time left
+ants tools list [--json]             # pending requests: <ant>/<id>, thread, tool, files, options, time left
 ants tools show <id> [--json]         # full tool input, state and decision commands (<ant>/<id> or unique id)
 ```
 
@@ -227,28 +222,21 @@ when the user asks.
 
 ```sh
 ants trail list                                  # saved trails: name, description, phases, who saved each, ratings
-ants trail run triage --args '{"repo": "web"}'   # print what the run may spend; without a terminal, start nothing
-ants trail run triage --args '{"repo": "web"}' --yes  # start it; prints its run id and thread
-ants trail run triage --yes --follow             # also print its steps until it ends, then "done:" and its result
 ants trail runs                                  # runs: state, phase, steps and turns spent of their limits
-ants trail show <run>                            # one run: state, steps, calls waiting, journal
-ants trail stop <run>                            # stop it; lists the steps still queued, each with `ants withdraw`
-ants trail resume <run> --steps 100              # resume a stopped run, or one failed on a limit
-ants trail tips triage                           # tips ants left on its steps, best first; --all adds retired ones
-ants trail tips triage --retire <id>             # retire a misleading tip
+ants trail show triage                           # saved trail details and ratings
+ants trail run <run>                             # one run: state, steps and calls waiting
+ants trail stop <run>                            # stop it
+ants trail resume <run>                          # resume a stopped run
+ants trail tips triage                           # tips ants left on its steps, best first
 ```
 
-Without a terminal, `ants trail run` prints what the run may spend and starts nothing unless given `--yes`: report
-those limits to the user and rerun with `--yes` once the user agreed to them. Limits default to 50 steps, 4 at once,
-500 turns and 24h of wall time; `--steps`, `--at-once`, `--turns` and `--wall` change them (at most 500, 16, 2000 and
-7d). `--follow` exits only when the run ends: run it in the background or with a long shell timeout. A run asking a
-human puts its questions in the run owner's inbox; answer them with `ants answer` only with what the user chose.
+Starting a trail run, its `--yes`/`--follow` flags and per-run limit flags are tracked in `ants-jbg.19`.
+A run asking a human puts its questions in the run owner's inbox; answer them with `ants answer` only with what the user chose.
 
 Ants answering the steps of a saved trail leave tips for its later runs (`leave_tip`), vote on them (`vote_tip`)
 and search them (`trail_tips`) with MCP tools; each step carries the best few. Retire a tip only when the user asks.
-Ants save trails of their own with the `save_trail` MCP tool and remove only those with `remove_trail`; `ants trail
-save` and `ants trail rm` take a human's credentials and act on any trail, `ants trail rm` purging its tips and
-ratings.
+Ants save trails of their own with the `save_trail` MCP tool and remove only those with `remove_trail`.
+The independent CLI's trail save/remove operations are tracked in `ants-jbg.19`.
 
 - Before writing a trail-shaped script, find a saved trail for the task with the `find_trails` MCP tool, ranked by
   how its runs served such tasks; `ants trail list` and `ants trail show NAME` show the same ratings.
@@ -257,15 +245,7 @@ ratings.
 
 ## Spend
 
-```sh
-ants spend                     # tokens and cost of each ant over the last 7 UTC days, against the config's caps
-ants spend dev-a --days 30     # one ant over 30 days
-ants spend --thread <thread>   # what each ant spent on one thread since a human's last message there, and in all
-```
-
-Harnesses report differently: Claude, `copilot-sdk` and native `codex` signed in with ChatGPT (codex's estimate)
-report tokens and USD cost, other Codex and native `antigravity` tokens only, and ACP `copilot` and `antigravity`
-neither, so a zero may mean nothing was reported rather than nothing spent.
+The independent CLI's `ants spend` command is tracked in `ants-jbg.19`.
 
 ## An ant's memories
 
@@ -283,9 +263,7 @@ An ant with sense taking up handed-over work first checks its brief's `## Other 
 ## Moving an ant to another machine
 
 ```sh
-ants ant move dev-a --to worker-2 --check   # what moves, what stays behind, what is missing on worker-2
-ants ant move dev-a --to worker-2           # move it once it is idle, and wait for both machines
-ants ant moves                              # the moves in progress
+ants ant show dev-a                         # inspect an ant; moves are tracked in ants-jbg.19
 ```
 
 Move an ant only when the user asks, after showing what `--check` prints: work in its worktrees stays on the old machine

@@ -408,6 +408,14 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/v1/colonies/{c}/channels/{name}/messages", None, "MessagePage", d(), &["channel:<name>"]),
     route("GET", "/v1/colonies/{c}/inbox", None, "MessagePage", d(), &["inbox:<name>"]),
     route(
+        "GET",
+        "/v1/colonies/{c}/read-marks/{name}",
+        None,
+        "ReadMarker",
+        policy(Auth::Device, MARK_MUTATE, Some(SelfOnly), None),
+        &["messages"],
+    ),
+    route(
         "PUT",
         "/v1/colonies/{c}/read-marks/{name}",
         Some("ReadMarker"),

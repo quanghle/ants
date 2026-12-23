@@ -1,0 +1,2929 @@
+//! CLI commands over the public HTTP contract and the scoped event stream.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use ants_client::api::{Api, ApiError, Event, Events, HttpRequest};
+use ants_proto::api::{ChangeOp, EntityKind, WritableMessage};
+use ants_proto::{ChannelPost, NotesPost, TaskDraft, TaskOp, TaskRequest, UserId};
+use anyhow::{Context, Result, bail};
+use nkeys::{KeyPair, XKey};
+use serde::Serialize;
+
+use crate::http::HttpApi;
+
+macro_rules! command_args {
+    ($name:ident { $($(#[$attr:meta])* $field:ident : $kind:ident $ty:ty),* $(,)? }) => {
+        #[derive(clap::Args, Debug, Default)]
+        pub(crate) struct $name { $( $(#[$attr])* $field: $ty, )* }
+        impl From<$name> for Args {
+            fn from(command: $name) -> Self {
+                let mut args = Args::default();
+                let _ = &command;
+                let _ = &mut args;
+                $(command_args!(@put args, command.$field, $kind, $field);)*
+                args
+            }
+        }
+    };
+    (@put $args:ident, $field:expr, pos, $name:ident) => { $args.values.push(format!("\0{}", $field)); };
+    (@put $args:ident, $field:expr, default, $name:ident) => { $args.values.push(format!("\0{}", $field)); };
+    (@put $args:ident, $field:expr, maybe, $name:ident) => { if let Some(value) = $field { $args.values.push(format!("\0{value}")); } };
+    (@put $args:ident, $field:expr, many, $name:ident) => { $args.values.extend($field.into_iter().map(|value| format!("\0{value}"))); };
+    (@put $args:ident, $field:expr, opt, $name:ident) => {
+        if let Some(value) = $field { $args.values.extend([format!("--{}", stringify!($name).replace('_', "-")), value.to_string()]); }
+    };
+    (@put $args:ident, $field:expr, path, $name:ident) => {
+        if let Some(value) = $field { $args.values.extend([format!("--{}", stringify!($name).replace('_', "-")), value.to_string_lossy().into_owned()]); }
+    };
+    (@put $args:ident, $field:expr, pathpos, $name:ident) => {
+        if let Some(value) = $field { $args.values.push(format!("\0{}", value.to_string_lossy())); }
+    };
+    (@put $args:ident, $field:expr, pathlist, $name:ident) => {
+        for value in $field { $args.values.extend([format!("--{}", stringify!($name).replace('_', "-")), value.to_string_lossy().into_owned()]); }
+    };
+    (@put $args:ident, $field:expr, flag, use_it) => { if $field { $args.values.push("--use".to_owned()); } };
+    (@put $args:ident, $field:expr, flag, $name:ident) => {
+        if $field { $args.values.push(format!("--{}", stringify!($name).replace('_', "-"))); }
+    };
+    (@put $args:ident, $field:expr, list, $name:ident) => {
+        for value in $field { $args.values.extend([format!("--{}", stringify!($name).replace('_', "-")), value.to_string()]); }
+    };
+}
+
+async fn tools_list(api: &HttpApi, base: &str, args: &[String]) -> Result<()> {
+    let closed = closed_tools(api, base).await?;
+    let page = filtered_page(api, base, "messages", args, async |item| {
+        if item.get("tool").is_none() || item.get("options").is_none() || item.get("cancelled_at").is_some() {
+            return Ok(false);
+        }
+        let id = item.get("id").and_then(serde_json::Value::as_str);
+        if id.is_some_and(|id| closed.contains(id)) {
+            return Ok(false);
+        }
+        let expires = item.get("expires_at").and_then(serde_json::Value::as_str);
+        let pending = expires
+            .and_then(|expires| chrono::DateTime::parse_from_rfc3339(expires).ok())
+            .is_some_and(|expires| expires > chrono::Utc::now());
+        Ok(pending)
+    })
+    .await?;
+    output(page)
+}
+
+command_args!(Doctor { #[arg(long)] json: flag bool });
+command_args!(Login { operation: maybe Option<String>, target: maybe Option<String>, #[arg(long)] name: opt Option<String>, #[arg(long)] account: opt Option<String>, #[arg(long)] admin: flag bool, #[arg(long)] grant: opt Option<String>, #[arg(long)] label: opt Option<String>, #[arg(long)] challenge: opt Option<String>, #[arg(long)] fresh_creds: path Option<PathBuf>, #[arg(long)] store_key: flag bool, #[arg(long = "use")] use_it: flag bool, #[arg(long)] idempotency_key: opt Option<uuid::Uuid> });
+command_args!(Chat {});
+command_args!(Ask { recipient: maybe Option<String>, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long)] thread: opt Option<String>, #[arg(long)] reply_to: opt Option<uuid::Uuid>, #[arg(long)] queue: flag bool, #[arg(long)] json: flag bool, #[arg(long)] wait: flag bool, #[arg(long)] follow: flag bool, #[arg(long)] timeout: opt Option<String>, #[arg(long)] attach: pathlist Vec<PathBuf>, #[arg(long)] file: path Option<PathBuf> });
+command_args!(Reply { task: pos String, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long)] json: flag bool, #[arg(long)] wait: flag bool, #[arg(long)] follow: flag bool, #[arg(long)] timeout: opt Option<String> });
+command_args!(Inbox { #[arg(long)] thread: opt Option<String>, #[arg(long)] peek: flag bool, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
+command_args!(Thread { #[arg(default_value = "list")] operation: default String, id: maybe Option<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
+command_args!(Post { channel: pos String, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long)] thread: opt Option<String>, #[arg(long)] json: flag bool });
+command_args!(Notes { thread: pos String, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
+command_args!(React { message: pos uuid::Uuid, reaction: pos String, #[arg(long)] remove: flag bool });
+command_args!(Answer { message: pos uuid::Uuid, #[arg(num_args = 0..)] picks: many Vec<String>, #[arg(long)] json: flag bool });
+command_args!(Questions { #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
+command_args!(Tools { #[arg(default_value = "list", value_parser = ["list", "show", "decide", "approve", "reject"])] operation: default String, id: maybe Option<String>, verdict: maybe Option<String>, #[arg(long)] always: flag bool, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
+command_args!(Dead { operation: pos String, id: pos String });
+command_args!(Queue { ant: pos String, #[arg(long)] json: flag bool });
+command_args!(Cancel { ant: pos String, thread: pos String });
+command_args!(Withdraw { ant: pos String, thread: pos String, message: pos String });
+command_args!(Channel { #[arg(value_parser = ["show"])] operation: pos String, name: pos String, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
+command_args!(Team { #[arg(default_value = "list", value_parser = ["list", "show"])] operation: default String, name: maybe Option<String>, #[arg(long)] json: flag bool });
+command_args!(Task { #[arg(default_value = "list")] operation: default String, id: maybe Option<String>, #[arg(num_args = 0..)] words: many Vec<String>, #[arg(long)] board: opt Option<String>, #[arg(long)] title: opt Option<String>, #[arg(long)] body: opt Option<String>, #[arg(long)] acceptance: opt Option<String>, #[arg(long)] kind: opt Option<String>, #[arg(long)] area: opt Option<String>, #[arg(long)] assignee: opt Option<String>, #[arg(long)] priority: opt Option<String>, #[arg(long)] parent: opt Option<String>, #[arg(long)] reason: opt Option<String>, #[arg(long)] failed: flag bool, #[arg(long)] recoverable: flag bool, #[arg(long)] all: flag bool, #[arg(long)] state: opt Option<String>, #[arg(long)] json: flag bool });
+command_args!(Board { #[arg(default_value = "list")] operation: default String, name: maybe Option<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
+command_args!(Milestone { #[arg(default_value = "list", value_parser = ["list", "show"])] operation: default String, id: maybe Option<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
+command_args!(Trail { #[arg(default_value = "list")] operation: default String, name: maybe Option<String>, #[arg(long)] file: path Option<PathBuf>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
+command_args!(Remind { #[arg(default_value = "list", value_parser = ["list", "set"])] operation: default String, #[arg(long)] file: path Option<PathBuf> });
+command_args!(Status {});
+command_args!(Watch { #[arg(long)] scope: list Vec<String>, #[arg(long)] stream: opt Option<String>, #[arg(long)] json: flag bool });
+command_args!(Ant { #[arg(default_value = "list", value_parser = ["list", "show", "memories"])] operation: default String, name: maybe Option<String>, #[arg(long)] json: flag bool });
+command_args!(Machines {});
+command_args!(Renew { file: pathpos Option<PathBuf>, #[arg(long)] store_key: flag bool });
+command_args!(Keys { #[arg(default_value = "list", value_parser = ["list"])] operation: default String });
+
+#[derive(clap::Args, Debug, Default)]
+pub(crate) struct Args {
+    /// Command arguments.
+    #[arg(num_args = 0..)]
+    values: Vec<String>,
+    #[arg(long, value_name = "THREAD")]
+    thread: Option<String>,
+    #[arg(long, value_name = "MESSAGE")]
+    reply_to: Option<String>,
+    #[arg(long)]
+    queue: bool,
+    #[arg(long)]
+    json: bool,
+    #[arg(long)]
+    remove: bool,
+    #[arg(long, value_name = "FILE")]
+    file: Option<String>,
+    #[arg(long, value_name = "NAME")]
+    name: Option<String>,
+    #[arg(long, value_name = "ACCOUNT")]
+    account: Option<String>,
+    #[arg(long, value_name = "TEXT")]
+    title: Option<String>,
+    #[arg(long, value_name = "TEXT")]
+    body: Option<String>,
+    #[arg(long, value_name = "TEXT")]
+    acceptance: Option<String>,
+    #[arg(long, value_name = "NUMBER")]
+    priority: Option<String>,
+    #[arg(long, value_name = "KIND")]
+    kind: Option<String>,
+    #[arg(long, value_name = "BOARD")]
+    board: Option<String>,
+    #[arg(long, value_name = "TASK")]
+    parent: Option<String>,
+    #[arg(long, value_name = "WHO")]
+    assignee: Option<String>,
+    #[arg(long, value_name = "TEXT")]
+    reason: Option<String>,
+    #[arg(long, value_name = "STATE")]
+    state: Option<String>,
+    #[arg(long, value_name = "COUNT")]
+    limit: Option<String>,
+    #[arg(long, value_name = "CURSOR")]
+    after: Option<String>,
+    #[arg(long, value_name = "CURSOR")]
+    cursor: Option<String>,
+    #[arg(long, value_name = "SCOPE")]
+    scope: Vec<String>,
+    #[arg(long, value_name = "ID")]
+    stream: Option<String>,
+    #[arg(long, value_name = "AREA")]
+    area: Option<String>,
+    #[arg(long)]
+    failed: bool,
+    #[arg(long)]
+    recoverable: bool,
+    #[arg(long)]
+    all: bool,
+    #[arg(long, value_name = "GRANT")]
+    grant: Option<String>,
+    #[arg(long)]
+    admin: bool,
+    #[arg(long)]
+    label: Option<String>,
+    #[arg(long, value_name = "CHALLENGE")]
+    challenge: Option<String>,
+    #[arg(long, value_name = "FILE")]
+    fresh_creds: Option<PathBuf>,
+    #[arg(long)]
+    store_key: bool,
+    #[arg(long = "use")]
+    use_it: bool,
+    #[arg(long, value_name = "UUID")]
+    idempotency_key: Option<String>,
+    #[arg(long)]
+    peek: bool,
+    #[arg(long, value_name = "DURATION")]
+    timeout: Option<String>,
+    #[arg(long)]
+    wait: bool,
+    #[arg(long)]
+    follow: bool,
+    #[arg(long, value_name = "FILE")]
+    attach: Vec<String>,
+}
+
+impl Args {
+    fn values(mut self) -> Vec<String> {
+        let mut values = std::mem::take(&mut self.values);
+        for (name, value) in [
+            ("--thread", self.thread),
+            ("--reply-to", self.reply_to),
+            ("--file", self.file),
+            ("--name", self.name),
+            ("--account", self.account),
+            ("--title", self.title),
+            ("--body", self.body),
+            ("--acceptance", self.acceptance),
+            ("--priority", self.priority),
+            ("--kind", self.kind),
+            ("--board", self.board),
+            ("--parent", self.parent),
+            ("--assignee", self.assignee),
+            ("--reason", self.reason),
+            ("--state", self.state),
+            ("--limit", self.limit),
+            ("--after", self.after),
+            ("--cursor", self.cursor),
+            ("--stream", self.stream),
+            ("--area", self.area),
+            ("--grant", self.grant),
+            ("--label", self.label),
+            ("--challenge", self.challenge),
+            ("--idempotency-key", self.idempotency_key),
+            ("--timeout", self.timeout),
+        ] {
+            if let Some(value) = value {
+                values.extend([name.to_owned(), value]);
+            }
+        }
+        for (name, enabled) in [
+            ("--queue", self.queue),
+            ("--json", self.json),
+            ("--remove", self.remove),
+            ("--failed", self.failed),
+            ("--recoverable", self.recoverable),
+            ("--all", self.all),
+            ("--admin", self.admin),
+            ("--store-key", self.store_key),
+            ("--use", self.use_it),
+            ("--peek", self.peek),
+            ("--wait", self.wait),
+            ("--follow", self.follow),
+        ] {
+            if enabled {
+                values.push(name.to_owned());
+            }
+        }
+        if let Some(path) = self.fresh_creds {
+            values.extend(["--fresh-creds".into(), path.to_string_lossy().into_owned()]);
+        }
+        for scope in self.scope {
+            values.extend(["--scope".into(), scope]);
+        }
+        for file in self.attach {
+            values.extend(["--attach".into(), file]);
+        }
+        values
+    }
+}
+
+struct Device {
+    human: UserId,
+    account: String,
+    jwt: String,
+    key: KeyPair,
+    path: PathBuf,
+}
+
+fn block(text: &str, name: &str) -> Option<String> {
+    let marker = format!("BEGIN {name}");
+    let mut lines = text.lines().map(str::trim);
+    lines.find(|line| line.starts_with("---") && line.contains(&marker))?;
+    lines.find(|line| !line.is_empty()).filter(|line| !line.starts_with("---")).map(str::to_owned)
+}
+
+#[test]
+fn stored_credential_text_names_both_public_keys_without_their_seeds() {
+    let key = KeyPair::new_user();
+    let xkey = XKey::new();
+    let text = credential_text("jwt", &key, &xkey, true, true).unwrap();
+    assert_eq!(block(&text, "ANTS STORED NKEY").as_deref(), Some(key.public_key().as_str()));
+    assert_eq!(block(&text, "ANTS STORED XKEY").as_deref(), Some(xkey.public_key().as_str()));
+    assert!(!text.contains(&key.seed().unwrap()) && !text.contains(&xkey.seed().unwrap()));
+    let mixed = credential_text("jwt", &key, &xkey, true, false).unwrap();
+    assert_eq!(block(&mixed, "ANTS STORED NKEY").as_deref(), Some(key.public_key().as_str()));
+    assert_eq!(block(&mixed, "ANTS XKEY SEED"), Some(xkey.seed().unwrap()));
+}
+
+#[test]
+fn login_profile_keeps_comments_and_existing_values() {
+    let original = "# keep\n[cli]\ncreds = 'old' # credential\nserver = 'http://old'\n[colonies.dev]\nserver = 'http://dev' # colony\n";
+    let text = profile_text(original, Some("dev"), Path::new("new"), "http://new", true).unwrap();
+    assert!(text.contains("# keep") && text.contains("# credential") && text.contains("# colony"));
+    assert!(text.contains("creds = 'new'") && text.contains("server = 'http://new'"));
+    assert!(!text.contains("server = 'http://dev'") && text.contains("colony = \"dev\""));
+    assert!(
+        profile_text(&text, Some("dev"), Path::new("other"), "http://later", false).unwrap().contains("creds = 'new'")
+    );
+}
+
+fn config_path() -> Option<PathBuf> {
+    std::env::var_os("ANTS_CONFIG").filter(|path| !path.is_empty()).map(PathBuf::from).or_else(|| {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .map(|p| p.join(".ants/config.toml"))
+    })
+}
+
+fn config() -> Result<toml::Table> {
+    let Some(path) = config_path().filter(|path| path.exists()) else { return Ok(toml::Table::new()) };
+    let text =
+        std::fs::read_to_string(&path).with_context(|| format!("configuration: fail reading {}", path.display()))?;
+    toml::from_str(&text).with_context(|| format!("configuration: fail parsing {}", path.display()))
+}
+
+fn configured(colony: Option<&str>, key: &str, registering: bool) -> Result<Option<String>> {
+    configured_in(&config()?, colony, key, registering)
+}
+
+fn configured_in(config: &toml::Table, colony: Option<&str>, key: &str, registering: bool) -> Result<Option<String>> {
+    let value = if let Some(colony) = colony {
+        let colonies =
+            config.get("colonies").map(|value| value.as_table().context("colonies must be a table")).transpose()?;
+        let profile = colonies.and_then(|colonies| colonies.get(colony));
+        let Some(profile) = profile else {
+            if registering {
+                return Ok(None);
+            }
+            let names = colonies.map_or_else(String::new, |colonies| {
+                colonies.keys().map(String::as_str).collect::<Vec<_>>().join(", ")
+            });
+            bail!(
+                "colony {colony:?} is not defined in the config file; it defines {}",
+                if names.is_empty() { "none" } else { &names }
+            );
+        };
+        let profile = profile.as_table().with_context(|| format!("colony {colony} must be a table"))?;
+        if key == "creds" && !profile.contains_key(key) && !registering {
+            bail!("colony {colony} needs credentials: give --creds or set [colonies.{colony}] creds");
+        }
+        profile.get(key)
+    } else {
+        config.get("cli").and_then(|cli| cli.get(key))
+    };
+    Ok(value.and_then(toml::Value::as_str).map(str::to_owned))
+}
+
+#[test]
+fn selected_colonies_never_fall_back_to_cli_values() {
+    let config = toml::from_str::<toml::Table>(
+        "[cli]\nserver = 'http://global'\ncreds = 'global.creds'\n[colonies.work]\nnats = 'nats://work'\ncreds = 'work.creds'\n[colonies.partial]\nnats = 'nats://partial'",
+    ).unwrap();
+    assert_eq!(configured_in(&config, None, "server", false).unwrap().as_deref(), Some("http://global"));
+    assert_eq!(configured_in(&config, Some("work"), "creds", false).unwrap().as_deref(), Some("work.creds"));
+    assert_eq!(configured_in(&config, Some("work"), "server", false).unwrap(), None);
+    assert!(
+        configured_in(&config, Some("partial"), "creds", false).unwrap_err().to_string().contains("needs credentials")
+    );
+    assert!(
+        configured_in(&config, Some("missing"), "server", false).unwrap_err().to_string().contains("partial, work")
+    );
+    assert_eq!(configured_in(&config, Some("missing"), "server", true).unwrap(), None);
+}
+
+fn select_profile(colony: Option<&str>, path: &Path, server: &str, use_it: bool) -> Result<()> {
+    let Some(file) = config_path() else { return Ok(()) };
+    let text = if file.exists() {
+        std::fs::read_to_string(&file).with_context(|| format!("configuration: fail reading {}", file.display()))?
+    } else {
+        String::new()
+    };
+    atomic_write(&file, &profile_text(&text, colony, path, server, use_it)?, false)
+}
+
+fn profile_text(text: &str, colony: Option<&str>, path: &Path, server: &str, use_it: bool) -> Result<String> {
+    let mut config: toml_edit::DocumentMut = text.parse()?;
+    if let Some(colony) = colony {
+        let colonies = profile_table(config.as_table_mut(), "colonies")?;
+        let profile = profile_table(colonies, colony)?;
+        set_profile(profile, "creds", &path.to_string_lossy(), true)?;
+        set_profile(profile, "server", server, true)?;
+    }
+    let cli = profile_table(config.as_table_mut(), "cli")?;
+    if use_it {
+        if let Some(colony) = colony {
+            set_profile(cli, "colony", colony, true)?;
+        }
+        set_profile(cli, "creds", &path.to_string_lossy(), true)?;
+        set_profile(cli, "server", server, use_it)?;
+    } else {
+        let creds = cli.get("creds").and_then(toml_edit::Item::as_str).map(str::to_owned);
+        let old_server = cli.get("server").and_then(toml_edit::Item::as_str).map(str::to_owned);
+        if (creds.is_none() && old_server.is_none()) || (creds.is_none() && old_server.as_deref() == Some(server)) {
+            set_profile(cli, "creds", &path.to_string_lossy(), false)?;
+        }
+        if (creds.is_none() && old_server.is_none())
+            || (old_server.is_none() && creds.as_deref() == Some(path.to_string_lossy().as_ref()))
+        {
+            set_profile(cli, "server", server, false)?;
+        }
+    }
+    Ok(config.to_string())
+}
+
+fn profile_table<'a>(table: &'a mut dyn toml_edit::TableLike, key: &str) -> Result<&'a mut dyn toml_edit::TableLike> {
+    if !table.contains_key(key) {
+        table.insert(key, toml_edit::Item::Table(toml_edit::Table::new()));
+    }
+    table.get_mut(key).and_then(toml_edit::Item::as_table_like_mut).with_context(|| format!("{key} must be a table"))
+}
+
+fn set_profile(table: &mut dyn toml_edit::TableLike, key: &str, value: &str, replace: bool) -> Result<()> {
+    if let Some(old) = table.get_mut(key) {
+        if !replace {
+            return Ok(());
+        }
+        let old = old.as_value_mut().with_context(|| format!("{key} must be a string"))?;
+        let Some(current) = old.as_str() else {
+            bail!("{key} must be a string");
+        };
+        if current == value {
+            return Ok(());
+        }
+        let decor = old.decor().clone();
+        let literal = matches!(old, toml_edit::Value::String(text) if text.display_repr().starts_with('\''))
+            && !value.contains(['\'', '\r', '\n'])
+            && !value.chars().any(char::is_control);
+        *old = if literal { format!("'{value}'").parse()? } else { toml_edit::Value::from(value) };
+        *old.decor_mut() = decor;
+    } else {
+        table.insert(key, toml_edit::value(value));
+    }
+    Ok(())
+}
+
+fn store_read(key: &str) -> Result<Option<String>> {
+    #[cfg(target_os = "macos")]
+    {
+        use security_framework::passwords::{PasswordOptions, generic_password};
+        match generic_password(PasswordOptions::new_generic_password("ants", key)) {
+            Ok(seed) => Ok(Some(String::from_utf8(seed)?)),
+            Err(error) if error.code() == -25300 => Ok(None),
+            Err(error) => bail!("reading the macOS keychain: {error}; unlock it in Keychain Access"),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let output = std::process::Command::new("secret-tool")
+            .args(["lookup", "service", "ants", "account", key])
+            .output()
+            .context("opening the Linux Secret Service (install secret-tool)")?;
+        if !output.status.success() {
+            if output.stderr.is_empty() {
+                let search = std::process::Command::new("secret-tool")
+                    .args(["search", "service", "ants", "account", key])
+                    .output()?;
+                if search.status.success() && search.stdout.is_empty() {
+                    return Ok(None);
+                }
+            }
+            bail!("reading the Linux Secret Service: {}", String::from_utf8_lossy(&output.stderr).trim());
+        }
+        Ok(Some(String::from_utf8(output.stdout)?.trim().to_owned()).filter(|s| !s.is_empty()))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let output = std::process::Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", r#"Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public class AntsCred { [DllImport("advapi32.dll",SetLastError=true,CharSet=CharSet.Unicode)] public static extern bool CredRead(string target,int type,int flags,out IntPtr cred); [DllImport("advapi32.dll")] public static extern void CredFree(IntPtr cred); [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)] public struct C { public int Flags,Type; public string TargetName,Comment; public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten; public int CredentialBlobSize; public IntPtr CredentialBlob; public int Persist,AttributeCount; public IntPtr Attributes; public string TargetAlias,UserName; } }'; $p=[IntPtr]::Zero; if([AntsCred]::CredRead('ants:'+ $env:ANTS_CREDENTIAL_KEY,1,0,[ref]$p)){ $c=[Runtime.InteropServices.Marshal]::PtrToStructure($p,[AntsCred+C]); $s=[Runtime.InteropServices.Marshal]::PtrToStringAnsi($c.CredentialBlob,$c.CredentialBlobSize); [AntsCred]::CredFree($p); $s } elseif([Runtime.InteropServices.Marshal]::GetLastWin32Error() -ne 1168){exit 1}"#]).env("ANTS_CREDENTIAL_KEY", key).output().context("opening Windows Credential Manager")?;
+        if !output.status.success() {
+            bail!("reading Windows Credential Manager");
+        }
+        Ok(Some(String::from_utf8(output.stdout)?.trim().to_owned()).filter(|s| !s.is_empty()))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = key;
+        bail!("no OS credential store on this platform")
+    }
+}
+
+fn store_write(key: &str, seed: &str) -> Result<()> {
+    if store_read(key)?.is_some() {
+        bail!("the OS credential store already holds {key}");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        security_framework::passwords::set_generic_password("ants", key, seed.as_bytes())
+            .context("writing the macOS keychain; unlock it in Keychain Access")?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Write as _;
+        let mut child = std::process::Command::new("secret-tool")
+            .args(["store", "--label", &format!("ants seed {key}"), "service", "ants", "account", key])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .context("writing the Linux Secret Service")?;
+        child.stdin.take().context("opening secret-tool stdin")?.write_all(seed.as_bytes())?;
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            bail!("writing the Linux Secret Service: {}", String::from_utf8_lossy(&output.stderr).trim());
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", r#"Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public class AntsCred { [DllImport("advapi32.dll",SetLastError=true,CharSet=CharSet.Unicode)] public static extern bool CredWrite(ref C credential,int flags); [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)] public struct C { public int Flags,Type; public string TargetName,Comment; public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten; public int CredentialBlobSize; public IntPtr CredentialBlob; public int Persist,AttributeCount; public IntPtr Attributes; public string TargetAlias,UserName; } }'; $b=[Text.Encoding]::UTF8.GetBytes($env:ANTS_CREDENTIAL_VALUE); $p=[Runtime.InteropServices.Marshal]::AllocHGlobal($b.Length); [Runtime.InteropServices.Marshal]::Copy($b,0,$p,$b.Length); $c=New-Object AntsCred+C; $c.Type=1; $c.TargetName='ants:'+$env:ANTS_CREDENTIAL_KEY; $c.UserName=$env:ANTS_CREDENTIAL_KEY; $c.Persist=2; $c.CredentialBlobSize=$b.Length; $c.CredentialBlob=$p; $ok=[AntsCred]::CredWrite([ref]$c,0); [Runtime.InteropServices.Marshal]::FreeHGlobal($p); if(!$ok){exit 1}"#])
+            .env("ANTS_CREDENTIAL_KEY", key)
+            .env("ANTS_CREDENTIAL_VALUE", seed)
+            .output()
+            .context("writing Windows Credential Manager")?;
+        if !output.status.success() {
+            bail!("writing Windows Credential Manager");
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = seed;
+        bail!("no OS credential store on this platform")
+    }
+    if store_read(key)?.as_deref() != Some(seed) {
+        bail!("the OS credential store did not read back {key}");
+    }
+    Ok(())
+}
+
+fn device(path: Option<&Path>, colony: Option<&str>) -> Result<Device> {
+    let path = match path {
+        Some(path) => explicit_path(path)?,
+        None => {
+            if let Some(path) = configured_path(colony, "creds", false)? {
+                return device(Some(&path), colony);
+            }
+            let home =
+                std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).context("no home directory")?;
+            let base = PathBuf::from(home).join(".config/ants");
+            if let Some(colony) = colony {
+                let dir = base.join("colonies").join(colony);
+                let mut files = std::fs::read_dir(&dir)
+                    .with_context(|| format!("no credentials for colony {colony}: run ants login"))?
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|e| e == "creds"));
+                let file = files.next().context("no credentials: run ants login")?;
+                if files.next().is_some() {
+                    bail!("several credentials for colony {colony}: give --creds");
+                }
+                file
+            } else {
+                let mut files = std::fs::read_dir(base.join("auth"))
+                    .context("no credentials: run ants login")?
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|e| e == "creds"));
+                let file = files.next().context("no credentials: run ants login")?;
+                if files.next().is_some() {
+                    bail!("several credentials: give --creds or --colony");
+                }
+                file
+            }
+        }
+    };
+    let text = std::fs::read_to_string(&path).with_context(|| format!("reading credentials {}", path.display()))?;
+    let jwt = block(&text, "NATS USER JWT").context("no user JWT in credentials")?;
+    let seed = if let Some(stored) = block(&text, "ANTS STORED NKEY") {
+        store_read(&stored)?.with_context(|| {
+            format!("{} names a seed missing from the OS credential store ({stored})", path.display())
+        })?
+    } else {
+        block(&text, "USER NKEY SEED").context("no user NKey seed in credentials")?
+    };
+    let (claims, _) = ants_proto::verified_jwt(&jwt)?;
+    let key = KeyPair::from_seed(&seed)?;
+    let user =
+        ants_proto::verify_user_jwt(&jwt, [claims.iss.as_str()], u64::try_from(chrono::Utc::now().timestamp())?)?;
+    if user.public_key != key.public_key() {
+        bail!("credentials do not match the device key");
+    }
+    Ok(Device { human: user.id, account: claims.iss, jwt, key, path })
+}
+
+fn configured_path(colony: Option<&str>, key: &str, registering: bool) -> Result<Option<PathBuf>> {
+    configured(colony, key, registering)?.map(|path| resolve_path(Path::new(&path))).transpose()
+}
+
+fn resolve_path(path: &Path) -> Result<PathBuf> {
+    let base = config_path().and_then(|path| path.parent().map(Path::to_owned)).unwrap_or_default();
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    resolve_at(path, &base, home.as_deref().map(Path::new))
+}
+
+fn explicit_path(path: &Path) -> Result<PathBuf> {
+    if let Ok(rest) = path.strip_prefix("~") {
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).context("no home directory")?;
+        return Ok(PathBuf::from(home).join(rest));
+    }
+    Ok(path.to_owned())
+}
+
+fn resolve_at(path: &Path, base: &Path, home: Option<&Path>) -> Result<PathBuf> {
+    if let Ok(rest) = path.strip_prefix("~") {
+        return Ok(home.context("no home directory")?.join(rest));
+    }
+    if path.is_absolute() { Ok(path.to_owned()) } else { Ok(base.join(path)) }
+}
+
+fn value(args: &[String], name: &str) -> Option<String> {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == name {
+            return args.next().cloned();
+        }
+        if option_value(arg) {
+            args.next();
+        }
+    }
+    None
+}
+
+fn flag(args: &[String], name: &str) -> bool {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == name {
+            return true;
+        }
+        if option_value(arg) {
+            args.next();
+        }
+    }
+    false
+}
+
+fn words(args: &[String]) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if let Some(literal) = arg.strip_prefix('\0') {
+            words.push(literal.to_owned());
+        } else if arg.starts_with('-') {
+            if option_value(arg) {
+                args.next();
+            }
+        } else {
+            words.push(arg.clone());
+        }
+    }
+    words
+}
+
+fn option_value(arg: &str) -> bool {
+    [
+        "--thread",
+        "--reply-to",
+        "--file",
+        "--name",
+        "--server",
+        "--account",
+        "--creds",
+        "--colony",
+        "--title",
+        "--body",
+        "--acceptance",
+        "--priority",
+        "--kind",
+        "--board",
+        "--parent",
+        "--assignee",
+        "--reason",
+        "--state",
+        "--limit",
+        "--after",
+        "--scope",
+        "--stream",
+        "--attach",
+        "--timeout",
+        "--area",
+        "--cursor",
+        "--grant",
+        "--label",
+        "--challenge",
+        "--fresh-creds",
+        "--idempotency-key",
+    ]
+    .contains(&arg)
+}
+
+fn path(colony: &str, tail: &str) -> String {
+    format!("/v1/colonies/{}/{}", ants_proto::api::encode_query(colony), tail)
+}
+
+fn request(method: &str, path: String, body: Option<impl Serialize>, id: Option<&str>) -> Result<HttpRequest> {
+    let body = body.map(|value| serde_json::to_vec(&value)).transpose()?.unwrap_or_default();
+    let mut request = HttpRequest::new(method, path, body);
+    if let Some(id) = id {
+        request = request.header("Idempotency-Key", id.to_owned());
+    }
+    Ok(request)
+}
+
+async fn call(api: &HttpApi, request: HttpRequest) -> Result<serde_json::Value> {
+    let path = request.path.clone();
+    ants_client::api::http_json(api, request).await?.with_context(|| format!("service route not found: {path}"))
+}
+
+fn output(value: impl Serialize) -> Result<()> {
+    println!("{}", safe_json(value)?);
+    Ok(())
+}
+
+fn safe_json(value: impl Serialize) -> Result<String> {
+    use std::fmt::Write;
+    let json = serde_json::to_string(&value)?;
+    let mut safe = String::with_capacity(json.len());
+    for c in json.chars() {
+        if ants_proto::text::shown(c) {
+            safe.push(c);
+        } else {
+            write!(safe, "\\u{:04x}", u32::from(c))?;
+        }
+    }
+    Ok(safe)
+}
+
+fn id(value: &str) -> String {
+    ants_proto::api::encode_query(value)
+}
+
+fn query(args: &[String]) -> String {
+    let mut query = Vec::new();
+    for (key, field) in [("after", "--after"), ("limit", "--limit"), ("cursor", "--cursor")] {
+        if let Some(value) = value(args, field) {
+            query.push(format!("{key}={}", id(&value)));
+        }
+    }
+    if query.is_empty() { String::new() } else { format!("?{}", query.join("&")) }
+}
+
+fn page_query(args: &[String], cursor: &str) -> String {
+    let mut args = args.to_vec();
+    if let Some(index) = args.iter().position(|value| value == "--cursor") {
+        if let Some(value) = args.get_mut(index + 1) {
+            *value = cursor.to_owned();
+        } else {
+            args.push(cursor.to_owned());
+        }
+    } else {
+        args.extend(["--cursor".into(), cursor.to_owned()]);
+    }
+    query(&args)
+}
+
+async fn filtered_page(
+    api: &HttpApi,
+    base: &str,
+    route: &str,
+    args: &[String],
+    mut keep: impl AsyncFnMut(&serde_json::Value) -> Result<bool>,
+) -> Result<ants_proto::api::Page<serde_json::Value>> {
+    let limit = value(args, "--limit").map(|v| v.parse::<usize>()).transpose()?.unwrap_or(100);
+    anyhow::ensure!((1..=1000).contains(&limit), "limit must be 1..1000");
+    let mut service_args = args.to_vec();
+    if let Some(index) = service_args.iter().position(|arg| arg == "--limit")
+        && let Some(raw) = service_args.get_mut(index + 1)
+    {
+        *raw = limit.min(100).to_string();
+    }
+    let mut page = ants_proto::api::Page { items: Vec::new(), next_cursor: None };
+    let mut cursor = value(args, "--cursor");
+    let mut seen = BTreeSet::new();
+    loop {
+        let query = cursor.as_deref().map_or_else(|| query(&service_args), |cursor| page_query(&service_args, cursor));
+        let mut current: ants_proto::api::Page<serde_json::Value> = serde_json::from_value(
+            call(api, request("GET", format!("{}{query}", path(base, route)), None::<()>, None)?).await?,
+        )?;
+        if route == "messages" {
+            current.items.reverse();
+        }
+        let mut remaining = current.items.into_iter().peekable();
+        while let Some(item) = remaining.next() {
+            if keep(&item).await? {
+                let item_cursor = item_cursor(route, &item);
+                page.items.push(item);
+                if page.items.len() == limit {
+                    page.next_cursor = if remaining.peek().is_some() {
+                        item_cursor.or(current.next_cursor)
+                    } else {
+                        current.next_cursor
+                    };
+                    return Ok(page);
+                }
+            }
+        }
+        let Some(next) = current.next_cursor.filter(|next| seen.insert(next.clone())) else {
+            page.next_cursor = None;
+            return Ok(page);
+        };
+        cursor = Some(next);
+        page.next_cursor = cursor.clone();
+    }
+}
+
+fn item_cursor(route: &str, item: &serde_json::Value) -> Option<String> {
+    if route == "messages" {
+        item.get("id").and_then(serde_json::Value::as_str).map(str::to_owned)
+    } else {
+        item.get("seq").and_then(serde_json::Value::as_u64).map(|seq| seq.to_string())
+    }
+}
+
+fn reaction(
+    human: UserId,
+    message: ants_proto::Uuid,
+    reaction: ants_proto::Reaction,
+    remove: bool,
+) -> ants_proto::ReactionsRequest {
+    ants_proto::ReactionsRequest::change(human, message, ants_proto::ReactionChange::new(reaction, remove))
+}
+
+fn renewal(name: String, current: String, old: &KeyPair, new: &KeyPair) -> Result<ants_proto::RenewRequest> {
+    let mut req = ants_proto::RenewRequest::new(name, new.public_key(), "cli");
+    req.current = current;
+    req.signature = data_encoding::BASE64URL_NOPAD.encode(&old.sign(&req.signed())?);
+    Ok(req)
+}
+
+fn trail_request(ant: &UserId, human: &UserId, action: ants_proto::TrailAction) -> ants_proto::TrailRequest {
+    ants_proto::TrailRequest::new(ant.clone(), human.clone(), action)
+}
+
+fn question_picks(words: &[String]) -> Vec<ants_proto::Pick> {
+    words.iter().map(|word| ants_proto::Pick::parse(word)).collect()
+}
+
+fn client(api: &HttpApi, base: &str, human: &UserId) -> ants_client::client::Client {
+    ants_client::client::Client::new(
+        std::rc::Rc::new(api.clone()),
+        ants_client::client::Session {
+            human: human.clone(),
+            domain: None,
+            account: Some(base.to_owned()),
+            name: "ants-cli".into(),
+            capabilities: ants_client::device::Capabilities::all(),
+            web: false,
+        },
+    )
+}
+
+fn credential_text(jwt: &str, key: &KeyPair, xkey: &XKey, stored: bool, stored_xkey: bool) -> Result<String> {
+    use std::fmt::Write as _;
+    let mut text = format!("-----BEGIN NATS USER JWT-----\n{jwt}\n------END NATS USER JWT------\n");
+    if stored {
+        write!(text, "\n-----BEGIN ANTS STORED NKEY-----\n{}\n------END ANTS STORED NKEY------\n", key.public_key())?;
+    } else {
+        write!(text, "\n-----BEGIN USER NKEY SEED-----\n{}\n------END USER NKEY SEED------\n", key.seed()?)?;
+    }
+    if stored_xkey {
+        write!(text, "\n-----BEGIN ANTS STORED XKEY-----\n{}\n------END ANTS STORED XKEY------\n", xkey.public_key())?;
+    } else {
+        write!(text, "\n-----BEGIN ANTS XKEY SEED-----\n{}\n------END ANTS XKEY SEED------\n", xkey.seed()?)?;
+    }
+    Ok(text)
+}
+
+fn save_credentials(path: &Path, text: &str, account: &str) -> Result<()> {
+    check_account(path, account)?;
+    atomic_write(path, text, true)
+}
+
+fn check_account(path: &Path, account: &str) -> Result<()> {
+    if path.exists() {
+        let previous = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let jwt = block(&previous, "NATS USER JWT").context("existing credentials have no user JWT")?;
+        let (claims, _) = ants_proto::verified_jwt(&jwt)?;
+        if claims.iss != account {
+            bail!("{} is signed by another colony account; refusing to replace it", path.display());
+        }
+    }
+    Ok(())
+}
+
+fn atomic_write(path: &Path, text: &str, credentials: bool) -> Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let temp =
+        parent.join(format!(".{}.{}", path.file_name().unwrap_or_default().to_string_lossy(), uuid::Uuid::now_v7()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if credentials {
+            0o600
+        } else {
+            match path.metadata() {
+                Ok(metadata) => metadata.permissions().mode() & 0o777,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0o600,
+                Err(error) => return Err(error.into()),
+            }
+        };
+        options.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = credentials;
+    let mut file = options.open(&temp)?;
+    let result = (|| {
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+async fn renew(api: &HttpApi, existing: &Device, args: &[String]) -> Result<()> {
+    let file = words(args).first().map_or_else(|| existing.path.clone(), PathBuf::from);
+    let current = device(Some(&file), None)?;
+    if current.account != existing.account || current.human != existing.human {
+        bail!("renewal names another device or colony");
+    }
+    let key = KeyPair::new_user();
+    let xkey = XKey::new();
+    let mut request_body = renewal(current.human.to_string(), current.jwt.clone(), &current.key, &key)?;
+    let old = std::fs::read_to_string(&file)?;
+    let stored = block(&old, "ANTS STORED NKEY").is_some() || flag(args, "--store-key");
+    let stored_xkey = block(&old, "ANTS STORED XKEY").is_some() || flag(args, "--store-key");
+    let old_xkey = if let Some(stored) = block(&old, "ANTS STORED XKEY") {
+        let seed = store_read(&stored)?.with_context(|| format!("missing stored encryption key {stored}"))?;
+        Some(XKey::from_seed(&seed)?)
+    } else if let Some(seed) = block(&old, "ANTS XKEY SEED") {
+        Some(XKey::from_seed(&seed)?)
+    } else {
+        None
+    };
+    if old_xkey.is_none() {
+        request_body.xkey = Some(xkey.public_key().parse()?);
+    }
+    let key_id = uuid::Uuid::now_v7().to_string();
+    let reply: ants_proto::RenewReply = serde_json::from_value(
+        call(api, request("POST", path(&current.account, "renewals"), Some(request_body), Some(&key_id))?).await?,
+    )?;
+    if reply.name != current.human.as_str() || reply.public_key != key.public_key() {
+        bail!("renewal answer names another device");
+    }
+    if let Some(reason) = reply.refused {
+        bail!("renewal refused: {reason}");
+    }
+    let user = ants_proto::verify_user_jwt(
+        &reply.jwt,
+        [current.account.as_str()],
+        u64::try_from(chrono::Utc::now().timestamp())?,
+    )?;
+    if user.id != current.human || user.public_key != key.public_key() {
+        bail!("renewed credentials name another device");
+    }
+    let xkey = old_xkey.unwrap_or(xkey);
+    if stored {
+        store_write(&key.public_key(), &key.seed()?)?;
+    }
+    if stored_xkey && block(&old, "ANTS STORED XKEY").is_none() {
+        store_write(&xkey.public_key(), &xkey.seed()?)?;
+    }
+    save_credentials(&file, &credential_text(&reply.jwt, &key, &xkey, stored, stored_xkey)?, &current.account)?;
+    println!("{} renewed: {}, key {}", file.display(), current.human, key.public_key());
+    Ok(())
+}
+
+pub(crate) async fn run(
+    command: &str,
+    args: Args,
+    server: Option<&str>,
+    creds: Option<&Path>,
+    colony: Option<&str>,
+) -> Result<()> {
+    let args = args.values();
+    let colony_default = configured(None, "colony", false)?;
+    let colony = colony.or(colony_default.as_deref());
+    let server = server
+        .or_else(|| args.windows(2).find(|p| p[0] == "--server").map(|p| p[1].as_str()))
+        .map(str::to_owned)
+        .or(configured(colony, "server", command == "login")?)
+        .unwrap_or_else(|| "http://127.0.0.1:8425".into());
+    let api = HttpApi::new(&server)?;
+    if command == "login" {
+        return login(&api, &args, creds, colony).await;
+    }
+    if command == "version" {
+        return output(api.version().await?);
+    }
+    if command == "doctor" {
+        return doctor(&api, creds, colony, flag(&args, "--json")).await;
+    }
+    if command == "chat" {
+        bail!("ants chat: the SSE terminal UI is tracked by ants-jbg.18");
+    }
+    let device = device(creds, colony)?;
+    let api = api.with_device(device.jwt.clone(), device.key.clone());
+    let base = &device.account;
+    let human = &device.human;
+    if command == "renew" {
+        return renew(&api, &device, &args).await;
+    }
+    dispatch(&api, base, human, &args, command).await
+}
+
+fn diagnostic(json: bool, check: &str, status: &str, detail: &str, fix: Option<&str>) {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"check":check,"status":status,"detail":detail,"fix":fix.into_iter().collect::<Vec<_>>()})
+        );
+    } else if detail.is_empty() {
+        println!("{check}: {status}");
+    } else if let Some(fix) = fix {
+        println!("{check}: {status}; {detail}; {fix}");
+    } else {
+        println!("{check}: {status} {detail}");
+    }
+}
+
+async fn doctor(api: &HttpApi, creds: Option<&Path>, colony: Option<&str>, json: bool) -> Result<()> {
+    let config = config_path();
+    match config {
+        Some(path) if path.exists() => {
+            let text = std::fs::read_to_string(&path)
+                .with_context(|| format!("configuration: fail reading {}", path.display()))?;
+            toml::from_str::<toml::Table>(&text)
+                .with_context(|| format!("configuration: fail parsing {}", path.display()))?;
+            diagnostic(json, "configuration", "ok", &path.display().to_string(), None);
+        }
+        Some(_) => diagnostic(json, "configuration", "skip", "using the service URL and credential defaults", None),
+        None => diagnostic(json, "configuration", "warn", "no home directory", Some("give --creds and --server")),
+    }
+    let version = api
+        .version()
+        .await
+        .map_err(|error| doctor_failure(json, "service", error, "start ants-server or give --server"))?;
+    if !(version.min_protocol..=version.protocol).contains(&ants_proto::api::PROTOCOL) {
+        diagnostic(
+            json,
+            "version",
+            "fail",
+            &format!(
+                "service supports {}..{}, CLI speaks {}",
+                version.min_protocol,
+                version.protocol,
+                ants_proto::api::PROTOCOL
+            ),
+            Some("update the CLI or service"),
+        );
+        bail!("incompatible API protocol");
+    }
+    diagnostic(json, "service", "ok", &format!("{} (protocol {})", version.server, version.protocol), None);
+    let device = device(creds, colony)
+        .map_err(|error| doctor_failure(json, "credentials", error, "run ants login or give --creds"))?;
+    let api = api.clone().with_device(device.jwt.clone(), device.key.clone());
+    let session = call(&api, request("GET", path(&device.account, "session"), None::<()>, None)?).await;
+    let session = session.map_err(|error| {
+        if let Some(ApiError::Problem(problem)) = error.downcast_ref::<ApiError>()
+            && problem.code == ants_proto::api::ErrorCode::ClockSkew
+        {
+            diagnostic(
+                json,
+                "clock",
+                "warn",
+                "the service rejected the device clock",
+                Some("synchronize the device clock"),
+            );
+        }
+        doctor_failure(json, "session", error, "check the device credentials and service clock")
+    })?;
+    let session: ants_proto::api::Session = serde_json::from_value(session)?;
+    let skew = session.server_time.signed_duration_since(chrono::Utc::now()).num_seconds().abs();
+    if skew > 120 {
+        diagnostic(json, "clock", "warn", &format!("service is {skew}s apart"), Some("synchronize the device clock"));
+    } else {
+        diagnostic(json, "clock", "ok", &format!("({skew}s)"), None);
+    }
+    diagnostic(json, "credentials", "ok", &device.human.to_string(), None);
+    diagnostic(json, "session", "ok", &device.human.to_string(), None);
+    let health = call(&api, request("GET", path(&device.account, "health"), None::<()>, None)?)
+        .await
+        .map_err(|error| doctor_failure(json, "health", error, "check ants-server and the colony stores"))?;
+    let empty = ["stores", "outbox", "ingester", "daemons", "revocations"].iter().all(|key| {
+        health.get(key).is_none_or(|value| {
+            value.is_null()
+                || value.as_object().is_some_and(serde_json::Map::is_empty)
+                || value.as_array().is_some_and(Vec::is_empty)
+        })
+    });
+    diagnostic(
+        json,
+        "health",
+        if empty { "skip" } else { "warn" },
+        &health.to_string(),
+        Some("run ants-server doctor to interpret service checks"),
+    );
+    Ok(())
+}
+
+fn doctor_failure(json: bool, check: &str, error: anyhow::Error, fix: &str) -> anyhow::Error {
+    diagnostic(json, check, "fail", &format!("{error:#}"), Some(fix));
+    error
+}
+
+async fn dispatch(api: &HttpApi, base: &str, human: &UserId, args: &[String], command: &str) -> Result<()> {
+    match command {
+        "ask" | "reply" => {
+            let mut words = words(args);
+            if command == "reply" {
+                if words.is_empty() {
+                    bail!("give the task and reply");
+                }
+                let task = words.remove(0);
+                let task: ants_proto::TaskId = task.parse()?;
+                let history = client(api, base, human).task(&task).await?.context("task not found")?;
+                let task = history.task;
+                let attempt = task.live_attempt().context("task has no live attempt thread")?;
+                anyhow::ensure!(
+                    task.wait.as_ref().is_some_and(|w| w.is_armed()
+                        && w.kind == ants_proto::WaitKind::Person
+                        && w.on.as_deref() == Some(human.as_str())),
+                    "task is not waiting on this human"
+                );
+                let target = attempt.thread.as_str();
+                let mut args = args.to_vec();
+                if !flag(&args, "--thread") {
+                    args.extend(["--thread".into(), target.into()]);
+                }
+                words.insert(0, format!("@{}", attempt.ant));
+                return send(api, base, human, &args, &words).await;
+            }
+            send(api, base, human, args, &words).await
+        }
+        "post" => {
+            let mut words = words(args);
+            if words.is_empty() {
+                bail!("give a channel and text");
+            }
+            let channel = words.remove(0);
+            let channel = channel.trim_start_matches('#').parse()?;
+            let text = words.join(" ");
+            let thread = value(args, "--thread").map(|v| v.parse()).transpose()?;
+            let post = match thread {
+                Some(thread) => ChannelPost::on_thread(channel, thread, human.clone(), text),
+                None => ChannelPost::new(channel, human.clone(), text),
+            };
+            let id = post.id;
+            output(client(api, base, human).http_write_message(WritableMessage::Channel(Box::new(post)), &id).await?)
+        }
+        _ => dispatch_threads(api, base, human, args, command).await,
+    }
+}
+
+async fn dispatch_threads(api: &HttpApi, base: &str, human: &UserId, args: &[String], command: &str) -> Result<()> {
+    match command {
+        "notes" => {
+            let mut words = words(args);
+            if words.is_empty() {
+                bail!("give a thread");
+            }
+            let thread = words.remove(0);
+            if words.is_empty() {
+                let page = filtered_page(api, base, &format!("threads/{}/messages", id(&thread)), args, async |item| {
+                    Ok(item.get("to").is_none() && item.get("channel").is_none() && item.get("text").is_some())
+                })
+                .await?;
+                return output(page);
+            }
+            let post = NotesPost::new(thread.parse()?, human.clone(), words.join(" "));
+            let id = post.id;
+            output(client(api, base, human).http_write_message(WritableMessage::Notes(post), &id).await?)
+        }
+        "thread" => {
+            let words = words(args);
+            let (op, target) = (words.first().map_or("list", String::as_str), words.get(1).map(String::as_str));
+            match op {
+                "list" | "search" => {
+                    bail!("thread {op} is not available in the independent CLI; tracked by ants-jbg.19")
+                }
+                "show" => output(
+                    call(
+                        api,
+                        request(
+                            "GET",
+                            format!(
+                                "{}{}",
+                                path(base, &format!("threads/{}/messages", id(target.context("give a thread")?))),
+                                query(args)
+                            ),
+                            None::<()>,
+                            None,
+                        )?,
+                    )
+                    .await?,
+                ),
+                _ => bail!("unsupported thread operation {op}"),
+            }
+        }
+        _ => dispatch_reads(api, base, human, args, command).await,
+    }
+}
+
+async fn dispatch_reads(api: &HttpApi, base: &str, human: &UserId, args: &[String], command: &str) -> Result<()> {
+    match command {
+        "questions" => questions(api, base, args).await,
+        "inbox" => inbox(api, base, human, args).await,
+        "task" => task(api, base, human, args).await,
+        "board" => {
+            let words = words(args);
+            let (op, target) = (words.first().map_or("list", String::as_str), words.get(1).map(String::as_str));
+            if op == "list" {
+                if value(args, "--limit").is_some() || value(args, "--cursor").is_some() {
+                    return output(
+                        call(
+                            api,
+                            request("GET", format!("{}{}", path(base, "boards"), query(args)), None::<()>, None)?,
+                        )
+                        .await?,
+                    );
+                }
+                return output(client(api, base, human).boards().await?);
+            }
+            let tail = match op {
+                "list" => "boards".into(),
+                "show" => format!("boards/{}", id(target.context("give a board")?)),
+                "tasks" => format!("boards/{}/tasks", id(target.context("give a board")?)),
+                _ => bail!("unsupported board operation {op}"),
+            };
+            output(call(api, request("GET", format!("{}{}", path(base, &tail), query(args)), None::<()>, None)?).await?)
+        }
+        "milestone" => {
+            let words = words(args);
+            if words.first().is_some_and(|v| v == "show") {
+                let milestone = words.get(1).context("give a milestone")?.parse()?;
+                let query = ants_proto::ShowMilestoneQuery {
+                    milestone,
+                    board: None,
+                    task_scope: Default::default(),
+                    cursor: value(args, "--cursor"),
+                    limit: value(args, "--limit").map(|v| v.parse()).transpose()?,
+                };
+                return output(client(api, base, human).milestone(query).await?);
+            }
+            let query = ants_proto::ListMilestonesQuery {
+                cursor: value(args, "--cursor").map(|v| v.parse()).transpose()?,
+                limit: value(args, "--limit").map(|v| v.parse()).transpose()?,
+                ..Default::default()
+            };
+            output(client(api, base, human).milestones(query).await?)
+        }
+        "team" => {
+            let words = words(args);
+            if words.first().is_some_and(|v| v == "list") || words.is_empty() {
+                return output(client(api, base, human).teams().await?);
+            }
+            if words.first().is_some_and(|v| v == "show") {
+                let name = words.get(1).context("give a team")?;
+                let directory = client(api, base, human).teams().await?;
+                return output(
+                    directory
+                        .directory
+                        .teams
+                        .into_iter()
+                        .find(|team| team.team.as_str() == name)
+                        .context("team not found")?,
+                );
+            }
+            bail!("unsupported team operation")
+        }
+        "trail" => trail(api, base, human, args).await,
+        _ => dispatch_actions(api, base, human, args, command).await,
+    }
+}
+
+async fn tool_request(api: &HttpApi, base: &str, target: &str) -> Result<serde_json::Value> {
+    let mut cursor = None;
+    loop {
+        let tail = "messages";
+        let query = cursor.as_ref().map_or_else(String::new, |cursor| format!("?cursor={cursor}"));
+        let page: ants_proto::api::Page<serde_json::Value> = serde_json::from_value(
+            call(api, request("GET", format!("{}{query}", path(base, tail)), None::<()>, None)?).await?,
+        )?;
+        if let Some(item) = page.items.into_iter().find(|item| {
+            item.get("tool").is_some()
+                && item.get("options").is_some()
+                && item.get("id").and_then(serde_json::Value::as_str) == Some(target)
+        }) {
+            return Ok(item);
+        }
+        if page.next_cursor.is_none() || page.next_cursor == cursor {
+            bail!("tool request {target} not found");
+        }
+        cursor = page.next_cursor;
+    }
+}
+
+async fn closed_tools(api: &HttpApi, base: &str) -> Result<BTreeSet<String>> {
+    let mut closed = BTreeSet::new();
+    let mut cursor = None;
+    loop {
+        let tail = "messages";
+        let query = cursor.as_ref().map_or_else(String::new, |cursor| format!("?cursor={cursor}"));
+        let page: ants_proto::api::Page<serde_json::Value> = serde_json::from_value(
+            call(api, request("GET", format!("{}{query}", path(base, tail)), None::<()>, None)?).await?,
+        )?;
+        for item in page.items {
+            if item.get("verdict").is_some()
+                && let Some(id) = item.get("request_id").and_then(serde_json::Value::as_str)
+            {
+                closed.insert(id.to_owned());
+            } else if item.get("cancelled_at").is_some()
+                && let Some(id) = item.get("id").and_then(serde_json::Value::as_str)
+            {
+                closed.insert(id.to_owned());
+            }
+        }
+        if page.next_cursor.is_none() || page.next_cursor == cursor {
+            return Ok(closed);
+        }
+        cursor = page.next_cursor;
+    }
+}
+
+async fn questions(api: &HttpApi, base: &str, args: &[String]) -> Result<()> {
+    let page = filtered_page(api, base, "inbox", args, async |item| {
+        if item.get("question").is_none() {
+            return Ok(false);
+        }
+        let Some(id) = item.get("id").and_then(serde_json::Value::as_str) else { return Ok(false) };
+        let Some(thread) = item.get("thread_id").and_then(serde_json::Value::as_str) else {
+            return Ok(false);
+        };
+        let mut cursor = None;
+        loop {
+            let route = format!("threads/{}/messages", ants_proto::api::encode_query(thread));
+            let query = cursor.as_ref().map_or_else(String::new, |cursor| format!("?cursor={cursor}"));
+            let page: ants_proto::api::Page<serde_json::Value> = serde_json::from_value(
+                call(api, request("GET", format!("{}{query}", path(base, &route)), None::<()>, None)?).await?,
+            )?;
+            if page.items.iter().any(|item| {
+                item.get("answer").and_then(|answer| answer.get("question")).and_then(serde_json::Value::as_str)
+                    == Some(id)
+            }) {
+                return Ok(false);
+            }
+            if page.next_cursor.as_ref() == cursor.as_ref() || page.next_cursor.is_none() {
+                return Ok(true);
+            }
+            cursor = page.next_cursor;
+        }
+    })
+    .await?;
+    output(page)
+}
+
+async fn inbox(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> Result<()> {
+    let thread = value(args, "--thread");
+    let current = api.call(request("GET", path(base, &format!("read-marks/{human}")), None::<()>, None)?).await?;
+    if current.status >= 400 {
+        return Err(current.into_error().into());
+    }
+    let mut marker: ants_proto::ReadMarker = serde_json::from_slice(&current.body)?;
+    let previous = marker.clone();
+    let page = filtered_page(api, base, "inbox", args, async |item| {
+        let Some(seq) = item.get("seq").and_then(serde_json::Value::as_u64) else { return Ok(false) };
+        Ok(!marker.is_read(ants_proto::LogSeq::of_stream(seq))
+            && thread.as_ref().is_none_or(|thread| {
+                item.get("thread_id").and_then(serde_json::Value::as_str) == Some(thread.as_str())
+            }))
+    })
+    .await?;
+    output(&page)?;
+    if !flag(args, "--peek") {
+        for item in &page.items {
+            if let Some(seq) = item.get("seq").and_then(serde_json::Value::as_u64) {
+                marker.mark(ants_proto::LogSeq::of_stream(seq));
+            }
+        }
+        if marker != previous {
+            let mut inbox = Vec::new();
+            let mut cursor = None;
+            let mut seen = BTreeSet::new();
+            loop {
+                let query = cursor.as_ref().map_or_else(String::new, |cursor| format!("?cursor={cursor}"));
+                let raw: ants_proto::api::Page<serde_json::Value> = serde_json::from_value(
+                    call(api, request("GET", format!("{}{query}", path(base, "inbox")), None::<()>, None)?).await?,
+                )?;
+                inbox.extend(raw.items.iter().filter_map(|item| {
+                    item.get("seq").and_then(serde_json::Value::as_u64).map(ants_proto::LogSeq::of_stream)
+                }));
+                let Some(next) = raw.next_cursor.filter(|next| seen.insert(next.clone())) else { break };
+                cursor = Some(next);
+            }
+            inbox.sort();
+            marker.compact(inbox);
+            if let Err(error) = put_marker(api, base, human, marker, current.header_value("etag")).await {
+                if !error
+                    .downcast_ref::<ApiError>()
+                    .is_some_and(|error| error.http_answer().is_some_and(|answer| answer.status == 409))
+                {
+                    return Err(error);
+                }
+                for item in &page.items {
+                    if let Some(seq) = item.get("seq").and_then(serde_json::Value::as_u64) {
+                        mark_reply(api, base, human, seq).await?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn dispatch_actions(api: &HttpApi, base: &str, human: &UserId, args: &[String], command: &str) -> Result<()> {
+    match command {
+        "ant" | "machines" => {
+            let words = words(args);
+            if command == "ant" && (words.is_empty() || words.first().is_some_and(|word| word == "list")) {
+                let items = client(api, base, human).colony().await?;
+                return output(ants_proto::api::Page { items, next_cursor: None });
+            }
+            let tail = if command == "machines" {
+                "machines".into()
+            } else if command == "ant" && words.get(1).is_some() {
+                let name = id(&words[1]);
+                if words.first().is_some_and(|v| v == "memories") {
+                    format!("ants/{name}/memories")
+                } else {
+                    format!("ants/{name}")
+                }
+            } else {
+                "ants".into()
+            };
+            output(call(api, request("GET", format!("{}{}", path(base, &tail), query(args)), None::<()>, None)?).await?)
+        }
+        "status" => output(call(api, request("GET", path(base, &format!("home/{human}")), None::<()>, None)?).await?),
+        "watch" => stream(api, base, human, args, command).await,
+        "answer" => {
+            let words = words(args);
+            let message = words.first().context("give a question message")?;
+            let stored =
+                client(api, base, human).http_message(&message.parse()?).await?.context("message not found")?;
+            let ants_proto::api::Message::Envelope(question) = stored else { bail!("not a question message") };
+            let answer = ants_proto::Envelope::answering(&question, human.clone(), question_picks(&words[1..]))?;
+            let key = answer.id;
+            output(
+                client(api, base, human).http_write_message(WritableMessage::Envelope(Box::new(answer)), &key).await?,
+            )
+        }
+        "react" => {
+            let words = words(args);
+            if words.len() < 2 {
+                bail!("give a message and reaction");
+            }
+            let body = reaction(human.clone(), words[0].parse()?, words[1].parse()?, flag(args, "--remove"));
+            let key = body.id.to_string();
+            let reply: ants_proto::ReactionsReply = serde_json::from_value(
+                call(api, request("POST", path(base, "reactions"), Some(body), Some(&key))?).await?,
+            )?;
+            if reply.outcome == ants_proto::ReactionsOutcome::Unknown {
+                bail!("reaction message not found");
+            }
+            output(reply)
+        }
+        "channel" => {
+            let words = words(args);
+            if words.first().is_some_and(|v| v == "show") {
+                let name = words.get(1).context("give a channel")?;
+                return output(
+                    call(
+                        api,
+                        request(
+                            "GET",
+                            format!(
+                                "{}{}",
+                                path(base, &format!("channels/{}/messages", id(name.trim_start_matches('#')))),
+                                query(args)
+                            ),
+                            None::<()>,
+                            None,
+                        )?,
+                    )
+                    .await?,
+                );
+            }
+            bail!("unsupported channel operation")
+        }
+        _ => dispatch_misc(api, base, human, args, command).await,
+    }
+}
+
+async fn dispatch_misc(api: &HttpApi, base: &str, human: &UserId, args: &[String], command: &str) -> Result<()> {
+    match command {
+        "dead" => {
+            let words = words(args);
+            let op = words.first().context("give replay or drop")?;
+            anyhow::ensure!(matches!(op.as_str(), "replay" | "drop"), "unsupported dead operation {op}");
+            let target = words.get(1).context("give a dead message")?;
+            let key = uuid::Uuid::now_v7().to_string();
+            output(
+                call(api, request("POST", path(base, &format!("dead/{}/{op}", id(target))), None::<()>, Some(&key))?)
+                    .await?,
+            )
+        }
+        "tools" => {
+            let words = words(args);
+            if words.first().is_none_or(|s| s == "list") {
+                anyhow::ensure!(words.len() <= 1, "tools list takes no request");
+                return tools_list(api, base, args).await;
+            }
+            let op = words[0].as_str();
+            anyhow::ensure!(matches!(op, "show" | "decide" | "approve" | "reject"), "unsupported tools operation {op}");
+            let target = words.get(1).context("give a tool request")?;
+            let target = target.parse::<uuid::Uuid>()?.to_string();
+            if op == "show" {
+                anyhow::ensure!(words.len() == 2, "tools show takes only a request");
+                return output(tool_request(api, base, &target).await?);
+            }
+            let verdict = match op {
+                "decide" => {
+                    anyhow::ensure!(words.len() == 3, "tools decide takes a request and verdict");
+                    let verdict = words.get(2).context("give allow-once, allow-always or reject")?.replace('-', "_");
+                    serde_json::from_value(serde_json::Value::String(verdict))?
+                }
+                "approve" => {
+                    anyhow::ensure!(
+                        words.len() == 2,
+                        "tools approve takes only a request; use --always to allow it for the session"
+                    );
+                    if flag(args, "--always") {
+                        ants_proto::Verdict::AllowAlways
+                    } else {
+                        ants_proto::Verdict::AllowOnce
+                    }
+                }
+                "reject" => {
+                    anyhow::ensure!(words.len() == 2 && !flag(args, "--always"), "tools reject takes only a request");
+                    ants_proto::Verdict::Reject
+                }
+                _ => unreachable!(),
+            };
+            let key = uuid::Uuid::now_v7().to_string();
+            let body = ants_proto::api::Decision {
+                id: target.clone(),
+                decision: serde_json::json!({"request_id":target,"verdict":verdict}),
+            };
+            output(
+                call(
+                    api,
+                    request(
+                        "POST",
+                        path(base, &format!("tool-requests/{}/decision", id(&target))),
+                        Some(body),
+                        Some(&key),
+                    )?,
+                )
+                .await?,
+            )
+        }
+        "queue" | "cancel" | "withdraw" => {
+            let words = words(args);
+            if command == "withdraw" {
+                bail!("ants withdraw is tracked by ants-jbg.19; human withdrawal is not implemented by the service");
+            }
+            let ant = words.first().context("give an ant")?.parse()?;
+            let op = if command == "queue" {
+                let req = ants_proto::QueueRequest::new(ant, human.clone());
+                (req.id.to_string(), ants_proto::api::QueueOperation::Queue(req))
+            } else {
+                let thread = words.get(1).context("give a thread")?.parse()?;
+                let req = ants_proto::CancelRequest::new(ant, thread, human.clone());
+                (req.id.to_string(), ants_proto::api::QueueOperation::Cancel(req))
+            };
+            let answer = call(api, request("POST", path(base, "queue"), Some(op.1), Some(&op.0))?).await?;
+            if command == "cancel" && answer.get("cancelled").and_then(serde_json::Value::as_bool) == Some(false) {
+                bail!("no running prompt was cancelled");
+            }
+            output(answer)
+        }
+        "remind" => reminders(api, base, human, args).await,
+        "keys" => {
+            let tail = format!("device-keys?human={human}");
+            output(call(api, request("GET", path(base, &tail), None::<()>, None)?).await?)
+        }
+        _ => bail!("unknown command {command}"),
+    }
+}
+
+async fn reminders(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> Result<()> {
+    let tail = format!("thread-states/{human}/reminders");
+    let words = words(args);
+    if words.first().is_none_or(|w| w == "list") {
+        return output(call(api, request("GET", path(base, &tail), None::<()>, None)?).await?);
+    }
+    let file = value(args, "--file").context("give --file holding the reminders JSON")?;
+    let changes: ants_proto::Reminders = serde_json::from_reader(std::fs::File::open(file)?)?;
+    for _ in 0..3 {
+        let answer = api.call(request("GET", path(base, &tail), None::<()>, None)?).await?;
+        if answer.status >= 400 {
+            return Err(answer.into_error().into());
+        }
+        let mut current: ants_proto::Reminders = serde_json::from_slice(&answer.body)?;
+        for (thread, reminder) in &changes.remind {
+            current.remind(thread, reminder.clone());
+        }
+        let key = uuid::Uuid::now_v7().to_string();
+        let mut request = request("PUT", path(base, &tail), Some(current), Some(&key))?;
+        if let Some(rev) = answer.header_value("etag") {
+            request = request.header("If-Match", rev.to_owned());
+        }
+        match call(api, request).await {
+            Err(error)
+                if error
+                    .downcast_ref::<ApiError>()
+                    .is_some_and(|error| error.http_answer().is_some_and(|answer| answer.status == 409)) =>
+            {
+                continue;
+            }
+            result => return output(result?),
+        }
+    }
+    bail!("reminders changed repeatedly; try again")
+}
+
+async fn send(api: &HttpApi, base: &str, human: &UserId, args: &[String], words: &[String]) -> Result<()> {
+    let mut words = words.to_vec();
+    let mut to =
+        if words.first().is_some_and(|w| w.starts_with('@')) { Some(words.remove(0)[1..].parse()?) } else { None };
+    let text = if let Some(file) = value(args, "--file") {
+        if file == "-" {
+            use std::io::Read as _;
+            let mut text = String::new();
+            std::io::stdin().read_to_string(&mut text)?;
+            text
+        } else {
+            std::fs::read_to_string(file)?
+        }
+    } else {
+        words.join(" ")
+    };
+    if text.trim().is_empty() {
+        bail!("a message needs text");
+    }
+    if let Some(who) = &to {
+        ants_client::sending::one_recipient(human, who, &text)?;
+    }
+    let mut thread = value(args, "--thread").map(|v| v.parse()).transpose()?;
+    let mut reply_to = None;
+    if let Some(message) = value(args, "--reply-to") {
+        let message = client(api, base, human).http_message(&message.parse()?).await?.context("message not found")?;
+        let (message_id, on, from, text) = match message {
+            ants_proto::api::Message::Envelope(message) => (message.id, message.thread_id, message.from, message.text),
+            ants_proto::api::Message::Channel(message) => (message.id, message.thread_id, message.from, message.text),
+            ants_proto::api::Message::Notes(message) => (message.id, message.thread_id, message.from, message.text),
+            _ => bail!("cannot reply to that kind of message"),
+        };
+        if thread.as_ref().is_some_and(|thread| thread != &on) {
+            bail!("--thread must match --reply-to");
+        }
+        thread = Some(on);
+        if to.is_none() && from != *human {
+            to = Some(from.clone());
+        }
+        reply_to = Some(ants_client::sending::ReplyTo { id: message_id, quote: ants_proto::Quote::new(from, &text) });
+    }
+    if flag(args, "--queue") && thread.is_none() {
+        bail!("--queue requires --thread");
+    }
+    if let Some(who) = &to {
+        check_recipient(api, base, human, who).await?;
+    }
+    let mut attachments = Vec::new();
+    for path in args.windows(2).filter(|pair| pair[0] == "--attach").map(|pair| Path::new(&pair[1])) {
+        use sha2::Digest as _;
+        let bytes = std::fs::read(path)?;
+        let name = path.file_name().and_then(|n| n.to_str()).context("attachment needs a UTF-8 file name")?;
+        let digest = data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(&bytes));
+        let size = u64::try_from(bytes.len())?;
+        let attachment = ants_proto::Attachment::new(name, ants_proto::guess_mime(name), size, digest)?;
+        attachments.push((attachment, bytes));
+    }
+    let id = uuid::Uuid::now_v7();
+    let thread = thread.unwrap_or_else(ants_proto::ThreadId::generate);
+    let send = ants_client::sending::Send {
+        id: Some(id),
+        to,
+        thread: Some(thread.clone()),
+        text,
+        reply_to,
+        queue: flag(args, "--queue"),
+    };
+    let client = client(api, base, human);
+    let sent = send_envelope(&client, send, attachments, flag(args, "--json")).await?;
+    let envelope = sent.envelope;
+    if flag(args, "--json") {
+        output(&envelope)?;
+    } else {
+        println!("thread {}", envelope.thread_id);
+        println!("message {}", envelope.id);
+        println!("to {}", envelope.to);
+    }
+    if flag(args, "--wait") || flag(args, "--follow") {
+        return wait_for_reply(api, base, human, args, &envelope).await;
+    }
+    Ok(())
+}
+
+async fn check_recipient(api: &HttpApi, base: &str, human: &UserId, who: &UserId) -> Result<()> {
+    if who == human {
+        bail!("ask @HUMAN: sending to humans is tracked by ants-jbg.19; use an ant recipient");
+    }
+    let person: Option<ants_proto::HumanEntry> = ants_client::api::http_json(
+        api,
+        request("GET", path(base, &format!("humans/{}", id(who.as_str()))), None::<&()>, None)?,
+    )
+    .await?
+    .map(serde_json::from_value)
+    .transpose()?;
+    if person.is_some() {
+        bail!("ask @HUMAN: sending to humans is tracked by ants-jbg.19; use an ant recipient");
+    }
+    let teams = api.call(request("GET", path(base, "teams"), None::<&()>, None)?).await?;
+    if teams.status >= 400 {
+        let problem = teams.problem()?;
+        if !matches!(
+            problem.as_ref().and_then(|problem| problem.refusal.as_ref()),
+            Some(ants_proto::api::Refusal::Team { reason: ants_proto::TeamRefusal::NoDirectory })
+        ) {
+            return Err(teams.into_error().into());
+        }
+    } else {
+        let directory: ants_proto::TeamDirectory = serde_json::from_slice(&teams.body)?;
+        if directory.is_team(who) {
+            bail!("ask @TEAM: team routing is tracked by ants-jbg.19; name the ant recipient");
+        }
+    }
+    Ok(())
+}
+
+async fn send_envelope(
+    client: &ants_client::client::Client,
+    send: ants_client::sending::Send,
+    attachments: Vec<(ants_proto::Attachment, Vec<u8>)>,
+    json: bool,
+) -> Result<ants_client::client::Sent> {
+    match client.send_with_attachments(send.clone(), attachments.clone()).await {
+        Ok(sent) => Ok(sent),
+        Err(error) if matches!(&error.kind, ants_client::error::ErrorKind::Api(api) if retryable(api)) => {
+            match client.send_with_attachments(send.clone(), attachments).await {
+                Ok(sent) => Ok(sent),
+                Err(error) => {
+                    if json {
+                        output(serde_json::json!({"thread":send.thread,"message":send.id,"outcome":"unknown"}))?;
+                    } else {
+                        println!(
+                            "thread {}\nmessage {}",
+                            send.thread.as_ref().context("send has no thread")?,
+                            send.id.context("send has no id")?
+                        );
+                    }
+                    eprintln!(
+                        "send outcome unknown; check thread {} for message {} before sending again",
+                        send.thread.context("send has no thread")?,
+                        send.id.context("send has no id")?
+                    );
+                    Err(error.into())
+                }
+            }
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn wait_for_reply(
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    args: &[String],
+    envelope: &ants_proto::Envelope,
+) -> Result<()> {
+    let duration = value(args, "--timeout").as_deref().map(duration).transpose()?;
+    let end = duration.map(|duration| tokio::time::Instant::now() + duration);
+    let answer = api
+        .call(request("GET", path(base, &format!("messages/{}", id(&envelope.id.to_string()))), None::<()>, None)?)
+        .await?;
+    if answer.status >= 400 {
+        return Err(answer.into_error().into());
+    }
+    let revision = answer.header_value("etag").context("sent message has no stream revision")?.parse::<u64>()?;
+    let scope = format!("thread:{}", envelope.thread_id);
+    let stream = uuid::Uuid::new_v4().to_string();
+    let mut cursor: Option<String> = None;
+    let mut backoff = Duration::from_secs(1);
+    let mut seen = BTreeSet::from([envelope.id.to_string()]);
+    loop {
+        if end.is_some_and(|end| tokio::time::Instant::now() >= end) {
+            return wait_expired(args, &envelope.thread_id, &seen);
+        }
+        let mut req = request(
+            "GET",
+            path(base, &format!("events?stream={}&scope={}", id(&stream), id(&scope))),
+            None::<()>,
+            None,
+        )?;
+        if let Some(token) = &cursor {
+            req = req.header("Last-Event-ID", token.clone());
+        }
+        let mut events = match api.stream(req).await {
+            Ok(events) => {
+                backoff = Duration::from_secs(1);
+                events
+            }
+            Err(ApiError::Problem(problem)) if problem.code == ants_proto::api::ErrorCode::InvalidCursor => {
+                cursor = None;
+                continue;
+            }
+            Err(ApiError::Problem(problem)) if problem.code == ants_proto::api::ErrorCode::Revoked => {
+                bail!("access revoked: {}", problem.title)
+            }
+            Err(error) => {
+                if !retryable(&error) {
+                    return Err(error.into());
+                }
+                eprintln!("service offline; cached reads stale: {error}");
+                let delay = retry_after(&error, jitter(backoff));
+                let delay =
+                    end.map_or(delay, |end| delay.min(end.saturating_duration_since(tokio::time::Instant::now())));
+                tokio::time::sleep(delay).await;
+                backoff = (backoff * 2).min(Duration::from_secs(60));
+                continue;
+            }
+        };
+        loop {
+            let wait = end.map_or(Duration::from_secs(1), |end| {
+                Duration::from_secs(1).min(end.saturating_duration_since(tokio::time::Instant::now()))
+            });
+            if wait.is_zero() {
+                return wait_expired(args, &envelope.thread_id, &seen);
+            }
+            match events.next(Some(wait)).await {
+                Ok(event) => {
+                    if matches!(&event, Event::Api(event) if event.carries_id())
+                        && let Some(token) = events.cursor()
+                    {
+                        cursor = Some(token.to_owned());
+                    }
+                    if wait_replies(api, base, human, args, revision, &mut seen, wait_entities(event, &mut cursor)?)
+                        .await?
+                    {
+                        return Ok(());
+                    }
+                }
+                Err(ApiError::TimedOut) => {
+                    if end.is_some_and(|end| tokio::time::Instant::now() >= end) {
+                        return wait_expired(args, &envelope.thread_id, &seen);
+                    }
+                    if events.since_activity().is_some_and(|since| since >= Duration::from_secs(45)) {
+                        break;
+                    }
+                }
+                Err(ApiError::Closed) => break,
+                Err(ApiError::Problem(problem)) if problem.code == ants_proto::api::ErrorCode::Revoked => {
+                    bail!("access revoked: {}", problem.title)
+                }
+                Err(error) => {
+                    if !retryable(&error) {
+                        return Err(error.into());
+                    }
+                    eprintln!("service offline; cached reads stale: {error}");
+                    break;
+                }
+            }
+        }
+        let delay = jitter(backoff);
+        let delay = end.map_or(delay, |end| delay.min(end.saturating_duration_since(tokio::time::Instant::now())));
+        tokio::time::sleep(delay).await;
+        backoff = (backoff * 2).min(Duration::from_secs(60));
+    }
+}
+
+fn wait_entities(event: Event, cursor: &mut Option<String>) -> Result<Vec<ants_proto::api::Entity>> {
+    Ok(match event {
+        Event::Api(ants_proto::api::Event::Snapshot(snapshot)) => snapshot.entities,
+        Event::Api(ants_proto::api::Event::Change(change)) if change.op == ChangeOp::Put => {
+            vec![ants_proto::api::Entity { kind: change.kind, key: change.key, rev: change.rev, body: change.body }]
+        }
+        Event::Api(ants_proto::api::Event::ResyncRequired(_)) => {
+            *cursor = None;
+            Vec::new()
+        }
+        Event::Api(ants_proto::api::Event::Revoked(revoked)) => bail!("access revoked: {}", revoked.reason),
+        _ => Vec::new(),
+    })
+}
+
+async fn wait_replies(
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    args: &[String],
+    revision: u64,
+    seen: &mut BTreeSet<String>,
+    entities: Vec<ants_proto::api::Entity>,
+) -> Result<bool> {
+    for entity in entities {
+        if entity.kind != EntityKind::Message || entity.rev <= revision || !seen.insert(entity.key) {
+            continue;
+        }
+        let Some(body) = entity.body else { continue };
+        if !reply_to_human(&body, human) {
+            continue;
+        }
+        output(&body)?;
+        if let Err(error) = mark_reply(api, base, human, entity.rev).await {
+            eprintln!("reply printed; marking it read failed: {error:#}");
+        }
+        if !flag(args, "--follow") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn reply_to_human(body: &serde_json::Value, human: &UserId) -> bool {
+    body.get("from").and_then(serde_json::Value::as_str).is_some_and(|from| from != human.as_str())
+        && body.get("to").and_then(serde_json::Value::as_str) == Some(human.as_str())
+}
+
+fn wait_expired(args: &[String], thread: &ants_proto::ThreadId, seen: &BTreeSet<String>) -> Result<()> {
+    if flag(args, "--follow") && seen.len() > 1 {
+        return Ok(());
+    }
+    bail!("no reply on thread {thread}")
+}
+
+async fn mark_reply(api: &HttpApi, base: &str, human: &UserId, seq: u64) -> Result<()> {
+    let tail = format!("read-marks/{human}");
+    for _ in 0..3 {
+        let current = api.call(request("GET", path(base, &tail), None::<()>, None)?).await?;
+        if current.status >= 400 {
+            return Err(current.into_error().into());
+        }
+        let mut marker: ants_proto::ReadMarker = serde_json::from_slice(&current.body)?;
+        let seq = ants_proto::LogSeq::of_stream(seq);
+        if marker.is_read(seq) {
+            return Ok(());
+        }
+        marker.mark(seq);
+        match put_marker(api, base, human, marker, current.header_value("etag")).await {
+            Err(error)
+                if error
+                    .downcast_ref::<ApiError>()
+                    .is_some_and(|error| error.http_answer().is_some_and(|answer| answer.status == 409)) =>
+            {
+                continue;
+            }
+            result => return result,
+        }
+    }
+    bail!("read marker changed repeatedly; try again")
+}
+
+async fn put_marker(
+    api: &HttpApi,
+    base: &str,
+    human: &UserId,
+    marker: ants_proto::ReadMarker,
+    revision: Option<&str>,
+) -> Result<()> {
+    let tail = format!("read-marks/{human}");
+    let mut req = request("PUT", path(base, &tail), Some(marker), Some(&uuid::Uuid::now_v7().to_string()))?;
+    if let Some(rev) = revision {
+        req = req.header("If-Match", rev.to_owned());
+    }
+    call(api, req).await?;
+    Ok(())
+}
+
+fn duration(value: &str) -> Result<Duration> {
+    let mut remaining = value.trim();
+    let mut seconds = 0u64;
+    while !remaining.is_empty() {
+        let at = remaining.find(|c: char| !c.is_ascii_digit()).unwrap_or(remaining.len());
+        anyhow::ensure!(at > 0, "invalid duration");
+        let number: u64 = remaining[..at].parse().context("invalid duration")?;
+        remaining = &remaining[at..];
+        let (factor, size) = match remaining.chars().next() {
+            Some('s') => (1, 1),
+            Some('m') => (60, 1),
+            Some('h') => (3600, 1),
+            Some('d') => (86400, 1),
+            Some(unit) => bail!("invalid duration unit {unit}"),
+            None => (1, 0),
+        };
+        seconds = seconds
+            .checked_add(number.checked_mul(factor).context("duration too large")?)
+            .context("duration too large")?;
+        remaining = &remaining[size..];
+    }
+    anyhow::ensure!(!value.trim().is_empty(), "invalid duration");
+    Ok(Duration::from_secs(seconds))
+}
+
+async fn task(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> Result<()> {
+    let words = words(args);
+    let op = words.first().map_or("list", String::as_str);
+    match op {
+        "show" => {
+            let task = words.get(1).context("give a task")?.parse()?;
+            return output(client(api, base, human).task(&task).await?.context("task not found")?);
+        }
+        "why" => {
+            let task = words.get(1).context("give a task")?.parse()?;
+            return output(client(api, base, human).task_why(&task).await?);
+        }
+        "list" | "ready" => task_list(api, base, human, args, op == "ready").await,
+        "create" => {
+            let board = value(args, "--board").context("--board is required")?;
+            let title = value(args, "--title")
+                .or_else(|| (!words[1..].is_empty()).then(|| words[1..].join(" ")))
+                .context("--title is required")?;
+            let mut draft =
+                TaskDraft::new(title, value(args, "--priority").map(|v| v.parse()).transpose()?.unwrap_or(2));
+            draft.body = value(args, "--body").unwrap_or_default();
+            draft.acceptance = value(args, "--acceptance").unwrap_or_default();
+            if let Some(kind) = value(args, "--kind") {
+                draft.kind = serde_json::from_value(serde_json::Value::String(kind))?;
+            }
+            if let Some(area) = value(args, "--area") {
+                draft.area = Some(area);
+            }
+            if let Some(who) = value(args, "--assignee") {
+                draft.assignee = Some(assignee(&who)?);
+            }
+            let parent = value(args, "--parent").map(|v| v.parse()).transpose()?;
+            let req = TaskRequest::new(
+                &ants_proto::Requester::Human(human.clone()),
+                TaskOp::Create { board: board.parse()?, parent, draft },
+            );
+            return task_outcome(client(api, base, human).ask_task(&req).await?);
+        }
+        "close" | "update" | "assign" => {
+            let task = words.get(1).context("give a task")?.parse()?;
+            let change = match op {
+                "close" => ants_proto::TaskChange::Closed {
+                    resolution: if flag(args, "--failed") {
+                        ants_proto::Resolution::Failed
+                    } else {
+                        ants_proto::Resolution::Done
+                    },
+                    reason: value(args, "--reason").context("--reason is required")?,
+                    verdict: None,
+                    duplicate: Default::default(),
+                },
+                "assign" => ants_proto::TaskChange::Assigned {
+                    to: value(args, "--assignee")
+                        .or_else(|| words.get(2).cloned())
+                        .map(|v| assignee(&v))
+                        .transpose()?,
+                    recoverable: flag(args, "--recoverable"),
+                },
+                _ => {
+                    if ["--priority", "--area", "--assignee"].iter().any(|name| value(args, name).is_some()) {
+                        bail!("task update --priority/--area/--assignee is tracked by ants-jbg.19");
+                    }
+                    let (title, body, acceptance) =
+                        (value(args, "--title"), value(args, "--body"), value(args, "--acceptance"));
+                    let kind = value(args, "--kind")
+                        .map(|v| serde_json::from_value(serde_json::Value::String(v)))
+                        .transpose()?;
+                    if title.is_none() && body.is_none() && acceptance.is_none() && kind.is_none() {
+                        bail!("give --title, --body, --acceptance or --kind");
+                    }
+                    ants_proto::TaskChange::Edited { title, body, acceptance, kind, no_trail: None }
+                }
+            };
+            let req = TaskRequest::new(&ants_proto::Requester::Human(human.clone()), TaskOp::Change { task, change });
+            return task_outcome(client(api, base, human).ask_task(&req).await?);
+        }
+        _ => bail!("unsupported task operation {op}"),
+    }
+}
+
+fn task_outcome(outcome: Option<ants_proto::TaskOutcome>) -> Result<()> {
+    use ants_proto::TaskOutcome;
+    match outcome {
+        Some(TaskOutcome::Refused { refusal }) => bail!("{refusal}"),
+        Some(TaskOutcome::Changed { task }) => bail!("task {task} changed; read it again"),
+        Some(TaskOutcome::MilestoneChanged { milestone }) => bail!("milestone {milestone} changed; read it again"),
+        Some(TaskOutcome::FocusChanged { board }) => bail!("board {board} focus changed; read it again"),
+        Some(outcome) => output(outcome),
+        None => bail!("no task keeper answer: run ants doctor"),
+    }
+}
+
+async fn task_list(api: &HttpApi, base: &str, human: &UserId, args: &[String], ready: bool) -> Result<()> {
+    let client = client(api, base, human);
+    let board = value(args, "--board");
+    let mut page = if let Some(board) = &board {
+        client.board_tasks(&board.parse()?).await?
+    } else {
+        let mut page = ants_client::tasks::BoardTasks::default();
+        for board in client.boards().await? {
+            let mut tasks = client.board_tasks(&board.prefix).await?;
+            page.tasks.append(&mut tasks.tasks);
+            page.unreadable.append(&mut tasks.unreadable);
+        }
+        page
+    };
+    if ready || !flag(args, "--all") {
+        let mut tasks = page.tasks.iter().map(|stored| stored.task.clone()).collect::<Vec<_>>();
+        if ready && board.is_some() {
+            for other in client.boards().await? {
+                if board.as_deref() == Some(other.prefix.as_str()) {
+                    continue;
+                }
+                tasks.extend(client.board_tasks(&other.prefix).await?.tasks.into_iter().map(|stored| stored.task));
+            }
+        }
+        let set = ants_proto::TaskSet::new(tasks);
+        let now = chrono::Utc::now();
+        let selected = if ready {
+            set.ready(now).into_iter().map(|task| task.id.clone()).collect::<Vec<_>>()
+        } else {
+            let state = value(args, "--state");
+            set.tasks()
+                .filter(|task| state.as_ref().map_or(!task.state.is_closed(), |state| task.state.as_str() == state))
+                .map(|task| task.id.clone())
+                .collect()
+        };
+        page.tasks.retain(|stored| selected.contains(&stored.task.id));
+        if ready {
+            page.tasks.sort_by_key(|stored| selected.iter().position(|id| id == &stored.task.id));
+        }
+    }
+    output(page)
+}
+
+fn assignee(value: &str) -> Result<ants_proto::Assignee> {
+    if let Some(value) = value.strip_prefix("team:") {
+        return Ok(ants_proto::Assignee::Team { team: value.parse()? });
+    }
+    if let Some(value) = value.strip_prefix("human:") {
+        return Ok(ants_proto::Assignee::Human { human: value.parse()? });
+    }
+    Ok(ants_proto::Assignee::Ant { ant: value.strip_prefix("ant:").unwrap_or(value).parse()? })
+}
+
+async fn trail(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> Result<()> {
+    let words = words(args);
+    if value(args, "--file").is_some() {
+        bail!("trail --file is not supported; file-based trail operations are tracked by ants-jbg.19");
+    }
+    let (op, target) = (words.first().map_or("list", String::as_str), words.get(1).map(String::as_str));
+    let (method, tail) = match op {
+        "list" => ("GET", "trails".into()),
+        "show" => ("GET", format!("trails/{}", id(target.context("give a trail")?))),
+        "tips" => ("GET", format!("trails/{}/tips", id(target.context("give a trail")?))),
+        "runs" => ("GET", "trail-runs".into()),
+        "run" => ("GET", format!("trail-runs/{}", id(target.context("give a run")?))),
+        "stop" | "resume" => ("POST", format!("trail-runs/{}/{op}", id(target.context("give a run")?))),
+        _ => bail!("unsupported trail operation {op}"),
+    };
+    let body = if method == "POST" {
+        let run = target.context("give a run")?.parse()?;
+        let ant = {
+            let result = call(
+                api,
+                request(
+                    "GET",
+                    path(base, &format!("trail-runs/{}", id(target.context("give a run")?))),
+                    None::<()>,
+                    None,
+                )?,
+            )
+            .await?;
+            result.get("conductor").and_then(serde_json::Value::as_str).context("run has no conductor")?.parse()?
+        };
+        let action = if op == "stop" {
+            ants_proto::TrailAction::Stop { run }
+        } else {
+            ants_proto::TrailAction::Resume { run, limits: None }
+        };
+        Some(trail_request(&ant, human, action))
+    } else {
+        None
+    };
+    let key = body.as_ref().map(|v| v.id.to_string());
+    output(call(api, request(method, format!("{}{}", path(base, &tail), query(args)), body, key.as_deref())?).await?)
+}
+
+#[derive(Default)]
+struct StreamState {
+    seen: BTreeSet<(String, String, u64)>,
+    revisions: BTreeMap<(String, String), u64>,
+    state: BTreeMap<(String, String), serde_json::Value>,
+    scopes: BTreeMap<String, BTreeSet<(String, String)>>,
+    cursor: Option<String>,
+    stale: bool,
+    changed: Vec<serde_json::Value>,
+}
+
+fn retry_after(error: &ApiError, fallback: Duration) -> Duration {
+    let Some(value) = error.http_answer().and_then(|answer| answer.header_value("retry-after")) else {
+        return fallback;
+    };
+    stream_retry_header(value, chrono::Utc::now()).unwrap_or(fallback)
+}
+
+fn retryable(error: &ApiError) -> bool {
+    match error {
+        ApiError::Problem(problem) => {
+            matches!(problem.code, ants_proto::api::ErrorCode::RateLimited | ants_proto::api::ErrorCode::Unavailable)
+        }
+
+        ApiError::Http(answer) => answer.status == 429 || answer.status >= 500,
+        ApiError::NotPermitted(_) => false,
+        ApiError::Other(message) => message.starts_with("transport: "),
+        ApiError::NoResponders | ApiError::TimedOut | ApiError::Closed => true,
+    }
+}
+
+fn jitter(backoff: Duration) -> Duration {
+    let millis = u64::try_from(backoff.as_millis().div_ceil(2)).unwrap_or(u64::MAX);
+    let extra = uuid::Uuid::new_v4().as_u128() % u128::from(millis.max(1));
+    Duration::from_millis(millis.saturating_add(u64::try_from(extra).unwrap_or_default()))
+}
+
+fn stream_retry_header(value: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Duration> {
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    chrono::DateTime::parse_from_rfc2822(value)
+        .ok()
+        .map(|date| date.signed_duration_since(now).to_std().unwrap_or_default())
+}
+
+impl StreamState {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn clear(&mut self, scope: &str) {
+        if let Some(keys) = self.scopes.remove(scope) {
+            for key in keys {
+                if !self.scopes.values().any(|keys| keys.contains(&key)) {
+                    self.state.remove(&key);
+                    self.seen.retain(|(kind, id, _)| (kind.clone(), id.clone()) != key);
+                    self.revisions.remove(&key);
+                }
+            }
+        }
+    }
+
+    fn take(&mut self, event: Event) -> bool {
+        self.changed.clear();
+        let Event::Api(event) = event else { return false };
+        match event {
+            ants_proto::api::Event::Snapshot(snapshot) => {
+                if snapshot.part == 0 {
+                    self.clear(snapshot.scope.as_str());
+                }
+                for entity in snapshot.entities {
+                    let kind = kind(entity.kind);
+                    self.scopes
+                        .entry(snapshot.scope.to_string())
+                        .or_default()
+                        .insert((kind.clone(), entity.key.clone()));
+                    if self.seen.insert((kind.clone(), entity.key.clone(), entity.rev))
+                        && self.revisions.get(&(kind.clone(), entity.key.clone())).is_none_or(|old| *old < entity.rev)
+                        && let Some(body) = entity.body
+                    {
+                        self.revisions.insert((kind.clone(), entity.key.clone()), entity.rev);
+                        self.state.insert((kind, entity.key), body.clone());
+                        self.changed.push(body);
+                    }
+                }
+            }
+            ants_proto::api::Event::Change(change) => {
+                let kind = kind(change.kind);
+                self.scopes.entry(change.scope.to_string()).or_default().insert((kind.clone(), change.key.clone()));
+                if self.seen.insert((kind.clone(), change.key.clone(), change.rev))
+                    && self.revisions.get(&(kind.clone(), change.key.clone())).is_none_or(|old| *old < change.rev)
+                {
+                    self.revisions.insert((kind.clone(), change.key.clone()), change.rev);
+                    if change.op == ChangeOp::Delete {
+                        let key = (kind.clone(), change.key.clone());
+                        if self.state.remove(&key).is_some() {
+                            self.changed.push(serde_json::json!({"kind":kind,"key":change.key,"op":"delete"}));
+                        }
+                    } else if let Some(body) = change.body {
+                        self.state.insert((kind, change.key), body.clone());
+                        self.changed.push(body);
+                    }
+                }
+            }
+            ants_proto::api::Event::ResyncRequired(reset) => {
+                self.clear(reset.scope.as_str());
+                self.cursor = None;
+                eprintln!("resync required: {} ({:?})", reset.scope, reset.reason);
+            }
+            ants_proto::api::Event::Revoked(revoked) => {
+                eprintln!("access revoked: {}", revoked.reason);
+                return true;
+            }
+            ants_proto::api::Event::Status(status) => {
+                self.changed.push(serde_json::to_value(status).expect("status event serializes"));
+            }
+            ants_proto::api::Event::Presence(presence) => {
+                self.changed.push(serde_json::to_value(presence).expect("presence event serializes"));
+            }
+        }
+        false
+    }
+}
+
+fn kind(kind: EntityKind) -> String {
+    serde_json::to_value(kind).unwrap().as_str().unwrap().to_owned()
+}
+
+fn scopes(args: &[String], human: &UserId, command: &str) -> Vec<String> {
+    let mut scopes = args
+        .iter()
+        .enumerate()
+        .filter_map(|(index, v)| {
+            v.strip_prefix("--scope=")
+                .map(str::to_owned)
+                .or_else(|| (v == "--scope").then(|| args.get(index + 1).cloned()).flatten())
+        })
+        .collect::<Vec<_>>();
+    if scopes.is_empty() {
+        if command == "watch" {
+            if let Some(thread) = words(args).first() {
+                scopes.push(format!("thread:{thread}"));
+            }
+            scopes.push("status".into());
+        } else {
+            scopes.push(format!("home:{human}"));
+            scopes.push(format!("inbox:{human}"));
+            if command == "chat" {
+                scopes.push("messages".into());
+            }
+        }
+    }
+    scopes
+}
+
+async fn stream(api: &HttpApi, base: &str, human: &UserId, args: &[String], command: &str) -> Result<()> {
+    let scopes = scopes(args, human, command);
+    let stream = value(args, "--stream").unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let mut state = StreamState::default();
+    let (mut backoff, mut completed) = (Duration::from_secs(1), BTreeSet::new());
+    loop {
+        let mut retry = jitter(backoff);
+        let req = stream_request(base, &stream, &scopes, state.cursor.as_deref())?;
+        let mut events: Box<dyn Events> = match api.stream(req).await {
+            Ok(events) => events,
+            Err(ApiError::Problem(problem)) if problem.code == ants_proto::api::ErrorCode::InvalidCursor => {
+                state.reset();
+                completed.clear();
+                continue;
+            }
+            Err(ApiError::Problem(problem)) if problem.code == ants_proto::api::ErrorCode::Revoked => {
+                bail!("access revoked: {}", problem.title)
+            }
+            Err(error) => {
+                if !retryable(&error) {
+                    return Err(error.into());
+                }
+                state.stale = true;
+                eprintln!("service offline; cached reads stale: {error}");
+                retry = retry_after(&error, jitter(backoff));
+                tokio::time::sleep(retry).await;
+                backoff = (backoff * 2).min(Duration::from_secs(60));
+                continue;
+            }
+        };
+        state.stale = false;
+        backoff = Duration::from_secs(1);
+        loop {
+            match events.next(Some(Duration::from_secs(1))).await {
+                Ok(event) => {
+                    let finished = stream_snapshot(&event, &mut completed);
+                    if matches!(&event, Event::Api(event) if event.carries_id())
+                        && let Some(cursor) = events.cursor()
+                    {
+                        state.cursor = Some(cursor.to_owned());
+                    }
+                    if state.take(event) {
+                        bail!("access revoked");
+                    }
+                    if command == "status" {
+                        if finished && scopes.iter().all(|scope| completed.contains(scope)) {
+                            output(&state.state)?;
+                            return Ok(());
+                        }
+                    } else {
+                        for value in &state.changed {
+                            output(value)?;
+                        }
+                    }
+                }
+                Err(ApiError::TimedOut) => {
+                    if events.since_activity().is_some_and(|since| since >= Duration::from_secs(45)) {
+                        break;
+                    }
+                }
+                Err(ApiError::Closed) => break,
+                Err(ApiError::Problem(problem)) if problem.code == ants_proto::api::ErrorCode::Revoked => {
+                    bail!("access revoked: {}", problem.title)
+                }
+                Err(error) => {
+                    if !retryable(&error) {
+                        return Err(error.into());
+                    }
+                    state.stale = true;
+                    eprintln!("service offline; cached reads stale: {error}");
+                    retry = retry_after(&error, jitter(backoff));
+                    break;
+                }
+            }
+        }
+        if command == "status" && !state.stale {
+            return Ok(());
+        }
+        if !state.stale {
+            state.stale = true;
+            eprintln!("service offline; cached reads stale");
+        }
+        tokio::time::sleep(retry).await;
+        backoff = (backoff * 2).min(Duration::from_secs(60));
+    }
+}
+
+fn stream_request(base: &str, stream: &str, scopes: &[String], cursor: Option<&str>) -> Result<HttpRequest> {
+    let mut query = format!("stream={}", id(stream));
+    for scope in scopes {
+        query = format!("{query}&scope={}", id(scope));
+    }
+    let mut req = request("GET", format!("{}?{query}", path(base, "events")), None::<()>, None)?;
+    if let Some(cursor) = cursor {
+        req = req.header("Last-Event-ID", cursor.to_owned());
+    }
+    Ok(req)
+}
+
+fn stream_snapshot(event: &Event, completed: &mut BTreeSet<String>) -> bool {
+    if let Event::Api(ants_proto::api::Event::Snapshot(snapshot)) = event {
+        if snapshot.last {
+            completed.insert(snapshot.scope.to_string());
+        }
+        snapshot.last
+    } else {
+        false
+    }
+}
+
+async fn login(api: &HttpApi, args: &[String], creds: Option<&Path>, colony: Option<&str>) -> Result<()> {
+    let words = words(args);
+    if words.first().is_some_and(|v| v == "list" || v == "approve" || v == "reject") {
+        return login_registration(api, args, creds, colony, &words).await;
+    }
+    if value(args, "--idempotency-key").is_some() {
+        bail!("--idempotency-key is not supported for a new login; use it only for a registration decision");
+    }
+    let name = value(args, "--name").context("--name is required")?.parse()?;
+    let account = if let Some(account) = value(args, "--account") {
+        account
+    } else {
+        api.version().await?.colony.context("give --account when the service serves several colonies")?
+    };
+    if let Some(colony) = colony
+        && let Some(path) = configured_path(Some(colony), "creds", true)?
+    {
+        check_account(&path, &account)?;
+    }
+    if let Some(path) = creds {
+        check_account(&explicit_path(path)?, &account)?;
+    }
+    let target = login_target(creds, colony, &name)?;
+    check_account(&target, &account)?;
+    let key = KeyPair::new_user();
+    let xkey = XKey::new();
+    let reply = XKey::new();
+    let mut req = ants_proto::LoginRequest::new(name, key.public_key(), reply.public_key());
+    req.xkey = Some(xkey.public_key().parse()?);
+    req.label = value(args, "--label");
+    let native = ants_proto::api::NativeRegistration { request: req, admin: flag(args, "--admin") };
+    let mut native = native;
+    native.request.signature = data_encoding::BASE64URL_NOPAD.encode(&key.sign(&native.signed())?);
+    let body = ants_proto::api::RegistrationRequest::Native(native.clone());
+    let registration_key = uuid::Uuid::now_v7().to_string();
+    let created: ants_proto::api::RegistrationCreated = serde_json::from_value(
+        login_call(api, request("POST", path(&account, "registrations"), Some(body), Some(&registration_key))?).await?,
+    )?;
+    println!("registration {}: approval needed", created.id);
+    loop {
+        let poll: ants_proto::api::RegistrationPoll = serde_json::from_value(
+            login_call(
+                api,
+                request("GET", path(&account, &format!("registrations/{}", id(&created.id))), None::<()>, None)?,
+            )
+            .await?,
+        )?;
+        match poll.state {
+            ants_proto::api::RegistrationState::Pending => tokio::time::sleep(Duration::from_secs(5)).await,
+            ants_proto::api::RegistrationState::Refused { reason } => bail!("registration refused: {reason}"),
+            ants_proto::api::RegistrationState::Native { reply: response } => {
+                if response.name != native.request.name || response.public_key != native.request.public_key {
+                    bail!("registration answer names another device");
+                }
+                let sender = XKey::from_public_key(&response.sender)?;
+                let sealed = data_encoding::BASE64URL_NOPAD.decode(response.sealed.as_bytes())?;
+                let answer: ants_proto::LoginAnswer = serde_json::from_slice(&reply.open(&sealed, &sender)?)?;
+                match answer {
+                    ants_proto::LoginAnswer::Verify { url, user_code, .. } => {
+                        println!("open {url} and enter {user_code}");
+                    }
+                    ants_proto::LoginAnswer::Waiting { login, reason } => println!("waiting for {login}: {reason}"),
+                    ants_proto::LoginAnswer::Refused { reason } => bail!("registration refused: {reason}"),
+                    ants_proto::LoginAnswer::Signed { jwt } => {
+                        let user = ants_proto::verify_user_jwt(
+                            &jwt,
+                            [account.as_str()],
+                            u64::try_from(chrono::Utc::now().timestamp())?,
+                        )?;
+                        if user.id != native.request.name || user.public_key != key.public_key() {
+                            bail!("registration returned credentials for another device");
+                        }
+                        let stored = flag(args, "--store-key");
+                        check_account(&target, &account)?;
+                        if stored {
+                            store_write(&key.public_key(), &key.seed()?)?;
+                            store_write(&xkey.public_key(), &xkey.seed()?)?;
+                        }
+                        save_credentials(&target, &credential_text(&jwt, &key, &xkey, stored, stored)?, &account)?;
+                        select_profile(colony, &target, api.url(), flag(args, "--use"))?;
+                        println!("credentials: {}", target.display());
+                        return Ok(());
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            ants_proto::api::RegistrationState::Approved { .. } => {
+                bail!("native registration returned web redemption state")
+            }
+        }
+    }
+}
+
+fn login_target(creds: Option<&Path>, colony: Option<&str>, name: &UserId) -> Result<PathBuf> {
+    if let Some(creds) = creds {
+        return Ok(std::path::absolute(explicit_path(creds)?)?);
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).context("no home directory")?;
+    let base = PathBuf::from(home).join(".config/ants");
+    if let Some(colony) = colony {
+        Ok(base.join("colonies").join(colony).join(format!("{name}.creds")))
+    } else {
+        Ok(base.join("auth").join(format!("{name}.creds")))
+    }
+}
+
+async fn login_call(api: &HttpApi, request: HttpRequest) -> Result<serde_json::Value> {
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        match call(api, request.clone()).await {
+            Err(error) if error.downcast_ref::<ApiError>().is_some_and(retryable) => {
+                let delay = jitter(backoff);
+                eprintln!("registration request interrupted; retrying: {error:#}");
+                tokio::time::sleep(delay).await;
+                backoff = (backoff * 2).min(Duration::from_secs(15));
+            }
+            result => return result,
+        }
+    }
+}
+
+async fn login_registration(
+    api: &HttpApi,
+    args: &[String],
+    creds: Option<&Path>,
+    colony: Option<&str>,
+    words: &[String],
+) -> Result<()> {
+    let member = device(creds, colony)?;
+    let account = value(args, "--account").unwrap_or_else(|| member.account.clone());
+    let api = api.clone().with_device(member.jwt.clone(), member.key.clone());
+    let tail = if words[0] == "list" {
+        "registrations".into()
+    } else {
+        format!("registrations/{}/decision", id(words.get(1).context("give registration id")?))
+    };
+    let body = if words[0] == "list" {
+        None
+    } else {
+        let decision = if words[0] == "approve" {
+            let grant = value(args, "--grant").context("--grant device, web or admin is required")?;
+            match grant.as_str() {
+                "admin" if value(args, "--challenge").is_none() => {
+                    ants_proto::api::RegistrationDecisionKind::RequestAdmin {
+                        grant: ants_proto::api::AdminGrant::Admin,
+                    }
+                }
+                "admin" => {
+                    let challenge = value(args, "--challenge").context("--challenge is required")?;
+                    let fresh = value(args, "--fresh-creds").context("--fresh-creds is required")?;
+                    let fresh = device(Some(Path::new(&fresh)), None)?;
+                    if fresh.key.public_key() == member.key.public_key() {
+                        bail!("--fresh-creds must name a distinct device");
+                    }
+                    let signature = data_encoding::BASE64URL_NOPAD.encode(
+                        &fresh
+                            .key
+                            .sign(&[b"ants-registration-fresh-v1\n".as_slice(), challenge.as_bytes()].concat())?,
+                    );
+                    ants_proto::api::RegistrationDecisionKind::ConfirmAdmin {
+                        grant: ants_proto::api::AdminGrant::Admin,
+                        challenge,
+                        proof: serde_json::json!({"credentials":fresh.jwt,"signature":signature}),
+                    }
+                }
+                "device" | "web" => ants_proto::api::RegistrationDecisionKind::Approve {
+                    grant: serde_json::from_value(serde_json::json!(grant))?,
+                },
+                _ => bail!("unknown grant {grant}"),
+            }
+        } else {
+            ants_proto::api::RegistrationDecisionKind::Refuse {
+                reason: value(args, "--reason").context("--reason is required")?,
+            }
+        };
+        Some(ants_proto::api::RegistrationDecision { id: words[1].clone(), decision })
+    };
+    let key =
+        (body.is_some()).then(|| value(args, "--idempotency-key").unwrap_or_else(|| uuid::Uuid::now_v7().to_string()));
+    output(
+        call(&api, request(if body.is_some() { "POST" } else { "GET" }, path(&account, &tail), body, key.as_deref())?)
+            .await?,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credential_paths_resolve_against_the_config_and_home() {
+        let base = Path::new("/profiles");
+        let home = Path::new("/home/alice");
+        assert_eq!(resolve_at(Path::new("dev.creds"), base, Some(home)).unwrap(), Path::new("/profiles/dev.creds"));
+        assert_eq!(resolve_at(Path::new("~/dev.creds"), base, Some(home)).unwrap(), Path::new("/home/alice/dev.creds"));
+        assert_eq!(resolve_at(Path::new("/explicit.creds"), base, Some(home)).unwrap(), Path::new("/explicit.creds"));
+        assert!(resolve_at(Path::new("~/dev.creds"), base, None).is_err());
+    }
+
+    #[test]
+    fn selected_profile_only_fills_a_missing_global_pair() {
+        let original = "[cli]\ncreds = 'other'\n";
+        let text = profile_text(original, Some("work"), Path::new("work"), "http://work", false).unwrap();
+        let table: toml::Table = toml::from_str(&text).unwrap();
+        assert_eq!(table["cli"].get("server"), None);
+        assert_eq!(table["cli"]["creds"].as_str(), Some("other"));
+        assert_eq!(table["colonies"]["work"]["server"].as_str(), Some("http://work"));
+        let original = "[cli]\nserver = 'http://other'\n";
+        let text = profile_text(original, Some("work"), Path::new("work"), "http://work", false).unwrap();
+        let table: toml::Table = toml::from_str(&text).unwrap();
+        assert_eq!(table["cli"].get("creds"), None);
+        assert_eq!(table["cli"]["server"].as_str(), Some("http://other"));
+        let text = profile_text("", Some("work"), Path::new("work"), "http://work", false).unwrap();
+        let table: toml::Table = toml::from_str(&text).unwrap();
+        assert_eq!(table["cli"]["creds"].as_str(), Some("work"));
+        assert_eq!(table["cli"]["server"].as_str(), Some("http://work"));
+        for colony in [None, Some("work")] {
+            let text =
+                profile_text("[cli]\ncreds = 'other'\n", colony, Path::new("work"), "http://work", false).unwrap();
+            let table: toml::Table = toml::from_str(&text).unwrap();
+            assert_eq!(table["cli"].get("server"), None);
+            let text =
+                profile_text("[cli]\nserver = 'http://other'\n", colony, Path::new("work"), "http://work", false)
+                    .unwrap();
+            let table: toml::Table = toml::from_str(&text).unwrap();
+            assert_eq!(table["cli"].get("creds"), None);
+        }
+        let text =
+            profile_text("[cli]\nserver = 'http://work'\n", None, Path::new("work"), "http://work", false).unwrap();
+        let table: toml::Table = toml::from_str(&text).unwrap();
+        assert_eq!(table["cli"]["creds"].as_str(), Some("work"));
+        let text = profile_text("[cli]\ncreds = 'work'\n", None, Path::new("work"), "http://work", false).unwrap();
+        let table: toml::Table = toml::from_str(&text).unwrap();
+        assert_eq!(table["cli"]["server"].as_str(), Some("http://work"));
+    }
+
+    #[test]
+    fn login_records_a_relative_explicit_target_as_an_absolute_path() {
+        let human = "alice".parse().unwrap();
+        let target = login_target(Some(Path::new("alice.creds")), None, &human).unwrap();
+        assert!(target.is_absolute());
+        assert_eq!(target, std::path::absolute("alice.creds").unwrap());
+        let text = profile_text("", None, &target, "http://work", true).unwrap();
+        let table: toml::Table = toml::from_str(&text).unwrap();
+        assert_eq!(table["cli"]["creds"].as_str(), target.to_str());
+    }
+
+    #[test]
+    fn wait_only_takes_messages_addressed_to_the_human() {
+        let human = "alice".parse().unwrap();
+        assert!(reply_to_human(&serde_json::json!({"from":"dev-a","to":"alice"}), &human));
+        assert!(!reply_to_human(&serde_json::json!({"from":"dev-a","to":"dev-b"}), &human));
+        assert!(!reply_to_human(&serde_json::json!({"from":"alice","to":"alice"}), &human));
+        assert!(!reply_to_human(&serde_json::json!({"from":"dev-a"}), &human));
+    }
+
+    #[test]
+    fn filtered_cursors_use_message_ids_only_for_the_general_route() {
+        let item = serde_json::json!({"id":"message","seq":42});
+        assert_eq!(item_cursor("messages", &item).as_deref(), Some("message"));
+        assert_eq!(item_cursor("inbox", &item).as_deref(), Some("42"));
+        assert_eq!(item_cursor("threads/t/messages", &item).as_deref(), Some("42"));
+    }
+
+    #[test]
+    fn json_escapes_unsafe_characters_in_every_field_without_changing_stored_text() {
+        let text = "  keep\u{7f}\u{9b}\u{202e}  ";
+        let value = serde_json::json!({
+            "tool": {"input": text},
+            "options": [{"label": text, "description": text}],
+            "acceptance": text,
+            "error": text,
+            text: text
+        });
+        let output = safe_json(&value).unwrap();
+        for escape in ["\\u007f", "\\u009b", "\\u202e"] {
+            assert!(output.contains(escape), "{output}");
+        }
+        assert!(!output.chars().any(|c| !ants_proto::text::shown(c)));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&output).unwrap(), value);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&safe_json("literal \\u202e").unwrap()).unwrap(),
+            "literal \\u202e"
+        );
+    }
+
+    #[test]
+    fn only_transport_errors_are_retried() {
+        assert!(retryable(&ApiError::Other("transport: closed".into())));
+        assert!(!retryable(&ApiError::Other("invalid certificate".into())));
+        assert!(!retryable(&ApiError::Other("decode: invalid JSON".into())));
+    }
+
+    #[test]
+    fn standard_credentials_blocks_do_not_include_the_end_marker() {
+        let text = "-----BEGIN NATS USER JWT-----\nhead.body.sig\n------END NATS USER JWT------\n\n-----BEGIN USER NKEY SEED-----\nseed\n------END USER NKEY SEED------\n";
+        assert_eq!(block(text, "NATS USER JWT").as_deref(), Some("head.body.sig"));
+        assert_eq!(block(text, "USER NKEY SEED").as_deref(), Some("seed"));
+        assert_eq!(
+            block("-----BEGIN ANTS STORED NKEY-----\nUKEY\n------END ANTS STORED NKEY------", "USER NKEY SEED"),
+            None
+        );
+    }
+
+    #[test]
+    fn writes_use_wire_types_and_question_answers_are_messages() {
+        let human: UserId = "alice".parse().unwrap();
+        let message = uuid::Uuid::now_v7();
+        let react = reaction(human.clone(), message, "eyes".parse().unwrap(), false);
+        assert_eq!(serde_json::to_value(&react).unwrap()["ant"], "alice");
+        assert_eq!(react.id.to_string(), react.id.to_string());
+        let renewal = renewal(human.to_string(), "current".into(), &KeyPair::new_user(), &KeyPair::new_user()).unwrap();
+        assert_eq!(renewal.current, "current");
+        assert!(!renewal.signature.is_empty());
+        let stop = trail_request(&human, &human, ants_proto::TrailAction::Stop { run: ants_proto::RunId::generate() });
+        assert_eq!(serde_json::to_value(&stop).unwrap()["action"], "stop");
+        assert_eq!(
+            question_picks(&["2".into(), "yes".into()]),
+            vec![ants_proto::Pick::option(2), ants_proto::Pick::Typed("yes".into())]
+        );
+    }
+
+    #[test]
+    fn explicit_scopes_support_both_cli_forms_and_do_not_add_defaults() {
+        let human = "alice".parse().unwrap();
+        let args = ["--scope".into(), "status".into(), "--scope=home:alice".into()];
+        assert_eq!(scopes(&args, &human, "chat"), ["status", "home:alice"]);
+        assert_eq!(scopes(&[], &human, "chat"), ["home:alice", "inbox:alice", "messages"]);
+    }
+
+    #[test]
+    fn snapshots_dedupe_and_resync_reset_the_scope() {
+        let mut state = StreamState::default();
+        let change = |rev| ants_proto::api::Change {
+            scope: ants_proto::api::Scope::new("home:alice").unwrap(),
+            kind: EntityKind::Home,
+            key: "alice".into(),
+            rev,
+            op: ChangeOp::Put,
+            body: Some(serde_json::json!({"revision":rev})),
+        };
+        assert!(!state.take(Event::Api(ants_proto::api::Event::Change(change(2)))));
+        assert!(!state.take(Event::Api(ants_proto::api::Event::Change(change(2)))));
+        assert_eq!(state.state.len(), 1);
+        assert!(!state.take(Event::Api(ants_proto::api::Event::ResyncRequired(ants_proto::api::ResyncRequired {
+            scope: ants_proto::api::Scope::new("home:alice").unwrap(),
+            reason: ants_proto::api::ResyncReason::Gap
+        }))));
+        assert!(state.state.is_empty() && state.seen.is_empty());
+        assert!(!state.take(Event::Api(ants_proto::api::Event::Change(change(1)))));
+        assert_eq!(state.state.len(), 1);
+        assert!(!state.take(Event::Api(ants_proto::api::Event::Change(change(0)))));
+        assert_eq!(state.state.values().next().unwrap()["revision"], 1);
+        assert!(
+            state.take(Event::Api(ants_proto::api::Event::Revoked(ants_proto::api::Revoked {
+                reason: "revoked".into()
+            })))
+        );
+    }
+
+    #[test]
+    fn resync_clears_revisions_for_entities_shared_by_overlapping_scopes() {
+        let mut state = StreamState::default();
+        let snapshot = |scope: &str| ants_proto::api::Snapshot {
+            scope: ants_proto::api::Scope::new(scope).unwrap(),
+            part: 0,
+            last: true,
+            watermark: 9,
+            entities: vec![ants_proto::api::Entity {
+                kind: EntityKind::Message,
+                key: "shared".into(),
+                rev: 9,
+                body: Some(serde_json::json!({"text":"shared"})),
+            }],
+            history: None,
+        };
+        state.take(Event::Api(ants_proto::api::Event::Snapshot(snapshot("inbox:alice"))));
+        assert_eq!(state.changed.len(), 1);
+        state.take(Event::Api(ants_proto::api::Event::Snapshot(snapshot("messages"))));
+        assert!(state.changed.is_empty());
+        state.take(Event::Api(ants_proto::api::Event::ResyncRequired(ants_proto::api::ResyncRequired {
+            scope: ants_proto::api::Scope::new("inbox:alice").unwrap(),
+            reason: ants_proto::api::ResyncReason::Gap,
+        })));
+        state.take(Event::Api(ants_proto::api::Event::Snapshot(snapshot("inbox:alice"))));
+        assert_eq!(state.state.len(), 1);
+        assert_eq!(state.revisions.get(&("message".into(), "shared".into())), Some(&9));
+        assert!(state.changed.is_empty());
+        state.take(Event::Api(ants_proto::api::Event::Snapshot(snapshot("messages"))));
+        state.reset();
+        state.take(Event::Api(ants_proto::api::Event::Snapshot(snapshot("inbox:alice"))));
+        state.take(Event::Api(ants_proto::api::Event::Snapshot(snapshot("messages"))));
+        assert_eq!(state.state.len(), 1);
+        assert_eq!(state.revisions.get(&("message".into(), "shared".into())), Some(&9));
+        assert!(state.scopes.len() == 2 && state.changed.is_empty());
+    }
+
+    #[test]
+    fn only_changed_entities_are_printed_across_scopes() {
+        let mut state = StreamState::default();
+        let change = |scope: &str, rev, text| ants_proto::api::Change {
+            scope: ants_proto::api::Scope::new(scope).unwrap(),
+            kind: EntityKind::Message,
+            key: "same".into(),
+            rev,
+            op: ChangeOp::Put,
+            body: Some(serde_json::json!({"text":text})),
+        };
+        state.take(Event::Api(ants_proto::api::Event::Change(change("inbox:alice", 2, "first"))));
+        assert_eq!(state.changed, vec![serde_json::json!({"text":"first"})]);
+        state.take(Event::Api(ants_proto::api::Event::Change(change("messages", 2, "first"))));
+        assert!(state.changed.is_empty());
+        state.take(Event::Api(ants_proto::api::Event::Change(change("inbox:alice", 3, "next"))));
+        assert_eq!(state.changed, vec![serde_json::json!({"text":"next"})]);
+    }
+
+    #[test]
+    fn live_status_is_printed_once_without_repeating_cached_entities() {
+        let mut state = StreamState::default();
+        state.state.insert(("message".into(), "cached".into()), serde_json::json!({"text":"cached"}));
+        let status = ants_proto::StatusEvent::new(
+            "dev-a".parse().unwrap(),
+            ants_proto::ThreadId::generate(),
+            ants_proto::StatusUpdate::Phase { run: ants_proto::RunId::generate(), phase: "working".into() },
+        );
+        state.take(Event::Api(ants_proto::api::Event::Status(Box::new(status.clone()))));
+        assert_eq!(state.changed, vec![serde_json::to_value(status).unwrap()]);
+        state.take(Event::Api(ants_proto::api::Event::Snapshot(ants_proto::api::Snapshot {
+            scope: ants_proto::api::Scope::new("status").unwrap(),
+            part: 0,
+            last: true,
+            watermark: 0,
+            entities: Vec::new(),
+            history: None,
+        })));
+        assert!(state.changed.is_empty());
+    }
+
+    #[test]
+    fn reconnect_retry_after_honours_seconds_and_http_dates() {
+        let now = chrono::DateTime::parse_from_rfc2822("Tue, 22 Dec 2026 14:00:00 GMT").unwrap().to_utc();
+        assert_eq!(stream_retry_header("7", now), Some(Duration::from_secs(7)));
+        assert_eq!(stream_retry_header("Tue, 22 Dec 2026 14:00:09 GMT", now), Some(Duration::from_secs(9)));
+        assert_eq!(stream_retry_header("invalid", now), None);
+    }
+
+    #[test]
+    fn option_values_are_never_flags_and_permanent_stream_errors_do_not_retry() {
+        let args = ["--reason".into(), "--failed".into(), "--title=--json".into()];
+        assert!(!flag(&args, "--failed"));
+        assert!(!flag(&args, "--json"));
+        assert_eq!(words(&args), Vec::<String>::new());
+        assert!(flag(&["--failed".into()], "--failed"));
+        let answer = |status| ants_client::api::HttpAnswer::new(status, Vec::new());
+        assert!(!retryable(&ApiError::Http(Box::new(answer(400)))));
+        assert!(retryable(&ApiError::Http(Box::new(answer(429)))));
+        assert!(retryable(&ApiError::Http(Box::new(answer(503)))));
+    }
+
+    #[test]
+    fn timeout_accepts_compound_durations_and_zero() {
+        assert_eq!(duration("1h30m").unwrap(), Duration::from_mins(90));
+        assert_eq!(duration("2d3h").unwrap(), Duration::from_hours(51));
+        assert_eq!(duration("0s").unwrap(), Duration::ZERO);
+        assert!(duration("").is_err());
+        assert!(duration("1mno").is_err());
+    }
+}

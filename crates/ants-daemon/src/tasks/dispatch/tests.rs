@@ -607,7 +607,7 @@ fn history(changes: &[(i64, TaskChange)]) -> TaskHistory {
         }
         events.push((seq, event));
     }
-    TaskHistory { task, last: 5 + events.len() as u64, events }
+    TaskHistory { task, last: 5 + events.len() as u64, events, history_unavailable: false }
 }
 
 #[test]

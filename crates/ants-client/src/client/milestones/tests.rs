@@ -344,6 +344,41 @@ fn missing_review_blockers_are_a_typed_public_read() {
 }
 
 #[test]
+fn keeper_only_reads_are_explicitly_unavailable_over_http() {
+    struct Http;
+    impl Api for Http {
+        fn http(&self) -> bool {
+            true
+        }
+        fn call(&self, _: HttpRequest) -> Pending<'_, Result<HttpAnswer, ApiError>> {
+            panic!("keeper-only reads must not call HTTP or the bus");
+        }
+        fn stream(&self, _: HttpRequest) -> Pending<'_, Result<Box<dyn Events>, ApiError>> {
+            panic!("keeper-only reads must not subscribe to the bus");
+        }
+    }
+    let http = Client::new(Rc::new(Http), session("alice", true, Capabilities::all()));
+    for (op, message) in [
+        (TaskReadOp::ReviewBlockers { board: None, task: None }, "review blockers are not available over HTTP"),
+        (TaskReadOp::ResultStacks { urls: vec![] }, "result stacks are not available over HTTP"),
+    ] {
+        let error = block_on(http.read_tasks(op)).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid(message.into()));
+    }
+
+    let keeper = Keeper::answering(|request| {
+        assert_eq!(request.op, TaskReadOp::ResultStacks { urls: vec!["https://hub.example/quang/ants#42".into()] });
+        TaskReadOutcome::Denied(TaskReadDenial::NotFound { what: "result stacks".into() })
+    });
+    let bus = client(&keeper, false);
+    let op = TaskReadOp::ResultStacks { urls: vec!["https://hub.example/quang/ants#42".into()] };
+    assert_eq!(
+        block_on(bus.read_tasks(op)).unwrap(),
+        TaskReadOutcome::Denied(TaskReadDenial::NotFound { what: "result stacks".into() })
+    );
+}
+
+#[test]
 fn a_denial_is_the_keeper_s_answer_and_not_an_error() {
     let envelope: Value = serde_json::from_str(ENVELOPE).unwrap();
     let answered: TaskReadReply = serde_json::from_value(envelope["reply"].clone()).unwrap();

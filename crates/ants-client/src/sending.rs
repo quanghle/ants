@@ -112,6 +112,9 @@ pub struct ReplyTo {
 /// A message a human sends from its client's bar.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Send {
+    /// The stable message id for retries of the same send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Uuid>,
     /// The ant, or human, it goes to; none for a message naming no one ([`unaddressed`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<UserId>,
@@ -141,7 +144,7 @@ pub fn one_recipient(me: &UserId, to: &UserId, text: &str) -> Result<(), Error> 
 /// thread, or when its text @mentions several users ([`one_recipient`]).
 pub(crate) fn compose(me: &UserId, to: UserId, send: Send) -> Result<Envelope, Error> {
     const WHAT: &str = "sending the message";
-    let Send { thread, text, reply_to, queue, .. } = send;
+    let Send { id, thread, text, reply_to, queue, .. } = send;
     if text.trim().is_empty() {
         return Err(Error::invalid(WHAT, "a message needs text"));
     }
@@ -150,6 +153,9 @@ pub(crate) fn compose(me: &UserId, to: UserId, send: Send) -> Result<Envelope, E
     }
     one_recipient(me, &to, &text)?;
     let mut envelope = ask_envelope(me, true, thread, to, text);
+    if let Some(id) = id {
+        envelope.id = id;
+    }
     if let Some(ReplyTo { id, quote }) = reply_to {
         envelope = envelope.quoting(id, quote);
     }

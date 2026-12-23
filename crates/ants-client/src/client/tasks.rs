@@ -27,6 +27,12 @@ impl Client {
     /// [`TASKADM_WAIT`].
     pub async fn ask_task(&self, request: &TaskRequest) -> Result<Option<TaskOutcome>, Error> {
         const WHAT: &str = "asking to change the tasks";
+        if self.http() {
+            let id = request.id.to_string();
+            let reply: Option<TaskReply> =
+                self.public(WHAT, "POST", "tasks/requests", Some(request), Some(&id)).await?;
+            return Ok(reply.map(|reply| reply.outcome));
+        }
         let mut answers = self.subscribe(WHAT, request.reply_subject()).await?;
         let payload = serde_json::to_vec(request).map_err(|e| Error::invalid(WHAT, e))?;
         let rounds = TASKADM_WAIT.as_millis().div_ceil(TASKADM_REPEAT.as_millis()).max(1);
@@ -53,9 +59,21 @@ impl Client {
 
     /// Task `id` with its history, None when the log holds no such task. Refused as
     /// [`ants_proto::TaskRefusal::Unreadable`], in [`crate::error::ErrorKind::Invalid`], when its last record cannot be
-    /// read.
+    /// read. HTTP currently exposes the task only; `history_unavailable` marks that its events were not read.
     pub async fn task(&self, id: &TaskId) -> Result<Option<TaskHistory>, Error> {
         const WHAT: &str = "reading the task";
+        if self.http() {
+            let task: Option<ants_proto::Task> = self
+                .public(
+                    WHAT,
+                    "GET",
+                    &format!("tasks/{}", ants_proto::api::encode_query(id.as_str())),
+                    None::<&()>,
+                    None,
+                )
+                .await?;
+            return Ok(task.map(|task| TaskHistory { task, last: 0, events: Vec::new(), history_unavailable: true }));
+        }
         let messages = self.messages(WHAT, TASKS_BUCKET, &id.key()).await?;
         tasks::history_of(id, messages).map_err(|e| Error::invalid(WHAT, e))
     }
@@ -63,12 +81,27 @@ impl Client {
     /// The tasks of board `board`, each as its last record holds it, read as the last message of each key
     /// ([`crate::lasts`]).
     pub async fn board_tasks(&self, board: &BoardPrefix) -> Result<BoardTasks, Error> {
+        if self.http() {
+            let page = self
+                .public_page(
+                    "reading the board's tasks",
+                    &format!("boards/{}/tasks", ants_proto::api::encode_query(board.as_str())),
+                )
+                .await?;
+            return Ok(BoardTasks {
+                tasks: page.into_iter().map(|task| tasks::StoredTask { task, last: 0 }).collect(),
+                unreadable: Vec::new(),
+            });
+        }
         let messages = self.lasts("reading the board's tasks", TASKS_BUCKET, &format!("{board}.>")).await?;
         Ok(tasks::board_tasks_of(messages))
     }
 
     /// The boards, by prefix.
     pub async fn boards(&self) -> Result<Vec<Board>, Error> {
+        if self.http() {
+            return self.public_page("reading the boards", "boards").await;
+        }
         Ok(tasks::boards_of(self.messages("reading the boards", BOARDS_BUCKET, ">").await?))
     }
 
