@@ -33,6 +33,11 @@ pub(crate) use self::text::{answer_line, call_label, time};
 use ants_client::entry::{Entry, Kind};
 pub use message::{MessagePick, find as find_message, recent_messages};
 
+/// The latest thread of `user`, as `ants thread` picks `last`.
+pub async fn last_thread(js: &async_nats::jetstream::Context, user: &UserId) -> anyhow::Result<Option<ThreadId>> {
+    pick::last(js, user).await
+}
+
 mod message;
 mod parser;
 mod pick;

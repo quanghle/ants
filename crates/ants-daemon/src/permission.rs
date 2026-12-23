@@ -30,7 +30,7 @@ use agent_client_protocol::v1::schema::{
     PermissionOption, PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SelectedPermissionOutcome, ToolCallUpdateFields,
 };
-use ants_proto::{ThreadId, ToolCall, Verdict, tool_kind};
+use ants_proto::{ASSISTANT_ORDER_KINDS, ORDER_RULE, ThreadId, ToolCall, Verdict, pre_allow_rule, tool_kind};
 use anyhow::{Result, bail};
 use futures::future::BoxFuture;
 use serde_json::Value;
@@ -239,6 +239,24 @@ pub fn covers(rule: &str, tool: &ToolCall) -> bool {
             glob(pattern, &tool.title) || mcp.is_some_and(|t| !t.is_empty() && glob(pattern, t))
         }
     }
+}
+
+/// Refuse a pre-allow rule that the ant's allowlist or the assistant's order rules would not take.
+pub fn check_pre_allow(rule: &str) -> Result<()> {
+    let Some((_, tool)) = pre_allow_rule(rule) else {
+        bail!("pre-allow rule {rule:?}: expected ANT/RULE or */RULE");
+    };
+    if let Some(kind) = tool.strip_prefix(ORDER_RULE) {
+        if kind != "*" && !ASSISTANT_ORDER_KINDS.contains(&kind) {
+            bail!(
+                "pre-allow rule {rule:?}: expected {ORDER_RULE}* or {ORDER_RULE}KIND, KIND one of {}",
+                ASSISTANT_ORDER_KINDS.join(", ")
+            );
+        }
+        return Ok(());
+    }
+    Allowlist::parse(&[tool]).map_err(|error| anyhow::anyhow!("pre-allow rule {rule:?}: {error}"))?;
+    Ok(())
 }
 
 /// The humans and the ant's chain, or whoever stands in: decide tool requests outside the allowlist.

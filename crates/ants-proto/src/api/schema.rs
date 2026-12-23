@@ -59,6 +59,9 @@ pub fn openapi() -> Value {
             if route.path.ends_with("/ants/{name}/memories") {
                 params.push(json!({"name":"cursor","in":"query","schema":{"type":"string"}}));
             }
+            if route.path.ends_with("/spend") || route.path.ends_with("/spend/{ant}") {
+                spend_parameters(&mut params);
+            }
             if !params.is_empty() {
                 operation["parameters"] = json!(params);
             }
@@ -106,6 +109,11 @@ pub fn openapi() -> Value {
     });
     document.sort_all_objects();
     document
+}
+
+fn spend_parameters(params: &mut Vec<Value>) {
+    params.push(json!({"name":"days","in":"query","schema":{"type":"integer","minimum":1,"maximum":366},"description":"UTC days through today, default 7; exclusive of thread."}));
+    params.push(json!({"name":"thread","in":"query","schema":{"type":"string"},"description":"Thread id (or the exact selector supported by the CLI); exclusive of days."}));
 }
 
 fn message_parameters(path: &str, params: &mut Vec<Value>) {
@@ -158,7 +166,15 @@ fn operation_metadata(route: &super::Route, operation: &mut Value) {
     if !route.events() && !route.scopes.is_empty() {
         operation["x-ants-scopes"] = json!(route.scopes);
     }
-    if route.method == "GET" && !route.events() && !route.answer.ends_with("Page") && route.path != "/v1/version" {
+    if route.method == "GET"
+        && !route.events()
+        && !route.answer.ends_with("Page")
+        && route.path != "/v1/version"
+        && !route.path.ends_with("/assistant/held")
+    {
+        operation["responses"]["200"]["headers"] = json!({"ETag":{"schema":{"type":"string"}}});
+    }
+    if route.method == "PUT" && route.assistant() {
         operation["responses"]["200"]["headers"] = json!({"ETag":{"schema":{"type":"string"}}});
     }
     if route.method == "POST" && route.path == "/v1/colonies/{c}/registrations" {
@@ -204,6 +220,16 @@ fn initial_components() -> BTreeMap<String, Value> {
     add::<super::Lookup<String>>(&mut components);
     add::<crate::AssistantGrant>(&mut components);
     add::<crate::AssistantRecord>(&mut components);
+    add::<crate::PreAllow>(&mut components);
+    add::<crate::Confirmations>(&mut components);
+    add::<super::AssistantStanding>(&mut components);
+    add::<super::AssistantHeld>(&mut components);
+    add::<super::AssistantDecision>(&mut components);
+    add::<super::Spent>(&mut components);
+    add::<super::SpendDay>(&mut components);
+    add::<super::SpendThread>(&mut components);
+    add::<super::SpendReport>(&mut components);
+    add::<super::ThreadSpendReport>(&mut components);
     add::<super::CursorPrincipal>(&mut components);
     add::<super::Role>(&mut components);
     add::<super::Capability>(&mut components);
@@ -353,6 +379,7 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
         "MachinePage" => page!(crate::MachineRecord),
         "RegistrationPage" => page!(super::RegistrationPending),
         "DeviceKeyPage" => page!(super::DeviceEntry),
+        "SpendPage" => add_named::<super::SpendPage>(name, components),
         "AccountHandle" => add_named::<crate::accounts::SignedRecord<crate::accounts::HandleEntry>>(name, components),
         "AccountColony" => add_named::<crate::accounts::SignedRecord<crate::accounts::ColonyEntry>>(name, components),
         "AccountMembership" => {

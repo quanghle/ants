@@ -66,6 +66,7 @@ use anyhow::Result;
 pub use http::fetch as fetch_http;
 pub use role_args::leading;
 use role_args::nested;
+pub use threads::thread::last_thread;
 
 /// Run the worker node's command line.
 pub fn entry() -> Result<()> {

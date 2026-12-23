@@ -19,3 +19,7 @@ Per-prompt defaults: `prompt_timeout = "30m"` (includes approval wait; `"0"` dis
 - `ants spend [ANT] --thread THREAD`: spend on `THREAD` since the last human message, then in all (`TOTAL_TOKENS`, `TOTAL_COST`; `total` in `--json`).
 
 Ants listed with caps in the local `--config` show `spent/cap`; remote ants show spend only. `--json` emits one JSON object per line.
+
+The [HTTP API](../api.md) reports daily and thread spend for any ant to human and admin devices and designated
+assistants; Web and ordinary ants do not gain spend access. Caps remain CLI-side from local configuration and are not
+returned by the public API.

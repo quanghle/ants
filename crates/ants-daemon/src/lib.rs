@@ -38,6 +38,7 @@ pub mod pause;
 
 // Beyond one ant: escalations, tool requests escalated to humans, and channels.
 mod approvals;
+pub mod assistant_decisions;
 pub mod chanadm;
 pub mod channel;
 pub mod escalation;

@@ -125,6 +125,89 @@ pub struct DeviceEntry {
     pub jwt: String,
 }
 
+/// The grant as verified for the colony, including whether its signing device was since revoked.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct AssistantStanding {
+    pub human: crate::UserId,
+    pub assistant: Option<crate::UserId>,
+    pub verified: bool,
+    pub signer_revoked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<crate::DeviceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealing: Option<crate::SealingDevice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<crate::AssistantGrant>,
+}
+
+/// The pending decisions and admin orders an assistant made for its human.
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct AssistantHeld {
+    pub orders: Vec<crate::AdminOrder>,
+    pub decisions: Vec<AssistantDecision>,
+}
+
+/// A decision held on a tool request until its human confirms it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct AssistantDecision {
+    pub assistant: crate::UserId,
+    pub act: crate::Act,
+    pub request: crate::ApprovalRequest,
+    pub sent_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Tokens and cost in a UTC day or since a human's last message on a thread.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct Spent {
+    pub tokens: u64,
+    pub cost: f64,
+}
+
+/// What an ant spent in one UTC day.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct SpendDay {
+    pub day: String,
+    pub spent: Spent,
+}
+
+/// What an ant spent on a thread since a human's last message.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct SpendThread {
+    pub thread: crate::ThreadId,
+    pub spent: Spent,
+}
+
+/// An ant's daily spend and total, and its threads when an ant is selected.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct SpendReport {
+    pub ant: crate::UserId,
+    pub days: Vec<SpendDay>,
+    pub total: Spent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<Vec<SpendThread>>,
+}
+
+/// Spend on one thread since a human's last message and in all.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct ThreadSpendReport {
+    pub ant: crate::UserId,
+    pub thread: crate::ThreadId,
+    pub spent: Spent,
+    pub total: Spent,
+}
+
+/// Daily ant reports or reports for a thread, never mixed in one response.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum SpendPage {
+    Days(Page<SpendReport>),
+    Thread(Page<ThreadSpendReport>),
+}
+
 /// Resolve the message subject supplied on an attachment upload or download to its owning wire handle.
 pub fn attachment_handle(message: &str, id: uuid::Uuid) -> Option<crate::AttachmentHandle> {
     let handle = crate::AttachmentHandle::of_message(message, id)?;

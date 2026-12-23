@@ -62,7 +62,11 @@ impl Pick {
         if !me.role.is_human() {
             bail!("the credentials of {} are an ant's, which read no thread back: give the whole thread id", me.id);
         }
-        let Some(prefix) = prefix else { return last(js, &me.id).await };
+        let Some(prefix) = prefix else {
+            return last(js, &me.id)
+                .await?
+                .ok_or_else(|| anyhow!("no message to or from {} in the stream, so no last thread", me.id));
+        };
         let own = recent(js, &me.id, window(RECENT)).await?;
         let unpicked = match select(&own, &prefix, &me.id) {
             Ok(Some(thread)) => return Ok(thread),
@@ -94,7 +98,7 @@ pub(super) fn own_subjects(user: &UserId) -> [String; 4] {
 
 /// The thread of the latest message to or from `user` ([`own_subjects`]), however old, other than a summary
 /// request's or reply's: when the last of a subject is one, the latest of the last [`RECENT`] if any.
-pub(super) async fn last(js: &jetstream::Context, user: &UserId) -> Result<ThreadId> {
+pub(super) async fn last(js: &jetstream::Context, user: &UserId) -> Result<Option<ThreadId>> {
     let stream = js.get_stream(ants_proto::STREAM).await.context("opening the ANTS stream")?;
     let mut parser = Parser::default();
     let mut latest: Option<Entry> = None;
@@ -114,9 +118,9 @@ pub(super) async fn last(js: &jetstream::Context, user: &UserId) -> Result<Threa
         }
     }
     if catch_up && let Some(recent) = recent(js, user, window(RECENT)).await?.into_iter().next() {
-        return Ok(recent.thread_id);
+        return Ok(Some(recent.thread_id));
     }
-    latest.map(|e| e.thread_id).ok_or_else(|| anyhow!("no message to or from {user} in the stream, so no last thread"))
+    Ok(latest.map(|e| e.thread_id))
 }
 
 /// The latest message of each thread `user` took part in ([`own_subjects`]) in the last [`RECENT`], most recent first.

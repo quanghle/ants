@@ -4,13 +4,11 @@
 //! `ants_daemon::approvals` and, for admin orders held by their machine's daemon, `ants_daemon::admin::held`.
 
 use ants_client::text::spelling;
-use ants_daemon::Allowlist;
 use ants_daemon::admin::held::held_orders;
 use ants_daemon::bus::relayed::GuardedKv as _;
 use ants_proto::{
-    ASSISTANT_ORDER_KINDS, Act, ActAnswer, AdminOrder, ApprovalRequest, Confirmations, HUMANS_BUCKET, MACHINES_BUCKET,
-    MAX_PRE_ALLOW, ORDER_HOLD, ORDER_RULE, PreAllow, STREAM, UserId, confirmations_key, pre_allow_key, pre_allow_rule,
-    subject,
+    Act, ActAnswer, AdminOrder, ApprovalRequest, Confirmations, HUMANS_BUCKET, MACHINES_BUCKET, MAX_PRE_ALLOW,
+    ORDER_HOLD, PreAllow, STREAM, UserId, confirmations_key, pre_allow_key, subject,
 };
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream;
@@ -312,23 +310,10 @@ pub async fn allow(
     Ok(())
 }
 
-/// Refuse a pre-allow rule [`pre_allow_rule`] or an ant's allowlist would not take, unless it is an order rule
+/// Refuse a pre-allow rule [`ants_proto::pre_allow_rule`] or an ant's allowlist would not take, unless it is an order rule
 /// (`order:KIND` or `order:*`) naming a kind of admin order an assistant may send.
 fn check_rule(rule: &str) -> Result<()> {
-    let Some((_, tool)) = pre_allow_rule(rule) else {
-        bail!("pre-allow rule {rule:?}: expected ANT/RULE or */RULE");
-    };
-    if let Some(kind) = tool.strip_prefix(ORDER_RULE) {
-        if kind != "*" && !ASSISTANT_ORDER_KINDS.contains(&kind) {
-            bail!(
-                "pre-allow rule {rule:?}: expected {ORDER_RULE}* or {ORDER_RULE}KIND, KIND one of {}",
-                ASSISTANT_ORDER_KINDS.join(", ")
-            );
-        }
-        return Ok(());
-    }
-    Allowlist::parse(&[tool]).with_context(|| format!("pre-allow rule {rule:?}"))?;
-    Ok(())
+    ants_daemon::permission::check_pre_allow(rule)
 }
 
 /// Store the record `build` makes from the one stored at `key` and the time, in its place, trying again while another

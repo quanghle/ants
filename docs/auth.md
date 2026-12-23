@@ -755,6 +755,12 @@ A human designates at most one ant as its assistant, the ant that acts for it, b
 {"human": "<human>", "assistant": "<ant>" | null, "issued_at": "<RFC 3339>", "jwt": "<signing device's user JWT>", "signature": "<base64url Ed25519>"}
 ```
 
+The [HTTP API](api.md) exposes signed grant and consent reads and writes, and pending decisions and orders. Web,
+ants and assistants can read grants, pre-allow and confirmations across the colony but cannot change them; held acts
+are for human/admin devices and the designated assistant of that human only. Spend is readable by human/admin devices
+and designated assistants for any ant. Key generation and seed access, config/registry template and workdir checks, and account-key
+provisioning stay local. Remote `enable --on` uses the admin-order route; retirement retains its admin/account-key path.
+
 `signature` is the device credentials' NKey signature over `ants-assistant-grant`, the human, the assistant (empty for a withdrawal), `issued_at` (RFC 3339, nanoseconds), and `sealing`'s device and key (both empty when absent), each on a line of its own. A reader honours a grant only when:
 
 - the key is `<human>.assistant` of the human the record names;

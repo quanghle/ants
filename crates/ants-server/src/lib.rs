@@ -26,6 +26,7 @@ pub fn host(args: Vec<String>) -> anyhow::Result<()> {
     host::command::run(args)
 }
 
+mod assistant;
 mod config;
 mod events;
 mod listener_auth;
@@ -580,6 +581,9 @@ impl Service {
                 | "/v1/colonies/{c}/admin-orders"
                 | "/v1/colonies/{c}/admin-orders/{id}",
             ) => self.colony_route(route, path, headers, body, principal, colony).await,
+            _ if route.assistant() || route.path.starts_with("/v1/colonies/{c}/spend") => {
+                self.colony_route(route, path, headers, body, principal, colony).await
+            }
             _ => Box::pin(messaging::handle(route, path, headers, body, principal, &self.state)).await,
         }
     }
@@ -966,7 +970,14 @@ fn colony_path(path: &str) -> Option<&str> {
 
 fn path_human(path: &str) -> Option<&str> {
     let parts: Vec<_> = path.split('/').collect();
-    if parts.get(4) == Some(&"home") || parts.get(4) == Some(&"thread-states") { parts.get(5).copied() } else { None }
+    if parts.get(4) == Some(&"home")
+        || parts.get(4) == Some(&"thread-states")
+        || parts.get(4) == Some(&"humans") && parts.get(6) == Some(&"assistant")
+    {
+        parts.get(5).copied()
+    } else {
+        None
+    }
 }
 
 fn sender(body: &[u8], route: &Route) -> Option<String> {

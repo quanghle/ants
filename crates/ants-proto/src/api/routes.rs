@@ -154,6 +154,12 @@ impl Route {
         (human == principal && role != AssistantOf) || (role == AssistantOf && assistant_of == Some(human))
     }
 
+    /// Whether this is an assistant-management route.
+    pub fn assistant(self) -> bool {
+        self.path.starts_with("/v1/colonies/{c}/humans/{human}/assistant")
+            || self.path.starts_with("/v1/colonies/{c}/assistants/{human}")
+    }
+
     /// Substitute path parameters, preserving the route's leading `/v1/`.
     pub fn path(self, params: &[(&str, &str)]) -> String {
         let mut path = self.path.to_owned();
@@ -176,6 +182,10 @@ const EVENTS: &[Role] = &[Human, Admin, Web, AssistantOf, Ant, Forge, Keeper, Se
 const HUMAN: &[Role] = &[Human, Admin, Web, AssistantOf, Ant, Keeper, Server];
 const MUTATE: &[Role] = &[Human, Admin, AssistantOf, Ant, Keeper, Server];
 const HUMAN_MUTATE: &[Role] = &[Human, Admin, Keeper, Server];
+const HUMAN_WRITE: &[Role] = &[Human, Admin];
+const GRANT_READ: &[Role] = &[Human, Admin, Web, AssistantOf, Ant];
+const HELD_READ: &[Role] = &[Human, Admin, AssistantOf];
+const SPEND: &[Role] = &[Human, Admin, AssistantOf];
 const WEB_MUTATE: &[Role] = &[Human, Admin, Web, AssistantOf, Ant, Keeper, Server];
 const SAVED_MUTATE: &[Role] = &[Human, Admin, AssistantOf, Ant, Keeper, Server];
 const TASK_READ: &[Role] = &[Human, Admin, Web, AssistantOf, Ant, Forge, Keeper, Server];
@@ -583,6 +593,72 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/v1/colonies/{c}/ants/{name}", None, "ColonyEntry", d(), &["colony"]),
     route("GET", "/v1/colonies/{c}/ants/{name}/memories", None, "MemoriesReply", d(), &["colony"]),
     route("GET", "/v1/colonies/{c}/humans/{name}", None, "HumanEntry", d(), &["colony"]),
+    route(
+        "GET",
+        "/v1/colonies/{c}/assistants/{human}",
+        None,
+        "AssistantStanding",
+        policy(Auth::Device, GRANT_READ, None, None),
+        &[],
+    ),
+    route(
+        "GET",
+        "/v1/colonies/{c}/humans/{human}/assistant",
+        None,
+        "AssistantGrant",
+        policy(Auth::Device, GRANT_READ, None, None),
+        &[],
+    ),
+    route(
+        "PUT",
+        "/v1/colonies/{c}/humans/{human}/assistant",
+        Some("AssistantGrant"),
+        "AssistantGrant",
+        policy(Auth::Device, HUMAN_WRITE, Some(HumanRow), None),
+        &[],
+    ),
+    route(
+        "GET",
+        "/v1/colonies/{c}/humans/{human}/assistant/pre-allow",
+        None,
+        "PreAllow",
+        policy(Auth::Device, GRANT_READ, None, None),
+        &[],
+    ),
+    route(
+        "PUT",
+        "/v1/colonies/{c}/humans/{human}/assistant/pre-allow",
+        Some("PreAllow"),
+        "PreAllow",
+        policy(Auth::Device, HUMAN_WRITE, Some(HumanRow), None),
+        &[],
+    ),
+    route(
+        "GET",
+        "/v1/colonies/{c}/humans/{human}/assistant/confirmations",
+        None,
+        "Confirmations",
+        policy(Auth::Device, GRANT_READ, None, None),
+        &[],
+    ),
+    route(
+        "PUT",
+        "/v1/colonies/{c}/humans/{human}/assistant/confirmations",
+        Some("Confirmations"),
+        "Confirmations",
+        policy(Auth::Device, HUMAN_WRITE, Some(HumanRow), None),
+        &[],
+    ),
+    route(
+        "GET",
+        "/v1/colonies/{c}/humans/{human}/assistant/held",
+        None,
+        "AssistantHeld",
+        policy(Auth::Device, HELD_READ, Some(HumanRow), None),
+        &[],
+    ),
+    route("GET", "/v1/colonies/{c}/spend", None, "SpendPage", policy(Auth::Device, SPEND, None, None), &[]),
+    route("GET", "/v1/colonies/{c}/spend/{ant}", None, "SpendPage", policy(Auth::Device, SPEND, None, None), &[]),
     route("GET", "/v1/colonies/{c}/teams", None, "TeamDirectory", d(), &["teams"]),
     route(
         "POST",

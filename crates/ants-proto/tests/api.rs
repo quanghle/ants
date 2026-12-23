@@ -419,6 +419,13 @@ fn generated_openapi_matches_checked_in_document_and_all_references_resolve() {
 
 #[test]
 fn routes_and_policy_match_the_v5_surfaces() {
+    for suffix in ["pre-allow", "confirmations"] {
+        let path = format!("/v1/colonies/A/humans/alice/assistant/{suffix}");
+        assert_eq!(route("GET", &path).unwrap().policy.row, None);
+        assert_eq!(route("PUT", &path).unwrap().policy.row, Some(ants_proto::api::RowRule::Human));
+    }
+    let held = route("GET", "/v1/colonies/A/humans/alice/assistant/held").unwrap();
+    assert_eq!(held.policy.row, Some(ants_proto::api::RowRule::Human));
     let alice: ants_proto::UserId = "alice".parse().unwrap();
     let web = ants_proto::Permissions::for_web(&alice);
     assert_eq!(
@@ -726,6 +733,59 @@ fn stream_policy_and_operation_contracts_are_explicit() {
     assert!(doc["components"]["schemas"]["Entity"]["properties"]["body"].get("oneOf").is_none());
 }
 
+fn assistant_policy_matches_v5(
+    alice: &ants_proto::UserId,
+    human: &ants_proto::Permissions,
+    ant: &ants_proto::Permissions,
+    web: &ants_proto::Permissions,
+) {
+    let assistant = ants_proto::Permissions::for_assistant(&"dev-a".parse().unwrap(), alice);
+    for (suffix, key) in [
+        ("", ants_proto::assistant_grant_key(alice)),
+        ("/pre-allow", ants_proto::pre_allow_key(alice)),
+        ("/confirmations", ants_proto::confirmations_key(alice)),
+    ] {
+        let path = format!("/v1/colonies/A/humans/alice/assistant{suffix}");
+        let read = route("GET", &path).unwrap();
+        let write = route("PUT", &path).unwrap();
+        let key = ants_proto::subject::kv_get(ants_proto::HUMANS_BUCKET, &key);
+        for (role, permissions) in
+            [(Role::Human, human), (Role::Ant, ant), (Role::AssistantOf, &assistant), (Role::Web, web)]
+        {
+            assert_eq!(read.allows(Some(role)), permissions.publishes(&key), "{path}: {role:?}");
+            assert_eq!(write.allows(Some(role)), role == Role::Human, "{path}: {role:?}");
+        }
+    }
+    let held = route("GET", "/v1/colonies/A/humans/alice/assistant/held").unwrap();
+    for (role, permissions) in
+        [(Role::Human, human), (Role::Ant, ant), (Role::AssistantOf, &assistant), (Role::Web, web)]
+    {
+        let machines = format!("$JS.API.DIRECT.GET.{}", ants_proto::subject::kv_stream(ants_proto::MACHINES_BUCKET));
+        let inbox = format!("$JS.API.DIRECT.GET.{}", ants_proto::STREAM);
+        assert_eq!(
+            held.allows(Some(role)),
+            permissions.publishes(&machines) && permissions.publishes(&inbox),
+            "{role:?}"
+        );
+    }
+    for path in ["/v1/colonies/A/spend", "/v1/colonies/A/spend/dev-a"] {
+        let spend = route("GET", path).unwrap();
+        for (role, permissions) in
+            [(Role::Human, human), (Role::Ant, ant), (Role::AssistantOf, &assistant), (Role::Web, web)]
+        {
+            let thread = ants_proto::subject::kv_get(ants_proto::SESSIONS_BUCKET, "*.*.spend");
+            let day = ants_proto::subject::kv_get(ants_proto::SESSIONS_BUCKET, "*.day.*");
+            let listing =
+                format!("$JS.API.STREAM.INFO.{}", ants_proto::subject::kv_stream(ants_proto::SESSIONS_BUCKET));
+            assert_eq!(
+                spend.allows(Some(role)),
+                permissions.publishes(&thread) && permissions.publishes(&day) && permissions.publishes(&listing),
+                "{role:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn policy_matches_independent_v5_rights_and_scope_restrictions() {
     let alice: ants_proto::UserId = "alice".parse().unwrap();
@@ -733,6 +793,7 @@ fn policy_matches_independent_v5_rights_and_scope_restrictions() {
     let human = ants_proto::Permissions::for_user(&alice, ants_proto::Role::Human);
     let ant = ants_proto::Permissions::for_user(&alice, ants_proto::Role::Ant);
     let forge = ants_proto::Permissions::for_forge();
+    assistant_policy_matches_v5(&alice, &human, &ant, &web);
     for (method, path, subject) in [
         ("PUT", "/v1/colonies/A/read-marks/alice", ants_proto::subject::read_marker(&alice)),
         ("POST", "/v1/colonies/A/reactions", ants_proto::subject::react(&alice)),
@@ -755,6 +816,7 @@ fn policy_matches_independent_v5_rights_and_scope_restrictions() {
             if role == Role::Ant && path.ends_with("alice") && path.contains("home") {
                 continue;
             }
+
             let allowed = if role == Role::Ant && path.ends_with("example") {
                 permissions.publishes(&ants_proto::subject::save_trail(&alice))
             } else if role == Role::Ant && path.ends_with("teams") {

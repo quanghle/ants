@@ -129,7 +129,13 @@ async fn read(machines: &DirectKv, key: &str) -> Result<Held> {
 /// The orders a machine's list of held orders ([`held_orders_key`]) holds, without their credentials; none when it does
 /// not read.
 pub fn held_orders(value: &[u8]) -> Vec<AdminOrder> {
-    serde_json::from_slice::<Held>(value).map_or_default(|held| held.orders.into_iter().map(|h| h.order).collect())
+    try_held_orders(value).unwrap_or_default()
+}
+
+/// The held orders, refusing malformed storage instead of reporting it as empty.
+pub fn try_held_orders(value: &[u8]) -> Result<Vec<AdminOrder>> {
+    let held: Held = serde_json::from_slice(value).context("decoding a machine's held orders")?;
+    Ok(held.orders.into_iter().map(|h| h.order).collect())
 }
 
 /// Decide the held orders whenever something changes, for as long as the connection `js` lasts: until the watch of the

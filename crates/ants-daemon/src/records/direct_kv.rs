@@ -393,6 +393,17 @@ impl DirectKv {
         last: u64,
         id: &str,
     ) -> Result<bool> {
+        Ok(self.update_as_revision(key, value, last, id).await?.is_some())
+    }
+
+    /// [`DirectKv::update_as`], returning the exact stream sequence of this write, not a later key read.
+    pub async fn update_as_revision(
+        &self,
+        key: impl AsRef<str>,
+        value: impl Into<Vec<u8>>,
+        last: u64,
+        id: &str,
+    ) -> Result<Option<u64>> {
         let key = key.as_ref();
         let mut headers = HeaderMap::new();
         headers.insert(EXPECTED_LAST_SUBJECT_SEQUENCE, last.to_string().as_str());
@@ -400,8 +411,8 @@ impl DirectKv {
         let stored =
             async { self.js.publish_with_headers(self.put_subject(key), headers, value.into().into()).await?.await };
         match stored.await {
-            Ok(_) => Ok(true),
-            Err(e) if e.kind() == PublishErrorKind::WrongLastSequence => Ok(false),
+            Ok(ack) => Ok(Some(ack.sequence)),
+            Err(e) if e.kind() == PublishErrorKind::WrongLastSequence => Ok(None),
             Err(e) => Err(e).with_context(|| format!("storing {key}")),
         }
     }

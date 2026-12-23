@@ -112,6 +112,41 @@ same human. A move prefers the source machine's outcome over the target's; when 
 outcome, that is returned. A repeat under the same key and bytes returns the first answer; different bytes return
 `409 idempotency_conflict`. `POST` remains limited to admin and server credentials.
 
+Assistant management is under `GET`/`PUT …/humans/{human}/assistant` (`AssistantGrant`),
+`GET`/`PUT …/humans/{human}/assistant/pre-allow` (`PreAllow`) and
+`GET`/`PUT …/humans/{human}/assistant/confirmations` (`Confirmations`).
+`GET …/assistants/{human}` returns `AssistantStanding`: it reports the active designation and separately
+`signer_revoked` when the signing device was since revoked; the grant still stands until explicitly withdrawn.
+`GET …/humans/{human}/assistant/held` returns `AssistantHeld`: pending `orders` and `decisions` of the standing
+assistant, each decision carrying its `act`, `request`, `assistant` and `sent_at`. A human or admin device writes
+only its own human's records; Web, ants and assistants may read grants, pre-allow and confirmations across the colony
+but cannot write them. Held acts are readable by human/admin devices and by a designated assistant of that human only;
+Web and ordinary ants are denied. The grant, pre-allow and confirmations
+are signed by a human device, not by the HTTP service: send their existing signed wire bodies and never a private key.
+The service verifies the embedded JWT, human and signature, and the path; missing records return `404 not_found`.
+An unusable stored record or revoked stored signer returns `409 refused` with its ETag, not a revocation of the
+caller. A healthy device can replace it; a malformed stored record returns `503` on GET but does not block a valid PUT.
+Writes require `Idempotency-Key`; `If-Match` optionally names the quoted stored `ETag`, and a stale revision or issue
+time returns `409 conflict`; a malformed or unverifiable stored record does not block replacement. Repeating the same body and key returns the first answer; different bytes return
+`409 idempotency_conflict`. Grant `assistant: null` withdraws; an explicit `sealing` device and public encryption
+key enrolls the standing assistant, and omitting it ends enrollment. Pre-allow requires a standing assistant;
+confirmations can retain earlier answers but only a pending act of the standing assistant can be newly answered.
+An expired act is invalid; an unknown or no-longer-pending act is refused. Only the latest decision of an assistant
+for a human is pending; a decision by an ant in the requester's escalation chain settles it.
+
+`GET …/spend` and `GET …/spend/{ant}` return `SpendPage`: `items` are `SpendReport` for daily spend or
+`ThreadSpendReport` for `thread`. Human and admin devices and designated assistants may read spend for any ant; Web and ordinary
+ants are denied.
+`days` is 1–366 (default 7), newest UTC day first; `thread` is mutually exclusive and selects an exact thread id, a
+unique prefix among stored spend entries, or `last` (the caller's latest message, including an assistant's own).
+When the latest message is a summary request or reply, the lookup checks the previous seven days and skips forged
+entries. A selected ant also
+returns its threads in the daily report; `total` is the sum of the selected days, or lifetime thread spend in a thread
+report. Lists support `cursor` and `limit`. Caps remain CLI-side from the local config file and are not public API
+data. Local-only operations are key generation and seed access, config/registry template and workdir checks, and
+account-key provisioning; remote `enable --on` uses the existing admin-order route, and retirement still needs its
+admin/account-key path.
+
 The one colony SSE connection is `GET …/events?stream=ID&scope=…`. It carries `snapshot`, `change`, `resync_required`,
 `revoked`, and the ephemeral `status` and `presence` events. Only a change and the last part of a snapshot carry an
 `id`: a cursor authenticated by the service. Dedupe each `(kind,key,rev)` per scope; a resync discards the scope and

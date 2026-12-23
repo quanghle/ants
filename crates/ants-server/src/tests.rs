@@ -13,6 +13,7 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+mod assistant;
 mod trails;
 
 struct Fixture {
@@ -68,6 +69,10 @@ impl Fixture {
             ),
             "web" => (ants_proto::Permissions::for_web(&user), vec![device.tag(), ants_proto::WEB_TAG.into()]),
             "ant" => (ants_proto::Permissions::for_user(&user, ants_proto::Role::Ant), Vec::new()),
+            "assistant" => (
+                ants_proto::Permissions::for_assistant(&user, &"alice".parse().unwrap()),
+                vec![ants_proto::AssistantOf::tag(&"alice".parse().unwrap())],
+            ),
             "server" => (ants_proto::Permissions::for_server(), vec![ants_proto::SERVER_TAG.into()]),
             "signer" => (ants_proto::Permissions::for_enroll_approver(), vec![ants_proto::SIGNER_TAG.into()]),
             "forge" => (ants_proto::Permissions::for_forge(), Vec::new()),

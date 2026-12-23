@@ -43,6 +43,9 @@ pub(crate) async fn handle(
     routes: Routes<'_>,
 ) -> ApiResult<Response<Body>> {
     match (route.method, route.path) {
+        _ if route.assistant() || route.path.starts_with("/v1/colonies/{c}/spend") => {
+            crate::assistant::handle(route, path, headers, body, routes).await
+        }
         ("GET", "/v1/colonies/{c}/ants") => routes.ants(path).await,
         ("GET", "/v1/colonies/{c}/ants/{name}") => routes.ant(path).await,
         ("GET", "/v1/colonies/{c}/ants/{name}/memories") => routes.memories(path).await,
@@ -504,7 +507,7 @@ async fn outcome(
     }))
 }
 
-fn page<T: serde::Serialize>(path: &str, items: Vec<T>) -> ApiResult<Response<Body>> {
+pub(crate) fn page<T: serde::Serialize>(path: &str, items: Vec<T>) -> ApiResult<Response<Body>> {
     let limit = match query(path, "limit") {
         None => DEFAULT_LIMIT,
         Some(value) => value
@@ -532,7 +535,7 @@ fn query<'a>(path: &'a str, key: &str) -> Option<&'a str> {
     crate::query(path, key).into_iter().next()
 }
 
-fn parameter(path: &str, index: usize) -> ApiResult<&str> {
+pub(crate) fn parameter(path: &str, index: usize) -> ApiResult<&str> {
     path.split('?')
         .next()
         .and_then(|path| path.split('/').nth(index))
@@ -540,19 +543,19 @@ fn parameter(path: &str, index: usize) -> ApiResult<&str> {
         .ok_or_else(|| failure(ErrorCode::InvalidRequest))
 }
 
-fn name(path: &str) -> ApiResult<UserId> {
+pub(crate) fn name(path: &str) -> ApiResult<UserId> {
     crate::decode(parameter(path, 5)?).parse().map_err(|_| failure(ErrorCode::InvalidRequest))
 }
 
-fn colony_account(path: &str) -> ApiResult<String> {
+pub(crate) fn colony_account(path: &str) -> ApiResult<String> {
     Ok(crate::decode(parameter(path, 3)?))
 }
 
-fn parse<T: DeserializeOwned>(body: &[u8]) -> ApiResult<T> {
+pub(crate) fn parse<T: DeserializeOwned>(body: &[u8]) -> ApiResult<T> {
     serde_json::from_slice(body).map_err(|_| failure(ErrorCode::InvalidRequest))
 }
 
-fn revision(mut response: Response<Body>, rev: u64) -> ApiResult<Response<Body>> {
+pub(crate) fn revision(mut response: Response<Body>, rev: u64) -> ApiResult<Response<Body>> {
     response
         .headers_mut()
         .insert(ETAG, HeaderValue::from_str(&quoted(rev)).map_err(|_| failure(ErrorCode::Unavailable))?);
@@ -569,7 +572,7 @@ fn team_refusal(reason: TeamRefusal) -> Box<api::Problem> {
     problem
 }
 
-fn unavailable(error: impl std::fmt::Display) -> Box<api::Problem> {
+pub(crate) fn unavailable(error: impl std::fmt::Display) -> Box<api::Problem> {
     tracing::error!(%error, "colony route storage or transport failed");
     failure(ErrorCode::Unavailable)
 }

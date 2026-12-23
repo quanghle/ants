@@ -486,6 +486,11 @@ impl Colony {
         self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).epoch
     }
 
+    pub(crate) fn key_revoked(&self, key: &str, issued: Option<i64>) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.keys.get(key).is_some_and(|at| key_revoked(issued.and_then(|at| u64::try_from(at).ok()), *at))
+    }
+
     pub(crate) fn stream_epoch(&self) -> u64 {
         self.restore_epoch()
     }

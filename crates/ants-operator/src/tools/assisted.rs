@@ -1,112 +1,15 @@
 //! The decisions others than a human make on a tool request, sent to the requester's inbox: those of the ants of its
 //! escalate_to, and those of the humans' assistants, which count once their humans consent to them.
 
-use std::collections::HashMap;
-
-use ants_daemon::bus::relayed::{self, GuardedKv as _, Read};
+pub use ants_daemon::assistant_decisions::HeldAct;
+use ants_daemon::bus::relayed::GuardedKv as _;
 use ants_daemon::permission;
 use ants_proto::{
-    Act, ActAnswer, ApprovalDecision, ApprovalRequest, AssistantGrant, Confirmations, Envelope, HUMANS_BUCKET,
-    PreAllow, UserId, Uuid, Verdict, assistant_grant_key, confirmations_key, pre_allow_key, subject,
+    ActAnswer, ApprovalDecision, ApprovalRequest, AssistantGrant, Confirmations, HUMANS_BUCKET, PreAllow, UserId,
+    Verdict, assistant_grant_key, confirmations_key, pre_allow_key,
 };
 use anyhow::{Context as _, Result};
 use async_nats::jetstream;
-use async_nats::jetstream::stream::{LastRawMessageErrorKind, Stream};
-use chrono::{DateTime, Utc};
-
-/// A decision an ant of the requester's escalate_to sent to its inbox.
-#[derive(Debug, Clone)]
-pub(super) struct AntDecision {
-    by: UserId,
-    decision: ApprovalDecision,
-    sent_at: DateTime<Utc>,
-}
-
-impl AntDecision {
-    /// The decision as `request`'s ant takes it, if it came in time: a verdict not offered counts as a rejection.
-    pub(super) fn on(&self, request: &ApprovalRequest) -> Option<(UserId, ApprovalDecision)> {
-        if self.sent_at >= request.expires_at {
-            return None;
-        }
-        let decision =
-            ApprovalDecision { decided_at: self.decision.decided_at, ..request.decide(self.decision.verdict) };
-        Some((self.by.clone(), decision))
-    }
-}
-
-/// A decision an assistant sent to the requester's inbox for its human, which the requester holds until the human
-/// consents to it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HeldAct {
-    pub human: UserId,
-    pub assistant: UserId,
-    pub verdict: Verdict,
-    pub sent_at: DateTime<Utc>,
-}
-
-impl HeldAct {
-    /// The act as the human answers it.
-    pub fn act(&self, request: &ApprovalRequest) -> Act {
-        Act::Decision { ant: request.ant.clone(), request_id: request.id, verdict: self.verdict }
-    }
-}
-
-/// The decisions in an ant's inbox on its requests, by request id.
-#[derive(Debug, Default)]
-pub(super) struct InboxDecisions {
-    /// The first of an ant of its escalate_to on each.
-    pub(super) chain: HashMap<Uuid, AntDecision>,
-    /// The latest of each assistant for its human on each, sent before the request expired.
-    pub(super) held: HashMap<Uuid, Vec<HeldAct>>,
-}
-
-/// The decisions on the requests of `ant` sent to its inbox by an ant of `chain` or by an assistant for its human,
-/// from stream sequence `from` up to `until` (excluded), as far as the stream holds messages.
-pub(super) async fn ant_decisions(
-    stream: &Stream,
-    ant: &UserId,
-    chain: &[UserId],
-    from: u64,
-    until: Option<u64>,
-) -> Result<InboxDecisions> {
-    let mut found = InboxDecisions::default();
-    let inbox = subject::inbox_of(ant);
-    let mut next = from;
-    while until.is_none_or(|until| next < until) {
-        let msg = match stream.get_first_raw_message_by_subject(&inbox, next).await {
-            Ok(msg) => msg,
-            Err(e) if e.kind() == LastRawMessageErrorKind::NoMessageFound => break,
-            Err(e) => return Err(e).with_context(|| format!("reading the inbox of {ant}")),
-        };
-        next = msg.sequence + 1;
-        if until.is_some_and(|until| msg.sequence >= until) {
-            break;
-        }
-        if relayed::stored_relayed(Some(&msg.headers), &msg.payload, Read::Consumer) {
-            continue;
-        }
-        let Ok(envelope) = serde_json::from_slice::<Envelope>(&msg.payload) else { continue };
-        let Some(decision) = &envelope.approval else { continue };
-        // The subject pins the sender; the ant takes decisions on its own requests from its own chain only.
-        let ours = &envelope.to == ant && &decision.ant == ant && envelope.check_subject(&msg.subject).is_ok();
-        if !ours {
-            continue;
-        }
-        if let Some(human) = &envelope.on_behalf_of {
-            let held = found.held.entry(decision.request_id).or_default();
-            held.retain(|h| !(h.human == *human && h.assistant == envelope.from));
-            let (human, assistant) = (human.clone(), envelope.from.clone());
-            held.push(HeldAct { human, assistant, verdict: decision.verdict, sent_at: envelope.sent_at });
-        } else if envelope.is_from_chain(chain) {
-            found.chain.entry(decision.request_id).or_insert_with(|| AntDecision {
-                by: envelope.from.clone(),
-                decision: (**decision).clone(),
-                sent_at: envelope.sent_at,
-            });
-        }
-    }
-    Ok(found)
-}
 
 /// What a human stored of its assistant and its consent to the assistant's acts, unverified.
 #[derive(Debug, Default)]

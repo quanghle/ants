@@ -4,96 +4,21 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use ants_daemon::bus::relayed::{self, GuardedKv as _, Read};
-use ants_daemon::records::chains;
-use ants_proto::{ApprovalDecision, ApprovalRequest, CHAINS_BUCKET, COLONY_BUCKET, ColonyEntry, UserId, subject};
+pub use ants_daemon::assistant_decisions::requests;
+use ants_daemon::assistant_decisions::{InboxDecisions, ant_decisions, chain_of, decisions};
+use ants_daemon::bus::relayed::{self, Read};
+use ants_proto::{ApprovalDecision, ApprovalRequest, UserId};
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream;
 use async_nats::jetstream::stream::{LastRawMessageErrorKind, Stream};
 use chrono::{DateTime, Utc};
 
 use super::State;
-use super::assisted::{HeldAct, InboxDecisions, ant_decisions, consented};
-
-/// Every approval request in the stream, oldest first, with its stream sequence. A cancelled copy of one stored
-/// before it sets its `cancelled_at`, and is no request of its own.
-pub async fn requests(stream: &Stream) -> Result<Vec<(u64, ApprovalRequest)>> {
-    let mut requests = Vec::new();
-    let mut from = 1;
-    loop {
-        let msg = match stream.get_first_raw_message_by_subject(subject::ALL_APPROVAL_REQUESTS, from).await {
-            Ok(msg) => msg,
-            Err(e) if e.kind() == LastRawMessageErrorKind::NoMessageFound => return Ok(requests),
-            Err(e) => return Err(e).context("reading tool requests"),
-        };
-        from = msg.sequence + 1;
-        if relayed::stored_relayed(Some(&msg.headers), &msg.payload, Read::Consumer) {
-            tracing::warn!(seq = msg.sequence, "skipping a tool request a stream relayed");
-            continue;
-        }
-        match serde_json::from_slice::<ApprovalRequest>(&msg.payload) {
-            Ok(request) => match request.check_subject(&msg.subject) {
-                Ok(()) if request.cancelled_at.is_some() => {
-                    let same = |(_, r): &&mut (u64, ApprovalRequest)| r.ant == request.ant && r.id == request.id;
-                    match requests.iter_mut().rev().find(same) {
-                        Some((_, earlier)) => earlier.cancelled_at = request.cancelled_at,
-                        None => tracing::debug!(seq = msg.sequence, "skipping the cancellation of a request not kept"),
-                    }
-                }
-                Ok(()) => requests.push((msg.sequence, request)),
-                Err(e) => tracing::warn!(seq = msg.sequence, error = %e, "skipping a request for another ant"),
-            },
-            Err(e) => tracing::warn!(seq = msg.sequence, error = %e, "skipping unreadable tool request"),
-        }
-    }
-}
-
-/// The escalate_to of `ant`, whose ants may decide its requests: its colony entry's, else the chain kept in
-/// `ants_chains`, else none.
-async fn chain_of(js: &jetstream::Context, ant: &UserId) -> Result<Vec<UserId>> {
-    if let Ok(kv) = js.get_key_value(COLONY_BUCKET).await
-        && let Some(value) =
-            kv.guarded_get(ant.as_str()).await.with_context(|| format!("reading {ant} in the colony"))?
-    {
-        match serde_json::from_slice::<ColonyEntry>(&value).map_err(anyhow::Error::from).and_then(|entry| {
-            entry.check_key(ant.as_str())?;
-            Ok(entry)
-        }) {
-            Ok(entry) => return Ok(entry.escalate_to),
-            Err(e) => tracing::warn!(%ant, error = %e, "skipping a colony entry"),
-        }
-    }
-    match js.get_key_value(CHAINS_BUCKET).await {
-        Ok(kv) => Ok(chains::read(&kv, ant).await?.unwrap_or_default()),
-        Err(_) => Ok(Vec::new()),
-    }
-}
+use super::assisted::{HeldAct, consented};
 
 /// The decision that counts on `request`, the first stored, if any.
 pub async fn decision(stream: &Stream, request: &ApprovalRequest) -> Result<Option<ApprovalDecision>> {
     Ok(decisions(stream, request).await?.0)
-}
-
-/// The first stored decision on `request`, if any, and the sequence of the last message on its subject before it (0
-/// for none).
-async fn decisions(stream: &Stream, request: &ApprovalRequest) -> Result<(Option<ApprovalDecision>, u64)> {
-    let mut last = 0;
-    loop {
-        let msg = match stream.get_first_raw_message_by_subject(&request.decision_subject(), last + 1).await {
-            Ok(msg) => msg,
-            Err(e) if e.kind() == LastRawMessageErrorKind::NoMessageFound => return Ok((None, last)),
-            Err(e) => return Err(e).with_context(|| format!("reading the decision on request {}", request.id)),
-        };
-        last = msg.sequence;
-        match serde_json::from_slice::<ApprovalDecision>(&msg.payload) {
-            Ok(_) if relayed::stored_relayed(Some(&msg.headers), &msg.payload, Read::Consumer) => {
-                tracing::warn!(seq = msg.sequence, "ignoring a decision a stream relayed");
-            }
-            Ok(d) if d.request_id == request.id && d.ant == request.ant => return Ok((Some(d), last)),
-            // The ant ignores these too, so the request is still open.
-            _ => tracing::warn!(seq = msg.sequence, "ignoring a malformed decision"),
-        }
-    }
 }
 
 /// Where `request`, stored at stream sequence `seq`, stands at `now`.
