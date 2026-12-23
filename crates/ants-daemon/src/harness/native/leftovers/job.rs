@@ -27,9 +27,15 @@ impl Turns {
     /// As a turn ended, its CLIs' jobs listed: what the turn left running in the background, the processes of a job
     /// other than its CLI and console hosts, not running as the turn began or left running by the turn before.
     pub(super) fn ended(&mut self, jobs: Vec<Listed>) -> Vec<Background> {
+        let left = self.current(jobs);
+        self.before.clone_from(&left);
+        left
+    }
+
+    /// The same listing while a turn runs, without replacing the preceding turn's work.
+    pub(super) fn current(&self, jobs: Vec<Listed>) -> Vec<Background> {
         let before = &self.before;
-        let left: Vec<Background> = jobs
-            .into_iter()
+        jobs.into_iter()
             .flat_map(|Listed { cli, began, now }| {
                 now.into_iter().filter(move |process| {
                     process.pid != cli
@@ -38,9 +44,7 @@ impl Turns {
                             || before.iter().any(|left| left.pid == process.pid && left.start == process.start))
                 })
             })
-            .collect();
-        self.before.clone_from(&left);
-        left
+            .collect()
     }
 }
 

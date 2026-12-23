@@ -169,6 +169,16 @@ pub(crate) async fn wait_on_command(mcp: &Mcp, thread: &ThreadId, command: &str)
     assert!(ok, "{text}");
 }
 
+/// The refusal of a named command through the harness's thread-scoped tool endpoint.
+#[cfg(unix)]
+pub(crate) async fn refused_command_wait(mcp: &Mcp, thread: &ThreadId, command: &str) -> String {
+    let (url, token) = http_server(mcp, thread);
+    let client = http_client(&url, &token).await;
+    let (ok, text) = call(&client, "task_wait", serde_json::json!({"kind": "command", "on": command})).await;
+    assert!(!ok, "{text}");
+    text
+}
+
 fn channels(entries: Vec<ChannelEntry>, posted: Arc<StdMutex<Vec<ChannelPost>>>) -> ChannelAccess {
     ChannelAccess {
         entry: Arc::new(move |channel| {

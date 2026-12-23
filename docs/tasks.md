@@ -732,8 +732,10 @@ An ant woken on a parked task by something else (a message, a reminder) may call
 replaces the armed one, which fires no more. A refused `task_wait` leaves the armed one in place.
 
 Set a `command` wait on the task's attempt thread, where the daemon can watch that session's background commands.
-The deadline still wakes the attempt if no command end was reported. Use a `time` wait to check work running on
-another thread.
+When `on` names a command, the call refuses it if the daemon does not track it there; it leaves the previous wait
+unchanged and suggests a `time` wait instead. The deadline still wakes the attempt if no command end was reported.
+Use a `time` wait to check work running on another thread or outside the session, such as a detached check whose
+output or exit file the ant polls.
 
 **A pull request as the task's result.** With `result: true` (or no `on`, waiting on the task's latest linked pull
 request), the pull request is linked to the task as its result; once merged, the daemon closes the task `done` with

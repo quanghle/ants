@@ -961,12 +961,21 @@ async fn a_wait_naming_no_command_seen_running_says_so_and_watches_no_other() {
     cli.script(None, &backgrounding_as(&dir, None, Some(&gate)));
     let pool = pool(&bus, &cli, &dir);
     let t1 = attempted.thread.clone();
+    serve_attempt_tools(&mut bus, &attempted, &dir).await;
+    let pool = Arc::new(pool);
+    bus.mcp.as_ref().unwrap().with_pool(&pool);
 
     let ctrl_c = Arc::new(Semaphore::new(0));
     let check = async {
         attempted.start_settled(&bus.dev).await;
         bus.send(&t1, "Run the checks in the background.").await;
         until_written(&dir.join("check.pid")).await;
+        let text = crate::mcp::tests::refused_command_wait(bus.mcp.as_ref().unwrap(), &t1, "npm test").await;
+        assert!(text.contains("does not track") && text.contains("`time` wait instead"), "{text}");
+        assert!(attempted.task().await.wait.is_none(), "refusal changed no task state");
+        assert!(!attempted.reminded_or_stalled().await);
+        crate::mcp::tests::wait_on_command(bus.mcp.as_ref().unwrap(), &t1, "scripts/check.sh").await;
+        assert_eq!(attempted.task().await.wait.unwrap().kind, WaitKind::Command);
         attempted.declare_command_wait(&bus.dev, "npm test").await;
         std::fs::write(&gate, "").unwrap();
         assert_eq!(next_envelope(&mut replies).await.text, "Started the checks.");
@@ -975,6 +984,7 @@ async fn a_wait_naming_no_command_seen_running_says_so_and_watches_no_other() {
         assert!(sent[0].text.contains("does not see running: npm test"), "{}", sent[0].text);
         let fired = attempted.until(TaskState::Active).await;
         assert_eq!(fired.wait.unwrap().fired.unwrap().outcome, WaitOutcome::CannotFire, "never read as ended");
+        assert!(!attempted.reminded_or_stalled().await);
         std::fs::write(dir.join("done"), "").unwrap();
         ctrl_c.add_permits(1);
     };
@@ -1470,7 +1480,8 @@ async fn a_fired_wake_waits_behind_a_copilot_watchdog_and_a_legitimate_detached_
     std::fs::create_dir(&gates).unwrap();
     serve_attempt_tools(&mut bus, &review, &gates).await;
     let copilot = ParkedCopilot::new(&gates);
-    let pool = Pool::new(copilot.launch(&gates), SessionStore::memory(), 2, IDLE);
+    let pool = Arc::new(Pool::new(copilot.launch(&gates), SessionStore::memory(), 2, IDLE));
+    bus.mcp.as_ref().unwrap().with_pool(&pool);
     let stopping = Arc::new(Semaphore::new(0));
     let publisher = crate::provider::wake::OwnWakes::of(
         &bus.dev,
@@ -1492,6 +1503,8 @@ async fn a_fired_wake_waits_behind_a_copilot_watchdog_and_a_legitimate_detached_
             bus.send(&holder.thread, &prompt).await;
             until("Copilot receives the holder prompt", || copilot.prompts().iter().any(|text| text.contains(&prompt)))
                 .await;
+            std::fs::write(gates.join(format!("start.{n}")), "").unwrap();
+            until_written(&gates.join(format!("pid.{n}"))).await;
             let pid: i32 = std::fs::read_to_string(gates.join(format!("pid.{n}"))).unwrap().trim().parse().unwrap();
             assert_reparented(&gates, n, pid);
             children.push(pid);

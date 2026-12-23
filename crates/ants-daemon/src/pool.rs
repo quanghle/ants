@@ -33,7 +33,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use agent_client_protocol::v1::schema::SessionId;
@@ -765,13 +765,32 @@ impl Pool {
     }
 
     /// Stop every harness and wait for them to exit. Prompts still in flight end with an error.
-    pub async fn shutdown(self) {
-        let slots = self.slots.into_inner().unwrap_or_else(PoisonError::into_inner);
+    pub async fn shutdown(&self) {
+        let slots = std::mem::take(&mut *self.slots());
         let sessions = slots.into_values().filter_map(|slot| match slot {
             Slot::Ready(live) => Arc::into_inner(live.session),
             Slot::Starting => None,
         });
         futures::future::join_all(sessions.map(Session::close)).await;
+    }
+
+    /// What the live harness of `thread` runs in the background now, including work started by its current turn.
+    pub(crate) async fn background_for(&self, thread: &ThreadId) -> Vec<Background> {
+        let (harness, work) = match self.slots().get(thread) {
+            Some(Slot::Ready(live)) => (live.number, live.session.work()),
+            _ => return Vec::new(),
+        };
+        let found = work.current().await;
+        let mut left = match self.slots().get(thread) {
+            Some(Slot::Ready(live)) if live.number == harness => live.background(),
+            _ => return Vec::new(),
+        };
+        for process in found {
+            if !left.iter().any(|known| (known.pid, known.start) == (process.pid, process.start)) {
+                left.push(process);
+            }
+        }
+        left
     }
 
     /// What the harnesses run in the background, read again first for those with no prompt in flight.

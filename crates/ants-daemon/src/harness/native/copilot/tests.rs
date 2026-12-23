@@ -1050,7 +1050,9 @@ impl ParkedCopilot {
         // The control produces a result when released. Neither job is ended by the fixture's process inspection.
         let prelude = format!(
             r#"if [ "$n" -le 2 ]; then
-  perl -MPOSIX -e '
+  (
+    while [ ! -f "{}/start.$n" ]; do sleep .05; done
+    perl -MPOSIX -e '
     open my $launcher, ">", "$ARGV[0]/launcher.$ARGV[1]" or die $!;
     print $launcher "$$\n";
     close $launcher;
@@ -1071,7 +1073,7 @@ impl ParkedCopilot {
       sleep .05
     done
   ' </dev/null >/dev/null 2>&1
-  while [ ! -s "{}/pid.$n" ]; do sleep .05; done
+  ) &
 fi"#,
             gates.display(),
             gates.display()

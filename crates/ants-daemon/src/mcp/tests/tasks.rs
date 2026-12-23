@@ -450,8 +450,57 @@ async fn a_command_wait_requires_the_attempt_thread_and_leaves_an_existing_wait_
     let (url, token) = http_server(&mcp, &original.thread_id);
     let client = http_client(&url, &token).await;
     let (ok, text) = call(&client, "task_wait", command).await;
+    assert!(!ok && text.contains("does not track") && text.contains("`time` wait instead"), "{text}");
+    assert_eq!(stores.last(&task).await.unwrap().unwrap().wait, before);
+}
+
+#[cfg(target_family = "unix")]
+#[tokio::test]
+async fn command_wait_rejects_untracked_work_at_the_call_but_accepts_a_live_session_command() {
+    use std::time::Duration;
+
+    use crate::pool::{Pool, SessionStore, fake};
+
+    let Some(server) = NatsServer::start() else { return };
+    let (mcp, asker, stores) = serving(&home("tasks-command-tracked"), "dev-a", &server).await;
+    let current = from_human();
+    let _turn = mcp.begin(&current);
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+    let args = serde_json::json!({"action": "create", "board": "sq", "title": "Run checks", "assignee": "me"});
+    let (ok, text) = call(&client, "task", args).await;
     assert!(ok, "{text}");
-    assert_eq!(stores.last(&task).await.unwrap().unwrap().wait.unwrap().kind, WaitKind::Command);
+    let task: TaskId = text["Created task ".len()..text.find(',').unwrap()].parse().unwrap();
+    start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
+    let (launch, _, _) = fake::launch();
+    let pool = Arc::new(Pool::new(launch, SessionStore::memory(), 1, Duration::from_secs(60)));
+    mcp.with_pool(&pool);
+    let harness = pool.run(&current.thread_id, crate::harness::Prompt::new("start")).await.unwrap().harness;
+    let running = crate::harness::native::current_process();
+    let (ok, text) =
+        call(&client, "task_wait", serde_json::json!({"kind": "command", "on": "/tmp/untracked.exit"})).await;
+    assert!(!ok && text.contains("does not track") && text.contains("`time` wait instead"), "{text}");
+    assert!(stores.last(&task).await.unwrap().unwrap().wait.is_none());
+
+    let selected = pool.watch_background_from(
+        &current.thread_id,
+        harness,
+        Some((std::slice::from_ref(&running), None)),
+        |left| left,
+        Arc::new(|_| {}),
+    );
+    assert_eq!(selected, Some(vec![running.clone()]));
+    let (ok, text) =
+        call(&client, "task_wait", serde_json::json!({"kind": "command", "on": format!("(pid {})", running.pid)}))
+            .await;
+    assert!(ok, "{text}");
+    let before = stores.last(&task).await.unwrap().unwrap().wait;
+    let (ok, text) =
+        call(&client, "task_wait", serde_json::json!({"kind": "command", "on": "/tmp/untracked.exit"})).await;
+    assert!(!ok && text.contains("`time` wait instead"), "{text}");
+    assert_eq!(stores.last(&task).await.unwrap().unwrap().wait, before);
+    assert_eq!(stores.last(&task).await.unwrap().unwrap().state, ants_proto::TaskState::Waiting);
+    pool.shutdown().await;
 }
 
 #[tokio::test]

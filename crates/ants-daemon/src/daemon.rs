@@ -422,9 +422,6 @@ async fn serve(
     let waking = wake::serve(providers, &config.ant, &js, outbox, sessions.clone(), attempts_kv.clone()).await;
     let marks = delivery_marks(attempts_kv, &config.ant, &config.storage.home).await;
     let pool = boxed(|| harness_pool(config, launch, sessions, &services, &workload)).await;
-    if let Some(worktrees) = pool.shared_worktrees() {
-        services.mcp.with_worktrees(worktrees);
-    }
     let publisher = publisher(config, &js, redactor, &pool).await;
     let (messages, channels, window) = boxed(|| inbox_messages(&js, &stream, config, &services)).await?;
     let provider = services.provider(providers.sense_of(&config.provider));

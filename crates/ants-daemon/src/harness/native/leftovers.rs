@@ -227,6 +227,8 @@ impl Runs {
     /// As a turn began: on Windows, what a CLI's job object holds is noted, what starts in it from now on being the
     /// turn's (`job::Turns`).
     pub(crate) fn turn_started(&self) {
+        #[cfg(unix)]
+        self.detached.locked().turn_started();
         #[cfg(windows)]
         {
             let jobs: Vec<_> = self.jobs.locked().iter().filter_map(Weak::upgrade).collect();
@@ -290,6 +292,32 @@ impl Runs {
             tokio::task::spawn_blocking(reading).await.unwrap_or_default()
         }
         #[cfg(not(unix))]
+        Vec::new()
+    }
+
+    /// What runs during the current turn: detached Unix jobs in its workdir, or the current Windows job snapshot.
+    pub(crate) async fn current(&self) -> Vec<Background> {
+        #[cfg(unix)]
+        {
+            let watches = self.watched();
+            if watches.is_empty() {
+                return Vec::new();
+            }
+            let (detached, helpers) = (self.detached.clone(), self.helpers.clone());
+            let reading = move || unix::current(&watches, &detached, &helpers.locked());
+            tokio::task::spawn_blocking(reading).await.unwrap_or_default()
+        }
+        #[cfg(windows)]
+        {
+            let jobs: Vec<_> = self.jobs.locked().iter().filter_map(Weak::upgrade).collect();
+            let turns = self.turns.clone();
+            let listing = move || {
+                let listed = jobs.iter().map(|job| job.listed()).collect();
+                turns.locked().current(listed)
+            };
+            tokio::task::spawn_blocking(listing).await.unwrap_or_default()
+        }
+        #[cfg(not(any(unix, windows)))]
         Vec::new()
     }
 
@@ -695,6 +723,8 @@ mod unix {
         dir: Option<PathBuf>,
         /// The latest start, in the unit of [`Proc::start`], of a process listed as the last turn ended.
         since: u64,
+        /// The latest process when the current turn began, so it sees only its own detached work before it ends.
+        started: u64,
         found: Vec<Proc>,
     }
 
@@ -703,10 +733,19 @@ mod unix {
             self.dir = dir.canonicalize().ok().filter(|dir| dir.parent().is_some());
         }
 
+        pub(super) fn turn_started(&mut self) {
+            self.started = os::table().iter().map(|process| process.start).max().unwrap_or_default();
+        }
+
         /// As a turn ended: find in `table` what it started detached and shows no tag, its CLI started at `cli`.
         fn turn_ended(&mut self, table: &[Proc], cli: u64, buffer: &mut Vec<u8>) {
             let since = self.since.max(cli);
             self.since = table.iter().map(|process| process.start).max().unwrap_or_default();
+            self.started = 0;
+            self.find(table, since, buffer);
+        }
+
+        fn find(&mut self, table: &[Proc], since: u64, buffer: &mut Vec<u8>) {
             let Some(dir) = &self.dir else { return };
             let uid = rustix::process::getuid().as_raw();
             let lost = table.iter().filter(|process| process.ppid == 1 && process.uid == uid && process.start >= since);
@@ -746,6 +785,22 @@ mod unix {
         helpers: &Helpers,
     ) -> Vec<Background> {
         running_in(&os::table(), watches, &mut detached.locked(), helpers, &mut Vec::new())
+    }
+
+    /// Also find work started detached by the current turn, without committing its snapshot to the turn's end.
+    pub(super) fn current(
+        watches: &[Arc<Mutex<Watch>>],
+        detached: &Mutex<Detached>,
+        helpers: &Helpers,
+    ) -> Vec<Background> {
+        let table = os::table();
+        let mut detached = detached.locked();
+        let since = detached.started.max(detached.since);
+        let mut buffer = Vec::new();
+        if detached.started != 0 {
+            detached.find(&table, since, &mut buffer);
+        }
+        running_in(&table, watches, &mut detached, helpers, &mut buffer)
     }
 
     fn listed(table: &[Proc], process: &Proc) -> bool {

@@ -235,7 +235,8 @@ struct TaskWait {
     /// person's name, the commit under review; none for a time, or for the task's own pull request:
     /// the latest linked as its result, as the daemon links the draft pull request it opens at the turn's end with
     /// `publish = "draft-pr"`. On review, a new commit asks the reviews closed again, the same commit keeps their
-    /// verdicts, and none asks every closed review again.
+    /// verdicts, and none asks every closed review again. A named command not tracked on this thread is refused;
+    /// use a `time` wait for work running outside the session.
     #[serde(default)]
     on: Option<String>,
     /// On a pull request named by `on`: whether it is the task's result, linked to the task, whose merge then closes

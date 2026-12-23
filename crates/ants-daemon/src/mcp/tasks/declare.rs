@@ -47,6 +47,21 @@ impl Hub {
                  there, or wait on time to check work running elsewhere"
             ));
         }
+        if kind == WaitKind::Command
+            && let Some(on) = wait.on.as_deref()
+        {
+            let pool = self.pool.get().and_then(std::sync::Weak::upgrade);
+            let running = match pool {
+                Some(pool) => pool.background_for(thread).await,
+                None => Vec::new(),
+            };
+            if crate::tasks::waits::named(Some(on), running).is_empty() {
+                return Err(format!(
+                    "the daemon does not track a background command matching {on} on this thread; use a `time` wait \
+                     instead to check work running elsewhere or outside this session"
+                ));
+            }
+        }
         self.record_branch(&held).await;
         let shown = waited(&wait);
         let before = held.wait.as_ref().filter(|_| held.reason == DueReason::Parked);

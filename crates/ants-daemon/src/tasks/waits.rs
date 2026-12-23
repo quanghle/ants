@@ -220,7 +220,7 @@ pub(super) fn watch(
 /// Of `background`, the commands `on` names: by their process id, as the daemon's own wait does ([`on_text`]), or by a
 /// part of their command line; all of them when `on` is none. The whole line is read only when no shortened one holds
 /// `on`: the shell an agent's command runs in holds the text of all it starts.
-fn named(on: Option<&str>, background: Vec<Background>) -> Vec<Background> {
+pub(crate) fn named(on: Option<&str>, background: Vec<Background>) -> Vec<Background> {
     let Some(on) = on.map(str::trim).filter(|on| !on.is_empty()) else { return background };
     let picked = |names: &dyn Fn(&Background) -> bool| -> Vec<Background> {
         background.iter().filter(|b| names(b)).cloned().collect()

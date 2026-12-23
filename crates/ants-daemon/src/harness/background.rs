@@ -82,6 +82,12 @@ impl Work {
             }
         }
     }
+
+    /// What runs now, including a native CLI's current turn; the prompt's end still records its own snapshot.
+    pub(crate) async fn current(&self) -> Vec<Background> {
+        let Some(runs) = &self.runs else { return Vec::new() };
+        runs.current().await
+    }
 }
 
 /// `response` listing `background`, unless that is empty.

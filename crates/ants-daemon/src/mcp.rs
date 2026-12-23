@@ -44,7 +44,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use agent_client_protocol::v1::schema::{EnvVariable, HttpHeader, McpServer, McpServerHttp, McpServerStdio};
 use ants_proto::provider::Connected;
@@ -200,6 +200,7 @@ impl Mcp {
             channels: OnceLock::new(),
             teams: OnceLock::new(),
             tasks: OnceLock::new(),
+            pool: OnceLock::new(),
             thread_posts: OnceLock::new(),
             lookup: OnceLock::new(),
             admin: OnceLock::new(),
@@ -256,6 +257,11 @@ impl Mcp {
     pub fn with_tasks(&self, mut tasks: TaskAccess) {
         tasks.ant = Some(self.hub.ant.clone());
         let _ = self.hub.tasks.set(tasks);
+    }
+
+    /// The pool that tracks this daemon's harness background commands for named `task_wait` calls.
+    pub(crate) fn with_pool(&self, pool: &Arc<crate::pool::Pool>) {
+        let _ = self.hub.pool.set(Arc::downgrade(pool));
     }
 
     /// Serve `post_channel`'s `on_thread` through `poster`, which stores a post on the channel thread a turn handles;
@@ -544,6 +550,8 @@ struct Hub {
     teams: OnceLock<TeamAccess>,
     /// What the task tools read and ask through ([`Mcp::with_tasks`]).
     tasks: OnceLock<TaskAccess>,
+    /// The pool that tracks named command waits; weak so the MCP server does not keep the daemon's harnesses alive.
+    pool: OnceLock<Weak<crate::pool::Pool>>,
     /// What stores the posts `post_channel` makes on the channel thread a turn handles ([`Mcp::with_thread_posts`]).
     thread_posts: OnceLock<ThreadPoster>,
     lookup: OnceLock<ColonyLookup>,

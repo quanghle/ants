@@ -220,7 +220,7 @@ pub(super) async fn forget_if_retired(
 pub(super) async fn wind_down(
     served: &Served,
     registration: colony::Registration,
-    pool: Pool,
+    pool: std::sync::Arc<Pool>,
     lifecycle: Option<&Lifecycle>,
     grown: impl Future<Output = ()>,
 ) {
@@ -668,7 +668,7 @@ pub(super) async fn harness_pool(
     sessions: SessionStore,
     services: &Services,
     workload: &std::sync::Arc<colony::Workload>,
-) -> Pool {
+) -> std::sync::Arc<Pool> {
     let (pooling, home, base) = (&config.pooling, &config.storage.home, config.worktrees.base);
     let fallbacks = config.harness.fallbacks.iter().map(|f| (f.name(), launch.with_fallback(f))).collect();
     let git_env = crate::process::GitEnv::new(&config.harness.env);
@@ -692,6 +692,11 @@ pub(super) async fn harness_pool(
         pool = pool.with_worktrees(worktrees.with_base(base).with_git_env(git_env));
     } else if let Some(worktrees) = Worktrees::left_behind(&config.ant, home).await {
         pool = pool.with_worktrees_left_behind(worktrees.with_base(base).with_git_env(git_env));
+    }
+    let pool = std::sync::Arc::new(pool);
+    services.mcp.with_pool(&pool);
+    if let Some(worktrees) = pool.shared_worktrees() {
+        services.mcp.with_worktrees(worktrees);
     }
     pool
 }
