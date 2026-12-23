@@ -1,9 +1,7 @@
 //! Text helpers the commands and the terminal UI share: excerpts, one-line notes, tables in columns, how long ago
 //! or how long from now a time is, and where a command's lines go ([`Say`]).
 
-use std::time::Duration;
-
-pub use ants_client::text::excerpt;
+pub use ants_client::text::{ago, column_lines, columns, excerpt, short, since};
 pub use ants_proto::one_line;
 use chrono::{DateTime, TimeDelta, Utc};
 
@@ -51,49 +49,6 @@ impl Say {
             Self::Gather(lines) => lines,
         }
     }
-}
-
-/// `rows` as columns two spaces apart, each as wide as its widest cell, without trailing blanks.
-pub fn columns(rows: &[impl AsRef<[String]>]) -> String {
-    column_lines(rows).join("\n")
-}
-
-/// The lines of [`columns`], one per row, for a table with other lines between its rows.
-pub fn column_lines(rows: &[impl AsRef<[String]>]) -> Vec<String> {
-    let mut widths: Vec<usize> = Vec::new();
-    for row in rows {
-        let row = row.as_ref();
-        widths.resize(widths.len().max(row.len()), 0);
-        for (width, cell) in widths.iter_mut().zip(row) {
-            *width = (*width).max(cell.chars().count());
-        }
-    }
-    let line = |row: &[String]| {
-        let cells: Vec<String> = row.iter().zip(&widths).map(|(cell, &width)| format!("{cell:width$}")).collect();
-        cells.join("  ").trim_end().to_owned()
-    };
-    rows.iter().map(|row| line(row.as_ref())).collect()
-}
-
-/// Time from `then` to `now`, zero when a clock is ahead.
-pub fn since(then: DateTime<Utc>, now: DateTime<Utc>) -> Duration {
-    (now - then).to_std().unwrap_or_default()
-}
-
-/// `duration` in its largest whole unit: `7s`, `3m`, `2h`, `5d`.
-pub fn short(duration: Duration) -> String {
-    let secs = duration.as_secs();
-    match secs {
-        0..60 => format!("{secs}s"),
-        60..3600 => format!("{}m", secs / 60),
-        3600..86_400 => format!("{}h", secs / 3600),
-        _ => format!("{}d", secs / 86_400),
-    }
-}
-
-/// `then` from `now`, such as `5s ago`.
-pub fn ago(then: DateTime<Utc>, now: DateTime<Utc>) -> String {
-    format!("{} ago", short(since(then, now)))
 }
 
 /// Time left before `expires_at`, such as `4m05s`.

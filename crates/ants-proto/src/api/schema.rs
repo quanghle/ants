@@ -377,6 +377,7 @@ fn legacy_components(components: &mut BTreeMap<String, Value>) {
     add::<crate::TaskRequest>(components);
     add::<crate::TaskReadRequest>(components);
     add::<crate::AdminOrder>(components);
+    add::<crate::AdminOrderItem>(components);
     add::<crate::ChannelAdminRequest>(components);
     add::<crate::ThreadDone>(components);
     add::<crate::ThreadTitle>(components);
@@ -481,6 +482,7 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
         "TrailRatingPage" => page!(crate::TrailRating),
         "TrailRunPage" => page!(crate::TrailRun),
         "ColonyPage" => page!(crate::ColonyEntry),
+        "AdminOrderPage" => page!(crate::AdminOrderItem),
         "MachinePage" => page!(crate::MachineRecord),
         "RegistrationPage" => page!(super::RegistrationPending),
         "DeviceKeyPage" => page!(super::DeviceEntry),

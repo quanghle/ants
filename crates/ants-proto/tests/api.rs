@@ -75,6 +75,30 @@ fn validate(name: &str, instance: &Value) -> Vec<String> {
 }
 
 #[test]
+fn admin_order_history_route_and_page_preserve_optional_decision() {
+    let path = "/v1/colonies/{c}/ants/{name}/orders";
+    let route = route("GET", path).unwrap();
+    assert_eq!(route.answer, "AdminOrderPage");
+    assert_eq!(route.policy.roles, &[Role::Human, Role::Admin, Role::Server]);
+    let document = openapi();
+    let operation = &document["paths"][path]["get"];
+    assert_eq!(
+        operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/AdminOrderPage"
+    );
+    for name in ["cursor", "limit"] {
+        assert!(operation["parameters"].as_array().unwrap().iter().any(|param| param["name"] == name));
+    }
+    assert!(operation["responses"]["400"]["x-ants-codes"].as_array().unwrap().contains(&json!("invalid_cursor")));
+    let id = ants_proto::Uuid::now_v7();
+    let mut item = json!({"id":id,"machine":"mini","ant":"worker","state":"pending"});
+    assert!(validate("AdminOrderPage", &json!({"items":[item]})).is_empty());
+    item["decided_at"] = json!("2026-12-23T12:00:00Z");
+    assert!(validate("AdminOrderPage", &json!({"items":[item]})).is_empty());
+    assert!(!validate("AdminOrderPage", &json!({"items":[{"id":id,"machine":"mini","ant":"worker"}]})).is_empty());
+}
+
+#[test]
 fn trail_detail_map_rating_and_tip_routes_declare_authorization_and_wire_shapes() {
     let document = openapi();
     let root = "/v1/colonies/{c}";

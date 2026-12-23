@@ -7,27 +7,24 @@ pub mod clone;
 pub mod moves;
 pub mod retire;
 
-use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use ants_client::text::admin_order_table;
 use ants_daemon::bus;
 use ants_daemon::stream::reading::{self, Reading};
 use ants_proto::{
-    ADMIN_TAG, AdminOp, AdminOrder, AdminOutcome, AdminProof, MACHINES_BUCKET, Machine, OrderState, UserId, Uuid,
-    admin_outcome_of, subject,
+    ADMIN_TAG, AdminOp, AdminOrder, AdminOrderHistory, AdminOrderItem, AdminOutcome, AdminProof, MACHINES_BUCKET,
+    Machine, OrderState, UserId, subject,
 };
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream::context::PublishErrorKind;
 use async_nats::jetstream::{self, consumer::DeliverPolicy};
 use chrono::{DateTime, Utc};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
 
 use crate::connection::Nats;
-use crate::text::ago;
 use crate::{ants::machines, auth};
 
 /// How often [`Admin::send`] looks for the outcome of the order it sent.
@@ -292,101 +289,22 @@ pub async fn outcome(js: &jetstream::Context, order: &AdminOrder) -> Result<Opti
 }
 
 /// An order to an ant and where it stands.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Listed {
-    pub id: Uuid,
-    pub machine: Machine,
-    pub ant: UserId,
-    /// The admin the order names; none when it could not be read.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub admin: Option<UserId>,
-    /// The human the admin, an assistant, sent the order for.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub on_behalf_of: Option<UserId>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub op: Option<AdminOp>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sent_at: Option<DateTime<Utc>>,
-    pub state: OrderState,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub result: Option<Value>,
-    /// When the machine's daemon decided it; none while pending.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub decided_at: Option<DateTime<Utc>>,
-}
-
-impl Listed {
-    /// Who sent it: the admin, or `<human> via <assistant>`.
-    pub(crate) fn by(&self) -> String {
-        match (&self.admin, &self.on_behalf_of) {
-            (Some(admin), Some(human)) => format!("{human} via {admin}"),
-            (Some(admin), None) => admin.to_string(),
-            (None, _) => "-".to_owned(),
-        }
-    }
-
-    /// What it does, as its machine sees it: a move is one order to two machines.
-    pub(crate) fn what(&self) -> String {
-        match &self.op {
-            Some(AdminOp::Move { to, check: false, .. }) if *to == self.machine => "move here".to_owned(),
-            Some(AdminOp::Move { to, check: true, .. }) if *to == self.machine => "check a move here".to_owned(),
-            Some(op) => op.describe(),
-            None => "-".to_owned(),
-        }
-    }
-
-    fn pending(order: AdminOrder, machine: Machine, ant: UserId) -> Self {
-        Self {
-            id: order.id,
-            machine,
-            ant,
-            admin: Some(order.admin),
-            on_behalf_of: order.on_behalf_of,
-            op: Some(order.op),
-            sent_at: Some(order.sent_at),
-            state: OrderState::Pending,
-            reason: None,
-            result: None,
-            decided_at: None,
-        }
-    }
-}
-
-impl From<AdminOutcome> for Listed {
-    fn from(o: AdminOutcome) -> Self {
-        Self {
-            id: o.id,
-            machine: o.machine,
-            ant: o.ant,
-            admin: o.admin,
-            on_behalf_of: o.on_behalf_of,
-            op: o.op,
-            sent_at: o.sent_at,
-            state: o.state,
-            reason: o.reason,
-            result: o.result,
-            decided_at: Some(o.decided_at),
-        }
-    }
-}
+pub type Listed = AdminOrderItem;
 
 /// The orders to `ant`, oldest first, read with a human's credentials: those its machines' daemons decided, as they
 /// recorded them, and those still waiting in the hub's stream for their machine, pending.
 pub async fn orders_of(js: &jetstream::Context, ant: &UserId) -> Result<Vec<Listed>> {
-    let mut listed = BTreeMap::new();
+    let mut listed = AdminOrderHistory::default();
     for (key, payload) in machines::latest(js, &subject::admin_outcomes_of(ant)).await? {
-        let Some((machine, _, id)) = admin_outcome_of(&key) else { continue };
         match serde_json::from_slice::<AdminOutcome>(&payload) {
-            Ok(outcome) => _ = listed.insert((id, machine), Listed::from(outcome)),
+            Ok(outcome) => listed.record(&key, ant, outcome),
             Err(e) => tracing::warn!(key, error = %e, "skipping a malformed order outcome"),
         }
     }
     for (machine, order) in stored(js, ant).await? {
-        listed.entry((order.id, machine.clone())).or_insert_with(|| Listed::pending(order, machine, ant.clone()));
+        listed.pending(order, machine, ant);
     }
-    Ok(listed.into_values().collect())
+    Ok(listed.items())
 }
 
 /// The orders to `ant` the hub's stream keeps, oldest first, each with the machine of the subject it came on.
@@ -399,10 +317,13 @@ async fn stored(js: &jetstream::Context, ant: &UserId) -> Result<Vec<(Machine, A
         &subject::admin_orders_to(ant),
         DeliverPolicy::All,
         |_, _, subject, payload| {
-            if let (Some((machine, _)), Ok(order)) =
-                (subject::parse_admin_order(subject), serde_json::from_slice(payload))
+            if let Some((machine, found_ant)) = subject::parse_admin_order(subject)
+                && found_ant == *ant
             {
-                stored.push((machine, order));
+                match serde_json::from_slice(payload) {
+                    Ok(order) => stored.push((machine, order)),
+                    Err(error) => tracing::warn!(subject, %error, "skipping a malformed admin order"),
+                }
             }
             ControlFlow::Continue(())
         },
@@ -432,23 +353,7 @@ pub async fn show(nats: &Nats<'_>, ant: &UserId, json: bool) -> Result<()> {
 }
 
 pub(crate) fn table(orders: &[Listed], now: DateTime<Utc>) -> String {
-    let header = ["SENT", "ADMIN", "MACHINE", "ORDER", "STATE"].map(str::to_owned);
-    let rows: Vec<[String; 5]> = std::iter::once(header)
-        .chain(orders.iter().map(|o| {
-            let state = match &o.reason {
-                Some(reason) => format!("{}: {reason}", o.state.as_str()),
-                None => o.state.as_str().to_owned(),
-            };
-            [
-                o.sent_at.map_or_else(|| "-".to_owned(), |at| ago(at, now)),
-                o.by(),
-                o.machine.to_string(),
-                o.what(),
-                state,
-            ]
-        }))
-        .collect();
-    crate::text::columns(&rows)
+    admin_order_table(orders, now)
 }
 
 #[cfg(test)]

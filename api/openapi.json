@@ -669,6 +669,108 @@
         "title": "AdminOrder",
         "type": "object"
       },
+      "AdminOrderItem": {
+        "description": "An order to an ant and where it stands, on the machine of its subject; a move has two rows.",
+        "properties": {
+          "admin": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UserId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The admin the order names; none when it could not be read."
+          },
+          "ant": {
+            "$ref": "#/components/schemas/UserId"
+          },
+          "decided_at": {
+            "description": "When the machine's daemon decided it; none while pending.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "machine": {
+            "$ref": "#/components/schemas/Machine"
+          },
+          "on_behalf_of": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UserId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The human the admin, an assistant, sent the order for."
+          },
+          "op": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AdminOp"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "result": true,
+          "sent_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/OrderState"
+          }
+        },
+        "required": [
+          "id",
+          "machine",
+          "ant",
+          "state"
+        ],
+        "title": "AdminOrderItem",
+        "type": "object"
+      },
+      "AdminOrderPage": {
+        "description": "An opaque continuation token for a list or a bounded message snapshot.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/AdminOrderItem"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "Page",
+        "type": "object"
+      },
       "AdminOutcome": {
         "description": "What came of an order, which its machine's daemon records once, under [`admin_outcome_key`] in\n[`MACHINES_BUCKET`]: who ordered what, when, and whether it was applied. What it names of the order, the daemon\nverified only when it applied it. Readers should treat unknown fields as additions, not errors.",
         "properties": {
@@ -26411,6 +26513,192 @@
         },
         "x-ants-scopes": [
           "colony"
+        ]
+      }
+    },
+    "/v1/colonies/{c}/ants/{name}/orders": {
+      "get": {
+        "operationId": "get_colonies_c_ants_name_orders",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminOrderPage"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "invalid_request",
+            "x-ants-codes": [
+              "invalid_request",
+              "invalid_cursor"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "unauthenticated",
+            "x-ants-codes": [
+              "unauthenticated",
+              "bad_signature",
+              "clock_skew",
+              "replayed",
+              "expired",
+              "revoked"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "not_found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "fenced"
+          },
+          "426": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "version_mismatch"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "rate_limited"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ],
+        "x-ants-policy": {
+          "auth": "device",
+          "capability": null,
+          "roles": [
+            "human",
+            "admin",
+            "server"
+          ],
+          "row": null
+        },
+        "x-ants-scopes": [
+          "admin:<machine>"
         ]
       }
     },

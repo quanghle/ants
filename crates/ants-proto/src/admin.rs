@@ -26,7 +26,7 @@
 //!   refuses it. It never adds, retires, clones or moves an ant for an assistant. Who it acts for is signed as an
 //!   eighth line, empty when absent.
 
-use std::fmt::Write as _;
+use std::{collections::BTreeMap, fmt::Write as _};
 
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
@@ -518,6 +518,103 @@ impl AdminOutcome {
 
     pub fn key(&self) -> String {
         admin_outcome_key(&self.machine, &self.ant, &self.id)
+    }
+}
+
+/// An order to an ant and where it stands, on the machine of its subject; a move has two rows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AdminOrderItem {
+    pub id: Uuid,
+    pub machine: Machine,
+    pub ant: UserId,
+    /// The admin the order names; none when it could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin: Option<UserId>,
+    /// The human the admin, an assistant, sent the order for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_behalf_of: Option<UserId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<AdminOp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_at: Option<DateTime<Utc>>,
+    pub state: OrderState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    /// When the machine's daemon decided it; none while pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<DateTime<Utc>>,
+}
+
+impl AdminOrderItem {
+    /// The pending copy of an order on the machine of its stream subject.
+    pub fn pending(order: AdminOrder, machine: Machine, ant: UserId) -> Self {
+        Self {
+            id: order.id,
+            machine,
+            ant,
+            admin: Some(order.admin),
+            on_behalf_of: order.on_behalf_of,
+            op: Some(order.op),
+            sent_at: Some(order.sent_at),
+            state: OrderState::Pending,
+            reason: None,
+            result: None,
+            decided_at: None,
+        }
+    }
+}
+
+impl From<AdminOutcome> for AdminOrderItem {
+    fn from(outcome: AdminOutcome) -> Self {
+        Self {
+            id: outcome.id,
+            machine: outcome.machine,
+            ant: outcome.ant,
+            admin: outcome.admin,
+            on_behalf_of: outcome.on_behalf_of,
+            op: outcome.op,
+            sent_at: outcome.sent_at,
+            state: outcome.state,
+            reason: outcome.reason,
+            result: outcome.result,
+            decided_at: Some(outcome.decided_at),
+        }
+    }
+}
+
+/// Stored outcomes take precedence over the stream; UUIDv7 sorts oldest first, then machine for a move.
+#[derive(Debug, Default)]
+pub struct AdminOrderHistory(BTreeMap<(Uuid, Machine), AdminOrderItem>);
+
+impl AdminOrderHistory {
+    /// Record an outcome only when its key and body identify the same order to `ant`.
+    pub fn record(&mut self, key: &str, ant: &UserId, outcome: AdminOutcome) {
+        if let Some((machine, found_ant, id)) = admin_outcome_of(key)
+            && found_ant == *ant
+            && outcome.ant == *ant
+            && outcome.id == id
+            && outcome.machine == machine
+        {
+            self.0.insert((id, machine), outcome.into());
+        }
+    }
+
+    /// Add a pending copy only when its machine is a subject for that order and it names `ant`.
+    pub fn pending(&mut self, order: AdminOrder, machine: Machine, ant: &UserId) {
+        if order.ant != *ant
+            || !(order.machine == machine || matches!(&order.op, AdminOp::Move { to, .. } if *to == machine))
+        {
+            return;
+        }
+        self.0
+            .entry((order.id, machine.clone()))
+            .or_insert_with(|| AdminOrderItem::pending(order, machine, ant.clone()));
+    }
+
+    pub fn items(self) -> Vec<AdminOrderItem> {
+        self.0.into_values().collect()
     }
 }
 

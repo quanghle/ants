@@ -177,10 +177,19 @@ directory return a quoted `ETag` revision. Lists use an opaque `cursor` and `lim
 the embedded credentials and signature, then publishes for the target machine and waits for JetStream acknowledgement.
 An order not yet decided returns `pending`. `GET …/admin-orders/{id}` returns its stored outcome and revision, or
 the pending answer for its submitting principal. Human, admin and server credentials may read a stored outcome;
-web credentials are denied. The pending fallback is private to the submitting device, even from another device of the
-same human. A move prefers the source machine's outcome over the target's; when only the target has recorded an
-outcome, that is returned. A repeat under the same key and bytes returns the first answer; different bytes return
-`409 idempotency_conflict`. `POST` remains limited to admin and server credentials.
+web credentials are denied. Only this lookup by id has a private pending fallback: it is private to the submitting
+device, even from another device of the same human. A move prefers the source machine's outcome over the target's;
+when only the target has recorded an outcome, that is returned. A repeat under the same key and bytes returns the first
+answer; different bytes return `409 idempotency_conflict`. `POST` remains limited to admin and server credentials.
+
+`GET …/ants/{name}/orders` lists admin order history for that ant across machines, using the internal bus. Human,
+admin and server credentials may read it; web, assistant and ant credentials are denied. The `AdminOrderPage` has
+`items` and an optional `next_cursor`; `limit` defaults to 100 (maximum 1000), and an invalid cursor is `400`.
+Items sort oldest first by UUIDv7, then by machine for a move, which has a separate row for its source and target.
+Each item has `id`, `machine`, `ant` and `state`, and may have `admin`, `on_behalf_of`, `op`, `sent_at`, `reason`,
+`result` and `decided_at`. A stored outcome takes precedence over a pending copy in the stream; pending rows are
+visible to every human and omit `decided_at`. An empty history returns an empty list; an unavailable store is `503`,
+not an empty history.
 
 Assistant management is under `GET`/`PUT …/humans/{human}/assistant` (`AssistantGrant`),
 `GET`/`PUT …/humans/{human}/assistant/pre-allow` (`PreAllow`) and

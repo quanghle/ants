@@ -5,7 +5,8 @@ use ants_daemon::admin::ConfigFile;
 use ants_daemon::admin::restart::{Restarted, Restarts};
 use ants_daemon::host::{self, Host};
 use ants_daemon::records::direct_kv::DirectKv;
-use ants_proto::{FieldChange, MACHINES_BUCKET, Permissions, Role};
+use ants_proto::{FieldChange, MACHINES_BUCKET, Permissions, Role, Uuid};
+use serde_json::Value;
 
 use super::*;
 use crate::auth::{Issue, Registered, issue_host};
@@ -525,6 +526,24 @@ fn the_table_lists_each_order_with_where_it_stands() {
     let lines: Vec<&str> = table.lines().collect();
     assert_eq!(lines[1], "5m ago  alice  box      restart now  pending", "{table}");
     assert_eq!(lines[2], "5m ago  alice  box      restart now  refused: not supported yet", "{table}");
+}
+
+#[test]
+fn the_table_keeps_reasons_and_order_text_on_one_safe_line() {
+    let now = Utc::now();
+    let order = AdminOrder::new(
+        "alice".parse().unwrap(),
+        "box".parse().unwrap(),
+        "dev-a".parse().unwrap(),
+        AdminOp::McpSignIn { server: "first\nsecond\u{1b}[31m\u{202e}".into(), callback: None },
+        "",
+    );
+    let outcome = AdminOutcome::of(&order, OrderState::Refused, Some("not\nready\u{1b}[0m\u{202e}".into()), None);
+    let table = table(&[outcome.into()], now);
+    assert_eq!(table.lines().count(), 2, "{table:?}");
+    assert!(table.contains("sign in to MCP server first second[31m"), "{table:?}");
+    assert!(table.contains("refused: not ready[0m"), "{table:?}");
+    assert!(!table.contains(['\u{1b}', '\u{202e}']), "{table:?}");
 }
 
 /// A human device carrying the admin role proves it on a request it signs ([`Admin::prove`]), which the bus's account

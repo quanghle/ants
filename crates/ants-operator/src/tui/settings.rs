@@ -25,7 +25,7 @@ use super::style;
 use crate::admin::orders::{self, Listed};
 use crate::admin::settings::{self, Assignment, Reading};
 use crate::live::maybe;
-use crate::text::ago;
+use crate::text::{ago, one_line};
 
 /// How often the orders to the shown ant are listed again.
 const LIST_EVERY: Duration = Duration::from_secs(10);
@@ -289,12 +289,17 @@ fn order_line(o: &Listed, now: DateTime<Utc>) -> Line<'static> {
         OrderState::Refused => style::ERROR,
     };
     let state = match &o.reason {
-        Some(reason) => format!("{}: {reason}", o.state.as_str()),
+        Some(reason) => format!("{}: {}", o.state.as_str(), one_line(reason, usize::MAX)),
         None => o.state.as_str().to_owned(),
     };
     Line::from(vec![
         Span::styled(o.sent_at.map_or_else(|| "-".to_owned(), |at| ago(at, now)), style::dim()),
-        Span::raw(format!("  {} · {} on {}  ", o.by(), o.what(), o.machine)),
+        Span::raw(format!(
+            "  {} · {} on {}  ",
+            ants_client::text::admin_order_by(o),
+            ants_client::text::admin_order_what(o),
+            o.machine
+        )),
         Span::styled(state, Style::new().fg(color)),
     ])
 }
@@ -455,6 +460,18 @@ mod tests {
             orders: vec![pending],
             shared: None,
         }
+    }
+
+    #[test]
+    fn an_order_line_keeps_reason_and_order_text_safe() {
+        let mut order = reading().orders.remove(0);
+        order.op = Some(AdminOp::McpSignIn { server: "first\nsecond\u{1b}\u{202e}".into(), callback: None });
+        order.state = OrderState::Refused;
+        order.reason = Some("not\nready\u{1b}\u{202e}".into());
+        let line = order_line(&order, at(3)).to_string();
+        assert!(line.contains("sign in to MCP server first second"), "{line:?}");
+        assert!(line.contains("refused: not ready"), "{line:?}");
+        assert!(!line.contains(['\n', '\u{1b}', '\u{202e}']), "{line:?}");
     }
 
     #[test]

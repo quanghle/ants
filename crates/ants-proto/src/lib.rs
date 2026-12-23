@@ -64,10 +64,10 @@ mod trails;
 
 pub use acp::{call_ended, call_status, tool_kind};
 pub use admin::{
-    ADMIN_PAYLOADS, ASSISTANT_ORDER_KINDS, AdminOp, AdminOrder, AdminOutcome, AdminPayload, FieldChange,
-    HARNESSES_FIELD, Hidden, MAX_ADMIN_PAYLOAD, ORDER_CLOCK_SKEW, ORDER_HOLD, ORDER_RULE, ORDER_SIGNING_CONTEXT,
-    OrderError, OrderState, ProviderExport, Settings, admin_outcome_key, admin_outcome_of, canonical_json,
-    covers_order, held_orders_key,
+    ADMIN_PAYLOADS, ASSISTANT_ORDER_KINDS, AdminOp, AdminOrder, AdminOrderHistory, AdminOrderItem, AdminOutcome,
+    AdminPayload, FieldChange, HARNESSES_FIELD, Hidden, MAX_ADMIN_PAYLOAD, ORDER_CLOCK_SKEW, ORDER_HOLD, ORDER_RULE,
+    ORDER_SIGNING_CONTEXT, OrderError, OrderState, ProviderExport, Settings, admin_outcome_key, admin_outcome_of,
+    canonical_json, covers_order, held_orders_key,
 };
 pub use admin_proof::{
     AdminProof, AdminProofError, AnswerCarrier, CHANNEL_POST_ADMIN_SIGNING_CONTEXT, ENVELOPE_ADMIN_SIGNING_CONTEXT,

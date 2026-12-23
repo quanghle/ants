@@ -405,7 +405,9 @@ const fn route(
     } else if method.as_bytes()[0] == b'G' && same_path(path, "/v1/colonies/{c}/dead") {
         DEAD_ERRORS
     } else if method.as_bytes()[0] == b'G'
-        && (same_path(path, "/v1/colonies/{c}/messages/search") || same_path(path, "/v1/colonies/{c}/threads"))
+        && (same_path(path, "/v1/colonies/{c}/messages/search")
+            || same_path(path, "/v1/colonies/{c}/threads")
+            || same_path(path, "/v1/colonies/{c}/ants/{name}/orders"))
     {
         SEARCH_ERRORS
     } else if method.as_bytes()[0] == b'G' && same_path(path, "/v1/colonies/{c}/notifications/{human}") {
@@ -874,6 +876,14 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/v1/colonies/{c}/ants", None, "ColonyPage", d(), &["colony"]),
     route("GET", "/v1/colonies/{c}/ants/{name}", None, "ColonyEntry", d(), &["colony"]),
     route("GET", "/v1/colonies/{c}/ants/{name}/memories", None, "MemoriesReply", d(), &["colony"]),
+    route(
+        "GET",
+        "/v1/colonies/{c}/ants/{name}/orders",
+        None,
+        "AdminOrderPage",
+        policy(Auth::Device, &[Human, Admin, Server], None, None),
+        &["admin:<machine>"],
+    ),
     route("GET", "/v1/colonies/{c}/humans/{name}", None, "HumanEntry", d(), &["colony"]),
     route(
         "GET",

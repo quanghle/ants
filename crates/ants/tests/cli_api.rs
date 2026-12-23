@@ -9,14 +9,18 @@ use nkeys::KeyPair;
 use serde_json::json;
 
 fn jwt(account: &KeyPair, key: &KeyPair, name: &str, service: bool) -> String {
+    jwt_role(account, key, name, if service { "server" } else { "human" })
+}
+
+fn jwt_role(account: &KeyPair, key: &KeyPair, name: &str, role: &str) -> String {
     let header = data_encoding::BASE64URL_NOPAD.encode(br#"{"typ":"JWT","alg":"ed25519-nkey"}"#);
     let device = uuid::Uuid::new_v4();
     let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
     let user = name.parse().unwrap();
-    let (permissions, tags) = if service {
-        (ants_proto::Permissions::for_server(), vec![ants_proto::SERVER_TAG.to_owned()])
-    } else {
-        (ants_proto::Permissions::for_user(&user, ants_proto::Role::Human), vec![format!("ants-device:{device}")])
+    let (permissions, tags) = match role {
+        "server" => (ants_proto::Permissions::for_server(), vec![ants_proto::SERVER_TAG.to_owned()]),
+        "ant" => (ants_proto::Permissions::for_user(&user, ants_proto::Role::Ant), Vec::new()),
+        _ => (ants_proto::Permissions::for_user(&user, ants_proto::Role::Human), vec![format!("ants-device:{device}")]),
     };
     let mut tags = tags;
     tags.push(ants_proto::PERMISSIONS_VERSION.tag());
@@ -1233,6 +1237,168 @@ async fn cli(port: u16, creds: &std::path::Path, args: &[&str]) -> std::process:
     })
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn cli_ant_orders_requests_bounded_pages_and_follows_the_cursor() {
+    let dir = ants_test_support::scratch_dir("cli-orders-pages");
+    let account = KeyPair::new_account();
+    let key = KeyPair::new_user();
+    let token = jwt(&account, &key, "alice", false);
+    let user_creds = dir.join("alice.creds");
+    creds(&user_creds, &token, &key);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let order = ants_proto::AdminOrder::new(
+        "alice".parse().unwrap(),
+        "mini".parse().unwrap(),
+        "worker".parse().unwrap(),
+        ants_proto::AdminOp::Pause,
+        &token,
+    );
+    let first = ants_proto::AdminOrderItem::pending(order.clone(), order.machine.clone(), order.ant.clone());
+    let mut second = first.clone();
+    second.id = uuid::Uuid::from_u128(0x01900000_0000_7000_8000_000000000002);
+    second.reason = Some("first\nsecond\u{1b}\u{202e}".into());
+    let fake = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for (items, next_cursor) in [(vec![first], Some("next+/=")), (vec![second], None)] {
+            let body =
+                serde_json::to_string(&ants_proto::api::Page { items, next_cursor: next_cursor.map(str::to_owned) })
+                    .unwrap();
+            requests.push(registration_exchange(&listener, 200, &body).await.0);
+        }
+        requests
+    });
+    let output = cli(port, &user_creds, &["ant", "orders", "worker", "--json"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let output = String::from_utf8(output.stdout).unwrap();
+    assert!(!output.contains(['\u{1b}', '\u{202e}']));
+    let rows = output
+        .lines()
+        .map(|line| serde_json::from_str::<ants_proto::AdminOrderItem>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].id, uuid::Uuid::from_u128(0x01900000_0000_7000_8000_000000000002));
+    assert_eq!(rows[1].reason.as_deref(), Some("first\nsecond\u{1b}\u{202e}"));
+    let requests = fake.await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].contains("?limit=50 "), "{}", requests[0]);
+    assert!(requests[1].contains("?limit=50&cursor=next%2B%2F%3D "), "{}", requests[1]);
+    ants_test_support::remove_scratch(&dir);
+}
+
+#[tokio::test]
+async fn cli_ant_orders_refuses_a_cursor_cycle_without_repeating_history() {
+    let dir = ants_test_support::scratch_dir("cli-orders-cycle");
+    let account = KeyPair::new_account();
+    let key = KeyPair::new_user();
+    let token = jwt(&account, &key, "alice", false);
+    let user_creds = dir.join("alice.creds");
+    creds(&user_creds, &token, &key);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let order = ants_proto::AdminOrder::new(
+        "alice".parse().unwrap(),
+        "mini".parse().unwrap(),
+        "worker".parse().unwrap(),
+        ants_proto::AdminOp::Pause,
+        &token,
+    );
+    let item = ants_proto::AdminOrderItem::pending(order.clone(), order.machine.clone(), order.ant.clone());
+    let (finished, mut finish) = tokio::sync::oneshot::channel();
+    let fake = tokio::spawn(async move {
+        for (index, cursor) in ["a", "b", "a"].into_iter().enumerate() {
+            let items = if index == 0 { vec![item.clone()] } else { Vec::new() };
+            let body =
+                serde_json::to_string(&ants_proto::api::Page { items, next_cursor: Some(cursor.to_owned()) }).unwrap();
+            registration_exchange(&listener, 200, &body).await;
+        }
+        tokio::select! {
+            _ = &mut finish => {}
+            _ = registration_exchange(&listener, 200, r#"{"items":[]}"#) => {}
+        }
+    });
+    let output = cli(port, &user_creds, &["ant", "orders", "worker", "--json"]).await;
+    let _ = finished.send(());
+    fake.await.unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("admin order history repeated a cursor"));
+    ants_test_support::remove_scratch(&dir);
+}
+
+#[tokio::test]
+async fn cli_ant_orders_uses_public_http_without_a_bus_and_keeps_json_rows() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let dir = ants_test_support::scratch_dir("cli-orders");
+    let account = KeyPair::new_account();
+    let server_key = KeyPair::new_user();
+    let server_jwt = jwt(&account, &server_key, "server", true);
+    let server_creds = dir.join("server.creds");
+    creds(&server_creds, &server_jwt, &server_key);
+    let service = Service::new(service_config(&account, &dir.join("state"), &nats.url, &server_creds)).unwrap();
+    let listener = service.bind().await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let running = service.clone();
+    let running = tokio::spawn(async move { running.accept(listener).await.unwrap() });
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    js.create_stream(ants_daemon::hub::stream_config()).await.unwrap();
+    let machines = js.create_key_value(ants_daemon::hub::machines_config()).await.unwrap();
+    let key = KeyPair::new_user();
+    let token = jwt(&account, &key, "alice", false);
+    let user_creds = dir.join("alice.creds");
+    creds(&user_creds, &token, &key);
+    let empty = cli(port, &user_creds, &["ant", "orders", "worker"]).await;
+    assert!(empty.status.success(), "{}", String::from_utf8_lossy(&empty.stderr));
+    assert_eq!(String::from_utf8_lossy(&empty.stdout).trim(), "no admin orders to worker");
+    let empty = cli(port, &user_creds, &["ant", "orders", "worker", "--json"]).await;
+    assert!(empty.status.success());
+    assert!(empty.stdout.is_empty());
+    let ant = "worker".parse().unwrap();
+    let machine = "mini".parse().unwrap();
+    let mut first =
+        ants_proto::AdminOrder::new("alice".parse().unwrap(), machine, ant, ants_proto::AdminOp::Pause, &token);
+    let mut ids = Vec::new();
+    for n in 1..=51 {
+        first.id = uuid::Uuid::from_u128(0x01900000_0000_7000_8000_000000000000 + n);
+        first.signature = data_encoding::BASE64URL_NOPAD.encode(&key.sign(&first.signed()).unwrap());
+        js.publish(first.subject(), serde_json::to_vec(&first).unwrap().into()).await.unwrap().await.unwrap();
+        ids.push(first.id);
+    }
+    let mut stored = ants_proto::AdminOutcome::of(&first, ants_proto::OrderState::Applied, None, None);
+    stored.id = ids[0];
+    machines.put(&stored.key(), serde_json::to_vec(&stored).unwrap().into()).await.unwrap();
+    let listed = cli(port, &user_creds, &["ant", "orders", "worker", "--json"]).await;
+    assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
+    let rows = String::from_utf8(listed.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), ids.len());
+    assert_eq!(
+        rows.iter().map(|row| row["id"].as_str().unwrap()).collect::<Vec<_>>(),
+        ids.iter().map(uuid::Uuid::to_string).collect::<Vec<_>>()
+    );
+    assert_eq!(rows[0]["state"], "applied");
+    assert_eq!(rows[1]["state"], "pending");
+    assert!(rows[1].get("decided_at").is_none());
+    let table = cli(port, &user_creds, &["ant", "orders", "worker"]).await;
+    assert!(table.status.success(), "{}", String::from_utf8_lossy(&table.stderr));
+    let table = String::from_utf8(table.stdout).unwrap();
+    assert!(table.contains("SENT") && table.contains("STATE"));
+    assert_eq!(table.lines().count(), ids.len() + 1);
+    let denied_key = KeyPair::new_user();
+    let denied_token = jwt_role(&account, &denied_key, "worker", "ant");
+    let denied_creds = dir.join("ant-reader.creds");
+    creds(&denied_creds, &denied_token, &denied_key);
+    let denied = cli(port, &denied_creds, &["ant", "orders", "worker"]).await;
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("forbidden"));
+    running.abort();
+    let _ = running.await;
+    ants_test_support::remove_scratch(&dir);
 }
 
 async fn registration_exchange(

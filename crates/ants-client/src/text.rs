@@ -1,9 +1,87 @@
-//! The words an entry is noted with: a verdict, an escalation, how long a tool call took, the questions a message asks;
-//! and an excerpt of what someone else wrote.
+//! The words an entry is noted with: a verdict, an escalation, how long a tool call took, the questions a message asks,
+//! and an excerpt of what someone else wrote; tables and relative times shared by human-facing clients.
 
 use std::time::Duration;
 
-use ants_proto::{Escalation, Questions, UserId, Verdict};
+use ants_proto::{AdminOp, AdminOrderItem, Escalation, Questions, UserId, Verdict};
+use chrono::{DateTime, Utc};
+
+/// `rows` as columns two spaces apart, each as wide as its widest cell, without trailing blanks.
+pub fn columns(rows: &[impl AsRef<[String]>]) -> String {
+    column_lines(rows).join("\n")
+}
+
+/// The lines of [`columns`], one per row, for a table with other lines between its rows.
+pub fn column_lines(rows: &[impl AsRef<[String]>]) -> Vec<String> {
+    let mut widths: Vec<usize> = Vec::new();
+    for row in rows {
+        let row = row.as_ref();
+        widths.resize(widths.len().max(row.len()), 0);
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.chars().count());
+        }
+    }
+    let line = |row: &[String]| {
+        let cells: Vec<String> = row.iter().zip(&widths).map(|(cell, &width)| format!("{cell:width$}")).collect();
+        cells.join("  ").trim_end().to_owned()
+    };
+    rows.iter().map(|row| line(row.as_ref())).collect()
+}
+
+/// Time from `then` to `now`, zero when a clock is ahead.
+pub fn since(then: DateTime<Utc>, now: DateTime<Utc>) -> Duration {
+    (now - then).to_std().unwrap_or_default()
+}
+
+/// `duration` in its largest whole unit: `7s`, `3m`, `2h`, `5d`.
+pub fn short(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m", secs / 60),
+        3600..86_400 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86_400),
+    }
+}
+
+/// `then` from `now`, such as `5s ago`.
+pub fn ago(then: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    format!("{} ago", short(since(then, now)))
+}
+
+/// The history as a table, with relative sent times as of `now` and one safe line per order.
+pub fn admin_order_table(orders: &[AdminOrderItem], now: DateTime<Utc>) -> String {
+    let mut rows = vec![["SENT", "ADMIN", "MACHINE", "ORDER", "STATE"].map(str::to_owned)];
+    rows.extend(orders.iter().map(|order| {
+        let state = match &order.reason {
+            Some(reason) => format!("{}: {}", order.state.as_str(), ants_proto::one_line(reason, usize::MAX)),
+            None => order.state.as_str().to_owned(),
+        };
+        let sent = order.sent_at.map_or_else(|| "-".to_owned(), |at| ago(at, now));
+        [sent, admin_order_by(order), order.machine.to_string(), admin_order_what(order), state]
+    }));
+    columns(&rows)
+}
+
+/// Who sent an order: the admin, or `<human> via <assistant>`.
+pub fn admin_order_by(order: &AdminOrderItem) -> String {
+    match (&order.admin, &order.on_behalf_of) {
+        (Some(admin), Some(human)) => format!("{human} via {admin}"),
+        (Some(admin), None) => admin.to_string(),
+        (None, _) => "-".to_owned(),
+    }
+}
+
+/// What an order does as its machine sees it, on one safe line; a move is one order to two machines.
+pub fn admin_order_what(order: &AdminOrderItem) -> String {
+    let text = match &order.op {
+        Some(AdminOp::Move { to, check: false, .. }) if *to == order.machine => "move here".to_owned(),
+        Some(AdminOp::Move { to, check: true, .. }) if *to == order.machine => "check a move here".to_owned(),
+        Some(op) => op.describe(),
+        None => "-".to_owned(),
+    };
+    ants_proto::one_line(&text, usize::MAX)
+}
 
 /// How a verdict is printed.
 pub fn spelling(verdict: Verdict) -> &'static str {
@@ -53,5 +131,50 @@ pub fn asking(questions: &Questions) -> String {
     match questions.questions.len() {
         0 | 1 => first.to_owned(),
         n => format!("{first} (+{} more)", n - 1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ants_proto::{AdminOrder, AdminOutcome, OrderState};
+    use chrono::{TimeDelta, Utc};
+
+    use super::*;
+
+    #[test]
+    fn admin_order_table_keeps_moves_and_assistants_distinct_in_shared_columns() {
+        let now = Utc::now();
+        let mut order = AdminOrder::new(
+            crate::p("helper"),
+            "source".parse().unwrap(),
+            crate::p("worker"),
+            AdminOp::Move {
+                to: "target".parse().unwrap(),
+                settings: Default::default(),
+                check: true,
+                ignore_missing: false,
+            },
+            "",
+        )
+        .on_behalf(Some(crate::p("alice")));
+        order.sent_at = now - TimeDelta::seconds(125);
+        let source = AdminOrderItem::pending(order.clone(), order.machine.clone(), order.ant.clone());
+        let target = AdminOrderItem::pending(order.clone(), "target".parse().unwrap(), order.ant.clone());
+        let outcome = AdminOutcome::of(&order, OrderState::Refused, Some("no\nroute\u{1b}".into()), None);
+        let table = admin_order_table(&[source, target, outcome.into()], now);
+        assert_eq!(
+            table.lines().map(|line| line.split_whitespace().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>(),
+            [
+                "SENT ADMIN MACHINE ORDER STATE",
+                "2m ago alice via helper source check a move to target pending",
+                "2m ago alice via helper target check a move here pending",
+                "2m ago alice via helper source check a move to target refused: no route",
+            ]
+        );
+        assert_eq!(ago(now + TimeDelta::seconds(1), now), "0s ago");
+        assert_eq!(
+            column_lines(&[vec!["one".to_owned()], vec!["two".to_owned(), "wide".to_owned()]]),
+            ["one", "two  wide"]
+        );
     }
 }

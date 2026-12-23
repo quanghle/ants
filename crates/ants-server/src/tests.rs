@@ -815,6 +815,160 @@ async fn colony_routes_admin_orders_are_signed_acknowledged_and_replayed() {
 }
 
 #[tokio::test]
+async fn colony_routes_admin_order_history_is_oldest_first_with_separate_moves_and_permissions() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    f.with_bus(&nats).await;
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    js.create_stream(ants_daemon::hub::stream_config()).await.unwrap();
+    let machines = js.create_key_value(ants_daemon::hub::machines_config()).await.unwrap();
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "admin");
+    let human = KeyPair::new_user();
+    let human_jwt = f.jwt(&human, "bob", "human");
+    let server = KeyPair::new_user();
+    let server_jwt = f.jwt(&server, "server", "server");
+    let path = f.path("/ants/worker/orders");
+    let empty = f.signed("GET", &path, &jwt, &key, b"").await;
+    assert_eq!(empty.0, StatusCode::OK, "{}", empty.2);
+    assert_eq!(empty.2, json!({"items":[]}));
+    for (name, role) in [("worker", "ant"), ("alice", "web"), ("helper", "assistant"), ("signer", "signer")] {
+        let other = KeyPair::new_user();
+        let other_jwt = f.jwt(&other, name, role);
+        let denied = f.signed("GET", &path, &other_jwt, &other, b"").await;
+        assert_eq!(denied.0, StatusCode::FORBIDDEN, "{}", denied.2);
+        assert_eq!(denied.2["code"], "forbidden");
+    }
+    let mut earlier = ants_proto::AdminOrder::new(
+        "alice".parse().unwrap(),
+        "mini".parse().unwrap(),
+        "worker".parse().unwrap(),
+        ants_proto::AdminOp::Pause,
+        &jwt,
+    );
+    earlier.id = Uuid::from_u128(0x01900000_0000_7000_8000_000000000001);
+    earlier.signature = BASE64URL_NOPAD.encode(&key.sign(&earlier.signed()).unwrap());
+    let mut later = earlier.clone();
+    later.id = Uuid::from_u128(0x01900000_0000_7000_8000_000000000002);
+    later.machine = "other".parse().unwrap();
+    later.signature = BASE64URL_NOPAD.encode(&key.sign(&later.signed()).unwrap());
+    let mut moving = earlier.clone();
+    moving.id = Uuid::from_u128(0x01900000_0000_7000_8000_000000000003);
+    moving.machine = "source".parse().unwrap();
+    moving.op = ants_proto::AdminOp::Move {
+        to: "target".parse().unwrap(),
+        settings: Default::default(),
+        check: false,
+        ignore_missing: false,
+    };
+    moving.signature = BASE64URL_NOPAD.encode(&key.sign(&moving.signed()).unwrap());
+    for order in [&moving, &later, &earlier, &earlier] {
+        let (status, _, value) =
+            request(&f, "POST", &f.path("/admin-orders"), &jwt, &key, order, (order.id, None)).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+    }
+    let outcome =
+        ants_proto::AdminOutcome::of(&earlier, ants_proto::OrderState::Applied, None, Some(json!({"read":true})));
+    put(&machines, &outcome.key(), &outcome).await;
+    let mut target =
+        ants_proto::AdminOutcome::of(&moving, ants_proto::OrderState::Refused, Some("target refused".into()), None);
+    target.machine = "target".parse().unwrap();
+    put(&machines, &target.key(), &target).await;
+    malformed_order_history(&js, &machines, &earlier).await;
+    for (reader, token) in [(&key, &jwt), (&human, &human_jwt), (&server, &server_jwt)] {
+        let (status, _, value) = f.signed("GET", &path, token, reader, b"").await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let rows = value["items"].as_array().unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| (
+                    row["id"].as_str().unwrap().to_owned(),
+                    row["machine"].as_str().unwrap(),
+                    row["state"].as_str().unwrap()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (earlier.id.to_string(), "mini", "applied"),
+                (later.id.to_string(), "other", "pending"),
+                (moving.id.to_string(), "source", "pending"),
+                (moving.id.to_string(), "target", "refused"),
+            ]
+        );
+        assert_eq!(rows[0]["result"], json!({"read":true}));
+        assert!(rows[0].get("decided_at").is_some());
+        assert!(rows[1].get("decided_at").is_none());
+        assert_eq!(rows[3]["reason"], "target refused");
+    }
+    let (status, _, value) = f.signed("GET", &format!("{path}?limit=2"), &jwt, &key, b"").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["items"].as_array().unwrap().len(), 2);
+    let cursor = value["next_cursor"].as_str().unwrap();
+    let (status, _, value) = f.signed("GET", &format!("{path}?limit=2&cursor={cursor}"), &jwt, &key, b"").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["items"].as_array().unwrap().len(), 2);
+    assert!(value.get("next_cursor").is_none());
+    assert_eq!(f.signed("GET", &format!("{path}?limit=0"), &jwt, &key, b"").await.2["code"], "invalid_request");
+    assert_eq!(f.signed("GET", &format!("{path}?cursor=bad"), &jwt, &key, b"").await.2["code"], "invalid_cursor");
+    js.delete_stream(ants_proto::STREAM).await.unwrap();
+    let (status, _, value) = f.signed("GET", &path, &jwt, &key, b"").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{value}");
+    assert_eq!(value["code"], "unavailable");
+}
+
+async fn malformed_order_history(
+    js: &async_nats::jetstream::Context,
+    machines: &async_nats::jetstream::kv::Store,
+    order: &ants_proto::AdminOrder,
+) {
+    let foreign = ants_proto::AdminOutcome::unreadable(
+        Uuid::now_v7(),
+        "mini".parse().unwrap(),
+        "foreign".parse().unwrap(),
+        "foreign".into(),
+    );
+    put(machines, &foreign.key(), &foreign).await;
+    machines.put("mini.worker.bad", b"{}".to_vec().into()).await.unwrap();
+    let invalid = Uuid::now_v7();
+    machines.put(&format!("mini.worker.{invalid}"), b"not JSON".to_vec().into()).await.unwrap();
+    let mismatch = ants_proto::AdminOutcome::unreadable(
+        Uuid::now_v7(),
+        "mini".parse().unwrap(),
+        "worker".parse().unwrap(),
+        "wrong key".into(),
+    );
+    machines
+        .put(&format!("other.worker.{}", mismatch.id), serde_json::to_vec(&mismatch).unwrap().into())
+        .await
+        .unwrap();
+    let subject = ants_proto::subject::admin_order(&"mini".parse().unwrap(), &"worker".parse().unwrap());
+    js.publish(subject.clone(), b"not JSON".to_vec().into()).await.unwrap().await.unwrap();
+    let mut mismatch = order.clone();
+    mismatch.id = Uuid::now_v7();
+    mismatch.ant = "foreign".parse().unwrap();
+    js.publish(subject, serde_json::to_vec(&mismatch).unwrap().into()).await.unwrap().await.unwrap();
+}
+
+#[tokio::test]
+async fn colony_routes_admin_order_history_distinguishes_missing_stores() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    f.with_bus(&nats).await;
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let path = f.path("/ants/worker/orders");
+    let (status, _, value) = f.signed("GET", &path, &jwt, &key, b"").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{value}");
+    assert_eq!(value["code"], "unavailable");
+    js.create_key_value(ants_daemon::hub::machines_config()).await.unwrap();
+    let (status, _, value) = f.signed("GET", &path, &jwt, &key, b"").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{value}");
+    assert_eq!(value["code"], "unavailable");
+    js.create_stream(ants_daemon::hub::stream_config()).await.unwrap();
+    assert_eq!(f.signed("GET", &path, &jwt, &key, b"").await.2, json!({"items":[]}));
+}
+
+#[tokio::test]
 async fn colony_routes_admin_move_prefers_source_outcome_over_target() {
     let Some(nats) = ants_test_support::NatsServer::start() else { return };
     let mut f = Fixture::new().await;

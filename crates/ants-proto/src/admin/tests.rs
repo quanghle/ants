@@ -73,6 +73,39 @@ fn set() -> AdminOp {
 }
 
 #[test]
+fn history_prefers_stored_rows_and_checks_subjects_and_outcomes() {
+    let team = Team::new();
+    let mut order = team.order(AdminOp::Pause, team.jwt("alice", &[ADMIN_TAG], None));
+    order.id = Uuid::from_u128(0x01900000_0000_7000_8000_000000000002);
+    let mut history = AdminOrderHistory::default();
+    history.pending(order.clone(), m("box"), &p("dev-a"));
+    history.pending(order.clone(), m("box"), &p("dev-a"));
+    history.pending(order.clone(), m("wrong"), &p("dev-a"));
+    history.pending(order.clone(), m("box"), &p("wrong"));
+    let mut outcome = AdminOutcome::of(&order, OrderState::Applied, None, Some(json!({"done":true})));
+    let mut wrong = outcome.clone();
+    wrong.ant = p("wrong");
+    history.record(&outcome.key(), &p("dev-a"), wrong);
+    let mut wrong = outcome.clone();
+    wrong.machine = m("wrong");
+    history.record(&outcome.key(), &p("dev-a"), wrong);
+    history.record(&format!("box.wrong.{}", order.id), &p("dev-a"), outcome.clone());
+    history.record(&outcome.key(), &p("dev-a"), outcome.clone());
+    history.pending(order, m("box"), &p("dev-a"));
+    outcome.state = OrderState::Refused;
+    history.record(&outcome.key(), &p("dev-a"), outcome.clone());
+    let rows = history.items();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, OrderState::Refused);
+    assert_eq!(rows[0].result, Some(json!({"done":true})));
+    assert_eq!(rows[0].decided_at, Some(outcome.decided_at));
+    assert_eq!(serde_json::from_value::<AdminOrderItem>(serde_json::to_value(&rows[0]).unwrap()).unwrap(), rows[0]);
+    let mut pending = rows[0].clone();
+    pending.decided_at = None;
+    assert!(serde_json::to_value(pending).unwrap().get("decided_at").is_none());
+}
+
+#[test]
 fn an_order_travels_as_json_and_signs_canonical_lines() {
     let team = Team::new();
     let order = team.order(set(), team.jwt("alice", &[ADMIN_TAG], None));

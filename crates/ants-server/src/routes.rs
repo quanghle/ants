@@ -1,19 +1,24 @@
 //! Colony directory, settings and admin order routes over the service's internal bus.
 
-use std::time::Duration;
+use std::{ops::ControlFlow, time::Duration};
 
 use ants_daemon::bus::relayed;
 use ants_daemon::colony::{self, settings};
 use ants_daemon::records::direct_kv::{DirectKv, Lookup};
+use ants_daemon::stream::reading::{self, Reading};
 use ants_daemon::teams::{self, keeper};
 use ants_proto::api::{self, ErrorCode, Page, Refusal, Role, Route};
 use ants_proto::{
-    ACCOUNT_HOLDER_KEY, AdminOrder, AdminOutcome, COLONY_BUCKET, ColonySettings, HUMANS_BUCKET, HumanEntry,
-    IDENTITIES_BUCKET, JsDomain, MACHINES_BUCKET, MachineRecord, MemoriesOutcome, MemoriesReply, MemoriesRequest,
-    OrderState, Team, TeamAdminOutcome, TeamAdminReply, TeamAdminRequest, TeamOp, TeamRefusal, UserId,
+    ACCOUNT_HOLDER_KEY, AdminOrder, AdminOrderHistory, AdminOutcome, COLONY_BUCKET, ColonySettings, HUMANS_BUCKET,
+    HumanEntry, IDENTITIES_BUCKET, JsDomain, MACHINES_BUCKET, MachineRecord, MemoriesOutcome, MemoriesReply,
+    MemoriesRequest, OrderState, Team, TeamAdminOutcome, TeamAdminReply, TeamAdminRequest, TeamOp, TeamRefusal, UserId,
+    subject,
 };
 use anyhow::Result;
-use async_nats::{Client, jetstream};
+use async_nats::{
+    Client,
+    jetstream::{self, consumer::DeliverPolicy},
+};
 use chrono::Utc;
 use futures::StreamExt as _;
 use hyper::Response;
@@ -49,6 +54,7 @@ pub(crate) async fn handle(
         ("GET", "/v1/colonies/{c}/ants") => routes.ants(path).await,
         ("GET", "/v1/colonies/{c}/ants/{name}") => routes.ant(path).await,
         ("GET", "/v1/colonies/{c}/ants/{name}/memories") => routes.memories(path).await,
+        ("GET", "/v1/colonies/{c}/ants/{name}/orders") => routes.orders(path).await,
         ("GET", "/v1/colonies/{c}/humans/{name}") => routes.human(path).await,
         ("GET", "/v1/colonies/{c}/teams") => routes.teams().await,
         ("POST", "/v1/colonies/{c}/teams") => routes.team(headers, body).await,
@@ -294,6 +300,41 @@ impl Routes<'_> {
         let pending =
             colony.pending_order(&principal.user.public_key, &id).ok_or_else(|| failure(ErrorCode::NotFound))?;
         revision(json(pending)?, 0)
+    }
+
+    async fn orders(&self, path: &str) -> ApiResult<Response<Body>> {
+        let ant = name(path)?;
+        let kv = DirectKv::whole(self.js, self.domain, MACHINES_BUCKET).await.map_err(unavailable)?;
+        let mut history = AdminOrderHistory::default();
+        for message in kv.lasts(&format!("*.{ant}.*")).await.map_err(unavailable)?.messages {
+            if let Some(bytes) = message.value {
+                match serde_json::from_slice::<AdminOutcome>(&bytes) {
+                    Ok(outcome) => history.record(&message.key, &ant, outcome),
+                    Err(error) => tracing::warn!(key = %message.key, %error, "skipping a malformed order outcome"),
+                }
+            }
+        }
+        reading::read_back(
+            self.js,
+            "",
+            Reading::Gets,
+            &subject::admin_orders_to(&ant),
+            DeliverPolicy::All,
+            |_, _, subject, payload| {
+                if let Some((machine, found_ant)) = subject::parse_admin_order(subject)
+                    && found_ant == ant
+                {
+                    match serde_json::from_slice(payload) {
+                        Ok(order) => history.pending(order, machine, &ant),
+                        Err(error) => tracing::warn!(subject, %error, "skipping a malformed admin order"),
+                    }
+                }
+                ControlFlow::Continue(())
+            },
+        )
+        .await
+        .map_err(unavailable)?;
+        page(path, history.items())
     }
 }
 

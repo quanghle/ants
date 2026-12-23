@@ -645,6 +645,7 @@ impl Service {
                 "/v1/colonies/{c}/ants"
                 | "/v1/colonies/{c}/ants/{name}"
                 | "/v1/colonies/{c}/ants/{name}/memories"
+                | "/v1/colonies/{c}/ants/{name}/orders"
                 | "/v1/colonies/{c}/humans/{name}"
                 | "/v1/colonies/{c}/teams"
                 | "/v1/colonies/{c}/machines"

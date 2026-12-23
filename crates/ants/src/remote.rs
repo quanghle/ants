@@ -14,6 +14,9 @@ use serde::Serialize;
 
 use crate::http::HttpApi;
 
+// Keep full stored outcomes below the HTTP call body cap.
+const ADMIN_ORDER_PAGE_LIMIT: usize = 50;
+
 macro_rules! command_args {
     ($name:ident { $($(#[$attr:meta])* $field:ident : $kind:ident $ty:ty),* $(,)? }) => {
         #[derive(clap::Args, Debug, Default)]
@@ -99,7 +102,7 @@ command_args!(Trail { #[arg(default_value = "list")] operation: default String, 
 command_args!(Remind { #[arg(default_value = "list", value_parser = ["list", "set"])] operation: default String, #[arg(long)] file: path Option<PathBuf> });
 command_args!(Status {});
 command_args!(Watch { #[arg(long)] scope: list Vec<String>, #[arg(long)] stream: opt Option<String>, #[arg(long)] json: flag bool });
-command_args!(Ant { #[arg(default_value = "list", value_parser = ["list", "show", "memories"])] operation: default String, name: maybe Option<String>, #[arg(long)] json: flag bool });
+command_args!(Ant { #[arg(default_value = "list", value_parser = ["list", "show", "memories", "orders"])] operation: default String, name: maybe Option<String>, #[arg(long)] json: flag bool });
 command_args!(Machines {});
 command_args!(Renew { file: pathpos Option<PathBuf>, #[arg(long)] store_key: flag bool });
 command_args!(Keys { #[arg(default_value = "list", value_parser = ["list"])] operation: default String });
@@ -1415,6 +1418,36 @@ async fn inbox(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> Re
     Ok(())
 }
 
+async fn ant_orders(api: &HttpApi, base: &str, name: &str, json: bool) -> Result<()> {
+    let mut items = Vec::new();
+    let mut cursor = None;
+    let mut seen = BTreeSet::new();
+    loop {
+        let suffix = cursor.as_deref().map_or_else(String::new, |cursor| format!("&cursor={}", id(cursor)));
+        let target =
+            format!("{}?limit={ADMIN_ORDER_PAGE_LIMIT}{suffix}", path(base, &format!("ants/{}/orders", id(name))));
+        let page: ants_proto::api::Page<ants_proto::AdminOrderItem> =
+            serde_json::from_value(call(api, request("GET", target, None::<()>, None)?).await?)?;
+        items.extend(page.items);
+        if let Some(next) = page.next_cursor {
+            anyhow::ensure!(seen.insert(next.clone()), "admin order history repeated a cursor");
+            cursor = Some(next);
+        } else {
+            break;
+        }
+    }
+    if json {
+        for item in items {
+            output(item)?;
+        }
+    } else if items.is_empty() {
+        println!("no admin orders to {name}");
+    } else {
+        println!("{}", ants_client::text::admin_order_table(&items, chrono::Utc::now()));
+    }
+    Ok(())
+}
+
 async fn dispatch_actions(api: &HttpApi, base: &str, human: &UserId, args: &[String], command: &str) -> Result<()> {
     match command {
         "ant" | "machines" => {
@@ -1422,6 +1455,10 @@ async fn dispatch_actions(api: &HttpApi, base: &str, human: &UserId, args: &[Str
             if command == "ant" && (words.is_empty() || words.first().is_some_and(|word| word == "list")) {
                 let items = client(api, base, human).colony().await?;
                 return output(ants_proto::api::Page { items, next_cursor: None });
+            }
+            if command == "ant" && words.first().is_some_and(|word| word == "orders") {
+                let name = words.get(1).context("give an ant")?;
+                return ant_orders(api, base, name, flag(args, "--json")).await;
             }
             let tail = if command == "machines" {
                 "machines".into()
