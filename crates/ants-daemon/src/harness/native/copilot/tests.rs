@@ -27,6 +27,7 @@ use crate::permission::{Allowlist, PermissionPolicy};
 
 mod ants_mcp;
 mod gate;
+mod mcp_startup;
 mod sign_in;
 
 /// How the played server answers a request: its result or error message (none when `silent`, a CLI hanging on it), the

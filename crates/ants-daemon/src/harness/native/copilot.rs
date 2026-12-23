@@ -18,7 +18,7 @@ use std::task::{Context, Poll};
 
 use agent_client_protocol::Error;
 use agent_client_protocol::v1::schema::{
-    ContentBlock, PromptResponse, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    ContentBlock, PromptResponse, TextContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
 };
 use ants_proto::{McpServerState, McpStatus};
 use anyhow::bail;
@@ -48,6 +48,7 @@ use crate::sync::MutexExt as _;
 mod args;
 mod gate;
 mod mcp_sign_in;
+mod mcp_startup;
 mod permissions;
 mod turn;
 
@@ -178,22 +179,22 @@ impl Shared {
 /// directory, MCP servers and skills, the ant's model and reasoning effort, no session telemetry, and the permission
 /// handler.
 macro_rules! settings {
-    ($config:expr, $shared:expr, $open:expr, $asking:expr, $tier:expr) => {{
+    ($config:expr, $shared:expr, $open:expr, $asking:expr, $tier:expr, $ants:expr, $servers:expr) => {{
         let shared: &Shared = $shared;
-        let open: Open = $open;
-        let ants = ants_servers(&open);
+        let open: &Open = $open;
+        let ants: &Map<String, Value> = $ants;
         let (model, effort, args) = (shared.cli.model(), shared.cli.effort(), &shared.args);
         let mut config = $config
-            .with_working_directory(open.cwd)
+            .with_working_directory(open.cwd.clone())
             .with_events(|events| events.with_streaming(true))
             .with_github(|github| {
                 let github = github.with_telemetry_enabled(false);
-                match $tier {
-                    Some(tier) => github.with_capi(sdk::CapiSessionOptions::new().with_fusion_tier(tier)),
+                match &$tier {
+                    Some(tier) => github.with_capi(sdk::CapiSessionOptions::new().with_fusion_tier(tier.clone())),
                     None => github,
                 }
             })
-            .with_permissions(|permissions| permissions.with_on_request(shared.permissions($asking, &ants)))
+            .with_permissions(|permissions| permissions.with_on_request(shared.permissions($asking, ants)))
             .with_inference(|mut inference| {
                 if let Some(effort) = effort {
                     inference = inference.with_reasoning_effort(effort);
@@ -219,14 +220,10 @@ macro_rules! settings {
             let gate = gate::Gate::new(attempt.clone(), ants.keys().cloned().collect());
             config = config.with_hooks(|hooks| hooks.with_enable_repository_hooks(false).with_handlers(Arc::new(gate)));
         }
-        if let Some(skills) = open.skills {
-            config = config.with_skills(|own| own.with_directories([skills.dir]));
+        if let Some(skills) = &open.skills {
+            config = config.with_skills(|own| own.with_directories([skills.dir.clone()]));
         }
-        let mut servers = shared.mcp.clone();
-        servers.extend(ants);
-        if !servers.is_empty() {
-            let servers = serde_json::from_value(Value::Object(servers))
-                .map_err(|e| failed(format!("the session's MCP servers: {e}")))?;
+        if let Some(servers) = $servers {
             config = config.with_mcp(|mcp| mcp.with_servers(servers));
         }
         config
@@ -297,24 +294,14 @@ impl Native for Copilot {
     const ASKS: bool = true;
 
     async fn new_session(&self, open: Open) -> Result<CopilotSession, Error> {
-        let shared = &self.shared;
-        let id = uuid::Uuid::new_v4().to_string();
-        let (sign_ins, ants) = (open.sign_ins.clone(), ants_servers(&open));
-        let asking = Asking::default();
-        let tier = shared.fusion_tier(shared.cli.model()).await?;
-        let config = settings!(CreateSessionOptions::default().with_session_id(id), shared, open, asking.clone(), tier);
-        let prepared = shared.client.prepare_session(config).map_err(failed)?;
-        let events = prepared.subscribe();
-        match prepared.start().await {
-            Ok(session) => Ok(CopilotSession::open(shared.clone(), session, events, 0.0, sign_ins, ants, asking).await),
-            Err(e) => Err(shared.error(&e).await),
-        }
+        let tier = self.shared.fusion_tier(self.shared.cli.model()).await?;
+        self.open_session(None, open, 0.0, tier).await
     }
 
     async fn load_session(&self, id: &str, open: Open) -> Result<CopilotSession, Error> {
         let (id, base) = cost_base(id);
         let tier = self.shared.fusion_tier(self.shared.cli.model()).await?;
-        self.resume(id, open, base, tier).await
+        self.open_session(Some(id), open, base, tier).await
     }
 
     async fn fork_session(&self, id: &str, open: Open) -> Result<CopilotSession, Error> {
@@ -331,31 +318,74 @@ impl Native for Copilot {
             Ok(metrics) => metrics["totalNanoAiu"].as_f64().unwrap_or_default() * USD_PER_NANO_AIU,
             Err(e) => return Err(self.shared.error(&e).await),
         };
-        self.resume(&forked, open, base, tier).await
+        self.open_session(Some(&forked), open, base, tier).await
     }
 }
 
 impl Copilot {
-    /// Resume the CLI's session `id`, whose totals start at `base` US dollars.
-    async fn resume(
+    /// Open or resume a CLI session, whose totals start at `base` US dollars.
+    async fn open_session(
         &self,
-        id: &str,
+        resume: Option<&str>,
         open: Open,
         base: f64,
         tier: Option<sdk::FusionTier>,
     ) -> Result<CopilotSession, Error> {
         let shared = &self.shared;
-        let (sign_ins, ants) = (open.sign_ins.clone(), ants_servers(&open));
+        let ants = ants_servers(&open);
         let asking = Asking::default();
-        let config = settings!(ResumeSessionOptions::new(SessionId::from(id)), shared, open, asking.clone(), tier);
-        let prepared = shared.client.prepare_resume_session(config).map_err(failed)?;
-        let events = prepared.subscribe();
-        match prepared.start().await {
-            Ok(session) => {
-                Ok(CopilotSession::open(shared.clone(), session, events, base, sign_ins, ants, asking).await)
+        let start = |servers: Map<String, Value>| {
+            let servers = if servers.is_empty() {
+                None
+            } else {
+                Some(
+                    serde_json::from_value(Value::Object(servers))
+                        .map_err(|e| failed(format!("the session's MCP servers: {e}")))?,
+                )
+            };
+            let prepared = if let Some(id) = resume {
+                let config = ResumeSessionOptions::new(SessionId::from(id));
+                shared.client.prepare_resume_session(settings!(
+                    config,
+                    shared,
+                    &open,
+                    asking.clone(),
+                    tier,
+                    &ants,
+                    servers
+                ))
+            } else {
+                let config = CreateSessionOptions::default().with_session_id(uuid::Uuid::new_v4().to_string());
+                shared.client.prepare_session(settings!(config, shared, &open, asking.clone(), tier, &ants, servers))
             }
-            Err(e) => Err(shared.error(&e).await),
-        }
+            .map_err(failed)?;
+            let events = prepared.subscribe();
+            Ok::<_, Error>((prepared, events))
+        };
+        let mut servers = shared.mcp.clone();
+        servers.extend(ants.clone());
+        let (prepared, events) = start(servers)?;
+        let mut mcp =
+            SessionMcp { startup: mcp_startup::Failures::new(ants.keys().cloned().collect()), ants: ants.clone() };
+        let (session, events) = match prepared.start().await {
+            Ok(session) => (session, events),
+            Err(error) => {
+                let omitted: Vec<_> = shared.mcp.keys().filter(|name| !mcp.ants.contains_key(*name)).collect();
+                if omitted.is_empty() || *shared.closed.borrow() || !mcp_startup::rejected(&error) {
+                    return Err(shared.error(&error).await);
+                }
+                let (retry, events) = start(mcp.ants.clone())?;
+                let session = match retry.start().await {
+                    Ok(session) => session,
+                    Err(error) => return Err(shared.error(&error).await),
+                };
+                for name in omitted {
+                    mcp.startup.failed(shared.cli.name(), name);
+                }
+                (session, events)
+            }
+        };
+        Ok(CopilotSession::open(shared.clone(), session, events, base, open.sign_ins, asking, mcp).await)
     }
 }
 
@@ -402,10 +432,17 @@ fn mcp_server(server: &Value) -> McpServerState {
 /// Where a session's events go: the prompt running, if any.
 type Current = Arc<Mutex<Option<mpsc::UnboundedSender<SessionEvent>>>>;
 
+/// The session's required MCP servers and the failures observed while setting it up or running it.
+struct SessionMcp {
+    ants: Map<String, Value>,
+    startup: mcp_startup::Failures,
+}
+
 pub(crate) struct CopilotSession {
     shared: Arc<Shared>,
     session: Session,
     current: Current,
+    mcp_startup: Arc<Mutex<mcp_startup::Failures>>,
     asking: Asking,
     router: tokio::task::JoinHandle<()>,
     /// The model and reasoning effort it runs, if set.
@@ -493,15 +530,18 @@ impl CopilotSession {
         events: EventSubscription,
         base: f64,
         sign_ins: Option<Report>,
-        ants: Map<String, Value>,
         asking: Asking,
+        mcp: SessionMcp,
     ) -> Self {
+        let SessionMcp { ants, startup } = mcp;
         let current = Current::default();
         let opened = Arc::new(mcp_sign_in::Opened { shared: shared.clone(), session: session.id().clone() });
         let servers = shared.cli.mcp_sign_in().to_vec();
         let (watched, watching) = mpsc::unbounded_channel();
         let watched = sign_ins.as_ref().filter(|_| !servers.is_empty()).map(|_| watched);
-        let router = tokio::spawn(route(events, current.clone(), Arc::downgrade(&opened), watched));
+        let mcp_startup = Arc::new(Mutex::new(startup));
+        let router =
+            tokio::spawn(route(events, current.clone(), Arc::downgrade(&opened), watched, mcp_startup.clone()));
         let (watcher, ready) = match sign_ins.filter(|_| !servers.is_empty()) {
             Some(report) => {
                 let (ready, opening) = tokio::sync::oneshot::channel();
@@ -515,6 +555,7 @@ impl CopilotSession {
             shared,
             session,
             current,
+            mcp_startup,
             asking,
             router,
             model: Mutex::new(model),
@@ -684,12 +725,15 @@ async fn route(
     current: Current,
     opened: std::sync::Weak<mcp_sign_in::Opened>,
     watched: Option<mpsc::UnboundedSender<SessionEvent>>,
+    startup: Arc<Mutex<mcp_startup::Failures>>,
 ) {
     loop {
         match events.recv().await {
             Ok(event) => {
                 if event.event_type.starts_with("session.mcp_") {
                     if let Some(opened) = opened.upgrade() {
+                        let prompting = current.locked().is_some();
+                        startup.locked().observe(opened.shared.cli.name(), &event, prompting);
                         mcp_sign_in::observe(&opened, &event);
                     }
                     if let Some(watched) = &watched {
@@ -746,8 +790,9 @@ impl NativeSession for CopilotSession {
         }
     }
 
-    async fn prompt(&self, prompt: Vec<ContentBlock>, updates: Updates) -> Result<PromptResponse, Error> {
+    async fn prompt(&self, mut prompt: Vec<ContentBlock>, updates: Updates) -> Result<PromptResponse, Error> {
         self.reach_ants().await?;
+        self.mcp_startup.locked().reset_required();
         let (sender, mut events) = mpsc::unbounded_channel();
         *self.current.locked() = Some(sender);
         let _running = Running(&self.current);
@@ -756,6 +801,14 @@ impl NativeSession for CopilotSession {
         let (undelivered, mut refused) = mpsc::unbounded_channel();
         *self.asking.undelivered.locked() = Some(undelivered);
         let _undelivered = Running(&self.asking.undelivered);
+        let notice = {
+            let mut startup = self.mcp_startup.locked();
+            startup.check_required()?;
+            startup.notice()
+        };
+        if let Some(notice) = notice {
+            prompt.insert(0, ContentBlock::Text(TextContent::new(notice)));
+        }
         self.steers.open();
         if let Err(e) = self.session.send(message(prompt)).await {
             self.steers.state.locked().open = false;
@@ -793,6 +846,12 @@ impl NativeSession for CopilotSession {
                 () = self.shared.ended() => None,
             };
             let Some(event) = event else { return Err(self.shared.exited().await) };
+            let required = self.mcp_startup.locked().check_required();
+            if let Err(error) = required {
+                self.steers.state.locked().open = false;
+                let _ = self.session.abort().await;
+                return Err(error);
+            }
             if let Some(done) = self.translate(&mut turn, &event, &updates) {
                 return done;
             }
