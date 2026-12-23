@@ -71,6 +71,24 @@ fn scope_matches_name(name: &str) -> bool {
     is_trail_scope(name)
 }
 
+async fn presence_watch(
+    js: &async_nats::jetstream::Context,
+    scopes: &[Scope],
+) -> ApiResult<Option<futures::stream::BoxStream<'static, crate::events::Notice>>> {
+    if scopes.iter().any(|scope| scope.as_str() == "presence") {
+        let watch = crate::events::presence::watch(js).await.map_err(internal)?;
+        Ok(Some(presence_notices(watch)))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(super) fn presence_notices(
+    watch: futures::stream::BoxStream<'static, crate::events::Notice>,
+) -> futures::stream::BoxStream<'static, crate::events::Notice> {
+    watch.chain(futures::stream::once(async { crate::events::Notice::Ended })).boxed()
+}
+
 impl Service {
     fn bus(&self) -> ApiResult<&Bus> {
         self.state.bus.as_ref().ok_or_else(|| failure(ErrorCode::Unavailable))
@@ -384,6 +402,7 @@ impl Service {
         headers: &HeaderMap,
         principal: &Principal,
         colony: &Arc<Colony>,
+        following: Vec<ants_proto::Following>,
     ) -> ApiResult<Response<Body>> {
         let values = query(path, "scope");
         let values = values.iter().map(|value| decode(value)).collect::<Vec<_>>();
@@ -399,11 +418,7 @@ impl Service {
         }) {
             return Err(failure(ErrorCode::Forbidden));
         }
-        let stream = query(path, "stream")
-            .into_iter()
-            .next()
-            .and_then(|id| Uuid::parse_str(id).ok())
-            .ok_or_else(|| failure(ErrorCode::InvalidRequest))?;
+        let stream = crate::event_stream(path)?;
         let cursor = event_cursor(headers)?;
         let (js_domain, js) = match self.state.bus.as_ref() {
             Some(bus) => (bus.js_domain.as_ref(), &bus.connection().await.map_err(internal)?.1),
@@ -419,7 +434,7 @@ impl Service {
         let mut positions = BTreeMap::new();
         let messaging = scopes
             .iter()
-            .filter(|scope| scope.as_str() != "revocations" && !scope_matches(scope))
+            .filter(|scope| scope.as_str() != "revocations" && scope.as_str() != "presence" && !scope_matches(scope))
             .cloned()
             .collect::<Vec<_>>();
         if let Some(old) = &old {
@@ -448,6 +463,7 @@ impl Service {
             positions.insert(scope.to_string(), position);
         }
         self.start_progress().await.map_err(internal)?;
+        let presence_watch = presence_watch(js, &scopes).await?;
         let (receiver, opened) =
             colony.open_stream(principal, stream, scopes.iter().any(|scope| scope.as_str() == "revocations"))?;
         let mut frames = match initial_frames(initial, &positions, old.as_ref(), &source, &codec, colony, principal) {
@@ -458,6 +474,7 @@ impl Service {
             }
         };
         frames.extend(messaging_initial.into_iter().rev());
+        let presence = colony.follow(Some(js), principal, stream, opened, following).await?;
         let state = Live {
             receiver,
             kv,
@@ -475,6 +492,8 @@ impl Service {
             tick: tokio::time::interval(POLL),
             heartbeat: tokio::time::interval(Duration::from_secs(15)),
             stop: self.stop.subscribe(),
+            _presence: presence,
+            presence_watch,
         };
         let mut response = Response::new(Body::new(http_body_util::StreamBody::new(Live::stream(state))));
         response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
@@ -538,6 +557,8 @@ struct Live {
     tick: tokio::time::Interval,
     heartbeat: tokio::time::Interval,
     stop: tokio::sync::watch::Receiver<bool>,
+    _presence: Vec<crate::events::presence::Lease>,
+    presence_watch: Option<futures::stream::BoxStream<'static, crate::events::Notice>>,
 }
 
 pub(super) fn initial_frames(
@@ -722,6 +743,7 @@ impl Live {
         let (sender, updates) = tokio::sync::mpsc::channel(8);
         let guard = (state.receiver.clone(), state.colony.clone(), state.principal.clone(), state.stop.clone());
         let mut stop = state.stop.clone();
+        let receiver = state.receiver.clone();
         tokio::spawn(async move {
             let mut state = state;
             state.heartbeat.tick().await;
@@ -736,6 +758,7 @@ impl Live {
                             tokio::select! {
                                 biased;
                                 () = crate::stop_set(&mut stop) => return,
+                                () = receiver.closed() => return,
                                 sent = sender.send(frame) => if sent.is_err() { return; },
                             }
                         }
@@ -794,9 +817,24 @@ impl Live {
                 return Some((Ok(hyper::body::Frame::data(hyper::body::Bytes::from(frame))), self));
             }
             tokio::select! {
+                Some(notice) = async {
+                    match self.presence_watch.as_mut() {
+                        Some(watch) => watch.next().await,
+                        None => std::future::pending().await,
+                    }
+                } => match notice {
+                    crate::events::Notice::Frame(frame) => {
+                        return Some((Ok(hyper::body::Frame::data(hyper::body::Bytes::from(frame))), self));
+                    }
+                    crate::events::Notice::Failed(error) => {
+                        tracing::warn!(%error, "SSE presence source failed");
+                        return None;
+                    }
+                    _ => return None,
+                },
                 value = self.receiver.recv() => match value {
                     Ok(Some(frame)) => {
-                        if frame.starts_with("event: resync_required\n") {
+                        if frame.starts_with("event: resync_required\n") || frame.starts_with("event: revoked\n") {
                             self.closed = true;
                         }
                         return Some((Ok(hyper::body::Frame::data(hyper::body::Bytes::from(frame))), self));

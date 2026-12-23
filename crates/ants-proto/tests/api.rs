@@ -17,6 +17,23 @@ fn key() -> &'static [u8] {
 }
 
 #[test]
+fn sse_declares_repeated_following_selectors_on_the_colony_route_only() {
+    let document = openapi();
+    let colony = &document["paths"]["/v1/colonies/{c}/events"]["get"];
+    let following = colony["parameters"].as_array().unwrap().iter().find(|param| param["name"] == "following").unwrap();
+    assert_eq!(following["in"], "query");
+    assert_eq!(following["required"], false);
+    assert_eq!(following["style"], "form");
+    assert_eq!(following["explode"], true);
+    assert_eq!(following["schema"]["type"], "array");
+    assert_eq!(following["schema"]["maxItems"], 2);
+    assert_eq!(following["schema"]["uniqueItems"], true);
+    assert_eq!(following["schema"]["items"]["enum"], json!(["inbox", "approvals"]));
+    let host = &document["paths"]["/v1/host/directory/events"]["get"];
+    assert!(!host["parameters"].as_array().unwrap().iter().any(|param| param["name"] == "following"));
+}
+
+#[test]
 fn queue_union_keeps_withdrawal_distinct_from_inspection() {
     use ants_proto::{CancelRequest, QueueRequest, ThreadId, UserId, Uuid};
     let ant: UserId = "dev-a".parse().unwrap();

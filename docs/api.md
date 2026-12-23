@@ -273,6 +273,12 @@ share a KV cut, so a concurrent write cannot be skipped by a later revision in a
 separately fresh scoped snapshot on reconnect, even when the cursor is valid. `Home` binds its result to independently verifiable authority evidence;
 it never asks Web to recompute the count. An included or conclusively excluded basis can provide a count, including
 a verified zero; uncertainty never supplies a count.
+Opening `scope=presence` sends a `presence` event for every held device presence before live puts; it has no cursor
+and does not replay deleted or expired presences. Human, admin and Web device credentials may request
+`following=inbox` and/or `following=approvals` (repeat the query parameter for both). The service puts and renews
+that device's presence while any of its streams follows it, and deletes it when the last such stream ends or the device
+is revoked. Duplicate selectors are invalid; principals without a human device cannot request `following`.
+The selectors work independently of `scope=presence`, which Web cannot read; Web can still follow without reading it.
 If opening a stream fails, the native client's API error retains the HTTP status, headers and at most 64 KiB of the
 raw body, including `Retry-After` on 429 and 503 and upstream gateway failures that are not RFC 9457 problems.
 The native client waits at most five seconds for the open, and at most two seconds for that body after headers;

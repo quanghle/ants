@@ -1,5 +1,7 @@
 //! Resumable, scoped SSE; JetStream supplies positions and live commit notices.
 
+pub(crate) mod presence;
+
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{
     Arc,
@@ -575,7 +577,7 @@ pub struct Live {
     _home: Option<Arc<crate::messaging::HomeWatch>>,
 }
 
-enum Notice {
+pub(crate) enum Notice {
     Commit,
     Frame(String),
     Home(Entity),
@@ -597,26 +599,7 @@ async fn live(js: Option<&jetstream::Context>, source: Source, head: u64) -> Res
         return Ok(Some(Live { source, js: Some(js.clone()), name: String::new(), head, notices, _home: None }));
     }
     if source == Source::Presence {
-        let kv = js.get_key_value(ants_proto::PRESENCE_BUCKET).await?;
-        let info = js.get_stream("KV_ants_presence").await?.get_info().await?;
-        let head = info.state.last_sequence;
-        let entries = ants_daemon::bus::relayed::GuardedKv::guarded_watch(&kv, ">").await?;
-        let notices = entries
-            .filter_map(move |entry| async move {
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(error) => return Some(Notice::Failed(error.to_string())),
-                };
-                if entry.revision <= head || entry.operation != async_nats::jetstream::kv::Operation::Put {
-                    return None;
-                }
-                let presence = serde_json::from_slice::<ants_proto::Presence>(&entry.value).ok()?;
-                if presence.key() != entry.key {
-                    return None;
-                }
-                Event::Presence(presence).frame(None).ok().map(Notice::Frame)
-            })
-            .boxed();
+        let notices = presence::watch(js).await?;
         return Ok(Some(Live { source, js: Some(js.clone()), name: String::new(), head, notices, _home: None }));
     }
     let Some(stream) = source.stream() else { return Ok(None) };
@@ -754,6 +737,20 @@ fn cursor_codec(
         return Ok((fallback, "ants-server".into()));
     }
     Ok((codec.clone(), server.to_owned()))
+}
+
+pub(crate) fn validate_cursor(
+    state: &crate::state::State,
+    colony: &Colony,
+    principal: &Principal,
+    token: Option<&str>,
+) -> ApiResult<()> {
+    let Some(token) = token else { return Ok(()) };
+    let (codec, server) = cursor_codec(&state.cursor, colony, principal, &state.server, Some(token))?;
+    codec
+        .decode_colony(token, &server, &colony.key, &principal.cursor())
+        .map(|_| ())
+        .map_err(|_| failure(ErrorCode::InvalidCursor))
 }
 
 #[expect(
@@ -1060,6 +1057,7 @@ pub struct Engine {
     closed: bool,
     keeper: Option<Arc<ants_daemon::tasks::keeper::Keeper>>,
     homes: HashMap<String, Entity>,
+    _presence: Vec<presence::Lease>,
 }
 
 impl Engine {
@@ -1073,6 +1071,7 @@ impl Engine {
         output: mpsc::UnboundedSender<String>,
         capacity: (Arc<AtomicUsize>, Arc<Notify>),
         keeper: Option<Arc<ants_daemon::tasks::keeper::Keeper>>,
+        presence: Vec<presence::Lease>,
     ) -> Self {
         let (size, drain) = capacity;
         Self {
@@ -1088,6 +1087,7 @@ impl Engine {
             closed: false,
             keeper,
             homes: HashMap::new(),
+            _presence: presence,
         }
     }
 

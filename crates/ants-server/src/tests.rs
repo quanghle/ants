@@ -16,6 +16,8 @@ use uuid::Uuid;
 mod assistant;
 mod colony_moves;
 mod messaging_http;
+mod presence;
+mod presence_contract;
 mod trails;
 
 #[tokio::test]
@@ -6312,6 +6314,7 @@ async fn milestone_source_reset_replaces_focus_cache_before_later_changes() {
         output,
         (Arc::new(AtomicUsize::new(0)), Arc::new(tokio::sync::Notify::new())),
         f.service.state.keeper.get().cloned(),
+        Vec::new(),
     );
     let initial_pos =
         crate::tasks::projection_at(f.service.state.keeper.get().map(AsRef::as_ref), &auth, &scope).await.unwrap().0;

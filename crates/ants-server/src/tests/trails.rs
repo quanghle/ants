@@ -675,7 +675,7 @@ async fn trail_revocation(service: &Service, f: &Fixture, key: &KeyPair, jwt: &s
     let stream = Uuid::new_v4();
     let path = f.path(&format!("/events?stream={stream}&scope=trail-run%3A{run}"));
     let request = signed("GET", &path, jwt, key, b"");
-    let response = service.trail_events(&path, request.headers(), &who, &colony).await.unwrap();
+    let response = service.trail_events(&path, request.headers(), &who, &colony, Vec::new()).await.unwrap();
     assert!(colony.has_stream(&who, stream));
     let mut body = response.into_body();
     colony

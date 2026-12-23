@@ -823,26 +823,30 @@ impl Service {
         {
             return Err(failure(ErrorCode::Forbidden));
         }
-        if scopes.iter().any(|scope| trails::is_trail_scope(scope.as_str())) && !scopes.iter().any(tasks::is_scope) {
-            return self.trail_events(path, headers, principal, colony).await;
-        }
-        self.event_sources(&scopes).await?;
         let stream = event_stream(path)?;
         if query(path, "stream").len() != 1 {
             return Err(failure(ErrorCode::InvalidRequest));
         }
+        let following = events::presence::following(path, principal)?;
+        if scopes.iter().any(|scope| trails::is_trail_scope(scope.as_str())) && !scopes.iter().any(tasks::is_scope) {
+            return self.trail_events(path, headers, principal, colony, following).await;
+        }
+        self.event_sources(&scopes).await?;
         let cursor = headers
             .get("last-event-id")
             .map(|id| id.to_str().map_err(|_| failure(ErrorCode::InvalidCursor)))
             .transpose()?;
+        events::validate_cursor(&self.state, colony, principal, cursor)?;
+        let js = self.js().await?;
         let (receiver, opened) =
             colony.open_stream(principal, stream, scopes.iter().any(|scope| scope.as_str() == "revocations"))?;
+        let presence = colony.follow(js, principal, stream, opened, following).await?;
         if cursor.is_some() {
             self.state.metrics.replay();
         }
         let result = events::open(
             colony,
-            self.js().await?,
+            js,
             self.state.keeper.get().map(AsRef::as_ref),
             principal,
             cursor,
@@ -855,6 +859,7 @@ impl Service {
             Ok(value) => value,
             Err(error) => {
                 colony.close_stream(principal, stream, opened);
+                events::presence::release(presence).await;
                 return Err(error);
             }
         };
@@ -882,6 +887,7 @@ impl Service {
             out,
             (size, drain),
             self.state.keeper.get().cloned(),
+            presence,
         );
         tokio::spawn(engine.run());
         let body = Body::new(StreamBody::new(body.stream()));

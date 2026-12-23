@@ -238,8 +238,8 @@ named (of [item 10](#work-breakdown)) on its task.
 | Reactions, live and on any message the human reads | `GET …/reactions?message=ID…`. `POST …/reactions` takes a human's on any message it may read, not by the ant's rule. Ephemeral scope `reactions`: the client reads the shown messages again on each open | 4 | ants-l86 |
 | Who passed a thread's link on (delegation tree) | `GET …/threads/{t}/links`, read again when a message of the tree arrives | 4 | ants-l86 |
 | Trail runs and steps on a thread | `GET …/threads/{t}/trail-runs`, computed with ants-client's `trails::read_on`, read again when `trail-runs` or a step's status tells of one | 4 | ants-90y |
-| This device's own presence, which holds back pushes the chat already shows | `following=inbox` and `following=approvals` on the events request: ants-server keeps the device's `Presence` while the stream is open | 4 | ants-v5oy |
-| Humans already online | Opening `presence` first sends each presence held. It stays ephemeral, with no `id` | 5 | ants-v5oy |
+| This device's own presence, which holds back pushes the chat already shows | `following=inbox` and `following=approvals` on the events request: ants-server keeps the device's `Presence` while any of its streams follows it; each selector may occur once | 4 | ants-v5oy |
+| Humans already online | Opening `presence` first sends each presence held, then live puts. It stays ephemeral, with no `id` | 5 | ants-v5oy |
 | The messages waiting for an ant, and which can be withdrawn | `GET …/ants/{name}/queue`, [below](#an-ants-queue). Withdrawing works over `POST …/queue` | 5 | ants-bch |
 | Channel posts read | `GET`/`PUT …/channel-marks/{human}` (`If-Match` on `PUT`), and the scope `read-marks:<human>` with the inbox marker as well | 5 | ants-l86 |
 | The humans | `GET …/humans` and the scope `humans`: `HumanEntry` only, never the grants and consents of the same bucket | 5 | ants-bch |
@@ -620,7 +620,7 @@ The server holds no subscription state between connections. A stream takes at mo
 | `admin:<machine>` | Admin order outcomes | `ants_machines`, later directories |
 | `revocations` | Revoked devices, keys and names, for the forge and `server` roles only (Anthub in stage 7) | `ants_devices` `revoked.*`, later the security log |
 | `home:<human>` | The human's home: unread, waiting-on-me and attention items ([Home](#home)) | Home revision covering data and authority inputs |
-| `status`, `presence` | Ant status and presence: **ephemeral**, never replayed | none |
+| `status`, `presence` | Ant status is live only; opening presence sends held records, then live puts. Both are **ephemeral**, with no replay position | none |
 
 ants-vct's derived scopes (lead digests) and its incremental home are added to this stream later, under ants-fhl and
 ants-n78.
@@ -671,12 +671,16 @@ event: change        data: {"scope", "kind", "key", "rev", "op": "put"|"delete",
 event: resync_required data: {"scope", "reason": "stale_cursor"|"epoch"|"source"|"gap"|"slow_consumer"|"scope_revoked"}
 event: revoked       data: {"reason"}                       (the stream ends)
 event: status        data: {StatusEvent}                    (ephemeral, no id)
-event: presence      data: {compact heartbeat, ants-wyc}    (ephemeral, no id)
+event: presence      data: {human, device, following, since} (ephemeral, no id)
 : keepalive                                                 (a comment every 15 s)
 ```
 
 - **`id:` is the cursor** after the event, on `snapshot` (on its last part) and `change` events. Ephemeral events
   carry no `id`, so by SSE's own rule they never move `Last-Event-ID`.
+- **Presence on open.** Opening `presence` sends each held presence before live puts; deletes and expired entries
+  are not replayed. `following=inbox` and `following=approvals` are repeatable query parameters; a human device
+  may use either or both. The service renews it while any stream of that device follows it and removes it when the
+  last such stream ends or revocation closes it. Principals without a human device cannot request `following`.
 - **Dedupe by entity and revision, per scope.** Each change names `(kind, key, rev)`. A client keeps the highest
   `rev` per entity in each scope, and drops anything at or below it. That also absorbs the overlap between a snapshot
   and the changes after its watermark. The state is per scope because `board:<b>` and `task:<id>` share entities.

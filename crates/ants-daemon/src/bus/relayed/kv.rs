@@ -38,6 +38,9 @@ pub trait GuardedKv: Sync {
     /// delete. A put is checked by a direct get of its key, and skipped when the key moved on past it meanwhile: the
     /// change that moved it follows.
     fn guarded_watch(&self, key: &str) -> impl Future<Output = Result<Watch, WatchError>> + Send;
+
+    /// Like [`GuardedKv::guarded_watch`], starting with the last entry of each matching key.
+    fn guarded_watch_with_history(&self, key: &str) -> impl Future<Output = Result<Watch, WatchError>> + Send;
 }
 
 impl GuardedKv for Store {
@@ -53,6 +56,13 @@ impl GuardedKv for Store {
     async fn guarded_watch(&self, key: &str) -> Result<Watch, WatchError> {
         let store = self.clone();
         let changes = self.watch(key).await?;
+        Ok(changes.filter_map(move |change| checked(store.clone(), change)).boxed())
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "the guarded history watch itself, which checks each put")]
+    async fn guarded_watch_with_history(&self, key: &str) -> Result<Watch, WatchError> {
+        let store = self.clone();
+        let changes = self.watch_with_history(key).await?;
         Ok(changes.filter_map(move |change| checked(store.clone(), change)).boxed())
     }
 }

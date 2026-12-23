@@ -38,6 +38,9 @@ pub fn openapi() -> Value {
                 params.push(json!(
                     {"name":"scope","in":"query","required":true,"style":"form","explode":true,"schema":{"type":"array","maxItems":32,"items":{"$ref":"#/components/schemas/Scope"}}}
                 ));
+                params.push(json!(
+                    {"name":"following","in":"query","required":false,"style":"form","explode":true,"description":"Keep the human device present while the stream is open; may select inbox and approvals together.","schema":{"type":"array","maxItems":2,"items":{"type":"string","enum":["inbox","approvals"]},"uniqueItems":true}}
+                ));
             }
             operation["parameters"] = json!(params);
         } else {

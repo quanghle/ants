@@ -333,6 +333,19 @@ impl Receiver {
         }
     }
 
+    pub(crate) async fn closed(&self) {
+        let sender = &self.0.sender.0;
+        loop {
+            let changed = sender.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if sender.frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner).closed {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     pub(crate) async fn recv(&mut self) -> Result<Option<String>, broadcast::error::RecvError> {
         loop {
             let changed = self.0.sender.0.changed.clone().notified_owned();
@@ -398,6 +411,7 @@ struct RoleRecord {
 pub struct Colony {
     pub(crate) key: String,
     pub(crate) trail_cursor_key: Vec<u8>,
+    pub(crate) presence: crate::events::presence::Registry,
     inner: Arc<Mutex<Revocations>>,
     path: PathBuf,
     inflight: Mutex<HashMap<Uuid, std::sync::Weak<tokio::sync::Mutex<()>>>>,
@@ -453,6 +467,7 @@ impl Colony {
         let colony = Self {
             key,
             trail_cursor_key: cursor_key,
+            presence: crate::events::presence::Registry::default(),
             inner: Arc::new(Mutex::new(Revocations {
                 epoch: record.epoch,
                 keys: record.keys,

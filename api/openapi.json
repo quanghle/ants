@@ -31472,6 +31472,26 @@
               "type": "array"
             },
             "style": "form"
+          },
+          {
+            "description": "Keep the human device present while the stream is open; may select inbox and approvals together.",
+            "explode": true,
+            "in": "query",
+            "name": "following",
+            "required": false,
+            "schema": {
+              "items": {
+                "enum": [
+                  "inbox",
+                  "approvals"
+                ],
+                "type": "string"
+              },
+              "maxItems": 2,
+              "type": "array",
+              "uniqueItems": true
+            },
+            "style": "form"
           }
         ],
         "responses": {
