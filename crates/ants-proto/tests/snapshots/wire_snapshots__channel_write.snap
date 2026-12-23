@@ -1,0 +1,20 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "channel": "backend",
+  "members": [
+    "dev-a",
+    "alice"
+  ],
+  "add": [
+    "dev-b"
+  ],
+  "remove": [
+    "dev-c"
+  ],
+  "messenger": "triage",
+  "owner": "lead",
+  "description": "Incidents and deploys of the shop"
+}

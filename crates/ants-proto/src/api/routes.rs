@@ -183,6 +183,7 @@ const HUMAN: &[Role] = &[Human, Admin, Web, AssistantOf, Ant, Keeper, Server];
 const MUTATE: &[Role] = &[Human, Admin, AssistantOf, Ant, Keeper, Server];
 const HUMAN_MUTATE: &[Role] = &[Human, Admin, Keeper, Server];
 const HUMAN_WRITE: &[Role] = &[Human, Admin];
+const CHANNEL_WRITE: &[Role] = &[Human, Admin, Server];
 const GRANT_READ: &[Role] = &[Human, Admin, Web, AssistantOf, Ant];
 const HELD_READ: &[Role] = &[Human, Admin, AssistantOf];
 const SPEND: &[Role] = &[Human, Admin, AssistantOf];
@@ -570,7 +571,31 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/v1/colonies/{c}/threads/{t}/messages", None, "MessagePage", d(), &["thread:<id>"]),
     route("GET", "/v1/colonies/{c}/channels/{name}/messages", None, "MessagePage", d(), &["channel:<name>"]),
     route("GET", "/v1/colonies/{c}/channels", None, "ChannelPage", d(), &["channels"]),
+    route(
+        "POST",
+        "/v1/colonies/{c}/channels",
+        Some("ChannelWrite"),
+        "ChannelEntry",
+        policy(Auth::Device, CHANNEL_WRITE, None, None),
+        &["channels"],
+    ),
     route("GET", "/v1/colonies/{c}/channels/{name}", None, "ChannelEntry", d(), &["channels"]),
+    route(
+        "PUT",
+        "/v1/colonies/{c}/channels/{name}",
+        Some("ChannelWrite"),
+        "ChannelEntry",
+        policy(Auth::Device, CHANNEL_WRITE, None, None),
+        &["channels"],
+    ),
+    route(
+        "DELETE",
+        "/v1/colonies/{c}/channels/{name}",
+        None,
+        "ChannelEntry",
+        policy(Auth::Device, CHANNEL_WRITE, None, None),
+        &["channels"],
+    ),
     route("GET", "/v1/colonies/{c}/inbox", None, "MessagePage", d(), &["inbox:<name>"]),
     route(
         "GET",

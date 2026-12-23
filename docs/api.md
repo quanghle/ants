@@ -127,7 +127,26 @@ revisions. Ants may read titles, but not summaries; assistants may set
 metadata for their human, and web devices read only. Titles on sealed threads must be sealed and can only be set by
 one of the humans on that thread; any human or assistant may delete a title under the existing bus rights. The service never decrypts titles.
 `GET …/channels` lists channel entries in channel order and `GET …/channels/{name}` returns the named entry and its
-revision; a missing channel is `404`. `GET`/`PUT …/notifications/{human}` reads and replaces that human's
+revision; a missing channel is `404`. Human and admin devices and internal server credentials can `POST …/channels`
+to create an entry and `PUT`/`DELETE …/channels/{name}` to set or delete one; Web, ants and assistants cannot use
+these direct writes.
+The request is `ChannelWrite`: creation requires `channel`; on PUT, a `channel` supplied in the body must match the path. `members`
+replaces the list, `add` and `remove` change it, and `members`, `messenger`, `owner` and `description` are preserved
+when omitted or cleared with `null`. An empty set is `400 invalid_request`. Duplicate creation and stale `If-Match`
+return `409 conflict`; set and delete of a missing channel return `404 not_found`. GET and list skip unreadable stored
+entries; POST returns `409 conflict` for a taken key, PUT replaces an unreadable entry from an empty channel at its read
+revision, and DELETE removes it at that revision. `If-Match` still applies; a missing bucket or a failed store read
+returns `503 unavailable`, never a successful write. Human messenger/owner, teams and invalid
+descriptions return `409 refused`, with a typed channel refusal. Creation and set return the stored `ChannelEntry` and
+quoted `ETag`; delete returns `204`, leaving posts stored. After a lost acknowledgement or before the answer is cached,
+repeating a creation or set with the same key returns `200`, the stored entry and its original `ETag`, even if an old
+`If-Match` was supplied, while that write is still the channel's latest. Once another writer has changed the channel,
+POST returns `409 conflict` if the channel exists; PUT with an old `If-Match` returns `409 conflict`, and PUT without
+it applies again to the current entry. A DELETE retry recognizes its stored tombstone only while it is the latest
+message; without `If-Match` it deletes a recreated channel again. Channel writes scope `Idempotency-Key` to the method and named path:
+reusing it for another channel or method returns `409 idempotency_conflict`. An ant that owns a channel still uses
+`POST …/channels/{name}/admin`; an assistant uses it for its human's description only.
+`GET`/`PUT …/notifications/{human}` reads and replaces that human's
 `NotifyPrefs`: global `snoozed_until`, muted thread deadlines and channel notify levels. Only that human's devices
 may write; web devices may read their own preferences. `If-Match` protects concurrent writes, and `ETag` returns the
 stored revision. The existing thread-state snoozes remain distinct: they hide threads from Home, not notifications.

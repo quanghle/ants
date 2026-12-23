@@ -11,6 +11,7 @@ mod registration;
 mod routes;
 mod schema;
 
+pub use crate::ChannelWrite;
 pub use cursor::{Cursor, CursorCodec, CursorError, CursorPrincipal, CursorSource, HostCursor, Position};
 pub use errors::{ErrorCode, Problem, Refusal};
 pub use events::{Change, ChangeOp, Entity, EntityKind, Event, ResyncReason, ResyncRequired, Revoked, Scope, Snapshot};

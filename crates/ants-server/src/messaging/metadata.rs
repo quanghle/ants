@@ -9,6 +9,8 @@ use serde::de::DeserializeOwned;
 use super::{MessageMode, MessageRange, MessagingRequest, find_message, unavailable};
 use crate::{ApiResult, Body, decode, failure, json};
 
+const CHANNEL_ATTEMPTS: usize = 10;
+
 fn part(path: &str, index: usize) -> ApiResult<String> {
     path.split('?')
         .next()
@@ -232,23 +234,11 @@ pub(super) async fn channels(r: &MessagingRequest<'_>) -> ApiResult<Response<Bod
     let kv = DirectKv::whole(r.js, r.domain, CHANNELS_BUCKET).await.map_err(unavailable)?;
     if r.route.path.ends_with("/{name}") {
         let channel: ChannelId = part(r.path, 5)?.parse().map_err(|_| failure(api::ErrorCode::InvalidRequest))?;
-        let (value, rev) = kv.lookup_last(channel.as_str()).await.map_err(unavailable)?;
-        let entry = match value {
-            Lookup::Value(value) => match serde_json::from_slice::<ChannelEntry>(&value) {
-                Ok(entry) if entry.channel == channel => entry,
-                Ok(_) => {
-                    tracing::warn!(%channel, "skipping a channel naming another key");
-                    return Err(failure(api::ErrorCode::NotFound));
-                }
-                Err(error) => {
-                    tracing::warn!(%channel, %error, "skipping a malformed channel");
-                    return Err(failure(api::ErrorCode::NotFound));
-                }
-            },
-            Lookup::NoValue => return Err(failure(api::ErrorCode::NotFound)),
-            Lookup::NoBucket => return Err(failure(api::ErrorCode::Unavailable)),
+        let (entry, rev, _) = channel_current(&kv, &channel, None).await?;
+        return match entry {
+            ChannelCurrent::Entry(entry) => etag(json(entry)?, rev),
+            ChannelCurrent::Missing | ChannelCurrent::Unreadable => Err(failure(api::ErrorCode::NotFound)),
         };
-        return etag(json(entry)?, rev);
     }
     let mut entries = Vec::new();
     for message in kv.lasts("*").await.map_err(unavailable)?.messages {
@@ -262,6 +252,188 @@ pub(super) async fn channels(r: &MessagingRequest<'_>) -> ApiResult<Response<Bod
     }
     entries.sort_by(|a, b| a.channel.cmp(&b.channel));
     crate::routes::page(r.path, entries)
+}
+
+enum ChannelCurrent {
+    Missing,
+    Entry(ChannelEntry),
+    Unreadable,
+}
+
+async fn channel_current(
+    kv: &DirectKv,
+    channel: &ChannelId,
+    prefix: Option<&str>,
+) -> ApiResult<(ChannelCurrent, u64, bool)> {
+    let (value, rev, own) = if let Some(prefix) = prefix {
+        kv.lookup_with_id_prefix(channel.as_str(), prefix).await.map_err(unavailable)?
+    } else {
+        let (value, rev) = kv.lookup_last(channel.as_str()).await.map_err(unavailable)?;
+        (value, rev, false)
+    };
+    match value {
+        Lookup::Value(value) => match serde_json::from_slice::<ChannelEntry>(&value) {
+            Ok(entry) if entry.channel == *channel => Ok((ChannelCurrent::Entry(entry), rev, own)),
+            Ok(_) => {
+                tracing::warn!(%channel, "skipping a channel naming another key");
+                Ok((ChannelCurrent::Unreadable, rev, own))
+            }
+            Err(error) => {
+                tracing::warn!(%channel, %error, "skipping a malformed channel");
+                Ok((ChannelCurrent::Unreadable, rev, own))
+            }
+        },
+        Lookup::NoValue => Ok((ChannelCurrent::Missing, rev, own)),
+        Lookup::NoBucket => Err(failure(api::ErrorCode::Unavailable)),
+    }
+}
+
+fn channel_refusal(reason: Refusal) -> Box<api::Problem> {
+    let mut problem = failure(api::ErrorCode::Refused);
+    problem.detail = Some(reason.to_string());
+    problem.refusal = Some(api::Refusal::Channel { reason });
+    problem
+}
+
+fn channel_message_prefix(id: &str, channel: &ChannelId) -> String {
+    format!("{id}-{channel}-")
+}
+
+async fn check_channel_write(r: &MessagingRequest<'_>, channel: &ChannelId, write: &ChannelWrite) -> ApiResult<()> {
+    let caller = matches!(r.principal.role, api::Role::Human | api::Role::Admin).then_some(r.principal.user.id.clone());
+    let mut humans = Humans::of(caller);
+    let mut teams = None;
+    let mut named = write.named().peekable();
+    if named.peek().is_some() {
+        let human_kv = DirectKv::whole(r.js, r.domain, HUMANS_BUCKET).await.map_err(unavailable)?;
+        let team_kv = ants_daemon::teams::open(r.js, r.domain).await.map_err(unavailable)?;
+        if let Some(directory) = ants_daemon::teams::read(&team_kv).await.map_err(unavailable)? {
+            teams = Some(directory.directory.map_err(|e| {
+                tracing::warn!(%e, "reading the channel's team directory");
+                failure(api::ErrorCode::Unavailable)
+            })?);
+        }
+        for user in named {
+            if *user == UserId::channel_manager() {
+                return Err(channel_refusal(Refusal::Invalid(format!("{user} is the channel manager, not an ant"))));
+            }
+            if let Some(team) = teams.as_ref().filter(|teams| teams.is_team(user)) {
+                let lead = team.lead_of(user).map_or("the team's lead".to_owned(), |lead| format!("its lead, {lead}"));
+                return Err(channel_refusal(Refusal::Invalid(format!(
+                    "{user} is a team, which is no channel member: an @{user} in a post of #{channel} mentions {lead}, \
+                     who has to be a member"
+                ))));
+            }
+            let (value, _) = human_kv.lookup_last(user.as_str()).await.map_err(unavailable)?;
+            if let Lookup::Value(value) = value {
+                let entry: HumanEntry = serde_json::from_slice(&value).map_err(unavailable)?;
+                if let Err(error) = humans.add(user.as_str(), entry) {
+                    tracing::warn!(%user, %error, "skipping a human entry naming another human");
+                }
+            }
+        }
+    }
+    if let Some(human) = write.messenger.as_ref().and_then(Option::as_ref).filter(|user| humans.contains(user)) {
+        return Err(channel_refusal(Refusal::Human(human.clone())));
+    }
+    if let Some(human) = write.owner.as_ref().and_then(Option::as_ref).filter(|user| humans.contains(user)) {
+        return Err(channel_refusal(Refusal::Invalid(format!(
+            "{human} is a human, who needs no ownership: humans change every channel"
+        ))));
+    }
+    if let Some(Some(description)) = &write.description
+        && let Err(error) = ChannelEntry::new(channel.clone()).set_description(Some(description))
+    {
+        return Err(channel_refusal(Refusal::Invalid(error.to_string())));
+    }
+    Ok(())
+}
+
+pub(super) async fn channel_write(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
+    if r.path.contains('?') {
+        return Err(failure(api::ErrorCode::InvalidRequest));
+    }
+    if r.route.method == "DELETE" && !r.body.is_empty() {
+        return Err(failure(api::ErrorCode::InvalidRequest));
+    }
+    let write = if r.route.method == "DELETE" {
+        ChannelWrite::default()
+    } else {
+        serde_json::from_slice::<ChannelWrite>(r.body).map_err(|_| failure(api::ErrorCode::InvalidRequest))?
+    };
+    let named = if r.route.path.ends_with("/{name}") {
+        Some(part(r.path, 5)?.parse::<ChannelId>().map_err(|_| failure(api::ErrorCode::InvalidRequest))?)
+    } else {
+        None
+    };
+    let channel = match (&named, &write.channel) {
+        (Some(named), Some(channel)) if named != channel => return Err(failure(api::ErrorCode::InvalidRequest)),
+        (Some(named), _) => named.clone(),
+        (None, Some(channel)) => channel.clone(),
+        (None, None) => return Err(failure(api::ErrorCode::InvalidRequest)),
+    };
+    if r.route.method == "PUT" && write.is_empty() {
+        return Err(failure(api::ErrorCode::InvalidRequest));
+    }
+    check_channel_write(r, &channel, &write).await?;
+    let kv = DirectKv::whole(r.js, r.domain, CHANNELS_BUCKET).await.map_err(unavailable)?;
+    let expected = revision(r)?;
+    let id = crate::idempotency(r.headers)?.to_string();
+    let prefix = channel_message_prefix(&id, &channel);
+    for _ in 0..CHANNEL_ATTEMPTS {
+        let (current, rev, own) =
+            channel_current(&kv, &channel, (r.route.method != "DELETE").then_some(prefix.as_str())).await?;
+        if own && let ChannelCurrent::Entry(entry) = &current {
+            return etag(json(entry)?, rev);
+        }
+        if r.route.method == "POST" && !matches!(current, ChannelCurrent::Missing) {
+            return Err(failure(api::ErrorCode::Conflict));
+        }
+        if r.route.method != "POST" && matches!(current, ChannelCurrent::Missing) {
+            if r.route.method == "DELETE"
+                && kv.lookup_marked(channel.as_str(), id.as_bytes()).await.map_err(unavailable)?.1.is_some()
+            {
+                return Ok(crate::empty(StatusCode::NO_CONTENT));
+            }
+            return Err(failure(api::ErrorCode::NotFound));
+        }
+        check_revision(expected, rev)?;
+        if r.route.method == "DELETE" {
+            if kv.delete_with_marker(channel.as_str(), rev, None, id.as_bytes()).await.map_err(unavailable)? {
+                return Ok(crate::empty(StatusCode::NO_CONTENT));
+            }
+        } else {
+            let mut entry = match current {
+                ChannelCurrent::Entry(entry) => entry,
+                ChannelCurrent::Unreadable => {
+                    tracing::warn!(%channel, "replacing the unreadable entry of the channel");
+                    ChannelEntry::new(channel.clone())
+                }
+                ChannelCurrent::Missing => ChannelEntry::new(channel.clone()),
+            };
+            write.apply(&mut entry).map_err(|error| channel_refusal(Refusal::Invalid(error.to_string())))?;
+            let message_id = format!("{prefix}{rev}");
+            let new = kv
+                .update_as_revision_checked(
+                    channel.as_str(),
+                    serde_json::to_vec(&entry).map_err(unavailable)?,
+                    rev,
+                    &message_id,
+                )
+                .await
+                .map_err(unavailable)?;
+            if let Some((new, false)) = new {
+                return etag(json(entry)?, new);
+            }
+            if matches!(new, Some((_, true))) {
+                continue;
+            }
+        }
+        if expected.is_some() {
+            return Err(failure(api::ErrorCode::Conflict));
+        }
+    }
+    Err(failure(api::ErrorCode::Conflict))
 }
 
 pub(super) async fn notifications(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {

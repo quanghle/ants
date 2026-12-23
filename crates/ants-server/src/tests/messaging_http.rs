@@ -3,7 +3,8 @@
 use super::*;
 use ants_daemon::records::direct_kv::DirectKv;
 use ants_proto::{
-    ChannelEntry, ChannelPost, Envelope, HumanEntry, LogSeq, NotifyPrefs, Sealed, SealedKey, ThreadId, ThreadMarks,
+    ChannelAdminOutcome, ChannelAdminReply, ChannelAdminRequest, ChannelEntry, ChannelOp, ChannelPost, ChannelWrite,
+    Envelope, HumanEntry, LogSeq, NotifyPrefs, Sealed, SealedKey, Team, TeamDirectory, ThreadId, ThreadMarks,
     ThreadSummary, ThreadTitle, UserId,
 };
 
@@ -21,6 +22,10 @@ async fn call(
         request.headers_mut().insert("if-match", rev.parse().unwrap());
     }
     f.call(request).await
+}
+
+fn channel_message_id(id: Uuid, channel: &str, rev: u64) -> String {
+    format!("{id}-{channel}-{rev}")
 }
 
 #[tokio::test]
@@ -177,6 +182,652 @@ async fn channels_and_notifications(f: Fixture, js: async_nats::jetstream::Conte
     assert_eq!(call(&f, "GET", &notify, &web_jwt, &web, b"", None).await.1["etag"], headers["etag"]);
     assert_eq!(call(&f, "GET", &notify, &ant_jwt, &ant, b"", None).await.0, StatusCode::FORBIDDEN);
     assert_eq!(call(&f, "GET", &notify, &assistant_jwt, &assistant, b"", None).await.0, StatusCode::FORBIDDEN);
+}
+
+async fn channel_directory(f: &mut Fixture, nats: &ants_test_support::NatsServer) -> DirectKv {
+    f.with_bus(nats).await;
+    let client = async_nats::connect(&nats.url).await.unwrap();
+    let js = async_nats::jetstream::new(client);
+    for bucket in [ants_proto::CHANNELS_BUCKET, ants_proto::HUMANS_BUCKET, ants_proto::TEAMS_BUCKET] {
+        js.create_key_value(async_nats::jetstream::kv::Config {
+            bucket: bucket.to_owned(),
+            history: 5,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+    let humans = DirectKv::new(&js, None, ants_proto::HUMANS_BUCKET).await.unwrap();
+    for name in ["alice", "bob"] {
+        let human = HumanEntry::new(name.parse().unwrap());
+        humans.put(name, serde_json::to_vec(&human).unwrap()).await.unwrap();
+    }
+    let team = Team::new("backend".parse().unwrap(), "lead".parse().unwrap(), "alice".parse().unwrap());
+    let teams = DirectKv::new(&js, None, ants_proto::TEAMS_BUCKET).await.unwrap();
+    teams.put("directory", serde_json::to_vec(&TeamDirectory { teams: vec![team] }).unwrap()).await.unwrap();
+    DirectKv::new(&js, None, ants_proto::CHANNELS_BUCKET).await.unwrap()
+}
+
+#[tokio::test]
+async fn human_channel_directory_writes_store_entries_and_refuse_without_writing() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    let channels = channel_directory(&mut f, &nats).await;
+    let human = KeyPair::new_user();
+    let jwt = f.jwt(&human, "alice", "human");
+    let bob = KeyPair::new_user();
+    let bob_jwt = f.jwt(&bob, "bob", "human");
+    let ant = KeyPair::new_user();
+    let ant_jwt = f.jwt(&ant, "dev-a", "ant");
+    let owner = KeyPair::new_user();
+    let owner_jwt = f.jwt(&owner, "lead", "ant");
+    let web = KeyPair::new_user();
+    let web_jwt = f.jwt(&web, "alice", "web");
+    let assistant = KeyPair::new_user();
+    let assistant_jwt = f.jwt(&assistant, "pa", "assistant");
+    let path = f.path("/channels/ops");
+    let collection = f.path("/channels");
+    let body =
+        br#"{"channel":"ops","members":["dev-a","alice"],"owner":"lead","messenger":"dev-b","description":" old "}"#;
+    assert_eq!(call(&f, "GET", &path, &jwt, &human, b"", None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(&f, "PUT", &path, &jwt, &human, br#"{"owner":null}"#, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(&f, "DELETE", &path, &jwt, &human, b"", None).await.0, StatusCode::NOT_FOUND);
+    for (jwt, key) in [(&ant_jwt, &ant), (&web_jwt, &web), (&assistant_jwt, &assistant)] {
+        assert_eq!(call(&f, "POST", &collection, jwt, key, body, None).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&f, "PUT", &path, jwt, key, body, None).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&f, "DELETE", &path, jwt, key, b"", None).await.0, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(call(&f, "POST", &collection, &jwt, &human, br#"{}"#, None).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        call(&f, "POST", &collection, &jwt, &human, br#"{"channel":"not valid"}"#, None).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(call(&f, "PUT", &path, &jwt, &human, br#"{"channel":"dev"}"#, None).await.0, StatusCode::BAD_REQUEST);
+    let id = Uuid::now_v7();
+    let mut create = signed("POST", &collection, &jwt, &human, body);
+    create.headers_mut().insert("idempotency-key", id.to_string().parse().unwrap());
+    let (status, headers, value) = f.call(create).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let first = headers["etag"].to_str().unwrap().to_owned();
+    let mut retry = signed("POST", &collection, &jwt, &human, body);
+    retry.headers_mut().insert("idempotency-key", id.to_string().parse().unwrap());
+    let (status, headers, repeated) = f.call(retry).await;
+    assert_eq!(status, StatusCode::OK, "{repeated}");
+    assert_eq!(repeated, value);
+    assert_eq!(headers["etag"], first);
+    let stored = serde_json::from_slice::<ChannelEntry>(&channels.get("ops").await.unwrap().unwrap()).unwrap();
+    assert_eq!(value, serde_json::to_value(&stored).unwrap());
+    assert_eq!(stored.description.as_deref(), Some("old"));
+    assert_eq!(stored.members, ["dev-a".parse().unwrap(), "alice".parse().unwrap()]);
+    assert_eq!(stored.owner, Some("lead".parse().unwrap()));
+    assert_eq!(call(&f, "GET", &path, &web_jwt, &web, b"", None).await.1["etag"], first);
+    assert_eq!(call(&f, "POST", &collection, &jwt, &human, body, None).await.0, StatusCode::CONFLICT);
+
+    let set = br#"{"members":["dev-c","dev-c"],"add":["dev-d"],"description":null}"#;
+    let (status, headers, value) = call(&f, "PUT", &path, &bob_jwt, &bob, set, Some(&first)).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let second = headers["etag"].to_str().unwrap().to_owned();
+    assert_ne!(first, second);
+    let changed = serde_json::from_slice::<ChannelEntry>(&channels.get("ops").await.unwrap().unwrap()).unwrap();
+    assert_eq!(changed.members, ["dev-c".parse().unwrap(), "dev-d".parse().unwrap()]);
+    assert_eq!(changed.owner, stored.owner);
+    assert_eq!(changed.messenger, stored.messenger);
+    assert_eq!(changed.description, None);
+    assert_eq!(call(&f, "PUT", &path, &jwt, &human, br#"{"owner":null}"#, Some(&first)).await.0, StatusCode::CONFLICT);
+    assert_eq!(call(&f, "DELETE", &path, &jwt, &human, b"", Some(&first)).await.0, StatusCode::CONFLICT);
+    assert_eq!(call(&f, "PUT", &path, &jwt, &human, br#"{}"#, None).await.0, StatusCode::BAD_REQUEST);
+    for (invalid, refusal) in [
+        (r#"{"messenger":"bob"}"#, "human"),
+        (r#"{"owner":"bob"}"#, "invalid"),
+        (r#"{"members":["backend"]}"#, "invalid"),
+        (r#"{"description":"bad\u0001name"}"#, "invalid"),
+    ] {
+        let (status, _, value) = call(&f, "PUT", &path, &jwt, &human, invalid.as_bytes(), None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["refusal"]["kind"], "channel");
+        assert_eq!(value["refusal"]["reason"]["refusal"], refusal);
+        assert_eq!(
+            serde_json::from_slice::<ChannelEntry>(&channels.get("ops").await.unwrap().unwrap()).unwrap(),
+            changed
+        );
+    }
+    let long = format!("{{\"description\":\"{}\"}}", "x".repeat(ants_proto::MAX_CHANNEL_DESCRIPTION + 1));
+    assert_eq!(call(&f, "PUT", &path, &jwt, &human, long.as_bytes(), None).await.0, StatusCode::CONFLICT);
+    let (status, headers, value) =
+        call(&f, "PUT", &path, &jwt, &human, br#"{"messenger":null,"owner":null}"#, Some(&second)).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["messenger"], Value::Null);
+    assert_eq!(value["owner"], Value::Null);
+    let third = headers["etag"].to_str().unwrap().to_owned();
+    assert_eq!(call(&f, "DELETE", &path, &owner_jwt, &owner, b"", None).await.0, StatusCode::FORBIDDEN);
+    let (status, _, value) = call(&f, "DELETE", &path, &jwt, &human, b"", Some(&third)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{value}");
+    assert!(channels.get("ops").await.unwrap().is_none());
+    assert_eq!(call(&f, "GET", &path, &jwt, &human, b"", None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(&f, "DELETE", &path, &jwt, &human, b"", None).await.0, StatusCode::NOT_FOUND);
+    let (status, _, value) = call(&f, "POST", &collection, &jwt, &human, br#"{"channel":"ops"}"#, None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["members"], json!([]));
+    assert_eq!(value["owner"], Value::Null);
+    assert_eq!(call(&f, "GET", &path, &jwt, &human, b"", None).await.2, value);
+    let _: ChannelWrite = serde_json::from_value(value).unwrap();
+}
+
+#[tokio::test]
+async fn channel_admin_forwards_owner_and_nonowner_requests() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    let channels = channel_directory(&mut f, &nats).await;
+    let client = async_nats::connect(&nats.url).await.unwrap();
+    let mut entry = ChannelEntry::new("ops".parse().unwrap());
+    entry.owner = Some("lead".parse().unwrap());
+    channels.put("ops", serde_json::to_vec(&entry).unwrap()).await.unwrap();
+    let ant = KeyPair::new_user();
+    let ant_jwt = f.jwt(&ant, "dev-a", "ant");
+    let owner = KeyPair::new_user();
+    let owner_jwt = f.jwt(&owner, "lead", "ant");
+    let mut result = Vec::new();
+    for (name, key, jwt, op) in [
+        ("dev-a", &ant, &ant_jwt, ChannelOp::ClearMessenger),
+        ("lead", &owner, &owner_jwt, ChannelOp::AddMember { ant: "dev-z".parse().unwrap() }),
+    ] {
+        let request =
+            ChannelAdminRequest::new("ops".parse().unwrap(), name.parse().unwrap(), "t1".parse().unwrap(), vec![op]);
+        let mut calls = ants_daemon::bus::relayed::subscribe(&client, request.subject()).await.unwrap();
+        client.flush().await.unwrap();
+        let (responder, store) = (client.clone(), channels.clone());
+        let answering = tokio::spawn(async move {
+            let message = calls.next().await.unwrap();
+            let request: ChannelAdminRequest = serde_json::from_slice(&message.payload).unwrap();
+            let mut entry = serde_json::from_slice::<ChannelEntry>(&store.get("ops").await.unwrap().unwrap()).unwrap();
+            let outcome = match entry.apply(&request.ant, &request.ops, &ants_proto::Humans::default()) {
+                Ok(changed) => {
+                    store.put("ops", serde_json::to_vec(&entry).unwrap()).await.unwrap();
+                    let (_, revision) = store.lookup_last("ops").await.unwrap();
+                    ChannelAdminOutcome::Applied { entry, revision, changed }
+                }
+                Err(refusal) => ChannelAdminOutcome::Refused { refusal },
+            };
+            let reply = ChannelAdminReply { request_id: request.id, outcome };
+            responder.publish(message.reply.unwrap(), serde_json::to_vec(&reply).unwrap().into()).await.unwrap();
+            responder.flush().await.unwrap();
+        });
+        let body = serde_json::to_vec(&request).unwrap();
+        let mut request_http = signed("POST", &f.path("/channels/ops/admin"), jwt, key, &body);
+        request_http.headers_mut().insert("idempotency-key", request.id.to_string().parse().unwrap());
+        let (status, _, value) = f.call(request_http).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        answering.await.unwrap();
+        result.push(value);
+    }
+    assert_eq!(result[0]["outcome"]["refusal"], json!({"refusal":"not_owner","detail":{"owner":"lead"}}));
+    assert_eq!(result[1]["outcome"]["outcome"], "applied");
+    assert_eq!(result[1]["outcome"]["changed"], json!(["added dev-z"]));
+    assert!(channels.get("ops").await.unwrap().is_some_and(|value| {
+        serde_json::from_slice::<ChannelEntry>(&value).unwrap().is_member(&"dev-z".parse().unwrap())
+    }));
+}
+
+#[tokio::test]
+async fn channel_directory_server_revisions_and_sse_keep_unreadable_entries_distinct() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    let channels = channel_directory(&mut f, &nats).await;
+    let human = KeyPair::new_user();
+    let jwt = f.jwt(&human, "alice", "human");
+    let bob = KeyPair::new_user();
+    let bob_jwt = f.jwt(&bob, "bob", "human");
+    let server = KeyPair::new_user();
+    let server_jwt = f.jwt(&server, "server", "server");
+    let collection = f.path("/channels");
+    let path = f.path("/channels/ops");
+    let (status, headers, value) =
+        call(&f, "POST", &collection, &server_jwt, &server, br#"{"channel":"ops","members":["dev-a"]}"#, None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let rev = headers["etag"].to_str().unwrap().to_owned();
+    let (status, _, value) = call(&f, "PUT", &path, &server_jwt, &server, br#"{"members":null}"#, Some(&rev)).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["members"], json!([]));
+    let rev = call(&f, "GET", &path, &jwt, &human, b"", None).await.1["etag"].to_str().unwrap().to_owned();
+    let (left, right) = tokio::join!(
+        call(&f, "PUT", &path, &jwt, &human, br#"{"description":"left"}"#, Some(&rev)),
+        call(&f, "PUT", &path, &bob_jwt, &bob, br#"{"description":"right"}"#, Some(&rev))
+    );
+    assert_eq!([left.0, right.0].iter().filter(|status| **status == StatusCode::OK).count(), 1);
+    assert_eq!([left.0, right.0].iter().filter(|status| **status == StatusCode::CONFLICT).count(), 1);
+    let (a, b, c, d) = tokio::join!(
+        call(&f, "PUT", &path, &jwt, &human, br#"{"add":["dev-a"]}"#, None),
+        call(&f, "PUT", &path, &bob_jwt, &bob, br#"{"add":["dev-b"]}"#, None),
+        call(&f, "PUT", &path, &jwt, &human, br#"{"add":["dev-c"]}"#, None),
+        call(&f, "PUT", &path, &bob_jwt, &bob, br#"{"add":["dev-d"]}"#, None)
+    );
+    for (status, _, value) in [a, b, c, d] {
+        assert_eq!(status, StatusCode::OK, "{value}");
+    }
+    let stored = serde_json::from_slice::<ChannelEntry>(&channels.get("ops").await.unwrap().unwrap()).unwrap();
+    assert_eq!(stored.members.len(), 4);
+    for name in ["dev-a", "dev-b", "dev-c", "dev-d"] {
+        assert!(stored.is_member(&name.parse().unwrap()));
+    }
+
+    for key in ["broken", "foreign"] {
+        unreadable_channel_writes(&f, &channels, &jwt, &human, &collection, key).await;
+    }
+    let (status, _, value) = call(&f, "GET", &collection, &jwt, &human, b"", None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["items"].as_array().unwrap().len(), 1);
+    assert_eq!(value["items"][0]["channel"], "ops");
+    assert_eq!(
+        call(&f, "POST", &collection, &jwt, &human, br#"{"channel":"broken"}"#, None).await.0,
+        StatusCode::CONFLICT
+    );
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    let _ = f.service.state.js.set(js);
+    let mut response = sse(&f, &human, &jwt, "&scope=channels", Uuid::new_v4(), None).await;
+    response.body_mut().frame().await.unwrap().unwrap();
+    let (cursor, _, snapshot) = event(response.body_mut()).await;
+    assert!(snapshot["entities"].as_array().unwrap().iter().any(|v| v["key"] == "ops"));
+    assert!(!snapshot["entities"].as_array().unwrap().iter().any(|v| v["key"] == "broken" || v["key"] == "foreign"));
+    let (status, _, value) = call(&f, "PUT", &path, &server_jwt, &server, br#"{"description":"live"}"#, None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let (_, name, value) = event(response.body_mut()).await;
+    assert_eq!(
+        (name.as_str(), value["key"].as_str(), value["body"]["description"].as_str()),
+        ("change", Some("ops"), Some("live"))
+    );
+    let mut replay = sse(&f, &human, &jwt, "&scope=channels", Uuid::new_v4(), cursor.as_deref()).await;
+    replay.body_mut().frame().await.unwrap().unwrap();
+    let (_, name, value) = event(replay.body_mut()).await;
+    assert_eq!(
+        (name.as_str(), value["key"].as_str(), value["body"]["description"].as_str()),
+        ("change", Some("ops"), Some("live"))
+    );
+    assert_eq!(call(&f, "DELETE", &path, &server_jwt, &server, b"", None).await.0, StatusCode::NO_CONTENT);
+    let (_, name, value) = event(response.body_mut()).await;
+    assert_eq!((name.as_str(), value["key"].as_str(), value["op"].as_str()), ("change", Some("ops"), Some("delete")));
+    let id = Uuid::now_v7();
+    let mut create = signed("POST", &collection, &jwt, &human, br#"{"channel":"idem"}"#);
+    create.headers_mut().insert("idempotency-key", id.to_string().parse().unwrap());
+    assert_eq!(f.call(create).await.0, StatusCode::OK);
+    let mut different = signed("POST", &collection, &jwt, &human, br#"{"channel":"idem","owner":null}"#);
+    different.headers_mut().insert("idempotency-key", id.to_string().parse().unwrap());
+    assert_eq!(f.call(different).await.0, StatusCode::CONFLICT);
+}
+
+async fn unreadable_channel_writes(
+    f: &Fixture,
+    channels: &DirectKv,
+    jwt: &str,
+    human: &KeyPair,
+    collection: &str,
+    key: &str,
+) {
+    let value = if key == "broken" {
+        b"not json".to_vec()
+    } else {
+        serde_json::to_vec(&ChannelEntry::new("other".parse().unwrap())).unwrap()
+    };
+    channels.put(key, value.clone()).await.unwrap();
+    let (_, rev) = channels.lookup_last(key).await.unwrap();
+    let path = f.path(&format!("/channels/{key}"));
+    assert_eq!(call(f, "GET", &path, jwt, human, b"", None).await.0, StatusCode::NOT_FOUND);
+    let stale = format!("\"{}\"", rev - 1);
+    let current = format!("\"{rev}\"");
+    let (status, _, problem) = call(f, "PUT", &path, jwt, human, br#"{"description":"fixed"}"#, Some(&stale)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+    assert_eq!(channels.get(key).await.unwrap(), Some(value.clone()));
+    let (status, _, problem) = call(f, "DELETE", &path, jwt, human, b"", Some(&stale)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+    assert_eq!(channels.get(key).await.unwrap(), Some(value.clone()));
+    let (status, headers, repaired) =
+        call(f, "PUT", &path, jwt, human, br#"{"description":"fixed"}"#, Some(&current)).await;
+    assert_eq!(status, StatusCode::OK, "{repaired}");
+    let stored = serde_json::from_slice::<ChannelEntry>(&channels.get(key).await.unwrap().unwrap()).unwrap();
+    assert_eq!(stored.channel.as_str(), key);
+    assert!(stored.members.is_empty());
+    assert_eq!(stored.messenger, None);
+    assert_eq!(stored.owner, None);
+    assert_eq!(stored.description.as_deref(), Some("fixed"));
+    assert_eq!(repaired, serde_json::to_value(&stored).unwrap());
+    assert_ne!(headers["etag"], current);
+    assert_eq!(call(f, "GET", &path, jwt, human, b"", None).await.2, repaired);
+
+    channels.put(key, value.clone()).await.unwrap();
+    let (_, rev) = channels.lookup_last(key).await.unwrap();
+    let stale = format!("\"{}\"", rev - 1);
+    let current = format!("\"{rev}\"");
+    let (status, _, problem) = call(f, "DELETE", &path, jwt, human, b"", Some(&stale)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+    assert_eq!(channels.get(key).await.unwrap(), Some(value.clone()));
+    let (status, _, problem) = call(f, "DELETE", &path, jwt, human, b"", Some(&current)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{problem}");
+    assert_eq!(channels.get(key).await.unwrap(), None);
+    assert_eq!(call(f, "GET", &path, jwt, human, b"", None).await.0, StatusCode::NOT_FOUND);
+
+    channels.put(key, value.clone()).await.unwrap();
+    let (status, _, repaired) = call(f, "PUT", &path, jwt, human, br#"{"owner":null}"#, None).await;
+    assert_eq!(status, StatusCode::OK, "{repaired}");
+    assert_eq!(repaired, serde_json::to_value(ChannelEntry::new(key.parse().unwrap())).unwrap());
+    channels.put(key, value.clone()).await.unwrap();
+    let (status, _, problem) = call(f, "DELETE", &path, jwt, human, b"", None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{problem}");
+    assert_eq!(channels.get(key).await.unwrap(), None);
+
+    channels.put(key, value.clone()).await.unwrap();
+    let body = format!(r#"{{"channel":"{key}"}}"#);
+    assert_eq!(call(f, "POST", collection, jwt, human, body.as_bytes(), None).await.0, StatusCode::CONFLICT);
+    assert_eq!(channels.get(key).await.unwrap(), Some(value));
+}
+
+#[tokio::test]
+async fn channel_directory_counts_human_and_admin_callers_without_human_entries() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    let channels = channel_directory(&mut f, &nats).await;
+    let key = KeyPair::new_user();
+    let admin_key = KeyPair::new_user();
+    let human = f.jwt(&key, "carol", "human");
+    let admin = f.jwt(&admin_key, "carol", "admin");
+    let path = f.path("/channels/ops");
+    let collection = f.path("/channels");
+    let (status, _, value) =
+        call(&f, "POST", &collection, &human, &key, br#"{"channel":"ops","members":["carol"]}"#, None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["members"], json!(["carol"]));
+    for (jwt, key) in [(&human, &key), (&admin, &admin_key)] {
+        for (field, reason) in [("messenger", "human"), ("owner", "invalid")] {
+            let body = format!(r#"{{"{field}":"carol"}}"#);
+            let (status, _, value) = call(&f, "PUT", &path, jwt, key, body.as_bytes(), None).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{value}");
+            assert_eq!(value["refusal"]["reason"]["refusal"], reason);
+            let stored = serde_json::from_slice::<ChannelEntry>(&channels.get("ops").await.unwrap().unwrap()).unwrap();
+            assert_eq!(stored.messenger, None);
+            assert_eq!(stored.owner, None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn channel_directory_missing_bucket_is_unavailable_for_reads_and_writes() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    f.with_bus(&nats).await;
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let path = f.path("/channels/ops");
+    let collection = f.path("/channels");
+    for (method, path, body) in [
+        ("GET", path.as_str(), b"".as_slice()),
+        ("POST", collection.as_str(), br#"{"channel":"ops"}"#.as_slice()),
+        ("PUT", path.as_str(), br#"{"owner":null}"#.as_slice()),
+        ("DELETE", path.as_str(), b"".as_slice()),
+    ] {
+        let (status, _, value) = call(&f, method, path, &jwt, &key, body, None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method}: {value}");
+        assert_eq!(value["code"], "unavailable");
+    }
+}
+
+#[tokio::test]
+async fn channel_directory_delete_retries_a_stored_tombstone_without_a_cached_answer() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    let channels = channel_directory(&mut f, &nats).await;
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let lost = Uuid::now_v7();
+    for name in ["lost", "other"] {
+        let channel = ChannelEntry::new(name.parse().unwrap());
+        channels.put(name, serde_json::to_vec(&channel).unwrap()).await.unwrap();
+    }
+    let (_, rev) = channels.lookup_last("lost").await.unwrap();
+    let old = format!("\"{rev}\"");
+    let marker = lost.to_string();
+    channels.delete_with_marker("lost", rev, None, marker.as_bytes()).await.unwrap();
+    let path = f.path("/channels/lost");
+    let mut retry = signed("DELETE", &path, &jwt, &key, b"");
+    retry.headers_mut().insert("idempotency-key", lost.to_string().parse().unwrap());
+    retry.headers_mut().insert("if-match", old.parse().unwrap());
+    let (status, _, value) = f.call(retry).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{value}");
+    assert!(channels.get("lost").await.unwrap().is_none());
+    let (status, _, value) = call(&f, "DELETE", &path, &jwt, &key, b"", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
+
+    let id = Uuid::now_v7();
+    let path = f.path("/channels/other");
+    let mut delete = signed("DELETE", &path, &jwt, &key, b"");
+    delete.headers_mut().insert("idempotency-key", id.to_string().parse().unwrap());
+    assert_eq!(f.call(delete).await.0, StatusCode::NO_CONTENT);
+    let (value, marked) = channels.lookup_marked("other", id.to_string().as_bytes()).await.unwrap();
+    assert!(matches!(value, ants_daemon::records::direct_kv::Lookup::NoValue));
+    assert!(marked.is_some());
+}
+
+#[tokio::test]
+async fn channel_directory_delete_retry_deletes_a_recreated_channel() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    let channels = channel_directory(&mut f, &nats).await;
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let id = Uuid::now_v7();
+    let entry = ChannelEntry::new("ops".parse().unwrap());
+    channels.put("ops", serde_json::to_vec(&entry).unwrap()).await.unwrap();
+    let rev = channels.lookup_last("ops").await.unwrap().1;
+    channels.delete_with_marker("ops", rev, None, id.to_string().as_bytes()).await.unwrap();
+    channels.put("ops", serde_json::to_vec(&entry).unwrap()).await.unwrap();
+    let path = f.path("/channels/ops");
+    let mut retry = signed("DELETE", &path, &jwt, &key, b"");
+    retry.headers_mut().insert("idempotency-key", id.to_string().parse().unwrap());
+    let (status, _, value) = f.call(retry).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{value}");
+    assert!(channels.get("ops").await.unwrap().is_none());
+    let (value, marked) = channels.lookup_marked("ops", id.to_string().as_bytes()).await.unwrap();
+    assert!(matches!(value, ants_daemon::records::direct_kv::Lookup::NoValue));
+    assert!(marked.is_some());
+}
+
+#[tokio::test]
+async fn channel_directory_post_retries_its_stored_entry_without_a_cached_answer() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    let channels = channel_directory(&mut f, &nats).await;
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let path = f.path("/channels");
+    let id = Uuid::now_v7();
+    let mut entry = ChannelEntry::new("ops".parse().unwrap());
+    entry.description = Some("stored".to_owned());
+    let original = channels
+        .update_as_revision("ops", serde_json::to_vec(&entry).unwrap(), 0, &channel_message_id(id, "ops", 0))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut retry = signed("POST", &path, &jwt, &key, br#"{"channel":"ops","description":"stored"}"#);
+    retry.headers_mut().insert("idempotency-key", id.to_string().parse().unwrap());
+    let (status, headers, value) = f.call(retry).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value, serde_json::to_value(&entry).unwrap());
+    assert_eq!(headers["etag"], format!("\"{original}\""));
+    assert_eq!(channels.lookup_last("ops").await.unwrap().1, original);
+    assert_eq!(channels.get("ops").await.unwrap(), Some(serde_json::to_vec(&entry).unwrap()));
+}
+
+#[tokio::test]
+async fn channel_directory_put_retries_its_stored_entry_without_a_cached_answer() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    let channels = channel_directory(&mut f, &nats).await;
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    for (name, conditional) in [("ops", true), ("dev", false)] {
+        let mut entry = ChannelEntry::new(name.parse().unwrap());
+        channels.put(name, serde_json::to_vec(&entry).unwrap()).await.unwrap();
+        let old = channels.lookup_last(name).await.unwrap().1;
+        entry.description = Some("stored".to_owned());
+        let id = Uuid::now_v7();
+        let original = channels
+            .update_as_revision(name, serde_json::to_vec(&entry).unwrap(), old, &channel_message_id(id, name, old))
+            .await
+            .unwrap()
+            .unwrap();
+        let path = f.path(&format!("/channels/{name}"));
+        let mut retry = signed("PUT", &path, &jwt, &key, br#"{"description":"stored"}"#);
+        retry.headers_mut().insert("idempotency-key", id.to_string().parse().unwrap());
+        if conditional {
+            retry.headers_mut().insert("if-match", format!("\"{old}\"").parse().unwrap());
+        }
+        let (status, headers, value) = f.call(retry).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value, serde_json::to_value(&entry).unwrap());
+        assert_eq!(headers["etag"], format!("\"{original}\""));
+        assert_eq!(channels.lookup_last(name).await.unwrap().1, original);
+        assert_eq!(channels.get(name).await.unwrap(), Some(serde_json::to_vec(&entry).unwrap()));
+    }
+}
+
+#[tokio::test]
+async fn channel_directory_put_retry_applies_again_after_another_writer_changes_the_channel() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    let channels = channel_directory(&mut f, &nats).await;
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let mut entry = ChannelEntry::new("ops".parse().unwrap());
+    entry.description = Some("initial".to_owned());
+    channels.put("ops", serde_json::to_vec(&entry).unwrap()).await.unwrap();
+    let old = channels.lookup_last("ops").await.unwrap().1;
+    let id = Uuid::now_v7();
+    entry.members = vec!["first".parse().unwrap()];
+    channels
+        .update_as_revision("ops", serde_json::to_vec(&entry).unwrap(), old, &channel_message_id(id, "ops", old))
+        .await
+        .unwrap()
+        .unwrap();
+    entry.members = vec!["second".parse().unwrap()];
+    entry.description = Some("theirs".to_owned());
+    channels.put("ops", serde_json::to_vec(&entry).unwrap()).await.unwrap();
+    let current = channels.lookup_last("ops").await.unwrap().1;
+    let path = f.path("/channels/ops");
+    let mut retry = signed("PUT", &path, &jwt, &key, br#"{"add":["first"]}"#);
+    retry.headers_mut().insert("idempotency-key", Uuid::now_v7().to_string().parse().unwrap());
+    retry.headers_mut().insert("if-match", format!("\"{old}\"").parse().unwrap());
+    let (status, _, value) = f.call(retry).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{value}");
+    assert_eq!(channels.lookup_last("ops").await.unwrap().1, current);
+
+    let mut retry = signed("PUT", &path, &jwt, &key, br#"{"add":["first"]}"#);
+    retry.headers_mut().insert("idempotency-key", id.to_string().parse().unwrap());
+    let (status, headers, value) = f.call(retry).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    entry.members.push("first".parse().unwrap());
+    assert_eq!(value, serde_json::to_value(&entry).unwrap());
+    let stored = channels.lookup_last("ops").await.unwrap().1;
+    assert_ne!(stored, current);
+    assert_eq!(headers["etag"], format!("\"{stored}\""));
+    assert_eq!(channels.get("ops").await.unwrap(), Some(serde_json::to_vec(&entry).unwrap()));
+}
+
+#[tokio::test]
+async fn channel_directory_post_retry_recreates_an_entry_deleted_by_another_writer() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    let channels = channel_directory(&mut f, &nats).await;
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let id = Uuid::now_v7();
+    let mut entry = ChannelEntry::new("ops".parse().unwrap());
+    entry.description = Some("stored".to_owned());
+    channels
+        .update_as_revision("ops", serde_json::to_vec(&entry).unwrap(), 0, &channel_message_id(id, "ops", 0))
+        .await
+        .unwrap()
+        .unwrap();
+    let original = channels.lookup_last("ops").await.unwrap().1;
+    channels.delete("ops").await.unwrap();
+    let deleted = channels.lookup_last("ops").await.unwrap().1;
+    assert_ne!(deleted, original);
+    let path = f.path("/channels");
+    let mut retry = signed("POST", &path, &jwt, &key, br#"{"channel":"ops","description":"stored"}"#);
+    retry.headers_mut().insert("idempotency-key", id.to_string().parse().unwrap());
+    let (status, headers, value) = f.call(retry).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value, serde_json::to_value(&entry).unwrap());
+    let stored = channels.lookup_last("ops").await.unwrap().1;
+    assert_ne!(stored, deleted);
+    assert_ne!(stored, original);
+    assert_eq!(headers["etag"], format!("\"{stored}\""));
+    assert_eq!(channels.get("ops").await.unwrap(), Some(serde_json::to_vec(&entry).unwrap()));
+}
+
+#[tokio::test]
+async fn channel_directory_post_retries_do_not_reuse_another_channels_zero_revision() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    let channels = channel_directory(&mut f, &nats).await;
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let id = Uuid::now_v7();
+    let first = ChannelEntry::new("ops".parse().unwrap());
+    let original = channels
+        .update_as_revision("ops", serde_json::to_vec(&first).unwrap(), 0, &channel_message_id(id, "ops", 0))
+        .await
+        .unwrap()
+        .unwrap();
+    let path = f.path("/channels");
+    let mut retry = signed("POST", &path, &jwt, &key, br#"{"channel":"dev"}"#);
+    retry.headers_mut().insert("idempotency-key", id.to_string().parse().unwrap());
+    let (status, headers, value) = f.call(retry).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let second = ChannelEntry::new("dev".parse().unwrap());
+    assert_eq!(value, serde_json::to_value(&second).unwrap());
+    assert_eq!(channels.get("dev").await.unwrap(), Some(serde_json::to_vec(&second).unwrap()));
+    assert_eq!(headers["etag"], format!("\"{}\"", channels.lookup_last("dev").await.unwrap().1));
+    assert_eq!(channels.lookup_last("ops").await.unwrap().1, original);
+    assert_eq!(channels.get("ops").await.unwrap(), Some(serde_json::to_vec(&first).unwrap()));
+}
+
+#[tokio::test]
+async fn channel_directory_idempotency_distinguishes_named_targets_and_methods() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    let channels = channel_directory(&mut f, &nats).await;
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    for name in ["ops", "dev"] {
+        let channel = ChannelEntry::new(name.parse().unwrap());
+        channels.put(name, serde_json::to_vec(&channel).unwrap()).await.unwrap();
+    }
+    let ops = f.path("/channels/ops");
+    let dev_path = f.path("/channels/dev");
+    for (method, body) in [("PUT", br#"{"owner":null}"#.as_slice()), ("DELETE", b"".as_slice())] {
+        let id = Uuid::now_v7();
+        for (path, expected) in [(&ops, StatusCode::OK), (&dev_path, StatusCode::CONFLICT)] {
+            let mut request = signed(method, path, &jwt, &key, body);
+            request.headers_mut().insert("idempotency-key", id.to_string().parse().unwrap());
+            let (status, _, value) = f.call(request).await;
+            let expected = if method == "DELETE" && path == &ops { StatusCode::NO_CONTENT } else { expected };
+            assert_eq!(status, expected, "{method} {path}: {value}");
+            if path == &dev_path {
+                assert_eq!(value["code"], "idempotency_conflict");
+            }
+        }
+    }
+    let dev = serde_json::from_slice::<ChannelEntry>(&channels.get("dev").await.unwrap().unwrap()).unwrap();
+    assert_eq!(dev.owner, None);
+    let id = Uuid::now_v7();
+    let collection = f.path("/channels");
+    for (method, path, status) in [("PUT", &dev_path, StatusCode::OK), ("POST", &collection, StatusCode::CONFLICT)] {
+        let body = br#"{"channel":"dev","owner":null}"#;
+        let mut request = signed(method, path, &jwt, &key, body);
+        request.headers_mut().insert("idempotency-key", id.to_string().parse().unwrap());
+        let (actual, _, value) = f.call(request).await;
+        assert_eq!(actual, status, "{method} {path}: {value}");
+        if method == "POST" {
+            assert_eq!(value["code"], "idempotency_conflict");
+        }
+    }
 }
 
 #[tokio::test]

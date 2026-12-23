@@ -61,7 +61,9 @@ pub fn openapi() -> Value {
                 params.push(json!({"name":"Idempotency-Key","in":"header","required":true,"schema":{"type":"string","format":"uuid"}}));
                 if route.method == "PUT"
                     || (route.method == "DELETE"
-                        && (route.path.ends_with("/title") || route.path.ends_with("/summary")))
+                        && (route.path.ends_with("/title")
+                            || route.path.ends_with("/summary")
+                            || route.path == "/v1/colonies/{c}/channels/{name}"))
                 {
                     params.push(json!({"name":"If-Match","in":"header","schema":{"type":"string"}}));
                 }
@@ -76,7 +78,11 @@ pub fn openapi() -> Value {
                 && !(route.method == "POST"
                     && route.path.starts_with("/v1/colonies/{c}/trail-map/edges/{id}/")
                     && matches!(route.path.rsplit('/').next(), Some("pin" | "ban" | "unpin")));
-            operation["requestBody"] = json!({"required":required,"content":{(media):{"schema":{"$ref":format!("#/components/schemas/{name}")}}}});
+            let mut schema = json!({"$ref":format!("#/components/schemas/{name}")});
+            if route.method == "POST" && route.path == "/v1/colonies/{c}/channels" {
+                schema = json!({"allOf":[schema, {"type":"object","required":["channel"],"properties":{"channel":{"$ref":"#/components/schemas/ChannelId"}}}]});
+            }
+            operation["requestBody"] = json!({"required":required,"content":{(media):{"schema":schema}}});
         }
         attachment_operation(route, &mut operation);
         legacy(route.answer, &mut components);
@@ -249,7 +255,16 @@ fn operation_metadata(route: &super::Route, operation: &mut Value) {
     if route.method == "PUT" && route.assistant() {
         operation["responses"]["200"]["headers"] = json!({"ETag":{"schema":{"type":"string"}}});
     }
-    if route.method == "DELETE" && (route.path.ends_with("/title") || route.path.ends_with("/summary")) {
+    if route.path == "/v1/colonies/{c}/channels/{name}" && route.method == "PUT"
+        || route.path == "/v1/colonies/{c}/channels" && route.method == "POST"
+    {
+        operation["responses"]["200"]["headers"] = json!({"ETag":{"schema":{"type":"string"}}});
+    }
+    if route.method == "DELETE"
+        && (route.path.ends_with("/title")
+            || route.path.ends_with("/summary")
+            || route.path == "/v1/colonies/{c}/channels/{name}")
+    {
         operation["responses"].as_object_mut().unwrap().remove("200");
         operation["responses"]["204"] = json!({"description":"Deleted"});
     }
@@ -500,7 +515,7 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
             "TrailMapPlaceReply" => super::TrailMapPlaceReply, "TrailRateRequest" => super::TrailRateRequest,
             "TrailRateReply" => super::TrailRateReply, "TipRetireRequest" => super::TipRetireRequest,
             "ColonyEntry" => crate::ColonyEntry, "HumanEntry" => crate::HumanEntry, "TeamDirectory" => crate::TeamDirectory,
-            "ChannelEntry" => crate::ChannelEntry, "MachineRecord" => crate::MachineRecord,
+            "ChannelEntry" => crate::ChannelEntry, "ChannelWrite" => crate::ChannelWrite, "MachineRecord" => crate::MachineRecord,
             "ThreadTitle" => crate::ThreadTitle, "ThreadSummary" => crate::ThreadSummary,
             "ThreadMetadata" => super::ThreadMetadata, "NotifyPrefs" => crate::NotifyPrefs,
             "ColonySettings" => crate::ColonySettings, "Attachment" => crate::Attachment,

@@ -163,6 +163,26 @@ fn notes() {
 }
 
 #[test]
+fn channel_directory_writes() {
+    snap(
+        "channel_write",
+        &ChannelWrite {
+            channel: Some(channel()),
+            members: Some(vec![user("dev-a"), user("alice")]),
+            add: vec![user("dev-b")],
+            remove: vec![user("dev-c")],
+            messenger: Some(Some(user("triage"))),
+            owner: Some(Some(user("lead"))),
+            description: Some(Some("Incidents and deploys of the shop".to_owned())),
+        },
+    );
+    snap(
+        "channel_write_clear",
+        &ChannelWrite { messenger: Some(None), owner: Some(None), description: Some(None), ..ChannelWrite::default() },
+    );
+}
+
+#[test]
 fn channels() {
     snap("channel_entry", &channel_entry());
     let ops = vec![

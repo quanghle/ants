@@ -211,10 +211,33 @@ impl DirectKv {
         Ok((found, at.filter(|_| marked)))
     }
 
+    /// [`DirectKv::lookup_last`], also saying whether the last stored message's `Nats-Msg-Id` starts with `prefix`.
+    pub async fn lookup_with_id_prefix(&self, key: impl AsRef<str>, prefix: &str) -> Result<(Lookup, u64, bool)> {
+        let (found, last, _, own) = self
+            .lookup_matching(key, |headers, _| {
+                headers.get(async_nats::header::NATS_MESSAGE_ID).is_some_and(|v| v.as_str().starts_with(prefix))
+            })
+            .await?;
+        Ok((found, last, own))
+    }
+
     async fn lookup_with_marker(
         &self,
         key: impl AsRef<str>,
         marker: &[u8],
+    ) -> Result<(Lookup, u64, Option<SystemTime>, bool)> {
+        self.lookup_matching(key, |headers, payload| {
+            !marker.is_empty()
+                && headers.get(KV_OPERATION).is_some_and(|op| op.as_str() == DELETED[0])
+                && payload == marker
+        })
+        .await
+    }
+
+    async fn lookup_matching(
+        &self,
+        key: impl AsRef<str>,
+        matches: impl FnOnce(&HeaderMap, &[u8]) -> bool,
     ) -> Result<(Lookup, u64, Option<SystemTime>, bool)> {
         let key = key.as_ref();
         let unanswered = |got: &Result<StreamMessage, DirectGetError>| {
@@ -254,11 +277,9 @@ impl DirectKv {
         };
         // The sequence stays the key's last message's, a relayed one too, which a write expecting it expects.
         let Some(put) = put else { return Ok((Lookup::NoValue, msg.sequence, None, false)) };
-        let marked = !marker.is_empty()
-            && put.headers.get(KV_OPERATION).is_some_and(|op| op.as_str() == DELETED[0])
-            && put.payload == marker;
+        let matched = matches(&put.headers, &put.payload);
         let found = if is_deleted(&put.headers) { Lookup::NoValue } else { Lookup::Value(put.payload) };
-        Ok((found, msg.sequence, Some(put.time), marked))
+        Ok((found, msg.sequence, Some(put.time), matched))
     }
 
     /// The last message its writer put under `key`, past those a stream relayed; None when there is none.
@@ -404,6 +425,17 @@ impl DirectKv {
         last: u64,
         id: &str,
     ) -> Result<Option<u64>> {
+        Ok(self.update_as_revision_checked(key, value, last, id).await?.map(|(sequence, _)| sequence))
+    }
+
+    /// [`DirectKv::update_as_revision`], also saying whether JetStream recognized `id` without storing this write.
+    pub async fn update_as_revision_checked(
+        &self,
+        key: impl AsRef<str>,
+        value: impl Into<Vec<u8>>,
+        last: u64,
+        id: &str,
+    ) -> Result<Option<(u64, bool)>> {
         let key = key.as_ref();
         let mut headers = HeaderMap::new();
         headers.insert(EXPECTED_LAST_SUBJECT_SEQUENCE, last.to_string().as_str());
@@ -411,7 +443,7 @@ impl DirectKv {
         let stored =
             async { self.js.publish_with_headers(self.put_subject(key), headers, value.into().into()).await?.await };
         match stored.await {
-            Ok(ack) => Ok(Some(ack.sequence)),
+            Ok(ack) => Ok(Some((ack.sequence, ack.duplicate))),
             Err(e) if e.kind() == PublishErrorKind::WrongLastSequence => Ok(None),
             Err(e) => Err(e).with_context(|| format!("storing {key}")),
         }

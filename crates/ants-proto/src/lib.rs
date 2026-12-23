@@ -82,7 +82,7 @@ pub use attachments::{
 };
 pub use behalf::{ASSISTANT_RECORD, Acting, AssistantRecord, RecordError, assistant_record_key};
 pub use chanadm::{ChannelAdminOutcome, ChannelAdminReply, ChannelAdminRequest, ChannelOp, Refusal};
-pub use channels::{ChannelEntry, ChannelPost, TeamMention, TeamPostRefusal, ThreadOrigin};
+pub use channels::{ChannelEntry, ChannelPost, ChannelWrite, TeamMention, TeamPostRefusal, ThreadOrigin};
 pub use colony::{
     Activity, AntModel, ColonyEntry, ColonySettings, HarnessAgent, HarnessFailing, HarnessLimit, LimitKind,
     MAX_WAKE_RECORDS, MemoryLow, Paused, ReloadDrain, RequestedWorker, ServingFallback, SignInNeeded, SilentPrompt,

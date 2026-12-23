@@ -464,9 +464,10 @@ impl Service {
         principal: &Principal,
         colony: &Arc<Colony>,
     ) -> ApiResult<Response<Body>> {
+        let fingerprint = idempotency_body(head.method.as_str(), path, body);
         let idempotency = if matches!(head.method, Method::POST | Method::PUT | Method::DELETE) {
             let key = idempotency(&head.headers)?;
-            colony.idempotency(principal, key, &trail_body(path, body))?;
+            colony.idempotency(principal, key, &fingerprint)?;
             Some(key)
         } else {
             None
@@ -474,7 +475,7 @@ impl Service {
         let held = idempotency.map(|key| colony.inflight(key));
         let _held = if let Some(held) = held { Some(held.lock_owned().await) } else { None };
         if let Some(key) = idempotency {
-            colony.idempotency(principal, key, &trail_body(path, body))?;
+            colony.idempotency(principal, key, &fingerprint)?;
         }
         if let Some(key) = idempotency
             && !tasks::is_route(route)
@@ -502,8 +503,7 @@ impl Service {
         {
             return Err(failure(ErrorCode::NotYours));
         }
-        let prior =
-            prior_trail_answer(colony, principal, idempotency, path, &trail_body(path, body), trail_route(path))?;
+        let prior = prior_trail_answer(colony, principal, idempotency, path, &fingerprint, trail_route(path))?;
         if let Some(value) = prior {
             return json(value);
         }
@@ -517,15 +517,7 @@ impl Service {
             Err(value) => return Err(value),
         };
         colony.fence(principal, epoch)?;
-        remember_idempotency(
-            colony,
-            principal,
-            idempotency,
-            path,
-            &trail_body(path, body),
-            &result,
-            trail_route(path),
-        )?;
+        remember_idempotency(colony, principal, idempotency, path, &fingerprint, &result, trail_route(path))?;
         if let Some(key) = idempotency {
             if !tasks::is_route(route) {
                 let (parts, result_body) = result.into_parts();
@@ -536,12 +528,12 @@ impl Service {
                     || (400..500).contains(&result.status().as_u16())
                         && result.status() != StatusCode::TOO_MANY_REQUESTS
                 {
-                    colony
-                        .remember_response(principal, key, &result, response_body.to_vec(), &trail_body(path, body))
-                        .map_err(|error| {
+                    colony.remember_response(principal, key, &result, response_body.to_vec(), &fingerprint).map_err(
+                        |error| {
                             tracing::error!(%error, "persisting service response");
                             failure(ErrorCode::Unavailable)
-                        })?;
+                        },
+                    )?;
                 }
             } else {
                 colony.remember_idempotency(principal, key, body).map_err(|error| {
@@ -1018,6 +1010,20 @@ fn trail_route(path: &str) -> bool {
         .split('/')
         .nth(4)
         .is_some_and(|area| matches!(area, "trails" | "trail-runs" | "trail-map"))
+}
+
+fn idempotency_body(method: &str, path: &str, body: &[u8]) -> Vec<u8> {
+    let plain = path.split('?').next().unwrap_or(path);
+    if plain.split('/').nth(4) == Some("channels") {
+        let mut effective = method.as_bytes().to_vec();
+        effective.push(0);
+        effective.extend_from_slice(plain.as_bytes());
+        effective.push(0);
+        effective.extend_from_slice(body);
+        effective
+    } else {
+        trail_body(path, body)
+    }
 }
 
 fn trail_body(path: &str, body: &[u8]) -> Vec<u8> {

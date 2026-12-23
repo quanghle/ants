@@ -5,6 +5,40 @@ use super::*;
 use crate::{HumanEntry, LogSeq, Role, mention_key, p};
 
 #[test]
+fn channel_writes_distinguish_omitted_and_explicitly_cleared_fields() {
+    let channel = "ops".parse::<ChannelId>().unwrap();
+    let mut entry = ChannelEntry::new(channel.clone());
+    entry.members = vec![p("dev-a"), p("dev-b")];
+    entry.messenger = Some(p("dev-c"));
+    entry.owner = Some(p("lead"));
+    entry.set_description(Some("old")).unwrap();
+    let write: ChannelWrite =
+        serde_json::from_str(r#"{"members":["dev-b","dev-b","dev-c"],"add":["dev-d"],"remove":["dev-c"]}"#).unwrap();
+    assert!(write.messenger.is_none() && write.owner.is_none() && write.description.is_none());
+    assert!(!write.is_empty());
+    write.apply(&mut entry).unwrap();
+    assert_eq!(entry.members, [p("dev-b"), p("dev-d")]);
+    assert_eq!(entry.messenger, Some(p("dev-c")));
+    assert_eq!(entry.owner, Some(p("lead")));
+    assert_eq!(entry.description.as_deref(), Some("old"));
+    let clear: ChannelWrite = serde_json::from_str(r#"{"messenger":null,"owner":null,"description":null}"#).unwrap();
+    assert_eq!(
+        serde_json::to_value(&clear).unwrap(),
+        serde_json::json!({"messenger":null,"owner":null,"description":null})
+    );
+    assert!(!clear.is_empty());
+    clear.apply(&mut entry).unwrap();
+    assert_eq!(entry, ChannelEntry { members: vec![p("dev-b"), p("dev-d")], ..ChannelEntry::new(channel) });
+    assert!(ChannelWrite::default().is_empty());
+    assert!(!ChannelWrite { members: Some(Vec::new()), ..ChannelWrite::default() }.is_empty());
+    let clear: ChannelWrite = serde_json::from_str(r#"{"members":null}"#).unwrap();
+    assert_eq!(clear.members, Some(Vec::new()));
+    assert!(!clear.is_empty());
+    clear.apply(&mut entry).unwrap();
+    assert!(entry.members.is_empty());
+}
+
+#[test]
 fn channel_posts_start_threads_and_are_checked_against_their_subject() {
     let c: ChannelId = "ops".parse().unwrap();
     let top = ChannelPost::new(c.clone(), crate::human(), "@dev-a, @dev-b: deploy? cc @dev-a");

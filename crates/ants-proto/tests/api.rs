@@ -193,6 +193,7 @@ fn emitted_schemas_validate_owning_wire_snapshots_and_reject_ambiguous_events() 
         ("ColonyEntry", &["colony_entry"][..]),
         ("ReadMarker", &["read_marker"][..]),
         ("ChannelAdminRequest", &["channel_admin_request"][..]),
+        ("ChannelWrite", &["channel_write", "channel_write_clear"][..]),
         ("TeamAdminRequest", &["team_admin_request"][..]),
         ("ReactionsRequest", &["reactions_request"][..]),
         ("QueueRequest", &["queue_request"][..]),
@@ -623,6 +624,22 @@ fn messaging_metadata_channels_notifications_and_search_have_explicit_policies()
     assert!(routes("GET", "/v1/colonies/A/threads/t1/summary").allows(Some(Role::Web)));
     assert!(!routes("PUT", "/v1/colonies/A/threads/t1/summary").allows(Some(Role::Web)));
     assert!(routes("GET", "/v1/colonies/A/channels").allows(Some(Role::Ant)));
+    for method in ["POST", "PUT", "DELETE"] {
+        let path = if method == "POST" { "/v1/colonies/A/channels" } else { "/v1/colonies/A/channels/ops" };
+        let operation = routes(method, path);
+        assert_eq!(operation.policy.row, None);
+        assert_eq!(operation.policy.capability, None);
+        assert_eq!(operation.scopes, ["channels"]);
+        for role in Role::ALL {
+            assert_eq!(
+                operation.allows(Some(role)),
+                matches!(role, Role::Human | Role::Admin | Role::Server),
+                "{method}: {role:?}"
+            );
+        }
+    }
+    assert!(routes("POST", "/v1/colonies/A/channels/ops/admin").allows(Some(Role::Ant)));
+    assert!(routes("POST", "/v1/colonies/A/channels/ops/admin").allows(Some(Role::AssistantOf)));
     assert!(routes("GET", "/v1/colonies/A/notifications/alice").allows(Some(Role::Web)));
     assert!(!routes("PUT", "/v1/colonies/A/notifications/alice").allows(Some(Role::Web)));
     assert!(!routes("PUT", "/v1/colonies/A/notifications/alice").allows(Some(Role::AssistantOf)));
@@ -639,6 +656,25 @@ fn messaging_metadata_channels_notifications_and_search_have_explicit_policies()
     assert!(!params.iter().any(|param| param["name"] == "kind" || param["name"] == "kinds"));
     assert!(document["paths"]["/v1/colonies/{c}/threads/{t}"]["get"]["responses"]["200"].get("headers").is_none());
     assert!(document["paths"]["/v1/colonies/{c}/threads/{t}/title"]["delete"]["responses"].get("204").is_some());
+    let channel_create = &document["paths"]["/v1/colonies/{c}/channels"]["post"];
+    let schema = &channel_create["requestBody"]["content"]["application/json"]["schema"]["allOf"];
+    assert_eq!(schema[0]["$ref"], "#/components/schemas/ChannelWrite");
+    assert_eq!(schema[1]["required"], json!(["channel"]));
+    assert_eq!(schema[1]["properties"]["channel"]["$ref"], "#/components/schemas/ChannelId");
+    let channel = &document["paths"]["/v1/colonies/{c}/channels/{name}"];
+    assert_eq!(
+        channel["put"]["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/ChannelWrite"
+    );
+    assert!(channel["put"]["parameters"].as_array().unwrap().iter().any(|v| v["name"] == "If-Match"));
+    assert!(channel["delete"]["parameters"].as_array().unwrap().iter().any(|v| v["name"] == "If-Match"));
+    assert!(channel["delete"]["responses"].get("204").is_some());
+    assert!(channel["delete"]["responses"].get("200").is_none());
+    assert!(channel["put"]["responses"]["200"]["headers"].get("ETag").is_some());
+    assert!(validate("ChannelWrite", &json!({"channel":"ops","members":[],"owner":null})).is_empty());
+    assert!(validate("ChannelWrite", &json!({"channel":"ops","members":null})).is_empty());
+    assert!(validate("ChannelWrite", &json!({"channel":"ops","description":null})).is_empty());
+    assert!(!validate("ChannelWrite", &json!({"channel":"ops","description":5})).is_empty());
 }
 
 #[test]

@@ -63,6 +63,9 @@ pub(crate) async fn handle(
             metadata::thread_value(&request).await
         }
         ("GET", "/v1/colonies/{c}/channels" | "/v1/colonies/{c}/channels/{name}") => metadata::channels(&request).await,
+        ("POST", "/v1/colonies/{c}/channels") | ("PUT" | "DELETE", "/v1/colonies/{c}/channels/{name}") => {
+            metadata::channel_write(&request).await
+        }
         ("GET" | "PUT", "/v1/colonies/{c}/notifications/{human}") => metadata::notifications(&request).await,
         ("POST", "/v1/colonies/{c}/messages") => message_write(&request).await,
         ("GET", "/v1/colonies/{c}/messages/{id}") => {

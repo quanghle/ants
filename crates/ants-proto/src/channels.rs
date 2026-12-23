@@ -37,6 +37,93 @@ pub struct ChannelEntry {
     pub description: Option<String>,
 }
 
+/// A human's channel directory write. Omitted fields stay unchanged on set; explicit `null` clears members, the
+/// messenger, owner or description. `channel` is required on collection creation and must agree when supplied on a
+/// named path.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ChannelWrite {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<ChannelId>,
+    /// Replace all members, in order. Duplicate members are kept once; null clears them.
+    #[serde(default, deserialize_with = "members", skip_serializing_if = "Option::is_none")]
+    pub members: Option<Vec<UserId>>,
+    /// Members to add after replacing them, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add: Vec<UserId>,
+    /// Members to remove after adding, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove: Vec<UserId>,
+    #[serde(default, deserialize_with = "explicit", skip_serializing_if = "Option::is_none")]
+    pub messenger: Option<Option<UserId>>,
+    #[serde(default, deserialize_with = "explicit", skip_serializing_if = "Option::is_none")]
+    pub owner: Option<Option<UserId>>,
+    #[serde(default, deserialize_with = "explicit", skip_serializing_if = "Option::is_none")]
+    pub description: Option<Option<String>>,
+}
+
+fn explicit<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+fn members<'de, D>(deserializer: D) -> Result<Option<Vec<UserId>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<Vec<UserId>>::deserialize(deserializer).map(|members| Some(members.unwrap_or_default()))
+}
+
+impl ChannelWrite {
+    /// Whether no field changes the directory entry.
+    pub fn is_empty(&self) -> bool {
+        self.members.is_none()
+            && self.add.is_empty()
+            && self.remove.is_empty()
+            && self.messenger.is_none()
+            && self.owner.is_none()
+            && self.description.is_none()
+    }
+
+    /// The users the change names as members, messenger or owner; removals alone name no one that could be a team.
+    pub fn named(&self) -> impl Iterator<Item = &UserId> {
+        self.members
+            .iter()
+            .flatten()
+            .chain(&self.add)
+            .chain(self.messenger.iter().flatten())
+            .chain(self.owner.iter().flatten())
+    }
+
+    /// Apply a checked change, preserving omitted fields and clearing explicitly null ones.
+    pub fn apply(&self, entry: &mut ChannelEntry) -> Result<(), Error> {
+        if let Some(description) = &self.description {
+            entry.set_description(description.as_deref())?;
+        }
+        if let Some(members) = &self.members {
+            entry.members.clear();
+            for member in members {
+                entry.add_member(member.clone());
+            }
+        }
+        for member in &self.add {
+            entry.add_member(member.clone());
+        }
+        for member in &self.remove {
+            entry.remove_member(member);
+        }
+        if let Some(messenger) = &self.messenger {
+            entry.messenger.clone_from(messenger);
+        }
+        if let Some(owner) = &self.owner {
+            entry.owner.clone_from(owner);
+        }
+        Ok(())
+    }
+}
+
 impl ChannelEntry {
     /// A channel without members, messenger, owner or description.
     pub fn new(channel: ChannelId) -> Self {

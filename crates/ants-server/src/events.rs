@@ -229,6 +229,14 @@ pub(crate) fn entity(scope: &Scope, source: Source, row: &Stored, principal: &Pr
         Source::Kv(bucket) => {
             let key = ants_proto::subject::kv_key(bucket, &row.subject)?;
             let kind = kv_kind(bucket, key)?;
+            if kind == EntityKind::Channel
+                && let Some(value) = &value
+            {
+                let entry = serde_json::from_value::<ants_proto::ChannelEntry>(value.clone()).ok()?;
+                if entry.check_key(key).is_err() {
+                    return None;
+                }
+            }
             if let Some((prefix, id)) = scope.as_str().split_once(':') {
                 match prefix {
                     "board" if kind != EntityKind::Task || !key.starts_with(&format!("{id}.")) => return None,
