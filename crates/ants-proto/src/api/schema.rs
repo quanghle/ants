@@ -411,6 +411,7 @@ fn legacy_components(components: &mut BTreeMap<String, Value>) {
     add::<crate::TeamAdminRequest>(components);
     add::<crate::TrailRequest>(components);
     add::<crate::SaveTrailRequest>(components);
+    add::<super::TrailScriptRequest>(components);
     add::<crate::ReactionsRequest>(components);
     add::<crate::QueueRequest>(components);
     add::<crate::MemoriesRequest>(components);
@@ -550,6 +551,7 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
             "RenewRequest" => crate::RenewRequest, "RenewReply" => crate::RenewReply,
             "TrailRequest" => crate::TrailRequest, "TrailReply" => crate::TrailReply,
             "SaveTrailRequest" => crate::SaveTrailRequest, "SaveTrailReply" => crate::SaveTrailReply,
+            "TrailScriptRequest" => super::TrailScriptRequest,
             "SavedTrail" => crate::SavedTrail, "TrailRun" => crate::TrailRun, "TrailTip" => crate::TrailTip,
             "TrailMapPage" => super::TrailMapPage, "TrailMapMarkRequest" => super::TrailMapMarkRequest,
             "TrailMapMarkReply" => super::TrailMapMarkReply, "TrailMapPlaceRequest" => super::TrailMapPlaceRequest,

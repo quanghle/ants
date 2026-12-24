@@ -79,6 +79,9 @@ Read at main 53df6994f (v0.17.0). Research spikes by rauru-wire, rauru-daemon, r
   neither it nor `ants-operator` may own SQLite directly. The worker's local `ants-sense` database is the only
   existing SQLite dependency; the hosted signer's database belongs to `ants-server`. A third guard covers
   [`ants-tui`](#the-chat-crate-and-its-hosts).
+- The CLI sends raw trail scripts to `ants-server` for checking before saving; Monty stays in the service, not in the
+  CLI. The service also resends an exact signed active move order for its original admin and signing key; clients do not
+  reconstruct an order to retry a missing machine.
 - **Three packages**, as the joint recommendation to quang said (#colony 01a27cea): a worker node stays small and
   links nothing of the service's.
 - **How it gets there.** Today's `ants` crate is split by role into `ants-server` and `ants-node`, each keeping its

@@ -765,6 +765,17 @@
               "null"
             ]
           },
+          "source": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Machine"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The signed order's source machine, also for a move copy received only by its target."
+          },
           "state": {
             "$ref": "#/components/schemas/OrderState"
           }
@@ -25632,6 +25643,29 @@
         "title": "Page",
         "type": "object"
       },
+      "TrailScriptRequest": {
+        "description": "A script the service checks without running, saved under its meta name unless `name` is supplied.",
+        "properties": {
+          "name": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TrailName"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "script": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "script"
+        ],
+        "title": "TrailScriptRequest",
+        "type": "object"
+      },
       "TrailSource": {
         "description": "What a run starts: a saved trail's script, by name, one given inline, or a goal, for which its navigator chooses\nthe run's first place among the saved trails ([`crate::NavigationKind::Start`]).",
         "oneOf": [
@@ -28572,6 +28606,210 @@
             "server"
           ],
           "row": null
+        },
+        "x-ants-scopes": [
+          "admin:<machine>"
+        ]
+      }
+    },
+    "/v1/colonies/{c}/ants/{name}/orders/{id}/repeat": {
+      "post": {
+        "operationId": "post_colonies_c_ants_name_orders_id_repeat",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminOutcome"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "invalid_request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "unauthenticated",
+            "x-ants-codes": [
+              "unauthenticated",
+              "bad_signature",
+              "clock_skew",
+              "replayed",
+              "expired",
+              "revoked"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "forbidden",
+            "x-ants-codes": [
+              "forbidden",
+              "not_yours"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "not_found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "conflict",
+            "x-ants-codes": [
+              "conflict",
+              "idempotency_conflict",
+              "fenced",
+              "refused"
+            ]
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "invalid"
+          },
+          "426": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "version_mismatch"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "rate_limited"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ],
+        "x-ants-policy": {
+          "auth": "device",
+          "capability": "admin",
+          "roles": [
+            "admin",
+            "server"
+          ],
+          "row": "self_only"
         },
         "x-ants-scopes": [
           "admin:<machine>"
@@ -50736,6 +50974,199 @@
         "x-ants-scopes": [
           "trail-runs"
         ]
+      },
+      "post": {
+        "operationId": "post_colonies_c_trails",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TrailScriptRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SavedTrail"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "invalid_request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "unauthenticated",
+            "x-ants-codes": [
+              "unauthenticated",
+              "bad_signature",
+              "clock_skew",
+              "replayed",
+              "expired",
+              "revoked"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "forbidden",
+            "x-ants-codes": [
+              "forbidden",
+              "not_yours"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "not_found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "conflict",
+            "x-ants-codes": [
+              "conflict",
+              "idempotency_conflict",
+              "fenced",
+              "refused"
+            ]
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "invalid"
+          },
+          "426": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "version_mismatch"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "rate_limited"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ],
+        "x-ants-policy": {
+          "auth": "device",
+          "capability": "trails_read",
+          "roles": [
+            "human",
+            "admin"
+          ],
+          "row": "human"
+        }
       }
     },
     "/v1/colonies/{c}/trails/{name}": {

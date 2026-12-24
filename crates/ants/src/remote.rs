@@ -114,10 +114,11 @@ command_args!(Channel { #[arg(default_value = "list", add = ArgValueCompleter::n
 command_args!(Colony { #[arg(value_parser = ["list", "use", "add", "remove", "set"])] operation: maybe Option<String>, #[arg(add = ArgValueCompleter::new(crate::completions::colonies))] name: maybe Option<String>, #[arg(long)] config: path Option<PathBuf>, #[arg(long = "use")] use_it: flag bool, #[arg(long, add = ArgValueCompleter::new(crate::completions::teams))] team: opt Option<String>, #[arg(long)] trails: opt Option<String>, #[arg(long)] navigator: opt Option<String>, #[arg(long)] json: flag bool });
 command_args!(Attachment { #[arg(value_parser = ["get"])] operation: pos String, handle: pos String, #[arg(short = 'o', long)] output: path Option<PathBuf> });
 command_args!(Team { #[arg(default_value = "list", add = ArgValueCompleter::new(crate::completions::team_operations))] operation: default String, #[arg(add = ArgValueCompleter::new(crate::completions::teams))] name: maybe Option<String>, #[arg(num_args = 0..)] members: many Vec<String>, #[arg(long)] json: flag bool, #[arg(long)] lead: opt Option<String>, #[arg(long)] no_lead: flag bool, #[arg(long, value_delimiter = ',')] member: list Vec<String>, #[arg(long)] owner: opt Option<String>, #[arg(long)] no_owner: flag bool, #[arg(long)] description: opt Option<String>, #[arg(long)] no_description: flag bool, #[arg(long)] apply: flag bool });
-command_args!(Task { #[arg(default_value = "list", add = ArgValueCompleter::new(crate::completions::task_operations))] operation: default String, id: maybe Option<String>, #[arg(num_args = 0..)] words: many Vec<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::boards))] board: opt Option<String>, #[arg(long)] title: opt Option<String>, #[arg(long)] body: opt Option<String>, #[arg(long)] acceptance: opt Option<String>, #[arg(long)] kind: opt Option<String>, #[arg(long)] area: opt Option<String>, #[arg(long)] assignee: opt Option<String>, #[arg(long)] priority: opt Option<String>, #[arg(long)] parent: opt Option<String>, #[arg(long)] reason: opt Option<String>, #[arg(long)] failed: flag bool, #[arg(long)] recoverable: flag bool, #[arg(long)] all: flag bool, #[arg(long)] state: opt Option<String>, #[arg(long)] json: flag bool });
-command_args!(Board { #[arg(default_value = "list", add = ArgValueCompleter::new(crate::completions::board_operations))] operation: default String, #[arg(add = ArgValueCompleter::new(crate::completions::boards))] name: maybe Option<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
-command_args!(Milestone { #[arg(default_value = "list", value_parser = ["list", "show"])] operation: default String, id: maybe Option<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
-command_args!(Trail { #[arg(default_value = "list", add = ArgValueCompleter::new(crate::completions::trail_operations))] operation: default String, name: maybe Option<String>, #[arg(long)] file: path Option<PathBuf>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
+command_args!(Task { #[arg(default_value = "list", add = ArgValueCompleter::new(crate::completions::task_operations))] operation: default String, id: maybe Option<String>, #[arg(num_args = 0..)] words: many Vec<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::boards))] board: opt Option<String>, #[arg(long)] title: opt Option<String>, #[arg(long)] body: opt Option<String>, #[arg(long)] acceptance: opt Option<String>, #[arg(long)] kind: opt Option<String>, #[arg(long)] area: opt Option<String>, #[arg(long)] assignee: opt Option<String>, #[arg(long)] priority: opt Option<String>, #[arg(long)] parent: opt Option<String>, #[arg(long)] reason: opt Option<String>, #[arg(long)] failed: flag bool, #[arg(long)] recoverable: flag bool, #[arg(long)] all: flag bool, #[arg(long)] state: opt Option<String>, #[arg(long)] json: flag bool, #[arg(long)] no_assignee: flag bool, #[arg(long)] no_trail: flag bool, #[arg(long)] trail: flag bool, #[arg(long)] verdict: opt Option<String>, #[arg(long)] note: opt Option<String>, #[arg(long)] until: opt Option<String>, #[arg(long)] pr: opt Option<String>, #[arg(long)] wait_revision: opt Option<String>, #[arg(long)] on: opt Option<String> });
+command_args!(Board { #[arg(default_value = "list", add = ArgValueCompleter::new(crate::completions::board_operations))] operation: default String, #[arg(add = ArgValueCompleter::new(crate::completions::boards))] name: maybe Option<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool, #[arg(long)] title: opt Option<String>, #[arg(long)] team: opt Option<String>, #[arg(long)] owner: opt Option<String>, #[arg(long)] description: opt Option<String>, #[arg(long)] no_description: flag bool, #[arg(long)] review: list Vec<String>, #[arg(long)] no_reviews: flag bool, #[arg(long)] channel: opt Option<String>, #[arg(long)] no_channel: flag bool });
+command_args!(Milestone { #[arg(default_value = "list", add = ArgValueCompleter::new(crate::completions::milestone_operations))] operation: default String, id: maybe Option<String>, #[arg(num_args = 0..)] words: many Vec<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool, #[arg(long)] board: opt Option<String>, #[arg(long)] release_version: opt Option<String>, #[arg(long)] owner: opt Option<String>, #[arg(long)] phase: opt Option<String>, #[arg(long)] all: flag bool, #[arg(long)] after: opt Option<String>, #[arg(long)] reason: opt Option<String>, #[arg(long)] blocker: flag bool, #[arg(long)] unset: flag bool, #[arg(long)] none: flag bool, #[arg(long)] spillover: opt Option<String>, #[arg(long, num_args = 0..=1, default_missing_value = "on")] backlog: opt Option<String>, #[arg(long)] repo: opt Option<String>, #[arg(long)] branch: opt Option<String>, #[arg(long)] tip: opt Option<String>, #[arg(long)] tip_as_of: opt Option<String>, #[arg(long)] as_of: opt Option<String>, #[arg(long)] preview: flag bool, #[arg(long)] preview_digest: opt Option<String>, #[arg(long)] request_exclusion: flag bool, #[arg(long)] action: opt Option<String>, #[arg(long)] task: list Vec<String>, #[arg(long)] pr: opt Option<String>, #[arg(long)] landing_commit: opt Option<String>, #[arg(long)] candidate: opt Option<String>, #[arg(long)] observed_at: opt Option<String>, #[arg(long)] observed_head: opt Option<String>, #[arg(long)] accept_risk: flag bool, #[arg(long)] note: opt Option<String>, #[arg(long)] removal_seq: opt Option<String>, #[arg(long)] to: opt Option<String>, #[arg(long)] approve: list Vec<String>, #[arg(long)] void_candidate: list Vec<String>, #[arg(long)] void_reason: opt Option<String>, #[arg(long)] follow_up: list Vec<String> });
+command_args!(Trail { #[arg(default_value = "list", add = ArgValueCompleter::new(crate::completions::trail_operations))] operation: default String, target: maybe Option<String>, #[arg(num_args = 0..)] words: many Vec<String>, #[arg(long)] file: path Option<PathBuf>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool, #[arg(long)] name: opt Option<String>, #[arg(long)] ant: opt Option<String>, #[arg(long)] args: opt Option<String>, #[arg(long)] goal: opt Option<String>, #[arg(long)] yes: flag bool, #[arg(long)] follow: flag bool, #[arg(long)] steps: opt Option<String>, #[arg(long)] at_once: opt Option<String>, #[arg(long)] turns: opt Option<String>, #[arg(long)] wall: opt Option<String>, #[arg(long)] explore: opt Option<String>, #[arg(long)] autopilot: opt Option<String>, #[arg(long)] why: opt Option<String>, #[arg(long)] from: opt Option<String>, #[arg(long)] to: opt Option<String>, #[arg(long)] outcome: opt Option<String>, #[arg(long)] place: opt Option<String>, #[arg(long)] edge: opt Option<String>, #[arg(long)] retire: opt Option<String>, #[arg(long)] writer: opt Option<String>, #[arg(long)] tip: opt Option<String>, #[arg(long)] thread: opt Option<String>, #[arg(long)] task: opt Option<String> });
+command_args!(Assistant { #[arg(default_value = "show", add = ArgValueCompleter::new(crate::completions::assistant_operations))] operation: default String, target: maybe Option<String>, #[arg(num_args = 0..)] words: many Vec<String>, #[arg(long)] json: flag bool, #[arg(long)] deny: flag bool, #[arg(long)] remove: flag bool, #[arg(long)] clear: flag bool, #[arg(long)] key: opt Option<String> });
 command_args!(Remind { #[arg(default_value = "list", value_parser = ["list", "set", "clear"])] operation: default String, #[arg(add = ArgValueCompleter::new(crate::completions::withdraw_targets))] target: maybe Option<String>, when: maybe Option<String>, #[arg(num_args = 0..)] note: many Vec<String>, #[arg(long)] file: path Option<PathBuf>, #[arg(long)] json: flag bool });
 command_args!(Notify { #[arg(default_value = "status", value_parser = ["status", "show", "snooze", "resume"])] operation: default String, when: maybe Option<String>, #[arg(long)] json: flag bool });
 command_args!(Spend { #[arg(add = ArgValueCompleter::new(crate::completions::ants))] ant: maybe Option<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::threads))] thread: opt Option<String>, #[arg(long)] days: opt Option<String>, #[arg(long)] json: flag bool });
@@ -298,11 +299,11 @@ impl Args {
     }
 }
 
-struct Device {
+pub(crate) struct Device {
     human: UserId,
     account: String,
-    jwt: String,
-    key: KeyPair,
+    pub(crate) jwt: String,
+    pub(crate) key: KeyPair,
     path: PathBuf,
 }
 
@@ -879,7 +880,7 @@ fn resolve_at(path: &Path, base: &Path, home: Option<&Path>) -> Result<PathBuf> 
     if path.is_absolute() { Ok(path.to_owned()) } else { Ok(base.join(path)) }
 }
 
-fn value(args: &[String], name: &str) -> Option<String> {
+pub(crate) fn value(args: &[String], name: &str) -> Option<String> {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if arg == name {
@@ -892,7 +893,7 @@ fn value(args: &[String], name: &str) -> Option<String> {
     None
 }
 
-fn flag(args: &[String], name: &str) -> bool {
+pub(crate) fn flag(args: &[String], name: &str) -> bool {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if arg == name {
@@ -905,7 +906,7 @@ fn flag(args: &[String], name: &str) -> bool {
     false
 }
 
-fn words(args: &[String]) -> Vec<String> {
+pub(crate) fn words(args: &[String]) -> Vec<String> {
     let mut words = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -977,6 +978,7 @@ fn option_value(arg: &str) -> bool {
         "--member",
         "--messenger",
         "--description",
+        "--review",
         "--lead",
         "--days",
         "--for",
@@ -999,15 +1001,60 @@ fn option_value(arg: &str) -> bool {
         "--wall",
         "--explore",
         "--autopilot",
+        "--verdict",
+        "--until",
+        "--pr",
+        "--wait-revision",
+        "--on",
+        "--action",
+        "--task",
+        "--args",
+        "--goal",
+        "--why",
+        "--outcome",
+        "--place",
+        "--edge",
+        "--retire",
+        "--writer",
+        "--tip",
+        "--key",
     ]
     .contains(&arg)
+        || milestone_option_value(arg)
 }
 
-fn path(colony: &str, tail: &str) -> String {
+fn milestone_option_value(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--release-version"
+            | "--phase"
+            | "--tip-as-of"
+            | "--as-of"
+            | "--preview-digest"
+            | "--landing-commit"
+            | "--candidate"
+            | "--observed-at"
+            | "--observed-head"
+            | "--removal-seq"
+            | "--approve"
+            | "--void-candidate"
+            | "--void-reason"
+            | "--follow-up"
+            | "--spillover"
+            | "--backlog"
+    )
+}
+
+pub(crate) fn path(colony: &str, tail: &str) -> String {
     format!("/v1/colonies/{}/{}", ants_proto::api::encode_query(colony), tail)
 }
 
-fn request(method: &str, path: String, body: Option<impl Serialize>, id: Option<&str>) -> Result<HttpRequest> {
+pub(crate) fn request(
+    method: &str,
+    path: String,
+    body: Option<impl Serialize>,
+    id: Option<&str>,
+) -> Result<HttpRequest> {
     let body = body.map(|value| serde_json::to_vec(&value)).transpose()?.unwrap_or_default();
     let mut request = HttpRequest::new(method, path, body);
     if let Some(id) = id {
@@ -1016,12 +1063,12 @@ fn request(method: &str, path: String, body: Option<impl Serialize>, id: Option<
     Ok(request)
 }
 
-async fn call(api: &HttpApi, request: HttpRequest) -> Result<serde_json::Value> {
+pub(crate) async fn call(api: &HttpApi, request: HttpRequest) -> Result<serde_json::Value> {
     let path = request.path.clone();
     ants_client::api::http_json(api, request).await?.with_context(|| format!("service route not found: {path}"))
 }
 
-fn output(value: impl Serialize) -> Result<()> {
+pub(crate) fn output(value: impl Serialize) -> Result<()> {
     println!("{}", safe_json(value)?);
     Ok(())
 }
@@ -1165,7 +1212,7 @@ fn question_picks(words: &[String]) -> Vec<ants_proto::Pick> {
     words.iter().map(|word| ants_proto::Pick::parse(word)).collect()
 }
 
-fn client(api: &HttpApi, base: &str, human: &UserId) -> ants_client::client::Client {
+pub(crate) fn client(api: &HttpApi, base: &str, human: &UserId) -> ants_client::client::Client {
     ants_client::client::Client::new(
         std::rc::Rc::new(api.clone()),
         ants_client::client::Session {
@@ -1372,6 +1419,9 @@ pub(crate) async fn run(
     let api = api.with_device(device.jwt.clone(), device.key.clone());
     let base = &device.account;
     let human = &device.human;
+    if command == "assistant" {
+        return crate::remaining::assistant(&api, base, human, &device, &args).await;
+    }
     if command == "renew" {
         return renew(&api, &device, &args).await;
     }
@@ -1444,29 +1494,31 @@ async fn ant_order(api: &HttpApi, base: &str, device: &Device, args: &[String], 
             }
         }
         "set" => AdminOp::Set { changes: ant_setting_changes(api, base, device, args, words, &machine, &ant).await? },
-        "stop-trail" | "resume-trail" => {
-            let run = words.get(2).context("give a run")?.parse()?;
-            if op == "stop-trail" {
-                AdminOp::StopTrail { run }
-            } else {
-                let limits = if admin_limits_given(args) {
-                    let found: ants_proto::TrailRun = serde_json::from_value(
-                        call(
-                            api,
-                            request("GET", path(base, &format!("trail-runs/{}", id(run.as_str()))), None::<()>, None)?,
-                        )
-                        .await?,
-                    )?;
-                    anyhow::ensure!(found.conductor == ant, "run {run} is not conducted by {ant}");
-                    Some(admin_limits(args, found.limits)?)
-                } else {
-                    None
-                };
-                AdminOp::ResumeTrail { run, limits }
-            }
-        }
+        "stop-trail" | "resume-trail" => ant_trail_order(api, base, args, words, &ant, op).await?,
         _ => bail!("unsupported ant operation {op}"),
     };
+    if let AdminOp::Move { to, .. } = &operation
+        && let Some(existing) = active_move(api, base, &ant, &device.human, &machine, &operation).await?
+    {
+        let key = existing.id.to_string();
+        let answer = serde_json::from_value(
+            call(
+                api,
+                request(
+                    "POST",
+                    path(base, &format!("ants/{}/orders/{}/repeat", id(ant.as_str()), existing.id)),
+                    None::<()>,
+                    Some(&key),
+                )?,
+            )
+            .await?,
+        )?;
+        if flag(args, "--no-wait") {
+            return admin_output(answer);
+        }
+        let wait = admin_wait_duration(args, op)?;
+        return admin_output(move_wait(api, base, &ant, &existing.id, (&machine, to), answer, wait).await?);
+    }
     let mut order = AdminOrder::new(device.human.clone(), machine, ant, operation, device.jwt.clone());
     order.signature = data_encoding::BASE64URL_NOPAD.encode(&device.key.sign(&order.signed())?);
     let answer = admin_send(api, base, &order).await?;
@@ -1474,7 +1526,154 @@ async fn ant_order(api: &HttpApi, base: &str, device: &Device, args: &[String], 
         return admin_output(answer);
     }
     let wait = admin_wait_duration(args, op)?;
+    if let AdminOp::Move { to, .. } = &order.op {
+        return admin_output(move_wait(api, base, &order.ant, &order.id, (&order.machine, to), answer, wait).await?);
+    }
     admin_output(admin_wait(api, base, &order.id, answer, wait).await?)
+}
+
+async fn ant_trail_order(
+    api: &HttpApi,
+    base: &str,
+    args: &[String],
+    words: &[String],
+    ant: &UserId,
+    op: &str,
+) -> Result<ants_proto::AdminOp> {
+    let run = words.get(2).context("give a run")?.parse()?;
+    if op == "stop-trail" {
+        return Ok(ants_proto::AdminOp::StopTrail { run });
+    }
+    let limits = if admin_limits_given(args) {
+        let found: ants_proto::TrailRun = serde_json::from_value(
+            call(api, request("GET", path(base, &format!("trail-runs/{}", id(run.as_str()))), None::<()>, None)?)
+                .await?,
+        )?;
+        anyhow::ensure!(found.conductor == *ant, "run {run} is not conducted by {ant}");
+        Some(admin_limits(args, found.limits)?)
+    } else {
+        None
+    };
+    Ok(ants_proto::AdminOp::ResumeTrail { run, limits })
+}
+
+async fn move_history(api: &HttpApi, base: &str, ant: &UserId) -> Result<Vec<ants_proto::AdminOrderItem>> {
+    let mut items = Vec::new();
+    let mut cursor = None;
+    let mut seen = BTreeSet::new();
+    loop {
+        let suffix = cursor.as_deref().map_or_else(String::new, |cursor| format!("&cursor={}", id(cursor)));
+        let page: ants_proto::api::Page<ants_proto::AdminOrderItem> = serde_json::from_value(
+            call(
+                api,
+                request(
+                    "GET",
+                    format!(
+                        "{}?limit={ADMIN_ORDER_PAGE_LIMIT}{suffix}",
+                        path(base, &format!("ants/{}/orders", id(ant.as_str())))
+                    ),
+                    None::<()>,
+                    None,
+                )?,
+            )
+            .await?,
+        )?;
+        items.extend(page.items);
+        if let Some(next) = page.next_cursor {
+            anyhow::ensure!(seen.insert(next.clone()), "admin order history repeated a cursor");
+            cursor = Some(next);
+        } else {
+            break;
+        }
+    }
+    Ok(items)
+}
+
+async fn active_move(
+    api: &HttpApi,
+    base: &str,
+    ant: &UserId,
+    admin: &UserId,
+    machine: &ants_proto::Machine,
+    op: &ants_proto::AdminOp,
+) -> Result<Option<ants_proto::AdminOrderItem>> {
+    let items = move_history(api, base, ant).await?;
+    let mut ids = BTreeSet::new();
+    for item in items.iter().rev() {
+        if ids.contains(&item.id) || item.admin.as_ref() != Some(admin) || item.op.as_ref() != Some(op) {
+            continue;
+        }
+        ids.insert(item.id);
+        let sides: Vec<_> = items.iter().filter(|other| other.id == item.id).collect();
+        if sides.iter().any(|side| {
+            side.machine != *machine && !matches!(op, ants_proto::AdminOp::Move { to, .. } if side.machine == *to)
+        }) {
+            continue;
+        }
+        let ants_proto::AdminOp::Move { to, .. } = op else { continue };
+        if sides.iter().any(|side| side.source.as_ref() == Some(machine) || side.machine == *machine)
+            && sides.iter().all(|side| side.machine == *machine || side.machine == *to)
+        {
+            let ended = sides.iter().any(|side| side.state == ants_proto::OrderState::Refused)
+                || [machine, to].iter().all(|machine| {
+                    sides.iter().any(|side| side.machine == **machine && side.state == ants_proto::OrderState::Applied)
+                });
+            if !ended {
+                return Ok(Some(item.clone()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn move_wait(
+    api: &HttpApi,
+    base: &str,
+    ant: &UserId,
+    id: &uuid::Uuid,
+    machines: (&ants_proto::Machine, &ants_proto::Machine),
+    mut answer: ants_proto::AdminOutcome,
+    wait: Duration,
+) -> Result<ants_proto::AdminOutcome> {
+    let (source, target) = machines;
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut ticker = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        let items = move_history(api, base, ant).await?;
+        let items: Vec<_> = items.into_iter().filter(|item| item.id == *id).collect();
+        if let Some(item) =
+            items.iter().find(|item| item.machine == *source && item.state != ants_proto::OrderState::Pending)
+        {
+            answer = ants_proto::AdminOutcome {
+                id: *id,
+                machine: source.clone(),
+                ant: ant.clone(),
+                admin: item.admin.clone(),
+                on_behalf_of: item.on_behalf_of.clone(),
+                op: item.op.clone(),
+                sent_at: item.sent_at,
+                state: item.state,
+                reason: item.reason.clone(),
+                result: item.result.clone(),
+                decided_at: item.decided_at.unwrap_or(answer.decided_at),
+            };
+        }
+        if let Some(refusal) = items.iter().find(|item| item.state == ants_proto::OrderState::Refused) {
+            answer.state = ants_proto::OrderState::Refused;
+            answer.reason = refusal.reason.clone();
+            break;
+        }
+        if [source, target].iter().all(|machine| {
+            items.iter().any(|item| item.machine == **machine && item.state == ants_proto::OrderState::Applied)
+        }) {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        ticker.tick().await;
+    }
+    Ok(answer)
 }
 
 async fn ant_setting_changes(
@@ -2174,6 +2373,9 @@ async fn dispatch_reads(api: &HttpApi, base: &str, human: &UserId, args: &[Strin
         "board" => {
             let words = words(args);
             let (op, target) = (words.first().map_or("list", String::as_str), words.get(1).map(String::as_str));
+            if matches!(op, "create" | "set" | "pause" | "resume") {
+                return crate::remaining::board(api, base, args).await;
+            }
             if op == "list" {
                 if value(args, "--limit").is_some() || value(args, "--cursor").is_some() {
                     return output(
@@ -2207,21 +2409,32 @@ async fn dispatch_reads(api: &HttpApi, base: &str, human: &UserId, args: &[Strin
         }
         "milestone" => {
             let words = words(args);
+            if words.first().is_some_and(|v| !matches!(v.as_str(), "list" | "show")) {
+                return crate::remaining::milestone(api, base, human, args).await;
+            }
             if words.first().is_some_and(|v| v == "show") {
                 let milestone = words.get(1).context("give a milestone")?.parse()?;
                 let query = ants_proto::ShowMilestoneQuery {
                     milestone,
-                    board: None,
-                    task_scope: Default::default(),
-                    cursor: value(args, "--cursor"),
+                    board: value(args, "--board").map(|v| v.parse()).transpose()?,
+                    task_scope: if flag(args, "--all") {
+                        ants_proto::MilestoneTaskScope::All
+                    } else {
+                        Default::default()
+                    },
+                    cursor: value(args, "--cursor").or_else(|| value(args, "--after")),
                     limit: value(args, "--limit").map(|v| v.parse()).transpose()?,
                 };
                 return output(client(api, base, human).milestone(query).await?);
             }
             let query = ants_proto::ListMilestonesQuery {
-                cursor: value(args, "--cursor").map(|v| v.parse()).transpose()?,
+                cursor: value(args, "--cursor").or_else(|| value(args, "--after")).map(|v| v.parse()).transpose()?,
+                board: value(args, "--board").map(|v| v.parse()).transpose()?,
+                phase: value(args, "--phase")
+                    .map(|v| serde_json::from_value(serde_json::Value::String(v)))
+                    .transpose()?,
+                include_completed: flag(args, "--all"),
                 limit: value(args, "--limit").map(|v| v.parse()).transpose()?,
-                ..Default::default()
             };
             output(client(api, base, human).milestones(query).await?)
         }
@@ -2864,7 +3077,10 @@ fn attachments(args: &[String]) -> Result<Vec<(ants_proto::Attachment, Vec<u8>)>
     Ok(attachments)
 }
 
-async fn revision_read<T: serde::de::DeserializeOwned>(api: &HttpApi, tail: &str) -> Result<(T, Option<String>)> {
+pub(crate) async fn revision_read<T: serde::de::DeserializeOwned>(
+    api: &HttpApi,
+    tail: &str,
+) -> Result<(T, Option<String>)> {
     let answer = api.call(request("GET", tail.to_owned(), None::<()>, None)?).await?;
     if answer.status >= 400 {
         return Err(answer.into_error().into());
@@ -3851,6 +4067,11 @@ async fn task(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> Res
             output(with_evidence(why, &evidence)?)
         }
         "list" | "ready" => task_list(api, base, human, args, op == "ready").await,
+        "history" => bail!("task history has no public route; tracked by ants-9l0"),
+        "add-reference" | "remove-reference" | "add-dependency" | "remove-dependency" | "defer" | "undefer"
+        | "accept" | "reopen" | "note" | "supply-input" | "handoff" | "hold" | "resume" | "abandon" => {
+            crate::remaining::task(api, base, human, args).await
+        }
         "create" => {
             let board = value(args, "--board").context("--board is required")?;
             let title = value(args, "--title")
@@ -3886,29 +4107,40 @@ async fn task(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> Res
                         ants_proto::Resolution::Done
                     },
                     reason: value(args, "--reason").context("--reason is required")?,
-                    verdict: None,
+                    verdict: value(args, "--verdict")
+                        .map(|v| serde_json::from_value(serde_json::Value::String(v)))
+                        .transpose()?,
                     duplicate: Default::default(),
                 },
                 "assign" => ants_proto::TaskChange::Assigned {
-                    to: value(args, "--assignee")
-                        .or_else(|| words.get(2).cloned())
-                        .map(|v| assignee(&v))
-                        .transpose()?,
+                    to: if flag(args, "--no-assignee") {
+                        None
+                    } else {
+                        value(args, "--assignee").or_else(|| words.get(2).cloned()).map(|v| assignee(&v)).transpose()?
+                    },
                     recoverable: flag(args, "--recoverable"),
                 },
                 _ => {
                     if ["--priority", "--area", "--assignee"].iter().any(|name| value(args, name).is_some()) {
-                        bail!("task update --priority/--area/--assignee is tracked by ants-jbg.19");
+                        return crate::remaining::task(api, base, human, args).await;
                     }
                     let (title, body, acceptance) =
                         (value(args, "--title"), value(args, "--body"), value(args, "--acceptance"));
                     let kind = value(args, "--kind")
                         .map(|v| serde_json::from_value(serde_json::Value::String(v)))
                         .transpose()?;
-                    if title.is_none() && body.is_none() && acceptance.is_none() && kind.is_none() {
-                        bail!("give --title, --body, --acceptance or --kind");
+                    let no_trail = if flag(args, "--no-trail") {
+                        Some(true)
+                    } else if flag(args, "--trail") {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    if title.is_none() && body.is_none() && acceptance.is_none() && kind.is_none() && no_trail.is_none()
+                    {
+                        bail!("give --title, --body, --acceptance, --kind or --no-trail");
                     }
-                    ants_proto::TaskChange::Edited { title, body, acceptance, kind, no_trail: None }
+                    ants_proto::TaskChange::Edited { title, body, acceptance, kind, no_trail }
                 }
             };
             let req = TaskRequest::new(&ants_proto::Requester::Human(human.clone()), TaskOp::Change { task, change });
@@ -4041,7 +4273,7 @@ async fn review_evidence(
     Ok(ReviewEvidence { reviews, blockers, review_error: error })
 }
 
-fn task_outcome(outcome: Option<ants_proto::TaskOutcome>) -> Result<()> {
+pub(crate) fn task_outcome(outcome: Option<ants_proto::TaskOutcome>) -> Result<()> {
     use ants_proto::TaskOutcome;
     match outcome {
         Some(TaskOutcome::Refused { refusal }) => bail!("{refusal}"),
@@ -4096,7 +4328,7 @@ async fn task_list(api: &HttpApi, base: &str, human: &UserId, args: &[String], r
     output(page)
 }
 
-fn assignee(value: &str) -> Result<ants_proto::Assignee> {
+pub(crate) fn assignee(value: &str) -> Result<ants_proto::Assignee> {
     if let Some(value) = value.strip_prefix("team:") {
         return Ok(ants_proto::Assignee::Team { team: value.parse()? });
     }
@@ -4108,13 +4340,25 @@ fn assignee(value: &str) -> Result<ants_proto::Assignee> {
 
 async fn trail(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> Result<()> {
     let words = words(args);
-    if value(args, "--file").is_some() {
-        bail!("trail --file is not supported; file-based trail operations are tracked by ants-jbg.19");
-    }
     let (op, target) = (words.first().map_or("list", String::as_str), words.get(1).map(String::as_str));
+    if matches!(op, "save" | "start" | "rm" | "map" | "credit" | "place" | "rate" | "ratings")
+        || op == "tips" && (value(args, "--retire").is_some() || value(args, "--tip").is_some())
+        || op == "run"
+            && (target.is_none()
+                || value(args, "--file").is_some()
+                || value(args, "--goal").is_some()
+                || target.is_some_and(|v| uuid::Uuid::try_parse(v).is_err() && !crate::remaining::trail_run_prefix(v)))
+    {
+        return crate::remaining::trail(api, base, human, args).await;
+    }
+    if op == "show" || op == "run" && target.is_some_and(crate::remaining::trail_run_prefix) {
+        if !crate::remaining::trail_read(api, base, target.context("give a trail or run")?, op == "run").await? {
+            return Ok(());
+        }
+        return crate::remaining::trail(api, base, human, args).await;
+    }
     let (method, tail) = match op {
         "list" => ("GET", "trails".into()),
-        "show" => ("GET", format!("trails/{}", id(target.context("give a trail")?))),
         "tips" => ("GET", format!("trails/{}/tips", id(target.context("give a trail")?))),
         "runs" => ("GET", "trail-runs".into()),
         "run" => ("GET", format!("trail-runs/{}", id(target.context("give a run")?))),

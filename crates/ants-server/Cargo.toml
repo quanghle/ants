@@ -11,6 +11,7 @@ description = "ants: authenticated HTTP service"
 [dependencies]
 ants-client.workspace = true
 ants-proto.workspace = true
+ants-trail.workspace = true
 ants-daemon.workspace = true
 ants-operator.workspace = true
 anyhow.workspace = true

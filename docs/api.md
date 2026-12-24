@@ -269,6 +269,9 @@ omitting that field still reads, with no last firing known.
 admin and server credentials may read it; web, assistant and ant credentials are denied. The `AdminOrderPage` has
 `items` and an optional `next_cursor`; `limit` defaults to 100 (maximum 1000), and an invalid cursor is `400`.
 Items sort oldest first by UUIDv7, then by machine for a move, which has a separate row for its source and target.
+An item's optional `source` names the original signed source for a move copy received only by its target.
+`POST …/ants/{name}/orders/{id}/repeat` is admin-only: it resends the exact stored signed move order for that ant
+and admin, with the same id and per-machine message ids. It does not reconstruct the order or resend other operations.
 Each item has `id`, `machine`, `ant` and `state`, and may have `admin`, `on_behalf_of`, `op`, `sent_at`, `reason`,
 `result` and `decided_at`. A stored outcome takes precedence over a pending copy in the stream; pending rows are
 visible to every human and omit `decided_at`. An empty history returns an empty list; an unavailable store is `503`,
@@ -320,6 +323,8 @@ snapshot. No new SSE scope is needed: read again when `trail-runs` or a step sta
 
 Trail detail is `GET …/trails/{name}` (`SavedTrail`, revision `ETag`, missing `404`). The map is
 `GET …/trail-map` (`TrailMapPage`, filters `from`/`place` and `outcome`, `cursor` and `limit`).
+`POST …/trails` takes `TrailScriptRequest` (`script` and optional `name`) and checks the script without running it;
+it returns `SavedTrail` for the authenticated human to put under its name using the existing save request.
 `PUT …/trail-map/edges/{id}` takes `TrailMapMarkRequest` (`mark`: `pinned`, `banned`, null); an unseen edge
 uses `new` and explicit `edge` or `to` plus optional `from` and `outcome`, or `POST …/trail-map/edges`.
 `PUT …/trail-map/places/{place}` takes `TrailMapPlaceRequest` and requires an explicit `retired` boolean.

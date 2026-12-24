@@ -823,6 +823,14 @@ pub const ROUTES: &[Route] = &[
         &["milestones"],
     ),
     route("GET", "/v1/colonies/{c}/trails", None, "TrailPage", trails(), &["trail-runs"]),
+    route(
+        "POST",
+        "/v1/colonies/{c}/trails",
+        Some("TrailScriptRequest"),
+        "SavedTrail",
+        policy(Auth::Device, HUMAN_WRITE, Some(HumanRow), Some(TrailsRead)),
+        &[],
+    ),
     route("GET", "/v1/colonies/{c}/trails/{name}", None, "SavedTrail", trails(), &["trail-runs"]),
     route(
         "PUT",
@@ -983,6 +991,14 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/v1/colonies/{c}/humans", None, "HumanPage", d(), &["humans"]),
     route("GET", "/v1/colonies/{c}/humans/{name}", None, "HumanEntry", d(), &["humans"]),
     route("GET", "/v1/colonies/{c}/identities", None, "IdentityPage", d(), &["identities"]),
+    route(
+        "POST",
+        "/v1/colonies/{c}/ants/{name}/orders/{id}/repeat",
+        None,
+        "AdminOutcome",
+        policy(Auth::Device, ADMIN, Some(SelfOnly), Some(Capability::Admin)),
+        &["admin:<machine>"],
+    ),
     route(
         "GET",
         "/v1/colonies/{c}/assistants/{human}",

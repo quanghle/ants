@@ -281,6 +281,28 @@ async fn saved_routes(route: &api::Route, http: &TrailHttp<'_>) -> ApiResult<Res
     let name = http.name();
     let parts = http.parts();
     match (route.method, route.path) {
+        ("POST", "/v1/colonies/{c}/trails") => {
+            human(principal)?;
+            let input: api::TrailScriptRequest =
+                serde_json::from_slice(body).map_err(|_| failure(ErrorCode::InvalidRequest))?;
+            let meta = ants_trail::check(&input.script).map_err(|error| trail_refusal(&error.to_string()))?;
+            let name = match input.name {
+                Some(name) => name,
+                None => meta.name.parse().map_err(|error| trail_refusal(&format!("invalid trail name: {error}")))?,
+            };
+            let trail = SavedTrail {
+                name,
+                description: meta.description,
+                phases: meta.phases,
+                places: meta.places,
+                script: input.script,
+                saved_by: Saver::Human { user: principal.user.id.clone() },
+                saved_from: None,
+                saved_at: Utc::now(),
+            };
+            trail.check().map_err(|error| trail_refusal(&error.to_string()))?;
+            json(trail)
+        }
         ("GET", "/v1/colonies/{c}/trails") => {
             let mut items = saved(js, js_domain).await.map_err(internal)?;
             items.sort_by(|a, b| a.name.cmp(&b.name));

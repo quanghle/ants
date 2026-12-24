@@ -26,6 +26,7 @@ create/set/add/remove/delete, owner and repair. Admin orders are public; `ants a
 reads a known id. `ants ant moves` lists active moves; `ants ant avatar` reads or changes identities. The `task`, `board`,
 `milestone`, `colony`, `assistant` and `trail` remaining grammars are shared with `ants-jbg.18.2`;
 porting the commands remains with `ants-jbg.19`; `ants-jbg.19.2` tracks the continuation after #547.
+`ants board create/set/pause/resume` writes the public directory.
 `ants tools approve --rule` explicitly refuses: the public API cannot edit local config or reload a daemon.
 `ants tools reject ID --note TEXT` sends a note after the rejection succeeds.
 `ants digest [--since DUR]` waits for and prints the summary; `24h` is the default and `0` includes all retained entries.

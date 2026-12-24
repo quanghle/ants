@@ -431,6 +431,7 @@ dependencies = [
  "ants-operator",
  "ants-proto",
  "ants-test-support",
+ "ants-trail",
  "anyhow",
  "async-nats",
  "chrono",

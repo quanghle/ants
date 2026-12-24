@@ -1433,7 +1433,95 @@ async fn assert_admin_writes(
         }
     }
     drop(orders);
+    assert_move_reuse(address, admin, human, js).await;
     assert_admin_set_and_refusal(address, admin, human, js).await;
+}
+
+async fn assert_move_reuse(
+    address: std::net::SocketAddr,
+    admin: &std::path::Path,
+    human: &std::path::Path,
+    js: &async_nats::jetstream::Context,
+) {
+    use ants_proto::{AdminOp, AdminOrder, AdminOutcome};
+    let text = std::fs::read_to_string(admin).unwrap();
+    let jwt = text.lines().nth(1).unwrap().to_owned();
+    let key = nkeys::KeyPair::from_seed(text.lines().nth(5).unwrap()).unwrap();
+    let ant = "cli-move-reuse".parse().unwrap();
+    let source = "mini".parse().unwrap();
+    let target = "other".parse().unwrap();
+    let op = AdminOp::Move { to: target, settings: serde_json::Map::new(), check: false, ignore_missing: false };
+    let mut order = AdminOrder::new("alice".parse().unwrap(), source, ant, op, jwt);
+    order.signature = data_encoding::BASE64URL_NOPAD.encode(&key.sign(&order.signed()).unwrap());
+    let target = match &order.op {
+        AdminOp::Move { to, .. } => to,
+        _ => unreachable!(),
+    };
+    let subject = ants_proto::subject::admin_order(target, &order.ant);
+    let message = async_nats::jetstream::message::PublishMessage::build()
+        .payload(serde_json::to_vec(&order).unwrap().into())
+        .message_id(order.message_id(&subject));
+    js.send_publish(subject, message).await.unwrap().await.unwrap();
+    let command = ["ant", "move", "cli-move-reuse", "--machine", "mini", "--to", "other", "--wait", "0s"];
+    let output = cli(address.port(), human, &command).await;
+    assert!(!output.status.success());
+    let output = cli(address.port(), admin, &command).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let answer: AdminOutcome = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(answer.id, order.id);
+    let output = cli(address.port(), admin, &command).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(serde_json::from_slice::<AdminOutcome>(&output.stdout).unwrap().id, order.id);
+    for machine in [&order.machine, target] {
+        let subject = ants_proto::subject::admin_order(machine, &order.ant);
+        let stored =
+            js.get_stream(ants_proto::STREAM).await.unwrap().get_last_raw_message_by_subject(&subject).await.unwrap();
+        assert_eq!(serde_json::from_slice::<AdminOrder>(&stored.payload).unwrap(), order);
+    }
+    for different in [
+        vec!["--machine", "different"],
+        vec!["--to", "different"],
+        vec!["--check"],
+        vec!["--ignore-missing"],
+        vec!["--model", "one"],
+    ] {
+        let mut args = vec!["ant", "move", "cli-move-reuse", "--machine", "mini", "--to", "other", "--no-wait"];
+        if different[0] == "--machine" || different[0] == "--to" {
+            let at = args.iter().position(|v| *v == different[0]).unwrap();
+            args[at + 1] = different[1];
+        } else {
+            args.extend(&different);
+        }
+        let output = cli(address.port(), admin, &args).await;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_ne!(serde_json::from_slice::<AdminOutcome>(&output.stdout).unwrap().id, order.id);
+    }
+    let output = cli(
+        address.port(),
+        admin,
+        &["ant", "move", "cli-move-other", "--machine", "mini", "--to", "other", "--no-wait"],
+    )
+    .await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_ne!(serde_json::from_slice::<AdminOutcome>(&output.stdout).unwrap().id, order.id);
+    let output =
+        cli(address.port(), admin, &["ant", "pause", "cli-move-reuse", "--machine", "mini", "--no-wait"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_ne!(serde_json::from_slice::<AdminOutcome>(&output.stdout).unwrap().id, order.id);
+    let kv = js.get_key_value(ants_proto::MACHINES_BUCKET).await.unwrap();
+    for machine in [&order.machine, target] {
+        let mut outcome = AdminOutcome::of(&order, ants_proto::OrderState::Applied, None, None);
+        outcome.machine = machine.clone();
+        kv.put(outcome.key(), serde_json::to_vec(&outcome).unwrap().into()).await.unwrap();
+    }
+    let output = cli(
+        address.port(),
+        admin,
+        &["ant", "move", "cli-move-reuse", "--machine", "mini", "--to", "other", "--no-wait"],
+    )
+    .await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_ne!(serde_json::from_slice::<AdminOutcome>(&output.stdout).unwrap().id, order.id);
 }
 
 async fn assert_admin_set_and_refusal(
@@ -1974,6 +2062,105 @@ async fn task_stores(js: &async_nats::jetstream::Context) {
 }
 
 #[tokio::test]
+async fn cli_board_writes_persist_and_refuse_in_a_real_service() {
+    use ants_daemon::records::direct_kv::{DirectKv, Lookup};
+    use ants_proto::{Board, HumanEntry, Team, TeamDirectory};
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let account = KeyPair::new_account();
+    let human = KeyPair::new_user();
+    let server = KeyPair::new_user();
+    let dir = ants_test_support::scratch_dir("cli-api-board-writes");
+    let user_creds = dir.join("alice.creds");
+    let service_creds = dir.join("server.creds");
+    creds(&user_creds, &jwt(&account, &human, "alice", false), &human);
+    creds(&service_creds, &jwt(&account, &server, "server", true), &server);
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    task_stores(&js).await;
+    let teams = DirectKv::whole(&js, None, ants_proto::TEAMS_BUCKET).await.unwrap();
+    let mut team = Team::unled("team".parse().unwrap(), "alice".parse().unwrap());
+    team.members = ["dev-a".parse().unwrap()].into();
+    teams
+        .put(ants_proto::TEAM_DIRECTORY_KEY, serde_json::to_vec(&TeamDirectory { teams: vec![team] }).unwrap())
+        .await
+        .unwrap();
+    let humans = DirectKv::whole(&js, None, ants_proto::HUMANS_BUCKET).await.unwrap();
+    humans.put("alice", serde_json::to_vec(&HumanEntry::new("alice".parse().unwrap())).unwrap()).await.unwrap();
+    let identities = DirectKv::whole(&js, None, ants_proto::IDENTITIES_BUCKET).await.unwrap();
+    identities.put("dev-a", b"{}".to_vec()).await.unwrap();
+    let port = ants_test_support::free_port();
+    let config = Config::parse(&format!(
+        "[server]\nlisten = \"127.0.0.1:{port}\"\ncolony = \"{}\"\nstate_dir = \"{}\"\nnats = \"{}\"\ncreds = \"{}\"",
+        account.public_key(),
+        dir.display(),
+        nats.url,
+        service_creds.display()
+    ))
+    .unwrap();
+    let running = tokio::spawn(async move { Service::new(config).unwrap().run().await.unwrap() });
+    ants_test_support::eventually("board CLI service", async || {
+        tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok()
+    })
+    .await;
+    let output = cli(
+        port,
+        &user_creds,
+        &[
+            "board",
+            "create",
+            "new",
+            "--title",
+            "New",
+            "--team",
+            "team",
+            "--description",
+            "before",
+            "--review",
+            "code=ant:dev-a",
+        ],
+    )
+    .await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let board: Board = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(board.title, "New");
+    assert_eq!(board.owner.as_str(), "alice");
+    assert_eq!(board.reviews[0].by, ants_proto::Assignee::Ant { ant: "dev-a".parse().unwrap() });
+    let boards = DirectKv::whole(&js, None, ants_proto::BOARDS_BUCKET).await.unwrap();
+    let (Lookup::Value(stored), _) = boards.lookup_last("new").await.unwrap() else { panic!("missing board") };
+    assert_eq!(serde_json::from_slice::<Board>(&stored).unwrap(), board);
+    let output = cli(port, &user_creds, &["board", "create", "new", "--title", "Duplicate", "--team", "team"]).await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("conflict"));
+    let output =
+        cli(port, &user_creds, &["board", "set", "new", "--title", "Changed", "--no-description", "--no-reviews"])
+            .await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let board: Board = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(board.title, "Changed");
+    assert!(board.description.is_none() && board.reviews.is_empty());
+    let output = cli(port, &user_creds, &["board", "set", "new", "--team", "absent"]).await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("refused"));
+    let output = cli(port, &user_creds, &["board", "pause", "new"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let board: Board = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(board.paused.as_ref().unwrap().by.as_str(), "alice");
+    let (Lookup::Value(stored), _) = boards.lookup_last("new").await.unwrap() else { panic!("missing board") };
+    assert_eq!(serde_json::from_slice::<Board>(&stored).unwrap(), board);
+    let output = cli(port, &user_creds, &["board", "pause", "new"]).await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("conflict"));
+    let output = cli(port, &user_creds, &["board", "resume", "new"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(serde_json::from_slice::<Board>(&output.stdout).unwrap().paused.is_none());
+    let output = cli(port, &user_creds, &["board", "resume", "new"]).await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("conflict"));
+    running.abort();
+    let _ = running.await;
+    ants_test_support::remove_scratch(&dir);
+}
+
+#[tokio::test]
 async fn cli_task_create_and_change_persist_in_a_real_service() {
     use ants_proto::{TaskChange, TaskOutcome, TaskRecord};
     let Some(nats) = ants_test_support::NatsServer::start() else { return };
@@ -2075,6 +2262,300 @@ async fn cli_task_create_and_change_persist_in_a_real_service() {
     running.abort();
     let _ = running.await;
     ants_test_support::remove_scratch(&dir);
+}
+
+#[tokio::test]
+async fn cli_remaining_public_writes_persist_and_refuse_in_a_real_service() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let account = KeyPair::new_account();
+    let human = KeyPair::new_user();
+    let server = KeyPair::new_user();
+    let dir = ants_test_support::scratch_dir("cli-remaining-public");
+    let user_creds = dir.join("alice.creds");
+    let service_creds = dir.join("server.creds");
+    creds(&user_creds, &jwt(&account, &human, "alice", false), &human);
+    creds(&service_creds, &jwt(&account, &server, "server", true), &server);
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    js.create_stream(async_nats::jetstream::stream::Config {
+        name: ants_proto::STREAM.into(),
+        subjects: vec!["ants.>".into()],
+        allow_direct: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    task_stores(&js).await;
+    for bucket in [
+        ants_proto::TRAILS_BUCKET,
+        ants_proto::TRAIL_MAP_BUCKET,
+        ants_proto::TRAIL_TIPS_BUCKET,
+        ants_proto::TRAIL_RATINGS_BUCKET,
+        ants_proto::TRAIL_RUNS_BUCKET,
+    ] {
+        js.create_key_value(async_nats::jetstream::kv::Config {
+            bucket: bucket.into(),
+            history: 16,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+    let port = ants_test_support::free_port();
+    let config = Config::parse(&format!(
+        "[server]\nlisten = \"127.0.0.1:{port}\"\ncolony = \"{}\"\nstate_dir = \"{}\"\nnats = \"{}\"\ncreds = \"{}\"",
+        account.public_key(),
+        dir.display(),
+        nats.url,
+        service_creds.display()
+    ))
+    .unwrap();
+    let running = tokio::spawn(async move { Service::new(config).unwrap().run().await.unwrap() });
+    ants_test_support::eventually("remaining public CLI service", async || {
+        tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok()
+    })
+    .await;
+    let output = cli(port, &user_creds, &["task", "create", "--board", "demo", "--title", "first"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let ants_proto::TaskOutcome::Applied { task, .. } = serde_json::from_slice(&output.stdout).unwrap() else {
+        panic!()
+    };
+    let output = cli(port, &user_creds, &["task", "update", task.as_str(), "--priority", "1", "--area", "cli"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let output = cli(port, &user_creds, &["task", "show", task.as_str()]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let shown: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(shown["task"]["priority"], 1);
+    assert_eq!(shown["task"]["area"], "cli");
+    let output = cli(port, &user_creds, &["task", "history", task.as_str()]).await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("ants-9l0"));
+    let output = cli(port, &user_creds, &["board", "create", "new"]).await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("give --title"));
+    let output =
+        cli(port, &user_creds, &["milestone", "create", "Release", "--board", "demo", "--release-version", "1.0"])
+            .await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let ants_proto::TaskOutcome::MilestoneApplied { milestone, .. } = serde_json::from_slice(&output.stdout).unwrap()
+    else {
+        panic!()
+    };
+    let output = cli(port, &user_creds, &["milestone", "scope-add", milestone.as_str(), task.as_str()]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let output = cli(port, &user_creds, &["milestone", "remove", milestone.as_str(), task.as_str(), "--preview"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("digest"));
+    let output = cli(port, &user_creds, &["milestone", "scope-add", milestone.as_str(), "demo-missing"]).await;
+    assert!(!output.status.success());
+    assert_candidate_verification(port, &user_creds, &js, &milestone, &task).await;
+    let output = cli(port, &user_creds, &["assistant", "set", "dev-a"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let output = cli(port, &user_creds, &["assistant", "show", "--json"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["assistant"], "dev-a");
+    let output = cli(port, &user_creds, &["assistant", "allow", "dev-a/execute:cargo test*", "--json"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let output = cli(port, &user_creds, &["assistant", "confirm", "dev-a/00000000-0000-7000-8000-000000000001"]).await;
+    assert!(!output.status.success());
+    assert_remaining_trails(port, &user_creds, &js, &dir).await;
+    running.abort();
+    let _ = running.await;
+    ants_test_support::remove_scratch(&dir);
+}
+
+async fn assert_candidate_verification(
+    port: u16,
+    creds: &std::path::Path,
+    js: &async_nats::jetstream::Context,
+    milestone: &ants_proto::MilestoneId,
+    task: &ants_proto::TaskId,
+) {
+    let output = cli(port, creds, &["task", "create", "--board", "demo", "--title", "second"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let ants_proto::TaskOutcome::Applied { task: second, .. } = serde_json::from_slice(&output.stdout).unwrap() else {
+        panic!()
+    };
+    let output = cli(port, creds, &["milestone", "activate", milestone.as_str()]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let output = cli(port, creds, &["milestone", "freeze", milestone.as_str(), "--reason", "cut"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let commit = "a".repeat(40);
+    for op in ["record", "verify"] {
+        let mut command = vec!["milestone", "candidate", op, milestone.as_str(), "demo", "1.0", &commit];
+        if op == "verify" {
+            command.extend(["--task", task.as_str(), "--task", second.as_str()]);
+        }
+        let output = cli(port, creds, &command).await;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+    let kv = ants_daemon::records::direct_kv::DirectKv::whole(js, None, ants_proto::TASKS_BUCKET).await.unwrap();
+    let (ants_daemon::records::direct_kv::Lookup::Value(record), rev) = kv.lookup_last(&milestone.key()).await.unwrap()
+    else {
+        panic!("missing milestone")
+    };
+    let record = ants_proto::MilestoneRecord::read(&record, milestone, rev).unwrap();
+    let verified = &record.milestone.boards[&"demo".parse().unwrap()].candidate.as_ref().unwrap().verified;
+    assert_eq!(verified.as_ref().unwrap().tasks, [task.clone(), second.clone()].into());
+    let output = cli(
+        port,
+        creds,
+        &[
+            "milestone",
+            "candidate",
+            "verify",
+            milestone.as_str(),
+            "demo",
+            "1.0",
+            &commit,
+            "--task",
+            task.as_str(),
+            "--task",
+            task.as_str(),
+        ],
+    )
+    .await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("a verification names each task once"));
+}
+
+async fn assert_remaining_trails(
+    port: u16,
+    creds: &std::path::Path,
+    js: &async_nats::jetstream::Context,
+    dir: &std::path::Path,
+) {
+    let script = dir.join("sample.py");
+    std::fs::write(
+        &script,
+        "meta = {\"name\": \"sample\", \"description\": \"sample\", \"phases\": [], \"waypoints\": {\"a\": {\"description\": \"a\"}, \"b\": {\"description\": \"b\"}}}\nasync def a(state):\n    return state\nasync def b(state):\n    return state\n",
+    ).unwrap();
+    let output = cli(port, creds, &["trail", "save", script.to_str().unwrap()]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    std::fs::write(
+        &script,
+        "meta = {\"name\": \"other\", \"description\": \"other\", \"phases\": [], \"waypoints\": {\"b\": {\"description\": \"b\"}}}\nasync def b(state):\n    return state\n",
+    ).unwrap();
+    let output = cli(port, creds, &["trail", "save", script.to_str().unwrap()]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let output = cli(port, creds, &["trail", "show", "sample"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["name"], "sample");
+    std::fs::write(&script, "invalid script !").unwrap();
+    let output = cli(port, creds, &["trail", "save", script.to_str().unwrap()]).await;
+    assert!(!output.status.success());
+    let run = trail_record();
+    let kv = js.get_key_value(ants_proto::TRAIL_RUNS_BUCKET).await.unwrap();
+    kv.put(run.key(), serde_json::to_vec(&run).unwrap().into()).await.unwrap();
+    let thread = run.thread.to_string();
+    let client = js.client();
+    let mut requests =
+        ants_daemon::bus::relayed::subscribe(&client, ants_proto::subject::trail(&run.conductor)).await.unwrap();
+    client.flush().await.unwrap();
+    let output = cli(port, creds, &["trail", "run", "sample", "--ant", "dev-a", "--thread", &thread]).await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--yes starts it without asking"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("steps:      50"));
+    let output = cli(port, creds, &["trail", "start", "sample", "--ant", "dev-a", "--json"]).await;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("steps:      50"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--yes starts it without asking"));
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(100), requests.next()).await.is_err());
+    let output = cli(port, creds, &["trail", "run", run.run.as_str()]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["run"], run.run.as_str());
+    let output = cli(port, creds, &["trail", "show", run.run.as_str()]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["run"], run.run.as_str());
+    let run_id = run.run.clone();
+    let relay = tokio::spawn(async move {
+        let message = requests.next().await.unwrap();
+        let request: ants_proto::TrailRequest = serde_json::from_slice(&message.payload).unwrap();
+        assert!(matches!(&request.action, ants_proto::TrailAction::Start { thread, .. } if thread == &run.thread));
+        let reply = request.answer(ants_proto::TrailOutcome::Started { run: run.run.clone() });
+        client.publish(reply.subject(), serde_json::to_vec(&reply).unwrap().into()).await.unwrap();
+        client.flush().await.unwrap();
+    });
+    let output =
+        cli(port, creds, &["trail", "run", "sample", "--ant", "dev-a", "--yes", "--thread", &thread, "--json"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("steps:      50"));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+        json!({"run": run_id, "conductor": "dev-a", "thread": thread})
+    );
+    relay.await.unwrap();
+    assert_trail_map(port, creds).await;
+    assert_trail_retirement(port, creds, js, &run_id).await;
+    let output = cli(port, creds, &["trail", "rm", "sample"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let output = cli(port, creds, &["trail", "show", "sample"]).await;
+    assert!(!output.status.success());
+}
+
+async fn assert_trail_map(port: u16, creds: &std::path::Path) {
+    let output = cli(port, creds, &["trail", "map"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let output = cli(port, creds, &["trail", "map", "sample@a"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["items"].as_array().unwrap().is_empty()
+    );
+    let edge =
+        ants_proto::MapEdge { from: Some("sample@a".parse().unwrap()), outcome: None, to: "other@b".parse().unwrap() };
+    let output = cli(port, creds, &["trail", "map", "pin", "sample@a", "other@b"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["id"], edge.id());
+    let output = cli(port, creds, &["trail", "map", "sample@a"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let listed = serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap();
+    assert_eq!(listed["items"][0]["id"], edge.id());
+    let output = cli(port, creds, &["trail", "map", "ban", &edge.id()]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["mark"]["mark"], "banned");
+    let output = cli(port, creds, &["trail", "map", "unpin", "--edge", &edge.id()]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let output = cli(port, creds, &["trail", "map", "pin", "--from", "sample@a", "--to", "other@b"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["id"], edge.id());
+}
+
+async fn assert_trail_retirement(
+    port: u16,
+    creds: &std::path::Path,
+    js: &async_nats::jetstream::Context,
+    run: &ants_proto::RunId,
+) {
+    let tip = ants_proto::TrailTip {
+        trail: "sample".parse().unwrap(),
+        id: "k3f7q2ab".parse().unwrap(),
+        writer: "dev-a".parse().unwrap(),
+        text: "test retirement".into(),
+        tip_key: None,
+        run: run.clone(),
+        script: ants_proto::script_sha256("1"),
+        written_at: chrono::Utc::now(),
+        retired: None,
+    };
+    let tips = js.get_key_value(ants_proto::TRAIL_TIPS_BUCKET).await.unwrap();
+    tips.put(tip.key(), serde_json::to_vec(&tip).unwrap().into()).await.unwrap();
+    let output = cli(port, creds, &["trail", "tips", "sample", "--retire", "k3f7q2ab"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let retired = tips.guarded_get(&tip.retired_key()).await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<ants_proto::TipRetired>(&retired).unwrap().by.as_ref().unwrap().as_str(),
+        "alice"
+    );
+    for id in ["k3f7q2ab", "k3f7q2ac"] {
+        let output = cli(port, creds, &["trail", "tips", "sample", "--retire", id, "--writer", "dev-a"]).await;
+        assert!(!output.status.success());
+        let expected = if id == "k3f7q2ab" { "refused" } else { "service route not found" };
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 async fn assert_task_kind(

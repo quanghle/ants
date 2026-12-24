@@ -653,6 +653,7 @@ impl Service {
                 | "/v1/colonies/{c}/ants/{name}/orders"
                 | "/v1/colonies/{c}/ants/{name}/queue"
                 | "/v1/colonies/{c}/humans"
+                | "/v1/colonies/{c}/ants/{name}/orders/{id}/repeat"
                 | "/v1/colonies/{c}/humans/{name}"
                 | "/v1/colonies/{c}/identities"
                 | "/v1/colonies/{c}/teams"

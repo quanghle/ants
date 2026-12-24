@@ -60,6 +60,7 @@ pub(crate) async fn handle(
         ("GET", "/v1/colonies/{c}/ants/{name}/orders") => routes.orders(path).await,
         ("GET", "/v1/colonies/{c}/ants/{name}/queue") => routes.queue(path).await,
         ("GET", "/v1/colonies/{c}/humans") => routes.humans(path).await,
+        ("POST", "/v1/colonies/{c}/ants/{name}/orders/{id}/repeat") => routes.repeat_order(path).await,
         ("GET", "/v1/colonies/{c}/humans/{name}") => routes.human(path).await,
         ("GET", "/v1/colonies/{c}/identities") => routes.identities(path).await,
         ("GET", "/v1/colonies/{c}/teams") => routes.teams().await,
@@ -509,6 +510,83 @@ impl Routes<'_> {
         .await
         .map_err(unavailable)?;
         page(path, history.items())
+    }
+
+    async fn repeat_order(&self, path: &str) -> ApiResult<Response<Body>> {
+        let ant = name(path)?;
+        let id = parameter(path, 7)?.parse::<uuid::Uuid>().map_err(|_| failure(ErrorCode::InvalidRequest))?;
+        let mut found = None;
+        reading::read_back(
+            self.js,
+            "",
+            Reading::Gets,
+            &subject::admin_orders_to(&ant),
+            DeliverPolicy::All,
+            |_, _, subject, payload| {
+                if let Some((machine, found_ant)) = subject::parse_admin_order(subject)
+                    && found_ant == ant
+                    && let Ok(order) = serde_json::from_slice::<AdminOrder>(payload)
+                    && order.id == id
+                    && order.ant == ant
+                    && (order.machine == machine
+                        || matches!(&order.op, ants_proto::AdminOp::Move { to, .. } if *to == machine))
+                {
+                    found = Some(order);
+                }
+                ControlFlow::Continue(())
+            },
+        )
+        .await
+        .map_err(unavailable)?;
+        let order = found.ok_or_else(|| failure(ErrorCode::NotFound))?;
+        if order.admin != self.principal.user.id
+            || order.signing_key().as_deref() != Some(self.principal.user.public_key.as_str())
+        {
+            return Err(failure(ErrorCode::NotYours));
+        }
+        if !matches!(order.op, ants_proto::AdminOp::Move { .. }) {
+            return Err(failure(ErrorCode::InvalidRequest));
+        }
+        let account = colony_account(path)?;
+        order
+            .verify(&order.subject(), [account.as_str()], |_| false, Utc::now())
+            .map_err(|_| failure(ErrorCode::BadSignature))?;
+        let kv = DirectKv::whole(self.js, self.domain, MACHINES_BUCKET).await.map_err(unavailable)?;
+        let mut outcomes = Vec::new();
+        for subject in order.subjects() {
+            if let Some((machine, _)) = subject::parse_admin_order(&subject)
+                && let (Lookup::Value(bytes), _) =
+                    kv.lookup_last(&ants_proto::admin_outcome_key(&machine, &ant, &id)).await.map_err(unavailable)?
+            {
+                let value: AdminOutcome = serde_json::from_slice(&bytes).map_err(unavailable)?;
+                if value.id == id && value.machine == machine && value.ant == ant {
+                    outcomes.push(value);
+                }
+            }
+        }
+        if let Some(refused) = outcomes.iter().find(|value| value.state == ants_proto::OrderState::Refused) {
+            return json(refused.clone());
+        }
+        if outcomes.len() == 2 && outcomes.iter().all(|value| value.state == ants_proto::OrderState::Applied) {
+            return json(
+                outcomes
+                    .iter()
+                    .find(|value| value.machine == order.machine)
+                    .cloned()
+                    .unwrap_or_else(|| outcomes[0].clone()),
+            );
+        }
+        let body = serde_json::to_vec(&order).map_err(unavailable)?;
+        for subject in order.subjects() {
+            let message = jetstream::message::PublishMessage::build()
+                .payload(body.clone().into())
+                .message_id(order.message_id(&subject));
+            self.js.send_publish(subject, message).await.map_err(unavailable)?.await.map_err(unavailable)?;
+        }
+        if let Some((outcome, _)) = outcome(&kv, &id, Some(&order.machine)).await? {
+            return json(outcome);
+        }
+        json(AdminOutcome::of(&order, OrderState::Pending, None, None))
     }
 }
 

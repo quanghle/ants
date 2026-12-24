@@ -246,6 +246,14 @@ pub struct TrailRateRequest {
     pub why: String,
 }
 
+/// A script the service checks without running, saved under its meta name unless `name` is supplied.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct TrailScriptRequest {
+    pub script: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<crate::TrailName>,
+}
+
 /// The trails rated by a run, and those it took that are no longer saved.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct TrailRateReply {

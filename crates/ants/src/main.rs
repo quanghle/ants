@@ -5,6 +5,7 @@ use clap::{Parser, Subcommand};
 
 mod completions;
 mod http;
+mod remaining;
 mod remote;
 
 #[derive(Parser)]
@@ -77,6 +78,8 @@ enum Command {
     Milestone(remote::Milestone),
     /// Read and manage trails.
     Trail(remote::Trail),
+    /// Manage the human's assistant and consent.
+    Assistant(remote::Assistant),
     /// Manage reminders.
     Remind(remote::Remind),
     /// Read or change notification preferences.
@@ -167,6 +170,7 @@ async fn run() -> Result<()> {
                 Command::Board(a) => ("board", a.into()),
                 Command::Milestone(a) => ("milestone", a.into()),
                 Command::Trail(a) => ("trail", a.into()),
+                Command::Assistant(a) => ("assistant", a.into()),
                 Command::Remind(a) => ("remind", a.into()),
                 Command::Notify(a) => ("notify", a.into()),
                 Command::Spend(a) => ("spend", a.into()),

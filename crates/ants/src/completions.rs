@@ -66,23 +66,96 @@ pub(crate) fn thread_target(current: &OsStr) -> Vec<CompletionCandidate> {
 }
 
 pub(crate) fn task_operations(current: &OsStr) -> Vec<CompletionCandidate> {
-    matching(current, ["list", "ready", "show", "why", "create", "close", "update", "assign"].map(str::to_owned))
+    matching(
+        current,
+        [
+            "list",
+            "ready",
+            "show",
+            "why",
+            "history",
+            "create",
+            "close",
+            "update",
+            "assign",
+            "add-reference",
+            "remove-reference",
+            "add-dependency",
+            "remove-dependency",
+            "defer",
+            "undefer",
+            "accept",
+            "reopen",
+            "note",
+            "supply-input",
+            "handoff",
+            "hold",
+            "resume",
+            "abandon",
+        ]
+        .map(str::to_owned),
+    )
 }
 
 pub(crate) fn board_operations(current: &OsStr) -> Vec<CompletionCandidate> {
-    matching(current, ["list", "show", "tasks", "blockers"].map(str::to_owned))
+    matching(current, ["list", "show", "tasks", "blockers", "create", "set", "pause", "resume"].map(str::to_owned))
 }
 
 pub(crate) fn channel_operations(current: &OsStr) -> Vec<CompletionCandidate> {
-    matching(current, ["list", "show", "set", "add", "remove", "notify"].map(str::to_owned))
+    matching(current, ["list", "show", "create", "set", "add", "remove", "delete", "notify"].map(str::to_owned))
 }
 
 pub(crate) fn team_operations(current: &OsStr) -> Vec<CompletionCandidate> {
-    matching(current, ["list", "show", "create", "set", "add", "remove", "delete"].map(str::to_owned))
+    matching(current, ["list", "show", "create", "set", "add", "remove", "delete", "repair"].map(str::to_owned))
+}
+
+pub(crate) fn milestone_operations(current: &OsStr) -> Vec<CompletionCandidate> {
+    matching(
+        current,
+        [
+            "list",
+            "show",
+            "create",
+            "invite",
+            "accept",
+            "decline",
+            "leave",
+            "remove",
+            "scope-add",
+            "blocker",
+            "target",
+            "attest-containment",
+            "resolve-disarm",
+            "activate",
+            "freeze",
+            "complete",
+            "focus",
+            "policy",
+            "exception",
+            "candidate",
+            "carryover",
+            "resolve-late-merge",
+        ]
+        .map(str::to_owned),
+    )
+}
+
+pub(crate) fn assistant_operations(current: &OsStr) -> Vec<CompletionCandidate> {
+    matching(
+        current,
+        ["show", "set", "clear", "allow", "confirm", "seal", "enable", "disable", "key"].map(str::to_owned),
+    )
 }
 
 pub(crate) fn trail_operations(current: &OsStr) -> Vec<CompletionCandidate> {
-    matching(current, ["list", "show", "tips", "runs", "run", "stop", "resume"].map(str::to_owned))
+    matching(
+        current,
+        [
+            "list", "show", "tips", "runs", "run", "stop", "resume", "save", "start", "rm", "map", "credit", "place",
+            "rate", "ratings",
+        ]
+        .map(str::to_owned),
+    )
 }
 
 pub(crate) fn login_operations(current: &OsStr) -> Vec<CompletionCandidate> {
