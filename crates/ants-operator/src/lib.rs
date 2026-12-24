@@ -19,7 +19,7 @@ mod files;
 mod forge;
 mod http;
 mod shared;
-mod text;
+pub(crate) use ants_tui::text;
 
 // Channels, teams, tasks and tool requests.
 mod channel;

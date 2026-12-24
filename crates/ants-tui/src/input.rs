@@ -1,10 +1,10 @@
 //! A text being edited and the cursor in it, taking keys as a shell's line does: the command bar's text
-//! ([`super::command::Bar`], which adds lines between, moving up and down them, and long pastes shown as placeholders)
+//! (the command bar adds lines between, moving up and down them, and long pastes shown as placeholders)
 //! and every other text input's, which takes pastes on one line.
 
 use unicode_width::UnicodeWidthChar as _;
 
-use super::model::Key;
+use crate::key::Key;
 
 /// The first of the private-use characters standing in the text for the pastes shown as placeholders.
 pub const PASTED: u32 = 0xF_0000;
@@ -66,7 +66,7 @@ impl Input {
         self.cursor
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_cursor(&mut self, at: usize) {
         self.cursor = at.min(self.chars.len());
     }
@@ -282,7 +282,7 @@ impl Input {
         true
     }
 
-    /// The text on one line with [`CARET`] at the cursor, at most `room` columns of it: as much of the text before the
+    /// The text on one line with `CARET` at the cursor, at most `room` columns of it: as much of the text before the
     /// cursor as fits, then of the text after it.
     pub fn caret(&self, room: usize) -> String {
         let room = room.max(1) - 1;
@@ -311,7 +311,7 @@ impl Input {
 }
 
 /// A key or a paste, as [`exercise`] gives an input.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, Copy)]
 pub enum Typed<'a> {
     Key(Key),
@@ -320,7 +320,7 @@ pub enum Typed<'a> {
 
 /// Run on an input the keys every input takes alike: "say hi" typed, Left twice, Ctrl-W, "a b " pasted, Right, Ctrl-A
 /// and "X" typed, which leave "Xa b hi".
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn exercise(mut input: impl FnMut(Typed)) -> &'static str {
     "say hi".chars().for_each(|c| input(Typed::Key(Key::Char(c))));
     input(Typed::Key(Key::Left));

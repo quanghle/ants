@@ -31,13 +31,13 @@ mod frame;
 mod held;
 mod help;
 mod home;
+mod host;
 mod hyperlinks;
 mod images;
-mod input;
+pub(crate) use ants_tui::{input, markdown, select, style};
 mod interrupt;
 mod keymap;
 mod listed;
-mod markdown;
 mod mcp;
 mod memories;
 mod milestones;
@@ -55,12 +55,10 @@ mod react;
 mod reads;
 mod remind;
 mod search;
-mod select;
 mod settings;
 mod snooze;
 mod status;
 mod steps;
-pub(crate) mod style;
 mod team;
 mod terminal;
 #[cfg(test)]
@@ -89,16 +87,18 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, Ke
 use self::acts::Acts;
 use self::colonies::Colonies;
 use self::exec::{Exec, Finished};
+use self::host::{BusHost, BusRead, Command};
 use self::model::{Action, Key, Level, Model};
 use self::reads::Reads;
 use self::search::Searches;
 use self::watched::Watched;
 use crate::auth::team_dir;
 use crate::credentials::approver;
-use crate::live::{self, Feed, Screen};
+use crate::live::{self, Screen};
 use crate::messages::{compose, progress};
 use crate::people::{presence, sealed};
 use crate::threads::thread_meta;
+use ants_tui::host::Host as _;
 
 pub use self::status::run as status;
 
@@ -334,10 +334,7 @@ async fn session(
             milestones: milestones::io::Io::new(crate::shared::client(nats, ctx.client.clone(), "ants-chat")),
         };
         let chat = Chat {
-            feed,
-            reads,
-            watched,
-            exec: Exec::new(ctx),
+            host: BusHost::new(feed, reads, Exec::new(ctx), watched),
             model,
             handover: None,
             attention: terminal::Attention::new(cli.notify),
@@ -478,10 +475,7 @@ fn key_of(key: KeyEvent) -> Option<Key> {
 
 /// The UI: what it shows, and what it reads it from.
 struct Chat {
-    feed: Feed,
-    reads: Reads,
-    exec: Exec,
-    watched: Watched,
+    host: BusHost,
     model: Model,
     /// What to hand the terminal over to next.
     handover: Option<Handover>,
@@ -537,7 +531,7 @@ impl Chat {
             .update(&home::waiting(&self.model.data, Utc::now()), &mut std::io::stdout())
             .context("announcing waiting items")?;
         *dirty |= self.held_log(logged);
-        self.watched.cards.threads(&self.model.data.live.order);
+        self.host.watched.cards.threads(&self.model.data.live.order);
         *dirty |= self.animate(started);
         *dirty |= self.spin(*drawn);
         if *dirty || drawn.elapsed() >= REDRAW {
@@ -574,7 +568,7 @@ impl Chat {
             }
         }
         loop {
-            if let Some(action) = self.model.link(self.feed.connected(), Utc::now())
+            if let Some(action) = self.model.link(self.host.feed.connected(), Utc::now())
                 && self.act(action).is_break()
             {
                 return Ok(());
@@ -609,7 +603,8 @@ impl Chat {
                 self.attention.resumed();
                 dirty = true;
             }
-            self.watched.watch(&mut self.model);
+            self.host.watch(&self.model.wanted());
+            self.host.watched.watch(&mut self.model);
         }
     }
 
@@ -626,31 +621,36 @@ impl Chat {
                 self.model.notify(text, level, Utc::now());
                 Vec::new()
             }
-            event = self.feed.next() => {
-                self.model.take(event, Utc::now())
-            }
-            read = self.reads.next() => {
-                self.model.read(read, Utc::now());
-                Vec::new()
-            }
-            finished = self.exec.next() => match finished {
-                Finished::Command(outcome) => {
-                    // A title set through the bar shows once read back.
-                    self.watched.cards.refresh();
+            event = self.host.next() => match event {
+                ants_tui::host::Update::Read { value: BusRead::Feed(event), .. } => self.model.take(event, Utc::now()),
+                ants_tui::host::Update::Read { value: BusRead::Read(read), .. } => {
+                    self.model.read(read, Utc::now());
+                    Vec::new()
+                }
+                ants_tui::host::Update::Outcome { detail: Some(BusRead::Finished(Finished::Requested(_, outcome))), .. } => {
+                    self.host.watched.cards.refresh();
                     if outcome.result.as_ref().is_ok_and(|done| done.channel.is_some() || done.teams) {
-                        self.reads.read_directory();
+                        self.host.reads.read_directory();
                     }
                     if outcome.result.as_ref().is_ok_and(|done| done.boards) {
-                        self.reads.read_boards();
+                        self.host.reads.read_boards();
                     }
                     self.model.outcome(*outcome).into_iter().collect()
                 }
-                Finished::Warnings { line, warnings } => {
+                ants_tui::host::Update::Read { value: BusRead::Finished(Finished::Warnings { line, warnings }), .. } => {
                     self.model.send_warnings(line, warnings, Utc::now());
                     Vec::new()
                 }
+                ants_tui::host::Update::Read { value: BusRead::Viewed(event), .. } => self.model.view_event(event, Utc::now()),
+                ants_tui::host::Update::Failed { text, .. } | ants_tui::host::Update::Ended(text) => {
+                    self.model.notify(text, Level::Error, Utc::now());
+                    Vec::new()
+                }
+                _ => {
+                    tracing::debug!("chat host returned an update not yet supplied by the bus");
+                    Vec::new()
+                }
             },
-            event = self.watched.next() => self.model.view_event(event, Utc::now()),
         }
     }
 
@@ -671,7 +671,7 @@ impl Chat {
 
     /// Have the images drawn again, after the terminal was handed over.
     fn redraw_images(&mut self) {
-        self.watched.redraw_images(&mut self.model);
+        self.host.watched.redraw_images(&mut self.model);
     }
 
     /// Tell of a warning the progress log held since it was `logged`, whether one shows.
@@ -743,14 +743,13 @@ impl Chat {
             }
             Action::Suspend => self.handover = Some(Handover::Suspend),
             Action::Open(thread) => {
-                self.feed.load_history(thread.clone(), true);
-                self.reads.mark_read(thread);
+                self.host.start(Command::Open(thread));
             }
             Action::Change(thread, change, last) => {
                 if change == acts::Change::Done(true) {
-                    self.reads.mark_read(thread.clone());
+                    self.host.start(Command::MarkRead(thread.clone()));
                 }
-                self.watched.acts.change(thread, change, last);
+                self.host.watched.acts.change(thread, change, last);
             }
             Action::Copy(text) => {
                 if self.clipboard.is_some() {
@@ -759,58 +758,58 @@ impl Chat {
                     self.clipboard = Some(tokio::spawn(clipboard::copy(text)));
                 }
             }
-            Action::MarkRead(thread) => self.reads.mark_read(thread),
-            Action::MarkUnread(thread, seqs) => self.reads.mark_unread(thread, seqs),
+            Action::MarkRead(thread) => self.host.start(Command::MarkRead(thread)),
+            Action::MarkUnread(thread, seqs) => self.host.start(Command::MarkUnread(thread, seqs)),
             Action::Run(job, text) => {
                 self.model.data.answering.extend(job.answers());
-                self.exec.run(job, text);
+                self.host.start(Command::Run(job, text));
             }
             Action::Decide(request, verdict) => {
                 self.model.data.settled.deciding(&request);
-                self.feed.decide(*request, verdict, self.model.data.me().clone());
+                self.host.feed.decide(*request, verdict, self.model.data.me().clone());
             }
             Action::AllowAll(requests) => {
                 for request in &requests {
                     self.model.data.settled.deciding(request);
                 }
-                self.feed.allow_all(requests, self.model.data.me().clone());
+                self.host.feed.allow_all(requests, self.model.data.me().clone());
             }
             Action::Edit(text) => self.handover = Some(Handover::Edit(text)),
             Action::Page(text) => self.handover = Some(Handover::Page(text)),
-            Action::MarkChannel(channel, marks) => self.reads.mark_channel(channel, marks),
-            Action::Reactions(messages) => self.reads.watch_reactions(messages),
-            Action::React(message, reaction, remove) => self.reads.react(message, reaction, remove),
-            Action::Settings(ask) => self.watched.settings.ask(ask),
+            Action::MarkChannel(channel, marks) => self.host.start(Command::MarkChannel(channel, marks)),
+            Action::Reactions(_) => {} // The loop watches the model's current list once, including an empty view.
+            Action::React(message, reaction, remove) => self.host.start(Command::React(message, reaction, remove)),
+            Action::Settings(ask) => self.host.watched.settings.ask(ask),
             Action::KeepTools(tools) => self.keep("how tool calls show", |kept| kept.tools = tools),
             Action::KeepChannelTab(channel, tab) => {
                 self.keep("the channel's tab", |kept| channel::keep_tab(&mut kept.channel_tabs, channel, tab));
             }
             Action::KeepFolds(folds) => self.keep("what folds", |kept| kept.folds = folds),
-            Action::Search(search) => self.watched.searches.start(search),
-            Action::Summarise(ask) => self.watched.summaries.ask(ask),
+            Action::Search(search) => self.host.watched.searches.start(search),
+            Action::Summarise(ask) => self.host.watched.summaries.ask(ask),
             Action::CancelSubtree(prompts) => {
                 let text = format!("asking {} ants to cancel their prompts…", prompts.len());
                 self.model.notify(text, Level::Info, Utc::now());
-                self.watched.trees.cancel(prompts);
+                self.host.watched.trees.cancel(prompts);
             }
             Action::Credentials(order) => {
-                if !self.watched.credentials.order(order) {
+                if !self.host.watched.credentials.order(order) {
                     self.model.data.credentials.busy = None;
                     self.model.notify("another answer to a request runs", Level::Error, Utc::now());
                 }
             }
             Action::Answer(answer) => {
-                if !self.watched.held.answer(answer) {
+                if !self.host.watched.held.answer(answer) {
                     self.model.data.held.busy = None;
                     self.model.notify("another answer to what is held runs", Level::Error, Utc::now());
                 }
             }
             Action::Refresh => {
-                self.feed.refresh();
-                self.reads.refresh();
-                self.watched.refresh();
+                self.host.feed.refresh();
+                self.host.reads.refresh();
+                self.host.watched.refresh();
                 if let Some(thread) = self.model.open_thread() {
-                    self.feed.load_history(thread, true);
+                    self.host.feed.load_history(thread, true);
                 }
             }
         }

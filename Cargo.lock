@@ -161,6 +161,7 @@ dependencies = [
  "ants-release",
  "ants-server",
  "ants-test-support",
+ "ants-tui",
  "anyhow",
  "async-nats",
  "chrono",
@@ -313,6 +314,7 @@ dependencies = [
  "ants-server",
  "ants-test-support",
  "ants-trail",
+ "ants-tui",
  "anyhow",
  "async-nats",
  "chrono",
@@ -489,6 +491,18 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "ants-tui"
+version = "0.17.0"
+dependencies = [
+ "ants-client",
+ "ants-proto",
+ "chrono",
+ "clap",
+ "ratatui",
+ "unicode-width",
 ]
 
 [[package]]

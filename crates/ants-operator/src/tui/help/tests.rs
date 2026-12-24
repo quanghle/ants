@@ -60,7 +60,7 @@ fn steps(body: &str) -> Vec<bool> {
 
 /// The keys [`select::step`](crate::tui::select::step) takes, `PageUp` and `PageDown` only in a list that pages.
 fn stepped(paged: bool) -> Vec<Key> {
-    let source = include_str!("../select.rs");
+    let source = include_str!("../../../../ants-tui/src/select.rs");
     let keys = taken(&source[source.find("pub fn step(key").expect("select::step")..], "step");
     assert!(!keys.is_empty(), "select.rs: no keys read");
     keys.into_iter().filter(|k| paged || !matches!(k, Key::PageUp | Key::PageDown)).collect()
@@ -188,7 +188,7 @@ fn source(file: &str) -> &'static str {
     match file {
         "model/keys.rs" => include_str!("../model/keys.rs"),
         "command/bar.rs" => include_str!("../command/bar.rs"),
-        "input.rs" => include_str!("../input.rs"),
+        "input.rs" => include_str!("../../../../ants-tui/src/input.rs"),
         "command/history.rs" => include_str!("../command/history.rs"),
         "complete.rs" => include_str!("../complete.rs"),
         "approvals.rs" => include_str!("../approvals.rs"),

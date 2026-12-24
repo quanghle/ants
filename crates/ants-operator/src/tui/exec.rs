@@ -350,14 +350,14 @@ pub struct Outcome {
 }
 
 pub enum Finished {
-    Command(Box<Outcome>),
+    Requested(Uuid, Box<Outcome>),
     Warnings { line: String, warnings: Vec<String> },
 }
 
 #[cfg(test)]
 impl Finished {
     pub(super) fn command(self) -> Outcome {
-        let Self::Command(outcome) = self else { panic!("expected command outcome") };
+        let Self::Requested(_, outcome) = self else { panic!("expected command outcome") };
         *outcome
     }
 }
@@ -365,7 +365,7 @@ impl Finished {
 /// The jobs running.
 pub struct Exec {
     ctx: Rc<Ctx>,
-    jobs: FuturesUnordered<LocalBoxFuture<'static, Outcome>>,
+    jobs: FuturesUnordered<LocalBoxFuture<'static, (Uuid, Outcome)>>,
     checks: FuturesUnordered<LocalBoxFuture<'static, (String, Vec<String>)>>,
 }
 
@@ -375,17 +375,24 @@ impl Exec {
     }
 
     /// Run `job`, which the bar's `text` asked for.
+    #[cfg(test)]
     pub fn run(&mut self, job: Job, text: String) {
+        self.run_request(job, text, Uuid::nil());
+    }
+
+    pub fn run_request(&mut self, job: Job, text: String, request: Uuid) {
         let ctx = Rc::clone(&self.ctx);
         let (quoting, answered) = (job.quoting(), job.answers());
-        self.jobs.push(async move { Outcome { result: job.run(&ctx).await, text, quoting, answered } }.boxed_local());
+        self.jobs.push(
+            async move { (request, Outcome { result: job.run(&ctx).await, text, quoting, answered }) }.boxed_local(),
+        );
     }
 
     /// The next job or advisory check to end; pending while none runs.
     pub async fn next(&mut self) -> Finished {
         loop {
             tokio::select! {
-                Some(mut outcome) = self.jobs.next() => {
+                Some((request, mut outcome)) = self.jobs.next() => {
                     if let Ok(done) = &mut outcome.result
                         && let Some(ant) = done.check_unserved.take()
                     {
@@ -395,7 +402,7 @@ impl Exec {
                             (line, warnings)
                         }.boxed_local());
                     }
-                    return Finished::Command(Box::new(outcome));
+                    return Finished::Requested(request, Box::new(outcome));
                 }
                 Some((line, warnings)) = self.checks.next() => {
                     if !warnings.is_empty() {
@@ -839,7 +846,7 @@ mod tests {
         let job = Job::Ask { to: ant.clone(), thread: None, text: "work".into(), quote: None, team: None };
         exec.run(job, "work".into());
         let next = async |exec: &mut Exec| tokio::time::timeout(Duration::from_secs(5), exec.next()).await.unwrap();
-        let Finished::Command(outcome) = next(&mut exec).await else { panic!("warning before send outcome") };
+        let Finished::Requested(_, outcome) = next(&mut exec).await else { panic!("warning before send outcome") };
         let done = outcome.result.unwrap();
         assert!(done.warnings.is_empty(), "{:?}", done.warnings);
         let thread = done.open.unwrap();

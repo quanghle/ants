@@ -27,11 +27,12 @@ use futures::{FutureExt as _, StreamExt as _};
 use tokio::sync::mpsc;
 
 pub use self::screen::{HeldLogs, Screen, bracket_pastes, keyboard, warning};
-pub use self::state::{History, Link, State};
+pub use self::state::{History, State};
 use crate::ants::colony;
 use crate::threads::thread::{self, Parser};
 use crate::threads::thread_meta;
 use crate::tools::{self, Update};
+pub use ants_tui::Link;
 
 /// How often the stream is read for what was stored without being heard, such as a leaf node's sourced messages, and
 /// following the tool requests starts again after it ended.
