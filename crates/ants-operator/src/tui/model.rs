@@ -120,6 +120,8 @@ const QUIT_WITHIN: TimeDelta = TimeDelta::seconds(1);
 /// UI shows it, and what is typed, is [`Ui`]'s.
 pub struct Data {
     pub live: State,
+    /// The frame's home snapshot, empty outside the draw; the cache never outlives that frame.
+    pub home: home::Drawing,
     /// The server, as the header names it.
     pub server: String,
     /// The colonies of the config file, and the one connected to.
@@ -426,6 +428,7 @@ impl Model {
     pub fn new(live: State, server: String) -> Self {
         let data = Data {
             live,
+            home: home::Drawing::default(),
             server,
             colonies: super::colonies::Colonies::default(),
             forge: None,

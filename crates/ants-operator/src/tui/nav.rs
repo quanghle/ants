@@ -156,7 +156,7 @@ fn line(
 ) -> Line<'static> {
     let count = |n: usize| if n == 0 { String::new() } else { format!(" {n}") };
     match item {
-        Item::Home => Line::raw(format!("Home{}", count(super::home::waiting(data, now).len()))),
+        Item::Home => Line::raw(format!("Home{}", count(super::home::waiting_count(data, now)))),
         Item::Activity => {
             let days = data.live.order.iter().filter(|t| t.is_activity()).count();
             Line::styled(format!("  assistant activity{}", count(days)), style::dim())

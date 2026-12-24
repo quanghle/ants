@@ -338,6 +338,7 @@ async fn session(
             model,
             handover: None,
             attention: terminal::Attention::new(cli.notify),
+            home: home::Queue::default(),
             clipboard: None,
             mouse: mouse::Mouse::default(),
             hyperlinks: hyperlinks::supported(),
@@ -480,6 +481,7 @@ struct Chat {
     /// What to hand the terminal over to next.
     handover: Option<Handover>,
     attention: terminal::Attention,
+    home: home::Queue,
     clipboard: Option<tokio::task::JoinHandle<Result<String>>>,
     mouse: mouse::Mouse,
     hyperlinks: bool,
@@ -527,9 +529,9 @@ impl Chat {
         if self.read_terminal(dirty)?.is_break() {
             return Ok(ControlFlow::Break(()));
         }
-        self.attention
-            .update(&home::waiting(&self.model.data, Utc::now()), &mut std::io::stdout())
-            .context("announcing waiting items")?;
+        if self.home.refresh(&self.model.data, Utc::now(), *dirty, Instant::now()) {
+            self.attention.update(self.home.waiting(), &mut std::io::stdout()).context("announcing waiting items")?;
+        }
         *dirty |= self.held_log(logged);
         self.host.watched.cards.threads(&self.model.data.live.order);
         *dirty |= self.animate(started);
@@ -540,7 +542,8 @@ impl Chat {
             if self.model.ui.history.unsaved() {
                 self.model.keep_history(Utc::now());
             }
-            let frame = terminal.draw(|f| frame::draw(f, &self.model, Utc::now())).context("drawing")?;
+            let frame =
+                terminal.draw(|f| frame::draw_home(f, &self.model, Utc::now(), &self.home.items)).context("drawing")?;
             if self.hyperlinks {
                 let links = hyperlinks::find(frame.buffer, &self.model);
                 hyperlinks::draw(&links, &mut std::io::stdout()).context("drawing hyperlinks")?;

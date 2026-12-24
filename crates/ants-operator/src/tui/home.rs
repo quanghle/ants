@@ -4,8 +4,10 @@
 //! grant, reply, follow up, cancel, mark done, snooze ([`super::snooze`]), remind ([`super::remind`]) or open. A
 //! snoozed thread's items stay off home until the snooze ends or an item for the human arrives on it.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::rc::Rc;
+use std::time::Instant;
 
 use ants_proto::{ApprovalRequest, ThreadId, UserId, Uuid};
 use chrono::{DateTime, Utc};
@@ -27,10 +29,78 @@ use super::{catchup, question};
 use crate::text::ago;
 use crate::text::excerpt;
 
+#[cfg(test)]
+mod idle;
 mod items;
 
-pub use items::{Id, Item, Shown, Why, items, snoozed, waiting};
+pub use items::{Id, Item, Shown, Why, snoozed};
 use items::{asker, asks};
+
+pub type Snapshot = Rc<[Item]>;
+
+/// The home snapshot for one frame, including the nav, compact pane and footer; outside it, reads derive afresh.
+#[derive(Default)]
+pub struct Drawing(RefCell<Option<Snapshot>>);
+
+impl Drawing {
+    fn get(&self) -> Option<Snapshot> {
+        self.0.borrow().clone()
+    }
+
+    pub fn with(&self, items: &Snapshot, draw: impl FnOnce()) {
+        struct Reset<'a>(&'a Drawing, Option<Snapshot>);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.0.replace(self.1.take());
+            }
+        }
+        let old = self.0.replace(Some(Rc::clone(items)));
+        let _reset = Reset(self, old);
+        draw();
+    }
+}
+
+/// The full home list, including lately settled requests; a frame reuses its snapshot, keys and other reads do not.
+pub fn items(data: &Data, now: DateTime<Utc>) -> Vec<Item> {
+    data.home.get().map_or_else(|| ants_client::home::items(data, now), |items| items.to_vec())
+}
+
+/// The home list but requests settled lately.
+pub fn waiting(data: &Data, now: DateTime<Utc>) -> Vec<Item> {
+    data.home.get().map_or_else(
+        || ants_client::home::waiting(data, now),
+        |items| items.iter().filter(|i| !i.settled()).cloned().collect(),
+    )
+}
+
+/// The nav's count, without cloning the home items when a frame already holds them.
+pub fn waiting_count(data: &Data, now: DateTime<Utc>) -> usize {
+    data.home.get().map_or_else(|| waiting(data, now).len(), |items| items.iter().filter(|i| !i.settled()).count())
+}
+
+/// The home snapshot shared by attention and a frame, refreshed on changed data and on time.
+#[derive(Default)]
+pub struct Queue {
+    pub items: Snapshot,
+    waiting: Vec<Item>,
+    at: Option<Instant>,
+}
+
+impl Queue {
+    pub fn refresh(&mut self, data: &Data, now: DateTime<Utc>, changed: bool, tick: Instant) -> bool {
+        if !changed && self.at.is_some_and(|at| tick.saturating_duration_since(at) < super::REDRAW) {
+            return false;
+        }
+        self.items = ants_client::home::items(data, now).into();
+        self.waiting = self.items.iter().filter(|i| !i.settled()).cloned().collect();
+        self.at = Some(tick);
+        true
+    }
+
+    pub fn waiting(&self) -> &[Item] {
+        &self.waiting
+    }
+}
 
 #[derive(Debug)]
 pub struct Page {
@@ -78,8 +148,12 @@ impl Page {
 
     /// The items listed at `now`: each expanded group of tool requests followed by its requests, one by one.
     fn rows(&self, data: &Data, now: DateTime<Utc>) -> Vec<Item> {
+        self.rows_of(data, items(data, now))
+    }
+
+    fn rows_of(&self, data: &Data, items: Vec<Item>) -> Vec<Item> {
         let mut rows = Vec::new();
-        for item in items(data, now) {
+        for item in items {
             let Some(group) = item.requests.first().filter(|_| item.requests.len() > 1) else {
                 rows.push(item);
                 continue;
@@ -121,8 +195,12 @@ impl Page {
     pub fn card(&self, data: &Data, now: DateTime<Utc>) -> Option<(&question::Cursor, ThreadId)> {
         let cursor = self.answering.cursor()?;
         let items = self.rows(data, now);
-        let item = items.get(self.at(&items))?;
-        (item.question.as_ref()?.0 == cursor.question).then(|| (cursor, item.thread.clone()))
+        self.card_of(cursor, &items).map(|thread| (cursor, thread))
+    }
+
+    fn card_of(&self, cursor: &question::Cursor, items: &[Item]) -> Option<ThreadId> {
+        let item = items.get(self.at(items))?;
+        (item.question.as_ref()?.0 == cursor.question).then(|| item.thread.clone())
     }
 
     /// The focused card's question on the selected thread, else the thread's latest waiting question; never a newer
@@ -250,8 +328,9 @@ impl Page {
 
     pub fn draw(&self, frame: &mut Frame, area: Rect, model: &Model, now: DateTime<Utc>, focused: bool) {
         let (data, ui) = (&model.data, &model.ui);
-        let block = style::block(format!(" Home ({}) ", items(data, now).len()), focused);
-        let items = self.rows(data, now);
+        let all = items(data, now);
+        let block = style::block(format!(" Home ({}) ", all.len()), focused);
+        let items = self.rows_of(data, all);
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let mut first = vec![catchup::since_line(model, now)];
@@ -276,7 +355,7 @@ impl Page {
         // The selection's bar takes the first column.
         let (full, width) = (usize::from(area.width.saturating_sub(1)), usize::from(area.width.saturating_sub(10)));
         let (mut room, mut carded) = ((width, 0), None);
-        let cursor = self.card(data, now).map(|(cursor, _)| cursor);
+        let cursor = self.answering.cursor().filter(|cursor| self.card_of(cursor, &items).is_some());
         let rows: Vec<Text> = items
             .iter()
             .enumerate()
