@@ -154,6 +154,15 @@ them, 255 GB with their build outputs, and its disk was 93% full (quang, 2026-12
   nothing in it is lost; source, commits and branches stay (quang, 2026-12-15, ants-28a). A write in a `target/` within
   `target_idle` in the same table, 1 hour unless set, keeps it. Nothing goes while the board cannot be read (quang,
   2026-12-15, ants-28a).
+- **Copilot sessions' build outputs, where the machine turns it on.** A setting in the machine's config, off unless set,
+  has the daemon, below the floor, also delete the ignored cargo `target/` of a checkout a Copilot session left under
+  `~/.copilot/session-state/<session>/files/<checkout>`. The setting is off by default as that directory is outside
+  ants' own and may hold a person's sessions. The `target/` goes only with no process using the session, no cargo lock
+  held and no write within `target_idle`, and stays where any of these cannot be told. The task board is not asked, as
+  ants cannot tell which thread a session belongs to: a parked attempt whose Copilot process has exited can lose its
+  `target/` there and rebuilds it. The session's history, its other files and the source checkouts always stay.
+  macmini64 turns it on: the directory had grown there to 195 GB in 4,108 sessions (planned; quang, 2026-12-22,
+  ants-28a).
 - **Neither cap nor floor removes unsaved or live work**: when that alone passes them, the worktrees stay and
   `ants doctor` warns.
 - **A message after the worktree went** gets the thread a new worktree on the branch the removed one was on, from the
@@ -168,9 +177,9 @@ the CLI, in admin orders and in the MCP tool `retire_ant`, the kept worktrees a 
 the `pr-blocked` trail reporting the head commit a pull request merged, which tells what it included; in the docs,
 `docs/config/worktrees.md` saying when a worktree goes, when it is kept, the cap's setting and the floor (quang,
 2026-12-10, ants-app). `ants doctor`'s `worktree disk floor` check names the floor in effect, and the docs give the
-floor's settings, `target_idle` and when build outputs go (quang, 2026-12-15, ants-28a). `ants chat` and the web client
-offer nothing for it: removal needs no one's action, and the next attempt's wake already names a branch left unpushed
-([tasks.md](tasks.md#attempts)).
+floor's settings, `target_idle` and when build outputs go (quang, 2026-12-15, ants-28a), with the setting for Copilot
+sessions (planned; quang, 2026-12-22, ants-28a). `ants chat` and the web client offer nothing for it: removal needs no
+one's action, and the next attempt's wake already names a branch left unpushed ([tasks.md](tasks.md#attempts)).
 
 ## Threads and prompts
 
