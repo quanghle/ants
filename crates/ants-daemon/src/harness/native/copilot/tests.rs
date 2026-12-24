@@ -930,6 +930,114 @@ async fn a_copilot_prompt_fails_when_the_cli_refuses_a_permission_decision_and_t
     session.close().await;
 }
 
+/// The real CLI emits this after an append to `events.jsonl` fails, without an idle or a message id in the event.
+fn persistence(id: &Value) -> Value {
+    event(
+        id,
+        "session.error",
+        json!({
+            "errorType": "persistence",
+            "message": "Failed to persist session events: GenericFailure, Failed to append to JSONL file events.jsonl: I/O error: No space left on device (os error 28) (io_kind=StorageFull os_error=28)"
+        }),
+    )
+}
+
+#[tokio::test]
+async fn a_resumed_copilot_prompt_fails_at_once_if_its_session_cannot_write_events() {
+    let played = Played::new("copilot-persistence", "", |method, params| {
+        (method == "session.send").then(|| default_answer(method, params).then(vec![persistence(&params["sessionId"])]))
+    });
+    let session =
+        Session::start(&played.launch(ModelSettings::default()), Some(SessionId::new("existing"))).await.unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(5), session.prompt("go"))
+        .await
+        .expect("a persistence error is terminal without waiting for an idle")
+        .unwrap_err();
+    let detail = format!("{error:#}");
+    assert!(
+        detail.contains("Failed to persist session events") && detail.contains("No space left on device"),
+        "{detail}"
+    );
+    assert!(played.requests("session.send").len() == 1);
+    assert!(played.requests("session.abort").is_empty(), "the failure itself ends the prompt");
+    session.close().await;
+}
+
+#[tokio::test]
+async fn a_copilot_persistence_failure_during_resume_reaches_the_next_prompt() {
+    let played = Played::new("copilot-resume-persistence", "", |method, params| {
+        (method == "session.resume")
+            .then(|| default_answer(method, params).then(vec![persistence(&params["sessionId"])]))
+    });
+    let session =
+        Session::start(&played.launch(ModelSettings::default()), Some(SessionId::new("existing"))).await.unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(5), session.prompt("go"))
+        .await
+        .expect("a failure during resume is not dropped")
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("No space left on device"), "{error:#}");
+    session.close().await;
+}
+
+#[tokio::test]
+async fn copilot_persistence_failure_just_after_idle_is_not_lost() {
+    let dir = scratch_dir("copilot-persistence-idle");
+    let release = dir.join("release");
+    let gate = release.clone();
+    let played = Played::new("copilot-persistence-idle-server", "", move |method, params| {
+        if method != "session.send" {
+            return None;
+        }
+        let id = &params["sessionId"];
+        let mut answer = default_answer(method, params).then(idle(id, false));
+        answer.after = Some((gate.clone(), vec![persistence(id)]));
+        Some(answer)
+    });
+    let session = Session::start(&played.launch(ModelSettings::default()), None).await.unwrap();
+    let requests = played.requests.clone();
+    let delayed = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let received = requests.lock().unwrap().iter().any(|(method, _)| method == "session.send");
+                if received {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("session.send");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        std::fs::write(&release, "").unwrap();
+    });
+    let error = tokio::time::timeout(Duration::from_secs(5), session.prompt("go"))
+        .await
+        .expect("an asynchronous persistence error is not lost after idle")
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("No space left on device"), "{error:#}");
+    delayed.await.unwrap();
+    session.close().await;
+    ants_test_support::remove_scratch(&dir);
+}
+
+#[tokio::test]
+async fn a_copilot_prompt_that_never_starts_fails_with_the_session_instead_of_holding_the_harness() {
+    for (name, silent) in [("copilot-send-hung", true), ("copilot-send-queued", false)] {
+        let played = Played::new(name, "", move |method, _| (method == "session.send" && silent).then(Answer::silent));
+        let session =
+            Session::start(&played.launch(ModelSettings::default()), Some(SessionId::new("existing"))).await.unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(5), session.prompt("go"))
+            .await
+            .expect("neither a hanging RPC nor a queued message holds a harness")
+            .unwrap_err();
+        let detail = format!("{error:#}");
+        assert!(detail.contains("did not start the prompt in session existing"), "{detail}");
+        assert!(detail.contains("session event store"), "{detail}");
+        assert!(detail.contains(if silent { "session.send did not answer" } else { "no user.message" }), "{detail}");
+        session.close().await;
+    }
+}
+
 /// A `session.error` ending a turn.
 fn failing(params: &Value, error: Value) -> Answer {
     let id = &params["sessionId"];
@@ -1311,6 +1419,48 @@ async fn copilot_keeps_an_ordinary_prompt_behind_a_running_own_turn_without_losi
     assert_eq!(played.requests("session.send").len(), 2);
     session.close().await;
     std::fs::remove_dir_all(gate.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn copilot_persistence_failure_releases_an_ordinary_prompt_waiting_on_a_running_own_turn() {
+    let dir = scratch_dir("copilot-persistence-own");
+    let gate = dir.join("failure");
+    let release = gate.clone();
+    let played = Played::new("copilot-persistence-own-server", "", move |method, params| {
+        if method != "session.send" {
+            return None;
+        }
+        let id = &params["sessionId"];
+        let events = backgrounding(id);
+        let split = at(&events, |event| event["data"]["toolName"] == "read_bash") + 1;
+        let mut answer = default_answer(method, params).then(events[..split].to_vec());
+        answer.after = Some((release.clone(), vec![persistence(id)]));
+        Some(answer)
+    });
+    let (tx, mut reported) = mpsc::unbounded_channel();
+    let launch = played
+        .launch(ModelSettings::default())
+        .with_own_turns(Arc::new(move |_: &ThreadId, turn: crate::harness::OwnTurn| tx.send(turn).is_ok()))
+        .for_thread(&"t1".parse().unwrap());
+    let session = Session::start(&launch, None).await.unwrap();
+    assert_eq!(session.prompt("sleep").await.unwrap(), "Started");
+    let own = tokio::time::timeout(Duration::from_secs(5), reported.recv()).await.unwrap().unwrap();
+    assert!(!own.id.is_empty());
+    {
+        let next = session.prompt("ordinary");
+        tokio::pin!(next);
+        assert!(tokio::time::timeout(Duration::from_millis(150), &mut next).await.is_err());
+        assert_eq!(played.requests("session.send").len(), 1);
+        std::fs::write(&gate, "").unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(1), &mut next).await;
+        assert!(result.is_ok(), "the waiting prompt must fail without an own-turn idle");
+        let error = format!("{:#}", result.unwrap().unwrap_err());
+        assert!(error.contains("No space left on device"), "{error}");
+        assert_eq!(played.requests("session.send").len(), 1, "a failed session must not send the ordinary prompt");
+    }
+    eventually_within(Duration::from_secs(2), "the failed prompt ends the session", async || !session.is_alive()).await;
+    session.close().await;
+    ants_test_support::remove_scratch(&dir);
 }
 
 #[tokio::test]
