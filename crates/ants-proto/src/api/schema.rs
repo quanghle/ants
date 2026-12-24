@@ -99,7 +99,7 @@ pub fn openapi() -> Value {
     event_bodies(&mut components);
     let mut document = json!({
         "openapi":"3.1.1",
-        "info":{"title":"ants API","version":crate::ANTS_VERSION,"x-ants-protocol":super::PROTOCOL,"x-ants-min-protocol":super::MIN_PROTOCOL},
+        "info":{"title":"ants API","version":crate::ANTS_VERSION,"x-ants-protocol":super::RELEASE_PROTOCOL,"x-ants-min-protocol":super::MIN_PROTOCOL},
         "paths":paths,
         "components":{"schemas":components,"securitySchemes":{
             "device":{"type":"apiKey","in":"header","name":"Authorization","description":"Ants-Device <user JWT>, plus signed timestamp, nonce and signature"},

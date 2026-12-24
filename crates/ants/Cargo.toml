@@ -47,5 +47,8 @@ ants-tui = { workspace = true, features = ["test-support"] }
 async-nats.workspace = true
 futures.workspace = true
 
+[features]
+test-protocol-next = ["ants-proto/test-protocol-next"]
+
 [lints]
 workspace = true

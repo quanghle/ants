@@ -27,7 +27,9 @@ pub use routes::{Auth, Capability, Policy, ROUTES, Role, Route, RowRule, find as
 pub use schema::openapi;
 
 /// First protocol of the HTTP API. The wire contract changes raise it by at most one.
-pub const PROTOCOL: u32 = 1;
+const RELEASE_PROTOCOL: u32 = 1;
+/// The wire contract for the released build, or the next protocol in a test-only build.
+pub const PROTOCOL: u32 = if cfg!(feature = "test-protocol-next") { test_protocol() } else { RELEASE_PROTOCOL };
 /// The earliest protocol supported by this release.
 pub const MIN_PROTOCOL: u32 = 1;
 /// The signed request domain, independent of Anthub and other services.
@@ -38,6 +40,31 @@ pub const MAX_SCOPES: usize = 32;
 pub const MAX_STREAMS: usize = 16;
 /// Initial replay window, independent of stored-message retention.
 pub const REPLAY_WINDOW: std::time::Duration = std::time::Duration::from_hours(24);
+
+const fn test_protocol() -> u32 {
+    let Some(value) = option_env!("ANTS_PROTOCOL") else { return RELEASE_PROTOCOL + 1 };
+    let mut number = 0;
+    let mut index = 0;
+    while index < value.len() {
+        let digit = match value.as_bytes()[index] {
+            b'0' => 0,
+            b'1' => 1,
+            b'2' => 2,
+            b'3' => 3,
+            b'4' => 4,
+            b'5' => 5,
+            b'6' => 6,
+            b'7' => 7,
+            b'8' => 8,
+            b'9' => 9,
+            _ => panic!("ANTS_PROTOCOL must be a decimal protocol"),
+        };
+        number = number * 10 + digit;
+        index += 1;
+    }
+    assert!(index != 0 && number == RELEASE_PROTOCOL + 1, "ANTS_PROTOCOL must be exactly the next protocol");
+    number
+}
 
 /// Unsigned discovery; never refuses an older or newer client.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]

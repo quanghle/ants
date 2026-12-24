@@ -1,0 +1,3 @@
+# The most recent published release with protocol N-1; only a protocol bump moves this pin.
+# Protocol 1 is the first API release: no published N-1 exists. Keep the next protocol's predecessor here
+# as `<sha256>  <release-tag> <target> <asset>` once that release is published.

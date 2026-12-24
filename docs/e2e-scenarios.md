@@ -6,6 +6,10 @@ Manual or scripted end-to-end scenarios for a three-container bus under
 `scripts/e2e.sh` builds the [fixture](#fixture) and runs them ([Running them](#running-them)). The repository's
 [container demo](container-demo.md) builds another topology (Copilot, two worker leaves, no client node).
 
+This is the manual Apple-container drill, not the automated service-split e2e. The latter runs on GitHub nightly and
+before tagged publication: clean-HOME CLI-only installs, protocol-pair checks, and real service-process recovery
+([operations](operations.md#service-split-ci-and-e2e)). It does not need Apple containers or a provider.
+
 - [Fixture](#fixture) · [Claude sign-in](#claude-sign-in) · [Running them](#running-them) · [Conventions](#conventions)
 - Scenarios: [F preflight](#f-preflight) · [B onboarding](#b-bringing-up-machines-and-people) · [M messages](#m-messages-between-a-human-and-an-ant) ·
   [A ant to ant](#a-ant-to-ant-across-machines) · [C channels](#c-channels) ·

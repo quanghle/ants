@@ -8,7 +8,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/scripts" "$work/bin" "$work/home" "$work/target"
 cp "$check" "$work/scripts/check.sh"
-for script in test-check-disk test-release-notes test-check-slot test-ci-workspace test-ci-test test-nats-server test-footprint; do
+for script in test-check-disk test-release-notes test-check-slot test-ci-workspace test-ci-test test-e2e-service test-nats-server test-footprint; do
     printf '#!/usr/bin/env bash\nexit 0\n' > "$work/scripts/$script.sh"
     chmod +x "$work/scripts/$script.sh"
 done

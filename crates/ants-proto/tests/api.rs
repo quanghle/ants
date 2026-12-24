@@ -16,6 +16,11 @@ fn key() -> &'static [u8] {
     b"0123456789abcdef0123456789abcdef"
 }
 
+fn released_protocol() -> u32 {
+    let document: Value = serde_json::from_str(include_str!("../../../api/openapi.json")).unwrap();
+    document["info"]["x-ants-protocol"].as_u64().unwrap().try_into().unwrap()
+}
+
 #[test]
 fn sse_declares_repeated_following_selectors_on_the_colony_route_only() {
     let document = openapi();
@@ -31,6 +36,14 @@ fn sse_declares_repeated_following_selectors_on_the_colony_route_only() {
     assert_eq!(following["schema"]["items"]["enum"], json!(["inbox", "approvals"]));
     let host = &document["paths"]["/v1/host/directory/events"]["get"];
     assert!(!host["parameters"].as_array().unwrap().iter().any(|param| param["name"] == "following"));
+}
+
+#[test]
+fn the_test_protocol_feature_only_advances_the_current_protocol() {
+    let release = released_protocol();
+    assert_eq!(PROTOCOL, if cfg!(feature = "test-protocol-next") { release + 1 } else { release });
+    assert_eq!(openapi()["info"]["x-ants-min-protocol"], MIN_PROTOCOL);
+    assert_eq!(openapi()["info"]["x-ants-protocol"], release);
 }
 
 #[test]
@@ -787,7 +800,7 @@ fn generated_openapi_matches_checked_in_document_and_all_references_resolve() {
     let checked = std::fs::read_to_string(file)
         .expect("run ANTS_WRITE_API=1 cargo test -p ants-proto --test api to generate the document");
     assert_eq!(checked, rendered, "OpenAPI drift: run ANTS_WRITE_API=1 cargo test -p ants-proto --test api");
-    assert_eq!(document["info"]["x-ants-protocol"], PROTOCOL);
+    assert_eq!(document["info"]["x-ants-protocol"], released_protocol());
     assert!(document["paths"]["/v1/version"]["get"]["responses"].get("426").is_none());
     assert_eq!(document["paths"]["/v1/colonies/{c}/events"]["get"]["x-ants-scopes"]["home:<human>"], json!(["home"]));
     assert_eq!(document["paths"]["/v1/host/directory/events"]["get"]["security"], json!([{"directory":[]}]));

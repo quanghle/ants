@@ -1950,7 +1950,11 @@ async fn doctor(api: &HttpApi, creds: Option<&Path>, colony: Option<&str>, json:
                 version.protocol,
                 ants_proto::api::PROTOCOL
             ),
-            Some("update the CLI or service"),
+            Some(if ants_proto::api::PROTOCOL > version.protocol {
+                "run ants-server update"
+            } else {
+                "run ants update"
+            }),
         );
         bail!("incompatible API protocol");
     }
@@ -4302,6 +4306,17 @@ fn scopes(args: &[String], human: &UserId, command: &str) -> Vec<String> {
 }
 
 async fn stream(api: &HttpApi, base: &str, human: &UserId, args: &[String], command: &str) -> Result<()> {
+    stream_with(api, base, human, args, command, &mut |value| output(value)).await
+}
+
+pub(crate) async fn stream_with(
+    api: &dyn Api,
+    base: &str,
+    human: &UserId,
+    args: &[String],
+    command: &str,
+    emit: &mut impl FnMut(&serde_json::Value) -> Result<()>,
+) -> Result<()> {
     let scopes = scopes(args, human, command);
     let stream = value(args, "--stream").unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let mut state = StreamState::default();
@@ -4347,12 +4362,12 @@ async fn stream(api: &HttpApi, base: &str, human: &UserId, args: &[String], comm
                     }
                     if command == "status" {
                         if finished && scopes.iter().all(|scope| completed.contains(scope)) {
-                            output(&state.state)?;
+                            emit(&serde_json::to_value(&state.state)?)?;
                             return Ok(());
                         }
                     } else {
                         for value in &state.changed {
-                            output(value)?;
+                            emit(value)?;
                         }
                     }
                 }

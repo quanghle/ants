@@ -160,6 +160,20 @@ for test in suite::a suite::b suite::c; do
     [ "$(grep -c "^$test$" "$work/tests")" -eq 1 ] || fail "$test did not run exactly once"
 done
 
+for shard in 1/3 2/3 3/3; do
+    (cd "$work/repo" && CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 \
+        ANTS_E2E_SERVICE_HOST=1 ANTS_E2E_SERVICE_BINARY=1 \
+        scripts/test-shard.sh --plan "$shard" -- --features ants-server/host >"$work/plan-${shard%/*}") ||
+        fail "$shard did not plan"
+done
+cp "$work/plan-1" "$work/plan"
+cmp -s "$work/plan" "$work/plan-2" && cmp -s "$work/plan" "$work/plan-3" ||
+    fail "shard plans disagreed"
+[ "$(wc -l <"$work/plan")" -eq 3 ] || fail "plan did not assign exactly three tests"
+for test in suite::a suite::b suite::c; do
+    [ "$(grep -c "::$test$" "$work/plan")" -eq 1 ] || fail "plan did not assign $test exactly once"
+done
+
 mkdir -p "$work/cgroup/runner/job"
 printf '0::/runner/job\n' >"$work/cgroup-list"
 printf '10\n' >"$work/cgroup/runner/job/memory.current"

@@ -1946,6 +1946,7 @@ async fn task_stores(js: &async_nats::jetstream::Context) {
             .await
             .unwrap();
     }
+    ants_daemon::bus::ensure_owners(js).await.unwrap();
     let board = ants_proto::Board {
         prefix: "demo".parse().unwrap(),
         title: "Demo".into(),
@@ -2183,7 +2184,16 @@ async fn cli(port: u16, creds: &std::path::Path, args: &[&str]) -> std::process:
     let creds = creds.to_owned();
     let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
     tokio::task::spawn_blocking(move || {
-        Command::new(env!("CARGO_BIN_EXE_ants"))
+        let mut command = if let Some(binary) = std::env::var_os("ANTS_E2E_CLI") {
+            let binary = std::path::PathBuf::from(binary);
+            let home = std::path::PathBuf::from(std::env::var_os("ANTS_E2E_HOME").unwrap());
+            let mut command = Command::new(&binary);
+            command.env_clear().env("HOME", &home).env("USERPROFILE", &home).env("PATH", binary.parent().unwrap());
+            command
+        } else {
+            Command::new(env!("CARGO_BIN_EXE_ants"))
+        };
+        command
             .args(["--server", &format!("http://127.0.0.1:{port}"), "--creds", creds.to_str().unwrap()])
             .args(args)
             .output()
@@ -2642,6 +2652,321 @@ async fn assert_task_reply(
     assert_eq!(sent.to.as_str(), "dev-a");
     assert_eq!(sent.thread_id, thread);
     assert_eq!(sent.text, "- item");
+}
+
+struct FixtureProcess(std::process::Child);
+impl Drop for FixtureProcess {
+    fn drop(&mut self) {
+        if self.0.try_wait().unwrap().is_none() {
+            self.0.kill().unwrap();
+        }
+        self.0.wait().unwrap();
+    }
+}
+
+async fn fixture_wait_ready(label: &str, logs: &[&std::path::Path], ready: impl Fn() -> bool) {
+    let mut interval = tokio::time::interval(std::time::Duration::from_millis(50));
+    let ready = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            interval.tick().await;
+            if ready() {
+                return;
+            }
+        }
+    })
+    .await;
+    if ready.is_err() {
+        let logs = logs
+            .iter()
+            .map(|path| format!("{}:\n{}", path.display(), std::fs::read_to_string(path).unwrap_or_default()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        panic!("{label}: timed out\n{logs}");
+    }
+}
+
+async fn fixture_command(command: &mut Command, logs: &[&std::path::Path]) -> std::process::Output {
+    use std::io::{BufReader, Read as _};
+    use std::process::Stdio;
+    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let stdout = std::thread::spawn(move || {
+        let mut data = Vec::new();
+        BufReader::new(stdout).read_to_end(&mut data).unwrap();
+        data
+    });
+    let stderr = std::thread::spawn(move || {
+        let mut data = Vec::new();
+        BufReader::new(stderr).read_to_end(&mut data).unwrap();
+        data
+    });
+    let mut interval = tokio::time::interval(std::time::Duration::from_millis(50));
+    let wait = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            interval.tick().await;
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+        }
+    })
+    .await;
+    if wait.is_err() {
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let stdout = String::from_utf8_lossy(&stdout.join().unwrap()).into_owned();
+        let stderr = String::from_utf8_lossy(&stderr.join().unwrap()).into_owned();
+        let logs = logs
+            .iter()
+            .map(|path| format!("{}:\n{}", path.display(), std::fs::read_to_string(path).unwrap_or_default()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        panic!("{command:?}: timed out\nstdout: {stdout}\nstderr: {stderr}\n{logs}");
+    }
+    let status = wait.unwrap();
+    std::process::Output { status, stdout: stdout.join().unwrap(), stderr: stderr.join().unwrap() }
+}
+
+async fn fixture_registrar(js: &async_nats::jetstream::Context, account: &KeyPair) -> tokio::task::JoinHandle<()> {
+    let client = js.client();
+    let mut registrations =
+        ants_daemon::bus::relayed::subscribe(&client, ants_proto::subject::REGISTRATION_API).await.unwrap();
+    js.client().flush().await.unwrap();
+    let signer = KeyPair::from_seed(&account.seed().unwrap()).unwrap();
+    tokio::spawn(async move {
+        let message = registrations.next().await.unwrap();
+        let call: ants_proto::api::RegistrationCall = serde_json::from_slice(&message.payload).unwrap();
+        let ants_proto::api::RegistrationRequest::Native(native) = serde_json::from_slice(&call.body).unwrap() else {
+            panic!("expected native registration")
+        };
+        let response = ants_proto::api::RegistrationResponse::json(200, json!({"id":"fixture","state":"pending"}));
+        client.publish(message.reply.unwrap(), serde_json::to_vec(&response).unwrap().into()).await.unwrap();
+        let message = registrations.next().await.unwrap();
+        let key = KeyPair::from_public_key(&native.request.public_key).unwrap();
+        let sender = nkeys::XKey::new();
+        let recipient = nkeys::XKey::from_public_key(&native.request.reply_xkey).unwrap();
+        let sealed = sender
+            .seal(
+                &serde_json::to_vec(&ants_proto::LoginAnswer::Signed { jwt: jwt(&signer, &key, "alice", false) })
+                    .unwrap(),
+                &recipient,
+            )
+            .unwrap();
+        let reply = ants_proto::LoginReply {
+            name: native.request.name,
+            public_key: native.request.public_key,
+            sender: sender.public_key(),
+            sealed: data_encoding::BASE64URL_NOPAD.encode(&sealed),
+        };
+        let response =
+            ants_proto::api::RegistrationResponse::json(200, json!({"id":"fixture","state":"native","reply":reply}));
+        client.publish(message.reply.unwrap(), serde_json::to_vec(&response).unwrap().into()).await.unwrap();
+        client.flush().await.unwrap();
+    })
+}
+
+async fn fixture_watch(js: &async_nats::jetstream::Context, run: impl Fn(&[&str]) -> Command) {
+    use std::io::{BufRead as _, BufReader};
+    use std::process::Stdio;
+    let record = trail_record();
+    let kv = js.get_key_value(ants_proto::TRAIL_RUNS_BUCKET).await.unwrap();
+    kv.put(record.key(), serde_json::to_vec(&record).unwrap().into()).await.unwrap();
+    let mut watch = run(&["watch", "--scope", &format!("trail-run:{}", record.run), "--json"]);
+    watch.stdout(Stdio::piped());
+    let mut watch = FixtureProcess(watch.spawn().unwrap());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let stdout = watch.0.stdout.take().unwrap();
+    let id = record.run.to_string();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let line = line.unwrap();
+            if line.contains(&id) && tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let initial = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await.unwrap().unwrap();
+    assert!(initial.contains(&record.run.to_string()));
+    let progress = ants_proto::StatusEvent::new(
+        "dev-a".parse().unwrap(),
+        record.thread.clone(),
+        ants_proto::StatusUpdate::Phase { run: record.run.clone(), phase: "live".into() },
+    );
+    kv.put(format!("server.progress.{}.phase", record.run), serde_json::to_vec(&progress).unwrap().into())
+        .await
+        .unwrap();
+    let live = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await.unwrap().unwrap();
+    assert!(live.contains("live"), "{live}");
+    drop(watch);
+    reader.join().unwrap();
+}
+
+async fn fixture_operations(
+    js: &async_nats::jetstream::Context,
+    run: impl Fn(&[&str]) -> Command,
+    port: u16,
+    user_creds: &std::path::Path,
+    logs: &[&std::path::Path],
+) {
+    let output = fixture_command(&mut run(&["ask", "@dev-a", "clean-home"]), logs).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let sent = js
+        .get_stream(ants_proto::STREAM)
+        .await
+        .unwrap()
+        .get_last_raw_message_by_subject("ants.inbox.dev-a.alice")
+        .await
+        .unwrap();
+    let envelope: ants_proto::Envelope = serde_json::from_slice(&sent.payload).unwrap();
+    assert_eq!(envelope.text, "clean-home");
+    let reply = ants_proto::Envelope::on_thread(
+        envelope.thread_id.clone(),
+        "dev-a".parse().unwrap(),
+        "alice".parse().unwrap(),
+        "real reply",
+    );
+    js.publish(reply.subject(), serde_json::to_vec(&reply).unwrap().into()).await.unwrap().await.unwrap();
+    let value = fixture_command(&mut run(&["inbox", "--peek"]), logs).await;
+    assert!(value.status.success(), "{}", String::from_utf8_lossy(&value.stderr));
+    assert!(String::from_utf8_lossy(&value.stdout).contains("real reply"));
+    let value = fixture_command(&mut run(&["thread", "show", envelope.thread_id.as_str()]), logs).await;
+    assert!(value.status.success(), "{}", String::from_utf8_lossy(&value.stderr));
+    assert!(String::from_utf8_lossy(&value.stdout).contains("clean-home"));
+    let value = fixture_command(&mut run(&["task", "create", "--board", "demo", "--title", "clean"]), logs).await;
+    assert!(value.status.success(), "{}", String::from_utf8_lossy(&value.stderr));
+    let ants_proto::TaskOutcome::Applied { task, .. } = serde_json::from_slice(&value.stdout).unwrap() else {
+        panic!("task not applied")
+    };
+    let value = fixture_command(&mut run(&["task", "update", task.as_str(), "--title", "changed"]), logs).await;
+    assert!(value.status.success(), "{}", String::from_utf8_lossy(&value.stderr));
+    let kv = js.get_key_value(ants_proto::TASKS_BUCKET).await.unwrap();
+    let raw = kv.guarded_get(&task.key()).await.unwrap().unwrap();
+    let stored = ants_proto::TaskRecord::read(&raw, &task.key(), 2).unwrap();
+    assert_eq!(stored.task.title, "changed");
+    let output = fixture_command(&mut run(&["board", "show", "demo"]), logs).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Demo"));
+    let output = fixture_command(&mut run(&["milestone", "list"]), logs).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_task_reply(js, port, user_creds, &task, stored).await;
+}
+
+async fn fixture_service(js: &async_nats::jetstream::Context) {
+    js.create_stream(async_nats::jetstream::stream::Config {
+        name: ants_proto::STREAM.into(),
+        subjects: ants_proto::STREAM_SUBJECTS.iter().map(|subject| (*subject).to_owned()).collect(),
+        allow_direct: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    task_stores(js).await;
+    for bucket in [
+        ants_proto::THREADS_BUCKET,
+        ants_proto::READ_BUCKET,
+        ants_proto::REACTIONS_BUCKET,
+        ants_proto::TRAIL_RUNS_BUCKET,
+        ants_proto::TRAILS_BUCKET,
+        ants_proto::TRAIL_TIPS_BUCKET,
+    ] {
+        js.create_key_value(async_nats::jetstream::kv::Config {
+            bucket: bucket.into(),
+            history: 5,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "the clean-home service fixture invokes this with its real binaries"]
+async fn cli_only_clean_home_drives_real_operations() {
+    use std::process::Stdio;
+    let Some(nats) = ants_test_support::NatsServer::start() else { panic!("fixture needs nats-server") };
+    let dir = ants_test_support::scratch_dir("cli-clean-home");
+    let root = std::path::PathBuf::from(std::env::var_os("ANTS_E2E_HOME").expect("fixture home"));
+    let cli = std::path::PathBuf::from(std::env::var_os("ANTS_E2E_CLI").expect("fixture CLI"));
+    let node = std::path::PathBuf::from(std::env::var_os("ANTS_E2E_NODE").expect("fixture node"));
+    let server = std::path::PathBuf::from(std::env::var_os("ANTS_E2E_SERVICE").expect("fixture service"));
+    assert!(node.is_file() && server.is_file(), "fixture binaries are missing");
+    assert_eq!(std::fs::read_dir(cli.parent().unwrap()).unwrap().count(), 1);
+    let account = KeyPair::new_account();
+    let service_key = KeyPair::new_user();
+    let service_creds = dir.join("server.creds");
+    creds(&service_creds, &jwt(&account, &service_key, "server", true), &service_key);
+    let port = ants_test_support::free_port();
+    let url = format!("http://127.0.0.1:{port}");
+    let service_config = dir.join("server.toml");
+    std::fs::write(&service_config, format!("[server]\nlisten = \"127.0.0.1:{port}\"\ncolony = \"{}\"\nstate_dir = \"{}\"\nnats = \"{}\"\ncreds = \"{}\"\n", account.public_key(), dir.join("state").display(), nats.url, service_creds.display())).unwrap();
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    fixture_service(&js).await;
+    let log = dir.join("service.log");
+    let file = std::fs::File::create(&log).unwrap();
+    let mut service = FixtureProcess(
+        Command::new(server)
+            .args(["serve", "--config"])
+            .arg(&service_config)
+            .stdout(Stdio::from(file.try_clone().unwrap()))
+            .stderr(Stdio::from(file))
+            .spawn()
+            .unwrap(),
+    );
+    let node_log = dir.join("node.log");
+    fixture_wait_ready("clean-home service", &[&log, &node_log], || {
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+    })
+    .await;
+    let node_config = dir.join("node.toml");
+    let work = dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(&node_config, format!("nats = \"{}\"\nhuman = \"alice\"\nprovider = \"none\"\nharness = \"copilot\"\nmessenger = false\n[[ant]]\nname = \"dev-a\"\nworkdir = \"{}\"\nworktrees = false\n", nats.url, work.display())).unwrap();
+    let file = std::fs::File::create(&node_log).unwrap();
+    let mut node = FixtureProcess(
+        Command::new(node)
+            .args(["daemon", "--config"])
+            .arg(&node_config)
+            .env("HOME", &dir)
+            .env("USERPROFILE", &dir)
+            .env("RUST_LOG", "info")
+            .stdout(Stdio::from(file.try_clone().unwrap()))
+            .stderr(Stdio::from(file))
+            .spawn()
+            .unwrap(),
+    );
+    fixture_wait_ready("clean-home daemon", &[&node_log, &log], || {
+        std::fs::read_to_string(&node_log).unwrap().contains("serving inbox")
+    })
+    .await;
+    let registrar = fixture_registrar(&js, &account).await;
+    let user_creds = root.join("alice.creds");
+    let run = |args: &[&str]| {
+        let mut command = Command::new(&cli);
+        command
+            .env_clear()
+            .env("HOME", &root)
+            .env("USERPROFILE", &root)
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("PATH", cli.parent().unwrap())
+            .args(["--server", &url, "--creds"])
+            .arg(&user_creds)
+            .args(args);
+        command
+    };
+    let output = fixture_command(&mut run(&["login", "--name", "alice"]), &[&node_log, &log]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    registrar.await.unwrap();
+    let output = fixture_command(&mut run(&["doctor", "--json"]), &[&node_log, &log]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("\"check\":\"session\",\"status\":\"ok\""));
+    fixture_operations(&js, &run, port, &user_creds, &[&node_log, &log]).await;
+    fixture_watch(&js, run).await;
+    assert!(node.0.try_wait().unwrap().is_none());
+    assert!(service.0.try_wait().unwrap().is_none());
+    drop(service);
+    drop(node);
+    ants_test_support::remove_scratch(&dir);
 }
 
 #[tokio::test]

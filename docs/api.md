@@ -98,6 +98,16 @@ revision returns `409 conflict`. `Idempotency-Key` is a UUID: a repeat with the 
 response. Web devices can read the avatar but do not mutate it or list moves; MCP tools and doctor need no new
 operation, and the existing admin order remains the move submission surface.
 
+The service-split CI drives the native CLI watch path on Windows with a mock `Api` replaying the checked-in reconnect,
+resync and revocation transcripts. It checks sent resume cursors, duplicate revisions, scope reset and exit on revocation;
+the Linux and macOS checks also run. The native CLI sends `Ants-Protocol` from its own build; unsigned version discovery remains
+available to unsupported clients. `cargo build -p ants --features test-protocol-next` builds a CLI at N+1 only for
+verification, never for a release. `ANTS_PROTOCOL` may set that next version explicitly and must equal N+1; the
+feature leaves the checked-in OpenAPI document at the released protocol. The `e2e.yml` version job checks this
+client and the pinned N-1 CLI, when one exists, against service N, and reports support and the `426` fix from the
+service for unsupported pairs.
+The N+1 CLI's `doctor` names `ants-server update`; N reports a reachable service before checking credentials.
+
 `POST …/tasks/requests` takes a `TaskRequest` whose `id` equals `Idempotency-Key`; its `by` is the authenticated
 sender and `human` names a human or web device, not an ant. The answer is `TaskReply`, including the keeper's stored
 outcome for a repeat. `GET …/tasks/{id}`, `GET …/boards/{b}` and milestone detail carry the stored revision as
