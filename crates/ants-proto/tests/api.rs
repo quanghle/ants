@@ -182,6 +182,52 @@ fn validate(name: &str, instance: &Value) -> Vec<String> {
 }
 
 #[test]
+fn thread_state_events_validate_the_raw_wire_bodies() {
+    use ants_proto::{
+        LogSeq, Reminders, ThreadDone, ThreadId, ThreadMarks, ThreadSnoozes, ThreadSummary, ThreadTitle, UserId,
+    };
+
+    let thread = ThreadId::generate();
+    let human: UserId = "alice".parse().unwrap();
+    let ant: UserId = "dev-a".parse().unwrap();
+    let title = ThreadTitle::new(thread.clone(), "Live title", human.clone()).unwrap();
+    let summary = ThreadSummary {
+        thread_id: thread.clone(),
+        text: "Live summary".into(),
+        by: ant,
+        asker: human.clone(),
+        at: chrono::Utc::now(),
+        upto: LogSeq::of_stream(1),
+        tokens: 2,
+    };
+    let done = ThreadDone::new(thread.clone(), human, LogSeq::of_stream(1));
+    let bodies = [
+        (format!("title.{thread}"), serde_json::to_value(title).unwrap()),
+        (format!("summary.{thread}"), serde_json::to_value(summary).unwrap()),
+        (format!("done.{thread}"), serde_json::to_value(done).unwrap()),
+        ("reminders".into(), serde_json::to_value(Reminders::default()).unwrap()),
+        ("snoozes".into(), serde_json::to_value(ThreadSnoozes::default()).unwrap()),
+        ("marks".into(), serde_json::to_value(ThreadMarks::default()).unwrap()),
+    ];
+    for (key, body) in bodies {
+        let entity = Entity { kind: EntityKind::ThreadState, key: key.clone(), rev: 1, body: Some(body.clone()) };
+        let change = Change {
+            scope: "thread-states:alice".parse().unwrap(),
+            kind: EntityKind::ThreadState,
+            key,
+            rev: 1,
+            op: ChangeOp::Put,
+            body: Some(body),
+        };
+        assert!(validate("Entity", &serde_json::to_value(entity).unwrap()).is_empty());
+        assert!(validate("Change", &serde_json::to_value(change).unwrap()).is_empty());
+    }
+    let wrong = json!({"kind":"thread_state","key":format!("title.{thread}"),"rev":1,"body":{"title":"not wrapped","thread_id":thread}});
+    assert!(!validate("Entity", &wrong).is_empty());
+    assert!(!validate("Change", &json!({"scope":"thread-states:alice","kind":"thread_state","key":format!("title.{thread}"),"rev":1,"op":"put","body":{"title":"not wrapped","thread_id":thread}})).is_empty());
+}
+
+#[test]
 fn public_board_writes_declare_roles_schemas_and_revisions() {
     let root = "/v1/colonies/{c}/boards";
     let item = format!("{root}/{{b}}");
@@ -838,12 +884,14 @@ fn generated_openapi_matches_checked_in_document_and_all_references_resolve() {
     assert_eq!(document["info"]["x-ants-protocol"], released_protocol());
     assert!(document["paths"]["/v1/version"]["get"]["responses"].get("426").is_none());
     assert_eq!(document["paths"]["/v1/colonies/{c}/events"]["get"]["x-ants-scopes"]["home:<human>"], json!(["home"]));
+    messaging_openapi(&document);
     assert_eq!(document["paths"]["/v1/host/directory/events"]["get"]["security"], json!([{"directory":[]}]));
     let colony = &document["paths"]["/v1/colonies/{c}/events"]["get"];
     assert!(colony["parameters"].as_array().unwrap().iter().any(|v| v["name"] == "c" && v["required"] == true));
     assert!(colony["responses"]["400"]["x-ants-codes"].as_array().unwrap().contains(&json!("invalid_cursor")));
-    assert!(colony["responses"]["429"]["headers"].get("Retry-After").is_some());
-    assert!(colony["responses"]["503"]["headers"].get("Retry-After").is_some());
+    for status in ["429", "503"] {
+        assert!(colony["responses"][status]["headers"].get("Retry-After").is_some());
+    }
     let host = &document["paths"]["/v1/host/directory/events"]["get"];
     assert!(!host["parameters"].as_array().unwrap().iter().any(|v| v["name"] == "scope"));
     let forge = &document["paths"]["/v1/colonies/{c}/forge/events"]["post"];
@@ -906,6 +954,28 @@ fn generated_openapi_matches_checked_in_document_and_all_references_resolve() {
             }
         }
     }
+}
+
+fn messaging_openapi(document: &Value) {
+    let events = &document["paths"]["/v1/colonies/{c}/events"]["get"];
+    assert_eq!(events["x-ants-scopes"]["read-marks:<human>"], json!(["read_marker", "channel_read_markers"]));
+    assert_eq!(events["x-ants-scopes"]["reactions"], json!(["reaction"]));
+    assert!(!events["x-ants-scope-roles"]["read-marks"].as_array().unwrap().contains(&json!("ant")));
+    let channel = &document["paths"]["/v1/colonies/{c}/channel-marks/{human}"];
+    assert!(channel["put"]["parameters"].as_array().unwrap().iter().any(|v| v["name"] == "If-Match"));
+    assert_eq!(
+        channel["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/ChannelReadMarkers"
+    );
+    let reactions = &document["paths"]["/v1/colonies/{c}/reactions"]["get"];
+    assert!(
+        reactions["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| { v["name"] == "message" && v["required"] == true && v["schema"]["maxItems"] == 100 })
+    );
+    assert!(document["paths"]["/v1/colonies/{c}/threads/{t}/links"]["get"]["responses"].get("200").is_some());
 }
 
 #[test]
@@ -1150,6 +1220,9 @@ fn event_errors_and_home_vectors_keep_their_wire_shape() {
     }
     assert!(Scope::new("home:alice").unwrap().home_human() == Some("alice"));
     assert!(Scope::new("status").unwrap().ephemeral());
+    assert!(Scope::new("reactions").unwrap().ephemeral());
+    assert!(!Scope::new("read-marks:alice").unwrap().ephemeral());
+    assert!(Scope::new("read-marks:").is_err());
     assert!(Scope::new("home:").is_err());
     assert!(scopes(&["messages"; MAX_SCOPES + 1]).is_err());
     assert!(serde_json::from_value::<Scope>(json!("invalid")).is_err());

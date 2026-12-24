@@ -48,6 +48,8 @@ impl Source {
     fn of(scope: &Scope) -> Self {
         match scope.as_str().split(':').next().unwrap_or_default() {
             "messages" | "thread" | "channel" | "inbox" => Self::Messages,
+            "read-marks" => Self::Kv(ants_proto::READ_BUCKET),
+            "reactions" => Self::Kv(ants_proto::REACTIONS_BUCKET),
             "thread-states" => Self::Kv(ants_proto::THREADS_BUCKET),
             "boards" => Self::Kv(ants_proto::BOARDS_BUCKET),
             "board" | "task" => Self::Kv(ants_proto::TASKS_BUCKET),
@@ -73,6 +75,8 @@ impl Source {
             Self::Messages => Some(ants_proto::STREAM),
             Self::Kv(bucket) => Some(match bucket {
                 ants_proto::THREADS_BUCKET => "KV_ants_threads",
+                ants_proto::READ_BUCKET => "KV_ants_read",
+                ants_proto::REACTIONS_BUCKET => "KV_ants_reactions",
                 ants_proto::BOARDS_BUCKET => "KV_ants_boards",
                 ants_proto::TASKS_BUCKET => "KV_ants_tasks",
                 ants_proto::TASK_QUEUE_BUCKET => "KV_ants_task_queue",
@@ -235,6 +239,7 @@ pub(crate) fn entity(scope: &Scope, source: Source, row: &Stored, principal: &Pr
         Source::Kv(bucket) => {
             let key = ants_proto::subject::kv_key(bucket, &row.subject)?;
             let kind = kv_kind(bucket, key)?;
+            check_reaction_key(bucket, key, value.as_ref())?;
             if kind == EntityKind::Channel
                 && let Some(value) = &value
             {
@@ -258,7 +263,13 @@ pub(crate) fn entity(scope: &Scope, source: Source, row: &Stored, principal: &Pr
                     "admin" if !admin_key(key, id) => {
                         return None;
                     }
-                    "thread-states" if !thread_state_for(key, id) => return None,
+                    "thread-states"
+                        if !thread_state_for(key, id)
+                            || (key.starts_with("summary.") && !summary_reader(principal)) =>
+                    {
+                        return None;
+                    }
+                    "read-marks" if key != id && key != format!("{id}.chan") => return None,
                     _ => {}
                 }
             } else if scope.as_str() == "milestones" && kind != EntityKind::Milestone {
@@ -284,6 +295,20 @@ pub(crate) fn entity(scope: &Scope, source: Source, row: &Stored, principal: &Pr
     };
     let body = if row.payload.len() > BODY { None } else { value };
     Some(Entity { kind, key, rev: row.seq, body })
+}
+
+fn check_reaction_key(bucket: &str, key: &str, value: Option<&Value>) -> Option<()> {
+    if bucket != ants_proto::REACTIONS_BUCKET {
+        return Some(());
+    }
+    let (by, message, reaction) = ants_proto::parse_reaction_key(key)?;
+    if let Some(value) = value {
+        let entry = serde_json::from_value::<ants_proto::ReactionEntry>(value.clone()).ok()?;
+        if entry.by != by || entry.message != message || entry.reaction != reaction {
+            return None;
+        }
+    }
+    Some(())
 }
 
 type MessageKey = (String, Option<String>, Option<UserId>, Option<ants_proto::ChannelId>);
@@ -357,6 +382,21 @@ async fn scoped_entity(
     principal: &Principal,
 ) -> Result<Option<Entity>> {
     let entity = entity(scope, source, row, principal);
+    if source == Source::Kv(ants_proto::REACTIONS_BUCKET) && principal.role == Role::Ant {
+        let Some(entity) = entity else { return Ok(None) };
+        let key = ants_proto::subject::kv_key(ants_proto::REACTIONS_BUCKET, &row.subject);
+        let Some((_, message, _)) = key.and_then(ants_proto::parse_reaction_key) else { return Ok(None) };
+        if !ants_daemon::records::reactions::readable(
+            js.context("reading reaction message visibility")?,
+            &principal.user.id,
+            message,
+        )
+        .await?
+        {
+            return Ok(None);
+        }
+        return Ok(Some(entity));
+    }
     if source != Source::Messages || !scope.as_str().starts_with("thread:") {
         return Ok(entity);
     }
@@ -378,7 +418,9 @@ async fn scoped_entity(
 }
 
 pub(crate) fn thread_state_for(key: &str, human: &str) -> bool {
-    if let Some(rest) = key.strip_prefix("done.") {
+    if let Some(rest) =
+        key.strip_prefix("done.").or_else(|| key.strip_prefix("title.")).or_else(|| key.strip_prefix("summary."))
+    {
         return rest.parse::<ants_proto::ThreadId>().is_ok();
     }
     ["marks", "reminders"].iter().any(|prefix| {
@@ -388,8 +430,15 @@ pub(crate) fn thread_state_for(key: &str, human: &str) -> bool {
     })
 }
 
+pub(crate) fn summary_reader(principal: &Principal) -> bool {
+    matches!(principal.role, Role::Human | Role::Admin | Role::Web | Role::AssistantOf | Role::Server)
+}
+
 fn kv_kind(bucket: &str, key: &str) -> Option<EntityKind> {
     match bucket {
+        ants_proto::READ_BUCKET if key.ends_with(".chan") => Some(EntityKind::ChannelReadMarkers),
+        ants_proto::READ_BUCKET if key.parse::<UserId>().is_ok() => Some(EntityKind::ReadMarker),
+        ants_proto::REACTIONS_BUCKET if ants_proto::parse_reaction_key(key).is_some() => Some(EntityKind::Reaction),
         ants_proto::THREADS_BUCKET
             if key.starts_with("title.")
                 || key.starts_with("summary.")
@@ -590,7 +639,9 @@ fn frame(
             Event::Change(event) => &event.scope,
             _ => return Ok(event.frame(None)?),
         };
-        cursor.scopes.insert(scope.to_string(), pos);
+        if !scope.ephemeral() {
+            cursor.scopes.insert(scope.to_string(), pos);
+        }
     }
     if let Event::ResyncRequired(ResyncRequired { scope, reason: ResyncReason::ScopeRevoked }) = event {
         cursor.scopes.remove(scope.as_str());
@@ -744,6 +795,7 @@ async fn open_home(
 pub struct Initial {
     frames: VecDeque<InitialFrame>,
     cursor: Cursor,
+    ephemeral_positions: BTreeMap<String, ants_proto::api::Position>,
     scopes: Vec<Scope>,
     codec: CursorCodec,
     deadline: tokio::time::Instant,
@@ -840,11 +892,14 @@ pub async fn open(
             principal: principal.cursor(),
         },
     };
-    cursor.scopes.retain(|scope, _| scopes.iter().any(|requested| requested.as_str() == scope));
+    cursor
+        .scopes
+        .retain(|scope, _| scopes.iter().any(|requested| requested.as_str() == scope && !requested.ephemeral()));
     let epoch_changed = token.is_some() && cursor.epoch != colony.stream_epoch();
     let mut initial = Initial {
         frames: VecDeque::new(),
         cursor: cursor.clone(),
+        ephemeral_positions: BTreeMap::new(),
         scopes: scopes.clone(),
         codec: codec.clone(),
         deadline,
@@ -922,8 +977,14 @@ async fn open_scope(
             info
         }
     };
-    let previous =
-        if resumed && cursor.epoch == colony.stream_epoch() { cursor.scopes.get(scope.as_str()) } else { None };
+    if scope.ephemeral() {
+        initial.ephemeral_positions.insert(scope.to_string(), source.position(info.incarnation.clone(), info.pos));
+    }
+    let previous = if resumed && cursor.epoch == colony.stream_epoch() && !scope.ephemeral() {
+        cursor.scopes.get(scope.as_str())
+    } else {
+        None
+    };
     let reason = reason(js, source, &info, previous, resumed && cursor.epoch != colony.stream_epoch(), window)
         .await
         .map_err(unavailable)?;
@@ -1025,6 +1086,9 @@ async fn fresh(
     principal: &Principal,
     info: &Head,
 ) -> Result<Vec<Entity>> {
+    if scope.ephemeral() && scope.as_str() == "reactions" {
+        return Ok(Vec::new());
+    }
     if crate::trails::is_trail_scope(scope.as_str()) {
         let Some(js) = js else { return Ok(Vec::new()) };
         let kv = ants_daemon::records::direct_kv::DirectKv::whole(js, domain, ants_proto::TRAIL_RUNS_BUCKET).await?;
@@ -1283,7 +1347,12 @@ impl Engine {
                     }
                 }
                 InitialFrame::Advance(scope, pos) => {
-                    self.initial.cursor.scopes.insert(scope, pos);
+                    if self.initial.scopes.iter().any(|requested| requested.as_str() == scope && requested.ephemeral())
+                    {
+                        self.initial.ephemeral_positions.insert(scope, pos);
+                    } else {
+                        self.initial.cursor.scopes.insert(scope, pos);
+                    }
                     continue;
                 }
             };
@@ -1522,7 +1591,15 @@ impl Engine {
             if self.colony.check(&self.principal).is_err() {
                 return Ok(());
             }
-            let Some(previous) = self.initial.cursor.scopes.get(scope.as_str()) else { continue };
+            let Some(previous) = self
+                .initial
+                .cursor
+                .scopes
+                .get(scope.as_str())
+                .or_else(|| self.initial.ephemeral_positions.get(scope.as_str()))
+            else {
+                continue;
+            };
             if previous.source.incarnation != current.incarnation {
                 if !self.source_reset(&scope, source, &current, js.as_ref()).await? {
                     return Ok(());
@@ -1562,10 +1639,12 @@ impl Engine {
                 }
                 tokio::task::yield_now().await;
             }
-            self.initial
-                .cursor
-                .scopes
-                .insert(scope.to_string(), source.position(current.incarnation.clone(), current.pos));
+            let pos = source.position(current.incarnation.clone(), current.pos);
+            if scope.ephemeral() {
+                self.initial.ephemeral_positions.insert(scope.to_string(), pos);
+            } else {
+                self.initial.cursor.scopes.insert(scope.to_string(), pos);
+            }
         }
         self.advance(source, current.pos);
         Ok(())
@@ -1597,6 +1676,11 @@ impl Engine {
                 entities.iter().map(|entity| (entity.key.clone(), entity.body.clone())).collect(),
             );
         }
+        if scope.ephemeral() {
+            self.initial
+                .ephemeral_positions
+                .insert(scope.to_string(), source.position(current.incarnation.clone(), head));
+        }
         for event in snapshot(&self.colony.key, scope, entities, head) {
             let frame = crate::events::frame(
                 &event,
@@ -1619,6 +1703,7 @@ impl Engine {
                     .cursor
                     .scopes
                     .get(scope.as_str())
+                    .or_else(|| self.initial.ephemeral_positions.get(scope.as_str()))
                     .is_some_and(|previous| previous.source.incarnation != current.incarnation)
         })
     }

@@ -14,7 +14,7 @@ use ants_daemon::{
     delivery::{attempts, dead, queue as delivery_queue},
     records::{
         direct_kv::{DirectKv, Lookup},
-        reactions,
+        links, reactions,
     },
     stream::reading::{self, Reading},
 };
@@ -76,6 +76,7 @@ pub(crate) async fn handle(
             with_rev(json(value)?, rev)
         }
         ("GET", "/v1/colonies/{c}/threads/{t}/messages") => thread_messages(&request).await,
+        ("GET", "/v1/colonies/{c}/threads/{t}/links") => thread_links(&request).await,
         ("GET", "/v1/colonies/{c}/inbox") => {
             let limit = limit(path)?;
             let after = query(path, "cursor")
@@ -95,7 +96,10 @@ pub(crate) async fn handle(
             .await?;
             page(messages)
         }
-        ("GET" | "PUT", "/v1/colonies/{c}/read-marks/{name}") => read_mark(&request).await,
+        ("GET" | "PUT", "/v1/colonies/{c}/read-marks/{name}" | "/v1/colonies/{c}/channel-marks/{human}") => {
+            read_mark(&request).await
+        }
+        ("GET", "/v1/colonies/{c}/reactions") => list_reactions(&request).await,
         ("POST", "/v1/colonies/{c}/reactions") => reaction(&request).await,
         ("POST", "/v1/colonies/{c}/attachments") => attachment_write(&request).await,
         ("GET", "/v1/colonies/{c}/attachments/{id}") => attachment_read(&request).await,
@@ -157,6 +161,27 @@ async fn thread_messages(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> 
     )
     .await?;
     page(messages)
+}
+
+async fn thread_links(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
+    let thread = r
+        .path
+        .split('/')
+        .nth(5)
+        .map(decode)
+        .and_then(|s| s.parse::<ThreadId>().ok())
+        .ok_or_else(|| failure(ErrorCode::InvalidRequest))?;
+    if r.path.contains('?') {
+        return Err(failure(ErrorCode::InvalidRequest));
+    }
+    let mut links = links::passed_in(r.js, r.domain, &thread)
+        .await
+        .map_err(unavailable)?
+        .into_iter()
+        .map(|link| api::ThreadLink { from: link.from, to: link.to, on: link.on })
+        .collect::<Vec<_>>();
+    links.sort_by(|a, b| (&a.from, &a.to, &a.on).cmp(&(&b.from, &b.to, &b.on)));
+    json(links)
 }
 
 async fn connection(state: &State) -> ApiResult<&jetstream::Context> {
@@ -261,7 +286,40 @@ async fn reaction(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
     {
         return Err(failure(ErrorCode::NotYours));
     }
-    let outcome = reactions::answer(js, domain, &request).await.map_err(unavailable)?;
+    let outcome = if matches!(principal.role, api::Role::Human | api::Role::Admin) {
+        if readable_reactions(r, &[request.message]).await?.is_empty() {
+            ReactionsOutcome::Unknown
+        } else {
+            match &request.change {
+                Some(change) if change.remove => ReactionsOutcome::Applied {
+                    changed: reactions::remove(js, domain, &request.ant, &request.message, &change.reaction)
+                        .await
+                        .map_err(unavailable)?,
+                },
+                Some(change) => ReactionsOutcome::Applied {
+                    changed: reactions::add_for(
+                        js,
+                        domain,
+                        &request.ant,
+                        &request.message,
+                        &change.reaction,
+                        change.on_behalf_of.clone(),
+                    )
+                    .await
+                    .map_err(unavailable)?,
+                },
+                None => ReactionsOutcome::Listed {
+                    reactions: reactions::load(js, &[request.message])
+                        .await
+                        .map_err(unavailable)?
+                        .remove(&request.message)
+                        .unwrap_or_default(),
+                },
+            }
+        }
+    } else {
+        reactions::answer(js, domain, &request).await.map_err(unavailable)?
+    };
     json(ReactionsReply {
         request_id: request.id,
         ant: request.ant,
@@ -269,6 +327,61 @@ async fn reaction(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
         outcome,
         responder: ReactionsResponder::Keeper,
     })
+}
+
+async fn list_reactions(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
+    if r.path.split_once('?').is_some_and(|(_, query)| {
+        query.split('&').any(|pair| decode(pair.split('=').next().unwrap_or_default()) != "message")
+    }) {
+        return Err(failure(ErrorCode::InvalidRequest));
+    }
+    let messages = query(r.path, "message");
+    if messages.is_empty() || messages.len() > api::MAX_REACTION_MESSAGES {
+        return Err(failure(ErrorCode::InvalidRequest));
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for message in messages {
+        let id = Uuid::parse_str(&decode(message))
+            .ok()
+            .filter(|id| id.get_version_num() == 7)
+            .ok_or_else(|| failure(ErrorCode::InvalidRequest))?;
+        ids.insert(id);
+    }
+    let ids = ids.into_iter().collect::<Vec<_>>();
+    let readable = readable_reactions(r, &ids).await?.into_iter().collect::<Vec<_>>();
+    let mut loaded = reactions::load(r.js, &readable).await.map_err(unavailable)?;
+    let mut result = api::MessageReactions::new();
+    for id in readable {
+        result.insert(id, loaded.remove(&id).unwrap_or_default());
+    }
+    json(result)
+}
+
+async fn readable_reactions(r: &MessagingRequest<'_>, ids: &[Uuid]) -> ApiResult<HashSet<Uuid>> {
+    reactions::readable_many(r.js, ids, |subject, payload| {
+        if r.principal.role == api::Role::Ant {
+            return subject::readable_by(&r.principal.user.id, subject);
+        }
+        if !can_read(r.principal, subject)
+            || !(subject::parse_inbox(subject).is_some()
+                || subject::parse_notes(subject).is_some()
+                || subject::parse_chan(subject).is_some()
+                || subject::parse_approvals(subject).is_some()
+                || subject::parse_dead(subject).is_some()
+                || subject::parse_timeline(subject).is_some()
+                || subject::parse_admin_order(subject).is_some())
+        {
+            return false;
+        }
+        if let Ok(envelope) = serde_json::from_slice::<Envelope>(payload)
+            && (subject::parse_inbox(subject).is_some() || subject::parse_notes(subject).is_some())
+        {
+            return envelope.check_subject(subject).is_ok();
+        }
+        true
+    })
+    .await
+    .map_err(unavailable)
 }
 
 async fn attachment_write(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
@@ -616,6 +729,13 @@ async fn channel_admin(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
 }
 
 async fn read_mark(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
+    #[derive(PartialEq, Eq, serde::Serialize)]
+    #[serde(untagged)]
+    enum Marker {
+        Inbox(ReadMarker),
+        Channel(ChannelReadMarkers),
+    }
+
     let (js, domain, headers, body, principal, path) = (r.js, r.domain, r.headers, r.body, r.principal, r.path);
     let parts: Vec<_> = path.split('?').next().unwrap_or(path).split('/').collect();
     let part = |i| parts.get(i).copied().map(decode);
@@ -625,27 +745,47 @@ async fn read_mark(r: &MessagingRequest<'_>) -> ApiResult<Response<Body>> {
     if !principal.owns(user.as_str()) {
         return Err(failure(ErrorCode::NotYours));
     }
+    let channel = r.route.path.contains("/channel-marks/");
+    let key = if channel { channel_reads_key(&user) } else { user.to_string() };
     let kv = DirectKv::new(js, domain, READ_BUCKET).await.map_err(unavailable)?;
-    let (current, rev) = kv.lookup_last(user.as_str()).await.map_err(unavailable)?;
-    let previous: ReadMarker = match current {
-        Lookup::Value(bytes) => serde_json::from_slice(&bytes).map_err(unavailable)?,
-        _ => ReadMarker::default(),
+    let (current, rev) = kv.lookup_last(&key).await.map_err(unavailable)?;
+    let previous = match current {
+        Lookup::Value(bytes) if channel => Marker::Channel(serde_json::from_slice(&bytes).map_err(unavailable)?),
+        Lookup::Value(bytes) => Marker::Inbox(serde_json::from_slice(&bytes).map_err(unavailable)?),
+        Lookup::NoValue => {
+            if channel {
+                Marker::Channel(ChannelReadMarkers::default())
+            } else {
+                Marker::Inbox(ReadMarker::default())
+            }
+        }
+        Lookup::NoBucket => return Err(failure(ErrorCode::Unavailable)),
     };
     if r.route.method == "GET" {
         return with_rev(json(previous)?, rev);
     }
-    let value: ReadMarker = serde_json::from_slice(body).map_err(|_| failure(ErrorCode::InvalidRequest))?;
+    let value = if channel {
+        Marker::Channel(serde_json::from_slice(body).map_err(|_| failure(ErrorCode::InvalidRequest))?)
+    } else {
+        Marker::Inbox(serde_json::from_slice(body).map_err(|_| failure(ErrorCode::InvalidRequest))?)
+    };
     if rev != 0 && value == previous {
         return with_rev(json(value)?, rev);
     }
     let expected = headers
         .get(header::IF_MATCH)
-        .map(|v| v.to_str().ok().and_then(|s| s.parse::<u64>().ok()).ok_or_else(|| failure(ErrorCode::InvalidRequest)))
+        .map(|v| {
+            v.to_str()
+                .ok()
+                .and_then(|s| s.strip_prefix('"').and_then(|s| s.strip_suffix('"')).or(Some(s)))
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or_else(|| failure(ErrorCode::InvalidRequest))
+        })
         .transpose()?;
     if expected.is_some_and(|e| e != rev) {
         return Err(failure(ErrorCode::Conflict));
     }
-    let rev = update(&kv, user.as_str(), body, rev).await?.ok_or_else(|| failure(ErrorCode::Conflict))?;
+    let rev = update(&kv, &key, body, rev).await?.ok_or_else(|| failure(ErrorCode::Conflict))?;
     with_rev(json(value)?, rev)
 }
 
@@ -1144,15 +1284,19 @@ async fn snapshots_with_js(
     let changed_epoch = prior.as_ref().is_some_and(|prior| prior.epoch != colony.restore_epoch());
     let mut positions =
         prior.as_ref().filter(|_| !changed_epoch).map_or_else(Default::default, |cursor| cursor.scopes.clone());
+    positions.retain(|name, _| !api::Scope::new(name).is_ok_and(|scope| scope.ephemeral()));
     for scope in scopes {
         let name = scope.as_str();
         if name == "revocations" {
             continue;
         }
-        let position = prior.as_ref().filter(|_| !changed_epoch).and_then(|cursor| cursor.scopes.get(name));
+        let position = if scope.ephemeral() {
+            None
+        } else {
+            prior.as_ref().filter(|_| !changed_epoch).and_then(|cursor| cursor.scopes.get(name))
+        };
         let kind = scope_kind(name);
-        let stream =
-            if kind == api::EntityKind::ThreadState { subject::kv_stream(THREADS_BUCKET) } else { STREAM.into() };
+        let stream = scope_stream(kind);
         let (incarnation, head) = source_info(js, &stream).await?;
         let reason = if changed_epoch {
             Some(api::ResyncReason::Epoch)
@@ -1212,10 +1356,15 @@ async fn snapshots_with_js(
             cut
         };
         let history = message_history(kind, &entities);
-        positions.insert(
-            name.to_string(),
-            api::Position { pos: watermark, source: api::CursorSource { kind: kind_name(kind).into(), incarnation } },
-        );
+        if !scope.ephemeral() {
+            positions.insert(
+                name.to_string(),
+                api::Position {
+                    pos: watermark,
+                    source: api::CursorSource { kind: kind_name(kind).into(), incarnation },
+                },
+            );
+        }
         let token = cursor_token(&codec, colony, principal, &positions)?;
         frames.extend(snapshot_frames(scope.clone(), watermark, entities, history, &token)?);
     }
@@ -1224,6 +1373,15 @@ async fn snapshots_with_js(
 
 const SNAPSHOT_PART_BYTES: usize = 256 * 1024;
 const ENTITY_BODY_BYTES: usize = 256 * 1024;
+
+fn scope_stream(kind: api::EntityKind) -> String {
+    match kind {
+        api::EntityKind::ThreadState => subject::kv_stream(THREADS_BUCKET),
+        api::EntityKind::ReadMarker => subject::kv_stream(READ_BUCKET),
+        api::EntityKind::Reaction => subject::kv_stream(REACTIONS_BUCKET),
+        _ => STREAM.into(),
+    }
+}
 
 fn event_entity(mut entity: api::Entity) -> ApiResult<api::Entity> {
     if let Some(body) = &entity.body
@@ -1283,7 +1441,9 @@ fn message_history(kind: api::EntityKind, entities: &[api::Entity]) -> Option<St
 fn scope_kind(name: &str) -> api::EntityKind {
     match name.split_once(':') {
         Some(("thread-states", _)) => api::EntityKind::ThreadState,
+        Some(("read-marks", _)) => api::EntityKind::ReadMarker,
         Some(("home", _)) => api::EntityKind::Home,
+        _ if name == "reactions" => api::EntityKind::Reaction,
         _ => api::EntityKind::Message,
     }
 }
@@ -1316,6 +1476,13 @@ async fn scope_snapshot(
     head: u64,
 ) -> ApiResult<Option<(api::EntityKind, Vec<api::Entity>, u64)>> {
     Ok(Some(match name.split_once(':') {
+        Some(("read-marks", human)) => {
+            let human = human.parse::<UserId>().map_err(|_| failure(ErrorCode::InvalidRequest))?;
+            if !principal.owns(human.as_str()) {
+                return Err(failure(ErrorCode::NotYours));
+            }
+            read_marks_snapshot(js, domain, &human, after).await?
+        }
         Some(("home", human)) => {
             let human = human.parse::<UserId>().map_err(|_| failure(ErrorCode::InvalidRequest))?;
             if !principal.owns(human.as_str()) {
@@ -1338,7 +1505,7 @@ async fn scope_snapshot(
             if !principal.owns(human.as_str()) {
                 return Err(failure(ErrorCode::NotYours));
             }
-            let (entities, cut) = thread_state_entities(js, domain, &human).await?;
+            let (entities, cut) = thread_state_entities(js, domain, principal, &human).await?;
             let mut entities =
                 entities.into_iter().filter(|e| after.is_none_or(|after| e.rev > after)).collect::<Vec<_>>();
             entities.sort_by_key(|entity| entity.rev);
@@ -1402,13 +1569,39 @@ async fn scope_snapshot(
                 find_message(js, principal, None, None, MessageRange::through(after, head), limit, mode).await?;
             (api::EntityKind::Message, entries.into_iter().map(|(rev, body)| message_entity(rev, body)).collect(), head)
         }
+        _ if name == "reactions" => (api::EntityKind::Reaction, Vec::new(), head),
         _ => return Ok(None),
     }))
+}
+
+async fn read_marks_snapshot(
+    js: &jetstream::Context,
+    domain: Option<&JsDomain>,
+    human: &UserId,
+    after: Option<u64>,
+) -> ApiResult<(api::EntityKind, Vec<api::Entity>, u64)> {
+    let kv = DirectKv::whole(js, domain, READ_BUCKET).await.map_err(unavailable)?;
+    let latest = kv.lasts(">").await.map_err(unavailable)?;
+    let channel = channel_reads_key(human);
+    let mut entities = Vec::new();
+    for entry in latest.messages {
+        if entry.key != human.as_str() && entry.key != channel {
+            continue;
+        }
+        let Some(value) = entry.value else { continue };
+        let body = serde_json::from_slice(&value).map_err(unavailable)?;
+        let kind = if entry.key == channel { api::EntityKind::ChannelReadMarkers } else { api::EntityKind::ReadMarker };
+        entities.push(api::Entity { kind, key: entry.key, rev: entry.seq, body: Some(body) });
+    }
+    entities.sort_by_key(|entity| entity.rev);
+    let entities = entities.into_iter().filter(|e| after.is_none_or(|after| e.rev > after)).collect();
+    Ok((api::EntityKind::ReadMarker, entities, latest.upto))
 }
 
 async fn thread_state_entities(
     js: &jetstream::Context,
     domain: Option<&JsDomain>,
+    principal: &Principal,
     human: &UserId,
 ) -> ApiResult<(Vec<api::Entity>, u64)> {
     let kv = DirectKv::whole(js, domain, THREADS_BUCKET).await.map_err(unavailable)?;
@@ -1416,6 +1609,19 @@ async fn thread_state_entities(
     let mut entities = Vec::new();
     for entry in latest.messages {
         let (key, rev) = (entry.key, entry.seq);
+        if let Some(thread) = key.strip_prefix("title.").or_else(|| key.strip_prefix("summary.")) {
+            let Ok(thread) = thread.parse::<ThreadId>() else { continue };
+            if key.starts_with("summary.") && !crate::events::summary_reader(principal) {
+                continue;
+            }
+            let Some(value) = entry.value else { continue };
+            let value: serde_json::Value = serde_json::from_slice(&value).map_err(unavailable)?;
+            if value.get("thread_id").and_then(serde_json::Value::as_str) != Some(thread.as_str()) {
+                continue;
+            }
+            entities.push(api::Entity { kind: api::EntityKind::ThreadState, key, rev, body: Some(value) });
+            continue;
+        }
         let kind = if key == reminders_key(human) {
             "reminders"
         } else if key == marks_key(human) {
@@ -1990,7 +2196,14 @@ async fn home_source(
     let notices = futures::stream::unfold(messages, |mut messages| async move {
         loop {
             match messages.next().await {
-                Some(Ok(_)) => return Some((Ok(()), messages)),
+                Some(Ok(message)) => {
+                    if subject::kv_key(THREADS_BUCKET, &message.subject)
+                        .is_some_and(|key| key.starts_with("title.") || key.starts_with("summary."))
+                    {
+                        continue;
+                    }
+                    return Some((Ok(()), messages));
+                }
                 Some(Err(error)) if error.kind() == pull::MessagesErrorKind::MissingHeartbeat => {
                     tracing::debug!(%error, "Home invalidation heartbeat");
                 }

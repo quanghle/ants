@@ -3,9 +3,9 @@
 use super::*;
 use ants_daemon::records::direct_kv::DirectKv;
 use ants_proto::{
-    ChannelAdminOutcome, ChannelAdminReply, ChannelAdminRequest, ChannelEntry, ChannelOp, ChannelPost, ChannelWrite,
-    Envelope, HumanEntry, LogSeq, NotifyPrefs, Sealed, SealedKey, Team, TeamDirectory, ThreadId, ThreadMarks,
-    ThreadSummary, ThreadTitle, UserId,
+    ChannelAdminOutcome, ChannelAdminReply, ChannelAdminRequest, ChannelEntry, ChannelOp, ChannelPost,
+    ChannelReadMarkers, ChannelWrite, Envelope, HumanEntry, LogSeq, NotifyPrefs, ReadMarker, Sealed, SealedKey, Team,
+    TeamDirectory, ThreadId, ThreadMarks, ThreadSummary, ThreadTitle, UserId,
 };
 
 async fn call(
@@ -21,7 +21,479 @@ async fn call(
     if let Some(rev) = rev {
         request.headers_mut().insert("if-match", rev.parse().unwrap());
     }
+    if method == "POST"
+        && let Some(id) =
+            serde_json::from_slice::<Value>(body).ok().and_then(|body| body["id"].as_str().map(str::to_owned))
+    {
+        request.headers_mut().insert("idempotency-key", id.parse().unwrap());
+    }
     f.call(request).await
+}
+
+struct ChatFixture {
+    f: Fixture,
+    js: async_nats::jetstream::Context,
+    alice: KeyPair,
+    bob: KeyPair,
+    ant: KeyPair,
+    web: KeyPair,
+    jwt: String,
+    bob_jwt: String,
+    ant_jwt: String,
+    web_jwt: String,
+    thread: ThreadId,
+    message: Envelope,
+    other: Envelope,
+    missing: Uuid,
+}
+
+async fn chat_fixture(nats: &ants_test_support::NatsServer) -> ChatFixture {
+    let mut f = Fixture::new().await;
+    f.with_bus(nats).await;
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    js.create_stream(async_nats::jetstream::stream::Config {
+        name: ants_proto::STREAM.to_owned(),
+        subjects: vec!["ants.>".into()],
+        allow_direct: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    for bucket in
+        [ants_proto::READ_BUCKET, ants_proto::THREADS_BUCKET, ants_proto::REACTIONS_BUCKET, ants_proto::LINKS_BUCKET]
+    {
+        js.create_key_value(async_nats::jetstream::kv::Config {
+            bucket: bucket.to_owned(),
+            history: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+    let alice = KeyPair::new_user();
+    let bob = KeyPair::new_user();
+    let ant = KeyPair::new_user();
+    let web = KeyPair::new_user();
+    let jwt = f.jwt(&alice, "alice", "human");
+    let bob_jwt = f.jwt(&bob, "bob", "human");
+    let ant_jwt = f.jwt(&ant, "dev-a", "ant");
+    let web_jwt = f.jwt(&web, "alice", "web");
+    let thread = ThreadId::generate();
+    let from = "dev-a".parse().unwrap();
+    let to = "dev-b".parse().unwrap();
+    let message = Envelope::on_thread(thread.clone(), from, to, "between ants");
+    js.publish(message.subject(), serde_json::to_vec(&message).unwrap().into()).await.unwrap().await.unwrap();
+    let other =
+        Envelope::on_thread(ThreadId::generate(), "dev-c".parse().unwrap(), "dev-d".parse().unwrap(), "private");
+    js.publish(other.subject(), serde_json::to_vec(&other).unwrap().into()).await.unwrap().await.unwrap();
+    let missing = Uuid::now_v7();
+    ChatFixture { f, js, alice, bob, ant, web, jwt, bob_jwt, ant_jwt, web_jwt, thread, message, other, missing }
+}
+
+#[tokio::test]
+async fn messaging_chat_markers_reactions_links_and_live_states() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let c = chat_fixture(&nats).await;
+    chat_markers(&c).await;
+    chat_reactions(&c).await;
+    chat_live_states(&c).await;
+    chat_links(&c).await;
+}
+
+async fn chat_markers(c: &ChatFixture) {
+    let ChatFixture { f, alice, bob, web, jwt, bob_jwt, web_jwt, .. } = c;
+    let marks = f.path("/channel-marks/alice");
+    let inbox = f.path("/read-marks/alice");
+    assert_eq!(call(f, "GET", &marks, bob_jwt, bob, b"", None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call(f, "PUT", &marks, bob_jwt, bob, b"{}", None).await.0, StatusCode::FORBIDDEN);
+    let (status, headers, value) = call(f, "GET", &marks, web_jwt, web, b"", None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value, serde_json::to_value(ChannelReadMarkers::default()).unwrap());
+    assert_eq!(headers["etag"], "0");
+    assert_eq!(call(f, "PUT", &marks, web_jwt, web, b"{}", None).await.0, StatusCode::OK);
+    let channel_revision = call(f, "PUT", &marks, jwt, alice, br#"{"channels":{}}"#, None).await.1["etag"].clone();
+    assert_eq!(call(f, "PUT", &marks, jwt, alice, b"{}", None).await.1["etag"], channel_revision);
+    let mut channels = ChannelReadMarkers::default();
+    channels.mark(&"ops".parse().unwrap(), LogSeq::of_stream(7));
+    let bytes = serde_json::to_vec(&channels).unwrap();
+    assert_eq!(call(f, "PUT", &marks, jwt, alice, &bytes, Some("\"0\"")).await.0, StatusCode::CONFLICT);
+    let (status, headers, value) = call(f, "PUT", &marks, jwt, alice, &bytes, None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value, serde_json::to_value(&channels).unwrap());
+    let revision = headers["etag"].to_str().unwrap();
+    assert_eq!(call(f, "PUT", &marks, jwt, alice, &bytes, Some(revision)).await.1["etag"], revision);
+    assert_eq!(
+        call(f, "GET", &inbox, jwt, alice, b"", None).await.2,
+        serde_json::to_value(ReadMarker::default()).unwrap()
+    );
+    let (status, headers, _) = call(f, "PUT", &inbox, jwt, alice, br#"{"below":0,"read":[]}"#, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let inbox_revision = headers["etag"].clone();
+    assert_eq!(call(f, "PUT", &inbox, jwt, alice, b"{}", None).await.1["etag"], inbox_revision);
+    assert_eq!(call(f, "GET", &marks, jwt, alice, b"", None).await.2, value);
+
+    let mut marker_stream = sse(f, alice, jwt, "&scope=read-marks:alice", Uuid::new_v4(), None).await;
+    let (marker_cursor, _, snapshot) = initial_event(marker_stream.body_mut()).await;
+    assert!(
+        snapshot["entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entity| entity["kind"] == "channel_read_markers" && entity["key"] == "alice.chan")
+    );
+    let marker_cursor = marker_cursor.unwrap();
+    let marker = ReadMarker { below: LogSeq::of_stream(3), ..Default::default() };
+    let (status, headers, _) = call(f, "PUT", &inbox, jwt, alice, &serde_json::to_vec(&marker).unwrap(), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let inbox_revision = headers["etag"].clone();
+    assert_eq!(
+        call(f, "PUT", &inbox, jwt, alice, br#"{"below":3,"read":[]}"#, Some(inbox_revision.to_str().unwrap())).await.1
+            ["etag"],
+        inbox_revision
+    );
+    assert_eq!(call(f, "PUT", &inbox, jwt, alice, b"{}", Some("\"0\"")).await.0, StatusCode::CONFLICT);
+    let (live_cursor, name, change) = event(marker_stream.body_mut()).await;
+    assert!(live_cursor.is_some());
+    assert_eq!(
+        (name.as_str(), change["kind"].as_str(), change["key"].as_str()),
+        ("change", Some("read_marker"), Some("alice"))
+    );
+    let mut replay = sse(f, alice, jwt, "&scope=read-marks:alice", Uuid::new_v4(), Some(&marker_cursor)).await;
+    let (_, name, change) = initial_event(replay.body_mut()).await;
+    assert_eq!((name.as_str(), change["key"].as_str()), ("change", Some("alice")));
+    assert_eq!(
+        sse(f, bob, bob_jwt, "&scope=read-marks:alice", Uuid::new_v4(), None).await.status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+async fn chat_reactions(c: &ChatFixture) {
+    let ChatFixture { f, alice, bob, ant, web, jwt, bob_jwt, ant_jwt, web_jwt, message, other, missing, .. } = c;
+    let list = f.path(&format!("/reactions?message={}&message={}&message={}", message.id, other.id, missing));
+    assert_eq!(call(f, "GET", &list, jwt, alice, b"", None).await.2[message.id.to_string()], json!([]));
+    let (status, _, value) = call(f, "GET", &list, ant_jwt, ant, b"", None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(value.get(message.id.to_string()).is_some());
+    assert!(value.get(other.id.to_string()).is_none());
+    assert!(value.get(missing.to_string()).is_none());
+    assert_eq!(call(f, "GET", &f.path("/reactions"), jwt, alice, b"", None).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        call(f, "GET", &f.path("/reactions?message=invalid"), jwt, alice, b"", None).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let mut reactions = sse(f, alice, jwt, "&scope=reactions", Uuid::new_v4(), None).await;
+    let (reaction_cursor, _, snapshot) = initial_event(reactions.body_mut()).await;
+    assert!(reaction_cursor.is_none());
+    assert!(snapshot["entities"].as_array().unwrap().is_empty());
+    let mut mixed = sse(f, alice, jwt, "&scope=reactions&scope=read-marks:alice", Uuid::new_v4(), None).await;
+    assert!(initial_event(mixed.body_mut()).await.0.is_none());
+    let (mixed_cursor, _, _) = initial_event(mixed.body_mut()).await;
+    let mixed_cursor = mixed_cursor.unwrap();
+    let decoded = f
+        .service
+        .state
+        .cursor
+        .decode_colony(
+            &mixed_cursor,
+            &f.service.state.server,
+            &f.account.public_key(),
+            &principal(f, alice, jwt).cursor(),
+        )
+        .unwrap();
+    assert!(!decoded.scopes.contains_key("reactions"));
+    assert!(decoded.scopes.contains_key("read-marks:alice"));
+    let mut ant_reactions = sse(f, ant, ant_jwt, "&scope=reactions", Uuid::new_v4(), None).await;
+    initial_event(ant_reactions.body_mut()).await;
+    let change = ants_proto::ReactionChange::new("eyes".parse().unwrap(), false);
+    let request = ants_proto::ReactionsRequest::change("alice".parse().unwrap(), other.id, change.clone());
+    let bytes = serde_json::to_vec(&request).unwrap();
+    assert_eq!(call(f, "POST", &f.path("/reactions"), web_jwt, web, &bytes, None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call(f, "POST", &f.path("/reactions"), bob_jwt, bob, &bytes, None).await.0, StatusCode::FORBIDDEN);
+    let (status, _, value) = call(f, "POST", &f.path("/reactions"), jwt, alice, &bytes, None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["outcome"], json!({"outcome":"applied","changed":true}));
+    let (cursor, name, value) = event(reactions.body_mut()).await;
+    assert!(cursor.is_none());
+    assert_eq!((name.as_str(), value["kind"].as_str()), ("change", Some("reaction")));
+    assert_eq!(value["body"]["message"], other.id.to_string());
+    assert!(event(mixed.body_mut()).await.0.is_none());
+    let repeat = call(f, "POST", &f.path("/reactions"), jwt, alice, &bytes, None).await;
+    assert_eq!(repeat.2["outcome"]["changed"], true);
+    let request = ants_proto::ReactionsRequest::change(
+        "dev-a".parse().unwrap(),
+        message.id,
+        ants_proto::ReactionChange::new("check".parse().unwrap(), false),
+    );
+    let (status, _, value) =
+        call(f, "POST", &f.path("/reactions"), ant_jwt, ant, &serde_json::to_vec(&request).unwrap(), None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let (_, name, value) = event(ant_reactions.body_mut()).await;
+    assert_eq!((name.as_str(), value["body"]["message"].as_str()), ("change", Some(message.id.to_string().as_str())));
+    let (_, name, value) = event(reactions.body_mut()).await;
+    assert_eq!((name.as_str(), value["body"]["message"].as_str()), ("change", Some(message.id.to_string().as_str())));
+    let mut reopened = sse(f, alice, jwt, "&scope=reactions", Uuid::new_v4(), Some(&mixed_cursor)).await;
+    let (cursor, name, value) = initial_event(reopened.body_mut()).await;
+    assert!(cursor.is_none());
+    assert_eq!(name, "snapshot");
+    assert!(value["entities"].as_array().unwrap().is_empty());
+    let (status, _, value) = call(f, "GET", &list, jwt, alice, b"", None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value[other.id.to_string()][0]["by"], json!(["alice"]));
+    let change = ants_proto::ReactionChange::new("eyes".parse().unwrap(), true);
+    let request = ants_proto::ReactionsRequest::change("alice".parse().unwrap(), other.id, change);
+    let (status, _, value) =
+        call(f, "POST", &f.path("/reactions"), jwt, alice, &serde_json::to_vec(&request).unwrap(), None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["outcome"]["changed"], true);
+    let (_, name, value) = event(reactions.body_mut()).await;
+    assert_eq!((name.as_str(), value["op"].as_str()), ("change", Some("delete")));
+    assert!(value.get("body").is_none());
+}
+
+async fn chat_live_states(c: &ChatFixture) {
+    let ChatFixture { f, alice, ant, jwt, ant_jwt, thread, .. } = c;
+    let mut title_stream = sse(f, alice, jwt, "&scope=thread-states:alice", Uuid::new_v4(), None).await;
+    initial_event(title_stream.body_mut()).await;
+    let mut ant_states = sse(f, ant, ant_jwt, "&scope=thread-states:dev-a", Uuid::new_v4(), None).await;
+    initial_event(ant_states.body_mut()).await;
+    let title = ThreadTitle::new(thread.clone(), "Live title", "alice".parse().unwrap()).unwrap();
+    let path = f.path(&format!("/threads/{thread}/title"));
+    assert_eq!(call(f, "PUT", &path, jwt, alice, &serde_json::to_vec(&title).unwrap(), None).await.0, StatusCode::OK);
+    let (_, name, value) = event(title_stream.body_mut()).await;
+    assert_eq!(
+        (name.as_str(), value["key"].as_str(), value["body"]["title"].as_str()),
+        ("change", Some(format!("title.{thread}").as_str()), Some("Live title"))
+    );
+    let (_, name, value) = event(ant_states.body_mut()).await;
+    assert_eq!((name.as_str(), value["key"].as_str()), ("change", Some(format!("title.{thread}").as_str())));
+    let summary = ThreadSummary {
+        thread_id: thread.clone(),
+        text: "Live summary".into(),
+        by: "dev-a".parse().unwrap(),
+        asker: "alice".parse().unwrap(),
+        at: Utc::now(),
+        upto: LogSeq::of_stream(1),
+        tokens: 2,
+    };
+    let path = f.path(&format!("/threads/{thread}/summary"));
+    assert_eq!(call(f, "PUT", &path, jwt, alice, &serde_json::to_vec(&summary).unwrap(), None).await.0, StatusCode::OK);
+    let (_, name, value) = event(title_stream.body_mut()).await;
+    assert_eq!(
+        (name.as_str(), value["key"].as_str(), value["body"]["text"].as_str()),
+        ("change", Some(format!("summary.{thread}").as_str()), Some("Live summary"))
+    );
+    let mut reopened = sse(f, alice, jwt, "&scope=thread-states:alice", Uuid::new_v4(), None).await;
+    let (_, _, snapshot) = initial_event(reopened.body_mut()).await;
+    let entities = snapshot["entities"].as_array().unwrap();
+    assert!(entities.iter().any(|e| e["key"] == format!("summary.{thread}")));
+    let mut ant_reopened = sse(f, ant, ant_jwt, "&scope=thread-states:dev-a", Uuid::new_v4(), None).await;
+    let (_, _, snapshot) = initial_event(ant_reopened.body_mut()).await;
+    assert!(snapshot["entities"].as_array().unwrap().iter().all(|e| e["key"] != format!("summary.{thread}")));
+}
+
+async fn chat_links(c: &ChatFixture) {
+    let ChatFixture { f, js, alice, jwt, thread, .. } = c;
+    let links = DirectKv::new(js, None, ants_proto::LINKS_BUCKET).await.unwrap();
+    links
+        .put(
+            &ants_proto::link_key(&"dev-a".parse().unwrap(), thread, &"dev-b".parse().unwrap()),
+            thread.to_string().into_bytes(),
+        )
+        .await
+        .unwrap();
+    let path = f.path(&format!("/threads/{thread}/links"));
+    let (status, _, value) = call(f, "GET", &path, jwt, alice, b"", None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value, json!([{"from":"dev-a","to":"dev-b","on":thread.to_string()}]));
+    assert_eq!(
+        call(f, "GET", &f.path(&format!("/threads/{}/links", ThreadId::generate())), jwt, alice, b"", None).await.2,
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn messaging_marker_and_thread_state_scopes_resync_gaps_and_epoch() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let c = chat_fixture(&nats).await;
+    let ChatFixture { f, alice, jwt, thread, .. } = &c;
+    let marker = ReadMarker { below: LogSeq::of_stream(3), ..Default::default() };
+    call(f, "PUT", &f.path("/read-marks/alice"), jwt, alice, &serde_json::to_vec(&marker).unwrap(), None).await;
+    let title = ThreadTitle::new(thread.clone(), "Fresh title", "alice".parse().unwrap()).unwrap();
+    call(
+        f,
+        "PUT",
+        &f.path(&format!("/threads/{thread}/title")),
+        jwt,
+        alice,
+        &serde_json::to_vec(&title).unwrap(),
+        None,
+    )
+    .await;
+    for scope in ["read-marks:alice", "thread-states:alice"] {
+        let selector = format!("&scope={scope}");
+        let mut first = sse(f, alice, jwt, &selector, Uuid::new_v4(), None).await;
+        let (token, name, snapshot) = initial_event(first.body_mut()).await;
+        assert_eq!(name, "snapshot");
+        assert!(!snapshot["entities"].as_array().unwrap().is_empty());
+        let token = token.unwrap();
+        let mut cursor = f
+            .service
+            .state
+            .cursor
+            .decode_colony(&token, &f.service.state.server, &f.account.public_key(), &principal(f, alice, jwt).cursor())
+            .unwrap();
+        cursor.scopes.get_mut(scope).unwrap().pos = 1000;
+        let stale = f.service.state.cursor.colony(&cursor).unwrap();
+        let mut response = sse(f, alice, jwt, &selector, Uuid::new_v4(), Some(&stale)).await;
+        let (id, name, value) = initial_event(response.body_mut()).await;
+        assert_eq!(
+            (id, name.as_str(), value["scope"].as_str(), value["reason"].as_str()),
+            (None, "resync_required", Some(scope), Some("gap"))
+        );
+        let (id, name, value) = event(response.body_mut()).await;
+        assert!(id.is_some());
+        assert_eq!((name.as_str(), value["scope"].as_str()), ("snapshot", Some(scope)));
+        assert!(!value["entities"].as_array().unwrap().is_empty());
+    }
+    let selector = "&scope=read-marks:alice&scope=thread-states:alice";
+    let mut first = sse(f, alice, jwt, selector, Uuid::new_v4(), None).await;
+    initial_event(first.body_mut()).await;
+    let token = event(first.body_mut()).await.0.unwrap();
+    f.service.restore(&f.account.public_key()).unwrap();
+    let mut response = sse(f, alice, jwt, selector, Uuid::new_v4(), Some(&token)).await;
+    for scope in ["read-marks:alice", "thread-states:alice"] {
+        let (id, name, value) = initial_event(response.body_mut()).await;
+        assert_eq!(
+            (id, name.as_str(), value["scope"].as_str(), value["reason"].as_str()),
+            (None, "resync_required", Some(scope), Some("epoch"))
+        );
+        let (id, name, value) = event(response.body_mut()).await;
+        assert!(id.is_some());
+        assert_eq!((name.as_str(), value["scope"].as_str()), ("snapshot", Some(scope)));
+    }
+}
+
+#[tokio::test]
+async fn messaging_reaction_batch_limit_is_the_same_over_tls_http2_and_http1() {
+    use rustls::pki_types::pem::PemObject as _;
+    use std::io::BufReader;
+    use tokio_rustls::{TlsConnector, rustls};
+
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let c = chat_fixture(&nats).await;
+    let f = &c.f;
+    let dir = f.state.join("tls");
+    std::fs::create_dir(&dir).unwrap();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
+    let config = Config::parse(&format!(
+        "[server]\nlisten = \"127.0.0.1:0\"\ncolony = \"{}\"\ntls_cert = \"{}\"\ntls_key = \"{}\"\nstate_dir = \"{}\"\nnats = \"{}\"\ncreds = \"{}\"",
+        f.account.public_key(), cert_path.display(), key_path.display(), dir.join("state").display(), nats.url, f.state.join("bus.creds").display()
+    )).unwrap();
+    let service = Service::new(config).unwrap();
+    let listener = service.bind().await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let accepting = service.clone();
+    let task = tokio::spawn(async move { accepting.accept(listener).await.unwrap() });
+    for protocol in ["h2", "http/1.1"] {
+        let mut roots = rustls::RootCertStore::empty();
+        let pem = cert.cert.pem();
+        let mut pem = BufReader::new(pem.as_bytes());
+        roots.add(rustls::pki_types::CertificateDer::pem_reader_iter(&mut pem).next().unwrap().unwrap()).unwrap();
+        #[expect(deprecated, reason = "keep the explicit ring provider without a second TLS backend")]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.alpn_protocols = vec![protocol.as_bytes().to_vec()];
+        let connector = TlsConnector::from(Arc::new(config));
+        for count in [100, 101] {
+            let ids =
+                std::iter::repeat_with(Uuid::now_v7).take(count).map(|id| format!("message={id}")).collect::<Vec<_>>();
+            let path = f.path(&format!("/reactions?{}", ids.join("&")));
+            let mut request = signed("GET", &path, &c.jwt, &c.alice, b"");
+            // Device JWTs can be large; this is unsigned test metadata and must not change the request contract.
+            request.headers_mut().insert("x-test-padding", "x".repeat(14_000).parse().unwrap());
+            let tls = connector
+                .connect(
+                    rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                    TcpStream::connect(address).await.unwrap(),
+                )
+                .await
+                .unwrap();
+            if protocol == "h2" {
+                let (mut sender, conn) =
+                    hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls)).await.unwrap();
+                let connection = tokio::spawn(conn);
+                let response = sender.send_request(request).await.unwrap();
+                reaction_batch_response(response, count).await;
+                connection.abort();
+                continue;
+            }
+            let (mut sender, conn) = http1::handshake(TokioIo::new(tls)).await.unwrap();
+            let connection = tokio::spawn(conn);
+            let response = sender.send_request(request).await.unwrap();
+            reaction_batch_response(response, count).await;
+            connection.abort();
+        }
+    }
+    task.abort();
+}
+
+async fn reaction_batch_response(response: Response<hyper::body::Incoming>, count: usize) {
+    assert_eq!(response.status(), if count == 100 { StatusCode::OK } else { StatusCode::BAD_REQUEST });
+    let body = response.collect().await.unwrap().to_bytes();
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    if count == 100 {
+        assert_eq!(value, json!({}));
+    } else {
+        assert_eq!(value["code"], "invalid_request");
+    }
+}
+
+#[tokio::test]
+async fn messaging_metadata_does_not_recompute_home() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let f = Fixture::new().await;
+    let service_key = KeyPair::new_user();
+    let creds = f.state.join("messaging.creds");
+    credentials(&creds, &f.jwt(&service_key, "server", "server"), &service_key);
+    let (service, _, task) = messaging_service(&f, &nats, &creds).await;
+    let js = service.state.bus.as_ref().unwrap().connect().await.unwrap();
+    let colony = service.colony(&f.account.public_key()).unwrap();
+    let human = "alice".parse().unwrap();
+    let watch = colony.home_watch(js, None, &human);
+    let mut reader = watch.subscribe();
+    messaging::HomeWatch::read(&mut reader).await.unwrap();
+    assert_eq!(colony.home_scans(&human), 1);
+    let thread = ThreadId::generate();
+    let title = ThreadTitle::new(thread.clone(), "Home ignores this", human.clone()).unwrap();
+    let summary = ThreadSummary {
+        thread_id: thread.clone(),
+        text: "Also ignored".into(),
+        by: "dev-a".parse().unwrap(),
+        asker: human.clone(),
+        at: Utc::now(),
+        upto: LogSeq::of_stream(1),
+        tokens: 2,
+    };
+    let kv = DirectKv::new(js, None, ants_proto::THREADS_BUCKET).await.unwrap();
+    kv.put(&ants_proto::title_key(&thread), serde_json::to_vec(&title).unwrap()).await.unwrap();
+    kv.put(&ants_proto::summary_key(&thread), serde_json::to_vec(&summary).unwrap()).await.unwrap();
+    ants_test_support::quiet_for(Duration::from_millis(1200), "title and summary must not invalidate Home").await;
+    assert_eq!(colony.home_scans(&human), 1);
+    let marks = ThreadMarks::default();
+    kv.put(&ants_proto::marks_key(&human), serde_json::to_vec(&marks).unwrap()).await.unwrap();
+    ants_test_support::eventually("a human mark invalidates Home", async || colony.home_scans(&human) > 1).await;
+    drop(reader);
+    drop(watch);
+    task.abort();
+    let _ = task.await;
 }
 
 fn channel_message_id(id: Uuid, channel: &str, rev: u64) -> String {

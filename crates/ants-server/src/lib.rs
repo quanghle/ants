@@ -336,7 +336,9 @@ impl Service {
             let service = service.clone();
             async move { Ok::<_, Infallible>(Box::pin(service.request(request)).await) }
         });
-        let builder = Builder::new(TokioExecutor::new());
+        let mut builder = Builder::new(TokioExecutor::new());
+        // Signed device JWTs can be large; leave room for the largest batched reaction URI as well.
+        builder.http2().max_header_list_size(32 * 1024);
         if let Some(tls) = &self.tls {
             let stream = tokio::select! {
                 biased;

@@ -132,6 +132,9 @@ impl Route {
         if role == Some(Forge) {
             return false;
         }
+        if scope.starts_with("read-marks:") && !role.is_some_and(|role| MARK_MUTATE.contains(&role)) {
+            return false;
+        }
         (scope != "presence" || role != Some(Web))
             && self.scopes.iter().any(|pattern| {
                 pattern == &scope
@@ -148,7 +151,7 @@ impl Route {
             return false;
         }
         let Some((kind, human)) = scope.split_once(':') else { return true };
-        if !matches!(kind, "home" | "thread-states" | "inbox") {
+        if !matches!(kind, "home" | "thread-states" | "inbox" | "read-marks") {
             return true;
         }
         (human == principal && role != AssistantOf) || (role == AssistantOf && assistant_of == Some(human))
@@ -197,7 +200,7 @@ const SAVED_MUTATE: &[Role] = &[Human, Admin, AssistantOf, Ant, Keeper, Server];
 const MAP_MUTATE: &[Role] = &[Human, Admin, Server];
 const RATE: &[Role] = &[Ant, AssistantOf, Server];
 const TASK_READ: &[Role] = &[Human, Admin, Web, AssistantOf, Ant, Forge, Keeper, Server];
-const MARK_MUTATE: &[Role] = &[Human, Admin, Web, AssistantOf, Keeper, Server];
+pub(super) const MARK_MUTATE: &[Role] = &[Human, Admin, Web, AssistantOf, Keeper, Server];
 const ADMIN: &[Role] = &[Admin, Server];
 const INTERNAL: &[Role] = &[Signer, Server];
 const ERRORS: &[super::ErrorCode] = &[
@@ -536,6 +539,7 @@ pub const ROUTES: &[Route] = &[
             "thread:<id>",
             "channel:<name>",
             "inbox:<name>",
+            "read-marks:<human>",
             "thread-states:<human>",
             "board:<b>",
             "task:<id>",
@@ -555,6 +559,7 @@ pub const ROUTES: &[Route] = &[
             "home:<human>",
             "status",
             "presence",
+            "reactions",
         ],
     ),
     route(
@@ -613,6 +618,7 @@ pub const ROUTES: &[Route] = &[
         &["thread:<id>"],
     ),
     route("GET", "/v1/colonies/{c}/threads/{t}/messages", None, "MessagePage", d(), &["thread:<id>"]),
+    route("GET", "/v1/colonies/{c}/threads/{t}/links", None, "ThreadLinks", d(), &[]),
     route("GET", "/v1/colonies/{c}/threads/{t}/trail-runs", None, "ThreadTrailRuns", trails(), &["trail-runs"]),
     route("GET", "/v1/colonies/{c}/channels/{name}/messages", None, "MessagePage", d(), &["channel:<name>"]),
     route("GET", "/v1/colonies/{c}/channels", None, "ChannelPage", d(), &["channels"]),
@@ -648,7 +654,23 @@ pub const ROUTES: &[Route] = &[
         None,
         "ReadMarker",
         policy(Auth::Device, MARK_MUTATE, Some(SelfOnly), None),
-        &["messages"],
+        &["read-marks:<human>"],
+    ),
+    route(
+        "GET",
+        "/v1/colonies/{c}/channel-marks/{human}",
+        None,
+        "ChannelReadMarkers",
+        policy(Auth::Device, MARK_MUTATE, Some(SelfOnly), None),
+        &["read-marks:<human>"],
+    ),
+    route(
+        "PUT",
+        "/v1/colonies/{c}/channel-marks/{human}",
+        Some("ChannelReadMarkers"),
+        "ChannelReadMarkers",
+        policy(Auth::Device, MARK_MUTATE, Some(SelfOnly), None),
+        &["read-marks:<human>"],
     ),
     route(
         "GET",
@@ -672,9 +694,10 @@ pub const ROUTES: &[Route] = &[
         Some("ReadMarker"),
         "ReadMarker",
         policy(Auth::Device, MARK_MUTATE, Some(SelfOnly), None),
-        &["messages"],
+        &["read-marks:<human>"],
     ),
-    route("POST", "/v1/colonies/{c}/reactions", Some("ReactionsRequest"), "ReactionsReply", m(), &["messages"]),
+    route("GET", "/v1/colonies/{c}/reactions", None, "MessageReactions", d(), &["reactions"]),
+    route("POST", "/v1/colonies/{c}/reactions", Some("ReactionsRequest"), "ReactionsReply", m(), &["reactions"]),
     route("POST", "/v1/colonies/{c}/attachments", Some("AttachmentBytes"), "Attachment", wm(), &["messages"]),
     route("GET", "/v1/colonies/{c}/attachments/{id}", None, "Attachment", d(), &["messages"]),
     route(

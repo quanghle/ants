@@ -28,7 +28,7 @@ pub struct CursorSource {
     pub incarnation: String,
 }
 
-/// The source and its position; status and presence have no position.
+/// The source and its position; ephemeral scopes have no position.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Position {

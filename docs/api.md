@@ -19,6 +19,20 @@ The inbox returns each message with its `seq` stream sequence. The signed `GET /
 returns the current read marker, and `PUT` writes it; the CLI uses both for `inbox` and `--peek`. A message fetched
 by id carries its stream revision as `ETag`; `ask --wait` uses it to ignore earlier messages on a scoped thread
 stream and marks subsequent replies to the human read.
+`GET`/`PUT …/channel-marks/{human}` separately reads and changes that human's channel read markers;
+`read-marks:<human>` carries both this record and the inbox marker. The keys are the human and
+`<human>.chan`; their kinds are `read_marker` and `channel_read_markers`. The marker writes accept `If-Match`
+and return the acknowledged revision. `GET …/reactions?message=ID&message=ID` returns a JSON object keyed by
+readable message ID, with an empty list for a readable message with no reactions; inaccessible IDs are omitted.
+At most 100 IDs may be requested at once; batch larger lists.
+Humans and admins may change their own reactions to any message they can read, including between two ants.
+The `reactions` scope is ephemeral: each open sends an empty snapshot and clients read the shown IDs again;
+live changes carry a `ReactionEntry` under its reactor/message/reaction key, and deletes have no body.
+Neither the snapshot nor live changes carry an `id` or cursor position.
+`GET …/threads/{t}/links` returns who passed the thread's link on (`from`, `to` and optional `on`, the thread
+of the message passing it on); read it again when a message in the delegation tree arrives. The
+`thread-states:<human>` scope also carries shared `title.<thread>` and `summary.<thread>` keys; summaries
+are omitted for ants. Changes to titles and summaries do not recompute Home.
 
 All colony paths start at `/v1/colonies/{c}`, where `{c}` is the public account key. The separate host directory
 stream is `/v1/host/directory/events`. `GET /v1/version` is unsigned and never refuses a client. Other requests are
@@ -338,8 +352,9 @@ an ambiguous shared id is `409 conflict`, a missing tip `404`, and an already re
 All mutations are idempotent; map and tip selectors distinguish path and writer when checking retries.
 
 The one colony SSE connection is `GET …/events?stream=ID&scope=…`. It carries `snapshot`, `change`, `resync_required`,
-`revoked`, and the ephemeral `status` and `presence` events. Only a change and the last part of a snapshot carry an
-`id`: a cursor authenticated by the service. Dedupe each `(kind,key,rev)` per scope; a resync discards the scope and
+`revoked`, and the ephemeral `status` and `presence` events. Only a change and the last part of a snapshot for a
+non-ephemeral scope carry an `id`: a cursor authenticated by the service. The `reactions` scope is also ephemeral.
+Dedupe each `(kind,key,rev)` per scope; a resync discards the scope and
 its revision memory. The replacement snapshot is sent intact, even if empty or at lower revisions; it replaces the
 scope cache. `scope_revoked` has no replacement snapshot. Message filters share a stream cut, and thread-state keys
 share a KV cut, so a concurrent write cannot be skipped by a later revision in another filter or key. Home is a

@@ -9,7 +9,7 @@
 use crate::bus::relayed::{self, Read};
 use std::time::Duration;
 
-use ants_proto::{Envelope, LINKS_BUCKET, ThreadId, UserId, link_key, link_outbox, links_to, parse_link_key};
+use ants_proto::{Envelope, JsDomain, LINKS_BUCKET, ThreadId, UserId, link_key, link_outbox, links_to, parse_link_key};
 use anyhow::{Context as _, Result};
 use async_nats::jetstream::{self, consumer};
 use futures::StreamExt as _;
@@ -87,6 +87,21 @@ pub async fn passed_on(js: &jetstream::Context, thread: &ThreadId) -> Result<Vec
 /// [`passed_on`], with the thread of each message that passed the link on.
 pub async fn passed(js: &jetstream::Context, thread: &ThreadId) -> Result<Vec<Passed>> {
     read(js, thread).await
+}
+
+/// [`passed`], including an explicit JetStream domain, for service credentials reading the whole bucket.
+pub async fn passed_in(js: &jetstream::Context, domain: Option<&JsDomain>, thread: &ThreadId) -> Result<Vec<Passed>> {
+    use crate::records::direct_kv::DirectKv;
+    let kv = DirectKv::whole(js, domain, LINKS_BUCKET).await?;
+    let mut links = Vec::new();
+    kv.scan(&links_to(thread), |key, value| {
+        if let Some((from, to)) = parse_link_key(key, thread) {
+            let on = std::str::from_utf8(value).ok().and_then(|on| on.parse().ok());
+            links.push(Passed { from, to, on });
+        }
+    })
+    .await?;
+    Ok(links)
 }
 
 /// The links to `thread` passed on, read whole: with only its headers, a message a stream relayed could pass for one.

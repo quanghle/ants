@@ -23,6 +23,7 @@ pub fn openapi() -> Value {
                 operation["x-ants-scope-roles"] = json!({
                     "default":route.policy.roles.iter().filter(|role| **role != super::Role::Forge).collect::<Vec<_>>(),
                     "presence":route.policy.roles.iter().filter(|role| !matches!(**role, super::Role::Forge | super::Role::Web)).collect::<Vec<_>>(),
+                    "read-marks":super::routes::MARK_MUTATE,
                     "revocations":["forge","server"]
                 });
             }
@@ -195,6 +196,9 @@ fn thread_parameters(path: &str, params: &mut Vec<Value>) {
 }
 
 fn extra_parameters(route: &super::Route, params: &mut Vec<Value>) {
+    if route.path.ends_with("/reactions") && route.method == "GET" {
+        params.push(json!({"name":"message","in":"query","required":true,"style":"form","explode":true,"schema":{"type":"array","minItems":1,"maxItems":super::MAX_REACTION_MESSAGES,"items":{"type":"string","format":"uuid"}},"description":"Readable message IDs; repeated to request several, at most 100 per request. Batch larger lists."}));
+    }
     if route.path.ends_with("/ants/moves") {
         params.push(json!({"name":"name","in":"query","schema":{"type":"string","enum":["moves"]},"description":"Select the colony entry of an ant literally named moves instead of listing moves."}));
     }
@@ -259,6 +263,8 @@ fn operation_metadata(route: &super::Route, operation: &mut Value) {
         && !route.answer.ends_with("Page")
         && route.path != "/v1/version"
         && route.path != "/v1/colonies/{c}/threads/{t}"
+        && !route.path.ends_with("/threads/{t}/links")
+        && !route.path.ends_with("/reactions")
         && route.path != "/v1/colonies/{c}/threads/{t}/trail-runs"
         && !route.path.ends_with("/assistant/held")
         && !review_blockers(route)
@@ -383,10 +389,21 @@ fn event_bodies(components: &mut BTreeMap<String, Value>) {
     }
     for (name, component) in components {
         if name == "Entity" || name == "Change" {
-            component["oneOf"] = json!(EntityKind::ALL.iter().map(|kind| json!({
-                "properties":{"kind":{"const":kind},"body":{"$ref":format!("#/components/schemas/{}", kind.schema())}},
-                "required": ["kind"]
-            })).collect::<Vec<_>>());
+            component["oneOf"] = json!(EntityKind::ALL.iter().map(|kind| {
+                let mut variant = json!({
+                    "properties":{"kind":{"const":kind},"body":{"$ref":format!("#/components/schemas/{}", kind.schema())}},
+                    "required": ["kind"]
+                });
+                if kind == &EntityKind::ThreadState {
+                    variant["allOf"] = json!([
+                        {"if":{"properties":{"key":{"pattern":"^title\\."}},"required":["key"]},"then":{"properties":{"body":{"$ref":"#/components/schemas/ThreadTitle"}}}},
+                        {"if":{"properties":{"key":{"pattern":"^summary\\."}},"required":["key"]},"then":{"properties":{"body":{"$ref":"#/components/schemas/ThreadSummary"}}}},
+                        {"if":{"properties":{"key":{"pattern":"^done\\."}},"required":["key"]},"then":{"properties":{"body":{"$ref":"#/components/schemas/ThreadDone"}}}},
+                        {"if":{"properties":{"key":{"pattern":"^(reminders|snoozes|marks)(\\.|$)"}},"required":["key"]},"then":{"properties":{"body":{"$ref":"#/components/schemas/ThreadStateBody"}}}}
+                    ]);
+                }
+                variant
+            }).collect::<Vec<_>>());
             if name == "Change" {
                 component["allOf"] =
                     json!([{"if":{"properties":{"op":{"const":"delete"}}},"then":{"not":{"required":["body"]}}}]);
@@ -405,6 +422,7 @@ fn legacy_components(components: &mut BTreeMap<String, Value>) {
     add::<crate::ThreadDone>(components);
     add::<crate::ThreadTitle>(components);
     add::<crate::ThreadSummary>(components);
+    add::<super::ThreadState>(components);
     add::<super::ThreadListItem>(components);
     add::<super::ThreadTitleSuggestion>(components);
     add::<super::ThreadMetadata>(components);
@@ -413,6 +431,8 @@ fn legacy_components(components: &mut BTreeMap<String, Value>) {
     add::<crate::SaveTrailRequest>(components);
     add::<super::TrailScriptRequest>(components);
     add::<crate::ReactionsRequest>(components);
+    add::<crate::ReactionEntry>(components);
+    add::<crate::Reacted>(components);
     add::<crate::QueueRequest>(components);
     add::<crate::MemoriesRequest>(components);
     add::<crate::LoginRequest>(components);
@@ -508,6 +528,8 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
         "DeadLetterRow" => add::<super::DeadLetterRow>(components),
         "ThreadPage" => page!(super::ThreadListItem),
         "ChannelPage" => page!(crate::ChannelEntry),
+        "ThreadLinks" => add_named::<Vec<super::ThreadLink>>(name, components),
+        "MessageReactions" => add_named::<super::MessageReactions>(name, components),
         "BoardPage" => page!(crate::Board),
         "TaskPage" => page!(crate::Task),
         "QueuePage" => page!(crate::TaskDue),
@@ -539,7 +561,9 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
             "QueueOperation" => super::QueueOperation, "QueueOperationReply" => super::QueueOperationReply,
             "Envelope" => crate::Envelope, "TaskRequest" => crate::TaskRequest, "TaskReadRequest" => crate::TaskReadRequest,
             "TaskReadReply" => crate::TaskReadReply, "TaskReply" => crate::TaskReply, "Task" => crate::Task,
-            "Board" => crate::Board, "BoardWrite" => crate::BoardWrite, "ReadMarker" => crate::ReadMarker, "AdminOrder" => crate::AdminOrder,
+            "Board" => crate::Board, "BoardWrite" => crate::BoardWrite, "ReadMarker" => crate::ReadMarker,
+            "ChannelReadMarkers" => crate::ChannelReadMarkers, "ThreadLink" => super::ThreadLink,
+            "AdminOrder" => crate::AdminOrder,
             "AdminOutcome" => crate::AdminOutcome, "ChannelAdminRequest" => crate::ChannelAdminRequest,
             "ChannelAdminReply" => crate::ChannelAdminReply, "TeamAdminRequest" => crate::TeamAdminRequest,
             "TeamAdminReply" => crate::TeamAdminReply, "TeamAdminOutcome" => crate::TeamAdminOutcome,
@@ -567,6 +591,7 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
             "ColonySettings" => crate::ColonySettings, "Attachment" => crate::Attachment,
             "Reminders" => crate::Reminders, "ThreadSnoozes" => crate::ThreadSnoozes,
             "ThreadMarks" => crate::ThreadMarks, "ThreadDone" => crate::ThreadDone, "ThreadState" => super::ThreadState,
+            "ThreadStateBody" => super::ThreadStateBody,
             "MilestoneSnapshot" => crate::MilestoneSnapshot, "MilestoneListSnapshot" => crate::MilestoneListSnapshot,
             "DeviceRevocation" => crate::DeviceRevocation, "ForgeEvent" => crate::forge::ForgeEvent,
             "ForgeState" => super::ForgeState, "WebRedemption" => super::WebRedemption,
@@ -628,6 +653,8 @@ impl EntityKind {
     const ALL: &[Self] = &[
         Self::Message,
         Self::ReadMarker,
+        Self::ChannelReadMarkers,
+        Self::Reaction,
         Self::ThreadState,
         Self::Home,
         Self::Task,
@@ -661,7 +688,9 @@ impl EntityKind {
         match self {
             Self::Message => "Message",
             Self::ReadMarker => "ReadMarker",
-            Self::ThreadState => "ThreadState",
+            Self::ChannelReadMarkers => "ChannelReadMarkers",
+            Self::Reaction => "ReactionEntry",
+            Self::ThreadState => "ThreadStateBody",
             Self::Home => "Home",
             Self::Task => "Task",
             Self::Board => "Board",
@@ -695,7 +724,9 @@ impl EntityKind {
 fn kinds(scope: &str) -> Vec<EntityKind> {
     use EntityKind::*;
     match scope.split(':').next().unwrap_or(scope) {
-        "messages" | "thread" | "channel" | "inbox" => vec![Message, ReadMarker],
+        "messages" | "thread" | "channel" | "inbox" => vec![Message],
+        "read-marks" => vec![ReadMarker, ChannelReadMarkers],
+        "reactions" => vec![Reaction],
         "thread-states" => vec![ThreadState],
         "board" | "task" => vec![Task],
         "boards" => vec![Board],

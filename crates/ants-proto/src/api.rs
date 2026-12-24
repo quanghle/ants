@@ -540,6 +540,33 @@ pub struct ThreadState {
     pub done: Option<crate::ThreadDone>,
 }
 
+/// The raw wire body of a thread-state entity, selected by its key; an event does not wrap it in [`ThreadState`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum ThreadStateBody {
+    Reminders(crate::Reminders),
+    Snoozes(crate::ThreadSnoozes),
+    Marks(crate::ThreadMarks),
+    Done(crate::ThreadDone),
+    Title(crate::ThreadTitle),
+    Summary(crate::ThreadSummary),
+}
+
+/// The reactions to each requested, readable message; a readable message with no reactions has an empty list.
+pub type MessageReactions = std::collections::BTreeMap<uuid::Uuid, Vec<crate::Reacted>>;
+
+/// Most message IDs in one reactions GET; larger lists are batched.
+pub const MAX_REACTION_MESSAGES: usize = 100;
+
+/// A link to a thread passed from one user to another, and the thread of the message that passed it on.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct ThreadLink {
+    pub from: crate::UserId,
+    pub to: crate::UserId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<crate::ThreadId>,
+}
+
 /// Shared metadata of a thread. Missing values are not an error on the aggregate read.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct ThreadMetadata {
