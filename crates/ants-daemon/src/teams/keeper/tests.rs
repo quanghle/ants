@@ -31,7 +31,7 @@ async fn the_keeper_changes_only_the_teams_an_ant_manages() {
     js.create_stream(crate::hub::teams_config()).await.unwrap();
     js.create_key_value(crate::hub::humans_config()).await.unwrap();
     let identities = js.create_key_value(crate::hub::identities_config()).await.unwrap();
-    for ant in ["boss", "dev-a", "dev-b"] {
+    for ant in ["boss", "dev-a", "dev-b", "dev-d", "dev-e"] {
         let record = AntIdentity::new(p(ant), format!("{ant}-id"), Utc::now());
         identities.put(ant, serde_json::to_vec(&record).unwrap().into()).await.unwrap();
     }
@@ -60,6 +60,32 @@ async fn the_keeper_changes_only_the_teams_an_ant_manages() {
     );
     let ghost = TeamAdminRequest::new(p("dev-a"), p("backend"), add("ghost"), now);
     assert_eq!(refusal(request(&a, &ghost).await.unwrap()), TeamRefusal::UnknownAnt { name: p("ghost") });
+    let atomic = TeamAdminRequest::new(
+        p("dev-a"),
+        p("backend"),
+        vec![
+            TeamOp::CreateTeam { team: p("atomic"), lead: None, description: None, owner: None },
+            TeamOp::AddMember { member: p("dev-d") },
+            TeamOp::AddMember { member: p("ghost") },
+        ],
+        now,
+    );
+    assert_eq!(refusal(request(&a, &atomic).await.unwrap()), TeamRefusal::UnknownAnt { name: p("ghost") });
+    let (directory, unchanged) = super::super::read_checked(&kv).await.unwrap();
+    assert_eq!(unchanged, now);
+    assert!(!directory.is_team(&p("atomic")));
+    assert!(!directory.team(&p("backend")).unwrap().is_member(&p("dev-d")));
+    let known = TeamAdminRequest::new(
+        p("dev-a"),
+        p("backend"),
+        vec![TeamOp::AddMember { member: p("dev-d") }, TeamOp::AddMember { member: p("dev-e") }],
+        now,
+    );
+    let Some(TeamAdminOutcome::Applied { last: now, .. }) = request(&a, &known).await.unwrap() else { panic!() };
+    let (directory, stored) = super::super::read_checked(&kv).await.unwrap();
+    assert_eq!(stored, now);
+    assert!(directory.team(&p("backend")).unwrap().is_member(&p("dev-d")));
+    assert!(directory.team(&p("backend")).unwrap().is_member(&p("dev-e")));
     let forged = TeamAdminRequest::new(p("boss"), p("eng"), add("dev-c"), now);
     a.publish(subject::teamadm(&p("dev-a")), serde_json::to_vec(&forged).unwrap().into()).await.unwrap();
     assert_eq!(super::super::read(&kv).await.unwrap().unwrap().last, now, "a request on another's subject is dropped");

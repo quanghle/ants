@@ -216,7 +216,11 @@ name. `GET …/ants/{name}` and `GET …/humans/{name}` return the named record;
 These reads, plus `GET …/teams` and `GET …/settings`, use the internal bus; an unavailable store is `503`, never
 absence. `GET …/ants/{name}/memories` forwards a human or web request to the serving daemon; its read or refusal
 is returned, and no reply is `503`. `GET …/teams` returns the directory, and `POST …/teams` takes `TeamAdminRequest`
-with the request id in `Idempotency-Key`. Ants and assistants may change only teams they lead; humans and web
+with the request id in `Idempotency-Key`. `add_member` always adds to the request's `team`. For atomic top-level
+creation with direct members, set `team` to the new team and send `create_team` followed by `add_member` operations;
+when creating beneath a parent, `team` names the parent and `add_member` adds to that parent, not to the new child.
+All operations in a request apply to one directory and are written with one CAS, so a refusal leaves no partial changes.
+Ants and assistants may change only teams they lead; humans and web
 credentials may change teams directly. `SetOwner` takes a known human, `ClearOwner` clears it, and `CreateTeam`
 may set an owner. Only human, admin and web credentials may set or clear an owner or apply a repair; ants and
 assistants get the typed `human_only` refusal for those writes. `GET …/teams/repair` previews the raw directory, even

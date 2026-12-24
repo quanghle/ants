@@ -146,6 +146,27 @@ fn independent_command_families_refuse_unknown_flags() {
 }
 
 #[test]
+fn ant_and_team_refuse_options_for_other_operations_before_connecting() {
+    for (args, invalid) in [
+        (vec!["ant", "retire", "bob", "--check"], "--check"),
+        (vec!["ant", "pause", "bob", "--to", "mini"], "--to"),
+        (vec!["ant", "restart", "bob", "--ignore-missing"], "--ignore-missing"),
+        (vec!["team", "set", "core", "--lead", "alice", "--member", "bob"], "--member"),
+        (vec!["team", "delete", "core", "--description", "ignored"], "--description"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ants")).args(args).output().unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(invalid) && error.contains("operation"), "{error}");
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_ants")).args(["ant", "--help"]).output().unwrap();
+    let help = String::from_utf8(output.stdout).unwrap();
+    for flag in ["--steps", "--at-once", "--turns", "--wall", "--explore"] {
+        assert!(help.contains(flag), "{flag}: {help}");
+    }
+}
+
+#[test]
 fn removing_an_explicit_local_key_needs_no_valid_credentials_or_service() {
     let directory = std::env::temp_dir().join(format!("ants-cli-remove-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir(&directory).unwrap();
@@ -173,6 +194,36 @@ fn doctor_refuses_invalid_configuration_before_connecting() {
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8(output.stderr).unwrap().contains("configuration: fail parsing"));
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn removing_an_explicit_colony_keeps_the_file_default_until_it_is_removed() {
+    let directory = std::env::temp_dir().join(format!("ants-cli-colony-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    let config = directory.join("config.toml");
+    std::fs::write(
+        &config,
+        "[cli]\ncolony = 'home'\n[colonies.home]\nserver = 'http://home'\n[colonies.work]\nserver = 'http://work'\n",
+    )
+    .unwrap();
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ants")).env("ANTS_CONFIG", &config).args(args).output().unwrap()
+    };
+    let output = cli(&["--colony", "work", "colony", "remove", "work"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("colony = 'home'"), "{text}");
+    std::fs::write(
+        &config,
+        "[cli]\ncolony = 'home'\n[colonies.home]\nserver = 'http://home'\n[colonies.work]\nserver = 'http://work'\n",
+    )
+    .unwrap();
+    let output = cli(&["--colony", "work", "colony", "remove", "home"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(!text.contains("colony ="), "{text}");
+    assert!(text.contains("[colonies.work]"), "{text}");
     std::fs::remove_dir_all(directory).unwrap();
 }
 

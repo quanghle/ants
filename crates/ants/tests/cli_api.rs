@@ -482,6 +482,12 @@ async fn assert_reminders(address: std::net::SocketAddr, creds: &std::path::Path
     assert!(clear.status.success(), "{}", String::from_utf8_lossy(&clear.stderr));
     let stored = kv.guarded_get(&key).await.unwrap().unwrap();
     assert!(!serde_json::from_slice::<ants_proto::Reminders>(&stored).unwrap().remind.contains_key(&thread));
+    let set = cli(address.port(), &creds, &["remind", "set", "--file", file.to_str().unwrap()]).await;
+    assert!(set.status.success(), "{}", String::from_utf8_lossy(&set.stderr));
+    let clear = cli(address.port(), &creds, &["remind", "clear", "--file", file.to_str().unwrap()]).await;
+    assert!(clear.status.success(), "{}", String::from_utf8_lossy(&clear.stderr));
+    let stored = kv.guarded_get(&key).await.unwrap().unwrap();
+    assert!(!serde_json::from_slice::<ants_proto::Reminders>(&stored).unwrap().remind.contains_key(&thread));
     let message = ants_proto::Envelope::new("alice".parse().unwrap(), "dev-a".parse().unwrap(), "remind this");
     js.publish(message.subject(), serde_json::to_vec(&message).unwrap().into()).await.unwrap().await.unwrap();
     let id = message.id.to_string();
@@ -1341,6 +1347,151 @@ async fn assert_admin_orders(
     let listed: ants_proto::AdminOrderItem = serde_json::from_slice(&list.stdout).unwrap();
     assert_eq!(listed.id, outcome.id);
     assert_eq!(listed.state, ants_proto::OrderState::Pending);
+    assert_admin_writes(address, &path, human, js).await;
+}
+
+async fn assert_admin_writes(
+    address: std::net::SocketAddr,
+    admin: &std::path::Path,
+    human: &std::path::Path,
+    js: &async_nats::jetstream::Context,
+) {
+    use ants_proto::AdminOp;
+    let ant: ants_proto::UserId = "cli-admin".parse().unwrap();
+    let machine = "mini".parse().unwrap();
+    let run = "018f3d80-0000-7000-8000-000000000001".parse().unwrap();
+    let mut record = trail_record();
+    record.run = run;
+    record.conductor = ant.clone();
+    record.limits.turns = 123;
+    js.get_key_value(ants_proto::TRAIL_RUNS_BUCKET)
+        .await
+        .unwrap()
+        .put(record.key(), serde_json::to_vec(&record).unwrap().into())
+        .await
+        .unwrap();
+    let mut orders =
+        ants_daemon::bus::relayed::subscribe(&js.client(), ants_proto::subject::admin_order(&machine, &ant))
+            .await
+            .unwrap();
+    js.client().flush().await.unwrap();
+    for (args, expected) in [
+        (vec!["resume"], "resume"),
+        (vec!["restart", "--now"], "restart"),
+        (vec!["add", "--on", "mini", "--harness", "claude"], "add"),
+        (vec!["clone", "cli-clone", "--model", "one"], "clone"),
+        (vec!["move", "--to", "other", "--check", "--ignore-missing"], "move"),
+        (vec!["retire"], "retire"),
+        (vec!["mcp", "--sign-in", "github", "--callback", "http://127.0.0.1"], "mcp_sign_in"),
+        (vec!["stop-trail", "run"], "stop_trail"),
+        (vec!["resume-trail", "run", "--steps", "11"], "resume_trail"),
+    ] {
+        let mut command = vec!["ant", args[0], "cli-admin", "--no-wait"];
+        if args[0] != "add" {
+            command.extend(["--machine", "mini"]);
+        }
+        command.extend(&args[1..]);
+        if matches!(args[0], "stop-trail" | "resume-trail") {
+            let run = command.iter().position(|arg| *arg == "run").unwrap();
+            command[run] = "018f3d80-0000-7000-8000-000000000001";
+        }
+        let denied = cli(address.port(), human, &command).await;
+        assert!(!denied.status.success(), "{command:?}");
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("forbidden"), "{command:?}");
+        let output = cli(address.port(), admin, &command).await;
+        assert!(output.status.success(), "{command:?}: {}", String::from_utf8_lossy(&output.stderr));
+        let outcome: ants_proto::AdminOutcome = serde_json::from_slice(&output.stdout).unwrap();
+        let order = tokio::time::timeout(std::time::Duration::from_secs(5), orders.next()).await.unwrap().unwrap();
+        let stored: ants_proto::AdminOrder = serde_json::from_slice(&order.payload).unwrap();
+        assert_eq!(stored.id, outcome.id);
+        assert_eq!(stored.op.kind(), expected);
+        match &stored.op {
+            AdminOp::Restart { now } => assert!(*now),
+            AdminOp::Add { settings, .. } => assert_eq!(settings["harness"], "claude"),
+            AdminOp::Clone { new, settings } => {
+                assert_eq!(new.as_str(), "cli-clone");
+                assert_eq!(settings["model"], "one");
+            }
+            AdminOp::Move { to, check, ignore_missing, .. } => {
+                assert_eq!(to.as_str(), "other");
+                assert!(*check && *ignore_missing);
+            }
+            AdminOp::McpSignIn { server, callback } => {
+                assert_eq!(server, "github");
+                assert_eq!(callback.as_deref(), Some("http://127.0.0.1"));
+            }
+            AdminOp::ResumeTrail { limits, .. } => {
+                let limits = limits.unwrap();
+                assert_eq!(limits.steps, 11);
+                assert_eq!(limits.turns, 123);
+            }
+            _ => {}
+        }
+    }
+    drop(orders);
+    assert_admin_set_and_refusal(address, admin, human, js).await;
+}
+
+async fn assert_admin_set_and_refusal(
+    address: std::net::SocketAddr,
+    admin: &std::path::Path,
+    human: &std::path::Path,
+    js: &async_nats::jetstream::Context,
+) {
+    use ants_proto::AdminOp;
+    let ant: ants_proto::UserId = "cli-admin".parse().unwrap();
+    let machine = "mini".parse().unwrap();
+    let mut orders =
+        ants_daemon::bus::relayed::subscribe(&js.client(), ants_proto::subject::admin_order(&machine, &ant))
+            .await
+            .unwrap();
+    js.client().flush().await.unwrap();
+    let mut command = vec!["ant", "set", "cli-admin", "--machine", "mini", "model=one", "--no-wait"];
+    let denied = cli(address.port(), human, &command).await;
+    assert!(!denied.status.success());
+    let client = js.client();
+    let kv = js.get_key_value(ants_proto::MACHINES_BUCKET).await.unwrap();
+    let reader = tokio::spawn(async move {
+        let order = orders.next().await.unwrap();
+        let order: ants_proto::AdminOrder = serde_json::from_slice(&order.payload).unwrap();
+        assert!(matches!(order.op, AdminOp::ReadSettings));
+        let outcome = ants_proto::AdminOutcome::of(
+            &order,
+            ants_proto::OrderState::Applied,
+            None,
+            Some(serde_json::to_value(ants_proto::Settings::default()).unwrap()),
+        );
+        kv.put(outcome.key(), serde_json::to_vec(&outcome).unwrap().into()).await.unwrap();
+        client.flush().await.unwrap();
+        let order = orders.next().await.unwrap();
+        let order: ants_proto::AdminOrder = serde_json::from_slice(&order.payload).unwrap();
+        assert!(matches!(order.op, AdminOp::Set { .. }));
+        order
+    });
+    let output = cli(address.port(), admin, &command).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stored = tokio::time::timeout(std::time::Duration::from_secs(5), reader).await.unwrap().unwrap();
+    assert!(matches!(stored.op, AdminOp::Set { changes } if changes.len() == 1));
+    command = vec!["ant", "pause", "cli-admin", "--machine", "mini", "--wait", "3s"];
+    let subject = ants_proto::subject::admin_order(&machine, &ant);
+    let mut orders = ants_daemon::bus::relayed::subscribe(&js.client(), subject).await.unwrap();
+    js.client().flush().await.unwrap();
+    let kv = js.get_key_value(ants_proto::MACHINES_BUCKET).await.unwrap();
+    let refusal = tokio::spawn(async move {
+        let order = orders.next().await.unwrap();
+        let order: ants_proto::AdminOrder = serde_json::from_slice(&order.payload).unwrap();
+        let outcome = ants_proto::AdminOutcome::of(
+            &order,
+            ants_proto::OrderState::Refused,
+            Some("deliberate refusal".to_owned()),
+            None,
+        );
+        kv.put(outcome.key(), serde_json::to_vec(&outcome).unwrap().into()).await.unwrap();
+    });
+    let output = cli(address.port(), admin, &command).await;
+    assert!(!output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("deliberate refusal"));
+    tokio::time::timeout(std::time::Duration::from_secs(5), refusal).await.unwrap().unwrap();
 }
 
 async fn assert_team_and_channel_writes(
@@ -1348,8 +1499,15 @@ async fn assert_team_and_channel_writes(
     creds: &std::path::Path,
     js: &async_nats::jetstream::Context,
 ) {
+    let alice = ants_proto::HumanEntry::new("alice".parse().unwrap());
+    js.get_key_value(ants_proto::HUMANS_BUCKET)
+        .await
+        .unwrap()
+        .put("alice", serde_json::to_vec(&alice).unwrap().into())
+        .await
+        .unwrap();
     let identity = ants_proto::AntIdentity::new("dev-a".parse().unwrap(), "dev-a".to_owned(), chrono::Utc::now());
-    for ant in ["dev-a", "dev-b"] {
+    for ant in ["dev-a", "dev-b", "dev-c", "dev-d"] {
         let identity = ants_proto::AntIdentity { ant: ant.parse().unwrap(), ..identity.clone() };
         js.get_key_value(ants_proto::IDENTITIES_BUCKET)
             .await
@@ -1366,6 +1524,42 @@ async fn assert_team_and_channel_writes(
     let stored = kv.guarded_get(ants_proto::TEAM_DIRECTORY_KEY).await.unwrap().unwrap();
     let directory: ants_proto::TeamDirectory = serde_json::from_slice(&stored).unwrap();
     assert_eq!(directory.team(&"cli-team".parse().unwrap()).unwrap().description.as_deref(), Some("CLI team"));
+    for args in [
+        vec!["team", "set", "cli-team", "dev-a", "--description", "ignored"],
+        vec!["team", "delete", "cli-team", "dev-a"],
+    ] {
+        let output = cli(address.port(), creds, &args).await;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("does not accept extra positional arguments"));
+        assert_eq!(kv.guarded_get(ants_proto::TEAM_DIRECTORY_KEY).await.unwrap().unwrap(), stored);
+    }
+    let output =
+        cli(address.port(), creds, &["team", "create", "atomic-bad", "--member", "dev-b", "--member", "unknown-ant"])
+            .await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unknown-ant"));
+    let stored = kv.guarded_get(ants_proto::TEAM_DIRECTORY_KEY).await.unwrap().unwrap();
+    let directory: ants_proto::TeamDirectory = serde_json::from_slice(&stored).unwrap();
+    assert!(!directory.is_team(&"atomic-bad".parse().unwrap()));
+    let output = cli(address.port(), creds, &["team", "create", "atomic-many", "--member", "dev-c", "dev-d"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stored = kv.guarded_get(ants_proto::TEAM_DIRECTORY_KEY).await.unwrap().unwrap();
+    let directory: ants_proto::TeamDirectory = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(
+        directory.team(&"atomic-many".parse().unwrap()).unwrap().members,
+        ["dev-c".parse().unwrap(), "dev-d".parse().unwrap()]
+    );
+    let members = (0..32).map(|n| format!("member{n}")).collect::<Vec<_>>();
+    let mut args = vec!["team", "create", "atomic-limit"];
+    for member in &members {
+        args.extend(["--member", member]);
+    }
+    let output = cli(address.port(), creds, &args).await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("at most 31 members"));
+    let stored = kv.guarded_get(ants_proto::TEAM_DIRECTORY_KEY).await.unwrap().unwrap();
+    let directory: ants_proto::TeamDirectory = serde_json::from_slice(&stored).unwrap();
+    assert!(!directory.is_team(&"atomic-limit".parse().unwrap()));
     assert_nested_team_writes(address, creds, &kv).await;
     let output = cli(address.port(), creds, &["ask", "@cli-team", "team routed"]).await;
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -1379,16 +1573,134 @@ async fn assert_team_and_channel_writes(
     let message: ants_proto::Envelope = serde_json::from_slice(&stored.payload).unwrap();
     assert_eq!(message.text, "team routed");
     assert_eq!(message.team.as_ref().map(ants_proto::UserId::as_str), Some("cli-team"));
+    assert_channel_writes(address, creds, js).await;
+    assert_team_owner_and_repair(address, creds, &kv).await;
+}
+
+async fn assert_channel_writes(
+    address: std::net::SocketAddr,
+    creds: &std::path::Path,
+    js: &async_nats::jetstream::Context,
+) {
     let output =
         cli(address.port(), creds, &["channel", "create", "cli-channel", "--description", "CLI channel"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let channels = js.get_key_value(ants_proto::CHANNELS_BUCKET).await.unwrap();
+    let stored = channels.guarded_get("cli-channel").await.unwrap().unwrap();
+    let channel: ants_proto::ChannelEntry = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(channel.description.as_deref(), Some("CLI channel"));
+    for args in [
+        vec!["channel", "create", "extra-channel", "dev-a", "dev-b"],
+        vec!["channel", "set", "cli-channel", "dev-c", "--description", "ignored"],
+        vec!["channel", "delete", "cli-channel", "dev-a"],
+    ] {
+        let output = cli(address.port(), creds, &args).await;
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if args[1] == "delete" {
+            assert!(stderr.contains("does not accept extra positional arguments"), "{stderr}");
+        } else {
+            assert!(stderr.contains("does not accept positional members; use --member"), "{stderr}");
+        }
+        assert!(channels.guarded_get("extra-channel").await.unwrap().is_none());
+        assert_eq!(channels.guarded_get("cli-channel").await.unwrap().unwrap(), stored);
+    }
+    for args in [
+        vec!["channel", "set", "cli-channel", "--owner", "dev-a", "--messenger", "dev-a"],
+        vec!["channel", "add", "cli-channel", "@dev-b", "--member", "alice"],
+        vec!["channel", "remove", "cli-channel", "dev-b"],
+    ] {
+        let output = cli(address.port(), creds, &args).await;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+    let stored = channels.guarded_get("cli-channel").await.unwrap().unwrap();
+    let channel: ants_proto::ChannelEntry = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(channel.members, ["alice".parse().unwrap()]);
+    assert_eq!(channel.owner.as_ref().map(ants_proto::UserId::as_str), Some("dev-a"));
+    assert_eq!(channel.messenger.as_ref().map(ants_proto::UserId::as_str), Some("dev-a"));
+    for args in [
+        vec!["channel", "set", "cli-channel", "--owner", "alice"],
+        vec!["channel", "set", "cli-channel", "--messenger", "alice"],
+        vec!["channel", "create", "cli-channel"],
+        vec!["channel", "set", "cli-channel", "--owner", "dev-a", "--no-owner"],
+    ] {
+        let output = cli(address.port(), creds, &args).await;
+        assert!(!output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+    }
+    assert_eq!(channels.guarded_get("cli-channel").await.unwrap().unwrap(), stored);
+    for args in [
+        vec!["channel", "set", "cli-channel", "--member", "dev-b,dev-c", "--default-messenger", "--no-owner"],
+        vec!["channel", "set", "cli-channel", "--no-description"],
+        vec!["channel", "delete", "cli-channel"],
+    ] {
+        let output = cli(address.port(), creds, &args).await;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+    assert!(channels.guarded_get("cli-channel").await.unwrap().is_none());
+}
+
+async fn assert_team_owner_and_repair(
+    address: std::net::SocketAddr,
+    creds: &std::path::Path,
+    kv: &async_nats::jetstream::kv::Store,
+) {
+    let output = cli(address.port(), creds, &["team", "set", "cli-team", "--owner", "unknown-human"]).await;
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("ants-fgv"));
-    let output = cli(address.port(), creds, &["channel", "set", "ops", "--owner", "alice"]).await;
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("ants-fgv"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unknown-human"));
     let output = cli(address.port(), creds, &["team", "set", "cli-team", "--owner", "alice"]).await;
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("ants-qs2"));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stored = kv.guarded_get(ants_proto::TEAM_DIRECTORY_KEY).await.unwrap().unwrap();
+    let directory: ants_proto::TeamDirectory = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(
+        directory.team(&"cli-team".parse().unwrap()).unwrap().owner.as_ref().map(ants_proto::UserId::as_str),
+        Some("alice")
+    );
+    let output = cli(address.port(), creds, &["team", "set", "cli-team", "--no-owner"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stored = kv.guarded_get(ants_proto::TEAM_DIRECTORY_KEY).await.unwrap().unwrap();
+    let directory: ants_proto::TeamDirectory = serde_json::from_slice(&stored).unwrap();
+    assert!(directory.team(&"cli-team".parse().unwrap()).unwrap().owner.is_none());
+    let output = cli(address.port(), creds, &["team", "create", "owned-team", "--owner", "alice"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stored = kv.guarded_get(ants_proto::TEAM_DIRECTORY_KEY).await.unwrap().unwrap();
+    let mut directory: ants_proto::TeamDirectory = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(
+        directory.team(&"owned-team".parse().unwrap()).unwrap().owner.as_ref().map(ants_proto::UserId::as_str),
+        Some("alice")
+    );
+    let output = cli(address.port(), creds, &["team", "repair"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let preview: ants_proto::TeamAdminOutcome = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        matches!(preview, ants_proto::TeamAdminOutcome::Repair { broken, applied: false, .. } if broken.is_empty())
+    );
+    let output = cli(address.port(), creds, &["team", "repair", "--apply"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    directory
+        .teams
+        .iter_mut()
+        .find(|team| team.team.as_str() == "cli-team")
+        .unwrap()
+        .members
+        .push("dev-a".parse().unwrap());
+    kv.put(ants_proto::TEAM_DIRECTORY_KEY, serde_json::to_vec(&directory).unwrap().into()).await.unwrap();
+    let broken = kv.guarded_get(ants_proto::TEAM_DIRECTORY_KEY).await.unwrap().unwrap();
+    let output = cli(address.port(), creds, &["team", "repair"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let preview: ants_proto::TeamAdminOutcome = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        matches!(preview, ants_proto::TeamAdminOutcome::Repair { broken, applied: false, .. } if !broken.is_empty())
+    );
+    assert_eq!(kv.guarded_get(ants_proto::TEAM_DIRECTORY_KEY).await.unwrap().unwrap(), broken);
+    let output = cli(address.port(), creds, &["team", "repair", "--apply"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let repaired: ants_proto::TeamAdminOutcome = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        matches!(repaired, ants_proto::TeamAdminOutcome::Repair { broken, applied: true, .. } if !broken.is_empty())
+    );
+    let stored = kv.guarded_get(ants_proto::TEAM_DIRECTORY_KEY).await.unwrap().unwrap();
+    let directory: ants_proto::TeamDirectory = serde_json::from_slice(&stored).unwrap();
+    assert!(directory.check().is_ok());
 }
 
 async fn assert_nested_team_writes(
@@ -1878,6 +2190,27 @@ async fn cli(port: u16, creds: &std::path::Path, args: &[&str]) -> std::process:
 }
 
 #[tokio::test]
+async fn cli_rejects_extra_team_and_channel_words_before_loading_credentials() {
+    let dir = ants_test_support::scratch_dir("cli-team-channel-words");
+    let missing = dir.join("missing.creds");
+    for args in [
+        vec!["channel", "create", "probe", "dev-a", "dev-b"],
+        vec!["channel", "set", "probe", "dev-a", "--description", "d"],
+        vec!["channel", "delete", "probe", "dev-a"],
+        vec!["team", "set", "probe", "dev-a", "--description", "d"],
+        vec!["team", "delete", "probe", "dev-a"],
+    ] {
+        let output = cli(0, &missing, &args).await;
+        assert!(!output.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(&format!("{} {} does not accept", args[0], args[1])), "{args:?}: {stderr}");
+        assert!(!stderr.contains("missing.creds"), "{args:?}: {stderr}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+    ants_test_support::remove_scratch(&dir);
+}
+
+#[tokio::test]
 async fn cli_ant_orders_requests_bounded_pages_and_follows_the_cursor() {
     let dir = ants_test_support::scratch_dir("cli-orders-pages");
     let account = KeyPair::new_account();
@@ -2080,7 +2413,22 @@ async fn cli_moves_and_avatar_mutations_use_the_real_public_routes() {
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].order, order.id);
     assert_eq!(page.items[0].source.as_ref().unwrap().step, ants_proto::MoveStep::Checking);
-    let output = cli(port, &user_creds, &["ant", "avatar", "dev-a", "--seed", "new", "--color", "BLUE"]).await;
+    let output = cli(
+        port,
+        &user_creds,
+        &[
+            "ant",
+            "avatar",
+            "dev-a",
+            "--seed",
+            "new",
+            "--color",
+            "BLUE",
+            "--idempotency-key",
+            "01940000-0000-7000-8000-000000000001",
+        ],
+    )
+    .await;
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let changed: ants_proto::AntIdentity = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(changed.avatar.as_deref(), Some("new"));

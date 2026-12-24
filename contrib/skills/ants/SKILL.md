@@ -21,11 +21,11 @@ The independent binary currently ships `ask`, `reply`, `inbox`, `thread`, `post`
 `trail`, `remind`, `notify`, `spend`, `digest`, `status`, `watch`, `ant`, `machines`, `renew`, `keys`,
 `attachment` and `colony`. `chat` is tracked in `ants-jbg.18`; remaining commands and public route gaps are
 in `ants-jbg.19`. Operator commands remain in `ants-node` and `ants-server`. Human `ants channel create/set/add/remove/delete`
-explicitly refuse without a public route (`ants-fgv`); channel notification levels are public. `ants team` public
-mutations are create/set/add/remove/delete; owner and repair lack a route (`ants-qs2`). Admin orders are public;
-listing an ant's orders needs `ants-j21`, but `ants ant orders ANT ORDER` reads a known id. Active ant moves and
-avatar mutations lack public routes (`ants-0et`). The `task`, `board`,
-`milestone`, `colony`, `assistant` and `trail` remaining grammars are owned by `ants-jbg.18.2`.
+write the public directory; channel notification levels are public. `ants team` public mutations include
+create/set/add/remove/delete, owner and repair. Admin orders are public; `ants ant orders ANT [ORDER]` lists orders or
+reads a known id. `ants ant moves` lists active moves; `ants ant avatar` reads or changes identities. The `task`, `board`,
+`milestone`, `colony`, `assistant` and `trail` remaining grammars are shared with `ants-jbg.18.2`;
+porting the commands remains with `ants-jbg.19`; `ants-jbg.19.2` tracks the continuation after #547.
 `ants tools approve --rule` explicitly refuses: the public API cannot edit local config or reload a daemon.
 `ants tools reject ID --note TEXT` sends a note after the rejection succeeds.
 `ants digest [--since DUR]` waits for and prints the summary; `24h` is the default and `0` includes all retained entries.
@@ -168,7 +168,8 @@ Scripts read `--json` rather than the text, which changes: `ants channel show` a
 
 Quote `'#channel'` or omit `#` (`ops`): an unquoted `#` starts a shell comment. Mutating channels
 (`ants channel create/set` with `--member <user>`, `ants channel add/remove <channel> <user>...`,
-`ants channel delete`) changes routing for everyone; run those commands only when the user asks.
+`ants channel delete <channel>`) changes routing for everyone; run those commands only when the user asks.
+`create` and `set` refuse positional members; use `--member` instead.
 
 ## Teams
 
@@ -269,7 +270,7 @@ The independent CLI's trail save/remove operations are tracked in `ants-jbg.19`.
 
 ## Spend
 
-The independent CLI's `ants spend` command is tracked in `ants-jbg.19`.
+`ants spend [ANT] [--days N] [--thread THREAD]` reads token and cost spend from the public service.
 
 ## An ant's memories
 
@@ -287,7 +288,8 @@ An ant with sense taking up handed-over work first checks its brief's `## Other 
 ## Moving an ant to another machine
 
 ```sh
-ants ant show dev-a                         # inspect an ant; moves are tracked in ants-jbg.19
+ants ant move dev-a --to mini --check       # inspect whether the move can run
+ants ant moves                             # list active moves
 ```
 
 Move an ant only when the user asks, after showing what `--check` prints: work in its worktrees stays on the old machine
