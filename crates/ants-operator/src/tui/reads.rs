@@ -287,7 +287,7 @@ impl Reads {
             async move {
                 let stores = ants_daemon::tasks::Stores::open(&js, domain.as_ref()).await?;
                 let (boards, read) = crate::tasks::read_all_with_queue(&stores).await?;
-                Ok(Boards { boards, set: read.set, queue: read.queue })
+                Ok(Boards::new(boards, read.set, read.queue))
             }
             .boxed_local(),
         );
