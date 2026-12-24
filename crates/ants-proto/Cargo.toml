@@ -35,7 +35,7 @@ test-protocol-next = []
 [dev-dependencies]
 crypto_secretbox.workspace = true
 insta = { version = "1.49.0", default-features = false, features = ["json"] }
-jsonschema = { version = "0.66.1", default-features = false }
+jsonschema = { version = "0.67.0", default-features = false }
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 
 [lints]
