@@ -116,7 +116,10 @@ impl Fx {
     }
 
     async fn remove(&self, name: &str, verified: &Verified) -> Outcome {
-        self.worktrees.remove_verified(&thread(name), verified, async |_: &ThreadId| true).await.unwrap()
+        self.worktrees
+            .remove_verified(&thread(name), verified, async |_: &ThreadId| true, async |_| Ok(()))
+            .await
+            .unwrap()
     }
 
     /// The branches of the repository, short names.
@@ -669,7 +672,11 @@ async fn work_that_came_since_the_check_keeps_the_worktree() {
     assert_eq!(fx.remove("a", &verified).await, changed);
 
     run(&w, &["reset", "--quiet", "--hard", "HEAD~1"]);
-    let stopped = fx.worktrees.remove_verified(&thread("a"), &verified, async |_: &ThreadId| false).await.unwrap();
+    let stopped = fx
+        .worktrees
+        .remove_verified(&thread("a"), &verified, async |_: &ThreadId| false, async |_| Ok(()))
+        .await
+        .unwrap();
     assert_eq!(stopped, Outcome::Kept("work began on the thread".to_owned()));
     assert!(w.join(".git").exists());
     let admin = std::fs::read_to_string(w.join(".git")).unwrap();

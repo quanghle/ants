@@ -50,7 +50,7 @@ pub use self::link::{Answers, Link as ThreadsLink, SessionState, Threads, channe
 use super::disk;
 use super::state::{DiskFloor, Kind, Worktree};
 use super::verify::{Evidence, PrChecks};
-use super::{Fetched, Outcome, Verdict, Worktrees};
+use super::{Fetched, Outcome, Verdict, Worktrees, processes};
 use crate::sync::MutexExt as _;
 
 /// How long after start the first sweep waits, so the ants of a daemon register, connect and settle the attempts they
@@ -157,9 +157,12 @@ struct Shared {
     sweeping: tokio::sync::Mutex<()>,
     /// What reads the space of a file system, the system's unless a test stands one in.
     space: Option<SpaceOf>,
+    /// What reads process directories, the system's unless a test stands one in.
+    processes: Option<ProcessScan>,
 }
 
 type SpaceOf = Arc<dyn Fn(&Path) -> std::io::Result<disk::Space> + Send + Sync>;
+type ProcessScan = Arc<dyn Fn(&Path, &[(i32, u64)]) -> std::io::Result<Option<i32>> + Send + Sync>;
 
 /// An ant registered with the sweeper, until dropped.
 pub struct Registration {
@@ -188,7 +191,20 @@ impl Sweeper {
     /// A sweeper reading the space of file systems with `space`, which a test controls.
     #[cfg(test)]
     pub(crate) fn reading_space(space: impl Fn(&Path) -> std::io::Result<disk::Space> + Send + Sync + 'static) -> Self {
-        Self(Arc::new(Shared { space: Some(Arc::new(space)), ..Shared::default() }))
+        let shared = Shared { space: Some(Arc::new(space)), ..Shared::default() };
+        #[cfg(windows)]
+        let shared = Shared { processes: Some(Arc::new(|_, _| Ok(None))), ..shared };
+        Self(Arc::new(shared))
+    }
+
+    /// A sweeper reading process directories with `scan`, which a test controls.
+    #[cfg(test)]
+    pub(crate) fn with_processes(
+        mut self,
+        scan: impl Fn(&Path, &[(i32, u64)]) -> std::io::Result<Option<i32>> + Send + Sync + 'static,
+    ) -> Self {
+        Arc::get_mut(&mut self.0).unwrap().processes = Some(Arc::new(scan));
+        self
     }
 
     /// Sweep the worktrees of `ant` with the others', until the registration is dropped. Registered again, as after a
@@ -230,7 +246,7 @@ impl Sweeper {
     pub async fn sweep_once(&self) -> Report {
         let _sweeping = self.0.sweeping.lock().await;
         let ants = self.registered();
-        let mut sweep = Sweep::new(&ants, self.0.space.clone());
+        let mut sweep = Sweep::new(&ants, self.0.space.clone(), self.0.processes.clone());
         sweep.classify().await;
         sweep.measure().await;
         sweep.reclaim_targets().await;
@@ -288,6 +304,7 @@ struct Sweep<'a> {
     removed: Vec<(UserId, ThreadId)>,
     targets: Vec<(UserId, ThreadId)>,
     space: Option<SpaceOf>,
+    processes: Option<ProcessScan>,
 }
 
 /// The ants whose worktrees are on one file system, and the settings held there: the strictest of theirs.
@@ -297,9 +314,10 @@ struct Volume {
 }
 
 impl<'a> Sweep<'a> {
-    fn new(ants: &'a [Arc<Ant>], space: Option<SpaceOf>) -> Self {
+    fn new(ants: &'a [Arc<Ant>], space: Option<SpaceOf>, processes: Option<ProcessScan>) -> Self {
         Self {
             space,
+            processes,
             ants,
             now: Utc::now(),
             rows: Vec::new(),
@@ -508,9 +526,32 @@ impl<'a> Sweep<'a> {
                 return false;
             }
         };
+        let harnesses = ant.threads.harnesses(&thread).await;
+        let check = match harnesses {
+            Some(harnesses) => self.processes_in(&self.rows[i].path, &harnesses).await,
+            None => Err(processes::unavailable("its ant's harness processes could not be asked")),
+        };
+        if let Err(why) = check {
+            tracing::info!(ant = %ant.ant, %thread, why, "keeping the thread's worktree");
+            self.rows[i].class = Class::Kept(why);
+            return false;
+        }
         ant.threads.refresh_background(&thread).await;
-        let release = async |thread: &ThreadId| ant.threads.release(thread).await;
-        match ant.worktrees.remove_verified(&thread, &verified, release).await {
+        let harnesses = Mutex::new(None);
+        let scan = self.processes.clone();
+        let release = async |thread: &ThreadId| {
+            *harnesses.locked() = ant.threads.harnesses(thread).await;
+            let available = harnesses.locked().is_some();
+            if available { ant.threads.release(thread).await } else { true }
+        };
+        let guard = async |path: &Path| {
+            let harnesses = harnesses.locked().clone();
+            let Some(harnesses) = harnesses else {
+                return Err(processes::unavailable("its ant's harness processes could not be asked"));
+            };
+            scan_processes(path, &harnesses, scan).await
+        };
+        match ant.worktrees.remove_verified(&thread, &verified, release, guard).await {
             Ok(Outcome::Removed) => {
                 ant.worktrees.state().forget_worktree(&thread);
                 if ant.threads.session(&thread).await == SessionState::Gone {
@@ -531,6 +572,11 @@ impl<'a> Sweep<'a> {
                 false
             }
         }
+    }
+
+    /// Check outside the worktree lock, as well as immediately before deleting it under both locks.
+    async fn processes_in(&self, path: &Path, harnesses: &[(i32, u64)]) -> Result<(), String> {
+        scan_processes(path, harnesses, self.processes.clone()).await
     }
 
     /// The rows still to evict for room, of the ants `of` tells, the idlest thread first.
@@ -805,4 +851,16 @@ fn space_at(source: Option<&SpaceOf>, path: &Path) -> std::io::Result<disk::Spac
         Some(space) => space(path),
         None => disk::space(path),
     }
+}
+
+async fn scan_processes(path: &Path, harnesses: &[(i32, u64)], scan: Option<ProcessScan>) -> Result<(), String> {
+    let (path, harnesses) = (path.to_owned(), harnesses.to_vec());
+    let found = tokio::task::spawn_blocking(move || match scan {
+        Some(scan) => scan(&path, &harnesses),
+        None => processes::in_worktree(&path, &harnesses),
+    })
+    .await
+    .map_err(std::io::Error::other)
+    .and_then(std::convert::identity);
+    processes::checked(found)
 }

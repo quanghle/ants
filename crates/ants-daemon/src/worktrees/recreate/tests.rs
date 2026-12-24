@@ -50,7 +50,8 @@ impl Fx {
         let fetched = self.worktrees.fetch_remotes().await;
         let verdict = self.worktrees.verify(&t, &Evidence { fetched: &fetched, task: None, checks: None }).await;
         let Verdict::Safe(verified) = verdict else { panic!("{verdict:?}") };
-        let outcome = self.worktrees.remove_verified(&t, &verified, async |_: &ThreadId| true).await.unwrap();
+        let outcome =
+            self.worktrees.remove_verified(&t, &verified, async |_: &ThreadId| true, async |_| Ok(())).await.unwrap();
         assert_eq!(outcome, Outcome::Removed);
         assert!(!self.home.join("worktrees").join(name).exists());
     }
@@ -308,7 +309,7 @@ async fn with_no_remote_the_branch_starts_from_head_and_says_so() {
     else {
         panic!("not safe")
     };
-    worktrees.remove_verified(&a, &verified, async |_: &ThreadId| true).await.unwrap();
+    worktrees.remove_verified(&a, &verified, async |_: &ThreadId| true, async |_| Ok(())).await.unwrap();
 
     let again = worktrees.checkout(&a).await.unwrap();
     let recreated = again.recreated.unwrap();

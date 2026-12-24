@@ -19,7 +19,7 @@ use super::ants::ant_home;
 use crate::text::{short, since};
 
 /// The checks of `ants`' worktrees: one per ant with worktrees (or a state file of them) in its home, one per retired ant
-/// whose home keeps worktrees with unsaved work, and one per file system holding them. Look for retired ants only in the configured colony.
+/// whose home keeps worktrees, and one per file system holding them. Look for retired ants only in the configured colony.
 pub(super) fn check_worktrees(ants: &[Ant], agents: Option<&Path>, now: DateTime<Utc>) -> Vec<Check> {
     let homes: Vec<Homed> = ants.iter().filter_map(Homed::of).collect();
     let mut checks: Vec<Check> = homes.iter().map(|homed| homed.check(now)).collect();
@@ -91,6 +91,7 @@ impl Homed {
         };
         let (used, unmeasured) = self.used();
         let kept = kept(&self.name, state, &self.worktrees(), &self.on_disk);
+        let (live, uncertain, unsaved) = Kept::split(kept);
         let over = state.over_cap && used > self.cap;
         let swept =
             state.swept_at.map_or("never swept".to_owned(), |at| format!("swept {} ago", short(since(at, now))));
@@ -107,11 +108,12 @@ impl Homed {
                 format_size(self.cap)
             ));
         }
-        if !kept.is_empty() {
-            let lines: Vec<String> = kept.iter().map(Kept::line).collect();
-            let _ = write!(detail, "; kept as removing them loses work: {}", lines.join("; "));
-            fix.extend(kept.iter().map(Kept::fix));
-        }
+        Kept::report(&mut detail, "kept as removing them loses work", &unsaved);
+        fix.extend(unsaved.iter().map(Kept::fix));
+        Kept::report(&mut detail, "live work", &live);
+        fix.extend(live.iter().map(Kept::fix));
+        Kept::report(&mut detail, "kept because work could not be determined", &uncertain);
+        fix.extend(uncertain.iter().map(Kept::fix));
         if fix.is_empty() { Check::ok(check, detail) } else { Check::warn(check, detail, fix) }
     }
 }
@@ -122,7 +124,7 @@ fn listed(home: &Path) -> BTreeSet<String> {
     entries.filter(|entry| entry.path().is_dir()).filter_map(|entry| entry.file_name().into_string().ok()).collect()
 }
 
-/// A worktree kept for the unsaved work in it.
+/// A worktree kept for unsaved work, live work or uncertainty.
 struct Kept {
     ant: String,
     thread: String,
@@ -133,6 +135,25 @@ struct Kept {
 }
 
 impl Kept {
+    /// Live process work, unavailable process inspection, and work kept for other reasons.
+    fn split(entries: Vec<Self>) -> (Vec<Self>, Vec<Self>, Vec<Self>) {
+        let (process, unsaved): (Vec<_>, Vec<_>) = entries.into_iter().partition(|entry| entry.process().is_some());
+        let (live, uncertain) = process.into_iter().partition(|entry| entry.process() == Some(true));
+        (live, uncertain, unsaved)
+    }
+
+    /// Whether this is live process work (true) or unavailable process inspection (false), as recorded by the sweep.
+    fn process(&self) -> Option<bool> {
+        ants_daemon::worktrees::state::process_reason(&self.why)
+    }
+
+    fn report(detail: &mut String, label: &str, entries: &[Self]) {
+        if !entries.is_empty() {
+            let lines: Vec<String> = entries.iter().map(Self::line).collect();
+            let _ = write!(detail, "; {label}: {}", lines.join("; "));
+        }
+    }
+
     fn line(&self) -> String {
         let task = self.task.as_deref().unwrap_or("no task");
         let size = self.size.map_or_else(|| "size unavailable".to_owned(), show_size);
@@ -140,16 +161,53 @@ impl Kept {
     }
 
     fn fix(&self) -> String {
+        if self.process() == Some(false) {
+            return unavailable_fix(&self.path, cfg!(windows));
+        }
+        if self.process() == Some(true) {
+            return format!(
+                "inspect {}; wait for work there to end; the next sweep removes it once nothing is lost",
+                self.path.display()
+            );
+        }
         format!(
             "inspect {}, commit and push or discard what ant {} holds there; the next sweep removes it once nothing is lost",
             self.path.display(),
             self.ant
         )
     }
+
+    fn retired_fix(&self) -> String {
+        let path = self.path.display();
+        match self.process() {
+            Some(true) => format!(
+                "inspect {path}; wait for work there to end, then remove the worktree manually with git worktree remove"
+            ),
+            Some(false) => format!(
+                "inspect {path} and check by hand when process listing is unavailable, then remove the worktree manually with git worktree remove"
+            ),
+            None => format!(
+                "inspect {path}, preserve any unsaved work, then remove the worktree manually with git worktree remove"
+            ),
+        }
+    }
 }
 
-/// The worktrees `state` keeps for unsaved work that are still in `worktrees`, as listed by `on_disk`: one the user
-/// removed by hand is not reported.
+pub(super) fn unavailable_fix(path: &Path, windows: bool) -> String {
+    if windows {
+        return format!(
+            "inspect {} and check by hand: Windows cannot list process working directories; remove the worktree manually with git worktree remove when nothing is lost",
+            path.display()
+        );
+    }
+    format!(
+        "inspect {} and restore process listing; the next sweep removes it once no work is running and nothing is lost",
+        path.display()
+    )
+}
+
+/// The worktrees `state` keeps that are still in `worktrees`, as listed by `on_disk`: one the user removed by hand is
+/// not reported.
 fn kept(ant: &str, state: &State, worktrees: &Path, on_disk: &BTreeSet<String>) -> Vec<Kept> {
     state
         .worktrees
@@ -166,8 +224,8 @@ fn kept(ant: &str, state: &State, worktrees: &Path, on_disk: &BTreeSet<String>) 
         .collect()
 }
 
-/// A warning for each home under `homes` that none of `ants` lives in whose state file keeps worktrees for
-/// their unsaved work, as a retirement leaves them.
+/// A warning for each home under `homes` that none of `ants` lives in whose state file keeps worktrees, as a
+/// retirement leaves them.
 fn check_retired(ants: &[Ant], agents: Option<&Path>) -> Vec<Check> {
     let Some(agents) = agents else {
         return Vec::new();
@@ -199,17 +257,13 @@ fn retired(name: &str, home: &Path) -> Option<Check> {
     if kept.is_empty() {
         return None;
     }
-    let lines: Vec<String> = kept.iter().map(Kept::line).collect();
-    let detail = format!("kept by its retirement as removing them loses work: {}", lines.join("; "));
-    let fixes = kept
-        .iter()
-        .map(|entry| {
-            format!(
-                "inspect {}, preserve any unsaved work, then remove the worktree manually with git worktree remove",
-                entry.path.display()
-            )
-        })
-        .collect();
+    let (live, uncertain, unsaved) = Kept::split(kept);
+    let mut detail = String::new();
+    Kept::report(&mut detail, "kept by its retirement as removing them loses work", &unsaved);
+    Kept::report(&mut detail, "live work", &live);
+    Kept::report(&mut detail, "kept because work could not be determined", &uncertain);
+    let detail = detail.trim_start_matches("; ").to_owned();
+    let fixes = unsaved.iter().chain(&live).chain(&uncertain).map(Kept::retired_fix).collect();
     Some(Check::warn(check, detail, fixes))
 }
 

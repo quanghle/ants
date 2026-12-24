@@ -234,3 +234,151 @@ fn a_cli_s_helpers_are_its_stdio_mcp_servers_and_the_programs_its_protocol_names
     assert!(!are("sh scripts/check.sh"));
     assert!(!are(""));
 }
+
+const TREE: &str = "ANTS_TEST_HARNESS_TREE";
+
+fn tree_command(test: &str) -> Command {
+    let test = format!("{}::{test}", module_path!().split_once("::").unwrap().1);
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", &test, "--ignored", "--quiet", "--test-threads=1", "--nocapture"])
+        .env(TREE, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+#[test]
+#[ignore = "run by the real harness process exclusion test"]
+fn a_harness_tree_child() {
+    if std::env::var_os(TREE).is_some() {
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}
+
+#[test]
+#[ignore = "run by the real harness process exclusion test"]
+fn a_harness_tree_group_child() {
+    use std::os::unix::process::CommandExt as _;
+    if std::env::var_os(TREE).is_some() {
+        let mut detached = tree_command("a_harness_tree_child").process_group(0).spawn().unwrap();
+        println!("group-detached {}", detached.id());
+        let _ = detached.wait();
+    }
+}
+
+#[test]
+#[ignore = "run by the real harness process exclusion test"]
+fn a_harness_tree_helper() {
+    if std::env::var_os(TREE).is_some() {
+        let mut child = tree_command("a_harness_tree_child").spawn().unwrap();
+        println!("helper-child {}", child.id());
+        let _ = child.wait();
+    }
+}
+
+#[test]
+#[ignore = "run by the real harness process exclusion test"]
+fn a_harness_tree_root() {
+    use std::os::unix::process::CommandExt as _;
+    if std::env::var_os(TREE).is_none() {
+        return;
+    }
+    let mut in_group = tree_command("a_harness_tree_group_child").stdout(Stdio::inherit()).spawn().unwrap();
+    let mut helper = tree_command("a_harness_tree_helper").stdout(Stdio::inherit()).process_group(0).spawn().unwrap();
+    let mut detached = tree_command("a_harness_tree_child").process_group(0).spawn().unwrap();
+    println!("in-group {}", in_group.id());
+    println!("helper {}", helper.id());
+    println!("detached {}", detached.id());
+    let _ = (in_group.wait(), helper.wait(), detached.wait());
+}
+
+struct TreeProcesses(Vec<i32>);
+
+impl Drop for TreeProcesses {
+    fn drop(&mut self) {
+        for &pid in &self.0 {
+            if let Some(pid) = rustix::process::Pid::from_raw(pid) {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            }
+            for _ in 0..100 {
+                if os::process(pid).is_none() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn the_harness_excludes_its_group_and_stdio_helper_descendants_but_not_other_process_groups() {
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt as _;
+
+    use agent_client_protocol::v1::schema::{McpServer, McpServerStdio};
+
+    let dir = ants_test_support::scratch_dir("harness-process-tree");
+    let mut command = tree_command("a_harness_tree_root");
+    command.current_dir(&dir).stdout(Stdio::piped()).process_group(0);
+    let mut root = Running(command.spawn().unwrap());
+    let root_pid = root.pid();
+    let mut cleanup = TreeProcesses(Vec::new());
+    let mut output = BufReader::new(root.0.stdout.take().unwrap());
+    let mut pids = HashMap::new();
+    while pids.len() < 5 {
+        let mut line = String::new();
+        assert_ne!(output.read_line(&mut line).unwrap(), 0);
+        if let Some((key, value)) = line.trim().split_once(' ')
+            && matches!(key, "in-group" | "helper" | "detached" | "helper-child" | "group-detached")
+        {
+            let pid = value.parse::<i32>().unwrap();
+            pids.insert(key.to_owned(), pid);
+            cleanup.0.push(pid);
+        }
+    }
+    cleanup.0 =
+        [pids["helper-child"], pids["helper"], pids["group-detached"], pids["in-group"], pids["detached"]].into();
+    let watch = super::unix::Watch::new("test".to_owned());
+    watch.lock().unwrap().follow(Some(root.0.id()));
+    let runs = Runs::default();
+    runs.watches.lock().unwrap().push(std::sync::Arc::downgrade(&watch));
+    let helper = McpServerStdio::new("helper", std::env::current_exe().unwrap()).args(
+        [
+            "--exact",
+            &format!("{}::a_harness_tree_helper", module_path!().split_once("::").unwrap().1),
+            "--ignored",
+            "--quiet",
+            "--test-threads=1",
+            "--nocapture",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
+    );
+    runs.serves(&[McpServer::Stdio(helper)]);
+    ants_test_support::wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
+        let table = os::table();
+        if pids.values().all(|pid| table.iter().any(|process| process.pid == *pid)) {
+            Ok(())
+        } else {
+            Err("the tree has not all been listed".to_owned())
+        }
+    });
+    let own = runs.harnesses();
+    let expected = [root_pid, pids["in-group"], pids["helper"], pids["helper-child"]];
+    assert!(expected.iter().all(|pid| own.iter().any(|(found, _)| found == pid)), "own: {own:?}; pids: {pids:?}");
+    assert!(!own.iter().any(|(pid, _)| *pid == pids["detached"]), "a command in its own group is not the harness");
+    assert!(
+        !own.iter().any(|(pid, _)| *pid == pids["group-detached"]),
+        "a command leaving the CLI group is not the harness"
+    );
+    let found = crate::worktrees::processes::running(&dir, &own).unwrap().unwrap();
+    assert!([pids["detached"], pids["group-detached"]].contains(&found), "found: {found}");
+    drop(cleanup);
+    drop(root);
+    ants_test_support::remove_scratch(&dir);
+}

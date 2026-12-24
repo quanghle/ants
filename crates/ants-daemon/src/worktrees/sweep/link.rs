@@ -32,6 +32,10 @@ pub trait Threads: Send + Sync {
     /// alone, when some is.
     fn release<'a>(&'a self, thread: &'a ThreadId) -> BoxFuture<'a, bool>;
 
+    /// The thread's idle harness and its helpers, by process ID and start time. They do not keep their own checkout.
+    /// None when the pool could not be asked.
+    fn harnesses<'a>(&'a self, thread: &'a ThreadId) -> BoxFuture<'a, Option<Vec<(i32, u64)>>>;
+
     /// What is known of the thread's session.
     fn session<'a>(&'a self, thread: &'a ThreadId) -> BoxFuture<'a, SessionState>;
 
@@ -43,6 +47,7 @@ enum Asked {
     Working(ThreadId, oneshot::Sender<bool>),
     RefreshBackground(ThreadId, oneshot::Sender<()>),
     Release(ThreadId, oneshot::Sender<bool>),
+    Harnesses(ThreadId, oneshot::Sender<Option<Vec<(i32, u64)>>>),
     Session(ThreadId, oneshot::Sender<SessionState>),
     Expired(ThreadId, oneshot::Sender<()>),
 }
@@ -83,6 +88,10 @@ impl Threads for Link {
         Box::pin(async { self.ask(|tx| Asked::Release(thread.clone(), tx)).await.unwrap_or(false) })
     }
 
+    fn harnesses<'a>(&'a self, thread: &'a ThreadId) -> BoxFuture<'a, Option<Vec<(i32, u64)>>> {
+        Box::pin(async { self.ask(|tx| Asked::Harnesses(thread.clone(), tx)).await.flatten() })
+    }
+
     fn session<'a>(&'a self, thread: &'a ThreadId) -> BoxFuture<'a, SessionState> {
         Box::pin(async { self.ask(|tx| Asked::Session(thread.clone(), tx)).await.unwrap_or(SessionState::Unknown) })
     }
@@ -105,6 +114,7 @@ impl Answers {
                     let _ = tx.send(());
                 }
                 Asked::Release(thread, tx) => drop(tx.send(pool.release_idle(&thread))),
+                Asked::Harnesses(thread, tx) => drop(tx.send(pool.harnesses(&thread).await)),
                 Asked::Session(thread, tx) => drop(tx.send(pool.session_of(&thread).await)),
                 Asked::Expired(thread, tx) => {
                     pool.tell_expired(&thread).await;

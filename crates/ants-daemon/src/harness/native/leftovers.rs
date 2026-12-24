@@ -224,6 +224,51 @@ impl Runs {
         let _ = dir;
     }
 
+    /// The idle harness's own processes, not commands it started for a turn. The sweep ignores only these when
+    /// looking for processes working in a checkout it is about to remove.
+    pub(crate) fn harnesses(&self) -> Vec<(i32, u64)> {
+        #[cfg(unix)]
+        {
+            let watches = self.watched();
+            let roots: Vec<_> = watches.iter().filter_map(|watch| watch.locked().cli).collect();
+            if roots.is_empty() {
+                return Vec::new();
+            }
+            let table = unix::os::table();
+            let helpers = self.helpers.locked();
+            let mut found = Vec::new();
+            for root in roots {
+                found.push((root.pid, root.start));
+                if !table.iter().any(|process| process.is(&root)) {
+                    continue;
+                }
+                let children = unix::descendants_in(&table, root.pid);
+                let mut own = std::collections::HashSet::new();
+                let mut helping = std::collections::HashSet::new();
+                for child in &children {
+                    if child.pgid == root.pgid {
+                        own.insert(child.pid);
+                    }
+                    if helpers.are(&unix::os::command(child.pid, &mut Vec::new())) {
+                        own.insert(child.pid);
+                        helping.insert(child.pid);
+                    }
+                }
+                // Descendants of a known helper are also the harness's, not work of a turn.
+                for child in children {
+                    if helping.contains(&child.ppid) {
+                        own.insert(child.pid);
+                        helping.insert(child.pid);
+                    }
+                }
+                found.extend(table.iter().filter(|p| own.contains(&p.pid)).map(|p| (p.pid, p.start)));
+            }
+            found
+        }
+        #[cfg(not(unix))]
+        Vec::new()
+    }
+
     /// As a turn began: on Windows, what a CLI's job object holds is noted, what starts in it from now on being the
     /// turn's (`job::Turns`).
     pub(crate) fn turn_started(&self) {
@@ -390,6 +435,12 @@ pub(crate) fn runs(pid: i32, start: u64) -> bool {
         let _ = (pid, start);
         false
     }
+}
+
+/// The platform's start time for a still-running process, to distinguish a reused PID.
+#[cfg(all(test, unix))]
+pub(crate) fn process_start(pid: i32) -> Option<u64> {
+    unix::os::process(pid).map(|process| process.start)
 }
 
 #[cfg(all(test, unix))]
@@ -641,7 +692,7 @@ mod unix {
     }
 
     /// The processes of `table` descended from `root`.
-    fn descendants_in(table: &[Proc], root: i32) -> Vec<Proc> {
+    pub(super) fn descendants_in(table: &[Proc], root: i32) -> Vec<Proc> {
         let mut children: HashMap<i32, Vec<&Proc>> = HashMap::new();
         for process in table {
             children.entry(process.ppid).or_default().push(process);

@@ -10,6 +10,19 @@ use super::*;
 use crate::test_support::{commit, repo, run};
 use crate::worktrees::state::Kind;
 
+async fn clean_home(ant: &UserId, home: &Path, tasks: &Tasks, env: Option<&BTreeMap<String, String>>) -> Cleaned {
+    super::clean_home_scanning(ant, home, tasks, env, |path| {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return processes::in_worktree(path, &[]);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = path;
+            Ok(None)
+        }
+    })
+    .await
+}
+
 fn ant() -> UserId {
     "dev-a".parse().unwrap()
 }
@@ -90,6 +103,40 @@ async fn clean_worktrees_go_and_those_with_work_to_lose_stay_named_with_why() {
     assert!(b.size_bytes.is_some());
     assert_eq!(state.worktrees[&thread("c")].task.as_ref().map(ToString::to_string).as_deref(), Some("ants-vd4.7"));
     assert_eq!(state.removed.keys().cloned().collect::<Vec<_>>(), [thread("a"), thread("d")]);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn retirement_keeps_a_checkout_with_a_detached_process_until_it_ends() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let Some((repo, home, _)) = fixture("worktrees-retire-process", &["a"]).await else { return };
+    let path = home.join("worktrees/a");
+    let mut process = Command::new("sh")
+        .args(["-c", "printf 'ready\\n'; read -r line"])
+        .current_dir(path.join("sub"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(process.stdout.take().unwrap());
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    assert_eq!(line, "ready\n");
+    let mut input = process.stdin.take().unwrap();
+    let kept = clean_home(&ant(), &home, &Tasks::new(), Some(&Default::default())).await;
+    assert_eq!(kept.removed, 0);
+    assert!(kept.kept[0].why.contains("is working in the checkout"), "{kept:?}");
+    assert!(path.exists());
+    let state = State::read(&home).unwrap().unwrap();
+    assert!(state.worktrees[&thread("a")].why.as_ref().unwrap().contains("is working in the checkout"));
+    input.write_all(b"done\n").unwrap();
+    assert!(process.wait().unwrap().success());
+    let cleaned = clean_home(&ant(), &home, &Tasks::new(), Some(&Default::default())).await;
+    assert_eq!(cleaned.removed, 1, "{cleaned:?}");
+    assert!(!path.exists());
+    std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
 }
 
 #[tokio::test]

@@ -53,6 +53,8 @@ pub(crate) use io::is_loopback;
 pub(crate) use io::{JsonLines, JsonWriter, Process};
 #[cfg(all(test, unix))]
 pub(crate) use leftovers::current_process;
+#[cfg(all(test, unix))]
+pub(crate) use leftovers::process_start;
 pub(crate) use leftovers::{ProcessWatch, Runs, command_line, runs, sweep_at_start};
 #[cfg(test)]
 pub(crate) use rpc::RpcError;

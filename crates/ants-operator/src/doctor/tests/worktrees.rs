@@ -130,6 +130,78 @@ fn a_kept_worktree_of_no_task_says_so() {
     ants_test_support::remove_scratch(&user);
 }
 
+#[test]
+fn a_checkout_kept_for_a_detached_process_says_why_and_to_wait() {
+    let (user, ant, home) = machine("dev-a", &[THREAD]);
+    let why = "process 123 is working in the checkout";
+    save(&home, &state(TimeDelta::minutes(1), vec![(THREAD, worktree(Kind::KeptUnsaved, 2048, None, Some(why)))]));
+    let found = checks(&ant, &user);
+    let check = named(&found, "ant dev-a worktrees");
+    assert!(check.detail.contains(why), "{}", check.detail);
+    assert!(check.detail.contains("live work") && !check.detail.contains("loses work"), "{}", check.detail);
+    assert!(check.fix[0].contains("wait for work there to end"), "{}", check.fix[0]);
+    ants_test_support::remove_scratch(&user);
+}
+
+#[test]
+fn unavailable_process_inspection_is_reported_without_calling_it_unsaved() {
+    let (user, ant, home) = machine("dev-a", &[THREAD]);
+    let why = "could not check processes working in the checkout: access denied";
+    save(&home, &state(TimeDelta::minutes(1), vec![(THREAD, worktree(Kind::KeptUnsaved, 2048, None, Some(why)))]));
+    let found = checks(&ant, &user);
+    let check = named(&found, "ant dev-a worktrees");
+    assert!(check.detail.contains(why) && !check.detail.contains("loses work"), "{}", check.detail);
+    if cfg!(windows) {
+        assert!(check.fix[0].contains("Windows cannot list process working directories"), "{}", check.fix[0]);
+        assert!(check.fix[0].contains("git worktree remove"), "{}", check.fix[0]);
+    } else {
+        assert!(check.fix[0].contains("restore process listing"), "{}", check.fix[0]);
+    }
+    ants_test_support::remove_scratch(&user);
+}
+
+#[test]
+fn windows_unavailable_process_inspection_has_a_manual_fix() {
+    let (user, _, home) = machine("dev-a", &[THREAD]);
+    let path = home.join("worktrees").join(THREAD);
+    let fix = super::super::worktrees::unavailable_fix(&path, true);
+    assert!(fix.contains(&path.display().to_string()), "{fix}");
+    assert!(fix.contains("Windows cannot list process working directories"), "{fix}");
+    assert!(fix.contains("git worktree remove"), "{fix}");
+    assert!(!fix.contains("next sweep"), "{fix}");
+    assert!(super::super::worktrees::unavailable_fix(&path, false).contains("restore process listing"));
+    ants_test_support::remove_scratch(&user);
+}
+
+#[test]
+fn unavailable_harness_process_inspection_uses_the_same_reason_without_matching_unrelated_prose() {
+    let (user, ant, home) = machine("dev-a", &[THREAD, OTHER]);
+    let unavailable =
+        "could not check processes working in the checkout: its ant's harness processes could not be asked";
+    let unrelated = "could not list processes in the worktree: old prose";
+    save(
+        &home,
+        &state(
+            TimeDelta::minutes(1),
+            vec![
+                (THREAD, worktree(Kind::KeptUnsaved, 2048, None, Some(unavailable))),
+                (OTHER, worktree(Kind::KeptUnsaved, 2048, None, Some(unrelated))),
+            ],
+        ),
+    );
+    let found = checks(&ant, &user);
+    let check = named(&found, "ant dev-a worktrees");
+    assert!(check.detail.contains("kept because work could not be determined"), "{}", check.detail);
+    assert!(check.detail.contains("kept as removing them loses work"), "{}", check.detail);
+    if cfg!(windows) {
+        assert!(check.fix.iter().any(|fix| fix.contains("git worktree remove")), "{:?}", check.fix);
+    } else {
+        assert!(check.fix.iter().any(|fix| fix.contains("restore process listing")), "{:?}", check.fix);
+    }
+    assert!(check.fix.iter().any(|fix| fix.contains("commit and push")), "{:?}", check.fix);
+    ants_test_support::remove_scratch(&user);
+}
+
 /// What is live or unsaved and over the cap warns, until the cap is raised above it.
 #[test]
 fn worktrees_that_cannot_go_passing_the_cap_warn_until_it_is_raised() {
@@ -205,6 +277,91 @@ fn the_home_of_a_retired_ant_keeping_unsaved_worktrees_warns() {
     assert_eq!(found.iter().filter(|c| c.check.starts_with("retired ant")).count(), 1, "{found:#?}");
     std::fs::remove_dir_all(retired.join("worktrees")).unwrap();
     assert_eq!(checks(&ant, &user), []);
+    ants_test_support::remove_scratch(&user);
+}
+
+#[test]
+fn a_retired_home_distinguishes_live_work_and_unavailable_process_listing_from_unsaved_work() {
+    let (user, ant, _) = machine("dev-a", &[]);
+    let retired = ants_daemon::config::default_home(&user, "old-ant");
+    let threads = [THREAD, OTHER, "01a25e3c-1c42-77dc-abdb-a3255a0891d0"];
+    for thread in threads {
+        std::fs::create_dir_all(retired.join("worktrees").join(thread)).unwrap();
+    }
+    save(
+        &retired,
+        &state(
+            TimeDelta::days(1),
+            vec![
+                (THREAD, worktree(Kind::KeptUnsaved, 2048, None, Some("process 123 is working in the checkout"))),
+                (
+                    OTHER,
+                    worktree(
+                        Kind::KeptUnsaved,
+                        2048,
+                        None,
+                        Some("could not check processes working in the checkout: access denied"),
+                    ),
+                ),
+                (threads[2], worktree(Kind::KeptUnsaved, 2048, None, Some("1 modified file"))),
+            ],
+        ),
+    );
+    let found = checks(&ant, &user);
+    let check = named(&found, "retired ant old-ant worktrees");
+    assert_eq!(check.status, Status::Warn, "{check}");
+    assert!(check.detail.contains("live work"), "{}", check.detail);
+    assert!(check.detail.contains("kept because work could not be determined"), "{}", check.detail);
+    assert!(check.detail.contains("kept by its retirement as removing them loses work"), "{}", check.detail);
+    assert!(check.detail.contains("process 123") && check.detail.contains("access denied"), "{}", check.detail);
+    assert_eq!(check.fix.len(), 3);
+    let fix = |thread| {
+        let path = retired.join("worktrees").join(thread).display().to_string();
+        check.fix.iter().find(|fix| fix.contains(&path)).unwrap()
+    };
+    assert!(fix(THREAD).contains("wait for work there to end"), "{}", fix(THREAD));
+    assert!(fix(OTHER).contains("check by hand"), "{}", fix(OTHER));
+    for thread in [THREAD, OTHER] {
+        assert!(fix(thread).contains("git worktree remove"), "{}", fix(thread));
+        assert!(!fix(thread).contains("sweep"), "{}", fix(thread));
+        assert!(!fix(thread).contains("preserve any unsaved work"), "{}", fix(thread));
+    }
+    assert!(fix(threads[2]).contains("preserve any unsaved work"), "{}", fix(threads[2]));
+    ants_test_support::remove_scratch(&user);
+}
+
+#[test]
+fn a_retired_home_with_only_process_reasons_does_not_report_unsaved_git_work() {
+    let (user, ant, _) = machine("dev-a", &[]);
+    let retired = ants_daemon::config::default_home(&user, "old-ant");
+    for thread in [THREAD, OTHER] {
+        std::fs::create_dir_all(retired.join("worktrees").join(thread)).unwrap();
+    }
+    save(
+        &retired,
+        &state(
+            TimeDelta::days(1),
+            vec![
+                (THREAD, worktree(Kind::KeptUnsaved, 2048, None, Some("process 123 is working in the checkout"))),
+                (
+                    OTHER,
+                    worktree(
+                        Kind::KeptUnsaved,
+                        2048,
+                        None,
+                        Some("could not check processes working in the checkout: access denied"),
+                    ),
+                ),
+            ],
+        ),
+    );
+    let found = checks(&ant, &user);
+    let check = named(&found, "retired ant old-ant worktrees");
+    assert!(!check.detail.contains("loses work"), "{}", check.detail);
+    assert!(check.detail.contains("live work"), "{}", check.detail);
+    assert!(check.detail.contains("kept because work could not be determined"), "{}", check.detail);
+    assert_eq!(check.fix.len(), 2);
+    assert!(check.fix.iter().all(|fix| !fix.contains("preserve any unsaved work")), "{:?}", check.fix);
     ants_test_support::remove_scratch(&user);
 }
 

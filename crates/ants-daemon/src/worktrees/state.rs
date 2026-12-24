@@ -22,6 +22,24 @@ use crate::sync::MutexExt as _;
 /// The file's name in an ant's home.
 pub const FILE: &str = "worktrees.json";
 
+pub(super) const PROCESS_WORKING: &str = "is working in the checkout";
+pub(super) const PROCESS_UNAVAILABLE: &str = "could not check processes working in the checkout:";
+
+/// Whether `why` says a process is working (true), or its listing could not be read (false).
+pub fn process_reason(why: &str) -> Option<bool> {
+    if why.starts_with(PROCESS_UNAVAILABLE) {
+        Some(false)
+    } else if why
+        .strip_prefix("process ")
+        .and_then(|rest| rest.strip_suffix(PROCESS_WORKING))
+        .is_some_and(|pid| pid.trim().parse::<i32>().is_ok())
+    {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 /// The file's layout; a file of another version is read as empty.
 const VERSION: u32 = 1;
 

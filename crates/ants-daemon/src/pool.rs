@@ -450,6 +450,18 @@ impl Pool {
         true
     }
 
+    /// The processes of the thread's idle harness itself and its helpers: not commands it started for a turn.
+    pub(crate) async fn harnesses(&self, thread: &ThreadId) -> Option<Vec<(i32, u64)>> {
+        let work = match self.slots().get(thread) {
+            Some(Slot::Ready(live)) if live.busy == 0 => Some(live.session.work()),
+            _ => None,
+        };
+        match work {
+            Some(work) => work.harnesses().await,
+            None => Some(Vec::new()),
+        }
+    }
+
     /// What the pool knows of the thread's session, for the sweep of worktrees: a live harness or a stored session
     /// keeps it, a store that cannot be read leaves it unknown.
     pub(crate) async fn session_of(&self, thread: &ThreadId) -> SessionState {

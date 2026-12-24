@@ -28,8 +28,9 @@ This design replaces session-expiry-only pruning with a daemon-wide worktree swe
    worktrees or touching the network.
 5. **No TOCTOU races with live prompts.** Slow work (disk walks, `git fetch --prune`, NATS reads, `pr-blocked` trail
    runs) never holds `Worktrees::changing` or `Repository::changes`. Every removal re-verifies live guards and git
-   cleanliness under lock immediately before deleting. One walk is made under `changing`: of a single `target/` about to
-   be deleted, which the deletion then walks anyway ([Build outputs before worktrees](#build-outputs-before-worktrees)).
+   cleanliness under lock immediately before deleting. The final check also looks for processes in the checkout,
+   independently of the harness. One walk is made under `changing`: of a single `target/` about to be deleted, which
+   the deletion then walks anyway ([Build outputs before worktrees](#build-outputs-before-worktrees)).
 
 ---
 
@@ -85,7 +86,7 @@ Each sweep executes four phases across all currently registered ants:
      steady-state sweeps perform strictly point lookups `stores.last(&task_id)` for task worktrees on disk).
    - For worktrees eligible for immediate removal (ended attempts, >= 7 days idle no-task threads, expired sessions) and
      worktrees needed as cap/floor eviction candidates, run the "nothing would be lost" check (cleanliness, tips, remote
-     reachability, and merged-PR verification when needed).
+     reachability, and merged-PR verification when needed), then scan for processes outside the worktree locks.
 3. **Delete build outputs, reclaim, enforce caps, and enforce the machine floor (short lock per deletion), in this
    order.**
    - On each filesystem below its floor, delete the cargo `target/` of worktrees nothing in flight keeps, idlest first
@@ -107,9 +108,10 @@ Each sweep executes four phases across all currently registered ants:
      creation and registration is removable without touching nonempty directories. Branches made before ownership was
      recorded, or whose creation reflog entry expires (90 days by default), need removal by hand if orphaned.
    - Immediately before each removal, refresh the harness's background work. Then acquire `Worktrees::changing`,
-     recheck for work in flight using the recorded background work, release any idle harness on that thread,
-     re-verify git cleanliness, record the branch in `<home>/worktrees.json` (`removed`), and delete the worktree
-     under `Repository::changes.alone()`.
+     recheck for work in flight using the recorded background work, release any idle harness on that thread, and
+     re-verify git cleanliness. Under `Repository::changes.alone()`, record the branch in `<home>/worktrees.json`
+     (`removed`), repeat the process scan just before deleting, and roll back the branch record if that scan refuses.
+     The earlier scan is outside the locks; a process starting between checks still protects the checkout.
 4. **Persist cache.**
    - Atomically write `<home>/worktrees.json` (write sibling temp file, `fsync`/rename) for each ant, carrying cached
      sizes, kept reasons, and the latest filesystem free-space snapshot for `ants doctor`.
@@ -145,6 +147,20 @@ any of the following holds:
 6. **NATS read uncertainty (fail-closed):**
    - On a bus that has a task board (`tasks.is_some()`), if reading `TASK_QUEUE_BUCKET` or `stores.last(&task_id)` fails
      during the sweep, the worktree is treated as protected/unsure for that sweep and is not removed.
+7. **A process working in the checkout:** any process whose current directory is in the checkout or below it, even
+   after the pool stops the thread's harness, keeps it for normal removal, cap and floor eviction. The process need not
+   be a child of the harness or hold cargo's lock (cargo releases it while running test binaries). The idle harness
+   itself, descendants in its process group and known stdio MCP helpers and their descendants do not count; a command
+   in its own process group does. The idle harness is checked before release as well as after release under the locks;
+   process IDs and start times are ignored only while still the same processes. An unreadable process listing keeps
+   the checkout and reports why. Linux reads `/proc`; macOS reads native `libproc` process records and current
+   directories. Linux skips a process whose own user is denied access to its working directory (for example, a
+   non-dumpable `sd-pam` or `ssh-agent`); such a process does not protect a checkout. Other listing errors still keep
+   it. Windows cannot inspect working directories and therefore keeps all worktrees, including for cap, floor and
+   retirement; remove them by hand after checking for live and unsaved work. Other unsupported platforms also preserve
+   the checkout. The check runs under both worktree and repository locks just before deletion, as well as in an earlier
+   check on each removal candidate outside the locks; a process that exits no longer protects the checkout on the next
+   sweep.
 
 ### Idle harness eviction on safe removal
 
@@ -161,6 +177,7 @@ or the pool stops its harness.
 | Thread category | Condition | Normal sweep | `target/` below floor | Cap / Floor |
 | --- | --- | --- | --- | --- |
 | Any | Prompt running, `in_hand`, `Slot::Starting`, or background work watched or still running | Never touched | Kept | Never touched |
+| Any | A process works in the checkout, or its process listing cannot be read | Kept & reported | The target step's own guards apply | Never touched |
 | Task thread | Live attempt (`Running`, `Parked`, `WaitFired`) | Never touched | Kept | Never touched |
 | Task thread | Another live wait waits on `task.id` | Never touched | Kept | Never touched |
 | Task thread | Attempt lost/stalled, `task.state ∈ {Open, Stalled, Deferred}` and `assignee == ant` | Kept for next attempt | Kept | Never touched |
@@ -172,7 +189,7 @@ or the pool stops its harness.
 
 A `target/` marked deleted goes only while the floor is breached and when it passes
 [the build-output checks](#build-outputs-before-worktrees). Those checks guard that step alone: a removal, normal or for
-the cap or floor, has its own guards and takes the worktree with whatever `target/` it still has.
+the cap or floor, has its own process guard and takes the worktree with whatever `target/` it still has.
 
 ---
 
@@ -582,7 +599,9 @@ Fast, read-only, zero recursive disk walks, zero git/network calls:
 2. **Retired ant homes with kept worktrees:**
    - Scans `<home>/.ants/agents/*` (as `doctor/moves.rs` already does for left-behind homes) for unlisted homes whose
      `worktrees.json` still lists existing `kept_unsaved` worktrees, emitting a `Warn` check `retired ant <name> worktrees`
-     with the same fields so kept worktrees from retired ants remain visible until resolved.
+     with the same fields so kept worktrees from retired ants remain visible until resolved. It separates live process
+     work and unavailable process listing from unsaved Git work, as for live ants. No sweep runs in a retired home: wait
+     for work to end or check the checkout by hand when the listing is unavailable, then remove manually.
 3. **`worktree disk floor`** (once per unique filesystem hosting configured ants' worktrees):
    - Calls `statvfs` / `GetDiskFreeSpaceExW` live (one syscall).
    - The floor in effect is the strictest `[worktree_sweep]` of the configured ants on that filesystem, as the daemon
@@ -681,7 +700,9 @@ When a message arrives for `thread` whose worktree was removed (indicated by eit
 
 All three retirement paths share one helper, `worktrees::retire::clean_home(ant, home, stores, trails)` (using the same
 "nothing would be lost" verifier and `Worktrees::left_behind` repo discovery, so it works even after the ant's `[[ant]]`
-table has been removed from `config.toml`):
+table has been removed from `config.toml`). The process guard runs before removal outside the locks and again under
+both locks just before deletion, with no harness excluded; an unreadable listing or a process working in the checkout
+keeps it and reports why:
 
 1. **`ants ant retire ANT` (`AdminOp::Retire`):**
    - `crates/ants-daemon/src/admin/retire.rs::apply`:

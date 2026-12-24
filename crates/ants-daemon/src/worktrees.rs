@@ -57,6 +57,7 @@ mod branches;
 mod changing;
 pub mod disk;
 mod policy;
+pub(crate) mod processes;
 mod recreate;
 mod register;
 mod repository;

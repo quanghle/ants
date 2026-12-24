@@ -71,6 +71,18 @@ impl Work {
         !self.left.locked().is_empty()
     }
 
+    /// The harness's own processes, never what it started for a turn.
+    pub(crate) async fn harnesses(&self) -> Option<Vec<(i32, u64)>> {
+        let Some(runs) = self.runs.clone() else { return Some(Vec::new()) };
+        match tokio::task::spawn_blocking(move || runs.harnesses()).await {
+            Ok(found) => Some(found),
+            Err(e) => {
+                tracing::warn!(error = %e, "reading the harness's own processes");
+                None
+            }
+        }
+    }
+
     /// Read what runs now, the harness between turns ([`Runs::reread`]).
     pub(crate) async fn reread(&self) {
         let Some(runs) = &self.runs else { return };

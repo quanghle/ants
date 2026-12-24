@@ -35,6 +35,8 @@ struct Pool {
     released: Mutex<Vec<ThreadId>>,
     expired: Mutex<Vec<ThreadId>>,
     refreshed: Mutex<Option<(ThreadId, tokio::sync::oneshot::Sender<()>)>>,
+    harnesses: Mutex<HashMap<ThreadId, Vec<(i32, u64)>>>,
+    unavailable_harnesses: Mutex<HashSet<ThreadId>>,
     /// A harness that starts work between the check and the removal: refuses to be released.
     busy_at_release: Mutex<HashSet<ThreadId>>,
     deaf: std::sync::atomic::AtomicBool,
@@ -60,6 +62,14 @@ impl Threads for Pool {
             self.released.locked().push(thread.clone());
             !self.busy_at_release.locked().contains(thread)
         })
+    }
+
+    fn harnesses<'a>(&'a self, thread: &'a ThreadId) -> BoxFuture<'a, Option<Vec<(i32, u64)>>> {
+        if self.unavailable_harnesses.locked().contains(thread) {
+            return Box::pin(async { None });
+        }
+        let harnesses = self.harnesses.locked().get(thread).cloned().unwrap_or_default();
+        Box::pin(async { Some(harnesses) })
     }
 
     fn session<'a>(&'a self, thread: &'a ThreadId) -> BoxFuture<'a, SessionState> {
@@ -524,6 +534,234 @@ async fn a_floor_that_cannot_be_reached_is_said_and_removes_only_what_nothing_is
     assert!(rig.exists("live"));
     let floor = rig.state().disk_floor.unwrap();
     assert_eq!((floor.free_percent, floor.below_floor), (2, true), "still below, for `ants doctor` to warn");
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Detached {
+    _output: std::io::BufReader<std::process::ChildStdout>,
+    child: std::process::Child,
+    input: Option<std::process::ChildStdin>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Detached {
+    fn in_dir(dir: &Path) -> Self {
+        Self::spawn(dir, false)
+    }
+
+    fn spawn(dir: &Path, non_dumpable: bool) -> Self {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf 'ready\\n'; read -r line"]).current_dir(dir);
+        #[cfg(target_os = "linux")]
+        if non_dumpable {
+            command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "worktrees::sweep::tests::a_same_user_non_dumpable_process_is_skipped_but_an_ordinary_process_is_still_seen",
+                    "--nocapture",
+                ])
+                .env("ANTS_TEST_WORKTREE_NON_DUMPABLE", "1")
+                .current_dir(dir);
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(!non_dumpable);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(output.read_line(&mut line).unwrap(), 0, "the child exited without being ready");
+            if line == "ready\n" {
+                break;
+            }
+        }
+        let input = child.stdin.take();
+        Self { _output: output, child, input }
+    }
+
+    fn pid(&self) -> i32 {
+        i32::try_from(self.child.id()).unwrap()
+    }
+
+    fn finish(&mut self) {
+        use std::io::Write as _;
+
+        self.input.take().unwrap().write_all(b"done\n").unwrap();
+        assert!(self.child.wait().unwrap().success());
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for Detached {
+    fn drop(&mut self) {
+        if self.input.is_some() {
+            self.finish();
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn a_detached_process_keeps_a_no_task_checkout_below_the_floor_until_it_ends() {
+    let Some(mut fx) = fixture("sweep-detached-floor") else { return };
+    fx.sweeper = Sweeper::reading_space(|_| Ok(disk::Space { volume: "disk".to_owned(), total: 100, free: 10 }));
+    let rig = Rig::new(&fx.sweeper, &fx.repo, "dev-a", None, DEFAULT_CAP).await;
+    let path = rig.worktree("young", 1).await;
+    let other = rig.worktree("other", 2).await;
+    let nested = path.join("sub");
+    let mut detached = Detached::in_dir(&nested);
+    let _sibling = Detached::in_dir(&other);
+    // The other checkout is itself in use; its process must not protect this one once its process ends.
+    assert!(removed(&fx.sweeper.sweep_once().await).is_empty());
+    assert!(path.exists() && other.exists());
+    let (kind, why) = rig.kept("young");
+    assert_eq!(kind, Kind::KeptUnsaved);
+    assert_eq!(why.as_deref(), Some(format!("process {} is working in the checkout", detached.pid()).as_str()));
+    assert!(rig.state().worktrees[&thread("young")].why.is_some());
+
+    detached.finish();
+    assert_eq!(removed(&fx.sweeper.sweep_once().await), ["dev-a/young"]);
+    assert!(!path.exists() && other.exists());
+    drop(_sibling);
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_same_user_non_dumpable_process_is_skipped_but_an_ordinary_process_is_still_seen() {
+    if std::env::var_os("ANTS_TEST_WORKTREE_NON_DUMPABLE").is_some() {
+        use std::io::{BufRead, BufReader, Write};
+
+        // SAFETY: PR_SET_DUMPABLE takes one integer argument; this is after exec, which would reset it.
+        assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) }, 0);
+        println!("\nready");
+        std::io::stdout().flush().unwrap();
+        let mut line = String::new();
+        BufReader::new(std::io::stdin()).read_line(&mut line).unwrap();
+        assert_eq!(line, "done\n");
+        return;
+    }
+    let Some(fx) = fixture("sweep-non-dumpable") else { return };
+    let rig = Rig::new(&fx.sweeper, &fx.repo, "dev-a", None, DEFAULT_CAP).await;
+    let path = rig.worktree("idle", 8).await;
+    let other = rig.worktree("other", 8).await;
+    let mut hidden = Detached::spawn(&other, true);
+    assert!(hidden.child.try_wait().unwrap().is_none());
+    use std::os::unix::fs::MetadataExt as _;
+    assert_eq!(std::fs::metadata(format!("/proc/{}", hidden.pid())).unwrap().uid(), rustix::process::getuid().as_raw());
+    let cwd = std::fs::read_link(format!("/proc/{}/cwd", hidden.pid()));
+    if rustix::process::getuid().as_raw() != 0 || cwd.is_err() {
+        assert_eq!(
+            cwd.expect_err("the same user's non-dumpable cwd is hidden").kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+    assert_eq!(crate::worktrees::processes::in_worktree(&path, &[]).unwrap(), None);
+    let mut ordinary = Detached::in_dir(&path.join("sub"));
+    assert_eq!(crate::worktrees::processes::in_worktree(&path, &[]).unwrap(), Some(ordinary.pid()));
+    ordinary.finish();
+    hidden.finish();
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn detached_processes_keep_ended_idle_and_expired_checkouts_and_only_the_idle_harness_is_excluded() {
+    let Some(fx) = fixture("sweep-detached-eligibility") else { return };
+    let board = Arc::new(FakeBoard::default());
+    let rig = Rig::new(&fx.sweeper, &fx.repo, "dev-a", Some(board.clone()), 1).await;
+    let done = task("ants-1", TaskState::Done, Some("dev-a"));
+    board.put(&done);
+    let ended = rig.task_worktree("ended", &done).await;
+    let idle = rig.worktree("idle", 8).await;
+    let expired = rig.worktree("expired", 1).await;
+    rig.pool.expire("expired");
+    let mut ended = Detached::in_dir(&ended);
+    let mut idle = Detached::in_dir(&idle);
+    let mut expired = Detached::in_dir(&expired);
+    assert!(removed(&fx.sweeper.sweep_once().await).is_empty());
+    for name in ["ended", "idle", "expired"] {
+        assert_eq!(rig.kept(name).0, Kind::KeptUnsaved);
+        assert!(rig.kept(name).1.unwrap().contains("is working in the checkout"));
+    }
+    ended.finish();
+    idle.finish();
+    expired.finish();
+    assert_eq!(removed(&fx.sweeper.sweep_once().await), ["dev-a/ended", "dev-a/expired", "dev-a/idle"]);
+
+    let harness = rig.worktree("harness", 8).await;
+    let mut own = Detached::in_dir(&harness);
+    let start = crate::harness::native::process_start(own.pid()).unwrap();
+    rig.pool.harnesses.locked().insert(thread("harness"), vec![(own.pid(), start)]);
+    assert_eq!(removed(&fx.sweeper.sweep_once().await), ["dev-a/harness"], "the idle harness itself does not count");
+    own.finish();
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn a_detached_process_keeps_a_checkout_under_the_cap_until_it_ends() {
+    let Some(fx) = fixture("sweep-detached-cap") else { return };
+    let rig = Rig::new(&fx.sweeper, &fx.repo, "dev-a", None, 1).await;
+    let path = rig.worktree("young", 1).await;
+    let mut detached = Detached::in_dir(&path);
+    assert!(fx.sweeper.sweep_once().await.removed.is_empty());
+    assert!(path.exists());
+    assert!(rig.kept("young").1.unwrap().contains("is working in the checkout"));
+    detached.finish();
+    assert_eq!(removed(&fx.sweeper.sweep_once().await), ["dev-a/young"]);
+    assert!(!path.exists());
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn unreadable_processes_keep_the_checkout_and_a_second_check_repeats_under_the_lock() {
+    let Some(mut fx) = fixture("sweep-processes-unreadable") else { return };
+    let reads = Arc::new(AtomicUsize::new(0));
+    let scanned = reads.clone();
+    fx.sweeper = fx.sweeper.with_processes(move |_, _| {
+        let read = scanned.fetch_add(1, Ordering::Relaxed);
+        if read == 0 {
+            Err(std::io::Error::other("process listing unavailable"))
+        } else if read == 2 {
+            Ok(Some(321))
+        } else {
+            Ok(None)
+        }
+    });
+    let rig = Rig::new(&fx.sweeper, &fx.repo, "dev-a", None, DEFAULT_CAP).await;
+    let path = rig.worktree("idle", 8).await;
+    assert!(removed(&fx.sweeper.sweep_once().await).is_empty());
+    assert!(path.exists());
+    assert!(rig.kept("idle").1.unwrap().contains("process listing unavailable"));
+    assert!(!rig.state().removed.contains_key(&thread("idle")));
+    assert!(removed(&fx.sweeper.sweep_once().await).is_empty(), "the second read sees a process that just started");
+    assert!(path.exists());
+    assert_eq!(rig.kept("idle").1.as_deref(), Some("process 321 is working in the checkout"));
+    assert!(!rig.state().removed.contains_key(&thread("idle")), "a final guard failure rolls back recreation state");
+    assert_eq!(removed(&fx.sweeper.sweep_once().await), ["dev-a/idle"]);
+    assert_eq!(reads.load(Ordering::Relaxed), 5);
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn unavailable_harness_processes_keep_the_checkout_and_recover_without_releasing_it() {
+    let Some(fx) = fixture("sweep-harness-processes-unavailable") else { return };
+    let rig = Rig::new(&fx.sweeper, &fx.repo, "dev-a", None, DEFAULT_CAP).await;
+    let path = rig.worktree("idle", 8).await;
+    rig.pool.unavailable_harnesses.locked().insert(thread("idle"));
+    assert!(fx.sweeper.sweep_once().await.removed.is_empty());
+    assert!(path.exists());
+    assert!(rig.kept("idle").1.unwrap().contains("harness processes could not be asked"));
+    assert!(rig.pool.released.locked().is_empty());
+    rig.pool.unavailable_harnesses.locked().clear();
+    assert_eq!(removed(&fx.sweeper.sweep_once().await), ["dev-a/idle"]);
     std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
 }
 

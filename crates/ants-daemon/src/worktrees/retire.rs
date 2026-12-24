@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use super::state::{Kind, State};
 use super::verify::{Evidence, Verdict};
-use super::{Worktrees, disk, threads_in};
+use super::{Worktrees, disk, processes, threads_in};
 use crate::monitoring::storage::show_size;
 use crate::tasks::Stores;
 
@@ -103,6 +103,16 @@ pub async fn read_tasks(stores: &Stores, home: &Path) -> Tasks {
 /// (`Worktrees::verify`) find them, with `tasks`, the tasks of its threads ([`read_tasks`]), for the pull requests
 /// they record merged. The ant must have stopped. Every other worktree stays, and is noted in `<home>/worktrees.json`.
 pub async fn clean_home(ant: &UserId, home: &Path, tasks: &Tasks, env: Option<&BTreeMap<String, String>>) -> Cleaned {
+    clean_home_scanning(ant, home, tasks, env, |path| processes::in_worktree(path, &[])).await
+}
+
+async fn clean_home_scanning(
+    ant: &UserId,
+    home: &Path,
+    tasks: &Tasks,
+    env: Option<&BTreeMap<String, String>>,
+    scan: fn(&Path) -> std::io::Result<Option<i32>>,
+) -> Cleaned {
     let dir = home.join("worktrees");
     let threads = threads_in(&dir);
     if threads.is_empty() {
@@ -122,14 +132,28 @@ pub async fn clean_home(ant: &UserId, home: &Path, tasks: &Tasks, env: Option<&B
         let task = tasks.get(&thread);
         let why = match worktrees.verify(&thread, &Evidence { fetched: &fetched, task, checks: None }).await {
             Verdict::Safe(verified) => {
-                match worktrees.remove_verified(&thread, &verified, async |_: &ThreadId| true).await {
-                    Ok(super::Outcome::Removed) => {
-                        state.change(|state| ((), state.worktrees.remove(&thread).is_some()));
-                        cleaned.removed += 1;
-                        continue;
+                let path = worktrees.path(&thread);
+                match processes::guard(&path, scan).await {
+                    Ok(()) => {
+                        match worktrees
+                            .remove_verified(
+                                &thread,
+                                &verified,
+                                async |_: &ThreadId| true,
+                                async |path: &Path| processes::guard(path, scan).await,
+                            )
+                            .await
+                        {
+                            Ok(super::Outcome::Removed) => {
+                                state.change(|state| ((), state.worktrees.remove(&thread).is_some()));
+                                cleaned.removed += 1;
+                                continue;
+                            }
+                            Ok(super::Outcome::Kept(why)) => why,
+                            Err(e) => format!("could not remove it: {e:#}"),
+                        }
                     }
-                    Ok(super::Outcome::Kept(why)) => why,
-                    Err(e) => format!("could not remove it: {e:#}"),
+                    Err(why) => why,
                 }
             }
             Verdict::Kept(why) => why,

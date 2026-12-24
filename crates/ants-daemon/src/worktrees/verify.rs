@@ -236,13 +236,15 @@ impl Worktrees {
     }
 
     /// Remove the thread's worktree and its own branch, which `verified` says nothing would be lost by, once it is
-    /// checked again under the worktree lock and `idle` tells nothing began on the thread since. The branch its `HEAD`
-    /// was on, if another, stays, noted with the removal for making the worktree again.
+    /// checked again under the worktree lock and `idle` tells nothing began on the thread since. `guard` is checked
+    /// under both locks immediately before deleting. The branch its `HEAD` was on, if another, stays, noted with the
+    /// removal for making the worktree again.
     pub(crate) async fn remove_verified(
         &self,
         thread: &ThreadId,
         verified: &Verified,
         idle: impl AsyncFnOnce(&ThreadId) -> bool,
+        guard: impl AsyncFnOnce(&Path) -> Result<(), String>,
     ) -> anyhow::Result<Outcome> {
         let _changing = self.changing.alone().await;
         if !idle(thread).await {
@@ -261,17 +263,24 @@ impl Worktrees {
         if local.kind != verified.kind || !local.tips.iter().all(known) {
             return Ok(Outcome::Kept("its commits changed since they were checked".to_owned()));
         }
+        let path = self.path(thread);
+        let _alone = match alone {
+            Some(guard) => guard,
+            None => self.repository.changes.alone().await,
+        };
         let own = self.branch(thread);
         if local.kind != Kind::CutShort {
             let branch = local.branch.clone().filter(|_| !local.detached).unwrap_or_else(|| own.clone());
             self.state.record_removed(thread, Removed { branch, detached: local.detached, removed_at: Utc::now() });
             self.state.save_or_warn().await;
         }
-        let path = self.path(thread);
-        let _alone = match alone {
-            Some(guard) => guard,
-            None => self.repository.changes.alone().await,
-        };
+        if let Err(why) = guard(&path).await {
+            if local.kind != Kind::CutShort {
+                self.state.forget_removed(thread);
+                self.state.save_or_warn().await;
+            }
+            return Ok(Outcome::Kept(why));
+        }
         let result = if local.kind == Kind::Orphan {
             std::fs::remove_dir_all(&path).map_err(anyhow::Error::from)
         } else {
