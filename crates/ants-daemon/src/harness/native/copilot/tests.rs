@@ -1,6 +1,6 @@
 //! The copilot-sdk translator against a Copilot CLI server played here ([`Played`]) with the shapes Copilot CLI 1.0.114
-//! sends: the definition's command is a relay script passing its stdio through two FIFOs, so the SDK speaks to the
-//! played server as to `copilot --server --stdio`.
+//! sends and a 1.0.124 background-shell capture: the definition's command is a relay script passing its stdio through
+//! two FIFOs, so the SDK speaks to the played server as to `copilot --server --stdio`.
 
 use std::assert_matches;
 use std::path::PathBuf;
@@ -31,12 +31,13 @@ mod mcp_startup;
 mod sign_in;
 
 /// How the played server answers a request: its result or error message (none when `silent`, a CLI hanging on it), the
-/// delay before answering, the notifications it sends next, and whether it then closes its output, as a CLI exiting does.
+/// delay before answering, the notifications it sends next or after a gate, and whether it then closes its output.
 struct Answer {
     result: Result<Value, String>,
     error_code: i32,
     delay: Option<Duration>,
     then: Vec<Value>,
+    after: Option<(PathBuf, Vec<Value>)>,
     close: bool,
     wait_for: Option<PathBuf>,
     silent: bool,
@@ -49,6 +50,7 @@ impl Answer {
             error_code: -32603,
             delay: None,
             then: Vec::new(),
+            after: None,
             close: false,
             wait_for: None,
             silent: false,
@@ -177,6 +179,14 @@ async fn serve(dir: PathBuf, run: usize, script: Arc<Mutex<Script>>, requests: R
         }
         for notification in &answer.then {
             write_frame(&mut sender, notification).await;
+        }
+        if let Some((gate, notifications)) = answer.after {
+            while !gate.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            for notification in &notifications {
+                write_frame(&mut sender, notification).await;
+            }
         }
         if answer.close {
             return;
@@ -636,7 +646,7 @@ async fn a_copilot_prompt_takes_steers_and_ends_at_the_idle_after_the_last() {
         match (method, params["mode"].as_str()) {
             ("session.send", Some("immediate")) => {
                 // The steer comes as the first turn ends and runs as a turn of its own.
-                let mut events = idle(id, false);
+                let mut events = vec![event(id, "assistant.idle", json!({}))];
                 events.extend([user("u2"), said("a2", "On both")]);
                 events.extend(idle(id, false));
                 Some(Answer::ok(json!({ "messageId": "u2" })).then(events))
@@ -662,6 +672,78 @@ async fn a_copilot_prompt_takes_steers_and_ends_at_the_idle_after_the_last() {
     assert_eq!((reply.text.as_str(), reply.cut, took), ("Working\n\nOn both", None, true));
     session.close().await;
     assert_eq!(played.requests("session.send")[1]["prompt"], "and this");
+}
+
+#[tokio::test]
+async fn copilot_keeps_a_pending_steer_when_a_shell_completes_between_idles() {
+    let gate = scratch_dir("copilot-steer-shell").join("done");
+    let release = gate.clone();
+    let (tx, mut reported) = mpsc::unbounded_channel();
+    let played = Played::new("copilot-steer-shell", "", move |method, params| {
+        let id = &params["sessionId"];
+        let said = |message: &str, text: &str| {
+            event(id, "assistant.message_delta", json!({ "messageId": message, "deltaContent": text }))
+        };
+        let user = |message: &str| event(id, "user.message", json!({ "messageId": message, "content": "" }));
+        match (method, params["mode"].as_str()) {
+            ("session.send", Some("immediate")) => {
+                let shell = backgrounding(id);
+                let completion = at(&shell, |event| event["type"] == "system.notification");
+                let events = vec![
+                    event(id, "assistant.idle", json!({})),
+                    shell[completion].clone(),
+                    event(
+                        id,
+                        "assistant.reasoning_delta",
+                        json!({ "reasoningId": "waiting", "deltaContent": "shell completion seen" }),
+                    ),
+                ];
+                let mut answer = Answer::ok(json!({ "messageId": "u2" })).then(events);
+                let mut follow = vec![user("u2"), said("a2", "On both")];
+                follow.extend(idle(id, false));
+                answer.after = Some((release.clone(), follow));
+                Some(answer)
+            }
+            ("session.send", _) => Some(default_answer(method, params).then(vec![user("u1"), said("a1", "Working")])),
+            _ => None,
+        }
+    });
+    let launch = played
+        .launch(ModelSettings::default())
+        .with_own_turns(Arc::new(move |_: &ThreadId, turn: crate::harness::OwnTurn| tx.send(turn).is_ok()))
+        .for_thread(&"t1".parse().unwrap());
+    let session = Session::start(&launch, None).await.unwrap();
+    let (ready, started) = oneshot::channel();
+    let (steer_tx, steers) = mpsc::channel(1);
+    let (progress, mut status) = mpsc::channel(16);
+    let prompt = Prompt { progress: Some(progress), steering: Some(Steering { ready, steers }), ..Prompt::new("go") };
+    let steer = async {
+        started.await.unwrap();
+        status.recv().await;
+        let (accepted, took) = oneshot::channel();
+        steer_tx.send(Steer { text: "and this".to_owned(), accepted }).await.unwrap();
+        assert!(took.await.unwrap());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(update) = status.recv().await {
+                if matches!(update, StatusUpdate::Thought { text } if text == "shell completion seen") {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the current prompt receives events after the shell completion");
+        assert!(
+            reported.try_recv().is_err(),
+            "a shell completion before the steer is taken does not start an own turn"
+        );
+        std::fs::write(&gate, "").unwrap();
+    };
+    let (reply, ()) = tokio::join!(tokio::time::timeout(Duration::from_secs(5), session.run(prompt)), steer);
+    let reply = reply.expect("the pending steer ends at its own idle").unwrap();
+    assert_eq!((reply.text.as_str(), reply.cut), ("Working\n\nOn both", None));
+    assert!(reported.try_recv().is_err());
+    session.close().await;
+    std::fs::remove_dir_all(gate.parent().unwrap()).unwrap();
 }
 
 #[tokio::test]
@@ -798,12 +880,7 @@ async fn a_copilot_prompt_is_cancelled_at_once_when_the_cli_refuses_a_permission
             )])),
             "session.permissions.handlePendingPermissionRequest" => Some(Answer {
                 result: Err("ENOSPC: no space left on device, append events.jsonl".into()),
-                error_code: -32603,
-                delay: None,
-                then: Vec::new(),
-                close: false,
-                wait_for: None,
-                silent: false,
+                ..Answer::ok(Value::Null)
             }),
             "session.abort" => {
                 let mut events = vec![event(id, "abort", json!({ "reason": "user_initiated" }))];
@@ -829,15 +906,7 @@ async fn a_copilot_prompt_is_cancelled_at_once_when_the_cli_refuses_a_permission
 
 #[tokio::test]
 async fn a_copilot_prompt_fails_when_the_cli_refuses_a_permission_decision_and_the_abort() {
-    let refuse = || Answer {
-        result: Err("ENOSPC: no space left on device".into()),
-        error_code: -32603,
-        delay: None,
-        then: Vec::new(),
-        close: false,
-        wait_for: None,
-        silent: false,
-    };
+    let refuse = || Answer { result: Err("ENOSPC: no space left on device".into()), ..Answer::ok(Value::Null) };
     let played = Played::new("copilot-undelivered-abort", "", move |method, params| {
         let id = &params["sessionId"];
         let ask = json!({ "kind": "shell", "toolCallId": "t1", "fullCommandText": "cargo test" });
@@ -1028,43 +1097,30 @@ fn copilot_definitions_choose_tools_and_no_mode() {
 }
 
 /// The events of a turn starting a shell command in the background, then of the turn the CLI runs as it completes,
-/// the shapes of Copilot CLI 1.0.115: the loop's `assistant.idle` between them, and the `session.idle` deferred until
-/// the command and that turn ended.
+/// the shapes of Copilot CLI 1.0.124: the loop's `assistant.idle` between them, and the `session.idle` deferred until
+/// the command and that turn ended. The persistent shell completion and follow-up tool order were captured from a real
+/// 1.0.124 session; `assistant.idle` is ephemeral and is captured separately by the SDK subscription.
 fn backgrounding(id: &Value) -> Vec<Value> {
-    let ephemeral = json!({ "ephemeral": true });
-    let started = json!({ "toolCallId": "c1", "toolName": "bash", "arguments": { "command": "sleep 5; echo done", "mode": "async" } });
-    let notice = "<system_notification>\nShell command \"Sleep 5 seconds\" (shellId: 0) has completed successfully.\n</system_notification>";
-    let kind = json!({ "type": "shell_completed", "shellId": "0", "exitCode": 0, "description": "Sleep 5 seconds" });
-    let read = json!({ "toolCallId": "c2", "toolName": "read_bash", "arguments": { "shellId": "0", "delay": 0 } });
-    vec![
-        event(id, "assistant.turn_start", json!({ "turnId": "0" })),
-        event(id, "tool.execution_start", started),
-        event(id, "tool.execution_complete", json!({ "toolCallId": "c1", "success": true })),
-        event(id, "assistant.message", json!({ "messageId": "a1", "content": "Started" })),
-        event(id, "assistant.turn_end", json!({ "turnId": "0" })),
-        event_of(id, "assistant.idle", json!({}), &ephemeral),
-        event_of(
-            id,
-            "tool.shell_output",
-            json!({ "toolCallId": "c1", "stream": "stdout", "text": "done\n" }),
-            &ephemeral,
-        ),
-        event_of(id, "session.background_tasks_changed", json!({}), &ephemeral),
-        event(id, "system.notification", json!({ "content": notice, "kind": kind })),
-        event(
-            id,
-            "assistant.message",
-            json!({ "messageId": "a2", "content": "", "toolRequests": [{ "toolCallId": "c2", "name": "read_bash" }] }),
-        ),
-        event(id, "tool.execution_start", read),
-        event(id, "tool.execution_complete", json!({ "toolCallId": "c2", "success": true })),
-        event(id, "assistant.turn_start", json!({ "turnId": "0" })),
-        event(id, "assistant.message", json!({ "messageId": "a3", "content": "Finished" })),
-        event(id, "assistant.turn_end", json!({ "turnId": "0" })),
-        event_of(id, "assistant.idle", json!({}), &ephemeral),
-        event_of(id, "session.idle", json!({ "mode": "interactive" }), &ephemeral),
-    ]
+    let fixture: Vec<Value> = serde_json::from_str(include_str!("tests/background.json")).unwrap();
+    fixture
+        .into_iter()
+        .map(|event| {
+            event_of(
+                id,
+                event["type"].as_str().unwrap(),
+                event["data"].clone(),
+                &json!({ "ephemeral": event["ephemeral"] }),
+            )
+        })
+        .collect()
 }
+
+fn at(events: &[Value], matches: impl Fn(&Value) -> bool) -> usize {
+    events.iter().position(|event| matches(&event["params"]["event"])).unwrap()
+}
+
+const BACKGROUND_TOOL: &str = "toolu_01CM9VHQ8rNuwLNPLPkqosTn";
+const FOLLOWUP_TOOL: &str = "ff4e5fd4-d3f5-40d0-b13d-82131b0e2a7a";
 
 /// Plays Copilot's async Bash notifications and leaves a gated detached job from each holder's harness.
 pub(crate) struct ParkedCopilot(Played);
@@ -1142,10 +1198,27 @@ fi"#,
 }
 
 #[tokio::test]
-async fn the_turn_copilot_runs_as_a_background_command_it_started_completes_is_the_prompts() {
-    let played = Played::new("copilot-background", "", |method, params| {
-        (method == "session.send")
-            .then(|| Answer::ok(json!({ "messageId": "u1" })).then(backgrounding(&params["sessionId"])))
+async fn copilot_ends_at_assistant_idle_and_keeps_the_shells_own_turn_for_its_prompt() {
+    let gate = scratch_dir("copilot-background-gate").join("done");
+    let release = gate.clone();
+    let mut sends = 0;
+    let played = Played::new("copilot-background", "", move |method, params| {
+        if method != "session.send" {
+            return None;
+        }
+        sends += 1;
+        let id = &params["sessionId"];
+        if sends == 1 {
+            let events = backgrounding(id);
+            let split = at(&events, |event| event["type"] == "assistant.idle") + 1;
+            let mut answer = default_answer(method, params).then(events[..split].to_vec());
+            answer.after = Some((release.clone(), events[split..].to_vec()));
+            Some(answer)
+        } else {
+            let mut events = vec![event(id, "assistant.message", json!({ "messageId": "next", "content": "Next" }))];
+            events.extend(idle(id, false));
+            Some(default_answer(method, params).then(events))
+        }
     });
     let (tx, mut reported) = mpsc::unbounded_channel();
     let launch = played
@@ -1154,9 +1227,106 @@ async fn the_turn_copilot_runs_as_a_background_command_it_started_completes_is_t
         .for_thread(&"t1".parse().unwrap());
     let session = Session::start(&launch, None).await.unwrap();
 
-    let (reply, updates, _) = run(&session, Prompt::new("sleep in the background")).await;
-    assert_eq!(reply.unwrap(), "Started\n\nFinished", "the prompt ends at the session's idle, after the CLI's turn");
-    assert!(updates.iter().any(|u| matches!(u, StatusUpdate::Tool { id, .. } if id == "c2")), "{updates:?}");
+    let (reply, updates, spends) =
+        tokio::time::timeout(Duration::from_secs(5), run(&session, Prompt::new("sleep in the background")))
+            .await
+            .expect("the prompt ends while the shell still runs");
+    assert_eq!(reply.unwrap(), "Started");
+    assert_eq!(spends, [Spend::Cost { session: session.id(), total: 904_895_000.0 * USD_PER_NANO_AIU }]);
+    assert!(updates.iter().any(|u| matches!(u, StatusUpdate::Tool { id, .. } if id == BACKGROUND_TOOL)), "{updates:?}");
+    assert!(updates.iter().all(|u| !matches!(u, StatusUpdate::Tool { id, .. } if id == FOLLOWUP_TOOL)), "{updates:?}");
+    assert!(reported.try_recv().is_err(), "the prompt's turn is not the CLI's own");
+
+    std::fs::write(&gate, "").unwrap();
+    let own = tokio::time::timeout(Duration::from_secs(5), reported.recv()).await.unwrap().unwrap();
+    assert_eq!(
+        own.text,
+        "[ants] Background command \"Sleep for 8 seconds then print capture complete\" completed (exit code 0)."
+    );
+    let (reply, updates, spends) =
+        run(&session, Prompt { own_turn: Some(own.id.clone()), ..Prompt::new(own.text.clone()) }).await;
+    assert_eq!(reply.unwrap(), "Finished", "the CLI's own text is not lost");
+    assert_eq!(
+        spends,
+        [
+            Spend::Cost { session: session.id(), total: 904_895_000.0 * USD_PER_NANO_AIU },
+            Spend::Cost { session: session.id(), total: 1_056_765_000.0 * USD_PER_NANO_AIU }
+        ],
+        "the previous total is reported first, then the follow-up's checkpoint"
+    );
+    assert!(updates.iter().any(|u| matches!(u, StatusUpdate::Tool { id, .. } if id == FOLLOWUP_TOOL)), "{updates:?}");
+    assert_eq!(played.requests("session.send").len(), 1, "taking the turn does not prompt the CLI again");
+
+    let (reply, _, _) = run(&session, Prompt { own_turn: Some(own.id), ..Prompt::new("not known") }).await;
+    assert_eq!(reply.unwrap(), "Next", "an already taken turn prompts normally");
+    assert_eq!(played.requests("session.send").len(), 2);
     session.close().await;
-    assert!(reported.try_recv().is_err(), "no turn of the CLI's own");
+    assert!(reported.try_recv().is_err(), "no second own turn");
+    std::fs::remove_dir_all(gate.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn copilot_keeps_an_ordinary_prompt_behind_a_running_own_turn_without_losing_its_text() {
+    let gate = scratch_dir("copilot-background-running").join("done");
+    let release = gate.clone();
+    let mut sends = 0;
+    let played = Played::new("copilot-background-running", "", move |method, params| {
+        if method != "session.send" {
+            return None;
+        }
+        sends += 1;
+        let id = &params["sessionId"];
+        if sends == 1 {
+            let events = backgrounding(id);
+            let split = at(&events, |event| event["data"]["toolName"] == "read_bash") + 1;
+            let mut answer = default_answer(method, params).then(events[..split].to_vec());
+            answer.after = Some((release.clone(), events[split..].to_vec()));
+            Some(answer)
+        } else {
+            let mut events = vec![event(id, "assistant.message", json!({ "messageId": "next", "content": "Next" }))];
+            events.extend(idle(id, false));
+            Some(default_answer(method, params).then(events))
+        }
+    });
+    let (tx, mut reported) = mpsc::unbounded_channel();
+    let launch = played
+        .launch(ModelSettings::default())
+        .with_own_turns(Arc::new(move |_: &ThreadId, turn: crate::harness::OwnTurn| tx.send(turn).is_ok()))
+        .for_thread(&"t1".parse().unwrap());
+    let session = Session::start(&launch, None).await.unwrap();
+    assert_eq!(session.prompt("sleep").await.unwrap(), "Started");
+    let own = tokio::time::timeout(Duration::from_secs(5), reported.recv()).await.unwrap().unwrap();
+    {
+        let next = session.prompt("ordinary");
+        tokio::pin!(next);
+        assert!(tokio::time::timeout(Duration::from_millis(150), &mut next).await.is_err());
+        assert_eq!(played.requests("session.send").len(), 1, "the ordinary prompt would steer the CLI's own turn");
+        std::fs::write(&gate, "").unwrap();
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), &mut next).await.unwrap().unwrap(), "Next");
+    }
+
+    let (reply, updates, _) = run(&session, Prompt { own_turn: Some(own.id), ..Prompt::new(own.text) }).await;
+    assert_eq!(reply.unwrap(), "Finished", "its events stayed for the prompt taking it");
+    assert!(updates.iter().any(|u| matches!(u, StatusUpdate::Tool { id, .. } if id == FOLLOWUP_TOOL)), "{updates:?}");
+    assert_eq!(played.requests("session.send").len(), 2);
+    session.close().await;
+    std::fs::remove_dir_all(gate.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn copilot_still_ends_at_session_idle_when_no_assistant_idle_was_sent() {
+    let played = Played::new("copilot-session-idle", "", |method, params| {
+        if method != "session.send" {
+            return None;
+        }
+        let id = &params["sessionId"];
+        let events = vec![
+            event(id, "assistant.message", json!({ "messageId": "a1", "content": "Done" })),
+            event(id, "session.idle", json!({ "mode": "interactive" })),
+        ];
+        Some(default_answer(method, params).then(events))
+    });
+    let session = Session::start(&played.launch(ModelSettings::default()), None).await.unwrap();
+    assert_eq!(session.prompt("go").await.unwrap(), "Done");
+    session.close().await;
 }

@@ -86,7 +86,7 @@ pub(super) struct Turn {
     pub(super) error: Option<Error>,
     /// The last error of a model call the CLI retries.
     pub(super) retried: Option<Error>,
-    /// Whether the last `session.idle` said the turn was aborted, once one came.
+    /// Whether the last idle said the turn was aborted, once one came.
     pub(super) idle: Option<bool>,
 }
 
@@ -102,7 +102,7 @@ impl Turn {
         }
     }
 
-    /// What the prompt comes to at its last `session.idle`: cancelled if aborted, else the error that ended the turn,
+    /// What the prompt comes to at its last idle: cancelled if aborted, else the error that ended the turn,
     /// or the last failed model call of a turn that ended without a reply.
     pub(super) fn end(&mut self) -> Result<PromptResponse, Error> {
         let stop = if self.idle == Some(true) {

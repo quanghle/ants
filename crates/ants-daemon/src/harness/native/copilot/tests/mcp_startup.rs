@@ -149,6 +149,7 @@ async fn copilot_fails_a_prompt_when_a_live_event_reports_the_required_ants_mcp_
     let session = Session::start(&launch_with_ants(&played), None).await.unwrap();
     let error = session.prompt("go").await.unwrap_err();
     assert!(error.to_string().contains("required ants MCP server failed"), "{error}");
+    assert_eq!(played.requests("session.abort").len(), 1);
     session.close().await;
 }
 

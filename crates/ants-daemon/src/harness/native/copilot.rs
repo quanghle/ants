@@ -34,6 +34,7 @@ use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::{mpsc, watch};
 
 use self::args::SessionArgs;
+use self::own::Routing;
 use self::permissions::{Asking, Permissions};
 use self::turn::{Turn, message, text, tokens, tool_call};
 use super::turn::Spent;
@@ -49,6 +50,7 @@ mod args;
 mod gate;
 mod mcp_sign_in;
 mod mcp_startup;
+mod own;
 mod permissions;
 mod turn;
 
@@ -385,7 +387,8 @@ impl Copilot {
                 (session, events)
             }
         };
-        Ok(CopilotSession::open(shared.clone(), session, events, base, open.sign_ins, asking, mcp).await)
+        Ok(CopilotSession::open(shared.clone(), session, events, base, (open.sign_ins, open.own_turns), asking, mcp)
+            .await)
     }
 }
 
@@ -429,9 +432,6 @@ fn mcp_server(server: &Value) -> McpServerState {
     super::mcp_server_state(server, status, server["error"].as_str(), server["source"].as_str(), None)
 }
 
-/// Where a session's events go: the prompt running, if any.
-type Current = Arc<Mutex<Option<mpsc::UnboundedSender<SessionEvent>>>>;
-
 /// The session's required MCP servers and the failures observed while setting it up or running it.
 struct SessionMcp {
     ants: Map<String, Value>,
@@ -441,7 +441,7 @@ struct SessionMcp {
 pub(crate) struct CopilotSession {
     shared: Arc<Shared>,
     session: Session,
-    current: Current,
+    routing: Arc<Routing>,
     mcp_startup: Arc<Mutex<mcp_startup::Failures>>,
     asking: Asking,
     router: tokio::task::JoinHandle<()>,
@@ -450,7 +450,7 @@ pub(crate) struct CopilotSession {
     effort: Mutex<Option<String>>,
     /// The context window's use and the session's cost, as last reported.
     spent: Mutex<Spent>,
-    steers: Steers,
+    steers: Arc<Steers>,
     /// The session, for sign-ins to MCP servers.
     opened: Arc<mcp_sign_in::Opened>,
     /// Its ants MCP servers, by name, as the CLI was given them.
@@ -460,12 +460,12 @@ pub(crate) struct CopilotSession {
 }
 
 /// The messages steering the prompt running ([`NativeSession::steer`]), sent with immediate delivery. The prompt ends
-/// at a `session.idle` only once the CLI took each into its loop, as its `user.message` tells: one sent as a turn ended
+/// at an idle only once the CLI took each into its loop, as its `user.message` tells: one sent as a turn ended
 /// starts another, whose answer is the prompt's.
 #[derive(Default)]
 struct Steers {
     state: Mutex<SteerState>,
-    /// Wakes the prompt when a send is answered or fails, which may leave a `session.idle` nothing more to wait for.
+    /// Wakes the prompt when a send is answered or fails, which may leave an idle nothing more to wait for.
     settled: tokio::sync::Notify,
 }
 
@@ -494,7 +494,13 @@ impl Steers {
         }
     }
 
-    /// At a `session.idle`, whether the prompt ends, taking no more steers; else a steer is yet to come.
+    /// Whether an immediate steer was sent but the CLI has not taken it yet.
+    fn waiting(&self) -> bool {
+        let state = self.state.locked();
+        state.sending > 0 || !state.pending.is_empty()
+    }
+
+    /// At an idle, whether the prompt ends, taking no more steers; else a steer is yet to come.
     fn close(&self) -> bool {
         let mut state = self.state.locked();
         state.open = state.sending > 0 || !state.pending.is_empty();
@@ -529,19 +535,21 @@ impl CopilotSession {
         session: Session,
         events: EventSubscription,
         base: f64,
-        sign_ins: Option<Report>,
+        reports: (Option<Report>, Option<crate::harness::own_turn::OwnTurnReport>),
         asking: Asking,
         mcp: SessionMcp,
     ) -> Self {
         let SessionMcp { ants, startup } = mcp;
-        let current = Current::default();
+        let (sign_ins, own_turns) = reports;
+        let steers = Arc::new(Steers::default());
+        let routing = Arc::new(Routing::new(own_turns, steers.clone()));
         let opened = Arc::new(mcp_sign_in::Opened { shared: shared.clone(), session: session.id().clone() });
         let servers = shared.cli.mcp_sign_in().to_vec();
         let (watched, watching) = mpsc::unbounded_channel();
         let watched = sign_ins.as_ref().filter(|_| !servers.is_empty()).map(|_| watched);
         let mcp_startup = Arc::new(Mutex::new(startup));
         let router =
-            tokio::spawn(route(events, current.clone(), Arc::downgrade(&opened), watched, mcp_startup.clone()));
+            tokio::spawn(route(events, routing.clone(), Arc::downgrade(&opened), watched, mcp_startup.clone()));
         let (watcher, ready) = match sign_ins.filter(|_| !servers.is_empty()) {
             Some(report) => {
                 let (ready, opening) = tokio::sync::oneshot::channel();
@@ -554,14 +562,14 @@ impl CopilotSession {
         let opened = Self {
             shared,
             session,
-            current,
+            routing,
             mcp_startup,
             asking,
             router,
             model: Mutex::new(model),
             effort: Mutex::new(effort),
             spent: Mutex::new(Spent::from(base)),
-            steers: Steers::default(),
+            steers,
             opened,
             ants,
             watcher,
@@ -725,7 +733,7 @@ impl CopilotSession {
                 self.steers.delivered(text(data, "messageId"));
             }
             "session.error" => turn.failed(data),
-            "session.idle" => {
+            "assistant.idle" | "session.idle" if event.agent_id.is_none() => {
                 turn.idle = Some(data["aborted"] == true);
                 return self.steers.close().then(|| turn.end());
             }
@@ -735,12 +743,11 @@ impl CopilotSession {
     }
 }
 
-/// Send the session's events to the prompt running; those coming between prompts, such as a resumed session's, are
-/// dropped. Those of its MCP servers also go to `watched`, the watcher signing it in, if any, and may end a sign-in
-/// waiting for a browser ([`mcp_sign_in::observe`]).
+/// Route the session's events to the prompt running or the CLI's own turn, if any. Those of its MCP servers also go to
+/// `watched`, the watcher signing it in, if any, and may end a sign-in waiting for a browser ([`mcp_sign_in::observe`]).
 async fn route(
     mut events: EventSubscription,
-    current: Current,
+    routing: Arc<Routing>,
     opened: std::sync::Weak<mcp_sign_in::Opened>,
     watched: Option<mpsc::UnboundedSender<SessionEvent>>,
     startup: Arc<Mutex<mcp_startup::Failures>>,
@@ -750,7 +757,7 @@ async fn route(
             Ok(event) => {
                 if event.event_type.starts_with("session.mcp_") {
                     if let Some(opened) = opened.upgrade() {
-                        let prompting = current.locked().is_some();
+                        let prompting = routing.prompting();
                         startup.locked().observe(opened.shared.cli.name(), &event, prompting);
                         mcp_sign_in::observe(&opened, &event);
                     }
@@ -758,9 +765,7 @@ async fn route(
                         let _ = watched.send(event.clone());
                     }
                 }
-                if let Some(prompt) = current.locked().as_ref() {
-                    super::io::forward(prompt, event);
-                }
+                routing.event(event);
             }
             Err(e) if matches!(e.kind(), RecvErrorKind::Lagged(_)) => {
                 tracing::warn!(error = %e, "fell behind the Copilot CLI's session events");
@@ -773,7 +778,7 @@ async fn route(
 /// How long a turn cancelled for a refused permission decision has to end before the prompt fails.
 const REFUSAL_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Clears a slot of the prompt running, such as where the session's events go, when it ends, however it does.
+/// Clears a slot of the prompt running when it ends, however it does.
 struct Running<'a, T>(&'a Mutex<Option<T>>);
 
 impl<T> Drop for Running<'_, T> {
@@ -808,72 +813,19 @@ impl NativeSession for CopilotSession {
         }
     }
 
-    async fn prompt(&self, mut prompt: Vec<ContentBlock>, updates: Updates) -> Result<PromptResponse, Error> {
+    async fn prompt(&self, prompt: Vec<ContentBlock>, updates: Updates) -> Result<PromptResponse, Error> {
         self.reach_ants().await?;
         self.mcp_startup.locked().reset_required();
-        let (sender, mut events) = mpsc::unbounded_channel();
-        *self.current.locked() = Some(sender);
-        let _running = Running(&self.current);
-        *self.asking.updates.locked() = Some(updates.clone());
-        let _asking = Running(&self.asking.updates);
-        let (undelivered, mut refused) = mpsc::unbounded_channel();
-        *self.asking.undelivered.locked() = Some(undelivered);
-        let _undelivered = Running(&self.asking.undelivered);
-        let notice = {
-            let mut startup = self.mcp_startup.locked();
-            startup.check_required()?;
-            startup.notice()
-        };
-        if let Some(notice) = notice {
-            prompt.insert(0, ContentBlock::Text(TextContent::new(notice)));
-        }
-        self.steers.open();
-        if let Err(e) = self.session.send(message(prompt)).await {
-            self.steers.state.locked().open = false;
-            return Err(self.shared.error(&e).await);
-        }
-        let mut turn = Turn::default();
-        let (mut refusal, mut deadline): (Option<Error>, Option<tokio::time::Instant>) = (None, None);
-        loop {
-            let event = tokio::select! {
-                biased;
-                event = events.recv() => event,
-                () = self.steers.settled.notified() => {
-                    if turn.idle.is_some() && self.steers.close() {
-                        return turn.end();
-                    }
-                    continue;
-                }
-                Some(error) = refused.recv(), if refusal.is_none() => {
-                    // Its tool call waits for a decision it will never get: cancel the turn, which ends with an
-                    // idle, and tell the thread why. Without one soon, the prompt fails with the error.
-                    updates.message(format!(
-                        "\n\n[ants] {error}, so its tool call would wait for it forever; the prompt was cancelled."
-                    ));
-                    let error = failed(error);
-                    if self.session.abort().await.is_err() {
-                        return Err(error);
-                    }
-                    refusal = Some(error);
-                    deadline = Some(tokio::time::Instant::now() + REFUSAL_GRACE);
-                    continue;
-                }
-                () = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => {
-                    return Err(refusal.take().unwrap_or_else(|| failed("a permission decision was refused")));
-                }
-                () = self.shared.ended() => None,
-            };
-            let Some(event) = event else { return Err(self.shared.exited().await) };
-            let required = self.mcp_startup.locked().check_required();
-            if let Err(error) = required {
-                self.steers.state.locked().open = false;
-                let _ = self.session.abort().await;
-                return Err(error);
-            }
-            if let Some(done) = self.translate(&mut turn, &event, &updates) {
-                return done;
-            }
-        }
+        self.run(None, prompt, updates).await
+    }
+
+    async fn take_own_turn(
+        &self,
+        id: &str,
+        prompt: Vec<ContentBlock>,
+        updates: Updates,
+    ) -> Result<PromptResponse, Error> {
+        self.run(Some(id), prompt, updates).await
     }
 
     async fn steer(&self, prompt: Vec<ContentBlock>) -> Result<bool, Error> {
@@ -932,6 +884,83 @@ impl NativeSession for CopilotSession {
         *self.model.locked() = Some(model);
         *self.effort.locked() = effort;
         Ok(())
+    }
+}
+
+impl CopilotSession {
+    /// Send `prompt`, or take the events of `own`, if the session knows that turn the CLI ran itself.
+    async fn run(
+        &self,
+        own: Option<&str>,
+        mut prompt: Vec<ContentBlock>,
+        updates: Updates,
+    ) -> Result<PromptResponse, Error> {
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let mut taken = self.routing.attach(sender, own).await;
+        let _running = own::Attached(&self.routing);
+        *self.asking.updates.locked() = Some(updates.clone());
+        let _asking = Running(&self.asking.updates);
+        let (undelivered, mut refused) = mpsc::unbounded_channel();
+        *self.asking.undelivered.locked() = Some(undelivered);
+        let _undelivered = Running(&self.asking.undelivered);
+        let notice = {
+            let mut startup = self.mcp_startup.locked();
+            startup.check_required()?;
+            startup.notice()
+        };
+        if let Some(notice) = notice {
+            prompt.insert(0, ContentBlock::Text(TextContent::new(notice)));
+        }
+        self.steers.open();
+        if taken.is_none()
+            && let Err(e) = self.session.send(message(prompt)).await
+        {
+            self.steers.state.locked().open = false;
+            return Err(self.shared.error(&e).await);
+        }
+        let mut turn = Turn::default();
+        let (mut refusal, mut deadline): (Option<Error>, Option<tokio::time::Instant>) = (None, None);
+        loop {
+            let event = tokio::select! {
+                biased;
+                Some(event) = async { taken.as_mut()?.pop_front() }, if taken.as_ref().is_some_and(|taken| !taken.is_empty()) => Some(event),
+                event = events.recv() => event,
+                () = self.steers.settled.notified() => {
+                    if turn.idle.is_some() && self.steers.close() {
+                        return turn.end();
+                    }
+                    continue;
+                }
+                Some(error) = refused.recv(), if refusal.is_none() => {
+                    // Its tool call waits for a decision it will never get: cancel the turn, which ends with an
+                    // idle, and tell the thread why. Without one soon, the prompt fails with the error.
+                    updates.message(format!(
+                        "\n\n[ants] {error}, so its tool call would wait for it forever; the prompt was cancelled."
+                    ));
+                    let error = failed(error);
+                    if self.session.abort().await.is_err() {
+                        return Err(error);
+                    }
+                    refusal = Some(error);
+                    deadline = Some(tokio::time::Instant::now() + REFUSAL_GRACE);
+                    continue;
+                }
+                () = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => {
+                    return Err(refusal.take().unwrap_or_else(|| failed("a permission decision was refused")));
+                }
+                () = self.shared.ended() => None,
+            };
+            let Some(event) = event else { return Err(self.shared.exited().await) };
+            let required = self.mcp_startup.locked().check_required();
+            if let Err(error) = required {
+                self.steers.state.locked().open = false;
+                let _ = self.session.abort().await;
+                return Err(error);
+            }
+            if let Some(done) = self.translate(&mut turn, &event, &updates) {
+                return done;
+            }
+        }
     }
 }
 
