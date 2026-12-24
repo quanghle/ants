@@ -1,13 +1,16 @@
 //! The idle chat's home refresh and frame, with a manual CPU probe on the same data.
 
-use std::io;
-use std::process::Command;
 use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::{io, process::Command};
 
 use ants_proto::{Reminder, ThreadId, Verdict};
+#[cfg(unix)]
 use chrono::{DateTime, Utc};
 
-use super::{Queue, Snapshot, Why, items, waiting_count};
+#[cfg(unix)]
+use super::Snapshot;
+use super::{Queue, Why, items, waiting_count};
 use crate::live::Event;
 use crate::test_support::live::{at, message, request};
 use crate::tools::{State, Update};
@@ -93,16 +96,19 @@ fn a_frame_reuses_the_snapshot_for_home_nav_compact_and_catchup_and_never_keeps_
     assert!(shown.contains("nothing waits"), "{shown}");
 }
 
+#[cfg(unix)]
 fn cycle(model: &crate::tui::model::Model, queue: &mut Queue, attention: &mut terminal::Attention, now: DateTime<Utc>) {
     if queue.refresh(&model.data, now, false, Instant::now()) {
         attention.update(queue.waiting(), &mut io::sink()).unwrap();
     }
 }
 
+#[cfg(unix)]
 fn draw(model: &crate::tui::model::Model, snapshot: &Snapshot, now: DateTime<Utc>) {
     crate::test_support::render::rendered(140, 40, |f| frame::draw_home(f, model, now, snapshot));
 }
 
+#[cfg(unix)]
 fn workload() -> crate::tui::model::Model {
     let mut model = test_support::model();
     for i in 0..500 {
