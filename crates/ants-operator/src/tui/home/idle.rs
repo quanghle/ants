@@ -29,7 +29,7 @@ fn idle_ticks_share_the_snapshot_and_a_new_item_announces_at_once() {
         assert!(std::rc::Rc::ptr_eq(&initial, &queue.items));
     }
     let request = request("dev-a", "new", vec![Verdict::AllowOnce]);
-    model.take(Event::Approval(Update::Pending(request.clone())), at(0));
+    model.take(Event::Approval(Update::Pending(request)), at(0));
     assert!(queue.refresh(&model.data, at(0), true, start + Duration::from_millis(950)));
     attention.update(queue.waiting(), &mut output).unwrap();
     assert_eq!(output.iter().filter(|&&b| b == 7).count(), 1);
@@ -169,6 +169,6 @@ fn cpu_time() -> Duration {
     let fraction = if fraction.len() >= 2 { &fraction[..2] } else { fraction };
     let hundredths = fraction.parse::<u64>().unwrap() * if fraction.len() == 1 { 10 } else { 1 };
     let minutes = parts.next().unwrap().parse::<u64>().unwrap();
-    let hours = parts.next().map(|v| v.parse::<u64>().unwrap()).unwrap_or_default();
+    let hours = parts.next().map_or(0, |v| v.parse::<u64>().unwrap());
     Duration::from_millis(((hours * 60 + minutes) * 60 + secs) * 1000 + hundredths * 10)
 }
