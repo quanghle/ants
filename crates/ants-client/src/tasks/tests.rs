@@ -29,6 +29,51 @@ fn stored(seq: u64, record: &TaskRecord) -> KeyMessage {
     message(seq, &record.task.id.key(), Some(serde_json::to_vec(record).unwrap()))
 }
 
+#[test]
+fn history_lines_share_event_rendering_and_answered_for_with_the_cli() {
+    use ants_proto::{Link, WaitKind, WaitSpec};
+    let created = record(None, "sq-a", 1, TaskChange::Created { draft: TaskDraft::new("A", 2) });
+    let event = |minute, change| TaskEvent {
+        task: tid("sq-a"),
+        by: p("alice"),
+        at: at(minute),
+        fence: None,
+        request: None,
+        change,
+    };
+    let mut wait = event(
+        2,
+        TaskChange::WaitSet { wait: WaitSpec { kind: WaitKind::Input, on: Some("bob".into()), deadline: at(5) } },
+    );
+    wait.fence = Some(11);
+    let supplied = event(3, TaskChange::InputSupplied { input: "text".into(), revision: 1 });
+    let linked = event(
+        4,
+        TaskChange::Linked { link: Link::Reference { label: "spec".into(), url: "https://example.test/spec".into() } },
+    );
+    let history = TaskHistory {
+        task: created.task.clone(),
+        last: 40,
+        events: vec![(10, created.event), (20, wait), (30, supplied), (40, linked)],
+        history_unavailable: false,
+    };
+    let lines = history_lines(&history, false).unwrap();
+    assert!(lines[0].contains("alice: created: A"), "{lines:?}");
+    assert!(
+        lines[1].contains("alice (attempt 11): waits on input from bob, a board lead or the board's owner"),
+        "{lines:?}"
+    );
+    assert!(lines[2].contains("input supplied: \"text\" (answered for bob by alice)"), "{lines:?}");
+    assert!(lines[3].contains("linked reference spec: https://example.test/spec"), "{lines:?}");
+    let json = history_lines(&history, true).unwrap();
+    for (line, (seq, event)) in json.iter().zip(&history.events) {
+        assert_eq!(
+            serde_json::from_str::<ants_proto::api::TaskHistoryItem>(line).unwrap(),
+            (*seq, event.clone()).into()
+        );
+    }
+}
+
 fn fired_review() -> (Task, ColonyEntry, ants_proto::WakeRecord) {
     use ants_proto::{Attempt, Wait, WaitFiring, WakeRecord};
     let mut task = record(None, "sq-a", 1, TaskChange::Created { draft: TaskDraft::new("A", 2) }).task;

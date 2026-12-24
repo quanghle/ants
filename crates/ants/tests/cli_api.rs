@@ -2326,9 +2326,6 @@ async fn cli_remaining_public_writes_persist_and_refuse_in_a_real_service() {
     let shown: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(shown["task"]["priority"], 1);
     assert_eq!(shown["task"]["area"], "cli");
-    let output = cli(port, &user_creds, &["task", "history", task.as_str()]).await;
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("ants-9l0"));
     let output = cli(port, &user_creds, &["board", "create", "new"]).await;
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("give --title"));
@@ -2598,6 +2595,82 @@ async fn assert_unknown_board(port: u16, creds: &std::path::Path) {
     assert!(blockers["review_error"].as_str().unwrap().contains("board missing"));
     assert_eq!(blockers["unknown_detectors"][0]["kind"], "missing_review");
     assert_eq!(blockers["reviews"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn cli_task_history_prints_stored_events_in_order_and_reports_a_missing_task() {
+    use ants_proto::{TaskChange, TaskOutcome};
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let dir = ants_test_support::scratch_dir("cli-task-history");
+    let account = KeyPair::new_account();
+    let human = KeyPair::new_user();
+    let server = KeyPair::new_user();
+    let user_creds = dir.join("alice.creds");
+    let service_creds = dir.join("server.creds");
+    creds(&user_creds, &jwt(&account, &human, "alice", false), &human);
+    creds(&service_creds, &jwt(&account, &server, "server", true), &server);
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    js.create_stream(async_nats::jetstream::stream::Config {
+        name: ants_proto::STREAM.into(),
+        subjects: vec!["ants.>".into()],
+        allow_direct: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    task_stores(&js).await;
+    let port = ants_test_support::free_port();
+    let config = Config::parse(&format!(
+        "[server]\nlisten = \"127.0.0.1:{port}\"\ncolony = \"{}\"\nstate_dir = \"{}\"\nnats = \"{}\"\ncreds = \"{}\"",
+        account.public_key(),
+        dir.display(),
+        nats.url,
+        service_creds.display()
+    ))
+    .unwrap();
+    let service = Service::new(config).unwrap();
+    let running = tokio::spawn(async move { service.run().await.unwrap() });
+    ants_test_support::eventually("service task listener", async || {
+        tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok()
+    })
+    .await;
+    let created = cli(port, &user_creds, &["task", "create", "--board", "demo", "--title", "first"]).await;
+    assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+    let TaskOutcome::Applied { task, .. } = serde_json::from_slice(&created.stdout).unwrap() else {
+        panic!("{}", String::from_utf8_lossy(&created.stdout));
+    };
+    let updated = cli(port, &user_creds, &["task", "update", task.as_str(), "--title", "changed"]).await;
+    assert!(updated.status.success(), "{}", String::from_utf8_lossy(&updated.stderr));
+    let json = cli(port, &user_creds, &["task", "history", task.as_str(), "--json"]).await;
+    assert!(json.status.success(), "{}", String::from_utf8_lossy(&json.stderr));
+    let items = String::from_utf8(json.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<ants_proto::api::TaskHistoryItem>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(items.len(), 2);
+    assert!(items[0].seq > 0 && items[0].seq < items[1].seq);
+    assert!(matches!(&items[0].event.change, TaskChange::Created { draft } if draft.title == "first"));
+    assert!(matches!(&items[1].event.change, TaskChange::Edited { title: Some(title), .. } if title == "changed"));
+    assert!(items.iter().all(|item| item.event.task == task && item.event.by.as_str() == "alice"));
+    let plain = cli(port, &user_creds, &["task", "history", task.as_str()]).await;
+    assert!(plain.status.success(), "{}", String::from_utf8_lossy(&plain.stderr));
+    let plain = String::from_utf8(plain.stdout).unwrap();
+    let lines = plain.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].starts_with(&format!("{:>6}  ", items[0].seq)));
+    assert!(lines[1].starts_with(&format!("{:>6}  ", items[1].seq)));
+    assert!(lines[0].contains("alice: created: first"), "{plain}");
+    assert!(lines[1].contains("alice: edited"), "{plain}");
+    for options in [vec!["task", "history", "demo-missing"], vec!["task", "history", "demo-missing", "--json"]] {
+        let missing = cli(port, &user_creds, &options).await;
+        assert!(!missing.status.success());
+        assert!(missing.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&missing.stderr).contains("no task demo-missing"));
+    }
+    running.abort();
+    let _ = running.await;
+    ants_test_support::remove_scratch(&dir);
 }
 
 async fn assert_review_evidence(

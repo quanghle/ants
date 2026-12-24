@@ -4060,6 +4060,7 @@ async fn task(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> Res
             let evidence = review_evidence(api, base, human, None, Some(&task)).await?;
             output(with_evidence(history, &evidence)?)
         }
+        "history" => task_history(api, base, human, args).await,
         "why" => {
             let task = words.get(1).context("give a task")?.parse()?;
             let why = client(api, base, human).task_why(&task).await?;
@@ -4067,7 +4068,6 @@ async fn task(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> Res
             output(with_evidence(why, &evidence)?)
         }
         "list" | "ready" => task_list(api, base, human, args, op == "ready").await,
-        "history" => bail!("task history has no public route; tracked by ants-9l0"),
         "add-reference" | "remove-reference" | "add-dependency" | "remove-dependency" | "defer" | "undefer"
         | "accept" | "reopen" | "note" | "supply-input" | "handoff" | "hold" | "resume" | "abandon" => {
             crate::remaining::task(api, base, human, args).await
@@ -4148,6 +4148,17 @@ async fn task(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> Res
         }
         _ => bail!("unsupported task operation {op}"),
     }
+}
+
+async fn task_history(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> Result<()> {
+    let task = words(args).get(1).context("give a task")?.parse()?;
+    let Some(history) = client(api, base, human).task(&task).await? else {
+        bail!("no task {task}: `ants task list` lists the tasks");
+    };
+    for line in ants_client::tasks::history_lines(&history, flag(args, "--json"))? {
+        println!("{line}");
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]

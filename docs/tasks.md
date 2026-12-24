@@ -51,7 +51,9 @@ an ant works its tasks, and how a lead triages, is the skill
   one is not ready. Readiness is separate from dispatch: a ready task assigned to an ant with `dispatch = false`
   is named by `task why` and the lead's digest as held by that switch, even when the ant accepts messages.
 - **The log:** every change of a task is an event in its log on the hub (KV `ants_tasks`), kept without expiry; a task
-  is the fold of its events, so `ants task history ID` shows how it got where it is. No one writes the log directly:
+  is the fold of its events, so `ants task history ID` shows how it got where it is, oldest first. `--json` prints
+  one `{seq, event}` object per line, with the stored stream sequence; a missing task fails. The independent CLI uses
+  the same [public history route](api.md) as a human's HTTP client. No one writes the log directly:
   each change is asked of the task keeper in `ants-server serve`, which checks who asks, the dependencies, the state and the
   attempt before storing it. On an open server, without credentials, each daemon and CLI keeps the log itself through
   the same checks.

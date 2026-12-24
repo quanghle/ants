@@ -743,20 +743,7 @@ async fn resume_colony(js: &async_nats::jetstream::Context) -> Vec<ants_proto::C
 
 async fn history(stores: &Stores, id: TaskId, json: bool) -> Result<Vec<String>> {
     let Some(history) = stores.task(&id).await? else { bail!(tasks::refusal(&TaskRefusal::NoSuchTask { task: id })) };
-    let mut answers = ants_proto::AnsweredFor::default();
-    Ok(history
-        .events
-        .iter()
-        .map(|(seq, event)| {
-            let answered = answers.next(event);
-            if json {
-                serde_json::json!({ "seq": seq, "event": event }).to_string()
-            } else {
-                let answered = answered.map_or_default(|(on, by)| format!(" (answered for {on} by {by})"));
-                format!("{}{answered}", tasks::event_line(*seq, event))
-            }
-        })
-        .collect())
+    Ok(ants_client::tasks::history_lines(&history, json)?)
 }
 
 /// The team directory of `stores`, empty when the bus keeps none.

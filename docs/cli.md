@@ -84,14 +84,13 @@ The public API does not expose `ants schedule list`'s local configuration, `ants
 `sense-id` machine files, `ants ant unseal`, or `ants assistant key`'s local key/seed access; those remain
 explicitly local/operator-owned. `ants ask @TEAM` routes to its lead; direct `@HUMAN` is explicitly
 refused (sealed human-to-human sending is not implemented).
-The independent CLI uses public task mutations, milestone writes, assistant grant/consent, and trail save/start/rm/map/credit.
-`ants task history` explicitly refuses until public task history lands (`ants-9l0`). `ants board create`, `set`,
-`pause` and `resume` write the public board directory. `ants assistant enable`,
+The independent CLI uses public task mutations and history, milestone writes, assistant grant/consent, and trail save/start/rm/map/credit.
+`ants board create`, `set`, `pause` and `resume` write the public board directory. `ants assistant enable`,
 `disable` and `key` are local/operator-owned and stay in `ants-node`; `seal on` takes a public encryption key from
 that machine with `--key`. `ants tools --rule` is local/operator-owned.
 An active identical `ants ant move` reuses its signed order across invocations, including when only one machine
 received it, and waits for both machines; ended moves or different settings, admin, ant or source machine do not reuse it.
-`ants-jbg.19` remains open until follow-up `ants-jbg.19.2` lands; #547 is not its completion result.
+`ants-jbg.19` tracks the remaining CLI route; #547 is not its completion result.
 `ants keys store|unstore|remove [FILE...]` moves both seeds to/from the OS store or deletes them with the file; a
 refused store deletion keeps the file, and an unparseable file is removed only with a warning that stored seeds may remain.
 `ants tools approve --rule` explicitly refuses: the public API answers approvals but cannot edit a machine's config or
@@ -222,6 +221,8 @@ rejection succeeds.
 For trail map marks, `--edge ID` is an alternative to a positional edge ID; `--from FROM --to TO` is an alternative
 to positional `FROM TO`. `ants trail map --place PLACE` is an alternative to positional `PLACE`, and
 `ants trail place retire|restore --place PLACE` is an alternative to positional `PLACE`.
+`ants task history ID` prints stored changes oldest first. `--json` prints one `{seq, event}` object per line, with the
+stored stream sequence and the task event, rather than a task or page object; a missing task exits unsuccessfully.
 
 ### Text written by others
 
