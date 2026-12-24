@@ -53,7 +53,8 @@ are added to the task records in `ants-proto`, all omitted when empty (**ants-93
   `re-review`, for people to read. Every lookup of a policy aspect (`review_for`, `verdict_at`, `verdict_for_target`
   and `aspects` in `first_review.rs`) skips a child with `standing`, so a policy aspect of that name cannot match it.
 - `Wait.standing: Vec<ForgeMember>`: whom this round asks beyond the policy.
-- `Wait.unfilled: Vec<String>`: the policy aspects this round has no eligible reviewer for.
+- `Wait.gaps: Vec<ReviewGap>`: what this round does not ask, each a policy aspect or a `ForgeMember` with a reason: an
+  aspect with no eligible reviewer, a standing reviewer who cannot be asked, or one whose evidence is unknown.
 
 The keeper alone sets the last two, in the write that arms the wait and pins `on`, and replaces whatever a request
 carried. The wait needs them because the author's daemon judges the round from the task log, without forge evidence.
@@ -69,9 +70,12 @@ In `Keeper::review_request`, after `review_head`:
 3. Drop from the standing list each reviewer who has a policy review at H, open, closed or about to be opened. That
    review answers for both. If it closed on the board alone, the wake below still names the request.
 4. Split the rest into those who can be asked and those who [cannot](#a-reviewer-who-cannot-be-asked).
-5. Store the first group in `Wait.standing`, sorted, and check the round for cycles with their children included.
-6. An aspect with no eligible reviewer goes to `Wait.unfilled` when step 5 found somebody to ask. When it found nobody,
+5. Store the first group in `Wait.standing`, sorted, and the second in `Wait.gaps` with the unknown reviewers. Check the
+   round for cycles with the children of the first group included.
+6. An aspect with no eligible reviewer goes to `Wait.gaps` when step 5 found somebody to ask. When it found nobody,
    the wait is refused with every reason, as today.
+
+The reply to `task_wait` lists the gaps, so the author knows of them as the round starts and not only as it ends.
 
 `follow_up` then creates or renews one child per listed member, after the policy's children, by the same guarded
 append. Its title reads `Re-review by NAME of TASK: TITLE`. Its body names the commit the request was made at, asks
@@ -91,7 +95,7 @@ blocking member gets a re-review beside the policy's pick. Nothing else here dep
 
 ## How the author's wait ends
 
-`verdict_for_target` selects the policy's children, except the aspects in `Wait.unfilled`, and the children with
+`verdict_for_target` selects the policy's children, except the aspects in `Wait.gaps`, and the children with
 `standing` at the wait's head and pull request whose member is in `Wait.standing` or whose `round` is this wait's. A
 listed member with no child yet keeps the round open. The wait fires when every selected child is closed, or at the
 first that asks for changes or fails. The rule that reviewers of a round are distinct stays on the policy's children.
@@ -111,7 +115,7 @@ cut output keeps them:
   as `approved on the board only: post the verdict on the pull request`;
 - each reviewer whose evidence is unknown, or all of them when the record is gone, at another head or its announcement
   is stale;
-- each aspect in `Wait.unfilled`, with its remedy.
+- each aspect in `Wait.gaps`, with its remedy.
 
 They name the time the forge's record covers, since a verdict given a moment ago may not be in it yet.
 
@@ -133,10 +137,10 @@ the second (a revoked ant has no identity record), the task and the pull tell th
 review goes to the board's pool when its reviewer has dispatch off, a re-review is never pooled: nobody else can clear
 the request.
 
-Nobody is asked instead. The other reviews go ahead, and the author reads the reason in the refusal or the wake. For
-the lead, the keeper keeps a `standing` entry in the task's private `first_review` record: an episode ID, pull request,
-H, each unasked reviewer with its reason, and its own alert receipts. It is written by the plan, before the wait is
-answered, so a refused wait reports too. `project` turns it into a `ReviewBlocker` with cause
+Nobody is asked instead. The other reviews go ahead, and the author reads the reason in the reply to `task_wait` and
+in the wake. For the lead, the keeper keeps a `standing` entry in the task's private `first_review` record: an episode
+ID, pull request, H, each unasked reviewer with its reason, and its own alert receipts. It is written by the plan,
+before the wait is answered, so a refused wait reports too. `project` turns it into a `ReviewBlocker` with cause
 `standing_reviewer_unavailable`, which reaches the blocked-work views, the digest and the blocker ledger as a missing
 first review does, with three differences:
 
@@ -170,7 +174,7 @@ approve, arm or merge, and never ask for a review the author did not request.
 ## Surfaces
 
 - `ants task show`, the `task` tool, `ants chat` and the web client show the child under its parent as any review,
-  with `re-review by NAME`. JSON carries `standing` on the review, and `standing` and `unfilled` on the wait.
+  with `re-review by NAME`. JSON carries `standing` on the review, and `standing` and `gaps` on the wait.
 - The digest's heading `First approval missing:` becomes `Reviews missing:`, as it now holds both causes.
 - An author who parks on the pull request instead is already woken by, or refused over, the forge's `asks for changes`
   blocker. When that request was made at another head, the text adds: `wait on review to ask them again`.
@@ -201,8 +205,8 @@ Keeper tests, on decoded forge records:
   and none at resolution.
 - The last pusher's request at the next head, pushed by another member: asked, and the report ended.
 - No eligible policy reviewer: with a standing request the re-review is asked and the aspect named. With none, refused.
-- A short `sha`: the policy's reviews and the other requests are asked, and the wake says unknown. The full `sha`
-  arriving during the wait adds the child, and after it does not.
+- A short `sha`: the policy's reviews and the other requests are asked, the reply and the wake say unknown. The full
+  `sha` arriving during the wait adds the child, and after it does not.
 - The wake: a request still standing after an approval on the board, a stale announcement, a deadline, a cut output.
 - Another source and a missing record: refused. Off the forge: the policy alone, no notice.
 - A lead's verdict on a reassigned re-review: refused.
