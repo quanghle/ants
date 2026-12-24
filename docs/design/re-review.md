@@ -183,17 +183,20 @@ it began, pull request, H, its own alert receipts, and what this round could not
   entry the aspect stays with that episode.
 
 The entry is written by the plan, before the wait is answered, so a refused wait reports too. `project` turns it into a
-`ReviewBlocker` with cause `reviewer_unavailable`, beside that of the first-review episode. It reaches the blocked-work
-views, the digest and the blocker ledger as a missing first review does, with four differences:
+`ReviewBlocker` with cause `reviewer_unavailable`, beside that of the first-review episode; neither ends the other. It
+reaches the blocked-work views, the digest and the blocker ledger as a missing first review does, with three
+differences:
 
-- It needs no ten-minute threshold: the reason is proven when it is written. `claim` and `project` skip the check.
-- The board's lead is alerted at once, and each later lead in the chain after one more `escalate_after`, as for a
-  stall. The clock is the server time since the entry began, computed when read, so no pass writes to advance it.
-  `review_tier` subtracts the threshold only for a missing first review. With `escalate_after` unset, only the board's
-  lead is alerted.
+- An entry alerts the board's lead at once from when it first holds an unasked reviewer, and lists its aspects too.
+  The spec's ten minutes are for a missing review, and here the reviewer is known and cannot answer. Each later lead
+  in the chain follows after one more `escalate_after`, as for a stall, or never when that is unset. The clock is the
+  server time since that moment, computed when read, so no pass writes to advance it. `claim`, `project` and
+  `review_tier` skip the threshold for such an entry, and keep doing so if its last reviewer's line ends first.
+- An entry that has held only aspects is a missing review: it is shown and alerted only after more than ten minutes of
+  verified time, with the accounting, threshold and tiers of the first-review episode unchanged. Its time starts with
+  the entry. If an unasked reviewer joins it, the rule above applies from then, and no lead already alerted hears again.
 - The episode is per task, pull request and head. A changed reason, reviewer or aspect updates the line and alerts
   nobody again.
-- It is judged beside the first-review episode, and neither ends the other.
 
 A reviewer's line ends when the request no longer stands or the reviewer is asked. An aspect's line ends when it has an
 eligible reviewer or no `changes` entry is left. The entry ends with its last line, or when H is no longer the head or
@@ -212,12 +215,14 @@ the pull closes. The next safe action follows the reason:
 A replacement pull request drops a live objection from view, so it is never the first advice for someone who can still
 answer. The report says that its description must link the unanswered request, for its reviewers to see.
 
-Each forge pass compares the entry with the evidence and writes only on a change, so nothing retries. If a reviewer's
-reason goes away while the author's wait is armed, the late-evidence rule asks them. An aspect is asked at the author's
-next wait.
+Each forge pass compares the entry with the evidence and writes only a change or, for aspects alone, their verified
+time. Nothing retries. If a reviewer's reason goes away while the author's wait is armed, the late-evidence rule asks
+them. An aspect is asked at the author's next wait.
 
 A lead who reassigns a re-review cannot clear the request that way: `check_result` takes a verdict on a child with
-`standing` from that member alone. A failed re-review at H needs an authorized reopening, and a repeated wait at H is
+`standing` from that member alone. Its rule that a round's reviewers are distinct compares policy children only, as in
+the wait: a member may hold a re-review and a policy review at H when the policy changed in between, and one verdict of
+theirs on the forge closes both. A failed re-review at H needs an authorized reopening, and a repeated wait at H is
 refused naming it, as for a policy review.
 
 ## Restart, races and holds
@@ -264,17 +269,20 @@ Keeper tests, on decoded forge records:
   closed on the forge pass, nobody woken. The policy picks them at H2, they pushed H2 or have dispatch off: closed at
   the author's wait. They approve H2 between the wait and the renewal: renewed, then closed by that verdict.
 - Another pull request linked while a re-review is open: closed, not moved. A missing record or short `sha`: left open.
-- Dispatch turned off, or the policy changed, after the question was asked at H: the re-review stays.
+- Dispatch turned off after the question was asked at H: the re-review stays. The policy changed to name the same
+  reviewer there: both reviews stay, one verdict on the forge closes both, and the wait fires.
 - A stop after the wait, after one child of two, and after a lost append: the same children once.
 - The reviewer has dispatch off, is retired, of another account with a local namesake, the worker, or the last pusher
   of H: nobody asked, the other reviews made, one lead alert per head over many passes, a second wait and a restart,
   and none at resolution.
 - The last pusher's request at the next head, pushed by another member: asked, and the report ended.
-- No eligible policy reviewer: with a standing request the re-review is asked and the aspect named to the author and
-  once to the lead. The follow-up and a repair leave that wait armed. With only a request made at H, refused, and the
-  lead told. With no request, refused, and left to the first-review episode.
+- No eligible policy reviewer: with a standing request the re-review is asked and the aspect named to the author, and to
+  the lead after ten verified minutes. The follow-up and a repair leave that wait armed. With only a request made at H,
+  refused, and the lead told after the ten minutes. With no request, refused, and left to the first-review episode.
 - A second aspect losing its reviewer after the wait is armed: `CannotFire`, and the next wait records the gap.
-- The lead chain: the board's lead at once, the next after `escalate_after`, nobody else when it is unset.
+- The lead chain, with an unasked reviewer: the board's lead at once, the next after `escalate_after`, nobody else when
+  it is unset. With aspects only: nothing shown or alerted at ten verified minutes, one alert just after, and time
+  without verified evidence not counted. A reviewer joining such an entry: alerted at once, but no lead twice.
 - The advice for a foreign reviewer names the pull request. That for a retired one asks for the link.
 - A short `sha`: the policy's reviews and the other requests are asked, the reply and the wake say unknown. The full
   `sha` arriving during the wait adds the child, and after it does not.
