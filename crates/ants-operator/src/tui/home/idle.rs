@@ -12,7 +12,9 @@ use chrono::{DateTime, Utc};
 use super::Snapshot;
 use super::{Queue, Why, items, waiting_count};
 use crate::live::Event;
-use crate::test_support::live::{at, message, request};
+#[cfg(unix)]
+use crate::test_support::live::message;
+use crate::test_support::live::{at, request};
 use crate::tools::{State, Update};
 use crate::tui::{frame, terminal, test_support};
 
