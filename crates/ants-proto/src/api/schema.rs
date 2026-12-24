@@ -274,6 +274,15 @@ fn operation_metadata(route: &super::Route, operation: &mut Value) {
     if route.method == "PUT" && (route.assistant() || route.path.ends_with("/ants/{name}/avatar")) {
         operation["responses"]["200"]["headers"] = json!({"ETag":{"schema":{"type":"string"}}});
     }
+    if route.path.ends_with("/threads/{t}/title") || route.path.ends_with("/threads/{t}/summary") {
+        if route.method == "GET" {
+            operation["responses"]["404"]["headers"] = json!({
+                "ETag":{"schema":{"type":"string"},"description":"The missing key's quoted revision: 0 when never written, or the delete tombstone's revision."}
+            });
+        } else if route.method == "PUT" {
+            operation["responses"]["200"]["headers"] = json!({"ETag":{"schema":{"type":"string"}}});
+        }
+    }
     if route.path == "/v1/colonies/{c}/channels/{name}" && route.method == "PUT"
         || route.path == "/v1/colonies/{c}/channels" && route.method == "POST"
         || route.path == "/v1/colonies/{c}/boards" && route.method == "POST"

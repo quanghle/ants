@@ -12,7 +12,7 @@ use ants_proto::{ChannelPost, NotesPost, TaskDraft, TaskOp, TaskRequest, UserId}
 use anyhow::{Context, Result, bail};
 use clap_complete::engine::ArgValueCompleter;
 use nkeys::{KeyPair, XKey};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::http::HttpApi;
 
@@ -101,7 +101,7 @@ command_args!(Chat {});
 command_args!(Ask { #[arg(add = ArgValueCompleter::new(crate::completions::mentions))] recipient: maybe Option<String>, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::threads))] thread: opt Option<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::messages))] reply_to: opt Option<uuid::Uuid>, #[arg(long)] queue: flag bool, #[arg(long)] plaintext: flag bool, #[arg(long)] json: flag bool, #[arg(long)] wait: flag bool, #[arg(long)] follow: flag bool, #[arg(long)] timeout: opt Option<String>, #[arg(long)] attach: pathlist Vec<PathBuf>, #[arg(long)] file: path Option<PathBuf> });
 command_args!(Reply { task: pos String, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long)] json: flag bool, #[arg(long)] wait: flag bool, #[arg(long)] follow: flag bool, #[arg(long)] timeout: opt Option<String> });
 command_args!(Inbox { #[arg(long, add = ArgValueCompleter::new(crate::completions::threads))] thread: opt Option<String>, #[arg(long)] peek: flag bool, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
-command_args!(Thread { #[arg(default_value = "list", add = ArgValueCompleter::new(crate::completions::thread_operations))] operation: default String, #[arg(add = ArgValueCompleter::new(crate::completions::thread_target))] id: maybe Option<String>, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::ants))] ant: opt Option<String>, #[arg(long)] owner: opt Option<String>, #[arg(long)] grep: opt Option<String>, #[arg(long)] from: opt Option<String>, #[arg(long)] to: opt Option<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::channels))] channel: opt Option<String>, #[arg(long = "type")] thread_kind: opt Option<String>, #[arg(long)] since: opt Option<String>, #[arg(long)] until: opt Option<String>, #[arg(long)] escalated: flag bool, #[arg(long)] pinned: flag bool, #[arg(long)] archived: flag bool, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool, #[arg(long, alias = "clear")] remove: flag bool, #[arg(long = "for")] for_duration: opt Option<String> });
+command_args!(Thread { #[arg(default_value = "list", add = ArgValueCompleter::new(crate::completions::thread_operations))] operation: default String, #[arg(add = ArgValueCompleter::new(crate::completions::thread_target))] id: maybe Option<String>, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::ants))] ant: opt Option<String>, #[arg(long)] owner: opt Option<String>, #[arg(long)] grep: opt Option<String>, #[arg(long)] from: opt Option<String>, #[arg(long)] to: opt Option<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::channels))] channel: opt Option<String>, #[arg(long = "type")] thread_kind: opt Option<String>, #[arg(long)] since: opt Option<String>, #[arg(long)] until: opt Option<String>, #[arg(long)] escalated: flag bool, #[arg(long)] pinned: flag bool, #[arg(long)] archived: flag bool, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool, #[arg(long, alias = "clear")] remove: flag bool, #[arg(long = "for")] for_duration: opt Option<String>, #[arg(long, help = "Ask again even when the stored TL;DR is current")] new: flag bool });
 command_args!(Post { #[arg(add = ArgValueCompleter::new(crate::completions::channels))] channel: pos String, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::threads))] thread: opt Option<String>, #[arg(long)] json: flag bool, #[arg(long)] attach: pathlist Vec<PathBuf> });
 command_args!(Notes { #[arg(add = ArgValueCompleter::new(crate::completions::threads))] thread: pos String, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool, #[arg(long)] attach: pathlist Vec<PathBuf> });
 command_args!(React { #[arg(add = ArgValueCompleter::new(crate::completions::messages))] message: pos uuid::Uuid, #[arg(add = ArgValueCompleter::new(crate::completions::reactions))] reaction: pos String, #[arg(long)] remove: flag bool });
@@ -1405,6 +1405,12 @@ pub(crate) async fn run(
         if let Some(op) = words.first() {
             validate_operation_flags(command, op, &args)?;
         }
+    }
+    if command == "thread" {
+        let words = words(&args);
+        let op = words.first().map_or("list", String::as_str);
+        anyhow::ensure!(op == "tldr" || !flag(&args, "--new"), "--new only applies to thread tldr");
+        anyhow::ensure!(op != "tldr" || words.len() <= 2, "thread tldr takes only a thread");
     }
     if command == "colony" {
         if let Some(server) = server {
@@ -3373,8 +3379,8 @@ async fn thread_change(
     let human = &device.human;
     let thread: ants_proto::ThreadId = target.parse()?;
     if op == "tldr" {
-        let tail = path(base, &format!("threads/{}/summary", id(target)));
-        return output(call(api, request("GET", tail, None::<()>, None)?).await?);
+        anyhow::ensure!(text.is_empty(), "thread tldr takes only a thread");
+        return tldr(api, base, device, &thread, flag(args, "--new")).await;
     }
     if op == "title" {
         return thread_title(api, base, device, args, &thread, text).await;
@@ -3451,6 +3457,169 @@ async fn thread_change(
         }
     }
     bail!("thread marks changed repeatedly; try again")
+}
+
+const SUMMARY_ENTRIES_MAX: usize = 16 * 1024;
+const SUMMARY_ENTRY_MAX: usize = 1024;
+const SUMMARY_HISTORY_LIMIT: usize = 1000;
+
+async fn tldr(api: &HttpApi, base: &str, device: &Device, thread: &ants_proto::ThreadId, new: bool) -> Result<()> {
+    let human = &device.human;
+    let tail = path(base, &format!("threads/{}/summary", id(thread.as_str())));
+    let entries = summary_history(api, base, thread).await?;
+    let latest = entries.last().context(format!("no messages on thread {thread} to summarise"))?.seq;
+    let (kept, mut rev) = read_summary(api, &tail).await?;
+    if !new && let Some(kept) = kept.filter(|kept| kept.is_current(ants_proto::LogSeq::of_stream(latest))) {
+        return output(kept);
+    }
+    let ant = configured(None, "summary_ant", false)?.unwrap_or_else(|| "system-messenger".to_owned()).parse()?;
+    let summary = ants_proto::SummaryRequest::thread(thread.clone(), ants_proto::LogSeq::of_stream(latest));
+    let envelope = ants_proto::Envelope {
+        summary: Some(summary.clone()),
+        ..ants_proto::Envelope::new(human.clone(), ant, summary_text(&entries)).with_owner(Some(human.clone()))
+    };
+    client(api, base, human)
+        .http_write_message(WritableMessage::Envelope(Box::new(envelope.clone())), &envelope.id)
+        .await?;
+    let reply = wait_for_reply_inner(api, base, device, &[], &envelope, Some(&envelope))
+        .await?
+        .context("summary has no reply")?;
+    let kept = ants_proto::ThreadSummary {
+        thread_id: thread.clone(),
+        text: reply.text.trim().to_owned(),
+        by: reply.from,
+        asker: human.clone(),
+        at: reply.sent_at,
+        upto: summary.upto,
+        tokens: reply.summary.and_then(|summary| summary.tokens).unwrap_or_default(),
+    };
+    for _ in 0..3 {
+        match revision_write(api, &tail, &kept, Some(rev.clone())).await {
+            Ok(_) => return output(kept),
+            Err(error)
+                if error
+                    .downcast_ref::<ApiError>()
+                    .is_some_and(|error| error.http_answer().is_some_and(|answer| answer.status == 409)) =>
+            {
+                let (current, next) = read_summary(api, &tail).await?;
+                if !new && let Some(current) = current.filter(|current| current.is_current(summary.upto)) {
+                    return output(current);
+                }
+                if next == rev {
+                    bail!("thread summary changed; try again: {error:#}");
+                }
+                rev = next;
+            }
+            Err(error) => return Err(error).context("storing the thread summary"),
+        }
+    }
+    bail!("thread summary changed repeatedly; try again")
+}
+
+async fn read_summary(api: &HttpApi, tail: &str) -> Result<(Option<ants_proto::ThreadSummary>, String)> {
+    let answer = api.call(request("GET", tail.to_owned(), None::<()>, None)?).await?;
+    if answer.status >= 400 && answer.status != 404 {
+        return Err(answer.into_error()).context("reading the thread summary");
+    }
+    let rev = summary_revision(&answer)?;
+    if answer.status == 404 {
+        return Ok((None, rev));
+    }
+    let summary: ants_proto::ThreadSummary = serde_json::from_slice(&answer.body)?;
+    Ok((Some(summary), rev))
+}
+
+fn summary_revision(answer: &ants_client::api::HttpAnswer) -> Result<String> {
+    answer.header_value("etag").context("thread summary response has no ETag").map(str::to_owned)
+}
+
+async fn summary_history(
+    api: &HttpApi,
+    base: &str,
+    thread: &ants_proto::ThreadId,
+) -> Result<Vec<ants_client::entry::Entry>> {
+    let mut cursor: Option<String> = None;
+    let mut seen = BTreeSet::new();
+    let mut entries = Vec::new();
+    loop {
+        let mut tail = format!("threads/{}/messages?limit={SUMMARY_HISTORY_LIMIT}", id(thread.as_str()));
+        if let Some(cursor) = &cursor {
+            tail.push_str("&after=");
+            tail.push_str(&id(cursor));
+        }
+        let page: ants_proto::api::Page<serde_json::Value> =
+            serde_json::from_value(call(api, request("GET", path(base, &tail), None::<()>, None)?).await?)?;
+        if page.items.is_empty() {
+            break;
+        }
+        let count = page.items.len();
+        for item in page.items {
+            if let Some(entry) = summary_entry(item)? {
+                entries.push(entry);
+            }
+        }
+        if count < SUMMARY_HISTORY_LIMIT {
+            break;
+        }
+        let Some(next) = page.next_cursor else { break };
+        anyhow::ensure!(seen.insert(next.clone()), "thread summary history repeated a cursor");
+        cursor = Some(next);
+    }
+    entries.sort_by_key(|entry| entry.seq);
+    Ok(entries)
+}
+
+fn summary_entry(value: serde_json::Value) -> Result<Option<ants_client::entry::Entry>> {
+    let seq =
+        value.get("seq").and_then(serde_json::Value::as_u64).context("thread summary entry has no stream sequence")?;
+    let stored_at = serde_json::from_value::<chrono::DateTime<chrono::Utc>>(
+        value.get("stored_at").cloned().context("thread summary entry has no storage time")?,
+    )?;
+    let message: ants_proto::api::Message = serde_json::from_value(value)?;
+    let subject = match &message {
+        ants_proto::api::Message::Envelope(envelope) => envelope.subject(),
+        ants_proto::api::Message::Channel(post) => post.subject(),
+        ants_proto::api::Message::Notes(post) => post.subject(),
+        ants_proto::api::Message::ApprovalRequest(request) => request.subject(),
+        ants_proto::api::Message::Dead(dead) => ants_proto::subject::dead(&dead.ant),
+        ants_proto::api::Message::Timeline(_)
+        | ants_proto::api::Message::ApprovalDecision(_)
+        | ants_proto::api::Message::Admin(_) => return Ok(None),
+    };
+    let entry = ants_client::parser::Parser::default().entry(seq, stored_at, &subject, &serde_json::to_vec(&message)?);
+    Ok(entry.filter(|entry| entry.summary.is_none()))
+}
+
+fn summary_text(entries: &[ants_client::entry::Entry]) -> String {
+    let mut lines = Vec::new();
+    let mut size = 0;
+    for entry in entries.iter().rev() {
+        let line = format!(
+            "{} {} {}: {}\n",
+            entry.stored_at.format("%Y-%m-%d %H:%M:%S"),
+            entry.kind.as_str(),
+            entry.route(),
+            summary_cut(&entry.text, SUMMARY_ENTRY_MAX)
+        );
+        if size + line.len() > SUMMARY_ENTRIES_MAX {
+            break;
+        }
+        size += line.len();
+        lines.push(line);
+    }
+    lines.reverse();
+    lines.concat()
+}
+
+fn summary_cut(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut end = max.saturating_sub('…'.len_utf8());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
 }
 
 async fn latest_thread_seq(api: &HttpApi, base: &str, target: &str) -> Result<ants_proto::LogSeq> {
@@ -4199,7 +4368,7 @@ async fn wait_for_reply_inner(
     device: &Device,
     args: &[String],
     envelope: &ants_proto::Envelope,
-    digest: Option<&ants_proto::Envelope>,
+    summary: Option<&ants_proto::Envelope>,
 ) -> Result<Option<ants_proto::Envelope>> {
     let duration = value(args, "--timeout").as_deref().map(duration).transpose()?;
     let end = duration.map(|duration| tokio::time::Instant::now() + duration);
@@ -4209,7 +4378,7 @@ async fn wait_for_reply_inner(
     let mut cursor: Option<String> = None;
     let mut backoff = Duration::from_secs(1);
     let mut seen = BTreeSet::from([envelope.id.to_string()]);
-    let mut digest_reply = None;
+    let mut summary_reply = None;
     loop {
         if end.is_some_and(|end| tokio::time::Instant::now() >= end) {
             wait_expired(args, &envelope.thread_id, &seen)?;
@@ -4266,9 +4435,9 @@ async fn wait_for_reply_inner(
                     }
                     let entities = wait_entities(event, &mut cursor)?;
                     let mut wait =
-                        ReplyWait { args, revision, seen: &mut seen, digest, digest_reply: &mut digest_reply };
+                        ReplyWait { args, revision, seen: &mut seen, summary, summary_reply: &mut summary_reply };
                     if wait_replies(api, base, device, &mut wait, entities).await? {
-                        return Ok(digest_reply);
+                        return Ok(summary_reply);
                     }
                 }
                 Err(ApiError::TimedOut) => {
@@ -4329,8 +4498,8 @@ struct ReplyWait<'a> {
     args: &'a [String],
     revision: u64,
     seen: &'a mut BTreeSet<String>,
-    digest: Option<&'a ants_proto::Envelope>,
-    digest_reply: &'a mut Option<ants_proto::Envelope>,
+    summary: Option<&'a ants_proto::Envelope>,
+    summary_reply: &'a mut Option<ants_proto::Envelope>,
 }
 
 async fn wait_replies(
@@ -4342,25 +4511,43 @@ async fn wait_replies(
 ) -> Result<bool> {
     let human = &device.human;
     for entity in entities {
-        if entity.kind != EntityKind::Message || entity.rev <= wait.revision || !wait.seen.insert(entity.key) {
+        if entity.kind != EntityKind::Message || entity.rev <= wait.revision || !wait.seen.insert(entity.key.clone()) {
             continue;
         }
-        let Some(mut body) = entity.body else { continue };
-        if let Some(digest) = wait.digest {
-            let Ok(reply) = serde_json::from_value::<ants_proto::Envelope>(body) else { continue };
-            if reply.thread_id != digest.thread_id || reply.from != digest.to || reply.to != *human {
+        let Some(body) = &entity.body else { continue };
+        if let Some(summary) = wait.summary {
+            let Ok(reply) = ants_proto::Envelope::deserialize(body) else { continue };
+            if reply.thread_id != summary.thread_id
+                || reply.from != summary.to
+                || reply.to != *human
+                || reply.in_reply_to.is_some_and(|id| id != summary.id)
+            {
                 continue;
             }
-            anyhow::ensure!(reply.summary.is_some(), "{} answered with no summary: {}", reply.from, reply.text);
+            if verified_summary_reply(api, base, &entity, &reply).await?.is_none() {
+                continue;
+            }
+            if reply.summary.is_none() {
+                if let Err(error) = mark_reply(api, base, human, entity.rev).await {
+                    eprintln!("reply received; marking it read failed: {error:#}");
+                }
+                bail!("{} answered with no summary: {}", reply.from, reply.text);
+            }
+            if matches!(summary.summary.as_ref().map(|summary| &summary.of), Some(ants_proto::SummaryOf::Thread(_)))
+                && !matches!((&reply.summary, &summary.summary), (Some(reply), Some(request)) if reply.of == request.of && reply.upto == request.upto)
+            {
+                continue;
+            }
             if let Err(error) = mark_reply(api, base, human, entity.rev).await {
                 eprintln!("reply printed; marking it read failed: {error:#}");
             }
-            *wait.digest_reply = Some(reply);
+            *wait.summary_reply = Some(reply);
             return Ok(true);
         }
-        if !reply_to_human(&body, human) {
+        if !reply_to_human(body, human) {
             continue;
         }
+        let mut body = body.clone();
         sealed::read(api, base, device, &mut body).await?;
         output(&body)?;
         if let Err(error) = mark_reply(api, base, human, entity.rev).await {
@@ -4371,6 +4558,33 @@ async fn wait_replies(
         }
     }
     Ok(false)
+}
+
+async fn verified_summary_reply(
+    api: &HttpApi,
+    base: &str,
+    entity: &ants_proto::api::Entity,
+    reply: &ants_proto::Envelope,
+) -> Result<Option<ants_proto::Envelope>> {
+    if entity.key != reply.id.to_string() {
+        return Ok(None);
+    }
+    let answer = api
+        .call(request("GET", path(base, &format!("messages/{}", id(&reply.id.to_string()))), None::<()>, None)?)
+        .await?;
+    if answer.status == 404 {
+        return Ok(None);
+    }
+    if answer.status >= 400 {
+        return Err(answer.into_error()).context("verifying the summary reply");
+    }
+    let revision = answer.header_value("etag").context("summary reply has no stream revision")?.parse::<u64>()?;
+    if revision != entity.rev {
+        return Ok(None);
+    }
+    let stored: ants_proto::Envelope = serde_json::from_slice(&answer.body)?;
+    // The public message route checks the stored inbox subject; the SSE body alone can claim any sender.
+    Ok((stored == *reply).then_some(stored))
 }
 
 fn reply_to_human(body: &serde_json::Value, human: &UserId) -> bool {
@@ -5276,6 +5490,73 @@ async fn login_registration(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_entries_bound_the_newest_text_and_keep_their_routes() {
+        let human: UserId = "alice".parse().unwrap();
+        let ant: UserId = "dev-a".parse().unwrap();
+        let stored_at = chrono::DateTime::parse_from_rfc3339("2021-01-01T00:00:00Z").unwrap().to_utc();
+        let mut entries = Vec::new();
+        for i in 0..40 {
+            let message = ants_proto::Envelope::new(human.clone(), ant.clone(), format!("{i:02}{}", "é".repeat(1000)));
+            let mut value = serde_json::to_value(&message).unwrap();
+            value["seq"] = (i + 1).into();
+            value["stored_at"] = serde_json::json!(stored_at);
+            let entry = summary_entry(value).unwrap().unwrap();
+            assert_eq!(entry.stored_at, stored_at);
+            entries.push(entry);
+        }
+        let text = summary_text(&entries);
+        assert!(text.len() <= SUMMARY_ENTRIES_MAX);
+        let lines = text.lines().collect::<Vec<_>>();
+        assert!(lines.len() < 40 && lines.len() >= 15);
+        assert!(lines.first().unwrap().contains("alice -> dev-a:"));
+        assert!(lines.last().unwrap().contains("alice -> dev-a: 39é"));
+        assert!(lines.first().unwrap().starts_with("2021-01-01 00:00:00 "));
+        let cut = lines[0].split_once(": ").unwrap().1;
+        assert!(cut.len() <= SUMMARY_ENTRY_MAX && cut.ends_with('…'));
+        assert_eq!(summary_cut("éé", 3), "…");
+        assert_eq!(summary_cut("éé", 4), "éé");
+        let mut missing =
+            serde_json::to_value(ants_proto::Envelope::new(human.clone(), ant.clone(), "no storage time")).unwrap();
+        missing["seq"] = 43.into();
+        assert!(summary_entry(missing).unwrap_err().to_string().contains("no storage time"));
+        let mut request = ants_proto::Envelope::new(human, ant, "summary request");
+        request.summary =
+            Some(ants_proto::SummaryRequest::thread(ants_proto::ThreadId::generate(), ants_proto::LogSeq::ZERO));
+        let mut value = serde_json::to_value(request).unwrap();
+        value["seq"] = 41.into();
+        value["stored_at"] = serde_json::json!(stored_at);
+        assert!(summary_entry(value).unwrap().is_none());
+        let mut value = serde_json::to_value(ants_proto::Timeline {
+            thread_id: ants_proto::ThreadId::generate(),
+            ant: "dev-a".parse().unwrap(),
+            at: chrono::Utc::now(),
+            message: uuid::Uuid::now_v7(),
+            omitted: 0,
+            entries: vec![ants_proto::TimelineEntry::NoReply {
+                why: ants_proto::NoReplyWhy::Completed,
+                reason: None,
+                text: String::new(),
+            }],
+        })
+        .unwrap();
+        value["seq"] = 42.into();
+        value["stored_at"] = serde_json::json!(stored_at);
+        assert!(summary_entry(value).unwrap().is_none());
+    }
+
+    #[test]
+    fn summary_revisions_are_required_for_existing_and_missing_values() {
+        for status in [200, 404] {
+            let answer = ants_client::api::HttpAnswer::new(status, Vec::new());
+            assert!(summary_revision(&answer).unwrap_err().to_string().contains("no ETag"));
+            for revision in ["\"0\"", "\"17\""] {
+                let answer = answer.clone().header("etag", revision);
+                assert_eq!(summary_revision(&answer).unwrap(), revision);
+            }
+        }
+    }
 
     #[test]
     fn admin_wait_defaults_match_the_operations_and_explicit_wait_wins() {

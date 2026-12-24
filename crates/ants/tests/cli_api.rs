@@ -1809,7 +1809,7 @@ async fn assert_thread_metadata_and_marks(
         by: "dev-a".parse().unwrap(),
         asker: "alice".parse().unwrap(),
         at: chrono::Utc::now(),
-        upto: ants_proto::LogSeq::ZERO,
+        upto: ants_proto::LogSeq::of_stream(u64::MAX),
         tokens: 12,
     };
     kv.put(&ants_proto::summary_key(thread), serde_json::to_vec(&summary).unwrap().into()).await.unwrap();
@@ -1828,6 +1828,551 @@ async fn assert_thread_metadata_and_marks(
     let invalid = cli(address.port(), creds, &["thread", "mute", thread.as_str(), "4000d"]).await;
     assert!(!invalid.status.success());
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("365d"));
+}
+
+#[tokio::test]
+async fn cli_tldr_generates_reuses_refreshes_and_refuses_without_storing() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let account = KeyPair::new_account();
+    let key = KeyPair::new_user();
+    let server_key = KeyPair::new_user();
+    let dir = ants_test_support::scratch_dir("cli-tldr");
+    let human = dir.join("alice.creds");
+    let service = dir.join("server.creds");
+    let config = dir.join("config.toml");
+    creds(&human, &jwt(&account, &key, "alice", false), &key);
+    creds(&service, &jwt(&account, &server_key, "server", true), &server_key);
+    std::fs::write(&config, "[cli]\nsummary_ant = 'summary-bot'\n").unwrap();
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    messaging_stores(&js).await;
+    let service = Service::new(service_config(&account, &dir, &nats.url, &service)).unwrap();
+    let listener = service.bind().await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let running = service.clone();
+    let listener = tokio::spawn(async move { running.accept(listener).await.unwrap() });
+    let alice = "alice".parse().unwrap();
+    let ant = "summary-bot".parse().unwrap();
+    let thread = ants_proto::ThreadId::generate();
+    let mut requests =
+        ants_daemon::bus::relayed::subscribe(&js.client(), ants_proto::subject::inbox(&ant, &alice)).await.unwrap();
+    js.client().flush().await.unwrap();
+    let empty = cli_config(address.port(), &human, &config, &["thread", "tldr", thread.as_str()]).await.unwrap();
+    assert!(!empty.status.success());
+    assert!(
+        String::from_utf8_lossy(&empty.stderr).contains("no messages"),
+        "{}",
+        String::from_utf8_lossy(&empty.stderr)
+    );
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(100), requests.next()).await.is_err());
+    let kv = js.get_key_value(ants_proto::THREADS_BUCKET).await.unwrap();
+    assert!(kv.guarded_get(&ants_proto::summary_key(&thread)).await.unwrap().is_none());
+
+    let mut message =
+        ants_proto::Envelope::on_thread(thread.clone(), alice.clone(), "dev-a".parse().unwrap(), "fix the build");
+    message.sent_at = chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z").unwrap().to_utc();
+    let first_seq = js
+        .publish(message.subject(), serde_json::to_vec(&message).unwrap().into())
+        .await
+        .unwrap()
+        .await
+        .unwrap()
+        .sequence;
+    let note = ants_proto::NotesPost::new(thread.clone(), alice.clone(), "note after message");
+    let note_seq =
+        js.publish(note.subject(), serde_json::to_vec(&note).unwrap().into()).await.unwrap().await.unwrap().sequence;
+    let post =
+        ants_proto::ChannelPost::on_thread("ops".parse().unwrap(), thread.clone(), alice.clone(), "post after note");
+    let last_seq =
+        js.publish(post.subject(), serde_json::to_vec(&post).unwrap().into()).await.unwrap().await.unwrap().sequence;
+    assert!(first_seq < note_seq && note_seq < last_seq);
+    publish_tldr_forged_history(&js, &thread, &alice, last_seq).await;
+
+    let command = cli_config(address.port(), &human, &config, &["thread", "tldr", thread.as_str()]);
+    let request = tokio::time::timeout(std::time::Duration::from_secs(10), requests.next()).await.unwrap().unwrap();
+    let sent: ants_proto::Envelope = serde_json::from_slice(&request.payload).unwrap();
+    assert_eq!(sent.owner, Some(alice.clone()));
+    assert_ne!(sent.thread_id, thread);
+    assert_eq!(
+        sent.summary.as_ref(),
+        Some(&ants_proto::SummaryRequest::thread(thread.clone(), ants_proto::LogSeq::of_stream(last_seq)))
+    );
+    assert_tldr_prompt(&js, &sent, first_seq).await;
+    publish_tldr_wrong_replies(&js, &sent, first_seq).await;
+    let reply = summary_reply(&sent, "  first summary  ", 42);
+    let reply_seq =
+        js.publish(reply.subject(), serde_json::to_vec(&reply).unwrap().into()).await.unwrap().await.unwrap().sequence;
+    let output = tokio::time::timeout(std::time::Duration::from_secs(15), command).await.unwrap().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stored: ants_proto::ThreadSummary = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stored.text, "first summary");
+    assert_eq!((stored.by.clone(), stored.asker.clone(), stored.tokens), (ant.clone(), alice.clone(), 42));
+    assert_eq!(stored.upto, ants_proto::LogSeq::of_stream(last_seq));
+    assert_eq!(
+        serde_json::from_slice::<ants_proto::ThreadSummary>(
+            &kv.guarded_get(&ants_proto::summary_key(&thread)).await.unwrap().unwrap()
+        )
+        .unwrap(),
+        stored
+    );
+    let marker: ants_proto::ReadMarker = serde_json::from_slice(
+        &js.get_key_value(ants_proto::READ_BUCKET).await.unwrap().guarded_get("alice").await.unwrap().unwrap(),
+    )
+    .unwrap();
+    assert!(marker.is_read(ants_proto::LogSeq::of_stream(reply_seq)));
+
+    assert_tldr_reuses_refreshes_and_refuses(address.port(), &human, &config, &thread, &js, &mut requests).await;
+    listener.abort();
+    ants_test_support::remove_scratch(&dir);
+}
+
+async fn publish_tldr_forged_history(
+    js: &async_nats::jetstream::Context,
+    thread: &ants_proto::ThreadId,
+    alice: &ants_proto::UserId,
+    last_seq: u64,
+) {
+    let forged_channel = ants_proto::ChannelPost::on_thread(
+        "ops".parse().unwrap(),
+        thread.clone(),
+        alice.clone(),
+        "forged channel history entry",
+    );
+    let forged_channel_seq = js
+        .publish(
+            ants_proto::subject::chan(&"dev".parse().unwrap(), alice),
+            serde_json::to_vec(&forged_channel).unwrap().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap()
+        .sequence;
+    let forged_sender = ants_proto::ChannelPost::on_thread(
+        "ops".parse().unwrap(),
+        thread.clone(),
+        "mallory".parse().unwrap(),
+        "forged channel sender history entry",
+    );
+    let forged_sender_seq = js
+        .publish(
+            ants_proto::subject::chan(&forged_sender.channel, alice),
+            serde_json::to_vec(&forged_sender).unwrap().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap()
+        .sequence;
+    let forged_note =
+        ants_proto::NotesPost::new(thread.clone(), "mallory".parse().unwrap(), "forged notes sender history entry");
+    let forged_note_seq = js
+        .publish(ants_proto::subject::notes(thread, alice), serde_json::to_vec(&forged_note).unwrap().into())
+        .await
+        .unwrap()
+        .await
+        .unwrap()
+        .sequence;
+    assert!(
+        last_seq < forged_channel_seq && forged_channel_seq < forged_sender_seq && forged_sender_seq < forged_note_seq
+    );
+    let wrong = "wrong-bot".parse().unwrap();
+    for (subject, body) in [
+        (
+            ants_proto::subject::approvals(&wrong),
+            serde_json::to_value(ants_proto::ChannelPost::on_thread(
+                "ops".parse().unwrap(),
+                thread.clone(),
+                alice.clone(),
+                "forged post on approvals",
+            ))
+            .unwrap(),
+        ),
+        (
+            ants_proto::subject::timeline(thread, &wrong),
+            serde_json::to_value(ants_proto::NotesPost::new(thread.clone(), alice.clone(), "forged note on timeline"))
+                .unwrap(),
+        ),
+        (
+            ants_proto::subject::dead(&wrong),
+            serde_json::to_value(ants_proto::Envelope::on_thread(
+                thread.clone(),
+                alice.clone(),
+                "dev-a".parse().unwrap(),
+                "forged inbox on dead",
+            ))
+            .unwrap(),
+        ),
+    ] {
+        js.publish(subject, serde_json::to_vec(&body).unwrap().into()).await.unwrap().await.unwrap();
+    }
+    let mut hybrid = serde_json::to_value(ants_proto::ChannelPost::on_thread(
+        "ops".parse().unwrap(),
+        thread.clone(),
+        alice.clone(),
+        "forged hybrid on channel",
+    ))
+    .unwrap();
+    hybrid["to"] = serde_json::json!("dev-a");
+    js.publish(ants_proto::subject::chan(&"ops".parse().unwrap(), alice), serde_json::to_vec(&hybrid).unwrap().into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let mut hybrid =
+        serde_json::to_value(ants_proto::NotesPost::new(thread.clone(), alice.clone(), "forged hybrid on notes"))
+            .unwrap();
+    hybrid["to"] = serde_json::json!("dev-a");
+    js.publish(ants_proto::subject::notes(thread, alice), serde_json::to_vec(&hybrid).unwrap().into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+}
+
+async fn assert_tldr_prompt(js: &async_nats::jetstream::Context, sent: &ants_proto::Envelope, first_seq: u64) {
+    assert!(sent.text.contains("alice -> dev-a: fix the build"), "{}", sent.text);
+    assert!(sent.text.contains("alice -> notes: note after message"), "{}", sent.text);
+    assert!(sent.text.contains("alice -> #ops: post after note"), "{}", sent.text);
+    assert!(!sent.text.contains("forged"), "{}", sent.text);
+    assert!(sent.text.find("fix the build").unwrap() < sent.text.find("note after").unwrap());
+    assert!(sent.text.find("note after").unwrap() < sent.text.find("post after").unwrap());
+    let stored = js.get_stream(ants_proto::STREAM).await.unwrap().get_raw_message(first_seq).await.unwrap();
+    let stored_at = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::from(stored.time));
+    assert!(sent.text.contains(&stored_at.format("%Y-%m-%d %H:%M:%S").to_string()), "{}", sent.text);
+    assert!(!sent.text.contains("2020-01-01"), "{}", sent.text);
+}
+
+async fn publish_tldr_wrong_replies(js: &async_nats::jetstream::Context, sent: &ants_proto::Envelope, first_seq: u64) {
+    let wrong = "wrong-bot".parse().unwrap();
+    let mut wrong_reply =
+        ants_proto::Envelope::on_thread(sent.thread_id.clone(), wrong, sent.from.clone(), "wrong sender");
+    wrong_reply.summary = Some(ants_proto::SummaryRequest { tokens: Some(99), ..sent.summary.clone().unwrap() });
+    js.publish(wrong_reply.subject(), serde_json::to_vec(&wrong_reply).unwrap().into()).await.unwrap().await.unwrap();
+    let mut mismatch = summary_reply(sent, "wrong request", 98);
+    mismatch.summary.as_mut().unwrap().upto = ants_proto::LogSeq::of_stream(first_seq);
+    js.publish(mismatch.subject(), serde_json::to_vec(&mismatch).unwrap().into()).await.unwrap().await.unwrap();
+}
+
+async fn assert_tldr_reuses_refreshes_and_refuses(
+    port: u16,
+    human: &std::path::Path,
+    config: &std::path::Path,
+    thread: &ants_proto::ThreadId,
+    js: &async_nats::jetstream::Context,
+    requests: &mut ants_daemon::bus::relayed::Heard,
+) {
+    let alice: ants_proto::UserId = "alice".parse().unwrap();
+    let ant: ants_proto::UserId = "summary-bot".parse().unwrap();
+    let kv = js.get_key_value(ants_proto::THREADS_BUCKET).await.unwrap();
+    let stored: ants_proto::ThreadSummary =
+        serde_json::from_slice(&kv.guarded_get(&ants_proto::summary_key(thread)).await.unwrap().unwrap()).unwrap();
+    let reused = cli_config(port, human, config, &["thread", "tldr", thread.as_str(), "--json"]).await.unwrap();
+    assert!(reused.status.success(), "{}", String::from_utf8_lossy(&reused.stderr));
+    assert_eq!(serde_json::from_slice::<ants_proto::ThreadSummary>(&reused.stdout).unwrap(), stored);
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(100), requests.next()).await.is_err());
+
+    let later =
+        ants_proto::Envelope::on_thread(thread.clone(), alice.clone(), "dev-a".parse().unwrap(), "later message");
+    let later_seq =
+        js.publish(later.subject(), serde_json::to_vec(&later).unwrap().into()).await.unwrap().await.unwrap().sequence;
+    let stale = cli_config(port, human, config, &["thread", "tldr", thread.as_str()]);
+    let request = tokio::time::timeout(std::time::Duration::from_secs(10), requests.next()).await.unwrap().unwrap();
+    let sent: ants_proto::Envelope = serde_json::from_slice(&request.payload).unwrap();
+    assert_eq!(sent.summary.as_ref().unwrap().upto, ants_proto::LogSeq::of_stream(later_seq));
+    assert!(sent.text.contains("later message"));
+    let reply = summary_reply(&sent, "stale summary", 7);
+    js.publish(reply.subject(), serde_json::to_vec(&reply).unwrap().into()).await.unwrap().await.unwrap();
+    let stale = tokio::time::timeout(std::time::Duration::from_secs(15), stale).await.unwrap().unwrap();
+    assert!(stale.status.success(), "{}", String::from_utf8_lossy(&stale.stderr));
+    let stale: ants_proto::ThreadSummary = serde_json::from_slice(&stale.stdout).unwrap();
+    assert_eq!(stale.text, "stale summary");
+
+    let forced = cli_config(port, human, config, &["thread", "tldr", thread.as_str(), "--new"]);
+    let request = tokio::time::timeout(std::time::Duration::from_secs(10), requests.next()).await.unwrap().unwrap();
+    let sent: ants_proto::Envelope = serde_json::from_slice(&request.payload).unwrap();
+    assert_eq!(sent.summary.as_ref().unwrap().upto, ants_proto::LogSeq::of_stream(later_seq));
+    let concurrent = ants_proto::ThreadSummary { text: "concurrent summary".into(), ..stale.clone() };
+    kv.put(&ants_proto::summary_key(thread), serde_json::to_vec(&concurrent).unwrap().into()).await.unwrap();
+    let reply = summary_reply(&sent, "forced summary", 3);
+    js.publish(reply.subject(), serde_json::to_vec(&reply).unwrap().into()).await.unwrap().await.unwrap();
+    let forced = tokio::time::timeout(std::time::Duration::from_secs(15), forced).await.unwrap().unwrap();
+    assert!(forced.status.success(), "{}", String::from_utf8_lossy(&forced.stderr));
+    let forced: ants_proto::ThreadSummary = serde_json::from_slice(&forced.stdout).unwrap();
+    assert_eq!(forced.text, "forced summary");
+    assert_eq!(
+        serde_json::from_slice::<ants_proto::ThreadSummary>(
+            &kv.guarded_get(&ants_proto::summary_key(thread)).await.unwrap().unwrap()
+        )
+        .unwrap(),
+        forced
+    );
+
+    let refused = cli_config(port, human, config, &["thread", "tldr", thread.as_str(), "--new"]);
+    let request = tokio::time::timeout(std::time::Duration::from_secs(10), requests.next()).await.unwrap().unwrap();
+    let sent: ants_proto::Envelope = serde_json::from_slice(&request.payload).unwrap();
+    let reply = sent.reply(ant.clone(), "no summary", ants_proto::Role::Human).unwrap();
+    let reply_seq =
+        js.publish(reply.subject(), serde_json::to_vec(&reply).unwrap().into()).await.unwrap().await.unwrap().sequence;
+    let refused = tokio::time::timeout(std::time::Duration::from_secs(15), refused).await.unwrap().unwrap();
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("answered with no summary"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    let marker: ants_proto::ReadMarker = serde_json::from_slice(
+        &js.get_key_value(ants_proto::READ_BUCKET).await.unwrap().guarded_get("alice").await.unwrap().unwrap(),
+    )
+    .unwrap();
+    assert!(marker.is_read(ants_proto::LogSeq::of_stream(reply_seq)));
+    assert_eq!(
+        serde_json::from_slice::<ants_proto::ThreadSummary>(
+            &kv.guarded_get(&ants_proto::summary_key(thread)).await.unwrap().unwrap()
+        )
+        .unwrap(),
+        forced
+    );
+}
+
+fn summary_reply(request: &ants_proto::Envelope, text: &str, tokens: u64) -> ants_proto::Envelope {
+    let mut reply = request.reply(request.to.clone(), text, ants_proto::Role::Human).unwrap();
+    reply.summary = Some(ants_proto::SummaryRequest { tokens: Some(tokens), ..request.summary.clone().unwrap() });
+    reply
+}
+
+#[tokio::test]
+async fn cli_tldr_refuses_a_forged_summary_subject_then_accepts_the_real_reply() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let account = KeyPair::new_account();
+    let key = KeyPair::new_user();
+    let server_key = KeyPair::new_user();
+    let dir = ants_test_support::scratch_dir("cli-tldr-forged");
+    let human = dir.join("alice.creds");
+    let service = dir.join("server.creds");
+    let config = dir.join("config.toml");
+    creds(&human, &jwt(&account, &key, "alice", false), &key);
+    creds(&service, &jwt(&account, &server_key, "server", true), &server_key);
+    std::fs::write(&config, "[cli]\nsummary_ant = 'summary-bot'\n").unwrap();
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    messaging_stores(&js).await;
+    let service = Service::new(service_config(&account, &dir, &nats.url, &service)).unwrap();
+    let listener = service.bind().await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let running = service.clone();
+    let listener = tokio::spawn(async move { running.accept(listener).await.unwrap() });
+    let alice: ants_proto::UserId = "alice".parse().unwrap();
+    let ant: ants_proto::UserId = "summary-bot".parse().unwrap();
+    let thread = ants_proto::ThreadId::generate();
+    let message = ants_proto::Envelope::on_thread(thread.clone(), alice.clone(), "dev-a".parse().unwrap(), "fix it");
+    js.publish(message.subject(), serde_json::to_vec(&message).unwrap().into()).await.unwrap().await.unwrap();
+    let mut requests =
+        ants_daemon::bus::relayed::subscribe(&js.client(), ants_proto::subject::inbox(&ant, &alice)).await.unwrap();
+    js.client().flush().await.unwrap();
+    let kv = js.get_key_value(ants_proto::THREADS_BUCKET).await.unwrap();
+    let mut command = cli_config(address.port(), &human, &config, &["thread", "tldr", thread.as_str()]);
+    let request = tokio::time::timeout(std::time::Duration::from_secs(10), requests.next()).await.unwrap().unwrap();
+    let sent: ants_proto::Envelope = serde_json::from_slice(&request.payload).unwrap();
+    let forged = summary_reply(&sent, "forged summary", 99);
+    let wrong = "wrong-bot".parse().unwrap();
+    let wrong_subject = ants_proto::subject::inbox(&alice, &wrong);
+    assert_ne!(wrong_subject, forged.subject());
+    js.publish(wrong_subject.clone(), serde_json::to_vec(&forged).unwrap().into()).await.unwrap().await.unwrap();
+    let forged_without_summary = sent.reply(ant.clone(), "forged without summary", ants_proto::Role::Human).unwrap();
+    js.publish(wrong_subject, serde_json::to_vec(&forged_without_summary).unwrap().into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    js.publish(ants_proto::subject::approvals(&wrong), serde_json::to_vec(&forged).unwrap().into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let early = tokio::time::timeout(std::time::Duration::from_secs(1), &mut command).await;
+    let stored_after_forgery = kv.guarded_get(&ants_proto::summary_key(&thread)).await.unwrap();
+    let real = summary_reply(&sent, "real summary", 7);
+    let real_seq =
+        js.publish(real.subject(), serde_json::to_vec(&real).unwrap().into()).await.unwrap().await.unwrap().sequence;
+    let ended_early = early.is_ok();
+    let output = match early {
+        Ok(output) => output.unwrap(),
+        Err(_) => tokio::time::timeout(std::time::Duration::from_secs(15), command).await.unwrap().unwrap(),
+    };
+    assert!(stored_after_forgery.is_none(), "forged reply stored a summary");
+    assert!(!ended_early, "forged reply ended the wait: {output:?}");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stored: ants_proto::ThreadSummary = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!((stored.text.as_str(), &stored.by, stored.tokens), ("real summary", &ant, 7));
+    assert_eq!(
+        serde_json::from_slice::<ants_proto::ThreadSummary>(
+            &kv.guarded_get(&ants_proto::summary_key(&thread)).await.unwrap().unwrap()
+        )
+        .unwrap(),
+        stored
+    );
+    let marker: ants_proto::ReadMarker = serde_json::from_slice(
+        &js.get_key_value(ants_proto::READ_BUCKET).await.unwrap().guarded_get("alice").await.unwrap().unwrap(),
+    )
+    .unwrap();
+    assert!(marker.is_read(ants_proto::LogSeq::of_stream(real_seq)));
+    listener.abort();
+    ants_test_support::remove_scratch(&dir);
+}
+
+#[tokio::test]
+async fn cli_tldr_reuses_a_concurrent_creation_after_missing_or_deleted_summary() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let account = KeyPair::new_account();
+    let key = KeyPair::new_user();
+    let server_key = KeyPair::new_user();
+    let dir = ants_test_support::scratch_dir("cli-tldr-race");
+    let human = dir.join("alice.creds");
+    let service = dir.join("server.creds");
+    let config = dir.join("config.toml");
+    creds(&human, &jwt(&account, &key, "alice", false), &key);
+    creds(&service, &jwt(&account, &server_key, "server", true), &server_key);
+    std::fs::write(&config, "[cli]\nsummary_ant = 'summary-bot'\n").unwrap();
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    messaging_stores(&js).await;
+    let service = Service::new(service_config(&account, &dir, &nats.url, &service)).unwrap();
+    let listener = service.bind().await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let running = service.clone();
+    let listener = tokio::spawn(async move { running.accept(listener).await.unwrap() });
+    let alice = "alice".parse().unwrap();
+    let ant = "summary-bot".parse().unwrap();
+    let mut requests =
+        ants_daemon::bus::relayed::subscribe(&js.client(), ants_proto::subject::inbox(&ant, &alice)).await.unwrap();
+    js.client().flush().await.unwrap();
+    let kv = js.get_key_value(ants_proto::THREADS_BUCKET).await.unwrap();
+
+    for deleted in [false, true] {
+        let thread = ants_proto::ThreadId::generate();
+        let message = ants_proto::Envelope::on_thread(thread.clone(), alice.clone(), "dev-a".parse().unwrap(), "work");
+        let seq = js
+            .publish(message.subject(), serde_json::to_vec(&message).unwrap().into())
+            .await
+            .unwrap()
+            .await
+            .unwrap()
+            .sequence;
+        let summary = ants_proto::ThreadSummary {
+            thread_id: thread.clone(),
+            text: "another writer".into(),
+            by: ant.clone(),
+            asker: alice.clone(),
+            at: chrono::Utc::now(),
+            upto: ants_proto::LogSeq::of_stream(seq),
+            tokens: 11,
+        };
+        let path = format!("/v1/colonies/{}/threads/{thread}/summary", account.public_key());
+        let jwt = jwt(&account, &key, "alice", false);
+        if deleted {
+            let prior = ants_proto::ThreadSummary { text: "deleted".into(), ..summary.clone() };
+            let (status, headers) = summary_http(address, &jwt, &key, "PUT", &path, Some(&prior), None).await;
+            assert!(status.is_success(), "{status}: {headers:?}");
+            let (status, _) =
+                summary_http(address, &jwt, &key, "DELETE", &path, None, headers.get("etag").map(String::as_str)).await;
+            assert_eq!(status, hyper::StatusCode::NO_CONTENT);
+        }
+        let (status, headers) = summary_http(address, &jwt, &key, "GET", &path, None, None).await;
+        assert_eq!(status, hyper::StatusCode::NOT_FOUND);
+        let missing_rev = headers.get("etag").cloned();
+
+        let command = cli_config(address.port(), &human, &config, &["thread", "tldr", thread.as_str()]);
+        let request = tokio::time::timeout(std::time::Duration::from_secs(10), requests.next()).await.unwrap().unwrap();
+        let sent: ants_proto::Envelope = serde_json::from_slice(&request.payload).unwrap();
+        assert_eq!(sent.summary.as_ref().unwrap().upto, summary.upto);
+        let (status, headers) =
+            summary_http(address, &jwt, &key, "PUT", &path, Some(&summary), missing_rev.as_deref()).await;
+        assert!(status.is_success(), "{status}: {headers:?}");
+        let stored_rev = headers.get("etag").unwrap().clone();
+        let reply = summary_reply(&sent, "this request's later reply", 12);
+        js.publish(reply.subject(), serde_json::to_vec(&reply).unwrap().into()).await.unwrap().await.unwrap();
+        let output = tokio::time::timeout(std::time::Duration::from_secs(15), command).await.unwrap().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(serde_json::from_slice::<ants_proto::ThreadSummary>(&output.stdout).unwrap(), summary);
+        assert_eq!(
+            serde_json::from_slice::<ants_proto::ThreadSummary>(
+                &kv.guarded_get(&ants_proto::summary_key(&thread)).await.unwrap().unwrap()
+            )
+            .unwrap(),
+            summary
+        );
+        let (status, headers) = summary_http(address, &jwt, &key, "GET", &path, None, None).await;
+        assert_eq!(status, hyper::StatusCode::OK);
+        assert_eq!(headers.get("etag"), Some(&stored_rev));
+        assert!(missing_rev.is_some(), "missing summary must expose its revision, including delete tombstones");
+        if deleted {
+            assert_ne!(missing_rev.as_deref(), Some("\"0\""));
+        } else {
+            assert_eq!(missing_rev.as_deref(), Some("\"0\""));
+        }
+    }
+    listener.abort();
+    ants_test_support::remove_scratch(&dir);
+}
+
+async fn summary_http(
+    address: std::net::SocketAddr,
+    jwt: &str,
+    key: &KeyPair,
+    method: &str,
+    path: &str,
+    summary: Option<&ants_proto::ThreadSummary>,
+    revision: Option<&str>,
+) -> (hyper::StatusCode, std::collections::BTreeMap<String, String>) {
+    use http_body_util::{BodyExt as _, Full};
+    use hyper::{Request, body::Bytes, client::conn::http1};
+    use hyper_util::rt::TokioIo;
+    let body = summary.map_or_else(Vec::new, |summary| serde_json::to_vec(summary).unwrap());
+    let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let signature = data_encoding::BASE64URL_NOPAD
+        .encode(&key.sign(&ants_proto::api::signing_bytes(method, path, &body, &timestamp, &nonce)).unwrap());
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("authorization", format!("Ants-Device {jwt}"))
+        .header("x-ants-timestamp", timestamp)
+        .header("x-ants-nonce", nonce)
+        .header("x-ants-signature", signature);
+    if method != "GET" {
+        request = request.header("idempotency-key", uuid::Uuid::now_v7().to_string());
+    }
+    if let Some(revision) = revision {
+        request = request.header("if-match", revision);
+    }
+    let request = request.body(Full::new(Bytes::from(body))).unwrap();
+    let (mut sender, connection) =
+        http1::handshake(TokioIo::new(tokio::net::TcpStream::connect(address).await.unwrap())).await.unwrap();
+    let connection = tokio::spawn(connection);
+    let response = sender.send_request(request).await.unwrap();
+    let (parts, body) = response.into_parts();
+    let headers =
+        parts.headers.iter().map(|(name, value)| (name.to_string(), value.to_str().unwrap().to_owned())).collect();
+    let _ = body.collect().await.unwrap();
+    connection.abort();
+    (parts.status, headers)
+}
+
+fn cli_config(
+    port: u16,
+    creds: &std::path::Path,
+    config: &std::path::Path,
+    args: &[&str],
+) -> tokio::task::JoinHandle<std::process::Output> {
+    let (creds, config) = (creds.to_owned(), config.to_owned());
+    let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+    tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_ants"))
+            .env("ANTS_CONFIG", config)
+            .args(["--server", &format!("http://127.0.0.1:{port}"), "--creds", creds.to_str().unwrap()])
+            .args(args)
+            .output()
+            .unwrap()
+    })
 }
 
 async fn assert_notify_prefs(

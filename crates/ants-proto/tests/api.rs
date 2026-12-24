@@ -658,9 +658,16 @@ fn message_pages_declare_and_decode_each_stored_record_shape() {
     let page: Page<SequencedMessage> = serde_json::from_value(json!({"items":[sequenced]})).unwrap();
     assert_eq!(page.items[0].seq, 4);
     assert!(matches!(&page.items[0].message, Message::Channel(value) if value.as_ref() == &post));
+    assert!(page.items[0].stored_at.is_none());
     let value = json!({"items":[post]});
     assert!(!validate("MessagePage", &value).is_empty());
     assert!(serde_json::from_value::<Page<SequencedMessage>>(value).is_err());
+    let mut sequenced = serde_json::to_value(&post).unwrap();
+    sequenced["seq"] = json!(4);
+    sequenced["stored_at"] = json!("2026-12-24T18:00:00Z");
+    assert!(validate("MessagePage", &json!({"items":[sequenced]})).is_empty());
+    let page: Page<SequencedMessage> = serde_json::from_value(json!({"items":[sequenced]})).unwrap();
+    assert_eq!(page.items[0].stored_at.unwrap().to_rfc3339(), "2026-12-24T18:00:00+00:00");
 }
 
 fn signed_home() -> (String, Home) {
@@ -894,6 +901,10 @@ fn generated_openapi_matches_checked_in_document_and_all_references_resolve() {
     }
     let host = &document["paths"]["/v1/host/directory/events"]["get"];
     assert!(!host["parameters"].as_array().unwrap().iter().any(|v| v["name"] == "scope"));
+    for route in ["/v1/colonies/{c}/threads/{t}/title", "/v1/colonies/{c}/threads/{t}/summary"] {
+        assert!(document["paths"][route]["get"]["responses"]["404"]["headers"]["ETag"].is_object());
+        assert!(document["paths"][route]["put"]["responses"]["200"]["headers"]["ETag"].is_object());
+    }
     let forge = &document["paths"]["/v1/colonies/{c}/forge/events"]["post"];
     assert!(forge["responses"]["200"]["content"].get("application/json").is_some());
     assert!(forge["responses"]["200"]["content"].get("text/event-stream").is_none());

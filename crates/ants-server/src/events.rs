@@ -313,7 +313,7 @@ fn check_reaction_key(bucket: &str, key: &str, value: Option<&Value>) -> Option<
 
 type MessageKey = (String, Option<String>, Option<UserId>, Option<ants_proto::ChannelId>);
 
-fn message_key(subject: &str, value: Option<&Value>, seq: u64) -> Option<MessageKey> {
+pub(crate) fn message_key(subject: &str, value: Option<&Value>, seq: u64) -> Option<MessageKey> {
     let field = |name| value?.get(name)?.as_str().map(str::to_owned);
     let id = || field("id");
     let thread = || field("thread_id");
@@ -326,7 +326,7 @@ fn message_key(subject: &str, value: Option<&Value>, seq: u64) -> Option<Message
     } else if let Some((_, request)) = ants_proto::subject::parse_approvals(subject) {
         let key = if request.is_some() {
             field("request_id")?;
-            message_sequence_key(0xdec1, seq)
+            decision_key(seq)
         } else {
             id()?
         };
@@ -337,10 +337,10 @@ fn message_key(subject: &str, value: Option<&Value>, seq: u64) -> Option<Message
             .and_then(|value| value.get("thread_id"))
             .and_then(Value::as_str)
             .map(str::to_owned);
-        Some((message_sequence_key(0xdead, seq), thread, None, None))
+        Some((dead_key(seq), thread, None, None))
     } else if let Some((thread, _)) = ants_proto::subject::parse_timeline(subject) {
         field("message")?;
-        Some((message_sequence_key(0xfeed, seq), Some(thread.to_string()), None, None))
+        Some((timeline_key(seq), Some(thread.to_string()), None, None))
     } else if ants_proto::subject::parse_admin_order(subject).is_some() {
         Some((id()?, None, None, None))
     } else {
@@ -350,6 +350,18 @@ fn message_key(subject: &str, value: Option<&Value>, seq: u64) -> Option<Message
 
 fn message_sequence_key(tag: u128, seq: u64) -> String {
     Uuid::from_u128((tag << 112) | u128::from(seq)).to_string()
+}
+
+fn decision_key(seq: u64) -> String {
+    message_sequence_key(0xdec1, seq)
+}
+
+fn dead_key(seq: u64) -> String {
+    message_sequence_key(0xdead, seq)
+}
+
+fn timeline_key(seq: u64) -> String {
+    message_sequence_key(0xfeed, seq)
 }
 
 fn message_readable(principal: &Principal, subject: &str) -> bool {
@@ -593,7 +605,7 @@ pub(crate) async fn history(
             continue;
         }
         let Some(body) = serde_json::from_slice::<Message>(&row.payload).ok() else { continue };
-        page.push_back((entity.key, entity.rev, body));
+        page.push_back((entity.key, entity.rev, body, row.stored_at));
         if after.is_some() && page.len() > limit {
             break;
         }
@@ -614,15 +626,22 @@ pub(crate) async fn history(
     }
     let next_cursor = if more {
         if after.is_some() {
-            page.back().map(|(key, _, _)| format!("after:{key}"))
+            page.back().map(|(key, _, _, _)| format!("after:{key}"))
         } else {
-            page.front().map(|(key, _, _)| key.clone())
+            page.front().map(|(key, _, _, _)| key.clone())
         }
     } else {
         None
     };
     Ok(ants_proto::api::Page {
-        items: page.into_iter().map(|(_, seq, message)| ants_proto::api::SequencedMessage { message, seq }).collect(),
+        items: page
+            .into_iter()
+            .map(|(_, seq, message, stored_at)| ants_proto::api::SequencedMessage {
+                message,
+                seq,
+                stored_at: Some(stored_at),
+            })
+            .collect(),
         next_cursor,
     })
 }

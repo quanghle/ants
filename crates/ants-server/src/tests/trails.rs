@@ -1035,14 +1035,29 @@ async fn mixed_messaging_and_trail_snapshots_share_a_cursor_and_replay_without_s
         .unwrap();
     let run = RunId::generate();
     let thread = ants_proto::ThreadId::generate();
+    let approval = ants_proto::ApprovalRequest::new(
+        "dev-a".parse().unwrap(),
+        thread.clone(),
+        ants_proto::ToolCall::default(),
+        Vec::new(),
+        Duration::from_secs(60),
+    );
+    let decision = approval.decide(ants_proto::Verdict::AllowOnce);
+    let publish = async |subject: String, body: &serde_json::Value| {
+        js.publish(subject, serde_json::to_vec(body).unwrap().into()).await.unwrap().await.unwrap().sequence
+    };
+    let approval_seq = publish(approval.subject(), &serde_json::to_value(&approval).unwrap()).await;
+    let decision_seq = publish(decision.subject(), &serde_json::to_value(&decision).unwrap()).await;
     let event = ants_proto::StatusEvent::new(
         "dev-a".parse().unwrap(),
-        thread,
+        thread.clone(),
         ants_proto::StatusUpdate::Phase { run: run.clone(), phase: "review".into() },
     );
     kv.put(&format!("server.progress.{run}.phase"), serde_json::to_vec(&event).unwrap().into()).await.unwrap();
     let stream = Uuid::new_v4();
-    let path = f.path(&format!("/events?stream={stream}&scope=thread-states%3Aalice&scope=trail-run%3A{run}"));
+    let path = f.path(&format!(
+        "/events?stream={stream}&scope=thread-states%3Aalice&scope=thread%3A{thread}&scope=trail-run%3A{run}"
+    ));
     let (mut sender, conn) = http1::handshake(TokioIo::new(TcpStream::connect(address).await.unwrap())).await.unwrap();
     let connection = tokio::spawn(conn);
     let response = sender.send_request(signed("GET", &path, &jwt, &key, b"")).await.unwrap();
@@ -1050,8 +1065,11 @@ async fn mixed_messaging_and_trail_snapshots_share_a_cursor_and_replay_without_s
     let mut body = response.into_body();
     let first = next_frame(&mut body).await;
     let second = next_frame(&mut body).await;
+    let third = next_frame(&mut body).await;
     assert!(first.contains("thread-states:alice"), "{first}");
-    assert!(second.contains("trail_progress"), "{second}");
+    assert!(second.contains(&format!("thread:{thread}")), "{second}");
+    assert!(third.contains("trail_progress"), "{third}");
+    assert_mixed_thread_entities(&second, &approval, approval_seq, &decision, decision_seq);
     let codec = service.colony(&f.account.public_key()).unwrap().cursor_codec().unwrap();
     let cursor = |frame: &str| frame.lines().find_map(|line| line.strip_prefix("id: ")).unwrap().to_owned();
     let decoded = codec
@@ -1062,12 +1080,21 @@ async fn mixed_messaging_and_trail_snapshots_share_a_cursor_and_replay_without_s
         .decode_colony(&cursor(&second), "ants-server", &f.account.public_key(), &principal(&f, &key, &jwt).cursor())
         .unwrap();
     assert!(decoded.scopes.contains_key("thread-states:alice"));
+    assert!(decoded.scopes.contains_key(&format!("thread:{thread}")));
+    assert!(!decoded.scopes.contains_key(&format!("trail-run:{run}")));
+    let decoded = codec
+        .decode_colony(&cursor(&third), "ants-server", &f.account.public_key(), &principal(&f, &key, &jwt).cursor())
+        .unwrap();
+    assert!(decoded.scopes.contains_key("thread-states:alice"));
+    assert!(decoded.scopes.contains_key(&format!("thread:{thread}")));
     assert!(decoded.scopes.contains_key(&format!("trail-run:{run}")));
     let generic = api::Cursor { server: service.state.server.clone(), ..decoded };
     let token = service.state.cursor.colony(&generic).unwrap();
     drop(body);
-    let path =
-        f.path(&format!("/events?stream={}&scope=thread-states%3Aalice&scope=trail-run%3A{run}", Uuid::new_v4()));
+    let path = f.path(&format!(
+        "/events?stream={}&scope=thread-states%3Aalice&scope=thread%3A{thread}&scope=trail-run%3A{run}",
+        Uuid::new_v4()
+    ));
     let mut request = signed("GET", &path, &jwt, &key, b"");
     request.headers_mut().insert("last-event-id", token.parse().unwrap());
     let (mut sender, conn) = http1::handshake(TokioIo::new(TcpStream::connect(address).await.unwrap())).await.unwrap();
@@ -1078,6 +1105,26 @@ async fn mixed_messaging_and_trail_snapshots_share_a_cursor_and_replay_without_s
     reconnect.abort();
     connection.abort();
     task.abort();
+}
+
+fn assert_mixed_thread_entities(
+    frame: &str,
+    approval: &ants_proto::ApprovalRequest,
+    approval_seq: u64,
+    decision: &ants_proto::ApprovalDecision,
+    decision_seq: u64,
+) {
+    let data = frame.lines().find_map(|line| line.strip_prefix("data: ")).unwrap();
+    let data: serde_json::Value = serde_json::from_str(data).unwrap();
+    let entities = data["entities"].as_array().unwrap();
+    assert_eq!(entities.len(), 2);
+    assert_eq!(entities[0]["key"], approval.id.to_string());
+    assert_eq!(entities[0]["rev"], approval_seq);
+    assert_eq!(entities[0]["body"], serde_json::to_value(approval).unwrap());
+    assert_eq!(entities[1]["key"], format!("dec10000-0000-0000-0000-{decision_seq:012x}"));
+    assert_eq!(entities[1]["rev"], decision_seq);
+    assert_eq!(entities[1]["body"], serde_json::to_value(decision).unwrap());
+    assert_ne!(entities[0]["key"], entities[1]["key"]);
 }
 
 #[tokio::test]

@@ -30,6 +30,11 @@ porting the commands remains with `ants-jbg.19`; `ants-jbg.19.2` tracks the cont
 `ants tools approve --rule` explicitly refuses: the public API cannot edit local config or reload a daemon.
 `ants tools reject ID --note TEXT` sends a note after the rejection succeeds.
 `ants digest [--since DUR]` waits for and prints the summary; `24h` is the default and `0` includes all retained entries.
+`ants thread tldr THREAD [--new] [--json]` prints the stored thread summary as JSON, asks the configured summary ant
+when missing or stale, and asks again even when current with `--new`. An empty thread or a reply without a summary fails;
+another ant's reply claiming to be the configured ant and forged channel posts, notes or messages on another subject
+family are ignored; without `--new`,
+a current summary stored by another writer while waiting is reused.
 `ants remind set TARGET WHEN [NOTE...]` accepts a thread or message id and a relative time, RFC 3339, `tomorrow` (09:00
 local), or local `HH:MM`/`YYYY-MM-DDTHH:MM`.
 

@@ -38,7 +38,12 @@ before creating the destination; sealed attachments are opened with the receivin
 original name by default. An existing destination is never overwritten. `ants withdraw ANT MESSAGE [--thread THREAD]`
 withdraws a queued message; the thread is read from the message when omitted.
 `ants thread title`, `done`, `undone`, `pin`, `unpin`, `archive`, `unarchive`, `mute` and `unmute` write public
-thread or notification state. `ants thread tldr` reads a stored summary; generation and refresh remain unported.
+thread or notification state. `ants thread tldr THREAD [--new] [--json]` reuses a current stored summary, otherwise
+asks the configured `summary_ant` and stores its reply; `--new` asks even when current. An empty thread fails without
+asking; a reply from the requested ant without a summary fails without replacing the stored one. A reply published by
+another ant claiming to be the requested ant is ignored. Forged channel posts, notes and messages published under
+another subject family never enter the prompt.
+Without `--new`, a current summary another writer stores while waiting wins.
 `ants notify status|snooze|resume` changes public notification preferences; `ants spend [ANT] [--days N] [--thread THREAD]`
 reads spend without local caps; `ants digest [--since DUR]` asks the configured `summary_ant` (default
 `system-messenger`) to summarize active threads, waits for its reply and prints it (or `no entries`); `24h` is the
@@ -161,7 +166,7 @@ rejection succeeds.
 | `ants thread title THREAD [TEXT...] [--clear]` | Print, set (1–120 chars, shared across humans), or clear a thread title; sealed for both humans' devices on sealed DM threads. |
 | `ants thread done` / `undone THREAD` | Mark a thread done or clear its done state for every human; a later message, post, or note reopens it. |
 | `ants thread pin` / `unpin` / `archive` / `unarchive THREAD` | Pin or archive a thread for the CLI human across devices (mutually exclusive; unarchiving an `auto-archived` thread keeps it another `auto_archive` period). |
-| `ants thread tldr THREAD [--new] [--json]` | Print the thread's stored TL;DR while current, else ask `[cli]` `summary_ant` for one (≤ 120 words) and store it ([config.md](config/summaries.md#catch-up-summaries)). |
+| `ants thread tldr THREAD [--new] [--json]` | Print the thread's stored TL;DR while current, else ask `[cli]` `summary_ant` for one (≤ 120 words) and store it; `--new` asks anyway. The independent CLI prints the summary object with or without `--json`; an empty thread or a reply without a summary fails without storing anything ([config.md](config/summaries.md#catch-up-summaries)). |
 | `ants digest [--since DUR]` | Ask `[cli]` `summary_ant` for a digest of threads active within `--since` (default `24h`, `0` all); stored nowhere. |
 | `ants thread mute` / `unmute THREAD [--for DUR]` | Mute push notifications for `THREAD` across devices (default `30d`, max `365d`), or unmute ([webhooks.md](webhooks.md#quiet-hours-snooze-and-muted-threads)). |
 | `ants trail save FILE [--name NAME]` | Save the [trail](trails.md) of a `.py` file for the colony in `ants_trails`, under its meta's `name` or `--name` (1–64 of `a-z0-9-`, not starting with `-`; a UUID is refused, as `ants trail show` reads one as a run's id), with the human and time that saved it. The file is checked, not run: it must compile (a syntax error prints the traceback with its line) and start with its literal `meta`, each of its meta's `waypoints` a described [place](trails.md#places) naming a top-level `async def` taking one state or, freehand, none, with no steps at its top level; a check failing names what is wrong. Replaces a saved trail of the same name, an ant's included (ants save theirs with the `save_trail` tool), and says whose it replaced, the human becoming its saver. Human creds. |

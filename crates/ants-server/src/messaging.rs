@@ -72,8 +72,8 @@ pub(crate) async fn handle(
             let id = uuid(5)?;
             let message =
                 find_message(js, principal, Some(id), None, MessageRange::default(), 1, MessageMode::Messages).await?;
-            let (rev, value) = message.into_iter().next().ok_or_else(|| failure(ErrorCode::NotFound))?;
-            with_rev(json(value)?, rev)
+            let message = message.into_iter().next().ok_or_else(|| failure(ErrorCode::NotFound))?;
+            with_rev(json(message.body)?, message.rev)
         }
         ("GET", "/v1/colonies/{c}/threads/{t}/messages") => thread_messages(&request).await,
         ("GET", "/v1/colonies/{c}/threads/{t}/links") => thread_links(&request).await,
@@ -1114,6 +1114,12 @@ struct MessageRange {
     through: Option<u64>,
 }
 
+struct FoundMessage {
+    rev: u64,
+    subject: String,
+    body: serde_json::Value,
+}
+
 impl MessageRange {
     fn through(after: Option<u64>, head: u64) -> Self {
         Self { after, through: Some(head) }
@@ -1128,14 +1134,16 @@ async fn find_message(
     range: MessageRange,
     limit: usize,
     mode: MessageMode,
-) -> ApiResult<Vec<(u64, serde_json::Value)>> {
+) -> ApiResult<Vec<FoundMessage>> {
     let MessageRange { after, through } = range;
     let last = if let Some(last) = through {
         last
     } else {
         reading::last_sequence(js, "", Reading::Gets, STREAM).await.map_err(unavailable)?
     };
-    let mut found = Vec::new();
+    let mut found = Vec::<FoundMessage>::new();
+    let mut requests: HashMap<(UserId, Uuid), Option<ThreadId>> = HashMap::new();
+    let mut decisions = HashMap::new();
     for filter in message_filters(principal, id, thread, mode) {
         reading::read_back_until(
             js,
@@ -1148,30 +1156,38 @@ async fn find_message(
                 })
             },
             last,
-            |seq, _, subject, payload| {
+            |seq, stored_at, subject, payload| {
                 if ((thread.is_some() && !matches!(mode, MessageMode::ThreadReplay))
                     || matches!(mode, MessageMode::Inbox))
                     && after.is_some_and(|after| seq >= after)
                 {
                     return ControlFlow::Continue(());
                 }
-                if !can_read(principal, subject) || found.iter().any(|(s, _)| *s == seq) {
+                if !can_read(principal, subject) || found.iter().any(|message| message.rev == seq) {
                     return ControlFlow::Continue(());
                 }
-                let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload) else {
+                let Ok(message) = serde_json::from_slice::<api::Message>(payload) else {
                     return ControlFlow::Continue(());
                 };
+                if !message_on_subject(&message, subject) {
+                    return ControlFlow::Continue(());
+                }
                 if let Some(id) = id
-                    && value.get("id").and_then(serde_json::Value::as_str).and_then(|s| Uuid::parse_str(s).ok())
-                        != Some(id)
+                    && message_id(&message) != Some(id)
                 {
                     return ControlFlow::Continue(());
                 }
-                if let Some(thread) = thread {
-                    let thread_id = value.get("thread_id").and_then(serde_json::Value::as_str).or_else(|| {
-                        value.get("envelope").and_then(|e| e.get("thread_id")).and_then(serde_json::Value::as_str)
-                    });
-                    if thread_id != Some(thread.as_str()) {
+                if thread.is_some()
+                    && let api::Message::ApprovalRequest(request) = &message
+                {
+                    requests.insert((request.ant.clone(), request.id), Some(request.thread_id.clone()));
+                }
+                if let Some(thread) = thread
+                    && message_thread(&message) != Some(thread)
+                {
+                    if let api::Message::ApprovalDecision(decision) = &message {
+                        decisions.insert(seq, (decision.ant.clone(), decision.request_id));
+                    } else {
                         return ControlFlow::Continue(());
                     }
                 }
@@ -1180,13 +1196,18 @@ async fn find_message(
                 {
                     return ControlFlow::Continue(());
                 }
-                if let Ok(e) = serde_json::from_value::<Envelope>(value.clone())
-                    && (subject::parse_inbox(subject).is_some() || subject::parse_notes(subject).is_some())
-                    && e.check_subject(subject).is_err()
-                {
+                let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(payload) else {
                     return ControlFlow::Continue(());
+                };
+                if ((thread.is_some() && matches!(mode, MessageMode::Messages)) || matches!(mode, MessageMode::Inbox))
+                    && let Some(object) = value.as_object_mut()
+                {
+                    object.insert(
+                        "stored_at".into(),
+                        serde_json::json!(chrono::DateTime::<chrono::Utc>::from(stored_at)),
+                    );
                 }
-                found.push((seq, value));
+                found.push(FoundMessage { rev: seq, subject: subject.to_owned(), body: value });
                 if id.is_some() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
             },
         )
@@ -1196,7 +1217,19 @@ async fn find_message(
             break;
         }
     }
-    found.sort_by_key(|(seq, _)| *seq);
+    if let Some(thread) = thread {
+        filter_decisions(js, thread, mode, last, &mut found, &mut requests, &decisions).await?;
+    }
+    Ok(message_page(found, thread, limit, mode))
+}
+
+fn message_page(
+    mut found: Vec<FoundMessage>,
+    thread: Option<&ThreadId>,
+    limit: usize,
+    mode: MessageMode,
+) -> Vec<FoundMessage> {
+    found.sort_by_key(|message| message.rev);
     if (thread.is_some() && !matches!(mode, MessageMode::ThreadReplay))
         || matches!(
             mode,
@@ -1211,19 +1244,119 @@ async fn find_message(
     if matches!(mode, MessageMode::LatestThread | MessageMode::LatestInbox | MessageMode::LatestMessages) {
         found.reverse();
     }
-    Ok(found)
+    found
 }
 
-fn page(messages: Vec<(u64, serde_json::Value)>) -> ApiResult<Response<Body>> {
-    let next_cursor = messages.last().map(|(seq, _)| seq.to_string());
+async fn filter_decisions(
+    js: &jetstream::Context,
+    thread: &ThreadId,
+    mode: MessageMode,
+    last: u64,
+    found: &mut Vec<FoundMessage>,
+    requests: &mut HashMap<(UserId, Uuid), Option<ThreadId>>,
+    decisions: &HashMap<u64, (UserId, Uuid)>,
+) -> ApiResult<()> {
+    if matches!(mode, MessageMode::ThreadReplay) {
+        for (ant, request) in decisions.values() {
+            if let std::collections::hash_map::Entry::Vacant(entry) = requests.entry((ant.clone(), *request)) {
+                let known = approval_thread(js, ant, *request, last).await?;
+                entry.insert(known);
+            }
+        }
+    }
+    found.retain(|message| {
+        decisions
+            .get(&message.rev)
+            .is_none_or(|key| requests.get(key).is_some_and(|known| known.as_ref() == Some(thread)))
+    });
+    Ok(())
+}
+
+async fn approval_thread(
+    js: &jetstream::Context,
+    ant: &UserId,
+    request: Uuid,
+    last: u64,
+) -> ApiResult<Option<ThreadId>> {
+    let mut thread = None;
+    reading::read_back_until(js, &subject::approvals(ant), DeliverPolicy::All, last, |_, _, subject, payload| {
+        let Ok(api::Message::ApprovalRequest(approval)) = serde_json::from_slice::<api::Message>(payload) else {
+            return ControlFlow::Continue(());
+        };
+        if approval.id != request || approval.check_subject(subject).is_err() {
+            return ControlFlow::Continue(());
+        }
+        thread = Some(approval.thread_id);
+        ControlFlow::Break(())
+    })
+    .await
+    .map_err(unavailable)?;
+    Ok(thread)
+}
+
+fn message_on_subject(message: &api::Message, subject: &str) -> bool {
+    match message {
+        api::Message::Envelope(message) => {
+            subject::parse_inbox(subject).is_some() && message.check_subject(subject).is_ok()
+        }
+        api::Message::Channel(message) => {
+            subject::parse_chan(subject).is_some() && message.check_subject(subject).is_ok()
+        }
+        api::Message::Notes(message) => {
+            subject::parse_notes(subject).is_some() && message.check_subject(subject).is_ok()
+        }
+        api::Message::ApprovalRequest(message) => {
+            subject::parse_approvals(subject).is_some_and(|(_, request)| request.is_none())
+                && message.check_subject(subject).is_ok()
+        }
+        api::Message::ApprovalDecision(message) => {
+            subject::parse_approvals(subject).is_some_and(|(_, request)| request.is_some())
+                && message.subject() == subject
+        }
+        api::Message::Dead(message) => subject::parse_dead(subject).is_some() && message.subject() == subject,
+        api::Message::Timeline(message) => {
+            subject::parse_timeline(subject).is_some() && message.check_subject(subject).is_ok()
+        }
+        api::Message::Admin(message) => {
+            subject::parse_admin_order(subject).is_some() && message.subjects().iter().any(|own| own == subject)
+        }
+    }
+}
+
+fn message_id(message: &api::Message) -> Option<Uuid> {
+    match message {
+        api::Message::Envelope(message) => Some(message.id),
+        api::Message::Channel(message) => Some(message.id),
+        api::Message::Notes(message) => Some(message.id),
+        api::Message::ApprovalRequest(message) => Some(message.id),
+        api::Message::Admin(message) => Some(message.id),
+        api::Message::ApprovalDecision(_) | api::Message::Dead(_) | api::Message::Timeline(_) => None,
+    }
+}
+
+fn message_thread(message: &api::Message) -> Option<&ThreadId> {
+    match message {
+        api::Message::Envelope(message) => Some(&message.thread_id),
+        api::Message::Channel(message) => Some(&message.thread_id),
+        api::Message::Notes(message) => Some(&message.thread_id),
+        api::Message::ApprovalRequest(message) => Some(&message.thread_id),
+        api::Message::Dead(message) => message.envelope.as_ref().map(|message| &message.thread_id),
+        api::Message::Timeline(message) => Some(&message.thread_id),
+        api::Message::ApprovalDecision(_) | api::Message::Admin(_) => None,
+    }
+}
+
+fn page(messages: Vec<FoundMessage>) -> ApiResult<Response<Body>> {
+    let next_cursor = messages.last().map(|message| message.rev.to_string());
     json(api::Page {
         items: messages
             .into_iter()
-            .map(|(seq, mut value)| {
-                if let Some(object) = value.as_object_mut() {
-                    object.insert("seq".into(), seq.into());
+            .map(|message| {
+                let mut body = message.body;
+                if let Some(object) = body.as_object_mut() {
+                    object.insert("seq".into(), message.rev.into());
                 }
-                value
+                body
             })
             .collect::<Vec<_>>(),
         next_cursor,
@@ -1521,7 +1654,7 @@ async fn scope_snapshot(
             let entries =
                 find_message(js, principal, None, Some(&thread), MessageRange::through(after, head), limit, mode)
                     .await?;
-            (api::EntityKind::Message, entries.into_iter().map(|(rev, body)| message_entity(rev, body)).collect(), head)
+            (api::EntityKind::Message, entries.into_iter().filter_map(message_entity).collect(), head)
         }
         Some(("inbox", human)) => {
             let human = human.parse::<UserId>().map_err(|_| failure(ErrorCode::InvalidRequest))?;
@@ -1532,7 +1665,7 @@ async fn scope_snapshot(
                 if after.is_some() { (MessageMode::InboxReplay, usize::MAX) } else { (MessageMode::LatestInbox, 100) };
             let entries =
                 find_message(js, principal, None, None, MessageRange::through(after, head), limit, mode).await?;
-            (api::EntityKind::Message, entries.into_iter().map(|(rev, body)| message_entity(rev, body)).collect(), head)
+            (api::EntityKind::Message, entries.into_iter().filter_map(message_entity).collect(), head)
         }
         Some(("channel", channel)) => {
             let channel = channel.parse::<ChannelId>().map_err(|_| failure(ErrorCode::InvalidRequest))?;
@@ -1548,8 +1681,9 @@ async fn scope_snapshot(
                     if subject::parse_chan(subject).is_some_and(|(id, _)| id == channel)
                         && can_read(principal, subject)
                         && let Ok(body) = serde_json::from_slice::<serde_json::Value>(payload)
+                        && let Some(entity) = message_entity(FoundMessage { rev, subject: subject.to_owned(), body })
                     {
-                        entries.push(message_entity(rev, body));
+                        entries.push(entity);
                     }
                     ControlFlow::Continue(())
                 },
@@ -1567,7 +1701,7 @@ async fn scope_snapshot(
                 if after.is_some() { (MessageMode::Messages, usize::MAX) } else { (MessageMode::LatestMessages, 100) };
             let entries =
                 find_message(js, principal, None, None, MessageRange::through(after, head), limit, mode).await?;
-            (api::EntityKind::Message, entries.into_iter().map(|(rev, body)| message_entity(rev, body)).collect(), head)
+            (api::EntityKind::Message, entries.into_iter().filter_map(message_entity).collect(), head)
         }
         _ if name == "reactions" => (api::EntityKind::Reaction, Vec::new(), head),
         _ => return Ok(None),
@@ -1668,17 +1802,9 @@ async fn thread_state_entities(
     Ok((entities, latest.upto))
 }
 
-fn message_entity(rev: u64, body: serde_json::Value) -> api::Entity {
-    let key = ["id", "request_id", "message"]
-        .into_iter()
-        .find_map(|field| body.get(field).and_then(serde_json::Value::as_str))
-        .map(str::to_owned)
-        .or_else(|| {
-            body.get("envelope").and_then(|e| e.get("id")).and_then(serde_json::Value::as_str).map(str::to_owned)
-        })
-        .or_else(|| body.get("log_seq").and_then(serde_json::Value::as_u64).map(|seq| format!("dead:{seq}")))
-        .unwrap_or_else(|| rev.to_string());
-    api::Entity { kind: api::EntityKind::Message, key, rev, body: Some(body) }
+fn message_entity(message: FoundMessage) -> Option<api::Entity> {
+    let (key, _, _, _) = crate::events::message_key(&message.subject, Some(&message.body), message.rev)?;
+    Some(api::Entity { kind: api::EntityKind::Message, key, rev: message.rev, body: Some(message.body) })
 }
 
 fn kind_name(_: api::EntityKind) -> &'static str {

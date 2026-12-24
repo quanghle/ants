@@ -147,6 +147,27 @@ fn independent_command_families_refuse_unknown_flags() {
 }
 
 #[test]
+fn thread_tldr_help_names_refresh_and_refuses_unknown_flags() {
+    let output = Command::new(env!("CARGO_BIN_EXE_ants")).args(["thread", "--help"]).output().unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.contains("--new"), "{help}");
+    for (args, reason) in [
+        (vec!["thread", "tldr", "--unknown-option"], "unexpected argument"),
+        (vec!["thread", "tldr", "--new", "thread", "value"], "takes only a thread"),
+        (vec!["thread", "show", "--new", "thread"], "only applies to thread tldr"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ants")).args(args).output().unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(reason),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn ant_and_team_refuse_options_for_other_operations_before_connecting() {
     for (args, invalid) in [
         (vec!["ant", "retire", "bob", "--check"], "--check"),

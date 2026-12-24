@@ -171,9 +171,22 @@ Another device of the same human is an independent credential when no response i
 board commands use these operations; task mutations still go through `POST …/tasks/requests`.
 
 Messaging reads use `GET …/messages/{id}`, `GET …/threads/{t}/messages?after=&limit=` and `GET …/inbox?cursor=&limit=`.
-An inbox is confined to its authenticated recipient; human, admin, web and assistant reads may traverse the colony. A message
+Public message lookup and thread history decode stored payloads as the clients' `Message` type and validate that type
+against its actual subject: inbox `Envelope` must match its sender and webhook flag; channel `ChannelPost` its channel,
+sender and webhook flag; `NotesPost` its thread and sender; `ApprovalRequest` and `ApprovalDecision` their ant and, for a
+decision, request ID; `DeadLetter` its ant; `Timeline` its thread and ant; and `AdminOrder` its ant and machine (either
+machine for a move). A body is read as the first `Message` variant it matches; if that variant does not belong on the
+subject, the message is omitted from direct lookup, thread history and thread replay. An inbox is confined to its
+authenticated recipient; human, admin, web and assistant reads may traverse the colony. A message
 write pins its sender to the authenticated principal and its id to `Idempotency-Key`. The service keeps the first
 successful response for repeated writes with the same key and bytes; a changed body returns `409 idempotency_conflict`.
+Thread replay includes an approval decision only when its request belongs to that thread, even if the request was
+stored before the cursor; a decision for another thread is omitted. Public messaging SSE snapshots and replay keep
+the request and decision as separate entities: a request uses its `id`, while a decision uses a sequence-based UUID
+in the `dec1` namespace (the stored stream sequence in its low 64 bits), derived from its subject rather than any
+extra `id` field. The decision retains `request_id` and any extra fields in its body; its key and revision are the
+same in fresh snapshots, replay and live changes. Timeline and dead-letter records likewise use sequence-based UUIDs
+(`feed` and `dead`), not the ID of their referenced message.
 `GET …/messages` remains history, with its own cursor and limit. `GET …/messages/search` searches stored messages by `from`, `to`, `channel`, `type` (repeat
 or comma-separate `message`, `escalation`, `mention`, `post`, `note`, `approval`, `decision`, `dead`), `grep`,
 `since` and `until`. Times are RFC 3339 or UTC dates, or durations back from now such as `2h`; `0` removes the bound.
@@ -195,11 +208,15 @@ never allow cross-human access. Forged inbox messages and channel posts are omit
 continues below the last item's place; a thread that moves ahead during a walk belongs to the next fresh read.
 Thread items carry the stored `ThreadTitle` (including ciphertext), the first ant's `suggestion` (`ant`, `text`),
 and a `sealed` flag for a sealed human-to-human message; any reader with a key may open a title itself.
+`GET …/threads/{t}/messages`, `GET …/inbox` and `GET …/messages` include `stored_at`, the stream's storage time, beside
+`seq`; it is not the sender's timestamp.
 `GET …/threads/{t}` returns shared `ThreadMetadata`; `GET`/`PUT`/`DELETE …/threads/{t}/title` and
 `…/threads/{t}/summary` address the title and TL;DR separately. A missing individual value is `404`; a missing
-aggregate field is omitted. `PUT` takes the owning wire type, checks its thread and attribution, and accepts
+aggregate field is omitted. The individual `GET` returns a quoted `ETag` even on `404`: `"0"` for a key never written,
+or the delete tombstone's revision. `PUT` takes the owning wire type, checks its thread and attribution, and accepts
 `If-Match`; deletes use `If-Match` and return `204`. The aggregate has no `ETag`; individual values give their own
-revisions. Ants may read titles, but not summaries; assistants may set
+revisions. Use the revision from `GET`, including a `404`, to guard the first creation. Ants may read titles, but not
+summaries; assistants may set
 metadata for their human, and web devices read only. Titles on sealed threads must be sealed and can only be set by
 one of the humans on that thread; any human or assistant may delete a title under the existing bus rights. The service never decrypts titles.
 `GET …/channels` lists channel entries in channel order and `GET …/channels/{name}` returns the named entry and its

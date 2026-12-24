@@ -540,7 +540,9 @@ async fn messaging_metadata_channels_and_notifications_enforce_roles_and_revisio
     let aggregate = f.path(&format!("/threads/{thread}"));
     let body = serde_json::to_vec(&ThreadTitle::new(thread.clone(), "Shared title", "alice".parse().unwrap()).unwrap())
         .unwrap();
-    assert_eq!(call(&f, "GET", &title_path, &alice_jwt, &alice, b"", None).await.0, StatusCode::NOT_FOUND);
+    let (status, headers, _) = call(&f, "GET", &title_path, &alice_jwt, &alice, b"", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(headers["etag"], "\"0\"");
     assert_eq!(call(&f, "GET", &aggregate, &ant_jwt, &ant, b"", None).await.2["thread_id"], thread.to_string());
     assert_eq!(call(&f, "PUT", &title_path, &web_jwt, &web, &body, None).await.0, StatusCode::FORBIDDEN);
     assert_eq!(call(&f, "PUT", &title_path, &bob_jwt, &bob, &body, None).await.0, StatusCode::FORBIDDEN);
@@ -566,6 +568,9 @@ async fn messaging_metadata_channels_and_notifications_enforce_roles_and_revisio
     };
     let summary_body = serde_json::to_vec(&summary).unwrap();
     assert_eq!(call(&f, "GET", &summary_path, &ant_jwt, &ant, b"", None).await.0, StatusCode::FORBIDDEN);
+    let (status, headers, _) = call(&f, "GET", &summary_path, &alice_jwt, &alice, b"", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(headers["etag"], "\"0\"");
     assert_eq!(call(&f, "PUT", &summary_path, &assistant_jwt, &assistant, &summary_body, None).await.0, StatusCode::OK);
     assert_eq!(call(&f, "GET", &summary_path, &assistant_jwt, &assistant, b"", None).await.0, StatusCode::OK);
     assert_eq!(call(&f, "PUT", &summary_path, &bob_jwt, &bob, &summary_body, None).await.0, StatusCode::OK);
@@ -579,31 +584,52 @@ async fn messaging_metadata_channels_and_notifications_enforce_roles_and_revisio
         call(&f, "DELETE", &summary_path, &alice_jwt, &alice, b"", Some(headers["etag"].to_str().unwrap())).await.0,
         StatusCode::NO_CONTENT
     );
-    assert_eq!(call(&f, "GET", &summary_path, &alice_jwt, &alice, b"", None).await.0, StatusCode::NOT_FOUND);
-    let assisted = ThreadTitle::new(thread.clone(), "Assisted", "pa".parse().unwrap())
+    let (status, headers, _) = call(&f, "GET", &summary_path, &alice_jwt, &alice, b"", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let deleted = headers["etag"].to_str().unwrap().to_owned();
+    assert_ne!(deleted, "\"0\"");
+    assert_eq!(
+        call(&f, "PUT", &summary_path, &alice_jwt, &alice, &summary_body, Some("\"0\"")).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        call(&f, "PUT", &summary_path, &alice_jwt, &alice, &summary_body, Some(&deleted)).await.0,
+        StatusCode::OK
+    );
+    assert_assisted_title(&f, &assistant, &assistant_jwt, &thread).await;
+    assert_suggested_title(&f, &js, &alice, &alice_jwt, &bob, &bob_jwt).await;
+    channels_and_notifications(f, js, &thread).await;
+}
+
+async fn assert_assisted_title(f: &Fixture, assistant: &KeyPair, jwt: &str, thread: &ThreadId) {
+    let title = ThreadTitle::new(thread.clone(), "Assisted", "pa".parse().unwrap())
         .unwrap()
         .on_behalf(Some("alice".parse().unwrap()));
-    let assisted_body = serde_json::to_vec(&assisted).unwrap();
-    assert_eq!(call(&f, "PUT", &title_path, &assistant_jwt, &assistant, &assisted_body, None).await.0, StatusCode::OK);
-    assert_eq!(call(&f, "GET", &title_path, &assistant_jwt, &assistant, b"", None).await.2["title"], "Assisted");
+    let body = serde_json::to_vec(&title).unwrap();
+    let path = f.path(&format!("/threads/{thread}/title"));
+    assert_eq!(call(f, "PUT", &path, jwt, assistant, &body, None).await.0, StatusCode::OK);
+    assert_eq!(call(f, "GET", &path, jwt, assistant, b"", None).await.2["title"], "Assisted");
+}
 
-    let suggested_thread = ThreadId::generate();
-    let mut message =
-        Envelope::on_thread(suggested_thread.clone(), "dev-a".parse().unwrap(), "alice".parse().unwrap(), "reply");
+async fn assert_suggested_title(
+    f: &Fixture,
+    js: &async_nats::jetstream::Context,
+    alice: &KeyPair,
+    alice_jwt: &str,
+    bob: &KeyPair,
+    bob_jwt: &str,
+) {
+    let thread = ThreadId::generate();
+    let mut message = Envelope::on_thread(thread.clone(), "dev-a".parse().unwrap(), "alice".parse().unwrap(), "reply");
     message.title = Some("Suggested title".to_owned());
     js.publish(message.subject(), serde_json::to_vec(&message).unwrap().into()).await.unwrap().await.unwrap();
-    let suggested_path = f.path(&format!("/threads/{suggested_thread}/title"));
-    let suggested = ThreadTitle::new(suggested_thread.clone(), "Suggested title", message.from.clone()).unwrap();
-    let suggested_body = serde_json::to_vec(&suggested).unwrap();
-    assert_eq!(call(&f, "PUT", &suggested_path, &bob_jwt, &bob, &suggested_body, None).await.0, StatusCode::OK);
-    assert_eq!(call(&f, "PUT", &suggested_path, &alice_jwt, &alice, &suggested_body, None).await.0, StatusCode::OK);
-    assert_eq!(call(&f, "DELETE", &suggested_path, &alice_jwt, &alice, b"", None).await.0, StatusCode::NO_CONTENT);
-    assert_eq!(
-        call(&f, "PUT", &suggested_path, &alice_jwt, &alice, &suggested_body, None).await.0,
-        StatusCode::FORBIDDEN
-    );
-
-    channels_and_notifications(f, js, &thread).await;
+    let path = f.path(&format!("/threads/{thread}/title"));
+    let title = ThreadTitle::new(thread, "Suggested title", message.from).unwrap();
+    let body = serde_json::to_vec(&title).unwrap();
+    assert_eq!(call(f, "PUT", &path, bob_jwt, bob, &body, None).await.0, StatusCode::OK);
+    assert_eq!(call(f, "PUT", &path, alice_jwt, alice, &body, None).await.0, StatusCode::OK);
+    assert_eq!(call(f, "DELETE", &path, alice_jwt, alice, b"", None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(call(f, "PUT", &path, alice_jwt, alice, &body, None).await.0, StatusCode::FORBIDDEN);
 }
 
 async fn assert_done_marking_and_undo(
@@ -1592,6 +1618,503 @@ async fn search_stores(nats: &ants_test_support::NatsServer, f: &mut Fixture) ->
 
 async fn publish(js: &async_nats::jetstream::Context, subject: String, body: &impl serde::Serialize) -> u64 {
     js.publish(subject, serde_json::to_vec(body).unwrap().into()).await.unwrap().await.unwrap().sequence
+}
+
+#[tokio::test]
+async fn messaging_find_and_thread_history_validate_channel_and_notes_subjects() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    let js = search_stores(&nats, &mut f).await;
+    let human = KeyPair::new_user();
+    let jwt = f.jwt(&human, "alice", "human");
+    let alice: UserId = "alice".parse().unwrap();
+    let bob: UserId = "bob".parse().unwrap();
+    let thread = ThreadId::generate();
+    let message = Envelope::on_thread(thread.clone(), bob.clone(), alice.clone(), "valid inbox");
+    let message_seq = publish(&js, message.subject(), &message).await;
+    let note = ants_proto::NotesPost::new(thread.clone(), alice.clone(), "valid notes");
+    let note_seq = publish(&js, note.subject(), &note).await;
+    let post = ChannelPost::on_thread("ops".parse().unwrap(), thread.clone(), alice.clone(), "valid channel");
+    let post_seq = publish(&js, post.subject(), &post).await;
+    let webhook = ChannelPost::on_thread("ops".parse().unwrap(), thread.clone(), bob.clone(), "valid webhook");
+    let webhook = ChannelPost { webhook: true, ..webhook };
+    let webhook_seq = publish(&js, webhook.subject(), &webhook).await;
+    let forged_channel = ChannelPost::on_thread("dev".parse().unwrap(), thread.clone(), alice.clone(), "wrong channel");
+    publish(&js, ants_proto::subject::chan(&post.channel, &alice), &forged_channel).await;
+    let forged_sender = ChannelPost::on_thread("ops".parse().unwrap(), thread.clone(), bob.clone(), "wrong sender");
+    publish(&js, ants_proto::subject::chan(&post.channel, &alice), &forged_sender).await;
+    let forged_flag = ChannelPost::on_thread("ops".parse().unwrap(), thread.clone(), alice.clone(), "wrong flag");
+    publish(&js, ants_proto::subject::webhook_chan(&post.channel, &alice), &forged_flag).await;
+    let forged_note = ants_proto::NotesPost::new(thread.clone(), bob.clone(), "wrong notes sender");
+    publish(&js, ants_proto::subject::notes(&thread, &alice), &forged_note).await;
+    let forged_thread = ants_proto::NotesPost::new(ThreadId::generate(), alice.clone(), "wrong notes thread");
+    publish(&js, ants_proto::subject::notes(&thread, &alice), &forged_thread).await;
+    let forged_inbox = Envelope::on_thread(thread.clone(), bob.clone(), alice.clone(), "wrong inbox");
+    publish(&js, ants_proto::subject::inbox(&alice, &alice), &forged_inbox).await;
+    let timeline = ants_proto::Timeline::new(bob, thread.clone(), message.id, Vec::new(), 0);
+    let timeline_seq = publish(&js, timeline.subject(), &timeline).await;
+    for (id, expected) in [
+        (message.id, Some(message_seq)),
+        (note.id, Some(note_seq)),
+        (post.id, Some(post_seq)),
+        (webhook.id, Some(webhook_seq)),
+        (forged_channel.id, None),
+        (forged_sender.id, None),
+        (forged_flag.id, None),
+        (forged_note.id, None),
+        (forged_thread.id, None),
+        (forged_inbox.id, None),
+    ] {
+        let (status, headers, value) =
+            call(&f, "GET", &f.path(&format!("/messages/{id}")), &jwt, &human, b"", None).await;
+        if let Some(seq) = expected {
+            assert_eq!(status, StatusCode::OK, "{id}: {value}");
+            assert_eq!(headers["etag"], seq.to_string());
+            assert_eq!(value["id"], id.to_string());
+        } else {
+            assert_eq!(status, StatusCode::NOT_FOUND, "{id}: {value}");
+        }
+    }
+    let (status, _, value) =
+        call(&f, "GET", &f.path(&format!("/threads/{thread}/messages")), &jwt, &human, b"", None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let items = value["items"].as_array().unwrap();
+    assert_eq!(
+        items.iter().map(|v| v["seq"].as_u64().unwrap()).collect::<Vec<_>>(),
+        [timeline_seq, webhook_seq, post_seq, note_seq, message_seq]
+    );
+    assert_eq!(items[0]["message"], message.id.to_string());
+    assert_eq!(
+        items[1..].iter().map(|v| v["id"].as_str().unwrap()).collect::<Vec<_>>(),
+        [webhook.id.to_string(), post.id.to_string(), note.id.to_string(), message.id.to_string()]
+    );
+}
+
+#[tokio::test]
+async fn messaging_find_and_thread_history_validate_the_clients_wire_variant_for_every_family() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    let js = search_stores(&nats, &mut f).await;
+    let human = KeyPair::new_user();
+    let jwt = f.jwt(&human, "alice", "human");
+    let alice: UserId = "alice".parse().unwrap();
+    let bob: UserId = "bob".parse().unwrap();
+    let thread = ThreadId::generate();
+    let envelope = Envelope::on_thread(thread.clone(), alice.clone(), bob.clone(), "valid envelope");
+    let envelope_seq = publish(&js, envelope.subject(), &envelope).await;
+    let post = ChannelPost::on_thread("ops".parse().unwrap(), thread.clone(), alice.clone(), "valid post");
+    let post_seq = publish(&js, post.subject(), &post).await;
+    let note = ants_proto::NotesPost::new(thread.clone(), alice.clone(), "valid note");
+    let note_seq = publish(&js, note.subject(), &note).await;
+    let approval = ants_proto::ApprovalRequest::new(
+        bob.clone(),
+        thread.clone(),
+        ants_proto::ToolCall::default(),
+        Vec::new(),
+        std::time::Duration::from_secs(60),
+    );
+    let approval_seq = publish(&js, approval.subject(), &approval).await;
+    let decision = approval.decide(ants_proto::Verdict::AllowOnce);
+    let decision_seq = publish(&js, decision.subject(), &decision).await;
+    let dead = ants_proto::DeadLetter::of_envelope(
+        bob.clone(),
+        LogSeq::of_stream(envelope_seq),
+        3,
+        "failed",
+        envelope.clone(),
+    );
+    let dead_seq = publish(&js, dead.subject(), &dead).await;
+    let timeline = ants_proto::Timeline::new(bob.clone(), thread.clone(), envelope.id, Vec::new(), 0);
+    let timeline_seq = publish(&js, timeline.subject(), &timeline).await;
+    let (order, order_seq, move_order, move_seq) = publish_wire_orders_and_other_approval(&js, &alice, &bob).await;
+    publish_forged_message_families(&f, &js, &human, &jwt, &thread, &approval).await;
+
+    for (id, seq) in [
+        (envelope.id, envelope_seq),
+        (post.id, post_seq),
+        (note.id, note_seq),
+        (approval.id, approval_seq),
+        (order.id, order_seq),
+        (move_order.id, move_seq),
+    ] {
+        let (status, headers, value) =
+            call(&f, "GET", &f.path(&format!("/messages/{id}")), &jwt, &human, b"", None).await;
+        assert_eq!(status, StatusCode::OK, "{id}: {value}");
+        assert_eq!(headers["etag"], seq.to_string());
+    }
+    let (status, _, value) =
+        call(&f, "GET", &f.path(&format!("/threads/{thread}/messages")), &jwt, &human, b"", None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let items = value["items"].as_array().unwrap();
+    assert_eq!(
+        items.iter().map(|v| v["seq"].as_u64().unwrap()).collect::<Vec<_>>(),
+        [timeline_seq, dead_seq, decision_seq, approval_seq, note_seq, post_seq, envelope_seq]
+    );
+    assert_eq!(items[0]["message"], envelope.id.to_string());
+    assert_eq!(items[1]["envelope"]["id"], envelope.id.to_string());
+    assert_eq!(items[2]["request_id"], approval.id.to_string());
+    assert_eq!(items[3]["id"], approval.id.to_string());
+    assert_message_snapshot_keys(
+        &f,
+        &human,
+        &jwt,
+        &thread,
+        &[
+            (approval_seq, approval.id.to_string(), serde_json::to_value(&approval).unwrap()),
+            (
+                decision_seq,
+                format!("dec10000-0000-0000-0000-{decision_seq:012x}"),
+                serde_json::to_value(&decision).unwrap(),
+            ),
+            (order_seq, order.id.to_string(), serde_json::to_value(&order).unwrap()),
+            (
+                timeline_seq,
+                format!("feed0000-0000-0000-0000-{timeline_seq:012x}"),
+                serde_json::to_value(&timeline).unwrap(),
+            ),
+            (dead_seq, format!("dead0000-0000-0000-0000-{dead_seq:012x}"), serde_json::to_value(&dead).unwrap()),
+        ],
+    )
+    .await;
+}
+
+async fn publish_wire_orders_and_other_approval(
+    js: &async_nats::jetstream::Context,
+    alice: &UserId,
+    bob: &UserId,
+) -> (ants_proto::AdminOrder, u64, ants_proto::AdminOrder, u64) {
+    let order = ants_proto::AdminOrder::new(
+        alice.clone(),
+        "machine".parse().unwrap(),
+        bob.clone(),
+        ants_proto::AdminOp::Pause,
+        "credentials",
+    );
+    let order_seq = publish(js, order.subject(), &order).await;
+    let move_order = ants_proto::AdminOrder::new(
+        alice.clone(),
+        "source".parse().unwrap(),
+        bob.clone(),
+        ants_proto::AdminOp::Move {
+            to: "destination".parse().unwrap(),
+            settings: serde_json::Map::new(),
+            check: false,
+            ignore_missing: false,
+        },
+        "credentials",
+    );
+    let move_seq = publish(js, move_order.subjects()[1].clone(), &move_order).await;
+    let other_approval = ants_proto::ApprovalRequest::new(
+        bob.clone(),
+        ThreadId::generate(),
+        ants_proto::ToolCall::default(),
+        Vec::new(),
+        std::time::Duration::from_secs(60),
+    );
+    publish(js, other_approval.subject(), &other_approval).await;
+    let other_decision = other_approval.decide(ants_proto::Verdict::AllowOnce);
+    publish(js, other_decision.subject(), &other_decision).await;
+    (order, order_seq, move_order, move_seq)
+}
+
+async fn assert_message_snapshot_keys(
+    f: &Fixture,
+    human: &KeyPair,
+    jwt: &str,
+    thread: &ThreadId,
+    expected: &[(u64, String, Value)],
+) {
+    assert_ne!(expected[0].1, expected[1].1);
+    let mut snapshot = sse(f, human, jwt, "&scope=messages", Uuid::new_v4(), None).await;
+    snapshot.body_mut().frame().await.unwrap().unwrap();
+    let (_, name, value) = event(snapshot.body_mut()).await;
+    assert_eq!(name, "snapshot");
+    let entities = value["entities"].as_array().unwrap();
+    for (rev, key, body) in expected {
+        let entity = entities.iter().find(|v| v["rev"] == *rev).unwrap();
+        assert_eq!(entity["key"], *key);
+        assert_eq!(entity["body"], *body);
+    }
+    let who = principal(f, human, jwt);
+    let colony = f.service.colony(&f.account.public_key()).unwrap();
+    for scope in ["messages".to_owned(), format!("thread:{thread}")] {
+        let scopes = [ants_proto::api::Scope::new(scope).unwrap()];
+        let frames = messaging::snapshots(&f.service.state, &who, &colony, &scopes, None).await.unwrap();
+        let (_, _, direct) = messaging_frame(&frames[0]);
+        let entities = direct["entities"].as_array().unwrap();
+        for (rev, key, body) in expected {
+            if scopes[0].as_str().starts_with("thread:") && body.get("machine").is_some() {
+                continue;
+            }
+            let entity = entities.iter().find(|v| v["rev"] == *rev).unwrap();
+            assert_eq!(entity["key"], *key);
+            assert_eq!(entity["body"], *body);
+        }
+        let keys = entities.iter().map(|v| v["key"].as_str().unwrap()).collect::<std::collections::HashSet<_>>();
+        assert_eq!(keys.len(), entities.len());
+    }
+}
+
+#[tokio::test]
+async fn messaging_approval_decision_extra_id_keeps_subject_key_in_snapshots_replay_and_live() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    let js = search_stores(&nats, &mut f).await;
+    let human = KeyPair::new_user();
+    let jwt = f.jwt(&human, "alice", "human");
+    let bob: UserId = "bob".parse().unwrap();
+    let thread = ThreadId::generate();
+    let request = ants_proto::ApprovalRequest::new(
+        bob,
+        thread.clone(),
+        ants_proto::ToolCall::default(),
+        Vec::new(),
+        std::time::Duration::from_secs(60),
+    );
+    let request_seq = publish(&js, request.subject(), &request).await;
+    let scope = format!("&scope=thread:{thread}");
+    let mut stream = sse(&f, &human, &jwt, &scope, Uuid::new_v4(), None).await;
+    let (cursor, name, snapshot) = initial_event(stream.body_mut()).await;
+    assert_eq!(name, "snapshot");
+    assert_eq!(snapshot["entities"][0]["key"], request.id.to_string());
+    assert_eq!(snapshot["entities"][0]["rev"], request_seq);
+    let mut decision = serde_json::to_value(request.decide(ants_proto::Verdict::AllowOnce)).unwrap();
+    decision["id"] = serde_json::json!(request.id);
+    assert!(matches!(
+        serde_json::from_value::<ants_proto::api::Message>(decision.clone()).unwrap(),
+        ants_proto::api::Message::ApprovalDecision(_)
+    ));
+    let decision_seq = publish(&js, request.decision_subject(), &decision).await;
+    let key = format!("dec10000-0000-0000-0000-{decision_seq:012x}");
+    assert_ne!(key, request.id.to_string());
+    let (_, name, live) = initial_event(stream.body_mut()).await;
+    assert_eq!(name, "change");
+    assert_eq!(live["key"], key);
+    assert_eq!(live["rev"], decision_seq);
+    assert_eq!(live["body"], decision);
+    let mut replay = sse(&f, &human, &jwt, &scope, Uuid::new_v4(), cursor.as_deref()).await;
+    let (_, name, replayed) = initial_event(replay.body_mut()).await;
+    assert_eq!(name, "change");
+    assert_eq!(replayed["key"], key);
+    assert_eq!(replayed["rev"], decision_seq);
+    assert_eq!(replayed["body"], decision);
+    for scope in [format!("thread:{thread}"), "messages".to_owned()] {
+        let scopes = [ants_proto::api::Scope::new(scope).unwrap()];
+        let who = principal(&f, &human, &jwt);
+        let colony = f.service.colony(&f.account.public_key()).unwrap();
+        let frames = messaging::snapshots(&f.service.state, &who, &colony, &scopes, None).await.unwrap();
+        let (_, _, fresh) = messaging_frame(&frames[0]);
+        let entities = fresh["entities"].as_array().unwrap();
+        let request_entity = entities.iter().find(|entity| entity["rev"] == request_seq).unwrap();
+        assert_eq!(request_entity["key"], request.id.to_string());
+        assert_eq!(request_entity["body"], serde_json::to_value(&request).unwrap());
+        let decision_entity = entities.iter().find(|entity| entity["rev"] == decision_seq).unwrap();
+        assert_eq!(decision_entity["key"], key);
+        assert_eq!(decision_entity["rev"], decision_seq);
+        assert_eq!(decision_entity["body"], decision);
+    }
+}
+
+async fn publish_forged_message_families(
+    f: &Fixture,
+    js: &async_nats::jetstream::Context,
+    human: &KeyPair,
+    jwt: &str,
+    thread: &ThreadId,
+    approval: &ants_proto::ApprovalRequest,
+) {
+    let alice: UserId = "alice".parse().unwrap();
+    let bob: UserId = "bob".parse().unwrap();
+    let wrong: UserId = "wrong-bot".parse().unwrap();
+    for (name, subject) in [
+        ("approval", ants_proto::subject::approvals(&wrong)),
+        ("decision", ants_proto::subject::approval_decision(&wrong, &Uuid::now_v7())),
+        ("dead", ants_proto::subject::dead(&wrong)),
+        ("timeline", ants_proto::subject::timeline(thread, &wrong)),
+        ("admin", ants_proto::subject::admin_order(&"machine".parse().unwrap(), &wrong)),
+    ] {
+        for (kind, body) in [
+            (
+                "envelope",
+                serde_json::to_value(Envelope::on_thread(thread.clone(), alice.clone(), bob.clone(), name)).unwrap(),
+            ),
+            (
+                "post",
+                serde_json::to_value(ChannelPost::on_thread(
+                    "ops".parse().unwrap(),
+                    thread.clone(),
+                    alice.clone(),
+                    name,
+                ))
+                .unwrap(),
+            ),
+            ("note", serde_json::to_value(ants_proto::NotesPost::new(thread.clone(), alice.clone(), name)).unwrap()),
+        ] {
+            let id = body["id"].as_str().unwrap().to_owned();
+            publish(js, subject.clone(), &body).await;
+            let (status, _, value) = call(f, "GET", &f.path(&format!("/messages/{id}")), jwt, human, b"", None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{name}/{kind}: {value}");
+        }
+    }
+    let hybrid = ChannelPost::on_thread("ops".parse().unwrap(), thread.clone(), alice.clone(), "hybrid post");
+    let mut hybrid = serde_json::to_value(hybrid).unwrap();
+    hybrid["to"] = serde_json::json!(bob);
+    assert!(matches!(
+        serde_json::from_value::<ants_proto::api::Message>(hybrid.clone()).unwrap(),
+        ants_proto::api::Message::Envelope(_)
+    ));
+    for subject in [ants_proto::subject::chan(&"ops".parse().unwrap(), &alice), ants_proto::subject::approvals(&wrong)]
+    {
+        publish(js, subject, &hybrid).await;
+    }
+    let hybrid_note = ants_proto::NotesPost::new(thread.clone(), alice.clone(), "hybrid note");
+    let mut hybrid_note = serde_json::to_value(hybrid_note).unwrap();
+    hybrid_note["to"] = serde_json::json!(bob);
+    assert!(matches!(
+        serde_json::from_value::<ants_proto::api::Message>(hybrid_note.clone()).unwrap(),
+        ants_proto::api::Message::Envelope(_)
+    ));
+    publish(js, ants_proto::subject::notes(thread, &alice), &hybrid_note).await;
+    let mut approval_hybrid = serde_json::to_value(approval).unwrap();
+    let approval_envelope = Envelope::on_thread(thread.clone(), alice.clone(), bob.clone(), "hybrid approval");
+    let envelope_fields = serde_json::to_value(&approval_envelope).unwrap();
+    approval_hybrid.as_object_mut().unwrap().extend(envelope_fields.as_object().unwrap().clone());
+    assert!(matches!(
+        serde_json::from_value::<ants_proto::api::Message>(approval_hybrid.clone()).unwrap(),
+        ants_proto::api::Message::Envelope(_)
+    ));
+    publish(js, ants_proto::subject::approvals(&wrong), &approval_hybrid).await;
+    for id in [hybrid["id"].as_str().unwrap(), hybrid_note["id"].as_str().unwrap(), &approval_envelope.id.to_string()] {
+        let (status, _, value) = call(f, "GET", &f.path(&format!("/messages/{id}")), jwt, human, b"", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{id}: {value}");
+    }
+}
+
+#[tokio::test]
+async fn messaging_thread_replay_keeps_only_decisions_whose_requests_precede_the_cursor() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    let js = search_stores(&nats, &mut f).await;
+    let human = KeyPair::new_user();
+    let jwt = f.jwt(&human, "alice", "human");
+    let alice: UserId = "alice".parse().unwrap();
+    let bob: UserId = "bob".parse().unwrap();
+    let thread = ThreadId::generate();
+    let other = ThreadId::generate();
+    let request = |thread| {
+        ants_proto::ApprovalRequest::new(
+            bob.clone(),
+            thread,
+            ants_proto::ToolCall::default(),
+            Vec::new(),
+            std::time::Duration::from_secs(60),
+        )
+    };
+    let own = request(thread.clone());
+    let foreign = request(other);
+    let own_seq = publish(&js, own.subject(), &own).await;
+    publish(&js, foreign.subject(), &foreign).await;
+    let scope = format!("&scope=thread:{thread}");
+    let mut snapshot = sse(&f, &human, &jwt, &scope, Uuid::new_v4(), None).await;
+    let (cursor, name, value) = initial_event(snapshot.body_mut()).await;
+    assert_eq!(name, "snapshot");
+    let own_entity = value["entities"].as_array().unwrap().iter().find(|v| v["rev"] == own_seq).unwrap();
+    assert_eq!(own_entity["key"], own.id.to_string());
+    assert_eq!(own_entity["body"], serde_json::to_value(&own).unwrap());
+    assert!(!value["entities"].as_array().unwrap().iter().any(|v| v["body"]["id"] == foreign.id.to_string()));
+    let decision = own.decide(ants_proto::Verdict::AllowOnce);
+    let foreign_decision = foreign.decide(ants_proto::Verdict::Reject);
+    let decision_seq = publish(&js, decision.subject(), &decision).await;
+    publish(&js, foreign_decision.subject(), &foreign_decision).await;
+    let sentinel = Envelope::on_thread(thread, alice, bob, "sentinel");
+    publish(&js, sentinel.subject(), &sentinel).await;
+    let (_, name, live) = initial_event(snapshot.body_mut()).await;
+    assert_eq!(name, "change");
+    assert_eq!(live["key"], format!("dec10000-0000-0000-0000-{decision_seq:012x}"));
+    assert_eq!(live["rev"], decision_seq);
+    assert_eq!(live["body"], serde_json::to_value(&decision).unwrap());
+    let mut replay = sse(&f, &human, &jwt, &scope, Uuid::new_v4(), cursor.as_deref()).await;
+    let (_, name, value) = initial_event(replay.body_mut()).await;
+    assert_eq!(name, "change");
+    assert_eq!(value["key"], live["key"]);
+    assert_ne!(own_entity["key"], value["key"]);
+    assert_eq!(value["rev"], decision_seq);
+    assert_eq!(value["body"], serde_json::to_value(&decision).unwrap());
+    let (_, name, value) = initial_event(replay.body_mut()).await;
+    assert_eq!(name, "change");
+    assert_eq!(value["body"]["id"], sentinel.id.to_string());
+}
+
+#[tokio::test]
+async fn messaging_thread_replay_looks_up_requests_before_the_cursor() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    let js = search_stores(&nats, &mut f).await;
+    let human = KeyPair::new_user();
+    let jwt = f.jwt(&human, "alice", "human");
+    let who = principal(&f, &human, &jwt);
+    let colony = f.service.colony(&f.account.public_key()).unwrap();
+    let bob: UserId = "bob".parse().unwrap();
+    let thread = ThreadId::generate();
+    let other = ThreadId::generate();
+    let request = |thread| {
+        ants_proto::ApprovalRequest::new(
+            bob.clone(),
+            thread,
+            ants_proto::ToolCall::default(),
+            Vec::new(),
+            std::time::Duration::from_secs(60),
+        )
+    };
+    let own = request(thread.clone());
+    let foreign = request(other);
+    let own_seq = publish(&js, own.subject(), &own).await;
+    let foreign_seq = publish(&js, foreign.subject(), &foreign).await;
+    let scopes = [ants_proto::api::Scope::new(format!("thread:{thread}")).unwrap()];
+    let frames = messaging::snapshots(&f.service.state, &who, &colony, &scopes, None).await.unwrap();
+    assert_eq!(frames.len(), 1);
+    let (cursor, name, snapshot) = messaging_frame(&frames[0]);
+    assert_eq!(name, "snapshot");
+    assert_eq!(snapshot["entities"].as_array().unwrap().len(), 1);
+    assert_eq!(snapshot["entities"][0]["body"]["id"], own.id.to_string());
+    assert_eq!(snapshot["entities"][0]["key"], own.id.to_string());
+    assert_eq!(snapshot["entities"][0]["body"], serde_json::to_value(&own).unwrap());
+    assert_eq!(snapshot["entities"][0]["rev"], own_seq);
+    assert_eq!(snapshot["watermark"], foreign_seq);
+    let cursor = cursor.unwrap();
+    assert!(foreign_seq > own_seq);
+    let decision = own.decide(ants_proto::Verdict::AllowOnce);
+    let foreign_decision = foreign.decide(ants_proto::Verdict::Reject);
+    let decision_seq = publish(&js, decision.subject(), &decision).await;
+    let foreign_decision_seq = publish(&js, foreign_decision.subject(), &foreign_decision).await;
+    let sentinel = Envelope::on_thread(thread, bob, "alice".parse().unwrap(), "sentinel");
+    let sentinel_seq = publish(&js, sentinel.subject(), &sentinel).await;
+    let frames = messaging::snapshots(&f.service.state, &who, &colony, &scopes, Some(&cursor)).await.unwrap();
+    assert_eq!(frames.len(), 2, "{frames:?}");
+    let (_, name, own_change) = messaging_frame(&frames[0]);
+    assert_eq!(name, "change");
+    assert_eq!(own_change["key"], format!("dec10000-0000-0000-0000-{decision_seq:012x}"));
+    assert_ne!(snapshot["entities"][0]["key"], own_change["key"]);
+    assert_eq!(own_change["body"], serde_json::to_value(&decision).unwrap());
+    assert_eq!(own_change["rev"], decision_seq);
+    let fresh = messaging::snapshots(&f.service.state, &who, &colony, &scopes, None).await.unwrap();
+    let (_, _, fresh) = messaging_frame(&fresh[0]);
+    let fresh_decision = fresh["entities"].as_array().unwrap().iter().find(|v| v["rev"] == decision_seq).unwrap();
+    assert_eq!(fresh_decision["key"], own_change["key"]);
+    assert_eq!(fresh_decision["body"], own_change["body"]);
+    let (_, name, sentinel_change) = messaging_frame(&frames[1]);
+    assert_eq!(name, "change");
+    assert_eq!(sentinel_change["body"]["id"], sentinel.id.to_string());
+    assert_eq!(sentinel_change["rev"], sentinel_seq);
+    assert!(decision_seq < foreign_decision_seq && foreign_decision_seq < sentinel_seq);
+    assert!(!frames.iter().any(|frame| frame.contains(&foreign.id.to_string())));
+}
+
+fn messaging_frame(frame: &str) -> (Option<String>, String, Value) {
+    let cursor = frame.lines().find_map(|line| line.strip_prefix("id: ")).map(str::to_owned);
+    let name = frame.lines().find_map(|line| line.strip_prefix("event: ")).unwrap().to_owned();
+    let event = frame.lines().find_map(|line| line.strip_prefix("data: ")).unwrap();
+    (cursor, name, serde_json::from_str(event).unwrap())
 }
 
 #[tokio::test]

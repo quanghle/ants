@@ -97,7 +97,10 @@ pub(super) async fn thread_value(r: &MessagingRequest<'_>) -> ApiResult<Response
     let current =
         current.filter(|value| value.get("thread_id").and_then(serde_json::Value::as_str) == Some(thread.as_str()));
     if r.route.method == "GET" {
-        return etag(json(current.ok_or_else(|| failure(api::ErrorCode::NotFound))?)?, rev);
+        return match current {
+            Some(current) => etag(json(current)?, rev),
+            None => etag(crate::problem(failure(api::ErrorCode::NotFound)), rev),
+        };
     }
     let expected = revision(r)?;
     check_revision(expected, rev)?;
@@ -177,8 +180,8 @@ async fn title_context(
             .await?;
     let mut parties = None;
     let mut suggested = false;
-    for (_, value) in messages {
-        let Ok(envelope) = serde_json::from_value::<Envelope>(value) else { continue };
+    for message in messages {
+        let Ok(envelope) = serde_json::from_value::<Envelope>(message.body) else { continue };
         if envelope.sealed.is_some() {
             if parties.is_none() {
                 parties = sealed_parties(r, &envelope).await?;

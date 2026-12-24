@@ -359,6 +359,9 @@ pub struct SequencedMessage {
     #[serde(flatten)]
     pub message: Message,
     pub seq: u64,
+    /// When the stream stored the message, when the history route supplies it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// A dead letter with its stream sequence, used by replay and drop.

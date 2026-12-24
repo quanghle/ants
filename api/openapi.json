@@ -18080,6 +18080,14 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "stored_at": {
+            "description": "When the stream stored the message, when the history route supplies it.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -47309,6 +47317,14 @@
               }
             },
             "description": "Problem",
+            "headers": {
+              "ETag": {
+                "description": "The missing key's quoted revision: 0 when never written, or the delete tombstone's revision.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
             "x-ants-code": "not_found"
           },
           "409": {
@@ -47450,7 +47466,14 @@
                 }
               }
             },
-            "description": "Success"
+            "description": "Success",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -47894,6 +47917,14 @@
               }
             },
             "description": "Problem",
+            "headers": {
+              "ETag": {
+                "description": "The missing key's quoted revision: 0 when never written, or the delete tombstone's revision.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
             "x-ants-code": "not_found"
           },
           "409": {
@@ -48037,7 +48068,14 @@
                 }
               }
             },
-            "description": "Success"
+            "description": "Success",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
