@@ -22,10 +22,15 @@ The Windows check runs `cargo clippy --all-targets` for
 `x86_64-pc-windows-gnu` on a Linux runner (no linking, so no Windows host), failing a change that uses unix-only code
 where Windows builds it; the runner needs `x86_64-w64-mingw32-gcc` (`gcc-mingw-w64-x86-64`) for the bundled SQLite, and
 `anthub ci run windows` reproduces it.
-The required Linux test check runs as three shards of up to 30 minutes each, every one building the tests and
+The required Linux test check runs as four shards of up to 30 minutes each, every one building the tests and
 running its share: `scripts/test-shard.sh I/N` assigns each test to a shard by a hash of its binary and name, so a new
-test lands in one with no list to update (`--plan` prints the assignment; `anthub ci run test --shard 2/3` reproduces
-a shard). Every test binary answers libtest's `--list` and `--exact`, the e2e binary's own main too; one listing no
+test lands in one with no list to update (`--plan` prints the assignment; `anthub ci run test --shard 2/4` reproduces
+a shard). The E2E harness runs its tests serially; four shards separate the leaf move (3), direct move (1), shared
+three-board milestone (2), and the storm and loaded task board (4) by hash. With three shards, the leaf move overrides
+its hash to shard 1 and the milestone overrides to shard 2, keeping the direct move in shard 2; three-shard runs are
+still supported for diagnosis but are not the hosted check. The harness logs start and finish timestamps for the E2E
+binary in each shard. Other tests and shard counts retain their hash assignment; `1/1` still runs everything. Every test binary answers
+libtest's `--list` and `--exact`, the e2e binary's own main too; one listing no
 tests, or a built test binary the script does not parse, fails the check. `I/N` takes exactly one slash (`2` or
 `1/2/3` exit 2), and `-- -p PKG` limits the doc tests, which run in shard 1, to that package. Start and finish
 timestamps in each job's log show its elapsed time. Every shard builds with `ants-server/host` enabled, so shard 1 does not

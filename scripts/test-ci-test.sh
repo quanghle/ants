@@ -12,9 +12,18 @@ fail() {
     exit 1
 }
 
-mkdir -p "$work/repo/scripts" "$work/repo/crates/ants" "$work/bin"
+awk '
+    /^\[check\.test\]$/ { test = 1; next }
+    /^\[/ { test = 0 }
+    test && /^shards = 4$/ { shards = 1 }
+    test && /^timeout = "30m"$/ { timeout = 1 }
+    END { exit !(shards && timeout) }
+' "$scripts/../.anthub/ci.toml" || fail "hosted test must use four shards and keep the 30-minute timeout"
+
+mkdir -p "$work/repo/scripts" "$work/repo/crates/ants" "$work/repo/crates/ants-node" "$work/bin"
 cp "$scripts/ci-test.sh" "$scripts/ci-memory.sh" "$scripts/test-shard.sh" "$work/repo/scripts/"
 printf 'name = "ants"\n' >"$work/repo/crates/ants/Cargo.toml"
+printf 'name = "ants-node"\n' >"$work/repo/crates/ants-node/Cargo.toml"
 cat >"$work/repo/scripts/nats-server.sh" <<'EOF'
 #!/bin/sh
 set -eu
@@ -57,7 +66,10 @@ case " $* " in
         [ "${ANTS_TEST_MEMORY:-0}" = 0 ] || sample warmup 100 11 41 20 2 4 ;;
     *" --no-run "*)
         [ "${ANTS_TEST_MEMORY:-0}" = 0 ] || sample workspace 200 22 52 30 3 5
-        printf '{"manifest_path":"%s/repo/crates/ants/Cargo.toml","target":{"kind":["test"],"name":"suite"},"profile":{"test":true},"executable":"%s/bin/suite"}\n' "$work" "$work" ;;
+        printf '{"manifest_path":"%s/repo/crates/ants/Cargo.toml","target":{"kind":["test"],"name":"suite"},"profile":{"test":true},"executable":"%s/bin/suite"}\n' "$work" "$work"
+        if [ "${ANTS_TEST_E2E:-0}" = 1 ]; then
+            printf '{"manifest_path":"%s/repo/crates/ants-node/Cargo.toml","target":{"kind":["test"],"name":"e2e"},"profile":{"test":true},"executable":"%s/bin/e2e"}\n' "$work" "$work"
+        fi ;;
     *" --doc "*)
         if [ "${ANTS_TEST_MEMORY:-0}" = 1 ]; then
             printf '900\n' >"$ANTS_CI_CGROUP_ROOT/runner/job/memory.current"
@@ -97,10 +109,19 @@ case "$1" in
     *) echo "unexpected suite invocation: $*" >&2; exit 1 ;;
 esac
 EOF
+cat >"$work/bin/e2e" <<'EOF'
+#!/bin/sh
+set -eu
+case "$1" in
+    --list) printf '%s\n' 'an_ant_moves_between_leaf_machines_and_back: test' 'ants_move_between_machines_and_back: test' 'a_shared_milestone_orders_dispatch_across_three_boards_and_survives_restart: test' 'a_flapping_uplink_loses_no_message: test' 'a_channel_storm_ends_at_the_turn_budget: test' ;;
+    --exact) shift; printf '%s\n' "$@" >>"$work/e2e-tests" ;;
+    *) echo "unexpected e2e invocation: $*" >&2; exit 1 ;;
+esac
+EOF
 chmod +x "$work/repo/scripts/"* "$work/bin/"*
 export work PATH="$work/bin:$PATH" ANTS_CI_CGROUP_ROOT="$work/missing"
 
-for shard in 1/3 2/3 3/3; do
+for shard in 1/4 2/4 3/4 4/4; do
     : >"$work/cargo"
     : >"$work/jobs"
     (cd "$work/repo" && ANTHUB_SHARD=$shard scripts/ci-test.sh >"$work/out" 2>"$work/log") ||
@@ -115,7 +136,7 @@ for shard in 1/3 2/3 3/3; do
         fail "$shard did not build the workspace after warming it"
     [ "$(sed -n '1,2p' "$work/jobs")" = "$(printf '3\n1')" ] ||
         fail "$shard did not use 3 jobs for the warmup and 1 for the workspace build"
-    if [ "$shard" = 1/3 ]; then
+    if [ "$shard" = 1/4 ]; then
         grep -q "^test --locked --doc --workspace --features ants-server/host$" "$work/cargo" ||
             fail "$shard did not run workspace doc tests with the host feature"
         [ "$(wc -l <"$work/cargo")" -eq 3 ] || fail "$shard built or tested again"
@@ -176,4 +197,68 @@ else
 fi
 [ "$(wc -l <"$work/cargo")" -eq 1 ] || fail "the workspace ran after a failed warmup"
 if grep -q 'workspace build (1 job) started' "$work/out"; then fail "a failed warmup started the workspace build"; fi
+
+for shard in 1/3 2/3 3/3 1/4 2/4 3/4 4/4 1/1; do
+    : >"$work/e2e-tests"
+    (cd "$work/repo" && ANTS_TEST_E2E=1 ANTHUB_SHARD=$shard scripts/ci-test.sh >"$work/out" 2>"$work/log") ||
+        fail "$shard e2e exited nonzero"
+    if [ "$shard" = 1/3 ]; then
+        grep -qx 'an_ant_moves_between_leaf_machines_and_back' "$work/e2e-tests" || fail "leaf move was not assigned to shard 1"
+        if grep -q 'ants_move_between_machines_and_back' "$work/e2e-tests"; then fail "direct move shared shard 1 with the leaf move"; fi
+    elif [ "$shard" = 2/3 ]; then
+        grep -qx 'a_flapping_uplink_loses_no_message' "$work/e2e-tests" || fail "the unrelated e2e lost its hash assignment"
+        grep -qx 'ants_move_between_machines_and_back' "$work/e2e-tests" || fail "direct move was not assigned to shard 2"
+        grep -qx 'a_shared_milestone_orders_dispatch_across_three_boards_and_survives_restart' "$work/e2e-tests" || fail "shared milestone was not assigned to shard 2"
+        [ "$(wc -l <"$work/e2e-tests")" -eq 3 ] || fail "unexpected e2e shared shard 2"
+    elif [ "$shard" = 3/3 ]; then
+        grep -qx 'a_channel_storm_ends_at_the_turn_budget' "$work/e2e-tests" || fail "the storm e2e lost its hash assignment"
+        [ "$(wc -l <"$work/e2e-tests")" -eq 1 ] || fail "a reassigned e2e still shared shard 3"
+    elif [ "$shard" = 1/4 ]; then
+        grep -qx 'ants_move_between_machines_and_back' "$work/e2e-tests" || fail "direct move lost its four-shard hash"
+        [ "$(wc -l <"$work/e2e-tests")" -eq 1 ] || fail "unexpected e2e shared shard 1 of 4"
+    elif [ "$shard" = 2/4 ]; then
+        grep -qx 'a_shared_milestone_orders_dispatch_across_three_boards_and_survives_restart' "$work/e2e-tests" || fail "milestone lost its four-shard hash"
+        [ "$(wc -l <"$work/e2e-tests")" -eq 1 ] || fail "unexpected e2e shared shard 2 of 4"
+    elif [ "$shard" = 3/4 ]; then
+        grep -qx 'an_ant_moves_between_leaf_machines_and_back' "$work/e2e-tests" || fail "leaf move lost its four-shard hash"
+        [ "$(wc -l <"$work/e2e-tests")" -eq 1 ] || fail "unexpected e2e shared shard 3 of 4"
+    elif [ "$shard" = 4/4 ]; then
+        grep -qx 'a_flapping_uplink_loses_no_message' "$work/e2e-tests" || fail "flapping uplink lost its four-shard hash"
+        grep -qx 'a_channel_storm_ends_at_the_turn_budget' "$work/e2e-tests" || fail "storm lost its four-shard hash"
+        [ "$(wc -l <"$work/e2e-tests")" -eq 2 ] || fail "unexpected e2e shared shard 4 of 4"
+    else
+        [ "$(wc -l <"$work/e2e-tests")" -eq 5 ] || fail "a single shard did not run all e2e tests"
+    fi
+    grep -q "test-shard $shard: ants-node:test:e2e started at" "$work/out" || fail "$shard did not timestamp e2e start"
+    grep -q "test-shard $shard: ants-node:test:e2e finished at" "$work/out" || fail "$shard did not timestamp e2e finish"
+done
+
+for shard in 1/3 2/3 3/3 1/4 2/4 3/4 4/4 1/2 2/2 1/1; do
+    (cd "$work/repo" && ANTS_TEST_E2E=1 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 \
+        CARGO_INCREMENTAL=0 ANTS_E2E_SERVICE_HOST=1 ANTS_E2E_SERVICE_BINARY=1 \
+        scripts/test-shard.sh --plan "$shard" >"$work/plan" 2>"$work/log") ||
+        fail "$shard e2e plan exited nonzero"
+    if [ "$shard" = 1/3 ]; then
+        grep -qx '1 ants-node:test:e2e::an_ant_moves_between_leaf_machines_and_back' "$work/plan" || fail "leaf move plan was wrong"
+    elif [ "$shard" = 2/3 ]; then
+        grep -qx '2 ants-node:test:e2e::ants_move_between_machines_and_back' "$work/plan" || fail "direct move plan was wrong"
+        grep -qx '2 ants-node:test:e2e::a_shared_milestone_orders_dispatch_across_three_boards_and_survives_restart' "$work/plan" || fail "shared milestone plan was wrong"
+    elif [ "$shard" = 3/3 ]; then
+        grep -qx '3 ants-node:test:e2e::a_channel_storm_ends_at_the_turn_budget' "$work/plan" || fail "storm e2e plan was wrong"
+    elif [ "$shard" = 1/4 ]; then
+        grep -qx '1 ants-node:test:e2e::ants_move_between_machines_and_back' "$work/plan" || fail "direct move four-shard plan was wrong"
+    elif [ "$shard" = 2/4 ]; then
+        grep -qx '2 ants-node:test:e2e::a_shared_milestone_orders_dispatch_across_three_boards_and_survives_restart' "$work/plan" || fail "milestone four-shard plan was wrong"
+    elif [ "$shard" = 3/4 ]; then
+        grep -qx '3 ants-node:test:e2e::an_ant_moves_between_leaf_machines_and_back' "$work/plan" || fail "leaf move four-shard plan was wrong"
+    elif [ "$shard" = 4/4 ]; then
+        grep -qx '4 ants-node:test:e2e::a_channel_storm_ends_at_the_turn_budget' "$work/plan" || fail "storm four-shard plan was wrong"
+    elif [ "$shard" = 1/2 ]; then
+        grep -qx '1 ants-node:test:e2e::an_ant_moves_between_leaf_machines_and_back' "$work/plan" || fail "the leaf move did not retain its two-shard hash"
+        grep -qx '1 ants-node:test:e2e::ants_move_between_machines_and_back' "$work/plan" || fail "the direct move did not retain its two-shard hash"
+    elif [ "$shard" = 2/2 ]; then
+        grep -qx '2 ants-node:test:e2e::a_shared_milestone_orders_dispatch_across_three_boards_and_survives_restart' "$work/plan" || fail "the shared milestone did not retain its two-shard hash"
+    fi
+done
+
 echo "test-ci-test: ok"

@@ -41,7 +41,7 @@ cargo clippy --locked --all-targets --target x86_64-pc-windows-gnu
 [check.test]
 skip_if_only = ["README.md", "docs/**/*.md"]
 runner = "anthub-linux-amd64"
-shards = 3
+shards = 4
 timeout = "30m"
 run = "scripts/ci-workspace.sh test scripts/ci-test.sh"
 

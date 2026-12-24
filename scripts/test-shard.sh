@@ -1,8 +1,9 @@
 #!/bin/sh
 # Run shard I of N of the workspace's tests: `scripts/test-shard.sh I/N` (default $ANTHUB_SHARD, else 1/1).
 #
-# Every test lands in exactly one shard, by a hash of its test binary's target and its name, so a test or binary added
-# later is sharded with no list to update. Each binary must answer libtest's `--list --format terse` and `--exact`, a
+# Every test lands in exactly one shard, by a hash of its test binary's target and its name, except for selected slow
+# node E2Es when explicitly running three shards. A test or binary added later needs no list update.
+# Each binary must answer libtest's `--list --format terse` and `--exact`, a
 # `harness = false` one too (the e2e binary does), and list a test: one listing none fails every shard, as its tests
 # would run in none; so does a built test binary whose cargo JSON line is not parsed. Doc tests run in shard 1, for the
 # workspace or, with `-p PKG` among the arguments, for those packages. A malformed shard exits 2. With `--plan`, prints
@@ -50,6 +51,20 @@ BEGIN {
     for (c = 32; c < 127; c++) chars = chars sprintf("%c", c)
 }'
 
+# The node E2E harness runs its tests serially. The hosted four-shard hash already separates the leaf move (3), direct
+# move (1), milestone (2), storm (4) and loaded task board (4). Preserve that default; for explicitly running three
+# shards, separate the leaf move from the direct move and move the milestone off shard 3. Other tests and shard counts
+# retain their hash assignment; in particular a single shard still runs everything.
+assign_awk='{
+    shard = h(t "::" $0) % n + 1
+    if (n == 3 && t == "ants-node:test:e2e") {
+        if ($0 == "an_ant_moves_between_leaf_machines_and_back") shard = 1
+        if ($0 == "ants_move_between_machines_and_back") shard = 2
+        if ($0 == "a_shared_milestone_orders_dispatch_across_three_boards_and_survives_restart") shard = 2
+    }
+    print shard, $0
+}'
+
 if [ -n "${ANTS_CI_BUILD_PHASE:-}" ]; then
     . scripts/ci-memory.sh
     memory_build "$ANTS_CI_BUILD_PHASE" cargo test --locked --no-run --message-format=json-render-diagnostics "$@" >"$tmp/build.json"
@@ -92,7 +107,7 @@ while read -r dir kind name exe; do
         exit 1
     }
     sed -n 's/: test$//p' "$tmp/list" |
-        awk -v t="$target" -v n="$n" "$hash_awk"' { print h(t "::" $0) % n + 1, $0 }' >"$tmp/assigned"
+        awk -v t="$target" -v n="$n" "$hash_awk $assign_awk" >"$tmp/assigned"
     if [ "$plan" = 1 ]; then
         sed "s|^\([0-9]*\) |\1 $target::|" "$tmp/assigned"
         continue
@@ -102,8 +117,14 @@ while read -r dir kind name exe; do
     total=$(wc -l <"$tmp/assigned" | tr -d ' ')
     [ "$count" -gt 0 ] || continue
     echo "test-shard $shard: $target, $count of $total tests"
+    if [ "$target" = "ants-node:test:e2e" ]; then
+        date -u "+test-shard $shard: $target started at %Y-%m-%dT%H:%M:%SZ"
+    fi
     # shellcheck disable=SC2046
     run --exact $(cat "$tmp/mine") || status=1
+    if [ "$target" = "ants-node:test:e2e" ]; then
+        date -u "+test-shard $shard: $target finished at %Y-%m-%dT%H:%M:%SZ"
+    fi
 done <"$tmp/binaries"
 
 if [ "$plan" = 0 ] && [ "$i" -eq 1 ]; then
