@@ -1,0 +1,20 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "id": "019a7d2e-0000-7000-8000-000000000001",
+  "thread_id": "019a7d2c-0000-7000-8000-000000000001",
+  "from": "alice",
+  "sent_at": "2025-01-01T12:00:00Z",
+  "seq": 4,
+  "running": false,
+  "ahead": 2,
+  "delivered": false,
+  "redelivery": true,
+  "retry": true,
+  "held": "provider_limit",
+  "started": true,
+  "withdrawn_by": "asst",
+  "withdrawn_for": "alice"
+}

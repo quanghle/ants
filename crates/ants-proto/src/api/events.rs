@@ -50,6 +50,8 @@ impl Scope {
                     | "milestones"
                     | "trail-runs"
                     | "colony"
+                    | "humans"
+                    | "identities"
                     | "teams"
                     | "channels"
                     | "revocations"
@@ -102,11 +104,13 @@ pub enum EntityKind {
     TrailTip,
     Ant,
     Human,
+    Identity,
     Team,
     Channel,
     Machine,
     Settings,
     AdminOrder,
+    Moves,
     Revocation,
     Forge,
     Device,

@@ -268,6 +268,24 @@ pub struct DeadLetterRow {
 /// A page of dead letters, oldest first.
 pub type DeadLetterPage = Page<DeadLetterRow>;
 
+/// The machine records and, when known, the machine holding the account key.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct MachinePage {
+    pub items: Vec<crate::MachineRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_holder: Option<crate::AccountHolder>,
+}
+
+/// The messages waiting for an ant, or no daemon answered within five seconds.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum AntQueue {
+    Read { waiting: Vec<crate::Waiting>, more: usize },
+    Unanswered,
+}
+
 /// The writable message types; read-only message classes are never accepted by POST.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]

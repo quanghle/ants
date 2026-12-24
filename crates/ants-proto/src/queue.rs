@@ -248,6 +248,45 @@ pub struct QueuedMessage {
     pub redelivery: bool,
 }
 
+/// A message waiting for an ant, as `ants queue --json` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Waiting {
+    pub id: Uuid,
+    pub thread_id: ThreadId,
+    pub from: UserId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<ChannelId>,
+    pub sent_at: DateTime<Utc>,
+    pub seq: u64,
+    pub running: bool,
+    /// What keeps this handled message waiting for a harness, when the pool knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_wait: Option<WakeCapacityHold>,
+    /// How many messages of its thread go before it.
+    pub ahead: usize,
+    /// Whether the ant's daemon holds it, taken from the stream.
+    pub delivered: bool,
+    /// Whether it awaits redelivery: delivered, not acked, and back with the server.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redelivery: bool,
+    /// Whether it awaits a retry after a failed attempt, or held for a sign-in or a provider limit after its tools ran,
+    /// which can still be withdrawn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retry: bool,
+    /// What it is held for, awaiting a retry after its tools ran: a sign-in or a provider limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<Hold>,
+    /// Whether it awaits redelivery started already, in an attempt that may still have effects (its daemon stopped, or
+    /// it stored a reply): it cannot be withdrawn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub started: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn_by: Option<UserId>,
+    /// The human whose assistant `withdrawn_by` withdrew it, as its daemon checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn_for: Option<UserId>,
+}
+
 /// What became of a message to an ant, in [`ATTEMPTS_BUCKET`] under its [`message_mark_key`]. The daemon creates the
 /// mark [`MessageMark::Started`] right before handling the message, and a human creates it
 /// [`MessageMark::Withdrawn`] (`ants withdraw`), or the daemon for an assistant's [`CancelRequest::withdraw`]: both

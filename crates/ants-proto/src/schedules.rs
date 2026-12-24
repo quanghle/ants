@@ -45,5 +45,6 @@ pub struct ListedSchedule {
     /// Its next firing; none once it fires no more.
     pub next: Option<DateTime<Utc>>,
     /// Its last firing due within the webhooks bucket's retention; none before any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_due: Option<DateTime<Utc>>,
 }

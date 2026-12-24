@@ -84,6 +84,49 @@ fn public_team_owner_and_repair_operations_are_typed() {
 }
 
 #[test]
+fn colony_routes_and_scopes_include_humans_identities_and_the_ant_queue() {
+    let events = route("GET", "/v1/colonies/account/events").unwrap();
+    for (name, kind) in [("humans", EntityKind::Human), ("identities", EntityKind::Identity)] {
+        assert!(events.allows_scope(Role::Human, name));
+        assert!(events.allows_scope(Role::Ant, name));
+        assert!(!events.allows_scope(Role::Forge, name));
+        let scope = Scope::new(name).unwrap();
+        assert_eq!(scope.as_str(), name);
+        assert!(
+            openapi()["paths"]["/v1/colonies/{c}/events"]["get"]["x-ants-scopes"][name]
+                .as_array()
+                .unwrap()
+                .contains(&json!(kind))
+        );
+    }
+    for (path, answer) in [("/humans", "HumanPage"), ("/identities", "IdentityPage"), ("/ants/dev-a/queue", "AntQueue")]
+    {
+        let route = route("GET", &format!("/v1/colonies/account{path}")).unwrap();
+        assert_eq!(route.answer, answer);
+        assert!(route.allows(Some(Role::Human)));
+        assert!(!route.allows(Some(Role::Forge)));
+        if path.ends_with("/queue") {
+            assert!(route.allows(Some(Role::Admin)));
+            assert!(!route.allows(Some(Role::Ant)));
+            assert!(!route.allows(Some(Role::Web)));
+            assert!(route.scopes.is_empty());
+        } else {
+            assert_eq!(route.scopes, [if path == "/humans" { "humans" } else { "identities" }]);
+        }
+    }
+    let moves = openapi()["paths"]["/v1/colonies/{c}/events"]["get"]["x-ants-scopes"]["admin:<machine>"].clone();
+    assert!(moves.as_array().unwrap().contains(&json!("moves")));
+    let mut firing =
+        json!({"name":"nightly","when":"every 1h","to":{"ant":"dev-a"},"trail":null,"catch_up":false,"next":null});
+    assert!(serde_json::from_value::<ants_proto::ListedSchedule>(firing.clone()).unwrap().last_due.is_none());
+    firing["last_due"] = json!("2026-12-23T12:00:00Z");
+    assert_eq!(
+        serde_json::from_value::<ants_proto::ListedSchedule>(firing).unwrap().last_due.unwrap().to_rfc3339(),
+        "2026-12-23T12:00:00+00:00"
+    );
+}
+
+#[test]
 fn dead_letter_page_exposes_stream_sequences_and_preserves_the_flattened_wire() {
     let dead = ants_proto::DeadLetter::of_payload(
         "dev-a".parse().unwrap(),

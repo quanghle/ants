@@ -77,6 +77,11 @@ in the attempts bucket; if no daemon answers, it records it without checking whe
 `started` or `finished` mark is returned in `CancelReply.mark` with `cancelled: false`; a repeat by the same human
 returns `cancelled: true`. A message not waiting when a daemon answers is `404 not_found`. An assistant's request
 continues to go through the ant's daemon.
+`GET …/ants/{name}/queue` is human/admin-only, with no scope. It asks every daemon for the ant and returns
+`{"state":"read","waiting":[…],"more":N}`: the daemon-held messages, redeliveries and up to 100 undelivered ones,
+with the furthest consumer positions and attempts marks. `more` counts those left unlisted. No daemon answering within
+five seconds returns `200 {"state":"unanswered"}`; an empty answered queue is `200` with an empty `waiting` array.
+A failing service is `503`. The raw `POST …/queue` remains unchanged.
 
 `GET …/moves` and `GET …/ants/moves` list only active moves between machines to human and admin devices, including a
 source or target that is still working. They return `Page<Move>` with order, ant, admin, source and target machine,
@@ -211,8 +216,12 @@ returns its envelope when present and `204 No Content` when it held no envelope.
 addressed to the ant that buried it; no envelope or a different recipient returns `409 refused`. Refusals leave the
 letter stored.
 
-`GET …/ants` and `GET …/machines` list the current colony entries and machine records, sorted by ant and machine
-name. `GET …/ants/{name}` and `GET …/humans/{name}` return the named record; a foreign or absent record is `404`.
+`GET …/ants`, `GET …/humans` and `GET …/identities` list the current colony entries, public human entries and ant
+identities, sorted by name. The `humans` and `identities` SSE scopes carry only `HumanEntry` and `AntIdentity`;
+dotted human grants and consents, identity-internal keys and records naming another key are never exposed.
+`GET …/ants/{name}` and `GET …/humans/{name}` return the named record; a foreign or absent record is `404`.
+`GET …/machines` lists machine records sorted by machine name and includes `account_holder` when known: the
+`AccountHolder` record naming the machine, hostname, version and update time. Its `items` remains the machine list.
 These reads, plus `GET …/teams` and `GET …/settings`, use the internal bus; an unavailable store is `503`, never
 absence. `GET …/ants/{name}/memories` forwards a human or web request to the serving daemon; its read or refusal
 is returned, and no reply is `503`. `GET …/teams` returns the directory, and `POST …/teams` takes `TeamAdminRequest`
@@ -242,6 +251,9 @@ web credentials are denied. Only this lookup by id has a private pending fallbac
 device, even from another device of the same human. A move prefers the source machine's outcome over the target's;
 when only the target has recorded an outcome, that is returned. A repeat under the same key and bytes returns the first
 answer; different bytes return `409 idempotency_conflict`. `POST` remains limited to admin and server credentials.
+`admin:<machine>` SSE includes that machine's `Moves` record as well as its order outcomes; another machine's moves
+are excluded. `ReadSchedules` returns each schedule's last due firing within the webhooks retention; an older daemon
+omitting that field still reads, with no last firing known.
 
 `GET …/ants/{name}/orders` lists admin order history for that ant across machines, using the internal bus. Human,
 admin and server credentials may read it; web, assistant and ant credentials are denied. The `AdminOrderPage` has

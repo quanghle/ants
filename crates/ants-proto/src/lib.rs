@@ -176,7 +176,7 @@ pub use questions::{
     MIN_OPTIONS, Pick, Question, QuestionOption, Questions,
 };
 pub use queue::{
-    CancelReply, CancelRequest, ConsumerPlace, Hold, MessageMark, QueueReply, QueueRequest, QueuedMessage,
+    CancelReply, CancelRequest, ConsumerPlace, Hold, MessageMark, QueueReply, QueueRequest, QueuedMessage, Waiting,
 };
 pub use reactions::{
     Reacted, ReactionChange, ReactionEntry, ReactionsOutcome, ReactionsReply, ReactionsRequest, ReactionsResponder,

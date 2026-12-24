@@ -122,7 +122,7 @@ pub(crate) async fn run(cli: Cli) -> Result<()> {
         Command::Status { tmux, json } => tui::status(&nats()?, tmux, json).await,
         Command::Dash { since } => dash::run(&nats()?, since).await,
         Command::Cancel { ant, thread } => cancel::run(&nats()?, ant, thread).await,
-        Command::Queue { ant, json } => queue::list(&nats()?, ant, json).await,
+        Command::Queue { ant, json } => Box::pin(queue::list(&nats()?, ant, json)).await,
         Command::Withdraw { ant, message } => queue::withdraw(&nats()?, ant, message).await,
         Command::Init { identities_restored } => init::run(&nats()?, identities_restored).await,
         Command::Setup(args) => setup::run(&conn, *args).await,

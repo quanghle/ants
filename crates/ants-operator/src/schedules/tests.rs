@@ -135,7 +135,14 @@ async fn an_admin_lists_another_machine_s_schedules_by_admin_order() {
     assert_eq!(listing.listed.len(), local.listed.len());
     for (remote, local) in listing.listed.iter().zip(&local.listed) {
         assert_eq!((&remote.when, &remote.to, remote.catch_up), (&local.when, &local.to, local.catch_up));
+        assert_eq!(remote.last, local.last);
     }
+    assert!(listing.listed[1].last.is_some(), "the hourly schedule has a last due firing");
+    let older =
+        json!({"name":"pulse","when":"every 1h","to":{"ant":"dev-a"},"trail":null,"catch_up":false,"next":null});
+    let older = serde_json::from_value::<ListedSchedule>(older).unwrap();
+    assert!(older.last_due.is_none());
+    assert!(with_sent(vec![older], None)[0].last.is_none());
     assert_eq!((listing.left_out, &listing.unread), (0, &None));
     assert!(page(&listing).contains("channel #ops"), "{}", page(&listing));
 

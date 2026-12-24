@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 pub use ants_daemon::delivery::queue::{Waiting, state};
-use ants_daemon::delivery::queue::{mark, waiting, withdrawals, withdrawer};
+use ants_daemon::delivery::queue::{mark, waiting, withdrawer};
 use ants_daemon::records::direct_kv::DirectKv;
 use ants_proto::{ATTEMPTS_BUCKET, MessageMark, QueueReply, QueueRequest, UserId, Uuid};
 use anyhow::{Result, bail};
@@ -13,9 +13,6 @@ use serde::Serialize;
 
 /// How long `ants queue` and `ants withdraw` wait for a daemon of the ant to answer.
 const QUEUE_WAIT: Duration = Duration::from_secs(5);
-/// The most messages `ants queue` lists of those its daemon has not taken yet.
-const UNDELIVERED_SHOWN: usize = 100;
-
 /// The messages waiting for `ant`, as `ants queue` lists them, and how many more wait in the stream unlisted; None
 /// when no daemon serving the ant answered within [`QUEUE_WAIT`]. Asked as `me`, a human.
 pub async fn read(
@@ -24,12 +21,7 @@ pub async fn read(
     ant: &UserId,
     me: &UserId,
 ) -> Result<Option<(Vec<Waiting>, usize)>> {
-    let Some(answers) = ask(&js.client(), ant, me).await? else { return Ok(None) };
-    let kv = DirectKv::new(js, domain, ATTEMPTS_BUCKET).await?;
-    let humans = crate::people::humans::read(js).await?;
-    let (mut waiting, more) = waiting(js, &kv, ant, humans, &answers, UNDELIVERED_SHOWN).await?;
-    withdrawals(&kv, ant, &mut waiting).await?;
-    Ok(Some((waiting, more)))
+    ants_daemon::delivery::queue::read_queue(js, domain, ant, me, crate::people::humans::read(js)).await
 }
 
 /// Why [`read`] found no queue.

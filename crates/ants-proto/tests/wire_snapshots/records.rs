@@ -181,6 +181,44 @@ fn ant_identity() {
 }
 
 #[test]
+fn waiting_queue_and_schedule_firing() {
+    snap(
+        "queue_waiting",
+        &Waiting {
+            id: id(1),
+            thread_id: thread(),
+            from: user("alice"),
+            channel: None,
+            sent_at: at(0),
+            seq: 4,
+            running: false,
+            harness_wait: None,
+            ahead: 2,
+            delivered: false,
+            redelivery: true,
+            retry: true,
+            held: Some(Hold::ProviderLimit),
+            started: true,
+            withdrawn_by: Some(user("asst")),
+            withdrawn_for: Some(user("alice")),
+        },
+    );
+    snap(
+        "listed_schedule",
+        &ListedSchedule {
+            name: user("nightly"),
+            when: "every 1h".into(),
+            to: Destination::Ant(user("dev-a")),
+            trail: None,
+            goal: None,
+            catch_up: true,
+            next: Some(at(2)),
+            last_due: Some(at(1)),
+        },
+    );
+}
+
+#[test]
 fn kv_entries() {
     snap("chain_entry", &ChainEntry { ant: user("dev-a"), escalate_to: vec![user("lead")], updated_at: at(0) });
     snap("human_entry", &HumanEntry { human: user("alice"), registered_at: at(0) });

@@ -7,63 +7,40 @@ use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::time::Duration;
 
+pub use ants_proto::Waiting;
 use ants_proto::{
-    CHANNELS_BUCKET, ChannelEntry, ChannelId, ChannelPost, ConsumerPlace, Envelope, Hold, Humans, MessageMark,
-    QueueReply, QueueRequest, QueuedMessage, ThreadId, UserId, Uuid, WakeCapacityHold, message_mark_key, subject,
+    CHANNELS_BUCKET, ChannelEntry, ChannelId, ChannelPost, ConsumerPlace, Envelope, Humans, MessageMark, QueueReply,
+    QueueRequest, QueuedMessage, ThreadId, UserId, Uuid, WakeCapacityHold, message_mark_key, subject,
 };
 use anyhow::{Context as _, Result};
 use async_nats::jetstream::consumer::DeliverPolicy;
 use async_nats::jetstream::kv;
 use chrono::{DateTime, Utc};
 use futures::StreamExt as _;
-use serde::Serialize;
 
 use crate::bus::relayed;
 use crate::channel::{self, Stored, Wake};
 use crate::records::direct_kv::DirectKv;
 use crate::stream::reading::{self, Reading};
 
-/// A message waiting for an ant.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Waiting {
-    pub id: Uuid,
-    pub thread_id: ThreadId,
-    pub from: UserId,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub channel: Option<ChannelId>,
-    pub sent_at: DateTime<Utc>,
-    pub seq: u64,
-    pub running: bool,
-    /// What keeps this handled message waiting for a harness, when the pool knows.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub harness_wait: Option<WakeCapacityHold>,
-    /// How many messages of its thread go before it.
-    pub ahead: usize,
-    /// Whether the ant's daemon holds it, taken from the stream.
-    pub delivered: bool,
-    /// Whether it awaits redelivery: delivered, not acked, and back with the server.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub redelivery: bool,
-    /// Whether it awaits a retry after a failed attempt, or held for a sign-in or a provider limit after its tools ran,
-    /// which can still be withdrawn.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub retry: bool,
-    /// What it is held for, awaiting a retry after its tools ran: a sign-in or a provider limit.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub held: Option<Hold>,
-    /// Whether it awaits redelivery started already, in an attempt that may still have effects (its daemon stopped, or
-    /// it stored a reply): it cannot be withdrawn.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub started: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub withdrawn_by: Option<UserId>,
-    /// The human whose assistant `withdrawn_by` withdrew it, as its daemon checked.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub withdrawn_for: Option<UserId>,
-}
-
 /// Messages waiting for an ant, and how many more wait in the stream unlisted.
 pub type Listed = (Vec<Waiting>, usize);
+
+/// The queue of `ant`, after asking its daemons as `me`; `None` when none answered.
+pub async fn read_queue(
+    js: &async_nats::jetstream::Context,
+    domain: Option<&ants_proto::JsDomain>,
+    ant: &UserId,
+    me: &UserId,
+    humans: impl std::future::Future<Output = Result<Humans>>,
+) -> Result<Option<Listed>> {
+    let request = QueueRequest::new(ant.clone(), me.clone());
+    let Some(answers) = ask(&js.client(), &request).await? else { return Ok(None) };
+    let kv = DirectKv::new(js, domain, ants_proto::ATTEMPTS_BUCKET).await?;
+    let (mut waiting, more) = Box::pin(waiting(js, &kv, ant, humans.await?, &answers, 100)).await?;
+    withdrawals(&kv, ant, &mut waiting).await?;
+    Ok(Some((waiting, more)))
+}
 
 /// The answers of daemons of the requested ant, waiting 5 s and 500 ms after the first valid answer.
 pub async fn ask(client: &async_nats::Client, request: &QueueRequest) -> Result<Option<Vec<QueueReply>>> {
@@ -423,7 +400,7 @@ impl Wakes {
 
 #[cfg(test)]
 mod tests {
-    use ants_proto::QueueRequest;
+    use ants_proto::{Hold, QueueRequest};
     use ants_test_support::NatsServer;
 
     use super::*;

@@ -9,10 +9,10 @@ use ants_daemon::stream::reading::{self, Reading};
 use ants_daemon::teams::{self, keeper};
 use ants_proto::api::{self, ErrorCode, Page, Refusal, Role, Route};
 use ants_proto::{
-    ACCOUNT_HOLDER_KEY, AdminOrder, AdminOrderHistory, AdminOutcome, COLONY_BUCKET, ColonySettings, HUMANS_BUCKET,
-    HumanEntry, IDENTITIES_BUCKET, JsDomain, MACHINES_BUCKET, MachineRecord, MemoriesOutcome, MemoriesReply,
-    MemoriesRequest, OrderState, Team, TeamAdminOutcome, TeamAdminReply, TeamAdminRequest, TeamChange, TeamOp,
-    TeamRefusal, UserId, subject,
+    ACCOUNT_HOLDER_KEY, AccountHolder, AdminOrder, AdminOrderHistory, AdminOutcome, AntIdentity, COLONY_BUCKET,
+    ColonySettings, HUMANS_BUCKET, HumanEntry, Humans, IDENTITIES_BUCKET, JsDomain, MACHINES_BUCKET, MachineRecord,
+    MemoriesOutcome, MemoriesReply, MemoriesRequest, OrderState, Team, TeamAdminOutcome, TeamAdminReply,
+    TeamAdminRequest, TeamChange, TeamOp, TeamRefusal, UserId, subject,
 };
 use anyhow::Result;
 use async_nats::{
@@ -58,7 +58,10 @@ pub(crate) async fn handle(
         ("PUT", "/v1/colonies/{c}/ants/{name}/avatar") => routes.set_avatar(path, headers, body).await,
         ("GET", "/v1/colonies/{c}/ants/{name}/memories") => routes.memories(path).await,
         ("GET", "/v1/colonies/{c}/ants/{name}/orders") => routes.orders(path).await,
+        ("GET", "/v1/colonies/{c}/ants/{name}/queue") => routes.queue(path).await,
+        ("GET", "/v1/colonies/{c}/humans") => routes.humans(path).await,
         ("GET", "/v1/colonies/{c}/humans/{name}") => routes.human(path).await,
+        ("GET", "/v1/colonies/{c}/identities") => routes.identities(path).await,
         ("GET", "/v1/colonies/{c}/teams") => routes.teams().await,
         ("POST", "/v1/colonies/{c}/teams" | "/v1/colonies/{c}/teams/repair") => {
             routes.team(headers, body, route.path.ends_with("/repair")).await
@@ -227,7 +230,8 @@ impl Routes<'_> {
     async fn human(&self, path: &str) -> ApiResult<Response<Body>> {
         let js = self.js;
         let domain = self.domain;
-        let name = name(path)?;
+        let raw = parameter(path, 5)?;
+        let name = raw.parse::<UserId>().map_err(|_| failure(ErrorCode::NotFound))?;
         let kv = DirectKv::whole(js, domain, HUMANS_BUCKET).await.map_err(unavailable)?;
         let (value, rev) = kv.lookup_last(name.as_str()).await.map_err(unavailable)?;
         let entry = match value {
@@ -237,6 +241,55 @@ impl Routes<'_> {
         };
         entry.check_key(name.as_str()).map_err(|_| failure(ErrorCode::NotFound))?;
         revision(json(entry)?, rev)
+    }
+
+    async fn humans(&self, path: &str) -> ApiResult<Response<Body>> {
+        let kv = DirectKv::whole(self.js, self.domain, HUMANS_BUCKET).await.map_err(unavailable)?;
+        let mut entries = Vec::new();
+        for message in kv.lasts("*").await.map_err(unavailable)?.messages {
+            if let Some(bytes) = message.value
+                && let Some(entry) = human_entry(&message.key, &bytes)
+            {
+                entries.push(entry);
+            }
+        }
+        entries.sort_by(|a, b| a.human.cmp(&b.human));
+        page(path, entries)
+    }
+
+    async fn identities(&self, path: &str) -> ApiResult<Response<Body>> {
+        let kv = DirectKv::whole(self.js, self.domain, IDENTITIES_BUCKET).await.map_err(unavailable)?;
+        let mut entries = Vec::new();
+        for message in kv.lasts("*").await.map_err(unavailable)?.messages {
+            if let Some(bytes) = message.value
+                && let Some(entry) = identity_entry(&message.key, &bytes)
+            {
+                entries.push(entry);
+            }
+        }
+        entries.sort_by(|a, b| a.ant.cmp(&b.ant));
+        page(path, entries)
+    }
+
+    async fn queue(&self, path: &str) -> ApiResult<Response<Body>> {
+        let ant = name(path)?;
+        let humans = async {
+            let kv = DirectKv::whole(self.js, self.domain, HUMANS_BUCKET).await?;
+            let mut humans = Humans::default();
+            for message in kv.lasts("*").await?.messages {
+                if let Some(bytes) = message.value
+                    && let Some(entry) = human_entry(&message.key, &bytes)
+                {
+                    humans.add(&message.key, entry)?;
+                }
+            }
+            Ok(humans)
+        };
+        let queue =
+            ants_daemon::delivery::queue::read_queue(self.js, self.domain, &ant, &self.principal.user.id, humans)
+                .await
+                .map_err(unavailable)?;
+        json(queue.map_or(api::AntQueue::Unanswered, |(waiting, more)| api::AntQueue::Read { waiting, more }))
     }
 
     async fn teams(&self) -> ApiResult<Response<Body>> {
@@ -303,8 +356,18 @@ impl Routes<'_> {
         let domain = self.domain;
         let kv = DirectKv::whole(js, domain, MACHINES_BUCKET).await.map_err(unavailable)?;
         let mut records = Vec::new();
+        let mut account_holder = None;
         for message in kv.lasts("*").await.map_err(unavailable)?.messages {
             if message.key == ACCOUNT_HOLDER_KEY {
+                if let Some(bytes) = message.value {
+                    match serde_json::from_slice::<AccountHolder>(&bytes) {
+                        Ok(holder) => account_holder = Some(holder),
+                        Err(error) => tracing::warn!(%error, "skipping a malformed account holder"),
+                    }
+                }
+                continue;
+            }
+            if message.key.contains('.') || message.key.starts_with('_') {
                 continue;
             }
             let Some(bytes) = message.value else { continue };
@@ -315,7 +378,8 @@ impl Routes<'_> {
             }
         }
         records.sort_by(|a, b| a.machine.cmp(&b.machine));
-        page(path, records)
+        let page = page_items(path, records)?;
+        json(api::MachinePage { items: page.items, next_cursor: page.next_cursor, account_holder })
     }
 
     async fn settings(&self) -> ApiResult<Response<Body>> {
@@ -783,6 +847,10 @@ async fn outcome(
 }
 
 pub(crate) fn page<T: serde::Serialize>(path: &str, items: Vec<T>) -> ApiResult<Response<Body>> {
+    json(page_items(path, items)?)
+}
+
+fn page_items<T>(path: &str, items: Vec<T>) -> ApiResult<Page<T>> {
     let limit = match query(path, "limit") {
         None => DEFAULT_LIMIT,
         Some(value) => value
@@ -803,7 +871,25 @@ pub(crate) fn page<T: serde::Serialize>(path: &str, items: Vec<T>) -> ApiResult<
     };
     let end = offset.saturating_add(limit).min(items.len());
     let next = (end < items.len()).then(|| data_encoding::BASE64URL_NOPAD.encode(end.to_string().as_bytes()));
-    json(Page { items: items.into_iter().skip(offset).take(end - offset).collect(), next_cursor: next })
+    Ok(Page { items: items.into_iter().skip(offset).take(end - offset).collect(), next_cursor: next })
+}
+
+fn human_entry(key: &str, bytes: &[u8]) -> Option<HumanEntry> {
+    if key.parse::<UserId>().is_err() {
+        return None;
+    }
+    let entry = serde_json::from_slice::<HumanEntry>(bytes).ok()?;
+    entry.check_key(key).ok()?;
+    Some(entry)
+}
+
+fn identity_entry(key: &str, bytes: &[u8]) -> Option<AntIdentity> {
+    if key.parse::<UserId>().is_err() {
+        return None;
+    }
+    let entry = serde_json::from_slice::<AntIdentity>(bytes).ok()?;
+    entry.check_key(key).ok()?;
+    Some(entry)
 }
 
 fn query<'a>(path: &'a str, key: &str) -> Option<&'a str> {

@@ -1,0 +1,15 @@
+---
+source: crates/ants-proto/tests/wire_snapshots.rs
+expression: value
+---
+{
+  "name": "nightly",
+  "when": "every 1h",
+  "to": {
+    "ant": "dev-a"
+  },
+  "trail": null,
+  "catch_up": true,
+  "next": "2025-01-01T12:02:00Z",
+  "last_due": "2025-01-01T12:01:00Z"
+}

@@ -55,6 +55,8 @@ impl Source {
             "milestones" | "milestone" => Self::Kv(ants_proto::TASKS_BUCKET),
             "trail-runs" | "trail-run" => Self::Kv(ants_proto::TRAIL_RUNS_BUCKET),
             "colony" => Self::Kv(ants_proto::COLONY_BUCKET),
+            "humans" => Self::Kv(ants_proto::HUMANS_BUCKET),
+            "identities" => Self::Kv(ants_proto::IDENTITIES_BUCKET),
             "teams" => Self::Kv(ants_proto::TEAMS_BUCKET),
             "channels" => Self::Kv(ants_proto::CHANNELS_BUCKET),
             "admin" => Self::Kv(ants_proto::MACHINES_BUCKET),
@@ -76,6 +78,8 @@ impl Source {
                 ants_proto::TASK_QUEUE_BUCKET => "KV_ants_task_queue",
                 ants_proto::TRAIL_RUNS_BUCKET => "KV_ants_trail_runs",
                 ants_proto::COLONY_BUCKET => "KV_ants_colony",
+                ants_proto::HUMANS_BUCKET => "KV_ants_humans",
+                ants_proto::IDENTITIES_BUCKET => "KV_ants_identities",
                 ants_proto::TEAMS_BUCKET => "KV_ants_teams",
                 ants_proto::CHANNELS_BUCKET => "KV_ants_channels",
                 ants_proto::MACHINES_BUCKET => "KV_ants_machines",
@@ -206,7 +210,7 @@ pub(crate) fn entity(scope: &Scope, source: Source, row: &Stored, principal: &Pr
         return None;
     }
     let deleted = operation(row) == ChangeOp::Delete;
-    let value = if deleted { None } else { Some(serde_json::from_slice::<Value>(&row.payload).ok()?) };
+    let mut value = if deleted { None } else { Some(serde_json::from_slice::<Value>(&row.payload).ok()?) };
     let (kind, key) = match source {
         Source::Messages => {
             let (key, thread, to, channel) = message_key(&row.subject, value.as_ref(), row.seq)?;
@@ -251,9 +255,7 @@ pub(crate) fn entity(scope: &Scope, source: Source, row: &Stored, principal: &Pr
                         return None;
                     }
                     "trail-run" if ants_proto::parse_trail_run_key(key)?.1.as_str() != id => return None,
-                    "admin"
-                        if ants_proto::admin_outcome_of(key).is_none_or(|(machine, _, _)| machine.as_str() != id) =>
-                    {
+                    "admin" if !admin_key(key, id) => {
                         return None;
                     }
                     "thread-states" if !thread_state_for(key, id) => return None,
@@ -261,6 +263,20 @@ pub(crate) fn entity(scope: &Scope, source: Source, row: &Stored, principal: &Pr
                 }
             } else if scope.as_str() == "milestones" && kind != EntityKind::Milestone {
                 return None;
+            }
+            if !deleted {
+                match kind {
+                    EntityKind::Human => {
+                        let entry = human_entry(key, &row.payload)?;
+                        value = Some(serde_json::to_value(entry).ok()?);
+                    }
+                    EntityKind::Identity => {
+                        let entry = identity_entry(key, &row.payload)?;
+                        value = Some(serde_json::to_value(entry).ok()?);
+                    }
+                    EntityKind::Moves if moves_entry(key, &row.payload).is_none() => return None,
+                    _ => {}
+                }
             }
             (kind, key.to_owned())
         }
@@ -389,11 +405,50 @@ fn kv_kind(bucket: &str, key: &str) -> Option<EntityKind> {
         ants_proto::TASK_QUEUE_BUCKET => Some(EntityKind::Queue),
         ants_proto::TRAIL_RUNS_BUCKET => ants_proto::parse_trail_run_key(key).map(|_| EntityKind::TrailRun),
         ants_proto::COLONY_BUCKET => Some(EntityKind::Ant),
+        ants_proto::HUMANS_BUCKET if key.parse::<UserId>().is_ok() => Some(EntityKind::Human),
+        ants_proto::IDENTITIES_BUCKET if key.parse::<UserId>().is_ok() => Some(EntityKind::Identity),
         ants_proto::TEAMS_BUCKET => Some(EntityKind::Team),
         ants_proto::CHANNELS_BUCKET => Some(EntityKind::Channel),
+        ants_proto::MACHINES_BUCKET
+            if key.strip_suffix(".moves").is_some_and(|machine| machine.parse::<ants_proto::Machine>().is_ok()) =>
+        {
+            Some(EntityKind::Moves)
+        }
         ants_proto::MACHINES_BUCKET if ants_proto::admin_outcome_of(key).is_some() => Some(EntityKind::AdminOrder),
         _ => None,
     }
+}
+
+fn human_entry(key: &str, bytes: &[u8]) -> Option<ants_proto::HumanEntry> {
+    let entry = serde_json::from_slice::<ants_proto::HumanEntry>(bytes).ok()?;
+    entry.check_key(key).ok()?;
+    Some(entry)
+}
+
+fn identity_entry(key: &str, bytes: &[u8]) -> Option<ants_proto::AntIdentity> {
+    let entry = serde_json::from_slice::<ants_proto::AntIdentity>(bytes).ok()?;
+    entry.check_key(key).ok()?;
+    Some(entry)
+}
+
+fn moves_entry(key: &str, bytes: &[u8]) -> Option<ants_proto::Moves> {
+    let machine = key.strip_suffix(".moves")?.parse::<ants_proto::Machine>().ok()?;
+    let moves = serde_json::from_slice::<ants_proto::Moves>(bytes).ok()?;
+    if moves
+        .moves
+        .iter()
+        .any(|record| record.machine != machine || (record.source() != &machine && record.target() != Some(&machine)))
+    {
+        return None;
+    }
+    Some(moves)
+}
+
+fn admin_key(key: &str, machine: &str) -> bool {
+    if let Some((owner, _, _)) = ants_proto::admin_outcome_of(key) {
+        return owner.as_str() == machine;
+    }
+    key.strip_suffix(".moves") == Some(machine)
 }
 
 fn operation(row: &Stored) -> ChangeOp {
