@@ -383,7 +383,7 @@ An ant's thread worktrees, with their build outputs, are what fills a machine's 
 | `retired ant NAME worktrees` | The same, for a home under `homes` (default `~/.ants/agents`) that no `[[ant]]` lives in, which a retirement left holding worktrees with unsaved work. Preserve unsaved work, then run `git worktree remove <path>` manually. |
 | `worktree disk floor` | The free space of the file system holding the worktrees against the floor in effect (`[worktree_sweep]`: 15% by default, or a size), naming it and warning below it, with what the ants' worktrees take there. |
 
-`scripts/check.sh` refuses to start a build on a disk below a floor of its own (`ANTS_CHECK_DISK_FLOOR_PERCENT`, default 15, and `ANTS_CHECK_DISK_FLOOR_GB`, default 50, whichever asks more), listing the `target/` directories of `~/.ants/agents/*/worktrees/*` and the checkout with nothing written in the last hour, with their sizes, as candidates to delete by hand; it deletes nothing. `--no-disk-guard` skips the guard.
+`scripts/check.sh` refuses to start a build on a disk below a floor of its own (`ANTS_CHECK_DISK_FLOOR_PERCENT`, default 15, and `ANTS_CHECK_DISK_FLOOR_GB`, default 50, whichever asks more), listing with their sizes idle `target/` directories of `~/.ants/agents/*/worktrees/*`, this checkout and verified Copilot session checkouts, with nothing written in the last hour, as candidates to delete by hand; it deletes nothing and does not inspect processes or Cargo locks. `--no-disk-guard` skips the guard.
 
 For an active ant, the next sweep removes a warned worktree once eligible and all work has been pushed, merged or discarded. For a retired ant, preserve unsaved work and remove the worktree manually. A thread whose worktree was removed and has a message later gets one again on its earlier branch ([config.md](config/worktrees.md#when-a-worktree-goes)).
 
@@ -562,6 +562,17 @@ Before the checks, `scripts/check.sh` refuses to build below `ANTS_CHECK_DISK_FL
 `ANTS_CHECK_DISK_FLOOR_GB` (default `50`), whichever asks more. It only lists idle `target/` directories; it deletes
 nothing. If `df` fails or reports no usable size, the guard says it is skipped. `scripts/test-check-disk.sh` tests
 these cases without building.
+
+The daemon also reclaims idle Cargo outputs in Git checkouts at `~/.copilot/session-state/<session>/files/<checkout>/target`
+when the machine opts in with `[worktree_sweep] copilot_sessions = true` (off by default) and that filesystem is below
+the worktree sweep's floor. It checks for processes of the daemon's user working anywhere in the session and live
+PIDs in Copilot's `inuse.<pid>.*` entries, recent writes and held Cargo locks; it preserves session history, other
+files and checkout source. Dead PIDs are stale, but unjudgeable entries keep that session's targets. The process check
+is available on macOS and Linux; elsewhere these external targets are left alone. The shell guard only
+lists verified Copilot Git checkout targets (real paths, a Cargo tag, ignored and untracked); it deletes nothing and
+does not inspect processes or Cargo locks.
+Sessions under another `COPILOT_HOME` are not covered. Add the setting only after installing a daemon that supports it;
+remove it before rolling back to an older daemon, which refuses unknown config keys.
 
 ```sh
 scripts/check-slot.sh --status                 # the slots' holders and the queue, dead ones marked (dead)

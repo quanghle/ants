@@ -1119,6 +1119,324 @@ fn targets(report: &Report) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn copilot_session_targets_go_only_below_the_floor_and_preserve_source_history_and_live_sessions() {
+    let Some(fx) = fixture("sweep-session-targets") else { return };
+    let root = fx.repo.parent().unwrap().join("sessions");
+    let checkout = root.join("idle/files/checkout");
+    let live = root.join("live/files/checkout");
+    let recent = root.join("recent/files/checkout");
+    let tracked = root.join("tracked/files/checkout");
+    let untagged = root.join("untagged/files/checkout");
+    let no_git = root.join("no-git/files/checkout");
+    let linked = root.join("linked/files/checkout");
+    for path in [&checkout, &live, &recent, &tracked, &untagged, &no_git, &linked] {
+        #[cfg(not(unix))]
+        if path == &linked {
+            continue;
+        }
+        std::fs::create_dir_all(path).unwrap();
+        if path != &no_git {
+            run(path, &["init", "--quiet", "--initial-branch=main"]);
+            std::fs::write(path.join(".gitignore"), "target/\n").unwrap();
+            if path == &tracked {
+                std::fs::write(path.join(".gitignore"), "").unwrap();
+            }
+            run(path, &["add", ".gitignore"]);
+            commit(path, "ignore output");
+        }
+        weigh(path);
+        cool(&path.join("target"));
+        if path == &untagged {
+            std::fs::write(path.join("target/CACHEDIR.TAG"), "other tool").unwrap();
+        } else if path == &tracked {
+            run(path, &["add", "-f", "target/big"]);
+        } else if path == &recent {
+            std::fs::write(path.join("target/new"), "recent").unwrap();
+        }
+    }
+    for path in [&checkout, &live] {
+        let session = path.parent().unwrap().parent().unwrap();
+        std::fs::write(session.join("history"), "history").unwrap();
+        std::fs::write(session.join("files/notes"), "notes").unwrap();
+        std::fs::write(path.join("source"), "source").unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        std::fs::remove_dir_all(linked.join("target")).unwrap();
+        symlink(checkout.join("target"), linked.join("target")).unwrap();
+    }
+    let free = Arc::new(AtomicUsize::new(50));
+    let size = free.clone();
+    let probes = Arc::new(AtomicUsize::new(0));
+    let calls = probes.clone();
+    let process = Arc::new(Mutex::new(HashSet::from([OsString::from("live")])));
+    let used = process.clone();
+    let sweeper = Sweeper::reading_space(move |_| {
+        Ok(disk::Space { volume: "disk".to_owned(), total: 100, free: size.load(Ordering::Relaxed) as u64 })
+    })
+    .with_sessions(root.clone(), move |_| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        Ok(used.locked().clone())
+    });
+    let mut rig = Rig::new(&sweeper, &fx.repo, "dev-a", None, DEFAULT_CAP).await;
+    assert!(sweeper.sweep_once().await.session_targets.is_empty());
+    assert!(checkout.join("target").exists());
+    free.store(10, Ordering::Relaxed);
+    assert!(sweeper.sweep_once().await.session_targets.is_empty(), "external targets stay untouched when not enabled");
+    assert!(checkout.join("target").exists());
+    assert_eq!(probes.load(Ordering::Relaxed), 0, "off returns before reading external processes");
+    free.store(50, Ordering::Relaxed);
+    rig.register(&sweeper, None, DEFAULT_CAP, Settings { copilot_sessions: true, ..Settings::default() });
+    assert!(sweeper.sweep_once().await.session_targets.is_empty());
+    assert!(checkout.join("target").exists());
+    free.store(10, Ordering::Relaxed);
+    let report = sweeper.sweep_once().await;
+    assert_eq!(report.session_targets, [checkout.join("target")]);
+    assert!(!checkout.join("target").exists());
+    assert!(live.join("target").exists() && recent.join("target").exists() && tracked.join("target").exists());
+    assert!(untagged.join("target").exists() && no_git.join("target").exists());
+    assert_eq!(std::fs::read_to_string(checkout.join("source")).unwrap(), "source");
+    assert_eq!(std::fs::read_to_string(root.join("idle/history")).unwrap(), "history");
+    assert_eq!(std::fs::read_to_string(root.join("idle/files/notes")).unwrap(), "notes");
+    assert_eq!(std::fs::read_to_string(root.join("live/history")).unwrap(), "history");
+    assert!(checkout.join(".git").exists());
+    #[cfg(unix)]
+    assert!(std::fs::symlink_metadata(linked.join("target")).unwrap().is_symlink());
+    process.locked().clear();
+    assert_eq!(sweeper.sweep_once().await.session_targets, [live.join("target")]);
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn a_process_arriving_or_failing_while_reclaiming_keeps_the_copilot_target() {
+    let Some(fx) = fixture("sweep-session-race") else { return };
+    let root = fx.repo.parent().unwrap().join("sessions");
+    let checkout = root.join("session/files/checkout");
+    std::fs::create_dir_all(&checkout).unwrap();
+    run(&checkout, &["init", "--quiet", "--initial-branch=main"]);
+    std::fs::write(checkout.join(".gitignore"), "target/\n").unwrap();
+    run(&checkout, &["add", ".gitignore"]);
+    commit(&checkout, "ignore target");
+    weigh(&checkout);
+    cool(&checkout.join("target"));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let sweeper = Sweeper::reading_space(|_| Ok(disk::Space { volume: "disk".to_owned(), total: 100, free: 10 }))
+        .with_sessions(root.clone(), move |_| {
+            if seen.fetch_add(1, Ordering::Relaxed) >= 2 {
+                Ok(HashSet::from([OsString::from("session")]))
+            } else {
+                Ok(HashSet::new())
+            }
+        });
+    let mut rig = Rig::new(&sweeper, &fx.repo, "dev-a", None, DEFAULT_CAP).await;
+    rig.register(&sweeper, None, DEFAULT_CAP, Settings { copilot_sessions: true, ..Settings::default() });
+    assert!(sweeper.sweep_once().await.session_targets.is_empty(), "the process starts during deletion checks");
+    assert!(checkout.join("target").exists());
+    let failing = Sweeper::reading_space(|_| Ok(disk::Space { volume: "disk".to_owned(), total: 100, free: 10 }))
+        .with_sessions(root, |_| Err(std::io::Error::other("process table failed")));
+    let mut rig = Rig::new(&failing, &fx.repo, "dev-b", None, DEFAULT_CAP).await;
+    rig.register(&failing, None, DEFAULT_CAP, Settings { copilot_sessions: true, ..Settings::default() });
+    assert!(failing.sweep_once().await.session_targets.is_empty());
+    assert!(checkout.join("target").exists());
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn copilot_permission_needs_all_registrations_in_either_order() {
+    let Some(fx) = fixture("sweep-session-permission") else { return };
+    let root = fx.repo.parent().unwrap().join("sessions");
+    let checkout = root.join("session/files/checkout");
+    std::fs::create_dir_all(&checkout).unwrap();
+    run(&checkout, &["init", "--quiet", "--initial-branch=main"]);
+    std::fs::write(checkout.join(".gitignore"), "target/\n").unwrap();
+    run(&checkout, &["add", ".gitignore"]);
+    commit(&checkout, "ignore target");
+    weigh(&checkout);
+    cool(&checkout.join("target"));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let sweeper = Sweeper::reading_space(|_| Ok(disk::Space { volume: "disk".to_owned(), total: 100, free: 10 }))
+        .with_sessions(root.clone(), move |_| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            Ok(HashSet::new())
+        });
+    let a = Rig::new(&sweeper, &fx.repo, "dev-a", None, DEFAULT_CAP).await;
+    let b = Rig::new(&sweeper, &fx.repo, "dev-b", None, DEFAULT_CAP).await;
+    let mut b = b;
+    b.register(&sweeper, None, DEFAULT_CAP, Settings { copilot_sessions: true, ..Settings::default() });
+    assert!(sweeper.sweep_once().await.session_targets.is_empty());
+    assert!(checkout.join("target").exists());
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    let mut a = a;
+    a.register(&sweeper, None, DEFAULT_CAP, Settings { copilot_sessions: true, ..Settings::default() });
+    b.register(&sweeper, None, DEFAULT_CAP, Settings::default());
+    assert!(sweeper.sweep_once().await.session_targets.is_empty());
+    assert!(checkout.join("target").exists());
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    b.register(&sweeper, None, DEFAULT_CAP, Settings { copilot_sessions: true, ..Settings::default() });
+    assert_eq!(sweeper.sweep_once().await.session_targets, [checkout.join("target")]);
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn a_live_copilot_lock_keeps_a_session_even_without_a_process_in_its_directory() {
+    let Some(fx) = fixture("sweep-session-live-lock") else { return };
+    let root = fx.repo.parent().unwrap().join("sessions");
+    let checkout = root.join("session/files/checkout");
+    std::fs::create_dir_all(&checkout).unwrap();
+    run(&checkout, &["init", "--quiet", "--initial-branch=main"]);
+    std::fs::write(checkout.join(".gitignore"), "target/\n").unwrap();
+    run(&checkout, &["add", ".gitignore"]);
+    commit(&checkout, "ignore target");
+    weigh(&checkout);
+    cool(&checkout.join("target"));
+    let lock = root.join("session/inuse.42.lock");
+    std::fs::write(&lock, "42").unwrap();
+    let state = Arc::new(AtomicUsize::new(1));
+    let observed = state.clone();
+    let sweeper = Sweeper::reading_space(|_| Ok(disk::Space { volume: "disk".to_owned(), total: 100, free: 10 }))
+        .with_sessions(root.clone(), |_| Ok(HashSet::new()))
+        .with_session_pid(move |pid| {
+            assert_eq!(pid, 42);
+            match observed.load(Ordering::Relaxed) {
+                1 => Ok(true),
+                2 => Err(std::io::Error::other("cannot judge PID")),
+                _ => Ok(false),
+            }
+        });
+    let mut rig = Rig::new(&sweeper, &fx.repo, "dev-a", None, DEFAULT_CAP).await;
+    rig.register(&sweeper, None, DEFAULT_CAP, Settings { copilot_sessions: true, ..Settings::default() });
+    assert!(sweeper.sweep_once().await.session_targets.is_empty());
+    assert!(checkout.join("target").exists());
+    state.store(2, Ordering::Relaxed);
+    assert!(sweeper.sweep_once().await.session_targets.is_empty());
+    assert!(checkout.join("target").exists());
+    state.store(0, Ordering::Relaxed);
+    assert_eq!(sweeper.sweep_once().await.session_targets, [checkout.join("target")]);
+    assert!(lock.exists(), "the session and its lock are never removed");
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_live_copilot_marker_appearing_during_the_final_process_scan_keeps_the_target() {
+    let Some(fx) = fixture("sweep-session-final-marker") else { return };
+    let root = fx.repo.parent().unwrap().join("sessions");
+    let checkout = root.join("session/files/checkout");
+    std::fs::create_dir_all(&checkout).unwrap();
+    run(&checkout, &["init", "--quiet", "--initial-branch=main"]);
+    std::fs::write(checkout.join(".gitignore"), "target/\n").unwrap();
+    run(&checkout, &["add", ".gitignore"]);
+    commit(&checkout, "ignore target");
+    weigh(&checkout);
+    cool(&checkout.join("target"));
+    let marker = root.join(format!("session/inuse.{}.hold", std::process::id()));
+    let written = marker.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let sweeper = Sweeper::reading_space(|_| Ok(disk::Space { volume: "disk".to_owned(), total: 100, free: 10 }))
+        .with_sessions(root.clone(), move |_| {
+            if calls.fetch_add(1, Ordering::Relaxed) == 2 {
+                std::fs::write(&written, "not opened by the sweep").unwrap();
+            }
+            Ok(HashSet::new())
+        });
+    let mut rig = Rig::new(&sweeper, &fx.repo, "dev-a", None, DEFAULT_CAP).await;
+    rig.register(&sweeper, None, DEFAULT_CAP, Settings { copilot_sessions: true, ..Settings::default() });
+    assert!(sweeper.sweep_once().await.session_targets.is_empty());
+    assert!(marker.exists());
+    assert!(checkout.join("target").exists());
+    std::fs::remove_file(marker).unwrap();
+    let lock = root.join(format!("session/inuse.{}.lock", std::process::id()));
+    std::fs::write(&lock, "not opened by the sweep").unwrap();
+    assert!(sweeper.sweep_once().await.session_targets.is_empty());
+    assert!(checkout.join("target").exists());
+    std::fs::remove_file(lock).unwrap();
+    let invalid = root.join("session/inuse.invalid.hold");
+    std::fs::write(&invalid, "").unwrap();
+    assert!(sweeper.sweep_once().await.session_targets.is_empty());
+    assert!(checkout.join("target").exists());
+    std::fs::remove_file(invalid).unwrap();
+    assert_eq!(sweeper.sweep_once().await.session_targets, [checkout.join("target")]);
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_checkout_replaced_during_the_final_process_scan_never_loses_an_outside_target() {
+    use std::os::unix::fs::symlink;
+    let Some(fx) = fixture("sweep-session-replaced") else { return };
+    let root = fx.repo.parent().unwrap().join("sessions");
+    let checkout = root.join("session/files/checkout");
+    let outside = fx.repo.parent().unwrap().join("outside");
+    for path in [&checkout, &outside] {
+        std::fs::create_dir_all(path).unwrap();
+        run(path, &["init", "--quiet", "--initial-branch=main"]);
+        std::fs::write(path.join(".gitignore"), "target/\n").unwrap();
+        run(path, &["add", ".gitignore"]);
+        commit(path, "ignore target");
+        weigh(path);
+        cool(&path.join("target"));
+    }
+    let moved = fx.repo.parent().unwrap().join("moved");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let sweeper = Sweeper::reading_space(|_| Ok(disk::Space { volume: "disk".to_owned(), total: 100, free: 10 }))
+        .with_sessions(root.clone(), move |_| {
+            if calls.fetch_add(1, Ordering::Relaxed) == 2 {
+                std::fs::rename(&checkout, &moved).unwrap();
+                symlink(&outside, &checkout).unwrap();
+            }
+            Ok(HashSet::new())
+        });
+    let mut rig = Rig::new(&sweeper, &fx.repo, "dev-a", None, DEFAULT_CAP).await;
+    rig.register(&sweeper, None, DEFAULT_CAP, Settings { copilot_sessions: true, ..Settings::default() });
+    assert!(sweeper.sweep_once().await.session_targets.is_empty());
+    assert!(std::fs::symlink_metadata(root.join("session/files/checkout")).unwrap().is_symlink());
+    assert!(fx.repo.parent().unwrap().join("moved/target/big").exists());
+    assert!(fx.repo.parent().unwrap().join("outside/target/big").exists());
+    assert!(fx.repo.parent().unwrap().join("outside/target/CACHEDIR.TAG").exists());
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn copilot_targets_require_the_registered_volume_and_an_unheld_cargo_lock() {
+    let Some(fx) = fixture("sweep-session-volume-lock") else { return };
+    let root = fx.repo.parent().unwrap().join("sessions");
+    let checkout = root.join("session/files/checkout");
+    std::fs::create_dir_all(&checkout).unwrap();
+    run(&checkout, &["init", "--quiet", "--initial-branch=main"]);
+    std::fs::write(checkout.join(".gitignore"), "target/\n").unwrap();
+    run(&checkout, &["add", ".gitignore"]);
+    commit(&checkout, "ignore target");
+    weigh(&checkout);
+    let lock = checkout.join("target/debug/.cargo-lock");
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    let held = std::fs::File::create(&lock).unwrap();
+    held.lock().unwrap();
+    cool(&checkout.join("target"));
+    let sweeper = Sweeper::reading_space(|_| Ok(disk::Space { volume: "disk".to_owned(), total: 100, free: 10 }))
+        .with_sessions(root.clone(), |_| Ok(HashSet::new()));
+    let mut rig = Rig::new(&sweeper, &fx.repo, "dev-a", None, DEFAULT_CAP).await;
+    rig.register(&sweeper, None, DEFAULT_CAP, Settings { copilot_sessions: true, ..Settings::default() });
+    assert!(sweeper.sweep_once().await.session_targets.is_empty());
+    assert!(checkout.join("target").exists());
+    held.unlock().unwrap();
+    let external = root.clone();
+    let different = Sweeper::reading_space(move |path| {
+        let volume = if path == external { "other" } else { "disk" };
+        Ok(disk::Space { volume: volume.to_owned(), total: 100, free: 10 })
+    })
+    .with_sessions(root.clone(), |_| Ok(HashSet::new()));
+    let mut rig = Rig::new(&different, &fx.repo, "dev-b", None, DEFAULT_CAP).await;
+    rig.register(&different, None, DEFAULT_CAP, Settings { copilot_sessions: true, ..Settings::default() });
+    assert!(different.sweep_once().await.session_targets.is_empty());
+    assert!(checkout.join("target").exists());
+    assert_eq!(sweeper.sweep_once().await.session_targets, [checkout.join("target")]);
+    std::fs::remove_dir_all(fx.repo.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
 async fn targets_go_before_normal_removals_and_again_before_floor_eviction() {
     let Some(mut fx) = fixture("sweep-target-order") else { return };
     let watched: Arc<Mutex<Vec<PathBuf>>> = Arc::default();

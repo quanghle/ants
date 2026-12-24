@@ -417,11 +417,12 @@ failed add is still deleted.
   disk_floor_percent = 15   # share of the filesystem kept free, whole percent (the default)
   disk_floor = "50GB"       # bytes kept free besides, `storage::parse_size` (default: unset)
   target_idle = "1h"        # no write in a target/ for this long before it may go (the default)
+  copilot_sessions = false  # opt in to reclaiming Cargo outputs in this user's Copilot session checkouts
   ```
 
   - `worktrees::sweep::Settings`, `#[serde(default, deny_unknown_fields)]`, settled onto each `Ant` like `[clocks]`
     and handed to the sweeper in `sweep::Ant`. Defaults: `DEFAULT_DISK_FLOOR_PERCENT = 15`, `disk_floor = None`,
-    `DEFAULT_TARGET_IDLE = 1h`. Read on start and on reload, as the ant registers again.
+    `DEFAULT_TARGET_IDLE = 1h`, `copilot_sessions = false`. Read on start and on reload, as the ant registers again.
   - **Validation** (`Settings::validate` in `config/settle.rs::check_top_level`, refusing the file):
     `disk_floor_percent` is `0..=99` (`0` leaves only `disk_floor`; with neither there is no floor; `100` would hold
     every disk below it); `disk_floor`, when set, is a size above `0`; `target_idle` is a duration above `0`. Whether
@@ -430,10 +431,12 @@ failed add is still deleted.
 - **The floor:** `disk::Floor { percent, bytes }`. A filesystem is **below** it when
   `free * 100 < total * percent` (exact `u128`) **or** `free < bytes`: with both set, the stricter holds. A filesystem
   reporting no size has no floor. Ants of one daemon on one filesystem hold the strictest of their settings
-  (`Settings::strictest`: the higher percent, the higher size, the longer `target_idle`). One file's ants differ only
+  (`Settings::strictest`: the higher percent, the higher size, the longer `target_idle`, and `copilot_sessions` only
+  when every registration enables it). One file's ants differ only
   during a reload: a changed `[worktree_sweep]` changes every ant's entry, so `serve::running::reconcile` restarts
   each, and each registers again with the new settings once its prompts finish (up to 5 minutes). Until then, the
-  stricter of the old and new settings holds. Each daemon process sweeps only its own ants.
+  stricter of the old and new settings holds; turning Copilot sessions off stops at the first updated registration, and
+  turning them on waits for every registration. Each daemon process sweeps only its own ants.
 - **Measurement:** Cross-platform helper in `crates/ants-daemon/src/worktrees/disk.rs`:
   - Unix: `libc::statvfs` on `<home>/worktrees` (or `<home>` if missing), using `f_bavail * f_frsize` (available to
     unprivileged users) and `f_blocks * f_frsize`, grouped by filesystem device id (`MetadataExt::dev()`).
@@ -514,6 +517,31 @@ neither a prompt nor cargo in the moment between the last check and the deletion
 (`worktree_cap`) does not delete build outputs, as the spec gives them to the floor alone; but they go before the cap
 step, so its totals count what they freed in the same sweep. Other build outputs (`node_modules/`, other languages'
 caches) are out of scope.
+
+**External Copilot sessions.** When `[worktree_sweep] copilot_sessions = true` (off by default), on a filesystem below
+its floor, after eligible ants' targets and before removing any worktree, also consider
+`~/.copilot/session-state/<session>/files/<checkout>/target`. Discover one checkout level only;
+each directory in that path, including `session-state` and the target, must be real and not a symlink. The checkout must
+be a Git root (its `.git` is not a symlink and `git rev-parse --show-toplevel` names the checkout itself); Git must
+ignore `target/` and track nothing in it. The real target must carry a real, valid Cargo tag. Do not follow links in the
+checkout or tag, and never delete a session root, history, any other session file, checkout or source.
+
+Process inspection is separate from the harness pool: list the process table and working directories, failing closed
+when it cannot be read. A session is in use, and every checkout in it protected, when a process of the daemon's user
+works anywhere inside it or when it has an `inuse.<pid>.*` entry whose pid is alive: an open `copilot` keeps its
+working directory elsewhere. Copilot leaves these entries behind when killed, so an entry whose pid is dead counts
+for nothing; one that cannot be judged keeps the session's targets. The names are Copilot's own and undocumented
+(seen on macmini64, 2026-12-22). Take the PID from the name of `.lock` or `.hold` without opening either file or
+trying its lock. PID existence includes permission errors; only `ESRCH` is dead, so a reused PID keeps targets until it
+exits. An unparsable `inuse.*` name or a session directory that cannot be listed keeps just that session's targets.
+Read the process table before candidates and again immediately before a deletion; a failed reread stops external
+reclamation. The existing target walk, held Cargo lock check and tag-last deletion apply, rechecking the target and its
+tag immediately before deletion. The sweep's single-flight lock serializes its own external deletions; no ant worktree
+lock or harness release is involved. Re-read the filesystem after each deletion and stop at the floor. On a volume
+without registered ants use no external targets: the registered ants provide the floor and its settings. When a volume
+is shared by ants, use their strictest settings. No external session is walked above the floor.
+The fixed path covers only `~/.copilot/session-state`, not sessions under another `COPILOT_HOME`. Enable the key only
+after installing a daemon that knows it; remove it before rollback to an older daemon that refuses unknown fields.
 
 ---
 

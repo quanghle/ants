@@ -19,7 +19,9 @@
 //!    or kept for what they hold), the idlest first across the ants on it, the free space read again after each. Only a
 //!    real directory the repository ignores and tracks nothing in, in which nothing was written for `target_idle`: a
 //!    recent write is the only sign of a build taken, no process listing counts as one. None of an ant whose board
-//!    could not be read. The source, the `.git` file and the branch stay.
+//!    could not be read. The source, the `.git` file and the branch stay. The same floor reclaims Cargo targets in
+//!    Copilot review session checkouts when `copilot_sessions` is on and no process of the daemon's user works in the
+//!    session or holds a live PID in its `inuse.*` markers (macOS and Linux).
 //! 3. **Remove** eligible worktrees, then delete the branches left without a worktree.
 //! 4. **Cap**: while an ant's worktrees take more than its `worktree_cap`, remove those of young threads with nothing to
 //!    lose, the idlest first.
@@ -30,11 +32,13 @@
 
 mod board;
 mod link;
+mod sessions;
 #[cfg(test)]
 mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -83,11 +87,18 @@ pub struct Settings {
     /// How long nothing must be written in a worktree's `target/` before it is deleted for room.
     #[serde(deserialize_with = "ants_proto::duration::deserialize")]
     pub target_idle: Duration,
+    /// Also reclaim Cargo outputs in the machine user's Copilot review sessions; off unless explicitly enabled.
+    pub copilot_sessions: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { disk_floor_percent: DEFAULT_DISK_FLOOR_PERCENT, disk_floor: None, target_idle: DEFAULT_TARGET_IDLE }
+        Self {
+            disk_floor_percent: DEFAULT_DISK_FLOOR_PERCENT,
+            disk_floor: None,
+            target_idle: DEFAULT_TARGET_IDLE,
+            copilot_sessions: false,
+        }
     }
 }
 
@@ -110,13 +121,14 @@ impl Settings {
         disk::Floor { percent: self.disk_floor_percent, bytes: self.disk_floor }
     }
 
-    /// The strictest of `self` and `other`: the higher floor of each kind and the longer idle time.
+    /// The strictest floor and longest idle time; external sessions are permitted only when all agree.
     #[must_use]
     pub fn strictest(self, other: Self) -> Self {
         Self {
             disk_floor_percent: self.disk_floor_percent.max(other.disk_floor_percent),
             disk_floor: self.disk_floor.max(other.disk_floor),
             target_idle: self.target_idle.max(other.target_idle),
+            copilot_sessions: self.copilot_sessions && other.copilot_sessions,
         }
     }
 }
@@ -146,7 +158,7 @@ pub(crate) struct Ant {
 }
 
 /// The sweeper of the daemon's worktrees; clones share it.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Sweeper(Arc<Shared>);
 
 #[derive(Default)]
@@ -159,10 +171,33 @@ struct Shared {
     space: Option<SpaceOf>,
     /// What reads process directories, the system's unless a test stands one in.
     processes: Option<ProcessScan>,
+    /// The Copilot review sessions whose checkouts may hold cargo outputs, when their home exists.
+    sessions: Option<Sessions>,
 }
 
 type SpaceOf = Arc<dyn Fn(&Path) -> std::io::Result<disk::Space> + Send + Sync>;
 type ProcessScan = Arc<dyn Fn(&Path, &[(i32, u64)]) -> std::io::Result<Option<i32>> + Send + Sync>;
+type UsingSessions = Arc<dyn Fn(&Path) -> std::io::Result<HashSet<OsString>> + Send + Sync>;
+type SessionPid = Arc<dyn Fn(u32) -> std::io::Result<bool> + Send + Sync>;
+
+struct Sessions {
+    root: PathBuf,
+    using: Option<UsingSessions>,
+    pid: Option<SessionPid>,
+}
+
+impl Default for Sweeper {
+    fn default() -> Self {
+        Self(Arc::new(Shared {
+            sessions: std::env::home_dir().map(|home| Sessions {
+                root: home.join(".copilot/session-state"),
+                using: None,
+                pid: None,
+            }),
+            ..Shared::default()
+        }))
+    }
+}
 
 /// An ant registered with the sweeper, until dropped.
 pub struct Registration {
@@ -185,6 +220,8 @@ pub struct Report {
     pub removed: Vec<(UserId, ThreadId)>,
     /// The worktrees whose `target/` was deleted for room, by ant and thread.
     pub targets: Vec<(UserId, ThreadId)>,
+    /// The cargo outputs deleted from checkouts in Copilot review sessions.
+    pub session_targets: Vec<PathBuf>,
 }
 
 impl Sweeper {
@@ -207,6 +244,36 @@ impl Sweeper {
         self
     }
 
+    /// A sweeper that also looks at Copilot sessions under `root`; `using` stands in for the host's process table.
+    #[cfg(test)]
+    fn with_sessions(
+        self,
+        root: PathBuf,
+        using: impl Fn(&Path) -> std::io::Result<HashSet<OsString>> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(Shared {
+            space: self.0.space.clone(),
+            processes: self.0.processes.clone(),
+            sessions: Some(Sessions { root, using: Some(Arc::new(using)), pid: None }),
+            ..Shared::default()
+        }))
+    }
+
+    #[cfg(test)]
+    fn with_session_pid(self, pid: impl Fn(u32) -> std::io::Result<bool> + Send + Sync + 'static) -> Self {
+        let sessions = self.0.sessions.as_ref().map(|sessions| Sessions {
+            root: sessions.root.clone(),
+            using: sessions.using.clone(),
+            pid: Some(Arc::new(pid) as SessionPid),
+        });
+        Self(Arc::new(Shared {
+            space: self.0.space.clone(),
+            processes: self.0.processes.clone(),
+            sessions,
+            ..Shared::default()
+        }))
+    }
+
     /// Sweep the worktrees of `ant` with the others', until the registration is dropped. Registered again, as after a
     /// reload, the ant is swept once: the newest registration of an ant is the one that counts.
     pub(crate) fn register(&self, ant: Ant) -> Registration {
@@ -223,9 +290,10 @@ impl Sweeper {
         loop {
             tick.tick().await;
             let report = self.sweep_once().await;
-            if !report.removed.is_empty() || !report.targets.is_empty() {
-                let (removed, targets) = (report.removed.len(), report.targets.len());
-                tracing::info!(removed, targets, "swept the worktrees of threads");
+            if !report.removed.is_empty() || !report.targets.is_empty() || !report.session_targets.is_empty() {
+                let (removed, targets, session_targets) =
+                    (report.removed.len(), report.targets.len(), report.session_targets.len());
+                tracing::info!(removed, targets, session_targets, "swept the worktrees of threads");
             }
         }
     }
@@ -246,7 +314,7 @@ impl Sweeper {
     pub async fn sweep_once(&self) -> Report {
         let _sweeping = self.0.sweeping.lock().await;
         let ants = self.registered();
-        let mut sweep = Sweep::new(&ants, self.0.space.clone(), self.0.processes.clone());
+        let mut sweep = Sweep::new(&ants, self.0.space.clone(), self.0.processes.clone(), self.0.sessions.as_ref());
         sweep.classify().await;
         sweep.measure().await;
         sweep.reclaim_targets().await;
@@ -255,7 +323,7 @@ impl Sweeper {
         sweep.reclaim_targets().await;
         sweep.enforce_floor().await;
         sweep.persist().await;
-        Report { removed: sweep.removed, targets: sweep.targets }
+        Report { removed: sweep.removed, targets: sweep.targets, session_targets: sweep.session_targets }
     }
 }
 
@@ -303,8 +371,10 @@ struct Sweep<'a> {
     floors: Vec<Option<DiskFloor>>,
     removed: Vec<(UserId, ThreadId)>,
     targets: Vec<(UserId, ThreadId)>,
+    session_targets: Vec<PathBuf>,
     space: Option<SpaceOf>,
     processes: Option<ProcessScan>,
+    sessions: Option<&'a Sessions>,
 }
 
 /// The ants whose worktrees are on one file system, and the settings held there: the strictest of theirs.
@@ -314,10 +384,16 @@ struct Volume {
 }
 
 impl<'a> Sweep<'a> {
-    fn new(ants: &'a [Arc<Ant>], space: Option<SpaceOf>, processes: Option<ProcessScan>) -> Self {
+    fn new(
+        ants: &'a [Arc<Ant>],
+        space: Option<SpaceOf>,
+        processes: Option<ProcessScan>,
+        sessions: Option<&'a Sessions>,
+    ) -> Self {
         Self {
             space,
             processes,
+            sessions,
             ants,
             now: Utc::now(),
             rows: Vec::new(),
@@ -328,6 +404,7 @@ impl<'a> Sweep<'a> {
             floors: vec![None; ants.len()],
             removed: Vec::new(),
             targets: Vec::new(),
+            session_targets: Vec::new(),
         }
     }
 
@@ -663,6 +740,112 @@ impl<'a> Sweep<'a> {
                         tracing::warn!(error = %e, "reading the free space of the worktrees' disk again");
                         break;
                     }
+                }
+            }
+            if floor.breached(&space) {
+                self.reclaim_session_targets(&volume, &read, &mut space).await;
+            }
+        }
+    }
+
+    /// Copilot review checkouts are outside the ants' worktrees: only their Cargo outputs can go, when their sessions
+    /// have no process, and only on a file system whose registered ants give us a floor.
+    async fn reclaim_session_targets(
+        &mut self,
+        volume: &Volume,
+        read: &impl Fn() -> std::io::Result<disk::Space>,
+        space: &mut disk::Space,
+    ) {
+        let Some(sessions) = self.sessions.filter(|_| volume.settings.copilot_sessions) else { return };
+        let root = &sessions.root;
+        let using = sessions.using.clone().unwrap_or_else(|| Arc::new(sessions::using));
+        let pid = sessions.pid.clone().unwrap_or_else(|| Arc::new(sessions::pid_alive));
+        let volume_space = match space_at(self.space.as_ref(), root) {
+            Ok(space) => space,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                tracing::warn!(root = %root.display(), error = %e, "reading the disk of the Copilot sessions");
+                return;
+            }
+        };
+        if volume_space.volume != space.volume {
+            return;
+        }
+        let candidates = match tokio::task::spawn_blocking({
+            let root = root.clone();
+            move || sessions::targets(&root)
+        })
+        .await
+        {
+            Ok(Ok(candidates)) => candidates,
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Ok(Err(e)) => {
+                tracing::warn!(root = %root.display(), error = %e, "listing Copilot session cargo outputs");
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(root = %root.display(), error = %e, "listing Copilot session cargo outputs");
+                return;
+            }
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        let Some(mut used) = sessions::processes(root, &using).await else { return };
+        for (session, checkout, target) in candidates {
+            if !volume.settings.floor().breached(space) {
+                break;
+            }
+            if used.contains(&session) || self.session_targets.contains(&target) {
+                continue;
+            }
+            if sessions::held(&root.join(&session), &pid) {
+                continue;
+            }
+            let idle = volume.settings.target_idle;
+            if !sessions::safe(root, &session, &checkout, &target, idle).await {
+                continue;
+            }
+            // The first process table may have been read before another checkout's target finished deleting.
+            let Some(current) = sessions::processes(root, &using).await else { return };
+            used = current;
+            if used.contains(&session) || sessions::held(&root.join(&session), &pid) {
+                continue;
+            }
+            if !sessions::safe(root, &session, &checkout, &target, idle).await {
+                continue;
+            }
+            let (root, using, pid, session_again, checkout_again) =
+                (root.clone(), using.clone(), pid.clone(), session.clone(), checkout.clone());
+            let verified = target.clone();
+            let deleted = tokio::task::spawn_blocking(move || {
+                disk::delete_build_output_if(&verified, idle, || {
+                    if !sessions::checkout(&root, &session_again, &checkout_again)? {
+                        return Ok(true);
+                    }
+                    let used = using(&root)?;
+                    Ok(used.contains(&session_again)
+                        || !sessions::checkout(&root, &session_again, &checkout_again)?
+                        || sessions::locked(&root.join(&session_again), pid.as_ref())?)
+                })
+            })
+            .await;
+            match deleted {
+                Ok(Ok(true)) => {
+                    tracing::info!(target = %target.display(), "deleted a Copilot session's cargo target/ for room");
+                    self.session_targets.push(target);
+                }
+                Ok(Ok(false)) => continue,
+                result => {
+                    tracing::warn!(target = %target.display(), error = ?result, "deleting a Copilot session's cargo target/");
+                    continue;
+                }
+            }
+            match read() {
+                Ok(again) => *space = again,
+                Err(e) => {
+                    tracing::warn!(error = %e, "reading the free space of the worktrees' disk again");
+                    break;
                 }
             }
         }

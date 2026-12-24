@@ -16,8 +16,9 @@
 #
 # Before building, a read-only disk guard refuses to start when the file system of the cargo target dir has less free
 # than ANTS_CHECK_DISK_FLOOR_PERCENT percent (default 15) or ANTS_CHECK_DISK_FLOOR_GB GiB (default 50), whichever asks
-# more, listing with their sizes the target/ dirs of ~/.ants/agents/*/worktrees/* and of this checkout with nothing
-# written in the last hour: candidates to delete by hand. It deletes nothing. `--no-disk-guard` skips it.
+# more, listing with their sizes idle target/ dirs of ~/.ants/agents/*/worktrees/*, this checkout and verified
+# ~/.copilot/session-state/*/files/* checkouts: candidates to delete by hand. It deletes nothing.
+# `--no-disk-guard` skips it.
 set -euo pipefail
 
 die() {
@@ -54,10 +55,27 @@ export CARGO_BUILD_WARNINGS=deny
 
 # The target/ dirs of the ants' worktrees and of this checkout with nothing written in the last hour, with their sizes.
 idle_targets() {
-    local dir
+    local dir checkout top first tracked recent
     for dir in "$HOME"/.ants/agents/*/worktrees/*/target "$PWD/target"; do
         [ -d "$dir" ] && [ ! -L "$dir" ] || continue
         [ -z "$(find "$dir" -mmin -60 -print -quit 2>/dev/null)" ] || continue
+        du -sh "$dir" 2>/dev/null || true
+    done
+    for dir in "$HOME"/.copilot/session-state/*/files/*/target; do
+        checkout="${dir%/target}"
+        [ ! -L "$HOME/.copilot" ] && [ ! -L "$HOME/.copilot/session-state" ] || continue
+        [ ! -L "${checkout%/files/*}" ] && [ ! -L "${checkout%/*}" ] && [ ! -L "$checkout" ] || continue
+        [ -d "$dir" ] && [ ! -L "$dir" ] && [ -f "$dir/CACHEDIR.TAG" ] && [ ! -L "$dir/CACHEDIR.TAG" ] || continue
+        first=$(head -n 1 "$dir/CACHEDIR.TAG" 2>/dev/null) || continue
+        [ "$first" = "Signature: 8a477f597d28d172789f06886806bc55" ] || continue
+        [ -e "$checkout/.git" ] && [ ! -L "$checkout/.git" ] || continue
+        top=$(git -C "$checkout" rev-parse --show-toplevel 2>/dev/null) || continue
+        [ "$top" = "$(cd "$checkout" && pwd -P)" ] || continue
+        git -C "$checkout" check-ignore --quiet --no-index target/ 2>/dev/null || continue
+        tracked=$(git -C "$checkout" ls-files -- target 2>/dev/null) || continue
+        [ -z "$tracked" ] || continue
+        recent=$(find "$dir" -mmin -60 -print -quit 2>/dev/null) || continue
+        [ -z "$recent" ] || continue
         du -sh "$dir" 2>/dev/null || true
     done
 }

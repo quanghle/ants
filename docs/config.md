@@ -75,6 +75,7 @@ unassigned = "1h"                          # default; ready in a team's pool
 disk_floor_percent = 15                    # default; share of the file system kept free (0 to 99)
 disk_floor = "50GB"                        # default: none; bytes kept free too, whichever floor asks more
 target_idle = "1h"                         # default; how long a worktree's target/ is unwritten before it may go for room
+copilot_sessions = false                    # default; true opts this machine in to reclaiming Copilot session checkout targets
 
 [host]                                     # the machine's host connection (docs/auth.md, Machine host credentials)
 creds = "~/.config/ants/auth/host.creds"   # default: that file, else host-<machine>.creds beside it, if either exists

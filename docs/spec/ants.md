@@ -161,7 +161,7 @@ them, 255 GB with their build outputs, and its disk was 93% full (quang, 2026-12
   held and no write within `target_idle`, and stays where any of these cannot be told. The task board is not asked, as
   ants cannot tell which thread a session belongs to: a parked attempt whose Copilot process has exited can lose its
   `target/` there and rebuilds it. The session's history, its other files and the source checkouts always stay.
-  macmini64 turns it on: the directory had grown there to 195 GB in 4,108 sessions (planned; quang, 2026-12-22,
+  macmini64 turns it on: the directory had grown there to 195 GB in 4,108 sessions (quang, 2026-12-22,
   ants-28a).
 - **Neither cap nor floor removes unsaved or live work**: when that alone passes them, the worktrees stay and
   `ants doctor` warns.
@@ -178,7 +178,7 @@ the `pr-blocked` trail reporting the head commit a pull request merged, which te
 `docs/config/worktrees.md` saying when a worktree goes, when it is kept, the cap's setting and the floor (quang,
 2026-12-10, ants-app). `ants doctor`'s `worktree disk floor` check names the floor in effect, and the docs give the
 floor's settings, `target_idle` and when build outputs go (quang, 2026-12-15, ants-28a), with the setting for Copilot
-sessions (planned; quang, 2026-12-22, ants-28a). `ants chat` and the web client offer nothing for it: removal needs no
+sessions (quang, 2026-12-22, ants-28a). `ants chat` and the web client offer nothing for it: removal needs no
 one's action, and the next attempt's wake already names a branch left unpushed ([tasks.md](tasks.md#attempts)).
 
 ## Threads and prompts

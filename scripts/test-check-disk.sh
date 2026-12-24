@@ -64,6 +64,39 @@ grep -q 'below the floor of 15% or 50 GiB' "$work/output" || fail "a short disk 
 grep -q 'not enough free disk to build' "$work/output" || fail "a short disk did not stop the check"
 ! grep -q '==> scripts/' "$work/output" || fail "a short disk ran the checks"
 
+session="$HOME/.copilot/session-state/session"
+mkdir -p "$session/files/checkout/target" "$session/files/warm/target" "$session/files/linked" \
+    "$session/files/nested/target" "$session/files/nested/deeper/target" "$session/files/tracked/target"
+printf 'session history\n' > "$session/history.json"
+printf 'source\n' > "$session/files/checkout/source"
+printf 'output\n' > "$session/files/checkout/target/output"
+printf 'output\n' > "$session/files/warm/target/output"
+printf 'output\n' > "$session/files/nested/deeper/target/output"
+printf 'output\n' > "$session/files/tracked/target/output"
+for checkout in checkout warm nested tracked; do
+    git -C "$session/files/$checkout" init -q
+    printf 'target/\n' > "$session/files/$checkout/.gitignore"
+    printf 'Signature: 8a477f597d28d172789f06886806bc55\n' > "$session/files/$checkout/target/CACHEDIR.TAG"
+done
+printf 'Signature: wrong\n' > "$session/files/nested/target/CACHEDIR.TAG"
+git -C "$session/files/tracked" add -f target/output
+ln -s "$session/files/checkout/target" "$session/files/linked/target"
+touch -t 202001010000 "$session/files/checkout/target/output" "$session/files/checkout/target" \
+    "$session/files/checkout/target/CACHEDIR.TAG" \
+    "$session/files/nested/deeper/target/output" "$session/files/nested/deeper/target" \
+    "$session/files/nested/target/CACHEDIR.TAG" "$session/files/nested/target" \
+    "$session/files/tracked/target/output" "$session/files/tracked/target/CACHEDIR.TAG" "$session/files/tracked/target"
+run
+[ "$status" -eq 1 ] || fail "a short disk with session targets did not stop (status $status)"
+grep -q "$session/files/checkout/target" "$work/output" || fail "cold Copilot checkout target was not listed"
+! grep -q "$session/files/warm/target" "$work/output" || fail "warm Copilot target was listed"
+! grep -q "$session/files/nested/deeper/target" "$work/output" || fail "nested Copilot target was listed"
+! grep -q "$session/files/linked/target" "$work/output" || fail "linked Copilot target was listed"
+! grep -q "$session/files/tracked/target" "$work/output" || fail "tracked Copilot target was listed"
+[ "$(cat "$session/history.json")" = "session history" ] || fail "session history changed"
+[ "$(cat "$session/files/checkout/source")" = source ] || fail "session checkout source changed"
+[ -f "$session/files/checkout/target/output" ] || fail "disk guard deleted a target"
+
 df() { printf 'Filesystem 1024-blocks Used Available Capacity Mounted\n/dev/test 104857600 0 52428800 50%% /\n'; }
 export -f df
 run

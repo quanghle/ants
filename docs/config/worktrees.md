@@ -64,6 +64,21 @@ The file system holding the worktrees is kept above a floor, set by the top-leve
 
 While the file system is below its floor, the sweep first deletes build outputs, before any worktree removal: the cargo `target/` directory at the top of the worktrees of threads with no work in flight, no live attempt and no task still the ant's (threads with no task, ended attempts, and worktrees kept for unsaved work, whose source stays), the idlest thread of any ant first, the free space read again after each, until the floor holds. Only a real directory (never a symbolic link, never followed) that carries cargo's `CACHEDIR.TAG`, that the repository ignores and tracks no file in goes, and only when nothing in it was written for `target_idle` (default `1h`): a recent write or a held cargo `.cargo-lock` keeps it, and the thread's idle harness is released and its work held off while the directory is rechecked and deleted. The tag is deleted last, so a later sweep can finish an interrupted deletion. The worktree, its other files, its `.git` file and its branch stay; the thread rebuilds what it needs. Nothing goes for an ant whose task board or queue could not be read, nor for a worktree whose thread is live or awaits an attempt. Each deletion is logged and noted in `<home>/worktrees.json` (`target_reclaimed_at`).
 
+On macOS and Linux, setting `copilot_sessions = true` in the top-level `[worktree_sweep]` table opts the machine into
+reclaiming Cargo outputs in Git checkouts under
+`~/.copilot/session-state/<session>/files/<checkout>/target`, when the sessions are on a filesystem registered by an ant.
+It is off by default; unset or `false` leaves those external targets untouched. The path is fixed under the daemon
+user's home: sessions under a different `COPILOT_HOME` are not covered. The same `target_idle` and floor apply;
+enabling it does not change ants' own worktree rules. A reload stops external cleanup at the first ant that re-registers
+with it off; enabling waits for every ant on the volume to re-register with it on.
+The checkout must have a `.git` file or directory; links are not followed. The target must carry Cargo's tag, Git must
+ignore it and track nothing in it, and it must have no recent write or held Cargo lock. A process of the daemon's user
+working anywhere in the session or a live PID in an `inuse.<pid>.*` entry keeps its targets, even when Copilot works
+elsewhere. Only dead PIDs are stale; an entry that cannot be judged keeps that session's targets, and an unreadable
+process table keeps them all. The session history,
+other files, checkout source and `.git` stay. Other platforms leave these external targets alone because the process
+check is unavailable. Each deletion is logged; it is not recorded as an ant's worktree.
+
 When an ant's worktrees take more than `worktree_cap`, or the file system is still below its floor, the idlest worktrees of threads with no task (and a live session) go too, with the same checks, until the ant is under its cap or the disk back above its floor, the free space read again after each removal. A floor is held across every ant of the daemon on the same file system, the idlest thread of any ant first. What is live, awaiting an attempt or holding unsaved work is never touched: when only such worktrees remain, the sweep stops and `ants doctor` warns.
 
 ### Reported by `ants doctor`

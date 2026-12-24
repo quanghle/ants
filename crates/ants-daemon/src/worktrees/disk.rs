@@ -151,6 +151,9 @@ pub fn newest_write(path: &Path) -> io::Result<SystemTime> {
 
 /// Whether `target` carries cargo's cache tag, never following a link.
 pub(super) fn cargo_tag(target: &Path) -> bool {
+    if !std::fs::symlink_metadata(target).is_ok_and(|meta| meta.is_dir()) {
+        return false;
+    }
     let tag = target.join(CARGO_TAG);
     if !std::fs::symlink_metadata(&tag).is_ok_and(|meta| meta.is_file()) {
         return false;
@@ -204,6 +207,18 @@ pub(super) fn cargo_idle(target: &Path, idle: Duration) -> io::Result<Option<Vec
 /// Delete a cargo output only when it is still idle and none of its build locks is held. The tag is deleted last, so
 /// a sweep can finish an interrupted deletion; locks are released before deleting, as Windows cannot remove open files.
 pub(super) fn delete_build_output(target: &Path, idle: Duration) -> io::Result<bool> {
+    delete_build_output_if(target, idle, || Ok(false))
+}
+
+/// Like [`delete_build_output`], checking `keep` after the idle walk and locks, before releasing them and deleting.
+pub(super) fn delete_build_output_if(
+    target: &Path,
+    idle: Duration,
+    keep: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<bool> {
+    if !cargo_tag(target) {
+        return Ok(false);
+    }
     let Some(locks) = cargo_idle(target, idle)? else { return Ok(false) };
     let mut held = Vec::new();
     for path in locks {
@@ -217,6 +232,9 @@ pub(super) fn delete_build_output(target: &Path, idle: Duration) -> io::Result<b
             Err(TryLockError::WouldBlock) => return Ok(false),
             Err(TryLockError::Error(e)) => return Err(e),
         }
+    }
+    if keep()? || !cargo_tag(target) {
+        return Ok(false);
     }
     drop(held);
     for entry in std::fs::read_dir(target)? {
