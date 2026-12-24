@@ -480,10 +480,12 @@ async fn a_read_memories_order_answers_with_the_ant_s_core_and_harness_memories(
 
     let workdir = server.dir().join("work");
     std::fs::create_dir_all(&workdir).unwrap();
+    let workdir = workdir.canonicalize().unwrap();
     std::fs::write(workdir.join("AGENTS.md"), "Run the checks.\n").unwrap();
+    std::fs::write(workdir.join("AGENTS.override.md"), "Use this fixture.\n").unwrap();
+    std::fs::write(workdir.join("OTHER.md"), "Not a memory file.\n").unwrap();
     let path = server.dir().join("config.toml");
-    // The daemon reads `~` from the real home, so the codex harness keeps only its workdir globs: a developer's
-    // ~/.codex/AGENTS.md would otherwise be read too.
+    // The daemon reads `~` from the real home: this harness explicitly keeps only the fixture's workdir globs.
     let text = format!(
         "harness = \"codex\"\nhuman = \"human\"\n\n[harnesses.codex]\ncommand = \"codex\"\nmemory_files = \
          [\"AGENTS.md\", \"AGENTS.override.md\"]\n\n[[ant]]\nname = \"dev-a\"\nworkdir = {:?}\nwhoami = \"A \
@@ -500,11 +502,17 @@ async fn a_read_memories_order_answers_with_the_ant_s_core_and_harness_memories(
     assert_eq!(memories.core.whoami.as_deref(), Some("A tester."));
     assert_eq!((memories.core.memory.as_deref(), memories.core.tasks.as_deref()), (None, Some("Test.")));
     assert_eq!(memories.harness.as_deref(), Some("codex"));
-    let files: Vec<_> = memories.files.iter().map(|f| (Path::new(&f.path).file_name(), f.text.as_str())).collect();
-    assert_eq!(files, [(Some("AGENTS.md".as_ref()), "Run the checks.\n")]);
+    let files: Vec<_> =
+        memories.files.iter().map(|f| (Path::new(&f.path).strip_prefix(&workdir).unwrap(), f.text.as_str())).collect();
+    assert_eq!(
+        files,
+        [(Path::new("AGENTS.md"), "Run the checks.\n"), (Path::new("AGENTS.override.md"), "Use this fixture.\n")]
+    );
+    assert!(memories.skipped.is_empty(), "{:?}", memories.skipped);
     let shown = crate::admin::memories::render(&dev_a, &memories);
     assert!(shown.contains("whoami\n  A tester.\nmemory (unset)\n"), "{shown}");
     assert!(shown.contains("── AGENTS.md (16 B)\n  Run the checks.\n"), "{shown}");
+    assert!(shown.contains("── AGENTS.override.md (18 B)\n  Use this fixture.\n"), "{shown}");
     drop(ants);
     tokio::time::timeout(WAIT, task).await.unwrap().unwrap().unwrap();
 }

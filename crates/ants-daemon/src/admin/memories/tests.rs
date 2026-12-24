@@ -328,6 +328,30 @@ fn built_in_harnesses_have_default_memory_files_a_replacement_keeps() {
     assert!(builtin.define(parse_definitions(parent).unwrap()).is_err(), "no glob climbs out");
 }
 
+/// The built-in Codex reads its global instructions; an explicit workdir-only replacement never reads that home file.
+#[tokio::test]
+async fn codex_workdir_globs_leave_global_agents_out_even_when_the_home_file_exists() {
+    let (home, workdir, _) = dirs("memories-codex-home");
+    let global = home.join(".codex/AGENTS.md");
+    let local = workdir.join("AGENTS.md");
+    write(&global, "global instructions");
+    write(&local, "fixture instructions");
+    let ant = Ant::new("dev-a".parse().unwrap(), workdir);
+    let builtin = Harnesses::builtin();
+
+    let defaults = read(&ant, Some(&builtin.get("codex").unwrap()), &env(&home), None).await;
+    let found: Vec<_> = defaults.files.iter().map(|f| (Path::new(&f.path), f.text.as_str())).collect();
+    assert_eq!(found, [(local.as_path(), "fixture instructions"), (global.as_path(), "global instructions")]);
+    assert!(defaults.skipped.is_empty(), "{:?}", defaults.skipped);
+
+    let own = "[harnesses.codex]\ncommand = \"codex\"\nmemory_files = [\"AGENTS.md\", \"AGENTS.override.md\"]\n";
+    let own = builtin.define(parse_definitions(own).unwrap()).unwrap();
+    let memories = read(&ant, Some(&own.get("codex").unwrap()), &env(&home), None).await;
+    let found: Vec<_> = memories.files.iter().map(|f| (Path::new(&f.path), f.text.as_str())).collect();
+    assert_eq!(found, [(local.as_path(), "fixture instructions")]);
+    assert!(memories.skipped.is_empty(), "{:?}", memories.skipped);
+}
+
 /// With `BD_DB` in the ant's environment, its bd memories are listed by `bd memories --json`.
 #[cfg(unix)]
 #[tokio::test]
