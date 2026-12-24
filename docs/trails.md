@@ -820,7 +820,9 @@ A run reports on the thread it started with, as its conductor:
   characters). Notices and escalations arriving on a step's thread, and replies the run no longer waits on, are
   quoted in notes too, a reply's note saying why the run no longer waits on it when the run is stopped or ended:
   `stopped by <who> at <time>` (`and then past its wall time` once it failed so), or `ended done` or `ended failed`.
-  Notes wake nobody and spend no turn.
+  The leader's answer to an escalation of the conductor on that thread also settles that level, without prompting the
+  conductor: it is still noted on the run's thread, whether the step is live, retired or known only from its record after
+  a restart. Notes wake nobody and spend no turn.
 - **Step threads:** each step's thread is a spin-off of the run thread, keeps the run's owner and carries a
   `trail_step`; its recipient answers it as any message, and the first reply answers the call. A human may write on a
   step's thread too: a message steering the prompt answering the step takes the answer, which goes to the human, and the

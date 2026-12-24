@@ -278,9 +278,10 @@ impl Bus {
             crate::hub::trail_runs_config(),
             crate::hub::trail_tips_config(),
             crate::hub::trail_ratings_config(),
+            crate::hub::trail_map_config(),
         ];
         for config in configs {
-            self.js.create_stream(config).await.unwrap();
+            self.js.get_or_create_stream(config).await.unwrap();
         }
         let conducting = crate::trail::Conducting {
             js: self.js.clone(),
@@ -290,7 +291,7 @@ impl Bus {
             worker: std::path::PathBuf::from("ants"),
             trails_dir: None,
             saves: crate::trail::SaveThrough::Bucket,
-            humans: Registry::new(ants_test_support::human()),
+            humans: self.humans.clone(),
             colony: self.colony.clone(),
             outbox: Arc::new(|_| Box::pin(async { Ok(()) })),
             attempts: self.markers.clone(),
