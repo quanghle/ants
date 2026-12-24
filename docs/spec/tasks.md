@@ -112,6 +112,17 @@ is not available (planned; quang, 2026-12-14, ants-p0n, ants-g15). While an ant 
 others, and what is due to it starts once the hold ends (ants-r0ilb.22). A restart, a lost wake or a dead letter loses
 no task (ants-r0ilb.22; docs/tasks.md#the-model).
 
+An ant that has reached a daily spending cap, its own or the one its template's ants share ([ants.md](ants.md#budgets)),
+starts no new attempt until the cap renews at 00:00 UTC or is raised, whatever its fallbacks (planned; quang,
+2026-12-24, ants-2mn):
+
+- **A live attempt resumes by itself.** Its fired wait stays queued while the cap holds and wakes it once, after the cap
+  renews, with no one nudging it (planned; quang, 2026-12-24, ants-2mn).
+- **The cap shows as the reason.** `ants task why`, the board, the lead's digest and `ants doctor` name it as they do a
+  rate limit, and the ant is not offered to the lead as idle. A recoverable task not started by the end of its assigned
+  clock goes back to the pool, as under any hold; any other assignment stalls past that clock as usual, the digest
+  saying why (planned; quang, 2026-12-24, ants-2mn).
+
 While a board focuses on a milestone, the new task a slot takes is the first by the milestone's order, and a task the
 focus holds back says why ([Milestones](#milestones); planned, ants-nu3).
 
