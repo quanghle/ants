@@ -50,7 +50,7 @@ impl Worktrees {
         let counted = self.count(thread).await?;
         let kept = Some(counted).filter(|b| b.commits > 0);
         if kept.is_none() {
-            self.delete_branch(&self.branch(thread)).await?;
+            self.delete_branch_at(&self.branch(thread), None).await?;
         }
         Ok(kept)
     }
@@ -198,6 +198,170 @@ async fn a_failed_checkout_leaves_no_branch() {
     assert!(!home.join("worktrees/a").exists());
     assert_eq!(std::fs::read_to_string(unrelated_path.join("keep")).unwrap(), "unrelated");
     std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+fn commit_on_failed_checkout(repo: &Path, branch: &str, after_retry: bool) -> PathBuf {
+    let marker = repo.parent().unwrap().join("first");
+    let commit = repo.parent().unwrap().join("external-commit");
+    let git_dir = repo.join(".git");
+    let advance = format!(
+        "new=$(git --git-dir='{}' -c user.name=t -c user.email=t@t commit-tree 'HEAD^{{tree}}' -p HEAD -m external) && \
+         git --git-dir='{}' update-ref -m external 'refs/heads/{branch}' \"$new\" && echo \"$new\" > '{}'",
+        git_dir.display(),
+        git_dir.display(),
+        commit.display()
+    );
+    let script = if after_retry {
+        format!("if [ -f '{}' ]; then {advance}; else touch '{}'; fi; exit 1", marker.display(), marker.display())
+    } else {
+        format!("if [ ! -f '{}' ]; then touch '{}'; {advance}; fi; exit 1", marker.display(), marker.display())
+    };
+    hook(repo, &script);
+    commit
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_add_keeps_a_commit_added_after_retry_observed_the_branch() {
+    for by_hand in [true, false] {
+        let Some(repo) = repo(&format!("worktrees-failed-retry-advance-{by_hand}")) else { return };
+        let root = repo.parent().unwrap();
+        let worktrees = Worktrees::find(&ant(), &repo, &root.join("home")).await.unwrap();
+        let worktrees = Worktrees { by_hand, ..worktrees };
+        let thread = thread("a");
+        let branch = worktrees.branch(&thread);
+        let commit = commit_on_failed_checkout(&repo, &branch, true);
+        assert!(worktrees.checkout(&thread).await.is_err());
+        let external = std::fs::read_to_string(&commit).unwrap();
+        assert!(worktrees.owns_branch(&branch).await.unwrap(), "the add still owns the branch");
+        assert_eq!(run(&repo, &["rev-parse", &branch]).trim(), external.trim());
+        assert_eq!(run(&repo, &["show", "-s", "--format=%s", &branch]).trim(), "external");
+        assert!(!worktrees.path(&thread).exists(), "only the failed checkout goes");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_add_keeps_a_commit_added_after_the_first_add_created_the_branch() {
+    for by_hand in [true, false] {
+        let Some(repo) = repo(&format!("worktrees-failed-first-advance-{by_hand}")) else { return };
+        let root = repo.parent().unwrap();
+        let worktrees = Worktrees::find(&ant(), &repo, &root.join("home")).await.unwrap();
+        let worktrees = Worktrees { by_hand, ..worktrees };
+        let thread = thread("a");
+        let branch = worktrees.branch(&thread);
+        let commit = commit_on_failed_checkout(&repo, &branch, false);
+        assert!(worktrees.checkout(&thread).await.is_err());
+        let external = std::fs::read_to_string(&commit).unwrap();
+        assert!(worktrees.owns_branch(&branch).await.unwrap(), "the add still owns the branch");
+        assert_eq!(run(&repo, &["rev-parse", &branch]).trim(), external.trim());
+        assert_eq!(run(&repo, &["show", "-s", "--format=%s", &branch]).trim(), "external");
+        assert!(!worktrees.path(&thread).exists(), "only the failed checkout goes");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_add_deletes_the_branch_created_on_retry_after_head_moves() {
+    for by_hand in [true, false] {
+        let Some(repo) = repo(&format!("worktrees-failed-retry-new-head-{by_hand}")) else { return };
+        let root = repo.parent().unwrap();
+        let worktrees = Worktrees::find(&ant(), &repo, &root.join("home")).await.unwrap();
+        let worktrees = Worktrees { by_hand, ..worktrees };
+        let thread = thread("a");
+        let branch = worktrees.branch(&thread);
+        let initial = run(&repo, &["rev-parse", "HEAD"]);
+        let marker = root.join("refused");
+        let retry_tip = root.join("retry-tip");
+        reference_hook(
+            &repo,
+            &format!(
+                "if [ \"$1\" = prepared ]; then\n\
+                 while read -r old new ref; do\n\
+                 if [ \"$ref\" = 'refs/heads/{branch}' ] && [ ! -f '{}' ]; then\n\
+                 touch '{}' || exit 1\n\
+                 git -C '{}' -c user.name=t -c user.email=t@t commit --quiet --allow-empty -m moved || exit 1\n\
+                 exit 1\n\
+                 fi\n\
+                 done\n\
+                 fi",
+                marker.display(),
+                marker.display(),
+                repo.display()
+            ),
+        );
+        hook(
+            &repo,
+            &format!(
+                "git -C '{}' rev-parse 'refs/heads/{branch}' > '{}' || exit 1\nexit 1",
+                repo.display(),
+                retry_tip.display()
+            ),
+        );
+        let error = worktrees.add_on(&thread, &worktrees.path(&thread), &branch, Some("HEAD")).await.unwrap_err();
+        assert!(marker.is_file(), "{error:#}");
+        assert!(retry_tip.is_file(), "the retry reached the failing checkout hook: {error:#}");
+        let moved = run(&repo, &["rev-parse", "HEAD"]);
+        assert_ne!(moved, initial);
+        assert_eq!(run(&repo, &["show", "-s", "--format=%s", "HEAD"]).trim(), "moved");
+        assert_eq!(std::fs::read_to_string(&retry_tip).unwrap(), moved, "the retry created the branch at the new HEAD");
+        assert!(!worktrees.has_branch(&branch).await, "the unchanged branch created by the failed retry goes");
+        assert!(
+            run(&repo, &["for-each-ref", "--format=%(refname)", "refs/ants-worktree-ownership/dev-a/a"]).is_empty(),
+            "its ownership ref goes too"
+        );
+        assert!(!worktrees.path(&thread).exists(), "the failed checkout goes");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn failed_add_keeps_a_commit_added_after_ownership_was_observed() {
+    let Some(repo) = repo("worktrees-failed-ownership-advance") else { return };
+    let root = repo.parent().unwrap();
+    let worktrees = Worktrees::find(&ant(), &repo, &root.join("home")).await.unwrap();
+    let thread = thread("a");
+    let branch = worktrees.branch(&thread);
+    let mut observed = None;
+    worktrees.create_owned_branch(&branch, "HEAD", &mut observed).await.unwrap();
+    let initial = observed.unwrap();
+    assert!(worktrees.owns_branch(&branch).await.unwrap());
+    assert_eq!(worktrees.branch_ref_tip(&branch).await.unwrap().as_deref(), Some(initial.as_str()));
+    let tree = run(&repo, &["rev-parse", "HEAD^{tree}"]);
+    let external = run(
+        &repo,
+        &["-c", "user.name=t", "-c", "user.email=t@t", "commit-tree", tree.trim(), "-p", &initial, "-m", "external"],
+    );
+    let external = external.trim();
+    run(&repo, &["update-ref", "-m", "external", &format!("refs/heads/{branch}"), external]);
+    let ownership = "refs/ants-worktree-ownership/dev-a/a";
+    assert!(worktrees.delete_failed_branch(&worktrees.path(&thread), &branch, &initial).await.is_err());
+    assert_eq!(run(&repo, &["rev-parse", &branch]).trim(), external);
+    assert_eq!(run(&repo, &["rev-parse", ownership]).trim(), initial, "the ref transaction leaves ownership too");
+    assert_eq!(run(&repo, &["show", "-s", "--format=%s", &branch]).trim(), "external");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn failed_add_keeps_a_hand_created_branch_even_with_a_private_ownership_ref() {
+    let Some(repo) = repo("worktrees-failed-hand-created") else { return };
+    let root = repo.parent().unwrap();
+    let worktrees = Worktrees::find(&ant(), &repo, &root.join("home")).await.unwrap();
+    let thread = thread("a");
+    let branch = worktrees.branch(&thread);
+    let initial = run(&repo, &["rev-parse", "HEAD"]);
+    run(&repo, &["update-ref", "refs/ants-worktree-ownership/dev-a/a", initial.trim()]);
+    run(&repo, &["branch", &branch]);
+    assert!(!worktrees.owns_branch(&branch).await.unwrap(), "the hand-created reflog does not prove ownership");
+    hook(&repo, "exit 1");
+    assert!(worktrees.add_on(&thread, &worktrees.path(&thread), &branch, Some("HEAD")).await.is_err());
+    assert_eq!(run(&repo, &["rev-parse", &branch]), initial);
+    assert_eq!(run(&repo, &["rev-parse", "refs/ants-worktree-ownership/dev-a/a"]), initial);
+    assert!(!worktrees.path(&thread).exists());
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -365,14 +529,14 @@ async fn retry_marker_inspection_never_clears_existing_work_or_registration() {
     let listed = run(&repo, &["worktree", "list", "--porcelain"]);
     let marker = path.join(".git");
     let branch = worktrees.branch(&thread);
-    worktrees.retry_add(&path, &branch, "HEAD", None).await.unwrap();
+    worktrees.retry_add(&path, &branch, "HEAD", None, &mut None).await.unwrap();
     assert_eq!(std::fs::read_to_string(path.join("unsaved")).unwrap(), "unsaved work");
     assert_eq!(run(&repo, &["worktree", "list", "--porcelain"]), listed, "a valid checkout is never cleared on retry");
     let stale = CheckoutIdentity::of(&path).unwrap().unwrap();
     std::fs::copy(&marker, path.join("replacement-git")).unwrap();
     std::fs::remove_file(&marker).unwrap();
     std::fs::rename(path.join("replacement-git"), &marker).unwrap();
-    worktrees.retry_add(&path, &branch, "HEAD", Some(&stale)).await.unwrap();
+    worktrees.retry_add(&path, &branch, "HEAD", Some(&stale), &mut None).await.unwrap();
     assert_eq!(std::fs::read_to_string(path.join("unsaved")).unwrap(), "unsaved work");
     assert_eq!(
         run(&repo, &["worktree", "list", "--porcelain"]),
@@ -381,7 +545,7 @@ async fn retry_marker_inspection_never_clears_existing_work_or_registration() {
     );
     std::fs::rename(&marker, path.join("saved-git")).unwrap();
     std::os::unix::fs::symlink(".git", &marker).unwrap();
-    let error = worktrees.retry_add(&path, &branch, "HEAD", None).await.unwrap_err();
+    let error = worktrees.retry_add(&path, &branch, "HEAD", None, &mut None).await.unwrap_err();
     assert!(error.is::<CheckoutInspection>(), "{error:#}");
     assert_eq!(std::fs::read_to_string(path.join("unsaved")).unwrap(), "unsaved work");
     assert_eq!(run(&repo, &["worktree", "list", "--porcelain"]), listed);
@@ -404,7 +568,7 @@ async fn retry_preserves_a_replacement_directory_without_a_worktree_marker() {
     std::fs::write(path.join("unsaved"), "foreign work").unwrap();
     let listed = run(&repo, &["worktree", "list", "--porcelain"]);
     let branch = worktrees.branch(&thread);
-    let error = worktrees.retry_add(&path, &branch, "HEAD", Some(&stale)).await.unwrap_err();
+    let error = worktrees.retry_add(&path, &branch, "HEAD", Some(&stale), &mut None).await.unwrap_err();
     assert!(format!("{error:#}").contains("has no git worktree marker"), "{error:#}");
     assert_eq!(std::fs::read_to_string(path.join("unsaved")).unwrap(), "foreign work");
     assert_eq!(run(&repo, &["worktree", "list", "--porcelain"]), listed);
@@ -959,7 +1123,7 @@ async fn orphan_sweep_recovers_an_empty_checkout_left_between_branch_creation_an
     let (empty, nonempty) = (thread("empty"), thread("nonempty"));
     for t in [&empty, &nonempty] {
         std::fs::create_dir_all(worktrees.path(t)).unwrap();
-        worktrees.create_owned_branch(&worktrees.branch(t), "HEAD").await.unwrap();
+        worktrees.create_owned_branch(&worktrees.branch(t), "HEAD", &mut None).await.unwrap();
     }
     std::fs::write(worktrees.path(&nonempty).join("unsaved"), "work").unwrap();
     worktrees.prune_orphans(async |t: &ThreadId| *t != empty).await;

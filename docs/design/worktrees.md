@@ -371,7 +371,13 @@ Once a worktree `W` passes all checks:
 
 A failed add clears its partial checkout and registration before calling `branch_unclaimed` on an owned branch it may
 delete: a retry can find that another checkout has since claimed that branch. An unclaimed daemon-owned branch left by a
-failed add is still deleted.
+failed add is still deleted only at the tip observed by the add: the resolved start commit before exclusive creation,
+or the retry's existence check when no creation was observed. If creation failed and the retry finds no branch, a
+subsequent creation records its new start commit, so an unchanged branch left by that retry is still deleted. If creation
+fails because a branch already exists, the start commit is recorded rather than that branch's tip, so cleanup errs
+towards keeping it. An external commit after the observation keeps the branch and its ownership ref: Git's ref
+transaction compares the expected tip. The linked-checkout claim is separate; an external Git can still claim the branch
+between that check and deletion, as described above.
 
 ---
 

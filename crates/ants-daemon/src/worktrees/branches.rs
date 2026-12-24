@@ -116,10 +116,17 @@ impl Worktrees {
 
     /// Record ownership before Git can create the branch, then create it exclusively with a recognizable reflog.
     /// The latter distinguishes a branch another Git created in between, or deleted and recreated by hand.
-    pub(super) async fn create_owned_branch(&self, branch: &str, start: &str) -> Result<()> {
+    pub(super) async fn create_owned_branch(
+        &self,
+        branch: &str,
+        start: &str,
+        observed: &mut Option<String>,
+    ) -> Result<()> {
         let owned = self.ownership_ref(branch).context("not a thread's own branch")?;
         let commit =
             git(&self.repo, ["rev-parse", "--verify", "--end-of-options", &format!("{start}^{{commit}}")]).await?;
+        // A retry only creates again when the branch is gone; its new start supersedes the earlier observation.
+        *observed = Some(commit.trim().to_owned());
         let full = format!("refs/heads/{branch}");
         let mut no_hooks = std::ffi::OsString::from("core.hooksPath=");
         no_hooks.push(self.common.join("ants-worktree-no-hooks"));
@@ -330,13 +337,19 @@ impl Worktrees {
         git(&self.repo, ["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).await.is_ok()
     }
 
-    /// Delete `branch`, whatever commits it holds, with its reflog, config (its description) and ownership, unless the
-    /// repository's `HEAD` is on it. Callers that protect linked checkout claims check them separately before deletion.
-    pub(super) async fn delete_branch(&self, branch: &str) -> Result<()> {
-        self.delete_branch_at(branch, None).await
+    /// The exact tip, if present; an inspection error is not absence.
+    pub(super) async fn branch_ref_tip(&self, branch: &str) -> Result<Option<String>> {
+        let full = format!("refs/heads/{branch}");
+        let refs = git(&self.repo, ["for-each-ref", "--format=%(refname) %(objectname)", &full]).await?;
+        Ok(refs.lines().find_map(|line| {
+            let (name, tip) = line.split_once(' ')?;
+            (name == full).then(|| tip.to_owned())
+        }))
     }
 
-    /// For an orphan, the branch may have advanced since its checkout was compared.
+    /// Delete `branch`, whatever commits it holds, with its reflog, config (its description) and ownership, unless the
+    /// repository's `HEAD` is on it. Callers that protect linked checkout claims check them separately before deletion.
+    /// An orphan or failed add may have advanced since its tip was observed.
     pub(super) async fn delete_branch_at(&self, branch: &str, expected: Option<&str>) -> Result<()> {
         let full = format!("refs/heads/{branch}");
         if git(&self.repo, ["symbolic-ref", "--quiet", "HEAD"]).await.is_ok_and(|head| head.trim() == full) {
