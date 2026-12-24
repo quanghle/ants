@@ -469,6 +469,9 @@ fn store_failures_are_distinct_and_redacted() {
         assert_eq!(sign_in_in(&selection, "https://anthub.example", None, &f.runtime(store.clone())), Err(error));
         assert_eq!(*store.calls.lock().unwrap(), [f.user.public_key()]);
     }
+    let denied = Error::Denied.to_string();
+    assert!(denied.contains("docs/auth.md#macos-grant-anthub-access"), "{denied}");
+    assert!(!denied.contains("SENTINEL"));
     let store = TestStore::new(Ok(Some(KeyPair::new_user().seed().unwrap())));
     assert_eq!(sign_in_in(&selection, "https://anthub.example", None, &f.runtime(store)), Err(Error::KeyMismatch));
     let store = TestStore::new(Ok(Some("SENTINEL-SEED".to_owned())));

@@ -321,6 +321,8 @@ fn stored_credential_text_names_both_public_keys_without_their_seeds() {
     assert_eq!(block(&text, "ANTS STORED NKEY").as_deref(), Some(key.public_key().as_str()));
     assert_eq!(block(&text, "ANTS STORED XKEY").as_deref(), Some(xkey.public_key().as_str()));
     assert!(!text.contains(&key.seed().unwrap()) && !text.contains(&xkey.seed().unwrap()));
+    assert!(text.contains("Ants reads it; Anthub can read it\nonly after an explicit OS-store grant"));
+    assert!(text.contains("only ants reads it"));
     let mixed = credential_text("jwt", &key, Some(&xkey), true, false).unwrap();
     assert_eq!(block(&mixed, "ANTS STORED NKEY").as_deref(), Some(key.public_key().as_str()));
     assert_eq!(block(&mixed, "ANTS XKEY SEED"), Some(xkey.seed().unwrap()));
@@ -1178,23 +1180,18 @@ fn client(api: &HttpApi, base: &str, human: &UserId) -> ants_client::client::Cli
 }
 
 fn credential_text(jwt: &str, key: &KeyPair, xkey: Option<&XKey>, stored: bool, stored_xkey: bool) -> Result<String> {
-    use std::fmt::Write as _;
-    let mut text = format!("-----BEGIN NATS USER JWT-----\n{jwt}\n------END NATS USER JWT------\n");
-    if stored {
-        write!(text, "\n-----BEGIN ANTS STORED NKEY-----\n{}\n------END ANTS STORED NKEY------\n", key.public_key())?;
+    let mut text = if stored {
+        ants_native::creds::stored_text(jwt, &key.public_key())
     } else {
-        write!(text, "\n-----BEGIN USER NKEY SEED-----\n{}\n------END USER NKEY SEED------\n", key.seed()?)?;
-    }
+        ants_native::creds::text(jwt, &key.seed()?)
+    };
     if let Some(xkey) = xkey {
-        if stored_xkey {
-            write!(
-                text,
-                "\n-----BEGIN ANTS STORED XKEY-----\n{}\n------END ANTS STORED XKEY------\n",
-                xkey.public_key()
-            )?;
+        let seed = if stored_xkey {
+            ants_native::creds::Seed::Stored(&xkey.public_key())
         } else {
-            write!(text, "\n-----BEGIN ANTS XKEY SEED-----\n{}\n------END ANTS XKEY SEED------\n", xkey.seed()?)?;
-        }
+            ants_native::creds::Seed::File(&xkey.seed()?)
+        };
+        text.push_str(&ants_native::creds::xkey_block(seed));
     }
     Ok(text)
 }

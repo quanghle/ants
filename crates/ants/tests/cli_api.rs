@@ -8,6 +8,10 @@ use futures::StreamExt as _;
 use nkeys::KeyPair;
 use serde_json::json;
 
+#[cfg(target_os = "macos")]
+#[path = "cli_api/macos_keychain.rs"]
+mod macos_keychain;
+
 fn jwt(account: &KeyPair, key: &KeyPair, name: &str, service: bool) -> String {
     jwt_admin(account, key, name, service, false)
 }

@@ -66,9 +66,10 @@ enumerated. A configured forge must exactly match the caller's trusted origin; w
 independently. The proof is sensitive: it is not automatically serialized and its debug output is redacted.
 
 Errors are closed and do not expose credential or backend text. A missing key, locked store, denial or unavailable
-backend never prompts or launches login. Unlock the keychain or keyring separately, grant access outside Git, restore
-the matching current reference or enroll again. Renew credentials with Ants; a new device or issuer under the same
-name needs fresh selection. A user JWT with a malformed or future `nbf` (not-before) claim is refused before a stored
+backend never prompts or launches login. Unlock the keychain or keyring separately,
+[grant Anthub access on macOS](#macos-grant-anthub-access), restore the matching current reference or enroll again.
+Renew credentials with Ants; a new device or issuer under the same name needs fresh selection.
+A user JWT with a malformed or future `nbf` (not-before) claim is refused before a stored
 key is read. macOS disables legacy Keychain user interaction for the lookup and restores the previous process setting;
 a locked keychain reports locked when known, while ambiguous authorization failures are unavailable. Linux checks
 Secret Service collections before searching: if none is exposed it reports missing, and if all are locked it reports
@@ -87,6 +88,66 @@ subjects, the only ones credentials allow, and v2 JetStream API replies, which h
 ([transport.md](transport.md#hub)). `ants auth init` prints how to include it. Whichever `feature_flags` block comes last,
 the hub's own or `server.conf`'s, replaces the other whole: leave the hub's own out, or keep both flags in it. `nats-server` reloads no change of
 feature flags: restart the hub, not reload it, the first time its `server.conf` carries them.
+
+### macOS: grant Anthub access
+
+An item written by `ants login --store-key` is a generic password in the login Keychain: service `ants`, account
+the public NKey (`U...`) in the `ANTS STORED NKEY` block of the credentials file. Anthub reads that item; it does
+not read the separate encryption-key item (`X...`). Ants writes both. The signing lookup never opens a dialog during
+Git or CLI use. Grant access separately, in a logged-in macOS session, with the login Keychain unlocked. The
+procedure below is scoped to the installed Ants and Anthub binaries; do not allow every application unless that
+broader access is intentional.
+
+1. Open **Keychain Access**, select **login** under **Keychains**, and select **Passwords**. Find the item by its
+   account: the `U...` public key in the credentials file. The item may be labeled `ants`; use **Get Info** to
+   confirm the account. Do not copy or share the password (the private seed).
+2. In **Access Control**, select **Confirm before allowing access**, add the installed `anthub` executable to
+   **Always allow access by these applications**, and keep the installed `ants` executable there too. For a CLI
+   installation, use the resolved executable paths below, not Git or the shell. Use **Go to Folder**
+   (`Cmd-Shift-G`) if the file picker hides them. **Allow all applications to access this item** is the broader
+   alternative; it does not use the application list. Save the change. The application list alone is not enough.
+3. Run the following in Terminal to grant both installed binaries' code signatures in the item's partition list.
+   It asks for the **login Keychain password**; it does not read or change the seed. An unmodified Ants-written
+   item was observed to have only `cdhash:<Ants>` in its partition list. The command adds Anthub's hash and keeps
+   Ants' hash; it does not add `apple-tool:` or `apple:`. It replaces the list, so retain any other earlier
+   `cdhash:...` entries still needed (append them to `PARTITIONS`, comma-separated). To inspect the list, run
+   `security dump-keychain -a "$KEYCHAIN"` with the login keychain path; omit `-d` so it does not print private
+   item data. Find the `U...` item and its `partition_id` entry; do not share metadata if it contains private data.
+
+```sh
+(
+  ANTS=$(command -v ants)
+  ANTHUB=$(command -v anthub)
+  ANTS_HASH=$(codesign -d -vvv "$ANTS" 2>&1 | awk -F= '/^CDHash=/{print $2}')
+  ANTHUB_HASH=$(codesign -d -vvv "$ANTHUB" 2>&1 | awk -F= '/^CDHash=/{print $2}')
+  test -n "$ANTS_HASH" && test -n "$ANTHUB_HASH" || { echo "no Ants or Anthub code signature" >&2; exit 1; }
+  KEYCHAIN=$(security default-keychain | sed -E 's/^ *"(.*)"$/\1/')
+  KEY='U...'  # public NKey from ANTS STORED NKEY, not the password
+  PARTITIONS="cdhash:$ANTS_HASH,cdhash:$ANTHUB_HASH"
+  security set-generic-password-partition-list -a "$KEY" -s ants -S "$PARTITIONS" "$KEYCHAIN"
+)
+```
+
+If `command -v` is empty, use the absolute installed executable path. Resolve relative symlinks to the installed
+binary (`realpath` is available on macOS); `codesign` follows them. An unsigned binary cannot be granted this way.
+On macOS, the automated test first writes an unmodified item through `ants login --store-key`: the separately signed
+Anthub-style consumer is denied, and adding both hashes to the partition list alone still leaves it denied. To test
+ACL changes without an interactive prompt, the fixture then recreates a second Ants-written item with an opened owner
+ACL and the requested trusted application list; it preserves the signing key and data. On that fixture, ACL alone and
+partition list alone were denied; together they let the consumer sign. An unchanged binary, including an identical
+replacement, retained access; a changed Anthub binary lost it and a fresh grant restored it. A changed Ants binary
+did not revoke Anthub's access when its own hash was unchanged, but Ants needed its new hash in the partition list
+too. The fixture binaries are separately ad-hoc signed, with no team identifier. The installed Anthub binary was
+observed to be ad-hoc signed too; a `cdhash` grant names one build, not future upgrades. The GUI steps above have
+not been verified by an ant against an unmodified item and the installed Anthub; in particular, if Keychain Access
+cannot save the ACL while the partition list holds only Ants' hash, use step 3 before step 2 and retry step 2.
+Re-add changed binaries in Keychain Access and re-run the grant with **both** current hashes after either upgrade;
+retain any older hashes still needed. If the grant is reset or lost, repeat it. This is separate from Ants service
+access below.
+
+`ants renew` generates a **new** signing NKey and writes a new store item under its new `U...`. It preserves the
+existing encryption key. Repeat the grant for the new signing key after each renewal (registered credentials
+last 30 days by default). The old item's grant is not copied to the new one.
 
 ## Issuing and revoking credentials
 
@@ -1097,7 +1158,7 @@ ants keys remove ~/.ants/dev-a.creds                                   # delete 
 
 Platform notes (where no unlocked store is available, keep `0600` file-backed `.creds`):
 
-- **Services & macOS:** `ants daemon` (and its schedules), `ants webhook serve` (webhooks and human notifications), and `ants channel serve` retry locked/unavailable stores at startup (`1s` doubling to `30s`), failing immediately only if the entry is missing or mismatched; one-shot CLI commands fail immediately. On macOS, replacing `~/.cargo/bin/ants` (`cargo install`) prompts Keychain access again: grant **Always Allow** in a GUI session and restart the service.
+- **Services & macOS:** `ants daemon` (and its schedules), `ants webhook serve` (webhooks and human notifications), and `ants channel serve` retry locked/unavailable stores at startup (`1s` doubling to `30s`), failing immediately only if the entry is missing or mismatched; one-shot CLI commands fail immediately. On macOS, replacing `~/.cargo/bin/ants` (`cargo install`) can prompt Keychain access again: grant **Always Allow** in a GUI session and restart the service. For a signing key shared with Anthub, also [update both installed binaries' hashes](#macos-grant-anthub-access); Ants' own service access is otherwise separate.
 - **Linux Secret Service:** desktop login unlocks the keyring (`secret-tool` times out after 60 s if locked; `ants` queries D-Bus via `busctl`, `gdbus` or `dbus-send` so locked collections never masquerade as missing entries).
   - *KDE Wallet:* requires running `kwalletd6`/`kwalletd5` plus `libqca-qt6-plugins`; closed wallets prompt on read and fail deletes as locked until opened.
   - *KeePassXC:* enable **Secret Service Integration**, expose a group in database settings, and disable **Confirm when passwords are retrieved by clients** (and deletion confirmation if recycle bin is off) for unattended use.

@@ -96,7 +96,8 @@ pub fn stored_text(jwt: &str, key: &str) -> String {
         "-----BEGIN NATS USER JWT-----\n{jwt}\n------END NATS USER JWT------\n\n\
          ************************* IMPORTANT *************************\n\
          The NKEY seed of this user is not in this file but in the OS credential store,\n\
-         under the service \"{SERVICE}\" and the public key below: only ants reads it.\n\
+         under the service \"{SERVICE}\" and the public key below. Ants reads it; Anthub can read it\n\
+         only after an explicit OS-store grant (macOS: https://github.com/quanghle/ants/blob/main/docs/auth.md#macos-grant-anthub-access).\n\
          `ants keys unstore FILE` moves it back into the file.\n\n\
          -----BEGIN ANTS STORED NKEY-----\n{key}\n------END ANTS STORED NKEY------\n\n\
          *************************************************************\n"
@@ -113,8 +114,24 @@ pub fn xkey_block(seed: Seed<'_>) -> String {
         ),
         Seed::Stored(key) => format!(
             "\n************************* IMPORTANT *************************\n\
-             The XKEY seed of this device is in the OS credential store under the public key below.\n\n\
+             The XKEY seed of this device is in the OS credential store under the public key below: only ants reads it.\n\n\
              -----BEGIN ANTS STORED XKEY-----\n{key}\n------END ANTS STORED XKEY------\n"
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Seed, stored_text, xkey_block};
+
+    #[test]
+    fn stored_guidance_distinguishes_the_granted_signer_from_the_private_encryption_key() {
+        let signing = stored_text("jwt", "U...");
+        assert!(signing.contains("Ants reads it; Anthub can read it\nonly after an explicit OS-store grant"));
+        assert!(signing.contains("https://github.com/quanghle/ants/blob/main/docs/auth.md#macos-grant-anthub-access"));
+        assert!(!signing.contains("only ants reads it"));
+        let encryption = xkey_block(Seed::Stored("X..."));
+        assert!(encryption.contains("only ants reads it"));
+        assert!(!encryption.contains("Anthub"));
     }
 }

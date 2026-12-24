@@ -149,7 +149,9 @@ pub enum Error {
     MissingKey,
     #[error("the OS credential store is locked; unlock it separately")]
     Locked,
-    #[error("access to the OS credential store was denied; grant access outside Git")]
+    #[error(
+        "access to the OS credential store was denied; grant access outside Git (macOS: https://github.com/quanghle/ants/blob/main/docs/auth.md#macos-grant-anthub-access)"
+    )]
     Denied,
     #[error("the OS credential store is unavailable or timed out")]
     Unavailable,

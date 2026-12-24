@@ -38,8 +38,10 @@ reads spend without local caps; `ants digest [--since DUR]` asks the configured 
 `system-messenger`) to summarize active threads, waits for its reply and prints it (or `no entries`); `24h` is the
 default and `0` reads all retained entries. Summary requests and their replies are excluded from later digests.
 The CLI reads seeds from the OS credential store when the credentials name them; `ants login --store-key` stores
-both device seeds there and writes only their public keys. `ants renew` preserves an existing encryption seed, including
-one stored in the file when only the NKey is stored by the OS.
+both device seeds there and writes only their public keys. On macOS, an installed Anthub binary needs a separate
+[Keychain ACL and partition-list grant](auth.md#macos-grant-anthub-access) for the signing key; it never prompts in
+Git. `ants renew` preserves an existing encryption seed, including one stored in the file when only the NKey is stored
+by the OS. It creates a new signing NKey; repeat the macOS grant for that new key after renewal.
 `ANTS_CONFIG` (default `~/.ants/config.toml`) selects the default `[cli]` credentials and service; `ants login --use`
 selects the resulting credentials and, when named, colony. Login preserves existing configuration comments and formatting.
 An explicitly selected colony must be defined (except for registration with `ants login`) and never falls back to the
