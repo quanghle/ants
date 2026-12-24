@@ -23,10 +23,10 @@ Pick the trail by the shape of the task, not its repository:
 | a review asking for changes on the attempt's own pull request | `answer-review` | the requested changes pushed, each comment answered, review asked again |
 | a CI config change whose effect is measured on the runners | `ci-config-change` | a pull request carrying the before and after measurements |
 
-Search with `find_trails(query: "fix a flaky test", limit: 10)`. Results rank by fit first. Names and descriptions
-matching at least three query stems (or all stems of a shorter query) rank ahead of two-stem matches. Matches from
-rated tasks alone come last. Within each group, ratings influence the draw. Check the repository scope and required
-arguments before starting a run. Record the outcome with `rate_trail` after the run ends.
+Search with `find_trails(query: "fix a flaky test", limit: 10)`. Results rank by fit first: names and descriptions
+sharing at least two query stems (or all of a shorter query) fit; a close fit covers at least seven tenths of the
+best weighted coverage. Matches from rated tasks alone come last. Within each fit, ratings influence the draw. Check
+the repository scope and required arguments before starting a run. Record the outcome with `rate_trail` after the run ends.
 
 Work that fits none (a design, an investigation with no known steps) starts from `run_trail(goal: ...)` or an inline
 script, as the trail rule says; the shape of a trail whose steps recur is then worth saving.
@@ -171,7 +171,7 @@ unresolved, or the head moved. If that step reports the merge still armed, a sep
 failure stays visible in `errors`. The publish step also cancels forge auto-arming immediately; if it cannot confirm
 disarming, or disarming observes a different head, it stops before checking or arming.
 
-> Make a small code change with tests and publish the PR, armed unless held, checks are unresolved or publication is explicitly unarmed. Args: task (required), task_id, acceptance, repo, branch, spec, ant, reviewer, rounds (3), arm (true). Plans, implements test-first, retries an exact-head review that has no verdict, reuses exact-head CI or runs the repository's whole check one at a time, honors no-push holds, reads task notes and PR discussion, and disarms on holds or head drift. Pending required checks may arm only when the forge enforces them before merge. Outcome: done (pr_url, head, not_run), unarmed, held, checks-unresolved, rejected, no-verdict, check-failed, head-moved, partial or step-failed.
+> Make a small code change with tests and publish the PR, armed unless held, checks are unresolved or publication is explicitly unarmed. Fixes bugs in a daemon, checker or wait with a focused unit test. Args: task (required), task_id, acceptance, repo, branch, spec, ant, reviewer, rounds (3), arm (true). Plans, implements test-first, retries an exact-head review that has no verdict, reuses exact-head CI or runs the repository's whole check one at a time, honors no-push holds, reads task notes and PR discussion, and disarms on holds or head drift. Pending required checks may arm only when the forge enforces them before merge. Outcome: done (pr_url, head, not_run), unarmed, held, checks-unresolved, rejected, no-verdict, check-failed, head-moved, partial or step-failed.
 
 The script is [trails/code-change.py](trails/code-change.py).
 
@@ -233,7 +233,7 @@ request review and restore the prior merge state before waiting.
 Change a CI configuration and prove its effect from the runner logs: a baseline over many runs, the change, the same
 measurement after it, a check that both were measured alike, the pull request with the table.
 
-> Change a CI configuration and measure the effect from the runner logs. Args: task (required), metric, invariants, repo, runs (10), ant, checker. Reads a baseline over the last runs, makes the change with a predicted effect, measures the same metric after it, has a second step check both were measured alike and the invariants hold, then updates the measurement pull request with the before and after table. Outcome: done (pr_url, before, after), unmeasured, head-moved or step-failed.
+> Change a CI configuration and measure the effect from the runner logs, such as test sharding or splitting test binaries. Measures wall time, median and p90 before and after. Args: task (required), metric, invariants, repo, runs (10), ant, checker. Reads a baseline over the last runs, makes the change with a predicted effect, measures the same metric after it, has a second step check both were measured alike and the invariants hold, then updates the measurement pull request with the before and after table. Outcome: done (pr_url, before, after), unmeasured, head-moved or step-failed.
 
 The script is [trails/ci-config-change.py](trails/ci-config-change.py).
 

@@ -1,6 +1,6 @@
 meta = {
     "name": "ci-config-change",
-    "description": "Change a CI configuration and measure the effect from the runner logs. Args: task (required), metric, invariants, repo, runs (10), ant, checker. Reads a baseline over the last runs, makes the change with a predicted effect, measures the same metric after it, has a second step check both were measured alike and the invariants hold, then updates the measurement pull request with the before and after table. Outcome: done (pr_url, before, after), unmeasured, head-moved or step-failed.",
+    "description": "Change a CI configuration and measure the effect from the runner logs, such as test sharding or splitting test binaries. Measures wall time, median and p90 before and after. Args: task (required), metric, invariants, repo, runs (10), ant, checker. Reads a baseline over the last runs, makes the change with a predicted effect, measures the same metric after it, has a second step check both were measured alike and the invariants hold, then updates the measurement pull request with the before and after table. Outcome: done (pr_url, before, after), unmeasured, head-moved or step-failed.",
     "phases": ["baseline", "change", "measure", "judge", "publish"],
 }
 

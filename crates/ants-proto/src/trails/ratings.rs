@@ -32,7 +32,7 @@ pub const MAX_RATING_WHY: usize = 500;
 pub const RATING_MATCH_WORDS: usize = 2;
 /// The share of the best coverage of a search, among the trails matching it, that a trail's name and description cover
 /// for it to fit [`Fit::Close`].
-pub(crate) const CLOSE_COVERAGE: f64 = 0.6;
+pub(crate) const CLOSE_COVERAGE: f64 = 0.7;
 /// How long a rating weighs fully: an older one, or one of another script than its trail's current one, weighs half.
 pub const RATING_FULL_WEIGHT: Duration = Duration::from_hours(90 * 24);
 /// Trails a search finds unless asked for another number.
@@ -254,7 +254,59 @@ impl Query {
 }
 
 fn stemmed(text: &str) -> BTreeSet<String> {
-    tip_words(text).iter().map(|word| stem(word)).collect()
+    if !text.contains("://") {
+        return tip_words(text).iter().map(|word| stem(word)).collect();
+    }
+    let mut normalized = String::with_capacity(text.len());
+    let boundary = |c: char| {
+        c.is_whitespace()
+            || matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | ',' | ';' | '`' | '!')
+    };
+    for token in text.split(boundary).filter(|token| !token.is_empty()) {
+        if !normalized.is_empty() {
+            normalized.push(' ');
+        }
+        if token
+            .split_once("://")
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        {
+            normalized.push_str(&url_words(token));
+        } else {
+            normalized.push_str(token);
+        }
+    }
+    tip_words(&normalized).iter().map(|word| stem(word)).collect()
+}
+
+/// URL boilerplate (scheme, domain suffix and forge account) is not a task word. Keep the host's service name, the
+/// repository or path and the fragment; a forge account is identifiable from its pull, issue or run route, or a
+/// numbered fragment, or a plain repository URL on a known forge host. Other URLs may use a meaningful first path
+/// segment, such as `api` or `docs`.
+fn url_words(token: &str) -> String {
+    let Ok(url) = url::Url::parse(token) else { return token.to_owned() };
+    let host = url.host_str().unwrap_or_default();
+    let mut labels = host.split('.');
+    let first = labels.next().unwrap_or_default();
+    let service = if first == "www" { labels.next().unwrap_or_default() } else { first };
+    let mut parts: Vec<_> = url.path_segments().into_iter().flatten().filter(|part| !part.is_empty()).collect();
+    let forge_route = parts.get(2).is_some_and(|part| {
+        matches!(
+            *part,
+            "pull" | "pulls" | "issues" | "runs" | "actions" | "commit" | "commits" | "compare" | "tree" | "blob"
+        )
+    });
+    let numbered = url
+        .fragment()
+        .is_some_and(|part| part == "N" || (!part.is_empty() && part.chars().all(|c| c.is_ascii_digit())));
+    let known_forge = matches!(
+        host,
+        "github.com" | "www.github.com" | "gitlab.com" | "www.gitlab.com" | "bitbucket.org" | "www.bitbucket.org"
+    ) || host == "anthub.quangle.net";
+    let plain_repository = known_forge && parts.len() == 2;
+    if parts.len() >= 2 && (forge_route || numbered || plain_repository) {
+        parts.remove(0);
+    }
+    format!("{} {} {}", service, parts.join(" "), url.fragment().unwrap_or_default())
 }
 
 /// Ratings by outcome.

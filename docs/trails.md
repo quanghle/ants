@@ -1146,10 +1146,14 @@ as [tips' search](#searching) does (lowercase, three characters or more, common 
 to a stem by a light English stemmer (a plural, `-ing` or `-ed`, then a suffix such as `-ation`, `-ment`, `-ness`, `-er`
 or `-ly`, then a final `e`, each only when three letters or more remain), and a text matches when it shares two of the
 query's stems, or all of them when the query has fewer; a query without such words (as `CI` or `do it`) matches none,
-and `find_trails` refuses it. Each trail's ratings on matching tasks are counted, a `partly`
+and `find_trails` refuses it. In an HTTP URL the service name, repository or path and fragment are searchable, not
+its scheme, domain suffix or forge account; for example, `https://anthub.quangle.net/quang/ants-web/pulls/10` adds
+`anthub`, `ants`, `web` and `pulls`, not `https`, `quangle`, `net` or `quang`. Plain repository URLs on known forge
+hosts also omit the account: `https://github.com/owner/ants` adds `github` and `ants`. An ordinary URL path such as
+`/api/v1/version` keeps its first segment. Each trail's ratings on matching tasks are counted, a `partly`
 as half worked and half failed, a rating older than 90 days or of a script other than the trail's current one weighing
 half. The trails are ranked by their fit first. A trail whose name and description share two of the query's stems (or
-all of a shorter query) fits closely when the weight of the stems it shares is at least three fifths of the most any
+all of a shorter query) fits closely when the weight of the stems it shares is at least seven tenths of the most any
 such trail shares, a stem weighing `ln(1 + N/df)` for `N` saved trails of which `df` hold it: `test`, `fix` and `run`,
 which most trails hold, weigh little, `flaky` and `intermittent` much, so a long description of common words is no
 closer a fit than a short one naming what the trail is for. A trail sharing two stems but less weight fits less closely,
@@ -1184,7 +1188,9 @@ trail ([auth.md](auth.md#wire-acls-and-verification-invariants)).
 The colony keeps saved trails for the shapes of work it repeats, general across repositories, so that a task-bound
 attempt finds a trail that serves it: `fix-flaky-test`, `rebase-pr`, `docs-change`, `review-pr`, `code-change`,
 `answer-review` and `ci-config-change`. Each names its args and the outcomes it ends with in its description, which
-`find_trails` matches against the task, and its steps carry the colony's discipline: a verifier other than the author,
+`find_trails` matches against the task; `code-change` also names a focused daemon, checker or wait bug with a unit
+test, and `ci-config-change` names test sharding, binaries and wall-time measurements. Their steps carry the colony's
+discipline: a verifier other than the author,
 the repository's check on the exact head before any push, what was not run said plainly. `code-change` also reads the
 latest task notes and PR discussion before arming: an open hold disarms an existing merge, unresolved checks leave it
 disarmed, head drift (including drift observed while disarming) never arms it, and `arm: false` explicitly publishes an
