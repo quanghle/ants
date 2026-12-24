@@ -4,9 +4,9 @@
 //! harness check, the machine's host credentials, the daemon service, the shell completions, and last `ants doctor`.
 //! It never overwrites a file: one already there is reported and kept.
 //!
-//! With `--managed-nats` the daemon is the nats-server's only owner: the new config file's `[nats_server]` names its
-//! configuration, no nats-server service is installed, and the hub's stream and buckets wait for the daemon service
-//! to start it.
+//! The daemon is the nats-server's only owner when the config file names `[nats_server]`; `--managed-nats` also adds
+//! that table to a new config file. No nats-server service is installed, and the hub's stream and buckets wait for the
+//! daemon service to start it.
 
 mod config;
 mod nats;
@@ -53,8 +53,8 @@ pub struct SetupArgs {
     /// beside the ants executable, in ~/.ants/bin or on PATH, else the pinned release downloaded into ~/.ants/bin).
     #[arg(long, value_name = "PATH")]
     pub nats_server: Option<PathBuf>,
-    /// Have `ants daemon` run the local nats-server: the new config file gets a `[nats_server]` table naming its
-    /// configuration, and no nats-server service is installed, the daemon service being its only owner.
+    /// Have `ants daemon` run the local nats-server: a new config file gets a `[nats_server]` table naming its
+    /// configuration; an existing table is honored with or without this flag, with no nats-server service installed.
     #[arg(long)]
     pub managed_nats: bool,
     /// Install and start no services; print how to start nats-server, or with --managed-nats the daemon, instead.
@@ -81,10 +81,10 @@ enum Mark {
     Fail,
 }
 
-/// What --managed-nats came to.
+/// How setup found or added the daemon's nats-server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Managed {
-    /// Not asked for, or not done: the config file there has no `[nats_server]` for it.
+    /// No managed server: the config file there has no `[nats_server]` for it.
     Off,
     /// The new config file's `[nats_server]` is to name this nats-server configuration.
     New(PathBuf),
@@ -96,6 +96,8 @@ enum Managed {
 struct Report {
     dry_run: bool,
     failed: usize,
+    #[cfg(test)]
+    lines: Vec<String>,
 }
 
 impl Report {
@@ -110,7 +112,10 @@ impl Report {
                 "fail"
             }
         };
-        println!("{mark:<6} {step}: {detail}");
+        let line = format!("{mark:<6} {step}: {detail}");
+        println!("{line}");
+        #[cfg(test)]
+        self.lines.push(line);
     }
 }
 
@@ -132,15 +137,6 @@ struct Steps<'a> {
     connection: &'a Connection<'a>,
     services: Services,
     paths: &'a Paths,
-}
-
-fn switch_hint(service: Service) -> &'static str {
-    match service {
-        Service::Daemon => "scripts/install-units.sh --config FILE",
-        Service::Nats => "scripts/install-units.sh --no-daemon --nats-conf FILE",
-        Service::Server => "scripts/install-units.sh --server-service --config FILE",
-        _ => "scripts/install-units.sh",
-    }
 }
 
 fn insert_config(file: &str, offset: usize, line: &str) -> String {
@@ -208,14 +204,17 @@ pub async fn run(connection: &Connection<'_>, args: SetupArgs) -> Result<()> {
          user name",
     )?;
     let connection = &Connection { human: Some(&human), ..*connection };
-    let report = Report { dry_run: args.dry_run, failed: 0 };
+    let report = Report {
+        dry_run: args.dry_run,
+        failed: 0,
+        #[cfg(test)]
+        lines: Vec::new(),
+    };
     let mut steps = Steps { report, args: &args, connection, services: Services::local(), paths: &paths };
     let harness = steps.pick_harness()?;
 
     let listen = nats::local_listen(connection.nats);
-    let mut started = false;
-    let mut managed = Managed::Off;
-    match &listen {
+    let (started, managed) = match &listen {
         None if args.managed_nats => {
             steps.report.step(
                 Mark::Fail,
@@ -233,23 +232,10 @@ pub async fn run(connection: &Connection<'_>, args: SetupArgs) -> Result<()> {
                 "nats-server",
                 format!("{} is not on this machine: no local nats-server set up", connection.nats),
             );
+            (false, Managed::Off)
         }
-        Some(listen) if args.managed_nats => {
-            let conf = if paths.leaf_conf.exists() {
-                steps.leaf_node();
-                &paths.leaf_conf
-            } else {
-                steps.nats_config(listen);
-                &paths.nats_conf
-            };
-            managed = steps.managed_nats(conf, listen).await?;
-        }
-        Some(_) if paths.leaf_conf.exists() => steps.leaf_node(),
-        Some(listen) => {
-            steps.nats_config(listen);
-            started = steps.nats_service(listen).await;
-        }
-    }
+        Some(listen) => steps.local_nats(listen).await?,
+    };
     if started && !args.dry_run {
         nats::wait_listening(listen.as_deref().unwrap_or_default()).await;
     }
@@ -372,7 +358,7 @@ impl Steps<'_> {
             }
         };
         let installed = self.services.install(Service::Server, &self.paths.config, &values, self.args.dry_run);
-        self.installed(step, installed, Service::Server)
+        self.installed(step, installed, Service::Server, Some(exe))
     }
 
     fn configure_service_colony(&self, auth: &Path) -> Result<bool> {
@@ -454,7 +440,7 @@ impl Steps<'_> {
                 "run `ants init` once one does".to_owned()
             } else if self.args.no_services {
                 let config = self.paths.config.display();
-                format!("start `ants daemon --config {config}`, which runs it, then `ants init`")
+                format!("start `ants-node daemon --config {config}`, which runs it, then `ants init`")
             } else {
                 "the daemon service starts it (its log tells why not), then run `ants init`".to_owned()
             };
@@ -581,12 +567,12 @@ impl Steps<'_> {
                 self.report.step(Mark::Exists, step, "installed and running");
                 true
             }
-            outcome => self.installed(step, outcome, Service::Daemon),
+            outcome => self.installed(step, outcome, Service::Daemon, Some(&values.ants)),
         }
     }
 
     /// Report what [`Services::install`] did; returns whether it started the service.
-    fn installed(&mut self, step: &str, installed: Installed, service: Service) -> bool {
+    fn installed(&mut self, step: &str, installed: Installed, service: Service, expected: Option<&Path>) -> bool {
         match installed {
             Installed::New(unit, command) => {
                 self.report.step(Mark::Done, step, format!("installed {} and started it ({command})", unit.display()));
@@ -601,11 +587,14 @@ impl Steps<'_> {
                 false
             }
             Installed::Other(unit) => {
-                let install = switch_hint(service);
                 self.report.step(
                     Mark::Skip,
                     step,
-                    format!("{} runs another file; left alone (switch: {install})", unit.display()),
+                    format!(
+                        "{} runs another file; left alone (switch: {})",
+                        unit.display(),
+                        self.switch_command(service, expected)
+                    ),
                 );
                 false
             }
@@ -621,7 +610,7 @@ impl Steps<'_> {
                         "{} {old}, not {}; left alone (switch: {})",
                         unit.display(),
                         expected.display(),
-                        self.switch_command(service, &expected)
+                        self.switch_command(service, Some(&expected))
                     ),
                 );
                 false
@@ -637,20 +626,25 @@ impl Steps<'_> {
         }
     }
 
-    fn switch_command(&self, service: Service, expected: &Path) -> String {
+    fn switch_command(&self, service: Service, expected: Option<&Path>) -> String {
         use std::fmt::Write as _;
         let binary = match service {
-            Service::Daemon | Service::Server => service::shell_path(expected),
+            Service::Daemon => expected.map_or_else(|| "ants-node".to_owned(), service::shell_path),
+            Service::Server => expected.map_or_else(|| "ants-server".to_owned(), service::shell_path),
             _ => "ants-node".to_owned(),
         };
         let mut setup = format!("{binary} setup --config {}", service::shell_path(&self.paths.config));
-        if nats::local_listen(self.connection.nats).is_none() {
+        if self.connection.nats != crate::cli::DEFAULT_NATS {
             write!(setup, " --nats {}", service::shell_path(Path::new(self.connection.nats))).unwrap();
         }
         if self.args.managed_nats {
             setup.push_str(" --managed-nats");
         }
-        let nats = if service == Service::Nats { Some(expected) } else { self.args.nats_server.as_deref() };
+        let nats = if service == Service::Nats {
+            expected.or(self.args.nats_server.as_deref())
+        } else {
+            self.args.nats_server.as_deref()
+        };
         if let Some(nats) = nats.filter(|path| !path.as_os_str().is_empty()) {
             write!(setup, " --nats-server {}", service::shell_path(nats)).unwrap();
         }
@@ -708,7 +702,7 @@ impl Steps<'_> {
             return None;
         }
         let start = if managed {
-            format!("ants daemon --config {}", config.display())
+            format!("ants-node daemon --config {}", config.display())
         } else {
             format!("nats-server -c {}", if leaf_conf.exists() { leaf_conf } else { nats_conf }.display())
         };
@@ -905,7 +899,12 @@ mod tests {
     pub(super) fn steps<'a>(args: &'a SetupArgs, paths: &'a Paths) -> Steps<'a> {
         const CONNECTION: Connection<'static> =
             Connection { nats: crate::cli::DEFAULT_NATS, creds: None, js_domain: None, human: None };
-        let report = Report { dry_run: false, failed: 0 };
+        let report = Report {
+            dry_run: false,
+            failed: 0,
+            #[cfg(test)]
+            lines: Vec::new(),
+        };
         Steps { report, args, connection: &CONNECTION, services: Services::local(), paths }
     }
 
@@ -1205,8 +1204,43 @@ mod tests {
         let paths = paths(&dir);
         let args = managed_args(None);
         let mut steps = steps(&args, &paths);
-        assert!(!steps.installed("HTTP service", Installed::Other(dir.join("unit")), Service::Server));
-        assert_eq!(switch_hint(Service::Server), "scripts/install-units.sh --server-service --config FILE");
+        let expected = dir.join("ants-server");
+        assert!(!steps.installed("HTTP service", Installed::Other(dir.join("unit")), Service::Server, Some(&expected)));
+        let hint = steps.switch_command(Service::Server, Some(&expected));
+        assert!(steps.report.lines.last().unwrap().contains(&hint), "{:?}", steps.report.lines);
+        assert!(hint.contains("then run setup again:"), "{hint}");
+        assert!(!hint.contains("install-units.sh"), "{hint}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_daemon_unit_for_another_config_prints_removal_and_setup_without_leaf_conf() {
+        let dir = ants_test_support::scratch_dir("setup-other-daemon").canonicalize().unwrap();
+        let paths = paths(&dir);
+        std::fs::write(&paths.nats_conf, "listen: 127.0.0.1:4222\n").unwrap();
+        let old = dir.join("other.toml");
+        let node = dir.join("ants-node");
+        std::fs::write(&old, "harness = 'copilot'\n").unwrap();
+        Services::install_for_test(&dir, None, Service::Daemon, "/bin/ants", &old);
+        let unit = if cfg!(target_os = "macos") {
+            dir.join("Library/LaunchAgents/ants.daemon.plist")
+        } else {
+            dir.join(".config/systemd/user/ants-daemon.service")
+        };
+        let original = std::fs::read_to_string(&unit).unwrap();
+        let args = managed_args(None);
+        let mut steps = steps(&args, &paths);
+        steps.services = Services::running_under(&dir, None);
+        assert!(!steps.daemon_service_with(false, false, &node));
+        assert_eq!(std::fs::read_to_string(&unit).unwrap(), original);
+        let hint = steps.switch_command(Service::Daemon, Some(&node));
+        assert!(steps.report.lines.iter().any(|line| line.contains(&hint)), "{:?}", steps.report.lines);
+        assert!(hint.contains(&format!("then run setup again: {} setup --config", node.display())), "{hint}");
+        assert!(!hint.contains("install-units.sh"), "{hint}");
+        assert!(!paths.leaf_conf.exists());
+        let (remove, _) = hint.split_once("; then run setup again: ").unwrap();
+        assert_eq!(remove, steps.services.removal(Service::Daemon).unwrap());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1241,7 +1275,7 @@ mod tests {
         }
         let mut steps = steps(&args, &paths);
         steps.services = Services::running_under(&dir, None);
-        let hint = steps.switch_command(Service::Daemon, &node);
+        let hint = steps.switch_command(Service::Daemon, Some(&node));
         assert!(hint.contains("ants.daemon") || hint.contains("ants-daemon"), "{hint}");
         assert!(hint.contains("then run setup again"), "{hint}");
         assert!(hint.contains(&format!("{} setup --config {}", node.display(), config.display())), "{hint}");
@@ -1314,9 +1348,9 @@ mod tests {
                     Values { ants: expected.clone(), nats_server: "/bin/nats-server".into(), path: "/bin".into() };
                 let mismatch = steps.services.install(service, &paths.config, &values, false);
                 assert!(matches!(&mismatch, Installed::Different { .. }), "{mismatch:?}");
-                assert!(!steps.installed("test", mismatch, service));
+                assert!(!steps.installed("test", mismatch, service, Some(&expected)));
                 assert!(unit.exists());
-                let hint = steps.switch_command(service, &expected);
+                let hint = steps.switch_command(service, Some(&expected));
                 let (remove, setup) = hint.split_once("; then run setup again: ").unwrap();
                 assert_eq!(remove, steps.services.removal(service).unwrap());
                 assert!(remove.contains(&service::shell_path(&unit)), "{remove}");
@@ -1375,7 +1409,7 @@ mod tests {
         let args = managed_args(Some(expected.to_str().unwrap()));
         let mut steps = steps(&args, &paths);
         steps.services = Services::running_under(&dir, None);
-        let hint = steps.switch_command(Service::Nats, &expected);
+        let hint = steps.switch_command(Service::Nats, Some(&expected));
         assert!(hint.contains("ants.nats") || hint.contains("ants-nats"), "{hint}");
         assert!(hint.contains("then run setup again: ants-node setup --config"), "{hint}");
         assert!(hint.contains(&format!("--nats-server {}", service::shell_path(&expected))), "{hint}");

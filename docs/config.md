@@ -268,7 +268,7 @@ With a `[nats_server]` table, `ants daemon` serving the whole file starts one lo
 - The daemon checks readiness at the URL its ants connect to: the file's top-level `nats`, else its `--nats` URL (`ANTS_NATS_URL`, default `nats://127.0.0.1:4222`); that must be a `nats://` or `tls://` URL (or one without a scheme) on `localhost`, `127.0.0.0/8` or `::1`; any other fails `ants daemon` at start. The server must listen there and send its `INFO` line first: a listener with TLS `handshake_first` never reports ready.
 - An unknown key, an empty `config` or `command`, or a `ready_timeout` of `0` fails config loading.
 - macOS and Linux (WSL included) only: on Windows `ants daemon` refuses to start with a `[nats_server]` table.
-- Run the server under exactly one owner: either the daemon with `[nats_server]` (`ants setup --managed-nats`, `scripts/install-units.sh --managed-nats`) or the `ants.nats` / `ants-nats` service, never both.
+- Run the server under exactly one owner: either the daemon with `[nats_server]` (`ants-node setup` / `ants-server setup` honor an existing table with or without `--managed-nats`; `scripts/install-units.sh --managed-nats` installs the daemon service alone) or the `ants.nats` / `ants-nats` service, never both.
 
 ## Providers
 

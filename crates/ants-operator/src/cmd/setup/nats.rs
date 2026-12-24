@@ -1,5 +1,5 @@
 //! The steps of `ants setup` about the machine's nats-server: its configuration, its executable, and who runs it, the
-//! ants-nats service or with `--managed-nats` the daemon.
+//! ants-nats service or, when the config file names `[nats_server]`, the daemon.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -21,6 +21,52 @@ const NATS_INSTALL: &str =
 const LISTEN_WAIT: Duration = Duration::from_secs(10);
 
 impl Steps<'_> {
+    /// Choose the local server's owner from the config file first, even without `--managed-nats`. The flag also
+    /// offers a managed server to a new config file; an existing file without the table stays untouched.
+    pub(super) async fn local_nats(&mut self, listen: &str) -> Result<(bool, Managed)> {
+        if self.paths.config.exists() {
+            match self.managed_config() {
+                Ok(Some(conf)) => {
+                    if doctor::same_file(&conf, &self.paths.leaf_conf) {
+                        self.leaf_node();
+                    } else if doctor::same_file(&conf, &self.paths.nats_conf) {
+                        self.nats_config(listen);
+                    }
+                    return self.managed_nats(&conf, listen).await.map(|managed| (false, managed));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.report.step(
+                        Mark::Fail,
+                        "nats-server service",
+                        format!("{} does not load: {e:#}", self.paths.config.display()),
+                    );
+                    return Err(e);
+                }
+            }
+        }
+        if self.args.managed_nats {
+            let conf = if self.paths.leaf_conf.exists() {
+                self.leaf_node();
+                &self.paths.leaf_conf
+            } else {
+                self.nats_config(listen);
+                &self.paths.nats_conf
+            };
+            return self.managed_nats(conf, listen).await.map(|managed| (false, managed));
+        }
+        if self.paths.leaf_conf.exists() {
+            self.leaf_node();
+            return Ok((false, Managed::Off));
+        }
+        self.nats_config(listen);
+        Ok((self.nats_service(listen).await, Managed::Off))
+    }
+
+    fn managed_config(&self) -> Result<Option<PathBuf>> {
+        config::load(&self.paths.config).map(|loaded| loaded.nats_server.map(|server| server.config))
+    }
+
     /// Write the local nats-server's configuration, unless there is one: listening on `listen`, with JetStream keeping
     /// its data in ~/.ants/jetstream.
     pub(super) fn nats_config(&mut self, listen: &str) {
@@ -72,6 +118,14 @@ impl Steps<'_> {
             return false;
         }
         let state = self.services.state(Service::Nats, conf);
+        if let State::Other(unit) = state {
+            return self.installed(
+                step,
+                service::Installed::Other(unit),
+                Service::Nats,
+                self.args.nats_server.as_deref(),
+            );
+        }
         if state == State::Running {
             let expected = match &self.args.nats_server {
                 Some(path) => match std::path::absolute(path) {
@@ -87,7 +141,7 @@ impl Steps<'_> {
                 && let Some(installed @ service::Installed::Different { .. }) =
                     self.services.different(Service::Nats, &expected)
             {
-                return self.installed(step, installed, Service::Nats);
+                return self.installed(step, installed, Service::Nats, Some(&expected));
             }
             self.report.step(Mark::Exists, step, format!("running {}", conf.display()));
             return false;
@@ -111,54 +165,59 @@ impl Steps<'_> {
             }
         };
         let installed = self.services.install(Service::Nats, conf, &values, self.args.dry_run);
-        self.installed(step, installed, Service::Nats)
+        self.installed(step, installed, Service::Nats, Some(&values.nats_server))
     }
 
-    /// With --managed-nats, check that the daemon of the config file can be the only owner of the nats-server running
-    /// `conf`, listening on `listen`: what the config file's `[nats_server]` is to name. Fails when an ants-nats
-    /// service runs `conf`, or, for a new config file, when a server listens on `listen` already, which the daemon
-    /// would not replace.
+    /// Check that the daemon of the config file can be the only owner of the nats-server running `conf`, listening on
+    /// `listen`. Fails when an ants-nats service runs `conf`, or, for a new config file, when a server listens on
+    /// `listen` already, which the daemon would not replace.
     pub(super) async fn managed_nats(&mut self, conf: &Path, listen: &str) -> Result<Managed> {
         let config = &self.paths.config;
         let step = "nats-server service";
+        let named = if config.exists() {
+            match self.managed_config() {
+                Ok(named) => named,
+                Err(e) => {
+                    self.report.step(Mark::Fail, step, format!("{} does not load: {e:#}", config.display()));
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+        let conf = named.as_deref().unwrap_or(conf);
         let (shown, config_shown) = (conf.display(), config.display());
         if let State::Running | State::Stopped(_) = self.services.state(Service::Nats, conf) {
             let remove = self.services.removal(Service::Nats).unwrap_or_default();
+            let instead = if named.is_none() && self.args.managed_nats {
+                "or drop --managed-nats".to_owned()
+            } else {
+                format!("or remove [nats_server] from {config_shown}")
+            };
             self.report.step(
                 Mark::Fail,
                 step,
                 format!(
-                    "an ants-nats service runs {shown}, which --managed-nats has the daemon run: remove the service \
-                     ({remove}), or drop --managed-nats"
+                    "an ants-nats service runs {shown}, which the daemon runs: remove the service ({remove}), {instead}"
                 ),
             );
             bail!("two owners for the nats-server of {shown}: the ants-nats service and the daemon");
         }
         if config.exists() {
-            let table = config::load(config).map(|loaded| loaded.nats_server.map(|n| n.config));
             let to_add = format!("[nats_server] config = {}", quoted(&conf.to_string_lossy()));
-            return Ok(match table {
-                Ok(Some(named)) if doctor::same_file(&named, conf) => {
+            return Ok(match named {
+                Some(_) => {
                     let how = format!("none; the daemon of {config_shown} runs {shown} ([nats_server])");
                     self.report.step(Mark::Exists, step, how);
                     Managed::Kept
                 }
-                Ok(Some(named)) => {
-                    let how = format!("[nats_server] of {config_shown} names {}, not {shown}; kept", named.display());
-                    self.report.step(Mark::Skip, step, how);
-                    Managed::Off
-                }
-                Ok(None) => {
+                None => {
                     let how = format!(
                         "{config_shown} kept, without [nats_server]: add `{to_add}` to it, then restart the daemon \
                          service ({})",
                         service::manual(Service::Daemon, Action::Restart)
                     );
                     self.report.step(Mark::Fail, step, how);
-                    Managed::Off
-                }
-                Err(e) => {
-                    self.report.step(Mark::Skip, step, format!("{config_shown} does not load: {e:#}"));
                     Managed::Off
                 }
             });
@@ -176,7 +235,9 @@ impl Steps<'_> {
         }
         self.nats_server_binary().await;
         let how = if self.args.no_services {
-            format!("--no-services; `ants daemon --config {config_shown}` runs nats-server -c {shown} ([nats_server])")
+            format!(
+                "--no-services; `ants-node daemon --config {config_shown}` runs nats-server -c {shown} ([nats_server])"
+            )
         } else {
             format!("none; the daemon service runs nats-server -c {shown} ([nats_server] of {config_shown})")
         };
@@ -265,6 +326,149 @@ mod tests {
         assert_eq!(local_listen("127.0.0.1:5000").as_deref(), Some("127.0.0.1:5000"));
         assert_eq!(local_listen("nats://hub.example:4222"), None);
         assert_eq!(local_listen("tls://127.0.0.1:4222"), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn setup_honors_the_configured_nats_owner_with_or_without_the_flag() {
+        let home = ants_test_support::scratch_dir("setup-existing-nats-owner").canonicalize().unwrap();
+        for layout in ["nats.conf", "custom", "custom with leaf.conf"] {
+            let home = home.join(layout);
+            std::fs::create_dir_all(&home).unwrap();
+            let paths = paths(&home);
+            std::fs::write(&paths.nats_conf, "listen: 127.0.0.1:4222\n").unwrap();
+            let conf = if layout == "nats.conf" { paths.nats_conf.clone() } else { home.join("custom.conf") };
+            if layout == "custom with leaf.conf" {
+                std::fs::write(&paths.leaf_conf, "listen: 127.0.0.1:4222\n").unwrap();
+            }
+            if layout != "nats.conf" {
+                std::fs::write(&conf, "listen: 127.0.0.1:4222\n").unwrap();
+            }
+            let relative = conf.strip_prefix(&home).unwrap();
+            let config = format!(
+                "harness = \"copilot\"\nhuman = \"human\"\nmessenger = true\n{}",
+                nats_server_table(relative, None)
+            );
+            std::fs::write(&paths.config, &config).unwrap();
+            let free = tokio::net::TcpSocket::new_v4().unwrap();
+            free.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let listen = free.local_addr().unwrap().to_string();
+            for flag in [false, true] {
+                let mut args = managed_args(Some("/bin/sh"));
+                args.managed_nats = flag;
+                let mut steps = steps(&args, &paths);
+                steps.services = Services::running_under(&home, None);
+                assert_eq!(steps.local_nats(&listen).await.unwrap(), (false, Managed::Kept), "{layout}, flag={flag}");
+                assert!(steps.services.unit(Service::Nats).is_none(), "{layout}, flag={flag}");
+                assert!(
+                    steps.report.lines.iter().any(|line| line.contains(&format!("runs {}", conf.display()))),
+                    "{:?}",
+                    steps.report.lines
+                );
+                assert_eq!(steps.report.failed, 0);
+                assert_eq!(std::fs::read_to_string(&paths.config).unwrap(), config);
+                assert!(paths.nats_conf.is_file());
+                assert_eq!(paths.leaf_conf.exists(), layout == "custom with leaf.conf");
+            }
+        }
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn setup_refuses_a_separate_service_for_the_named_config_not_another_file() {
+        let home = ants_test_support::scratch_dir("setup-existing-nats-conflict").canonicalize().unwrap();
+        let paths = paths(&home);
+        let named = home.join("custom.conf");
+        std::fs::write(&paths.nats_conf, "listen: 127.0.0.1:4222\n").unwrap();
+        std::fs::write(&named, "listen: 127.0.0.1:4222\n").unwrap();
+        std::fs::write(
+            &paths.config,
+            format!("harness = \"copilot\"\nmessenger = true\n{}", nats_server_table(&named, None)),
+        )
+        .unwrap();
+        let free = tokio::net::TcpSocket::new_v4().unwrap();
+        free.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listen = free.local_addr().unwrap().to_string();
+        let unit = if cfg!(target_os = "macos") {
+            home.join("Library/LaunchAgents/ants.nats.plist")
+        } else {
+            home.join(".config/systemd/user/ants-nats.service")
+        };
+        for flag in [false, true] {
+            let mut args = managed_args(Some("/bin/sh"));
+            args.managed_nats = flag;
+            let mut steps = steps(&args, &paths);
+            steps.services = Services::running_under(&home, None);
+            Services::install_for_test(&home, None, Service::Nats, "/bin/ants", &paths.nats_conf);
+            assert_eq!(steps.local_nats(&listen).await.unwrap(), (false, Managed::Kept));
+            assert!(steps.report.lines.iter().all(|line| !line.contains("two owners")));
+            std::fs::remove_file(&unit).unwrap();
+            Services::install_for_test(&home, None, Service::Nats, "/bin/ants", &named);
+            let err = steps.local_nats(&listen).await.unwrap_err();
+            assert!(err.to_string().contains("two owners"), "{err:#}");
+            assert!(
+                steps.report.lines.iter().any(|line| line.contains("remove [nats_server]")),
+                "{:?}",
+                steps.report.lines
+            );
+            std::fs::remove_file(&unit).unwrap();
+        }
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_existing_nats_unit_for_another_config_prints_a_working_switch_without_leaf_conf() {
+        let dir = ants_test_support::scratch_dir("setup-other-nats").canonicalize().unwrap();
+        let home = dir.join("machine with space");
+        std::fs::create_dir_all(&home).unwrap();
+        let paths = paths(&home);
+        std::fs::write(&paths.nats_conf, "listen: 127.0.0.1:4222\n").unwrap();
+        let old = home.join("other.conf");
+        std::fs::write(&old, "listen: 127.0.0.1:4222\n").unwrap();
+        Services::install_for_test(&home, None, Service::Nats, "/bin/ants", &old);
+        let unit = if cfg!(target_os = "macos") {
+            home.join("Library/LaunchAgents/ants.nats.plist")
+        } else {
+            home.join(".config/systemd/user/ants-nats.service")
+        };
+        let original = std::fs::read_to_string(&unit).unwrap();
+        let free = tokio::net::TcpSocket::new_v4().unwrap();
+        free.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut args = managed_args(Some("/bin/sh"));
+        args.managed_nats = false;
+        let mut steps = steps(&args, &paths);
+        steps.services = Services::running_under(&home, None);
+        assert_eq!(steps.local_nats(&free.local_addr().unwrap().to_string()).await.unwrap(), (false, Managed::Off));
+        assert_eq!(steps.report.failed, 0);
+        assert_eq!(std::fs::read_to_string(&unit).unwrap(), original);
+        let line = steps.report.lines.last().unwrap();
+        let hint = steps.switch_command(Service::Nats, Some(Path::new("/bin/sh")));
+        assert!(line.contains(&hint), "{line}");
+        assert!(!hint.contains("install-units.sh"), "{hint}");
+        assert!(hint.contains(&format!("--config {}", service::shell_path(&paths.config))), "{hint}");
+        assert!(hint.contains("--nats-server /bin/sh"), "{hint}");
+        assert!(!paths.leaf_conf.exists());
+        let (remove, setup) = hint.split_once("; then run setup again: ").unwrap();
+        assert_eq!(remove, steps.services.removal(Service::Nats).unwrap());
+        assert!(setup.starts_with("ants-node setup"), "{setup}");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for name in ["launchctl", "systemctl"] {
+            ants_test_support::executable(&bin.join(name), "#!/bin/sh\nexit 0\n");
+        }
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", remove])
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(!unit.exists());
+        assert_eq!(steps.local_nats(&free.local_addr().unwrap().to_string()).await.unwrap(), (true, Managed::Off));
+        assert!(steps.services.state(Service::Nats, &paths.nats_conf) == State::Running);
+        assert!(!paths.leaf_conf.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]
