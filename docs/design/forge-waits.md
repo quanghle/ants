@@ -117,6 +117,10 @@ All state types implement `Serialize` and `Deserialize` with JSON wire-snapshot 
 | `pull.<account>.<repo>.<n>` | `ForgePull` | `source: String`, `at: DateTime<Utc>`, `base_url: String`, `repo: String` (`ACCOUNT/REPO`), `pull: u64`, `url: String`, `head: String`, `author_member: Option<ForgeMember>`, `last_pusher: Option<ForgeMember>`, `task: Option<TaskId>`, `thread: Option<ThreadId>`, `state: ForgePullState` (`open` \| `closed` \| `landed`), `parent: Option<String>` (the required stack parent: a URL or `#N` in this repository), `merge_sha: Option<String>`, `blockers: Vec<ForgeBlocker>` (`{kind, act, text, detail?}`), `merge_readiness: Option<ForgeMergeReadiness>`, `reviews: Vec<ForgeReview>` (`{reviewer: ForgeMember, verdict: ForgeReviewVerdict, sha, at?, body?, truncated?}`) |
 | `run.<account>.<repo>.<run_id>` | `ForgeRun` | `source: String`, `at: DateTime<Utc>`, `base_url: String`, `repo: String` (`ACCOUNT/REPO`), `run_id: String`, `url: String`, `pull: Option<u64>`, `name: String`, `sha: String`, `state: ForgeRunState` (`queued` \| `running` \| `success` \| `failure` \| `cancelled` \| `skipped`), `runner: Option<String>`, `summary: Option<String>`, `log_tail: Option<String>` |
 
+`ForgePull.reviews` holds the latest effective verdict of every reviewer, uncut, in the same value as `head` and
+`blockers`. An entry with verdict `changes` blocks the merge whatever its `sha`, until that reviewer's next verdict or
+a dismissal, which removes the entry. The keeper relies on it to [ask those reviewers again](re-review.md).
+
 The optional `ForgePull.review_status` is provider-owned approval evidence at the full current head (`40` or `64`
 hex digits): `draft`, `approval_blocked`, `approved`, `changes_requested`, `lost_approval` and `approval_only`
 are optional booleans; a malformed projection is isolated from the rest of the pull. The [first-review design](first-review.md)

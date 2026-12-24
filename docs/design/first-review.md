@@ -36,10 +36,10 @@ clock measures coverage. A fresh closed or landed state suffices to resolve with
 
 For open pulls require the provider's full object ID, compared exactly ignoring hex case. A syntactically
 valid `is_commit_sha` can be abbreviated. Never promote a prefix to exact. `ForgePull.blockers` has
-`BLOCKER_REVIEW`, but presence alone cannot distinguish zero approvals from one of two. `reviews` records
-history without a guarantee of effectiveness or completeness. `readiness()` describes merge eligibility
-and arming. None establishes draft status. Checking mergeability, empty lists, reviewer names, review
-bodies and other prose cannot fill these gaps.
+`BLOCKER_REVIEW`, but presence alone cannot distinguish zero approvals from one of two. `reviews` names who asks for
+changes ([re-reviews](re-review.md#evidence)), not whether an approval still counts at this head. `readiness()`
+describes merge eligibility and arming. None establishes draft status. Checking mergeability, empty lists, reviewer
+names, review bodies and other prose cannot fill these gaps.
 
 Add an optional typed `ForgePull.review_status` in `ants-proto::forge`, published atomically with the pull.
 The provider owns merge policy. Agree the projection with Anthub in **hub-stq** before publication.
@@ -77,7 +77,7 @@ with automatic merge armed or disarmed.
 | --- | --- |
 | Task closed, result removed, replaced or landed, or PR closed | End old episode |
 | Board paused, applicable review freeze or draft | Held, end and suppress all three consumers |
-| Effective changes requested, even alongside an approval | Return to author, end |
+| Effective changes requested, at any head, even alongside an approval | Return to author ([re-review](re-review.md)), end |
 | First effective approval despite other obligations | End episode, retain remaining obligations |
 | Approval no longer blocks | End |
 | Required evidence stale, missing or ambiguous | Unknown, suspend affected decisions |
