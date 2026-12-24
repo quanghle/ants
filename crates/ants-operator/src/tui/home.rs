@@ -79,16 +79,11 @@ pub fn waiting_count(data: &Data, now: DateTime<Utc>) -> usize {
 }
 
 /// The home snapshot shared by attention and a frame, refreshed on changed data and on time.
+#[derive(Default)]
 pub struct Queue {
     pub items: Snapshot,
     waiting: Vec<Item>,
     at: Option<Instant>,
-}
-
-impl Default for Queue {
-    fn default() -> Self {
-        Self { items: Rc::default(), waiting: Vec::new(), at: None }
-    }
 }
 
 impl Queue {
