@@ -189,6 +189,13 @@ impl Model {
                 boards.refresh_nav();
                 data.boards = Some(boards);
             }
+            Read::BoardChanges(changes) => {
+                if let Some(boards) = &mut data.boards {
+                    changes.apply(boards);
+                    boards.refresh_nav();
+                }
+            }
+            Read::BoardsFailed(e) => self.failed("reading the task boards", &e, now),
             Read::Levels(levels) => data.channel_levels = levels,
             Read::Marked(_, Ok(())) => {}
             Read::Unmarked(thread, Ok(())) => {
