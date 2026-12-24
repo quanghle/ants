@@ -913,8 +913,9 @@ async fn dispatch_task(
         return Ok(false);
     }
     let directory = keeper.directory().await?;
+    let disabled = keeper.disabled_reviewers(view, &board, &directory, &task).await?;
     let mut inputs = BTreeMap::new();
-    let data = ObstacleInputs { board: &board, directory: &directory, task: &task, pull, head };
+    let data = ObstacleInputs { board: &board, directory: &directory, disabled: &disabled, task: &task, pull, head };
     let (requested, mut obstacles) = requested_obstacles(&record, &data, view)?;
     if board.reviews.is_empty() {
         let reason = format!(
@@ -932,7 +933,6 @@ async fn dispatch_task(
             Ok((author, last_pusher)) => {
                 let forge = ReviewHead { head: head.to_owned(), author, last_pusher };
                 let round = reviews::review_wait(&task).map_or(record.linked_at.unwrap_or(now), |wait| wait.set_at);
-                let data = ObstacleInputs { board: &board, directory: &directory, task: &task, pull, head };
                 let plan = DispatchPlan {
                     obstacles: &mut obstacles,
                     requested: &requested,
@@ -943,7 +943,6 @@ async fn dispatch_task(
                     record: &record,
                 };
                 if dispatch_plan(keeper, view, state, plan).await? {
-                    let data = ObstacleInputs { board: &board, directory: &directory, task: &task, pull, head };
                     if changed_since(keeper, state, view.upto, record.board_cursor, id, Some(assessed)).await? {
                         return Ok(true);
                     }
@@ -963,7 +962,6 @@ async fn dispatch_task(
             }
         }
     }
-    let data = ObstacleInputs { board: &board, directory: &directory, task: &task, pull, head };
     persist_obstacles(&mut inputs, &obstacles, &record, &data, view)?;
     if record.dispatch_obstacles != inputs {
         if changed_since(keeper, state, view.upto, record.board_cursor, id, Some(assessed)).await? {
@@ -1026,11 +1024,11 @@ async fn dispatch_plan(keeper: &Keeper, view: &mut View, state: &State, plan: Di
     let (plan, refused) = reviews::Round::for_aspects(
         &view.set,
         data.board,
-        data.directory,
         data.task,
         Some(data.head.to_owned()),
         Some(forge),
         Some(requested),
+        &reviews::Reviewers::new(data.directory, data.disabled),
     );
     obstacles.extend(refused);
     let Some(next) = reviews::automatic(&view.set, data.board, data.task, &plan, (result, round, requested)) else {
@@ -1059,6 +1057,7 @@ async fn dispatch_plan(keeper: &Keeper, view: &mut View, state: &State, plan: Di
 struct ObstacleInputs<'a> {
     board: &'a Board,
     directory: &'a TeamDirectory,
+    disabled: &'a BTreeSet<ants_proto::UserId>,
     task: &'a Task,
     pull: &'a ForgePull,
     head: &'a str,
@@ -1089,7 +1088,7 @@ fn remedies(record: &mut Record) {
 }
 
 fn dispatch_inputs(data: &ObstacleInputs<'_>, view: &View, aspect: &str) -> Result<String> {
-    let ObstacleInputs { board, directory, task, pull, head } = data;
+    let ObstacleInputs { board, directory, disabled, task, pull, head } = data;
     let children = view
         .set
         .tasks()
@@ -1100,6 +1099,7 @@ fn dispatch_inputs(data: &ObstacleInputs<'_>, view: &View, aspect: &str) -> Resu
         aspect,
         &board.reviews,
         directory,
+        disabled,
         task.attempt.as_ref().map_or(&task.created_by, |attempt| &attempt.ant),
         &pull.author_member,
         &pull.last_pusher,

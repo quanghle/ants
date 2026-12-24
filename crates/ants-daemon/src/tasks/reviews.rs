@@ -111,13 +111,75 @@ impl ReviewHead {
     }
 }
 
+/// The team directory and ants explicitly set to messages only, as their colony entries report.
+pub(super) struct Reviewers<'a> {
+    directory: &'a TeamDirectory,
+    disabled: &'a BTreeSet<UserId>,
+}
+
+impl<'a> Reviewers<'a> {
+    pub fn new(directory: &'a TeamDirectory, disabled: &'a BTreeSet<UserId>) -> Self {
+        Self { directory, disabled }
+    }
+
+    fn named_to_pool(&self, rule: &ReviewRule, alternate_for: Option<&UserId>) -> bool {
+        matches!(&rule.by, Assignee::Ant { ant } if self.disabled.contains(ant) && alternate_for != Some(ant))
+    }
+
+    fn team_to_pool(&self, team: &UserId) -> bool {
+        self.directory.ants_under(team).iter().any(|ant| self.disabled.contains(ant))
+    }
+
+    fn team_pool(
+        &self,
+        board: &Board,
+        current: Option<&Task>,
+        named: &mut BTreeSet<UserId>,
+        slots: &BTreeMap<UserId, usize>,
+        eligible: impl Fn(&UserId) -> bool,
+    ) -> Assignee {
+        if let Some(current) = current.filter(|r| !r.state.is_closed())
+            && let Some(assignee) = &current.assignee
+            && let Some(member) = named_member(assignee)
+            && eligible(member)
+            && !named.contains(member)
+            && !slots.contains_key(member)
+        {
+            named.insert(member.clone());
+            return assignee.clone();
+        }
+        Assignee::Team { team: board.team.clone() }
+    }
+
+    fn retain(
+        &self,
+        rule: &ReviewRule,
+        current: &Task,
+        head: Option<&str>,
+        alternate_for: Option<&UserId>,
+        independent: impl Fn(&UserId) -> bool,
+        eligible: impl Fn(&UserId) -> bool,
+    ) -> bool {
+        let Some(member) = current.assignee.as_ref().and_then(named_member) else { return false };
+        independent(member)
+            && (current.live_attempt().is_some()
+                || current_verdict(current, head)
+                || (eligible(member)
+                    && (named_member(&rule.by) == Some(member)
+                        || (!current.state.is_closed() && self.named_to_pool(rule, alternate_for))
+                        || matches!(&rule.by, Assignee::Team { team } if self.directory.ants_under(team).contains(member)))))
+    }
+}
+
 /// The eligible assignees in policy order, and the head to put on their review tasks.
 pub(super) struct Round {
     pub head: Option<String>,
+    /// A team stands for the board's unassigned pool; a missing value is an aspect not requested or not assigned.
     assignees: Vec<Option<Assignee>>,
 }
 
 impl Round {
+    #[cfg(test)]
     pub fn plan(
         set: &TaskSet,
         board: &Board,
@@ -126,7 +188,20 @@ impl Round {
         head: Option<String>,
         forge: Option<&ReviewHead>,
     ) -> Result<Self, TaskRefusal> {
-        let (round, obstacles) = Self::for_aspects(set, board, directory, task, head, forge, None);
+        Self::plan_with(set, board, directory, task, head, forge, &BTreeSet::new())
+    }
+
+    pub fn plan_with(
+        set: &TaskSet,
+        board: &Board,
+        directory: &TeamDirectory,
+        task: &Task,
+        head: Option<String>,
+        forge: Option<&ReviewHead>,
+        disabled: &BTreeSet<UserId>,
+    ) -> Result<Self, TaskRefusal> {
+        let (round, obstacles) =
+            Self::for_aspects(set, board, task, head, forge, None, &Reviewers::new(directory, disabled));
         if let Some(reason) = board.reviews.iter().find_map(|rule| obstacles.get(&rule.aspect)) {
             return Err(TaskRefusal::Invalid { why: reason.clone() });
         }
@@ -134,19 +209,23 @@ impl Round {
     }
 
     /// Plan the requested aspects without letting a failed aspect stop another. Covered or failed children still
-    /// reserve their assignees, and named rules are reserved before team peers are chosen.
+    /// reserve their assignees, and named rules are reserved before team peers are chosen. `disabled` are the ants
+    /// whose colony entries explicitly say their daemons start no tasks.
     pub fn for_aspects(
         set: &TaskSet,
         board: &Board,
-        directory: &TeamDirectory,
         task: &Task,
         head: Option<String>,
         forge: Option<&ReviewHead>,
         requested: Option<&[String]>,
+        reviewers: &Reviewers<'_>,
     ) -> (Self, BTreeMap<String, String>) {
+        let Reviewers { directory, disabled } = reviewers;
         let worker = author(task);
         let alternate_for = forge.map_or(Some(worker), |pull| pull.author.as_ref());
-        let eligible = |member: &UserId| member != worker && !forge.is_some_and(|pull| pull.excludes(member));
+        let independent = |member: &UserId| member != worker && !forge.is_some_and(|pull| pull.excludes(member));
+        let eligible = |member: &UserId| independent(member) && !disabled.contains(member);
+        let pool = || Some(Assignee::Team { team: board.team.clone() });
         let mut named = BTreeSet::new();
         let mut assignees = vec![None; board.reviews.len()];
         let mut candidates = vec![Vec::new(); board.reviews.len()];
@@ -161,24 +240,26 @@ impl Round {
             )
         };
         for (index, rule) in board.reviews.iter().enumerate() {
-            let Some(current) = review_for(set, &task.id, rule, head, pull)
-                .filter(|r| !r.state.is_closed() || r.state == TaskState::Failed)
-            else {
+            let Some(current) = review_for(set, &task.id, rule, head, pull) else { continue };
+            let Some(member) = current.assignee.as_ref().and_then(named_member) else { continue };
+            let covered = current.state == TaskState::Failed || current_verdict(current, head);
+            if current.state.is_closed() && !covered {
                 continue;
-            };
-            let Some(assignee) = current.assignee.as_ref() else { continue };
-            let Some(member) = named_member(assignee) else { continue };
-            let retain = !requested(rule)
-                || (matches!(&rule.by, Assignee::Team { team } if directory.ants_under(team).contains(member))
-                    && eligible(member));
+            }
+            let retain = (!requested(rule) && (current.state == TaskState::Failed || independent(member)))
+                || reviewers.retain(rule, current, head, alternate_for, independent, eligible);
             if retain {
                 named.insert(member.clone());
-                assignees[index] = Some(assignee.clone());
+                assignees[index] = current.assignee.clone();
             }
         }
         for (index, rule) in board.reviews.iter().enumerate() {
             if let Some(member) = named_member(&rule.by) {
                 if assignees[index].is_some() {
+                    continue;
+                }
+                if reviewers.named_to_pool(rule, alternate_for) {
+                    assignees[index] = pool();
                     continue;
                 }
                 let chosen = if eligible(member) {
@@ -205,16 +286,12 @@ impl Round {
                 }
             }
         }
-        let mut load = BTreeMap::new();
-        for review in set.tasks().filter(|t| t.kind == TaskKind::Review && !t.state.is_closed()) {
-            if let Some(Assignee::Ant { ant }) = &review.assignee {
-                *load.entry(ant).or_insert(0usize) += 1;
-            }
-        }
+        let load = review_load(set);
         let mut team_slots = BTreeMap::new();
         for (index, rule) in board.reviews.iter().enumerate() {
             let Assignee::Team { team } = &rule.by else { continue };
-            let previous = review_for(set, &task.id, rule, head, pull).and_then(|review| review.assignee.as_ref());
+            let current = review_for(set, &task.id, rule, head, pull);
+            let previous = current.and_then(|review| review.assignee.as_ref());
             if !requested(rule) || assignees[index].is_some() {
                 continue;
             }
@@ -229,7 +306,11 @@ impl Round {
             });
             candidates[index] = peers;
             if !assign_team_peer(index, &candidates, &mut team_slots, &mut BTreeSet::new()) {
-                obstacles.insert(rule.aspect.clone(), unavailable(rule));
+                if reviewers.team_to_pool(team) {
+                    assignees[index] = Some(reviewers.team_pool(board, current, &mut named, &team_slots, eligible));
+                } else {
+                    obstacles.insert(rule.aspect.clone(), unavailable(rule));
+                }
             }
         }
         for (ant, index) in team_slots {
@@ -237,6 +318,26 @@ impl Round {
         }
         (Self { head: head.map(str::to_owned), assignees }, obstacles)
     }
+}
+
+fn current_verdict(review: &Task, head: Option<&str>) -> bool {
+    review.state == TaskState::Done
+        && review.verdict.is_some()
+        && review.review.as_ref().is_some_and(|of| match (of.head.as_deref(), head) {
+            (Some(old), Some(head)) => ReviewOf::same_head(old, head),
+            (None, None) => true,
+            _ => false,
+        })
+}
+
+fn review_load(set: &TaskSet) -> BTreeMap<UserId, usize> {
+    let mut load = BTreeMap::new();
+    for review in set.tasks().filter(|t| t.kind == TaskKind::Review && !t.state.is_closed()) {
+        if let Some(Assignee::Ant { ant }) = &review.assignee {
+            *load.entry(ant.clone()).or_default() += 1;
+        }
+    }
+    load
 }
 
 pub(super) fn named_member(by: &Assignee) -> Option<&UserId> {
@@ -343,7 +444,15 @@ fn renew(
     if review.state.is_closed() && of.pull_request.is_none() && pull_request.is_some() {
         return None;
     }
-    let reviewer = (review.assignee.as_ref() != Some(by)).then(|| by.clone());
+    let pool = matches!(by, Assignee::Team { .. });
+    if pool
+        && !review.state.is_closed()
+        && matches!(review.assignee, Some(Assignee::Ant { .. }))
+        && review.live_attempt().is_none()
+    {
+        return Some(TaskChange::Assigned { to: None, recoverable: false });
+    }
+    let reviewer = (!pool && review.assignee.as_ref() != Some(by)).then(|| by.clone());
     let relinked = match (of.pull_request.as_ref(), pull_request) {
         (Some(old), Some(new)) => !ants_proto::same_review_pull(old, new),
         (old, new) => !review.state.is_closed() && old != new,
@@ -477,7 +586,7 @@ fn draft(task: &Task, rule: &ReviewRule, of: ReviewOf, assignee: Assignee) -> Ta
                      reason saying what to change for changes; failed only when the review could not be made."
             .to_owned(),
         kind: TaskKind::Review,
-        assignee: Some(assignee),
+        assignee: (!matches!(assignee, Assignee::Team { .. })).then_some(assignee),
         review: Some(Box::new(of)),
         ..TaskDraft::new(title, task.priority)
     }

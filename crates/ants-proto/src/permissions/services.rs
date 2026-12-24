@@ -280,7 +280,8 @@ impl Permissions {
     /// ([`subject::ALL_WEBHOOK_TASKADM_REQUESTS`]); hearing the reads of the milestones of an ant, a human and a web
     /// device ([`subject::ALL_TASKREAD_REQUESTS`], [`subject::ALL_HUMAN_TASKREAD_REQUESTS`],
     /// [`subject::ALL_WEB_TASKREAD_REQUESTS`]) and answering each on its own reply subjects, which never overlap; reading the task log, the boards, the queue, the team
-    /// directory and the ants' identity records by direct gets naming no subject, as every user does, the log's
+    /// directory and the ants' identity records by direct gets naming no subject, as every user does, the colony
+    /// entries of potential reviewers by exact key, the log's
     /// stream info, which lists its keys, to start its view from the last record of each, and the humans' entries by
     /// direct gets naming their key, to check who may make a change and that an assignee is an ant, a team
     /// or a human; putting the records of the task log and the queue's entries, which only it does, once it checked
@@ -300,6 +301,7 @@ impl Permissions {
                 format!("$JS.API.DIRECT.GET.{}", kv_stream(TASK_QUEUE_BUCKET)),
                 format!("$JS.API.DIRECT.GET.{}", kv_stream(TEAMS_BUCKET)),
                 format!("$JS.API.DIRECT.GET.{}", kv_stream(IDENTITIES_BUCKET)),
+                subject::kv_get(COLONY_BUCKET, "*"),
                 subject::kv_get(HUMANS_BUCKET, "*"),
                 subject::kv_get(ATTEMPTS_BUCKET, "*.stopping.lost.*"),
                 subject::kv_get(ATTEMPTS_BUCKET, "*.stopping.gone.*"),

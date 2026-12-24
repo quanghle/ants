@@ -113,6 +113,9 @@ fn the_keepers_services_reply_inside_the_keepers_inbox_and_notices_come_from_the
     assert!(may(&tasks, "$JS.API.STREAM.INFO.KV_ants_boards"), "the board-only watch opens its bucket");
     assert!(may(&tasks, "$JS.API.CONSUMER.CREATE.KV_ants_boards"), "the board-only watch creates its consumer");
     assert!(may(&tasks, "$JS.API.DIRECT.GET.KV_ants_forge_cursors"), "the private evidence scan batches direct gets");
+    assert!(may(&tasks, "$JS.API.DIRECT.GET.KV_ants_colony.$KV.ants_colony.dev-a"), "an exact reviewer entry");
+    assert!(!may(&tasks, "$JS.API.DIRECT.GET.KV_ants_colony"), "no whole-colony read");
+    assert!(!may(&tasks, "$KV.ants_colony.dev-a"), "no colony entry write");
     // An ant hears it as any message of another user.
     assert!(hears(&Permissions::for_user(&p("dev-a"), Role::Ant), "ants.inbox.dev-a.keeper"));
 }
