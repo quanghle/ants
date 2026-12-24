@@ -35,7 +35,8 @@ withdraws a queued message; the thread is read from the message when omitted.
 thread or notification state. `ants thread tldr` reads a stored summary; generation and refresh remain unported.
 `ants notify status|snooze|resume` changes public notification preferences; `ants spend [ANT] [--days N] [--thread THREAD]`
 reads spend without local caps; `ants digest [--since DUR]` asks the configured `summary_ant` (default
-`system-messenger`) to summarize active threads.
+`system-messenger`) to summarize active threads, waits for its reply and prints it (or `no entries`); `24h` is the
+default and `0` reads all retained entries. Summary requests and their replies are excluded from later digests.
 The CLI reads seeds from the OS credential store when the credentials name them; `ants login --store-key` stores
 both device seeds there and writes only their public keys. `ants renew` preserves an existing encryption seed, including
 one stored in the file when only the NKey is stored by the OS.
@@ -56,16 +57,29 @@ the keeper's public missing-review evidence as `reviews`, `blockers` and `unknow
 `ants board blockers` asks for all boards. Unavailable evidence is reported explicitly as `review_error` and as
 an unknown `missing_review` detector, never as an empty result; the primary task or board read remains available.
 
-Team `create`, `set`, `add`, `remove` and `delete` use the public directory. Team owner/repair and member lists on
-create remain outside the public request. `ants channel create` and `delete` explicitly refuse: the public API
-currently forwards only ant-owned channel admin requests, not human directory creation/deletion (blocking task
-`ants-fgv`). `ants channel set/add/remove` use that existing route and require a matching owner/manager; human owner
-assignment has no public route. `ants post` and `ants notes` accept repeated `--attach PATH` and store each file before
-publishing. `ants remind set TARGET WHEN [NOTE...]` accepts a thread or message id and a relative duration, RFC 3339
-time or `tomorrow` (09:00 UTC); `ants remind clear TARGET` removes that thread's reminder. The next local `HH:MM` and local `YYYY-MM-DDTHH:MM` are also accepted. The public API does not
-expose `ants schedule list`'s local configuration, `ants ant import/export`'s machine files or `ants assistant key`'s
-local key/seed access; they remain local/operator-owned. Assistant grant/consent and other remaining operations
-wait for the shared CLI grammar in `ants-jbg.18.2`.
+Team `create`, `set`, `add`, `remove` and `delete` use the public directory; create accepts positional members and
+repeatable or comma-separated `--member`. Team owner (`--owner`/`--no-owner`) and `repair` explicitly refuse without
+a public route (`ants-qs2`). `ants channel create`, `set`, `add`, `remove` and `delete` explicitly refuse for a human:
+the public API currently forwards only ant-owned channel admin requests, not human directory or description changes
+(`ants-fgv`). `ants channel notify CHANNEL [LEVEL]` is public and stores the level. `ants post` and `ants notes`
+accept repeated `--attach PATH` and store each file before publishing. `ants remind set TARGET WHEN [NOTE...]` accepts
+a thread or message id and a relative duration, RFC 3339 time, `tomorrow` (09:00 local), the next local `HH:MM`, or
+local `YYYY-MM-DDTHH:MM`; `ants remind clear TARGET` removes that thread's reminder. Snoozes take `1s` through `365d`;
+thread mutes default to `30d` and take at most `365d`.
+`ants ant set`, `pause`, `resume`, `restart`, `add`, `retire`, `clone`, `move`, `mcp`, `stop-trail` and
+`resume-trail` send signed admin orders; `--machine` chooses the target, `--no-wait` returns the pending outcome, and
+`--wait DUR` bounds polling. `ants ant orders ANT ORDER` reads a known id; listing all for an ant has no public route
+(`ants-j21`). `ants ant moves` and `ants ant avatar` explicitly refuse without public routes (`ants-0et`).
+The public API does not expose `ants schedule list`'s local configuration, `ants ant import/export` or
+`sense-id` machine files, `ants ant unseal`, or `ants assistant key`'s local key/seed access; those remain
+explicitly local/operator-owned. `ants ask @TEAM` routes to its lead; direct `@HUMAN` is explicitly
+refused (sealed human-to-human sending is not implemented).
+Remaining `task`/`board`/`milestone`/`colony`/`assistant`/`trail` command grammars are owned by `ants-jbg.18.2`;
+the independent CLI does not implement a second grammar. In particular, `task` mutations beyond the public
+create/close/update/assign already listed, board create/set/pause/resume, milestone writes, assistant grant/consent,
+and trail save/start/rm/map/rating remain unported there. `ants tools --rule` is local/operator-owned.
+`ants keys store|unstore|remove [FILE...]` moves both seeds to/from the OS store or deletes them with the file; a
+refused store deletion keeps the file, and an unparseable file is removed only with a warning that stored seeds may remain.
 `ants tools approve --rule` explicitly refuses: the public API answers approvals but cannot edit a machine's config or
 reload its daemon; it remains a local/operator operation. `ants tools reject --note TEXT` sends the note after the public
 rejection succeeds.

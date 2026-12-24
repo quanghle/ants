@@ -62,13 +62,12 @@ async fn messaging_metadata_channels_and_notifications_enforce_roles_and_revisio
     let ant_jwt = f.jwt(&ant, "dev-a", "ant");
     let web_jwt = f.jwt(&web, "alice", "web");
     let assistant_jwt = f.jwt(&assistant, "pa", "assistant");
-    let thread = ThreadId::generate();
-    assert_done_marking_and_undo(&f, &js, &alice, &alice_jwt, &thread).await;
+    let thread = assert_done_refusals(&f, &js, &alice, &alice_jwt).await;
     let title_path = f.path(&format!("/threads/{thread}/title"));
     let summary_path = f.path(&format!("/threads/{thread}/summary"));
     let aggregate = f.path(&format!("/threads/{thread}"));
-    let title = ThreadTitle::new(thread.clone(), "Shared title", "alice".parse().unwrap()).unwrap();
-    let body = serde_json::to_vec(&title).unwrap();
+    let body = serde_json::to_vec(&ThreadTitle::new(thread.clone(), "Shared title", "alice".parse().unwrap()).unwrap())
+        .unwrap();
     assert_eq!(call(&f, "GET", &title_path, &alice_jwt, &alice, b"", None).await.0, StatusCode::NOT_FOUND);
     assert_eq!(call(&f, "GET", &aggregate, &ant_jwt, &ant, b"", None).await.2["thread_id"], thread.to_string());
     assert_eq!(call(&f, "PUT", &title_path, &web_jwt, &web, &body, None).await.0, StatusCode::FORBIDDEN);
@@ -76,6 +75,7 @@ async fn messaging_metadata_channels_and_notifications_enforce_roles_and_revisio
     let (status, headers, value) = call(&f, "PUT", &title_path, &alice_jwt, &alice, &body, Some("\"0\"")).await;
     assert_eq!(status, StatusCode::OK, "{value}");
     let rev = headers["etag"].to_str().unwrap().to_owned();
+    assert_eq!(call(&f, "DELETE", &title_path, &alice_jwt, &alice, b"", Some("\"0\"")).await.0, StatusCode::CONFLICT);
     assert_eq!(call(&f, "GET", &title_path, &ant_jwt, &ant, b"", None).await.2["title"], "Shared title");
     assert!(call(&f, "GET", &aggregate, &alice_jwt, &alice, b"", None).await.1.get("etag").is_none());
     let renamed = ThreadTitle::new(thread.clone(), "Renamed", "bob".parse().unwrap()).unwrap();
@@ -173,6 +173,34 @@ async fn assert_done_marking_and_undo(
     assert_eq!(kv.lookup_last(ants_proto::done_key(thread)).await.unwrap().1, undone_revision);
 }
 
+async fn assert_done_refusals(
+    f: &Fixture,
+    js: &async_nats::jetstream::Context,
+    alice: &KeyPair,
+    jwt: &str,
+) -> ThreadId {
+    let thread = ThreadId::generate();
+    assert_done_marking_and_undo(f, js, alice, jwt, &thread).await;
+    let done_path = f.path(&format!("/thread-states/alice/done?thread={thread}"));
+    let done = ants_proto::ThreadDone::new(thread.clone(), "alice".parse().unwrap(), LogSeq::ZERO);
+    let done_body = serde_json::to_vec(&done).unwrap();
+    assert_eq!(call(f, "PUT", &done_path, jwt, alice, &done_body, None).await.0, StatusCode::OK);
+    assert_eq!(call(f, "DELETE", &done_path, jwt, alice, b"", Some("0")).await.0, StatusCode::CONFLICT);
+    assert_eq!(call(f, "GET", &done_path, jwt, alice, b"", None).await.0, StatusCode::OK);
+    let foreign = f.path(&format!("/thread-states/bob/done?thread={thread}"));
+    assert_eq!(call(f, "DELETE", &foreign, jwt, alice, b"", None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        call(f, "DELETE", &f.path("/thread-states/alice/done"), jwt, alice, b"", None).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    for kind in ["marks", "reminders"] {
+        let path = f.path(&format!("/thread-states/alice/{kind}"));
+        assert_eq!(call(f, "DELETE", &path, jwt, alice, b"", None).await.0, StatusCode::NOT_FOUND);
+    }
+    assert_eq!(call(f, "DELETE", &done_path, jwt, alice, b"", None).await.0, StatusCode::NO_CONTENT);
+    thread
+}
+
 async fn channels_and_notifications(f: Fixture, js: async_nats::jetstream::Context, thread: &ThreadId) {
     let alice = KeyPair::new_user();
     let ant = KeyPair::new_user();
@@ -213,6 +241,18 @@ async fn channels_and_notifications(f: Fixture, js: async_nats::jetstream::Conte
     assert_eq!(call(&f, "GET", &foreign, &web_jwt, &web, b"", None).await.0, StatusCode::FORBIDDEN);
     let mut prefs = NotifyPrefs { snoozed_until: Some(Utc::now() + chrono::Duration::hours(1)), ..Default::default() };
     prefs.muted.insert(thread.clone(), Utc::now() + chrono::Duration::hours(2));
+    let mut invalid = prefs.clone();
+    invalid.snoozed_until = Some(Utc::now() + chrono::Duration::days(400));
+    assert_eq!(
+        call(&f, "PUT", &notify, &alice_jwt, &alice, &serde_json::to_vec(&invalid).unwrap(), None).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    invalid = prefs.clone();
+    invalid.muted.insert(thread.clone(), Utc::now() + chrono::Duration::days(400));
+    assert_eq!(
+        call(&f, "PUT", &notify, &alice_jwt, &alice, &serde_json::to_vec(&invalid).unwrap(), None).await.0,
+        StatusCode::BAD_REQUEST
+    );
     prefs.set_channel(&"ops".parse().unwrap(), ants_proto::ChannelNotify::All);
     let body = serde_json::to_vec(&prefs).unwrap();
     assert_eq!(call(&f, "PUT", &notify, &web_jwt, &web, &body, None).await.0, StatusCode::FORBIDDEN);

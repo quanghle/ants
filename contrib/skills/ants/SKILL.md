@@ -20,10 +20,17 @@ The independent binary currently ships `ask`, `reply`, `inbox`, `thread`, `post`
 `questions`, `tools`, `dead`, `queue`, `cancel`, `withdraw`, `channel`, `team`, `task`, `board`, `milestone`,
 `trail`, `remind`, `notify`, `spend`, `digest`, `status`, `watch`, `ant`, `machines`, `renew`, `keys`,
 `attachment` and `colony`. `chat` is tracked in `ants-jbg.18`; remaining commands and public route gaps are
-in `ants-jbg.19`. Operator commands remain in `ants-node` and `ants-server`. `ants channel create` and `delete`
-explicitly refuse without a public route; `ants-fgv` tracks it.
+in `ants-jbg.19`. Operator commands remain in `ants-node` and `ants-server`. Human `ants channel create/set/add/remove/delete`
+explicitly refuse without a public route (`ants-fgv`); channel notification levels are public. `ants team` public
+mutations are create/set/add/remove/delete; owner and repair lack a route (`ants-qs2`). Admin orders are public;
+listing an ant's orders needs `ants-j21`, but `ants ant orders ANT ORDER` reads a known id. Active ant moves and
+avatar mutations lack public routes (`ants-0et`). The `task`, `board`,
+`milestone`, `colony`, `assistant` and `trail` remaining grammars are owned by `ants-jbg.18.2`.
 `ants tools approve --rule` explicitly refuses: the public API cannot edit local config or reload a daemon.
 `ants tools reject ID --note TEXT` sends a note after the rejection succeeds.
+`ants digest [--since DUR]` waits for and prints the summary; `24h` is the default and `0` includes all retained entries.
+`ants remind set TARGET WHEN [NOTE...]` accepts a thread or message id and a relative time, RFC 3339, `tomorrow` (09:00
+local), or local `HH:MM`/`YYYY-MM-DDTHH:MM`.
 
 ## Find a recipient
 
@@ -174,7 +181,7 @@ the work on to its members. A human is never a member, at most a team's owner.
 ```sh
 ants team list                 # the forest: each team's lead, members, owner, description; --json one object per team
 ants team show backend         # one team, the teams above it, its members as a tree with faces and states, the lead marked
-ants ask @dev-a "who can take the flaky login test?"  # team recipients are tracked in ants-jbg.19
+ants ask @backend "who can take the flaky login test?"  # routes to backend's lead
 ```
 
 `--wait`, `--follow` and `--thread` work as for an ant, the lead answering on the thread once it has the work done or

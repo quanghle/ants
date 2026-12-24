@@ -131,6 +131,19 @@ pub struct NotifyPrefs {
     pub channels: std::collections::BTreeMap<ChannelId, ChannelNotify>,
 }
 
+/// The longest notification snooze or thread mute.
+pub const NOTIFY_HOLD_MAX: chrono::TimeDelta = chrono::TimeDelta::days(365);
+
+impl NotifyPrefs {
+    /// Whether no future hold exceeds the maximum. Expired holds are allowed so pruning can remove them.
+    pub fn holds_within_max(&self, now: DateTime<Utc>) -> bool {
+        self.snoozed_until
+            .iter()
+            .chain(self.muted.values())
+            .all(|until| until.signed_duration_since(now) <= NOTIFY_HOLD_MAX)
+    }
+}
+
 /// Which unread posts of a channel count for a human, shown bold with their number, rather than apart and dim.
 /// Posts @mentioning the human always count.
 #[derive(

@@ -9,10 +9,18 @@ use nkeys::KeyPair;
 use serde_json::json;
 
 fn jwt(account: &KeyPair, key: &KeyPair, name: &str, service: bool) -> String {
-    jwt_role(account, key, name, if service { "server" } else { "human" })
+    jwt_admin(account, key, name, service, false)
 }
 
 fn jwt_role(account: &KeyPair, key: &KeyPair, name: &str, role: &str) -> String {
+    jwt_for_role(account, key, name, role, false)
+}
+
+fn jwt_admin(account: &KeyPair, key: &KeyPair, name: &str, service: bool, admin: bool) -> String {
+    jwt_for_role(account, key, name, if service { "server" } else { "human" }, admin)
+}
+
+fn jwt_for_role(account: &KeyPair, key: &KeyPair, name: &str, role: &str, admin: bool) -> String {
     let header = data_encoding::BASE64URL_NOPAD.encode(br#"{"typ":"JWT","alg":"ed25519-nkey"}"#);
     let device = uuid::Uuid::new_v4();
     let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
@@ -23,6 +31,9 @@ fn jwt_role(account: &KeyPair, key: &KeyPair, name: &str, role: &str) -> String 
         _ => (ants_proto::Permissions::for_user(&user, ants_proto::Role::Human), vec![format!("ants-device:{device}")]),
     };
     let mut tags = tags;
+    if admin {
+        tags.push(ants_proto::ADMIN_TAG.to_owned());
+    }
     tags.push(ants_proto::PERMISSIONS_VERSION.tag());
     let payload = json!({"iss":account.public_key(),"sub":key.public_key(),"name":name,"iat":now,"nats":{"type":"user","tags":tags,"version":2,"pub":{"allow":permissions.publish},"sub":{"allow":permissions.subscribe}}});
     let signed = format!("{header}.{}", data_encoding::BASE64URL_NOPAD.encode(payload.to_string().as_bytes()));
@@ -210,6 +221,46 @@ async fn assert_tool_decision(
         assert_eq!(decision.request_id, request.id);
         assert_eq!(decision.verdict, verdict);
     }
+    assert_tool_note(address, &creds, js, &request).await;
+}
+
+async fn assert_tool_note(
+    address: std::net::SocketAddr,
+    creds: &std::path::Path,
+    js: &async_nats::jetstream::Context,
+    request: &ants_proto::ApprovalRequest,
+) {
+    let request = ants_proto::ApprovalRequest {
+        id: uuid::Uuid::now_v7(),
+        options: vec![ants_proto::Verdict::Reject],
+        ..request.clone()
+    };
+    js.publish(request.subject(), serde_json::to_vec(&request).unwrap().into()).await.unwrap().await.unwrap();
+    let id = request.id.to_string();
+    let rejected = cli(address.port(), creds, &["tools", "reject", &id, "--note", "stored note"]).await;
+    assert!(rejected.status.success(), "{}", String::from_utf8_lossy(&rejected.stderr));
+    let outer: ants_proto::api::Decision = serde_json::from_slice(&rejected.stdout).unwrap();
+    assert_eq!(outer.decision["verdict"], "reject");
+    let stored = js
+        .get_stream(ants_proto::STREAM)
+        .await
+        .unwrap()
+        .get_last_raw_message_by_subject("ants.inbox.dev-a.alice")
+        .await
+        .unwrap();
+    let note: ants_proto::Envelope = serde_json::from_slice(&stored.payload).unwrap();
+    assert_eq!(note.text, "stored note");
+    let invalid =
+        cli(address.port(), creds, &["tools", "reject", &uuid::Uuid::now_v7().to_string(), "--note", "not sent"]).await;
+    assert!(!invalid.status.success());
+    let stored = js
+        .get_stream(ants_proto::STREAM)
+        .await
+        .unwrap()
+        .get_last_raw_message_by_subject("ants.inbox.dev-a.alice")
+        .await
+        .unwrap();
+    assert_eq!(serde_json::from_slice::<ants_proto::Envelope>(&stored.payload).unwrap().text, "stored note");
 }
 
 async fn assert_tool_output(
@@ -431,6 +482,15 @@ async fn assert_reminders(address: std::net::SocketAddr, creds: &std::path::Path
     assert!(clear.status.success(), "{}", String::from_utf8_lossy(&clear.stderr));
     let stored = kv.guarded_get(&key).await.unwrap().unwrap();
     assert!(!serde_json::from_slice::<ants_proto::Reminders>(&stored).unwrap().remind.contains_key(&thread));
+    let message = ants_proto::Envelope::new("alice".parse().unwrap(), "dev-a".parse().unwrap(), "remind this");
+    js.publish(message.subject(), serde_json::to_vec(&message).unwrap().into()).await.unwrap().await.unwrap();
+    let id = message.id.to_string();
+    let result = cli(address.port(), &creds, &["remind", "set", &id, "1h", "message reminder"]).await;
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let stored = kv.guarded_get(&key).await.unwrap().unwrap();
+    let reminder = &serde_json::from_slice::<ants_proto::Reminders>(&stored).unwrap().remind[&message.thread_id];
+    assert_eq!(reminder.message, Some(message.id));
+    assert_eq!(reminder.note, "message reminder");
 }
 
 async fn assert_inbox_mark(
@@ -632,6 +692,7 @@ async fn messaging_stores(js: &async_nats::jetstream::Context) {
         ants_proto::TEAMS_BUCKET,
         ants_proto::IDENTITIES_BUCKET,
         ants_proto::SESSIONS_BUCKET,
+        ants_proto::MACHINES_BUCKET,
     ] {
         js.create_key_value(async_nats::jetstream::kv::Config {
             bucket: bucket.into(),
@@ -1014,7 +1075,7 @@ async fn cli_writes_messages_and_notes_to_a_real_service_without_a_bus_address()
     assert_thread_metadata_and_marks(address, &user_creds, &js, &envelope.thread_id).await;
     assert_notify_prefs(address, &user_creds, &js).await;
     assert_team_and_channel_writes(address, &user_creds, &js).await;
-    assert_spend_and_refusals(address, &user_creds).await;
+    assert_spend_digest_admin(address, &dir, &account, &user_creds, &js).await;
     let notes_subject = ants_proto::subject::notes(&envelope.thread_id, &envelope.from);
     let notes_creds = user_creds.clone();
     let notes_thread = envelope.thread_id.clone();
@@ -1059,10 +1120,12 @@ async fn assert_thread_metadata_and_marks(
     let stored: ants_proto::ThreadTitle = serde_json::from_slice(&stored).unwrap();
     assert_eq!(stored.title, "Changed title");
     assert_eq!(stored.by.as_str(), "alice");
-    for (op, flag) in [("pin", true), ("archive", true), ("unarchive", false), ("done", true), ("undone", false)] {
+    for (op, flag) in
+        [("pin", true), ("unpin", false), ("archive", true), ("unarchive", false), ("done", true), ("undone", false)]
+    {
         let result = cli(address.port(), creds, &["thread", op, thread.as_str()]).await;
         assert!(result.status.success(), "{op}: {}", String::from_utf8_lossy(&result.stderr));
-        if op == "pin" || op == "archive" || op == "unarchive" {
+        if matches!(op, "pin" | "unpin" | "archive" | "unarchive") {
             let key = ants_proto::marks_key(&"alice".parse().unwrap());
             let value = kv.guarded_get(&key).await.unwrap().unwrap();
             let marks: ants_proto::ThreadMarks = serde_json::from_slice(&value).unwrap();
@@ -1098,6 +1161,11 @@ async fn assert_thread_metadata_and_marks(
     assert!(serde_json::from_slice::<ants_proto::NotifyPrefs>(&prefs).unwrap().muted.contains_key(thread));
     let unmuted = cli(address.port(), creds, &["thread", "unmute", thread.as_str()]).await;
     assert!(unmuted.status.success(), "{}", String::from_utf8_lossy(&unmuted.stderr));
+    let prefs = notify.guarded_get("alice").await.unwrap().unwrap();
+    assert!(!serde_json::from_slice::<ants_proto::NotifyPrefs>(&prefs).unwrap().muted.contains_key(thread));
+    let invalid = cli(address.port(), creds, &["thread", "mute", thread.as_str(), "4000d"]).await;
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("365d"));
 }
 
 async fn assert_notify_prefs(
@@ -1115,6 +1183,24 @@ async fn assert_notify_prefs(
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let stored = kv.guarded_get("alice").await.unwrap().unwrap();
     assert!(serde_json::from_slice::<ants_proto::NotifyPrefs>(&stored).unwrap().snoozed_until.is_none());
+    for duration in ["0s", "4000d"] {
+        let invalid = cli(address.port(), creds, &["notify", "snooze", duration]).await;
+        assert!(!invalid.status.success(), "{duration}");
+        assert!(String::from_utf8_lossy(&invalid.stderr).contains("365d"));
+    }
+    assert!(
+        serde_json::from_slice::<ants_proto::NotifyPrefs>(&kv.guarded_get("alice").await.unwrap().unwrap())
+            .unwrap()
+            .snoozed_until
+            .is_none()
+    );
+    let output = cli(address.port(), creds, &["channel", "notify", "ops", "mentions"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stored = kv.guarded_get("alice").await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<ants_proto::NotifyPrefs>(&stored).unwrap().channels[&"ops".parse().unwrap()],
+        ants_proto::ChannelNotify::Mentions
+    );
 }
 
 async fn assert_spend_and_refusals(address: std::net::SocketAddr, creds: &std::path::Path) {
@@ -1129,6 +1215,132 @@ async fn assert_spend_and_refusals(address: std::net::SocketAddr, creds: &std::p
     let invalid = cli(address.port(), creds, &["tools", "approve", &id, "--rule"]).await;
     assert!(!invalid.status.success());
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("no public route"));
+}
+
+async fn assert_digest(address: std::net::SocketAddr, creds: &std::path::Path, js: &async_nats::jetstream::Context) {
+    let alice = "alice".parse().unwrap();
+    let ant = "system-messenger".parse().unwrap();
+    let mut requests =
+        ants_daemon::bus::relayed::subscribe(&js.client(), ants_proto::subject::inbox(&ant, &alice)).await.unwrap();
+    js.client().flush().await.unwrap();
+    let creds = creds.to_owned();
+    let command = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_ants"))
+            .args([
+                "--server",
+                &format!("http://{address}"),
+                "--creds",
+                creds.to_str().unwrap(),
+                "digest",
+                "--since",
+                "1h",
+            ])
+            .output()
+            .unwrap()
+    });
+    let request = tokio::time::timeout(std::time::Duration::from_secs(10), requests.next()).await.unwrap().unwrap();
+    let envelope: ants_proto::Envelope = serde_json::from_slice(&request.payload).unwrap();
+    assert!(envelope.summary.is_some());
+    assert_eq!(envelope.owner, Some(alice));
+    assert!(!envelope.text.contains("\"thread_id\""));
+    assert!(envelope.text.contains("hello"));
+    let mut reply = envelope.reply(ant, "digest reply", ants_proto::Role::Ant).unwrap();
+    reply.summary = Some(ants_proto::SummaryRequest { tokens: Some(12), ..envelope.summary.clone().unwrap() });
+    js.publish(reply.subject(), serde_json::to_vec(&reply).unwrap().into()).await.unwrap().await.unwrap();
+    let output = tokio::time::timeout(std::time::Duration::from_secs(15), command).await.unwrap().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let printed = String::from_utf8(output.stdout).unwrap();
+    assert!(printed.contains("digest reply") && printed.contains("12 tokens"), "{printed}");
+}
+
+#[tokio::test]
+async fn cli_digest_orders_all_search_pages_and_uses_the_latest_sequence() {
+    let dir = ants_test_support::scratch_dir("cli-digest-pages");
+    let account = KeyPair::new_account();
+    let key = KeyPair::new_user();
+    let path = dir.join("alice.creds");
+    creds(&path, &jwt(&account, &key, "alice", false), &key);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let fake = tokio::spawn(async move {
+        let row = |seq, text: &str| json!({"seq":seq,"thread_id":"thread","from":"worker","to":"alice","sent_at":"2026-12-23T00:00:00Z","text":text});
+        let newer = json!({"items":[row(2000, "middle"), row(2001, "newest")], "next_cursor":"older"});
+        let older = json!({"items":[row(999, "oldest"), row(1000, "older")]});
+        let newest = registration_exchange(&listener, 200, &newer.to_string()).await;
+        let old = registration_exchange(&listener, 200, &older.to_string()).await;
+        let sent =
+            registration_exchange(&listener, 503, r#"{"code":"unavailable","status":503,"title":"unavailable"}"#).await;
+        (newest.0, old.0, sent.2)
+    });
+    let output = cli(port, &path, &["digest", "--since", "2h"]).await;
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("HTTP 503"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (newest, old, body) = fake.await.unwrap();
+    assert!(newest.contains("limit=1000&since=2h"));
+    assert!(old.contains("cursor=older"));
+    let envelope: ants_proto::Envelope = serde_json::from_slice(&body).unwrap();
+    assert_eq!(envelope.summary.unwrap().upto, ants_proto::LogSeq::of_stream(2001));
+    assert!(envelope.text.find("oldest").unwrap() < envelope.text.find("older").unwrap());
+    assert!(envelope.text.find("older").unwrap() < envelope.text.find("middle").unwrap());
+    assert!(envelope.text.find("middle").unwrap() < envelope.text.find("newest").unwrap());
+    ants_test_support::remove_scratch(&dir);
+}
+
+async fn assert_spend_digest_admin(
+    address: std::net::SocketAddr,
+    dir: &std::path::Path,
+    account: &KeyPair,
+    creds: &std::path::Path,
+    js: &async_nats::jetstream::Context,
+) {
+    assert_spend_and_refusals(address, creds).await;
+    assert_digest(address, creds, js).await;
+    assert_admin_orders(address, dir, account, creds, js).await;
+}
+
+async fn assert_admin_orders(
+    address: std::net::SocketAddr,
+    dir: &std::path::Path,
+    account: &KeyPair,
+    human: &std::path::Path,
+    js: &async_nats::jetstream::Context,
+) {
+    let admin = KeyPair::new_user();
+    let path = dir.join("admin.creds");
+    creds(&path, &jwt_admin(account, &admin, "alice", false, true), &admin);
+    let refused = cli(address.port(), human, &["ant", "pause", "dev-a", "--machine", "mini", "--no-wait"]).await;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("forbidden"));
+    let order = cli(address.port(), &path, &["ant", "pause", "dev-a", "--machine", "mini", "--no-wait"]).await;
+    assert!(order.status.success(), "{}", String::from_utf8_lossy(&order.stderr));
+    let outcome: ants_proto::AdminOutcome = serde_json::from_slice(&order.stdout).unwrap();
+    assert_eq!(outcome.state, ants_proto::OrderState::Pending);
+    let stored = js
+        .get_stream(ants_proto::STREAM)
+        .await
+        .unwrap()
+        .get_last_raw_message_by_subject(&ants_proto::subject::admin_order(
+            &"mini".parse().unwrap(),
+            &"dev-a".parse().unwrap(),
+        ))
+        .await
+        .unwrap();
+    let stored: ants_proto::AdminOrder = serde_json::from_slice(&stored.payload).unwrap();
+    assert_eq!(stored.id, outcome.id);
+    assert!(matches!(stored.op, ants_proto::AdminOp::Pause));
+    let read = cli(address.port(), &path, &["ant", "orders", "dev-a", &outcome.id.to_string()]).await;
+    assert!(read.status.success(), "{}", String::from_utf8_lossy(&read.stderr));
+    let read: ants_proto::AdminOutcome = serde_json::from_slice(&read.stdout).unwrap();
+    assert_eq!(read.id, outcome.id);
+    let list = cli(address.port(), &path, &["ant", "orders", "dev-a", "--json"]).await;
+    assert!(list.status.success(), "{}", String::from_utf8_lossy(&list.stderr));
+    let listed: ants_proto::AdminOrderItem = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(listed.id, outcome.id);
+    assert_eq!(listed.state, ants_proto::OrderState::Pending);
 }
 
 async fn assert_team_and_channel_writes(
@@ -1170,7 +1382,13 @@ async fn assert_team_and_channel_writes(
     let output =
         cli(address.port(), creds, &["channel", "create", "cli-channel", "--description", "CLI channel"]).await;
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("no public channel create route"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("ants-fgv"));
+    let output = cli(address.port(), creds, &["channel", "set", "ops", "--owner", "alice"]).await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("ants-fgv"));
+    let output = cli(address.port(), creds, &["team", "set", "cli-team", "--owner", "alice"]).await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("ants-qs2"));
 }
 
 async fn assert_nested_team_writes(
@@ -1179,7 +1397,7 @@ async fn assert_nested_team_writes(
     kv: &async_nats::jetstream::kv::Store,
 ) {
     for args in [
-        vec!["team", "create", "inner", "--lead", "dev-b"],
+        vec!["team", "create", "inner", "--member", "dev-b", "--lead", "dev-b"],
         vec!["team", "add", "cli-team", "inner"],
         vec!["team", "set", "inner", "--description", "inner only"],
     ] {
@@ -1505,15 +1723,17 @@ async fn cli_task_create_and_change_persist_in_a_real_service() {
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains(colony));
     }
-    let output = cli(port, &user_creds, &["task", "create", "--board", "demo", "--title", "first"]).await;
+    let output =
+        cli(port, &user_creds, &["task", "create", "--board", "demo", "--title", "first", "--kind", "bug"]).await;
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let TaskOutcome::Applied { task, last: 1 } = serde_json::from_slice(&output.stdout).unwrap() else {
         panic!("{}", String::from_utf8_lossy(&output.stdout));
     };
     let id = task.clone();
-    assert_task_history(port, &user_creds, &id).await;
-    assert_review_evidence(port, &user_creds, &js, &id).await;
-    let output = cli(port, &user_creds, &["task", "update", task.as_str(), "--title", "changed"]).await;
+    assert_task_kind(&js, &id, 1, ants_proto::TaskKind::Bug).await;
+    assert_task_reads(port, &user_creds, &js, &id).await;
+    let output =
+        cli(port, &user_creds, &["task", "update", task.as_str(), "--title", "changed", "--kind", "review"]).await;
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert!(matches!(serde_json::from_slice(&output.stdout).unwrap(), TaskOutcome::Applied { last: 2, .. }));
     let kv = ants_daemon::records::direct_kv::DirectKv::whole(&js, None, ants_proto::TASKS_BUCKET).await.unwrap();
@@ -1523,9 +1743,9 @@ async fn cli_task_create_and_change_persist_in_a_real_service() {
     let stored = TaskRecord::read(&value, &id.key(), 2).unwrap();
     assert!(matches!(&stored.event.change, TaskChange::Edited { title: Some(title), .. } if title == "changed"));
     assert_eq!(stored.task.title, "changed");
-    let missing = cli(port, &user_creds, &["task", "close", "demo-missing", "--reason", "done"]).await;
-    assert!(!missing.status.success());
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("no task demo-missing"));
+    assert_eq!(stored.task.kind, ants_proto::TaskKind::Review);
+    let output = cli(port, &user_creds, &["task", "update", task.as_str(), "--kind", "bug"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let output = cli(port, &user_creds, &["task", "close", id.as_str(), "--reason", "done"]).await;
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     for op in ["list", "ready"] {
@@ -1538,6 +1758,36 @@ async fn cli_task_create_and_change_persist_in_a_real_service() {
     running.abort();
     let _ = running.await;
     ants_test_support::remove_scratch(&dir);
+}
+
+async fn assert_task_kind(
+    js: &async_nats::jetstream::Context,
+    id: &ants_proto::TaskId,
+    rev: u64,
+    kind: ants_proto::TaskKind,
+) {
+    let kv = ants_daemon::records::direct_kv::DirectKv::whole(js, None, ants_proto::TASKS_BUCKET).await.unwrap();
+    let (ants_daemon::records::direct_kv::Lookup::Value(value), _) = kv.lookup_last(&id.key()).await.unwrap() else {
+        panic!("missing task")
+    };
+    assert_eq!(ants_proto::TaskRecord::read(&value, &id.key(), rev).unwrap().task.kind, kind);
+}
+
+async fn assert_task_reads(
+    port: u16,
+    creds: &std::path::Path,
+    js: &async_nats::jetstream::Context,
+    id: &ants_proto::TaskId,
+) {
+    assert_task_history(port, creds, id).await;
+    assert_review_evidence(port, creds, js, id).await;
+    assert_missing_task(port, creds).await;
+}
+
+async fn assert_missing_task(port: u16, creds: &std::path::Path) {
+    let missing = cli(port, creds, &["task", "close", "demo-missing", "--reason", "done"]).await;
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("no task demo-missing"));
 }
 
 async fn assert_unknown_board(port: u16, creds: &std::path::Path) {

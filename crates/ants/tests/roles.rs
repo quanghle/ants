@@ -68,7 +68,7 @@ fn cli_exposes_user_commands_without_operator_roles() {
             "operator command {command}: {help}"
         );
     }
-    assert!(!help.lines().any(|line| line.trim_start().starts_with("assistant")), "split assistant: {help}");
+    assert!(!help.lines().any(|line| line.trim_start().starts_with("assistant")), "shared assistant grammar: {help}");
     assert!(help.lines().any(|line| line.trim_start().starts_with("notify")));
     assert!(help.lines().any(|line| line.trim_start().starts_with("spend")));
     assert!(help.lines().any(|line| line.trim_start().starts_with("digest")));
@@ -138,7 +138,7 @@ fn ask_help_names_flags_and_refuses_unknown_options() {
 
 #[test]
 fn independent_command_families_refuse_unknown_flags() {
-    for command in ["thread", "notify", "spend", "digest", "team", "channel", "remind", "keys", "tools"] {
+    for command in ["thread", "notify", "spend", "digest", "team", "channel", "remind", "keys", "tools", "ant"] {
         let output = Command::new(env!("CARGO_BIN_EXE_ants")).args([command, "--unknown-option"]).output().unwrap();
         assert!(!output.status.success(), "{command}");
         assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected argument"), "{command}");

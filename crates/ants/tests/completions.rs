@@ -82,7 +82,9 @@ fn prints_shell_registration_and_answers_the_independent_parser() {
     assert_eq!(complete(&home, &["ants", "colony", "se"]), ["set"]);
     assert_eq!(complete(&home, &["ants", "attachment", "ge"]), ["get"]);
     assert_eq!(complete(&home, &["ants", "ant", "or"]), ["orders"]);
-    assert_eq!(complete(&home, &["ants", "ant", "mo"]), ["moves"]);
+    assert_eq!(complete(&home, &["ants", "ant", "mo"]), ["move", "moves"]);
+    assert_eq!(complete(&home, &["ants", "ant", "move"]), ["move", "moves"]);
+    assert_eq!(complete(&home, &["ants", "ant", "moves"]), ["moves"]);
     assert_eq!(complete(&home, &["ants", "ant", "av"]), ["avatar"]);
     let candidates = complete(&home, &["ants", "trail", "ru"]);
     assert!(candidates.contains(&"run".to_owned()) && candidates.contains(&"runs".to_owned()), "{candidates:?}");

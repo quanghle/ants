@@ -450,6 +450,9 @@ pub(super) async fn notifications(r: &MessagingRequest<'_>) -> ApiResult<Respons
         return Err(failure(api::ErrorCode::Forbidden));
     }
     let mut prefs: NotifyPrefs = serde_json::from_slice(r.body).map_err(|_| failure(api::ErrorCode::InvalidRequest))?;
+    if !prefs.holds_within_max(Utc::now()) {
+        return Err(failure(api::ErrorCode::InvalidRequest));
+    }
     prefs.prune(Utc::now());
     let kv = DirectKv::new(r.js, r.domain, NOTIFY_BUCKET).await.map_err(unavailable)?;
     let (value, rev) = read::<NotifyPrefs>(&kv, human.as_str()).await?;

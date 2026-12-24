@@ -118,7 +118,7 @@ pub use ids::{
     BuiltinAnt, ChannelId, JsDomain, Machine, Reaction, Role, RunId, ThreadId, TipId, TrailName, UserId,
     parse_worker_branch, worker_branch,
 };
-pub use inbox::{ChannelNotify, ChannelReadMarkers, HeldNotices, NotifyPrefs, ReadMarker};
+pub use inbox::{ChannelNotify, ChannelReadMarkers, HeldNotices, NOTIFY_HOLD_MAX, NotifyPrefs, ReadMarker};
 pub(crate) use keys::STORAGE_WARNING_PREFIX;
 pub use keys::{
     ANTS_VERSION, COLONY_SETTINGS_KEY, Feed, KEEPER_INBOX, SERVING_EVERY, SPARE_READERS, Serving, TRAIL_ANSWERING,
