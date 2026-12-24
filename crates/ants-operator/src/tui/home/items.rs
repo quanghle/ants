@@ -9,7 +9,7 @@ use ants_proto::{ApprovalRequest, Reminders, ThreadId, ThreadSnoozes, UserId, Uu
 use chrono::{DateTime, Utc};
 use ratatui::style::Color;
 
-pub use ants_client::home::{Id, Why, items, snoozed, waiting};
+pub use ants_client::home::{Id, Why, snoozed};
 
 use super::super::approvals;
 use super::super::model::Data;

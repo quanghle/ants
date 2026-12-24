@@ -12,14 +12,23 @@ use unicode_width::UnicodeWidthStr;
 
 use super::model::{Focus, Level, Model, Notice, Page};
 use super::style::{self, dim};
-use super::{compact, keymap, nav, palette};
+use super::{compact, home, keymap, nav, palette};
 
 /// How wide the nav is.
 const NAV_WIDTH: u16 = 24;
 /// The footer after a first Ctrl-C with nothing open and the bar empty.
 pub const QUIT_AGAIN: &str = "Ctrl-C again to quit";
 
+#[cfg(test)]
 pub fn draw(frame: &mut Frame, model: &Model, now: DateTime<Utc>) {
+    draw_home(frame, model, now, &ants_client::home::items(&model.data, now).into());
+}
+
+pub fn draw_home(frame: &mut Frame, model: &Model, now: DateTime<Utc>, items: &home::Snapshot) {
+    model.data.home.with(items, || draw_contents(frame, model, now));
+}
+
+fn draw_contents(frame: &mut Frame, model: &Model, now: DateTime<Utc>) {
     model.ui.mouse.clear(model.pages.len() - 1);
     if model.compact {
         return compact::draw(frame, model, now);

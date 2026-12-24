@@ -442,7 +442,8 @@ in iTerm2. Mouse reporting stops on exit, panic and editor or pager handover.
 The terminal reports focus while chat runs. A new item on home rings the bell once while unfocused.
 `[cli] notify = "terminal"` uses terminal notifications (OSC 99 on kitty, OSC 777 on rxvt, OSC 9 otherwise);
 `notify = "off"` disables these announcements. The tab title shows `ants (N)`, with the number of home items,
-and the previous title is restored on leaving. Device presence and push-sink suppression stay unchanged.
+and the previous title is restored on leaving. New data refreshes home at once; reminders and snoozes that become due
+are checked about once a second while idle. Device presence and push-sink suppression stay unchanged.
 
 With a message selected, `y` copies through the first available local `pbcopy`, `wl-copy`, `xclip` or `clip.exe`.
 Over SSH, or without a clipboard executable, it sends OSC 52 instead. The notice identifies the transport;
