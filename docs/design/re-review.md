@@ -16,13 +16,15 @@ guarantee of the provider:
 
 - It holds the latest effective verdict of every reviewer, uncut, written in one value with `head` and `blockers`. A
   dismissed verdict is left out. A cut `body` cuts no entry.
-- An entry whose `verdict` is `changes` blocks the merge, whatever its `sha`, until that reviewer's next verdict or a
-  dismissal. No other entry blocks as a change request.
+- On an open pull, an entry whose `verdict` is `changes` blocks the merge, whatever its `sha`, until that reviewer's
+  next verdict or a dismissal. No other entry blocks as a change request. An `approve` entry does not prove that the
+  approval counts.
 - `sha` is the head the reviewer read, in full. A verdict is accepted only for the head current when it is posted.
 
 Anthub already does this: `latest_reviews_in` in its `src/pulls.rs` selects each author's last verdict without a limit,
-`read_pull` in `src/forge_state.rs` reads it in the transaction that computes the blockers, and `review_blockers`
-blocks on the same rows. It has no dismissal today. **hub-n2s** pins the guarantee with provider tests and its docs.
+`read_pull` in `src/forge_state.rs` reads it in the transaction that computes the blockers, and `review_blockers` blocks
+on the same rows. It has no dismissal today; whether to add one is hub-piy, so nothing here may depend on it.
+**hub-n2s** pins the guarantee with provider tests and its docs.
 
 A request **stands** at head H when the pull is open at H and an entry is `changes` with another full `sha`. One made
 at H itself is the author's to answer: nobody is asked, and the forge's notice has told the author. Since a verdict
@@ -37,17 +39,19 @@ head, so an older record of H can ask for one review too many but never miss one
 | Pull request off the colony's forge | Not read: the policy alone, with no notice |
 
 The third row stays a refusal because the policy's reviews cannot be planned either without the author and last pusher.
-The author learns of it at once and repeats the wait. Never read `blockers` text for this, and never take unknown for
-none. `review_status.changes_requested`, once published (hub-stq), is computed from the same entries and adds nothing.
+The author learns of it at once and repeats the wait. #566 is to say the same: evidence is unknown only once the forge
+has published the pull at that head with both. Never read `blockers` text for this, and never take unknown for none.
+`review_status.changes_requested`, once published (hub-stq), is computed from the same entries and adds nothing.
 
 ## Identity
 
 `ForgeReview.reviewer` is a qualified `ForgeMember`. Resolve account renames, then take its local user as
 `forge::local` does: a member of another account is no user of the colony, whatever its name.
 
-One re-review exists per task, pull request, head and reviewer. It is a child of the task, of kind `review`, reused
-over later heads by `ReviewAsked` as a policy review is, so each head's ask and verdict stay in one log. Three fields
-are added to the task records in `ants-proto`, all omitted when empty (**ants-93y.3** adds them):
+One re-review exists per task, pull request, head and reviewer. It is a child of the task, of kind `review`, reused over
+later heads by `ReviewAsked` as a policy review is, so each head's ask and verdict stay in one log. Also as for a policy
+review, one closed as failed is not reused: a later head gets a new child. Three fields are added to the task records in
+`ants-proto`, all omitted when empty (**ants-93y.3** adds them):
 
 - `ReviewOf.standing: Option<ForgeMember>`: the reviewer whose request this child asks about. Its `aspect` is
   `re-review`, for people to read. Every lookup of a policy aspect (`review_for`, `verdict_at`, `verdict_for_target`
@@ -67,13 +71,20 @@ In `Keeper::review_request`, after `review_head`:
 
 1. Read the standing requests of the record that gave the head.
 2. Plan the policy (`Round::plan`).
-3. Drop from the standing list each reviewer who has a policy review at H, open, closed or about to be opened. That
-   review answers for both. If it closed on the board alone, the wake below still names the request.
+3. Keep each reviewer who has an open re-review at H, whatever changed since it was asked. Drop each other one who has
+   a policy review at H, open, closed or about to be opened. That review answers for both. If it closed on the board
+   alone, the wake below still names the request.
 4. Split the rest into those who can be asked and those who [cannot](#a-reviewer-who-cannot-be-asked).
 5. Store the first group in `Wait.standing`, sorted, and the second in `Wait.gaps` with the unknown reviewers. Check the
    round for cycles with the children of the first group included.
 6. An aspect with no eligible reviewer goes to `Wait.gaps` when step 5 found somebody to ask. When it found nobody,
    the wait is refused with every reason, as today.
+
+A follow-up on the armed wait plans only the aspects outside `Wait.gaps`, so a recorded gap never ends the round.
+`Keeper::review` runs one as soon as the wait is stored and at each repair, and turns every obstacle into `CannotFire`.
+The gaps stay as they were when the wait was armed. If another aspect loses its reviewer later, the wait still ends as
+`CannotFire` with the reason, as today, and the author's next wait records that aspect as a gap by step 6. An aspect
+that gains a reviewer is asked at the next wait too.
 
 The reply to `task_wait` lists the gaps, so the author knows of them as the round starts and not only as it ends.
 
@@ -89,7 +100,29 @@ task. `follow_up` asks the members of `Wait.standing` and any other the record a
 removes. Such a child carries the wait's `set_at` as its `round`, which is how the wait counts it. If the wait fires
 first, the member is asked at the author's next wait.
 
-**Team rules** (open, quang on #566). If he prefers a blocking member of the team, the rank in `Round::for_aspects`
+**A re-review nobody needs any more.** Without a rule it would stay due to its reviewer until the parent closes: neither
+the forge pass nor `check_review_result` accepts a verdict on a child whose head is not the pull's. The keeper closes
+an open child with `standing` as failed, with the reason `no longer needed:` and why, in three cases:
+
+| Case | Decided |
+| --- | --- |
+| Its pull request is closed, or is no longer the one `review_target` gives | Forge pass and follow-up |
+| A record at the current head H shows that the member's request does not stand | Forge pass and follow-up |
+| Its head is not H, and the armed wait at H does not select its member | Follow-up |
+
+The second covers a member who approved H, asked for changes again at H, or had the request dismissed. A verdict of
+theirs at the child's own head closes it by that verdict instead. The third covers a member whom the policy picked at
+H, or who can no longer be asked. It needs a plan, so until the author waits again the child stays open. Unknown
+evidence and a missing record close nothing.
+
+A follow-up first asks the wait's own members and only then closes, and neither path closes the child of a listed member
+before it is renewed to H. Otherwise a member approving H between the two writes would leave the round waiting for a
+child that never comes. `stale_pull_request` skips children with `standing`: a re-review never moves to another pull
+request. No case takes back a question asked at H unless its request is gone, and a request that is gone cannot stand
+at H again. Only a pull request linked again, or a branch moved back to an older head, can meet such a closed child,
+which then needs reopening like any failed review.
+
+**Team rules** (open, quang on #566). If a team rule is to prefer a blocking member, the rank in `Round::for_aspects`
 becomes: kept from before, then a standing request, then the fewest open reviews. Otherwise it stays as it is, and the
 blocking member gets a re-review beside the policy's pick. Nothing else here depends on the answer.
 
@@ -100,11 +133,12 @@ blocking member gets a re-review beside the policy's pick. Nothing else here dep
 listed member with no child yet keeps the round open. The wait fires when every selected child is closed, or at the
 first that asks for changes or fails. The rule that reviewers of a round are distinct stays on the policy's children.
 
-A verdict on the forge closes the child as it closes a policy review. If instead the request goes away (a record at H,
-the member's entry gone or no longer `changes`, and no verdict of theirs at H), the keeper closes the child as failed
-with the reason `no longer needed: the change request was dismissed`. A policy review of that member stays open. The
-author's wait then fires through the existing rule. That may cost the author one turn while policy reviews are open. It
-is rare and needs no third kind of ending. A new wait does not list the member, so the closed child holds nothing back.
+A verdict on the forge closes the child as it closes a policy review. If the request is dismissed during the round, the
+child closes as `no longer needed: the change request was dismissed`. A policy review of that member stays open. The
+author's wait then fires through the existing rule, and its line carries that reason, so it does not read as a review
+that failed. That may cost the author one turn while policy reviews are open. It is rare and needs no third kind of
+ending. The next wait shares the policy reviews still open and does not list the member, so the closed child holds
+nothing back. A child closed at an older head is outside the wait and wakes nobody.
 
 **What the wake says.** A user's daemon cannot read the forge's state
 ([colony-blockers.md](colony-blockers.md#problem-and-invariants)), so the keeper adds this. When it applies a
@@ -138,23 +172,49 @@ review goes to the board's pool when its reviewer has dispatch off, a re-review 
 the request.
 
 Nobody is asked instead. The other reviews go ahead, and the author reads the reason in the reply to `task_wait` and
-in the wake. For the lead, the keeper keeps a `standing` entry in the task's private `first_review` record: an episode
-ID, pull request, H, each unasked reviewer with its reason, and its own alert receipts. It is written by the plan,
-before the wait is answered, so a refused wait reports too. `project` turns it into a `ReviewBlocker` with cause
-`standing_reviewer_unavailable`, which reaches the blocked-work views, the digest and the blocker ledger as a missing
-first review does, with three differences:
+in the wake.
+
+**For the lead**, the keeper keeps an `unasked` entry in the task's private `first_review` record: an episode ID, when
+it began, pull request, H, its own alert receipts, and what this round could not ask:
+
+- each standing reviewer who was not asked, with the reason;
+- each policy aspect with no eligible reviewer, with its remedy, whenever the record at H has a `changes` entry. Such an
+  entry ends the first-review episode, even when it was made at H, so nothing else would tell the lead. With no such
+  entry the aspect stays with that episode.
+
+The entry is written by the plan, before the wait is answered, so a refused wait reports too. `project` turns it into a
+`ReviewBlocker` with cause `reviewer_unavailable`, beside that of the first-review episode. It reaches the blocked-work
+views, the digest and the blocker ledger as a missing first review does, with four differences:
 
 - It needs no ten-minute threshold: the reason is proven when it is written. `claim` and `project` skip the check.
-- The episode is per task, pull request and head. A changed reason or reviewer updates the line and alerts nobody again.
-- It is judged beside the first-review episode, which a request for changes ends, and neither ends the other.
+- The board's lead is alerted at once, and each later lead in the chain after one more `escalate_after`, as for a
+  stall. The clock is the server time since the entry began, computed when read, so no pass writes to advance it.
+  `review_tier` subtracts the threshold only for a missing first review. With `escalate_after` unset, only the board's
+  lead is alerted.
+- The episode is per task, pull request and head. A changed reason, reviewer or aspect updates the line and alerts
+  nobody again.
+- It is judged beside the first-review episode, and neither ends the other.
 
-The entry ends when H is no longer the head, the pull closes, or no unasked reviewer's request stands. The next safe
-action follows the reason: turn dispatch on (dispatch off), another member pushes a new head (last pusher), another
-ant takes the task (worker), or the request is dismissed where the forge allows it, else a replacement pull request is
-opened (retired or foreign).
+A reviewer's line ends when the request no longer stands or the reviewer is asked. An aspect's line ends when it has an
+eligible reviewer or no `changes` entry is left. The entry ends with its last line, or when H is no longer the head or
+the pull closes. The next safe action follows the reason:
 
-Each forge pass compares the entry with the evidence and writes only on a change, so nothing retries. If the reason
-goes away while the author's wait is armed, the late-evidence rule asks the reviewer.
+| Reason | Next safe action |
+| --- | --- |
+| Dispatch off | Turn it on |
+| Last pusher of H | Another member pushes a new head |
+| The task's worker | Another ant takes the task |
+| Foreign | Ask them on the pull request: they can still answer there |
+| Retired | Dismiss the request where the forge allows it. Otherwise the lead may decide on a replacement pull request |
+| The pull request's author | Not expected: Anthub refuses an author's own verdict. Ask who runs the forge |
+| Aspect without an eligible reviewer | Set a named alternate or add an eligible team peer |
+
+A replacement pull request drops a live objection from view, so it is never the first advice for someone who can still
+answer. The report says that its description must link the unanswered request, for its reviewers to see.
+
+Each forge pass compares the entry with the evidence and writes only on a change, so nothing retries. If a reviewer's
+reason goes away while the author's wait is armed, the late-evidence rule asks them. An aspect is asked at the author's
+next wait.
 
 A lead who reassigns a re-review cannot clear the request that way: `check_result` takes a verdict on a child with
 `standing` from that member alone. A failed re-review at H needs an authorized reopening, and a repeated wait at H is
@@ -198,13 +258,24 @@ Keeper tests, on decoded forge records:
 - Two standing reviewers and one request made at H: two re-reviews, none for the third.
 - Three heads with changes asked at each: one child per reviewer, asked three times.
 - Policy reviews already approved at H before the wait: no firing between the wait and the child's append.
-- A request replaced by an approval, and one dismissed: closed by verdict, and closed as no longer needed.
+- A request replaced by an approval, and one dismissed: closed by verdict, and closed as no longer needed, the wake
+  giving that reason and the next wait sharing the open policy reviews.
+- A re-review open at H1, then H2 pushed: the reviewer approves H2, or asks for changes there, before the author waits:
+  closed on the forge pass, nobody woken. The policy picks them at H2, they pushed H2 or have dispatch off: closed at
+  the author's wait. They approve H2 between the wait and the renewal: renewed, then closed by that verdict.
+- Another pull request linked while a re-review is open: closed, not moved. A missing record or short `sha`: left open.
+- Dispatch turned off, or the policy changed, after the question was asked at H: the re-review stays.
 - A stop after the wait, after one child of two, and after a lost append: the same children once.
 - The reviewer has dispatch off, is retired, of another account with a local namesake, the worker, or the last pusher
   of H: nobody asked, the other reviews made, one lead alert per head over many passes, a second wait and a restart,
   and none at resolution.
 - The last pusher's request at the next head, pushed by another member: asked, and the report ended.
-- No eligible policy reviewer: with a standing request the re-review is asked and the aspect named. With none, refused.
+- No eligible policy reviewer: with a standing request the re-review is asked and the aspect named to the author and
+  once to the lead. The follow-up and a repair leave that wait armed. With only a request made at H, refused, and the
+  lead told. With no request, refused, and left to the first-review episode.
+- A second aspect losing its reviewer after the wait is armed: `CannotFire`, and the next wait records the gap.
+- The lead chain: the board's lead at once, the next after `escalate_after`, nobody else when it is unset.
+- The advice for a foreign reviewer names the pull request. That for a retired one asks for the link.
 - A short `sha`: the policy's reviews and the other requests are asked, the reply and the wake say unknown. The full
   `sha` arriving during the wait adds the child, and after it does not.
 - The wake: a request still standing after an approval on the board, a stale announcement, a deadline, a cut output.
