@@ -1,6 +1,6 @@
 //! Trail HTTP operations and resumable progress from the conductor's JetStream records.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -11,13 +11,13 @@ use ants_daemon::{
 use ants_proto::api::{self, Change, ChangeOp, Entity, EntityKind, ErrorCode, Event, Refusal, Scope, Snapshot};
 use ants_proto::{
     CreditSource, MapCredit, RatingOutcome, RunId, SaveTrailOutcome, SaveTrailReply, SaveTrailRequest, SavedTrail,
-    Saver, StatusEvent, StatusUpdate, TRAIL_MAP_BUCKET, TRAIL_RUNS_BUCKET, TRAIL_TIPS_BUCKET, TRAILS_BUCKET,
+    Saver, StatusEvent, StatusUpdate, TRAIL_MAP_BUCKET, TRAIL_RUNS_BUCKET, TRAIL_TIPS_BUCKET, TRAILS_BUCKET, ThreadId,
     TrailAction, TrailChange, TrailName, TrailOutcome, TrailReply, TrailRequest, TrailRun, UserId, subject,
 };
 use anyhow::Result;
 use async_nats::jetstream::consumer::{self, pull};
 use chrono::Utc;
-use futures::StreamExt as _;
+use futures::{StreamExt as _, future::BoxFuture};
 use hyper::header::{HeaderMap, HeaderValue};
 use hyper::{Response, header};
 use serde::Serialize;
@@ -188,10 +188,13 @@ impl Service {
         principal: &Principal,
         _colony: &Colony,
     ) -> ApiResult<Response<Body>> {
+        let thread = (route.path == "/v1/colonies/{c}/threads/{t}/trail-runs").then(|| thread_id(path)).transpose()?;
         let (client, js) = self.bus()?.connection().await.map_err(internal)?;
         let domain = self.state.bus.as_ref().and_then(|bus| bus.js_domain.as_ref());
         let http = TrailHttp { js, domain, path, headers, body, principal };
-        if route.path.starts_with("/v1/colonies/{c}/trails") {
+        if let Some(thread) = thread {
+            thread_runs(js.clone(), domain.cloned(), thread).await
+        } else if route.path.starts_with("/v1/colonies/{c}/trails") {
             saved_routes(route, &http).await
         } else if route.path.starts_with("/v1/colonies/{c}/trail-map") {
             map_routes(route, &http).await
@@ -201,6 +204,76 @@ impl Service {
             Err(failure(ErrorCode::NotFound))
         }
     }
+}
+
+fn thread_id(path: &str) -> ApiResult<ThreadId> {
+    if path.contains('?') {
+        return Err(failure(ErrorCode::InvalidRequest));
+    }
+    path.split('/').nth(5).and_then(|id| decode(id).parse().ok()).ok_or_else(|| failure(ErrorCode::InvalidRequest))
+}
+
+fn thread_runs(
+    js: async_nats::jetstream::Context,
+    domain: Option<ants_proto::JsDomain>,
+    thread: ThreadId,
+) -> BoxFuture<'static, ApiResult<Response<Body>>> {
+    Box::pin(async move {
+        let kv = DirectKv::whole(&js, domain.as_ref(), TRAIL_RUNS_BUCKET).await.map_err(internal)?.past_relays();
+        let mut conductors = BTreeSet::new();
+        for filter in [
+            format!("*.{}.{}.*", ants_proto::TRAIL_STEPS_ON, thread),
+            format!("*.{}.{}", ants_proto::TRAIL_STEPS, thread),
+            format!("*.{}", ants_proto::TRAIL_RUNS_INDEX),
+        ] {
+            for message in kv.lasts(&filter).await.map_err(internal)?.messages {
+                if message.value.is_some()
+                    && let Some(ant) = message.key.split('.').next().and_then(|key| key.parse().ok())
+                {
+                    conductors.insert(ant);
+                }
+            }
+        }
+        let conductors: Vec<_> = conductors.into_iter().collect();
+        let read = move |filter: String| -> BoxFuture<'static, Result<Vec<ants_client::trails::Put>>> {
+            let kv = kv.clone();
+            Box::pin(async move {
+                if !filter.contains(['*', '>']) {
+                    let (value, _, at) = kv.lookup_stored(&filter).await?;
+                    return match (value, at) {
+                        (Lookup::Value(value), Some(at)) => {
+                            Ok(vec![ants_client::trails::Put { key: filter, value, at: at.into() }])
+                        }
+                        (Lookup::NoValue, _) => Ok(Vec::new()),
+                        (Lookup::NoBucket, _) => anyhow::bail!("trail runs bucket {TRAIL_RUNS_BUCKET} is missing"),
+                        (Lookup::Value(_), None) => anyhow::bail!("reading {filter}: a stored entry has no timestamp"),
+                    };
+                }
+                let mut last = BTreeMap::new();
+                for entry in kv.entries_from(&filter, ants_client::requests::Position::all()).await? {
+                    if let Entry::Put { seq, key, value, at } = entry {
+                        last.entry(key)
+                            .and_modify(|old: &mut (u64, Option<Vec<u8>>, std::time::SystemTime)| {
+                                if seq > old.0 {
+                                    *old = (seq, value.clone(), at);
+                                }
+                            })
+                            .or_insert((seq, value, at));
+                    }
+                }
+                let mut last: Vec<_> = last.into_iter().collect();
+                last.sort_unstable_by_key(|(_, (seq, _, _))| *seq);
+                Ok(last
+                    .into_iter()
+                    .filter_map(|(key, (_, value, at))| {
+                        value.map(|value| ants_client::trails::Put { key, value, at: at.into() })
+                    })
+                    .collect())
+            })
+        };
+        let items = ants_client::trails::read_on(read, &conductors, &thread).await.map_err(internal)?;
+        json(api::ThreadTrailRuns { items: items.into_iter().map(|(thread, on)| on.into_api(thread)).collect() })
+    })
 }
 
 async fn saved_routes(route: &api::Route, http: &TrailHttp<'_>) -> ApiResult<Response<Body>> {

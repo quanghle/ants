@@ -259,6 +259,7 @@ fn operation_metadata(route: &super::Route, operation: &mut Value) {
         && !route.answer.ends_with("Page")
         && route.path != "/v1/version"
         && route.path != "/v1/colonies/{c}/threads/{t}"
+        && route.path != "/v1/colonies/{c}/threads/{t}/trail-runs"
         && !route.path.ends_with("/assistant/held")
         && !review_blockers(route)
     {
@@ -555,6 +556,7 @@ fn legacy(name: &str, components: &mut BTreeMap<String, Value>) {
             "TrailMapPlaceActionRequest" => super::TrailMapPlaceActionRequest,
             "TrailMapPlaceReply" => super::TrailMapPlaceReply, "TrailRateRequest" => super::TrailRateRequest,
             "TrailRateReply" => super::TrailRateReply, "TipRetireRequest" => super::TipRetireRequest,
+            "ThreadTrailRuns" => super::ThreadTrailRuns,
             "ColonyEntry" => crate::ColonyEntry, "HumanEntry" => crate::HumanEntry, "TeamDirectory" => crate::TeamDirectory,
             "AntIdentity" => crate::AntIdentity, "Moves" => crate::Moves, "AvatarRequest" => crate::AvatarRequest,
             "ChannelEntry" => crate::ChannelEntry, "ChannelWrite" => crate::ChannelWrite, "MachineRecord" => crate::MachineRecord,

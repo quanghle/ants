@@ -309,6 +309,15 @@ data. Local-only operations are key generation and seed access, config/registry 
 account-key provisioning; remote `enable --on` uses the existing admin-order route, and retirement still needs its
 admin/account-key path.
 
+`GET …/threads/{t}/trail-runs` returns `ThreadTrailRuns`: `items` contains the requested thread first (even when
+empty), then nested step threads in discovery order, up to three runs deep. Each item has `thread`, `runs`, `steps`
+and, on the requested thread when known, `step_of` (`run`, `conductor`, `trail`, optional `label`, and the run's
+`thread`). Runs and steps retain their shared client order and timestamps; steps carry their journal-derived stage.
+The service discovers conductors from the thread's stored step markers and the unfinished-run indices. Unknown query
+parameters return `400 invalid_request`; the policy is the same as other trail reads, including `TrailsRead`
+capability. Missing records are empty; missing storage or failed reads return `503 unavailable`, never an empty
+snapshot. No new SSE scope is needed: read again when `trail-runs` or a step status tells of a run on the thread.
+
 Trail detail is `GET …/trails/{name}` (`SavedTrail`, revision `ETag`, missing `404`). The map is
 `GET …/trail-map` (`TrailMapPage`, filters `from`/`place` and `outcome`, `cursor` and `limit`).
 `PUT …/trail-map/edges/{id}` takes `TrailMapMarkRequest` (`mark`: `pinned`, `banned`, null); an unseen edge

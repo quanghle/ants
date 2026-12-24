@@ -33,6 +33,14 @@ take the corresponding `TrailRequest`. `POST /trail-runs/{id}/rate` takes `Trail
 conductor may rate its ended or stopped run. Ratings replace earlier ones, and a conductor's own map
 credit never replaces a stronger human or task credit.
 
+`GET /v1/colonies/{c}/threads/{t}/trail-runs` reads the runs and steps of a thread opened after the steps
+ran, not just progress heard while it was open. The ordered `items` always begin with that thread, even when empty;
+nested step threads follow up to three runs deep. An item has `thread`, `runs` and `steps`; the root also has
+`step_of` when it is a step's own thread. The service discovers conductors from the thread's stored markers and
+unfinished-run indices. Read it again when `trail-runs` or a step's status tells of a run on that thread; it adds no
+SSE scope. The same roles and `TrailsRead` capability as other trail reads apply. Unavailable storage is `503`, not
+an empty result.
+
 `GET /v1/colonies/{c}/trail-map` lists ranked edges and retirements; `from` (or `place`) selects a place
 or `start`, and `outcome` filters by the outcome the place ended with. The page uses `cursor` and `limit`.
 `PUT /trail-map/edges/{id}` takes `TrailMapMarkRequest`: `mark` is `pinned`, `banned` or null (unpin).

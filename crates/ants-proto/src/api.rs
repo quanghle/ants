@@ -261,6 +261,76 @@ pub struct TipRetireRequest {
     pub writer: Option<crate::UserId>,
 }
 
+/// The trail runs and steps reporting on a thread, in the order their shared read discovers the threads.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct ThreadTrailRuns {
+    pub items: Vec<ThreadTrailRunsItem>,
+}
+
+/// A thread's runs and steps, including an empty root and the step the root is the own thread of when known.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct ThreadTrailRunsItem {
+    pub thread: crate::ThreadId,
+    pub runs: Vec<ThreadTrailRun>,
+    pub steps: Vec<ThreadTrailStep>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_of: Option<ThreadTrailStepOf>,
+}
+
+/// A run reporting on a thread, as the shared client presents it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct ThreadTrailRun {
+    pub run: crate::RunId,
+    pub conductor: crate::UserId,
+    pub trail: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    pub first_call: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<crate::TrailParent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<crate::RunEnd>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued: Vec<Option<String>>,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub told_at: chrono::DateTime<chrono::Utc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moves: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits: Option<crate::NavigationWait>,
+}
+
+/// A call's step on its own thread, with the latest stage its conductor's records give.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct ThreadTrailStep {
+    pub run: crate::RunId,
+    pub conductor: crate::UserId,
+    pub call: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    pub to: crate::UserId,
+    pub thread: crate::ThreadId,
+    pub stage: crate::StepStage,
+    pub at: chrono::DateTime<chrono::Utc>,
+}
+
+/// The step a thread is the own thread of, and the thread its run reports on.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct ThreadTrailStepOf {
+    pub run: crate::RunId,
+    pub conductor: crate::UserId,
+    pub trail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub thread: crate::ThreadId,
+}
+
 /// A stored message, preserving the wire type of channels and thread notes.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]

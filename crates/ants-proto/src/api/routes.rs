@@ -231,6 +231,22 @@ const TEAM_READ_ERRORS: &[super::ErrorCode] = &[
     RateLimited,
     Unavailable,
 ];
+const THREAD_TRAIL_ERRORS: &[super::ErrorCode] = &[
+    InvalidRequest,
+    Unauthenticated,
+    BadSignature,
+    ClockSkew,
+    Replayed,
+    Expired,
+    Revoked,
+    Forbidden,
+    CapabilityMissing,
+    NotFound,
+    Fenced,
+    VersionMismatch,
+    RateLimited,
+    Unavailable,
+];
 const TRAIL_PAGE_ERRORS: &[super::ErrorCode] = &[
     InvalidRequest,
     InvalidCursor,
@@ -434,6 +450,8 @@ const fn route(
         SEARCH_ERRORS
     } else if method.as_bytes()[0] == b'G' && same_path(path, "/v1/colonies/{c}/notifications/{human}") {
         NOTIFY_ERRORS
+    } else if method.as_bytes()[0] == b'G' && same_path(path, "/v1/colonies/{c}/threads/{t}/trail-runs") {
+        THREAD_TRAIL_ERRORS
     } else if method.as_bytes()[0] == b'G'
         && (same_path(path, "/v1/colonies/{c}/trails")
             || same_path(path, "/v1/colonies/{c}/trails/{name}/tips")
@@ -595,6 +613,7 @@ pub const ROUTES: &[Route] = &[
         &["thread:<id>"],
     ),
     route("GET", "/v1/colonies/{c}/threads/{t}/messages", None, "MessagePage", d(), &["thread:<id>"]),
+    route("GET", "/v1/colonies/{c}/threads/{t}/trail-runs", None, "ThreadTrailRuns", trails(), &["trail-runs"]),
     route("GET", "/v1/colonies/{c}/channels/{name}/messages", None, "MessagePage", d(), &["channel:<name>"]),
     route("GET", "/v1/colonies/{c}/channels", None, "ChannelPage", d(), &["channels"]),
     route(

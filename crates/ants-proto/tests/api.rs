@@ -456,6 +456,41 @@ fn trail_detail_map_rating_and_tip_routes_declare_authorization_and_wire_shapes(
 }
 
 #[test]
+fn thread_trail_runs_route_policy_and_wire_keep_an_ordered_root() {
+    let path = "/v1/colonies/account/threads/thread/trail-runs";
+    let route = route("GET", path).unwrap();
+    assert_eq!(route.answer, "ThreadTrailRuns");
+    assert_eq!(route.policy.capability, Some(Capability::TrailsRead));
+    assert_eq!(route.scopes, &["trail-runs"]);
+    for role in [Role::Human, Role::Admin, Role::Web, Role::AssistantOf, Role::Ant, Role::Keeper, Role::Server] {
+        assert!(route.allows(Some(role)), "{role:?}");
+    }
+    for role in [Role::Forge, Role::Observer, Role::Webhook] {
+        assert!(!route.allows(Some(role)), "{role:?}");
+    }
+    let document = openapi();
+    let operation = &document["paths"]["/v1/colonies/{c}/threads/{t}/trail-runs"]["get"];
+    assert_eq!(
+        operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/ThreadTrailRuns"
+    );
+    assert_eq!(operation["parameters"].as_array().unwrap().len(), 2);
+    assert_eq!(operation["parameters"][0]["name"], "c");
+    assert_eq!(operation["parameters"][1]["name"], "t");
+    assert!(operation["responses"]["200"]["headers"].get("ETag").is_none());
+    assert!(operation["responses"]["403"]["x-ants-codes"].as_array().unwrap().contains(&json!("capability_missing")));
+    assert!(validate("ThreadTrailRuns", &json!({"items":[{"thread":"thread","runs":[],"steps":[]}]})).is_empty());
+    assert!(!validate("ThreadTrailRuns", &json!({"items":[{"thread":"thread","steps":[]}]})).is_empty());
+    let step = json!({"run":"run","conductor":"lead","call":1,"to":"child","thread":"step","stage":"started","at":"2026-12-23T12:00:00Z"});
+    let step_of = json!({"run":"run","conductor":"lead","trail":"fix","thread":"thread"});
+    assert!(
+        validate("ThreadTrailRuns", &json!({"items":[{"thread":"thread","runs":[],"steps":[step],"step_of":step_of}]}))
+            .is_empty()
+    );
+    assert!(!validate("ThreadTrailStep", &json!({"run":"run","conductor":"lead","call":1,"to":"child","thread":"step","stage":"wrong","at":"2026-12-23T12:00:00Z"})).is_empty());
+}
+
+#[test]
 fn trail_map_action_bodies_are_optional_but_put_retirement_is_explicit() {
     for request in [json!({}), json!({"why":"because"}), json!({"retired":true}), json!({"retired":false})] {
         assert!(validate("TrailMapPlaceActionRequest", &request).is_empty(), "{request}");

@@ -23696,6 +23696,239 @@
         "title": "ThreadTitleSuggestion",
         "type": "object"
       },
+      "ThreadTrailRun": {
+        "description": "A run reporting on a thread, as the shared client presents it.",
+        "properties": {
+          "conductor": {
+            "$ref": "#/components/schemas/UserId"
+          },
+          "ended": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RunEnd"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ended_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "first_call": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "moves": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "parent": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TrailParent"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "phase": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "phases": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "queued": {
+            "items": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": "array"
+          },
+          "run": {
+            "$ref": "#/components/schemas/RunId"
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "told_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "trail": {
+            "type": "string"
+          },
+          "waits": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NavigationWait"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "run",
+          "conductor",
+          "trail",
+          "first_call",
+          "started_at",
+          "told_at"
+        ],
+        "type": "object"
+      },
+      "ThreadTrailRuns": {
+        "description": "The trail runs and steps reporting on a thread, in the order their shared read discovers the threads.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ThreadTrailRunsItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "ThreadTrailRuns",
+        "type": "object"
+      },
+      "ThreadTrailRunsItem": {
+        "description": "A thread's runs and steps, including an empty root and the step the root is the own thread of when known.",
+        "properties": {
+          "runs": {
+            "items": {
+              "$ref": "#/components/schemas/ThreadTrailRun"
+            },
+            "type": "array"
+          },
+          "step_of": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ThreadTrailStepOf"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/ThreadTrailStep"
+            },
+            "type": "array"
+          },
+          "thread": {
+            "$ref": "#/components/schemas/ThreadId"
+          }
+        },
+        "required": [
+          "thread",
+          "runs",
+          "steps"
+        ],
+        "type": "object"
+      },
+      "ThreadTrailStep": {
+        "description": "A call's step on its own thread, with the latest stage its conductor's records give.",
+        "properties": {
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "call": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "conductor": {
+            "$ref": "#/components/schemas/UserId"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "phase": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run": {
+            "$ref": "#/components/schemas/RunId"
+          },
+          "stage": {
+            "$ref": "#/components/schemas/StepStage"
+          },
+          "thread": {
+            "$ref": "#/components/schemas/ThreadId"
+          },
+          "to": {
+            "$ref": "#/components/schemas/UserId"
+          }
+        },
+        "required": [
+          "run",
+          "conductor",
+          "call",
+          "to",
+          "thread",
+          "stage",
+          "at"
+        ],
+        "type": "object"
+      },
+      "ThreadTrailStepOf": {
+        "description": "The step a thread is the own thread of, and the thread its run reports on.",
+        "properties": {
+          "conductor": {
+            "$ref": "#/components/schemas/UserId"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run": {
+            "$ref": "#/components/schemas/RunId"
+          },
+          "thread": {
+            "$ref": "#/components/schemas/ThreadId"
+          },
+          "trail": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "run",
+          "conductor",
+          "trail",
+          "thread"
+        ],
+        "type": "object"
+      },
       "Timeline": {
         "description": "Part of the tool-call timeline of `ant` on a thread: the calls of the prompt that handled `message` that changed\nsince the last record, the prompt's plan as last reported, its tool requests rejected, whether it ended with no\nreply sent, and how it ended ([`TimelineEntry::Ended`]), stored on [`subject::timeline`]. A record holds 1 to\n[`MAX_TIMELINE_ENTRIES`] entries, never a tool's input or output, message text or thoughts, but for the final text\nof a prompt that ended with no reply sent ([`TimelineEntry::NoReply`]), which no message carries. Calls are merged\nby message and call id, later records replacing earlier ones ([`Timelines`]). Readers ignore unknown entry kinds\nand fields.",
         "properties": {
@@ -46646,6 +46879,181 @@
         },
         "x-ants-scopes": [
           "thread:<id>"
+        ]
+      }
+    },
+    "/v1/colonies/{c}/threads/{t}/trail-runs": {
+      "get": {
+        "operationId": "get_colonies_c_threads_t_trail_runs",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "c",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "t",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadTrailRuns"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "invalid_request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "unauthenticated",
+            "x-ants-codes": [
+              "unauthenticated",
+              "bad_signature",
+              "clock_skew",
+              "replayed",
+              "expired",
+              "revoked"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "forbidden",
+            "x-ants-codes": [
+              "forbidden",
+              "capability_missing"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "not_found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "fenced"
+          },
+          "426": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "version_mismatch"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "rate_limited"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "x-ants-code": "unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ],
+        "x-ants-policy": {
+          "auth": "device",
+          "capability": "trails_read",
+          "roles": [
+            "human",
+            "admin",
+            "web",
+            "assistant_of",
+            "ant",
+            "keeper",
+            "server"
+          ],
+          "row": null
+        },
+        "x-ants-scopes": [
+          "trail-runs"
         ]
       }
     },

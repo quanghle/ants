@@ -639,7 +639,9 @@ impl Service {
                 | "/v1/colonies/{c}/channels/{name}/messages"
                 | "/v1/colonies/{c}/inbox",
             ) => self.history(route, path, principal).await,
-            _ if trail_route(path) => self.trails(route, path, headers, body, principal, colony).await,
+            _ if trail_route(path) || route.path == "/v1/colonies/{c}/threads/{t}/trail-runs" => {
+                self.trails(route, path, headers, body, principal, colony).await
+            }
             (
                 "GET" | "POST" | "PUT",
                 "/v1/colonies/{c}/ants"

@@ -253,6 +253,61 @@ pub struct OnThread {
     pub step_of: Option<StepOf>,
 }
 
+impl OnThread {
+    /// Present this thread's runs and steps in the wire shape.
+    pub fn into_api(self, thread: ThreadId) -> ants_proto::api::ThreadTrailRunsItem {
+        ants_proto::api::ThreadTrailRunsItem {
+            thread,
+            runs: self.runs.into_iter().map(Into::into).collect(),
+            steps: self.steps.into_iter().map(Into::into).collect(),
+            step_of: self.step_of.map(Into::into),
+        }
+    }
+}
+
+impl From<Run> for ants_proto::api::ThreadTrailRun {
+    fn from(run: Run) -> Self {
+        Self {
+            run: run.run,
+            conductor: run.conductor,
+            trail: run.trail,
+            phases: run.phases,
+            phase: run.phase,
+            first_call: run.first_call,
+            parent: run.parent,
+            ended: run.ended,
+            queued: run.queued,
+            started_at: run.started_at,
+            ended_at: run.ended_at,
+            told_at: run.told_at,
+            moves: run.moves,
+            waits: run.waits,
+        }
+    }
+}
+
+impl From<Step> for ants_proto::api::ThreadTrailStep {
+    fn from(step: Step) -> Self {
+        Self {
+            run: step.run,
+            conductor: step.conductor,
+            call: step.call,
+            label: step.label,
+            phase: step.phase,
+            to: step.to,
+            thread: step.thread,
+            stage: step.stage,
+            at: step.at,
+        }
+    }
+}
+
+impl From<StepOf> for ants_proto::api::ThreadTrailStepOf {
+    fn from(step: StepOf) -> Self {
+        Self { run: step.run, conductor: step.conductor, trail: step.trail, label: step.label, thread: step.thread }
+    }
+}
+
 /// The last entry of a key of [`ants_proto::TRAIL_RUNS_BUCKET`], and when it was put.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Put {

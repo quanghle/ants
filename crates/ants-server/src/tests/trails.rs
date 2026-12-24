@@ -14,9 +14,331 @@ struct TrailHttpFixture {
     now: DateTime<Utc>,
 }
 
+#[tokio::test]
+async fn thread_trail_runs_reads_the_bus_view_and_refuses_invalid_or_unavailable_reads() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "human");
+    let thread = ants_proto::ThreadId::generate();
+    let path = f.path(&format!("/threads/{thread}/trail-runs"));
+    let (js, kv) = thread_trail_bucket(&mut f, &nats, &path, &jwt, &key, &thread).await;
+    let lead = "lead".parse().unwrap();
+    let child = "child".parse().unwrap();
+    let other: ants_proto::UserId = "other".parse().unwrap();
+    let root = RunId::generate();
+    let mut record = run_record(root.clone(), Utc::now());
+    record.conductor = lead;
+    record.thread = thread.clone();
+    let fresh = RunId::generate();
+    let mut fresh_record = run_record(fresh.clone(), Utc::now());
+    fresh_record.conductor = "lead".parse().unwrap();
+    fresh_record.thread = thread.clone();
+    let own = ants_proto::ThreadId::generate();
+    let nested = ants_proto::ThreadId::generate();
+    let at = Utc::now();
+    let marker = |run: &RunId, call, to, run_thread: &ants_proto::ThreadId| ants_proto::TrailStepThread {
+        run: run.clone(),
+        call,
+        to,
+        run_thread: run_thread.clone(),
+        label: Some(format!("step-{call}")),
+        phase: None,
+    };
+    let put = async |key: String, value: serde_json::Value| {
+        kv.put(key, serde_json::to_vec(&value).unwrap().into()).await.unwrap();
+    };
+    put(record.key(), serde_json::to_value(&record).unwrap()).await;
+    put(fresh_record.key(), serde_json::to_value(&fresh_record).unwrap()).await;
+    put(
+        ants_proto::trail_runs_index_key(&record.conductor),
+        serde_json::to_value(ants_proto::TrailRunIndex { runs: vec![root.clone(), fresh.clone()] }).unwrap(),
+    )
+    .await;
+    put(
+        ants_proto::trail_thread_step_key(&record.conductor, &thread, &own),
+        serde_json::to_value(marker(&root, 1, "child".parse().unwrap(), &thread)).unwrap(),
+    )
+    .await;
+    put(
+        ants_proto::trail_step_key(&record.conductor, &own),
+        serde_json::to_value(marker(&root, 1, "child".parse().unwrap(), &thread)).unwrap(),
+    )
+    .await;
+    let journal = ants_proto::JournalEntry {
+        call: 2,
+        function: ants_proto::TrailFunction::Human,
+        args: json!([]),
+        answer: ants_proto::CallAnswer::Error("failed".into()),
+    };
+    put(ants_proto::trail_call_key(&record.conductor, &root, 2), serde_json::to_value(&journal).unwrap()).await;
+    let failed = ants_proto::ThreadId::generate();
+    put(
+        ants_proto::trail_thread_step_key(&record.conductor, &thread, &failed),
+        serde_json::to_value(marker(&root, 2, "child".parse().unwrap(), &thread)).unwrap(),
+    )
+    .await;
+    let answered = ants_proto::ThreadId::generate();
+    let journal = ants_proto::JournalEntry { call: 3, answer: ants_proto::CallAnswer::Ok(json!(null)), ..journal };
+    put(ants_proto::trail_call_key(&record.conductor, &root, 3), serde_json::to_value(&journal).unwrap()).await;
+    put(
+        ants_proto::trail_thread_step_key(&record.conductor, &thread, &answered),
+        serde_json::to_value(marker(&root, 3, "child".parse().unwrap(), &thread)).unwrap(),
+    )
+    .await;
+    let dropped = ants_proto::ThreadId::generate();
+    let replacement = ants_proto::ThreadId::generate();
+    for step in [&dropped, &replacement] {
+        put(
+            ants_proto::trail_thread_step_key(&record.conductor, &thread, step),
+            serde_json::to_value(marker(&root, 4, "child".parse().unwrap(), &thread)).unwrap(),
+        )
+        .await;
+    }
+    let deeper = ants_proto::ThreadId::generate();
+    let at_depth = thread_trail_nested(&kv, &own, &nested, &deeper, &child, &other, at).await;
+    let read = async |filter: String| thread_trail_bus_read(&js, filter).await;
+    let expected = ants_client::trails::read_on(
+        read,
+        &["lead".parse().unwrap(), "child".parse().unwrap(), "other".parse().unwrap(), "fourth".parse().unwrap()],
+        &thread,
+    )
+    .await
+    .unwrap();
+    thread_trail_relay(&f, &js, &kv, &path, &jwt, &key).await;
+    let (status, _, value) = f.signed("GET", &path, &jwt, &key, b"").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let actual: api::ThreadTrailRuns = serde_json::from_value(value).unwrap();
+    thread_trail_asserts(&actual, &expected, &dropped, &replacement, &nested, &at_depth, &deeper);
+    let own_path = f.path(&format!("/threads/{own}/trail-runs"));
+    let own_value = f.signed("GET", &own_path, &jwt, &key, b"").await.2;
+    assert_eq!(own_value["items"][0]["step_of"]["run"], root.as_str());
+    assert_eq!(own_value["items"][0]["step_of"]["label"], "step-1");
+    thread_trail_refusals(&f, &jwt, &key, &thread).await;
+}
+
+async fn thread_trail_nested(
+    kv: &async_nats::jetstream::kv::Store,
+    own: &ants_proto::ThreadId,
+    nested: &ants_proto::ThreadId,
+    deeper: &ants_proto::ThreadId,
+    child: &ants_proto::UserId,
+    other: &ants_proto::UserId,
+    at: DateTime<Utc>,
+) -> ants_proto::TrailRun {
+    let marker = |run: &RunId, call, to, run_thread: &ants_proto::ThreadId| ants_proto::TrailStepThread {
+        run: run.clone(),
+        call,
+        to,
+        run_thread: run_thread.clone(),
+        label: Some(format!("step-{call}")),
+        phase: None,
+    };
+    let put = async |key: String, value: serde_json::Value| {
+        kv.put(key, serde_json::to_vec(&value).unwrap().into()).await.unwrap();
+    };
+    let mut nested_record = run_record(RunId::generate(), at);
+    nested_record.conductor = child.clone();
+    nested_record.thread = own.clone();
+    put(nested_record.key(), serde_json::to_value(&nested_record).unwrap()).await;
+    put(
+        ants_proto::trail_runs_index_key(&nested_record.conductor),
+        serde_json::to_value(ants_proto::TrailRunIndex { runs: vec![nested_record.run.clone()] }).unwrap(),
+    )
+    .await;
+    put(
+        ants_proto::trail_thread_step_key(&nested_record.conductor, own, nested),
+        serde_json::to_value(marker(&nested_record.run, 1, "other".parse().unwrap(), own)).unwrap(),
+    )
+    .await;
+    let mut at_depth = run_record(RunId::generate(), at);
+    at_depth.conductor = "other".parse().unwrap();
+    at_depth.thread = nested.clone();
+    put(at_depth.key(), serde_json::to_value(&at_depth).unwrap()).await;
+    put(
+        ants_proto::trail_thread_step_key(&at_depth.conductor, nested, deeper),
+        serde_json::to_value(marker(&at_depth.run, 1, "fourth".parse().unwrap(), nested)).unwrap(),
+    )
+    .await;
+    let mut beyond = run_record(RunId::generate(), at);
+    beyond.conductor = "fourth".parse().unwrap();
+    beyond.thread = deeper.clone();
+    put(beyond.key(), serde_json::to_value(&beyond).unwrap()).await;
+    put(
+        ants_proto::trail_runs_index_key(&beyond.conductor),
+        serde_json::to_value(ants_proto::TrailRunIndex { runs: vec![beyond.run.clone()] }).unwrap(),
+    )
+    .await;
+    let mut unrelated = run_record(RunId::generate(), at);
+    unrelated.conductor = other.clone();
+    unrelated.thread = ants_proto::ThreadId::generate();
+    put(unrelated.key(), serde_json::to_value(&unrelated).unwrap()).await;
+    put(
+        ants_proto::trail_runs_index_key(&unrelated.conductor),
+        serde_json::to_value(ants_proto::TrailRunIndex { runs: vec![at_depth.run.clone(), unrelated.run.clone()] })
+            .unwrap(),
+    )
+    .await;
+    at_depth
+}
+
+fn thread_trail_asserts(
+    actual: &api::ThreadTrailRuns,
+    expected: &[(ants_proto::ThreadId, ants_client::trails::OnThread)],
+    dropped: &ants_proto::ThreadId,
+    replacement: &ants_proto::ThreadId,
+    nested: &ants_proto::ThreadId,
+    at_depth: &ants_proto::TrailRun,
+    deeper: &ants_proto::ThreadId,
+) {
+    assert_eq!(
+        actual.items.iter().map(|item| &item.thread).collect::<Vec<_>>(),
+        expected.iter().map(|(thread, _)| thread).collect::<Vec<_>>()
+    );
+    assert_eq!(actual.items[0].runs.len(), 2);
+    assert_eq!(actual.items[0].steps.iter().find(|step| step.call == 1).unwrap().stage, ants_proto::StepStage::Started);
+    assert_eq!(actual.items[0].steps.iter().find(|step| step.call == 2).unwrap().stage, ants_proto::StepStage::Failed);
+    assert_eq!(
+        actual.items[0].steps.iter().find(|step| step.call == 3).unwrap().stage,
+        ants_proto::StepStage::Answered
+    );
+    assert_eq!(
+        actual.items[0].steps.iter().find(|step| &step.thread == dropped).unwrap().stage,
+        ants_proto::StepStage::Dropped
+    );
+    assert_eq!(
+        actual.items[0].steps.iter().find(|step| &step.thread == replacement).unwrap().stage,
+        ants_proto::StepStage::Started
+    );
+    assert_eq!(actual.items[1].runs[0].conductor.as_str(), "child");
+    assert_eq!(&actual.items[1].steps[0].thread, nested);
+    assert_eq!(&actual.items[2].thread, nested);
+    assert_eq!(actual.items[2].runs[0].run, at_depth.run);
+    assert!(!actual.items.iter().any(|item| &item.thread == deeper));
+    for (item, (_, on)) in actual.items.iter().zip(expected) {
+        assert_eq!(item.runs, on.runs.iter().cloned().map(Into::into).collect::<Vec<_>>());
+        assert_eq!(item.steps, on.steps.iter().cloned().map(Into::into).collect::<Vec<_>>());
+    }
+}
+
+async fn thread_trail_bucket(
+    f: &mut Fixture,
+    nats: &ants_test_support::NatsServer,
+    path: &str,
+    jwt: &str,
+    key: &KeyPair,
+    thread: &ants_proto::ThreadId,
+) -> (async_nats::jetstream::Context, async_nats::jetstream::kv::Store) {
+    let (status, _, value) = f.signed("GET", path, jwt, key, b"").await;
+    assert_eq!((status, value["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("unavailable")));
+    f.with_bus(nats).await;
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    let (status, _, value) = f.signed("GET", path, jwt, key, b"").await;
+    assert_eq!((status, value["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("unavailable")));
+    let kv = js
+        .create_key_value(async_nats::jetstream::kv::Config {
+            bucket: ants_proto::TRAIL_RUNS_BUCKET.into(),
+            history: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let empty = f.signed("GET", path, jwt, key, b"").await;
+    assert_eq!(empty.0, StatusCode::OK);
+    assert_eq!(empty.2, json!({"items":[{"thread":thread,"runs":[],"steps":[]}]}));
+    assert!(empty.1.get("etag").is_none());
+    (js, kv)
+}
+
+async fn thread_trail_bus_read(
+    js: &async_nats::jetstream::Context,
+    filter: String,
+) -> anyhow::Result<Vec<ants_client::trails::Put>> {
+    use ants_daemon::bus::relayed::{Gets, Got};
+    let filter = ants_proto::subject::kv(ants_proto::TRAIL_RUNS_BUCKET, &filter);
+    let mut gets = Gets::open(
+        js,
+        &ants_proto::subject::kv_stream(ants_proto::TRAIL_RUNS_BUCKET),
+        filter,
+        ants_client::requests::Position::all(),
+    )
+    .await?;
+    let mut entries = std::collections::BTreeMap::new();
+    loop {
+        match gets.next().await.map_err(|error| anyhow::anyhow!("{error:?}"))? {
+            Got::Stored(stored) => {
+                let key = ants_proto::subject::kv_key(ants_proto::TRAIL_RUNS_BUCKET, &stored.subject).unwrap();
+                let deleted = stored
+                    .headers
+                    .iter()
+                    .any(|(name, value)| name == "KV-Operation" && matches!(value.as_str(), "DEL" | "PURGE"));
+                entries.insert(key.to_owned(), if deleted { None } else { Some((stored.payload, stored.stored_at)) });
+            }
+            Got::More | Got::Relayed { .. } => {}
+            Got::End => break,
+        }
+    }
+    Ok(entries
+        .into_iter()
+        .filter_map(|(key, put)| put.map(|(value, at)| ants_client::trails::Put { key, value, at }))
+        .collect())
+}
+
+async fn thread_trail_relay(
+    f: &Fixture,
+    js: &async_nats::jetstream::Context,
+    kv: &async_nats::jetstream::kv::Store,
+    path: &str,
+    jwt: &str,
+    key: &KeyPair,
+) {
+    let baseline = f.signed("GET", path, jwt, key, b"").await;
+    assert_eq!(baseline.0, StatusCode::OK, "{}", baseline.2);
+    let relay_key = ants_proto::trail_runs_index_key(&"ant-7".parse().unwrap());
+    let relay_value = serde_json::to_vec(&ants_proto::TrailRunIndex { runs: Vec::new() }).unwrap();
+    kv.put(relay_key.clone(), relay_value.clone().into()).await.unwrap();
+    let mut headers = async_nats::HeaderMap::new();
+    headers.insert("Nats-Stream", "KV_ants_trail_runs");
+    headers.insert("Nats-Subject", ants_proto::subject::kv(ants_proto::TRAIL_RUNS_BUCKET, &relay_key));
+    headers.insert("Nats-Sequence", "1");
+    js.publish_with_headers(
+        ants_proto::subject::kv(ants_proto::TRAIL_RUNS_BUCKET, &relay_key),
+        headers,
+        relay_value.into(),
+    )
+    .await
+    .unwrap()
+    .await
+    .unwrap();
+    let relayed = f.signed("GET", path, jwt, key, b"").await;
+    assert_eq!(relayed.0, StatusCode::OK, "{}", relayed.2);
+    assert_eq!(relayed.2, baseline.2);
+    assert!(relayed.1.get("etag").is_none());
+}
+
+async fn thread_trail_refusals(f: &Fixture, jwt: &str, key: &KeyPair, thread: &ants_proto::ThreadId) {
+    let path = f.path(&format!("/threads/{thread}/trail-runs?unknown=yes"));
+    let (status, _, value) = f.signed("GET", &path, jwt, key, b"").await;
+    assert_eq!((status, value["code"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_request")));
+    let path = f.path("/threads/bad!/trail-runs");
+    assert_eq!(f.signed("GET", &path, jwt, key, b"").await.0, StatusCode::BAD_REQUEST);
+    let path = f.path(&format!("/threads/{thread}/trail-runs"));
+    let web = KeyPair::new_user();
+    let web_jwt = f.jwt(&web, "alice", "web");
+    assert_eq!(f.signed("GET", &path, &web_jwt, &web, b"").await.0, StatusCode::OK);
+    let forge = KeyPair::new_user();
+    let forge_jwt = f.jwt(&forge, "forge", "forge");
+    let (status, _, value) = f.signed("GET", &path, &forge_jwt, &forge, b"").await;
+    assert_eq!((status, value["code"].as_str()), (StatusCode::FORBIDDEN, Some("forbidden")));
+    let (status, _, value) =
+        call_at(f.address, hyper::Request::builder().uri(&path).body(Body::new(Empty::<Bytes>::new())).unwrap()).await;
+    assert_eq!((status, value["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("unauthenticated")));
+}
+
 #[test]
 fn trail_route_idempotency_distinguishes_map_operations_and_tip_writers() {
     assert!(crate::trail_route("/v1/colonies/A/trail-map/edges/new"));
+    assert!(!crate::trail_route("/v1/colonies/A/threads/t/trail-runs"));
     assert_ne!(
         crate::trail_body("/v1/colonies/A/trail-map/edges/id/pin", b"{}"),
         crate::trail_body("/v1/colonies/A/trail-map/edges/id/ban", b"{}")
