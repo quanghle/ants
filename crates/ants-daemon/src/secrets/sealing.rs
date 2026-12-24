@@ -9,52 +9,16 @@
 
 use std::path::{Path, PathBuf};
 
-use ants_client::sealed::State;
-use ants_proto::{
-    Attachment, DeviceId, DeviceKey, Envelope, SEALED_VERSION, Sealed, SealedBody, SealedKey, SealedTitle, ThreadTitle,
-    UserId,
-};
+use ants_client::sealed;
+pub use ants_client::sealed::{KEY_LEN, NONCE_LEN, Opening, open_message, open_plain};
+use ants_proto::{Attachment, DeviceId, DeviceKey, Envelope, Sealed, ThreadTitle, UserId};
 use anyhow::{Context as _, Result, anyhow, bail};
-use crypto_secretbox::aead::{Aead as _, AeadCore as _, KeyInit as _, OsRng};
-use crypto_secretbox::{Key, Nonce, XSalsa20Poly1305};
-use data_encoding::BASE64;
+use crypto_secretbox::aead::{KeyInit as _, OsRng};
+use crypto_secretbox::{Key, XSalsa20Poly1305};
 use nkeys::XKey;
 
 use crate::people::devices::{Directory, Lookup};
 use crate::people::humans::Registry;
-
-/// The size of a content key.
-pub const KEY_LEN: usize = 32;
-/// The size of the nonce a sealed body starts with.
-pub const NONCE_LEN: usize = 24;
-
-/// What opening one sealed message, or title, gives.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Opening<B = SealedBody> {
-    Opened(B),
-    Unreadable,
-    /// Why.
-    Forged(String),
-}
-
-impl<B> Opening<B> {
-    pub fn state(&self) -> State {
-        match self {
-            Self::Opened(_) => State::Opened,
-            Self::Unreadable => State::Unreadable,
-            Self::Forged(_) => State::Forged,
-        }
-    }
-
-    /// What `check` makes of what opened: forged when it says why not.
-    pub fn then<C>(self, check: impl FnOnce(B) -> Result<C, String>) -> Opening<C> {
-        match self {
-            Self::Opened(b) => check(b).map_or_else(Opening::Forged, Opening::Opened),
-            Self::Unreadable => Opening::Unreadable,
-            Self::Forged(why) => Opening::Forged(why),
-        }
-    }
-}
 
 /// Seal the text, suggested title and quote of `envelope`, and `attachments`, the references of the files it carries,
 /// under the content key `key` for `recipients`, each a device and its key, from the sending device `device` whose key
@@ -67,19 +31,7 @@ pub fn seal_envelope(
     xkey: &XKey,
     recipients: &[(DeviceId, &DeviceKey)],
 ) -> Result<()> {
-    let body = SealedBody {
-        from: envelope.from.clone(),
-        to: envelope.to.clone(),
-        thread_id: envelope.thread_id.clone(),
-        id: envelope.id,
-        text: std::mem::take(&mut envelope.text),
-        title: envelope.title.take(),
-        quote: envelope.quote.take(),
-        attachments,
-    };
-    envelope.attachments = Vec::new();
-    envelope.sealed = Some(Box::new(seal_plain(&serde_json::to_vec(&body)?, key, device, xkey, recipients)?));
-    Ok(())
+    sealed::seal_envelope(envelope, key, attachments, device, xkey, recipients).map_err(anyhow::Error::msg)
 }
 
 /// Seal the title of `title` for `recipients` like a message ([`seal_envelope`]), leaving it empty.
@@ -89,14 +41,7 @@ pub fn seal_title(
     xkey: &XKey,
     recipients: &[(DeviceId, &DeviceKey)],
 ) -> Result<()> {
-    let body = SealedTitle {
-        thread_id: title.thread_id.clone(),
-        by: title.by.clone(),
-        title: std::mem::take(&mut title.title),
-    };
-    let key = XSalsa20Poly1305::generate_key(&mut OsRng);
-    title.sealed = Some(Box::new(seal_plain(&serde_json::to_vec(&body)?, &key, device, xkey, recipients)?));
-    Ok(())
+    sealed::seal_title(title, device, xkey, recipients).map_err(anyhow::Error::msg)
 }
 
 /// Seal `plain` under `key` for `recipients` from the sending device `device` whose key is `xkey`.
@@ -107,82 +52,7 @@ pub fn seal_plain(
     xkey: &XKey,
     recipients: &[(DeviceId, &DeviceKey)],
 ) -> Result<Sealed> {
-    let nonce = XSalsa20Poly1305::generate_nonce(&mut OsRng);
-    let ciphertext = XSalsa20Poly1305::new(key).encrypt(&nonce, plain).map_err(|_| anyhow!("sealing"))?;
-    let keys = recipients
-        .iter()
-        .map(|(to, public)| {
-            let recipient = XKey::from_public_key(public.as_str())
-                .map_err(|e| anyhow!("the encryption key {public} of device {to}: {e}"))?;
-            let sealed = xkey.seal(key, &recipient).map_err(|e| anyhow!("sealing the key for device {to}: {e}"))?;
-            Ok(SealedKey { device: *to, key: BASE64.encode(&sealed) })
-        })
-        .collect::<Result<_>>()?;
-    let body = BASE64.encode(&[nonce.as_slice(), &ciphertext].concat());
-    Ok(Sealed { v: SEALED_VERSION, device, keys, body })
-}
-
-/// Open the sealed part of `envelope` as device `device` whose key is `xkey`, with `sender`, the verified key of the
-/// sending device it names, if any: its body, and its content key, which opens its attachments.
-pub fn open_message(
-    envelope: &Envelope,
-    device: &DeviceId,
-    xkey: &XKey,
-    sender: Option<&DeviceKey>,
-) -> Opening<(Key, SealedBody)> {
-    let Some(sealed) = &envelope.sealed else { return Opening::Unreadable };
-    open_plain(sealed, &envelope.from, device, xkey, sender).then(|(key, plain)| {
-        let body: SealedBody = serde_json::from_slice(&plain).map_err(|_| "its body does not parse".to_owned())?;
-        if (&body.from, &body.to, &body.thread_id, body.id)
-            != (&envelope.from, &envelope.to, &envelope.thread_id, envelope.id)
-        {
-            return Err("its body names another message".to_owned());
-        }
-        Ok((key, body))
-    })
-}
-
-/// The content key and plaintext of `sealed`, sent by `from`, as device `device` opens it.
-pub fn open_plain(
-    sealed: &Sealed,
-    from: &UserId,
-    device: &DeviceId,
-    xkey: &XKey,
-    sender: Option<&DeviceKey>,
-) -> Opening<(Key, Vec<u8>)> {
-    if sealed.v != SEALED_VERSION {
-        return Opening::Unreadable;
-    }
-    let Some(entry) = sealed.key_for(device) else { return Opening::Unreadable };
-    open_body(sealed, from, &entry.key, xkey, sender).map_or_else(Opening::Forged, Opening::Opened)
-}
-
-fn open_body(
-    sealed: &Sealed,
-    from: &UserId,
-    key: &str,
-    xkey: &XKey,
-    sender: Option<&DeviceKey>,
-) -> Result<(Key, Vec<u8>), String> {
-    let Some(sender) = sender else {
-        return Err(format!("the sending device {} of {from} has no verified encryption key", sealed.device));
-    };
-    let sender = XKey::from_public_key(sender.as_str()).map_err(|e| e.to_string())?;
-    let key = BASE64.decode(key.as_bytes()).map_err(|_| "its key is not base64".to_owned())?;
-    let key = xkey.open(&key, &sender).map_err(|_| "its key does not open".to_owned())?;
-    if key.len() != KEY_LEN {
-        return Err("its key does not open".to_owned());
-    }
-    let body = BASE64.decode(sealed.body.as_bytes()).map_err(|_| "its body is not base64".to_owned())?;
-    if body.len() < NONCE_LEN {
-        return Err("its body does not open".to_owned());
-    }
-    let (nonce, ciphertext) = body.split_at(NONCE_LEN);
-    let key = *Key::from_slice(&key);
-    let plain = XSalsa20Poly1305::new(&key)
-        .decrypt(Nonce::from_slice(nonce), ciphertext)
-        .map_err(|_| "its body does not open".to_owned())?;
-    Ok((key, plain))
+    sealed::seal_plain(plain, key, device, xkey, recipients).map_err(anyhow::Error::msg)
 }
 
 /// Where the seed of the sealing key of the ant whose credentials are at `creds` waits: beside them, as `<name>.xk`.

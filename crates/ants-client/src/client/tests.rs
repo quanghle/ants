@@ -323,6 +323,65 @@ fn public_http_send_stores_attachments_before_publishing_the_envelope() {
     assert!(requests[1].path.ends_with("/messages"));
 }
 
+#[test]
+fn public_http_send_refuses_to_publish_after_attachment_failure_and_reuses_prepared_ids() {
+    struct Http(Rc<RefCell<Vec<HttpRequest>>>, bool);
+    impl Api for Http {
+        fn http(&self) -> bool {
+            true
+        }
+        fn call(&self, request: HttpRequest) -> Pending<'_, Result<HttpAnswer, ApiError>> {
+            self.0.borrow_mut().push(request.clone());
+            let fail = self.1 && request.path.contains("attachments?");
+            let body = if request.path.ends_with("/messages") { request.body } else { Vec::new() };
+            Box::pin(async move { Ok(HttpAnswer::new(if fail { 503 } else { 200 }, body)) })
+        }
+        fn stream(&self, _: HttpRequest) -> Pending<'_, Result<Box<dyn Events>, ApiError>> {
+            panic!("no stream")
+        }
+    }
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let client = |fail| {
+        Client::new(
+            Rc::new(Http(calls.clone(), fail)),
+            Session {
+                human: p("alice"),
+                domain: None,
+                account: Some("A".into()),
+                name: "cli".into(),
+                capabilities: crate::device::Capabilities::all(),
+                web: false,
+            },
+        )
+    };
+    let envelope = sending::compose(
+        &p("alice"),
+        p("bob"),
+        Send { id: Some(Uuid::now_v7()), text: "private".into(), ..Send::default() },
+    )
+    .unwrap();
+    let attachment = ants_proto::Attachment::new("a.txt", "text/plain", 3, "0".repeat(64)).unwrap();
+    assert!(
+        block_on(client(true).http_send_envelope(envelope.clone(), vec![(attachment.clone(), b"abc".to_vec())]))
+            .is_err()
+    );
+    assert_eq!(calls.borrow().len(), 1);
+    assert!(calls.borrow()[0].path.contains("attachments?"));
+    calls.borrow_mut().clear();
+    for _ in 0..2 {
+        assert_eq!(
+            block_on(client(false).http_send_envelope(envelope.clone(), vec![(attachment.clone(), b"abc".to_vec())]))
+                .unwrap()
+                .id,
+            envelope.id
+        );
+    }
+    let calls = calls.borrow();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[0].path, calls[2].path);
+    assert_eq!(calls[1].body, calls[3].body);
+}
+
 /// A message a stream of the [`Server`] stored.
 struct Kept {
     stream: String,

@@ -145,7 +145,7 @@ pub fn one_recipient(me: &UserId, to: &UserId, text: &str) -> Result<(), Error> 
 
 /// The envelope of `send` from the human `me` to `to`, as `ants ask` makes it; refused with no text, to wait on no
 /// thread, or when its text @mentions several users ([`one_recipient`]).
-pub(crate) fn compose(me: &UserId, to: UserId, send: Send) -> Result<Envelope, Error> {
+pub fn compose(me: &UserId, to: UserId, send: Send) -> Result<Envelope, Error> {
     const WHAT: &str = "sending the message";
     let Send { id, thread, text, reply_to, queue, team, .. } = send;
     if text.trim().is_empty() {

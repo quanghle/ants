@@ -192,6 +192,7 @@ version = "0.17.0"
 dependencies = [
  "ants-proto",
  "chrono",
+ "crypto_secretbox",
  "data-encoding",
  "futures",
  "getrandom 0.2.17",

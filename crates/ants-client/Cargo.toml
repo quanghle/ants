@@ -11,6 +11,7 @@ description = "What a human's client derives from what it reads and sends, with 
 [dependencies]
 ants-proto.workspace = true
 chrono = { workspace = true, features = ["std", "serde"] }
+crypto_secretbox.workspace = true
 data-encoding.workspace = true
 # The one-off X25519 key a registration's answers are sealed to: nkeys makes none itself on wasm32, so its bytes come
 # from getrandom, which takes them from the browser there (ants-proto turns that on).

@@ -22,14 +22,20 @@ credentials end the stream. `ants chat` is not shipped by this independent CLI; 
 The remaining commands are tracked in `ants-jbg.19`. `ants update [--check] [--version TAG] [--pre]` replaces only the independent CLI, verified against
 the GitHub release's `SHA256SUMS`; `--check` exits `10` when a newer release is out, and no bus, daemon or NATS is required.
 `ants ask`
-accepts `--wait`, `--follow`, `--timeout`, `--reply-to` and `--attach`; unknown flags are refused. `--wait` waits
+accepts `--wait`, `--follow`, `--timeout`, `--reply-to`, `--attach` and `--plaintext`; unknown flags are refused. `--wait` waits
 without a default timeout and exits 1 when `--timeout` expires without a reply; `--follow` uses the same scoped
 stream and prints only subsequent replies, never earlier messages.
 `ants ask @TEAM` routes to its lead, carrying the team; a team without a lead refuses. Direct `ants ask @HUMAN`
-refuses and names `ants-jbg.19`; use an ant recipient.
-`ants thread list` and `ants thread search` use the public filtered history; `ants channel list` and `ants dead list`
-read their public directories. `ants attachment get HANDLE [-o PATH]` verifies the reference's size and SHA-256
-before creating the destination; an existing destination is never overwritten. `ants withdraw ANT MESSAGE [--thread THREAD]`
+seals by default for the devices of both humans; `--plaintext` explicitly sends in the clear. Sending to the same
+human refuses. A human with no verified device key refuses unless `--plaintext` is supplied. The independent CLI
+publishes its verified device JWT when needed and reads sealed text and quotes in `inbox`, `thread show` and replies
+from `--wait`/`--follow`; a later device cannot open earlier messages. In JSON reads, `sealed` is `opened`,
+`unreadable` or `forged`; `thread search --grep` and `thread list --grep` match only opened text.
+`ants thread list` and `ants thread search` use the public filtered history; list `--grep` respects `--since`,
+and search `--grep` returns matches oldest first on each page. `ants channel list` and `ants dead list` read their
+public directories. `ants attachment get HANDLE [-o PATH]` verifies the reference's size and SHA-256
+before creating the destination; sealed attachments are opened with the receiving device's key and stored under their
+original name by default. An existing destination is never overwritten. `ants withdraw ANT MESSAGE [--thread THREAD]`
 withdraws a queued message; the thread is read from the message when omitted.
 `ants thread title`, `done`, `undone`, `pin`, `unpin`, `archive`, `unarchive`, `mute` and `unmute` write public
 thread or notification state. `ants thread tldr` reads a stored summary; generation and refresh remain unported.
@@ -82,8 +88,8 @@ an order the daemon refuses exits nonzero with its reason. `--check` and `--igno
 `--explore` and `--autopilot`.
 The public API does not expose `ants schedule list`'s local configuration, `ants ant import/export` or
 `sense-id` machine files, `ants ant unseal`, or `ants assistant key`'s local key/seed access; those remain
-explicitly local/operator-owned. `ants ask @TEAM` routes to its lead; direct `@HUMAN` is explicitly
-refused (sealed human-to-human sending is not implemented).
+explicitly local/operator-owned. `ants ask @TEAM` routes to its lead; direct `@HUMAN` seals for both humans'
+devices by default and accepts `--plaintext` explicitly.
 The independent CLI uses public task mutations and history, milestone writes, assistant grant/consent, and trail save/start/rm/map/credit.
 `ants board create`, `set`, `pause` and `resume` write the public board directory. `ants assistant enable`,
 `disable` and `key` are local/operator-owned and stay in `ants-node`; `seal on` takes a public encryption key from

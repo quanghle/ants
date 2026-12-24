@@ -54,6 +54,8 @@ ants ask "which ant knows the transport layer?" # goes to the human's assistant,
 ants ask --thread <thread> @dev-a "follow-up on the same thread"
 ants ask --thread <thread> --queue @dev-a "run this after the current prompt finishes"
 ants ask --reply-to <message> "answer that message"  # on its thread, to its author, quoting it
+ants ask @quang "private message"                  # seals for both humans' devices
+ants ask @quang "public message" --plaintext        # explicit opt-out; no automatic fallback
 ```
 
 `ants ask` prints `thread <id>`, then `message <id>`, then `to <ant>` when no `@ant` was given; keep the thread id to read replies and
@@ -67,7 +69,9 @@ context nor files outside its own `workdir`.
 
 To send files (up to 8, 8 MiB each), add `--attach PATH` per file to `ants ask`, `ants post` or `ants notes`.
 Retrieve a received attachment with `ants attachment get HANDLE -o PATH`;
-its size and SHA-256 are checked and an existing path is not overwritten.
+its size and SHA-256 are checked and an existing path is not overwritten. Sealed attachments are opened by the
+receiving device and use their original name when `-o` is omitted. Direct human asks refuse if the recipient has no
+verified device key; use `--plaintext` only when sending in the clear is intended.
 
 ## Receive
 
