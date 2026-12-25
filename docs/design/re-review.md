@@ -96,9 +96,9 @@ A round on a later head runs the same steps on that head's record. A second wait
 open children cover, closed ones keep their verdict. A push during the wait wakes the author to ask again, as today.
 
 **Late evidence.** While a review wait is armed, a forge pass that sees its pull change calls `Keeper::review` for the
-task. `follow_up` asks the members of `Wait.standing` and any other the record at H now names. It adds and never
-removes. Such a child carries the wait's `set_at` as its `round`, which is how the wait counts it. If the wait fires
-first, the member is asked at the author's next wait.
+task. `follow_up` asks the members of `Wait.standing`, unless the round has [moved](#the-rounds-pull-request), and any
+other the record at H now names. It adds and never removes. Such a child carries the wait's `set_at` as its `round`,
+which is how the wait counts it. If the wait fires first, the member is asked at the author's next wait.
 
 **A re-review nobody needs any more.** Without a rule it would stay due to its reviewer until the parent closes: neither
 the forge pass nor `check_review_result` accepts a verdict on a child whose head is not the pull's. The keeper closes
@@ -106,7 +106,7 @@ an open child with `standing` as failed, with the reason `no longer needed:` and
 
 | Case | Decided |
 | --- | --- |
-| Its pull request is closed, or is no longer the one `review_target` gives | Forge pass and follow-up |
+| Its pull request is closed, or is no longer the one `review_target` gives | Follow-up; forge pass if no wait is armed |
 | A record at the current head H shows that the member's request does not stand | Forge pass and follow-up |
 | Its head is not H, and the armed wait at H does not select its member | Follow-up |
 
@@ -138,7 +138,7 @@ team rule it now depends on the child's head:
 | From an older head, open, its reviewer standing and eligible | Kept |
 | From an older head, open, another eligible member standing and free | That member, even over a live attempt |
 | From an older head, open, no such member | Kept, as today |
-| From an older head and closed, or none | By the rank above |
+| From an older head, closed or open in the pool, or none | By the rank above |
 
 A member is free when no named rule and no other aspect of the round has them. So the named rules are settled before a
 team rule gives up its open child, and a rule whose standing member is taken falls back to keeping its reviewer. The
@@ -150,17 +150,18 @@ and the aspect goes to the next in rank. Of several standing members, each team 
 step 3 leaves the others for re-reviews that cover no aspect.
 
 Two kinds of standing member are not given to the rule, because they are already asked apart from the policy: one with a
-re-review at H, and, in a follow-up, one in `Wait.standing`. Otherwise a load that changed after the wait was armed
+re-review at H on the round's pull request, and, in a follow-up of a round that has not moved, one in `Wait.standing`.
+Otherwise a load that changed after the wait was armed
 could move the aspect from the member it was planned for to one who also gets a re-review. If the rest of the rank still
 picks such a member, they hold both, and one verdict on the forge closes both.
 
 ## How the author's wait ends
 
 `verdict_for_target` selects the policy's children, except the aspects in `Wait.gaps`, and the children with
-`standing` at the wait's head and at `Wait.review_target` whose member is in `Wait.standing` or whose `round` is this
-wait's. A listed member with no child yet keeps the round open. The wait fires when every selected child is closed, or
-at the first that asks for changes or fails. The rule that reviewers of a round are distinct stays on the policy's
-children.
+`standing` at the wait's head and on the [round's pull request](#the-rounds-pull-request) whose member is in
+`Wait.standing` or whose `round` is this wait's. A listed member with no child yet keeps the round open, unless the
+round has moved. The wait fires when every selected child is closed, or at the first that asks for changes or fails. The
+rule that reviewers of a round are distinct stays on the policy's children.
 
 A verdict on the forge closes the child as it closes a policy review. If the request is dismissed during the round, the
 child closes as `no longer needed: the change request was dismissed`. A policy review of that member stays open. The
@@ -184,8 +185,31 @@ They name the time the forge's record covers, since a verdict given a moment ago
 
 For the same reason the author's daemon must not read the forge to find the round's pull request. `on_review` does so
 today when the task links two pull requests or more. **ants-0cv** (#575) ends that: the keeper records the pull request
-in `Wait.review_target` as it arms the wait, and the daemon judges the round by that field. `standing` and `gaps` join
-it, written by the same keeper write.
+in `Wait.review_target` as it arms the wait. `standing` and `gaps` join it, written by the same keeper write.
+
+### The round's pull request
+
+A round can move while its wait is armed: its pull request closes unlanded and another linked one is open at H, or a
+newer one at H is linked. The follow-up then moves the policy's children to the pull request `review_target` gives, in
+the same round. A re-review stays behind, since its question is about the pull request its reviewer blocked.
+
+The author's daemon takes the round's pull request from the first of these that exists:
+
+1. the policy's children of this wait's round at its head, as `verdict_for` chooses among them in #575;
+2. `Wait.review_target`;
+3. the latest link.
+
+A child with `standing` never supplies it, so `verdict_for` skips such children there. It carries the wait's round too,
+and one left behind would otherwise hold the round on a pull request with no policy review, until the deadline.
+
+The round has moved once its pull request is not `Wait.review_target`. The keeper compares the one `review_target`
+gives. From then on `Wait.standing` and the members in `Wait.gaps` count for nothing: they are about the pull request
+the wait was armed on. Who stands on the new one comes from its own record at H, as late evidence. The aspects in
+`Wait.gaps` stay gaps. The wake reads the record of the round's pull request.
+
+A follow-up moves the policy's children first, then asks, then closes the re-reviews left behind, so that their close
+cannot end the round. If every aspect is in `Wait.gaps`, no child can carry the move. The follow-up then ends the wait
+as `CannotFire`, saying that the pull request under review changed and to wait on review again.
 
 ## A reviewer who cannot be asked
 
@@ -307,6 +331,11 @@ Keeper tests, on decoded forge records:
 - A re-review open at H1, then H2 pushed: the reviewer approves H2, or asks for changes there, before the author waits:
   closed on the forge pass, nobody woken. The policy picks them at H2, they pushed H2 or have dispatch off: closed at
   the author's wait. They approve H2 between the wait and the renewal: renewed, then closed by that verdict.
+- Pull requests 1 and 2 linked, both open at H, the wait armed on 2 and A's re-review there approved. 2 closes unlanded:
+  the policy's reviews move to 1, A is not asked there, and the wait fires once they close. The same with A's re-review
+  still open: closed after the move, without firing. The same with A listed but not yet asked: no child is made.
+- That move with a request of B standing on 1: B gets a re-review on 1, and the wait counts it. With A standing on both:
+  A gets a second child, on 1. With every aspect in `Wait.gaps`: `CannotFire`, naming the change.
 - Another pull request linked while a re-review is open: closed, not moved. A missing record or short `sha`: left open.
 - Dispatch turned off after the question was asked at H: the re-review stays. The policy changed to name the same
   reviewer there: both reviews stay, one verdict on the forge closes both, and the wait fires.
