@@ -211,8 +211,15 @@ impl Signer {
         let colonies = self.db.run(move |conn, _| lifecycle::revoke_person(conn, person, request)).await?;
         let mut failures = Vec::new();
         let mut results = serde_json::Map::new();
-        for (id, revocations) in colonies {
-            match self.publish_revocations(&id, &revocations).await {
+        for id in colonies.into_keys() {
+            let _guard = self.lock(&id).await;
+            let colony = id.clone();
+            let current = self.db.run(move |conn, _| lifecycle::refresh_person(conn, &colony, person, request)).await;
+            let outcome = match current {
+                Ok(revocations) => self.publish_revocations(&id, &revocations).await,
+                Err(error) => Err(error),
+            };
+            match outcome {
                 Ok(value) => {
                     results.insert(id, value);
                 }
@@ -239,11 +246,22 @@ impl Signer {
             Box::pin(self.record_revocations(id, revocations)),
             self.report_server(id, revocations),
         );
+        let operator = operator.context(rpc::Unavailable("pushing the colony revocations"))?;
         directory.context(rpc::Unavailable("recording device revocations on the colony hub"))?;
-        operator.context(rpc::Unavailable("pushing the colony revocations")).and_then(|value| {
-            server.context(rpc::Unavailable("reporting device revocations to ants-server"))?;
-            Ok(value)
-        })
+        self.clear_human_entries(id, revocations)
+            .await
+            .context(rpc::Unavailable("clearing person records on the colony hub"))?;
+        if !revocations.assistants.is_empty() {
+            let js = jetstream::new(self.connect(id, Permissions::for_device_revoker()).await?);
+            for assistant in &revocations.assistants {
+                ants_daemon::profile::identity::forget(&js, None, assistant)
+                    .await
+                    .with_context(|| format!("retiring assistant {assistant} on the colony hub"))
+                    .context(rpc::Unavailable("retiring assistant identities on the colony hub"))?;
+            }
+        }
+        server.context(rpc::Unavailable("reporting device revocations to ants-server"))?;
+        Ok(operator)
     }
 
     async fn report_server(&self, id: &str, revocations: &lifecycle::Revocations) -> Result<()> {
@@ -324,11 +342,7 @@ impl Signer {
     }
 
     async fn record_revocations(&self, id: &str, revocations: &lifecycle::Revocations) -> Result<()> {
-        let mut permissions = Permissions::for_device_revoker();
-        for human in &revocations.offboard {
-            auth::merge_permissions(&mut permissions, Permissions::for_human_offboarder(human));
-        }
-        let js = jetstream::new(self.connect(id, permissions).await?);
+        let js = jetstream::new(self.connect(id, Permissions::for_device_revoker()).await?);
         let devices = DirectKv::new(&js, None, DEVICES_BUCKET).await?;
         for entry in &revocations.revoked {
             let value = DeviceRevocation {
@@ -342,10 +356,27 @@ impl Signer {
             devices.put(revoked_device_key(&value.key), serde_json::to_vec(&value)?).await?;
         }
         self.clear_device_entries(id, &devices, revocations).await?;
-        if !revocations.offboard.is_empty() {
-            let humans = DirectKv::new(&js, None, HUMANS_BUCKET).await?;
-            for name in &revocations.offboard {
-                humans.delete(name.as_str()).await?;
+        Ok(())
+    }
+
+    async fn clear_human_entries(&self, id: &str, revocations: &lifecycle::Revocations) -> Result<()> {
+        if revocations.offboard.is_empty() {
+            return Ok(());
+        }
+        let mut permissions = Permissions { publish: Vec::new(), subscribe: Vec::new() };
+        for human in &revocations.offboard {
+            auth::merge_permissions(&mut permissions, Permissions::for_human_offboarder(human));
+        }
+        let js = jetstream::new(self.connect(id, permissions).await?);
+        let humans = DirectKv::new(&js, None, HUMANS_BUCKET).await?;
+        for name in &revocations.offboard {
+            for key in [
+                ants_proto::assistant_grant_key(name),
+                ants_proto::pre_allow_key(name),
+                ants_proto::confirmations_key(name),
+                name.to_string(),
+            ] {
+                humans.delete(&key).await.with_context(|| format!("deleting {key} from {HUMANS_BUCKET}"))?;
             }
         }
         Ok(())

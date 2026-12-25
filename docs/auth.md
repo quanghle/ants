@@ -159,9 +159,17 @@ SQL-backed routes, to publish as the authenticated sender. They never belong to 
 reissue server credentials with `ants auth server` on the machine holding the account key. The colony signer's
 short-lived JWT is tagged `ants-signer`; it may report revocations but is not a server credential.
 The hosted signer also accepts global person deletion from accounts over `POST /internal/v1/persons/{person_id}/revoke`
-with a stable `request_id`; it revokes all indexed devices and rotated keys across colonies. The same request retries
-after failure; `502 unavailable` is retryable, while an invalid or conflicting request is not. Enterprise membership
-loss uses the colony-scoped revocation and leaves other colonies untouched.
+with a stable `request_id`; it revokes all indexed devices, rotated keys and assistants across the person's colonies.
+The colony-scoped `POST /internal/v1/colonies/{id}/revoke` does the same for a person removed from that colony and
+leaves other colonies untouched. The signer deletes the person's entry, assistant grant, pre-allow rules and
+confirmations in `ants_humans`, and retires each affected assistant's colony identity and shared settings, only after
+the operator acknowledges the account JWT push; a failed push leaves the records untouched and the same request
+retries the push and cleanup. A failed identity delete is also retryable. A colony-scoped retry preserves a fresh
+membership and assistant after rejoining, and never deletes an identity with a live credential again, even if another
+human now owns that name. Global revocation rechecks each colony's names and assistants under its lock before cleanup,
+so a name another person reused while revocation was waiting keeps its new owner's records and identity; global
+revocation remains final for the removed person. `502 unavailable` is retryable, while an invalid or conflicting
+request is not. Enterprise membership loss uses the colony-scoped route.
 
 An HTTP caller sends `Authorization: Ants-Device <JWT>` and signs each request with the JWT's device NKey: method,
 exact canonical path and query, body hash, UTC timestamp and a fresh UUIDv4 nonce. The service verifies the JWT's
@@ -485,7 +493,7 @@ letters, digits, hyphens and underscores, up to 128 characters.
 | `bootstrap` | Takes `owner` (a browser `sign-human` request) and `services` (a list of `sign-service` requests including one keeper and one channel manager). Sets up the hub objects, records the creator and returns the owner and service JWTs. Repeat the same request if interrupted. |
 | `sign-human` | Takes `name`, `person_id`, a fresh `public_key`, `device_id`, `web`, and optional `admin`, `xkey` and `label`. Returns `jwt` and `expires_at` as Unix seconds. Terminal credentials last 30 days and browser credentials last 7 days. Only terminal credentials can carry admin rights or an encryption key. |
 | `sign-service` | Takes `role` (`forge`, `keeper`, `channel_manager` or `host`), `public_key`, a UUID `request_id`, optional `ttl_seconds` (default 30 days), and `machine` for `host`. Returns `jwt` and `expires_at`. Use a new request ID to sign again with the same service key. |
-| `revoke` | Takes `keys`, or `person_id` with a UUID `request_id`. Revokes every key issued for a listed human device, stops renewals locally, pushes the live revocations through the operator, and clears stale device entries on the hub. A person revocation also removes the person's human entry. Retry an interrupted request; a fresh issuance after rejoining protects only its own name from a retried removal. |
+| `revoke` | Takes `keys`, or `person_id` with a UUID `request_id`. Revokes every key issued for a listed human device, stops renewals locally, pushes the live revocations through the operator, and clears stale device entries on the hub. A person revocation also revokes assistant keys and, only after operator acknowledgement, removes the four human records and retires assistant identities with no live credential again. Retry an interrupted request; a fresh issuance after rejoining protects its name and assistant, and a failed cleanup is retried. |
 | `drain` | Freezes signing and disconnects the colony's signing connection. Succeeds if the colony is already drained or missing. |
 | `export` | A drained colony takes `recipient_xkey`. Returns `sender_xkey`, `sealed_bundle` (base64url without padding of an NKey sealed box) and `confirm_challenge`. The decrypted JSON contains `account.nk`, `store.nk`, `issued.jsonl`, `revoked.json` and the challenge. The accounts service verifies possession before tearing down the colony. |
 | `delete` | Removes the drained colony's local rows, and succeeds if already missing. The accounts service coordinates deletion of the hub accounts and stored content. |

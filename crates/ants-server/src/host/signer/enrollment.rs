@@ -351,6 +351,20 @@ pub(super) fn ant(conn: &Connection, kek: &Kek, id: &str, colony: &db::Colony, i
         Some(human) => (Permissions::for_assistant(&name, human), vec![AssistantOf::tag(human)]),
         None => (Permissions::for_user(&name, Role::Ant), Vec::new()),
     };
+    let person = if let Some(human) = &issued.assistant_of {
+        conn.query_row(
+            "SELECT person_id FROM issued WHERE colony_id=?1 AND json_extract(record,'$.kind')='human'
+             AND json_extract(record,'$.name')=?2 AND person_id IS NOT NULL AND key NOT IN
+             (SELECT key FROM revoked WHERE colony_id=?1) ORDER BY rowid DESC LIMIT 1",
+            params![id, human.as_str()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|id| id.parse().map_err(|error| anyhow::anyhow!("invalid assistant person identifier: {error}")))
+        .transpose()?
+    } else {
+        None
+    };
     let jwt = auth::user_jwt(
         &colony.key(kek, Kind::Bus)?,
         &issued.key,
@@ -361,7 +375,7 @@ pub(super) fn ant(conn: &Connection, kek: &Kek, id: &str, colony: &db::Colony, i
     )?;
     // Registry expiry follows the JWT. The response wrapper has an expiry field for callers that require it.
     let result = issuing::Signed { jwt, expires_at: issued.expires_at.unwrap_or_default() };
-    issuing::save(conn, id, &issued, None, &result, hash.as_ref())?;
+    issuing::save(conn, id, &issued, person, &result, hash.as_ref())?;
     Ok(result.jwt)
 }
 

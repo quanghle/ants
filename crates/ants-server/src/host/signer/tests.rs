@@ -235,6 +235,118 @@ fn revoke_request_for(key: &str) -> lifecycle::Revoke {
     lifecycle::Revoke { keys: vec![key.into()], person_id: None, request_id: None }
 }
 
+fn assistant(conn: &rusqlite::Connection, kek: &envelope::Kek, id: &str, human: &str, key: &KeyPair) -> String {
+    assistant_named(conn, kek, id, human, "pa", key)
+}
+
+fn assistant_named(
+    conn: &rusqlite::Connection,
+    kek: &envelope::Kek,
+    id: &str,
+    human: &str,
+    name: &str,
+    key: &KeyPair,
+) -> String {
+    let colony = db::colony(conn, id).unwrap();
+    let mut record = crate::credentials::issued::Issued::new(
+        &key.public_key(),
+        name,
+        crate::credentials::issued::Kind::Assistant,
+        None,
+    )
+    .unwrap();
+    record.assistant_of = Some(human.parse().unwrap());
+    super::enrollment::ant(conn, kek, id, &colony, record).unwrap()
+}
+
+#[tokio::test]
+async fn person_offboard_selects_assistants_by_colony_and_human_name_including_legacy_names() {
+    let dir = Scratch::new();
+    let db = dir.db().await;
+    db.run(|conn, kek| {
+        for id in ["affected", "elsewhere"] {
+            db::create(conn, kek, id)?;
+            db::activate(conn, id)?;
+        }
+        let person = human(&KeyPair::new_user(), false);
+        let mut legacy = human(&KeyPair::new_user(), false);
+        legacy.person_id = person.person_id;
+        legacy.name = "legacy".parse()?;
+        let mut other = human(&KeyPair::new_user(), false);
+        other.name = "other".parse()?;
+        for (id, human) in [("affected", &person), ("affected", &legacy), ("elsewhere", &person), ("affected", &other)]
+        {
+            issuing::human(conn, kek, id, human, None)?;
+        }
+        let (a, b, c, d) = (KeyPair::new_user(), KeyPair::new_user(), KeyPair::new_user(), KeyPair::new_user());
+        assistant(conn, kek, "affected", "alice", &a);
+        assistant(conn, kek, "affected", "legacy", &b);
+        assistant(conn, kek, "elsewhere", "alice", &c);
+        assistant_named(conn, kek, "affected", "other", "other-pa", &d);
+        conn.execute(
+            "UPDATE issued SET person_id=NULL WHERE colony_id='affected' AND key IN (?1,?2)",
+            rusqlite::params![a.public_key(), b.public_key()],
+        )?;
+        conn.execute("UPDATE issued SET rowid=0 WHERE colony_id='affected' AND key=?1", [b.public_key()])?;
+        let request =
+            lifecycle::Revoke { keys: Vec::new(), person_id: Some(person.person_id), request_id: Some(Uuid::now_v7()) };
+        let result = lifecycle::revoke(conn, "affected", serde_json::from_value(serde_json::to_value(&request)?)?)?;
+        assert_eq!(result.revoked.len(), 4);
+        assert!(result.revoked.iter().any(|r| r.key == a.public_key()));
+        assert!(result.revoked.iter().any(|r| r.key == b.public_key()));
+        assert_eq!(result.assistants.iter().map(ToString::to_string).collect::<Vec<_>>(), ["pa"]);
+        assert!(!issuing::revoked(conn, "elsewhere", &c.public_key())?);
+        assert!(!issuing::revoked(conn, "affected", &d.public_key())?);
+        let fresh = KeyPair::new_user();
+        let mut rejoin = human(&KeyPair::new_user(), false);
+        rejoin.person_id = person.person_id;
+        issuing::human(conn, kek, "affected", &rejoin, None)?;
+        assistant(conn, kek, "affected", "alice", &fresh);
+        let retry = lifecycle::revoke(conn, "affected", request)?;
+        assert!(!retry.offboard.contains(&rejoin.name));
+        assert!(retry.offboard.contains(&legacy.name));
+        assert!(retry.assistants.is_empty());
+        assert!(!issuing::revoked(conn, "affected", &fresh.public_key())?);
+        assert!(issuing::revoked(conn, "affected", &a.public_key())?);
+        assert!(issuing::revoked(conn, "affected", &b.public_key())?);
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn person_offboard_retains_identity_for_another_ants_live_key() {
+    use crate::credentials::issued::{Issued, Kind};
+    let dir = Scratch::new();
+    let db = dir.db().await;
+    db.run(|conn, kek| {
+        db::create(conn, kek, "a")?;
+        db::activate(conn, "a")?;
+        let alice = human(&KeyPair::new_user(), false);
+        issuing::human(conn, kek, "a", &alice, None)?;
+        let old = KeyPair::new_user();
+        assistant(conn, kek, "a", "alice", &old);
+        let request =
+            lifecycle::Revoke { keys: Vec::new(), person_id: Some(alice.person_id), request_id: Some(Uuid::now_v7()) };
+        let first = lifecycle::revoke(conn, "a", serde_json::from_value(serde_json::to_value(&request)?)?)?;
+        assert!(first.assistants.contains(&"pa".parse()?));
+        let retry = lifecycle::revoke(conn, "a", serde_json::from_value(serde_json::to_value(&request)?)?)?;
+        assert!(retry.assistants.contains(&"pa".parse()?));
+        let colony = db::colony(conn, "a")?;
+        let fresh = KeyPair::new_user();
+        let ordinary = Issued::new(&fresh.public_key(), "pa", Kind::Ant, None)?;
+        super::enrollment::ant(conn, kek, "a", &colony, ordinary)?;
+        let retry = lifecycle::revoke(conn, "a", request)?;
+        assert!(retry.assistants.is_empty());
+        assert!(issuing::revoked(conn, "a", &old.public_key())?);
+        assert!(!issuing::revoked(conn, "a", &fresh.public_key())?);
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn person_offboard_retry_keeps_other_saved_names_after_rejoining() {
     let dir = Scratch::new();
@@ -399,6 +511,56 @@ async fn global_person_revocation_revokes_devices_in_all_colonies_and_survives_r
 }
 
 #[tokio::test]
+async fn global_person_revocation_includes_assistants_only_in_the_persons_colonies() {
+    let dir = Scratch::new();
+    let db = dir.db().await;
+    db.run(|conn, kek| {
+        for id in ["a", "b", "unrelated"] {
+            db::create(conn, kek, id)?;
+            db::activate(conn, id)?;
+        }
+        let human = human(&KeyPair::new_user(), false);
+        let mut other = human.clone();
+        other.name = "other".parse()?;
+        other.person_id = PersonId::generate();
+        for (id, human) in [("a", &human), ("b", &human), ("unrelated", &other)] {
+            issuing::human(conn, kek, id, human, None)?;
+        }
+        let (a, b, c) = (KeyPair::new_user(), KeyPair::new_user(), KeyPair::new_user());
+        let jwt = assistant(conn, kek, "a", "alice", &a);
+        assistant(conn, kek, "b", "alice", &b);
+        assistant(conn, kek, "unrelated", "alice", &c);
+        conn.execute(
+            "UPDATE issued SET person_id=NULL WHERE colony_id IN ('a','b') AND key IN (?1,?2)",
+            rusqlite::params![a.public_key(), b.public_key()],
+        )?;
+        let mut renew = RenewRequest::new("pa", KeyPair::new_user().public_key(), "host");
+        renew.current = jwt.clone();
+        renew.signature = auth::sign(&a, &renew.signed())?;
+        let error = issuing::renew(conn, kek, "a", &renew, None).unwrap_err();
+        assert!(error.to_string().contains("credentials expired or have no expiry"), "{error:#}");
+        let request = Uuid::now_v7();
+        let revoked = lifecycle::revoke_person(conn, human.person_id, request)?;
+        assert_eq!(revoked.len(), 2);
+        assert!(revoked["a"].revoked.iter().any(|r| r.key == a.public_key()));
+        assert!(revoked["b"].revoked.iter().any(|r| r.key == b.public_key()));
+        assert!(revoked["a"].assistants.contains(&"pa".parse()?));
+        assert!(revoked["b"].assistants.contains(&"pa".parse()?));
+        assert!(!issuing::revoked(conn, "unrelated", &c.public_key())?);
+        renew.current = jwt;
+        renew.signature = auth::sign(&a, &renew.signed())?;
+        let error = issuing::renew(conn, kek, "a", &renew, None).unwrap_err();
+        assert!(error.to_string().contains("credentials are revoked"), "{error:#}");
+        let retry = lifecycle::revoke_person(conn, human.person_id, request)?;
+        assert_eq!(retry["a"].revoked, revoked["a"].revoked);
+        assert_eq!(retry["b"].revoked, revoked["b"].revoked);
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn global_delete_uses_a_separate_receipt_after_colony_rejoin() {
     let dir = Scratch::new();
     let db = dir.db().await;
@@ -439,6 +601,201 @@ async fn global_delete_uses_a_separate_receipt_after_colony_rejoin() {
     })
     .await
     .unwrap();
+}
+
+struct GlobalRaceHub {
+    operator_task: tokio::task::JoinHandle<anyhow::Result<()>>,
+    rpc_task: tokio::task::JoinHandle<anyhow::Result<()>>,
+    operator_path: PathBuf,
+    signer: Arc<Signer>,
+    _http: RevocationHttp,
+    _server: NatsServer,
+}
+
+impl Drop for GlobalRaceHub {
+    fn drop(&mut self) {
+        self.rpc_task.abort();
+        self.operator_task.abort();
+        let _ = std::fs::remove_file(&self.signer.config.socket);
+        let _ = std::fs::remove_file(&self.operator_path);
+    }
+}
+
+async fn global_race_hub(dir: &Path) -> Option<GlobalRaceHub> {
+    let server = hub(&dir.join("operator"))?;
+    let operator_path = socket_path("operator");
+    let operator = operator(&dir.join("operator"), &server.url, &operator_path);
+    let operator_task = tokio::spawn(operator::serve_on(
+        operator.clone(),
+        operator::bind(&operator_path).unwrap(),
+        std::future::pending(),
+    ));
+    let http = RevocationHttp::start().await;
+    let mut config = config(dir, &server.url, operator_path.clone());
+    config.server_url = Some(http.url.clone());
+    envelope::init(&config.kek, 1).unwrap();
+    let signer = Signer::open(config).await.unwrap();
+    let socket = signer.config.socket.clone();
+    let listener = operator::bind(&socket).unwrap();
+    let owner = signer.config.accounts_uids[0];
+    let rpc_task = tokio::spawn(rpc::serve_unix(listener, signer.clone(), owner));
+    let colony = rpc::post(&socket, "/internal/v1/colonies/a/create", &json!({})).await.unwrap();
+    operator.create(&colony["host_spec"], "personal").await.unwrap();
+    let mut owner = human(&KeyPair::new_user(), true);
+    owner.name = "fixture-owner".parse().unwrap();
+    let bootstrap = json!({
+        "owner": owner,
+        "services": [
+            {"role":"keeper","public_key":KeyPair::new_user().public_key(),"request_id":Uuid::now_v7()},
+            {"role":"channel_manager","public_key":KeyPair::new_user().public_key(),"request_id":Uuid::now_v7()}
+        ]
+    });
+    rpc::post(&socket, "/internal/v1/colonies/a/bootstrap", &bootstrap).await.unwrap();
+    Some(GlobalRaceHub { operator_task, rpc_task, operator_path, signer, _http: http, _server: server })
+}
+
+async fn wait_for_global_revocation(signer: &Signer, person: PersonId) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if signer
+                .db
+                .run(move |conn, _| {
+                    Ok(conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM global_person_revocations WHERE person_id=?1)",
+                        [person.to_string()],
+                        |row| row.get::<_, bool>(0),
+                    )?)
+                })
+                .await
+                .unwrap()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn race_host_settings(signer: &Signer) -> ants_daemon::records::direct_kv::DirectKv {
+    let key = KeyPair::new_user();
+    let public = key.public_key();
+    let jwt = signer
+        .db
+        .run(move |conn, kek| {
+            let request = issuing::Service {
+                role: issuing::ServiceRole::Host,
+                public_key: public,
+                ttl_seconds: None,
+                machine: Some("test-host".parse()?),
+                request_id: Uuid::now_v7(),
+            };
+            Ok(issuing::service(conn, kek, "a", &request)?.jwt)
+        })
+        .await
+        .unwrap();
+    let credentials = ants_daemon::secrets::creds::text(&jwt, &auth::seed(&key).unwrap());
+    let client = async_nats::ConnectOptions::with_credentials(&credentials)
+        .unwrap()
+        .custom_inbox_prefix(ants_proto::host_inbox_prefix(&"test-host".parse().unwrap()))
+        .connect(&signer.config.nats)
+        .await
+        .unwrap();
+    ants_daemon::records::direct_kv::DirectKv::new(
+        &async_nats::jetstream::new(client),
+        None,
+        ants_proto::IDENTITIES_BUCKET,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn global_revocation_rechecks_names_reused_while_waiting_for_the_colony_lock() {
+    use ants_daemon::records::direct_kv::DirectKv;
+    use ants_proto::{AntIdentity, IDENTITIES_BUCKET, SharedSettings};
+    let dir = Scratch::new();
+    let Some(hub) = global_race_hub(&dir.0).await else { return };
+    let signer = &hub.signer;
+    let old = human(&KeyPair::new_user(), false);
+    let person = old.person_id;
+    let old_key = KeyPair::new_user();
+    signer
+        .db
+        .run(move |conn, kek| {
+            issuing::human(conn, kek, "a", &old, None)?;
+            assistant(conn, kek, "a", "alice", &old_key);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let guard = signer.lock("a").await;
+    let socket = signer.config.socket.clone();
+    let request = json!({"request_id":Uuid::now_v7()});
+    let removal =
+        tokio::spawn(
+            async move { rpc::post(&socket, &format!("/internal/v1/persons/{person}/revoke"), &request).await },
+        );
+    wait_for_global_revocation(signer, person).await;
+    let fresh_key = KeyPair::new_user();
+    let fresh = human(&fresh_key, false);
+    let to_issue = fresh.clone();
+    let ordinary = KeyPair::new_user();
+    let ordinary_public = ordinary.public_key();
+    let jwt = signer
+        .db
+        .run(move |conn, kek| {
+            let colony = db::colony(conn, "a")?;
+            let ordinary = crate::credentials::issued::Issued::new(
+                &ordinary_public,
+                "pa",
+                crate::credentials::issued::Kind::Ant,
+                None,
+            )?;
+            super::enrollment::ant(conn, kek, "a", &colony, ordinary)?;
+            Ok(issuing::human(conn, kek, "a", &to_issue, None)?.jwt)
+        })
+        .await
+        .unwrap();
+    let credentials = ants_daemon::secrets::creds::text(&jwt, &auth::seed(&fresh_key).unwrap());
+    let client = async_nats::ConnectOptions::with_credentials(&credentials)
+        .unwrap()
+        .custom_inbox_prefix(ants_proto::inbox_prefix(&fresh.name))
+        .connect(&signer.config.nats)
+        .await
+        .unwrap();
+    let js = async_nats::jetstream::new(client);
+    let humans = DirectKv::new(&js, None, ants_proto::HUMANS_BUCKET).await.unwrap();
+    let keys = write_human_records(&humans, &fresh, &fresh_key, &jwt).await;
+    let identities = DirectKv::whole(&js, None, IDENTITIES_BUCKET).await.unwrap();
+    let name = "pa".parse().unwrap();
+    let identity = AntIdentity::new(name, "new-owner".into(), chrono::Utc::now());
+    let identity_bytes = serde_json::to_vec(&identity).unwrap();
+    identities.put("pa", identity_bytes.clone()).await.unwrap();
+    let settings =
+        SharedSettings::new("pa".parse().unwrap(), serde_json::Map::new(), "test-host".parse().unwrap(), None);
+    let settings_key = settings.key();
+    let settings = serde_json::to_vec(&settings).unwrap();
+    let host_settings = race_host_settings(signer).await;
+    host_settings.put(&settings_key, settings.clone()).await.unwrap();
+    drop(guard);
+    removal.await.unwrap().unwrap();
+    let mut missing = Vec::new();
+    for key in keys {
+        if humans.get(&key).await.unwrap().is_none() {
+            missing.push(key);
+        }
+    }
+    let identity_kept = identities.get("pa").await.unwrap() == Some(identity_bytes);
+    let settings_kept = host_settings.get(&settings_key).await.unwrap() == Some(settings);
+    assert!(
+        missing.is_empty() && identity_kept && settings_kept,
+        "{missing:?}, identity={identity_kept}, settings={settings_kept}"
+    );
+    let public = fresh.public_key.clone();
+    assert!(!signer.db.run(move |conn, _| issuing::revoked(conn, "a", &public)).await.unwrap());
+    assert!(!signer.db.run(move |conn, _| issuing::revoked(conn, "a", &ordinary.public_key())).await.unwrap());
 }
 
 struct RevocationHttp {
@@ -860,6 +1217,445 @@ async fn lifecycle_retries_over_a_private_socket_and_bootstraps_the_shared_hub()
     server.abort();
     connections.abort();
     op.abort();
+    std::fs::remove_file(socket).unwrap();
+    std::fs::remove_file(operator_path).unwrap();
+}
+
+async fn write_human_records(
+    kv: &ants_daemon::records::direct_kv::DirectKv,
+    human: &issuing::Human,
+    key: &KeyPair,
+    jwt: &str,
+) -> Vec<String> {
+    use ants_proto::{AssistantGrant, Confirmations, HumanEntry, PreAllow};
+    let (name, assistant) = (human.name.clone(), "pa".parse().unwrap());
+    let now = chrono::Utc::now();
+    let mut grant = AssistantGrant::new(name.clone(), Some(assistant), now, jwt);
+    grant.signature = auth::sign(key, &grant.signed()).unwrap();
+    let mut pre =
+        PreAllow::new(name.clone(), "pa".parse().unwrap(), vec!["dev-a/execute:cargo test*".into()], now, jwt);
+    pre.signature = auth::sign(key, &pre.signed()).unwrap();
+    let mut confirmations = Confirmations::new(name.clone(), Vec::new(), now, jwt);
+    confirmations.signature = auth::sign(key, &confirmations.signed()).unwrap();
+    let entry = HumanEntry::new(name.clone());
+    let records = [
+        (name.to_string(), serde_json::to_vec(&entry).unwrap()),
+        (ants_proto::assistant_grant_key(&name), serde_json::to_vec(&grant).unwrap()),
+        (ants_proto::pre_allow_key(&name), serde_json::to_vec(&pre).unwrap()),
+        (ants_proto::confirmations_key(&name), serde_json::to_vec(&confirmations).unwrap()),
+    ];
+    for (key, value) in &records {
+        kv.put(key, value.as_slice()).await.unwrap();
+    }
+    records.into_iter().map(|(key, _)| key).collect()
+}
+
+async fn live_assistant(
+    host_client: &async_nats::Client,
+    host_key: &KeyPair,
+    host_jwt: &str,
+    machine: &ants_proto::Machine,
+    admin: &KeyPair,
+    admin_jwt: &str,
+) -> (KeyPair, String) {
+    let key = KeyPair::new_user();
+    let mut order = ants_proto::AdminOrder::new(
+        "alice".parse().unwrap(),
+        machine.clone(),
+        "pa".parse().unwrap(),
+        ants_proto::AdminOp::Add { settings: serde_json::Map::new(), assistant_of: Some("alice".parse().unwrap()) },
+        admin_jwt,
+    );
+    order.signature = auth::sign(admin, &order.signed()).unwrap();
+    let mut enrollment = ants_proto::EnrollRequest::new("pa".parse().unwrap(), key.public_key(), "test-host");
+    enrollment.order = Some(Box::new(order));
+    enrollment.enrollment = host_jwt.to_owned();
+    enrollment.signature = auth::sign(host_key, &enrollment.signed()).unwrap();
+    let reply =
+        wire_reply(host_client, enrollment.subject(), ants_proto::subject::enroll_reply(&enrollment.ant), &enrollment)
+            .await;
+    let ants_proto::EnrollReply::Approved { jwt, .. } = serde_json::from_slice(&reply.payload).unwrap() else {
+        panic!("assistant not enrolled")
+    };
+    (key, jwt)
+}
+
+async fn connect(signer: &Signer, jwt: &str, key: &KeyPair) -> async_nats::Client {
+    let credentials = ants_daemon::secrets::creds::text(jwt, &auth::seed(key).unwrap());
+    let name = auth::verified(jwt).unwrap().name;
+    let inbox = match ants_daemon::secrets::creds::Finding::from_jwt(jwt).unwrap().kind {
+        ants_daemon::secrets::creds::Kind::Host { machine } => ants_proto::host_inbox_prefix(&machine),
+        _ => ants_proto::inbox_prefix(&name.parse().unwrap()),
+    };
+    async_nats::ConnectOptions::with_credentials(&credentials)
+        .unwrap()
+        .custom_inbox_prefix(inbox)
+        .connect(&signer.config.nats)
+        .await
+        .unwrap()
+}
+
+async fn wait_reader(reader: &ants_daemon::people::humans::Registry, owner: &ants_proto::UserId, present: bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let assistant = "pa".parse().unwrap();
+            if reader.is_human(owner) == present
+                && reader.honours_assistant(owner, &assistant, Some(owner)) == present
+                && reader.pre_allow(owner, &assistant).is_some() == present
+                && reader.confirmations(owner).is_some() == present
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+fn covered(reader: &ants_daemon::people::humans::Registry, owner: &ants_proto::UserId) -> bool {
+    let tool = ants_proto::ToolCall {
+        kind: "execute".into(),
+        title: "cargo test -p ants".into(),
+        input: Some(json!({"command":"cargo test -p ants"}).to_string()),
+        ..Default::default()
+    };
+    reader.pre_allow(owner, &"pa".parse().unwrap()).is_some_and(|rules| {
+        rules.rules_for(&"dev-a".parse().unwrap()).any(|rule| ants_daemon::permission::covers(rule, &tool))
+    })
+}
+
+async fn assistant_renewal(signer: &Signer, key: &KeyPair, jwt: &str, person: PersonId) -> RenewRequest {
+    let mut renew = RenewRequest::new("pa", KeyPair::new_user().public_key(), "host");
+    renew.current = jwt.to_owned();
+    renew.signature = auth::sign(key, &renew.signed()).unwrap();
+    let before = renew.clone();
+    let error = signer.db.run(move |conn, kek| issuing::renew(conn, kek, "a", &before, None)).await.unwrap_err();
+    assert!(error.to_string().contains("credentials expired or have no expiry"), "{error:#}");
+    let public = key.public_key();
+    let owner = signer
+        .db
+        .run(move |conn, _| {
+            Ok(conn.query_row("SELECT person_id FROM issued WHERE colony_id='a' AND key=?1", [public], |row| {
+                row.get::<_, String>(0)
+            })?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(owner, person.to_string());
+    let _ = connect(signer, jwt, key).await;
+    renew
+}
+
+async fn assert_assistant_refused(signer: &Signer, key: &KeyPair, jwt: &str, renew: RenewRequest) {
+    let credentials = ants_daemon::secrets::creds::text(jwt, &auth::seed(key).unwrap());
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            async_nats::ConnectOptions::with_credentials(&credentials)
+                .unwrap()
+                .custom_inbox_prefix(ants_proto::inbox_prefix(&"pa".parse().unwrap()))
+                .connect(&signer.config.nats),
+        )
+        .await
+        .unwrap()
+        .is_err()
+    );
+    let error = signer.db.run(move |conn, kek| issuing::renew(conn, kek, "a", &renew, None)).await.unwrap_err();
+    assert!(error.to_string().contains("credentials are revoked"), "{error:#}");
+}
+
+async fn other_human(
+    signer: &Signer,
+) -> (
+    async_nats::jetstream::Context,
+    ants_daemon::records::direct_kv::DirectKv,
+    ants_daemon::records::direct_kv::DirectKv,
+) {
+    use ants_daemon::records::direct_kv::DirectKv;
+    let key = KeyPair::new_user();
+    let mut bob = human(&key, false);
+    bob.name = "bob".parse().unwrap();
+    let signed = signer.human("a", bob.clone()).await.unwrap();
+    let js = async_nats::jetstream::new(connect(signer, &signed.jwt, &key).await);
+    let identities = DirectKv::whole(&js, None, ants_proto::IDENTITIES_BUCKET).await.unwrap();
+    let humans = DirectKv::new(&js, None, ants_proto::HUMANS_BUCKET).await.unwrap();
+    humans.put("bob", serde_json::to_vec(&ants_proto::HumanEntry::new(bob.name)).unwrap()).await.unwrap();
+    (js, identities, humans)
+}
+
+async fn assert_rejoined_records(
+    signer: &Signer,
+    owner: &issuing::Human,
+    keys: &[String],
+    humans: &ants_daemon::records::direct_kv::DirectKv,
+    identities: &ants_daemon::records::direct_kv::DirectKv,
+    host: (&async_nats::Client, &KeyPair, &str, &ants_proto::Machine),
+    request: Value,
+) {
+    let fresh_key = KeyPair::new_user();
+    let mut fresh = human(&fresh_key, false);
+    fresh.person_id = owner.person_id;
+    let fresh_jwt = signer.human("a", fresh.clone()).await.unwrap().jwt;
+    let fresh_js = async_nats::jetstream::new(connect(signer, &fresh_jwt, &fresh_key).await);
+    let fresh_records =
+        ants_daemon::records::direct_kv::DirectKv::new(&fresh_js, None, ants_proto::HUMANS_BUCKET).await.unwrap();
+    write_human_records(&fresh_records, &fresh, &fresh_key, &fresh_jwt).await;
+    let (fresh_assistant, fresh_assistant_jwt) =
+        live_assistant(host.0, host.1, host.2, host.3, &fresh_key, &fresh_jwt).await;
+    let _ = connect(signer, &fresh_assistant_jwt, &fresh_assistant).await;
+    let new_identity =
+        ants_proto::AntIdentity::new("pa".parse().unwrap(), "fresh-assistant".into(), chrono::Utc::now());
+    identities.put("pa", serde_json::to_vec(&new_identity).unwrap()).await.unwrap();
+    rpc::post(&signer.config.socket, "/internal/v1/colonies/a/revoke", &request).await.unwrap();
+    for key in keys {
+        assert!(humans.get(key).await.unwrap().is_some(), "{key} deleted after rejoin");
+    }
+    assert_eq!(identities.get("pa").await.unwrap(), Some(serde_json::to_vec(&new_identity).unwrap()));
+    let public = fresh_assistant.public_key();
+    assert!(!signer.db.run(move |conn, _| issuing::revoked(conn, "a", &public)).await.unwrap());
+}
+
+async fn removal_owner(signer: &Signer, id: &str) -> (issuing::Human, KeyPair, String, String) {
+    let key = KeyPair::new_user();
+    let mut owner = human(&key, false);
+    owner.xkey = Some(XKey::new().public_key().parse().unwrap());
+    let mut browser = human(&KeyPair::new_user(), true);
+    browser.person_id = owner.person_id;
+    let bootstrap = json!({"owner":browser,"services":[
+        {"role":"keeper","public_key":KeyPair::new_user().public_key(),"request_id":Uuid::now_v7()},
+        {"role":"channel_manager","public_key":KeyPair::new_user().public_key(),"request_id":Uuid::now_v7()}
+    ]});
+    let path = format!("/internal/v1/colonies/{id}/bootstrap");
+    rpc::post(&signer.config.socket, &path, &bootstrap).await.unwrap();
+    let path = format!("/internal/v1/colonies/{id}/sign-human");
+    let signed = rpc::post(&signer.config.socket, &path, &serde_json::to_value(&owner).unwrap()).await.unwrap();
+    let jwt = signed["jwt"].as_str().unwrap().to_owned();
+    let colony_id = id.to_owned();
+    let bus = signer.db.run(move |conn, _| Ok(db::colony(conn, &colony_id)?.bus)).await.unwrap();
+    let (name, person) = (owner.name.clone(), owner.person_id);
+    let cache_bus = bus.clone();
+    signer
+        .db
+        .run(move |conn, _| {
+            let members = serde_json::to_string(&[ColonyMember { person_id: person, name, role: ColonyRole::Owner }])?;
+            conn.execute(
+                "INSERT INTO directory_cache VALUES (?1,'active',1,?2,2,0)",
+                rusqlite::params![cache_bus, members],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    (owner, key, jwt, bus)
+}
+
+async fn removal_host(signer: &Signer, machine: &ants_proto::Machine) -> (KeyPair, String) {
+    let key = KeyPair::new_user();
+    let request = json!({
+        "role":"host","public_key":key.public_key(),"request_id":Uuid::now_v7(),"machine":machine
+    });
+    let host = rpc::post(&signer.config.socket, "/internal/v1/colonies/a/sign-service", &request).await.unwrap();
+    (key, host["jwt"].as_str().unwrap().to_owned())
+}
+
+async fn global_race_colony(signer: &Signer) -> (issuing::Human, KeyPair, String, KeyPair) {
+    let (owner, key, jwt, _) = removal_owner(signer, "a").await;
+    let assistant = KeyPair::new_user();
+    let assistant_public = assistant.public_key();
+    signer
+        .db
+        .run(move |conn, kek| {
+            let colony = db::colony(conn, "a")?;
+            let mut record = crate::credentials::issued::Issued::new(
+                &assistant_public,
+                "pa",
+                crate::credentials::issued::Kind::Assistant,
+                None,
+            )?;
+            record.assistant_of = Some("alice".parse()?);
+            super::enrollment::ant(conn, kek, "a", &colony, record)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    (owner, key, jwt, assistant)
+}
+
+#[tokio::test]
+async fn global_removal_preserves_names_taken_before_the_colony_lock() {
+    use ants_daemon::records::direct_kv::DirectKv;
+    let dir = Scratch::new();
+    let Some(server) = hub(&dir.0.join("operator")) else { return };
+    let operator_path = socket_path("operator");
+    let operator = operator(&dir.0.join("operator"), &server.url, &operator_path);
+    let op = tokio::spawn(operator::serve_on(
+        operator.clone(),
+        operator::bind(&operator_path).unwrap(),
+        std::future::pending(),
+    ));
+    let http = RevocationHttp::start().await;
+    let mut config = config(&dir.0, &server.url, operator_path.clone());
+    config.server_url = Some(http.url.clone());
+    envelope::init(&config.kek, 1).unwrap();
+    let signer = Signer::open(config).await.unwrap();
+    let listener = operator::bind(&signer.config.socket).unwrap();
+    let server_task = tokio::spawn(rpc::serve_unix(listener, signer.clone(), signer.config.accounts_uids[0]));
+    let colony = signer.db.run(|conn, kek| db::create(conn, kek, "a")).await.unwrap();
+    operator.create(&colony.host_spec, "personal").await.unwrap();
+    let (owner, key, jwt, assistant) = global_race_colony(&signer).await;
+    let js = async_nats::jetstream::new(connect(&signer, &jwt, &key).await);
+    let humans = DirectKv::new(&js, None, ants_proto::HUMANS_BUCKET).await.unwrap();
+    let identities = DirectKv::whole(&js, None, ants_proto::IDENTITIES_BUCKET).await.unwrap();
+    let keys = write_human_records(&humans, &owner, &key, &jwt).await;
+    let old = ants_proto::AntIdentity::new("pa".parse().unwrap(), "old".into(), chrono::Utc::now());
+    identities.put("pa", serde_json::to_vec(&old).unwrap()).await.unwrap();
+    let guard = signer.lock("a").await;
+    let (running, person) = (signer.clone(), owner.person_id);
+    let removal = tokio::spawn(async move { running.revoke_person(person, Uuid::now_v7()).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let key = assistant.public_key();
+            if signer.db.run(move |conn, _| issuing::revoked(conn, "a", &key)).await.unwrap() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let fresh_key = KeyPair::new_user();
+    let fresh = human(&fresh_key, false);
+    let fresh_jwt = signer.human("a", fresh.clone()).await.unwrap().jwt;
+    let ordinary = KeyPair::new_user();
+    let ant = ordinary.public_key();
+    signer
+        .db
+        .run(move |conn, kek| {
+            let colony = db::colony(conn, "a")?;
+            let record =
+                crate::credentials::issued::Issued::new(&ant, "pa", crate::credentials::issued::Kind::Ant, None)?;
+            super::enrollment::ant(conn, kek, "a", &colony, record)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let fresh_js = async_nats::jetstream::new(connect(&signer, &fresh_jwt, &fresh_key).await);
+    let fresh_humans = DirectKv::new(&fresh_js, None, ants_proto::HUMANS_BUCKET).await.unwrap();
+    let identities = DirectKv::whole(&fresh_js, None, ants_proto::IDENTITIES_BUCKET).await.unwrap();
+    write_human_records(&fresh_humans, &fresh, &fresh_key, &fresh_jwt).await;
+    let taken = ants_proto::AntIdentity::new("pa".parse().unwrap(), "new".into(), chrono::Utc::now());
+    identities.put("pa", serde_json::to_vec(&taken).unwrap()).await.unwrap();
+    drop(guard);
+    removal.await.unwrap().unwrap();
+    for key in keys {
+        assert!(fresh_humans.get(&key).await.unwrap().is_some(), "{key} deleted for a new owner");
+    }
+    assert_eq!(identities.get("pa").await.unwrap(), Some(serde_json::to_vec(&taken).unwrap()));
+    assert!(signer.db.run(move |conn, _| issuing::revoked(conn, "a", &assistant.public_key())).await.unwrap());
+    assert!(!signer.db.run(move |conn, _| issuing::revoked(conn, "a", &ordinary.public_key())).await.unwrap());
+    op.abort();
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn hosted_removal_waits_for_operator_ack_before_deleting_records_and_refuses_assistant_reconnect() {
+    use ants_daemon::{people::humans::Registry, records::direct_kv::DirectKv};
+    let dir = Scratch::new();
+    let Some(server) = hub(&dir.0.join("operator")) else { return };
+    let operator_path = socket_path("operator");
+    let operator = operator(&dir.0.join("operator"), &server.url, &operator_path);
+    let serve_operator = || {
+        tokio::spawn(operator::serve_on(
+            operator.clone(),
+            operator::bind(&operator_path).unwrap(),
+            std::future::pending(),
+        ))
+    };
+    let mut op = serve_operator();
+    let http = RevocationHttp::start().await;
+    let mut config = config(&dir.0, &server.url, operator_path.clone());
+    config.server_url = Some(http.url.clone());
+    let socket = config.socket.clone();
+    envelope::init(&config.kek, 1).unwrap();
+    let signer = Signer::open(config).await.unwrap();
+    let listener = operator::bind(&socket).unwrap();
+    let owner = signer.config.accounts_uids[0];
+    let server_task = tokio::spawn(rpc::serve_unix(listener, signer.clone(), owner));
+    let connections = tokio::spawn(signer.clone().connections());
+    let call = |operation: &'static str, body| {
+        let socket = &socket;
+        async move { rpc::post(socket, &format!("/internal/v1/colonies/a/{operation}"), &body).await }
+    };
+    let colony = call("create", json!({})).await.unwrap();
+    operator.create(&colony["host_spec"], "personal").await.unwrap();
+    let (owner, owner_key, jwt, bus) = removal_owner(&signer, "a").await;
+    let jwt = &jwt;
+    let human_client = connect(&signer, jwt, &owner_key).await;
+    let human_js = async_nats::jetstream::new(human_client.clone());
+    let humans = DirectKv::new(&human_js, None, ants_proto::HUMANS_BUCKET).await.unwrap();
+    let keys = write_human_records(&humans, &owner, &owner_key, jwt).await;
+    let identities = DirectKv::whole(&human_js, None, ants_proto::IDENTITIES_BUCKET).await.unwrap();
+    let old_identity = ants_proto::AntIdentity::new("pa".parse().unwrap(), "old-assistant".into(), chrono::Utc::now());
+    identities.put("pa", serde_json::to_vec(&old_identity).unwrap()).await.unwrap();
+    let machine: ants_proto::Machine = "test-host".parse().unwrap();
+    let (host_key, host_jwt) = removal_host(&signer, &machine).await;
+    let host_client = connect(&signer, &host_jwt, &host_key).await;
+    let (assistant_key, assistant_jwt) =
+        live_assistant(&host_client, &host_key, &host_jwt, &machine, &owner_key, jwt).await;
+    let renew = assistant_renewal(&signer, &assistant_key, &assistant_jwt, owner.person_id).await;
+    let (bob_js, identities, bob_records) = other_human(&signer).await;
+    let reader = Registry::new("default".parse().unwrap()).verifying_grants(Some(bus.clone()));
+    let _watch = reader.watch(bob_js, ants_daemon::people::humans::RETRY);
+    wait_reader(&reader, &owner.name, true).await;
+    assert!(covered(&reader, &owner.name));
+    op.abort();
+    let _ = op.await;
+    std::fs::remove_file(&operator_path).unwrap();
+    let request = json!({"person_id":owner.person_id,"request_id":Uuid::now_v7()});
+    assert!(call("revoke", request.clone()).await.is_err());
+    for key in &keys {
+        assert!(humans.get(key).await.unwrap().is_some(), "{key} deleted before operator acknowledgement");
+    }
+    assert!(identities.get("pa").await.unwrap().is_some());
+    write_human_records(&humans, &owner, &owner_key, jwt).await;
+    op = serve_operator();
+    identities.put("pa", b"not an identity".to_vec()).await.unwrap();
+    let error = call("revoke", request.clone()).await.unwrap_err();
+    assert!(error.to_string().contains("502"), "{error:#}");
+    assert!(error.to_string().contains("retiring assistant pa"), "{error:#}");
+    assert!(identities.get("pa").await.unwrap().is_some());
+    identities.put("pa", serde_json::to_vec(&old_identity).unwrap()).await.unwrap();
+    call("revoke", request.clone()).await.unwrap();
+    for key in &keys {
+        assert!(bob_records.get(key).await.unwrap().is_none(), "{key} remains after retry");
+    }
+    assert!(identities.get("pa").await.unwrap().is_none(), "retired assistant identity remains");
+    assert!(bob_records.get("bob").await.unwrap().is_some());
+    assert_assistant_refused(&signer, &assistant_key, &assistant_jwt, renew).await;
+    wait_reader(&reader, &owner.name, false).await;
+    assert!(reader.assistant(&owner.name).is_none());
+    assert!(!covered(&reader, &owner.name));
+    assert_eq!(reader.owner_or_default(Some(&owner.name)), "default".parse().unwrap());
+    call("revoke", request.clone()).await.unwrap();
+    for key in &keys {
+        assert!(bob_records.get(key).await.unwrap().is_none());
+    }
+
+    assert_rejoined_records(
+        &signer,
+        &owner,
+        &keys,
+        &bob_records,
+        &identities,
+        (&host_client, &host_key, &host_jwt, &machine),
+        request,
+    )
+    .await;
+
+    op.abort();
+    server_task.abort();
+    connections.abort();
     std::fs::remove_file(socket).unwrap();
     std::fs::remove_file(operator_path).unwrap();
 }

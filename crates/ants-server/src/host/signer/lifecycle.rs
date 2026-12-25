@@ -37,6 +37,7 @@ pub(super) struct Revocations {
     pub(super) bus: String,
     pub(super) revoked: Vec<Revoked>,
     pub(super) offboard: BTreeSet<UserId>,
+    pub(super) assistants: BTreeSet<UserId>,
     pub(super) device_entries: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -56,10 +57,11 @@ pub(super) fn revoke(conn: &mut Connection, id: &str, request: Revoke) -> Result
         }
         BTreeSet::new()
     };
+    let assistants = request.person_id.map(|person| assistants(&tx, id, now, person)).transpose()?.unwrap_or_default();
     // The operator receives live revocations. Local tombstones keep retired keys from being issued again.
     let revoked = revoked(&tx, id, now)?;
     tx.commit()?;
-    Ok(Revocations { bus: colony.bus, revoked, offboard, device_entries: devices })
+    Ok(Revocations { bus: colony.bus, revoked, offboard, assistants, device_entries: devices })
 }
 
 pub(super) fn revoke_person(
@@ -86,30 +88,47 @@ pub(super) fn revoke_person(
         statement.query_map([person.to_string()], |row| row.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
     drop(statement);
     let mut results = BTreeMap::new();
-    let person_key = person.to_string();
     for id in colonies {
-        let now = auth::now()?;
-        let request = Revoke { keys: Vec::new(), person_id: Some(person), request_id: Some(request_id) };
-        let mut devices = BTreeMap::new();
-        let offboard = offboard_person(&tx, &id, now, person, &request, true, &mut devices)?;
-        let colony = db::colony(&tx, &id)?;
-        let mut all = revoked(&tx, &id, now)?;
-        let mut selected = Vec::new();
-        for entry in all.drain(..) {
-            let owner: Option<String> = tx.query_row(
-                "SELECT person_id FROM issued WHERE colony_id=?1 AND key=?2",
-                params![id, entry.key],
-                |row| row.get(0),
-            )?;
-            if owner.as_deref() == Some(person_key.as_str()) {
-                selected.push(entry);
-            }
-        }
-        let revoked = selected;
-        results.insert(id, Revocations { bus: colony.bus, revoked, offboard, device_entries: devices });
+        let revocations = person_revocations(&tx, &id, person, request_id)?;
+        results.insert(id, revocations);
     }
     tx.commit()?;
     Ok(results)
+}
+
+pub(super) fn refresh_person(
+    conn: &mut Connection,
+    id: &str,
+    person: PersonId,
+    request_id: ants_proto::Uuid,
+) -> Result<Revocations> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let revocations = person_revocations(&tx, id, person, request_id)?;
+    tx.commit()?;
+    Ok(revocations)
+}
+
+fn person_revocations(
+    conn: &Connection,
+    id: &str,
+    person: PersonId,
+    request_id: ants_proto::Uuid,
+) -> Result<Revocations> {
+    let now = auth::now()?;
+    let request = Revoke { keys: Vec::new(), person_id: Some(person), request_id: Some(request_id) };
+    let mut devices = BTreeMap::new();
+    let offboard = offboard_person(conn, id, now, person, &request, true, &mut devices)?;
+    let colony = db::colony(conn, id)?;
+    let names = person_names(conn, id, person)?;
+    let assistants = assistants(conn, id, now, person)?;
+    let mut selected = Vec::new();
+    for entry in revoked(conn, id, now)? {
+        let (record, _, _) = super::issuing::previous(conn, id, &entry.key)?.context("missing revoked key")?;
+        if belongs(conn, id, &record, person, &names)? {
+            selected.push(entry);
+        }
+    }
+    Ok(Revocations { bus: colony.bus, revoked: selected, offboard, assistants, device_entries: devices })
 }
 
 fn revoke_key(
@@ -146,6 +165,76 @@ fn mark_device(devices: &mut BTreeMap<String, BTreeSet<String>>, record: &Issued
     Ok(())
 }
 
+/// The assistant's owner is recorded on new keys. Older rows have only `assistant_of`: use the last human key
+/// issued before that assistant for the name, never a later membership that reused it.
+fn belongs(conn: &Connection, id: &str, record: &Issued, person: PersonId, names: &BTreeSet<UserId>) -> Result<bool> {
+    let (owner, rowid): (Option<String>, i64) = conn.query_row(
+        "SELECT person_id,rowid FROM issued WHERE colony_id=?1 AND key=?2",
+        params![id, record.key],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if record.kind != IssuedKind::Assistant {
+        return Ok(owner.as_deref() == Some(person.to_string().as_str()));
+    }
+    if let Some(owner) = owner {
+        return Ok(owner == person.to_string());
+    }
+    let Some(name) = &record.assistant_of else { return Ok(false) };
+    let prior: Option<String> = conn
+        .query_row(
+            "SELECT person_id FROM issued WHERE colony_id=?1 AND json_extract(record,'$.kind')='human'
+             AND json_extract(record,'$.name')=?2 AND person_id IS NOT NULL AND rowid<?3 ORDER BY rowid DESC LIMIT 1",
+            params![id, name.as_str(), rowid],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(owner) = prior {
+        return Ok(owner == person.to_string());
+    }
+    Ok(names.contains(name))
+}
+
+fn person_names(conn: &Connection, id: &str, person: PersonId) -> Result<BTreeSet<UserId>> {
+    let mut statement = conn.prepare(
+        "SELECT DISTINCT json_extract(record,'$.name') FROM issued WHERE colony_id=?1 AND person_id=?2
+         AND json_extract(record,'$.kind')='human'",
+    )?;
+    statement
+        .query_map(params![id, person.to_string()], |row| row.get::<_, String>(0))?
+        .map(|row| Ok(row?.parse()?))
+        .collect()
+}
+
+fn assistants(conn: &Connection, id: &str, now: u64, person: PersonId) -> Result<BTreeSet<UserId>> {
+    let names = person_names(conn, id, person)?;
+    let mut statement = conn.prepare(
+        "SELECT i.record FROM issued i JOIN revoked v ON v.colony_id=i.colony_id AND v.key=i.key
+         WHERE i.colony_id=?1 AND json_extract(i.record,'$.kind')='assistant'",
+    )?;
+    let rows = statement.query_map([id], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+    drop(statement);
+    let mut candidates = BTreeSet::<UserId>::new();
+    for row in rows {
+        let record: Issued = serde_json::from_str(&row)?;
+        if belongs(conn, id, &record, person, &names)? {
+            candidates.insert(record.name.parse()?);
+        }
+    }
+    for name in candidates.clone() {
+        let live: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM issued i WHERE i.colony_id=?1 AND json_extract(i.record,'$.name')=?2
+             AND NOT EXISTS (SELECT 1 FROM revoked v WHERE v.colony_id=i.colony_id AND v.key=i.key)
+             AND (json_extract(i.record,'$.expires_at') IS NULL OR json_extract(i.record,'$.expires_at')>?3))",
+            params![id, name.as_str(), i64::try_from(now)?],
+            |row| row.get(0),
+        )?;
+        if live {
+            candidates.remove(&name);
+        }
+    }
+    Ok(candidates)
+}
+
 fn offboard_person(
     conn: &Connection,
     id: &str,
@@ -171,16 +260,38 @@ fn offboard_person(
         names = serde_json::from_str(recorded)?;
     }
     let original = names.clone();
+    let known_names = person_names(conn, id, person)?;
     let mut statement = conn.prepare(
         "SELECT i.record,v.key IS NOT NULL FROM issued i
          LEFT JOIN revoked v ON i.colony_id=v.colony_id AND i.key=v.key
-         WHERE i.colony_id=?1 AND i.person_id=?2",
+         WHERE i.colony_id=?1 AND (i.person_id=?2 OR json_extract(i.record,'$.kind')='assistant') ORDER BY i.rowid",
     )?;
     let records = statement
         .query_map(params![id, person.to_string()], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)))?;
     for record in records {
         let (record, revoked) = record?;
         let record: Issued = serde_json::from_str(&record)?;
+        if record.kind == IssuedKind::Assistant {
+            let Some(name) = &record.assistant_of else { continue };
+            if saved.is_some() && !global && !names.contains(name) {
+                continue;
+            }
+            if !belongs(conn, id, &record, person, &known_names)? {
+                continue;
+            }
+            if saved.is_none() || global || !revoked {
+                if !revoked {
+                    add_revocation(conn, id, &record.key, now, record.expires_at)?;
+                }
+                if saved.is_none() || global {
+                    names.insert(name.clone());
+                }
+            }
+            continue;
+        }
+        if record.kind != IssuedKind::Human || !belongs(conn, id, &record, person, &known_names)? {
+            continue;
+        }
         if saved.is_none() {
             names.insert(record.name.parse()?);
             add_revocation(conn, id, &record.key, now, record.expires_at)?;
@@ -198,6 +309,22 @@ fn offboard_person(
             continue;
         }
         mark_device(devices, &record)?;
+    }
+    // A name reused by another person belongs to that new membership, not to the old person's cleanup.
+    for name in names.clone() {
+        let latest: Option<String> = conn
+            .query_row(
+                "SELECT i.person_id FROM issued i WHERE i.colony_id=?1 AND json_extract(i.record,'$.kind')='human'
+                 AND json_extract(i.record,'$.name')=?2 AND i.person_id IS NOT NULL
+                 AND NOT EXISTS (SELECT 1 FROM revoked v WHERE v.colony_id=i.colony_id AND v.key=i.key)
+                 ORDER BY i.rowid DESC LIMIT 1",
+                params![id, name.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if latest.is_some_and(|owner| owner != person.to_string()) {
+            names.remove(&name);
+        }
     }
     if saved.is_none() {
         conn.execute(

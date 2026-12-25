@@ -84,7 +84,8 @@ pub(super) fn save(
 ) -> Result<()> {
     conn.execute(
         "INSERT INTO issued (colony_id,key,person_id,record,jwt,request_hash) VALUES (?1,?2,?3,?4,?5,?6)
-         ON CONFLICT(colony_id,key) DO UPDATE SET record=excluded.record,jwt=excluded.jwt,request_hash=excluded.request_hash",
+         ON CONFLICT(colony_id,key) DO UPDATE SET person_id=COALESCE(excluded.person_id,issued.person_id),
+         record=excluded.record,jwt=excluded.jwt,request_hash=excluded.request_hash",
         params![id, record.key, person.map(|id| id.to_string()), serde_json::to_string(record)?, signed.jwt, hash],
     )?;
     Ok(())
@@ -235,9 +236,9 @@ pub(super) fn renew(
     let colony = db::colony(&tx, id)?;
     let now = auth::now()?;
     ensure!(current.iss == colony.bus && current.name == request.name, "credentials name a different account or user");
-    ensure!(current.exp.is_some_and(|expiry| expiry > now), "credentials expired or have no expiry");
     ensure!(body["nats"]["type"] == "user", "expected user credentials");
     ensure!(!revoked(&tx, id, &current.sub)?, "credentials are revoked");
+    ensure!(current.exp.is_some_and(|expiry| expiry > now), "credentials expired or have no expiry");
     auth::check_signature(&current.sub, &request.signed(), &request.signature)?;
     auth::check_user_key(&request.public_key)?;
     let (record, signed_jwt, _) = previous(&tx, id, &current.sub)?.context("credential key was not registered")?;

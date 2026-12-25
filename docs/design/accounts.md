@@ -263,16 +263,24 @@ Replaces per-directory `issued.jsonl` and `revoked.json` for hosted colonies:
    - `POST /internal/v1/colonies/{id}/revoke`: revokes specific device keys or every key of a `(colony_id, person_id)`
      (used when removing a human from a team colony or revoking a single device). A person's revocation carries
      `through_generation`, raises the fence and takes the person's assistant there with it. It writes to `revoked`,
-     records in `ants_devices` via short-lived `revoker_creds`, deletes the person's records from `HUMANS_BUCKET` if
-     offboarding the human from the colony ([Removal](#removal-one-path-for-every-cause)), and
-     calls `ants host operator` to push the updated bus account JWT immediately.
-   - `POST /internal/v1/persons/{person_id}/revoke`: global deletion only. It takes a `request_id` (UUID) and tombstones
-     the person plus every currently indexed key across colonies in one signer transaction, then publishes revocations
-     and removes the affected entries and human records, the records only once the colony's push is acknowledged. The
-     same request id retries all effects and succeeds once the dependencies recover; a different id is refused.
-     Propagation failure is `502 unavailable`, distinct from an invalid or conflicting request. New issuance and renewal
-     for the tombstoned person fail, even when no colony still holds a key. Enterprise membership loss uses the colony
-     route above, never this global route.
+     records device revocations in `ants_devices` via short-lived `revoker_creds`, and calls `ants host operator` to
+     push the updated bus account JWT immediately. Whole-person removal also revokes assistant keys issued for that
+     person's colony names. Only after the operator acknowledges the push does it delete the person's entry, assistant
+     grant, pre-allow rules and confirmations in `HUMANS_BUCKET` and retire each affected assistant's colony identity
+     and shared settings ([Removal](#removal-one-path-for-every-cause)). A failed push deletes none of those records;
+     a retry finishes them in order, including an identity delete that failed. A retried colony removal preserves a
+     rejoined membership and its fresh assistant; a name with a live credential again keeps its identity, regardless
+     of its new owner.
+   - `POST /internal/v1/persons/{person_id}/revoke`: global deletion only. It takes a `request_id` (UUID) and
+     tombstones the person plus every currently indexed key, including assistants, across the affected colonies in one
+     signer transaction. It records device revocations and clears stale device entries alongside the operator push.
+     For each colony it then takes the colony lock and rechecks the names and assistants before publishing, so a name
+     reused while another colony was publishing or the lock was held keeps its new owner's records. Only after the
+     operator acknowledges the push does it delete the affected human records and retire the assistant identities and
+     shared settings. The same request id retries all effects and succeeds once the dependencies recover; a different
+     id is refused. Propagation failure is `502 unavailable`, distinct from an invalid or conflicting request. New
+     issuance and renewal for the tombstoned person fail, even when no colony still holds a key. Enterprise membership
+     loss uses the colony route above, never this global route.
    - `POST /internal/v1/colonies/{id}/drain` / `export` / `delete`: freezes new signing (`state = 'draining'`), seals
      export bundle to an ephemeral X25519 recipient key (see [Taking the keys out](#taking-the-keys-out-ants-colony-export-and-self-hosted-adoption)), or wipes all
      rows for `colony_id`. Both `drain` and `delete` are **idempotent** (succeed on an already-drained or missing
@@ -934,7 +942,7 @@ live key. The signer cannot tell it from a person who rejoined. The generation t
 - **Rejoining** is a higher generation, untouched by any retry of the earlier removal. This replaces the rule by which
   a retried `revoke` guesses that an unrevoked key means a rejoin.
 - **The person's assistant** in that colony is revoked in the same transaction, as the self-hosted signer does and
-  docs/spec/colony.md asks. The hosted signer does not do so yet (`ants-jml`).
+  docs/spec/colony.md asks. The hosted signer also retires its colony identity once the operator acknowledges the push.
 
 A self-hosted signer has one process and one directory, and gets the same order without generations. One lock on the
 auth directory covers each issuance, renewal and removal. A removal first appends the withdrawal of the
@@ -963,11 +971,14 @@ same `remove(colony, person, generation, cause)`:
 confirmation, not whether the key that signed was revoked since, so revoking keys does not end them. The signer
 therefore deletes `<human>.assistant`, `<human>.preallow`, `<human>.confirmed` and the person's entry `<human>`, as
 `ants auth revoke HUMAN` does. Once the entry is gone, daemons take the person for no human, and what goes to the owner
-of their threads goes to the default human. The hosted signer deletes only the entry today (`ants-jml`).
+of their threads goes to the default human. The hosted signer deletes all four records and retires each affected
+assistant's identity and shared settings. An identity with a live credential again is left alone, including when a
+rejoined person or another owner uses the same name.
 
 **The deletes wait for the push.** Until the hub has the new account JWT, the person's devices are connected and may
 write these four keys. A delete that ran first could be undone by a device, with nothing left to repeat it. If the push
-fails, no delete runs, and the retry does both in that order. The self-hosted signer keeps the same order.
+fails, no delete runs, and the retry does both in that order. A failed identity delete also retries without deleting
+an identity that has a live credential again. The self-hosted signer keeps the same order.
 
 **A rejoin waits for the removal to settle.** The deletes name the person, not a generation, so a late one could take a
 rejoined person's new records. `accept` therefore answers `503` while `removals` holds an unsettled row of that person
@@ -2046,8 +2057,8 @@ land under the single `PERMISSIONS_VERSION` `3 -> 4` bump, signed off by `quang`
 18. **Task 16 — Removal notices, the periodic check and `remove` (`ants-292.25`)** *(area: `auth`)*
     - *Scope:* `crates/ants-operator/src/enterprise/{notice,directory}.rs`, `remove` and its retry loop in the accounts
       service, the self-hosted signer's withdrawal and lock, `accept`'s wait for an unsettled removal,
-      doctor. The hosted signer's revocation of the assistant and deletes in `ants_humans` are `ants-jml`, a bug in
-      every removal today, which can land first.
+      doctor. The hosted signer's assistant revocation, identity retirement and deletes in `ants_humans` are
+      `ants-jml`, a fix for every removal that can land first.
     - *Depends on:* Task 15, `ants-292.18`, `ants-jbg.16`.
     - *Acceptance:* the Removal, Notices, Check, Two colonies, Races and Outage tests above, in both modes, and each
       adapter and notice sender once against a real tenant.
