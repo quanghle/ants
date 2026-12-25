@@ -1034,6 +1034,7 @@ async fn slow_task_wakes_recover_without_duplicate_work_or_fresh_dead_letters() 
             keeping
                 .ask(&request(TaskChange::WaitSet {
                     wait: ants_proto::WaitSpec {
+                        review_target: None,
                         kind: ants_proto::WaitKind::Time,
                         on: None,
                         deadline: chrono::Utc::now() + chrono::TimeDelta::hours(1),
@@ -1061,6 +1062,7 @@ async fn slow_task_wakes_recover_without_duplicate_work_or_fresh_dead_letters() 
             keeping
                 .ask(&request(TaskChange::WaitSet {
                     wait: ants_proto::WaitSpec {
+                        review_target: None,
                         kind: ants_proto::WaitKind::Time,
                         on: None,
                         deadline: chrono::Utc::now() + chrono::TimeDelta::hours(2),
@@ -1262,6 +1264,7 @@ async fn a_current_fired_wait_starts_once_after_a_saturated_harness_restart() {
     let deadline = chrono::Utc::now() + chrono::TimeDelta::hours(1);
     let set = || TaskChange::WaitSet {
         wait: WaitSpec {
+            review_target: None,
             kind: WaitKind::PullRequest,
             on: Some("https://anthub.quangle.net/quang/solid-squid#239".to_owned()),
             deadline,
@@ -1370,7 +1373,7 @@ async fn only_success_or_observed_work_stamps_a_wait_wake_started() {
         };
         let (_, fence) = applied(keeping.ask(&request(start, None)).await.unwrap());
         let deadline = chrono::Utc::now() + chrono::TimeDelta::minutes(1);
-        let wait = WaitSpec { kind: WaitKind::Time, on: None, deadline };
+        let wait = WaitSpec { review_target: None, kind: WaitKind::Time, on: None, deadline };
         applied(keeping.ask(&request(TaskChange::WaitSet { wait }, Some(fence))).await.unwrap());
         let fire = TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None, answered_by: None };
         applied(keeping.ask(&request(fire, Some(fence))).await.unwrap());
@@ -1540,8 +1543,12 @@ async fn a_forge_notice_starting_a_task_turn_posts_to_its_channel_but_another_th
         request.thread_id = Some(thread.clone());
         request
     };
-    let wait =
-        WaitSpec { kind: WaitKind::Time, on: None, deadline: chrono::Utc::now() + chrono::TimeDelta::minutes(1) };
+    let wait = WaitSpec {
+        review_target: None,
+        kind: WaitKind::Time,
+        on: None,
+        deadline: chrono::Utc::now() + chrono::TimeDelta::minutes(1),
+    };
     applied(keeping.ask(&change(TaskChange::WaitSet { wait })).await.unwrap());
     let keeper = UserId::keeper();
     let mut to_keeper = bus.client.subscribe(subject::inbox_of(&keeper)).await.unwrap();

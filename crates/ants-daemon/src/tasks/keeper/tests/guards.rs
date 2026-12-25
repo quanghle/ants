@@ -24,7 +24,7 @@ async fn a_paused_board_starts_no_new_attempt_while_its_live_attempts_go_on() {
     let (running, _) = started_on(&asker, &stores, "Running").await;
     let (waiting, fence) = started_on(&asker, &stores, "Waiting").await;
     let deadline = Utc::now() + chrono::TimeDelta::hours(1);
-    let wait = WaitSpec { kind: WaitKind::CiRun, on: Some("ci-1".to_owned()), deadline };
+    let wait = WaitSpec { review_target: None, kind: WaitKind::CiRun, on: Some("ci-1".to_owned()), deadline };
     let mut parked = change(&ant("dev-b"), &waiting, TaskChange::WaitSet { wait });
     parked.fence = Some(fence);
     applied(asker.ask(&parked).await.unwrap());

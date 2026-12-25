@@ -316,7 +316,12 @@ async fn the_worktree_of_a_live_attempt_or_a_task_another_wait_waits_on_stays() 
     // t1 is in the queue as running; t2's task is waited on by another attempt; t3's review by its parent's wait.
     board.enter(&with_attempt, "dev-a", Some("t1"), DueReason::Running, None);
     let other = task("ants-9", TaskState::Waiting, Some("dev-b"));
-    let wait = |kind, on: Option<&str>| WaitSpec { kind, on: on.map(str::to_owned), deadline: Utc::now() };
+    let wait = |kind, on: Option<&str>| WaitSpec {
+        review_target: None,
+        kind,
+        on: on.map(str::to_owned),
+        deadline: Utc::now(),
+    };
     board.enter(&other, "dev-b", Some("x"), DueReason::Parked, Some(wait(WaitKind::Task, Some("ants-2"))));
     let parent = task("ants-3", TaskState::Waiting, Some("dev-b"));
     board.enter(&parent, "dev-b", Some("y"), DueReason::Parked, Some(wait(WaitKind::Review, Some("abc"))));

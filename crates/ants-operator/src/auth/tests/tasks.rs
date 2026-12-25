@@ -164,6 +164,7 @@ async fn the_signer_keeps_the_task_log_ants_and_humans_ask_it_to_change() {
     let (_, fence) = applied(&a_client, &change(start, None)).await;
     assert_eq!(reason(&a_stores, &dev_a, &task).await, Some(DueReason::Running));
     let wait = WaitSpec {
+        review_target: None,
         kind: WaitKind::PullRequest,
         on: Some("udp/solid-squid#7".to_owned()),
         deadline: chrono::Utc::now() + chrono::TimeDelta::hours(1),
@@ -452,6 +453,7 @@ async fn forge_events_link_tasks_across_a_rename_without_duplicate_links_or_noti
     read_forge(&signer_js, FORGE_SOURCE, 101).await;
     let pushed = links_of(&a_js, &task).await;
     let wait = WaitSpec {
+        review_target: None,
         kind: WaitKind::PullRequest,
         on: Some(url.clone()),
         deadline: chrono::Utc::now() + chrono::TimeDelta::hours(1),
@@ -962,7 +964,8 @@ async fn the_daemon_of_an_ant_keeps_and_ends_its_attempts_under_its_own_credenti
         let thread = ants_proto::ThreadId::generate();
         let (_, fence) = applied(&a_client, &start(&checked, &thread)).await;
         let deadline = chrono::Utc::now() + chrono::TimeDelta::hours(1);
-        let wait = WaitSpec { kind: WaitKind::Command, on: Some("scripts/check.sh (pid 7)".to_owned()), deadline };
+        let on = Some("scripts/check.sh (pid 7)".to_owned());
+        let wait = WaitSpec { review_target: None, kind: WaitKind::Command, on, deadline };
         let (_, token) = applied(&a_client, &change(&checked, TaskChange::WaitSet { wait }, Some(fence))).await;
         events.send(Event::Background { thread: thread.clone(), token, end: ants_daemon::pool::BackgroundEnd::Ended });
         until_task(&a_js, &stores, &checked, "fired", |t| t.wait.as_ref().is_some_and(|w| w.fired.is_some())).await;
@@ -1070,7 +1073,8 @@ async fn waits_fire(
     let _observing = task_watch.capture();
     let (using, _) = applied(h_client, &assigned("Use the schema")).await;
     let fence = started(&using, &ants_proto::ThreadId::generate()).await;
-    park(&using, fence, WaitSpec { kind: WaitKind::Task, on: Some(schema.to_string()), deadline }).await;
+    park(&using, fence, WaitSpec { review_target: None, kind: WaitKind::Task, on: Some(schema.to_string()), deadline })
+        .await;
     until_task(&a_js, stores, &using, "parked", |t| t.state == TaskState::Waiting).await;
     task_watch.ready().await;
     let closed = TaskChange::closed(Resolution::Done, "merged", None);
@@ -1082,7 +1086,12 @@ async fn waits_fire(
     let (asking, _) = applied(h_client, &assigned("Ask the human")).await;
     let thread = ants_proto::ThreadId::generate();
     let fence = started(&asking, &thread).await;
-    park(&asking, fence, WaitSpec { kind: WaitKind::Person, on: Some(human.to_string()), deadline }).await;
+    park(
+        &asking,
+        fence,
+        WaitSpec { review_target: None, kind: WaitKind::Person, on: Some(human.to_string()), deadline },
+    )
+    .await;
     events.send(ants_daemon::tasks::attempts::Event::prompted(&thread, human, None, std::time::SystemTime::now()));
     until_task(&a_js, stores, &asking, "answered", |t| fired(t) == Some(WaitOutcome::Answered)).await;
 }

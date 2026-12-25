@@ -1298,6 +1298,7 @@ impl Task {
                     kind: wait.kind,
                     on: wait.on.clone(),
                     deadline: wait.deadline,
+                    review_target: wait.review_target.clone(),
                     fence,
                     set_at: at,
                     revision: None,

@@ -339,7 +339,12 @@ fn only_a_definite_answer_of_no_forgejo_to_its_version_says_the_host_is_not_forg
 }
 
 fn watched(task: &Task, on: Option<&str>) -> Watched {
-    let spec = ants_proto::WaitSpec { kind: WaitKind::PullRequest, on: on.map(str::to_owned), deadline: Utc::now() };
+    let spec = ants_proto::WaitSpec {
+        review_target: None,
+        kind: WaitKind::PullRequest,
+        on: on.map(str::to_owned),
+        deadline: Utc::now(),
+    };
     Watched { task: task.id.clone(), fence: 1, wait: spec }
 }
 

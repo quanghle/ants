@@ -709,7 +709,46 @@ fn verdict_of(reviews: &[&Task], policy: &[ReviewRule]) -> Option<String> {
 
 /// The verdict of the current wait, matching an explicit head and result across automatic and explicit rounds.
 pub fn verdict_for(task: &Task, children: &[Task], policy: &[ReviewRule]) -> Option<String> {
-    verdict_for_target(task, children, task.unlanded_result(), policy)
+    let wait = task.wait.as_ref()?;
+    if wait.kind != WaitKind::Review {
+        return None;
+    }
+    let linked = task
+        .links
+        .iter()
+        .filter_map(|link| match link {
+            ants_proto::Link::PullRequest { url, .. } => Some(url.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let mut current = children
+        .iter()
+        .filter(|child| {
+            child.id.parent().as_ref() == Some(&task.id)
+                && child.kind == TaskKind::Review
+                && child.review.as_ref().is_some_and(|of| {
+                    of.round == wait.set_at
+                        && wait
+                            .on
+                            .as_deref()
+                            .is_none_or(|head| of.head.as_deref().is_some_and(|old| ReviewOf::same_head(old, head)))
+                })
+        })
+        .filter_map(|child| child.review.as_ref())
+        .collect::<Vec<_>>();
+    current.sort_by(|a, b| a.aspect.cmp(&b.aspect));
+    // A child names the keeper's current target, even when it cleared a removed link. Prefer a linked target when
+    // another aspect still has a standalone verdict; a reroute can select an older link after a newer probe closes.
+    let current_target = linked
+        .iter()
+        .rev()
+        .copied()
+        .find(|url| current.iter().any(|of| of.pull_request.as_deref().is_some_and(|old| same_target(old, url))))
+        .map(Some)
+        .or_else(|| current.iter().any(|of| of.pull_request.is_none()).then_some(None))
+        .or_else(|| current.first().map(|of| of.pull_request.as_deref()));
+    let target = current_target.unwrap_or_else(|| wait.review_target.as_deref().or_else(|| linked.last().copied()));
+    verdict_for_target(task, children, target, policy)
 }
 
 pub(super) fn verdict_for_target(

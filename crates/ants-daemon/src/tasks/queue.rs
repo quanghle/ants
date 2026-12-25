@@ -82,7 +82,12 @@ pub(super) fn candidate(task: &Task, board: &OfBoard, now: DateTime<Utc>) -> Opt
             Some(_) => DueReason::WaitFired,
             None => DueReason::Running,
         };
-        let spec = wait.map(|w| WaitSpec { kind: w.kind, on: w.on.clone(), deadline: w.deadline });
+        let spec = wait.map(|w| WaitSpec {
+            kind: w.kind,
+            on: w.on.clone(),
+            deadline: w.deadline,
+            review_target: w.review_target.clone(),
+        });
         let held = entry(Assignee::Ant { ant: attempt.ant.clone() }, reason);
         return Some(TaskDue { thread: Some(attempt.thread.clone()), fence: Some(attempt.fence), wait: spec, ..held });
     }

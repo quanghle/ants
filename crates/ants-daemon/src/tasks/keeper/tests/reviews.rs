@@ -23,6 +23,7 @@ async fn dispatch(js: &jetstream::Context, ant: &str, on: bool) {
 
 fn on_review(task: &TaskId, fence: u64, head: &str) -> TaskRequest {
     let wait = WaitSpec {
+        review_target: None,
         kind: WaitKind::Review,
         on: Some(head.to_owned()),
         deadline: Utc::now() + chrono::TimeDelta::hours(1),
@@ -278,7 +279,7 @@ async fn mixed_cycle_renewing_review_is_refused_before_either_wait_changes() {
     applied(asker.ask(&on_review(&parent, fence, "aaa1111")).await.unwrap());
     let review = stores.descendants(&parent).await.unwrap().pop().unwrap().id;
     let park = |who: &str, id: &TaskId, fence, kind, on| {
-        let wait = WaitSpec { kind, on, deadline: Utc::now() + chrono::TimeDelta::hours(1) };
+        let wait = WaitSpec { review_target: None, kind, on, deadline: Utc::now() + chrono::TimeDelta::hours(1) };
         let mut ask = change(&ant(who), id, TaskChange::WaitSet { wait });
         ask.fence = Some(fence);
         ask
@@ -316,8 +317,12 @@ async fn mixed_cycle_reopening_a_review_checks_the_child_before_storing_the_pare
     applied(asker.ask(&change(&ant("dev-a"), &review, close)).await.unwrap());
     let after = create(&human(), "After review", |d| d.deps.push(blocks(&review)));
     let (c, _) = applied(asker.ask(&after).await.unwrap());
-    let wait =
-        WaitSpec { kind: WaitKind::Task, on: Some(c.to_string()), deadline: Utc::now() + chrono::TimeDelta::hours(1) };
+    let wait = WaitSpec {
+        review_target: None,
+        kind: WaitKind::Task,
+        on: Some(c.to_string()),
+        deadline: Utc::now() + chrono::TimeDelta::hours(1),
+    };
     let mut park = change(&ant("dev-b"), &b, TaskChange::WaitSet { wait });
     park.fence = Some(bf);
     applied(asker.ask(&park).await.unwrap());

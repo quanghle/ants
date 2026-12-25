@@ -788,6 +788,7 @@ mod tests {
             no_trail: None,
         });
         task.wait = Some(Wait {
+            review_target: None,
             kind,
             on: Some(on.to_owned()),
             deadline: now + chrono::TimeDelta::hours(1),

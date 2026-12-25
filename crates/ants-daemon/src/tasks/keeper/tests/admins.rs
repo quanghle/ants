@@ -85,7 +85,12 @@ impl Bus {
         let assigned = create(&human(), "Icons", |d| d.assignee = Some(Assignee::Ant { ant: p("dev-b") }));
         let (task, _) = applied(self.ask(&assigned).await);
         let (_, fence) = applied(self.ask(&change(&ant("dev-b"), &task, started("dev-b"))).await);
-        let wait = WaitSpec { kind, on: Some("bob".to_owned()), deadline: Utc::now() + chrono::TimeDelta::hours(1) };
+        let wait = WaitSpec {
+            review_target: None,
+            kind,
+            on: Some("bob".to_owned()),
+            deadline: Utc::now() + chrono::TimeDelta::hours(1),
+        };
         let mut parked = change(&ant("dev-b"), &task, TaskChange::WaitSet { wait });
         parked.fence = Some(fence);
         let (_, revision) = applied(self.ask(&parked).await);

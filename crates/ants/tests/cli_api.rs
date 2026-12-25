@@ -4361,6 +4361,7 @@ async fn assert_task_reply(
         no_trail: None,
     });
     stored.task.wait = Some(ants_proto::Wait {
+        review_target: None,
         kind: ants_proto::WaitKind::Person,
         on: Some("bob".into()),
         deadline: now + chrono::Duration::hours(1),
@@ -4371,6 +4372,7 @@ async fn assert_task_reply(
     });
     stored.event.change = TaskChange::WaitSet {
         wait: ants_proto::WaitSpec {
+            review_target: None,
             kind: ants_proto::WaitKind::Person,
             on: Some("bob".into()),
             deadline: now + chrono::Duration::hours(1),
@@ -4384,6 +4386,7 @@ async fn assert_task_reply(
     stored.task.wait.as_mut().unwrap().on = Some("alice".into());
     stored.event.change = TaskChange::WaitSet {
         wait: ants_proto::WaitSpec {
+            review_target: None,
             kind: ants_proto::WaitKind::Person,
             on: Some("alice".into()),
             deadline: now + chrono::Duration::hours(1),

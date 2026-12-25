@@ -63,11 +63,17 @@ fn draft() -> TaskDraft {
 }
 
 fn wait_spec() -> WaitSpec {
-    WaitSpec { kind: WaitKind::PullRequest, on: Some("udp/solid-squid#7".to_owned()), deadline: at(50) }
+    WaitSpec {
+        review_target: None,
+        kind: WaitKind::PullRequest,
+        on: Some("udp/solid-squid#7".to_owned()),
+        deadline: at(50),
+    }
 }
 
 fn supplied_wait() -> Wait {
     Wait {
+        review_target: None,
         kind: WaitKind::Input,
         on: Some("alice".to_owned()),
         deadline: at(50),
@@ -413,7 +419,12 @@ fn what_is_due() {
             held(DueReason::Parked, Some(wait_spec())),
             TaskDue {
                 kind: TaskKind::Review,
-                wait: Some(WaitSpec { kind: WaitKind::Review, on: Some("4f2a9c1".to_owned()), deadline: at(50) }),
+                wait: Some(WaitSpec {
+                    review_target: None,
+                    kind: WaitKind::Review,
+                    on: Some("4f2a9c1".to_owned()),
+                    deadline: at(50),
+                }),
                 ..held(DueReason::Parked, None)
             },
         ],

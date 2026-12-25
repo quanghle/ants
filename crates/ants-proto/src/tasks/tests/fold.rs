@@ -204,7 +204,12 @@ fn only_named_absolute_https_references_without_credentials_are_kept() {
 
 #[test]
 fn an_attempt_waits_wakes_and_closes_the_task_its_fence_the_sequence_of_its_start() {
-    let wait = WaitSpec { kind: WaitKind::PullRequest, on: Some("https://x/pulls/7".to_owned()), deadline: at(50) };
+    let wait = WaitSpec {
+        review_target: None,
+        kind: WaitKind::PullRequest,
+        on: Some("https://x/pulls/7".to_owned()),
+        deadline: at(50),
+    };
     let events = [
         created("sq-a", "dev-a", None),
         started("dev-b", 2),
@@ -253,7 +258,7 @@ fn a_wait_set_on_a_waiting_task_replaces_the_armed_one_and_a_refused_one_leaves_
     let mut active = Task::apply(Some(&open), &started("dev-b", 2)).unwrap();
     active.attempt.as_mut().unwrap().fence = 12;
     let set = |fence: u64, minute: u32, kind: WaitKind, on: Option<&str>| {
-        let wait = WaitSpec { kind, on: on.map(str::to_owned), deadline: at(40) };
+        let wait = WaitSpec { review_target: None, kind, on: on.map(str::to_owned), deadline: at(40) };
         fenced(event("sq-a", "dev-b", minute, TaskChange::WaitSet { wait }), fence)
     };
     let waiting = Task::apply(Some(&active), &set(12, 3, WaitKind::Time, None)).unwrap();
@@ -510,20 +515,38 @@ fn fields_stay_in_bounds() {
     assert!(matches!(Task::apply(Some(&with), &event("sq-a", "alice", 3, related)), Err(TaskRefusal::Invalid { .. })));
     let without = Task::apply(Some(&with), &event("sq-a", "alice", 3, TaskChange::DependencyRemoved { dep })).unwrap();
     assert!(without.deps.is_empty());
-    let wait = WaitSpec { kind: WaitKind::Time, on: Some("noon".into()), deadline: at(50) };
+    let wait = WaitSpec { review_target: None, kind: WaitKind::Time, on: Some("noon".into()), deadline: at(50) };
     let mut active = Task::apply(Some(&open), &started("dev-b", 2)).unwrap();
     active.attempt.as_mut().unwrap().fence = 7;
     let set = |wait: WaitSpec| {
         Task::apply(Some(&active), &fenced(event("sq-a", "dev-b", 3, TaskChange::WaitSet { wait }), 7))
     };
     assert!(matches!(set(wait.clone()), Err(TaskRefusal::Invalid { .. })), "a time names nothing");
-    assert!(set(WaitSpec { on: None, ..wait }).is_ok());
+    assert!(set(WaitSpec { on: None, ..wait.clone() }).is_ok());
     assert!(matches!(
-        set(WaitSpec { kind: WaitKind::Task, on: Some("nope".into()), ..wait }),
+        set(WaitSpec { kind: WaitKind::Task, on: Some("nope".into()), ..wait.clone() }),
         Err(TaskRefusal::Invalid { .. })
     ));
-    assert!(set(WaitSpec { kind: WaitKind::Task, on: Some("sq-b".into()), ..wait }).is_ok());
+    assert!(set(WaitSpec { kind: WaitKind::Task, on: Some("sq-b".into()), ..wait.clone() }).is_ok());
     assert!(matches!(set(WaitSpec { deadline: at(3), on: None, ..wait }), Err(TaskRefusal::Invalid { .. })));
+}
+
+#[test]
+fn only_a_review_wait_can_store_a_review_target() {
+    let open = Task::apply(None, &created("sq-a", "dev-a", None)).unwrap();
+    let mut active = Task::apply(Some(&open), &started("dev-b", 2)).unwrap();
+    active.attempt.as_mut().unwrap().fence = 7;
+    let target = "https://example.com/o/r#7";
+    let set = |kind, target: &str| {
+        let wait = WaitSpec { kind, on: None, deadline: at(40), review_target: Some(target.to_owned()) };
+        Task::apply(Some(&active), &fenced(event("sq-a", "dev-b", 3, TaskChange::WaitSet { wait }), 7))
+    };
+    assert!(set(WaitKind::Review, target).is_ok());
+    assert!(matches!(set(WaitKind::Review, ""), Err(TaskRefusal::Invalid { .. })));
+    assert!(matches!(set(WaitKind::Time, target), Err(TaskRefusal::Invalid { .. })));
+    let mut stored = set(WaitKind::Review, target).unwrap();
+    stored.wait.as_mut().unwrap().kind = WaitKind::Time;
+    assert!(stored.check().is_err());
 }
 
 fn parked_history(id: &str, owner: &str, number: u64, kind: WaitKind, on: &str) -> Vec<(u64, TaskEvent)> {
@@ -531,7 +554,7 @@ fn parked_history(id: &str, owner: &str, number: u64, kind: WaitKind, on: &str) 
     start.task = tid(id);
     let link =
         Link::PullRequest { url: format!("https://example.org/o/repo#{number}"), number: Some(number), merged: None };
-    let wait = WaitSpec { kind, on: Some(on.into()), deadline: at(55) };
+    let wait = WaitSpec { review_target: None, kind, on: Some(on.into()), deadline: at(55) };
     let fence = number * 10;
     let events = [
         created(id, owner, None),
@@ -928,6 +951,7 @@ fn wait_cycle_evidence_rejects_stale_edges_and_marks_incomplete_sources_unknown(
         TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None, answered_by: None },
         TaskChange::WaitSet {
             wait: WaitSpec {
+                review_target: None,
                 kind: WaitKind::PullRequest,
                 on: Some("https://example.org/o/repo#231".into()),
                 deadline: at(55),
@@ -1025,7 +1049,7 @@ fn a_person_wait_answered_for_its_person_names_who_answered_and_no_other_firing_
     active.attempt.as_mut().unwrap().fence = 12;
     let park = |kind: WaitKind| {
         let on = if kind == WaitKind::Task { "sq-b" } else { "bob" };
-        let wait = WaitSpec { kind, on: Some(on.to_owned()), deadline: at(40) };
+        let wait = WaitSpec { review_target: None, kind, on: Some(on.to_owned()), deadline: at(40) };
         Task::apply(Some(&active), &fenced(event("sq-a", "dev-b", 3, TaskChange::WaitSet { wait }), 12)).unwrap()
     };
     let fire = |task: &Task, outcome, by: Option<&str>| {

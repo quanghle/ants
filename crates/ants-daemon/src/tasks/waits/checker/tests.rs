@@ -30,7 +30,7 @@ use ants_client::tasks::TaskHistory;
 
 /// A wait of `kind` on `on`, its deadline `after` from now.
 pub(super) fn wait(kind: WaitKind, on: Option<&str>, after: TimeDelta) -> WaitSpec {
-    WaitSpec { kind, on: on.map(str::to_owned), deadline: Utc::now() + after }
+    WaitSpec { review_target: None, kind, on: on.map(str::to_owned), deadline: Utc::now() + after }
 }
 
 /// A task of the human's, assigned to `assignee`, a dotted child of `parent` when one is named.

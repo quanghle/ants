@@ -1602,7 +1602,12 @@ async fn show_lists_the_open_questions_the_ant_asked_on_the_task_s_threads_whate
     let (id, _) = applied(asker.ask(&request).await.unwrap());
     let attempt = ThreadId::generate();
     start_attempt(&asker, "dev-b", &id, &attempt).await;
-    let wait = WaitSpec { kind: WaitKind::Time, on: None, deadline: chrono::Utc::now() + chrono::Duration::hours(2) };
+    let wait = WaitSpec {
+        review_target: None,
+        kind: WaitKind::Time,
+        on: None,
+        deadline: chrono::Utc::now() + chrono::Duration::hours(2),
+    };
     let waiting = TaskChange::WaitSet { wait };
     let mut request =
         TaskRequest::new(&Requester::Ant(ant.clone()), TaskOp::Change { task: id.clone(), change: waiting });

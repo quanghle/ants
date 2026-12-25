@@ -314,15 +314,7 @@ fn show(
         let _ = writeln!(text, "thread {} for {}{place}", thread.thread, thread.assignee);
     }
     asked_lines(&mut text, asked);
-    if let Some(wait) = &task.wait {
-        let spec = WaitSpec { kind: wait.kind, on: wait.on.clone(), deadline: wait.deadline };
-        let state =
-            wait.fired.as_ref().map_or_else(|| "armed".to_owned(), |f| format!("{:?}", f.outcome).to_lowercase());
-        let _ = writeln!(text, "wait: {} ({state})", waited(&spec));
-        if let Some(revision) = wait.revision.filter(|_| wait.is_armed()) {
-            let _ = writeln!(text, "input wait revision: {revision}");
-        }
-    }
+    wait_lines(&mut text, task);
     let now = Utc::now();
     if let Some(resume) = Resume::of(task, colony, now) {
         let _ = writeln!(text, "execution: {}", resume.detail(now));
@@ -336,6 +328,23 @@ fn show(
     }
     events(&mut text, history);
     text
+}
+
+fn wait_lines(text: &mut String, task: &Task) {
+    if let Some(wait) = &task.wait {
+        let spec = WaitSpec {
+            kind: wait.kind,
+            on: wait.on.clone(),
+            deadline: wait.deadline,
+            review_target: wait.review_target.clone(),
+        };
+        let state =
+            wait.fired.as_ref().map_or_else(|| "armed".to_owned(), |f| format!("{:?}", f.outcome).to_lowercase());
+        let _ = writeln!(text, "wait: {} ({state})", waited(&spec));
+        if let Some(revision) = wait.revision.filter(|_| wait.is_armed()) {
+            let _ = writeln!(text, "input wait revision: {revision}");
+        }
+    }
 }
 
 /// The latest [`MAX_EVENTS`] events of the task's log, each answer for another marked with who answered for whom.

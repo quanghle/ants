@@ -157,7 +157,7 @@ fn the_board_s_owner_supplies_input_waited_on_anyone_and_another_human_does_not(
     };
     let mut active = Task::apply(Some(&mine), &event("sq-m", "dev-c", 2, start)).unwrap();
     active.attempt.as_mut().unwrap().fence = 9;
-    let wait = WaitSpec { kind: WaitKind::Input, on: Some("bob".to_owned()), deadline: at(40) };
+    let wait = WaitSpec { review_target: None, kind: WaitKind::Input, on: Some("bob".to_owned()), deadline: at(40) };
     let mut set = event("sq-m", "dev-c", 3, TaskChange::WaitSet { wait });
     set.fence = Some(9);
     let parked = Task::apply(Some(&active), &set).unwrap();
@@ -179,6 +179,22 @@ fn the_board_s_owner_supplies_input_waited_on_anyone_and_another_human_does_not(
 }
 
 #[test]
+fn a_request_cannot_name_the_target_only_the_keeper_resolves() {
+    let url = "https://hub.example/quang/ants#443";
+    let wait = WaitSpec { kind: WaitKind::Review, on: None, deadline: at(40), review_target: Some(url.to_owned()) };
+    let change = TaskChange::WaitSet { wait: wait.clone() };
+    let mut request = TaskRequest::new(&by("dev-c"), TaskOp::Change { task: tid("sq-m"), change });
+    request.fence = Some(9);
+    let TaskRefusal::Invalid { why } = request.check_op().unwrap_err() else { panic!("a requester named a target") };
+    assert!(why.contains("only the keeper"), "{why}");
+    request.op = TaskOp::Change {
+        task: tid("sq-m"),
+        change: TaskChange::WaitSet { wait: WaitSpec { review_target: None, ..wait } },
+    };
+    assert!(request.check_op().is_ok());
+}
+
+#[test]
 fn a_verified_admin_answers_for_anyone_and_an_unverified_human_does_not() {
     let (board, directory) = (board(), forest());
     let rights = Rights { board: &board, directory: &directory };
@@ -193,7 +209,7 @@ fn a_verified_admin_answers_for_anyone_and_an_unverified_human_does_not() {
     };
     let mut active = Task::apply(Some(&mine), &event("sq-m", "dev-c", 2, start)).unwrap();
     active.attempt.as_mut().unwrap().fence = 9;
-    let wait = WaitSpec { kind: WaitKind::Input, on: Some("bob".to_owned()), deadline: at(40) };
+    let wait = WaitSpec { review_target: None, kind: WaitKind::Input, on: Some("bob".to_owned()), deadline: at(40) };
     let mut set = event("sq-m", "dev-c", 3, TaskChange::WaitSet { wait });
     set.fence = Some(9);
     let parked = Task::apply(Some(&active), &set).unwrap();

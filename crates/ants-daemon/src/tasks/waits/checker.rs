@@ -278,10 +278,8 @@ impl Checker<'_> {
             return Ok(Look::Waits);
         }
         let children = stores.descendants(&wait.task).await?;
-        let target = crate::tasks::keeper::forge::review_target(&stores.tasks, &waiting).await?;
         if let Some(board) = stores.board(&wait.task.board()).await?
-            && let Some(output) =
-                crate::tasks::reviews::verdict_for_target(&waiting, &children, target.as_deref(), &board.reviews)
+            && let Some(output) = crate::tasks::reviews::verdict_for(&waiting, &children, &board.reviews)
         {
             return Ok(Look::Tell(WaitOutcome::Fired, output));
         }

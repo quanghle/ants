@@ -327,7 +327,12 @@ mod tests {
             thread: None,
             since: Utc::now(),
             fence: None,
-            wait: wait.map(|(kind, on)| WaitSpec { kind, on: Some(on.to_owned()), deadline: Utc::now() }),
+            wait: wait.map(|(kind, on)| WaitSpec {
+                review_target: None,
+                kind,
+                on: Some(on.to_owned()),
+                deadline: Utc::now(),
+            }),
             dispatch_rank: 0,
             focus_seq: 0,
         }

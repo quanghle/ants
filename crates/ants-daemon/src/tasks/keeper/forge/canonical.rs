@@ -105,6 +105,7 @@ mod tests {
     fn wait(on: Option<&str>) -> TaskChange {
         TaskChange::WaitSet {
             wait: WaitSpec {
+                review_target: None,
                 kind: WaitKind::PullRequest,
                 on: on.map(str::to_owned),
                 deadline: Utc::now() + chrono::TimeDelta::hours(1),

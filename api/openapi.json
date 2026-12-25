@@ -26512,6 +26512,13 @@
               "null"
             ]
           },
+          "review_target": {
+            "description": "The pull request the keeper resolved when it armed a review wait; the author's daemon needs no forge state.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "revision": {
             "description": "For an input wait, the stream sequence of its declaration, settled when the record is read.",
             "format": "uint64",
@@ -26657,6 +26664,13 @@
           },
           "on": {
             "description": "What it waits on, as [`WaitKind`] says; None only for a time, or the task's own pull request.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "review_target": {
+            "description": "The pull request the keeper resolved for a review wait, stored on the wait it arms; a requester names none.",
             "type": [
               "string",
               "null"

@@ -113,6 +113,7 @@ impl Colony {
             no_trail: None,
         });
         task.wait = Some(Wait {
+            review_target: None,
             kind: WaitKind::Review,
             on: None,
             deadline: at(10_000),

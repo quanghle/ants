@@ -111,7 +111,10 @@ fn queued(task: &Task) -> TaskDue {
                 Some(_) => DueReason::WaitFired,
                 None => DueReason::Running,
             };
-            (reason, wait.map(|w| WaitSpec { kind: w.kind, on: w.on.clone(), deadline: w.deadline }))
+            (
+                reason,
+                wait.map(|w| WaitSpec { review_target: None, kind: w.kind, on: w.on.clone(), deadline: w.deadline }),
+            )
         }
         None => (DueReason::Ready, None),
     };
@@ -137,6 +140,7 @@ fn tasks() -> TaskSet {
     let mut waiting = started(task("b", "Port the field", 1, 300), "zelda", 90);
     waiting.state = TaskState::Waiting;
     waiting.wait = Some(Wait {
+        review_target: None,
         kind: WaitKind::PullRequest,
         on: Some("https://forge/pr/7".to_owned()),
         deadline: now() + TimeDelta::hours(3),
@@ -497,6 +501,7 @@ fn a_task_shows_the_questions_to_a_human_open_on_its_threads_whatever_it_waits_o
     let mut waiting = started(task("a", "Port the button", 2, 30), "dev-a", 5);
     waiting.state = TaskState::Waiting;
     waiting.wait = Some(Wait {
+        review_target: None,
         kind: WaitKind::PullRequest,
         on: Some("https://forge/pr/7".to_owned()),
         deadline: now() + TimeDelta::hours(3),
@@ -540,6 +545,7 @@ fn a_board_marks_the_task_in_hand_with_a_question_to_a_human_open_on_its_threads
     let mut waiting = started(task("a", "Port the button", 2, 30), "dev-a", 5);
     waiting.state = TaskState::Waiting;
     waiting.wait = Some(Wait {
+        review_target: None,
         kind: WaitKind::PullRequest,
         on: Some("https://forge/pr/7".to_owned()),
         deadline: now() + TimeDelta::hours(3),
@@ -637,6 +643,7 @@ fn a_board_does_not_call_an_ant_at_its_cap_when_its_parked_task_waits_on_its_rea
     for task in [&mut waiting, &mut other] {
         task.state = TaskState::Waiting;
         task.wait = Some(Wait {
+            review_target: None,
             kind: WaitKind::Time,
             on: None,
             deadline: now() + TimeDelta::hours(3),
@@ -701,6 +708,7 @@ fn a_board_paused_or_a_target_board_focus_hold_keeps_the_cap_in_the_board_view()
     let mut waiting = started(task("a", "Waiting", 2, 60), "dev-a", 5);
     waiting.state = TaskState::Waiting;
     waiting.wait = Some(Wait {
+        review_target: None,
         kind: WaitKind::Task,
         on: Some("sq-c".to_owned()),
         deadline: now() + TimeDelta::hours(3),
@@ -743,6 +751,7 @@ fn a_fired_wait_shows_who_answered_for_whom_and_who_supplied_input() {
     let fired = |kind, outcome, supplier: Option<&str>| {
         let mut task = started(task("a", "Port the button", 2, 30), "dev-a", 5);
         task.wait = Some(Wait {
+            review_target: None,
             kind,
             on: Some("bob".to_owned()),
             deadline: now() + TimeDelta::hours(3),

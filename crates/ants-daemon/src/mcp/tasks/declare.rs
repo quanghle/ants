@@ -35,7 +35,7 @@ impl Hub {
                     .to_owned(),
             );
         }
-        let wait = WaitSpec { kind, on, deadline };
+        let wait = WaitSpec { kind, on, deadline, review_target: None };
         self.may_write_thread(thread).await?;
         let held = self.in_hand(thread, args.task.as_deref()).await?;
         self.may_declare(thread, &held).await?;

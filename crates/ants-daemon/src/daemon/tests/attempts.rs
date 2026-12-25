@@ -121,7 +121,7 @@ impl Attempted {
     async fn declare_wait(&self, ant: &UserId, kind: WaitKind, on: &str) {
         let fence = self.task().await.live_attempt().unwrap().fence;
         let deadline = chrono::Utc::now() + chrono::TimeDelta::hours(1);
-        let wait = WaitSpec { kind, on: Some(on.to_owned()), deadline };
+        let wait = WaitSpec { review_target: None, kind, on: Some(on.to_owned()), deadline };
         let change = TaskOp::Change { task: self.task.clone(), change: TaskChange::WaitSet { wait } };
         let mut request = TaskRequest::new(&Requester::Ant(ant.clone()), change);
         request.fence = Some(fence);
@@ -183,7 +183,12 @@ impl Attempted {
 async fn fired_wake(attempted: &Attempted, bus: &Bus) -> (Envelope, String) {
     attempted.start_settled(&bus.dev).await;
     let fence = attempted.task().await.live_attempt().unwrap().fence;
-    let wait = WaitSpec { kind: WaitKind::Time, on: None, deadline: chrono::Utc::now() + chrono::TimeDelta::hours(1) };
+    let wait = WaitSpec {
+        review_target: None,
+        kind: WaitKind::Time,
+        on: None,
+        deadline: chrono::Utc::now() + chrono::TimeDelta::hours(1),
+    };
     let change = |change| {
         let mut request =
             TaskRequest::new(&Requester::Ant(bus.dev.clone()), TaskOp::Change { task: attempted.task.clone(), change });

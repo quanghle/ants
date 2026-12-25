@@ -55,7 +55,7 @@ fn parked(id: &str, ant: &str, on: &str) -> Task {
         channel: None,
         focus_seq: None,
     };
-    let wait = WaitSpec { kind: WaitKind::Task, on: Some(on.to_owned()), deadline: at(600) };
+    let wait = WaitSpec { review_target: None, kind: WaitKind::Task, on: Some(on.to_owned()), deadline: at(600) };
     let mut set = event(1, TaskChange::WaitSet { wait });
     set.fence = Some(2);
     let history = [(1, event(0, TaskChange::Created { draft })), (2, event(0, start)), (3, set)];

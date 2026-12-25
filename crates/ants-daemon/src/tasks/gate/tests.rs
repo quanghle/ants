@@ -92,6 +92,7 @@ async fn a_digest_has_no_attempt_but_a_live_thread_keeps_ownership_fence_and_the
 
     let change = TaskChange::WaitSet {
         wait: ants_proto::WaitSpec {
+            review_target: None,
             kind: ants_proto::WaitKind::Time,
             on: None,
             deadline: chrono::Utc::now() + chrono::TimeDelta::hours(1),

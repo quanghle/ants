@@ -314,7 +314,7 @@ fn a_fired_wait_wake_is_its_own_episode() {
 fn a_fired_wait_of_kind_wake_is_its_own_episode(kind: WaitKind) {
     let mut parked = due("run", ant("dev-a"), DueReason::Parked, 60);
     let on = (kind == WaitKind::Command).then(|| "scripts/check.sh (pid 7)".to_owned());
-    parked.wait = Some(WaitSpec { kind, on, deadline: Utc::now() + TimeDelta::hours(1) });
+    parked.wait = Some(WaitSpec { review_target: None, kind, on, deadline: Utc::now() + TimeDelta::hours(1) });
     let mut case = Case::new("zelda", "squid", vec![task("run")], vec![parked]);
     let stored = &mut case.boards[0].tasks[0].task;
     let wait = stored.wait.as_mut().unwrap();

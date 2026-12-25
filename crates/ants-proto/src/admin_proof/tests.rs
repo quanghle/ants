@@ -298,7 +298,12 @@ fn waiting(channel: Option<&str>, wait: Option<WaitKind>) -> Task {
     let mut events =
         vec![event(TaskChange::Created { draft: crate::TaskDraft::new("Pick the icon", 2) }), event(started)];
     if let Some(kind) = wait {
-        let wait = crate::WaitSpec { kind, on: Some("alice".into()), deadline: now() + TimeDelta::hours(1) };
+        let wait = crate::WaitSpec {
+            review_target: None,
+            kind,
+            on: Some("alice".into()),
+            deadline: now() + TimeDelta::hours(1),
+        };
         events.push(crate::TaskEvent { fence: Some(2), ..event(TaskChange::WaitSet { wait }) });
     }
     Task::fold((1..).zip(&events)).unwrap().unwrap()

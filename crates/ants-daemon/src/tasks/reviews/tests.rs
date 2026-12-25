@@ -68,7 +68,7 @@ fn waiting(head: Option<&str>, minute: i64) -> Task {
         },
     );
     task.attempt.as_mut().unwrap().fence = 5;
-    let wait = WaitSpec { kind: WaitKind::Review, on: head.map(str::to_owned), deadline: at(600) };
+    let wait = WaitSpec { review_target: None, kind: WaitKind::Review, on: head.map(str::to_owned), deadline: at(600) };
     apply(Some(&task), "sq-a", "dev-b", minute, Some(5), TaskChange::WaitSet { wait })
 }
 
@@ -687,6 +687,195 @@ fn a_wait_satisfied_by_an_automatic_round_uses_its_exact_head_and_canonical_targ
     let mut old = closed;
     old.review.as_mut().unwrap().head = Some("bbb2222".into());
     assert!(verdict_for(&task, &[old], &policy.reviews).is_none());
+}
+
+#[test]
+fn a_stored_target_wins_over_later_links_and_without_one_the_latest_link_wins() {
+    let head = "abcdef1234567890abcdef1234567890abcdef12";
+    let first = "https://hub.example/quang/ants#443";
+    let probe = "https://hub.example/quang/ants#444";
+    let mut task = waiting(Some(head), 2);
+    for url in [first, probe] {
+        task = apply(Some(&task), "sq-a", "dev-b", 3, None, pull(url));
+    }
+    let policy = board(vec![rule("code", Assignee::Ant { ant: p("dev-a") })]);
+    let of =
+        ReviewOf { aspect: "code".into(), head: Some(head.into()), pull_request: Some(first.into()), round: at(1) };
+    let review = apply(
+        None,
+        "sq-a.1",
+        "dev-b",
+        3,
+        None,
+        TaskChange::Created { draft: draft(&task, &policy.reviews[0], of, Assignee::Ant { ant: p("dev-a") }) },
+    );
+    let closed = apply(
+        Some(&review),
+        "sq-a.1",
+        "dev-a",
+        4,
+        None,
+        TaskChange::closed(Resolution::Done, "approved", Some(ReviewVerdict::Approve)),
+    );
+    assert!(verdict_for(&task, std::slice::from_ref(&closed), &policy.reviews).is_none());
+    task.wait.as_mut().unwrap().review_target = Some(first.to_owned());
+    assert!(verdict_for(&task, std::slice::from_ref(&closed), &policy.reviews).is_some());
+    task.wait.as_mut().unwrap().review_target = Some(probe.to_owned());
+    assert!(verdict_for(&task, std::slice::from_ref(&closed), &policy.reviews).is_none());
+    let mut moved = closed.clone();
+    moved.review.as_mut().unwrap().pull_request = Some(probe.to_owned());
+    moved.review.as_mut().unwrap().round = at(2);
+    task.wait.as_mut().unwrap().review_target = Some(first.to_owned());
+    assert!(verdict_for(&task, &[moved], &policy.reviews).is_some());
+    task.wait.as_mut().unwrap().review_target = None;
+    assert!(verdict_for(&task, &[closed], &policy.reviews).is_none());
+}
+
+#[test]
+fn a_same_head_replacement_waits_for_its_own_verdict_then_follows_a_reroute_to_an_older_link() {
+    let head = "abcdef1234567890abcdef1234567890abcdef12";
+    let first = "https://hub.example/quang/ants#443";
+    let replacement = "https://hub.example/quang/ants#444";
+    let mut task = waiting(Some(head), 2);
+    for url in [first, replacement] {
+        task = apply(Some(&task), "sq-a", "dev-b", 3, None, pull(url));
+    }
+    task.wait.as_mut().unwrap().review_target = Some(replacement.to_owned());
+    let policy = board(vec![rule("code", Assignee::Ant { ant: p("dev-a") })]);
+    let of =
+        ReviewOf { aspect: "code".into(), head: Some(head.into()), pull_request: Some(first.into()), round: at(1) };
+    let review = apply(
+        None,
+        "sq-a.1",
+        "dev-b",
+        3,
+        None,
+        TaskChange::Created { draft: draft(&task, &policy.reviews[0], of, Assignee::Ant { ant: p("dev-a") }) },
+    );
+    let old = apply(
+        Some(&review),
+        "sq-a.1",
+        "dev-a",
+        4,
+        None,
+        TaskChange::closed(Resolution::Done, "approved A", Some(ReviewVerdict::Approve)),
+    );
+    assert!(
+        verdict_for(&task, std::slice::from_ref(&old), &policy.reviews).is_none(),
+        "A's old verdict is not B's verdict"
+    );
+    let mut moved = review;
+    moved.review.as_mut().unwrap().pull_request = Some(replacement.to_owned());
+    moved.review.as_mut().unwrap().round = at(2);
+    assert!(verdict_for(&task, std::slice::from_ref(&moved), &policy.reviews).is_none(), "B is still open");
+    moved = apply(
+        Some(&moved),
+        "sq-a.1",
+        "dev-a",
+        4,
+        None,
+        TaskChange::closed(Resolution::Done, "approved B", Some(ReviewVerdict::Approve)),
+    );
+    assert!(verdict_for(&task, std::slice::from_ref(&moved), &policy.reviews).unwrap().contains("approved B"));
+
+    let mut rerouted = old;
+    rerouted.review.as_mut().unwrap().round = at(2);
+    rerouted.review.as_mut().unwrap().head = Some("bbbbbbb".to_owned());
+    assert!(
+        verdict_for(&task, std::slice::from_ref(&rerouted), &policy.reviews).is_none(),
+        "wrong head is not a reroute"
+    );
+    rerouted.review.as_mut().unwrap().head = Some(head.into());
+    let verdict = verdict_for(&task, std::slice::from_ref(&rerouted), &policy.reviews).unwrap();
+    assert!(verdict.contains("approved A"), "a reroute to an older linked PR supplies the verdict: {verdict}");
+    rerouted.review.as_mut().unwrap().pull_request = Some("https://hub.example/quang/ants#445".to_owned());
+    assert!(verdict_for(&task, &[rerouted], &policy.reviews).is_some(), "a current child names its target");
+}
+
+#[test]
+fn a_failed_later_duplicate_does_not_answer_the_recorded_open_target() {
+    let head = "abcdef1234567890abcdef1234567890abcdef12";
+    let open = "https://hub.example/quang/ants#443";
+    let duplicate = "https://hub.example/quang/ants#444";
+    let mut task = waiting(Some(head), 2);
+    for url in [open, duplicate] {
+        task = apply(Some(&task), "sq-a", "dev-b", 3, None, pull(url));
+    }
+    task.wait.as_mut().unwrap().review_target = Some(open.to_owned());
+    let policy = board(vec![rule("code", Assignee::Ant { ant: p("dev-a") })]);
+    let child = |id, url: &str, round| {
+        let of = ReviewOf { aspect: "code".into(), head: Some(head.into()), pull_request: Some(url.into()), round };
+        apply(
+            None,
+            id,
+            "dev-b",
+            3,
+            None,
+            TaskChange::Created { draft: draft(&task, &policy.reviews[0], of, Assignee::Ant { ant: p("dev-a") }) },
+        )
+    };
+    let failed = apply(
+        Some(&child("sq-a.1", duplicate, at(1))),
+        "sq-a.1",
+        "dev-a",
+        4,
+        None,
+        TaskChange::closed(Resolution::Failed, "a duplicate of 443", None),
+    );
+    let current = child("sq-a.2", open, at(2));
+    assert!(verdict_for(&task, &[failed.clone(), current.clone()], &policy.reviews).is_none());
+    let closed = apply(
+        Some(&current),
+        "sq-a.2",
+        "dev-a",
+        4,
+        None,
+        TaskChange::closed(Resolution::Done, "approved 443", Some(ReviewVerdict::Approve)),
+    );
+    let verdict = verdict_for(&task, &[failed, closed], &policy.reviews).unwrap();
+    assert!(verdict.contains("approved 443") && !verdict.contains("duplicate"), "{verdict}");
+}
+
+#[test]
+fn a_current_child_clearing_a_removed_target_and_selecting_an_older_link_supplies_the_verdict() {
+    let head = "abcdef1234567890abcdef1234567890abcdef12";
+    let open = "https://hub.example/quang/ants#443";
+    let probe = "https://hub.example/quang/ants#444";
+    let policy = board(vec![rule("code", Assignee::Ant { ant: p("dev-a") })]);
+    let mut task = waiting(Some(head), 2);
+    task = apply(Some(&task), "sq-a", "dev-b", 3, None, pull(open));
+    task.wait.as_mut().unwrap().review_target = Some(open.to_owned());
+    let parent = task.clone();
+    let child = |url: Option<&str>, round| {
+        let of =
+            ReviewOf { aspect: "code".into(), head: Some(head.into()), pull_request: url.map(str::to_owned), round };
+        let review = apply(
+            None,
+            "sq-a.1",
+            "dev-b",
+            3,
+            None,
+            TaskChange::Created { draft: draft(&parent, &policy.reviews[0], of, Assignee::Ant { ant: p("dev-a") }) },
+        );
+        apply(
+            Some(&review),
+            "sq-a.1",
+            "dev-a",
+            4,
+            None,
+            TaskChange::closed(Resolution::Done, "approved fine", Some(ReviewVerdict::Approve)),
+        )
+    };
+    let removed = TaskChange::ReferenceRemoved { url: open.to_owned() };
+    task = apply(Some(&task), "sq-a", "dev-b", 4, None, removed);
+    assert!(verdict_for(&task, &[child(None, at(1))], &policy.reviews).is_none(), "an older child cannot clear it");
+    assert!(verdict_for(&task, &[child(None, at(2))], &policy.reviews).unwrap().contains("approved fine"));
+
+    task.wait.as_mut().unwrap().review_target = None;
+    task = apply(Some(&task), "sq-a", "dev-b", 5, None, pull(open));
+    task = apply(Some(&task), "sq-a", "dev-b", 6, None, pull(probe));
+    assert!(verdict_for(&task, &[child(Some(open), at(1))], &policy.reviews).is_none(), "latest link is the fallback");
+    assert!(verdict_for(&task, &[child(Some(open), at(2))], &policy.reviews).unwrap().contains("approved fine"));
 }
 
 #[test]

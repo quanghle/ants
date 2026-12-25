@@ -22,7 +22,9 @@ fn event(fence: Option<u64>, change: TaskChange) -> TaskEvent {
 }
 
 fn wait(kind: WaitKind) -> TaskChange {
-    TaskChange::WaitSet { wait: WaitSpec { kind, on: None, deadline: Utc::now() + TimeDelta::days(1) } }
+    TaskChange::WaitSet {
+        wait: WaitSpec { review_target: None, kind, on: None, deadline: Utc::now() + TimeDelta::days(1) },
+    }
 }
 
 fn fired(output: &str) -> TaskChange {

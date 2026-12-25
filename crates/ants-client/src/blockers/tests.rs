@@ -95,7 +95,7 @@ fn parked(id: &str, ant: &str, seq: u64, minute: i64, on: &str) -> Vec<(u64, Tas
         channel: None,
         focus_seq: None,
     };
-    let wait = WaitSpec { kind: WaitKind::Task, on: Some(on.to_owned()), deadline: at(NOW + 600) };
+    let wait = WaitSpec { review_target: None, kind: WaitKind::Task, on: Some(on.to_owned()), deadline: at(NOW + 600) };
     let mut set = event(id, minute + 1, TaskChange::WaitSet { wait });
     set.fence = Some(seq + 1);
     vec![(seq, event(id, minute, TaskChange::Created { draft })), (seq + 1, event(id, minute, start)), (seq + 2, set)]

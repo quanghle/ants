@@ -101,6 +101,7 @@ fn wait(task: &mut Task, target: &str) {
         no_trail: None,
     });
     task.wait = Some(Wait {
+        review_target: None,
         kind: WaitKind::Task,
         on: Some(target.into()),
         deadline: at(100),

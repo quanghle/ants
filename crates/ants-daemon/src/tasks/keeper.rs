@@ -583,12 +583,17 @@ impl Keeper {
         if let Err(reason) = reviews::check_round(&view.set, board, task, &plan, pull.as_ref()) {
             return Ok(Err(reason));
         }
-        if pull.is_some()
-            && let (Some(head), TaskChange::WaitSet { wait }) = (&plan.head, &mut record.event.change)
-            && wait.on.is_none()
-        {
-            wait.on = Some(head.clone());
-            record.task.wait.as_mut().unwrap().on = Some(head.clone());
+        if let TaskChange::WaitSet { wait } = &mut record.event.change {
+            wait.review_target.clone_from(&pull);
+            if pull.is_some()
+                && let Some(head) = &plan.head
+                && wait.on.is_none()
+            {
+                wait.on = Some(head.clone());
+            }
+            let stored = record.task.wait.as_mut().unwrap();
+            stored.review_target.clone_from(&wait.review_target);
+            stored.on.clone_from(&wait.on);
         }
         Ok(Ok(()))
     }

@@ -326,6 +326,7 @@ async fn supply_input_with_human_credentials(nats: &Nats<'_>, as_ant: &Nats<'_>)
         panic!("start the attempt")
     };
     let wait = ants_proto::WaitSpec {
+        review_target: None,
         kind: ants_proto::WaitKind::Input,
         on: Some("alice".to_owned()),
         deadline: Utc::now() + chrono::TimeDelta::hours(1),
@@ -602,6 +603,7 @@ async fn blocked_work_is_named_on_boards_tasks_and_the_colony_s_blockers() {
     };
     let TaskOutcome::Applied { last: fence, .. } = asked(&a_client, &change(start, None)).await else { panic!() };
     let wait = ants_proto::WaitSpec {
+        review_target: None,
         kind: ants_proto::WaitKind::Task,
         on: Some(drop.to_string()),
         deadline: Utc::now() + chrono::TimeDelta::hours(1),

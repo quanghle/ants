@@ -32,7 +32,12 @@ impl Attempts {
         let closed = TaskChange::closed(Resolution::Done, "landed", None);
         record(js, "wt-aaa", &merged, [TaskChange::Linked { link: proof }, closed]).await;
         record(js, "wt-bbb", &running, []).await;
-        let wait = WaitSpec { kind: WaitKind::Time, on: None, deadline: Utc::now() + chrono::TimeDelta::days(1) };
+        let wait = WaitSpec {
+            review_target: None,
+            kind: WaitKind::Time,
+            on: None,
+            deadline: Utc::now() + chrono::TimeDelta::days(1),
+        };
         record(js, "wt-ccc", &parked, [TaskChange::WaitSet { wait }]).await;
         Self { merged, running, parked }
     }

@@ -147,12 +147,14 @@ impl Case {
                 entry.fence = Some(3);
                 if entry.reason == DueReason::Parked {
                     let spec = entry.wait.get_or_insert(WaitSpec {
+                        review_target: None,
                         kind: WaitKind::Time,
                         on: None,
                         deadline: Utc::now() + TimeDelta::hours(1),
                     });
                     task.state = TaskState::Waiting;
                     task.wait = Some(ants_proto::Wait {
+                        review_target: None,
                         kind: spec.kind,
                         on: spec.on.clone(),
                         deadline: spec.deadline,
@@ -369,7 +371,12 @@ fn focus_holds_reach_the_lead_with_each_relationship_and_clear_without_stalling(
         "squid",
         vec![task("focus")],
         vec![TaskDue {
-            wait: Some(WaitSpec { kind: WaitKind::Task, on: Some("sq-held".into()), deadline: ago(-60) }),
+            wait: Some(WaitSpec {
+                review_target: None,
+                kind: WaitKind::Task,
+                on: Some("sq-held".into()),
+                deadline: ago(-60),
+            }),
             ..due("focus", ant("dev-a"), DueReason::Parked, 1)
         }],
     );
@@ -476,7 +483,7 @@ fn each_state_has_its_clock() {
     let mut urgent_due = due("urgent", ant("dev-a"), DueReason::Ready, 31);
     urgent_due.priority = 1;
     let parked = |base: &str, past: i64| TaskDue {
-        wait: Some(WaitSpec { kind: WaitKind::Time, on: None, deadline: ago(past) }),
+        wait: Some(WaitSpec { review_target: None, kind: WaitKind::Time, on: None, deadline: ago(past) }),
         ..due(base, ant("dev-b"), DueReason::Parked, 300)
     };
     let tasks = ["late", "fresh", "urgent", "pooled", "young", "parked", "armed", "running", "human"]
@@ -504,7 +511,7 @@ fn each_state_has_its_clock() {
 #[test]
 fn a_stall_names_the_entry_it_comes_from_and_a_held_task_has_none() {
     let parked = TaskDue {
-        wait: Some(WaitSpec { kind: WaitKind::Time, on: None, deadline: ago(11) }),
+        wait: Some(WaitSpec { review_target: None, kind: WaitKind::Time, on: None, deadline: ago(11) }),
         ..due("parked", ant("dev-b"), DueReason::Parked, 300)
     };
     let tasks = ["late", "pooled", "parked", "held"].into_iter().map(task).collect();
@@ -605,7 +612,12 @@ fn the_boards_lead_hears_of_a_ready_task_of_an_assignee_at_its_cap() {
 #[test]
 fn the_lead_does_not_call_an_ant_at_its_cap_when_its_parked_task_waits_on_its_ready_task() {
     let mut waiting = due("waiting", ant("dev-d"), DueReason::Parked, 1);
-    waiting.wait = Some(WaitSpec { kind: WaitKind::Task, on: Some(id("ready").to_string()), deadline: ago(-60) });
+    waiting.wait = Some(WaitSpec {
+        review_target: None,
+        kind: WaitKind::Task,
+        on: Some(id("ready").to_string()),
+        deadline: ago(-60),
+    });
     let mut case = Case::new(
         "dev-c",
         "web",

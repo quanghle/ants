@@ -845,10 +845,14 @@ pub struct WaitSpec {
     pub on: Option<String>,
     /// When the wait gives up, waking its owner; a time's wait fires then.
     pub deadline: DateTime<Utc>,
+    /// The pull request the keeper resolved for a review wait, stored on the wait it arms; a requester names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_target: Option<String>,
 }
 
 impl WaitSpec {
     fn check(&self) -> Result<(), String> {
+        Self::check_target(self.kind, self.review_target.as_deref())?;
         match (self.kind, self.on.as_deref()) {
             (WaitKind::Time, None) => Ok(()),
             (WaitKind::Time, Some(_)) => Err("a wait on a time names nothing to wait on".to_owned()),
@@ -859,6 +863,16 @@ impl WaitSpec {
             (_, Some(on)) => check_field("wait reference", on),
         }
     }
+
+    fn check_target(kind: WaitKind, target: Option<&str>) -> Result<(), String> {
+        if let Some(target) = target {
+            if kind != WaitKind::Review {
+                return Err("only a wait on review has a review target".to_owned());
+            }
+            check_field("review target pull request url", target)?;
+        }
+        Ok(())
+    }
 }
 
 /// The wait a task's live attempt is parked on, kept once fired until the next one.
@@ -868,6 +882,9 @@ pub struct Wait {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on: Option<String>,
     pub deadline: DateTime<Utc>,
+    /// The pull request the keeper resolved when it armed a review wait; the author's daemon needs no forge state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_target: Option<String>,
     /// The attempt it was set under.
     pub fence: u64,
     pub set_at: DateTime<Utc>,
@@ -1237,6 +1254,9 @@ impl Task {
         }
         if let Some(output) = self.wait.as_ref().and_then(|w| w.fired.as_ref()).and_then(|f| f.output.as_ref()) {
             check_text("wait's output", output, MAX_TASK_REASON).map_err(invalid)?;
+        }
+        if let Some(wait) = &self.wait {
+            WaitSpec::check_target(wait.kind, wait.review_target.as_deref()).map_err(invalid)?;
         }
         if let Some(review) = &self.review {
             check_review(self.kind, review).map_err(invalid)?;

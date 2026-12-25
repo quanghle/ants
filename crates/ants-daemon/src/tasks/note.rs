@@ -302,6 +302,7 @@ mod tests {
     fn the_task_in_hand_on_the_thread_comes_first_with_the_rule() {
         let mut parked = entry("sq-b", DueReason::Parked, Some(2));
         parked.wait = Some(WaitSpec {
+            review_target: None,
             kind: WaitKind::PullRequest,
             on: Some("https://forge/pr/7".to_owned()),
             deadline: Utc.with_ymd_and_hms(2026, 12, 2, 9, 0, 0).unwrap(),
@@ -345,6 +346,7 @@ mod tests {
     fn a_fired_wait_on_the_thread_says_to_take_it_up_again() {
         let mut fired = entry("sq-f", DueReason::WaitFired, Some(3));
         fired.wait = Some(WaitSpec {
+            review_target: None,
             kind: WaitKind::Time,
             on: None,
             deadline: Utc.with_ymd_and_hms(2026, 12, 1, 10, 0, 0).unwrap(),

@@ -197,7 +197,7 @@ fn reassigning_a_review_releases_the_old_attempt_and_reopens_a_closed_verdict_on
     };
     let mut active = Task::apply(Some(&review), &event("sq-a.1", "dev-b", 3, start)).unwrap();
     active.attempt.as_mut().unwrap().fence = 8;
-    let wait = WaitSpec { kind: WaitKind::Time, on: None, deadline: at(30) };
+    let wait = WaitSpec { review_target: None, kind: WaitKind::Time, on: None, deadline: at(30) };
     let mut parked = event("sq-a.1", "dev-b", 4, TaskChange::WaitSet { wait });
     parked.fence = Some(8);
     let waiting = Task::apply(Some(&active), &parked).unwrap();

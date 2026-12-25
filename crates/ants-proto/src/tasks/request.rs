@@ -267,6 +267,9 @@ impl TaskRequest {
                 ..
             } => invalid("only the keeper moves a duplicate's dependents and milestone"),
             TaskOp::Change { change: TaskChange::Created { .. }, .. } => invalid("a task is created by a creation"),
+            TaskOp::Change { change: TaskChange::WaitSet { wait }, .. } if wait.review_target.is_some() => {
+                invalid("only the keeper names the pull request a review wait reviews")
+            }
             TaskOp::Change { change, .. } if change.needs_fence() && self.fence.is_none() => {
                 invalid("a change of the live attempt names its fence")
             }

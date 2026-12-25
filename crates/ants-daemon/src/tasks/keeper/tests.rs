@@ -359,6 +359,7 @@ async fn the_queue_holds_what_is_due_to_whom_and_what_each_ant_holds_as_the_log_
 
     // A wait set parks it, carrying what it waits on; the wait fired makes it due to the attempt's ant again.
     let wait = ants_proto::WaitSpec {
+        review_target: None,
         kind: ants_proto::WaitKind::PullRequest,
         on: Some("udp/solid-squid#7".to_owned()),
         deadline: Utc::now() + chrono::TimeDelta::hours(1),

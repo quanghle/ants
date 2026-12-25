@@ -171,7 +171,7 @@ async fn fire_wait(keeper: &Asker, ant: &Daemon, task: &TaskId, kind: WaitKind) 
     };
     let deadline = chrono::Utc::now() + chrono::TimeDelta::minutes(1);
     let on = (kind == WaitKind::Command).then(|| "scripts/check.sh".to_owned());
-    let wait = WaitSpec { kind, on, deadline };
+    let wait = WaitSpec { kind, on, deadline, review_target: None };
     make(keeper, change(TaskChange::WaitSet { wait })).await;
     make(keeper, change(TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None, answered_by: None })).await;
     let record = ant.stores.last(task).await.unwrap().unwrap();
@@ -494,7 +494,7 @@ async fn a_fired_wait_wakes_the_ant_again_on_its_thread_once() {
                 ask
             };
             let deadline = chrono::Utc::now() + chrono::TimeDelta::hours(1);
-            let wait = WaitSpec { kind: WaitKind::CiRun, on: Some("ci-7".to_owned()), deadline };
+            let wait = WaitSpec { review_target: None, kind: WaitKind::CiRun, on: Some("ci-7".to_owned()), deadline };
             make(&keeper, change(TaskChange::WaitSet { wait })).await;
             quiet().await;
             assert_eq!(dev_b.sent().len(), 1, "parked, nothing to wake");
@@ -510,7 +510,7 @@ async fn a_fired_wait_wakes_the_ant_again_on_its_thread_once() {
             quiet().await;
             assert_eq!(dev_b.sent().len(), 2, "woken once for the firing");
             // A wait on a person that the person answered: the answer is the ant's prompt, so no wake follows.
-            let wait = WaitSpec { kind: WaitKind::Person, on: Some("human".to_owned()), deadline };
+            let wait = WaitSpec { review_target: None, kind: WaitKind::Person, on: Some("human".to_owned()), deadline };
             make(&keeper, change(TaskChange::WaitSet { wait })).await;
             make(
                 &keeper,
@@ -555,7 +555,7 @@ async fn a_wait_that_cannot_fire_wakes_once_and_a_turn_declaring_nothing_wakes_n
             make(
                 &keeper,
                 change(TaskChange::WaitSet {
-                    wait: WaitSpec { kind: WaitKind::PullRequest, on: on.clone(), deadline },
+                    wait: WaitSpec { review_target: None, kind: WaitKind::PullRequest, on: on.clone(), deadline },
                 }),
             )
             .await;
@@ -568,8 +568,13 @@ async fn a_wait_that_cannot_fire_wakes_once_and_a_turn_declaring_nothing_wakes_n
             }
             assert_eq!(dev_b.sent().len(), 2, "woken once for the firing: {:?}", dev_b.sent());
             // Armed again and fired again is another firing: one more wake, and only one.
-            make(&keeper, change(TaskChange::WaitSet { wait: WaitSpec { kind: WaitKind::PullRequest, on, deadline } }))
-                .await;
+            make(
+                &keeper,
+                change(TaskChange::WaitSet {
+                    wait: WaitSpec { review_target: None, kind: WaitKind::PullRequest, on, deadline },
+                }),
+            )
+            .await;
             make(&keeper, change(cannot())).await;
             let sent = dev_b.until_sent(3).await;
             assert!(
@@ -600,8 +605,12 @@ async fn a_fired_wait_is_reconciled_once_across_dispatchers_and_keeps_its_starte
         request.fence = Some(fence);
         request
     };
-    let wait =
-        WaitSpec { kind: WaitKind::Time, on: None, deadline: chrono::Utc::now() + chrono::TimeDelta::minutes(1) };
+    let wait = WaitSpec {
+        review_target: None,
+        kind: WaitKind::Time,
+        on: None,
+        deadline: chrono::Utc::now() + chrono::TimeDelta::minutes(1),
+    };
     make(&keeper, change(TaskChange::WaitSet { wait })).await;
     let fire = || change(TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None, answered_by: None });
     make(&keeper, fire()).await;
@@ -656,7 +665,8 @@ async fn a_fired_wait_is_reconciled_once_across_dispatchers_and_keeps_its_starte
     }
     assert_eq!(view()[0].reconcile_attempts, 1);
 
-    let wait = WaitSpec { kind: WaitKind::Time, on: None, deadline: now + chrono::TimeDelta::minutes(1) };
+    let wait =
+        WaitSpec { review_target: None, kind: WaitKind::Time, on: None, deadline: now + chrono::TimeDelta::minutes(1) };
     make(&keeper, change(TaskChange::WaitSet { wait })).await;
     let replaced = ant.stores.due(&ant.ant).await.unwrap();
     resumed.observe_wakes(&replaced, Hold::default(), &workload).await.unwrap();
@@ -878,6 +888,7 @@ async fn a_lead_supplies_input_under_the_current_attempt_and_wait_and_wakes_it_o
             };
             let wait_on = |kind| TaskChange::WaitSet {
                 wait: WaitSpec {
+                    review_target: None,
                     kind,
                     on: Some(ants_test_support::human().to_string()),
                     deadline: chrono::Utc::now() + chrono::TimeDelta::hours(1),
@@ -956,6 +967,7 @@ async fn the_board_s_owner_supplies_input_waited_on_another_and_the_wake_and_log
             dev_b.until_sent(1).await;
             let fence = stores.last(&id).await.unwrap().unwrap().live_attempt().unwrap().fence;
             let wait = WaitSpec {
+                review_target: None,
                 kind: WaitKind::Input,
                 on: Some("bob".to_owned()),
                 deadline: chrono::Utc::now() + chrono::TimeDelta::hours(1),

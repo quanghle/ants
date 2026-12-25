@@ -43,7 +43,9 @@ fn history_lines_share_event_rendering_and_answered_for_with_the_cli() {
     };
     let mut wait = event(
         2,
-        TaskChange::WaitSet { wait: WaitSpec { kind: WaitKind::Input, on: Some("bob".into()), deadline: at(5) } },
+        TaskChange::WaitSet {
+            wait: WaitSpec { review_target: None, kind: WaitKind::Input, on: Some("bob".into()), deadline: at(5) },
+        },
     );
     wait.fence = Some(11);
     let supplied = event(3, TaskChange::InputSupplied { input: "text".into(), revision: 1 });
@@ -91,6 +93,7 @@ fn fired_review() -> (Task, ColonyEntry, ants_proto::WakeRecord) {
         no_trail: None,
     });
     let wait = Wait {
+        review_target: None,
         kind: WaitKind::Review,
         on: Some("head".to_owned()),
         deadline: at(50),

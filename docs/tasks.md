@@ -867,7 +867,10 @@ each append to the task log, at its start and every minute. The ant's own daemon
   tail as quoted data from outside trust.
 - **Reviews:** a review task of a pull request whose reviewer the forge records as having reviewed its head commit closes by
   the keeper as `done` with that verdict (`approve` or `changes`), so the author's wait on review fires with no one
-  posting on the board.
+  posting on the board. The keeper selects the target when several pull requests are linked and records it on the
+  wait as it arms it. A review child of the wait's round and head overrides that target, including when it names no
+  pull request; without a current child the author's daemon uses the recorded target, then the latest link. It
+  observes their verdicts in the task log and needs no forge credentials.
 - **A key that is missing** means the item is gone (`cannot_fire`) only when the forge's `meta.<source>` says it covers
   the time the wait was set and was put less than 5 minutes ago, both by the clock of the NATS server; until then the wait
   pends, so a forge not yet synced, down or restored from a backup moves no wait. For a URL of another account than the
@@ -1018,13 +1021,18 @@ link with `remove_reference` ([References](#references)). Give the pull request 
 as `pull_request` (`{"kind": "review", "on": HEAD, "pull_request": URL}`), or link it with a `pull_request` wait's
 `result`. A pull request linked while a review is
 open reaches it, whatever the task waits on then; the reply to a wait on review says when the task links none. The
+keeper records the selected pull request on the wait it arms, so the author's daemon can judge its verdicts from the
+task log without forge-state access, including when several pull requests are linked. A review child in the wait's
+round and at its head supplies the target, including none when a link is removed; otherwise the recorded target, then
+the latest link, is used. The keeper can select an older pull request when a newer probe closes unlanded. The
 reviewer's daemon starts it beside the task it builds; the reviewer posts the verdict on the pull request the review
 names (on the change's own, where it names none), then closes it with `task_done` `done` and its verdict, `approve`
 or `changes`, the reason saying what to change for `changes`; `failed` says the review could not be made, not that
 changes are needed. `done` without a verdict is refused on a review, and a verdict on any other kind. A review closed
 on the board alone leaves the forge's own approval rules waiting. The author's wait fires once every review of the
 round is closed, or at the first one asking for changes or failed, its output one line per review naming its verdict,
-or that it was not made, with the reason. A task closed closes its open reviews `failed`, not made. A review is the reviewer's task like any other: the turn-end rule holds, and `task_release` sends it to the
+or that it was not made, with the reason. The author's daemon needs no forge credentials to observe those verdicts,
+even when the task links several pull requests. A task closed closes its open reviews `failed`, not made. A review is the reviewer's task like any other: the turn-end rule holds, and `task_release` sends it to the
 author's lead. A wait on review is refused on a board without a policy. No requester creates a review task; only the
 keeper does.
 

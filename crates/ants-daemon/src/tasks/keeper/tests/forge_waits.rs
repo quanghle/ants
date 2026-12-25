@@ -22,6 +22,23 @@ use crate::hub::{Finding, Object, Problem};
 
 const BASE: &str = "https://hub.example";
 
+fn enforced_author() -> Option<NatsServer> {
+    let rights = ants_proto::Permissions::for_user(&p("dev-b"), ants_proto::Role::Ant);
+    NatsServer::start_with(|_| {
+        format!(
+            r#"authorization {{
+                users: [
+                    {{ user: "setup", password: "setup" }},
+                    {{ user: "dev-b", password: "dev-b", permissions: {{ publish: {:?}, subscribe: {:?} }} }}
+                ]
+            }}
+            no_auth_user: setup
+            "#,
+            rights.publish, rights.subscribe
+        )
+    })
+}
+
 /// Make the bucket, as `ants init` does.
 async fn with_forge_state(js: &jetstream::Context) {
     crate::hub::apply(js, &Finding { object: Object::ForgeState, problem: Problem::Missing }).await.unwrap();
@@ -491,7 +508,7 @@ async fn automatic_review_does_not_carry_a_failed_child_to_a_new_head() {
         TaskChange::closed(Resolution::Done, "new head approved", Some(ReviewVerdict::Approve)),
     );
     applied(Some(colony.keeper.answer(&close).await.unwrap()));
-    colony.fires_review(&task).await;
+    Box::pin(colony.fires_review(&task)).await;
     let (_, output) = colony.fired(&task).await;
     assert!(output.contains("new head approved"), "{output}");
     assert!(!output.contains("not made"), "{output}");
@@ -513,7 +530,7 @@ async fn a_closed_standalone_review_keeps_its_verdict_and_the_linked_wait_fires_
         TaskChange::closed(Resolution::Done, "standalone approved", Some(ReviewVerdict::Approve)),
     );
     applied(Some(colony.keeper.answer(&close).await.unwrap()));
-    colony.fires_review(&task).await;
+    Box::pin(colony.fires_review(&task)).await;
     let (_, output) = colony.fired(&task).await;
     assert!(output.contains("standalone approved"), "{output}");
     let fence = colony.task_now(&task).await.live_attempt().unwrap().fence;
@@ -537,7 +554,7 @@ async fn a_closed_standalone_review_keeps_its_verdict_and_the_linked_wait_fires_
         TaskChange::closed(Resolution::Done, "linked approved", Some(ReviewVerdict::Approve)),
     );
     applied(Some(colony.keeper.answer(&close).await.unwrap()));
-    colony.fires_review(&task).await;
+    Box::pin(colony.fires_review(&task)).await;
     let (_, output) = colony.fired(&task).await;
     assert!(output.contains("linked approved"), "{output}");
     assert!(!output.contains("standalone"), "{output}");
@@ -567,7 +584,7 @@ async fn an_abbreviated_review_wait_renews_its_timestamp_and_fires_after_approva
         TaskChange::closed(Resolution::Done, "abbreviated approved", Some(ReviewVerdict::Approve)),
     );
     applied(Some(colony.keeper.answer(&close).await.unwrap()));
-    colony.fires_review(&task).await;
+    Box::pin(colony.fires_review(&task)).await;
     let (_, output) = colony.fired(&task).await;
     assert!(output.contains("abbreviated approved"), "{output}");
 }
@@ -1498,6 +1515,29 @@ impl Colony {
         Self { client, js, stores, keeper, judging }
     }
 
+    async fn author(&self, server: &NatsServer) -> (async_nats::Client, jetstream::Context) {
+        let ant = p("dev-b");
+        let client = async_nats::ConnectOptions::with_user_and_password("dev-b".to_owned(), "dev-b".to_owned())
+            .custom_inbox_prefix(ants_proto::inbox_prefix(&ant))
+            .request_timeout(Some(Duration::from_secs(2)))
+            .connect(&server.url)
+            .await
+            .unwrap();
+        (client.clone(), jetstream::new(client))
+    }
+
+    async fn denied_forge(&self, author: &jetstream::Context) {
+        let rights = ants_proto::Permissions::for_user(&p("dev-b"), ants_proto::Role::Ant);
+        assert!(!rights.publishes("$JS.API.DIRECT.GET.KV_ants_forge_state"));
+        let kv = crate::records::direct_kv::DirectKv::whole(author, None, FORGE_STATE_BUCKET).await.unwrap();
+        let err = kv.get("meta.s1").await.unwrap_err();
+        let text = format!("{err:#}").to_lowercase();
+        assert!(text.contains("permissions violation") || text.contains("timed out"), "{err:#}");
+        assert!(
+            self.stores.tasks.whole_bucket(FORGE_STATE_BUCKET).await.unwrap().get("meta.s1").await.unwrap().is_some()
+        );
+    }
+
     async fn judge(js: &jetstream::Context) -> (std::sync::Arc<Keeper>, tokio::task::JoinHandle<()>) {
         let keeper = std::sync::Arc::new(Keeper::open(js, None).await.unwrap());
         let (k, j) = (keeper.clone(), js.clone());
@@ -1523,7 +1563,12 @@ impl Colony {
     }
 
     async fn park(&self, task: &TaskId, fence: u64, kind: WaitKind, on: Option<&str>) {
-        let wait = WaitSpec { kind, on: on.map(str::to_owned), deadline: Utc::now() + chrono::TimeDelta::hours(1) };
+        let wait = WaitSpec {
+            review_target: None,
+            kind,
+            on: on.map(str::to_owned),
+            deadline: Utc::now() + chrono::TimeDelta::hours(1),
+        };
         let mut ask = change(&ant("dev-b"), task, TaskChange::WaitSet { wait });
         ask.fence = Some(fence);
         applied(Some(self.keeper.answer(&ask).await.unwrap()));
@@ -1531,7 +1576,12 @@ impl Colony {
 
     /// Why the keeper refuses to park the task on a wait of `kind` on `on`.
     async fn refused_wait(&self, task: &TaskId, fence: u64, kind: WaitKind, on: &str) -> String {
-        let wait = WaitSpec { kind, on: Some(on.to_owned()), deadline: Utc::now() + chrono::TimeDelta::hours(1) };
+        let wait = WaitSpec {
+            review_target: None,
+            kind,
+            on: Some(on.to_owned()),
+            deadline: Utc::now() + chrono::TimeDelta::hours(1),
+        };
         let mut ask = change(&ant("dev-b"), task, TaskChange::WaitSet { wait });
         ask.fence = Some(fence);
         match self.keeper.answer(&ask).await.unwrap() {
@@ -1552,25 +1602,34 @@ impl Colony {
     }
 
     async fn fires_review(&self, task: &TaskId) {
+        Box::pin(self.fires_review_as(task, None)).await;
+    }
+
+    async fn fires_review_as(&self, task: &TaskId, author: Option<(&async_nats::Client, &jetstream::Context)>) {
         use crate::tasks::attempts::{Attempts, Events, lost};
         use crate::tasks::waits::checker::{Checker, Remote};
         let ant = p("dev-b");
         let marks = crate::bus::ensure_attempts(&self.js, None, &ant).await.unwrap();
+        let (js, stores, keeping, requests) = if let Some((client, js)) = author {
+            let stores = Stores::open(js, None).await.unwrap();
+            let (keeper, serving) = (self.keeper.clone(), self.client.clone());
+            let requests = tokio::spawn(async move { serve_requests(&serving, &keeper).await.unwrap() });
+            tokio::task::yield_now().await;
+            self.client.flush().await.unwrap();
+            (js, stores, Keeping::signer(client.clone()), Some(requests))
+        } else {
+            (&self.js, self.stores.clone(), Keeping::local(self.client.clone(), self.js.clone(), None), None)
+        };
         let sent = crate::tasks::attempts::tests::Sent::default();
-        let wakes = crate::provider::wake::OwnWakes::of(
-            &ant,
-            &self.js,
-            sent.outbox(),
-            crate::pool::SessionStore::memory(),
-            marks,
-        );
+        let wakes =
+            crate::provider::wake::OwnWakes::of(&ant, js, sent.outbox(), crate::pool::SessionStore::memory(), marks);
         let (launch, _, _) = crate::pool::fake::launch();
         let pool = crate::pool::Pool::new(launch, crate::pool::SessionStore::memory(), 1, Duration::from_secs(60));
         let before = lost::Before::none("run-m1");
         let attempts = Attempts {
             ant: &ant,
-            stores: self.stores.clone(),
-            keeping: Keeping::local(self.client.clone(), self.js.clone(), None),
+            stores,
+            keeping,
             machine: "m1".parse().unwrap(),
             wakes,
             pool: &pool,
@@ -1578,23 +1637,21 @@ impl Colony {
             command_wait: Duration::from_secs(60),
             before: &before,
         };
-        let due = self.stores.due(&ant).await.unwrap();
+        let due = attempts.stores.due(&ant).await.unwrap();
         let (_sender, entries) = tokio::sync::watch::channel(due);
         let workdir = std::env::temp_dir();
         let env = std::collections::BTreeMap::new();
-        let checker = Checker {
-            attempts: &attempts,
-            js: &self.js,
-            entries,
-            workdir: &workdir,
-            env: &env,
-            remote: Remote::default(),
-        };
+        let checker =
+            Checker { attempts: &attempts, js, entries, workdir: &workdir, env: &env, remote: Remote::default() };
         tokio::select! {
             () = Box::pin(checker.run()) => panic!("checker stopped"),
             task = self.until(task, "the review wait to fire", |t| t.wait.as_ref().is_some_and(|w| !w.is_armed())) => {
                 assert_eq!(task.wait.unwrap().fired.unwrap().outcome, WaitOutcome::Fired);
             }
+        }
+        if let Some(requests) = requests {
+            requests.abort();
+            let _ = requests.await;
         }
     }
 
@@ -2047,8 +2104,9 @@ async fn an_approval_merging_its_pull_request_at_once_leaves_the_wait_on_review_
 /// on review is taken, its review names the open pull request and closes with its verdict.
 #[tokio::test]
 async fn a_review_skips_a_later_linked_pull_request_closed_unlanded() {
-    let Some(server) = NatsServer::start() else { return };
+    let Some(server) = enforced_author() else { return };
     let colony = Colony::start(&server).await;
+    let (author, author_js) = colony.author(&server).await;
     let js = &colony.js;
     announce(js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
     let mut board = colony.stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
@@ -2064,6 +2122,7 @@ async fn a_review_skips_a_later_linked_pull_request_closed_unlanded() {
     put(js, "pull.quang.ants.8", &probe).await;
 
     colony.park(&task, fence, WaitKind::Review, Some("abc1234ffff")).await;
+    assert_eq!(colony.task_now(&task).await.wait.unwrap().review_target, Some(pull_url(7)));
     let reviews = colony.stores.descendants(&task).await.unwrap();
     assert_eq!(reviews.len(), 1);
     let of = reviews[0].review.as_ref().unwrap();
@@ -2085,7 +2144,11 @@ async fn a_review_skips_a_later_linked_pull_request_closed_unlanded() {
     close.thread_id = Some(thread());
     applied(Some(colony.keeper.answer(&close).await.unwrap()));
     assert_eq!(colony.task_now(&review).await.verdict, Some(ReviewVerdict::Approve));
-    colony.fires_review(&task).await;
+    colony.denied_forge(&author_js).await;
+    Box::pin(colony.fires_review_as(&task, Some((&author, &author_js)))).await;
+    let (outcome, output) = colony.fired(&task).await;
+    assert_eq!(outcome, WaitOutcome::Fired);
+    assert!(output.contains("approved at abc1234ffff"), "{output}");
 }
 
 /// A pull request the forge has not published, of a repository it holds or of a new one, is waited for while the
@@ -2095,8 +2158,9 @@ async fn a_review_skips_a_later_linked_pull_request_closed_unlanded() {
 /// removed by exact URL.
 #[tokio::test]
 async fn a_review_passes_over_a_linked_pull_request_the_forge_covers_and_does_not_hold() {
-    let Some(server) = NatsServer::start() else { return };
+    let Some(server) = enforced_author() else { return };
     let colony = Colony::start(&server).await;
+    let (author, author_js) = colony.author(&server).await;
     let js = &colony.js;
     announce(js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
     let mut board = colony.stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
@@ -2127,6 +2191,7 @@ async fn a_review_passes_over_a_linked_pull_request_the_forge_covers_and_does_no
     announce(js, "s1", covered).await;
 
     colony.park(&task, fence, WaitKind::Review, Some("abc1234ffff")).await;
+    assert_eq!(colony.task_now(&task).await.wait.unwrap().review_target, Some(pull_url(7)));
     let reviews = colony.stores.descendants(&task).await.unwrap();
     assert_eq!(reviews.len(), 1);
     assert_eq!(reviews[0].review.as_ref().unwrap().pull_request, Some(pull_url(7)));
@@ -2156,11 +2221,65 @@ async fn a_review_passes_over_a_linked_pull_request_the_forge_covers_and_does_no
         change(&ant("dev-a"), review, TaskChange::closed(Resolution::Done, "approved", Some(ReviewVerdict::Approve)));
     (close.fence, close.thread_id) = (Some(review_fence), Some(thread()));
     applied(Some(colony.keeper.answer(&close).await.unwrap()));
-    colony.fires_review(&task).await;
+    colony.denied_forge(&author_js).await;
+    Box::pin(colony.fires_review_as(&task, Some((&author, &author_js)))).await;
+    let (outcome, output) = colony.fired(&task).await;
+    assert_eq!(outcome, WaitOutcome::Fired);
+    assert!(output.contains("dev-a: approved"), "{output}");
     let mut remove = change(&ant("dev-b"), &alone, TaskChange::ReferenceRemoved { url: wrong.clone() });
     remove.fence = Some(alone_fence);
     applied(Some(colony.keeper.answer(&remove).await.unwrap()));
     assert!(colony.task_now(&alone).await.links.is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_duplicate_review_never_answers_the_wait_on_the_open_pull_at_the_same_head() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    policy(&colony.stores, &[("code", "dev-a")]).await;
+    announce(&colony.js, "s1", Utc::now() - chrono::TimeDelta::hours(1)).await;
+    let (task, fence) = colony.task("Review the open pull, not its failed duplicate").await;
+    colony.link(&task, fence, &pull_url(443)).await;
+    colony.link(&task, fence, &pull_url(444)).await;
+    let head = "abcdef1234567890abcdef1234567890abcdef12";
+    let mut first = pull_value("s1", 443, "open", &[], json!([]));
+    first["head"] = head.into();
+    let mut duplicate = pull_value("s1", 444, "open", &[], json!([]));
+    duplicate["head"] = head.into();
+    put(&colony.js, "pull.quang.ants.443", &first).await;
+    put(&colony.js, "pull.quang.ants.444", &duplicate).await;
+    colony.park(&task, fence, WaitKind::Review, Some(head)).await;
+    let old_wait = colony.task_now(&task).await.wait.unwrap();
+    assert_eq!(old_wait.review_target, Some(pull_url(444)));
+    let failed = colony.stores.descendants(&task).await.unwrap().remove(0);
+    assert_eq!(failed.review.as_ref().unwrap().pull_request, Some(pull_url(444)));
+    let close = change(&human(), &failed.id, TaskChange::closed(Resolution::Failed, "a duplicate of 443", None));
+    applied(Some(colony.keeper.answer(&close).await.unwrap()));
+    duplicate["state"] = "closed".into();
+    put(&colony.js, "pull.quang.ants.444", &duplicate).await;
+    colony.park(&task, fence, WaitKind::Review, Some(head)).await;
+    let waiting = colony.task_now(&task).await;
+    let wait = waiting.wait.as_ref().unwrap();
+    assert_eq!(wait.review_target, Some(pull_url(443)));
+    assert_ne!(wait.set_at, old_wait.set_at);
+    let children = colony.stores.descendants(&task).await.unwrap();
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[0].state, TaskState::Failed);
+    assert_eq!(children[1].state, TaskState::Open);
+    assert_eq!(children[1].review.as_ref().unwrap().pull_request, Some(pull_url(443)));
+    let board = colony.stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
+    assert!(crate::tasks::reviews::verdict_for(&waiting, &children, &board.reviews).is_none());
+    assert!(colony.task_now(&task).await.wait.unwrap().is_armed());
+    let close = change(
+        &ant("dev-a"),
+        &children[1].id,
+        TaskChange::closed(Resolution::Done, "open pull approved", Some(ReviewVerdict::Approve)),
+    );
+    applied(Some(colony.keeper.answer(&close).await.unwrap()));
+    Box::pin(colony.fires_review(&task)).await;
+    let (outcome, output) = colony.fired(&task).await;
+    assert_eq!(outcome, WaitOutcome::Fired);
+    assert!(output.contains("open pull approved") && !output.contains("duplicate"), "{output}");
 }
 
 #[tokio::test]
@@ -2221,6 +2340,7 @@ async fn review_wait_reroutes_after_a_push_and_refuses_an_impossible_round() {
         pull["last_pusher"] = json!(pusher);
         put(js, "pull.quang.ants.7", &pull).await;
         let wait = WaitSpec {
+            review_target: None,
             kind: WaitKind::Review,
             on: Some("0000001".to_owned()),
             deadline: Utc::now() + chrono::TimeDelta::hours(1),
@@ -2255,6 +2375,7 @@ async fn a_review_wait_on_a_head_with_no_verified_pusher_is_refused_naming_a_new
     let before = colony.task_now(&task).await;
     let ask = || {
         let wait = WaitSpec {
+            review_target: None,
             kind: WaitKind::Review,
             on: Some("abc1234ffff".to_owned()),
             deadline: Utc::now() + chrono::TimeDelta::hours(1),
@@ -2523,6 +2644,7 @@ async fn a_pull_request_of_the_forge_is_stored_as_account_repo_and_number_whatev
         format!("{BASE}/quang/ants/issues/7"),
     ] {
         let wait = WaitSpec {
+            review_target: None,
             kind: WaitKind::PullRequest,
             on: Some(wrong.clone()),
             deadline: Utc::now() + chrono::TimeDelta::hours(1),
@@ -2959,6 +3081,7 @@ async fn mixed_cycle_refused_at_registration_and_reported_once_on_replay() {
     colony.link(&b, fb, &pull_url(236)).await;
     colony.park(&a, fa, WaitKind::Task, Some(b.as_str())).await;
     let wait = WaitSpec {
+        review_target: None,
         kind: WaitKind::PullRequest,
         on: Some(pr.clone()),
         deadline: Utc::now() + chrono::TimeDelta::hours(1),
@@ -3053,6 +3176,7 @@ async fn repair_preserves_the_note_on_the_numeric_cycle_root() {
     let mut view = View::default();
     view.catch_up(&colony.stores.tasks).await.unwrap();
     let wait = WaitSpec {
+        review_target: None,
         kind: WaitKind::Task,
         on: Some(second.to_string()),
         deadline: Utc::now() + chrono::TimeDelta::hours(1),

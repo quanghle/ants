@@ -277,7 +277,12 @@ pub(super) async fn park(
     watching: Watching,
 ) {
     let wait_for = TimeDelta::from_std(attempts.command_wait).unwrap_or(COMMAND_WAIT_MAX).min(COMMAND_WAIT_MAX);
-    let wait = WaitSpec { kind: WaitKind::Command, on: Some(on_text(background)), deadline: Utc::now() + wait_for };
+    let wait = WaitSpec {
+        review_target: None,
+        kind: WaitKind::Command,
+        on: Some(on_text(background)),
+        deadline: Utc::now() + wait_for,
+    };
     let Some(token) = attempts.ask_of_wait(held, TaskChange::WaitSet { wait }).await else {
         attempts.pool.keep_background_watch(&held.thread, harness, None);
         return;

@@ -229,7 +229,7 @@ impl Attempts<'_> {
             losses.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let start = |event: Event| {
                 crate::sync::boxed(|| async move {
-                    let settled = self.handle(&event).await;
+                    let settled = Box::pin(self.handle(&event)).await;
                     (event, settled)
                 })
             };
@@ -307,7 +307,8 @@ impl Attempts<'_> {
         tracing::debug!(?event, "an event of the ant's attempts");
         match event {
             Event::TurnEnded { thread, started, wake, end, background, harness } => {
-                return self.turn_ended(thread, *started, wake.as_deref(), end.clone(), background, *harness).await;
+                return Box::pin(self.turn_ended(thread, *started, wake.as_deref(), end.clone(), background, *harness))
+                    .await;
             }
             Event::Gone { thread, at } => {
                 self.before.failed_gone(thread, *at).await;

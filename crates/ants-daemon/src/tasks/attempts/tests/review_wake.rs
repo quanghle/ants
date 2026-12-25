@@ -21,6 +21,7 @@ async fn review_completion_outruns_the_old_turn_end_and_wakes_the_live_fence_onc
     attempts.remind(&running).await;
     let park = |head: &str| TaskChange::WaitSet {
         wait: WaitSpec {
+            review_target: None,
             kind: WaitKind::Review,
             on: Some(head.to_owned()),
             deadline: chrono::Utc::now() + chrono::TimeDelta::hours(1),
@@ -135,6 +136,7 @@ async fn a_turn_begun_after_the_review_wake_was_sent_is_reminded_then_stalled() 
     board.reviews = vec![ReviewRule { aspect: "code".into(), by: Assignee::Ant { ant: p("dev-a") }, alternate: None }];
     fx.stores.boards.put(task.board().as_str(), serde_json::to_vec(&board).unwrap()).await.unwrap();
     let wait = WaitSpec {
+        review_target: None,
         kind: WaitKind::Review,
         on: Some("aaa1111".to_owned()),
         deadline: chrono::Utc::now() + chrono::TimeDelta::hours(1),

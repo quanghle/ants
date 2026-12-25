@@ -16,7 +16,12 @@ use crate::tasks::keeper::tests::applied;
 async fn parked(fx: &Fixture) -> (TaskId, u64, ThreadId, u64) {
     let (task, fence, thread) = fx.started("Run the checks", "m1").await;
     let deadline = Utc::now() + TimeDelta::hours(1);
-    let wait = WaitSpec { kind: WaitKind::Command, on: Some("scripts/check.sh (pid 7)".to_owned()), deadline };
+    let wait = WaitSpec {
+        review_target: None,
+        kind: WaitKind::Command,
+        on: Some("scripts/check.sh (pid 7)".to_owned()),
+        deadline,
+    };
     let token = match fx.ask(&task, fence, TaskChange::WaitSet { wait }).await {
         Some(ants_proto::TaskOutcome::Applied { last, .. }) => last,
         other => panic!("{other:?} rather than applied"),
@@ -68,7 +73,8 @@ async fn the_end_of_commands_whose_wait_was_replaced_fires_nothing() {
     let Some(fx) = Fixture::start().await else { return };
     let (task, fence, thread, token) = parked(&fx).await;
     let deadline = Utc::now() + TimeDelta::hours(1);
-    let wait = WaitSpec { kind: WaitKind::Command, on: Some("scripts/e2e.sh".to_owned()), deadline };
+    let wait =
+        WaitSpec { review_target: None, kind: WaitKind::Command, on: Some("scripts/e2e.sh".to_owned()), deadline };
     applied(fx.ask(&task, fence, TaskChange::WaitSet { wait }).await);
 
     background_ended(&fx.attempts(), &thread, token, BackgroundEnd::Ended).await;
@@ -84,7 +90,8 @@ async fn the_daemon_s_own_wait_never_replaces_one_declared_meanwhile() {
     let (task, fence, thread) = fx.started("Declared by the next turn", "m1").await;
     let attempts = fx.attempts();
     let held = attempts.held_on(&thread).await.unwrap();
-    let wait = WaitSpec { kind: WaitKind::Time, on: None, deadline: Utc::now() + TimeDelta::hours(1) };
+    let wait =
+        WaitSpec { review_target: None, kind: WaitKind::Time, on: None, deadline: Utc::now() + TimeDelta::hours(1) };
     applied(fx.ask(&task, fence, TaskChange::WaitSet { wait }).await);
 
     let command = Background { pid: 7, start: 1, command: "scripts/check.sh".to_owned(), lineage: None };
@@ -129,7 +136,7 @@ fn only_a_fired_wait_on_commands_is_left_to_this_module() {
         thread: None,
         since: Utc::now(),
         fence: Some(3),
-        wait: Some(WaitSpec { kind, on: None, deadline: Utc::now() }),
+        wait: Some(WaitSpec { review_target: None, kind, on: None, deadline: Utc::now() }),
         dispatch_rank: 0,
         focus_seq: 0,
     };

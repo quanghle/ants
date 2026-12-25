@@ -111,8 +111,12 @@ async fn a_reopened_review_on_the_same_thread_requires_its_replacement_attempt_s
     }
     let (_, parent_fence) = applied(asker.ask(&change(&ant("dev-a"), &parent, start)).await.unwrap());
     let park = |head| {
-        let wait =
-            WaitSpec { kind: WaitKind::Review, on: Some(head), deadline: Utc::now() + chrono::TimeDelta::hours(1) };
+        let wait = WaitSpec {
+            review_target: None,
+            kind: WaitKind::Review,
+            on: Some(head),
+            deadline: Utc::now() + chrono::TimeDelta::hours(1),
+        };
         let mut request = change(&ant("dev-a"), &parent, TaskChange::WaitSet { wait });
         request.fence = Some(parent_fence);
         request

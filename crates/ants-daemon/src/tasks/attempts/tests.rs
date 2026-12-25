@@ -194,6 +194,7 @@ fn dev_b() -> &'static UserId {
 
 fn person_wait() -> WaitSpec {
     WaitSpec {
+        review_target: None,
         kind: WaitKind::Person,
         on: Some("quang".to_owned()),
         deadline: chrono::Utc::now() + chrono::TimeDelta::hours(1),

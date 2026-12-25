@@ -140,6 +140,13 @@ solely as the last pusher or task worker requires a policy correction before the
 The keeper rechecks armed review waits during its 60-second repair cycle. Ordinary pull and check waits continue
 to read the same pull record.
 
+When a review wait is armed, the keeper records the resolved pull request on the wait itself, in the same task-log
+write as the requested head. The author's daemon reads that target from the task log to judge its review children;
+it never reads forge state, even when the task links several pull requests. A review child of this round, at its
+head, supplies the target, including when it names none after a link is removed. Otherwise the recorded target wins,
+then the latest linked pull request. The keeper can reroute a round to an older linked pull request when a newer
+probe closes unlanded.
+
 For an Anthub rollout, verify that the deployed forge publishes both members on existing open pulls and new pushes
 before upgrading the signer. Inventory named rules on each board with `ants board list --json` and `ants board show PREFIX --json`.
 For Solid Squid, apply `--review design=ant:impa,ant:zelda --review code=team:solid-squid` when the colony
@@ -409,8 +416,12 @@ In `crates/ants-daemon/src/tasks/waits/checker.rs` (`pull_request.rs` and `ci_ru
     as today until a link appears.
 - **`WaitKind::CiRun`:** when `RunRef::parse_bus(on)` matches `https://HOST/ACCOUNT/REPO/runs/ID`, `Checker` returns
   `Look::Waits` (deadline only) and **never** invokes `ci-run`.
-- **`WaitKind::Review`:** unchanged. `Checker::on_review` watches `TASKS_BUCKET` for review children closing; when the
-  keeper auto-closes a review child from `ants_forge_state`, `Checker::on_review` wakes the author immediately.
+- **`WaitKind::Review`:** `Checker::on_review` watches `TASKS_BUCKET` for review children closing, never reading
+  `ants_forge_state`. The keeper alone resolves the target from forge state when several pull requests are linked and
+  records it on the wait in the same write that arms it. A review child of the wait's round and head overrides that
+  target, including when it names no pull request; without a current child the checker uses the recorded target, then
+  the latest link. When the keeper auto-closes a child from forge state, `Checker::on_review` wakes the author
+  immediately.
 - **GitHub and Forgejo:** completely unchanged—still checked by `pr-blocked` and `ci-run` trails in `Checker`.
 
 ---
@@ -598,8 +609,9 @@ For each review entry `{ reviewer, verdict, sha, at, body?, truncated? }`:
   reviewers with no daemon and ant reviewers who reviewed directly on anthub close cleanly without tripping an ant-side
   MCP trail refusal; `reason` is `"approved on {url} at {sha}"` or `"changes requested on {url} at {sha}: {quoted_body}"`,
   redacted and bounded to `MAX_TASK_REASON`).
-- Once `TASKS_BUCKET` records the closed review child, the author's daemon's existing `Checker::on_review` wakes the
-  author's `WaitKind::Review` immediately with all review verdicts.
+- Once `TASKS_BUCKET` records the closed review child, the author's daemon's `Checker::on_review` wakes the author's
+  `WaitKind::Review` immediately with all review verdicts. It reads only the waiting task and its children, including
+  the target the keeper selected; it never needs forge credentials, even when the task links several pull requests.
 
 ### Notice deduplication (zero double-wake with `ANTS_FORGE`)
 

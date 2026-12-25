@@ -1599,7 +1599,7 @@ impl Attempts<'_> {
         }
         self.before.stops.load_pending().await;
         self.resolve_pending().await;
-        let settled = self.take_held().await;
+        let settled = Box::pin(self.take_held()).await;
         if settled {
             self.before.forget_stop().await;
         }

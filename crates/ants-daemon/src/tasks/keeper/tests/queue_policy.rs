@@ -480,6 +480,7 @@ async fn a_live_attempt_and_a_fired_wait_keep_their_entries_on_a_task_the_focus_
     let run_fence = ok(&keeper, &dev, &running, started("dev-b"), None).await;
     let wake_fence = ok(&keeper, &dev, &woken, started("dev-b"), None).await;
     let wait = ants_proto::WaitSpec {
+        review_target: None,
         kind: ants_proto::WaitKind::PullRequest,
         on: Some("udp/solid-squid#7".to_owned()),
         deadline: Utc::now() + chrono::TimeDelta::hours(1),
