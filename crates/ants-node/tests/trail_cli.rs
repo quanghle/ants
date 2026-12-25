@@ -229,7 +229,7 @@ async fn a_run_stopped_from_the_cli_resumes_with_raised_limits_and_is_followed_t
     assert!(stopped.status.success(), "{}", text(&stopped.stderr));
     let stdout = text(&stopped.stdout);
     assert!(stdout.starts_with(&format!("stopped run {run} on lead: ")), "{stdout}");
-    assert!(stdout.contains(&format!("  dev message {0}: ants withdraw dev {0}\n", first.id)), "{stdout}");
+    assert!(stdout.contains(&format!("  dev message {0} (queued): ants withdraw dev {0}\n", first.id)), "{stdout}");
     let followed = output(ants(&server, &dir, &["trail", "show", &run, "--follow"])).await;
     assert!(!followed.status.success());
     let stderr = text(&followed.stderr);

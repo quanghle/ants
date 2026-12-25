@@ -3,9 +3,9 @@
 
 use ants_proto::provider::{Origin, Starter};
 use ants_proto::{
-    Envelope, MAX_TRAIL_ARGS, MAX_TRAIL_PHASES, MAX_TRAIL_SCRIPT, Navigation, NavigationKind, PendingCall, RunId,
-    RunLimit, RunState, StepStage, ThreadId, TrailFunction, TrailLeg, TrailLimits, TrailName, TrailRun, TrailSource,
-    TrailStart, Unresumable, UserId, WaitingStep, check_goal, step_phase,
+    Envelope, MAX_TRAIL_ARGS, MAX_TRAIL_PHASES, MAX_TRAIL_SCRIPT, MessageMark, Navigation, NavigationKind, PendingCall,
+    RunId, RunLimit, RunState, StepStage, ThreadId, TrailFunction, TrailLeg, TrailLimits, TrailName, TrailRun,
+    TrailSource, TrailStart, Unresumable, UserId, WaitingStep, check_goal, step_phase,
 };
 use ants_trail::Run;
 use anyhow::Result;
@@ -190,55 +190,80 @@ impl Trails {
         self.start(start).await
     }
 
-    /// Stop a run for `by`: it sends no further step, ignores the replies of the steps it waited on and withdraws
-    /// those it sent itself, and its child runs stop too. Returns the steps to other ants they waited on, for `by` to
-    /// withdraw. A pass in flight ends first, so none gives up steps of the run the stop does not list meanwhile.
+    /// Stop a run for `by`: it sends no further step, ignores the replies of the steps it waited on and ends those
+    /// it sent itself, and its child runs stop too. Returns the steps to other ants, for `by` to end. A pass in
+    /// flight ends first, so none gives up steps of the run the stop does not list meanwhile.
     pub async fn stop(&self, run: &RunId, by: &UserId) -> Result<Vec<WaitingStep>, String> {
-        self.holding(run, true, Box::pin(self.stop_held(run, by))).await.expect("waited for")
+        self.stop_on(run, by, None).await
     }
 
-    async fn stop_held(&self, run: &RunId, by: &UserId) -> Result<Vec<WaitingStep>, String> {
+    /// As [`Trails::stop`], from `thread` when a tool calls it: that thread's turn is not cut.
+    pub(crate) async fn stop_on(
+        &self,
+        run: &RunId,
+        by: &UserId,
+        thread: Option<&ThreadId>,
+    ) -> Result<Vec<WaitingStep>, String> {
+        self.holding(run, true, Box::pin(self.stop_held(run, by, thread))).await.expect("waited for")
+    }
+
+    async fn stop_held(&self, run: &RunId, by: &UserId, thread: Option<&ThreadId>) -> Result<Vec<WaitingStep>, String> {
         let slot = self.running(run).await?;
         // Held to the end; a run's engine is locked before its children's, never after.
         let _engine = slot.engine.lock().await;
-        let (header, pending) = {
+        let (header, pending, repeated) = {
             // Held from the stopped header's put to its taking effect in memory, so no other put stores the run
             // running meanwhile.
             let _held = slot.writes.lock().await;
-            let (stopped, pending) = {
+            let stopped = {
                 let book = slot.book();
                 if book.header.finished() {
                     return Err(format!("run {run} has ended"));
                 }
                 if let RunState::Stopped { by } = &book.header.state {
-                    return Err(format!("{by} already stopped run {run}"));
+                    Err(by.clone())
+                } else {
+                    let mut stopped = book.header.clone();
+                    stopped.state = RunState::Stopped { by: by.clone() };
+                    stopped.updated_at = Utc::now();
+                    stopped.stopped_at = Some(stopped.updated_at);
+                    // The steps never sent go out anew on resuming, counted then.
+                    driver::uncount_steps(&mut stopped, children::unsent(&book, &book.pending));
+                    Ok((stopped, book.pending.clone()))
                 }
-                let mut stopped = book.header.clone();
-                stopped.state = RunState::Stopped { by: by.clone() };
-                stopped.updated_at = Utc::now();
-                stopped.stopped_at = Some(stopped.updated_at);
-                // The steps never sent go out anew on resuming, counted then.
-                driver::uncount_steps(&mut stopped, children::unsent(&book, &book.pending));
-                (stopped, book.pending.clone())
             };
-            self.inner.store.put_header(&stopped).await.map_err(|e| format!("storing the run: {e:#}"))?;
-            let mut book = slot.book();
-            let unsent = children::unsent(&book, &book.pending);
-            driver::uncount_steps(&mut book.header, unsent);
-            book.header.state = stopped.state;
-            book.header.updated_at = stopped.updated_at;
-            book.header.stopped_at = stopped.stopped_at;
-            let header = book.header.clone();
-            drop(book);
-            self.give_back_above(&header, unsent);
-            (header, pending)
+            match stopped {
+                Ok((stopped, pending)) => {
+                    self.inner.store.put_header(&stopped).await.map_err(|e| format!("storing the run: {e:#}"))?;
+                    let mut book = slot.book();
+                    let unsent = children::unsent(&book, &book.pending);
+                    driver::uncount_steps(&mut book.header, unsent);
+                    book.header.state = stopped.state;
+                    book.header.updated_at = stopped.updated_at;
+                    book.header.stopped_at = stopped.stopped_at;
+                    let header = book.header.clone();
+                    drop(book);
+                    self.give_back_above(&header, unsent);
+                    (header, pending, None)
+                }
+                Err(by) => {
+                    let book = slot.book();
+                    let header = book.header.clone();
+                    let calls = book.pending.iter().chain(&book.left).cloned().collect::<Vec<_>>();
+                    (header, calls, Some(by))
+                }
+            }
         };
-        let mut waiting = self.stop_steps(&header, &pending, by).await;
+        if let Some(stopped_by) = repeated {
+            self.end_waiting(&header, &pending, by, thread).await;
+            return Err(format!("{stopped_by} already stopped run {run}"));
+        }
+        let mut waiting = self.stop_steps(&header, &pending, by, thread).await;
         self.hand_end(&slot.header());
         // The steps of a leg the run left by a goto() and has not given up yet, given up once the stored header lists
         // the next leg.
-        let left = std::mem::take(&mut slot.book().left);
-        waiting.extend(self.stop_steps(&header, &left, by).await);
+        let left = slot.book().left.clone();
+        waiting.extend(self.stop_steps(&header, &left, by, thread).await);
         self.report_ended(&slot.header());
         self.report_end(&slot.header()).await;
         self.tell_spent_stopped(slot.header());
@@ -246,11 +271,37 @@ impl Trails {
         Ok(waiting)
     }
 
+    /// A later stop keeps the original stop, but ends any own step protected on the earlier call and visits stopped
+    /// children too. It reports only the external steps still waiting, without repeating the end or dropping steps
+    /// that were already reported.
+    async fn end_waiting(
+        &self,
+        header: &TrailRun,
+        calls: &[PendingCall],
+        by: &UserId,
+        thread: Option<&ThreadId>,
+    ) -> Vec<WaitingStep> {
+        let mut waiting = self.stop_children(calls, by, thread).await;
+        for call in calls.iter().filter(|call| call.sent && call.function == TrailFunction::Agent) {
+            if let Some(step) = self.end_sent_step(header, call, by, thread).await {
+                waiting.push(step);
+            }
+        }
+        waiting
+    }
+
     /// Give up `calls`, steps of the run of `header` stopped by `by`: their child runs stop, the replies to them are
-    /// ignored and those the conductor sent itself withdrawn. Returns the steps to other ants, for `by` to withdraw.
-    async fn stop_steps(&self, header: &TrailRun, calls: &[PendingCall], by: &UserId) -> Vec<WaitingStep> {
+    /// ignored and those the conductor sent itself ended unless `thread` calls the stop. Returns the steps to other
+    /// ants, for `by` to end.
+    async fn stop_steps(
+        &self,
+        header: &TrailRun,
+        calls: &[PendingCall],
+        by: &UserId,
+        thread: Option<&ThreadId>,
+    ) -> Vec<WaitingStep> {
         let run = &header.run;
-        let mut waiting = self.stop_children(calls, by).await;
+        let mut waiting = self.stop_children(calls, by, thread).await;
         for call in calls.iter().filter(|call| call.function != TrailFunction::Trail) {
             self.retire(run, call);
             if call.sent {
@@ -260,17 +311,72 @@ impl Trails {
                 self.end_question(call).await;
                 continue;
             }
-            if call.to == self.inner.ant {
-                let withdrawn =
-                    crate::delivery::attempts::withdraw(&self.inner.attempts, &self.inner.ant, &call.message, by, None);
-                if let Err(e) = withdrawn.await {
-                    tracing::warn!(run = %run, call = call.call, error = format!("{e:#}"), "withdrawing a step");
-                }
-            } else {
-                waiting.push(WaitingStep { to: call.to.clone(), message: call.message });
+            if let Some(step) = self.end_sent_step(header, call, by, thread).await {
+                waiting.push(step);
             }
         }
         waiting
+    }
+
+    async fn end_sent_step(
+        &self,
+        header: &TrailRun,
+        call: &PendingCall,
+        by: &UserId,
+        thread: Option<&ThreadId>,
+    ) -> Option<WaitingStep> {
+        if call.to == self.inner.ant {
+            if thread != Some(&call.thread) {
+                self.give_up_own(header, call, by).await;
+            }
+            None
+        } else {
+            self.waiting_step(call).await
+        }
+    }
+
+    /// End a step to this conductor: cancel its running turn, or withdraw it if queued. A mark saying it started
+    /// between the two is remembered for registration, so it cannot begin after the stop.
+    pub(super) async fn give_up_own(&self, header: &TrailRun, call: &PendingCall, by: &UserId) {
+        if let Some(cancels) = self.inner.cancels.get()
+            && cancels.cancel_step(&call.thread, call.message, by)
+        {
+            return;
+        }
+        let mark =
+            crate::delivery::attempts::withdraw(&self.inner.attempts, &self.inner.ant, &call.message, by, None).await;
+        match mark {
+            Ok(Some(MessageMark::Started { .. })) => {
+                if let Some(cancels) = self.inner.cancels.get() {
+                    cancels.remember_step(&call.thread, call.message, by);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(run = %header.run, call = call.call, error = format!("{e:#}"), "ending a step"),
+        }
+    }
+
+    /// The state of a step to another ant: only the recipient writes its mark, but every ant reads the marks of
+    /// messages it sent. A finished or withdrawn step is no longer waiting.
+    pub(super) async fn waiting_step(&self, call: &PendingCall) -> Option<WaitingStep> {
+        let key = ants_proto::message_mark_key(&call.to, &call.message);
+        let running = match self.inner.attempts.get(&key).await {
+            Ok(None) => Some(false),
+            Ok(Some(bytes)) => match serde_json::from_slice::<MessageMark>(&bytes) {
+                Ok(MessageMark::Started { .. }) => Some(true),
+                Ok(MessageMark::Retrying { .. }) => Some(false),
+                Ok(MessageMark::Finished { .. } | MessageMark::Withdrawn { .. }) => return None,
+                Err(e) => {
+                    tracing::warn!(%key, error = %e, "reading a stopped step's mark");
+                    None
+                }
+            },
+            Err(e) => {
+                tracing::warn!(%key, error = format!("{e:#}"), "reading a stopped step's mark");
+                None
+            }
+        };
+        Some(WaitingStep { to: call.to.clone(), message: call.message, thread: call.thread.clone(), running })
     }
 
     /// End every run not finished, stopped ones too, as failed with `why`, for a conductor retired, whose runs no
@@ -427,5 +533,164 @@ impl Leg {
             outcome: None,
         };
         Ok((leg, engine, session))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use ants_proto::{TrailFunction, Uuid};
+    use ants_test_support::NatsServer;
+    use serde_json::Value;
+
+    use super::*;
+    use crate::daemon::Cancels;
+    use crate::people::humans::Registry;
+
+    async fn setup() -> Option<(NatsServer, Trails, Cancels)> {
+        let server = NatsServer::start()?;
+        let ant = ants_test_support::user("lead");
+        let (client, js) = crate::bus::connect(&server.url, None, None, &ant, "trail-stop").await.unwrap();
+        for stream in [
+            crate::hub::trails_config(),
+            crate::hub::trail_runs_config(),
+            crate::hub::trail_tips_config(),
+            crate::hub::trail_ratings_config(),
+        ] {
+            js.create_stream(stream).await.unwrap();
+        }
+        let attempts = crate::bus::ensure_attempts(&js, None, &ant).await.unwrap();
+        let notes = Arc::new(crate::stream::notes::JetStreamNotes::new(js.clone(), ant.clone()));
+        let trails = Trails::new(super::super::Conducting {
+            js,
+            js_domain: None,
+            client,
+            ant: ant.clone(),
+            worker: "ants".into(),
+            trails_dir: None,
+            humans: Registry::new(ants_test_support::human()),
+            colony: Arc::new(|| Box::pin(async { Ok(Vec::new()) })),
+            outbox: Arc::new(|_| Box::pin(async { Ok(()) })),
+            attempts,
+            workers: super::super::DEFAULT_WORKERS,
+            notes,
+            saves: super::super::SaveThrough::Bucket,
+            pause: crate::pause::Pause::new(false),
+        })
+        .await
+        .unwrap();
+        let cancels = Cancels::default();
+        trails.with_cancels(cancels.clone());
+        Some((server, trails, cancels))
+    }
+
+    fn call(to: &UserId) -> PendingCall {
+        PendingCall {
+            call: 1,
+            function: TrailFunction::Agent,
+            args: Value::Null,
+            to: to.clone(),
+            thread: ThreadId::generate(),
+            message: Uuid::now_v7(),
+            sent_at: Utc::now(),
+            sent: true,
+            turn_budget: 1,
+            retries: 0,
+            asked: false,
+            phase: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_own_steps_withdraws_queued_turns_cancels_running_turns_and_keeps_the_calling_turn() {
+        let Some((_server, trails, cancels)) = setup().await else { return };
+        let by = ants_test_support::user("lead");
+        let now = Utc::now();
+        let header = ants_test_support::trail_run(&by, None, RunState::Running, now);
+        let queued = call(&by);
+        assert!(trails.stop_steps(&header, std::slice::from_ref(&queued), &by, None).await.is_empty());
+        let mark = trails.inner.attempts.get(ants_proto::message_mark_key(&by, &queued.message)).await.unwrap();
+        assert!(matches!(serde_json::from_slice(&mark.unwrap()).unwrap(), MessageMark::Withdrawn { .. }));
+
+        let running = call(&by);
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let (_guard, mut state) = cancels.register(&running.thread, Some(running.message), Some(stop), None, None);
+        assert!(trails.stop_steps(&header, std::slice::from_ref(&running), &by, None).await.is_empty());
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), stopped)
+                .await
+                .expect("running step cancelled")
+                .unwrap(),
+            "Cancelled by lead"
+        );
+        state.changed().await.unwrap();
+
+        let current = call(&by);
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        let (_guard, _state) = cancels.register(&current.thread, Some(current.message), Some(stop), None, None);
+        assert!(
+            trails.stop_steps(&header, std::slice::from_ref(&current), &by, Some(&current.thread)).await.is_empty()
+        );
+        assert!(matches!(stopped.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+        assert!(
+            trails.inner.attempts.get(ants_proto::message_mark_key(&by, &current.message)).await.unwrap().is_none()
+        );
+
+        // The recipient marked it started between checking for a prompt and withdrawing it.
+        let raced = call(&by);
+        let marks = crate::delivery::attempts::Attempts::new(trails.inner.attempts.clone(), by.clone());
+        let envelope = Envelope::on_thread(raced.thread.clone(), by.clone(), by.clone(), "step");
+        let envelope = Envelope { id: raced.message, ..envelope };
+        marks.take_up(&envelope, std::time::SystemTime::now()).await.unwrap();
+        trails.stop_steps(&header, std::slice::from_ref(&raced), &by, None).await;
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let (_guard, _state) = cancels.register(&raced.thread, Some(raced.message), Some(stop), None, None);
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), stopped)
+                .await
+                .expect("racing step cancelled")
+                .unwrap(),
+            "Cancelled by lead"
+        );
+    }
+
+    #[tokio::test]
+    async fn external_steps_list_running_and_queued_and_leave_finished_or_withdrawn_steps_out() {
+        let Some((_server, trails, _cancels)) = setup().await else { return };
+        let by = ants_test_support::user("lead");
+        let to = ants_test_support::user("dev");
+        let human = ants_test_support::human();
+        let header = ants_test_support::trail_run(&by, None, RunState::Running, Utc::now());
+        let queued = call(&to);
+        let running = call(&to);
+        let finished = call(&to);
+        let withdrawn = call(&to);
+        let marks = crate::delivery::attempts::Attempts::new(trails.inner.attempts.clone(), to.clone());
+        for (call, done) in [(&running, false), (&finished, true)] {
+            let envelope = Envelope::on_thread(call.thread.clone(), by.clone(), to.clone(), "step");
+            let envelope = Envelope { id: call.message, ..envelope };
+            marks.take_up(&envelope, std::time::SystemTime::now()).await.unwrap();
+            if done {
+                marks.finish(&envelope).await;
+            }
+        }
+        marks.withdraw(&withdrawn.message, &human, None).await.unwrap();
+        let waiting =
+            trails.stop_steps(&header, &[queued.clone(), running.clone(), finished, withdrawn], &by, None).await;
+        assert_eq!(
+            waiting,
+            [
+                WaitingStep {
+                    to: to.clone(),
+                    message: queued.message,
+                    thread: queued.thread.clone(),
+                    running: Some(false)
+                },
+                WaitingStep { to, message: running.message, thread: running.thread.clone(), running: Some(true) },
+            ]
+        );
+        assert_eq!(waiting[0].command(), format!("ants withdraw dev {}", queued.message));
+        assert_eq!(waiting[1].command(), format!("ants cancel dev {}", running.thread));
     }
 }

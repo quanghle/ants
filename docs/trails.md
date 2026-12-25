@@ -1292,17 +1292,22 @@ Rollout and rollback:
   an older binary dump or a legacy JSON snapshot, is preserved and the run fails without replay.
 - **Stop:** `ants trail stop RUN` stops a run and its running child runs: no further step goes out and the replies of
   the steps waited on answer
-  nothing. The conductor withdraws the steps sent to itself; the command lists those still in other ants' queues, each
-  with the `ants withdraw ANT MESSAGE` withdrawing it. The conductor stops a run it conducts the same way with
-  `stop_trail`, the run then stopped by the conductor, and the tool lists the steps in other ants' queues for a human to
-  withdraw. An admin's `ants ant stop-trail ANT RUN` has the conductor's daemon stop it by [admin
+  nothing. The conductor withdraws queued steps sent to itself and cancels running turns of those steps, freeing their
+  harnesses and keeping their worktrees and uncommitted changes. A `stop_trail` call does not cut the turn or thread
+  calling it, even when that turn answers a step of the run. The command lists steps at other ants, apart by state:
+  `ants withdraw ANT MESSAGE` withdraws a queued step and `ants cancel ANT THREAD` ends a running one; only a human
+  runs those commands. When the recipient's mark cannot be read, it lists both commands and says the state is unknown.
+  The conductor stops a run it conducts the same way with `stop_trail`, the run then stopped by the conductor.
+  An admin's `ants ant stop-trail ANT RUN` has the conductor's daemon stop it by [admin
   order](auth.md#admin-orders): unlike the request, which only a daemon up answers, the order waits for the machine's
   daemon while it is away and is recorded with the admin and time (`ants ant orders ANT`), its result listing the steps
-  in other ants' queues. A stop arriving while the run's script computes waits for the computation to end, and gives up
+  at other ants. A stop arriving while the run's script computes waits for the computation to end, and gives up
   the steps the run then waits on; the conductor's daemon tells it pending at once, and `ants trail stop` says so when
   the pass outlasts its 15 s wait. A stop takes effect once the run's record stores it: one that cannot be stored is
-  refused with the storing's error, the run going on. Stopping a stopped run again lists the steps still to withdraw,
-  those whose messages went out. Ending a parent run stops its still-running children. Wall time keeps running while
+  refused with the storing's error, the run going on. Stopping a stopped run again also ends any of its own steps
+  protected on an earlier call from that step's thread, and visits its stopped children too. It lists the steps still
+  waiting at other ants, those whose messages went out and are neither finished nor withdrawn. Ending a parent run
+  stops its still-running children, ending their steps the conductor sent itself too. Wall time keeps running while
   stopped: past it, the run fails on its wall time, its error ending `while stopped by <who>`, quietly: no end message
   to its owner, no rating invitation and no prompt of its conductor. `trail_status` and `ants trail show` still show
   it, and `ants trail resume RUN --wall DUR` continues it.

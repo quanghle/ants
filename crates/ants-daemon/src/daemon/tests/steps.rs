@@ -214,6 +214,99 @@ async fn a_human_step_question_is_not_renewed_by_a_revoked_assistant() {
 }
 
 #[tokio::test]
+async fn a_conductor_cancels_its_running_step_and_frees_the_harness_without_reprompting() {
+    let Some((bus, mut to_human)) = Bus::start().await else { return };
+    let mut replies = bus.replies().await;
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 1, IDLE);
+    let lead = "lead".parse().unwrap();
+    let step = step_of(&bus, &lead, "stall");
+    let seq = bus::publish_json(&bus.js, step.subject(), &step, None).await.unwrap();
+    let stop = Arc::new(Semaphore::new(0));
+    let check = async {
+        until("the conductor's step to run", || log.locked().prompted == 1).await;
+        assert!(bus.cancels.cancel_step(&step.thread_id, step.id, &lead));
+        let reply = next_envelope(&mut replies).await;
+        assert_eq!((reply.to, reply.in_reply_to), (lead.clone(), Some(step.id)));
+        assert!(reply.text.contains("because its trail run stopped"), "{}", reply.text);
+        bus.until_acked(seq).await;
+        assert!(!bus.cancels.cancel_step(&step.thread_id, step.id, &lead));
+        let thread = ThreadId::generate();
+        bus.send(&thread, "next").await;
+        assert_eq!(next_reply(&mut to_human).await, (thread, "next".to_owned()));
+        stop.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &stop), check);
+    let log = log.locked();
+    assert_eq!((log.prompted, log.cancelled), (2, 1));
+}
+
+#[tokio::test]
+async fn a_conductor_withdraws_its_queued_step_without_prompting_it() {
+    let Some((bus, _)) = Bus::start().await else { return };
+    let mut replies = bus.replies().await;
+    let (launch, log, gate) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 1, IDLE);
+    let lead = "lead".parse().unwrap();
+    let first = step_of(&bus, &lead, "hold first");
+    let mut queued = step_of(&bus, &lead, "never");
+    queued.thread_id = first.thread_id.clone();
+    bus::publish_json(&bus.js, first.subject(), &first, None).await.unwrap();
+    let seq = bus::publish_json(&bus.js, queued.subject(), &queued, None).await.unwrap();
+    let stop = Arc::new(Semaphore::new(0));
+    let check = async {
+        until("the first step to run", || log.locked().prompted == 1).await;
+        assert!(!bus.cancels.cancel_step(&queued.thread_id, queued.id, &lead));
+        let marks = crate::delivery::attempts::Attempts::new(bus.markers.clone(), bus.dev.clone());
+        assert_eq!(marks.withdraw(&queued.id, &lead, None).await.unwrap(), None);
+        gate.add_permits(1);
+        let reply = next_envelope(&mut replies).await;
+        assert_eq!(reply.in_reply_to, Some(first.id));
+        let withdrawn = next_envelope(&mut replies).await;
+        assert_eq!(withdrawn.in_reply_to, Some(queued.id));
+        assert!(withdrawn.text.contains("Withdrawn by lead"), "{}", withdrawn.text);
+        bus.until_acked(seq).await;
+        stop.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &stop), check);
+    assert_eq!(log.locked().prompts, ["hold first"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelling_a_running_step_keeps_its_worktree_and_uncommitted_changes() {
+    use crate::test_support::{repo, run};
+
+    let Some(repo) = repo("trail-stop-worktree") else { return };
+    let Some((bus, _)) = Bus::start().await else { return };
+    let mut replies = bus.replies().await;
+    let home = repo.parent().unwrap().join("home");
+    let worktrees = Worktrees::find(&bus.dev, &repo, &home).await.unwrap();
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(launch.in_dir(repo.clone()), SessionStore::memory(), 1, IDLE).with_worktrees(worktrees);
+    let lead = "lead".parse().unwrap();
+    let step = step_of(&bus, &lead, "stall");
+    let path = home.join("worktrees").join(step.thread_id.as_str());
+    bus::publish_json(&bus.js, step.subject(), &step, None).await.unwrap();
+    let stop = Arc::new(Semaphore::new(0));
+    let check = async {
+        until("the step to run in its worktree", || log.locked().prompted == 1).await;
+        assert_eq!(log.locked().cwds.as_slice(), [path.as_path()]);
+        std::fs::write(path.join("sub/file"), "uncommitted").unwrap();
+        std::fs::write(path.join("untracked"), "also kept").unwrap();
+        assert!(bus.cancels.cancel_step(&step.thread_id, step.id, &lead));
+        let reply = next_envelope(&mut replies).await;
+        assert!(reply.text.contains("because its trail run stopped"), "{}", reply.text);
+        assert_eq!(std::fs::read_to_string(path.join("sub/file")).unwrap(), "uncommitted");
+        assert_eq!(std::fs::read_to_string(path.join("untracked")).unwrap(), "also kept");
+        assert!(run(&repo, &["worktree", "list", "--porcelain"]).contains(path.to_str().unwrap()));
+        stop.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &stop), check);
+    assert_eq!(log.locked().cancelled, 1);
+}
+
+#[tokio::test]
 async fn a_step_to_a_capped_ant_or_out_of_turns_is_turned_away_with_a_notice_to_its_conductor() {
     let Some((mut bus, mut to_human)) = Bus::start().await else { return };
     bus.ledger = Arc::new(Ledger::memory(bus.dev.clone(), Caps { daily_tokens: Some(1), ..Caps::default() }));

@@ -290,9 +290,9 @@ impl Trails {
     }
 
     /// Give up `calls`, steps the run of `header` no longer waits on, their threads retired: their child runs stop, the
-    /// steps sent are reported dropped, and those the conductor sent itself withdrawn.
+    /// steps sent are reported dropped, and those the conductor sent itself ended.
     pub(super) async fn abandon(&self, header: &TrailRun, calls: &[PendingCall]) {
-        self.stop_children(calls, &self.inner.ant).await;
+        self.stop_children(calls, &self.inner.ant, None).await;
         for call in calls {
             if call.sent {
                 self.report_step(header, call, StepStage::Dropped);
@@ -301,17 +301,13 @@ impl Trails {
         }
     }
 
-    /// Withdraw `call`'s step when the conductor sent it itself; a human() step's question goes on to nobody.
+    /// End `call`'s step when the conductor sent it itself; a human() step's question goes on to nobody.
     async fn withdraw_own(&self, header: &TrailRun, call: &PendingCall) {
         self.end_question(call).await;
         if !call.sent || call.to != self.inner.ant || call.function != TrailFunction::Agent {
             return;
         }
-        let ant = &self.inner.ant;
-        let withdrawn = crate::delivery::attempts::withdraw(&self.inner.attempts, ant, &call.message, ant, None);
-        if let Err(e) = withdrawn.await {
-            tracing::warn!(run = %header.run, call = call.call, error = format!("{e:#}"), "withdrawing a step");
-        }
+        self.give_up_own(header, call, &self.inner.ant).await;
     }
 
     /// End the run of `slot` in `state`, bounded to what its record holds, then store and tell its end ([`Trails::close`]).
@@ -341,7 +337,7 @@ impl Trails {
             let book = slot.book();
             (book.header.clone(), book.pending.clone())
         };
-        self.stop_children(&calls, &self.inner.ant).await;
+        self.stop_children(&calls, &self.inner.ant, None).await;
         self.answer_parent(&header).await?;
         for call in &calls {
             self.withdraw_own(&header, call).await;

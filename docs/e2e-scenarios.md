@@ -1666,8 +1666,8 @@ alice ant resume leaf-ant; sleep 30; alice thread show STEP_THREAD
 alice trail resume RUN --follow; alice trail show RUN; alice trail resume RUN
 ```
 
-**Expect** the stop prints `ants withdraw leaf-ant MESSAGE`; `ants trail runs` lists the run `stopped`; the second
-stop is taken and lists the step again, as a stopped run lists the steps whose messages went out, withdrawn or not;
+**Expect** the stop prints `ants withdraw leaf-ant MESSAGE` for the queued step; `ants trail runs` lists the run
+`stopped`; the second stop is taken and omits the step once withdrawn;
 after `leaf-ant` resumes, the step's thread holds `Withdrawn by alice` and no message of `leaf-ant` holding
 `SECOND-$t`; the resume follows to `done:` with `FIRST-$t` and `SECOND-$t`, the second step sent anew on a new
 thread; `hub-ant` answered `FIRST-$t` once, the journal answering it on resume; `ants trail show` counts 2 steps, the
@@ -1710,8 +1710,8 @@ As X4 up to the waiting step, then in the chat: `/trail runs` (shown in `$PAGER`
 command copying the page to a file, the chat's pager otherwise falling back to the editor), `/trail stop RUN8` (a
 unique start of the run's id), `alice ant resume leaf-ant`, `/trail resume RUN8`; `alice trail show RUN`.
 
-**Expect** the page lists the run `running`; the stop's status line says the run stopped with 1 step still waiting in
-other ants' queues, its page (in the same `$PAGER`) naming `ants withdraw leaf-ant MESSAGE`, and the run is `stopped`;
+**Expect** the page lists the run `running`; the stop's status line says the run stopped with 1 step still waiting at
+other ants, its page (in the same `$PAGER`) naming the queued step and `ants withdraw leaf-ant MESSAGE`, and the run is `stopped`;
 the resume's says it resumed; the run ends `done` with both tokens. The step is not withdrawn, as in X6.
 
 ### X8 · A run stopped while its step runs (P2, 3 prompts)
@@ -1720,10 +1720,10 @@ As X4 without the pause, the second step's prompt (`pre` in the args) running `s
 alice expects it so the model does not ask back; once
 it sleeps, `alice trail stop RUN`, then after `leaf-ant`'s reply `alice trail resume RUN --follow`.
 
-**Expect** the stop is taken while the step runs (the step is listed, as its message went out, though withdrawing it
-is too late); `leaf-ant`'s reply arrives on the step's thread and changes nothing: the run stays `stopped` and its
-journal holds no answer for the step; the resume sends the step anew on a new thread, so `leaf-ant` answers
-`SECOND-$t` on two threads, and the run ends `done:` with both tokens.
+**Expect** the stop is taken while the step runs: it lists `ants cancel leaf-ant STEP_THREAD`, not `ants withdraw`.
+Unless alice explicitly cancels it, `leaf-ant`'s reply arrives on the step's thread and changes nothing: the run stays
+`stopped` and its journal holds no answer for the step; the resume sends the step anew on a new thread, so `leaf-ant`
+answers `SECOND-$t` on two threads, and the run ends `done:` with both tokens.
 
 ### X9 · A fork the navigator decides with a reason, on the trail map for the next run (P1, 4 prompts)
 

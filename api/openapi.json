@@ -25433,7 +25433,7 @@
             "type": "object"
           },
           {
-            "description": "The run stopped. Its steps to other ants that waited for an answer are for the asking human to withdraw\n([`crate::message_mark_key`]), as an ant marks no other ant's messages; the conductor withdrew its own.",
+            "description": "The run stopped. Its steps to other ants that waited for an answer are for the asking human to withdraw if\nqueued or cancel if running ([`crate::message_mark_key`]); the conductor ends its own.",
             "properties": {
               "outcome": {
                 "const": "stopped",
@@ -26783,11 +26783,21 @@
         "type": "object"
       },
       "WaitingStep": {
-        "description": "A step a stopped run waited on: its message, to `to`.",
+        "description": "A step a stopped run waited on: its message and thread, to `to`.",
         "properties": {
           "message": {
             "format": "uuid",
             "type": "string"
+          },
+          "running": {
+            "description": "Whether the recipient started it; none when its mark could not be read.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "thread": {
+            "$ref": "#/components/schemas/ThreadId"
           },
           "to": {
             "$ref": "#/components/schemas/UserId"
@@ -26795,7 +26805,8 @@
         },
         "required": [
           "to",
-          "message"
+          "message",
+          "thread"
         ],
         "type": "object"
       },

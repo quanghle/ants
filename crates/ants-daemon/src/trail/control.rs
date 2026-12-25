@@ -137,7 +137,7 @@ impl Trails {
     }
 
     /// Carry out `action` for `by`, a human: what a request on the control subject asks, or an admin's order. A stop of
-    /// a stopped run lists the steps still to withdraw.
+    /// a stopped run lists the steps still waiting at other ants.
     pub(crate) async fn act(&self, by: &UserId, action: &TrailAction) -> TrailOutcome {
         let done = match action {
             TrailAction::Start { trail, args, thread, limits } => self
@@ -145,7 +145,7 @@ impl Trails {
                 .await
                 .map(|run| TrailOutcome::Started { run }),
             TrailAction::Stop { run } => match self.stop(run, by).await {
-                Err(error) => self.still_waiting(run).ok_or(error),
+                Err(error) => self.still_waiting(run).await.ok_or(error),
                 stopped => stopped,
             }
             .map(|waiting| TrailOutcome::Stopped { run: run.clone(), waiting }),
@@ -161,23 +161,27 @@ impl Trails {
 
     /// The steps to other ants that run `run`, stopped, waited on as it stopped, their messages sent, and those of its
     /// child runs: None when it is not stopped.
-    fn still_waiting(&self, run: &RunId) -> Option<Vec<WaitingStep>> {
+    pub(crate) async fn still_waiting(&self, run: &RunId) -> Option<Vec<WaitingStep>> {
         let slot = locked(&self.inner.runs).get(run).cloned()?;
         let pending = {
             let book = slot.book();
             if !matches!(book.header.state, RunState::Stopped { .. }) {
                 return None;
             }
-            book.pending.clone()
+            book.pending.iter().chain(&book.left).cloned().collect::<Vec<_>>()
         };
         let mut waiting = Vec::new();
         for call in pending {
             match call.function {
                 TrailFunction::Agent if call.sent && call.to != self.inner.ant => {
-                    waiting.push(WaitingStep { to: call.to, message: call.message });
+                    if let Some(step) = self.waiting_step(&call).await {
+                        waiting.push(step);
+                    }
                 }
                 TrailFunction::Trail => {
-                    waiting.extend(call.child().and_then(|child| self.still_waiting(&child)).unwrap_or_default());
+                    if let Some(child) = call.child() {
+                        waiting.extend(Box::pin(self.still_waiting(&child)).await.unwrap_or_default());
+                    }
                 }
                 _ => {}
             }

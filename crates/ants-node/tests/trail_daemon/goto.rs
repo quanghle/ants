@@ -307,6 +307,15 @@ async fn a_stop_before_the_restarted_run_s_first_pass_lists_the_steps_of_the_leg
     let waiting = again.trails.stop(&run, &human).await.unwrap();
     let waiting: Vec<_> = waiting.iter().map(|step| (step.to.clone(), step.message)).collect();
     assert_eq!(waiting, [(ant("dev"), yours.id)], "the step left in another ant's queue is the human's to withdraw");
+    let mcp = lead_mcp(&dir, &again.js, &again.trails).await;
+    let caller = Envelope::new(human.clone(), ant("lead"), "conduct");
+    let _turn = mcp.begin(&caller);
+    let client = mcp_client(&mcp, &caller.thread_id).await;
+    let (ok, text) = call(&client, "stop_trail", json!({"run": run.as_str()})).await;
+    assert!(
+        ok && text.contains(&format!("dev message {} (queued): ants withdraw dev {}", yours.id, yours.id)),
+        "{text}"
+    );
     let attempts = ants_daemon::bus::ensure_attempts(&again.js, None, &ant("lead")).await.unwrap();
     let mark = attempts.get(message_mark_key(&ant("lead"), &mine.id)).await.unwrap().expect("a mark");
     let mark: MessageMark = serde_json::from_slice(&mark).unwrap();

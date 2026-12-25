@@ -189,12 +189,24 @@ impl Trails {
     }
 
     /// Stop the child runs answering `calls` for `by`. Returns the steps to other ants they waited on.
-    pub(super) async fn stop_children(&self, calls: &[PendingCall], by: &UserId) -> Vec<WaitingStep> {
+    pub(super) async fn stop_children(
+        &self,
+        calls: &[PendingCall],
+        by: &UserId,
+        thread: Option<&ants_proto::ThreadId>,
+    ) -> Vec<WaitingStep> {
         let mut waiting = Vec::new();
         for child in calls.iter().filter_map(PendingCall::child) {
-            match Box::pin(self.stop(&child, by)).await {
+            match Box::pin(self.stop_on(&child, by, thread)).await {
                 Ok(steps) => waiting.extend(steps),
-                Err(e) => tracing::info!(run = %child, error = e, "a child run not stopped"),
+                Err(e) => {
+                    // A repeated stop cleans its own steps but still refuses to stop twice; its external steps still wait.
+                    if let Some(steps) = Box::pin(self.still_waiting(&child)).await {
+                        waiting.extend(steps);
+                    } else {
+                        tracing::info!(run = %child, error = e, "a child run not stopped");
+                    }
+                }
             }
         }
         waiting

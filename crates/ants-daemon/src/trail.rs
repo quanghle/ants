@@ -204,6 +204,8 @@ struct Inner {
     /// The conductor's escalator, asking a human() step's question of the owner's assistant first; unset asks the
     /// owner ([`Trails::with_escalator`]).
     escalator: OnceLock<Arc<crate::escalation::Escalator>>,
+    /// The inbox's running prompts; a conductor sent itself a step it can cancel, without human credentials.
+    cancels: OnceLock<crate::daemon::Cancels>,
     /// The runs not finished: running, waiting or stopped.
     runs: Mutex<HashMap<RunId, Arc<Slot>>>,
     /// The threads of steps, to the run waiting on them; or, once answered or given up, to the step's recipient, so
@@ -399,6 +401,7 @@ impl Trails {
             pause,
             teams,
             escalator: OnceLock::new(),
+            cancels: OnceLock::new(),
             runs: Mutex::default(),
             threads: Mutex::default(),
             unrestored: Mutex::default(),
@@ -410,6 +413,10 @@ impl Trails {
             changing: Mutex::default(),
         };
         Ok(Self { inner: Arc::new(inner) })
+    }
+
+    pub(crate) fn with_cancels(&self, cancels: crate::daemon::Cancels) {
+        assert!(self.inner.cancels.set(cancels).is_ok(), "the inbox's cancellations are set once");
     }
 
     pub fn ant(&self) -> &UserId {

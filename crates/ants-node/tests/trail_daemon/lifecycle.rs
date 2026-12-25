@@ -155,7 +155,7 @@ async fn a_stop_that_cannot_be_stored_is_refused_and_a_stopped_run_lists_only_th
 
     runs_take_at_most(&lead.js, -1).await;
     let waiting = lead.trails.stop(&run, &human).await.unwrap();
-    let sent = vec![WaitingStep { to: ant("dev"), message: a.id }];
+    let sent = vec![WaitingStep { to: ant("dev"), message: a.id, thread: a.thread_id.clone(), running: Some(false) }];
     assert_eq!(waiting, sent, "the step sent alone is for the human to withdraw");
     let header = lead.header(&run).await;
     assert_eq!(header.state, RunState::Stopped { by: human.clone() });
@@ -596,7 +596,8 @@ async fn a_stop_while_the_script_computes_is_told_pending_and_a_start_asked_agai
 
     std::fs::write(&go, "").unwrap();
     let step = lead.step().await;
-    let waiting = vec![WaitingStep { to: ant("dev"), message: step.id }];
+    let waiting =
+        vec![WaitingStep { to: ant("dev"), message: step.id, thread: step.thread_id.clone(), running: Some(false) }];
     let stopped = answers_to(&mut answers, stop.id, ants_test_support::PATIENCE).await;
     assert_eq!(stopped, Some(TrailOutcome::Stopped { run: run.clone(), waiting: waiting.clone() }));
     assert_eq!(lead.header(&run).await.state, RunState::Stopped { by: ants_test_support::human() });
@@ -771,7 +772,8 @@ async fn admin_orders_stop_and_resume_a_run_once_the_conductor_s_daemon_is_back(
     let conducted = restarts.conduct(&ant("lead"), &lead.trails);
     let stopped = order_outcome(&js, &stop).await;
     assert_eq!((stopped.state, stopped.admin.as_ref()), (OrderState::Applied, Some(&alice)), "{stopped:?}");
-    let waiting = vec![WaitingStep { to: ant("dev"), message: step.id }];
+    let waiting =
+        vec![WaitingStep { to: ant("dev"), message: step.id, thread: step.thread_id.clone(), running: Some(false) }];
     let answer: TrailOutcome = serde_json::from_value(stopped.result.unwrap()).unwrap();
     assert_eq!(answer, TrailOutcome::Stopped { run: run.clone(), waiting }, "the steps for the admin to withdraw");
     assert_eq!(lead.header(&run).await.state, RunState::Stopped { by: alice.clone() });

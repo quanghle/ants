@@ -63,7 +63,7 @@ mod steering;
 mod window;
 
 pub use admission::Claims;
-use control::Cancels;
+pub(crate) use control::Cancels;
 use incoming::{Handling, InHand, Incoming, Posted, Steered};
 use prompt::Unnarrowed;
 pub use settings::{
@@ -433,6 +433,7 @@ async fn serve(
         || enter_colony(&js, &config.connection.nats_url, entry.clone(), claimed, &workload, provider.sense, open);
     let registration = boxed(enter).await?;
     let wake_progress = waking.own().progress();
+    let cancels = Cancels::default();
     let inbox = Inbox {
         client: &client,
         js: &js,
@@ -442,7 +443,7 @@ async fn serve(
         reading: *reading,
         machine: &entry.machine,
         pool: &pool,
-        running: Running { held: services.held.clone(), ..Running::default() },
+        running: Running { cancels: cancels.clone(), held: services.held.clone(), ..Running::default() },
         restarts,
         marks: &marks,
         wake_progress: Some(&wake_progress),
@@ -462,7 +463,7 @@ async fn serve(
         pacing: Pacing::default(),
         holds: services.inbox_holds(),
         provider,
-        trails: boxed(|| trails(shared, &services)).await,
+        trails: boxed(|| trails(shared, &services, cancels)).await,
         teams: crate::teams::open(&js, config.connection.js_domain.as_ref()).await.ok(),
         tasks: services.tasks.as_ref().map(|tasks| tasks.stores.clone()),
         keeping: services.tasks.as_ref().map(|tasks| tasks.keeping.clone()),

@@ -179,6 +179,7 @@ struct Bus {
     builtin: Option<ants_proto::BuiltinAnt>,
     /// The trails dev-a conducts ([`Bus::conduct`]); none: it conducts none.
     trails: Option<crate::trail::Trails>,
+    cancels: super::Cancels,
     /// The turns of their own dev-a's harnesses run, sent through [`Bus::own_turns_sink`].
     own_turns: super::own_turn::OwnTurns,
     /// Where the ends of dev-a's turns and sessions are told, for its attempts; none: dropped.
@@ -250,6 +251,7 @@ impl Bus {
             sense: None,
             builtin: None,
             trails: None,
+            cancels: super::Cancels::default(),
             own_turns: super::own_turn::OwnTurns::default(),
             attempts: crate::tasks::attempts::Events::default(),
             tasks: None,
@@ -300,6 +302,7 @@ impl Bus {
             pause: self.pause.clone(),
         };
         let trails = crate::trail::Trails::new(conducting).await.unwrap();
+        trails.with_cancels(self.cancels.clone());
         self.trails = Some(trails.clone());
         trails
     }
@@ -428,7 +431,7 @@ impl Bus {
             reading: crate::stream::reading::Reading::Consumer,
             machine: "test-machine",
             pool,
-            running: Running::default(),
+            running: Running { cancels: self.cancels.clone(), ..Running::default() },
             restarts: &self.restarts,
             marks: &self.marks,
             wake_progress: Some(&wake_progress),

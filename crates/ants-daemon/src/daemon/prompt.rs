@@ -887,7 +887,8 @@ impl Inbox<'_> {
         let mut taking = futures::stream::FuturesUnordered::new();
         let mut joined = Vec::new();
         let interrupt_tools = self.mcp.and_then(|mcp| mcp.tool_interruption(thread));
-        let (cancellable, mut cancel) = self.running.cancels.register(thread, stop_tx, steer_stop, interrupt_tools);
+        let (cancellable, mut cancel) =
+            self.running.cancels.register(thread, Some(envelope.id), stop_tx, steer_stop, interrupt_tools);
         let mut reached = None;
         let prompting = self.metrics.prompting();
         let (mut stall, mut held) = self.watching_stall(thread).await;
@@ -1253,10 +1254,10 @@ fn unanswered(
     }
 }
 
-/// How a prompt that ran to its end ended: cancelled by a human (not a steering message or restart), cut by a limit
+/// How a prompt that ran to its end ended: cancelled by a human or its conductor (not a steering message or restart), cut by a limit
 /// or cap, else with no reply or replied.
 fn end_of<T, U>(cancelled_by: Option<&Cancel>, limit: &Option<T>, unanswered: &Option<U>) -> PromptEnd {
-    if cancelled_by.is_some_and(|cancel| matches!(cancel.why, Why::Cancel | Why::CancelFor(_))) {
+    if cancelled_by.is_some_and(|cancel| matches!(cancel.why, Why::Cancel | Why::CancelFor(_) | Why::Trail)) {
         PromptEnd::Cancelled
     } else if limit.is_some() {
         PromptEnd::Capped
@@ -1280,7 +1281,7 @@ fn ended_by_limit(reply: &Result<crate::harness::Reply>, reason: &str) -> bool {
 
 fn attempt_outcome(cancelled: Option<&Cancel>, capped: bool, reply: &Result<crate::harness::Reply>) -> PromptOutcome {
     match (cancelled.map(|cancel| &cancel.why), reply) {
-        (Some(Why::Cancel | Why::CancelFor(_)), _) => PromptOutcome::Cancelled,
+        (Some(Why::Cancel | Why::CancelFor(_) | Why::Trail), _) => PromptOutcome::Cancelled,
         (Some(Why::Steer | Why::Restart), _) => PromptOutcome::Interrupted,
         (_, _) if capped => PromptOutcome::Capped,
         (_, Ok(reply)) if reply.cut.is_some() => PromptOutcome::Capped,
@@ -1294,7 +1295,7 @@ fn attempt_outcome(cancelled: Option<&Cancel>, capped: bool, reply: &Result<crat
     }
 }
 
-/// How a turn that ran to its end ended, for the attempt on its thread: cancelled by a human, cut by a steering message,
+/// How a turn that ran to its end ended, for the attempt on its thread: cancelled by a human or its conductor, cut by a steering message,
 /// cut by a limit or cap, else ended (a restart's cut included, which the turn-end rule takes as any other end).
 fn turn_end(
     cancelled_by: Option<&Cancel>,
@@ -1303,7 +1304,7 @@ fn turn_end(
 ) -> crate::tasks::attempts::TurnEnd {
     use crate::tasks::attempts::TurnEnd;
     match (cancelled_by.map(|cancel| &cancel.why), limit) {
-        (Some(Why::Cancel | Why::CancelFor(_)), _) => TurnEnd::Cancelled,
+        (Some(Why::Cancel | Why::CancelFor(_) | Why::Trail), _) => TurnEnd::Cancelled,
         (Some(Why::Steer), _) => TurnEnd::Steered,
         (_, Some(limit)) => TurnEnd::Capped(limit.to_string()),
         (_, None) if harness_notice => TurnEnd::HarnessNotice,
@@ -1475,7 +1476,7 @@ mod tests {
         ] {
             let cancels = Cancels::default();
             let thread = ThreadId::generate();
-            let (_guard, mut rx) = cancels.register(&thread, None, None, None);
+            let (_guard, mut rx) = cancels.register(&thread, None, None, None, None);
             let send = |why| cancels.cancel(&thread, Cancel { by: "alice".parse().unwrap(), why });
             let before = tokio::time::Instant::now();
             assert!(send(first));
@@ -1497,7 +1498,7 @@ mod tests {
         let thread = ThreadId::generate();
         let (stop, mut prepare) = tokio::sync::oneshot::channel();
         let (steer_stop, steer) = tokio::sync::oneshot::channel();
-        let (_guard, mut state) = cancels.register(&thread, Some(stop), Some(steer_stop), None);
+        let (_guard, mut state) = cancels.register(&thread, None, Some(stop), Some(steer_stop), None);
         let send = |why| cancels.cancel(&thread, Cancel { by: "alice".parse().unwrap(), why });
         assert!(send(Why::Steer));
         assert!(matches!(prepare.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
@@ -1516,14 +1517,14 @@ mod tests {
         let send = |why| cancels.cancel(&thread, Cancel { by: "alice".parse().unwrap(), why });
         let (stop, mut prepare) = tokio::sync::oneshot::channel();
         let (steer_stop, _steer) = tokio::sync::oneshot::channel();
-        let (guard, _state) = cancels.register(&thread, Some(stop), Some(steer_stop), None);
+        let (guard, _state) = cancels.register(&thread, None, Some(stop), Some(steer_stop), None);
         assert!(send(Why::Steer));
         assert!(guard.stop("No progress for 2s".to_owned()), "a steer leaves the stop to the limit");
         assert_eq!(prepare.try_recv().unwrap(), "No progress for 2s");
         drop(guard);
 
         let (stop, _prepare) = tokio::sync::oneshot::channel();
-        let (guard, _state) = cancels.register(&thread, Some(stop), None, None);
+        let (guard, _state) = cancels.register(&thread, None, Some(stop), None, None);
         assert!(send(Why::Cancel));
         assert!(!guard.stop("No progress for 2s".to_owned()), "an explicit cancel took the stop first");
     }

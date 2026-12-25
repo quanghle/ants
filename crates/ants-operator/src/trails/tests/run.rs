@@ -157,10 +157,30 @@ fn the_summary_shows_the_trail_and_what_the_run_may_spend() {
 #[test]
 fn stopping_lists_the_steps_left_with_other_ants_and_how_to_withdraw_them() {
     let (run, message) = (RunId::generate(), Uuid::now_v7());
-    let text = control::stopped(&run, &p("lead"), &[WaitingStep { to: p("dev-a"), message }]);
+    let text = control::stopped(
+        &run,
+        &p("lead"),
+        &[WaitingStep { to: p("dev-a"), message, thread: ThreadId::generate(), running: Some(false) }],
+    );
     assert!(text.starts_with(&format!("stopped run {run} on lead: no further step goes out until")), "{text}");
-    assert!(text.ends_with(&format!("  dev-a message {message}: ants withdraw dev-a {message}\n")), "{text}");
+    assert!(text.ends_with(&format!("  dev-a message {message} (queued): ants withdraw dev-a {message}\n")), "{text}");
     assert!(!control::stopped(&run, &p("lead"), &[]).contains("withdraw"));
+    let thread = ThreadId::generate();
+    let text = control::stopped(
+        &run,
+        &p("lead"),
+        &[WaitingStep { to: p("dev-a"), message, thread: thread.clone(), running: Some(true) }],
+    );
+    assert!(text.contains(&format!("  dev-a message {message} (running): ants cancel dev-a {thread}\n")), "{text}");
+    let text = control::stopped(
+        &run,
+        &p("lead"),
+        &[WaitingStep { to: p("dev-a"), message, thread: thread.clone(), running: None }],
+    );
+    assert!(
+        text.contains(&format!("ants withdraw dev-a {message} (if queued); ants cancel dev-a {thread} (if running)")),
+        "{text}"
+    );
 }
 
 fn pending(call: u32, to: &str, function: TrailFunction) -> PendingCall {
@@ -480,7 +500,12 @@ async fn humans_stop_and_resume_runs_by_a_unique_start_of_their_id() {
     conductor(&server, &lead, |request| match &request.action {
         TrailAction::Stop { run } => TrailOutcome::Stopped {
             run: run.clone(),
-            waiting: vec![WaitingStep { to: "dev-a".parse().unwrap(), message: Uuid::nil() }],
+            waiting: vec![WaitingStep {
+                to: "dev-a".parse().unwrap(),
+                message: Uuid::nil(),
+                thread: ThreadId::generate(),
+                running: Some(false),
+            }],
         },
         TrailAction::Resume { run, limits: Some(limits) } if limits.steps == 60 => {
             TrailOutcome::Resumed { run: run.clone() }
@@ -491,7 +516,7 @@ async fn humans_stop_and_resume_runs_by_a_unique_start_of_their_id() {
     })
     .await;
     let text = control::stop(&client, &alice, &waiting).await.unwrap().said(&waiting);
-    assert!(text.ends_with(&format!("  dev-a message {0}: ants withdraw dev-a {0}\n", Uuid::nil())), "{text}");
+    assert!(text.ends_with(&format!("  dev-a message {0} (queued): ants withdraw dev-a {0}\n", Uuid::nil())), "{text}");
     let raised = LimitArgs { steps: Some(60), ..LimitArgs::default() }.over(stopped.limits).unwrap();
     let text = control::resume(&client, &alice, &stopped, Some(raised)).await.unwrap();
     let under = "under 60 steps, 4 at once, 500 turns, 1d of wall time";

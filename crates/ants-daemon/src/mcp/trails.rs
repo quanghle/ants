@@ -401,24 +401,31 @@ impl Hub {
     }
 
     /// Stop run `run` as its conductor, as a human's request to it does ([`Trails::stop`]).
-    async fn stop_trail(&self, run: &str) -> Result<String, String> {
+    async fn stop_trail(&self, thread: &ThreadId, run: &str) -> Result<String, String> {
         let trails = self.trails.get().ok_or(NO_TRAILS)?;
         let run = run_id(run)?;
-        let waiting = trails.stop(&run, &self.ant).await?;
+        let waiting = match trails.stop_on(&run, &self.ant, Some(thread)).await {
+            Ok(waiting) => waiting,
+            Err(error) => trails.still_waiting(&run).await.ok_or(error)?,
+        };
         tracing::info!(%run, "trail run stopped from a tool call");
         let mut out = format!(
             "Stopped run {run}: it sends no further step, and the replies of the steps it waited on answer nothing, \
              until a human resumes it (`ants trail resume {run}`), which sends those steps anew."
         );
         if !waiting.is_empty() {
-            let steps: Vec<String> =
-                waiting.iter().map(|step| format!("{} message {}", step.to, step.message)).collect();
-            let _ = write!(
-                out,
-                " Steps still in the queues of other ants, which only a human withdraws (`ants withdraw ANT MESSAGE`): \
-                 {}.",
-                steps.join(", ")
-            );
+            let steps: Vec<String> = waiting
+                .iter()
+                .map(|step| {
+                    let state = match step.running {
+                        Some(true) => "running",
+                        Some(false) => "queued",
+                        None => "state unknown",
+                    };
+                    format!("{} message {} ({state}): {}", step.to, step.message, step.command())
+                })
+                .collect();
+            let _ = write!(out, " Steps at other ants, which only a human ends: {}.", steps.join("; "));
         }
         Ok(out)
     }
@@ -655,16 +662,16 @@ impl Tools {
     #[tool(
         description = "Stop a trail run this ant conducts, by its id: it sends no further step and the replies of the \
                        steps it waited on answer nothing, while its wall time runs on. Only a human resumes it. Steps \
-                       to other ants stay in their queues, listed for a human to withdraw. Runs of other conductors are \
-                       not this ant's to stop."
+                       sent to this ant are ended, except the turn calling this tool; steps at other ants are listed \
+                       as running or queued, with the command to end them. Runs of other conductors are not this ant's to stop."
     )]
     async fn stop_trail(
         &self,
         Parameters(args): Parameters<StopTrail>,
         cx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.thread(&cx)?;
-        Ok(text(self.hub.stop_trail(&args.run).await))
+        let thread = self.thread(&cx)?;
+        Ok(text(self.hub.stop_trail(&thread, &args.run).await))
     }
 
     #[tool(

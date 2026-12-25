@@ -6,7 +6,7 @@
 //! run an untrusted thread started, to an inline script. Each leg records the move entering it ([`LegVia`]): a goto()'s
 //! outcome and reason, and the route changes ants ask ([`super::moves`]) go through the same checks.
 
-use ants_proto::{GotoArgs, LegVia, MoveKind, Mover, TrailFunction, TrailLeg, TrailName, TrailRun};
+use ants_proto::{GotoArgs, LegVia, MoveKind, Mover, RunState, TrailFunction, TrailLeg, TrailName, TrailRun};
 use ants_trail::{Call, Run};
 use anyhow::Result;
 
@@ -148,7 +148,11 @@ impl Trails {
     /// Give up the steps of the leg the run of `slot` left, once its stored header lists the next: done again after a
     /// restart, giving up a step twice withdraws it once and tells it dropped again.
     pub(super) async fn give_up_left(&self, slot: &Slot) -> Result<()> {
-        if slot.book().left.is_empty() {
+        let empty_or_stopped = {
+            let book = slot.book();
+            book.left.is_empty() || matches!(book.header.state, RunState::Stopped { .. })
+        };
+        if empty_or_stopped {
             return Ok(());
         }
         self.save_header(slot).await?;
