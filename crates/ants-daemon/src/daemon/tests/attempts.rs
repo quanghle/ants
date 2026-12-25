@@ -121,7 +121,8 @@ impl Attempted {
     async fn declare_wait(&self, ant: &UserId, kind: WaitKind, on: &str) {
         let fence = self.task().await.live_attempt().unwrap().fence;
         let deadline = chrono::Utc::now() + chrono::TimeDelta::hours(1);
-        let wait = WaitSpec { review_target: None, kind, on: Some(on.to_owned()), deadline };
+        let wait =
+            WaitSpec { review_target: None, kind, on: (kind != WaitKind::Time).then(|| on.to_owned()), deadline };
         let change = TaskOp::Change { task: self.task.clone(), change: TaskChange::WaitSet { wait } };
         let mut request = TaskRequest::new(&Requester::Ant(ant.clone()), change);
         request.fence = Some(fence);
@@ -297,6 +298,226 @@ async fn a_silent_takeover_neither_starts_its_steered_wake_nor_bypasses_the_turn
         ((), ()) = async { tokio::join!(bus.serve(&pool, &ctrl_c), check) } => {}
         () = kept.run(events) => unreachable!("the attempts are kept until dropped"),
     }
+}
+
+#[tokio::test]
+async fn a_start_wake_held_for_a_shared_daily_cap_runs_once_after_reset() {
+    crate::sync::boxed(|| task_wake_held_for_daily_cap(false)).await;
+}
+
+#[tokio::test]
+async fn a_fired_wait_wake_held_for_a_shared_daily_cap_runs_once_after_reset() {
+    crate::sync::boxed(|| task_wake_held_for_daily_cap(true)).await;
+}
+
+async fn task_wake_held_for_daily_cap(fired: bool) {
+    let Some((mut bus, _)) = Bus::start().await else { return };
+    bus.retry_delay = Duration::from_millis(100);
+    let (_guard, retried) =
+        observe_retry("ants_daemon::daemon::prompt", "the held task wake already escalated its daily spend cap", None);
+    let (attempted, _events) = Attempted::on(&mut bus).await;
+    attempted.start(&bus.dev).await;
+    let teams = crate::teams::open(&bus.js, None).await.unwrap();
+    let (_, revision) = crate::teams::read_checked(&teams).await.unwrap();
+    assert!(crate::teams::write(&teams, &ants_proto::TeamDirectory::default(), revision).await.unwrap());
+    let fence = attempted.task().await.live_attempt().unwrap().fence;
+    let id = if fired {
+        attempted.declare_wait(&bus.dev, WaitKind::Time, "reset").await;
+        let change = TaskChange::WaitFired { outcome: WaitOutcome::Fired, output: None, answered_by: None };
+        let mut request =
+            TaskRequest::new(&Requester::Ant(bus.dev.clone()), TaskOp::Change { task: attempted.task.clone(), change });
+        request.fence = Some(fence);
+        applied(attempted.keeping.ask(&request).await.unwrap());
+        let task = attempted.task().await;
+        crate::tasks::waits::wake_id(&task.id, fence, task.wait.as_ref().unwrap())
+    } else {
+        crate::tasks::dispatch::start_wake_id(&attempted.task, fence)
+    };
+    let kv = crate::bus::ensure_sessions(&bus.js, None, &bus.dev)
+        .await
+        .unwrap()
+        .whole_bucket(ants_proto::SESSIONS_BUCKET)
+        .await
+        .unwrap();
+    let member = "dev-b".parse().unwrap();
+    let members = crate::limits::caps::Members::new(vec![bus.dev.clone(), member]);
+    let pool = crate::limits::caps::Pool {
+        template: "worker".to_owned(),
+        daily_tokens: Some(1),
+        daily_cost: None,
+        members: members.clone(),
+    };
+    bus.ledger = Arc::new(Ledger::kv(kv.clone(), bus.dev.clone(), Caps::default()).with_pool(Some(pool)));
+    let other = Ledger::kv(kv, "dev-b".parse().unwrap(), Caps::default());
+    other.record(&ThreadId::generate(), &crate::harness::Spend::Tokens(1)).await.unwrap();
+    assert!(bus.ledger.daily_reached().await.unwrap().is_some());
+    let progress = crate::tasks::wake_progress::Progress::new(bus.markers.clone(), bus.dev.clone());
+    progress.note(&id, crate::tasks::wake_progress::Stage::Queued, chrono::Utc::now()).await;
+    let wake = Envelope::on_thread(attempted.thread.clone(), bus.dev.clone(), bus.dev.clone(), "run the capped task")
+        .woken_by(crate::provider::ANTS)
+        .waking(id.clone());
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(gated_fake(launch), SessionStore::memory(), 2, IDLE);
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        let seq = bus::publish_json(&bus.js, wake.subject(), &wake, None).await.unwrap();
+        eventually_every(Duration::from_millis(20), WAIT, "the cap was not observed on the wake", async || {
+            progress
+                .get(&id)
+                .await
+                .unwrap()
+                .is_some_and(|r| r.capacity_hold == Some(ants_proto::WakeCapacityHold::SpendCap))
+        })
+        .await;
+        let held = progress.get(&id).await.unwrap().unwrap();
+        assert!(held.queued_at.is_some() && held.delivered_at.is_some());
+        assert!(held.admitted_at.is_none() && held.started_at.is_none());
+        assert_eq!(held.reconcile_attempts, 0);
+        assert_eq!(bus.unacked().await, 1);
+        assert!(!bus.marked(seq).await, "no prompt or turn spent for the capped wake");
+        assert_eq!(log.locked().prompted, 0);
+        assert!(attempted.task().await.live_attempt().is_some());
+        eventually_every(Duration::from_millis(20), WAIT, "the cap was not escalated", async || {
+            bus.ledger.cap_wake_escalated(&attempted.thread, &id).await.unwrap()
+        })
+        .await;
+        assert_cap_retries(&bus, &attempted.thread, &retried).await;
+        let (_, ordinary) = bus.send(&attempted.thread, "ordinary message on the capped thread").await;
+        eventually_every(
+            Duration::from_millis(20),
+            WAIT,
+            "the ordinary message was not acked behind the wake",
+            async || {
+                let info = bus.consumer().await;
+                info.delivered.stream_sequence >= ordinary && info.num_ack_pending == 1
+            },
+        )
+        .await;
+        // The pool's new UTC day has no spend: a changed member models that reset without waiting for wall midnight.
+        members.replace(&crate::limits::caps::Members::new(vec![bus.dev.clone()]));
+        bus.until_acked(seq).await;
+        bus.until_acked(ordinary).await;
+        let started = until_wake_started(&progress, &id).await;
+        assert!(started.admitted_at.is_some() && started.capacity_hold.is_none());
+        assert_eq!(started.reconcile_attempts, 0);
+        {
+            let log = log.locked();
+            assert_eq!(log.prompted, 1, "the same wake prompted once");
+            assert!(log.prompts[0].contains("[ants message from dev-a]\nrun the capped task"), "{}", log.prompts[0]);
+        }
+        assert!(attempted.task().await.live_attempt().is_some());
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert_eq!(bus.unacked().await, 0);
+}
+
+async fn assert_cap_retries(bus: &Bus, thread: &ThreadId, retried: &tokio::sync::Notify) {
+    let reminder = bus.ledger.reminder(thread).await.unwrap().unwrap();
+    let mut entry = ants_test_support::colony_entry("dev-a", "test");
+    bus.workload.stamp(&mut entry);
+    let cap = entry.spend_cap.unwrap();
+    assert!(cap.since <= chrono::Utc::now() && cap.until > cap.since);
+    for _ in 0..2 {
+        tokio::time::timeout(WAIT, retried.notified()).await.expect("a retry of the same capped wake");
+    }
+    assert_eq!(bus.ledger.reminder(thread).await.unwrap().unwrap().at, reminder.at);
+}
+
+#[tokio::test]
+async fn a_task_wake_waiting_for_a_slot_rechecks_the_shared_cap_before_starting() {
+    crate::sync::boxed(a_task_wake_rechecks_the_shared_cap).await;
+}
+
+async fn a_task_wake_rechecks_the_shared_cap() {
+    let Some((mut bus, _)) = Bus::start().await else { return };
+    bus.retry_delay = Duration::from_millis(100);
+    let (attempted, _events) = Attempted::on(&mut bus).await;
+    attempted.start(&bus.dev).await;
+    let fence = attempted.task().await.live_attempt().unwrap().fence;
+    let id = crate::tasks::dispatch::start_wake_id(&attempted.task, fence);
+    let kv = crate::bus::ensure_sessions(&bus.js, None, &bus.dev)
+        .await
+        .unwrap()
+        .whole_bucket(ants_proto::SESSIONS_BUCKET)
+        .await
+        .unwrap();
+    let member = "dev-b".parse().unwrap();
+    let members = crate::limits::caps::Members::new(vec![bus.dev.clone(), member]);
+    let pool_cap = crate::limits::caps::Pool {
+        template: "worker".to_owned(),
+        daily_tokens: None,
+        daily_cost: Some(2.0),
+        members: members.clone(),
+    };
+    bus.ledger = Arc::new(Ledger::kv(kv.clone(), bus.dev.clone(), Caps::default()).with_pool(Some(pool_cap)));
+    let other = Ledger::kv(kv, "dev-b".parse().unwrap(), Caps::default());
+    other
+        .record(
+            &ThreadId::generate(),
+            &crate::harness::Spend::Cost {
+                session: agent_client_protocol::v1::schema::SessionId::new("peer"),
+                total: 1.0,
+            },
+        )
+        .await
+        .unwrap();
+    let progress = crate::tasks::wake_progress::Progress::new(bus.markers.clone(), bus.dev.clone());
+    progress.note(&id, crate::tasks::wake_progress::Stage::Queued, chrono::Utc::now()).await;
+    let wake = Envelope::on_thread(attempted.thread.clone(), bus.dev.clone(), bus.dev.clone(), "run task B")
+        .woken_by(crate::provider::ANTS)
+        .waking(id.clone());
+    let (launch, log, gate) = fake::launch();
+    let pool = Pool::new(gated_fake(launch), SessionStore::memory(), 1, IDLE);
+    let stop = Arc::new(Semaphore::new(0));
+    let check = async {
+        let (_, a_seq) = bus.send(&ThreadId::generate(), "hold cost 1 hold-again").await;
+        until("A to take the sole harness", || log.locked().prompted == 1).await;
+        assert!(bus.ledger.daily_reached().await.unwrap().is_none());
+        let b_seq = bus::publish_json(&bus.js, wake.subject(), &wake, None).await.unwrap();
+        eventually_every(Duration::from_millis(20), WAIT, "B did not wait for the sole slot", async || {
+            bus.marked(b_seq).await
+                && progress.get(&id).await.unwrap().is_some_and(|w| {
+                    w.capacity_hold == Some(ants_proto::WakeCapacityHold::PoolAtCapacity) && w.admitted_at.is_none()
+                })
+        })
+        .await;
+        assert_eq!(log.locked().prompted, 1, "B has not prompted");
+        gate.add_permits(1);
+        eventually_every(Duration::from_millis(20), WAIT, "A did not reach the shared daily cap", async || {
+            bus.ledger.daily_reached().await.unwrap().is_some()
+        })
+        .await;
+        gate.add_permits(1);
+        bus.until_acked(a_seq).await;
+        eventually_every(Duration::from_millis(20), WAIT, "B did not give back its slot at the cap", async || {
+            let held = progress.get(&id).await.unwrap().unwrap();
+            !bus.marked(b_seq).await
+                && held.capacity_hold == Some(ants_proto::WakeCapacityHold::SpendCap)
+                && held.admitted_at.is_none()
+                && held.started_at.is_none()
+        })
+        .await;
+        assert_eq!(bus.unacked().await, 1, "only B remains unacked");
+        assert_eq!(log.locked().prompted, 1, "B never started a harness or prompted while capped");
+        assert!(attempted.task().await.live_attempt().is_some());
+        eventually_every(Duration::from_millis(20), WAIT, "B's cap was not escalated", async || {
+            bus.ledger.cap_wake_escalated(&attempted.thread, &id).await.unwrap()
+        })
+        .await;
+        assert!(!attempted.reminded_or_stalled().await);
+        members.replace(&crate::limits::caps::Members::new(vec![bus.dev.clone()]));
+        bus.until_acked(b_seq).await;
+        let started = until_wake_started(&progress, &id).await;
+        assert!(started.admitted_at.is_some() && started.capacity_hold.is_none());
+        assert_eq!(log.locked().prompted, 2, "B prompted exactly once after the reset");
+        assert!(log.locked().prompts[1].contains("run task B"), "{}", log.locked().prompts[1]);
+        assert!(attempted.task().await.live_attempt().is_some());
+        assert!(!attempted.reminded_or_stalled().await);
+        stop.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &stop), check);
+    assert_eq!(bus.unacked().await, 0);
 }
 
 #[tokio::test]
@@ -540,11 +761,16 @@ async fn required_attempt_waits_on_plain_fallback(missing_queue: bool) {
     let ctrl_c = Arc::new(Semaphore::new(0));
     let check = async {
         // A message of another thread shows the outage: the fallback answers it.
-        bus.send(&ThreadId::generate(), "a").await;
+        let (_, ordinary) = bus.send(&ThreadId::generate(), "a").await;
         until("the fallback answered", || !spare_log.locked().answered.is_empty()).await;
         until("the own harness is signed out", || bus.workload.signed_out().is_some()).await;
+        bus.until_acked(ordinary).await;
         let seq = bus::publish_json(&bus.js, wake.subject(), &wake, None).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        eventually_every(Duration::from_millis(20), WAIT, "the wake waits in hand", async || {
+            let info = bus.consumer().await;
+            info.delivered.stream_sequence >= seq && info.num_ack_pending == 1
+        })
+        .await;
         let history = attempted.stores.task(&attempted.task).await.unwrap().unwrap();
         assert_eq!(
             history.task.state,

@@ -46,6 +46,13 @@ pub(super) mod text;
 use measured::{Measured, stored_every};
 use stall::{Stall, Stalled};
 
+fn task_wake(envelope: &Envelope) -> Option<&str> {
+    envelope
+        .wake_id()
+        .filter(|_| envelope.wake_provider() == Some(crate::provider::ANTS))
+        .filter(|id| crate::tasks::dispatch::wake_attempt(id).is_some())
+}
+
 /// How many steers wait at most for the harness to take them into the running prompt.
 const STEERS: usize = 8;
 
@@ -129,6 +136,21 @@ impl Began {
     }
 }
 
+/// A task wake held for a daily cap: it spends no turn and waits in hand for the cap to renew.
+#[derive(Debug)]
+pub(super) struct CappedWake {
+    pub(super) id: String,
+    pub(super) cap: Limit,
+}
+
+impl std::fmt::Display for CappedWake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a task wake waits for the daily spend cap")
+    }
+}
+
+impl std::error::Error for CappedWake {}
+
 /// The senders of the narrowed messages warned of, so a harness running its tools unasked is warned of once per webhook
 /// or schedule, or ant passing a narrowing on, rather than on each prompt.
 #[derive(Default)]
@@ -164,6 +186,35 @@ async fn begin_turn(
 }
 
 impl Inbox<'_> {
+    /// Hold an ants task wake for a daily cap, telling its lead once per wake and UTC day and retrying a failed send.
+    pub(super) async fn hold_daily_wake(&self, handling: Handling<'_>, id: &str, cap: &Limit) {
+        let Handling { incoming, seq, .. } = handling;
+        let thread = &incoming.envelope.thread_id;
+        self.workload.set_spend_cap(true);
+        if let Some(progress) = self.wake_progress {
+            progress
+                .note(
+                    id,
+                    crate::tasks::wake_progress::Stage::Capacity(Some(ants_proto::WakeCapacityHold::SpendCap)),
+                    chrono::Utc::now(),
+                )
+                .await;
+        }
+        self.marks.attempts.release(&incoming.envelope).await;
+        let escalated = async {
+            if !self.ledger.cap_wake_escalated(thread, id).await? {
+                self.escalate_cap(incoming, cap, seq).await?;
+                self.ledger.note_cap_wake_escalated(thread, id).await?;
+            } else {
+                tracing::debug!(%thread, wake = id, "the held task wake already escalated its daily spend cap");
+            }
+            Ok::<(), anyhow::Error>(())
+        };
+        if let Err(e) = escalated.await {
+            tracing::warn!(%thread, wake = id, error = format!("{e:#}"), "the held task wake's daily spend cap escalation failed; retrying");
+        }
+    }
+
     /// Settle where the thread of `incoming` came from, stored before its session can call the provider's tools,
     /// whether it starts a prompt or joins one ([`crate::mcp::Mcp::settle_origin`]).
     async fn settle_origin(&self, incoming: &Incoming) -> Result<()> {
@@ -651,6 +702,13 @@ impl Inbox<'_> {
             self.marks.attempts.release(envelope).await;
             return Err(e);
         }
+        if e.is::<CappedWake>() {
+            if !cut_off && !worked {
+                self.marks.attempts.forget(seq).await;
+                self.marks.attempts.release(envelope).await;
+            }
+            return Err(e);
+        }
         // Held for a sign-in or a provider limit after tools may have run: withdrawable until its retry, as after a
         // failed attempt. A fallback turning it away hands it on at once instead.
         if e.is::<SignedOut>() || e.is::<Limited>() {
@@ -717,6 +775,24 @@ impl Inbox<'_> {
                 Ok(true)
             }
             Ok(Some(cap)) => {
+                let task_wake = task_wake(envelope);
+                let cap = if !cap.daily && task_wake.is_some() {
+                    match self.ledger.daily_reached().await {
+                        Ok(Some(daily)) => daily,
+                        Ok(None) => cap,
+                        Err(e) => {
+                            tracing::warn!(%thread, error = format!("{e:#}"), "reading the task wake's daily spend cap");
+                            cap
+                        }
+                    }
+                } else {
+                    cap
+                };
+                if cap.daily
+                    && let Some(id) = task_wake
+                {
+                    return Err(CappedWake { id: id.to_owned(), cap }.into());
+                }
                 // Out of allowance: the same, until a human or the escalation's leader answers, or a daily cap's day ends.
                 self.escalate_cap(incoming, &cap, seq).await?;
                 self.abandon_blocker_batch(incoming).await?;
@@ -724,7 +800,14 @@ impl Inbox<'_> {
                 self.marks.attempts.forget(seq).await;
                 Ok(true)
             }
-            Ok(None) => Ok(false),
+            Ok(None) => {
+                if let Some(progress) = self.wake_progress
+                    && let Some(id) = progress.envelope_id(envelope)
+                {
+                    progress.note(id, crate::tasks::wake_progress::Stage::SpendClear, chrono::Utc::now()).await;
+                }
+                Ok(false)
+            }
             Err(e) => {
                 tracing::warn!(%thread, error = format!("{e:#}"), "reading what the thread spent");
                 Ok(false)
@@ -899,7 +982,29 @@ impl Inbox<'_> {
         let (mut wake, waiting) =
             WakePrompt::new(self.wake_progress, self.workload, envelope, incoming.takeover.as_deref());
         let checkout_succeeded = || self.holds.worktree.checkout_succeeded(thread);
-        let run = self.pool.run_for(thread, prompt, fallback, attempt, waiting, Some(&checkout_succeeded));
+        let before_start = || {
+            let id = task_wake(envelope);
+            Box::pin(async move {
+                if let Some(id) = id {
+                    match self.ledger.daily_reached().await {
+                        Ok(Some(cap)) => return Err(CappedWake { id: id.to_owned(), cap }.into()),
+                        Ok(None) => {}
+                        Err(e) => {
+                            tracing::warn!(%thread, error = format!("{e:#}"), "reading the task wake's daily spend cap after waiting for a slot");
+                            self.marks.attempts.forget(seq).await;
+                            self.marks.attempts.release(envelope).await;
+                            return Err(e.context("reading the task wake's daily spend cap after waiting for a slot"));
+                        }
+                    }
+                }
+                Ok(())
+            }) as futures::future::BoxFuture<'_, Result<()>>
+        };
+        let admission = crate::pool::Admission {
+            checkout_succeeded: Some(&checkout_succeeded),
+            before_start: task_wake(envelope).map(|_| &before_start as _),
+        };
+        let run = self.pool.run_for(thread, prompt, fallback, attempt, waiting, Some(&admission));
         let prompt = self.telling_mcp_sign_ins(incoming, run);
         let mut prompt = Box::pin(prompt);
         let (mut stop_deadline, mut stall_cut) = (None, None);
@@ -982,6 +1087,7 @@ impl Inbox<'_> {
             None => None,
         };
         let cancelled = cancelled_by.as_ref().filter(|_| cut_by_cancel);
+        let capped_wake = reply.as_ref().is_err_and(anyhow::Error::is::<CappedWake>);
         let outcome = attempt_outcome(cancelled, reached.is_some(), &reply);
         wake.finish(
             &mut measured,
@@ -991,7 +1097,9 @@ impl Inbox<'_> {
         )
         .await;
         measured.end(&streamed.calls);
-        self.metrics.prompt_ended(outcome, measured.took, measured.time_to_first_output());
+        if !capped_wake {
+            self.metrics.prompt_ended(outcome, measured.took, measured.time_to_first_output());
+        }
         self.finish_stream(thread, &mut streamed).await;
         drop(steer_tx);
         self.joins_ended(joins, taking, &mut joined).await;

@@ -609,7 +609,6 @@ async fn woken_on_attempt(stores: &Stores, ant: &UserId, task: &TaskId, wake: &E
 }
 
 #[tokio::test]
-#[expect(clippy::too_many_lines, reason = "one scenario against one server, each step building on the ones before")]
 async fn the_dispatcher_of_an_ant_starts_its_tasks_under_its_own_credentials() {
     let Some(server) = Server::start() else { return };
     let (human, dev_a) = (ants_test_support::human(), p("dev-a"));
@@ -662,8 +661,9 @@ async fn the_dispatcher_of_an_ant_starts_its_tasks_under_its_own_credentials() {
         // Never within the test: each start follows a change the watch of the queue saw, under dev-a's credentials.
         retry: Duration::from_hours(1),
         entries: None,
-        channels: ants_daemon::chanadm::nats_admin(a_client.clone(), a_js.clone()),
         starts: Default::default(),
+        channels: ants_daemon::chanadm::nats_admin(a_client.clone(), a_js.clone()),
+        ledger: None,
     };
     let stream = bus::open_stream(&a_js, &dev_a).await.unwrap();
     let mut inbox = bus::inbox_consumer(&stream, &dev_a, WAIT, 5, 2).await.unwrap();
@@ -682,18 +682,7 @@ async fn the_dispatcher_of_an_ant_starts_its_tasks_under_its_own_credentials() {
         woken_on_attempt(&stores, &dev_a, &task, &wake).await;
 
         // dev-a closes it; a pool task of its team, of an area among its capabilities, is pulled the same way.
-        let close = async |task: TaskId, thread: ants_proto::ThreadId| {
-            let fence = stores.due(&dev_a).await.unwrap().into_iter().find(|d| d.task == task).unwrap().fence;
-            let close = TaskChange::closed(Resolution::Done, "merged", None);
-            let by_ant = Requester::Ant(dev_a.clone());
-            let link = TaskChange::AttemptTrailRun { run: "run-1".parse().unwrap() };
-            let link = TaskOp::Change { task: task.clone(), change: link };
-            let link = TaskRequest { fence, thread_id: Some(thread), ..TaskRequest::new(&by_ant, link) };
-            applied(&a_client, &link).await;
-            let closing = TaskRequest { fence, ..TaskRequest::new(&by_ant, TaskOp::Change { task, change: close }) };
-            applied(&a_client, &closing).await;
-        };
-        close(task, wake.thread_id.clone()).await;
+        close_dispatcher_task(&stores, &a_client, &dev_a, task, wake.thread_id.clone()).await;
         let (pooled, _) = applied(&h_client, &create("Pool work", &|d| d.area = Some("rust".to_owned()))).await;
         let wake = next_in_inbox(&mut inbox).await;
         woken_on_attempt(&stores, &dev_a, &pooled, &wake).await;
@@ -701,7 +690,7 @@ async fn the_dispatcher_of_an_ant_starts_its_tasks_under_its_own_credentials() {
 
         // The human names #ops on the board: dev-a's next task starts its thread there, dev-a's top-level post stored
         // before the wake, once the channel manager added dev-a.
-        close(pooled, wake.thread_id.clone()).await;
+        close_dispatcher_task(&stores, &a_client, &dev_a, pooled, wake.thread_id.clone()).await;
         let mut board = h_stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
         board.channel = Some(ops.clone());
         let boards = DirectKv::whole(&h_js, None, BOARDS_BUCKET).await.unwrap().past_relays();
@@ -724,12 +713,29 @@ async fn the_dispatcher_of_an_ant_starts_its_tasks_under_its_own_credentials() {
         let joined: ChannelEntry = serde_json::from_slice(&channels.get("ops").await.unwrap().unwrap()).unwrap();
         assert_eq!(joined.members, vec![dev_a.clone()]);
     };
-    tokio::select! {
-        () = dispatcher.run(Default::default) => unreachable!("the dispatcher runs until dropped"),
-        () = steps => {}
-    }
+    tokio::select! { () = dispatcher.run(Default::default) => unreachable!("the dispatcher runs until dropped"), () = steps => {} }
     serving.abort();
     managing.abort();
+}
+
+async fn close_dispatcher_task(
+    stores: &Stores,
+    client: &Client,
+    ant: &UserId,
+    task: TaskId,
+    thread: ants_proto::ThreadId,
+) {
+    let fence = stores.due(ant).await.unwrap().into_iter().find(|d| d.task == task).unwrap().fence;
+    let by = Requester::Ant(ant.clone());
+    let link =
+        TaskOp::Change { task: task.clone(), change: TaskChange::AttemptTrailRun { run: "run-1".parse().unwrap() } };
+    let link = TaskRequest { fence, thread_id: Some(thread), ..TaskRequest::new(&by, link) };
+    applied(client, &link).await;
+    let closing = TaskRequest {
+        fence,
+        ..TaskRequest::new(&by, TaskOp::Change { task, change: TaskChange::closed(Resolution::Done, "merged", None) })
+    };
+    applied(client, &closing).await;
 }
 
 /// What `client` received so far, in messages.

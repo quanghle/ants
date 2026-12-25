@@ -557,6 +557,7 @@ fn dispatcher<'a>(
         pause: config.pause.clone(),
         wakes: wakes.clone(),
         trails: crate::colony::settings::TrailSwitches { colony: tasks.colony.clone(), ant: config.dispatch.trails },
+        ledger: Some(inbox.ledger),
         retry: crate::tasks::dispatch::follow::RETRY,
         entries: Some(entries),
         channels: crate::chanadm::nats_admin(inbox.client.clone(), inbox.js.clone()),

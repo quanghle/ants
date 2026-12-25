@@ -331,6 +331,7 @@ fn hold_suffix(hold: Option<ants_proto::WakeCapacityHold>) -> &'static str {
     match hold {
         Some(ants_proto::WakeCapacityHold::PoolAtCapacity) => ": pool at capacity",
         Some(ants_proto::WakeCapacityHold::WatchedBackground) => ": watched background work holds a slot",
+        Some(ants_proto::WakeCapacityHold::SpendCap) => ": daily spend cap (resets at 00:00 UTC)",
         None => "",
     }
 }
@@ -427,6 +428,7 @@ mod tests {
             (None, ""),
             (Some(ants_proto::WakeCapacityHold::PoolAtCapacity), ": pool at capacity"),
             (Some(ants_proto::WakeCapacityHold::WatchedBackground), ": watched background work holds a slot"),
+            (Some(ants_proto::WakeCapacityHold::SpendCap), ": daily spend cap (resets at 00:00 UTC)"),
         ] {
             let event = StatusEvent::new(ant.clone(), thread.clone(), StatusUpdate::HarnessWait { message, hold });
             assert_eq!(

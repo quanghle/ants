@@ -103,6 +103,15 @@ struct ThreadSpend {
     /// The trail step whose turn asked a human, until the answer after the human's goes to the step's conductor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     asked: Option<AskedStep>,
+    /// Held task wakes whose cap escalation was sent, at most once per wake and UTC day.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cap_wakes: Vec<CapWake>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct CapWake {
+    id: String,
+    day: String,
 }
 
 impl ThreadSpend {
@@ -485,6 +494,36 @@ impl Ledger {
         self.reached_on(thread, &today()).await
     }
 
+    /// The ant's own or shared daily cap, independent of any thread's allowance.
+    pub async fn daily_reached(&self) -> Result<Option<Limit>> {
+        if self.caps.daily_tokens.is_none() && self.caps.daily_cost.is_none() && self.pool.is_none() {
+            return Ok(None);
+        }
+        self.daily_reached_on(&today()).await
+    }
+
+    /// Whether `wake` already escalated a daily cap on this UTC day.
+    pub async fn cap_wake_escalated(&self, thread: &ThreadId, wake: &str) -> Result<bool> {
+        let spent = self.thread(thread).await?;
+        let day = today();
+        Ok(spent.cap_wakes.iter().any(|held| held.id == wake && held.day == day))
+    }
+
+    /// Note that sending `wake`'s daily-cap escalation succeeded, retaining it across restarts for its UTC day.
+    pub async fn note_cap_wake_escalated(&self, thread: &ThreadId, wake: &str) -> Result<()> {
+        self.update(thread, |spent| {
+            let day = today();
+            let prior = spent.cap_wakes.len();
+            spent.cap_wakes.retain(|held| held.day == day);
+            if spent.cap_wakes.iter().any(|held| held.id == wake && held.day == day) {
+                return (spent.cap_wakes.len() != prior, ());
+            }
+            spent.cap_wakes.push(CapWake { id: wake.to_owned(), day });
+            (true, ())
+        })
+        .await
+    }
+
     /// Count what a harness reported for the thread. Returns the cap reached, if any, and the warnings due.
     pub async fn record(&self, thread: &ThreadId, spend: &Spend) -> Result<Recorded> {
         self.record_on(thread, spend, &today()).await
@@ -495,12 +534,17 @@ impl Ledger {
             return Ok(None);
         }
         let spent = self.thread(thread).await?;
+        let all = self.daily_reached_on(today).await?;
+        Ok(self.thread_check(&spent).or(all))
+    }
+
+    async fn daily_reached_on(&self, today: &str) -> Result<Option<Limit>> {
         let mut day = self.day.lock().await;
         let daily = self.load_day(&mut day, today).await?;
         let pool = self.pool_spent(daily, today).await;
         let all = self.day_check(daily).or_else(|| pool.and_then(|(pool, spent, _)| check_pool(pool, spent)));
         crate::monitoring::metrics::ant(&self.ant).capped(today, all.is_some());
-        Ok(self.thread_check(&spent).or(all))
+        Ok(all)
     }
 
     /// [`Ledger::record`] on the UTC day `today` (`YYYY-MM-DD`). Counted whether or not the ant has caps, so
@@ -722,6 +766,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_held_wake_escalates_once_per_utc_day_even_after_a_human_message() {
+        let ledger = Ledger::memory(ant(), Caps::default());
+        let t = thread(1);
+        assert!(!ledger.cap_wake_escalated(&t, "wake-1").await.unwrap());
+        ledger.note_cap_wake_escalated(&t, "wake-1").await.unwrap();
+        ledger.note_cap_wake_escalated(&t, "wake-1").await.unwrap();
+        ledger.reset(&t).await.unwrap();
+        assert!(ledger.cap_wake_escalated(&t, "wake-1").await.unwrap());
+        assert!(!ledger.cap_wake_escalated(&t, "wake-2").await.unwrap());
+        assert!(!ledger.cap_wake_escalated(&thread(2), "wake-1").await.unwrap());
+        ledger
+            .update(&t, |spent| {
+                spent.cap_wakes[0].day = "2000-01-01".to_owned();
+                (true, ())
+            })
+            .await
+            .unwrap();
+        assert!(!ledger.cap_wake_escalated(&t, "wake-1").await.unwrap());
+        ledger.note_cap_wake_escalated(&t, "wake-2").await.unwrap();
+        assert!(ledger.thread(&t).await.unwrap().cap_wakes.iter().all(|held| held.day == today()));
+    }
+
+    #[tokio::test]
     async fn cost_readings_count_what_each_adds() {
         let caps = Caps { thread_cost: Some(1.0), ..Caps::default() };
         let ledger = Ledger::memory(ant(), caps);
@@ -853,6 +920,8 @@ mod tests {
             "{reached:?}"
         );
         assert_eq!(ledger.reached_on(&thread(2), "2026-11-14").await.unwrap(), None);
+        assert!(ledger.daily_reached_on(DAY).await.unwrap().is_some());
+        assert_eq!(ledger.daily_reached_on("2026-11-14").await.unwrap(), None);
     }
 
     #[tokio::test]

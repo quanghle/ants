@@ -4223,6 +4223,17 @@
             ],
             "description": "Set while a prompt of the ant has shown no progress (no tool call, text, thought or plan) past its report\nlimit: the oldest such prompt. Missing otherwise, and on daemons that do not report it."
           },
+          "spend_cap": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DailySpendCap"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set while the ant's own or shared daily spend cap holds its work, regardless of fallbacks."
+          },
           "started_at": {
             "description": "When the daemon started serving the ant.",
             "format": "date-time",
@@ -4756,6 +4767,26 @@
           "name"
         ],
         "title": "CursorPrincipal",
+        "type": "object"
+      },
+      "DailySpendCap": {
+        "description": "The ant's own or shared daily spend cap, as its colony entry reports it.",
+        "properties": {
+          "since": {
+            "description": "When the serving daemon first observed the cap for this UTC day.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "until": {
+            "description": "The next 00:00 UTC, when the cap renews.",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "since",
+          "until"
+        ],
         "type": "object"
       },
       "DeadLetter": {
@@ -26835,6 +26866,11 @@
           {
             "const": "watched_background",
             "description": "At least one full slot was reserved for a parked attempt's watched background work.",
+            "type": "string"
+          },
+          {
+            "const": "spend_cap",
+            "description": "The ant's own or shared daily spend cap prevents admission; it renews at 00:00 UTC.",
             "type": "string"
           }
         ]

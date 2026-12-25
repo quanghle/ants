@@ -86,6 +86,9 @@ pub struct ColonyEntry {
     /// until `until`. Missing otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limited: Option<HarnessLimit>,
+    /// Set while the ant's own or shared daily spend cap holds its work, regardless of fallbacks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_cap: Option<DailySpendCap>,
     /// Set while the ant's harness keeps failing to start: messages to the ant wait, spending no attempts, until a
     /// check starts it. Missing otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -222,6 +225,8 @@ pub enum WakeCapacityHold {
     PoolAtCapacity,
     /// At least one full slot was reserved for a parked attempt's watched background work.
     WatchedBackground,
+    /// The ant's own or shared daily spend cap prevents admission; it renews at 00:00 UTC.
+    SpendCap,
 }
 
 fn default_turn_budget() -> u32 {
@@ -351,6 +356,15 @@ pub struct HarnessLimit {
     /// When the harness first reported a limit since it last answered a message.
     pub since: DateTime<Utc>,
     /// When the held messages are tried again.
+    pub until: DateTime<Utc>,
+}
+
+/// The ant's own or shared daily spend cap, as its colony entry reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct DailySpendCap {
+    /// When the serving daemon first observed the cap for this UTC day.
+    pub since: DateTime<Utc>,
+    /// The next 00:00 UTC, when the cap renews.
     pub until: DateTime<Utc>,
 }
 
@@ -487,6 +501,7 @@ mod tests {
             perms: PermissionsVersion(2),
             signed_out: None,
             limited: None,
+            spend_cap: None,
             failing: None,
             unserved: None,
             accepting: None,

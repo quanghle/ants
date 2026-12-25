@@ -210,6 +210,12 @@ impl Slot {
 
 pub(crate) type CapacityReporter = tokio::sync::watch::Sender<Option<ants_proto::WakeCapacityHold>>;
 
+/// The inbox's checks once a prompt that waited has a slot, before its harness starts.
+pub(crate) struct Admission<'a> {
+    pub checkout_succeeded: Option<&'a (dyn Fn() + Send + Sync)>,
+    pub before_start: Option<&'a (dyn Fn() -> futures::future::BoxFuture<'a, Result<()>> + Send + Sync)>,
+}
+
 enum Claim {
     /// The session, the directory its harness works in, and the harness's number.
     Live(Arc<Session>, PathBuf, u64),
@@ -551,7 +557,7 @@ impl Pool {
         fallback: Option<usize>,
         attempt: Option<Arc<crate::tasks::gate::AttemptGate>>,
         waiting: Option<CapacityReporter>,
-        checkout_succeeded: Option<&(dyn Fn() + Send + Sync)>,
+        admission: Option<&Admission<'_>>,
     ) -> Result<Reply> {
         let on = |e: anyhow::Error| match fallback.and_then(|i| Some((i, self.fallbacks.get(i)?))) {
             Some((index, (name, _))) => e.context(OnFallback { index, name: name.clone() }),
@@ -572,8 +578,7 @@ impl Pool {
         let review = self.launch.policy().reviewing(thread);
         let (began, human) = (prompt.began.take(), prompt.from_human);
         let prepare = crate::sync::boxed(|| async {
-            let lease =
-                self.checkout(thread, fallback, (review, human), (began, waiting), gate, checkout_succeeded).await?;
+            let lease = self.checkout(thread, fallback, (review, human), (began, waiting), gate, admission).await?;
             if let Some(worktrees) = self.shared_worktrees().filter(|worktrees| worktrees.holds(&lease.cwd)) {
                 let thread = thread.clone();
                 tokio::spawn(async move { worktrees.touched(&thread).await }).await?;
@@ -836,26 +841,37 @@ impl Pool {
         (review, human): (bool, bool),
         (began, waiting): (Option<tokio::sync::oneshot::Sender<tokio::time::Instant>>, Option<CapacityReporter>),
         gate: Option<Arc<crate::tasks::gate::AttemptGate>>,
-        checkout_succeeded: Option<&(dyn Fn() + Send + Sync)>,
+        admission: Option<&Admission<'_>>,
     ) -> Result<Lease<'_>> {
         let tell = |began: Option<tokio::sync::oneshot::Sender<_>>| {
             if let Some(began) = began {
                 let _ = began.send(tokio::time::Instant::now());
             }
         };
+        let mut waited = false;
         loop {
             let mut changed = pin!(self.changed.notified());
             changed.as_mut().enable();
             match self.claim(thread, fallback, review, human, gate.as_ref().map(|gate| gate.fence)) {
                 Claim::Live(session, cwd, harness) => {
+                    let lease = Lease { pool: self, thread: thread.clone(), session, cwd, rebuilt: false, harness };
+                    if waited && let Some(before) = admission.and_then(|admission| admission.before_start) {
+                        before().await?;
+                    }
                     tell(began);
-                    return Ok(Lease { pool: self, thread: thread.clone(), session, cwd, rebuilt: false, harness });
+                    return Ok(lease);
                 }
                 Claim::Start => {
+                    let _starting = Starting { pool: self, thread, done: false };
+                    if waited && let Some(before) = admission.and_then(|admission| admission.before_start) {
+                        before().await?;
+                    }
                     tell(began);
+                    let checkout_succeeded = admission.and_then(|admission| admission.checkout_succeeded);
                     return self.start(thread, fallback, review, gate, checkout_succeeded).await;
                 }
                 Claim::Reread(work) => {
+                    waited = true;
                     for work in work {
                         work.reread().await;
                     }
@@ -865,6 +881,7 @@ impl Pool {
                     }
                 }
                 Claim::Wait(until, reason) => {
+                    waited = true;
                     if let Some(waiting) = &waiting {
                         waiting.send_if_modified(|known| (*known != reason).then(|| *known = reason).is_some());
                     }

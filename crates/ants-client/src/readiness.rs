@@ -60,6 +60,8 @@ impl<'a> Readiness<'a> {
             (Some(false), action)
         } else if e.unserved.is_some() {
             (Some(false), "Check the serving error and retry time")
+        } else if e.spend_cap.as_ref().is_some_and(|cap| cap.until > now) {
+            (Some(false), "Wait for the daily spend cap to renew at 00:00 UTC")
         } else if e.accepting == Some(true) {
             (Some(true), "No action needed")
         } else if e.paused.is_some() {
@@ -118,6 +120,10 @@ pub enum Hold {
     Limited {
         since: DateTime<Utc>,
     },
+    SpendCap {
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+    },
     Failing {
         since: DateTime<Utc>,
     },
@@ -164,6 +170,7 @@ impl Hold {
             Self::Paused { .. } => "paused",
             Self::SignedOut { .. } => "signed out",
             Self::Limited { .. } => "held by a provider limit",
+            Self::SpendCap { .. } => "held for the daily spend cap until 00:00 UTC",
             Self::Failing { .. } => "failing to start its harness",
             Self::Stopping { .. } => "stopping: its daemon finishes the prompts in hand",
             Self::Silent { .. } => "live, but a prompt of it shows no progress",
@@ -183,6 +190,7 @@ impl Hold {
             Self::Paused { .. } => "paused",
             Self::SignedOut { .. } => "signed_out",
             Self::Limited { .. } => "provider_limit",
+            Self::SpendCap { .. } => "spend_cap",
             Self::Failing { .. } => "harness_failing",
             Self::Stopping { .. } => "stopping",
             Self::Silent { .. } => "prompt_silent",
@@ -210,6 +218,7 @@ impl Hold {
             | Self::Paused { since }
             | Self::SignedOut { since }
             | Self::Limited { since }
+            | Self::SpendCap { since, .. }
             | Self::Failing { since }
             | Self::Stopping { since }
             | Self::Silent { since } => Some(since),
@@ -241,6 +250,8 @@ pub fn hold_of(ant: &UserId, entries: &[ColonyEntry], now: DateTime<Utc>) -> Opt
         Some(Hold::Unserved { since: unserved.since, drain })
     } else if let Some(paused) = &entry.paused {
         Some(Hold::Paused { since: paused.since })
+    } else if let Some(cap) = entry.spend_cap.as_ref().filter(|cap| cap.until > now) {
+        Some(Hold::SpendCap { since: cap.since, until: cap.until })
     } else if let Some(signed_out) = entry.signed_out.as_ref().filter(|_| entry.fallback.is_none()) {
         Some(Hold::SignedOut { since: signed_out.since })
     } else if let Some(limit) = entry.limited.as_ref().filter(|l| l.until > now && entry.fallback.is_none()) {
@@ -420,6 +431,26 @@ mod tests {
         assert_eq!(text(&e, now), Some("draining, removed from its daemon's config"));
         e.unserved.as_mut().unwrap().reload = None;
         assert_eq!(text(&e, now), Some("not served: its daemon cannot read its inbox"));
+    }
+
+    #[test]
+    fn a_daily_spend_cap_is_a_live_hold_until_midnight_even_with_a_fallback() {
+        let now = Utc::now();
+        let ant = p("dev-a");
+        let mut e = entry(now);
+        e.accepting = Some(true);
+        e.fallback = Some(ants_proto::ServingFallback { name: "codex".into(), since: now });
+        let since = now - TimeDelta::minutes(10);
+        let until = now + TimeDelta::minutes(10);
+        e.spend_cap = Some(ants_proto::DailySpendCap { since, until });
+        let hold = hold_of(&ant, std::slice::from_ref(&e), now).unwrap();
+        assert_eq!(hold, Hold::SpendCap { since, until });
+        assert_eq!(hold.code(), "spend_cap");
+        assert!(hold.text().contains("00:00 UTC"));
+        assert!(hold.affects(DueReason::Ready) && hold.affects(DueReason::WaitFired));
+        assert_eq!(Readiness::of(&e, now).next_action, "Wait for the daily spend cap to renew at 00:00 UTC");
+        e.heartbeat_at = until;
+        assert_eq!(hold_of(&ant, std::slice::from_ref(&e), until), None);
     }
 
     #[test]

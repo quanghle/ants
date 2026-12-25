@@ -67,7 +67,14 @@ pub fn held(entries: &[ColonyEntry], now: DateTime<Utc>) -> Vec<String> {
                 .or_else(|| fallback_line(e, now));
             let dispatch = (!e.dispatches())
                 .then(|| format!("{}: messages only (dispatch = false); starts no board tasks.", e.ant));
-            [inbox, dispatch].into_iter().flatten()
+            let cap = e.spend_cap.as_ref().filter(|cap| cap.until > now).map(|cap| {
+                format!(
+                    "{}: held for the daily spend cap for {}; it renews at 00:00 UTC, even with a fallback.",
+                    e.ant,
+                    short(since(cap.since, now))
+                )
+            });
+            [inbox, dispatch, cap].into_iter().flatten()
         })
         .collect()
 }
@@ -785,6 +792,25 @@ mod tests {
                  Run `copilot login` on m1 as the user the daemon runs as.",
                 "dev-j: fallback claude:opus answers messages to dev-j (for 5m) until harness copilot answers again.",
             ]
+        );
+    }
+
+    #[test]
+    fn a_daily_spend_cap_is_shown_with_a_fallback_and_expires_at_midnight() {
+        let now = Utc::now();
+        let mut capped = entry("dev-a", 0, 0, now);
+        capped.fallback = Some(ants_proto::ServingFallback { name: "claude".to_owned(), since: now });
+        capped.spend_cap = Some(ants_proto::DailySpendCap {
+            since: now - chrono::Duration::minutes(5),
+            until: now + chrono::Duration::minutes(5),
+        });
+        let lines = held(std::slice::from_ref(&capped), now);
+        assert!(lines.iter().any(|line| line.contains("daily spend cap for 5m") && line.contains("00:00 UTC")));
+        assert_eq!(unserved(&capped.ant, Some(&capped), Absent::Known, now), None);
+        assert!(
+            held(std::slice::from_ref(&capped), capped.spend_cap.as_ref().unwrap().until)
+                .iter()
+                .all(|line| !line.contains("spend cap"))
         );
     }
 

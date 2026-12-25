@@ -415,6 +415,9 @@ fn describe(view: &View) -> String {
         Stand::HarnessWait(Some(WakeCapacityHold::WatchedBackground)) => {
             "waiting for a harness: watched background work holds a slot".to_owned()
         }
+        Stand::HarnessWait(Some(WakeCapacityHold::SpendCap)) => {
+            "waiting for a harness: daily spend cap (resets at 00:00 UTC)".to_owned()
+        }
         Stand::Working => "working".to_owned(),
         Stand::Thinking => "thinking".to_owned(),
         Stand::Writing => "writing".to_owned(),
@@ -587,6 +590,10 @@ mod tests {
         assert_eq!(
             line(&mut status, [wait(mine, Some(WakeCapacityHold::WatchedBackground))]),
             "dev-b: waiting for a harness: watched background work holds a slot"
+        );
+        assert_eq!(
+            line(&mut status, [wait(mine, Some(WakeCapacityHold::SpendCap))]),
+            "dev-b: waiting for a harness: daily spend cap (resets at 00:00 UTC)"
         );
         assert_eq!(status.busy().count(), 0);
         assert_eq!(line(&mut status, [state(State::Working)]), "dev-b: working");

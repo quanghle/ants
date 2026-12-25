@@ -249,6 +249,17 @@ fn a_held_ant_starts_nothing() {
     for held in [Held::Paused, Held::SignedOut, Held::Limited, Held::Failing] {
         assert_eq!(next(&settings(), Some(held), &own, &[], none, none), Next::Nothing(Idle::Held(held)));
     }
+    assert!(
+        matches!(next(&settings(), Some(Held::Capped), &own, &[], none, none), Next::Resume(d) if d.task == id("fired"))
+    );
+    assert_eq!(
+        next(&settings(), Some(Held::Capped), &own[1..], &[], none, none),
+        Next::Nothing(Idle::Held(Held::Capped))
+    );
+    assert_eq!(
+        Hold { held: Some(Held::Capped), fallbacks: Fallbacks::Gating }.for_attempt(AttemptTrails::Required),
+        None
+    );
 }
 
 #[test]

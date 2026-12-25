@@ -59,6 +59,8 @@ pub struct Dispatcher<'a> {
     /// The colony's and the ant's switches of the trail rule, the colony's read at each attempt's start
     /// ([`super::trail_rule`]).
     pub trails: crate::colony::settings::TrailSwitches,
+    /// The ant's own and shared daily caps, read before taking new work.
+    pub ledger: Option<&'a crate::limits::caps::Ledger>,
     /// How long it waits before trying again ([`RETRY`]).
     pub retry: Duration,
     /// Where it tells what the ant holds and is due, as each read of the queue finds it, for the checker of its waits
@@ -247,10 +249,11 @@ impl Dispatcher<'_> {
             if self.pause.get().is_some() {
                 hold.held = Some(Held::Paused);
             }
+            let capped = if let Some(ledger) = self.ledger { ledger.daily_reached().await?.is_some() } else { false };
+            let held = if capped && hold.any().is_none() { Some(Held::Capped) } else { hold.any() };
             memory.forget_gone(&own, &pool);
             memory.skip_paused(&mut own);
             memory.skip_paused(&mut pool);
-            let held = hold.any();
             // A fired wait on background commands is the ant's prompt already, or woken by the attempts' events.
             let woken = |d: &TaskDue| memory.woken.iter().any(|w| same(w, d)) || waits::is_watched_here(d);
             let passed = |d: &TaskDue| {

@@ -56,6 +56,8 @@ impl Dispatcher<'_> {
         let mut obsolete = Vec::new();
         let mut records = Vec::new();
         let mut handled_overdue = false;
+        let capped = self.daily_capped(hold).await?;
+        workload.set_spend_cap(capped);
         for entry in due.iter().filter(|entry| entry.fence.is_some()) {
             let Some(task) = crate::tasks::read_again("a wake's task", || self.stores.last(&entry.task)).await? else {
                 continue;
@@ -117,6 +119,8 @@ impl Dispatcher<'_> {
                 if !handled_overdue
                     && self.settings.on
                     && hold.for_attempt(trails).is_none()
+                    && !capped
+                    && record.capacity_hold != Some(ants_proto::WakeCapacityHold::SpendCap)
                     && self.wakes.has_room()
                     && can_recover
                     && !progress.start_pending(&id)
@@ -139,6 +143,16 @@ impl Dispatcher<'_> {
         }
         workload.wake_telemetry(Some(snapshot(records, indexed_full)));
         Ok(())
+    }
+
+    async fn daily_capped(&self, hold: Hold) -> Result<bool> {
+        if hold.held == Some(Held::Capped) {
+            return Ok(true);
+        }
+        match self.ledger {
+            Some(ledger) => Ok(ledger.daily_reached().await?.is_some()),
+            None => Ok(false),
+        }
     }
 
     async fn forget_obsolete_wakes(

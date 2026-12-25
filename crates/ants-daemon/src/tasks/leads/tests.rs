@@ -610,6 +610,28 @@ fn the_boards_lead_hears_of_a_ready_task_of_an_assignee_at_its_cap() {
 }
 
 #[test]
+fn a_daily_spend_cap_recovers_ready_work_and_keeps_the_ant_out_of_idle_capacity() {
+    let mut case = Case::new(
+        "zelda",
+        "squid",
+        vec![task("ready"), task("pool")],
+        vec![due("ready", ant("dev-b"), DueReason::Ready, 150), due("pool", pool("squid"), DueReason::Pool, 10)],
+    );
+    case.boards[0].tasks[0].task.recoverable = true;
+    case.colony.iter_mut().filter(|e| e.ant == p("dev-b")).for_each(|e| {
+        e.spend_cap = Some(ants_proto::DailySpendCap { since: ago(10), until: ago(-10) });
+        e.fallback = Some(ants_proto::ServingFallback { name: "codex".to_owned(), since: ago(10) });
+    });
+    idle(&mut case.colony, "dev-b");
+    assert!(!is_idle(&p("dev-b"), &case.colony, &case.entries, Utc::now()));
+    let plan = case.plan();
+    let stall = plan.stalls.iter().find(|stall| stall.task == id("ready")).unwrap();
+    assert!(stall.recover);
+    assert!(stall.reason.contains("held for the daily spend cap until 00:00 UTC"), "{}", stall.reason);
+    assert!(plan.digest.items.iter().all(|i| !i.line.contains("idle: dev-b")));
+}
+
+#[test]
 fn the_lead_does_not_call_an_ant_at_its_cap_when_its_parked_task_waits_on_its_ready_task() {
     let mut waiting = due("waiting", ant("dev-d"), DueReason::Parked, 1);
     waiting.wait = Some(WaitSpec {

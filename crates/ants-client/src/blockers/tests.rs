@@ -740,6 +740,17 @@ fn disabled_dispatch_names_ready_reviews_and_fired_waits_but_not_work_in_hand() 
 }
 
 #[test]
+fn a_daily_spend_cap_is_a_blocker_even_with_a_fallback() {
+    let mut fixture = worker_fixture();
+    fixture.colony("dev-a").fallback = Some(ants_proto::ServingFallback { name: "codex".to_owned(), since: at(50) });
+    fixture.colony("dev-a").spend_cap = Some(ants_proto::DailySpendCap { since: at(50), until: at(NOW + 5) });
+    let found = fixture.derive();
+    assert_eq!(codes(&found), [("unserved_worker:sq:dev-a", "spend_cap")]);
+    assert!(found.blockers[0].cause.contains("00:00 UTC"), "{}", found.blockers[0].cause);
+    assert!(found.blockers[0].next_safe_action.contains("00:00 UTC"), "{}", found.blockers[0].next_safe_action);
+}
+
+#[test]
 fn a_fallback_a_healthy_turn_a_human_assignee_and_a_failed_holder_read_are_not_blockers() {
     let mut fixture = worker_fixture();
     fixture.colony("dev-a").signed_out = Some(ants_proto::SignInNeeded { since: at(5), sign_in: None });

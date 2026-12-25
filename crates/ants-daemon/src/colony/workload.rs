@@ -5,10 +5,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ants_proto::{
-    Activity, ColonyEntry, HarnessAgent, HarnessFailing, HarnessLimit, MemoryLow, Paused, ServingFallback,
-    SignInNeeded, ThreadId, Uuid, WakeQueue, WakeQueueTurn,
+    Activity, ColonyEntry, DailySpendCap, HarnessAgent, HarnessFailing, HarnessLimit, MemoryLow, Paused,
+    ServingFallback, SignInNeeded, ThreadId, Uuid, WakeQueue, WakeQueueTurn,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Days, Utc};
 use tokio::sync::Notify;
 
 use crate::sync::MutexExt as _;
@@ -51,6 +51,7 @@ struct Shown {
     agent: Option<HarnessAgent>,
     signed_out: Option<SignInNeeded>,
     limited: Option<HarnessLimit>,
+    spend_cap: Option<DailySpendCap>,
     failing: Option<HarnessFailing>,
     fallback: Option<ServingFallback>,
     memory_low: Option<MemoryLow>,
@@ -74,6 +75,7 @@ impl Shown {
             agent,
             signed_out,
             limited,
+            spend_cap,
             failing,
             fallback,
             memory_low,
@@ -94,6 +96,7 @@ impl Shown {
         entry.agent = agent;
         entry.signed_out = signed_out;
         entry.limited = limited;
+        entry.spend_cap = spend_cap;
         entry.failing = failing;
         entry.fallback = fallback;
         entry.memory_low = memory_low;
@@ -266,6 +269,23 @@ impl Workload {
         self.shown.locked().limited.clone()
     }
 
+    /// Note the ant's own or shared daily spend cap, retaining when it was first seen for this UTC day.
+    pub fn set_spend_cap(&self, reached: bool) {
+        let now = Utc::now();
+        let cap = reached.then(|| {
+            let until = now.date_naive().and_hms_opt(0, 0, 0).expect("midnight").and_utc() + Days::new(1);
+            DailySpendCap { since: now, until }
+        });
+        let mut shown = self.shown.locked();
+        if shown.spend_cap.as_ref().is_some_and(|old| cap.as_ref().is_some_and(|new| old.until == new.until)) {
+            return;
+        }
+        if shown.spend_cap != cap {
+            shown.spend_cap = cap;
+            self.changed.notify_one();
+        }
+    }
+
     /// Note that the harness's start failures hold the messages, or with `None` that they no longer do.
     pub fn set_failing(&self, failing: Option<HarnessFailing>) {
         self.set(|shown| &mut shown.failing, failing);
@@ -427,6 +447,25 @@ impl Drop for Working<'_> {
 mod tests {
     use super::*;
     use crate::colony::tests::entry;
+
+    #[test]
+    fn a_daily_cap_names_its_first_observation_and_expires_at_utc_midnight() {
+        let workload = Workload::default();
+        let mut stamped = entry("dev-a", &[]);
+        workload.set_spend_cap(true);
+        workload.stamp(&mut stamped);
+        let cap = stamped.spend_cap.clone().unwrap();
+        assert_eq!(cap.until.time(), chrono::NaiveTime::MIN);
+        assert!(cap.since < cap.until && cap.until - cap.since <= chrono::TimeDelta::days(1));
+        assert!(workload.shown_by(&stamped));
+        workload.set_spend_cap(true);
+        workload.stamp(&mut stamped);
+        assert_eq!(stamped.spend_cap, Some(cap));
+        workload.set_spend_cap(false);
+        assert!(!workload.shown_by(&stamped));
+        workload.stamp(&mut stamped);
+        assert_eq!(stamped.spend_cap, None);
+    }
 
     #[test]
     fn drain_health_and_wake_evidence_share_the_heartbeat() {

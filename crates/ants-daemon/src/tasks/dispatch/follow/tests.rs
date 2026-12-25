@@ -117,6 +117,7 @@ impl Daemon {
             pause,
             wakes: self.wakes.clone(),
             trails: self.trails.clone(),
+            ledger: None,
             retry: RETRY,
             entries: None,
             channels: crate::chanadm::nats_admin(self.client.clone(), self.js.clone()),
@@ -253,6 +254,90 @@ async fn dispatch_disabled_leaves_an_assigned_ready_review_unstarted_without_a_w
     let record = stores.task(&task).await.unwrap().unwrap();
     assert!(record.task.live_attempt().is_none());
     assert_eq!(stores.due(&p("dev-b")).await.unwrap()[0].reason, DueReason::Ready);
+}
+
+#[tokio::test]
+async fn a_shared_daily_cap_holds_new_work_but_an_existing_fired_wait_wakes() {
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let keeper = Asker::local(client, &js, None).await.unwrap();
+    let dev_b = Daemon::of(&server, "dev-b", &[]).await;
+    let kv = bus::ensure_sessions(&js, None, &dev_b.ant)
+        .await
+        .unwrap()
+        .whole_bucket(ants_proto::SESSIONS_BUCKET)
+        .await
+        .unwrap();
+    let member = p("dev-a");
+    let members = crate::limits::caps::Members::new(vec![dev_b.ant.clone(), member.clone()]);
+    let pool = crate::limits::caps::Pool {
+        template: "worker".to_owned(),
+        daily_tokens: Some(1),
+        daily_cost: None,
+        members: members.clone(),
+    };
+    let ledger = crate::limits::caps::Ledger::kv(kv.clone(), dev_b.ant.clone(), crate::limits::caps::Caps::default())
+        .with_pool(Some(pool));
+    let other = crate::limits::caps::Ledger::kv(kv, member.clone(), crate::limits::caps::Caps::default());
+    other.record(&ThreadId::generate(), &crate::harness::Spend::Tokens(1)).await.unwrap();
+    assert!(ledger.daily_reached().await.unwrap().is_some());
+    let mut dispatcher = dev_b.dispatcher(running());
+    dispatcher.ledger = Some(&ledger);
+    let task = make(&keeper, assigned_to("dev-b", "held by cap")).await;
+    dev_b.hold.set(Hold { held: Some(Held::Limited), fallbacks: Fallbacks::Gating });
+    tokio::select! {
+        () = dispatcher.run(|| dev_b.hold.get()) => unreachable!(),
+        () = async {
+            quiet().await;
+            assert!(dev_b.sent().is_empty());
+            assert!(dev_b.stores.last(&task).await.unwrap().unwrap().live_attempt().is_none());
+            assert_eq!(dev_b.hold.get().for_attempt(AttemptTrails::Required), None);
+            members.replace(&crate::limits::caps::Members::new(vec![dev_b.ant.clone()]));
+            dev_b.until_sent(1).await;
+            members.replace(&crate::limits::caps::Members::new(vec![dev_b.ant.clone(), member]));
+            let wake = fire_time_wait(&keeper, &dev_b, &task).await;
+            // The wake can still be published for an already-live attempt, while a new task stays unclaimed.
+            dev_b.until_sent(2).await;
+            assert_eq!(dev_b.sent()[1].wake_id(), Some(wake.as_str()));
+            let next = make(&keeper, assigned_to("dev-b", "also held")).await;
+            quiet().await;
+            assert!(dev_b.stores.last(&next).await.unwrap().unwrap().live_attempt().is_none());
+        } => {}
+    }
+}
+
+#[tokio::test]
+async fn a_capped_limited_ant_keeps_the_fallbacks_trail_gate_for_existing_wakes() {
+    let Some(server) = NatsServer::start() else { return };
+    let (client, js) = bus_with_board(&server).await;
+    let keeper = Asker::local(client, &js, None).await.unwrap();
+    let dev_b = Daemon::of(&server, "dev-b", &[]).await;
+    let ledger = crate::limits::caps::Ledger::memory(
+        dev_b.ant.clone(),
+        crate::limits::caps::Caps { daily_tokens: Some(1), ..crate::limits::caps::Caps::default() },
+    );
+    let mut dispatcher = dev_b.dispatcher(running());
+    dispatcher.ledger = Some(&ledger);
+    let task = make(&keeper, assigned_to("dev-b", "already live")).await;
+    dev_b
+        .running(&running(), async {
+            dev_b.until_sent(1).await;
+        })
+        .await;
+    let wake = fire_time_wait(&keeper, &dev_b, &task).await;
+    ledger.record(&ThreadId::generate(), &crate::harness::Spend::Tokens(1)).await.unwrap();
+    dev_b.hold.set(Hold { held: Some(Held::Limited), fallbacks: Fallbacks::Plain });
+    tokio::select! {
+        () = dispatcher.run(|| dev_b.hold.get()) => unreachable!(),
+        () = async {
+            quiet().await;
+            assert_eq!(dev_b.sent().len(), 1);
+            assert!(dev_b.sent().iter().all(|sent| sent.wake_id() != Some(wake.as_str())));
+            dev_b.hold.set(Hold { held: Some(Held::Limited), fallbacks: Fallbacks::Gating });
+            dev_b.until_sent(2).await;
+            assert_eq!(dev_b.sent()[1].wake_id(), Some(wake.as_str()));
+        } => {}
+    }
 }
 
 /// Assign a task to dev-b, whose first asks of its keeper go as `faults` say, `meanwhile` running beside its

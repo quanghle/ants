@@ -803,19 +803,27 @@ impl Escalator {
         let remind = self.chain.remind.filter(|_| escalation.reason != EscalationReason::Approval);
         if let Some(remind) = remind {
             let now = now_ms();
-            let reminder = Reminder {
-                escalation: escalation.clone(),
-                to: human.clone(),
-                owner: notice.owner.clone(),
-                creator: notice.creator.clone(),
-                origin_thread: notice.origin_thread.clone(),
-                summary: summary(&notice.text),
-                since: now,
-                at: now + millis(remind),
-                sent: 0,
-                seqs: Vec::new(),
-            };
-            self.ledger.arm_reminder(&notice.thread_id, reminder).await?;
+            let held = stuck.daily
+                && self
+                    .ledger
+                    .reminder(&notice.thread_id)
+                    .await?
+                    .is_some_and(|old| old.to == human && old.escalation == *escalation && old.at > now);
+            if !held {
+                let reminder = Reminder {
+                    escalation: escalation.clone(),
+                    to: human.clone(),
+                    owner: notice.owner.clone(),
+                    creator: notice.creator.clone(),
+                    origin_thread: notice.origin_thread.clone(),
+                    summary: summary(&notice.text),
+                    since: now,
+                    at: now + millis(remind),
+                    sent: 0,
+                    seqs: Vec::new(),
+                };
+                self.ledger.arm_reminder(&notice.thread_id, reminder).await?;
+            }
             self.deadline_set.notify_one();
         } else if escalation.reason != EscalationReason::Approval {
             self.ledger.reached_human(&notice.thread_id, human.clone()).await?;

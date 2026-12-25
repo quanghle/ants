@@ -44,6 +44,8 @@ pub(super) enum Handled {
     SignedOut(Box<InHand>),
     /// A provider limit: the message, as it arrived, waits in hand for the backoff to pass.
     Limited(Box<InHand>),
+    /// A task wake waits in hand for the daily spend cap to renew.
+    Capped(Box<InHand>),
     /// The harness keeps failing to start: the message, as it arrived, waits in hand for a check to start it.
     Broken(Box<InHand>),
     /// A fallback turned the message away: it goes, as it arrived, to the next one, or waits like the others.
@@ -158,6 +160,10 @@ impl Inbox<'_> {
             self.settled_holds();
             return (thread, Handled::Done);
         };
+        if let Some(capped) = e.downcast_ref::<super::prompt::CappedWake>() {
+            self.hold_daily_wake(Handling { incoming: &incoming, msg: &msg, seq }, &capped.id, &capped.cap).await;
+            return (thread, Handled::Capped(Box::new((arrived, msg))));
+        }
         if e.is::<Requeue>() {
             return (thread, Handled::Requeued(Box::new((arrived, msg))));
         }

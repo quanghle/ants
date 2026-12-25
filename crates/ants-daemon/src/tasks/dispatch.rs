@@ -67,6 +67,8 @@ impl Default for Settings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Held {
     Paused,
+    /// The ant's own or shared daily spend cap prevents new attempts, not existing wakes.
+    Capped,
     /// Its harness is signed out.
     SignedOut,
     /// A provider limit holds its prompts.
@@ -99,13 +101,14 @@ impl Hold {
     /// What keeps the ant from any task: a pause, or its own harness held with no fallback up.
     pub fn any(self) -> Option<Held> {
         let answered = self.fallbacks != Fallbacks::Down;
-        self.held.filter(|held| *held == Held::Paused || !answered)
+        self.held.filter(|held| matches!(held, Held::Paused | Held::Capped) || !answered)
     }
 
     /// What keeps the ant from a task whose attempt has `trails`: [`Hold::any`], or its own harness held with no
     /// fallback up that enforces the gate the attempt needs.
     pub fn for_attempt(self, trails: AttemptTrails) -> Option<Held> {
         match self.held {
+            Some(Held::Capped) => None,
             Some(held) if self.any().is_none() && trails.is_required() && self.fallbacks != Fallbacks::Gating => {
                 Some(held)
             }
@@ -164,7 +167,7 @@ pub fn next<'a>(
     if !settings.on {
         return Next::Nothing(Idle::Off);
     }
-    if let Some(held) = held {
+    if let Some(held) = held.filter(|held| *held != Held::Capped) {
         return Next::Nothing(Idle::Held(held));
     }
     let running = || own.iter().filter(|d| d.reason == DueReason::Running);
@@ -172,6 +175,12 @@ pub fn next<'a>(
     let reviewing = running().filter(|d| d.is_review()).count();
     let fired = || own.iter().filter(|d| d.reason == DueReason::WaitFired);
     let beside = fired().filter(|d| woken(d)).count();
+    if held == Some(Held::Capped) {
+        return match first(fired().filter(|d| !woken(d) && !passed(d))) {
+            Some(due) if building + reviewing + beside < settings.max_harnesses => Next::Resume(due),
+            _ => Next::Nothing(Idle::Held(Held::Capped)),
+        };
+    }
     if building + reviewing + beside >= settings.max_harnesses {
         return Next::Nothing(Idle::Full);
     }

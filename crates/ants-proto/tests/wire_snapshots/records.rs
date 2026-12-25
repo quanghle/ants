@@ -72,6 +72,7 @@ fn colony() {
             perms: PermissionsVersion(1),
             signed_out: Some(SignInNeeded { since: at(2), sign_in: Some("copilot login".to_owned()) }),
             limited: Some(HarnessLimit { kind: LimitKind::RateLimit, since: at(3), until: at(8) }),
+            spend_cap: Some(DailySpendCap { since: at(5), until: at(8) }),
             failing: Some(HarnessFailing { since: at(4), error: "harness exited".to_owned() }),
             unserved: Some(Unserved {
                 since: at(4),

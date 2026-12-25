@@ -84,9 +84,9 @@ pub use behalf::{ASSISTANT_RECORD, Acting, AssistantRecord, RecordError, assista
 pub use chanadm::{ChannelAdminOutcome, ChannelAdminReply, ChannelAdminRequest, ChannelOp, Refusal};
 pub use channels::{ChannelEntry, ChannelPost, ChannelWrite, TeamMention, TeamPostRefusal, ThreadOrigin};
 pub use colony::{
-    Activity, AntModel, ColonyEntry, ColonySettings, HarnessAgent, HarnessFailing, HarnessLimit, LimitKind,
-    MAX_WAKE_RECORDS, MemoryLow, Paused, ReloadDrain, RequestedWorker, ServingFallback, SignInNeeded, SilentPrompt,
-    TrailRule, Unserved, WakeCapacityHold, WakeQueue, WakeQueueTurn, WakeRecord, WakeTelemetry,
+    Activity, AntModel, ColonyEntry, ColonySettings, DailySpendCap, HarnessAgent, HarnessFailing, HarnessLimit,
+    LimitKind, MAX_WAKE_RECORDS, MemoryLow, Paused, ReloadDrain, RequestedWorker, ServingFallback, SignInNeeded,
+    SilentPrompt, TrailRule, Unserved, WakeCapacityHold, WakeQueue, WakeQueueTurn, WakeRecord, WakeTelemetry,
 };
 pub use consent::{
     Act, ActAnswer, CONFIRMATIONS, Confirmations, ConfirmedAct, ConsentApplied, ConsentError, ConsentKey, Consents,

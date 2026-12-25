@@ -852,6 +852,7 @@ fn fix_of(hold: Option<Hold>, ant: &UserId) -> String {
         Some(Hold::Paused { .. }) => format!("`ants ant resume {ant}` once the pause's reason is dealt with"),
         Some(Hold::SignedOut { .. }) => format!("Sign {ant}'s harness in on its machine"),
         Some(Hold::Limited { .. }) => format!("Wait for {ant}'s provider limit to clear"),
+        Some(Hold::SpendCap { .. }) => format!("Wait for {ant}'s daily spend cap to renew at 00:00 UTC"),
         Some(Hold::Failing { .. }) => format!("Check {ant}'s harness startup error (`ants colony`)"),
         Some(Hold::Unserved { drain: Some(Drain::ReloadOverdue | Drain::Reloading), .. }) => {
             format!(

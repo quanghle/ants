@@ -278,6 +278,7 @@ impl Resume {
         let hold = match self.capacity_hold {
             Some(WakeCapacityHold::PoolAtCapacity) => ", held for harness capacity",
             Some(WakeCapacityHold::WatchedBackground) => ", held for watched background work",
+            Some(WakeCapacityHold::SpendCap) => ", held for the daily spend cap (resets at 00:00 UTC)",
             None => "",
         };
         format!("resume {status}{hold} ({} {reason})", self.kind.as_str().replace('_', " "))

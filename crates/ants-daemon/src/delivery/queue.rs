@@ -220,6 +220,7 @@ pub fn state(m: &Waiting) -> String {
         let reason = match hold {
             WakeCapacityHold::PoolAtCapacity => "harness pool at capacity",
             WakeCapacityHold::WatchedBackground => "watched background work holds a harness",
+            WakeCapacityHold::SpendCap => "daily spend cap (resets at 00:00 UTC)",
         };
         return format!("waiting for a harness: {reason}");
     }

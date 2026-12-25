@@ -570,6 +570,7 @@ async fn assistant_held_excludes_requests_settled_by_the_requesters_chain() {
         refusing_since: None,
         silent: None,
         fallback: None,
+        spend_cap: None,
         memory_low: None,
         max_held: None,
         dispatch: None,

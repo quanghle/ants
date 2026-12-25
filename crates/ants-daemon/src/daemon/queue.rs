@@ -59,6 +59,8 @@ pub(super) struct Thread {
     gated: bool,
     /// The thread's git worktree could not be made ([`Handled::NoWorktree`]): its messages wait in hand until then.
     worktree_wait: Option<tokio::time::Instant>,
+    /// A task wake waits for a daily spend cap: retry it without another delivery or a new wake.
+    cap_wait: Option<tokio::time::Instant>,
 }
 
 /// A message joining the prompt in flight on its thread.
@@ -203,8 +205,7 @@ impl Inbox<'_> {
     {
         let mut threads: HashMap<ThreadId, Thread> = HashMap::new();
         let mut running = FuturesUnordered::new();
-        let mut evict = tokio::time::interval(EVICT_EVERY.min(idle_timeout).max(Duration::from_secs(1)));
-        let mut progress = self.progress();
+        let (mut evict, mut progress) = (Self::evict_interval(idle_timeout), self.progress());
         let shutdown = stop();
         let finishing = self.finish_buried();
         tokio::pin!(shutdown, finishing);
@@ -216,10 +217,11 @@ impl Inbox<'_> {
         let mut drift = self.settings.drift.subscribe();
         let mut widening: Waiting<'_> = Fuse::terminated();
         self.workload.set_accepting(!self.holds_messages(paused.borrow().is_some()));
+        self.report_spend_cap().await;
         let stopped = loop {
             let junk_waits = !self.holds.junk.is_empty() && waits.stalling.is_terminated();
             let retry_deadline = threads.values().filter_map(|t| t.retry.as_ref().map(|r| r.until)).min();
-            let worktree_deadline = threads.values().filter_map(|t| t.worktree_wait).min();
+            let timed_deadline = threads.values().flat_map(|t| [t.worktree_wait, t.cap_wait]).flatten().min();
             // A fallback was turned away lately: the first to be tried again lets on the messages held for want of one.
             let now = tokio::time::Instant::now();
             let fallback_up = self.holds.failover.next_up(now).filter(|_| self.outage().is_some());
@@ -234,6 +236,7 @@ impl Inbox<'_> {
                     if evicting.is_terminated() {
                         evicting = self.pool.check_idle().boxed().fuse();
                     }
+                    self.report_spend_cap().await;
                 }
                 () = &mut evicting => {}
                 _ = progress.tick() => ack_progress(&threads, self.holds.junk.messages()).await,
@@ -241,8 +244,8 @@ impl Inbox<'_> {
                     give_up_retries(&mut threads);
                     ready = Ready::All;
                 }
-                () = sleep_until(worktree_deadline), if worktree_deadline.is_some() => {
-                    end_worktree_waits(&mut threads);
+                () = sleep_until(timed_deadline), if timed_deadline.is_some() => {
+                    end_timed_waits(&mut threads);
                     ready = Ready::All;
                 }
                 () = &mut waits.signing_in => ready = Ready::All,
@@ -268,7 +271,9 @@ impl Inbox<'_> {
                 Some(()) = answering.next(), if !answering.is_empty() => {}
                 () = &mut widening => {}
                 Some((thread, handled, joiner)) = running.next(), if !running.is_empty() => {
-                    if let Some(wait) = handed_back(&mut threads, &thread, handled, joiner, &self.holds.stall) {
+                    if let Some(wait) =
+                        handed_back(&mut threads, &thread, handled, joiner, &self.holds.stall, self.pacing.retry_delay)
+                    {
                         waits.start(self, wait);
                     }
                     ready = Ready::Thread(thread);
@@ -300,6 +305,10 @@ impl Inbox<'_> {
         bus::hand_back(messages).await;
         let leave = futures::future::OptionFuture::from(stopped.then_some(leave)).map(drop);
         self.finish(running, stop, threads, asks, answering, leave).await;
+    }
+
+    fn evict_interval(idle_timeout: Duration) -> tokio::time::Interval {
+        tokio::time::interval(EVICT_EVERY.min(idle_timeout).max(Duration::from_secs(1)))
     }
 
     /// Keep answering queue requests until the last prompt finishes and `leave` resolves, or a second stop arrives.
@@ -352,6 +361,7 @@ impl Inbox<'_> {
                 Handled::Requeued(held)
                 | Handled::SignedOut(held)
                 | Handled::Limited(held)
+                | Handled::Capped(held)
                 | Handled::Broken(held)
                 | Handled::Failover(held)
                 | Handled::Gated(held)
@@ -598,6 +608,16 @@ impl Inbox<'_> {
     }
 }
 
+impl Inbox<'_> {
+    /// Publish the daily cap even when no wake or task queue change tells the daemon about it.
+    pub(super) async fn report_spend_cap(&self) {
+        match self.ledger.daily_reached().await {
+            Ok(cap) => self.workload.set_spend_cap(cap.is_some()),
+            Err(e) => tracing::warn!(error = format!("{e:#}"), "reading the ant's daily spend cap for the colony"),
+        }
+    }
+}
+
 /// Tell the server the messages waiting in hand, and `junk` ([`super::holds::Junk`]), are still being worked on, so it
 /// does not redeliver them.
 async fn ack_progress(threads: &HashMap<ThreadId, Thread>, junk: Vec<jetstream::Message>) {
@@ -620,11 +640,12 @@ fn give_up_retries(threads: &mut HashMap<ThreadId, Thread>) {
     }
 }
 
-/// Let the threads whose git worktree could not be made try again once their wait is over.
-fn end_worktree_waits(threads: &mut HashMap<ThreadId, Thread>) {
+/// Let the threads whose git worktree could not be made or whose task wake met a cap try again once their wait is over.
+fn end_timed_waits(threads: &mut HashMap<ThreadId, Thread>) {
     let now = tokio::time::Instant::now();
     for t in threads.values_mut() {
         t.worktree_wait = t.worktree_wait.filter(|until| *until > now);
+        t.cap_wait = t.cap_wait.filter(|until| *until > now);
     }
 }
 
@@ -636,6 +657,7 @@ fn handed_back(
     handled: Handled,
     joiner: Option<Uuid>,
     stall: &super::holds::Stall,
+    cap_retry: Duration,
 ) -> Option<Wait> {
     stall.settled(&handled);
     let t = threads.entry(thread.clone()).or_default();
@@ -658,6 +680,11 @@ fn handed_back(
         }
         Handled::Limited(held) => {
             t.waiting.push_front(*held);
+            None
+        }
+        Handled::Capped(held) => {
+            t.waiting.push_front(*held);
+            t.cap_wait = Some(tokio::time::Instant::now() + cap_retry);
             None
         }
         Handled::Broken(held) => {
@@ -707,6 +734,20 @@ fn next_turn(threads: &mut HashMap<ThreadId, Thread>, thread: ThreadId, ant: &Us
     if t.retry.is_some() || t.gated || t.worktree_wait.is_some() {
         return None;
     }
+    let ordinary = if t.cap_wait.is_some() {
+        if t.busy {
+            return None;
+        }
+        let ordinary = t.waiting.iter().position(|(incoming, _)| {
+            let e = &incoming.envelope;
+            e.wake_provider() != Some(crate::provider::ANTS)
+                || e.wake_id().is_none_or(|id| crate::tasks::dispatch::wake_attempt(id).is_none())
+        });
+        let at = ordinary?;
+        Some(at)
+    } else {
+        None
+    };
     let joins = t.waiting.front().is_some_and(|(waiting, _)| waiting.steered == Steered::Joining);
     if t.busy && joins {
         let (incoming, msg) = t.waiting.pop_front()?;
@@ -717,7 +758,10 @@ fn next_turn(threads: &mut HashMap<ThreadId, Thread>, thread: ThreadId, ant: &Us
     if t.busy || !t.joining.is_empty() {
         return None;
     }
-    let next = t.waiting.pop_front();
+    let next = match ordinary {
+        Some(at) => t.waiting.remove(at),
+        None => t.waiting.pop_front(),
+    };
     match next {
         Some((incoming, msg)) => {
             // The prompt it was to join ended before it started.

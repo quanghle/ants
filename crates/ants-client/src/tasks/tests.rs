@@ -155,6 +155,7 @@ fn resume_requires_current_wake_evidence_and_keeps_each_milestone_independent() 
     for (hold, text) in [
         (ants_proto::WakeCapacityHold::PoolAtCapacity, "held for harness capacity"),
         (ants_proto::WakeCapacityHold::WatchedBackground, "held for watched background work"),
+        (ants_proto::WakeCapacityHold::SpendCap, "held for the daily spend cap (resets at 00:00 UTC)"),
     ] {
         worker.wake_telemetry.as_mut().unwrap().wakes[0].capacity_hold = Some(hold);
         let delivered = observe(&task, &worker).unwrap();

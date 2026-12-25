@@ -109,6 +109,7 @@ impl Inbox<'_> {
     ) {
         if !e.is::<StartFailed>()
             && !e.is::<WorktreeFailed>()
+            && !e.is::<super::CappedWake>()
             && (worked || !(e.is::<SignedOut>() || e.is::<Limited>()))
         {
             self.note_end(thread, measured, PromptEnd::Failed, false).await;

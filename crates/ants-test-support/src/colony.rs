@@ -41,6 +41,7 @@ pub fn colony_entry(ant: &str, machine: &str) -> ColonyEntry {
         perms: PERMISSIONS_VERSION,
         signed_out: None,
         limited: None,
+        spend_cap: None,
         failing: None,
         unserved: None,
         accepting: None,

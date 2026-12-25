@@ -238,6 +238,27 @@ fn progress_age_uses_the_workers_heartbeat_clock() {
 }
 
 #[test]
+fn a_spend_cap_names_the_held_ant_for_its_wakes_without_an_overdue_item() {
+    let mut case = running(30);
+    let mut wake = record(start(), Some(30));
+    wake.delivered_at = Some(ago(10));
+    wake.reconcile_attempts = 0;
+    wake.reconciled_at = None;
+    wake.capacity_hold = Some(WakeCapacityHold::SpendCap);
+    telemetry(&mut case, vec![wake.clone()], false);
+    case.colony.iter_mut().filter(|e| e.ant == p("dev-a")).for_each(|e| {
+        e.spend_cap = Some(ants_proto::DailySpendCap { since: ago(10), until: ago(-10) });
+    });
+    let plan = case.plan();
+    assert!(overdue(&plan).is_empty());
+    assert!(unknown(&plan));
+    assert!(plan.digest.items.iter().any(|i| i.concern == Concern::Held && i.line.contains("00:00 UTC")));
+    wake.started_at = Some(ago(1));
+    telemetry(&mut case, vec![wake], false);
+    assert!(overdue(&case.plan()).is_empty());
+}
+
+#[test]
 fn missing_cut_or_unreconciled_evidence_is_unknown() {
     let mut case = running(30);
     let plan = case.plan();

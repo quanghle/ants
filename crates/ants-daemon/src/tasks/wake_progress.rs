@@ -45,6 +45,7 @@ pub(crate) enum Stage {
     Queued,
     Delivered,
     Capacity(Option<WakeCapacityHold>),
+    SpendClear,
     Admitted,
     Started,
     Probe,
@@ -227,9 +228,17 @@ impl Progress {
                     }
                     changed
                 }
+                Stage::SpendClear => {
+                    if wake.capacity_hold == Some(WakeCapacityHold::SpendCap) {
+                        wake.capacity_hold = None;
+                        true
+                    } else {
+                        false
+                    }
+                }
                 Stage::Admitted => {
-                    wake.capacity_hold = None;
-                    stamp(&mut wake.admitted_at)
+                    let cleared = wake.capacity_hold.take().is_some();
+                    stamp(&mut wake.admitted_at) || cleared
                 }
                 Stage::Started => stamp(&mut wake.started_at),
                 Stage::Probe if wake.started_at.is_none() && wake.reconcile_attempts == 0 => {

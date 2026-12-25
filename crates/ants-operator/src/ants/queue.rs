@@ -276,6 +276,8 @@ mod tests {
         capacity.harness_wait = Some(ants_proto::WakeCapacityHold::PoolAtCapacity);
         let mut watched = row(11, "t6", false, 0, true);
         watched.harness_wait = Some(ants_proto::WakeCapacityHold::WatchedBackground);
+        let mut capped = row(12, "t7", false, 0, true);
+        capped.harness_wait = Some(ants_proto::WakeCapacityHold::SpendCap);
         let rows = [
             row(1, "t1", true, 0, true),
             row(2, "t1", false, 1, true),
@@ -288,6 +290,7 @@ mod tests {
             signed_out,
             capacity,
             watched,
+            capped,
         ];
         let table = table(&rows, Utc::now());
         let states: Vec<&str> = table.lines().skip(1).map(|l| l.split("  ").last().unwrap().trim()).collect();
@@ -307,6 +310,7 @@ mod tests {
                 "next, held for a sign-in",
                 "waiting for a harness: harness pool at capacity",
                 "waiting for a harness: watched background work holds a harness",
+                "waiting for a harness: daily spend cap (resets at 00:00 UTC)",
             ]
         );
     }

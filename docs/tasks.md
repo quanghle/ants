@@ -814,7 +814,13 @@ For the current fired wait, the optional `resume` object in task and board JSON 
 `attempt_fence`, `fired_at`, the wait `kind`, `outcome`, and `on` when set. It includes `wake_id` for a matching
 record and `queued_at`, `delivered_at`, `admitted_at`, and `turn_started_at` only when observed.
 `capacity_hold` is present while the matching wake has a reported hold and neither admission nor start has been
-observed. Its values are `pool_at_capacity` and `watched_background`. A replacement
+observed. Its values are `pool_at_capacity`, `watched_background` and `spend_cap`. A task wake held for the ant's
+own or shared daily spend cap stays queued without a new turn, and is retried after 00:00 UTC or a cap change;
+no new attempt starts while that cap holds, even with a fallback. A wake already waiting for a harness also checks the
+cap when a slot frees: if reached, it gives the slot back without prompting or stalling the task. The colony entry and
+the digest's held item name the cap and its reset for the ant and its wakes. If an older daemon already consumed the
+wake, or the attempt is still idle after reset, send one nudge or re-wake, never both.
+A replacement
 wait or the attempt ending removes the previous resume from the view. The `active` state and `--state active`
 filter still describe ownership.
 
