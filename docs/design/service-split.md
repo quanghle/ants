@@ -822,7 +822,8 @@ event: presence      data: {human, device, following, since} (ephemeral, no id)
 - **Renewal** is `POST …/renewals`, relayed to the signer as `ants.renew.<name>`, using local standing.
   Ordinary renewal works during a provider outage. Check the grant and revocations atomically with rotation.
   Authenticated enterprise removal or account deletion immediately withdraws that colony's grant, revokes all
-  its keys for the member and triggers the revocation fences above. Periodic checks cover missed notices.
+  its keys for the member and triggers the revocation fences above. Periodic checks cover missed notices
+  ([accounts.md](accounts.md#enterprise-oidc-and-membership-removal-ants-29223)).
   Test both paths against a concurrent rotation, live streams and reconnects. Other colonies stay connected.
 
 ### Offline behaviour

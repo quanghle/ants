@@ -49,7 +49,8 @@ Apple, and GitHub — governed by nine invariants:
    sign-up, device pairing/sign-in, provider linking *(being added to `docs/spec/accounts.md` by `riju`)*, invitation
    acceptance, recovery, and fresh-check gates for privileged actions *(admin pairing is spec; fresh checks on key
    export, deletion, and unlinking are pending `quang`'s confirmation — see [Open questions](#open-questions-for-quang))*.
-   Renewals and all colony runtime traffic never call any identity provider. Provider tokens are used once to read
+   Renewals and all colony runtime traffic never call any identity provider. An enterprise colony's periodic check is
+   a separate loop that can only remove. Provider tokens are used once to read
    the link key `(issuer, subject)` and discarded immediately — never stored and never sent over NATS.
 4. **Stateless accounts API; zero sessions or cookies.** Following `docs/spec/clients.md`, neither the CDN Worker nor
    the accounts service keeps bearer sessions or cookies. Authenticated API calls carry an unrevoked hosted-colony
@@ -226,7 +227,12 @@ Replaces per-directory `issued.jsonl` and `revoked.json` for hosted colonies:
   last_revocation_at INTEGER NOT NULL, created_at INTEGER NOT NULL)`
 - `issued(colony_id TEXT NOT NULL, key TEXT NOT NULL, name TEXT NOT NULL, person_id TEXT, kind TEXT NOT NULL,
   device_id TEXT, label TEXT, xkey TEXT, admin INTEGER NOT NULL, web INTEGER NOT NULL, template TEXT, added_by TEXT,
-  order_id TEXT, renewed_from TEXT, issued_at INTEGER NOT NULL, expires_at INTEGER, PRIMARY KEY (colony_id, key))`
+  order_id TEXT, renewed_from TEXT, issued_at INTEGER NOT NULL, expires_at INTEGER, generation INTEGER,
+  colony_only INTEGER NOT NULL, PRIMARY KEY (colony_id, key))` — `generation` is the person's membership generation,
+  required on every human key.
+- `member_fences(colony_id TEXT NOT NULL, person_id TEXT NOT NULL, through INTEGER NOT NULL,
+  PRIMARY KEY (colony_id, person_id))` — only rises; no human key at or below it is issued or renewed
+  ([The grant's generation and the fence](#the-grants-generation-and-the-fence)).
 - `revoked(colony_id TEXT NOT NULL, key TEXT NOT NULL, revoked_at INTEGER NOT NULL, expires_at INTEGER,
   PRIMARY KEY (colony_id, key))` — automatically prunes rows where `expires_at <= now` before pushing to
   `ants host operator`.
@@ -247,22 +253,26 @@ Replaces per-directory `issued.jsonl` and `revoked.json` for hosted colonies:
      initial user JWTs: owner browser device JWT (`WEB_TAG`, `ants-person:<person_id>`), keeper JWT (`for_keeper`),
      channel-manager JWT (`for_channel_manager`), and one `for_forge` JWT per host-registered service public key `U…`.
    - `POST /internal/v1/colonies/{id}/sign-human`: signs a human device JWT (`web` or `terminal`, optional `ADMIN_TAG`,
-     always carrying `ants-person:<person_id>`, `DeviceId::tag`, and optional `DeviceKey::tag`), records it in `issued`,
+     optional `COLONY_ONLY_TAG`, always carrying `ants-person:<person_id>`, `DeviceId::tag`, and optional
+     `DeviceKey::tag`) for the membership `generation` given, refused at or below the fence, records it in `issued`,
      and writes the device entry to `ants_devices` (for non-web devices with an `xkey`).
    - `POST /internal/v1/colonies/{id}/sign-service`: signs a `for_forge`, `for_keeper`, or `for_channel_manager` JWT for
      a caller-supplied public key `U…` with explicit TTL (default **30 days** for hosted `for_forge` and `for_keeper`
      JWTs). Used on colony creation, before expiry (at 15 days remaining), on `PERMISSIONS_VERSION` / role change, and
      when a registered service rotates its public key.
    - `POST /internal/v1/colonies/{id}/revoke`: revokes specific device keys or every key of a `(colony_id, person_id)`
-     (used when removing a human from a team colony or revoking a single device): writes to `revoked`, records in
-     `ants_devices` via short-lived `revoker_creds`, removes `HUMANS_BUCKET` entry if offboarding the human from the
-     colony, and calls `ants host operator` to push the updated bus account JWT immediately.
-   - `POST /internal/v1/persons/{person_id}/revoke`: global deletion only. It takes a `request_id` (UUID) and
-     tombstones the person plus every currently indexed key across colonies in one signer transaction, then publishes
-     revocations and removes the affected entries and human records. The same request id retries all effects and
-     succeeds once the dependencies recover; a different id is refused. Propagation failure is `502 unavailable`,
-     distinct from an invalid or conflicting request. New issuance and renewal for the tombstoned person fail, even
-     when no colony still holds a key. Enterprise membership loss uses the colony route above, never this global route.
+     (used when removing a human from a team colony or revoking a single device). A person's revocation carries
+     `through_generation`, raises the fence and takes the person's assistant there with it. It writes to `revoked`,
+     records in `ants_devices` via short-lived `revoker_creds`, deletes the person's records from `HUMANS_BUCKET` if
+     offboarding the human from the colony ([Removal](#removal-one-path-for-every-cause)), and
+     calls `ants host operator` to push the updated bus account JWT immediately.
+   - `POST /internal/v1/persons/{person_id}/revoke`: global deletion only. It takes a `request_id` (UUID) and tombstones
+     the person plus every currently indexed key across colonies in one signer transaction, then publishes revocations
+     and removes the affected entries and human records, the records only once the colony's push is acknowledged. The
+     same request id retries all effects and succeeds once the dependencies recover; a different id is refused.
+     Propagation failure is `502 unavailable`, distinct from an invalid or conflicting request. New issuance and renewal
+     for the tombstoned person fail, even when no colony still holds a key. Enterprise membership loss uses the colony
+     route above, never this global route.
    - `POST /internal/v1/colonies/{id}/drain` / `export` / `delete`: freezes new signing (`state = 'draining'`), seals
      export bundle to an ephemeral X25519 recipient key (see [Taking the keys out](#taking-the-keys-out-ants-colony-export-and-self-hosted-adoption)), or wipes all
      rows for `colony_id`. Both `drain` and `delete` are **idempotent** (succeed on an already-drained or missing
@@ -454,21 +464,10 @@ implements all three providers using workspace `hyper`, `tokio-rustls`, and `rin
    issuer `github`, which never collides with an OIDC issuer (always an `https` URL), and the numeric user id.
    `crates/ants-operator/src/oidc` yields it as `Link` (`Link::key`).
 
-### Enterprise membership (ants-f5w, 2026-12-20)
+### Enterprise issuers
 
-A hosted team owner configures the optional issuer in accounts for one colony. A self-hosted operator configures
-it at that colony's signer. Bind the selected colony and issuer to sign-in state and check both on return.
-Resolve the verified link separately from the colony grant. An enterprise sign-in requires that colony as target,
-with no personal-colony fallback. Neither a new link nor passkey recovery restores a removed membership.
-
-Authenticate removal notices against that configuration. Apply enterprise account deletion and membership loss
-to that grant alone, even when the person belongs to two teams. Only the person's request or a host-wide
-provider's account deletion enters global deletion. Periodically reconcile membership independently of sign-in
-and renewal. An unreachable provider leaves standing unchanged. On confirmed removal, serialize grant withdrawal
-with issuance and rotation, revoke every device there (including a key rotated just before removal), publish
-the membership change and end access and streams across services. Duplicate notices are idempotent.
-Test a missed notice followed by reconciliation and a removal racing renewal during an outage. Check that the
-personal colony and a second team remain accessible.
+A colony's own issuer uses the same check with its own configuration, link table and limits:
+[Enterprise OIDC and membership removal](#enterprise-oidc-and-membership-removal-ants-29223).
 
 ### Data model (`accounts.db`) and unified namespace
 
@@ -492,11 +491,16 @@ SQLite WAL (`synchronous = FULL`, `foreign_keys = ON`):
   created_at INTEGER NOT NULL, deleted_at INTEGER)` — `kind ∈ {'personal', 'team'}`; `state ∈ {'provisioning',
   'active', 'exporting', 'suspended', 'deleting', 'deleted', 'departed', 'failed'}`.
 - `colony_members(colony_id TEXT NOT NULL, person_id TEXT NOT NULL, role TEXT NOT NULL, joined_at INTEGER NOT NULL,
-  PRIMARY KEY (colony_id, person_id))` — `role ∈ {'owner', 'member'}`. Personal colonies have a single row
-  (`role = 'owner'`) and reject inserts of any second person.
+  generation INTEGER NOT NULL, PRIMARY KEY (colony_id, person_id))` — `role ∈ {'owner', 'member'}`. Personal colonies
+  have a single row (`role = 'owner'`) and reject inserts of any second person.
+- `member_generations`, `removals`, `enterprise_accounts`, `colony_issuers(colony_id PRIMARY KEY, config_id, …)` and
+  `enterprise_links(colony_id, issuer, subject, person_id, directory_id, linked_at, PRIMARY KEY (colony_id, issuer,
+  subject), UNIQUE (colony_id, issuer, person_id))` — [Enterprise OIDC and membership
+  removal](#enterprise-oidc-and-membership-removal-ants-29223).
 - `invitations(invite_id TEXT PRIMARY KEY, colony_id TEXT NOT NULL, token_hash BLOB UNIQUE NOT NULL,
-  created_by TEXT NOT NULL, max_uses INTEGER NOT NULL, uses INTEGER NOT NULL, expires_at INTEGER NOT NULL,
-  revoked_at INTEGER, created_at INTEGER NOT NULL)` — stores only `SHA-256(token)` (256-bit random token).
+  outside INTEGER NOT NULL, created_by TEXT NOT NULL, max_uses INTEGER NOT NULL, uses INTEGER NOT NULL, expires_at
+  INTEGER NOT NULL, revoked_at INTEGER, created_at INTEGER NOT NULL)` — stores only `SHA-256(token)` (256-bit random
+  token).
 - `auth_states(state_id TEXT PRIMARY KEY, provider TEXT NOT NULL, device_pub TEXT NOT NULL, purpose TEXT NOT NULL,
   colony_bus_pub TEXT, pkce_verifier TEXT NOT NULL, nonce TEXT, expires_at INTEGER NOT NULL,
   consumed INTEGER NOT NULL)` — 10-minute TTL, single-use. No return path is stored: it is always `/auth/done`.
@@ -799,6 +803,327 @@ settings.
 
 ---
 
+## Enterprise OIDC and membership removal (`ants-292.23`)
+
+An enterprise's own OIDC issuer is optional, per colony, in both deployment modes (quang, 2026-12-20, `ants-f5w`,
+spec PR #427). A colony without one is unchanged. Three questions stay separate, each with its own owner and record:
+
+| Question | Answered by | When | Its record |
+| --- | --- | --- | --- |
+| Who is this? | The issuer, through the identity check | Sign-in and linking only | The enterprise link |
+| Is the person a member of this colony? | The colony: its owner's invitation, or its operator's policy | Joining and removal | The grant and its generation |
+| May this device act now? | The colony's signer, from its own records | Issuance, renewal, every request | Issued keys, revocations and the fence |
+
+A link grants nothing. A provider's silence removes nothing. A removal, once recorded, needs no provider, no renewal
+and no further notice to take effect.
+
+### Trust boundaries
+
+1. **The issuer speaks for one colony.** Whoever controls it can sign in there as anyone linked to it there. A hosted
+   team's owner chooses the issuer URL, so to the host it is untrusted input: an owner can run an issuer that signs
+   any `sub`. Nothing it signs may therefore reach the person's other colonies or the person's account.
+2. **Enterprise links are per colony.** They live in `enterprise_links`, keyed by `(colony, issuer, subject)`, never in
+   `provider_links`. A host-wide sign-in never consults them, and two teams using one issuer hold two links.
+   They never count as a sign-in method (`LastProvider`) and never recover a person.
+3. **Credentials from an enterprise sign-in are colony-only.** Today any hosted device JWT of a person authenticates
+   person-level calls and enrolls a browser in the person's other colonies. A JWT that rests on a team's issuer must
+   not. It carries `COLONY_ONLY_TAG = "ants-colony-only"`, recorded in `issued` and copied by every renewal.
+   - The accounts service accepts it only on routes of the colony that issued it. `GET /v1/me` answers with the person
+     and that colony alone. Every other person-level call, and enrollment in another colony, is `403 ColonyOnly`.
+   - Every human key that rests on an existing credential inherits `colony_only` from it, in the signer's transaction:
+     a renewal, a pairing (`sign-human` names the approver's key, which must be live) and an admin terminal's own
+     enrollment (`Proof::Admin`), which never asks the accounts service. None of them can launder it.
+   - Anthub refuses it where a person accepts an invitation addressed to the person. Inside the colony it has the
+     device's ordinary rights.
+4. **The enterprise cannot take the colony.** Exporting keys, deleting the colony, changing owners and changing the
+   issuer take a device that is not colony-only, and their fresh check takes a host-wide provider or passkey. The
+   issuer can satisfy `fresh:pair:<id>` for a device of its own colony, under the unchanged admin rules (never a web
+   device, the initiating approver only).
+5. **A notice can only remove.** The credential that authenticates notices admits nobody, restores nobody and reads
+   nothing about members the enterprise did not send itself.
+6. **Self-hosted.** The operator holds the account key and chooses the issuer, so points 3 and 4 have no other colony
+   or person to protect. Points 1, 2 and 5 hold as written.
+
+### Configuration and owner authority
+
+One issuer per colony. Both modes read the same fields, in `crates/ants-operator/src/enterprise/`:
+
+| Field | Meaning |
+| --- | --- |
+| `issuer` | Exact `https` issuer URL. Discovery must return the same string, and every ID token's `iss` must equal it. Multi-tenant issuers (Entra's `common`, `organizations`) are refused. |
+| `client_id`, `client_secret` | The client the enterprise registered for this colony. |
+| `required_claims` | Claims an ID token must carry, such as `hd = "acme.example"`. Required for `https://accounts.google.com`, which otherwise signs in any Google account. |
+| `directory_claim` | The claim that names the person in the provider's directory: `sub` by default, `oid` for Entra, whose `sub` differs per client. Kept beside the link as `directory_id` and never used to sign in. |
+| `directory` | How the periodic check reads membership: kind, the application or group it reads, and the colony's own read-only credential. |
+| `sweep` | Interval of that check, default `1h`, at least `15m`. |
+
+- **Self-hosted:** `[registration.oidc]` in the signer's config, set by the operator, secrets as `*_file` or `*_store`
+  like the other providers. `public_url` serves the callback and, where the provider can reach it, the notices.
+- **Hosted:** `PUT /v1/colonies/{colony}/issuer` by an owner, with a fresh check (`fresh:issuer:<bus_pub>`). Members,
+  colony-only devices and the owners of other colonies get `403`. Secrets are write-only: responses say only that one
+  is set. They are encrypted in `accounts.db` with the envelope of the hosted signer under a KEK of the accounts
+  service, with the colony, `config_id` and field name in the AAD.
+- **Draft, then active.** An owner activates a configuration in two steps. They complete one sign-in through it, which
+  proves the issuer, client and claims, and the directory must read that same account as `Present`. Then the check runs
+  once for every linked member without removing anyone, and the owner confirms the list of those it would remove. Until
+  then nobody else sees the configuration, and an active one stays in force. On a self-hosted signer
+  `ants auth issuer` shows the state and that list, and `ants auth issuer --activate` confirms it.
+- **Changing the directory is a draft too.** `directory` and `directory_claim` belong to a `directory_revision`, which
+  goes through the same steps and keeps the `config_id`, so the redirect URI and notice endpoint stay. Only a new secret
+  for the same credential skips this: what selects the tenant, application, group or the administrator a Google service
+  account acts as is not a secret. A mistyped group shows as a list of members to remove, not as removals. A new
+  `directory_claim` clears every `directory_id`. Each member's next enterprise sign-in stores the new one, and until
+  then the member is `Unknown`, matches no notice and is listed as unchecked.
+- **`config_id`** is a fresh UUID for each issuer, client or set of `required_claims`. It is in the redirect URI
+  (`/auth/enterprise/<config_id>/callback`), the signed `state` and the notice endpoint. A separate redirect URI per
+  configuration keeps one issuer from receiving a code another issued (mix-up). Work started under an old
+  `config_id` is refused.
+- **Changing or removing the issuer removes no member.** Links to the old issuer stop signing anyone in and stop being
+  checked. The members page shows who is not linked to the current one.
+- **Outbound requests** to an owner's issuer or directory (discovery, JWKS, token, directory) go through one client:
+  `https` on port 443, no redirects, 15 s, 256 KiB, and every resolved address must be public, checked on the address
+  actually dialled so DNS cannot change it in between. This applies to each URL discovery returns too. Per-colony
+  limits keep a slow issuer from delaying others. A self-hosted signer allows private addresses, as its operator
+  chose them.
+
+### Joining and signing in
+
+**Hosted team.** The enterprise's sign-in creates no person: a newcomer has, or makes, a host account with a provider
+or a passkey, then links.
+
+1. An owner invites, as today. While an issuer is active, an invitation asks for an enterprise link unless the owner
+   marks it for an outsider (`outside: true`), such as a contractor whom the enterprise does not know. Accepting an
+   outsider's invitation drops any link the person still has there, in the same transaction. By someone who is a member
+   already, accepting changes nothing, so an employee cannot step out of the checks with it. A former employee can
+   return, and notices and checks, which follow links, no longer concern them. Linking again, which takes a live
+   enterprise sign-in, ends the exemption.
+2. The person opens it signed in. Without a link, `accept` answers `409 EnterpriseLinkRequired { colony }`.
+3. The page runs `GET /v1/auth/start?provider=enterprise&colony=<A>&purpose=link` from the person's own device. On
+   return the service checks `state`, `config_id`, colony, `iss`, `aud`, `nonce`, `exp`, `sub` and `required_claims`,
+   then stores the link. A subject linked there to another person is `409 ProviderAlreadyLinked`.
+4. `accept` again adds the member with a new generation and answers `ColonyCredentials`.
+
+Later sign-ins use `purpose=signin` with the same `provider` and `colony`. They need the link **and** a current grant,
+issue colony-only credentials for that colony, and never fall back to another colony. An unknown subject gets
+`403 NotLinked`, a linked person without a grant `403 NotMember`; an email that matches a member changes neither.
+`GET /v1/colonies/by-name/{team}/sign-in` tells the page, unauthenticated and rate-limited, whether to offer the button.
+
+**Self-hosted.** `ants login --provider oidc` uses the HTTPS pairing flow at `public_url`, as Google and Apple do. The
+name binds to `(issuer, subject)`. A human of the colony allows it, as for any registration outside the policies of
+docs/spec/colony.md. Whether the issuer's sign-in alone may admit is Open Question 13. The grant is
+`Grant::Oidc { issuer }`, renewed from the signer's records.
+
+### The grant's generation and the fence
+
+Revoking the keys a person holds is not enough. The hosted signer already runs renewal and revocation in immediate
+transactions, so a key rotated just before a removal is revoked with the rest. Issuance is the gap: the accounts
+service checks membership, the removal commits and revokes, and then the delayed `sign-human` arrives and issues a
+live key. The signer cannot tell it from a person who rejoined. The generation tells them apart:
+
+- **`member_generations(colony_id, person_id, last)`** in `accounts.db` rises by one each time the person joins, and is
+  never pruned while the colony exists. `colony_members.generation` holds the current one.
+- **`sign-human` carries `generation`**, read in the transaction that checked the membership. The signer records it in
+  `issued`. A renewal, a pairing and an admin terminal's enrollment take the generation of the key they rest on, in the
+  signer's transaction. `bootstrap` signs a new colony's first owner as generation 1.
+- **Every human row in `issued` has a generation**, by a `CHECK`: a `NULL` is at or below no fence and would escape it.
+  Only ants, hosts and services have none. The migration gives existing human rows generation 1.
+- **`member_fences(colony_id, person_id, through)`** in `signer.db` only rises. `revoke` with a `person_id` carries
+  `through_generation`: one transaction raises the fence and revokes every key of the person with a generation at or
+  below it. Every human issuance and renewal compares with the fence in its own transaction and refuses at or below.
+  `sign-human` also refuses a generation below the highest issued to the person, which only a restored database sends.
+- **Rejoining** is a higher generation, untouched by any retry of the earlier removal. This replaces the rule by which
+  a retried `revoke` guesses that an unrevoked key means a rejoin.
+- **The person's assistant** in that colony is revoked in the same transaction, as the self-hosted signer does and
+  docs/spec/colony.md asks. The hosted signer does not do so yet (`ants-jml`).
+
+A self-hosted signer has one process and one directory, and gets the same order without generations. One lock on the
+auth directory covers each issuance, renewal and removal. A removal first appends the withdrawal of the
+name's `oidc` grant, then revokes the keys. Issuance and renewal read the withdrawal under that lock. A withdrawn
+name is admitted again only by a human's approval.
+
+### Removal: one path for every cause
+
+A provider's notice, the periodic check, an owner's `DELETE .../members/{person_id}` and a person leaving all call the
+same `remove(colony, person, generation, cause)`:
+
+1. **Record.** One `accounts.db` transaction deletes the member's row if its generation is still the one given, writes
+   `removals(colony_id, person_id, generation, cause, source, request_id, recorded_at, settled_at)`, cancels the
+   person's pending pairings and sign-ins for the colony, and enqueues the `MembershipChanged` record. From this
+   commit the accounts service refuses every JWT of that colony naming the person, whatever its own revocation state.
+2. **Answer** the notice. The answer waits for the commit and for nothing after it.
+3. **Revoke** at the signer with the `request_id` and generation. The signer commits locally, then publishes on the
+   three existing paths: the account JWT through the operator (closes NATS connections), `ants_devices` (anthub and
+   other readers), and ants-server's revocation route (raises the authz epoch, sends `revoked` and ends SSE streams).
+   Once the operator has acknowledged the push, and not before, it deletes the person's records in `ants_humans`.
+4. **Settle.** `settled_at` is set once the signer reports the three paths and the deletes. Until then the row is
+   retried after 1 s, doubling to 60 s, without a limit and across restarts, with the same `request_id`. A row
+   unsettled after 5 min shows as `revocation pending` to the colony's owners and in the host's doctor.
+
+**What the person leaves behind.** Daemons check the signatures on an assistant grant, a pre-allow rule and a
+confirmation, not whether the key that signed was revoked since, so revoking keys does not end them. The signer
+therefore deletes `<human>.assistant`, `<human>.preallow`, `<human>.confirmed` and the person's entry `<human>`, as
+`ants auth revoke HUMAN` does. Once the entry is gone, daemons take the person for no human, and what goes to the owner
+of their threads goes to the default human. The hosted signer deletes only the entry today (`ants-jml`).
+
+**The deletes wait for the push.** Until the hub has the new account JWT, the person's devices are connected and may
+write these four keys. A delete that ran first could be undone by a device, with nothing left to repeat it. If the push
+fails, no delete runs, and the retry does both in that order. The self-hosted signer keeps the same order.
+
+**A rejoin waits for the removal to settle.** The deletes name the person, not a generation, so a late one could take a
+rejoined person's new records. `accept` therefore answers `503` while `removals` holds an unsettled row of that person
+in that colony, read in its own transaction, and leaves the invitation unused. The signer runs one `revoke` at a time
+for each colony and person, so a call that timed out has ended before a later one settles the row. The self-hosted
+signer holds the approval of a withdrawn name in the same way.
+
+The self-hosted signer runs the same steps on its own files: the withdrawal and `revoked.json` are the record,
+`offboarded.jsonl` gains the causes `notice` and `check`, and an unacknowledged push or delete is retried from
+them at start.
+
+A removal is colony-scoped by construction: `remove` takes one colony, and an enterprise configuration knows only its
+own. The person's handle, personal colony, other teams and host-wide links are untouched. An issuer's deletion of an
+account is this removal and never `POST /internal/v1/persons/{person_id}/revoke`.
+
+**A sole owner removed by the enterprise** loses access at once like anyone else. Who owns the colony then is Open
+Question 10; until quang answers, the colony keeps running without an owner and the host's operator is told. The page
+warns when a colony with an active issuer has a single owner who is linked to it.
+
+### Notices from the provider
+
+A provider announces removals over SCIM 2.0 (RFC 7644), the one push Entra and Okta both offer a custom application.
+The accounts service, or a self-hosted signer at `public_url`, serves it at `/v1/enterprise/{config_id}/scim/v2/`.
+
+- **Authentication.** A 256-bit bearer made for one configuration, shown once and stored as its SHA-256. Two are valid
+  while the owner rotates them. An unknown token and an unknown `config_id` are the same `401`. Entra's own token, sent
+  when its secret field is left blank, is refused: its audience is shared by every custom application.
+- **What is a removal.** `active` set to false by `PATCH`, `PUT` or `POST`, or a `DELETE`, of an account whose
+  `externalId` equals a member's `directory_id`. It goes to `remove` with the generation read in the same transaction.
+  - Okta sends `active: false` only, by `PUT` from a custom app and by `PATCH` from a catalog one, and never `DELETE`.
+    Entra sends `PATCH` when a person is unassigned, blocked or deleted, and `DELETE` when the deletion becomes final.
+  - Accepted forms: `op` in any case, a `path` of `active` or an object without a path, and `"False"` as a string. A
+    `PUT` without `active` leaves it as it was.
+  - A blocked or suspended account is therefore a removal too. The person returns by a new invitation.
+- **Answers.** `2xx` only after `remove` has committed. If it cannot commit, `429` with `Retry-After`: Entra repeats any
+  failed operation in later cycles, but Okta documents automatic retries for `429` alone. A repeated `active: false`
+  finds the account inactive and answers the same `2xx`. A repeated `DELETE` is `404`, as SCIM has it.
+- **What a notice cannot do.** `active: true`, a `POST` and a changed `externalId` or `userName` touch only the
+  provider's own record of the account. They add, restore and rename no member.
+- **What is stored.** `enterprise_accounts(config_id, scim_id, external_id, user_name, active, deleted_at, updated_at)`,
+  because a provider looks an account up (`filter=userName eq …`, `externalId eq …`, `GET /Users/{id}`) before it
+  changes it. A `DELETE` keeps the row as deleted, answers `404` for it from then on, and still counts as inactive when
+  someone joins, until the provider creates the account anew. Other attributes are dropped unread. None of it is
+  published. Answers hold only what the provider sent.
+- **Also served:** `/ServiceProviderConfig`, `/ResourceTypes`, `/Schemas`, and `/Groups` as an empty list, which Entra's
+  connection test reads. Writes to groups are `501`. Bodies are at most 64 KiB, and each configuration is rate-limited.
+- **Setup traps.** An older Okta organization may not offer SCIM on an OIDC application. A second, provisioning-only
+  application with the same assignments then sends the notices. Entra maps `mailNickname` to `externalId` by default,
+  which matches nobody. The page and docs ask for `objectId`, and the issuer page counts the linked members for whom the
+  provider has sent no account.
+
+**Not notices.** OIDC back-channel logout asks to end sessions, not a membership, so it is not offered. Shared Signals
+(CAEP, RISC) could be a second sender into the same `remove` later.
+
+**Missed notices.** Entra sends in cycles, slows to one a day while its calls fail and stops after four weeks. Okta
+leaves a failed call for an administrator to retry. Google Workspace pushes only to applications in its catalog, and
+Keycloak pushes nothing without an extension. A self-hosted signer may have no address a provider reaches. "At once"
+therefore counts from receipt, and the periodic check covers the rest.
+
+### Periodic reconciliation
+
+Every `sweep`, with jitter, the accounts service (or the self-hosted signer) asks the directory about each member linked
+to the active configuration. It uses the colony's own read-only credential, never a person's token:
+docs/spec/accounts.md keeps none, and a refused refresh token also follows a password change or an idle period, so it
+proves no departure. Sign-in, renewal and requests never wait for this loop.
+
+An adapter answers `Present`, `Gone` or `Unknown` for one `directory_id`:
+
+| `directory.kind` | Reads | `Gone` | Credential |
+| --- | --- | --- | --- |
+| `entra` | Microsoft Graph `GET /users/{oid}` with `accountEnabled`, and membership of `directory.group` if one is named | `404`, disabled, or not in the group | Client secret with `User.Read.All`, plus `GroupMember.Read.All` for a group |
+| `okta` | `GET /api/v1/apps/{app}/users/{sub}` | `404` | Service app with `okta.apps.read`. Okta takes no secret here, so ants makes the key and shows its public half |
+| `google` | Directory API `GET /users/{sub}` | `404`, `suspended` or `archived` | Service account with `admin.directory.user.readonly`, acting as an administrator the enterprise names |
+| `scim` | `GET /Users/{sub}` of a directory that serves SCIM, such as Keycloak 26.8 | `404` or `active: false` | OAuth client credentials |
+
+- **Is the directory answering?** Each round first lists one account and reads it back by id, with the same credential.
+  Both go through the same application or group as the members' reads, so a deleted group fails them. If either fails,
+  or the list is empty, the whole round is `Unknown`. This catches a wrong tenant, a deleted application and a lost
+  permission, which can also look like `404`. It depends on no named person, who might leave.
+- **Outage.** A timeout, `5xx`, `429`, `401`, `403`, a refused credential, or an answer that does not parse is
+  `Unknown`. `Unknown` changes nothing, however long it lasts. The loop backs off up to `sweep`.
+- **Confirmed loss.** `Gone` twice, at least 60 s apart, with the directory check passing before each read. The
+  generation is the one read before the first. A notice needs no confirmation.
+- **Seen by** the colony's owners and doctor: the last complete round, and a warning once a day has passed without one,
+  with the reason (such as an expired secret). The last notice received is shown beside it.
+- **Joining** by an ordinary invitation reads the directory once, then the provider's own record in the transaction that
+  adds the member. `Gone`, or an account last sent as inactive or deleted, is `403 EnterpriseInactive`. `Unknown` is
+  `503`: a join can wait, unlike a renewal.
+- **Required.** A configuration becomes active only with an adapter that works, so no colony relies on notices alone.
+  An issuer whose directory none of these reads cannot be used yet (Open Question 14).
+
+A missed removal is found within `sweep`, plus 60 s and the length of a round. Entra without a `group` finds disabled
+and deleted accounts, not a person merely unassigned from the application; the page says so.
+
+The vendor behaviour in these two sections comes from the vendors' documentation, read on 2026-12-22. Okta's `404` for
+an unassigned person and Google's for a deleted one are not documented there. `ants-292.25` proves each adapter on a
+real tenant before offering it.
+
+### Races
+
+| Order of events | Result |
+| --- | --- |
+| Renewal commits, then removal | The new key has the same generation and is revoked with the old one. |
+| Removal commits, then renewal | Refused: the key is revoked and its generation is at the fence. |
+| Membership checked, removal, then a delayed `sign-human` | Refused at the fence. The accounts service answers `403 NotMember`. |
+| Removal recorded, signer down | The accounts service refuses the person at once. The signer's directory view refuses renewal once it reads `MembershipChanged`. The row is retried until the keys are revoked. |
+| Signer committed, a propagation path down | Issuance and renewal are refused. `revoke` answers `502` and is retried until all three paths and the deletes in `ants_humans` acknowledge. |
+| Push down, the person's device still connected and writing its records in `ants_humans` | No delete runs until the push is acknowledged and the device is cut off. The deletes then take whatever it wrote. |
+| Notice and check find the same removal | The second finds no member of that generation and changes nothing. |
+| Person rejoins while the old removal is still retried | `accept` is `503` until the removal has settled, so no retry of it runs after the rejoin. |
+| Check started before a rejoin answers `Gone` after it | The generation differs, so it is dropped and the new membership is checked in the next round. |
+| Owner replaces the issuer or directory during a check or sign-in | The `config_id` or `directory_revision` differs, so the result is dropped. |
+| `accounts.db` restored from a backup older than a removal | The signer refuses a generation at or below the fence or below the highest it has issued to the person, and returns both numbers. The accounts service raises `member_generations.last` to the greater. A row that this very `accept` created is a new join: it takes the next generation and is signed again. A row from the backup takes the highest issued generation if that is above the fence, as the person had rejoined, and is otherwise recorded as the missing removal. |
+| `signer.db` restored from a backup older than a removal | The signer's answers carry a counter that rises with each fence. When it is lower than the last one the accounts service saw, that service sends every row of `removals` again. The table is kept while the colony exists. A row already settled is sent with `records_deleted`: it raises the fence and revokes the keys at or below it, but deletes nothing in `ants_humans`. Its records were gone before it settled, and any there now are of a later membership. |
+| Notice between the directory read and the commit of `accept` | `accept` reads the provider's record of the account in its own transaction. Inactive or deleted is `403 EnterpriseInactive`. If `accept` commits first, the notice finds the member and removes it. |
+| An admin terminal enrolls another while its person is removed | One order revokes the new key with the rest, as it has the same generation. The other finds the admin key revoked. |
+
+### Tests
+
+Both modes run against a stub issuer with a directory and a notice sender, started twice for two issuers
+(`--test-mode` gains `provider: "enterprise"`, `POST /__test/enterprise-removal` and an outage switch).
+
+- **Sign-in:** wrong issuer, audience, nonce or `config_id`; a callback for another colony; the same `sub` from two
+  issuers; the same email without a link; a multi-tenant issuer; a discovery document naming a private address, and
+  one whose name resolves to a private address only on the second lookup.
+- **Authority:** a member, a colony-only owner device and another colony's owner fail to change the issuer. No
+  response or log holds a secret.
+- **Colony-only:** an issuer that signs a member's `sub` at will gets that colony and nothing else: no `GET /v1/devices`
+  of other colonies, no enrollment in the personal colony, no unlinking, deletion or export, the same after a renewal
+  and through a device it paired or an admin terminal it enrolled, and one that terminal enrolled in turn.
+- **Removal:** a notice, a duplicate, and a missed notice found by the check, each with a NATS connection, an ants SSE
+  stream and an anthub stream open. All end. Requests, reconnects, renewal and sign-in are refused.
+- **What is left behind,** on both signers: the person's assistant, connected at the time, is cut off and refused on
+  reconnect and renewal. A decision of it held for a confirmation, and one a pre-allow rule covered, take no effect. A
+  thread of the person's escalates to the default human. With the push failing and a device of the
+  person still connected and rewriting all four records, nothing is deleted; once the push succeeds, all four go and
+  stay gone. `accept` is refused until then. A person who rejoins has none of the old records, and keeps the new ones
+  when a restored `signer.db` is sent every removal again.
+- **Notices:** recorded Okta and Entra requests in each accepted form; a wrong, withdrawn and other configuration's
+  token; `active: true` and `POST` for a removed member restore nothing; a commit that fails answers `429`, and the
+  repeat removes.
+- **Check:** each adapter's `Gone`; one `Gone` followed by `Present`; an empty directory, a wrong tenant and a lost
+  permission remove nobody; the first account listed leaves and the check goes on. A mistyped group, a deleted group
+  and a changed `directory_claim` remove nobody, and the first shows its list before activation.
+- **Joining:** a former employee is refused by an ordinary invitation, joins by an outsider's and survives a check and a
+  repeated notice. A current member who accepts an outsider's invitation keeps the link and is still removed by both.
+- **Two colonies:** Ada is in her personal colony, team A (issuer X) and team B (first with issuer Y, then with X
+  too). Removal in A leaves her devices, streams and renewals in the other two working throughout. B's
+  notice credential cannot name anyone in A.
+- **Races:** each row of the table above, with the process stopped between every two steps of `remove` and restarted.
+- **Outage:** issuer, directory, or both down for longer than a credential's lifetime. Renewals succeed, nobody is
+  removed, the state shows as unknown. A removal recorded before the outage stays in force through it, a restart and
+  the recovery.
+
+---
+
 ## Wire contract and published records in `ants-proto`
 
 ### Accounts service NATS account topology
@@ -1059,7 +1384,8 @@ preconditions, the invitation and pairing answers, `LastOwner`'s colonies, the A
      - Normally, **any** unrevoked, unexpired hosted-colony human device JWT carrying `ants-person:<person_id>`
        (personal or team colony) authenticates person-level calls; colony-scoped calls additionally verify `person_id`
        holds the required role (`owner` or `member`) in the target `bus_pub`, regardless of which colony issued the
-       authenticating JWT.
+       authenticating JWT. Two exceptions: a colony-only JWT authenticates calls on its own colony alone (`403
+       ColonyOnly` elsewhere), and a JWT of a colony the person is no longer a member of authenticates nothing (`401`).
      - **Zero active hosted colonies** (e.g., personal colony taken out or deleted, and zero team colonies): `redeem`
        for `signin` mints a short-lived (**15-minute**, never renewed — expiry triggers a new sign-in),
        person-only JWT signed by `accounts-bus` (`iss = accounts_bus_pub`, `sub = device_pub`, `name = handle`, tags
@@ -1224,6 +1550,11 @@ All `{colony}` path parameters are `bus_pub` (`A…`).
 | `GET /v1/devices` / `DELETE /v1/devices/{colony}/{public_key}` | Device-signed (colony or `accounts_jwt`) | Lists all of `person_id`'s devices across colonies / revokes one device immediately |
 | `POST /v1/colonies/{colony}/export/begin` / `fetch` / `confirm` | Device-signed (owner) + `fresh:export:<id>` + `account.nk` proof on confirm | Two-phase X25519-sealed key takeout (see [Taking the keys out](#taking-the-keys-out-ants-colony-export-and-self-hosted-adoption)) |
 | `POST /v1/webhooks/apple` | Apple JWKS-signed JWT | Handles `account-delete` and `consent-revoked` server-to-server notices |
+| `GET /v1/colonies/by-name/{team}/sign-in` | Public, rate-limited | `{ enterprise: null \| { label } }`: whether the page offers the team's issuer. An unknown team answers as one without an issuer |
+| `GET\|PUT\|DELETE /v1/colonies/{colony}/issuer` | Device-signed (owner, not colony-only); `PUT` and `DELETE` need `fresh:issuer:<bus_pub>` from a host-wide method | The colony's issuer configuration, its state (`draft`, `active`), last notice, last check and errors. Secrets are write-only |
+| `POST /v1/colonies/{colony}/issuer/notice-token` | As `PUT` above | Makes a notice credential, shown once; the previous one stays valid until the owner withdraws it |
+| `GET /auth/enterprise/{config_id}/callback` *(shared origin, forwarded by Worker)* | Signed `state` | As `/auth/<provider>/callback`, for the configuration `state` names |
+| `/v1/enterprise/{config_id}/scim/v2/…` | The configuration's notice credential | Notices of removal ([Notices from the provider](#notices-from-the-provider)) |
 | `POST /v1/auth/passkey/options` | Public, rate-limited (`signup`, `signin`, `invite:<token>`); device-signed (`link`, `fresh:*`) | Starts a WebAuthn ceremony bound to `device_key`: `{ state_id, options, expires_at }` ([Passkeys](#passkeys-webauthn-at-the-accounts-service)) |
 | `POST /v1/auth/passkey/verify` | `state_id` | Verifies the ceremony once and returns `{ code }`, the redeem code `POST /v1/auth/redeem` takes |
 | `DELETE /v1/passkeys/{credential_id}` | Device-signed (colony or `accounts_jwt`) | Removes a passkey after preconditions (`404 NotFound`, `409 LastProvider`): `202 { status: "needs_fresh_check", purpose: "fresh:unlink-passkey:<credential_id>" }` when a fresh check is required, else `200` |
@@ -1459,12 +1790,12 @@ Apple has no device flow and rejects `http://localhost` redirect URIs (`docs/spe
 
 | Surface | Changes |
 | --- | --- |
-| **CLI** | `ants login` default hosted HTTPS pairing (`--host`, `--colony`, `--label`, `--admin`, `--store-key`, `--use`) without bootstrap creds; self-hosted provider-free member approval or `--provider github\|google\|apple` + `--auth-url`; `ants colony export` (two-phase X25519-sealed takeout with empty-start warning); `ants auth init-operator`; `ants auth keeper` + `ants auth leaf --keeper`; `ants keeper`; `ants host operator\|signer\|keeper\|accounts` (behind Cargo feature `host`, including `--test-mode` for `ants-404`); optional `host` field on `[colonies.<name>]`. `ants auth` and `ants signer` remain for self-hosted colonies. |
+| **CLI** | `ants login` default hosted HTTPS pairing (`--host`, `--colony`, `--label`, `--admin`, `--store-key`, `--use`) without bootstrap creds; self-hosted provider-free member approval or `--provider github\|google\|apple` + `--auth-url`; `ants colony export` (two-phase X25519-sealed takeout with empty-start warning); `ants auth init-operator`; `ants auth keeper` + `ants auth leaf --keeper`; `ants keeper`; `ants host operator\|signer\|keeper\|accounts` (behind Cargo feature `host`, including `--test-mode` for `ants-404`); optional `host` field on `[colonies.<name>]`. `ants auth` and `ants signer` remain for self-hosted colonies; `ants login --provider oidc`, `ants auth issuer [--activate]` and `ants auth notice-token` for a self-hosted enterprise issuer. |
 | **`ants chat`** | Nothing new: already opens and switches `[colonies.<name>]` profiles written by `ants login` (`7e6c4023`). |
-| **Web client (`ants-web`)** | Owned by `ants-web` (`web-idv`). `ants` provides the shared-origin `/auth/<provider>/callback` contract, stateless device-signed HTTP API (`ants host accounts`, `bus_pub` everywhere, `ColonyCredentials`, `accounts_jwt` for zero-colony users, `ClockSkew`), exact shared-origin CORS and hub `allowed_origins` (`ants-9lt`), sans-IO `wasm32` client + canonical reserved names in `ants_client::accounts` (`ants-k4m`), and loopback `--test-mode` with stub providers & clock control (`ants-404`); passkeys: `POST /v1/auth/passkey/options` and `verify` passing WebAuthn's standard JSON through, `DELETE /v1/passkeys/{credential_id}`, `Me::passkeys`, with sign-up, conditional-UI sign-in, adding and removing passkeys on the page owned by `ants-web`. |
+| **Web client (`ants-web`)** | Owned by `ants-web` (`web-idv`). `ants` provides the shared-origin `/auth/<provider>/callback` contract, stateless device-signed HTTP API (`ants host accounts`, `bus_pub` everywhere, `ColonyCredentials`, `accounts_jwt` for zero-colony users, `ClockSkew`), exact shared-origin CORS and hub `allowed_origins` (`ants-9lt`), sans-IO `wasm32` client + canonical reserved names in `ants_client::accounts` (`ants-k4m`), and loopback `--test-mode` with stub providers & clock control (`ants-404`); passkeys: `POST /v1/auth/passkey/options` and `verify` passing WebAuthn's standard JSON through, `DELETE /v1/passkeys/{credential_id}`, `Me::passkeys`, with sign-up, conditional-UI sign-in, adding and removing passkeys on the page owned by `ants-web`; enterprise issuer: the owner's settings page, the sign-in button of a team that has one, linking while accepting an invitation, and each member's link state (`web-2x5.8`, `web-idv.14`). |
 | **MCP tools** | None: signing up, pairing, and human membership are human-only (`docs/spec/accounts.md#where-it-shows`). |
 | **Admin orders** | None: hosted human membership goes through the accounts service (`docs/spec/accounts.md#where-it-shows`). |
-| **`ants doctor`** | (1) Hosted credentials (`doctor/credentials.rs`): when `[colonies.<name>].host` is set, suggest `ants renew` / `ants login` instead of `ants auth user` on an account-key machine; (2) Shared-hub checks (`doctor/server.rs`): clean skip text for hosted colonies without local keys (`account streams/consumers/limits` already landed in `00860103`); (3) Hub `allowed_origins` check on host config (`ants-9lt`); (4) New `"keeper key isolation"` `Status::Warn` check when `ants keeper`'s OS user can read `account.nk` or `store.nk` (`ants-qg9.9`), plus updating `doctor/{services,tasks,teams,ants,colony}.rs` from `ants signer` to `ants keeper`; (5) host `[passkeys] rp_id` matches `public_origin` and is no IP address. |
+| **`ants doctor`** | (1) Hosted credentials (`doctor/credentials.rs`): when `[colonies.<name>].host` is set, suggest `ants renew` / `ants login` instead of `ants auth user` on an account-key machine; (2) Shared-hub checks (`doctor/server.rs`): clean skip text for hosted colonies without local keys (`account streams/consumers/limits` already landed in `00860103`); (3) Hub `allowed_origins` check on host config (`ants-9lt`); (4) New `"keeper key isolation"` `Status::Warn` check when `ants keeper`'s OS user can read `account.nk` or `store.nk` (`ants-qg9.9`), plus updating `doctor/{services,tasks,teams,ants,colony}.rs` from `ants signer` to `ants keeper`; (5) host `[passkeys] rp_id` matches `public_origin` and is no IP address; (6) `enterprise issuer`: discovery, client, directory credential, age of the last completed check, whether notices ever arrived, and removals not yet settled. |
 | **Services / units** | Colony-side `Service::Keeper` (`contrib/systemd/ants-keeper.service`, `ants-keeper@.service`, `contrib/launchd/ants.keeper.plist`, `scripts/install-units.sh --keeper`, `ants setup` integration); host-side hardened Linux system units in `contrib/systemd/host/`. |
 | **Docs** | Update `docs/auth.md` (Hosted colonies section, multi-provider self-hosted `[registration]`, `ants keeper` split), `docs/cli.md` (all new commands/flags, enforced by CLI doc tests), `docs/operations.md` (host services & offline root key runbook; `[passkeys]`, `rp_id` permanent once passkeys exist), and `docs/tasks.md` / `docs/trails.md` (`ants signer` -> `ants keeper`). |
 | **`contrib/skills/`** | Nothing new: no ant signs anyone up (`docs/spec/accounts.md#where-it-shows`). |
@@ -1486,6 +1817,9 @@ What the host operator registers outside `ants` (`docs/spec/accounts.md#outside-
 | **Hosted signer KEK** | 32 random bytes (`ants host signer init`) | None (`kek_id` in DB) | `signer.kek` -> `ants-signer` only (separate backup from `signer.db`) |
 | **Colonies' `(account.nk, store.nk)`** | Generated per colony by `ants host signer` | `bus_pub` (`A…`) published; `store_pub` internal | Envelope-encrypted in `signer.db` -> `ants-signer` only |
 
+A team's enterprise registers its own client and gives the owner its id, secret and directory credential. They are kept
+encrypted in `accounts.db` under `accounts.kek`, a KEK that only `ants-accounts` reads.
+
 Self-hosted colonies enabling Google, Apple, or GitHub register their own clients with their colony's domain and keep
 the provider secrets on their `ants signer` machine.
 
@@ -1494,7 +1828,8 @@ the provider secrets on their `ants signer` machine.
 ## Open questions for `quang`
 
 All seven questions in [docs/spec/roadmap.md](../spec/roadmap.md), plus the three product questions `riju` escalated
-during review of this design (9–11), operational defaults (8), and the passkey library's license (12). The table shows
+during review of this design (9–11), operational defaults (8), the passkey library's license (12), and joining under an
+enterprise issuer and its directories (13, 14). The table shows
 what each blocks and the forward-compatible default this design prepares:
 
 | # | Question | Sections blocked | Design default / forward-compatible preparation |
@@ -1511,6 +1846,8 @@ what each blocks and the forward-compatible default this design prepares:
 | 10 | **Sole owner of a team colony leaving / deleted** *(escalated by `riju`)*: refuse self-service leave & `DELETE /v1/me` with `LastOwner`? On mandatory Apple `account-delete`, auto-promote longest-standing remaining human (or delete if solo)? | Final policy in `DELETE .../members/...`, `DELETE /v1/me`, and `/v1/webhooks/apple`. | `colony_members.joined_at` is stored so auto-promotion needs zero schema change; holds any host-operator ownership transfer until decided. |
 | 11 | **Fresh identity check on destructive actions** *(escalated by `riju`)*: require `<= 5m` fresh check before key export, deleting a colony, deleting the person, unlinking a provider or passkey, and adding one (`link`, which otherwise lets a stolen device key add a method that outlives its revocation) (mirroring admin pairing)? | Whether `fresh:export:*`, `fresh:delete-*`, `fresh:unlink-provider:*` are enforced or optional. | Included in the `purpose` enum and redeem flow; dropping the gate on any of them is a one-line policy change. |
 | 12 | **MPL-2.0 for the WebAuthn library** *(`ants-292.16`, `ants-292.17`)*: allow a `deny.toml` license exception for `webauthn-rs`, `webauthn-rs-core`, `webauthn-rs-proto`, `webauthn-attestation-ca` and `crypto-glue` (MPL-2.0, used unmodified, host build only)? | Which crate the passkey build tasks use. | Designs on `webauthn-rs` 0.6; if refused, `webauthn_rp` (MIT OR Apache-2.0) behind the same module, with no change to the HTTP contract. |
+| 13 | **Newcomers and outsiders under an enterprise issuer** *(for `riju` to check against the spec)*: (a) a person of the colony always admits: by an invitation on the host, which asks for an enterprise link unless the owner exempts an outsider, and by approval in a self-hosted colony; (b) the issuer's sign-in alone admits, for enterprises that assign the application to people at the provider. | Join flow, invitation fields, self-hosted registration policy. | (a) in both modes: docs/spec/accounts.md has humans join by invitation link, and docs/spec/colony.md signs at once only for listed GitHub organizations or teams or an email domain. (b) would be a policy on the configuration, with no change to links, generations or removal. |
+| 14 | **Which directories the periodic check reads first**: Entra, Okta, Google Workspace and any directory serving SCIM (Keycloak). | Adapters in `ants-292.25`; which enterprises can use an issuer. | These four. An issuer with none of them cannot be activated, as notices alone leave a missed removal unfound. |
 
 ---
 
@@ -1695,3 +2032,22 @@ land under the single `PERMISSIONS_VERSION` `3 -> 4` bump, signed off by `quang`
     - *Acceptance:* `ants doctor` warns on an `rp_id` that is neither `public_origin`'s host nor a registrable suffix of
       it, is a public suffix, or is an IP address; test mode with `public_origin` on `localhost` passes an end-to-end
       passkey sign-up, sign-in and fresh check driven by a virtual authenticator.
+
+17. **Task 15 — Enterprise issuer, links and sign-in (`ants-292.24`)** *(area: `accounts`)*
+    - *Scope:* `crates/ants-operator/src/{enterprise/issuer.rs, oidc/**}`, `COLONY_ONLY_TAG` in
+      `crates/ants-proto/src/`, `crates/ants-client/src/accounts/**`, the accounts service's routes and tables,
+      `generation` and the fence in `crates/ants-server/src/host/signer/{db,issuing,lifecycle}.rs`,
+      `[registration.oidc]`, `docs/{auth,cli,operations}.md`, `docs/config/humans.md`,
+      `docs/architecture/identity-check.md`.
+    - *Depends on:* Tasks 9b and 11, `ants-292.19`. Generations and the fence can land first and alone: they close the
+      late `sign-human` for every removal, enterprise or not.
+    - *Acceptance:* the Sign-in, Authority and Colony-only tests above, in both modes.
+
+18. **Task 16 — Removal notices, the periodic check and `remove` (`ants-292.25`)** *(area: `auth`)*
+    - *Scope:* `crates/ants-operator/src/enterprise/{notice,directory}.rs`, `remove` and its retry loop in the accounts
+      service, the self-hosted signer's withdrawal and lock, `accept`'s wait for an unsettled removal,
+      doctor. The hosted signer's revocation of the assistant and deletes in `ants_humans` are `ants-jml`, a bug in
+      every removal today, which can land first.
+    - *Depends on:* Task 15, `ants-292.18`, `ants-jbg.16`.
+    - *Acceptance:* the Removal, Notices, Check, Two colonies, Races and Outage tests above, in both modes, and each
+      adapter and notice sender once against a real tenant.
