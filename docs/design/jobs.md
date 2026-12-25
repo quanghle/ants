@@ -141,20 +141,23 @@ apart: schedules post with webhook credentials, on a webhook's subjects, and the
 - **Only the schedule's own thread.** The daemon gives that starter only for the schedule's own message, by its subject.
   A thread an ant starts from it carries the narrowed `allow` in an ant's message and counts as a webhook's, as today.
   So does the thread for an ant that heard of it only from another ant. A firing that starts a trail counts as a
-  webhook's too, so neither the run's thread nor its steps may ask.
+  webhook's too, so neither the run's thread nor its steps may ask ([open](#open-with-quang)).
 - **What comes later on the thread.** `settled` keeps the first untrusted starter today. Now a webhook's own message
   turns a schedule's thread into a webhook's for good, and nothing turns one back. An ant's message on it changes
   nothing.
-- **The command** must match the schedule's `allow`, else a human approves it each time, also where the ant's harness
-  runs its tools unasked.
+- **The command** is settled as any command on a narrowed thread is: unasked only if both the ant's own `allow` rules
+  and the schedule's `allow` have it, else by an ordinary approval. Where the ant's harness runs its tools unasked, the
+  ant's side always passes, and for jobs the schedule's `allow` still counts. A human's message on the thread lifts the
+  narrowing, as for the ant's other tools: then the ant's own rules alone settle it, by step 3 of [submitting](#an-ant).
+  The starter stays the schedule's.
 - **Still on webhook credentials,** a schedule fires as before. Its thread's job is refused like a webhook's, with a
   text that names the `ants auth` command in case it is a schedule. `ants doctor` lists such schedules.
 - **Order.** `ants daemon` runs the schedules (`ants-operator`'s `scheduler.rs`). An older daemon does not know the new
   subjects, so credentials are changed only once every daemon of the colony runs this version. The new permissions
   version says so.
 
-There is no task in hand on such a thread, so no `job` wait: the ant follows the job in its turn, and nothing wakes it
-once that turn is over ([open](#open-with-quang)).
+There is no task in hand on such a thread, so an ant hears of the job's end [as on any thread without
+one](#the-job-wait).
 
 ### A human
 
@@ -388,6 +391,8 @@ was told. An exit status arriving after the end is logged and dropped.
   the command `ants job logs <id>`, then as much of the tail as fits, fenced and introduced as output, not
   instructions. The tail is cut first, from its start.
 - **Deadline.** By default the job's own plus 10 minutes, so also longer than a day. It ends the wait and not the job.
+- **Without a task in hand,** as in a chat with a human or on a schedule's thread, there is no wait. The ant follows the
+  job in its turn, and nothing wakes it once that turn is over ([open](#open-with-quang)).
 - The dispatcher wakes the ant as for any wait. Existing wake ids keep a repeat from waking it twice.
 
 `command` waits and `local_check` stay as they are.
@@ -557,7 +562,9 @@ riju asks, and records the answers in the spec. The design changes only where th
 | Does ants run a job again that ran out of memory on forage? | No, the ant decides | The adapter submits it again, by the rule quang sets |
 | May a built-in job that still runs be stopped and end `lost` when its directory was deleted? The spec says a running job is not lost. riju recommends yes | Yes | Its supervisor writes the directory again, so the job runs on and its end is kept |
 | Does a forage job count as cleared, without proof, once forage's operator has declared its silent machine gone? A job that supersedes it may then start while it still runs. riju recommends yes: a person made that call, and no proof can come | Yes | It stays not cleared, and a job that supersedes it does not start |
-| How does an ant hear of its job's end on a schedule's thread, where it has no task to park? | It follows the job in its turn; after that nothing wakes it | The keeper sends the end to the ant on that thread, once |
+| How does an ant hear of its job's end on a thread where it has no task to park, such as a chat with a human or a schedule's? riju and rauru recommend that the keeper tells it | It follows the job in its turn; after that nothing wakes it | The keeper sends the end to the ant on that thread, once |
+| May the steps of a trail that a schedule starts ask for jobs? riju and rauru recommend yes | No | A firing that starts a trail also gives `Starter::Schedule`, which the run's record keeps as its origin. A step's daemon reads that record, as the step's message alone proves nothing. Steps run under the read-only rules, so each job needs an approval unless a schedule's `allow` may then reach its trail's steps |
+| Is a private repository refused when the submitting machine's own git cannot read it? rauru recommends yes | No: a job of the account can check out whatever [forage's credential](#the-forage-adapter) reads | The daemon asks `git ls-remote` with the machine's own git before it submits, and refuses when that fails |
 | May ants release jobs before the CLI's part (row 5)? | No: a human could neither read nor cancel a job | Rows 1 to 4 are released first |
 
 ### Additions to the spec
@@ -602,10 +609,12 @@ none and GitHub's mirror runs them only after it:
 - A running job's directory deleted, then the daemon restarted, and once more between `lost` and cleared: its processes
   are gone before it is cleared, and a job that supersedes it then starts. The same for a job cancelled while the daemon
   was away. A queued job's directory deleted: it ends `lost` and never runs.
-- A schedule's thread: its job is taken when the schedule's `allow` has the command, and asks a human when not, also on
-  a harness that runs tools unasked. Refused: on the same thread after a webhook's message, on a thread an ant starts
-  from it, from a trail it started, and for a schedule on webhook credentials. A `schedule` flag on another subject is
-  a forgery. A firing sent with the old credentials is not repeated with the new.
+- A schedule's thread: its job is taken unasked when both the ant's rules and the schedule's `allow` have the command.
+  With only one of the two it needs approval. On a harness that runs tools unasked, so does one the schedule's `allow`
+  lacks. After a human's message there the ant's rules alone settle it. Refused: after a webhook's message on the
+  thread, for an ant another ant brought in, on a thread an ant starts from it, from a trail it started, and for a
+  schedule on webhook credentials. A `schedule` flag on another subject is a forgery. A firing sent with the old
+  credentials is not repeated with the new.
 - With 100 jobs queued, a new one is refused and one that supersedes a queued or running one is taken.
 - An ant that leads the task's board cancels another ant's job; one that does not is refused.
 - On Linux, a supervisor killed before `started`: the next one starts under the same unit name.
