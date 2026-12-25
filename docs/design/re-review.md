@@ -39,8 +39,8 @@ head, so an older record of H can ask for one review too many but never miss one
 | Pull request off the colony's forge | Not read: the policy alone, with no notice |
 
 The third row stays a refusal because the policy's reviews cannot be planned either without the author and last pusher.
-The author learns of it at once and repeats the wait. #566 is to say the same: evidence is unknown only once the forge
-has published the pull at that head with both. Never read `blockers` text for this, and never take unknown for none.
+The author learns of it at once and repeats the wait. As the spec says, evidence can be unknown only once the forge has
+published the pull at that head with both. Never read `blockers` text for this, and never take unknown for none.
 `review_status.changes_requested`, once published (hub-stq), is computed from the same entries and adds nothing.
 
 ## Identity
@@ -70,7 +70,7 @@ would fire before the re-review exists.
 In `Keeper::review_request`, after `review_head`:
 
 1. Read the standing requests of the record that gave the head.
-2. Plan the policy (`Round::plan`).
+2. Plan the policy (`Round::plan_with`), giving it the standing members that [team rules](#team-rules) prefer.
 3. Keep each reviewer who has an open re-review at H, whatever changed since it was asked. Drop each other one who has
    a policy review at H, open, closed or about to be opened. That review answers for both. If it closed on the board
    alone, the wake below still names the request.
@@ -122,16 +122,45 @@ request. No case takes back a question asked at H unless its request is gone, an
 at H again. Only a pull request linked again, or a branch moved back to an older head, can meet such a closed child,
 which then needs reopening like any failed review.
 
-**Team rules** (open, quang on #566). If a team rule is to prefer a blocking member, the rank in `Round::for_aspects`
-becomes: kept from before, then a standing request, then the fewest open reviews. Otherwise it stays as it is, and the
-blocking member gets a re-review beside the policy's pick. Nothing else here depends on the answer.
+### Team rules
+
+A team rule picks a member whose request stands over any other, so that one review serves both (quang, 2026-12-25,
+ants-93y.1). `Round::for_aspects` gets the standing members as local users and ranks the eligible peers of a team rule
+by: a standing request, then kept from before, then the fewest open reviews, then the name. With no standing member in
+the team, it plans as it does today.
+
+Its first loop runs before any ranking and keeps the reviewer of an open child whichever head that child is from. For a
+team rule it now depends on the child's head:
+
+| The rule's child | Its reviewer |
+| --- | --- |
+| At H, open with a reviewer, or closed with a verdict | Kept, as today. A standing member gets a re-review |
+| From an older head, open, its reviewer standing and eligible | Kept |
+| From an older head, open, another eligible member standing and free | That member, even over a live attempt |
+| From an older head, open, no such member | Kept, as today |
+| From an older head and closed, or none | By the rank above |
+
+A member is free when no named rule and no other aspect of the round has them. So the named rules are settled before a
+team rule gives up its open child, and a rule whose standing member is taken falls back to keeping its reviewer. The
+change of reviewer is the `reviewer` of `ReviewAsked`, which already releases the old reviewer's attempt: that attempt
+was reading a head that can no longer merge. Named rules and pooled reviews at H stay as they are.
+
+A standing member who is not eligible is skipped here and goes through step 4 like any other, so the report names them
+and the aspect goes to the next in rank. Of several standing members, each team rule takes one, in policy order, and
+step 3 leaves the others for re-reviews that cover no aspect.
+
+Two kinds of standing member are not given to the rule, because they are already asked apart from the policy: one with a
+re-review at H, and, in a follow-up, one in `Wait.standing`. Otherwise a load that changed after the wait was armed
+could move the aspect from the member it was planned for to one who also gets a re-review. If the rest of the rank still
+picks such a member, they hold both, and one verdict on the forge closes both.
 
 ## How the author's wait ends
 
 `verdict_for_target` selects the policy's children, except the aspects in `Wait.gaps`, and the children with
-`standing` at the wait's head and pull request whose member is in `Wait.standing` or whose `round` is this wait's. A
-listed member with no child yet keeps the round open. The wait fires when every selected child is closed, or at the
-first that asks for changes or fails. The rule that reviewers of a round are distinct stays on the policy's children.
+`standing` at the wait's head and at `Wait.review_target` whose member is in `Wait.standing` or whose `round` is this
+wait's. A listed member with no child yet keeps the round open. The wait fires when every selected child is closed, or
+at the first that asks for changes or fails. The rule that reviewers of a round are distinct stays on the policy's
+children.
 
 A verdict on the forge closes the child as it closes a policy review. If the request is dismissed during the round, the
 child closes as `no longer needed: the change request was dismissed`. A policy review of that member stays open. The
@@ -154,7 +183,9 @@ cut output keeps them:
 They name the time the forge's record covers, since a verdict given a moment ago may not be in it yet.
 
 For the same reason the author's daemon must not read the forge to find the round's pull request. `on_review` does so
-today through `review_target` when the task links two pull requests or more (ants-0cv).
+today when the task links two pull requests or more. **ants-0cv** (#575) ends that: the keeper records the pull request
+in `Wait.review_target` as it arms the wait, and the daemon judges the round by that field. `standing` and `gaps` join
+it, written by the same keeper write.
 
 ## A reviewer who cannot be asked
 
@@ -165,11 +196,11 @@ today through `review_target` when the task links two pull requests or more (ant
 | Retired, or no ant or human of this colony | Not asked: reported |
 | The task's worker, the pull request's author or the last pusher of H | Not asked: reported |
 
-The keeper decides the last three rows itself. **ants-6h6** (#563) gives it an exact-key read of an ant's colony entry
-for `dispatch`, and a missing entry means on. Use its helper and add no other permission. `is_ant` and `is_human` tell
-the second (a revoked ant has no identity record), the task and the pull tell the last. Unlike a policy aspect, whose
-review goes to the board's pool when its reviewer has dispatch off, a re-review is never pooled: nobody else can clear
-the request.
+The keeper decides the last three rows itself. Its `disabled_reviewers` (ants-6h6) reads an ant's colony entry by exact
+key for `dispatch`, and a missing entry means on. Give it the standing members too, and add no other permission.
+`is_ant` and `is_human` tell the second (a revoked ant has no identity record), the task and the pull tell the last.
+Unlike a policy aspect, whose review goes to the board's pool when its reviewer has dispatch off, a re-review is never
+pooled: nobody else can clear the request.
 
 Nobody is asked instead. The other reviews go ahead, and the author reads the reason in the reply to `task_wait` and
 in the wake.
@@ -251,8 +282,9 @@ approve, arm or merge, and never ask for a review the author did not request.
 
 Nothing here waits for a release. `ants-93y.3` changes the two task records, the keeper and the texts in one pull
 request, and states the `reviews` guarantee on the field in `ants-proto`. Anthub serves that guarantee now, so hub-n2s
-can land before or after it. ants-6h6 lands first, for its read of `dispatch`. The colony's keepers and daemons
-upgrade together: an older daemon would judge a round by the policy alone, which is today's behavior.
+can land before or after it. The read of `dispatch` has landed (ants-6h6). ants-0cv lands first, for
+`Wait.review_target`. The colony's keepers and daemons upgrade together: an older daemon would judge a round by the
+policy alone, which is today's behavior.
 
 ## Tests
 
@@ -260,6 +292,13 @@ Keeper tests, on decoded forge records:
 
 - A request by a reviewer outside the policy, with the policy's reviewer approving first: the wait stays armed.
 - A request by the policy's own named reviewer: one review. Closed on the board alone, the wake names the request.
+- A team rule, one member standing: they get the aspect over the member kept from before and over the least loaded, with
+  one review and no re-review. Dispatch off, or the last pusher: skipped and reported, the aspect to the next in rank.
+- Two standing members of the team: one aspect, one re-review. The loads swap between the wait and its follow-up, or the
+  keeper restarts there: the same two children. The one kept from before is one of the two: they keep the aspect.
+- A team child open from an older head with another member, with and without a live attempt: it moves to the standing
+  member once, the attempt released. Open or approved at H: it stays, and the standing member gets a re-review.
+- The team's standing member is also named by another rule: that rule has them, and the team's open child stays.
 - Two standing reviewers and one request made at H: two re-reviews, none for the third.
 - Three heads with changes asked at each: one child per reviewer, asked three times.
 - Policy reviews already approved at H before the wait: no firing between the wait and the child's append.
