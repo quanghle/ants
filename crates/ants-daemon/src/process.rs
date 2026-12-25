@@ -337,6 +337,14 @@ pub(crate) use ants_process::spawn;
 /// rather than by SIGCHLD, so that no other child's exit wakes it, as with Linux's pidfds.
 pub(crate) use ants_process::wait;
 
+/// Fields after the parenthesized comm of Linux `/proc/PID/stat`, beginning at field 3 (state). The name can contain
+/// whitespace, parentheses, and non-UTF-8 bytes, and is bounded by its last `)`.
+#[cfg(target_os = "linux")]
+pub(crate) fn stat_fields(stat: &[u8]) -> Option<std::str::SplitAsciiWhitespace<'_>> {
+    let end = stat.iter().rposition(|b| *b == b')')?;
+    Some(std::str::from_utf8(stat.get(end + 1..)?).ok()?.split_ascii_whitespace())
+}
+
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use std::future::Future as _;
@@ -345,6 +353,15 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_stat_fields_ignore_the_raw_name_and_reject_invalid_fields() {
+        let stat = b"28 (a ) \xff b) S 1 2";
+        assert_eq!(stat_fields(stat).unwrap().collect::<Vec<_>>(), ["S", "1", "2"]);
+        assert!(stat_fields(b"28 (a ) \xff b").is_none_or(|mut fields| fields.next().is_none()));
+        assert!(stat_fields(b"28 (a ) \xff b) S \xff").is_none());
+    }
 
     #[tokio::test]
     async fn unattended_children_drop_ambient_creds_and_accept_owner_settings() {

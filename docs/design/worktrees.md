@@ -147,14 +147,15 @@ any of the following holds:
 6. **NATS read uncertainty (fail-closed):**
    - On a bus that has a task board (`tasks.is_some()`), if reading `TASK_QUEUE_BUCKET` or `stores.last(&task_id)` fails
      during the sweep, the worktree is treated as protected/unsure for that sweep and is not removed.
-7. **A process working in the checkout:** any process whose current directory is in the checkout or below it, even
+7. **A process working in the checkout:** a process of the daemon's own user whose current directory is in the checkout or below it, even
    after the pool stops the thread's harness, keeps it for normal removal, cap and floor eviction. The process need not
    be a child of the harness or hold cargo's lock (cargo releases it while running test binaries). The idle harness
    itself, descendants in its process group and known stdio MCP helpers and their descendants do not count; a command
    in its own process group does. The idle harness is checked before release as well as after release under the locks;
    process IDs and start times are ignored only while still the same processes. An unreadable process listing keeps
    the checkout and reports why. Linux reads `/proc`; macOS reads native `libproc` process records and current
-   directories. Linux skips a process whose own user is denied access to its working directory (for example, a
+   directories. Processes of other users are not seen and do not protect a checkout (for example, a build under
+   `sudo`). Linux skips a process whose own user is denied access to its working directory (for example, a
    non-dumpable `sd-pam` or `ssh-agent`); such a process does not protect a checkout. Other listing errors still keep
    it. Windows cannot inspect working directories and therefore keeps all worktrees, including for cap, floor and
    retirement; remove them by hand after checking for live and unsaved work. Other unsupported platforms also preserve

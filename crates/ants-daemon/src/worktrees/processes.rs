@@ -67,15 +67,13 @@ mod platform {
             if metadata.uid() != uid {
                 continue;
             }
-            let stat = match std::fs::read_to_string(dir.join("stat")) {
+            let stat = match std::fs::read(dir.join("stat")) {
                 Ok(stat) => stat,
                 Err(e) if gone(&e) => continue,
                 Err(e) => return Err(e),
             };
-            let fields = stat
-                .rfind(')')
-                .and_then(|end| stat.get(end + 1..))
-                .map(|fields| fields.split_whitespace().collect::<Vec<_>>())
+            let fields = crate::process::stat_fields(&stat)
+                .map(std::iter::Iterator::collect::<Vec<_>>)
                 .ok_or_else(|| io::Error::other(format!("invalid /proc/{pid}/stat")))?;
             if fields.first() == Some(&"Z") {
                 continue;
@@ -212,5 +210,80 @@ mod platform {
 
     pub(super) fn running(_: &Path, _: &[Identity]) -> io::Result<Option<i32>> {
         Err(io::Error::other("process working directories are not available on this platform"))
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::io::{BufRead as _, BufReader};
+    use std::process::{Command, Stdio};
+
+    use super::*;
+
+    #[test]
+    fn a_non_utf8_process_name_neither_hides_its_checkout_nor_breaks_the_listing() {
+        const CHILD: &str = "ANTS_TEST_WORKTREE_NON_UTF8_NAME";
+        if std::env::var_os(CHILD).is_some() {
+            use std::io::Write as _;
+
+            std::fs::write(format!("/proc/{}/comm", std::process::id()), b"odd ) abcdefgh\xc3\xa9").unwrap();
+            println!("ready");
+            std::io::stdout().flush().unwrap();
+            let mut line = String::new();
+            BufReader::new(std::io::stdin()).read_line(&mut line).unwrap();
+            assert_eq!(line, "done\n");
+            return;
+        }
+
+        let dir = ants_test_support::scratch_dir("worktree-process-non-utf8");
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "worktrees::processes::tests::a_non_utf8_process_name_neither_hides_its_checkout_nor_breaks_the_listing", "--nocapture"])
+            .env(CHILD, "1")
+            .current_dir(&dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut child = Child(child);
+        let pid = i32::try_from(child.0.id()).unwrap();
+        let mut output = BufReader::new(child.0.stdout.take().unwrap());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(output.read_line(&mut line).unwrap(), 0, "the child exited without being ready");
+            if line.ends_with("ready\n") {
+                break;
+            }
+        }
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).unwrap();
+        assert!(stat.windows(b"odd ) abcdefgh\xc3".len()).any(|part| part == b"odd ) abcdefgh\xc3"));
+        assert!(std::str::from_utf8(&stat).is_err(), "the kernel cut the multibyte name at 15 bytes");
+        assert_eq!(running(&dir, &[]).unwrap(), Some(pid));
+        let start = crate::harness::native::process_start(pid).expect("the native process table also sees the child");
+        assert_eq!(running(&dir, &[(pid, start)]).unwrap(), None, "only the checkout's excluded process is there");
+        assert_eq!(crate::harness::native::process_start(pid), Some(start));
+        child.finish();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    struct Child(std::process::Child);
+
+    impl Child {
+        fn finish(&mut self) {
+            use std::io::Write as _;
+            if let Some(mut input) = self.0.stdin.take() {
+                input.write_all(b"done\n").unwrap();
+                assert!(self.0.wait().unwrap().success());
+            }
+        }
+    }
+
+    impl Drop for Child {
+        fn drop(&mut self) {
+            if self.0.stdin.is_some() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
     }
 }

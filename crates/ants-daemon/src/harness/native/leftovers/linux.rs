@@ -12,10 +12,9 @@ pub(super) fn table() -> Vec<Proc> {
 
 /// Process `pid`, unless gone or a zombie.
 pub(super) fn process(pid: i32) -> Option<Proc> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The command name, in parentheses, may hold spaces and parentheses: the fields are those after the last `)`,
-    // from field 3, the state, on: 4 the parent, 5 the process group, 22 the start time.
-    let fields: Vec<&str> = stat.get(stat.rfind(')')? + 1..)?.split_whitespace().collect();
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    // Field 3 is the state, 4 the parent, 5 the process group, 22 the start time.
+    let fields: Vec<&str> = crate::process::stat_fields(&stat)?.collect();
     if fields.first() == Some(&"Z") {
         return None;
     }
