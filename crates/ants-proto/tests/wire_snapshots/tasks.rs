@@ -73,6 +73,8 @@ fn wait_spec() -> WaitSpec {
 
 fn supplied_wait() -> Wait {
     Wait {
+        standing: Vec::new(),
+        gaps: Vec::new(),
         review_target: None,
         kind: WaitKind::Input,
         on: Some("alice".to_owned()),
@@ -165,6 +167,7 @@ fn a_task_as_folded_from_its_log() {
     ];
     snap("task_assignees", &assignees.to_vec());
     let review = ReviewOf {
+        standing: None,
         aspect: "code".to_owned(),
         head: Some("4f2a9c1".to_owned()),
         pull_request: Some("https://github.com/acme/nav/pull/7".to_owned()),

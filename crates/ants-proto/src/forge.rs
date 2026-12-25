@@ -602,6 +602,8 @@ pub struct ForgePull {
     #[serde(default, deserialize_with = "decode_review_status", skip_serializing_if = "Option::is_none")]
     pub review_status: Option<ForgeReviewStatus>,
     pub blockers: Vec<ForgeBlocker>,
+    /// The latest effective verdict of each reviewer, uncut; dismissed verdicts are absent. An open pull's
+    /// `changes` entry blocks until that reviewer's next verdict or dismissal, whatever its `sha`.
     pub reviews: Vec<ForgeReview>,
 }
 

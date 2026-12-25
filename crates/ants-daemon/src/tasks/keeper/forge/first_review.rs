@@ -275,7 +275,7 @@ fn aspects(
         for child in children.iter().filter(|c| c.kind == TaskKind::Review && c.id.parent().as_ref() == Some(&task.id))
         {
             let Some(of) = &child.review else { continue };
-            if of.aspect != rule.aspect {
+            if of.standing.is_some() || of.aspect != rule.aspect {
                 continue;
             }
             let Some(target) = of.pull_request.as_deref() else {

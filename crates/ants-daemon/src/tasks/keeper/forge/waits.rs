@@ -278,9 +278,25 @@ impl Engine {
             self.seen.retain(|round, _| armed.contains(round));
         }
         again |= self.reviews(keeper, view).await?;
+        let review_waits = view
+            .set
+            .tasks()
+            .filter(|task| {
+                crate::tasks::reviews::review_wait(task).is_some()
+                    || (task.kind == TaskKind::Review
+                        && !task.state.is_closed()
+                        && task.review.as_ref().is_some_and(|of| of.standing.is_some()))
+            })
+            .filter_map(|task| if task.kind == TaskKind::Review { task.id.parent() } else { Some(task.id.clone()) })
+            .collect::<Vec<_>>();
+        if !review_waits.is_empty() {
+            let ids = review_waits.into_iter().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+            keeper.review_boards(view, &ids).await?;
+        }
         if !again {
             let now = clock.now().await?;
             again |= super::first_review::store::reconcile(keeper, view, &self.state, now, &self.session).await?;
+            super::first_review::store::unasked_pass(keeper, view, &self.state).await?;
             if !again {
                 again |= super::first_review::store::dispatch(keeper, view, &self.state, now).await?;
             }
@@ -778,18 +794,37 @@ pub(super) fn told_blockers(pull: &ForgePull, told: &str, redactor: &Redactor) -
     if pull.state != ForgePullState::Open || told.is_empty() || pull.blockers.iter().any(ForgeBlocker::is_transient) {
         return Vec::new();
     }
-    let line = |text: &str| fit(&text.replace('\n', " "), redactor);
-    let acts: Vec<String> = pull.blockers.iter().filter(|b| b.actionable()).map(|b| line(&b.text)).collect();
+    let acts: Vec<String> =
+        pull.blockers.iter().filter(|b| b.actionable()).map(|b| blocker_line(pull, b, redactor)).collect();
     if acts.iter().all(|said| told.contains(said.as_str())) { acts } else { Vec::new() }
 }
 
+fn blocker_line(pull: &ForgePull, blocker: &ForgeBlocker, redactor: &Redactor) -> String {
+    let mut text = blocker.text.replace('\n', " ");
+    if blocker.kind == BLOCKER_REVIEW
+        && ants_proto::is_commit_sha(&pull.head)
+        && pull.reviews.iter().any(|r| {
+            r.verdict == ForgeReviewVerdict::Changes
+                && ants_proto::is_commit_sha(&r.sha)
+                && !r.sha.eq_ignore_ascii_case(&pull.head)
+                && (text.starts_with(&format!("{} asks for changes", r.reviewer))
+                    || (text == "asks for changes"
+                        && pull.reviews.iter().filter(|review| review.verdict == ForgeReviewVerdict::Changes).count()
+                            == 1))
+        })
+    {
+        text.push_str(": wait on review to ask them again");
+    }
+    fit(&text, redactor)
+}
+
 fn render(pull: &ForgePull, redactor: &Redactor) -> Rendered {
-    let line = |text: &str| fit(&text.replace('\n', " "), redactor);
     let (text, actionable) = if pull.blockers.is_empty() {
         (format!("{}#{} is ready to merge", pull.name(), pull.pull), vec!["ready to merge".to_owned()])
     } else {
-        let lines: Vec<String> = pull.blockers.iter().map(|b| format!("- {}", line(&b.text))).collect();
-        let acts = pull.blockers.iter().filter(|b| b.actionable()).map(|b| line(&b.text)).collect();
+        let lines: Vec<String> =
+            pull.blockers.iter().map(|b| format!("- {}", blocker_line(pull, b, redactor))).collect();
+        let acts = pull.blockers.iter().filter(|b| b.actionable()).map(|b| blocker_line(pull, b, redactor)).collect();
         (format!("{}#{} is blocked:\n{}", pull.name(), pull.pull, lines.join("\n")), acts)
     };
     let stopped: Vec<_> = pull.blockers.iter().filter(|b| b.is_stopped_check()).collect();
@@ -810,7 +845,11 @@ fn render(pull: &ForgePull, redactor: &Redactor) -> Rendered {
     let mut reasons = BTreeSet::new();
     for blocker in pull.blockers.iter().filter(|b| !progress(b)) {
         // Which files conflict moves with the base: only whether it conflicts is a change of mergeability.
-        let said = if blocker.kind == BLOCKER_CONFLICT { BLOCKER_CONFLICT.to_owned() } else { line(&blocker.text) };
+        let said = if blocker.kind == BLOCKER_CONFLICT {
+            BLOCKER_CONFLICT.to_owned()
+        } else {
+            blocker_line(pull, blocker, redactor)
+        };
         reasons.insert((&blocker.kind, blocker.actionable(), said));
     }
     for (kind, act, said) in reasons {

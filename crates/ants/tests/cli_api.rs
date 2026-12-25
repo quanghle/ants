@@ -4361,6 +4361,8 @@ async fn assert_task_reply(
         no_trail: None,
     });
     stored.task.wait = Some(ants_proto::Wait {
+        standing: Vec::new(),
+        gaps: Vec::new(),
         review_target: None,
         kind: ants_proto::WaitKind::Person,
         on: Some("bob".into()),

@@ -282,7 +282,7 @@ impl Digest {
             (Concern::ResultStack, "Required result pull requests:"),
             (Concern::ResultUnknown, "Result stack evidence unknown (not blockers):"),
             (Concern::FocusHold, "Focused work held:"),
-            (Concern::MissingReview, "First approval missing:"),
+            (Concern::MissingReview, "Reviews missing:"),
         ];
         let mut listed = 0;
         for (concern, head) in heads {
@@ -889,6 +889,11 @@ fn reached(since: DateTime<Utc>, after: Option<Duration>, now: DateTime<Utc>) ->
 pub(super) fn review_tier(verified: u64, after: Option<u64>) -> usize {
     let Some(after) = after.filter(|after| *after > 0) else { return 0 };
     usize::try_from(verified.saturating_sub(ants_proto::REVIEW_BLOCKER_AFTER_NS) / after).unwrap_or(usize::MAX)
+}
+
+pub(super) fn reviewer_tier(elapsed: u64, after: Option<u64>) -> usize {
+    let Some(after) = after.filter(|after| *after > 0) else { return 0 };
+    usize::try_from(elapsed / after).unwrap_or(usize::MAX)
 }
 
 fn item(concern: Concern, task: &Task, line: String) -> Item {

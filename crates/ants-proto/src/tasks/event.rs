@@ -1295,6 +1295,8 @@ impl Task {
                 }
                 let fence = event.fence.expect("a change of the live attempt names its fence");
                 self.wait = Some(Wait {
+                    standing: Vec::new(),
+                    gaps: Vec::new(),
                     kind: wait.kind,
                     on: wait.on.clone(),
                     deadline: wait.deadline,

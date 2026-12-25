@@ -364,7 +364,12 @@ impl Leads<'_> {
                     continue;
                 }
                 let mine = chain(directory, &watched.board.team).iter().position(|lead| lead == self.me);
-                if mine.is_none_or(|mine| super::review_tier(review.verified_nanos, self.escalation_nanos()) < mine) {
+                let tier = if review.cause_code == "reviewer_unavailable" {
+                    super::reviewer_tier(review.verified_nanos, self.escalation_nanos())
+                } else {
+                    super::review_tier(review.verified_nanos, self.escalation_nanos())
+                };
+                if mine.is_none_or(|mine| tier < mine) {
                     continue;
                 }
                 let line = format!(

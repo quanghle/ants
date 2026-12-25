@@ -392,7 +392,7 @@ impl Dispatcher<'_> {
                 if self.starts.stopping() {
                     Ok(Step::Later)
                 } else {
-                    self.queue_wake(pending, fence, memory).await;
+                    Box::pin(self.queue_wake(pending, fence, memory)).await;
                     Ok(if self.send_unsent(memory).await { Step::Again } else { Step::Later })
                 }
             }
@@ -455,7 +455,7 @@ impl Dispatcher<'_> {
                     pending.start.started(fence);
                     pending.start.settled();
                     if !self.starts.stopping() {
-                        self.queue_wake(pending, fence, memory).await;
+                        Box::pin(self.queue_wake(pending, fence, memory)).await;
                     }
                 }
                 Ok(Started::Not(_)) => {

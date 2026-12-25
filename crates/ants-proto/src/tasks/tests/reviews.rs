@@ -5,8 +5,13 @@
 use super::*;
 
 fn review_task(head: Option<&str>) -> Task {
-    let review =
-        ReviewOf { aspect: "code".to_owned(), head: head.map(str::to_owned), pull_request: None, round: at(2) };
+    let review = ReviewOf {
+        standing: None,
+        aspect: "code".to_owned(),
+        head: head.map(str::to_owned),
+        pull_request: None,
+        round: at(2),
+    };
     let draft = TaskDraft {
         kind: TaskKind::Review,
         assignee: Some(ant("dev-b")),

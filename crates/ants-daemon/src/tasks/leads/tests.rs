@@ -154,6 +154,8 @@ impl Case {
                     });
                     task.state = TaskState::Waiting;
                     task.wait = Some(ants_proto::Wait {
+                        standing: Vec::new(),
+                        gaps: Vec::new(),
                         review_target: None,
                         kind: spec.kind,
                         on: spec.on.clone(),

@@ -200,8 +200,30 @@ fn queued_checks_ignore_progress_but_wake_on_a_new_blocker_or_readiness() {
     for reason in ["test failed", "changes requested", "conflicts with main"] {
         assert_ne!(queued, hash(&[specs, test, (reason, true)]));
     }
+
     assert_ne!(queued, hash(&[]));
     assert_ne!(hash(&[("queue position 1", false)]), hash(&[]));
+}
+
+#[test]
+fn a_standing_change_request_blocker_tells_the_author_to_wait_on_review() {
+    let mut pull = pull(&[]);
+    pull.head = "2222222222222222222222222222222222222222".into();
+    pull.blockers =
+        vec![ForgeBlocker { kind: BLOCKER_REVIEW.into(), act: true, text: "asks for changes".into(), detail: None }];
+    pull.reviews = vec![ForgeReview {
+        reviewer: "quang/dev-c".parse().unwrap(),
+        verdict: ForgeReviewVerdict::Changes,
+        sha: "1111111111111111111111111111111111111111".into(),
+        body: None,
+        at: None,
+        truncated: false,
+    }];
+    let rendered = render(&pull, &Redactor::off());
+    assert!(rendered.text.contains("wait on review to ask them again"), "{}", rendered.text);
+    assert_eq!(told_blockers(&pull, &rendered.text, &Redactor::off()), rendered.actionable);
+    pull.reviews[0].sha = pull.head.clone();
+    assert!(!render(&pull, &Redactor::off()).text.contains("wait on review to ask them again"));
 }
 
 #[test]
@@ -360,4 +382,35 @@ fn a_pass_stopped_after_any_repair_ends_at_the_next_as_an_unstopped_one_with_the
         }
         assert_eq!(last.links.len(), order(&steps[0]).len(), "{layout:?}: each pull request linked once");
     }
+}
+
+/// Only the blocker of the request made at another head says to wait on review.
+#[test]
+fn standing_other_review_blockers_keep_their_own_advice() {
+    let mut pull = pull(&[]);
+    pull.head = "2222222222222222222222222222222222222222".into();
+    let texts = [
+        "quang/dev-c asks for changes",
+        "quang/dev-d asks for changes",
+        "0 of 1 approvals",
+        "last pusher unknown: push a new commit before review",
+    ];
+    pull.blockers = texts
+        .iter()
+        .map(|t| ForgeBlocker { kind: BLOCKER_REVIEW.into(), act: true, text: (*t).into(), detail: None })
+        .collect();
+    let review = |who: &str, sha: &str| ForgeReview {
+        reviewer: who.parse().unwrap(),
+        verdict: ForgeReviewVerdict::Changes,
+        sha: sha.into(),
+        body: None,
+        at: None,
+        truncated: false,
+    };
+    pull.reviews = vec![
+        review("quang/dev-c", "1111111111111111111111111111111111111111"),
+        review("quang/dev-d", &pull.head.clone()),
+    ];
+    let rendered = render(&pull, &Redactor::off());
+    assert_eq!(rendered.text.matches("wait on review to ask them again").count(), 1, "{}", rendered.text);
 }

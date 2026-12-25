@@ -1010,6 +1010,12 @@ expires; an idle assignment to a disabled reviewer is otherwise cleared. The tas
 the pull author and last pusher remain ineligible. A review wait with no eligible assignment is refused before
 parking. Ask the board lead to correct the review policy, then request review again. A named alternate can resolve
 an author conflict. A last-pusher conflict alone requires an eligible primary.
+At a new head, the colony forge also asks each reviewer whose earlier change request still blocks the merge, beside
+the policy's reviews; a reviewer the policy already picks gets one review. The author's wait counts these re-reviews
+and names any reviewer who cannot be asked, such as a retired or disabled reviewer or the head's last pusher. The
+other reviews go ahead. A push alone asks nobody; wait on review once the changes are answered.
+An open re-review closes as no longer needed when its pull request is closed or landed, or its request is dismissed
+or answered at that head.
 On the colony forge, a verified missing first approval also requests missing aspects automatically, even while CI
 runs and without an author wait. An explicit review wait shares those children; it does not duplicate them. A failed
 review is not retried by a new wait or a keeper restart: its reviewer or a lead must reopen that review task.

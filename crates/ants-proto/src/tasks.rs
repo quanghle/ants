@@ -885,6 +885,12 @@ pub struct Wait {
     /// The pull request the keeper resolved when it armed a review wait; the author's daemon needs no forge state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_target: Option<String>,
+    /// Blocking reviewers this round asks apart from policy, set by the keeper.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub standing: Vec<crate::forge::ForgeMember>,
+    /// Policy aspects or blocking reviewers this round cannot ask, set by the keeper.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<ReviewGap>,
     /// The attempt it was set under.
     pub fence: u64,
     pub set_at: DateTime<Utc>,
@@ -1046,6 +1052,9 @@ fn is_zero(n: &u64) -> bool {
 pub struct ReviewOf {
     /// The aspect of the work it reviews, as the rule names it, such as `architecture` or `code`.
     pub aspect: String,
+    /// The reviewer whose standing change request this child asks about; it covers no policy aspect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing: Option<crate::forge::ForgeMember>,
     /// The commit under review, as the parent's wait named it; none when it named none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
@@ -1057,6 +1066,14 @@ pub struct ReviewOf {
     /// When the parent's wait on review it answers was set ([`Wait::set_at`]): a review answers one wait, and a later
     /// wait asks it again ([`TaskChange::ReviewAsked`]).
     pub round: DateTime<Utc>,
+}
+
+/// A policy aspect or a standing reviewer a review round could not ask.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum ReviewGap {
+    Aspect { aspect: String, reason: String },
+    Reviewer { reviewer: crate::forge::ForgeMember, reason: String },
 }
 
 impl ReviewOf {

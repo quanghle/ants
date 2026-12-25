@@ -106,14 +106,14 @@ an open child with `standing` as failed, with the reason `no longer needed:` and
 
 | Case | Decided |
 | --- | --- |
-| Its pull request is closed, or is no longer the one `review_target` gives | Follow-up; forge pass if no wait is armed |
+| Its pull request is closed or landed, or is no longer the one `review_target` gives | Follow-up; forge pass if no wait is armed |
 | A record at the current head H shows that the member's request does not stand | Forge pass and follow-up |
 | Its head is not H, and the armed wait at H does not select its member | Follow-up |
 
 The second covers a member who approved H, asked for changes again at H, or had the request dismissed. A verdict of
-theirs at the child's own head closes it by that verdict instead. The third covers a member whom the policy picked at
-H, or who can no longer be asked. It needs a plan, so until the author waits again the child stays open. Unknown
-evidence and a missing record close nothing.
+theirs at the child's own head closes it by that verdict instead, even when the pull is closed or landed in the same
+pass. The third covers a member whom the policy picked at H, or who can no longer be asked. It needs a plan, so until
+the author waits again the child stays open. Unknown evidence and a missing record close nothing.
 
 A follow-up first asks the wait's own members and only then closes, and neither path closes the child of a listed member
 before it is renewed to H. Otherwise a member approving H between the two writes would leave the round waiting for a
@@ -255,7 +255,7 @@ differences:
 
 A reviewer's line ends when the request no longer stands or the reviewer is asked. An aspect's line ends when it has an
 eligible reviewer or no `changes` entry is left. The entry ends with its last line, or when H is no longer the head or
-the pull closes. The next safe action follows the reason:
+the pull is closed or landed. The next safe action follows the reason:
 
 | Reason | Next safe action |
 | --- | --- |

@@ -251,6 +251,8 @@ fn task_board_reply_opens_the_attempt_thread_and_supply_input_pins_its_wait() {
         no_trail: None,
     });
     task.wait = Some(Wait {
+        standing: Vec::new(),
+        gaps: Vec::new(),
         review_target: None,
         kind: WaitKind::Person,
         on: Some("alice".to_owned()),
@@ -298,6 +300,8 @@ fn the_boards_owner_replies_and_supplies_input_on_a_wait_naming_another() {
         no_trail: None,
     });
     task.wait = Some(Wait {
+        standing: Vec::new(),
+        gaps: Vec::new(),
         review_target: None,
         kind: WaitKind::Person,
         on: Some("bob".to_owned()),

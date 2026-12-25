@@ -10,8 +10,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ants_proto::{
-    Assignee, Board, MAX_TASK_DEPTH, MAX_TASK_TITLE, Resolution, ReviewOf, ReviewRule, ReviewVerdict, Task, TaskChange,
-    TaskDraft, TaskEvent, TaskId, TaskKind, TaskRefusal, TaskSet, TaskState, TeamDirectory, UserId, WaitKind,
+    Assignee, Board, MAX_TASK_DEPTH, MAX_TASK_TITLE, Resolution, ReviewGap, ReviewOf, ReviewRule, ReviewVerdict, Task,
+    TaskChange, TaskDraft, TaskEvent, TaskId, TaskKind, TaskRefusal, TaskSet, TaskState, TeamDirectory, UserId,
+    WaitKind,
 };
 use chrono::{DateTime, Utc};
 
@@ -43,7 +44,7 @@ pub fn check_wait(board: &Board, task: &Task) -> Result<(), TaskRefusal> {
 }
 
 /// Who wrote the work of `task`: the ant of its latest attempt, else its creator.
-fn author(task: &Task) -> &UserId {
+pub(super) fn author(task: &Task) -> &UserId {
     task.attempt.as_ref().map_or(&task.created_by, |a| &a.ant)
 }
 
@@ -60,8 +61,9 @@ fn review_for<'a>(
     head: Option<&str>,
     pull: Option<&str>,
 ) -> Option<&'a Task> {
-    let mut matching: Vec<_> =
-        reviews_of(set, id).filter(|r| r.review.as_ref().is_some_and(|o| o.aspect == rule.aspect)).collect();
+    let mut matching: Vec<_> = reviews_of(set, id)
+        .filter(|r| r.review.as_ref().is_some_and(|o| o.standing.is_none() && o.aspect == rule.aspect))
+        .collect();
     matching.sort_by_key(|review| {
         let of = review.review.as_ref().expect("a review");
         let head_matches =
@@ -111,15 +113,265 @@ impl ReviewHead {
     }
 }
 
+/// A standing request, including a short SHA that is unknown for just this reviewer.
+#[derive(Debug, Clone)]
+pub(super) struct Standing {
+    pub member: ants_proto::forge::ForgeMember,
+    pub sha: String,
+    pub known: bool,
+}
+
+pub(super) fn standing(pull: &ants_proto::forge::ForgePull) -> Vec<Standing> {
+    use ants_proto::forge::ForgeReviewVerdict;
+    let mut found = BTreeMap::new();
+    for review in &pull.reviews {
+        if review.verdict == ForgeReviewVerdict::Changes && !ReviewOf::same_head(&review.sha, &pull.head) {
+            let known = ReviewOf::exact_head(&review.sha);
+            found.insert(
+                review.reviewer.clone(),
+                Standing { member: review.reviewer.clone(), sha: review.sha.clone(), known },
+            );
+        }
+    }
+    found.into_values().collect()
+}
+
+pub(super) fn standing_local(member: &ants_proto::forge::ForgeMember, account: Option<&str>) -> Option<UserId> {
+    member.local_if(account?).cloned()
+}
+
+pub(super) fn standing_for<'a>(
+    set: &'a TaskSet,
+    task: &'a TaskId,
+    member: &ants_proto::forge::ForgeMember,
+    head: &str,
+    pull: &str,
+) -> Option<&'a Task> {
+    let mut matching = reviews_of(set, task)
+        .filter(|r| {
+            r.review.as_ref().is_some_and(|of| {
+                of.standing.as_ref() == Some(member)
+                    && of.pull_request.as_deref().is_some_and(|old| same_target(old, pull))
+            })
+        })
+        .collect::<Vec<_>>();
+    matching.sort_by_key(|r| {
+        let of = r.review.as_ref().expect("review");
+        (
+            of.head.as_deref().is_none_or(|old| !ReviewOf::same_head(old, head)),
+            r.state == TaskState::Failed,
+            r.id.clone(),
+        )
+    });
+    matching.into_iter().find(|r| {
+        r.state != TaskState::Failed
+            || r.review.as_ref().is_some_and(|of| of.head.as_deref().is_some_and(|old| ReviewOf::same_head(old, head)))
+    })
+}
+
+pub(super) fn standing_open(
+    set: &TaskSet,
+    task: &Task,
+    member: &ants_proto::forge::ForgeMember,
+    url: &str,
+    head: &str,
+) -> bool {
+    standing_for(set, &task.id, member, head, url).is_some_and(|child| {
+        !child.state.is_closed()
+            && child
+                .review
+                .as_ref()
+                .is_some_and(|of| of.head.as_deref().is_some_and(|old| ReviewOf::same_head(old, head)))
+    })
+}
+
+pub(super) fn gap_aspect(gaps: &[ReviewGap], aspect: &str) -> bool {
+    gaps.iter().any(|gap| matches!(gap, ReviewGap::Aspect { aspect: a, .. } if a == aspect))
+}
+
+fn standing_child(
+    task: &Task,
+    member: &ants_proto::forge::ForgeMember,
+    head: &str,
+    url: &str,
+    round: DateTime<Utc>,
+    sha: Option<&str>,
+    human: bool,
+) -> TaskDraft {
+    let name = member.to_string();
+    let mut title = format!("Re-review by {name} of {}: {}", task.id, task.title);
+    if let Some((cut, _)) = title.char_indices().nth(MAX_TASK_TITLE) {
+        title.truncate(cut);
+    }
+    let body = format!(
+        "Review whether the change request by {name}{} is answered at {head}. Only {name}'s verdict on the pull request {url} clears that request; another approval does not.",
+        sha.map_or_default(|sha| format!(" at {sha}"))
+    );
+    let by = if human {
+        Assignee::Human { human: member.member().clone() }
+    } else {
+        Assignee::Ant { ant: member.member().clone() }
+    };
+    let mut draft = draft(
+        task,
+        &ReviewRule { aspect: "re-review".to_owned(), by: by.clone(), alternate: None },
+        ReviewOf {
+            standing: Some(member.clone()),
+            aspect: "re-review".to_owned(),
+            head: Some(head.to_owned()),
+            pull_request: Some(url.to_owned()),
+            round,
+        },
+        by,
+    );
+    draft.title = title;
+    draft.body = body;
+    draft
+}
+
+pub(super) fn standing_follow_up(
+    set: &TaskSet,
+    task: &Task,
+    last_child: u32,
+    url: &str,
+    head: &str,
+    asks: &[(ants_proto::forge::ForgeMember, Option<String>)],
+    humans: &BTreeSet<UserId>,
+) -> Option<FollowUp> {
+    let wait = review_wait(task)?;
+    for (member, sha) in asks {
+        if let Some(child) = standing_for(set, &task.id, member, head, url) {
+            if child.state == TaskState::Failed
+                && child
+                    .review
+                    .as_ref()
+                    .is_some_and(|of| of.head.as_deref().is_some_and(|old| ReviewOf::same_head(old, head)))
+            {
+                continue;
+            }
+            let of = child.review.as_ref()?;
+            if child.state.is_closed() && of.head.as_deref().is_some_and(|old| ReviewOf::same_head(old, head)) {
+                continue;
+            }
+            if of.head.as_deref().is_some_and(|old| ReviewOf::same_head(old, head)) && of.round == wait.set_at {
+                continue;
+            }
+            return Some(FollowUp {
+                task: child.id.clone(),
+                by: author(task).clone(),
+                change: TaskChange::ReviewAsked {
+                    head: Some(head.to_owned()),
+                    pull_request: Some(url.to_owned()),
+                    reviewer: Some(if humans.contains(member.member()) {
+                        Assignee::Human { human: member.member().clone() }
+                    } else {
+                        Assignee::Ant { ant: member.member().clone() }
+                    }),
+                    round: wait.set_at,
+                },
+            });
+        }
+        let id = task.id.child(last_child + 1).ok()?;
+        return Some(FollowUp {
+            task: id,
+            by: author(task).clone(),
+            change: TaskChange::Created {
+                draft: standing_child(
+                    task,
+                    member,
+                    head,
+                    url,
+                    wait.set_at,
+                    sha.as_deref(),
+                    humans.contains(member.member()),
+                ),
+            },
+        });
+    }
+    None
+}
+
+pub(super) fn standing_close(
+    set: &TaskSet,
+    task: &Task,
+    url: Option<&str>,
+    head: Option<&str>,
+    known: Option<&[Standing]>,
+    selected: Option<&[ants_proto::forge::ForgeMember]>,
+    verdicts: &[ants_proto::forge::ForgeMember],
+) -> Option<FollowUp> {
+    for child in reviews_of(set, &task.id).filter(|r| !r.state.is_closed()) {
+        let of = child.review.as_ref()?;
+        let Some(member) = &of.standing else { continue };
+        let reason = if of.pull_request.is_some()
+            && url.is_none_or(|url| of.pull_request.as_deref().is_some_and(|old| !same_target(old, url)))
+        {
+            if let Some(head) = head.filter(|_| url.is_none()) {
+                if of.head.as_deref().is_some_and(|old| ReviewOf::same_head(old, head)) && verdicts.contains(member) {
+                    continue;
+                }
+                "the pull request is closed or landed"
+            } else {
+                "the pull request is no longer the task's result"
+            }
+        } else if let (Some(head), Some(known)) = (head, known) {
+            if of.head.as_deref().is_some_and(|old| ReviewOf::same_head(old, head))
+                && !known.iter().any(|s| s.member == *member)
+                && verdicts.contains(member)
+            {
+                // A verdict at the child's head is closed by the forge pass, not as a dismissal.
+                continue;
+            }
+            if !known.iter().any(|s| s.member == *member) {
+                "the change request was dismissed or answered"
+            } else if let Some(selected) = selected
+                && of.head.as_deref().is_some_and(|old| !ReviewOf::same_head(old, head))
+                && !selected.contains(member)
+            {
+                "the next round does not ask this reviewer"
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        };
+        return Some(FollowUp {
+            task: child.id.clone(),
+            by: author(task).clone(),
+            change: TaskChange::closed(Resolution::Failed, format!("no longer needed: {reason}"), None),
+        });
+    }
+
+    None
+}
+
+pub(super) fn standing_failed<'a>(
+    set: &'a TaskSet,
+    task: &'a Task,
+    head: &str,
+    pull: &str,
+    members: &[ants_proto::forge::ForgeMember],
+) -> Option<&'a Task> {
+    members.iter().find_map(|member| {
+        standing_for(set, &task.id, member, head, pull).filter(|child| child.state == TaskState::Failed)
+    })
+}
+
 /// The team directory and ants explicitly set to messages only, as their colony entries report.
 pub(super) struct Reviewers<'a> {
     directory: &'a TeamDirectory,
     disabled: &'a BTreeSet<UserId>,
+    standing: BTreeSet<UserId>,
 }
 
 impl<'a> Reviewers<'a> {
     pub fn new(directory: &'a TeamDirectory, disabled: &'a BTreeSet<UserId>) -> Self {
-        Self { directory, disabled }
+        Self { directory, disabled, standing: BTreeSet::new() }
+    }
+
+    pub fn with_standing(mut self, standing: BTreeSet<UserId>) -> Self {
+        self.standing = standing;
+        self
     }
 
     fn named_to_pool(&self, rule: &ReviewRule, alternate_for: Option<&UserId>) -> bool {
@@ -172,6 +424,7 @@ impl<'a> Reviewers<'a> {
 }
 
 /// The eligible assignees in policy order, and the head to put on their review tasks.
+#[derive(Clone)]
 pub(super) struct Round {
     pub head: Option<String>,
     /// A team stands for the board's unassigned pool; a missing value is an aspect not requested or not assigned.
@@ -179,6 +432,10 @@ pub(super) struct Round {
 }
 
 impl Round {
+    pub fn assignees(&self) -> &[Option<Assignee>] {
+        &self.assignees
+    }
+
     #[cfg(test)]
     pub fn plan(
         set: &TaskSet,
@@ -191,6 +448,7 @@ impl Round {
         Self::plan_with(set, board, directory, task, head, forge, &BTreeSet::new())
     }
 
+    #[cfg(test)]
     pub fn plan_with(
         set: &TaskSet,
         board: &Board,
@@ -200,12 +458,34 @@ impl Round {
         forge: Option<&ReviewHead>,
         disabled: &BTreeSet<UserId>,
     ) -> Result<Self, TaskRefusal> {
-        let (round, obstacles) =
-            Self::for_aspects(set, board, task, head, forge, None, &Reviewers::new(directory, disabled));
+        Self::plan_standing(set, board, task, head, forge, &Reviewers::new(directory, disabled))
+    }
+
+    pub fn plan_standing(
+        set: &TaskSet,
+        board: &Board,
+        task: &Task,
+        head: Option<String>,
+        forge: Option<&ReviewHead>,
+        reviewers: &Reviewers<'_>,
+    ) -> Result<Self, TaskRefusal> {
+        let (round, obstacles) = Self::planned(set, board, task, head, forge, None, reviewers);
         if let Some(reason) = board.reviews.iter().find_map(|rule| obstacles.get(&rule.aspect)) {
             return Err(TaskRefusal::Invalid { why: reason.clone() });
         }
         Ok(round)
+    }
+
+    pub fn planned(
+        set: &TaskSet,
+        board: &Board,
+        task: &Task,
+        head: Option<String>,
+        forge: Option<&ReviewHead>,
+        requested: Option<&[String]>,
+        reviewers: &Reviewers<'_>,
+    ) -> (Self, BTreeMap<String, String>) {
+        Self::for_aspects(set, board, task, head, forge, requested, reviewers)
     }
 
     /// Plan the requested aspects without letting a failed aspect stop another. Covered or failed children still
@@ -220,7 +500,7 @@ impl Round {
         requested: Option<&[String]>,
         reviewers: &Reviewers<'_>,
     ) -> (Self, BTreeMap<String, String>) {
-        let Reviewers { directory, disabled } = reviewers;
+        let Reviewers { directory, disabled, standing } = reviewers;
         let worker = author(task);
         let alternate_for = forge.map_or(Some(worker), |pull| pull.author.as_ref());
         let independent = |member: &UserId| member != worker && !forge.is_some_and(|pull| pull.excludes(member));
@@ -233,12 +513,6 @@ impl Round {
         let requested = |rule: &ReviewRule| requested.is_none_or(|aspects| aspects.contains(&rule.aspect));
         let head = forge.map(|pull| pull.head.as_str()).or(head.as_deref());
         let pull = task.unlanded_result();
-        let unavailable = |rule: &ReviewRule| {
-            format!(
-                "no distinct eligible reviewer for {} on {}. Ask the lead of {} to set a named alternate or add an eligible team peer, then request review again",
-                rule.aspect, task.id, board.prefix
-            )
-        };
         for (index, rule) in board.reviews.iter().enumerate() {
             let Some(current) = review_for(set, &task.id, rule, head, pull) else { continue };
             let Some(member) = current.assignee.as_ref().and_then(named_member) else { continue };
@@ -279,15 +553,23 @@ impl Round {
                     if named.insert(named_member(chosen).expect("named reviewer").clone()) {
                         assignees[index] = Some(chosen.clone());
                     } else if requested(rule) {
-                        obstacles.insert(rule.aspect.clone(), unavailable(rule));
+                        obstacles.insert(rule.aspect.clone(), unavailable(rule, task, board));
                     }
                 } else if requested(rule) {
-                    obstacles.insert(rule.aspect.clone(), unavailable(rule));
+                    obstacles.insert(rule.aspect.clone(), unavailable(rule, task, board));
                 }
             }
         }
         let load = review_load(set);
         let mut team_slots = BTreeMap::new();
+        release_team_for_standing(
+            (set, board, task),
+            (head, pull),
+            requested,
+            (&mut named, &mut assignees),
+            reviewers,
+            eligible,
+        );
         for (index, rule) in board.reviews.iter().enumerate() {
             let Assignee::Team { team } = &rule.by else { continue };
             let current = review_for(set, &task.id, rule, head, pull);
@@ -295,12 +577,13 @@ impl Round {
             if !requested(rule) || assignees[index].is_some() {
                 continue;
             }
+
             let mut peers: Vec<_> =
                 directory.ants_under(team).into_iter().filter(|ant| eligible(ant) && !named.contains(ant)).collect();
             peers.sort_by(|a, b| {
                 let rank = |ant: &UserId| {
                     let kept = matches!(previous, Some(Assignee::Ant { ant: old }) if old == ant);
-                    (!kept, load.get(ant).copied().unwrap_or(0))
+                    (!standing.contains(ant), !kept, load.get(ant).copied().unwrap_or(0))
                 };
                 rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
             });
@@ -309,7 +592,7 @@ impl Round {
                 if reviewers.team_to_pool(team) {
                     assignees[index] = Some(reviewers.team_pool(board, current, &mut named, &team_slots, eligible));
                 } else {
-                    obstacles.insert(rule.aspect.clone(), unavailable(rule));
+                    obstacles.insert(rule.aspect.clone(), unavailable(rule, task, board));
                 }
             }
         }
@@ -317,6 +600,51 @@ impl Round {
             assignees[index] = Some(Assignee::Ant { ant });
         }
         (Self { head: head.map(str::to_owned), assignees }, obstacles)
+    }
+}
+
+fn unavailable(rule: &ReviewRule, task: &Task, board: &Board) -> String {
+    format!(
+        "no distinct eligible reviewer for {} on {}. Ask the lead of {} to set a named alternate or add an eligible team peer, then request review again",
+        rule.aspect, task.id, board.prefix
+    )
+}
+
+fn release_team_for_standing(
+    (set, board, task): (&TaskSet, &Board, &Task),
+    (head, pull): (Option<&str>, Option<&str>),
+    requested: impl Fn(&ReviewRule) -> bool,
+    (named, assignees): (&mut BTreeSet<UserId>, &mut [Option<Assignee>]),
+    reviewers: &Reviewers<'_>,
+    eligible: impl Fn(&UserId) -> bool,
+) {
+    for (index, rule) in board.reviews.iter().enumerate() {
+        let Assignee::Team { team } = &rule.by else { continue };
+        if !requested(rule) || assignees[index].is_none() {
+            continue;
+        }
+        let Some(current) = review_for(set, &task.id, rule, head, pull) else { continue };
+        if current.state.is_closed()
+            || current_verdict(current, head)
+            || current.review.as_ref().is_some_and(|of| {
+                of.head.as_deref().zip(head).is_some_and(|(old, head)| ReviewOf::same_head(old, head))
+            })
+        {
+            continue;
+        }
+        let Some(old) = current.assignee.as_ref().and_then(named_member) else { continue };
+        if reviewers.standing.contains(old) {
+            continue;
+        }
+        if reviewers
+            .directory
+            .ants_under(team)
+            .iter()
+            .any(|peer| reviewers.standing.contains(peer) && eligible(peer) && !named.contains(peer))
+        {
+            named.remove(old);
+            assignees[index] = None;
+        }
     }
 }
 
@@ -381,6 +709,7 @@ pub(super) fn check_round(
     task: &Task,
     plan: &Round,
     pull: Option<&String>,
+    asks: &[ants_proto::forge::ForgeMember],
 ) -> Result<(), TaskRefusal> {
     let Some(wait) = review_wait(task) else { return Ok(()) };
     let mut renewed = Vec::new();
@@ -399,6 +728,54 @@ pub(super) fn check_round(
             change,
         };
         renewed.push(Task::apply(Some(review), &event)?);
+    }
+    if let (Some(url), Some(head)) = (pull, plan.head.as_deref()) {
+        let mut last = set
+            .tasks()
+            .filter(|r| r.id.parent().as_ref() == Some(&task.id))
+            .filter_map(|r| r.id.path().last().copied())
+            .max()
+            .unwrap_or_default();
+        for member in asks {
+            if let Some(child) = standing_for(set, &task.id, member, head, url) {
+                let of = child.review.as_ref().expect("standing review");
+                if child.state.is_closed() && of.head.as_deref().is_some_and(|old| ReviewOf::same_head(old, head)) {
+                    continue;
+                }
+                let change = TaskChange::ReviewAsked {
+                    head: Some(head.to_owned()),
+                    pull_request: Some(url.clone()),
+                    reviewer: None,
+                    round: wait.set_at,
+                };
+                let event = TaskEvent {
+                    task: child.id.clone(),
+                    by: author(task).clone(),
+                    at: wait.set_at,
+                    fence: None,
+                    request: None,
+                    change,
+                };
+                renewed.push(Task::apply(Some(child), &event)?);
+            } else {
+                last += 1;
+                let id = task
+                    .id
+                    .child(last)
+                    .map_err(|_| TaskRefusal::Invalid { why: "too many review children".to_owned() })?;
+                let event = TaskEvent {
+                    task: id,
+                    by: author(task).clone(),
+                    at: wait.set_at,
+                    fence: None,
+                    request: None,
+                    change: TaskChange::Created {
+                        draft: standing_child(task, member, head, url, wait.set_at, None, false),
+                    },
+                };
+                renewed.push(Task::apply(None, &event)?);
+            }
+        }
     }
     set.check_review_round(task, &renewed)
 }
@@ -491,11 +868,19 @@ pub(super) fn follow_up(
     }
     if let (Some(wait), Some(plan)) = (review_wait(task), plan) {
         for (rule, assignee) in board.reviews.iter().zip(&plan.assignees) {
+            if gap_aspect(&wait.gaps, &rule.aspect) {
+                continue;
+            }
             let Some(assignee) = assignee else { continue };
             let Some(review) = review_for(set, &task.id, rule, plan.head.as_deref(), pull_request.as_deref()) else {
                 let id = task.id.child(last_child + 1).ok()?;
-                let of =
-                    ReviewOf { aspect: rule.aspect.clone(), head: plan.head.clone(), pull_request, round: wait.set_at };
+                let of = ReviewOf {
+                    standing: None,
+                    aspect: rule.aspect.clone(),
+                    head: plan.head.clone(),
+                    pull_request,
+                    round: wait.set_at,
+                };
                 let change = TaskChange::Created { draft: draft(task, rule, of, assignee.clone()) };
                 return Some(FollowUp { task: id, by, change });
             };
@@ -532,6 +917,7 @@ pub(super) fn automatic(
         let Some(review) = review_for(set, &task.id, rule, plan.head.as_deref(), Some(url)) else {
             let id = task.id.child(last_child + 1).ok()?;
             let of = ReviewOf {
+                standing: None,
                 aspect: rule.aspect.clone(),
                 head: plan.head.clone(),
                 pull_request: Some(url.to_owned()),
@@ -556,15 +942,17 @@ pub fn stale_pull_request<'a>(
     task: &'a Task,
     pull_request: Option<&String>,
 ) -> Option<(&'a Task, &'a ReviewOf)> {
-    reviews_of(set, &task.id).filter(|r| !r.state.is_closed()).find_map(|r| {
-        r.review
-            .as_ref()
-            .filter(|o| match (o.pull_request.as_ref(), pull_request) {
-                (Some(old), Some(new)) => !ants_proto::same_review_pull(old, new),
-                (old, new) => old != new,
-            })
-            .map(|o| (r, o))
-    })
+    reviews_of(set, &task.id)
+        .filter(|r| !r.state.is_closed() && r.review.as_ref().is_some_and(|of| of.standing.is_none()))
+        .find_map(|r| {
+            r.review
+                .as_ref()
+                .filter(|o| match (o.pull_request.as_ref(), pull_request) {
+                    (Some(old), Some(new)) => !ants_proto::same_review_pull(old, new),
+                    (old, new) => old != new,
+                })
+                .map(|o| (r, o))
+        })
 }
 
 /// The review task `rule` names of `task`, reviewing `of`.
@@ -601,6 +989,14 @@ pub(super) fn check_result(
 ) -> Result<(), TaskRefusal> {
     let Some(parent) = review.id.parent().and_then(|id| set.get(&id)) else { return Ok(()) };
     let Some(of) = &review.review else { return Ok(()) };
+    if let Some(member) = &of.standing {
+        if !member.member().eq(by) {
+            return Err(TaskRefusal::Invalid {
+                why: format!("only {member} can give the verdict on review {}", review.id),
+            });
+        }
+        return Ok(());
+    }
     let reviewer = review.assignee.as_ref().and_then(named_member);
     let eligible = |member: &UserId| member != author(parent) && !forge.is_some_and(|pull| pull.excludes(member));
     if eligible(by)
@@ -660,6 +1056,9 @@ pub fn verdict_at(
         .filter(|t| t.id.parent().as_ref() == Some(task) && t.kind == TaskKind::Review)
         .filter(|t| {
             t.review.as_ref().is_some_and(|o| {
+                if o.standing.is_some() {
+                    return false;
+                }
                 let current = head.map_or(o.round == round, |head| {
                     o.head.as_ref().is_some_and(|old| old.eq_ignore_ascii_case(head))
                         && pull.is_none_or(|url| {
@@ -676,10 +1075,16 @@ pub fn verdict_at(
 fn verdict_of(reviews: &[&Task], policy: &[ReviewRule]) -> Option<String> {
     let stops = |r: &Task| r.state == TaskState::Failed || r.verdict == Some(ReviewVerdict::Changes);
     let complete = || {
-        reviews.len() == policy.len()
+        (policy.is_empty() || reviews.len() == policy.len())
             && reviews.iter().all(|r| r.state.is_closed())
-            && reviews.iter().filter_map(|r| r.assignee.as_ref().and_then(named_member)).collect::<BTreeSet<_>>().len()
-                == policy.len()
+            && (policy.is_empty()
+                || reviews
+                    .iter()
+                    .filter(|r| r.review.as_ref().is_some_and(|of| of.standing.is_none()))
+                    .filter_map(|r| r.assignee.as_ref().and_then(named_member))
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    == policy.len())
     };
     if reviews.is_empty() || !(reviews.iter().any(|r| stops(r)) || complete()) {
         return None;
@@ -687,9 +1092,17 @@ fn verdict_of(reviews: &[&Task], policy: &[ReviewRule]) -> Option<String> {
     let lines: Vec<String> = reviews
         .iter()
         .map(|r| {
-            let aspect = r.review.as_ref().map_or("-", |o| o.aspect.as_str());
+            let aspect = r.review.as_ref().map_or_else(
+                || "-".to_owned(),
+                |o| o.standing.as_ref().map_or_else(|| o.aspect.clone(), |member| format!("re-review by {member}")),
+            );
             let by = r.assignee.as_ref().map_or_else(|| "unassigned".to_owned(), ToString::to_string);
             let verdict = match (r.state, r.verdict) {
+                (TaskState::Failed, _)
+                    if r.reason.as_deref().is_some_and(|reason| reason.starts_with("no longer needed:")) =>
+                {
+                    "no longer needed"
+                }
                 (TaskState::Done, Some(ReviewVerdict::Changes)) => CHANGES_ASKED,
                 (TaskState::Done, _) => "approved",
                 (TaskState::Failed, _) => "not made",
@@ -713,6 +1126,14 @@ pub fn verdict_for(task: &Task, children: &[Task], policy: &[ReviewRule]) -> Opt
     if wait.kind != WaitKind::Review {
         return None;
     }
+    verdict_for_target(task, children, round_target(task, children), policy)
+}
+
+pub fn round_target<'a>(task: &'a Task, children: &'a [Task]) -> Option<&'a str> {
+    let wait = task.wait.as_ref()?;
+    if wait.kind != WaitKind::Review {
+        return None;
+    }
     let linked = task
         .links
         .iter()
@@ -727,7 +1148,8 @@ pub fn verdict_for(task: &Task, children: &[Task], policy: &[ReviewRule]) -> Opt
             child.id.parent().as_ref() == Some(&task.id)
                 && child.kind == TaskKind::Review
                 && child.review.as_ref().is_some_and(|of| {
-                    of.round == wait.set_at
+                    of.standing.is_none()
+                        && of.round == wait.set_at
                         && wait
                             .on
                             .as_deref()
@@ -747,8 +1169,7 @@ pub fn verdict_for(task: &Task, children: &[Task], policy: &[ReviewRule]) -> Opt
         .map(Some)
         .or_else(|| current.iter().any(|of| of.pull_request.is_none()).then_some(None))
         .or_else(|| current.first().map(|of| of.pull_request.as_deref()));
-    let target = current_target.unwrap_or_else(|| wait.review_target.as_deref().or_else(|| linked.last().copied()));
-    verdict_for_target(task, children, target, policy)
+    current_target.unwrap_or_else(|| wait.review_target.as_deref().or_else(|| linked.last().copied()))
 }
 
 pub(super) fn verdict_for_target(
@@ -782,13 +1203,17 @@ pub(super) fn verdict_for_target(
         }
     };
     let mut selected = Vec::new();
+    let moved = target.zip(wait.review_target.as_deref()).is_some_and(|(a, b)| !same_target(a, b));
     for rule in policy {
+        if gap_aspect(&wait.gaps, &rule.aspect) {
+            continue;
+        }
         let mut matching = children
             .iter()
             .filter(|child| {
                 child.id.parent().as_ref() == Some(&task.id)
                     && child.kind == TaskKind::Review
-                    && child.review.as_ref().is_some_and(|of| of.aspect == rule.aspect)
+                    && child.review.as_ref().is_some_and(|of| of.standing.is_none() && of.aspect == rule.aspect)
                     && matching(child)
             })
             .collect::<Vec<_>>();
@@ -800,7 +1225,52 @@ pub(super) fn verdict_for_target(
             selected.push((*child).clone());
         }
     }
-    verdict_of(&selected.iter().collect::<Vec<_>>(), policy)
+    let mut standing = Vec::new();
+    for child in children.iter().filter(|child| {
+        child.id.parent().as_ref() == Some(&task.id) && child.kind == TaskKind::Review && matching(child)
+    }) {
+        let Some(of) = &child.review else { continue };
+        let Some(member) = &of.standing else { continue };
+        if of.round == wait.set_at || (!moved && wait.standing.contains(member)) {
+            standing.push(child);
+        }
+    }
+    if !moved
+        && wait.standing.iter().any(|member| {
+            !standing.iter().any(|child| child.review.as_ref().is_some_and(|of| of.standing.as_ref() == Some(member)))
+        })
+        && !selected.iter().any(|r| r.state == TaskState::Failed || r.verdict == Some(ReviewVerdict::Changes))
+    {
+        return None;
+    }
+    if standing.iter().any(|r| r.state == TaskState::Failed || r.verdict == Some(ReviewVerdict::Changes)) {
+        selected.extend(standing.iter().map(|r| (*r).clone()));
+        return verdict_of(&selected.iter().collect::<Vec<_>>(), &[]);
+    }
+    if selected.iter().any(|r| r.state == TaskState::Failed || r.verdict == Some(ReviewVerdict::Changes)) {
+        selected.extend(standing.iter().map(|r| (*r).clone()));
+        return verdict_of(&selected.iter().collect::<Vec<_>>(), &[]);
+    }
+    if !standing.iter().all(|r| r.state.is_closed()) {
+        return None;
+    }
+    selected.extend(standing.iter().map(|r| (*r).clone()));
+    let policy = policy.iter().filter(|r| !gap_aspect(&wait.gaps, &r.aspect)).cloned().collect::<Vec<_>>();
+    let policy_reviews =
+        selected.iter().filter(|r| r.review.as_ref().is_some_and(|of| of.standing.is_none())).collect::<Vec<_>>();
+    let distinct =
+        policy_reviews.iter().filter_map(|r| r.assignee.as_ref().and_then(named_member)).collect::<BTreeSet<_>>().len();
+    if policy_reviews.len() == policy.len()
+        && policy_reviews.iter().all(|r| r.state.is_closed())
+        && distinct == policy.len()
+        && !selected.is_empty()
+    {
+        return verdict_of(&selected.iter().collect::<Vec<_>>(), &[]);
+    }
+    if policy_reviews.iter().any(|r| r.state == TaskState::Failed || r.verdict == Some(ReviewVerdict::Changes)) {
+        return verdict_of(&selected.iter().collect::<Vec<_>>(), &[]);
+    }
+    None
 }
 
 #[cfg(test)]

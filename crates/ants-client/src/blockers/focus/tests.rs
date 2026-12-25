@@ -101,6 +101,8 @@ fn wait(task: &mut Task, target: &str) {
         no_trail: None,
     });
     task.wait = Some(Wait {
+        standing: Vec::new(),
+        gaps: Vec::new(),
         review_target: None,
         kind: WaitKind::Task,
         on: Some(target.into()),

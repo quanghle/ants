@@ -113,6 +113,8 @@ impl Colony {
             no_trail: None,
         });
         task.wait = Some(Wait {
+            standing: Vec::new(),
+            gaps: Vec::new(),
             review_target: None,
             kind: WaitKind::Review,
             on: None,

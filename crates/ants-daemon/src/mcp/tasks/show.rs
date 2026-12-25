@@ -261,12 +261,12 @@ fn show(
     if let Some(review) = &task.review {
         let head = review.head.as_deref().map_or_else(String::new, |h| format!(" at the head {h}"));
         let pull = review.pull_request.as_deref().map_or_else(String::new, |url| format!(" in the pull request {url}"));
-        let _ = writeln!(
-            text,
-            "reviews the {} of {}{head}{pull}",
-            review.aspect,
-            task.id.parent().map_or_default(|p| p.to_string())
-        );
+        let aspect = review
+            .standing
+            .as_ref()
+            .map_or_else(|| format!("the {}", review.aspect), |member| format!("re-review by {member}"));
+        let _ =
+            writeln!(text, "reviews {} of {}{head}{pull}", aspect, task.id.parent().map_or_default(|p| p.to_string()));
     }
     if let Some(verdict) = task.verdict {
         let _ = writeln!(text, "verdict: {}", verdict.as_str());

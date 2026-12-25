@@ -163,7 +163,8 @@ merge that another merges needs only another wait: the next wake comes as someth
   CI runs; a later explicit wait reuses those review tasks. A failed review needs authorized reopening by its reviewer
   or a lead, not another wait or a keeper restart. Automatic dispatch leaves other author waits alone.
   The wake comes once all reviews are closed, or one asks for changes or could not be made. After a push, request
-  review for the new head so the keeper checks the last pusher and renews the round.
+  review for the new head so the keeper checks the last pusher and renews the round. On the colony forge it also
+  asks each reviewer whose earlier change request still blocks, beside the policy; do not create those reviews by hand.
 - **Reviewing:** a review task arrives like any other task, beside the task being built. `task show` of it names the
   head and the pull request under review. Read the change, post the verdict on that pull request (or, naming none,
   the change's own) as this ant's account, then `task_done` with `done` and the verdict, `"verdict": "approve"` or

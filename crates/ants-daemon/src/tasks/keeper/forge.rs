@@ -104,6 +104,7 @@ pub(super) async fn review_head(
     if !matches!(kv.lookup("meta.probe").await?, Lookup::NoBucket) {
         state.refresh_metas(&kv).await?;
     }
+
     let Some(meta) = state.active().map(|(_, meta)| meta.clone()) else {
         return Ok(if canonical.is_some() {
             Err("restore the active forge announcement before requesting review".to_owned())
@@ -137,6 +138,190 @@ pub(super) async fn review_head(
         .review_parties(pull, requested, for_)
         .map(|(author, last_pusher)| Some(ReviewHead { head: pull.head.clone(), author, last_pusher }))
         .map_err(str::to_owned))
+}
+
+/// Standing requests from the same active pull record that supplied its head, with the account for local identity.
+pub(super) async fn standing(
+    tasks: &DirectKv,
+    url: &str,
+    head: &str,
+) -> Result<Option<(String, Vec<crate::tasks::reviews::Standing>)>> {
+    let Some((account, pull)) = linked_pull(tasks, url).await? else { return Ok(None) };
+    if pull.state != ants_proto::forge::ForgePullState::Open || !pull.head.eq_ignore_ascii_case(head) {
+        return Ok(None);
+    }
+    Ok(Some((account, crate::tasks::reviews::standing(&pull))))
+}
+
+/// The active source's pull for `url` and its account, with review identities resolved through renames. Read only
+/// the metas, renames and the pull's key; a bucket not yet created has no evidence.
+async fn linked_pull(tasks: &DirectKv, url: &str) -> Result<Option<(String, ants_proto::forge::ForgePull)>> {
+    let kv = tasks.whole_bucket(FORGE_STATE_BUCKET).await?;
+    if matches!(kv.lookup("meta.probe").await?, Lookup::NoBucket) {
+        return Ok(None);
+    }
+    let mut state = state::State::default();
+    state.refresh_metas(&kv).await?;
+    let Some((_, meta)) = state.active() else { return Ok(None) };
+    let Some(target) =
+        canonical::linked_pull(url, &meta.base_url).filter(|t| t.origin.eq_ignore_ascii_case(&meta.base_url))
+    else {
+        return Ok(None);
+    };
+    let account = meta.account.clone();
+    state.refresh_renames(&kv).await?;
+    let resolved = state.resolve_account(&target.account).to_owned();
+    let key = ants_proto::forge::ForgeKey::pull(&resolved, &target.repo, target.number)?.to_string();
+    if let Some(bytes) = kv.get(&key).await? {
+        state.take(&key, Some(&bytes), Utc::now());
+    }
+    let Some(pull) = state.pull(&target.account, &target.repo, target.number) else { return Ok(None) };
+    let mut pull = pull.clone();
+    for review in &mut pull.reviews {
+        let member = &review.reviewer;
+        let resolved = state.resolve_account(member.account());
+        if resolved != member.account()
+            && let Ok(member) = ForgeMember::new(resolved, member.member().clone())
+        {
+            review.reviewer = member;
+        }
+    }
+    Ok(Some((account, pull)))
+}
+
+pub(super) async fn verdicts_at(
+    tasks: &DirectKv,
+    url: &str,
+    head: &str,
+) -> Result<Vec<ants_proto::forge::ForgeMember>> {
+    let Some((_, pull)) = linked_pull(tasks, url).await? else { return Ok(Vec::new()) };
+    if !pull.head.eq_ignore_ascii_case(head) {
+        return Ok(Vec::new());
+    }
+    Ok(pull
+        .reviews
+        .iter()
+        .filter(|r| {
+            r.sha.eq_ignore_ascii_case(head)
+                && matches!(
+                    r.verdict,
+                    ants_proto::forge::ForgeReviewVerdict::Approve | ants_proto::forge::ForgeReviewVerdict::Changes
+                )
+        })
+        .map(|r| r.reviewer.clone())
+        .collect())
+}
+
+pub(super) async fn not_open(tasks: &DirectKv, url: &str) -> Result<Option<String>> {
+    Ok(linked_pull(tasks, url)
+        .await?
+        .filter(|(_, pull)| pull.state != ants_proto::forge::ForgePullState::Open)
+        .map(|(_, pull)| pull.head))
+}
+
+pub(super) async fn has_changes(tasks: &DirectKv, url: &str, head: &str) -> Result<bool> {
+    Ok(linked_pull(tasks, url).await?.is_some_and(|(_, pull)| {
+        pull.state == ants_proto::forge::ForgePullState::Open
+            && pull.head.eq_ignore_ascii_case(head)
+            && pull.reviews.iter().any(|r| r.verdict == ForgeReviewVerdict::Changes)
+    }))
+}
+
+pub(super) async fn wake_evidence(
+    tasks: &DirectKv,
+    task: &Task,
+    children: &[Task],
+    url: &str,
+    head: &str,
+    moved: bool,
+) -> Result<Vec<String>> {
+    let Some(wait) = task.wait.as_ref() else { return Ok(Vec::new()) };
+    let kv = tasks.whole_bucket(FORGE_STATE_BUCKET).await?;
+    if matches!(kv.lookup("meta.probe").await?, Lookup::NoBucket) {
+        return Ok(Vec::new());
+    }
+    let mut state = state::State::default();
+    state.refresh(&kv).await?;
+    let Some((source, meta)) = state.active() else {
+        return Ok(unknown_wake(wait, moved, url, "the forge announcement is missing"));
+    };
+    if (Utc::now() - meta.put_at) > state::FRESH {
+        return Ok(unknown_wake(wait, moved, url, "the forge announcement is stale"));
+    }
+    let Some(target) =
+        canonical::linked_pull(url, &meta.base_url).filter(|t| t.origin.eq_ignore_ascii_case(&meta.base_url))
+    else {
+        return Ok(Vec::new());
+    };
+    let pull = state.pull(&target.account, &target.repo, target.number);
+    let Some(pull) = pull.filter(|p| p.source == source && p.head.eq_ignore_ascii_case(head)) else {
+        return Ok(unknown_wake(wait, moved, url, "the forge record is missing, stale or at another head"));
+    };
+    let mut lines = Vec::new();
+    for review in &pull.reviews {
+        if review.verdict != ForgeReviewVerdict::Changes {
+            continue;
+        }
+        if ants_proto::ReviewOf::exact_head(&review.sha) && review.sha.eq_ignore_ascii_case(head) {
+            continue;
+        }
+        let mut member = review.reviewer.clone();
+        if let Ok(resolved) = ForgeMember::new(state.resolve_account(member.account()), member.member().clone()) {
+            member = resolved;
+        }
+        let prefix = format!("reviewer {member}:");
+        if !ants_proto::ReviewOf::exact_head(&review.sha) {
+            if !wait
+                .gaps
+                .iter()
+                .any(|gap| matches!(gap, ants_proto::ReviewGap::Reviewer { reviewer, .. } if reviewer == &member))
+            {
+                lines.push(format!("{prefix} blocking review evidence unknown (no full head)"));
+            }
+            continue;
+        }
+        let child = children.iter().find(|child| {
+            child.id.parent().as_ref() == Some(&task.id)
+                && child.review.as_ref().is_some_and(|of| {
+                    (of.standing.as_ref() == Some(&member)
+                        || (of.standing.is_none()
+                            && crate::tasks::reviews::standing_local(&member, Some(&meta.account)).is_some_and(
+                                |local| {
+                                    child.assignee.as_ref().and_then(crate::tasks::reviews::named_member)
+                                        == Some(&local)
+                                },
+                            )))
+                        && of.head.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(head))
+                        && of.pull_request.as_deref().is_some_and(|old| ants_proto::same_review_pull(old, url))
+                })
+        });
+        let why = if let Some(ants_proto::ReviewGap::Reviewer { reason, .. }) = wait.gaps.iter().find(
+            |gap| matches!(gap, ants_proto::ReviewGap::Reviewer { reviewer, .. } if reviewer == &member && !moved),
+        ) {
+            format!("not asked: {reason}")
+        } else if let Some(child) = child {
+            if child.state == ants_proto::TaskState::Done && child.verdict == Some(ants_proto::ReviewVerdict::Approve) {
+                "approved on the board only: post the verdict on the pull request".to_owned()
+            } else {
+                format!("asked: {} {}", child.id, child.state.as_str())
+            }
+        } else if !moved && wait.standing.contains(&member) {
+            "asked; a verdict on the board alone does not clear the forge request".to_owned()
+        } else {
+            "not asked".to_owned()
+        };
+        lines.push(format!("{prefix} {why}"));
+    }
+    lines.push(format!("forge record covers {}", meta.covered.to_rfc3339()));
+    Ok(lines)
+}
+
+fn unknown_wake(wait: &ants_proto::Wait, moved: bool, url: &str, why: &str) -> Vec<String> {
+    let mut lines = vec![format!("blocking reviewers unknown at {url}: {why}")];
+    if !moved {
+        lines.extend(wait.standing.iter().map(|member| format!("reviewer {member}: blocking review evidence unknown")));
+    }
+    lines
 }
 
 /// Whether pull request `url` of `account`, which the forge's state lacks, is one the forge does not know, rather than

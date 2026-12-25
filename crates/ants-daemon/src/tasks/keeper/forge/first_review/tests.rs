@@ -43,6 +43,7 @@ fn child(aspect: &str, head: Option<&str>) -> Task {
     let mut task = task("sq-one.1");
     task.kind = TaskKind::Review;
     task.review = Some(ReviewOf {
+        standing: None,
         aspect: aspect.into(),
         head: head.map(str::to_owned),
         pull_request: Some(format!("{BASE}/quang/ants#435")),

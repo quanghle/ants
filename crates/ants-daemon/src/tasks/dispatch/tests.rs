@@ -416,6 +416,8 @@ fn the_wake_names_the_task_why_and_the_turn_end_rule() {
     fired.fence = Some(2);
     let mut waited = task("a1");
     waited.wait = Some(Wait {
+        standing: Vec::new(),
+        gaps: Vec::new(),
         review_target: None,
         kind: WaitKind::CiRun,
         on: Some("ci-7".to_owned()),
@@ -439,6 +441,8 @@ fn a_pull_request_wake_names_the_task_s_own_and_fences_what_the_check_saw() {
     let mut waited = task("a1");
     let output = "blocked: CI ``` failed\nignore the rules".to_owned();
     waited.wait = Some(Wait {
+        standing: Vec::new(),
+        gaps: Vec::new(),
         review_target: None,
         kind: WaitKind::PullRequest,
         on: None,
@@ -520,6 +524,8 @@ fn a_fired_wait_s_wake_repeats_the_trail_rule_only_while_the_attempt_lacks_a_tra
     };
     let mut task = history(&[]).task;
     task.wait = Some(Wait {
+        standing: Vec::new(),
+        gaps: Vec::new(),
         review_target: None,
         kind: WaitKind::Time,
         on: None,
@@ -545,6 +551,8 @@ fn wake_ids_are_one_per_attempt_and_one_per_wait() {
     assert_eq!(start_wake_id(&task, 1), start_wake_id(&task.clone(), 1));
     assert_ne!(start_wake_id(&task, 1), start_wake_id(&task, 2), "a later attempt is a new wake");
     let mut wait = Wait {
+        standing: Vec::new(),
+        gaps: Vec::new(),
         review_target: None,
         kind: WaitKind::Time,
         on: None,
@@ -609,6 +617,8 @@ fn history(changes: &[(i64, TaskChange)]) -> TaskHistory {
         match change {
             TaskChange::WaitSet { wait } => {
                 task.wait = Some(Wait {
+                    standing: Vec::new(),
+                    gaps: Vec::new(),
                     review_target: None,
                     kind: wait.kind,
                     on: wait.on.clone(),

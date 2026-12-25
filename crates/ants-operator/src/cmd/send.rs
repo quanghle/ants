@@ -788,6 +788,8 @@ mod tests {
             no_trail: None,
         });
         task.wait = Some(Wait {
+            standing: Vec::new(),
+            gaps: Vec::new(),
             review_target: None,
             kind,
             on: Some(on.to_owned()),

@@ -52,6 +52,88 @@ pub(super) struct Record {
     pub ended_episodes: Vec<EndedEpisode>,
     #[serde(default)]
     pub dispatch_obstacles: BTreeMap<String, DispatchObstacle>,
+    #[serde(default)]
+    pub unasked: Option<Unasked>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Unasked {
+    pub episode: String,
+    pub url: String,
+    pub head: String,
+    pub since: DateTime<Utc>,
+    #[serde(default)]
+    pub reviewer_since: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub duration: u64,
+    #[serde(default)]
+    pub last_sample: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_server: Option<DateTime<Utc>>,
+    pub gaps: Vec<ants_proto::ReviewGap>,
+    pub receipts: BTreeMap<String, String>,
+    pub digests: BTreeMap<String, ants_proto::ReviewBlockerDigest>,
+}
+
+fn unasked_reviewer(gaps: &[ants_proto::ReviewGap]) -> bool {
+    gaps.iter()
+        .any(|gap| matches!(gap, ants_proto::ReviewGap::Reviewer { reason, .. } if !reason.starts_with("unknown:")))
+}
+
+fn unasked_elapsed(unasked: &Unasked, now: DateTime<Utc>) -> (bool, u64) {
+    let reviewer = unasked_reviewer(&unasked.gaps) || unasked.reviewer_since.is_some();
+    let elapsed = if reviewer {
+        u64::try_from((now - unasked.reviewer_since.unwrap_or(unasked.since)).to_std().unwrap_or_default().as_nanos())
+            .unwrap_or(u64::MAX)
+    } else {
+        unasked.duration
+    };
+    (reviewer, elapsed)
+}
+
+fn unasked_change(old: &mut Unasked, gaps: Vec<ants_proto::ReviewGap>, now: DateTime<Utc>) {
+    let before = unasked_reviewer(&old.gaps);
+    let after = unasked_reviewer(&gaps);
+    if before && !after && old.reviewer_since.is_none() {
+        old.reviewer_since = Some(old.since);
+    } else if !before && after && old.reviewer_since.is_none() {
+        old.reviewer_since = Some(now);
+    }
+    old.gaps = gaps;
+}
+
+fn unasked_sample(unasked: &mut Unasked, state: &State, now: DateTime<Utc>) {
+    if unasked_reviewer(&unasked.gaps) || unasked.reviewer_since.is_some() {
+        return;
+    }
+    let Some((source, meta)) = state.active() else { return };
+    let Some(target) = super::super::canonical::linked_pull(&unasked.url, &meta.base_url) else { return };
+    let Some(pull) = state.pull(&target.account, &target.repo, target.number) else { return };
+    if pull.source != source
+        || !pull.head.eq_ignore_ascii_case(&unasked.head)
+        || (now - meta.put_at) >= super::super::state::FRESH
+        || (now - meta.covered) >= super::super::state::FRESH
+    {
+        unasked.last_sample = None;
+        unasked.last_server = None;
+        return;
+    }
+    if let (Some(last), Some(server)) = (unasked.last_sample, unasked.last_server)
+        && let (Some(covered), Some(wall)) = (elapsed(last, meta.covered), elapsed(server, now))
+    {
+        if u128::from(covered) < super::super::state::FRESH.to_std().unwrap().as_nanos()
+            && u128::from(wall) < super::super::state::FRESH.to_std().unwrap().as_nanos()
+        {
+            unasked.duration = unasked.duration.saturating_add(covered.min(wall));
+        } else {
+            unasked.last_sample = None;
+            unasked.last_server = None;
+        }
+    }
+    if unasked.last_sample != Some(meta.covered) {
+        unasked.last_sample = Some(meta.covered);
+        unasked.last_server = Some(now);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,8 +176,282 @@ impl Record {
             digests: BTreeMap::new(),
             ended_episodes: Vec::new(),
             dispatch_obstacles: BTreeMap::new(),
+            unasked: None,
         }
     }
+}
+
+pub(in crate::tasks::keeper) async fn note_unasked(
+    stores: &crate::tasks::Stores,
+    task: &TaskId,
+    url: &str,
+    head: &str,
+    gaps: Vec<ants_proto::ReviewGap>,
+) -> Result<()> {
+    let kv = stores.tasks.exact_bucket(FORGE_CURSORS_BUCKET).await?;
+    let key = record_key(task);
+    for _ in 0..crate::tasks::keeper::TRIES {
+        let (stored, rev) = if gaps.is_empty() {
+            match kv.lookup_last(&key).await? {
+                (Lookup::NoBucket, _) => return Ok(()),
+                (Lookup::NoValue, rev) => (None, rev),
+                (Lookup::Value(bytes), rev) => (Some(decode(&bytes)?), rev),
+            }
+        } else {
+            read(&kv, &key).await?
+        };
+        let episode = format!("unasked:{task}:{url}:{head}");
+        if gaps.is_empty() {
+            let Some(mut record) = stored else { return Ok(()) };
+            if record.unasked.as_ref().is_none_or(|old| old.episode != episode) {
+                return Ok(());
+            }
+            record.unasked = None;
+            if kv.update(&key, serde_json::to_vec(&record)?, rev).await? {
+                return Ok(());
+            }
+            continue;
+        }
+        let mut record =
+            stored.unwrap_or_else(|| Record::new(assessment(None, Disposition::Unknown, "evidence_unknown"), 0, 0));
+        if let Some(old) = &mut record.unasked
+            && old.episode == episode
+        {
+            if old.gaps == gaps {
+                return Ok(());
+            }
+            unasked_change(old, gaps.clone(), stores.server_now().await?);
+        } else {
+            record.unasked = Some(Unasked {
+                episode,
+                url: url.to_owned(),
+                head: head.to_owned(),
+                since: stores.server_now().await?,
+                reviewer_since: None,
+                duration: 0,
+                last_sample: None,
+                last_server: None,
+                gaps: gaps.clone(),
+                receipts: BTreeMap::new(),
+                digests: BTreeMap::new(),
+            });
+        }
+        if kv.update(&key, serde_json::to_vec(&record)?, rev).await? {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("unasked reviewer report kept changing")
+}
+
+pub(in crate::tasks::keeper::forge) async fn unasked_pass(keeper: &Keeper, view: &View, state: &State) -> Result<()> {
+    let kv = keeper.stores.tasks.exact_bucket(FORGE_CURSORS_BUCKET).await?;
+    let mut entries = Vec::new();
+    kv.scan("first_review.>", |key, value| {
+        if let (Some(id), Ok(record)) =
+            (key.strip_prefix("first_review.").and_then(|key| TaskId::from_key(key).ok()), decode(value))
+            && record.unasked.is_some()
+        {
+            entries.push(id);
+        }
+    })
+    .await?;
+    for id in entries {
+        let key = record_key(&id);
+        for _ in 0..crate::tasks::keeper::TRIES {
+            let (Some(mut record), rev) = read(&kv, &key).await? else { break };
+            let Some(old) = record.unasked.as_ref() else { break };
+            let Some(task) = view.set.get(&id) else {
+                record.unasked = None;
+                if kv.update(&key, serde_json::to_vec(&record)?, rev).await? {
+                    break;
+                }
+                continue;
+            };
+            let target = super::super::review_target(&keeper.stores.tasks, task).await?;
+            if target.as_deref().is_none_or(|url| !ants_proto::same_review_pull(url, &old.url)) {
+                let moved = unasked_moved(keeper, task, old, target.as_deref()).await?;
+                record.unasked = moved;
+            } else if let Some((account, members)) =
+                super::super::standing(&keeper.stores.tasks, &old.url, &old.head).await?
+            {
+                let mut gaps = Vec::new();
+                let reported = old
+                    .gaps
+                    .iter()
+                    .chain(task.wait.as_ref().filter(|w| w.is_armed()).into_iter().flat_map(|w| &w.gaps));
+                for gap in reported {
+                    match gap {
+                        ants_proto::ReviewGap::Reviewer { reviewer, reason } => {
+                            if reason.starts_with("unknown:") {
+                                continue;
+                            }
+                            if members.iter().any(|m| m.member == *reviewer && m.known)
+                                && !task.wait.as_ref().is_some_and(|w| w.is_armed() && w.standing.contains(reviewer))
+                                && !reviews::standing_open(&view.set, task, reviewer, &old.url, &old.head)
+                            {
+                                let local = reviews::standing_local(reviewer, Some(&account));
+                                let disabled = if let Some(local) = &local {
+                                    keeper.disabled_members(std::slice::from_ref(local)).await?
+                                } else {
+                                    BTreeSet::new()
+                                };
+                                if let Some(reason) = keeper
+                                    .standing_gap(task, reviewer, local.as_ref(), &disabled, Some(&old.url))
+                                    .await?
+                                    && !gaps.iter().any(|g| matches!(g, ants_proto::ReviewGap::Reviewer { reviewer: r, .. } if r == reviewer))
+                                {
+                                    gaps.push(ants_proto::ReviewGap::Reviewer { reviewer: reviewer.clone(), reason });
+                                }
+                            }
+                        }
+                        ants_proto::ReviewGap::Aspect { aspect, reason } => {
+                            if let Some(gap) =
+                                unasked_aspect(keeper, view, task, &old.url, &old.head, aspect, reason).await?
+                                && !gaps.iter().any(
+                                    |g| matches!(g, ants_proto::ReviewGap::Aspect { aspect: a, .. } if a == aspect),
+                                )
+                            {
+                                gaps.push(gap);
+                            }
+                        }
+                    }
+                }
+                if gaps.is_empty() {
+                    record.unasked = None;
+                } else if let Some(unasked) = &mut record.unasked {
+                    unasked_change(unasked, gaps, keeper.stores.server_now().await?);
+                    unasked_sample(unasked, state, keeper.stores.server_now().await?);
+                }
+            } else {
+                let target =
+                    state.active().and_then(|(_, meta)| super::super::canonical::linked_pull(&old.url, &meta.base_url));
+                if let Some(target) = target
+                    && state.pull(&target.account, &target.repo, target.number).is_some_and(|p| {
+                        !p.head.eq_ignore_ascii_case(&old.head) || p.state != ants_proto::forge::ForgePullState::Open
+                    })
+                {
+                    record.unasked = None;
+                }
+            }
+            if kv.update(&key, serde_json::to_vec(&record)?, rev).await? {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::tasks::keeper) async fn unasked_aspect(
+    keeper: &Keeper,
+    view: &View,
+    task: &Task,
+    url: &str,
+    head: &str,
+    aspect: &str,
+    reason: &str,
+) -> Result<Option<ants_proto::ReviewGap>> {
+    let Some(board) = keeper.stores.board(&task.id.board()).await? else { return Ok(None) };
+    if !board.reviews.iter().any(|rule| rule.aspect == aspect)
+        || !super::super::has_changes(&keeper.stores.tasks, url, head).await?
+    {
+        return Ok(None);
+    }
+    let directory = keeper.directory().await?;
+    let disabled = keeper.disabled_reviewers(view, &board, &directory, task).await?;
+    let Some(index) = board.reviews.iter().position(|rule| rule.aspect == aspect) else { return Ok(None) };
+    let (round, obstacles) = reviews::Round::planned(
+        &view.set,
+        &board,
+        task,
+        Some(head.to_owned()),
+        None,
+        Some(&[aspect.to_owned()]),
+        &reviews::Reviewers::new(&directory, &disabled),
+    );
+    let reason = obstacles
+        .get(aspect)
+        .cloned()
+        .or_else(|| round.assignees().get(index).is_some_and(Option::is_none).then(|| reason.to_owned()));
+    Ok(reason.map(|reason| ants_proto::ReviewGap::Aspect { aspect: aspect.to_owned(), reason }))
+}
+
+async fn unasked_moved(keeper: &Keeper, task: &Task, old: &Unasked, target: Option<&str>) -> Result<Option<Unasked>> {
+    let mut gaps =
+        old.gaps.iter().filter(|gap| matches!(gap, ants_proto::ReviewGap::Aspect { .. })).cloned().collect::<Vec<_>>();
+    let Some(url) = target else { return Ok(None) };
+    let Ok(Ok(Some(head))) =
+        super::super::review_head(&keeper.stores.tasks, url, None, super::super::ReviewRead::FollowUp, Some(&task.id))
+            .await
+    else {
+        return Ok(None);
+    };
+    if let Some((account, members)) = super::super::standing(&keeper.stores.tasks, url, &head.head).await? {
+        for member in members.iter().filter(|member| member.known) {
+            let local = reviews::standing_local(&member.member, Some(&account));
+            let disabled = if let Some(local) = &local {
+                keeper.disabled_members(std::slice::from_ref(local)).await?
+            } else {
+                BTreeSet::new()
+            };
+            if let Some(reason) =
+                keeper.standing_gap(task, &member.member, local.as_ref(), &disabled, Some(url)).await?
+            {
+                gaps.push(ants_proto::ReviewGap::Reviewer { reviewer: member.member.clone(), reason });
+            }
+        }
+    }
+    if gaps.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Unasked {
+        episode: format!("unasked:{}:{url}:{}", task.id, head.head),
+        url: url.to_owned(),
+        head: head.head,
+        since: keeper.stores.server_now().await?,
+        reviewer_since: None,
+        duration: 0,
+        last_sample: None,
+        last_server: None,
+        gaps,
+        receipts: BTreeMap::new(),
+        digests: BTreeMap::new(),
+    }))
+}
+
+fn unasked_project(id: &TaskId, unasked: &Unasked, now: DateTime<Utc>) -> Option<ReviewBlocker> {
+    let (reviewer, elapsed) = unasked_elapsed(unasked, now);
+    if !reviewer && elapsed <= REVIEW_BLOCKER_AFTER_NS {
+        return None;
+    }
+    let mut cause = Vec::new();
+    let mut action = Vec::new();
+    for gap in &unasked.gaps {
+        match gap {
+            ants_proto::ReviewGap::Aspect { aspect, reason } => {
+                cause.push(format!("{aspect}: {reason}"));
+                action.push(format!("{aspect}: {reason}"));
+            }
+            ants_proto::ReviewGap::Reviewer { reviewer, reason } => {
+                cause.push(format!("{reviewer}: {reason}"));
+                action.push(format!("{reviewer}: {reason}"));
+            }
+        }
+    }
+    Some(ReviewBlocker {
+        task: id.clone(),
+        episode: Some(unasked.episode.clone()),
+        pull_request: unasked.url.clone(),
+        head: Some(unasked.head.clone()),
+        verified_nanos: elapsed,
+        status: if reviewer || elapsed > REVIEW_BLOCKER_AFTER_NS {
+            ReviewBlockerStatus::Gap
+        } else {
+            ReviewBlockerStatus::Unknown
+        },
+        cause_code: "reviewer_unavailable".to_owned(),
+        cause: cause.join("; "),
+        next_safe_action: action.join("; "),
+    })
 }
 
 pub(super) fn record_key(id: &TaskId) -> String {
@@ -146,6 +502,39 @@ pub(in crate::tasks::keeper) async fn claim(
             return Ok(ants_proto::TaskOutcome::ReviewBlockerAlertClaimed { claimed: false, digest: None });
         };
         let receipt = format!("alert:{by}");
+        if let Some(unasked) = &mut record.unasked
+            && unasked.episode == episode
+        {
+            let now = keeper.stores.server_now().await?;
+            let (reviewer, elapsed) = unasked_elapsed(unasked, now);
+            if (reviewer && crate::tasks::leads::reviewer_tier(elapsed, escalate_after) < tier)
+                || (!reviewer
+                    && (elapsed <= REVIEW_BLOCKER_AFTER_NS
+                        || crate::tasks::leads::review_tier(elapsed, escalate_after) < tier))
+            {
+                return Ok(ants_proto::TaskOutcome::ReviewBlockerAlertClaimed { claimed: false, digest: None });
+            }
+            if unasked.receipts.contains_key(&receipt) {
+                return Ok(ants_proto::TaskOutcome::ReviewBlockerAlertClaimed {
+                    claimed: !claim,
+                    digest: unasked.digests.get(&receipt).cloned(),
+                });
+            }
+            if !claim {
+                return Ok(ants_proto::TaskOutcome::ReviewBlockerAlertClaimed { claimed: false, digest: None });
+            }
+            unasked.receipts.insert(receipt.clone(), episode.to_owned());
+            if let Some(digest) = digest {
+                unasked.digests.insert(receipt, digest.clone());
+            }
+            if kv.update(&key, serde_json::to_vec(&record)?, rev).await? {
+                return Ok(ants_proto::TaskOutcome::ReviewBlockerAlertClaimed {
+                    claimed: true,
+                    digest: digest.cloned(),
+                });
+            }
+            continue;
+        }
         if record.episode.as_deref() != Some(episode)
             || record.ended
             || record.assessment.disposition != Disposition::Gap
@@ -195,6 +584,7 @@ pub(in crate::tasks::keeper) async fn projections(
 ) -> Result<Vec<ReviewBlocker>> {
     let kv = stores.tasks.exact_bucket(FORGE_CURSORS_BUCKET).await?;
     let mut found = Vec::new();
+    let now = stores.server_now().await?;
     let mut add = |key: &str, value: &[u8]| -> Result<()> {
         let Some(id) = key.strip_prefix("first_review.").and_then(|key| TaskId::from_key(key).ok()) else {
             return Ok(());
@@ -204,6 +594,11 @@ pub(in crate::tasks::keeper) async fn projections(
         }
         let record = decode(value)?;
         if let Some(blocker) = project(&id, &record) {
+            found.push(blocker);
+        }
+        if let Some(unasked) = &record.unasked
+            && let Some(blocker) = unasked_project(&id, unasked, now)
+        {
             found.push(blocker);
         }
         Ok(())
@@ -1411,6 +1806,35 @@ async fn linked_at(kv: &DirectKv, id: &TaskId, url: Option<&str>, state: &State)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unasked_reviewer_clock_starts_when_it_joins_and_survives_its_line() {
+        let now = "2026-12-20T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let id: TaskId = "sq-one".parse().unwrap();
+        let aspect = ants_proto::ReviewGap::Aspect { aspect: "code".into(), reason: "nobody".into() };
+        let member = "quang/dev-c".parse::<ants_proto::forge::ForgeMember>().unwrap();
+        let reviewer = ants_proto::ReviewGap::Reviewer { reviewer: member, reason: "dispatch off".into() };
+        let mut entry = Unasked {
+            episode: "episode".into(),
+            url: "https://hub.example/quang/ants#1".into(),
+            head: "a".into(),
+            since: now - chrono::TimeDelta::hours(5),
+            reviewer_since: None,
+            duration: 0,
+            last_sample: None,
+            last_server: None,
+            gaps: vec![aspect.clone()],
+            receipts: BTreeMap::new(),
+            digests: BTreeMap::new(),
+        };
+        assert!(unasked_project(&id, &entry, now).is_none());
+        unasked_change(&mut entry, vec![aspect.clone(), reviewer], now);
+        assert_eq!(entry.reviewer_since, Some(now));
+        assert_eq!(unasked_project(&id, &entry, now).unwrap().verified_nanos, 0);
+        unasked_change(&mut entry, vec![aspect], now);
+        assert_eq!(entry.reviewer_since, Some(now));
+        assert_eq!(unasked_project(&id, &entry, now).unwrap().verified_nanos, 0);
+    }
 
     #[test]
     fn missing_review_projection_is_strict_and_keeps_held_unknown_and_resolution_separate() {

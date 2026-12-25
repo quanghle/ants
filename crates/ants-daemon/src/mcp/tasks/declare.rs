@@ -80,6 +80,12 @@ impl Hub {
             self.ask_task_as(thread, TaskOp::Change { task: held.task.clone(), change }, held.fence, true).await?;
         let route = self.task_wait_route(&held, &wait, revision).await;
         let reviews = if kind == WaitKind::Review {
+            let gaps = read_task(self.task_access()?, &held.task)
+                .await
+                .ok()
+                .and_then(|history| history.task.wait)
+                .map_or_default(|wait| wait.gaps);
+            let gaps = Self::review_gaps(&gaps);
             let reviewed = match pull_request {
                 Some(url) => format!(" They review the pull request {url}."),
                 None => match read_task(self.task_access()?, &held.task).await.map(|h| waited_on(&h.task, None)) {
@@ -96,7 +102,7 @@ impl Hub {
             format!(
                 " The keeper makes or asks again its reviews as the board's review policy names them, children of the \
                  task (`task show` of each), and the wait fires once each is closed, or one asks for changes or \
-                 could not be made.{reviewed}"
+                 could not be made.{reviewed}{gaps}"
             )
         } else {
             String::new()
@@ -104,6 +110,21 @@ impl Hub {
         Ok(format!(
             "Task {task} is parked, waiting on {shown}{replaced}; it holds no slot of this ant meanwhile.{reviews}{route}"
         ))
+    }
+
+    fn review_gaps(gaps: &[ants_proto::ReviewGap]) -> String {
+        if gaps.is_empty() {
+            return String::new();
+        }
+        let text = gaps
+            .iter()
+            .map(|gap| match gap {
+                ants_proto::ReviewGap::Aspect { aspect, reason } => format!("{aspect}: {reason}"),
+                ants_proto::ReviewGap::Reviewer { reviewer, reason } => format!("{reviewer}: {reason}"),
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        format!(" Review gaps: {text}")
     }
 
     async fn task_wait_route(&self, held: &TaskDue, wait: &WaitSpec, revision: u64) -> String {

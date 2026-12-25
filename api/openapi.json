@@ -8501,6 +8501,7 @@
             "description": "Provider-owned approval evidence, isolated from the rest of the pull if malformed."
           },
           "reviews": {
+            "description": "The latest effective verdict of each reviewer, uncut; dismissed verdicts are absent. An open pull's\n`changes` entry blocks until that reviewer's next verdict or dismissal, whatever its `sha`.",
             "items": {
               "$ref": "#/components/schemas/ForgeReview"
             },
@@ -17482,6 +17483,41 @@
         ],
         "type": "object"
       },
+      "ReviewGap": {
+        "anyOf": [
+          {
+            "properties": {
+              "aspect": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "aspect",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "reviewer": {
+                "$ref": "#/components/schemas/ForgeMember"
+              }
+            },
+            "required": [
+              "reviewer",
+              "reason"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "A policy aspect or a standing reviewer a review round could not ask."
+      },
       "ReviewOf": {
         "description": "What a review task reviews of its parent, the task waiting on review ([`WaitKind::Review`]): the aspect a rule of the\nboard's review policy names, the head and pull request under review, and the wait it answers.",
         "properties": {
@@ -17507,6 +17543,17 @@
             "description": "When the parent's wait on review it answers was set ([`Wait::set_at`]): a review answers one wait, and a later\nwait asks it again ([`TaskChange::ReviewAsked`]).",
             "format": "date-time",
             "type": "string"
+          },
+          "standing": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ForgeMember"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The reviewer whose standing change request this child asks about; it covers no policy aspect."
           }
         },
         "required": [
@@ -26534,6 +26581,13 @@
             ],
             "description": "When and how it fired; None while it is armed."
           },
+          "gaps": {
+            "description": "Policy aspects or blocking reviewers this round cannot ask, set by the keeper.",
+            "items": {
+              "$ref": "#/components/schemas/ReviewGap"
+            },
+            "type": "array"
+          },
           "kind": {
             "$ref": "#/components/schemas/WaitKind"
           },
@@ -26562,6 +26616,13 @@
           "set_at": {
             "format": "date-time",
             "type": "string"
+          },
+          "standing": {
+            "description": "Blocking reviewers this round asks apart from policy, set by the keeper.",
+            "items": {
+              "$ref": "#/components/schemas/ForgeMember"
+            },
+            "type": "array"
           }
         },
         "required": [

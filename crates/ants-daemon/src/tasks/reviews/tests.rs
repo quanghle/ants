@@ -145,6 +145,42 @@ fn a_wait_on_review_gets_a_review_per_rule_assigned_by_the_policy() {
 }
 
 #[test]
+fn a_team_prefers_a_standing_peer_and_keeps_eligible_current_children() {
+    let h1 = "1111111111111111111111111111111111111111";
+    let h2 = "2222222222222222222222222222222222222222";
+    let board = board(vec![rule("code", Assignee::Team { team: p("backend") })]);
+    let task = waiting(Some(h1), 2);
+    let mut set = TaskSet::new([task.clone()]);
+    let child = settle(&mut set, &board, &task.id).remove(0);
+    assert_eq!(set.get(&child.task).unwrap().assignee, Some(Assignee::Ant { ant: p("dev-a") }));
+    let mut current = waiting(Some(h2), 50);
+    current.wait.as_mut().unwrap().fence = 5;
+    set.insert(current.clone());
+    let directory = directory();
+    let disabled = BTreeSet::new();
+    let reviewers = Reviewers::new(&directory, &disabled).with_standing(BTreeSet::from([p("dev-c")]));
+    let plan = Round::planned(&set, &board, &current, Some(h2.into()), None, None, &reviewers).0;
+    assert_eq!(plan.assignees[0], Some(Assignee::Ant { ant: p("dev-c") }));
+    let reviewers = Reviewers::new(&directory, &disabled).with_standing(BTreeSet::from([p("dev-a")]));
+    let plan = Round::planned(&set, &board, &current, Some(h2.into()), None, None, &reviewers).0;
+    assert_eq!(plan.assignees[0], Some(Assignee::Ant { ant: p("dev-a") }));
+    let mut at_head = set.get(&child.task).unwrap().clone();
+    at_head.review.as_mut().unwrap().head = Some(h2.into());
+    set.insert(at_head);
+    let plan = Round::planned(
+        &set,
+        &board,
+        &current,
+        Some(h2.into()),
+        None,
+        None,
+        &Reviewers::new(&directory, &disabled).with_standing(BTreeSet::from([p("dev-c")])),
+    )
+    .0;
+    assert_eq!(plan.assignees[0], Some(Assignee::Ant { ant: p("dev-a") }));
+}
+
+#[test]
 fn a_new_head_asks_each_review_again_and_reopens_those_closed() {
     let board = board(vec![rule("code", Assignee::Team { team: p("backend") })]);
     let a: TaskId = "sq-a".parse().unwrap();
@@ -209,6 +245,7 @@ fn a_round_prefers_the_matching_head_over_an_older_child_of_the_same_aspect() {
     let plan = Round::plan(&set, &board, &directory(), task, Some("bbb2222".into()), None).unwrap();
     let id = "sq-a.2".parse::<TaskId>().unwrap();
     let of = ReviewOf {
+        standing: None,
         aspect: "code".into(),
         head: Some("bbb2222".into()),
         pull_request: Some("https://dev.example/acme/nav/pulls/951".into()),
@@ -425,7 +462,7 @@ fn a_covered_team_reviewer_is_reserved_before_a_new_named_aspect_in_either_rule_
                 draft: draft(
                     &task,
                     &rule("code", Assignee::Team { team: p("backend") }),
-                    ReviewOf { aspect: "code".into(), head: None, pull_request: None, round: at(2) },
+                    ReviewOf { standing: None, aspect: "code".into(), head: None, pull_request: None, round: at(2) },
                     Assignee::Ant { ant: p("dev-a") },
                 ),
             },
@@ -544,7 +581,7 @@ fn a_new_head_reopens_a_closed_review_with_the_reviewer_disabled_then_clears_the
     let task = waiting(Some("bbb2222"), 10);
     set.insert(task.clone());
     let plan = Round::plan_with(&set, &policy, &directory(), &task, Some("bbb2222".into()), None, &disabled).unwrap();
-    check_round(&set, &policy, &task, &plan, None).unwrap();
+    check_round(&set, &policy, &task, &plan, None, &[]).unwrap();
     let next = follow_up(&set, &policy, &task, 1, Some(&plan), None).unwrap();
     assert!(matches!(next.change, TaskChange::ReviewAsked { reviewer: None, .. }));
     set.insert(apply(set.get(&id), id.as_str(), next.by.as_str(), 11, None, next.change));
@@ -580,7 +617,13 @@ fn matching_head_and_alias_do_not_renew_a_round_or_reopen_a_closed_verdict() {
     let policy = board(vec![rule("code", Assignee::Ant { ant: p("dev-a") })]);
     let page = "https://hub.example/quang/ants/pulls/443";
     let hash = "https://hub.example/quang/ants#443";
-    let of = ReviewOf { aspect: "code".into(), head: Some(head.into()), pull_request: Some(page.into()), round: at(1) };
+    let of = ReviewOf {
+        standing: None,
+        aspect: "code".into(),
+        head: Some(head.into()),
+        pull_request: Some(page.into()),
+        round: at(1),
+    };
     let child = apply(
         None,
         "sq-a.1",
@@ -612,7 +655,13 @@ fn matching_head_and_alias_do_not_renew_a_round_or_reopen_a_closed_verdict() {
 fn a_closed_review_without_a_target_keeps_its_verdict_when_the_parent_links_a_pull() {
     let task = waiting(Some("aaa1111"), 2);
     let policy = board(vec![rule("code", Assignee::Ant { ant: p("dev-a") })]);
-    let of = ReviewOf { aspect: "code".into(), head: Some("aaa1111".into()), pull_request: None, round: at(2) };
+    let of = ReviewOf {
+        standing: None,
+        aspect: "code".into(),
+        head: Some("aaa1111".into()),
+        pull_request: None,
+        round: at(2),
+    };
     let child = apply(
         None,
         "sq-a.1",
@@ -663,7 +712,13 @@ fn a_wait_satisfied_by_an_automatic_round_uses_its_exact_head_and_canonical_targ
     let hash = "https://hub.example/quang/ants#443";
     let page = "https://hub.example/quang/ants/pulls/443";
     task = apply(Some(&task), "sq-a", "dev-b", 3, None, pull(hash));
-    let of = ReviewOf { aspect: "code".into(), head: Some(head.into()), pull_request: Some(page.into()), round: at(1) };
+    let of = ReviewOf {
+        standing: None,
+        aspect: "code".into(),
+        head: Some(head.into()),
+        pull_request: Some(page.into()),
+        round: at(1),
+    };
     let review = apply(
         None,
         "sq-a.1",
@@ -699,8 +754,13 @@ fn a_stored_target_wins_over_later_links_and_without_one_the_latest_link_wins() 
         task = apply(Some(&task), "sq-a", "dev-b", 3, None, pull(url));
     }
     let policy = board(vec![rule("code", Assignee::Ant { ant: p("dev-a") })]);
-    let of =
-        ReviewOf { aspect: "code".into(), head: Some(head.into()), pull_request: Some(first.into()), round: at(1) };
+    let of = ReviewOf {
+        standing: None,
+        aspect: "code".into(),
+        head: Some(head.into()),
+        pull_request: Some(first.into()),
+        round: at(1),
+    };
     let review = apply(
         None,
         "sq-a.1",
@@ -742,8 +802,13 @@ fn a_same_head_replacement_waits_for_its_own_verdict_then_follows_a_reroute_to_a
     }
     task.wait.as_mut().unwrap().review_target = Some(replacement.to_owned());
     let policy = board(vec![rule("code", Assignee::Ant { ant: p("dev-a") })]);
-    let of =
-        ReviewOf { aspect: "code".into(), head: Some(head.into()), pull_request: Some(first.into()), round: at(1) };
+    let of = ReviewOf {
+        standing: None,
+        aspect: "code".into(),
+        head: Some(head.into()),
+        pull_request: Some(first.into()),
+        round: at(1),
+    };
     let review = apply(
         None,
         "sq-a.1",
@@ -804,7 +869,13 @@ fn a_failed_later_duplicate_does_not_answer_the_recorded_open_target() {
     task.wait.as_mut().unwrap().review_target = Some(open.to_owned());
     let policy = board(vec![rule("code", Assignee::Ant { ant: p("dev-a") })]);
     let child = |id, url: &str, round| {
-        let of = ReviewOf { aspect: "code".into(), head: Some(head.into()), pull_request: Some(url.into()), round };
+        let of = ReviewOf {
+            standing: None,
+            aspect: "code".into(),
+            head: Some(head.into()),
+            pull_request: Some(url.into()),
+            round,
+        };
         apply(
             None,
             id,
@@ -847,8 +918,13 @@ fn a_current_child_clearing_a_removed_target_and_selecting_an_older_link_supplie
     task.wait.as_mut().unwrap().review_target = Some(open.to_owned());
     let parent = task.clone();
     let child = |url: Option<&str>, round| {
-        let of =
-            ReviewOf { aspect: "code".into(), head: Some(head.into()), pull_request: url.map(str::to_owned), round };
+        let of = ReviewOf {
+            standing: None,
+            aspect: "code".into(),
+            head: Some(head.into()),
+            pull_request: url.map(str::to_owned),
+            round,
+        };
         let review = apply(
             None,
             "sq-a.1",

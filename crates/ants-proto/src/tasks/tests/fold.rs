@@ -679,6 +679,7 @@ fn mixed_cycle_on_review_uses_only_the_current_round() {
     let mut r = parked_result("sq-a.1", "dev-b", 236, WaitKind::PullRequest, "https://example.org/o/repo#231");
     r.kind = TaskKind::Review;
     r.review = Some(ReviewOf {
+        standing: None,
         aspect: "code".into(),
         head: Some("abc1234".into()),
         round: at(4),
@@ -703,6 +704,7 @@ fn proposed_review_target_at_the_same_head_uses_the_renewed_child_for_cycle_vali
     let mut child = parked_result("sq-a.1", "dev-b", 236, WaitKind::Task, "sq-a");
     child.kind = TaskKind::Review;
     child.review = Some(ReviewOf {
+        standing: None,
         aspect: "code".into(),
         head: Some("abc1234".into()),
         round: at(4),
@@ -751,7 +753,13 @@ fn mixed_cycle_after_release_keeps_the_review_child_that_blocks_readiness() {
     let open = Task::apply(Some(&a), &fenced(event("sq-a", "dev-a", 5, release), 2310)).unwrap();
     let mut r = parked_result("sq-a.1", "dev-b", 236, WaitKind::Task, "sq-a");
     r.kind = TaskKind::Review;
-    r.review = Some(ReviewOf { aspect: "code".into(), head: Some("abc1234".into()), round: at(4), pull_request: None });
+    r.review = Some(ReviewOf {
+        standing: None,
+        aspect: "code".into(),
+        head: Some("abc1234".into()),
+        round: at(4),
+        pull_request: None,
+    });
     let set = TaskSet::new([open.clone(), r.clone()]);
     assert!(set.why(&open, at(6)).contains(&NotReady::OpenChild { task: r.id.clone(), state: TaskState::Waiting }));
     assert_eq!(
@@ -983,6 +991,7 @@ fn wait_cycle_evidence_identifies_the_current_review_round() {
     let TaskChange::Created { draft } = &mut review[0].1.change else { panic!() };
     draft.kind = TaskKind::Review;
     draft.review = Some(Box::new(ReviewOf {
+        standing: None,
         aspect: "code".into(),
         head: Some("abc1234".into()),
         round: at(4),
@@ -1033,6 +1042,7 @@ fn review_wait_edge_keeps_the_selected_child_when_a_later_link_is_skipped() {
     let mut child = parked_result("sq-a.1", "dev-b", 236, WaitKind::Task, "sq-a");
     child.kind = TaskKind::Review;
     child.review = Some(ReviewOf {
+        standing: None,
         aspect: "code".into(),
         head: Some("abc1234".into()),
         round: at(4),

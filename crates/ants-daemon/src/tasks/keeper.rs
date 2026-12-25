@@ -488,6 +488,9 @@ impl Keeper {
             {
                 return refused(reason);
             }
+            if matches!(write.record.event.change, TaskChange::WaitFired { .. }) {
+                self.wake_review(view, &mut write.record).await?;
+            }
             if let Err(reason) = self.parks_silently(&write.record.task, &write.record.event.change).await? {
                 return refused(reason);
             }
@@ -574,13 +577,79 @@ impl Keeper {
     ) -> Result<Result<(), TaskRefusal>> {
         let pull = Box::pin(forge::review_target(&self.stores.tasks, &record.task)).await?;
         let (task, board, teams) = (&record.task, &context.board, &context.directory);
+        let old = view.set.get(&record.task.id);
+        let mut disabled = self.disabled_reviewers(view, board, teams, task).await?;
+        let evidence = self.request_evidence(task, old, pull.as_deref()).await?;
+        let standing = self.request_standing(evidence.as_ref(), &mut disabled).await?;
+        let mut gaps = Vec::new();
+        for member in evidence.iter().flat_map(|(_, standing)| standing.iter()).filter(|s| !s.known) {
+            gaps.push(ants_proto::ReviewGap::Reviewer {
+                reviewer: member.member.clone(),
+                reason: "unknown: the change request has no full commit".to_owned(),
+            });
+        }
         let plan = match self.review_plan(view, board, teams, task, pull.as_deref(), forge::ReviewRead::Request).await?
         {
             Ok(Some(plan)) => plan,
             Ok(None) => unreachable!("a review wait was just set"),
             Err(reason) => return Ok(Err(reason)),
         };
-        if let Err(reason) = reviews::check_round(&view.set, board, task, &plan, pull.as_ref()) {
+        let forge = self.request_forge(task, pull.as_deref(), plan.head.as_deref()).await?;
+        let (plan, mut obstacles) = reviews::Round::planned(
+            &view.set,
+            board,
+            task,
+            plan.head.clone(),
+            forge.as_ref(),
+            None,
+            &reviews::Reviewers::new(teams, &disabled).with_standing(standing.clone()),
+        );
+        let policy = board
+            .reviews
+            .iter()
+            .zip(plan.assignees())
+            .filter(|(rule, _)| !reviews::gap_aspect(&gaps, &rule.aspect))
+            .filter_map(|(_, by)| by.as_ref().and_then(reviews::named_member).cloned())
+            .collect();
+        let asks = self
+            .request_asks(
+                view,
+                task,
+                (pull.as_deref(), plan.head.as_deref()),
+                evidence.as_ref(),
+                (&disabled, &policy),
+                &mut gaps,
+            )
+            .await?;
+        if !asks.is_empty() {
+            for (aspect, reason) in std::mem::take(&mut obstacles) {
+                gaps.push(ants_proto::ReviewGap::Aspect { aspect, reason });
+            }
+        } else if let Some(reason) = board.reviews.iter().find_map(|rule| obstacles.get(&rule.aspect)) {
+            if let (Some(url), Some(head)) = (pull.as_deref(), plan.head.as_deref()) {
+                if forge::has_changes(&self.stores.tasks, url, head).await? {
+                    for (aspect, reason) in &obstacles {
+                        gaps.push(ants_proto::ReviewGap::Aspect { aspect: aspect.clone(), reason: reason.clone() });
+                    }
+                }
+                self.note_unasked(&task.id, url, head, evidence.is_some(), &gaps).await?;
+            }
+            return Ok(Err(TaskRefusal::Invalid { why: reason.clone() }));
+        }
+        if let (Some(url), Some(head)) = (pull.as_deref(), plan.head.as_deref()) {
+            self.note_unasked(&task.id, url, head, evidence.is_some(), &gaps).await?;
+        }
+        if let (Some(url), Some(head)) = (pull.as_deref(), plan.head.as_deref())
+            && let Some(failed) = reviews::standing_failed(&view.set, task, head, url, &asks)
+        {
+            return Ok(Err(TaskRefusal::Invalid {
+                why: format!(
+                    "review {} failed and needs authorized reopening; ask its reviewer or a lead to reopen it",
+                    failed.id
+                ),
+            }));
+        }
+        if let Err(reason) = reviews::check_round(&view.set, board, task, &plan, pull.as_ref(), &asks) {
             return Ok(Err(reason));
         }
         if let TaskChange::WaitSet { wait } = &mut record.event.change {
@@ -594,8 +663,171 @@ impl Keeper {
             let stored = record.task.wait.as_mut().unwrap();
             stored.review_target.clone_from(&wait.review_target);
             stored.on.clone_from(&wait.on);
+            stored.standing = asks;
+            stored.gaps = gaps;
         }
         Ok(Ok(()))
+    }
+
+    async fn request_standing(
+        &self,
+        evidence: Option<&(String, Vec<reviews::Standing>)>,
+        disabled: &mut BTreeSet<UserId>,
+    ) -> Result<BTreeSet<UserId>> {
+        let mut standing = BTreeSet::new();
+        if let Some((account, members)) = evidence {
+            for member in members {
+                let Some(local) = reviews::standing_local(&member.member, Some(account)) else { continue };
+                disabled.extend(self.disabled_members(std::slice::from_ref(&local)).await?);
+                if member.known {
+                    standing.insert(local);
+                }
+            }
+        }
+        Ok(standing)
+    }
+
+    async fn note_unasked(
+        &self,
+        task: &TaskId,
+        url: &str,
+        head: &str,
+        evidence: bool,
+        gaps: &[ants_proto::ReviewGap],
+    ) -> Result<()> {
+        if !evidence {
+            return Ok(());
+        }
+        let reported = gaps
+            .iter()
+            .filter(
+                |gap| !matches!(gap, ants_proto::ReviewGap::Reviewer { reason, .. } if reason.starts_with("unknown:")),
+            )
+            .cloned()
+            .collect();
+        forge::first_review::store::note_unasked(&self.stores, task, url, head, reported).await
+    }
+
+    async fn request_evidence(
+        &self,
+        task: &Task,
+        old: Option<&Task>,
+        url: Option<&str>,
+    ) -> Result<Option<(String, Vec<reviews::Standing>)>> {
+        let Some(url) = url else { return Ok(None) };
+        let head = task
+            .wait
+            .as_ref()
+            .and_then(|w| w.on.as_deref())
+            .or_else(|| old.and_then(|t| t.wait.as_ref()).and_then(|w| w.on.as_deref()));
+        if let Some(head) = head
+            && let Some(evidence) = forge::standing(&self.stores.tasks, url, head).await?
+        {
+            return Ok(Some(evidence));
+        }
+        if let Ok(Ok(Some(head))) =
+            forge::review_head(&self.stores.tasks, url, None, forge::ReviewRead::Request, Some(&task.id)).await
+        {
+            return forge::standing(&self.stores.tasks, url, &head.head).await;
+        }
+        Ok(None)
+    }
+
+    async fn request_forge(
+        &self,
+        task: &Task,
+        url: Option<&str>,
+        head: Option<&str>,
+    ) -> Result<Option<reviews::ReviewHead>> {
+        let Some(url) = url else { return Ok(None) };
+        Ok(forge::review_head(&self.stores.tasks, url, head, forge::ReviewRead::Request, Some(&task.id))
+            .await?
+            .ok()
+            .flatten())
+    }
+
+    async fn request_asks(
+        &self,
+        view: &View,
+        task: &Task,
+        target: (Option<&str>, Option<&str>),
+        evidence: Option<&(String, Vec<reviews::Standing>)>,
+        eligibility: (&BTreeSet<UserId>, &BTreeSet<UserId>),
+        gaps: &mut Vec<ants_proto::ReviewGap>,
+    ) -> Result<Vec<ants_proto::forge::ForgeMember>> {
+        let (url, head) = target;
+        let (disabled, policy) = eligibility;
+        let mut asks = Vec::new();
+        if let Some((account, members)) = evidence {
+            for member in members.iter().filter(|s| s.known) {
+                let local = reviews::standing_local(&member.member, Some(account));
+                if let (Some(url), Some(head)) = (url, head)
+                    && reviews::standing_open(&view.set, task, &member.member, url, head)
+                {
+                    asks.push(member.member.clone());
+                    continue;
+                }
+                if local.as_ref().is_some_and(|local| policy.contains(local)) {
+                    continue;
+                }
+                if let Some(reason) = self.standing_gap(task, &member.member, local.as_ref(), disabled, url).await? {
+                    gaps.push(ants_proto::ReviewGap::Reviewer { reviewer: member.member.clone(), reason });
+                } else {
+                    asks.push(member.member.clone());
+                }
+            }
+        }
+        Ok(asks)
+    }
+
+    async fn wake_review(&self, view: &View, record: &mut TaskRecord) -> Result<()> {
+        let TaskChange::WaitFired { output, .. } = &mut record.event.change else {
+            return Ok(());
+        };
+        let task = &mut record.task;
+        let Some(wait) = task.wait.as_ref().filter(|w| w.kind == ants_proto::WaitKind::Review) else {
+            return Ok(());
+        };
+        let mut lines = Vec::new();
+        let children =
+            view.set.tasks().filter(|child| child.id.parent().as_ref() == Some(&task.id)).cloned().collect::<Vec<_>>();
+        let target = reviews::round_target(task, &children).map(str::to_owned);
+        let moved = wait
+            .review_target
+            .as_deref()
+            .zip(target.as_deref())
+            .is_some_and(|(old, new)| !ants_proto::same_review_pull(old, new));
+        for gap in &wait.gaps {
+            match gap {
+                ants_proto::ReviewGap::Aspect { aspect, reason } => {
+                    lines.push(format!("review gap {aspect}: {reason}"));
+                }
+                ants_proto::ReviewGap::Reviewer { reviewer, reason } => {
+                    if !moved {
+                        lines.push(format!("reviewer {reviewer}: {reason}"));
+                    }
+                }
+            }
+        }
+        if let (Some(url), Some(head)) = (target.as_deref(), wait.on.as_deref()) {
+            for line in forge::wake_evidence(&self.stores.tasks, task, &children, url, head, moved).await? {
+                if !lines
+                    .iter()
+                    .any(|old| line.split_once(':').is_some_and(|(prefix, _)| old.starts_with(&format!("{prefix}:"))))
+                {
+                    lines.push(line);
+                }
+            }
+        }
+        if !lines.is_empty() {
+            let text = format!("{}{}", lines.join("\n"), output.as_ref().map_or_default(|out| format!("\n{out}")));
+            let cut = text.char_indices().nth(ants_proto::MAX_TASK_REASON).map_or(text.len(), |(i, _)| i);
+            *output = Some(text[..cut].to_owned());
+            if let Some(fired) = task.wait.as_mut().and_then(|w| w.fired.as_mut()) {
+                fired.output.clone_from(output);
+            }
+        }
+        Ok(())
     }
 
     /// Refuses a wait on a pull request that `change` sets on `task` when it would park silently
@@ -684,8 +916,164 @@ impl Keeper {
             }));
         }
         let disabled = self.disabled_reviewers(view, board, directory, task).await?;
-        Ok(reviews::Round::plan_with(&view.set, board, directory, task, wait.on.clone(), forge.as_ref(), &disabled)
+        let (standing, partial) =
+            self.standing_policy(view, task, url, forge.as_ref().map(|h| h.head.as_str())).await?;
+        if partial && read == forge::ReviewRead::Request {
+            Ok(Ok(Some(
+                reviews::Round::planned(
+                    &view.set,
+                    board,
+                    task,
+                    wait.on.clone(),
+                    forge.as_ref(),
+                    None,
+                    &reviews::Reviewers::new(directory, &disabled).with_standing(standing),
+                )
+                .0,
+            )))
+        } else {
+            if read == forge::ReviewRead::FollowUp
+                && wait.gaps.iter().any(|gap| matches!(gap, ants_proto::ReviewGap::Aspect { .. }))
+            {
+                let requested = board
+                    .reviews
+                    .iter()
+                    .filter(|rule| !reviews::gap_aspect(&wait.gaps, &rule.aspect))
+                    .map(|rule| rule.aspect.clone())
+                    .collect::<Vec<_>>();
+                let (round, obstacles) = reviews::Round::planned(
+                    &view.set,
+                    board,
+                    task,
+                    wait.on.clone(),
+                    forge.as_ref(),
+                    Some(&requested),
+                    &reviews::Reviewers::new(directory, &disabled).with_standing(standing),
+                );
+                if let Some(reason) = requested.iter().find_map(|aspect| obstacles.get(aspect)) {
+                    return Ok(Err(TaskRefusal::Invalid { why: reason.clone() }));
+                }
+                return Ok(Ok(Some(round)));
+            }
+            Ok(reviews::Round::plan_standing(
+                &view.set,
+                board,
+                task,
+                wait.on.clone(),
+                forge.as_ref(),
+                &reviews::Reviewers::new(directory, &disabled).with_standing(standing),
+            )
             .map(Some))
+        }
+    }
+
+    async fn standing_policy(
+        &self,
+        view: &View,
+        task: &Task,
+        url: Option<&str>,
+        head: Option<&str>,
+    ) -> Result<(BTreeSet<UserId>, bool)> {
+        let mut standing = BTreeSet::new();
+        let mut partial = false;
+        if let (Some(url), Some(head)) = (url, head)
+            && let Some((account, members)) = forge::standing(&self.stores.tasks, url, head).await?
+        {
+            partial = true;
+            for member in members.iter().filter(|s| s.known) {
+                if let Some(local) = reviews::standing_local(&member.member, Some(&account))
+                    && !task.wait.as_ref().is_some_and(|w| {
+                        w.standing.contains(&member.member)
+                            && w.review_target.as_deref().is_none_or(|old| ants_proto::same_review_pull(old, url))
+                    })
+                    && !view.set.tasks().any(|r| {
+                        r.id.parent().as_ref() == Some(&task.id)
+                            && r.review.as_ref().is_some_and(|of| {
+                                of.standing.as_ref() == Some(&member.member)
+                                    && of.head.as_deref().is_some_and(|old| ants_proto::ReviewOf::same_head(old, head))
+                                    && of
+                                        .pull_request
+                                        .as_deref()
+                                        .is_some_and(|old| ants_proto::same_review_pull(old, url))
+                            })
+                    })
+                {
+                    standing.insert(local);
+                }
+            }
+        }
+        Ok((standing, partial))
+    }
+
+    async fn standing_humans(
+        &self,
+        asks: &[(ants_proto::forge::ForgeMember, Option<String>)],
+    ) -> Result<BTreeSet<UserId>> {
+        let mut humans = BTreeSet::new();
+        for (member, _) in asks {
+            if self.stores.is_human(member.member()).await? {
+                humans.insert(member.member().clone());
+            }
+        }
+        Ok(humans)
+    }
+
+    async fn disabled_members(&self, members: &[UserId]) -> Result<BTreeSet<UserId>> {
+        let colony = self.stores.tasks.exact_bucket(ants_proto::COLONY_BUCKET).await?;
+        let mut disabled = BTreeSet::new();
+        for ant in members {
+            if let Lookup::Value(value) = colony.lookup(ant.as_str()).await?
+                && crate::colony::entry_in(ant.as_str(), &value).is_some_and(|entry| !entry.dispatches())
+            {
+                disabled.insert(ant.clone());
+            }
+        }
+        Ok(disabled)
+    }
+
+    async fn standing_gap(
+        &self,
+        task: &Task,
+        member: &ants_proto::forge::ForgeMember,
+        local: Option<&UserId>,
+        disabled: &BTreeSet<UserId>,
+        url: Option<&str>,
+    ) -> Result<Option<String>> {
+        let Some(local) = local else {
+            return Ok(Some(format!("foreign reviewer: ask {member} on the pull request {}", url.unwrap_or_default())));
+        };
+        if reviews::author(task) == local {
+            return Ok(Some(format!("task worker {local}: another ant takes the task")));
+        }
+        if let Some(url) = url
+            && let Ok(Some(head)) = forge::review_head(
+                &self.stores.tasks,
+                url,
+                task.wait
+                    .as_ref()
+                    .filter(|w| w.review_target.as_deref().is_none_or(|old| ants_proto::same_review_pull(old, url)))
+                    .and_then(|w| w.on.as_deref()),
+                forge::ReviewRead::Request,
+                Some(&task.id),
+            )
+            .await?
+        {
+            if head.author.as_ref() == Some(local) {
+                return Ok(Some(format!("pull request author {local}: ask who runs the forge")));
+            }
+            if head.last_pusher.as_ref() == Some(local) {
+                return Ok(Some(format!("last pusher {local}: another member pushes a new head")));
+            }
+        }
+        if disabled.contains(local) {
+            return Ok(Some(format!("dispatch off for {local}: turn it on")));
+        }
+        if !self.stores.is_ant(local).await? && !self.stores.is_human(local).await? {
+            return Ok(Some(format!(
+                "retired reviewer {local}: dismiss the request where the forge allows it; a replacement must link the unanswered request"
+            )));
+        }
+        Ok(None)
     }
 
     /// The ants of this board's review rules, and its existing reviewers, whose colony entry explicitly disables
@@ -750,12 +1138,64 @@ impl Keeper {
             for id in ids {
                 let (Some(task), Some(board)) = (view.set.get(id), boards.get(&id.board())) else { continue };
                 let pull = Box::pin(forge::review_target(&self.stores.tasks, task)).await?;
+                if let Some(url) = pull.as_deref()
+                    && let Some(head) = forge::not_open(&self.stores.tasks, url).await?
+                    && let Some(next_close) = reviews::standing_close(
+                        &view.set,
+                        task,
+                        None,
+                        Some(&head),
+                        None,
+                        None,
+                        &forge::verdicts_at(&self.stores.tasks, url, &head).await?,
+                    )
+                {
+                    next = Some(next_close);
+                    break;
+                }
+                if let Some(wait) = reviews::review_wait(task)
+                    && wait
+                        .review_target
+                        .as_deref()
+                        .zip(pull.as_deref())
+                        .is_some_and(|(old, new)| !ants_proto::same_review_pull(old, new))
+                    && !board.reviews.is_empty()
+                    && board.reviews.iter().all(|rule| reviews::gap_aspect(&wait.gaps, &rule.aspect))
+                {
+                    fence = Some(wait.fence);
+                    next = Some(reviews::FollowUp {
+                        task: id.clone(),
+                        by: UserId::keeper(),
+                        change: TaskChange::WaitFired {
+                            outcome: ants_proto::WaitOutcome::CannotFire,
+                            output: Some("the pull request under review changed; wait on review again".to_owned()),
+                            answered_by: None,
+                        },
+                    });
+                    break;
+                }
                 match self
                     .review_plan(view, board, directory, task, pull.as_deref(), forge::ReviewRead::FollowUp)
                     .await?
                 {
                     Ok(plan) => {
-                        next = reviews::follow_up(&view.set, board, task, view.last_child(id), plan.as_ref(), pull);
+                        next = reviews::follow_up(
+                            &view.set,
+                            board,
+                            task,
+                            view.last_child(id),
+                            plan.as_ref(),
+                            pull.clone(),
+                        );
+                        if next.is_none()
+                            && let (Some(plan), Some(url), Some(head)) =
+                                (plan.as_ref(), pull.as_deref(), plan.as_ref().and_then(|plan| plan.head.as_deref()))
+                        {
+                            next = self.standing_next(view, board, task, plan, (url, head)).await?;
+                        }
+                        if next.is_none() && reviews::review_wait(task).is_none() {
+                            next = self.standing_without_wait(view, task, pull.as_deref()).await?;
+                        }
                     }
                     Err(reason) => {
                         fence = reviews::review_wait(task).map(|wait| wait.fence);
@@ -780,6 +1220,130 @@ impl Keeper {
             }
         }
         Ok(())
+    }
+
+    async fn standing_next(
+        &self,
+        view: &View,
+        board: &Board,
+        task: &Task,
+        plan: &reviews::Round,
+        (url, head): (&str, &str),
+    ) -> Result<Option<reviews::FollowUp>> {
+        let evidence = forge::standing(&self.stores.tasks, url, head).await?;
+        let Some(wait) = reviews::review_wait(task) else {
+            return Ok(reviews::standing_close(
+                &view.set,
+                task,
+                Some(url),
+                Some(head),
+                evidence.as_ref().map(|(_, members)| members.as_slice()),
+                None,
+                &forge::verdicts_at(&self.stores.tasks, url, head).await?,
+            ));
+        };
+        let moved = wait.review_target.as_deref().is_some_and(|old| !ants_proto::same_review_pull(old, url));
+        let mut asks = if moved {
+            Vec::new()
+        } else {
+            wait.standing.iter().cloned().map(|member| (member, None)).collect::<Vec<_>>()
+        };
+        if let Some((account, members)) = &evidence {
+            let mut gaps = Vec::new();
+            for gap in &wait.gaps {
+                if let ants_proto::ReviewGap::Aspect { aspect, reason } = gap
+                    && let Some(gap) =
+                        forge::first_review::store::unasked_aspect(self, view, task, url, head, aspect, reason).await?
+                {
+                    gaps.push(gap);
+                }
+            }
+            for member in members.iter().filter(|s| s.known) {
+                let local = reviews::standing_local(&member.member, Some(account));
+                if reviews::standing_open(&view.set, task, &member.member, url, head) {
+                    if !asks.iter().any(|(old, _)| old == &member.member) {
+                        asks.push((member.member.clone(), Some(member.sha.clone())));
+                    }
+                    continue;
+                }
+                let policy = local.as_ref().is_some_and(|local| board.reviews.iter().zip(plan.assignees()).any(|(rule, by)| !reviews::gap_aspect(&wait.gaps, &rule.aspect) && by.as_ref().is_some_and(|by| matches!(by, Assignee::Ant { ant } | Assignee::Human { human: ant } if ant == local))));
+                if (policy || asks.iter().any(|(old, _)| old == &member.member)) && !wait.gaps.iter().any(|gap| matches!(gap, ants_proto::ReviewGap::Reviewer { reviewer, .. } if reviewer == &member.member)) {
+                    continue;
+                }
+                let disabled = if let Some(local) = &local {
+                    self.disabled_members(std::slice::from_ref(local)).await?
+                } else {
+                    BTreeSet::new()
+                };
+                if let Some(reason) =
+                    self.standing_gap(task, &member.member, local.as_ref(), &disabled, Some(url)).await?
+                {
+                    if !gaps.iter().any(|gap| matches!(gap, ants_proto::ReviewGap::Reviewer { reviewer, .. } if reviewer == &member.member)) {
+                        gaps.push(ants_proto::ReviewGap::Reviewer { reviewer: member.member.clone(), reason });
+                    }
+                } else {
+                    asks.push((member.member.clone(), Some(member.sha.clone())));
+                }
+            }
+            forge::first_review::store::note_unasked(&self.stores, &task.id, url, head, gaps).await?;
+        }
+        let next = reviews::standing_follow_up(
+            &view.set,
+            task,
+            view.last_child(&task.id),
+            url,
+            head,
+            &asks,
+            &self.standing_humans(&asks).await?,
+        );
+        if next.is_some() {
+            return Ok(next);
+        }
+        let selected = asks.iter().map(|(member, _)| member.clone()).collect::<Vec<_>>();
+        Ok(reviews::standing_close(
+            &view.set,
+            task,
+            Some(url),
+            Some(head),
+            evidence.as_ref().map(|(_, members)| members.as_slice()),
+            Some(&selected),
+            &forge::verdicts_at(&self.stores.tasks, url, head).await?,
+        ))
+    }
+
+    async fn standing_without_wait(
+        &self,
+        view: &View,
+        task: &Task,
+        pull: Option<&str>,
+    ) -> Result<Option<reviews::FollowUp>> {
+        let head = if let Some(url) = pull {
+            forge::review_head(&self.stores.tasks, url, None, forge::ReviewRead::FollowUp, Some(&task.id))
+                .await?
+                .ok()
+                .flatten()
+                .map(|h| h.head)
+        } else {
+            None
+        };
+        let evidence = if let (Some(url), Some(head)) = (pull, head.as_deref()) {
+            forge::standing(&self.stores.tasks, url, head).await?
+        } else {
+            None
+        };
+        Ok(reviews::standing_close(
+            &view.set,
+            task,
+            pull,
+            head.as_deref(),
+            evidence.as_ref().map(|(_, members)| members.as_slice()),
+            None,
+            &if let (Some(url), Some(head)) = (pull, head.as_deref()) {
+                forge::verdicts_at(&self.stores.tasks, url, head).await?
+            } else {
+                Vec::new()
+            },
+        ))
     }
 
     /// Guarded review append shared by explicit and automatic rounds. A lost stream precondition is caught up
@@ -858,7 +1422,14 @@ impl Keeper {
                 continue;
             }
             let pull_request = Box::pin(forge::review_target(&self.stores.tasks, parent)).await?;
-            if reviews::stale_pull_request(&view.set, parent, pull_request.as_ref()).is_some() {
+            if reviews::stale_pull_request(&view.set, parent, pull_request.as_ref()).is_some()
+                || view.set.tasks().any(|t| {
+                    t.id.parent().as_ref() == Some(&id)
+                        && t.kind == ants_proto::TaskKind::Review
+                        && !t.state.is_closed()
+                        && t.review.as_ref().is_some_and(|of| of.standing.is_some())
+                })
+            {
                 ids.insert(id);
             }
         }
