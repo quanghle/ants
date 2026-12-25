@@ -218,6 +218,256 @@ async fn admitted_unstarted(progress: &crate::tasks::wake_progress::Progress, id
     record
 }
 
+async fn second_stall_answer(
+    bus: &Bus,
+    inboxes: (&mut async_nats::Subscriber, &mut async_nats::Subscriber, &mut async_nats::Subscriber),
+    log: &Arc<Mutex<fake::Log>>,
+    gate: &Arc<Semaphore>,
+    second: Envelope,
+    seq: u64,
+) {
+    let (to_lead, to_boss, to_human) = inboxes;
+    let thread = &second.thread_id;
+    let carried = second.escalation.as_deref().unwrap().clone();
+    let answer = second
+        .reply(carried.leader.clone(), "the leader's second answer", Role::Ant)
+        .unwrap()
+        .with_escalation(Some(carried));
+    let answer_seq = bus::publish_json(&bus.js, answer.subject(), &answer, None).await.unwrap();
+    eventually_every(Duration::from_millis(10), WAIT, "the second answer is queued, not prompted", async || {
+        let listed = queue_with(bus, QueueRequest::new(bus.dev.clone(), ants_test_support::human())).await;
+        listed.messages.iter().any(|m| m.id == answer.id && !m.running)
+    })
+    .await;
+    let pending = bus.ledger.pending(thread).await.unwrap().unwrap();
+    assert_eq!((pending.renewed_by, pending.deadline), (Some(answer.id), None));
+    assert!(!bus.ledger.deadlines().await.unwrap().contains_key(thread));
+    assert_eq!(log.locked().prompted, 1);
+    assert!(mark_of(bus, &answer).await.is_none(), "still withdrawable while queued: {answer_seq}");
+    // The original deadline is past, but the same prompt still runs and the answer is still queued.
+    assert!(timeout(Duration::from_secs(3), to_boss.next()).await.is_err());
+    assert!(timeout(QUIET, to_human.next()).await.is_err());
+    assert_eq!(bus.ledger.pending(thread).await.unwrap().unwrap().escalation.level, 1);
+    let seq_again = bus::publish_json(&bus.js, answer.subject(), &answer, None).await.unwrap();
+    eventually_every(Duration::from_millis(10), WAIT, "the duplicate is queued behind the original", async || {
+        let listed = queue_with(bus, QueueRequest::new(bus.dev.clone(), ants_test_support::human())).await;
+        listed.messages.iter().filter(|m| m.id == answer.id && !m.running).count() == 2
+    })
+    .await;
+    gate.add_permits(1);
+    let recovery = timeout(Duration::from_secs(5), next_envelope(to_lead))
+        .await
+        .unwrap_or_else(|_| panic!("no recovery: {:?}", log.locked().prompts));
+    assert_eq!(recovery.notice, Some(NoticeKind::Stalled));
+    let reply = timeout(Duration::from_secs(5), next_envelope(to_lead))
+        .await
+        .unwrap_or_else(|_| panic!("no answer: {:?}", log.locked().prompts));
+    assert!(reply.text.ends_with("the leader's second answer"), "{}", reply.text);
+    assert_eq!(reply.turn_budget, 2, "the queued answer kept the admission's fresh budget");
+    for seq in [seq, answer_seq, seq_again] {
+        let acked = timeout(Duration::from_secs(5), bus.until_acked(seq)).await;
+        assert!(acked.is_ok(), "sequence {seq}: {:?}; pending {}", bus.consumer().await, bus.unacked().await);
+    }
+}
+
+async fn reply_to(subscriber: &mut async_nats::Subscriber, id: ants_proto::Uuid) -> Envelope {
+    timeout(WAIT, async {
+        loop {
+            let envelope = next_envelope(subscriber).await;
+            if envelope.in_reply_to == Some(id) {
+                break envelope;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no reply to {id}"))
+}
+
+#[tokio::test]
+async fn a_queued_leader_answer_settles_a_second_stall_on_an_ordinary_task_attempt() {
+    for before_second in [true, false] {
+        let Some((mut bus, mut to_human)) = Bus::start().await else { return };
+        let (attempted, _) = Attempted::on(&mut bus).await;
+        attempted.start(&bus.dev).await;
+        let [lead, boss] = ants(["lead", "boss"]);
+        bus.chain = Chain {
+            escalate_to: vec![lead.clone()],
+            after: Some(Duration::from_secs(3)),
+            turn_budget: 3,
+            ..Chain::default()
+        };
+        bus.put_colony(&lead, std::slice::from_ref(&boss)).await;
+        let [mut to_lead, mut to_boss] = inboxes(&bus, &[lead.clone(), boss.clone()]).await;
+        bus.limits = PromptLimits {
+            timeout: None,
+            stall_report: Some(Duration::from_secs(1)),
+            stall_cancel: Some(Duration::from_secs(60)),
+            ..PromptLimits::default()
+        };
+        let (launch, log, gate) = fake::launch();
+        let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+        let thread = &attempted.thread;
+        let (original, seq) = bus.send_from("dev-b".parse().unwrap(), thread, "hold:\ntools 1 hold-again").await;
+        let ctrl_c = Arc::new(Semaphore::new(0));
+        let check = async {
+            let first = next_envelope(&mut to_lead).await;
+            let first_id = first.id;
+            let carried = first.escalation.as_deref().unwrap().clone();
+            let answer = first
+                .reply(lead.clone(), "the leader's answer", Role::Ant)
+                .unwrap()
+                .with_escalation(Some(carried.clone()));
+            let deadline = bus.ledger.pending(thread).await.unwrap().unwrap().deadline.unwrap();
+            if before_second {
+                let seq = bus::publish_json(&bus.js, answer.subject(), &answer, None).await.unwrap();
+                eventually_every(
+                    Duration::from_millis(10),
+                    WAIT,
+                    "the leader's answer is queued, not prompted",
+                    async || {
+                        let listed =
+                            queue_with(&bus, QueueRequest::new(bus.dev.clone(), ants_test_support::human())).await;
+                        listed.messages.iter().any(|m| m.id == answer.id && !m.running)
+                    },
+                )
+                .await;
+                let pending = bus.ledger.pending(thread).await.unwrap().unwrap();
+                assert_eq!((pending.renewed_by, pending.deadline), (Some(answer.id), None));
+                assert_eq!(log.locked().prompted, 1);
+                assert!(mark_of(&bus, &answer).await.is_none(), "queued, not taken up: {seq}");
+            }
+
+            gate.add_permits(1);
+            let recovery = next_envelope(&mut to_lead).await;
+            assert_eq!(recovery.notice, Some(NoticeKind::Stalled));
+            assert!(recovery.text.contains("made progress again"), "{}", recovery.text);
+            assert!(bus.ledger.pending(thread).await.unwrap().is_none());
+            let second = next_envelope(&mut to_lead).await;
+            assert_ne!(second.id, first_id);
+            let second_carried = second
+                .escalation
+                .as_deref()
+                .unwrap_or_else(|| panic!("{second:?}; prompts: {:?}", log.locked().prompts));
+            assert_eq!((second_carried.level, &second_carried.leader), (1, &lead));
+            let pending = bus.ledger.pending(thread).await.unwrap().unwrap();
+            assert!(pending.deadline.is_some());
+            assert!(pending.deadline.unwrap() > deadline);
+            assert!(pending.renewed_by.is_none(), "recovery ended the first report");
+
+            if before_second {
+                // The same prompt is still running. Its later silence starts another report, not a climb.
+                assert_eq!(log.locked().prompted, 1);
+                assert!(timeout(QUIET, to_boss.next()).await.is_err());
+                gate.add_permits(1);
+                bus.until_acked(seq).await;
+                let recovery = next_envelope(&mut to_lead).await;
+                assert_eq!(recovery.notice, Some(NoticeKind::Stalled));
+                let reply = next_envelope(&mut to_lead).await;
+                assert!(reply.text.ends_with("the leader's answer"), "{}", reply.text);
+                assert_eq!(reply.turn_budget, 2, "the queued answer kept the admission's fresh budget");
+            } else {
+                second_stall_answer(&bus, (&mut to_lead, &mut to_boss, &mut to_human), &log, &gate, second, seq).await;
+            }
+            assert_eq!(log.locked().prompted, 2);
+            assert!(log.locked().prompts[0].contains(&original.text));
+            assert!(timeout(QUIET, to_boss.next()).await.is_err());
+            ctrl_c.add_permits(1);
+        };
+        tokio::join!(bus.serve(&pool, &ctrl_c), check);
+        assert_eq!(bus.unacked().await, 0);
+    }
+}
+
+#[tokio::test]
+async fn withdrawing_a_queued_stall_answer_restores_the_report_for_a_later_live_answer() {
+    let Some((mut bus, mut to_human)) = Bus::start().await else { return };
+    let (attempted, _) = Attempted::on(&mut bus).await;
+    attempted.start(&bus.dev).await;
+    let [lead, boss] = ants(["lead", "boss"]);
+    bus.chain = Chain {
+        escalate_to: vec![lead.clone()],
+        after: Some(Duration::from_secs(30)),
+        turn_budget: 3,
+        ..Chain::default()
+    };
+    bus.put_colony(&lead, std::slice::from_ref(&boss)).await;
+    let [mut to_lead, mut to_boss] = inboxes(&bus, &[lead.clone(), boss.clone()]).await;
+    bus.limits = PromptLimits {
+        timeout: None,
+        stall_report: Some(Duration::from_secs(1)),
+        stall_cancel: Some(Duration::from_secs(60)),
+        ..PromptLimits::default()
+    };
+    let (launch, log, gate) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let thread = &attempted.thread;
+    let (_, original_seq) = bus.send_from("dev-b".parse().unwrap(), thread, "hold:\nordinary").await;
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        let report = next_envelope(&mut to_lead).await;
+        let carried = report.escalation.as_deref().unwrap().clone();
+        let deadline = bus.ledger.pending(thread).await.unwrap().unwrap().deadline.unwrap();
+        let answer = |text| report.reply(lead.clone(), text, Role::Ant).unwrap().with_escalation(Some(carried.clone()));
+        let (withdrawn, live) = (answer("withdraw while queued"), answer("live after withdrawal"));
+        let queued = async |message: &Envelope| {
+            let seq = bus::publish_json(&bus.js, message.subject(), message, None).await.unwrap();
+            eventually_every(Duration::from_millis(10), WAIT, "the leader's answer to queue", async || {
+                let listed = queue_with(&bus, QueueRequest::new(bus.dev.clone(), ants_test_support::human())).await;
+                listed.messages.iter().any(|m| m.id == message.id && !m.running)
+            })
+            .await;
+            seq
+        };
+        let withdrawn_seq = queued(&withdrawn).await;
+        let pending = bus.ledger.pending(thread).await.unwrap().unwrap();
+        assert_eq!((pending.renewed_by, pending.deadline), (Some(withdrawn.id), None));
+
+        let human = ants_test_support::human();
+        let withdrawal = async || {
+            crate::delivery::attempts::withdraw(&bus.markers, &bus.dev, &withdrawn.id, &human, None).await.unwrap()
+        };
+        assert!(withdrawal().await.is_none());
+        eventually_every(
+            Duration::from_millis(10),
+            WAIT,
+            "the withdrawn queued answer to restore the report",
+            async || {
+                let pending = bus.ledger.pending(thread).await.unwrap().unwrap();
+                pending.renewed_by.is_none() && pending.deadline == Some(deadline)
+            },
+        )
+        .await;
+        let pending = bus.ledger.pending(thread).await.unwrap().unwrap();
+        assert_eq!((pending.renewed_by, pending.deadline), (None, Some(deadline)), "the only answer was withdrawn");
+        assert_eq!(bus.ledger.deadlines().await.unwrap().get(thread), Some(&deadline));
+        assert_eq!(log.locked().prompted, 1, "the original prompt still runs");
+
+        let live_seq = queued(&live).await;
+        let pending = bus.ledger.pending(thread).await.unwrap().unwrap();
+        assert_eq!((pending.renewed_by, pending.deadline), (Some(live.id), None));
+        assert!(!bus.ledger.deadlines().await.unwrap().contains_key(thread));
+        assert!(matches!(withdrawal().await, Some(ants_proto::MessageMark::Withdrawn { .. })));
+        let pending = bus.ledger.pending(thread).await.unwrap().unwrap();
+        assert_eq!((pending.renewed_by, pending.deadline), (Some(live.id), None), "a stale withdrawal cannot undo it");
+        assert!(timeout(QUIET, to_boss.next()).await.is_err());
+
+        gate.add_permits(1);
+        let notice = reply_to(&mut to_human, withdrawn.id).await;
+        assert_eq!((notice.in_reply_to, notice.notice), (Some(withdrawn.id), Some(NoticeKind::Withdrawn)));
+        assert_eq!(notice.to, human);
+        bus.until_acked(withdrawn_seq).await;
+        let reply = reply_to(&mut to_lead, live.id).await;
+        assert!(reply.text.ends_with("live after withdrawal"), "{}", reply.text);
+        assert_eq!(reply.turn_budget, 2);
+        bus.until_acked(original_seq).await;
+        bus.until_acked(live_seq).await;
+        assert_eq!(log.locked().prompted, 2, "the withdrawn answer never prompted");
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve_timed(&pool, &ctrl_c, Duration::from_millis(100), Duration::from_secs(10)), check);
+    assert_eq!(bus.unacked().await, 0);
+}
+
 #[tokio::test]
 async fn a_wake_steered_before_output_starts_when_its_takeover_progresses_and_the_takeover_ends_normally() {
     let Some((mut bus, _)) = Bus::start().await else { return };

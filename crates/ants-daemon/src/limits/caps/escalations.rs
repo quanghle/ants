@@ -57,6 +57,17 @@ pub struct Pending {
 pub struct StallReport {
     pub id: String,
     pub earlier: Vec<UserId>,
+    /// The queued leader's answer that cleared this level's deadline, until it starts or is withdrawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) queued_answer: Option<QueuedAnswer>,
+}
+
+/// A queued leader answer and the deadline it can restore if withdrawn before starting.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct QueuedAnswer {
+    pub id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<i64>,
 }
 
 impl Pending {
@@ -66,6 +77,7 @@ impl Pending {
 
     pub fn report_for_climb(&self) -> Option<Box<StallReport>> {
         let mut report = self.stall_report.clone()?;
+        report.queued_answer = None;
         for to in &self.to {
             if !report.earlier.contains(to) {
                 report.earlier.push(to.clone());
@@ -295,13 +307,47 @@ impl Ledger {
     /// thread a fresh allowance and ends the deadline. Returns whether `by`, that message, did (again, when it is
     /// delivered again).
     pub async fn renew(&self, thread: &ThreadId, leader: &UserId, by: Uuid) -> Result<bool> {
+        self.renew_at(thread, leader, by, false).await
+    }
+
+    /// As [`Self::renew`], keeping a queued stall answer's deadline until its turn starts or it is withdrawn.
+    pub async fn renew_queued(&self, thread: &ThreadId, leader: &UserId, by: Uuid) -> Result<bool> {
+        self.renew_at(thread, leader, by, true).await
+    }
+
+    async fn renew_at(&self, thread: &ThreadId, leader: &UserId, by: Uuid, queued: bool) -> Result<bool> {
         self.update(thread, |spent| match &mut spent.escalation {
             Some(p) if p.escalation.is_leader(leader) && !p.at_owner() && p.renewed_by.is_none_or(|id| id == by) => {
                 let changed = p.renewed_by != Some(by) || p.deadline.is_some();
+                if queued
+                    && p.renewed_by != Some(by)
+                    && let Some(report) = p.stall_report.as_mut()
+                {
+                    report.queued_answer = Some(QueuedAnswer { id: by, deadline: p.deadline });
+                }
+                if !queued && let Some(report) = p.stall_report.as_mut() {
+                    report.queued_answer = None;
+                }
                 (p.renewed_by, p.deadline) = (Some(by), None);
                 (forget_spend(spent) || changed, true)
             }
             _ => (false, false),
+        })
+        .await
+    }
+
+    /// A queued leader's `answer` was withdrawn before starting: restore only the renewal that it made, leaving a
+    /// later live answer and another level or report alone. The original deadline is put back in the index.
+    pub async fn restore_queued(&self, thread: &ThreadId, answer: Uuid) -> Result<bool> {
+        self.update(thread, |spent| {
+            let Some(p) = spent.escalation.as_mut() else { return (false, false) };
+            let Some(report) = p.stall_report.as_mut() else { return (false, false) };
+            if p.renewed_by != Some(answer) || report.queued_answer.as_ref().is_none_or(|queued| queued.id != answer) {
+                return (false, false);
+            }
+            let queued = report.queued_answer.take().expect("the queued answer");
+            (p.renewed_by, p.deadline) = (None, queued.deadline);
+            (true, true)
         })
         .await
     }

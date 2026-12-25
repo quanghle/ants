@@ -3,6 +3,8 @@
 //! whose turn asked a human tells the conductor so, and the answer after the human's is the step's reply. A re-ask is
 //! answered as the step is.
 
+use std::sync::Mutex;
+
 use super::*;
 
 /// A step of a run `lead` conducts, asking `text` of dev-a on a fresh thread owned by the human.
@@ -119,13 +121,40 @@ async fn a_leader_s_answer_on_a_trail_step_renews_its_escalation_without_prompti
     }
 }
 
+async fn queued_assistant_question(
+    bus: &Bus,
+    answer: &Envelope,
+    gate: &Arc<Semaphore>,
+    log: &Arc<Mutex<fake::Log>>,
+    deadline: i64,
+) -> u64 {
+    let (ordinary, _) = bus.send_from(ants(["carol"])[0].clone(), &answer.thread_id, "hold:\nordinary").await;
+    until("the ordinary prompt to run", || log.locked().prompted == 1).await;
+    assert!(log.locked().prompts[0].contains(&ordinary.text));
+    let seq = bus::publish_json(&bus.js, answer.subject(), answer, None).await.unwrap();
+    eventually_every(Duration::from_millis(10), WAIT, "the assistant's answer to queue", async || {
+        let listed = queue_with(bus, QueueRequest::new(bus.dev.clone(), ants_test_support::human())).await;
+        listed.messages.iter().any(|m| m.id == answer.id && !m.running)
+    })
+    .await;
+    let pending = bus.ledger.pending(&answer.thread_id).await.unwrap().unwrap();
+    assert_eq!(
+        (pending.renewed_by, pending.deadline),
+        (None, Some(deadline)),
+        "the queued question is still the trail's"
+    );
+    assert_eq!(log.locked().prompted, 1, "the question's answer is not prompted early");
+    gate.add_permits(1);
+    seq
+}
+
 #[tokio::test]
 async fn a_human_step_question_is_not_renewed_by_a_revoked_assistant() {
     use crate::people::humans::TestDevice;
     use crate::trail::TestStep;
     use ants_proto::{AssistantGrant, Escalation, EscalationReason, Question, Questions};
 
-    for standing in [false, true] {
+    for (standing, queued) in [(false, false), (true, false), (false, true), (true, true)] {
         let Some((mut bus, _)) = Bus::start().await else { return };
         let (human, assistant) = (ants_test_support::human(), ants(["pa"])[0].clone());
         let device = TestDevice::default();
@@ -184,11 +213,15 @@ async fn a_human_step_question_is_not_renewed_by_a_revoked_assistant() {
             assert!(!bus.humans.honours_assistant(&human, &assistant, Some(&human)));
         }
         let answer = step.reply(assistant.clone(), "yes", Role::Ant).unwrap().with_escalation(Some(escalation));
-        let seq = bus::publish_json(&bus.js, answer.subject(), &answer, None).await.unwrap();
-        let (launch, log, _) = fake::launch();
+        let (launch, log, gate) = fake::launch();
         let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
         let ctrl_c = Arc::new(Semaphore::new(0));
         let check = async {
+            let seq = if queued {
+                queued_assistant_question(&bus, &answer, &gate, &log, deadline).await
+            } else {
+                bus::publish_json(&bus.js, answer.subject(), &answer, None).await.unwrap()
+            };
             bus.until_acked(seq).await;
             let pending = bus.ledger.pending(&step.thread_id).await.unwrap();
             if standing {
@@ -205,7 +238,7 @@ async fn a_human_step_question_is_not_renewed_by_a_revoked_assistant() {
                     "{notes:?}"
                 );
             }
-            assert_eq!(log.locked().prompted, 0);
+            assert_eq!(log.locked().prompted, usize::from(queued), "only the ordinary prompt ran");
             ctrl_c.add_permits(1);
         };
         tokio::join!(bus.serve(&pool, &ctrl_c), check);

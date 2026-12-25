@@ -4,6 +4,49 @@
 use super::*;
 
 #[tokio::test]
+async fn a_stalled_leader_answer_keeps_the_stored_stall_report_and_its_renewal() {
+    let Some((mut bus, _)) = Bus::start().await else { return };
+    let [lead, boss] = ants(["lead", "boss"]);
+    bus.chain = Chain {
+        escalate_to: vec![lead.clone()],
+        after: Some(Duration::from_secs(30)),
+        turn_budget: 3,
+        ..Chain::default()
+    };
+    bus.put_colony(&lead, std::slice::from_ref(&boss)).await;
+    let [mut to_lead, mut to_boss] = inboxes(&bus, &[lead.clone(), boss.clone()]).await;
+    bus.limits =
+        PromptLimits { stall_report: Some(Duration::from_secs(1)), stall_cancel: None, ..PromptLimits::default() };
+    let thread = ThreadId::generate();
+    let notice = Envelope::on_thread(thread.clone(), bus.dev.clone(), lead.clone(), "No progress");
+    let report_id = format!("escalation-{}-1{}", bus.dev, crate::escalation::STALLED_ID);
+    let stuck = crate::escalation::Stuck::new(ants_proto::EscalationReason::Cap, notice, report_id.clone(), None);
+    let escalator = bus.escalator();
+    escalator.escalate(stuck).await.unwrap();
+    let report = next_envelope(&mut to_lead).await;
+    let carried = report.escalation.as_deref().unwrap().clone();
+    let pending = bus.ledger.pending(&thread).await.unwrap().unwrap();
+    assert_eq!(pending.stall_report.as_ref().unwrap().id, report_id);
+    assert!(pending.deadline.is_some());
+    let mut answer = report.reply(lead.clone(), "go on", Role::Ant).unwrap().with_escalation(Some(carried));
+    assert!(escalator.arrived(&mut answer, Role::Ant).await.unwrap());
+    let pending = bus.ledger.pending(&thread).await.unwrap().unwrap();
+    assert_eq!((pending.renewed_by, pending.deadline), (Some(answer.id), None));
+    let notice = Envelope::on_thread(thread.clone(), bus.dev.clone(), lead.clone(), "The answer's prompt stalled");
+    let second = format!("escalation-{}-2{}", bus.dev, crate::escalation::STALLED_ID);
+    let mut stalled = crate::escalation::Stuck::new(ants_proto::EscalationReason::Cap, notice, second, Some(&answer));
+    stalled.answer = true;
+    let escalated = escalator.escalate(stalled).await.unwrap();
+    assert!(matches!(escalated, crate::escalation::Escalated::Chain { level: 1, leader: ref to, .. } if to == &lead));
+    let pending = bus.ledger.pending(&thread).await.unwrap().unwrap();
+    assert_eq!((pending.renewed_by, pending.deadline), (Some(answer.id), None));
+    assert_eq!(pending.stall_report.as_ref().unwrap().id, report_id);
+    assert_eq!(pending.sent.as_ref().unwrap().id, report_id);
+    assert!(timeout(QUIET, to_lead.next()).await.is_err(), "the answer's stall sent another notice");
+    assert!(timeout(QUIET, to_boss.next()).await.is_err(), "the answer's stall climbed");
+}
+
+#[tokio::test]
 async fn a_spent_cap_hands_the_thread_to_the_human_until_the_human_answers() {
     let Some((mut bus, mut to_human)) = Bus::start().await else { return };
     bus.ledger = Arc::new(Ledger::memory(bus.dev.clone(), Caps { thread_cost: Some(1.0), ..Caps::default() }));
@@ -313,6 +356,58 @@ async fn withdrawing_a_leader_s_answer_keeps_the_allowance_for_a_live_answer() {
 }
 
 #[tokio::test]
+async fn a_queued_leader_answer_to_an_unrelated_cap_waits_for_its_turn() {
+    let Some((mut bus, _)) = Bus::start().await else { return };
+    let [lead, carol] = ants(["lead", "carol"]);
+    bus.chain = Chain { escalate_to: vec![lead.clone()], turn_budget: 3, ..Chain::default() };
+    let [mut to_lead] = inboxes(&bus, std::array::from_ref(&lead)).await;
+    let (launch, log, gate) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let thread = ThreadId::generate();
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        bus.send_from(carol, &thread, "hold:\nordinary").await;
+        until("the ordinary prompt to run", || log.locked().prompted == 1).await;
+        let notice = Envelope::on_thread(thread.clone(), bus.dev.clone(), lead.clone(), "unrelated cap");
+        let escalation = ants_proto::Escalation::new(bus.dev.clone(), thread.clone(), EscalationReason::Cap);
+        let escalation = match escalation.up(std::slice::from_ref(&lead), 3) {
+            ants_proto::Hop::Chain { escalation, .. } => *escalation,
+            ants_proto::Hop::Owner(_) => panic!("the cap has a leader"),
+        };
+        let deadline = chrono::Utc::now().timestamp_millis() + 60_000;
+        let pending = crate::limits::caps::Pending::of(
+            escalation.clone(),
+            vec![lead.clone()],
+            Some(deadline),
+            &notice,
+            "unrelated cap".to_owned(),
+        );
+        bus.ledger.set_pending(&thread, Some(pending)).await.unwrap();
+        let mut answer = notice.reply(lead.clone(), "go on", Role::Ant).unwrap().with_escalation(Some(escalation));
+        answer.turn_budget = 0;
+        let seq = bus::publish_json(&bus.js, answer.subject(), &answer, None).await.unwrap();
+        eventually_every(Duration::from_millis(10), WAIT, "the unrelated answer to queue", async || {
+            let listed = queue_with(&bus, QueueRequest::new(bus.dev.clone(), ants_test_support::human())).await;
+            listed.messages.iter().any(|m| m.id == answer.id && !m.running)
+        })
+        .await;
+        let pending = bus.ledger.pending(&thread).await.unwrap().unwrap();
+        assert_eq!((pending.renewed_by, pending.deadline), (None, Some(deadline)));
+        assert_eq!(log.locked().prompted, 1);
+        gate.add_permits(1);
+        let reply = next_envelope(&mut to_lead).await;
+        assert_eq!(reply.turn_budget, 2, "the queued answer gets a fresh budget at its turn");
+        assert!(reply.text.ends_with("go on"), "{}", reply.text);
+        bus.until_acked(seq).await;
+        let pending = bus.ledger.pending(&thread).await.unwrap().unwrap();
+        assert_eq!((pending.renewed_by, pending.deadline), (Some(answer.id), None));
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert_eq!(bus.unacked().await, 0);
+}
+
+#[tokio::test]
 async fn answers_to_an_ant_held_for_capacity_neither_grow_its_queue_nor_climb() {
     let Some((mut bus, mut to_human)) = Bus::start().await else { return };
     bus.limits.stall_report = Some(Duration::from_secs(1));
@@ -389,6 +484,114 @@ async fn answers_to_an_ant_held_for_capacity_neither_grow_its_queue_nor_climb() 
     assert!(timeout(Duration::from_millis(50), to_boss.next()).await.is_err(), "nothing climbed to boss");
     let pending = bus.ledger.pending(&thread).await.unwrap().expect("the escalation is kept");
     assert_eq!((pending.escalation.level, pending.to), (1, vec![lead]));
+}
+
+#[tokio::test]
+async fn an_ordinary_leader_answer_waits_for_its_turn_behind_a_running_prompt() {
+    let Some((mut bus, _)) = Bus::start().await else { return };
+    let [lead, carol] = ants(["lead", "carol"]);
+    bus.chain = Chain { escalate_to: vec![lead.clone()], after: None, ..Chain::default() };
+    let [mut to_lead] = inboxes(&bus, std::array::from_ref(&lead)).await;
+    let (launch, log, gate) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let thread = ThreadId::generate();
+    bus.send_spent(&carol, &thread, "stuck", None).await;
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        let notice = next_envelope(&mut to_lead).await;
+        let carried = notice.escalation.as_deref().unwrap();
+        bus.send_from(carol, &thread, "hold ordinary").await;
+        until("the unrelated prompt to run", || log.locked().prompted == 1).await;
+        let answer =
+            notice.reply(lead.clone(), "ordinary answer", Role::Ant).unwrap().with_escalation(Some(carried.clone()));
+        bus::publish_json(&bus.js, answer.subject(), &answer, None).await.unwrap();
+        eventually_every(Duration::from_millis(10), WAIT, "the ordinary answer to wait in hand", async || {
+            queue_with(&bus, QueueRequest::new(bus.dev.clone(), ants_test_support::human()))
+                .await
+                .messages
+                .iter()
+                .any(|message| message.id == answer.id)
+        })
+        .await;
+        let pending = bus.ledger.pending(&thread).await.unwrap().unwrap();
+        assert!(pending.stall_report.is_none());
+        assert_eq!(pending.renewed_by, None);
+        gate.add_permits(1);
+        eventually_every(Duration::from_millis(10), WAIT, "the ordinary answer to renew at its turn", async || {
+            bus.ledger.pending(&thread).await.unwrap().is_some_and(|pending| pending.renewed_by == Some(answer.id))
+        })
+        .await;
+        until("the ordinary answer to be prompted", || {
+            log.locked().answered.iter().any(|text| text == "ordinary answer")
+        })
+        .await;
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert_eq!(bus.unacked().await, 0);
+}
+
+#[tokio::test]
+async fn queued_answers_to_repeated_stall_reports_settle_each_level_before_the_running_prompt_ends() {
+    let Some((mut bus, mut to_human)) = Bus::start().await else { return };
+    bus.limits = PromptLimits {
+        stall_report: Some(Duration::from_millis(250)),
+        stall_cancel: Some(Duration::from_secs(30)),
+        ..PromptLimits::default()
+    };
+    let [lead, boss, dev_b] = ants(["lead", "boss", "dev-b"]);
+    bus.chain = Chain { escalate_to: vec![lead.clone()], after: Some(Duration::from_secs(600)), ..Chain::default() };
+    bus.put_colony(&lead, std::slice::from_ref(&boss)).await;
+    let [mut to_lead, mut to_boss] = inboxes(&bus, &[lead.clone(), boss.clone()]).await;
+    let (launch, log, gate) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let thread = ThreadId::generate();
+    bus.send_from(dev_b, &thread, "hold tools 1 hold-again").await;
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        for n in 1..=2 {
+            let report = next_envelope(&mut to_lead).await;
+            assert!(report.text.contains("The prompt shows no progress"), "{}", report.text);
+            let carried = report.escalation.as_deref().unwrap();
+            assert_eq!((carried.level, &carried.leader), (1, &lead));
+            let pending = bus.ledger.pending(&thread).await.unwrap().unwrap();
+            assert!(pending.deadline.is_some());
+            assert!(pending.stall_report.as_ref().unwrap().id.ends_with(&format!("-{n}-stalled")));
+
+            let answer = report
+                .reply(lead.clone(), format!("answer {n}"), Role::Ant)
+                .unwrap()
+                .with_escalation(Some(carried.clone()));
+            let id = answer.id;
+            bus::publish_json(&bus.js, answer.subject(), &answer, None).await.unwrap();
+            eventually_every(
+                Duration::from_millis(10),
+                WAIT,
+                "the queued leader answer to settle the report",
+                async || bus.ledger.pending(&thread).await.unwrap().is_some_and(|p| p.renewed_by == Some(id)),
+            )
+            .await;
+            let pending = bus.ledger.pending(&thread).await.unwrap().unwrap();
+            assert_eq!(pending.deadline, None);
+            assert!(!bus.ledger.deadlines().await.unwrap().contains_key(&thread));
+            assert_eq!(log.locked().prompted, 1, "the original prompt still runs");
+            if n == 1 {
+                gate.add_permits(1);
+                let recovered = next_envelope(&mut to_lead).await;
+                assert_eq!(recovered.notice, Some(NoticeKind::Stalled));
+                assert!(recovered.text.contains("made progress again"), "{}", recovered.text);
+            } else {
+                gate.add_permits(1);
+            }
+        }
+        assert!(timeout(QUIET, to_boss.next()).await.is_err());
+        assert!(timeout(QUIET, to_human.next()).await.is_err());
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert_eq!(bus.unacked().await, 0);
 }
 
 #[tokio::test]

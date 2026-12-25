@@ -42,7 +42,7 @@ fn step_from(ant: &str, origin: Option<&str>, carried: Option<&Escalation>, pend
     let (ant, origin, thread) = (p(ant), origin.map(p), t());
     let fresh =
         Fresh { ant: &ant, origin: origin.as_ref(), thread: &thread, reason: EscalationReason::Cap, answer: false };
-    next_step(fresh, None, carried, pending)
+    next_step(fresh, None, "e-1", carried, pending)
 }
 
 fn climbs(from: Escalation) -> Step {
@@ -325,6 +325,142 @@ async fn a_cut_of_the_leader_s_answer_keeps_the_level_and_sends_nothing() {
     // The same cut of a message that is no answer of the leader's climbs.
     let other = Stuck { answer: false, ..cut("e-3", None) };
     assert_eq!(escalator.escalate(other).await.unwrap(), Escalated::Owner(p("alice")));
+}
+
+#[tokio::test]
+async fn a_repeated_stall_keeps_its_deadline_and_its_answer_settles_it_across_a_restart() {
+    let (escalator, sent) = recording(&["lead"]);
+    let id = "escalation-dev-a-7-1-stalled";
+    let second_id = "escalation-dev-a-7-2-stalled";
+    let report = |id: &str| stuck_on(EscalationReason::Cap, id);
+    let first = escalator.escalate(report(id)).await.unwrap();
+    assert!(escalator.ledger.pending(&t()).await.unwrap().unwrap().stall_report.is_some());
+    assert!(escalator.withdraw(&t(), id, None).await.unwrap());
+    assert!(escalator.ledger.pending(&t()).await.unwrap().is_none());
+    assert_eq!(escalator.escalate(report(second_id)).await.unwrap(), first);
+    let deadline = now_ms() + millis(Duration::from_secs(30));
+    let mut pending = escalator.ledger.pending(&t()).await.unwrap().unwrap();
+    pending.deadline = Some(deadline);
+    escalator.ledger.set_pending(&t(), Some(pending.clone())).await.unwrap();
+    assert_eq!(escalator.escalate(report(second_id)).await.unwrap(), first);
+    assert_eq!(escalator.ledger.pending(&t()).await.unwrap().unwrap().deadline, Some(deadline));
+    assert_eq!(sent.lock().unwrap().len(), 3, "the same report retries under its own id");
+    let carried = pending.escalation;
+
+    let (restarted, sent) = recording(&["lead"]);
+    let ledger = escalator.ledger.clone();
+    let restarted = Escalator { ledger, ..restarted };
+    let mut answer = Envelope::on_thread(t(), p("lead"), p("dev-a"), "go on").with_escalation(Some(carried.clone()));
+    assert!(restarted.arrived(&mut answer, Role::Ant).await.unwrap());
+    let pending = restarted.ledger.pending(&t()).await.unwrap().unwrap();
+    assert_eq!((pending.renewed_by, pending.deadline), (Some(answer.id), None));
+    assert!(restarted.arrived(&mut answer, Role::Ant).await.unwrap(), "same delivery settles once");
+    let mut another = Envelope::on_thread(t(), p("lead"), p("dev-a"), "another answer").with_escalation(Some(carried));
+    assert!(!restarted.arrived(&mut another, Role::Ant).await.unwrap(), "a distinct answer cannot renew twice");
+    assert_eq!(restarted.escalate(report(second_id)).await.unwrap(), first, "the same report cannot climb");
+    assert_eq!(sent.lock().unwrap().len(), 1, "one resend to the same level");
+    let pending = restarted.ledger.pending(&t()).await.unwrap().unwrap();
+    assert_eq!((pending.escalation.level, pending.renewed_by, pending.deadline), (1, Some(answer.id), None));
+    assert!(restarted.withdraw(&t(), second_id, None).await.unwrap());
+    assert!(restarted.ledger.pending(&t()).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_withdrawn_queued_stall_answer_restores_its_deadline_across_restart_but_not_a_later_renewal() {
+    for deadline in [Some(now_ms() + millis(Duration::from_secs(30))), None] {
+        let (escalator, _) = recording(&["lead"]);
+        let id = "escalation-dev-a-7-1-stalled";
+        escalator.escalate(stuck_on(EscalationReason::Cap, id)).await.unwrap();
+        let mut pending = escalator.ledger.pending(&t()).await.unwrap().unwrap();
+        pending.deadline = deadline;
+        escalator.ledger.set_pending(&t(), Some(pending.clone())).await.unwrap();
+        let mut answer =
+            Envelope::on_thread(t(), p("lead"), p("dev-a"), "queued").with_escalation(Some(pending.escalation.clone()));
+        assert_eq!(escalator.queued_stall_answer(&mut answer, Role::Ant).await.unwrap(), Some(true));
+        assert_eq!(escalator.queued_stall_answer(&mut answer, Role::Ant).await.unwrap(), Some(true));
+        escalator.escalate(stuck_on(EscalationReason::Cap, id)).await.unwrap();
+        let pending = escalator.ledger.pending(&t()).await.unwrap().unwrap();
+        assert_eq!((pending.renewed_by, pending.deadline), (Some(answer.id), None));
+
+        let (restarted, _) = recording(&["lead"]);
+        let restarted = Escalator { ledger: escalator.ledger.clone(), ..restarted };
+        assert!(!restarted.withdrawn_answer(&t(), Uuid::new_v4()).await.unwrap());
+        assert!(restarted.withdrawn_answer(&t(), answer.id).await.unwrap());
+        assert!(!restarted.withdrawn_answer(&t(), answer.id).await.unwrap());
+        let pending = restarted.ledger.pending(&t()).await.unwrap().unwrap();
+        assert_eq!((pending.renewed_by, pending.deadline), (None, deadline));
+        assert_eq!(restarted.ledger.deadlines().await.unwrap().get(&t()).copied(), deadline);
+
+        let mut live =
+            Envelope::on_thread(t(), p("lead"), p("dev-a"), "live").with_escalation(Some(pending.escalation.clone()));
+        assert!(restarted.arrived(&mut live, Role::Ant).await.unwrap());
+        assert!(!restarted.withdrawn_answer(&t(), answer.id).await.unwrap());
+        let pending = restarted.ledger.pending(&t()).await.unwrap().unwrap();
+        assert_eq!((pending.renewed_by, pending.deadline), (Some(live.id), None));
+        assert!(!restarted.ledger.deadlines().await.unwrap().contains_key(&t()));
+    }
+}
+
+#[tokio::test]
+async fn a_second_stall_report_after_recovery_gets_a_fresh_deadline_and_its_leader_answer_stops_it() {
+    let (mut escalator, sent) = recording(&["lead"]);
+    escalator.chain.after = Some(Duration::from_secs(10));
+    let report = |n| stuck_on(EscalationReason::Cap, &format!("e-1-{n}{STALLED_ID}"));
+    assert_eq!(
+        escalator.escalate(report(1)).await.unwrap(),
+        Escalated::Chain { level: 1, leader: p("lead"), to: vec![p("lead")] }
+    );
+    let first = escalator.ledger.pending(&t()).await.unwrap().unwrap();
+    assert!(first.deadline.is_some());
+    let mut answer =
+        Envelope::on_thread(t(), p("lead"), p("dev-a"), "first answer").with_escalation(Some(first.escalation.clone()));
+    assert!(escalator.arrived(&mut answer, Role::Ant).await.unwrap());
+    assert_eq!(escalator.ledger.pending(&t()).await.unwrap().unwrap().deadline, None);
+    assert!(escalator.withdraw(&t(), &first.stall_report.unwrap().id, None).await.unwrap());
+
+    escalator.escalate(report(2)).await.unwrap();
+    let second = escalator.ledger.pending(&t()).await.unwrap().unwrap();
+    assert_eq!(second.escalation.level, 1);
+    assert_eq!(second.renewed_by, None);
+    assert!(second.deadline.is_some());
+    assert!(second.stall_report.as_ref().unwrap().id.ends_with(&format!("-2{STALLED_ID}")));
+    assert_eq!(sent.lock().unwrap().len(), 2, "both distinct reports go to the leader");
+    let deadline = second.deadline;
+    escalator.escalate(report(2)).await.unwrap();
+    assert_eq!(escalator.ledger.pending(&t()).await.unwrap().unwrap().deadline, deadline, "a retry keeps its deadline");
+    let mut answer = Envelope::on_thread(t(), p("lead"), p("dev-a"), "second answer")
+        .with_escalation(Some(second.escalation.clone()));
+    assert!(escalator.arrived(&mut answer, Role::Ant).await.unwrap());
+    assert_eq!(escalator.ledger.pending(&t()).await.unwrap().unwrap().deadline, None);
+    escalator.overdue().await.unwrap();
+    assert_eq!(sent.lock().unwrap().len(), 3, "the retry alone, and no climb");
+}
+
+#[tokio::test]
+async fn an_unanswered_stall_report_waits_until_recovery_before_the_next_distinct_report() {
+    let (mut escalator, sent) = recording(&["lead"]);
+    escalator.chain.after = Some(Duration::from_secs(10));
+    let report = |n| stuck_on(EscalationReason::Cap, &format!("e-1-{n}{STALLED_ID}"));
+    escalator.escalate(report(1)).await.unwrap();
+    let mut pending = escalator.ledger.pending(&t()).await.unwrap().unwrap();
+    pending.deadline = Some(1);
+    escalator.ledger.set_pending(&t(), Some(pending)).await.unwrap();
+
+    let mut second = report(2);
+    second.notice.text = "second report".to_owned();
+    escalator.escalate(second.clone()).await.unwrap();
+    let pending = escalator.ledger.pending(&t()).await.unwrap().unwrap();
+    assert_eq!(pending.sent.as_ref().unwrap().id, format!("e-1-1{STALLED_ID}"));
+    assert_eq!(pending.deadline, Some(1), "a distinct report does not replace an unanswered report");
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    assert!(escalator.withdraw(&t(), &pending.stall_report.unwrap().id, None).await.unwrap());
+    escalator.escalate(second).await.unwrap();
+    let pending = escalator.ledger.pending(&t()).await.unwrap().unwrap();
+    assert_eq!(pending.escalation.level, 1);
+    assert_eq!(pending.sent.as_ref().unwrap().id, format!("e-1-2{STALLED_ID}"));
+    assert_eq!(pending.summary, "second report");
+    assert!(pending.deadline.is_some_and(|deadline| deadline > 1));
+    assert_eq!(sent.lock().unwrap().len(), 2);
 }
 
 /// Stuck on a daily or pool cap, which 00:00 UTC renews, under message id `id`.

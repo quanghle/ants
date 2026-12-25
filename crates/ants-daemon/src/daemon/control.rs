@@ -286,6 +286,7 @@ impl Inbox<'_> {
                 let found = self.marks.attempts.withdraw(&message, by, Some(human)).await?;
                 match found {
                     None => {
+                        self.escalator.withdrawn_answer(thread, message).await?;
                         tracing::info!(%thread, %by, %human, %message, "withdrew a message for an assistant's human");
                         let text = format!(
                             "[ants] {by}, as the assistant of {human}, withdrew message {message} from the queue of \
@@ -296,6 +297,7 @@ impl Inbox<'_> {
                     Some(MessageMark::Withdrawn { by: was, on_behalf_of: Some(for_human), .. })
                         if &was == by && &for_human == human =>
                     {
+                        self.escalator.withdrawn_answer(thread, message).await?;
                         (request.answer(true), None)
                     }
                     Some(mark) => (request.found(mark), None),

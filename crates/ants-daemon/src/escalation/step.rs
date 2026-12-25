@@ -41,6 +41,7 @@ pub(super) struct Fresh<'a> {
 pub(super) fn next_step(
     fresh: Fresh<'_>,
     request_id: Option<Uuid>,
+    id: &str,
     carried: Option<&Escalation>,
     pending: Option<&Pending>,
 ) -> Step {
@@ -52,6 +53,8 @@ pub(super) fn next_step(
         (Some(c), Some(p)) if answer && c.level <= p.escalation.level => Step::Wait(Box::new(p.clone())),
         (Some(c), Some(p)) if c.level > p.escalation.level => Step::Climb(retarget(c)),
         (Some(c), None) if c.stuck != *ant => Step::Climb(retarget(c)),
+        // A retry of the same stall report keeps the answered level; another issue after that answer climbs.
+        (_, Some(p)) if p.is_stall_report(id) && p.renewed_by.is_some() => Step::Again(Box::new(p.clone())),
         (_, Some(p)) if p.renewed_by.is_some() => Step::Climb(retarget(&p.escalation)),
         (_, Some(p)) => Step::Again(Box::new(p.clone())),
         _ => Step::Climb(retarget(&Escalation::new_from(ant.clone(), thread.clone(), reason, origin))),

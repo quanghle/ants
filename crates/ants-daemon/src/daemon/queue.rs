@@ -8,8 +8,8 @@ use std::fmt::Display;
 use std::time::Duration;
 
 use ants_proto::{
-    ConsumerPlace, LogSeq, NoReplyWhy, QueueRequest, QueuedMessage, State, StatusUpdate, ThreadId, Timeline,
-    TimelineEntry, UserId, Uuid, subject,
+    ConsumerPlace, EscalationReason, LogSeq, NoReplyWhy, QueueRequest, QueuedMessage, State, StatusUpdate, ThreadId,
+    Timeline, TimelineEntry, UserId, Uuid, subject,
 };
 use anyhow::{Context as _, Result};
 use async_nats::jetstream;
@@ -233,13 +233,11 @@ impl Inbox<'_> {
                 () = channels.changed() => {}
                 // Each tick also has the loop look again at what no event tells, such as a pause from the start.
                 _ = evict.tick() => {
-                    if evicting.is_terminated() {
-                        evicting = self.pool.check_idle().boxed().fuse();
-                    }
+                    self.evict_idle(&mut evicting);
                     self.report_spend_cap().await;
                 }
                 () = &mut evicting => {}
-                _ = progress.tick() => ack_progress(&threads, self.holds.junk.messages()).await,
+                _ = progress.tick() => self.progressed(&threads).await,
                 () = sleep_until(retry_deadline), if retry_deadline.is_some() => {
                     give_up_retries(&mut threads);
                     ready = Ready::All;
@@ -438,7 +436,7 @@ impl Inbox<'_> {
         } else {
             crate::sync::boxed(|| self.admit(&msg)).await
         };
-        let incoming = incoming?;
+        let mut incoming = incoming?;
         let thread = incoming.envelope.thread_id.clone();
         let t = threads.entry(thread.clone()).or_default();
         if t.holds(stream_seq(&msg)) {
@@ -448,6 +446,38 @@ impl Inbox<'_> {
                 self.holds.uncounted.add(info.stream_sequence, info.delivered);
             }
             return None;
+        }
+        if t.busy
+            && incoming.post.is_none()
+            && let Some(carried) = escalation::leader_answer(self.ant, &incoming.envelope)
+            && (carried.reason != EscalationReason::Question || carried.assistant_of.is_none())
+        {
+            // A running prompt can report again or reach its deadline before the answer's turn. Settle only a stall
+            // now; leave the message in hand, unstarted and withdrawable, for its own turn.
+            if let Err(e) = self.restore_withdrawn_stall_answers(&thread, &t.waiting).await {
+                tracing::warn!(%thread, error = format!("{e:#}"), "restoring withdrawn queued stall answers");
+                bus::nak(&msg, Some(self.pacing.retry_delay)).await;
+                return None;
+            }
+            let settled = match self.marks.attempts.withdrawn_or_finished(&incoming.envelope).await {
+                Ok(settled) => !settled && !self.settled(&incoming.envelope).await,
+                Err(e) => {
+                    tracing::warn!(%thread, error = format!("{e:#}"), "reading whether the leader's answer was settled");
+                    bus::nak(&msg, Some(self.pacing.retry_delay)).await;
+                    return None;
+                }
+            };
+            if settled {
+                let sender = self.humans.sender_role(&incoming.envelope);
+                match self.escalator.queued_stall_answer(&mut incoming.envelope, sender).await {
+                    Ok(renewed) => incoming.early_answer = renewed,
+                    Err(e) => {
+                        tracing::warn!(%thread, error = format!("{e:#}"), "settling the queued leader's answer");
+                        bus::nak(&msg, Some(self.pacing.retry_delay)).await;
+                        return None;
+                    }
+                }
+            }
         }
         // A delivery again of a message settled already, its ack lost, only waits its turn to be acked.
         let settled = t.busy && self.steers(&incoming) && self.settled(&incoming.envelope).await;
@@ -490,6 +520,37 @@ impl Inbox<'_> {
             }
         }
         Some(thread)
+    }
+
+    fn evict_idle<'a>(&'a self, evicting: &mut Waiting<'a>) {
+        if evicting.is_terminated() {
+            *evicting = self.pool.check_idle().boxed().fuse();
+        }
+    }
+
+    /// The inbox progressed: tell queued messages, and restore any queued leader answer withdrawn directly meanwhile.
+    async fn progressed(&self, threads: &HashMap<ThreadId, Thread>) {
+        ack_progress(threads, self.holds.junk.messages()).await;
+        for (thread, t) in threads {
+            if let Err(e) = self.restore_withdrawn_stall_answers(thread, &t.waiting).await {
+                tracing::warn!(%thread, error = format!("{e:#}"), "restoring a withdrawn queued stall answer");
+            }
+        }
+    }
+
+    /// A human can withdraw directly in the attempts bucket while the prompt is still running. Reconcile queued
+    /// leader answers at admission and while the inbox keeps their deliveries in hand, not only when their turns come.
+    async fn restore_withdrawn_stall_answers(&self, thread: &ThreadId, waiting: &VecDeque<InHand>) -> Result<()> {
+        for (incoming, _) in waiting {
+            let envelope = &incoming.envelope;
+            if incoming.post.is_none()
+                && escalation::leader_answer(self.ant, envelope).is_some()
+                && self.marks.attempts.withdrawn(&envelope.id).await?
+            {
+                self.escalator.withdrawn_answer(thread, envelope.id).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Whether an earlier delivery of `envelope` left its reply stored, or its dead letter kept on the machine: the

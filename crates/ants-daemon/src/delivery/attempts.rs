@@ -147,6 +147,14 @@ impl Attempts {
         })
     }
 
+    /// Whether `envelope` was withdrawn or an earlier delivery finished it, without marking it started.
+    pub async fn withdrawn_or_finished(&self, envelope: &Envelope) -> Result<bool> {
+        let key = message_mark_key(&self.ant, &envelope.id);
+        let Some(value) = self.kv.get(&key).await.context("reading the message's mark")? else { return Ok(false) };
+        let mark: MessageMark = serde_json::from_slice(&value).context("reading the message's mark")?;
+        Ok(matches!(mark, MessageMark::Withdrawn { .. } | MessageMark::Finished { .. }))
+    }
+
     /// Mark `envelope`, started, as awaiting a retry after a failed attempt ([`MessageMark::Retrying`]), right before
     /// handing it back for one or holding it for `held`, a sign-in or a provider limit, so it can be withdrawn until it
     /// is taken up again. A failure only leaves it started.
@@ -221,6 +229,17 @@ impl Attempts {
         on_behalf_of: Option<&UserId>,
     ) -> Result<Option<MessageMark>> {
         withdraw(&self.kv, &self.ant, message, by, on_behalf_of).await
+    }
+
+    /// Whether a human withdrew `message` before the daemon took it up.
+    pub async fn withdrawn(&self, message: &Uuid) -> Result<bool> {
+        let Some(value) =
+            self.kv.get(message_mark_key(&self.ant, message)).await.context("reading the message's mark")?
+        else {
+            return Ok(false);
+        };
+        let mark: MessageMark = serde_json::from_slice(&value).context("reading the message's mark")?;
+        Ok(matches!(mark, MessageMark::Withdrawn { .. }))
     }
 
     /// Mark `envelope`, acked or dead-lettered, as finished, so a withdrawal tells so. A failure only leaves it started.
@@ -588,6 +607,28 @@ mod tests {
     async fn mark_of(kv: &DirectKv, ant: &UserId, envelope: &Envelope) -> Option<MessageMark> {
         let found = kv.get(message_mark_key(ant, &envelope.id)).await.unwrap();
         found.map(|found| serde_json::from_slice(&found).unwrap())
+    }
+
+    #[tokio::test]
+    async fn unreadable_message_marks_fail_settlement_checks() {
+        let Some(server) = NatsServer::start() else { return };
+        let (human, ant): (UserId, UserId) = (ants_test_support::human(), "dev-a".parse().unwrap());
+        let (_, js) = crate::bus::connect(&server.url, None, None, &human, "test").await.unwrap();
+        let kv = crate::bus::ensure_attempts(&js, None, &ant).await.unwrap();
+        let attempts = Attempts::new(kv.clone(), ant.clone());
+        let message = Envelope::new(human, ant.clone(), "unreadable");
+        assert!(!attempts.withdrawn_or_finished(&message).await.unwrap());
+        assert!(!attempts.withdrawn(&message.id).await.unwrap());
+        kv.put(message_mark_key(&ant, &message.id), b"not JSON".to_vec()).await.unwrap();
+        assert!(
+            attempts
+                .withdrawn_or_finished(&message)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("reading the message's mark")
+        );
+        assert!(attempts.withdrawn(&message.id).await.unwrap_err().to_string().contains("reading the message's mark"));
     }
 
     /// A consumer created again delivers messages answered long ago; `ants dead replay` stores one again.

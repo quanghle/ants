@@ -200,8 +200,9 @@ impl Stuck {
     /// escalation.
     pub fn new(reason: EscalationReason, notice: Envelope, id: String, about: Option<&Envelope>) -> Self {
         let carried = about.and_then(|e| e.escalation.as_deref().cloned());
-        let stall_report =
-            id.ends_with(STALLED_ID).then(|| Box::new(StallReport { id: id.clone(), earlier: Vec::new() }));
+        let stall_report = id
+            .ends_with(STALLED_ID)
+            .then(|| Box::new(StallReport { id: id.clone(), earlier: Vec::new(), queued_answer: None }));
         Self {
             reason,
             request_id: None,
@@ -400,7 +401,7 @@ impl Escalator {
             reason: stuck.reason,
             answer: stuck.answer,
         };
-        let step = next_step(fresh, stuck.request_id, stuck.carried.as_ref(), pending.as_ref());
+        let step = next_step(fresh, stuck.request_id, &stuck.id, stuck.carried.as_ref(), pending.as_ref());
         tracing::info!(%thread, reason = stuck.reason.as_str(), ?step, "escalating");
         match step {
             Step::Again(pending) if !pending.at_owner() && !self.assistant_leads(&pending.escalation).await => {
@@ -416,7 +417,12 @@ impl Escalator {
                 Ok((waiting(*pending, &stuck), None))
             }
             Step::Again(pending) => {
-                let pending = Pending { stall_report: stuck.stall_report.clone(), ..*pending };
+                let report = if stuck.stall_report.as_ref().is_some_and(|report| pending.is_stall_report(&report.id)) {
+                    pending.stall_report.clone()
+                } else {
+                    stuck.stall_report.clone()
+                };
+                let pending = Pending { stall_report: report, ..*pending };
                 self.send_pending(pending, &stuck).await
             }
             Step::Climb(from) => {
@@ -499,21 +505,60 @@ impl Escalator {
             }
             return Ok(false);
         }
-        let Some(carried) = envelope.escalation.as_deref() else { return Ok(false) };
+        let Some(carried) = envelope.escalation.as_deref().cloned() else { return Ok(false) };
         if carried.thread_id != thread || !carried.is_leader(&envelope.from) {
             return Ok(false);
         }
         let _busy = self.busy.lock().await;
+        self.renew_answer(envelope, &carried, false).await
+    }
+
+    /// The leader's answer to the pending stall report, at admission behind a running prompt: `None` for an
+    /// unrelated escalation, `Some(false)` when another answer already settled this level. The trail's own
+    /// assistant questions are not stall reports. Only the report is settled; its message still waits its turn.
+    pub async fn queued_stall_answer(&self, envelope: &mut Envelope, sender: Role) -> Result<Option<bool>> {
+        let Some(carried) = leader_answer(&self.ant, envelope).filter(|e| e.reason == EscalationReason::Cap).cloned()
+        else {
+            return Ok(None);
+        };
+        if sender.is_human() {
+            return Ok(None);
+        }
+        let _busy = self.busy.lock().await;
+        let pending = self.ledger.pending(&envelope.thread_id).await?;
+        if !pending.is_some_and(|p| p.stall_report.is_some() && p.escalation.level == carried.level) {
+            return Ok(None);
+        }
+        Ok(Some(self.renew_answer(envelope, &carried, true).await?))
+    }
+
+    /// Renew the escalation the leader's `envelope` answers, under the escalator's lock.
+    async fn renew_answer(&self, envelope: &mut Envelope, carried: &Escalation, queued: bool) -> Result<bool> {
+        let thread = &envelope.thread_id;
         if carried.stuck == self.ant {
             // The leader of a level a member climbed to, should its notice not have come first.
-            self.ledger.climbed(&thread, carried, members_at(carried).to_vec(), None).await?;
+            self.ledger.climbed(thread, carried, members_at(carried).to_vec(), None).await?;
         }
-        let renewed = self.ledger.renew(&thread, &envelope.from, envelope.id).await?;
+        let renewed = if queued {
+            self.ledger.renew_queued(thread, &envelope.from, envelope.id).await?
+        } else {
+            self.ledger.renew(thread, &envelope.from, envelope.id).await?
+        };
         if renewed {
             tracing::info!(%thread, leader = %envelope.from, "the leader answered the escalation; fresh budget");
             envelope.turn_budget = self.chain.turn_budget;
         }
         Ok(renewed)
+    }
+
+    /// `answer` was withdrawn before its turn: restore only its queued renewal of the current stall report.
+    pub async fn withdrawn_answer(&self, thread: &ThreadId, answer: Uuid) -> Result<bool> {
+        let _busy = self.busy.lock().await;
+        let restored = self.ledger.restore_queued(thread, answer).await?;
+        if restored {
+            self.deadline_set.notify_one();
+        }
+        Ok(restored)
     }
 
     /// Tell the human the thread's escalation `ended` had reached, if it reached one, that another human answered it

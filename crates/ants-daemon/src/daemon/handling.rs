@@ -561,6 +561,9 @@ impl Inbox<'_> {
         let envelope = &incoming.envelope;
         let thread = &envelope.thread_id;
         tracing::info!(%thread, %by, ?on_behalf_of, message = %envelope.id, "acking a withdrawn message unprompted");
+        if crate::escalation::leader_answer(self.ant, envelope).is_some() {
+            self.escalator.withdrawn_answer(thread, envelope.id).await?;
+        }
         let ant = self.ant;
         // A failed attempt leaves its marker, to warn the retry.
         let before = match (withdrawal.held, self.marks.attempts.get(seq, envelope).await) {
@@ -648,8 +651,8 @@ impl Inbox<'_> {
             && incoming.post.is_none()
             && !question
             && crate::escalation::leader_answer(self.ant, &incoming.envelope).is_some();
-        let mut renewed = false;
-        if leader {
+        let mut renewed = incoming.early_answer.unwrap_or(false);
+        if leader && incoming.early_answer != Some(true) {
             renewed = self.escalator.arrived(&mut incoming.envelope, sender).await?;
         }
         if let Some(trails) = &self.trails
@@ -677,7 +680,7 @@ impl Inbox<'_> {
         if incoming.post.is_none() && !sender.is_human() && self.escalator.took_climb(&incoming.envelope).await? {
             return Ok(Arrival::Quiet);
         }
-        if !leader {
+        if !leader && incoming.early_answer != Some(true) {
             renewed = self.escalator.arrived(&mut incoming.envelope, sender).await?;
         }
         self.narrow(incoming, sender).await?;

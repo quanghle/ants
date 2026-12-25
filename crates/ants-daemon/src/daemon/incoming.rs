@@ -22,6 +22,9 @@ pub(super) struct Incoming {
     /// The channel the answer goes to instead of the sender's inbox: that of the thread, when the message is the
     /// escalation leader's reply that renewed it ([`super::Inbox::arrived`]).
     pub(super) resume: Option<ChannelId>,
+    /// Whether this leader's answer renewed the stall while queued; `false` lets its turn retry if that renewal
+    /// was withdrawn meanwhile.
+    pub(super) early_answer: Option<bool>,
     /// The channel the answer is posted to instead of left on the thread: that of the task's thread, when the message
     /// is ants' wake or a forge notice on a live attempt's channel thread ([`ants_proto::TaskThread::channel`]).
     pub(super) task_channel: Option<ChannelId>,
