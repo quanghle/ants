@@ -27,6 +27,10 @@ use crate::channel::reads::ChannelReads;
 use crate::live::maybe;
 use crate::messages::inbox::{Inbox, Select};
 
+mod boards;
+use boards::Cursor;
+pub use boards::{BoardChanges, BoardRead};
+
 /// How often the read markers are read, for what other devices of the human marked read.
 const MARKER_EVERY: Duration = Duration::from_secs(5);
 /// How often the channels' notify levels, the teams, the task boards and the reactions are read, and the channels and
@@ -61,6 +65,9 @@ pub enum Read {
     Teams(Result<Option<TeamDirectory>>),
     /// The task boards and their tasks, once read: never on a bus without them.
     Boards(Boards),
+    /// The changed records of the task boards, or a failed read of an existing board.
+    BoardChanges(BoardChanges),
+    BoardsFailed(anyhow::Error),
     /// The human's notify levels of the channels.
     Levels(Levels),
     /// The thread's messages were marked read, or not.
@@ -92,7 +99,9 @@ pub struct Reads {
     stale: bool,
     directory: Option<LocalBoxFuture<'static, Result<Directory>>>,
     teams: Option<LocalBoxFuture<'static, Result<Option<TeamDirectory>>>>,
-    boards: Option<LocalBoxFuture<'static, Result<Boards>>>,
+    boards: Option<LocalBoxFuture<'static, Result<BoardRead>>>,
+    board_cursor: Option<Cursor>,
+    boards_again: bool,
     /// The threads to mark read, after the one in flight.
     to_mark: VecDeque<ThreadId>,
     marking: Option<LocalBoxFuture<'static, (ThreadId, Result<()>)>>,
@@ -136,6 +145,8 @@ impl Reads {
             directory: None,
             teams: None,
             boards: None,
+            board_cursor: None,
+            boards_again: false,
             to_mark: VecDeque::new(),
             marking: None,
             to_unmark: VecDeque::new(),
@@ -177,6 +188,10 @@ impl Reads {
             self.stale = false;
             self.directory = Some(directory(self.js.clone()).boxed_local());
         }
+        if self.boards.is_none() && self.boards_again {
+            self.boards_again = false;
+            self.read_boards();
+        }
     }
 
     /// The next thing read. Cancel-safe, so it can race the terminal's keys and the live feed.
@@ -217,9 +232,17 @@ impl Reads {
                 read = maybe(&mut self.boards) => {
                     self.boards = None;
                     match read {
-                        Ok(boards) => return Read::Boards(boards),
-                        // A bus without the boards: nothing to show, nothing to say.
-                        Err(e) => tracing::debug!("reading the task boards: {e:#}"),
+                        Ok(BoardRead { cursor, change }) => {
+                            self.board_cursor = Some(cursor);
+                            if let Some(change) = change {
+                                return change;
+                            }
+                        }
+                        Err(e) if boards::missing(&e) && self.board_cursor.is_none() => {
+                            // A bus without the boards: nothing to show, nothing to say.
+                            tracing::debug!("reading the task boards: {e:#}");
+                        }
+                        Err(e) => return Read::BoardsFailed(e),
                     }
                 }
                 read = maybe(&mut self.levels) => {
@@ -261,8 +284,8 @@ impl Reads {
         }
     }
 
-    /// Read again, every [`DIRECTORY_EVERY`], the teams, the task boards, the notify levels and the reactions not being
-    /// read.
+    /// Read again, every [`DIRECTORY_EVERY`], the teams, the task boards' revisions, the notify levels and the
+    /// reactions not being read.
     fn read_directories(&mut self) {
         if self.teams.is_none() {
             let (js, domain) = (self.js.clone(), self.domain.clone());
@@ -279,18 +302,16 @@ impl Reads {
         }
     }
 
-    /// Read the task boards and their tasks now, as `ants board show` reads them: by direct gets, as a human's
-    /// credentials may, since they hold no consumer on the task buckets.
+    /// Read the task boards and their tasks now, or only what changed since the previous read: by direct gets, as a
+    /// human's credentials may, since they hold no consumer on the task buckets.
     pub fn read_boards(&mut self) {
+        if self.boards.is_some() {
+            self.boards_again = true;
+            return;
+        }
         let (js, domain) = (self.js.clone(), self.domain.clone());
-        self.boards = Some(
-            async move {
-                let stores = ants_daemon::tasks::Stores::open(&js, domain.as_ref()).await?;
-                let (boards, read) = crate::tasks::read_all_with_queue(&stores).await?;
-                Ok(Boards { boards, set: read.set, queue: read.queue })
-            }
-            .boxed_local(),
-        );
+        let cursor = self.board_cursor.clone();
+        self.boards = Some(boards::read(js, domain, cursor).boxed_local());
     }
 
     fn read_marker(&mut self) {
@@ -377,6 +398,8 @@ impl Reads {
         self.directory = None;
         self.teams = None;
         self.boards = None;
+        self.board_cursor = None;
+        self.boards_again = false;
         self.levels = None;
         self.reactions = None;
     }

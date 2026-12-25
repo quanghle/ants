@@ -12,9 +12,11 @@ use ants_proto::{ChannelPost, NotesPost, TaskDraft, TaskOp, TaskRequest, UserId}
 use anyhow::{Context, Result, bail};
 use clap_complete::engine::ArgValueCompleter;
 use nkeys::{KeyPair, XKey};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::http::HttpApi;
+
+mod sealed;
 
 // Keep full stored outcomes below the HTTP call body cap.
 const ADMIN_ORDER_PAGE_LIMIT: usize = 50;
@@ -96,10 +98,10 @@ async fn tools_list(api: &HttpApi, base: &str, args: &[String]) -> Result<()> {
 command_args!(Doctor { #[arg(long)] json: flag bool });
 command_args!(Login { #[arg(add = ArgValueCompleter::new(crate::completions::login_operations))] operation: maybe Option<String>, target: maybe Option<String>, #[arg(long)] name: opt Option<String>, #[arg(long)] account: opt Option<String>, #[arg(long)] admin: flag bool, #[arg(long)] grant: opt Option<String>, #[arg(long)] label: opt Option<String>, #[arg(long)] challenge: opt Option<String>, #[arg(long)] fresh_creds: path Option<PathBuf>, #[arg(long)] store_key: flag bool, #[arg(long = "use")] use_it: flag bool, #[arg(long)] idempotency_key: opt Option<uuid::Uuid> });
 command_args!(Chat {});
-command_args!(Ask { #[arg(add = ArgValueCompleter::new(crate::completions::mentions))] recipient: maybe Option<String>, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::threads))] thread: opt Option<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::messages))] reply_to: opt Option<uuid::Uuid>, #[arg(long)] queue: flag bool, #[arg(long)] json: flag bool, #[arg(long)] wait: flag bool, #[arg(long)] follow: flag bool, #[arg(long)] timeout: opt Option<String>, #[arg(long)] attach: pathlist Vec<PathBuf>, #[arg(long)] file: path Option<PathBuf> });
+command_args!(Ask { #[arg(add = ArgValueCompleter::new(crate::completions::mentions))] recipient: maybe Option<String>, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::threads))] thread: opt Option<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::messages))] reply_to: opt Option<uuid::Uuid>, #[arg(long)] queue: flag bool, #[arg(long)] plaintext: flag bool, #[arg(long)] json: flag bool, #[arg(long)] wait: flag bool, #[arg(long)] follow: flag bool, #[arg(long)] timeout: opt Option<String>, #[arg(long)] attach: pathlist Vec<PathBuf>, #[arg(long)] file: path Option<PathBuf> });
 command_args!(Reply { task: pos String, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long)] json: flag bool, #[arg(long)] wait: flag bool, #[arg(long)] follow: flag bool, #[arg(long)] timeout: opt Option<String> });
 command_args!(Inbox { #[arg(long, add = ArgValueCompleter::new(crate::completions::threads))] thread: opt Option<String>, #[arg(long)] peek: flag bool, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
-command_args!(Thread { #[arg(default_value = "list", add = ArgValueCompleter::new(crate::completions::thread_operations))] operation: default String, #[arg(add = ArgValueCompleter::new(crate::completions::thread_target))] id: maybe Option<String>, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::ants))] ant: opt Option<String>, #[arg(long)] owner: opt Option<String>, #[arg(long)] grep: opt Option<String>, #[arg(long)] from: opt Option<String>, #[arg(long)] to: opt Option<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::channels))] channel: opt Option<String>, #[arg(long = "type")] thread_kind: opt Option<String>, #[arg(long)] since: opt Option<String>, #[arg(long)] until: opt Option<String>, #[arg(long)] escalated: flag bool, #[arg(long)] pinned: flag bool, #[arg(long)] archived: flag bool, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool, #[arg(long, alias = "clear")] remove: flag bool, #[arg(long = "for")] for_duration: opt Option<String> });
+command_args!(Thread { #[arg(default_value = "list", add = ArgValueCompleter::new(crate::completions::thread_operations))] operation: default String, #[arg(add = ArgValueCompleter::new(crate::completions::thread_target))] id: maybe Option<String>, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::ants))] ant: opt Option<String>, #[arg(long)] owner: opt Option<String>, #[arg(long)] grep: opt Option<String>, #[arg(long)] from: opt Option<String>, #[arg(long)] to: opt Option<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::channels))] channel: opt Option<String>, #[arg(long = "type")] thread_kind: opt Option<String>, #[arg(long)] since: opt Option<String>, #[arg(long)] until: opt Option<String>, #[arg(long)] escalated: flag bool, #[arg(long)] pinned: flag bool, #[arg(long)] archived: flag bool, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool, #[arg(long, alias = "clear")] remove: flag bool, #[arg(long = "for")] for_duration: opt Option<String>, #[arg(long, help = "Ask again even when the stored TL;DR is current")] new: flag bool });
 command_args!(Post { #[arg(add = ArgValueCompleter::new(crate::completions::channels))] channel: pos String, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::threads))] thread: opt Option<String>, #[arg(long)] json: flag bool, #[arg(long)] attach: pathlist Vec<PathBuf> });
 command_args!(Notes { #[arg(add = ArgValueCompleter::new(crate::completions::threads))] thread: pos String, #[arg(num_args = 0..)] text: many Vec<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool, #[arg(long)] attach: pathlist Vec<PathBuf> });
 command_args!(React { #[arg(add = ArgValueCompleter::new(crate::completions::messages))] message: pos uuid::Uuid, #[arg(add = ArgValueCompleter::new(crate::completions::reactions))] reaction: pos String, #[arg(long)] remove: flag bool });
@@ -114,10 +116,11 @@ command_args!(Channel { #[arg(default_value = "list", add = ArgValueCompleter::n
 command_args!(Colony { #[arg(value_parser = ["list", "use", "add", "remove", "set"])] operation: maybe Option<String>, #[arg(add = ArgValueCompleter::new(crate::completions::colonies))] name: maybe Option<String>, #[arg(long)] config: path Option<PathBuf>, #[arg(long = "use")] use_it: flag bool, #[arg(long, add = ArgValueCompleter::new(crate::completions::teams))] team: opt Option<String>, #[arg(long)] trails: opt Option<String>, #[arg(long)] navigator: opt Option<String>, #[arg(long)] json: flag bool });
 command_args!(Attachment { #[arg(value_parser = ["get"])] operation: pos String, handle: pos String, #[arg(short = 'o', long)] output: path Option<PathBuf> });
 command_args!(Team { #[arg(default_value = "list", add = ArgValueCompleter::new(crate::completions::team_operations))] operation: default String, #[arg(add = ArgValueCompleter::new(crate::completions::teams))] name: maybe Option<String>, #[arg(num_args = 0..)] members: many Vec<String>, #[arg(long)] json: flag bool, #[arg(long)] lead: opt Option<String>, #[arg(long)] no_lead: flag bool, #[arg(long, value_delimiter = ',')] member: list Vec<String>, #[arg(long)] owner: opt Option<String>, #[arg(long)] no_owner: flag bool, #[arg(long)] description: opt Option<String>, #[arg(long)] no_description: flag bool, #[arg(long)] apply: flag bool });
-command_args!(Task { #[arg(default_value = "list", add = ArgValueCompleter::new(crate::completions::task_operations))] operation: default String, id: maybe Option<String>, #[arg(num_args = 0..)] words: many Vec<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::boards))] board: opt Option<String>, #[arg(long)] title: opt Option<String>, #[arg(long)] body: opt Option<String>, #[arg(long)] acceptance: opt Option<String>, #[arg(long)] kind: opt Option<String>, #[arg(long)] area: opt Option<String>, #[arg(long)] assignee: opt Option<String>, #[arg(long)] priority: opt Option<String>, #[arg(long)] parent: opt Option<String>, #[arg(long)] reason: opt Option<String>, #[arg(long)] failed: flag bool, #[arg(long)] recoverable: flag bool, #[arg(long)] all: flag bool, #[arg(long)] state: opt Option<String>, #[arg(long)] json: flag bool });
-command_args!(Board { #[arg(default_value = "list", add = ArgValueCompleter::new(crate::completions::board_operations))] operation: default String, #[arg(add = ArgValueCompleter::new(crate::completions::boards))] name: maybe Option<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
-command_args!(Milestone { #[arg(default_value = "list", value_parser = ["list", "show"])] operation: default String, id: maybe Option<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
-command_args!(Trail { #[arg(default_value = "list", add = ArgValueCompleter::new(crate::completions::trail_operations))] operation: default String, name: maybe Option<String>, #[arg(long)] file: path Option<PathBuf>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool });
+command_args!(Task { #[arg(default_value = "list", add = ArgValueCompleter::new(crate::completions::task_operations))] operation: default String, id: maybe Option<String>, #[arg(num_args = 0..)] words: many Vec<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::boards))] board: opt Option<String>, #[arg(long)] title: opt Option<String>, #[arg(long)] body: opt Option<String>, #[arg(long)] acceptance: opt Option<String>, #[arg(long)] kind: opt Option<String>, #[arg(long)] area: opt Option<String>, #[arg(long)] assignee: opt Option<String>, #[arg(long)] priority: opt Option<String>, #[arg(long)] parent: opt Option<String>, #[arg(long)] reason: opt Option<String>, #[arg(long)] failed: flag bool, #[arg(long)] recoverable: flag bool, #[arg(long)] all: flag bool, #[arg(long)] state: opt Option<String>, #[arg(long)] json: flag bool, #[arg(long)] no_assignee: flag bool, #[arg(long)] no_trail: flag bool, #[arg(long)] trail: flag bool, #[arg(long)] verdict: opt Option<String>, #[arg(long)] note: opt Option<String>, #[arg(long)] until: opt Option<String>, #[arg(long)] pr: opt Option<String>, #[arg(long)] wait_revision: opt Option<String>, #[arg(long)] on: opt Option<String> });
+command_args!(Board { #[arg(default_value = "list", add = ArgValueCompleter::new(crate::completions::board_operations))] operation: default String, #[arg(add = ArgValueCompleter::new(crate::completions::boards))] name: maybe Option<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool, #[arg(long)] title: opt Option<String>, #[arg(long)] team: opt Option<String>, #[arg(long)] owner: opt Option<String>, #[arg(long)] description: opt Option<String>, #[arg(long)] no_description: flag bool, #[arg(long)] review: list Vec<String>, #[arg(long)] no_reviews: flag bool, #[arg(long)] channel: opt Option<String>, #[arg(long)] no_channel: flag bool });
+command_args!(Milestone { #[arg(default_value = "list", add = ArgValueCompleter::new(crate::completions::milestone_operations))] operation: default String, id: maybe Option<String>, #[arg(num_args = 0..)] words: many Vec<String>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool, #[arg(long)] board: opt Option<String>, #[arg(long)] release_version: opt Option<String>, #[arg(long)] owner: opt Option<String>, #[arg(long)] phase: opt Option<String>, #[arg(long)] all: flag bool, #[arg(long)] after: opt Option<String>, #[arg(long)] reason: opt Option<String>, #[arg(long)] blocker: flag bool, #[arg(long)] unset: flag bool, #[arg(long)] none: flag bool, #[arg(long)] spillover: opt Option<String>, #[arg(long, num_args = 0..=1, default_missing_value = "on")] backlog: opt Option<String>, #[arg(long)] repo: opt Option<String>, #[arg(long)] branch: opt Option<String>, #[arg(long)] tip: opt Option<String>, #[arg(long)] tip_as_of: opt Option<String>, #[arg(long)] as_of: opt Option<String>, #[arg(long)] preview: flag bool, #[arg(long)] preview_digest: opt Option<String>, #[arg(long)] request_exclusion: flag bool, #[arg(long)] action: opt Option<String>, #[arg(long)] task: list Vec<String>, #[arg(long)] pr: opt Option<String>, #[arg(long)] landing_commit: opt Option<String>, #[arg(long)] candidate: opt Option<String>, #[arg(long)] observed_at: opt Option<String>, #[arg(long)] observed_head: opt Option<String>, #[arg(long)] accept_risk: flag bool, #[arg(long)] note: opt Option<String>, #[arg(long)] removal_seq: opt Option<String>, #[arg(long)] to: opt Option<String>, #[arg(long)] approve: list Vec<String>, #[arg(long)] void_candidate: list Vec<String>, #[arg(long)] void_reason: opt Option<String>, #[arg(long)] follow_up: list Vec<String> });
+command_args!(Trail { #[arg(default_value = "list", add = ArgValueCompleter::new(crate::completions::trail_operations))] operation: default String, target: maybe Option<String>, #[arg(num_args = 0..)] words: many Vec<String>, #[arg(long)] file: path Option<PathBuf>, #[arg(long)] limit: opt Option<String>, #[arg(long)] cursor: opt Option<String>, #[arg(long)] json: flag bool, #[arg(long)] name: opt Option<String>, #[arg(long)] ant: opt Option<String>, #[arg(long)] args: opt Option<String>, #[arg(long)] goal: opt Option<String>, #[arg(long)] yes: flag bool, #[arg(long)] follow: flag bool, #[arg(long)] steps: opt Option<String>, #[arg(long)] at_once: opt Option<String>, #[arg(long)] turns: opt Option<String>, #[arg(long)] wall: opt Option<String>, #[arg(long)] explore: opt Option<String>, #[arg(long)] autopilot: opt Option<String>, #[arg(long)] why: opt Option<String>, #[arg(long)] from: opt Option<String>, #[arg(long)] to: opt Option<String>, #[arg(long)] outcome: opt Option<String>, #[arg(long)] place: opt Option<String>, #[arg(long)] edge: opt Option<String>, #[arg(long)] retire: opt Option<String>, #[arg(long)] writer: opt Option<String>, #[arg(long)] tip: opt Option<String>, #[arg(long)] thread: opt Option<String>, #[arg(long)] task: opt Option<String> });
+command_args!(Assistant { #[arg(default_value = "show", add = ArgValueCompleter::new(crate::completions::assistant_operations))] operation: default String, target: maybe Option<String>, #[arg(num_args = 0..)] words: many Vec<String>, #[arg(long)] json: flag bool, #[arg(long)] deny: flag bool, #[arg(long)] remove: flag bool, #[arg(long)] clear: flag bool, #[arg(long)] key: opt Option<String> });
 command_args!(Remind { #[arg(default_value = "list", value_parser = ["list", "set", "clear"])] operation: default String, #[arg(add = ArgValueCompleter::new(crate::completions::withdraw_targets))] target: maybe Option<String>, when: maybe Option<String>, #[arg(num_args = 0..)] note: many Vec<String>, #[arg(long)] file: path Option<PathBuf>, #[arg(long)] json: flag bool });
 command_args!(Notify { #[arg(default_value = "status", value_parser = ["status", "show", "snooze", "resume"])] operation: default String, when: maybe Option<String>, #[arg(long)] json: flag bool });
 command_args!(Spend { #[arg(add = ArgValueCompleter::new(crate::completions::ants))] ant: maybe Option<String>, #[arg(long, add = ArgValueCompleter::new(crate::completions::threads))] thread: opt Option<String>, #[arg(long)] days: opt Option<String>, #[arg(long)] json: flag bool });
@@ -140,6 +143,8 @@ pub(crate) struct Args {
     reply_to: Option<String>,
     #[arg(long)]
     queue: bool,
+    #[arg(long)]
+    plaintext: bool,
     #[arg(long)]
     json: bool,
     #[arg(long)]
@@ -264,6 +269,7 @@ impl Args {
         }
         for (name, enabled) in [
             ("--queue", self.queue),
+            ("--plaintext", self.plaintext),
             ("--json", self.json),
             ("--remove", self.remove),
             ("--failed", self.failed),
@@ -298,12 +304,49 @@ impl Args {
     }
 }
 
-struct Device {
+pub(crate) struct Device {
     human: UserId,
     account: String,
-    jwt: String,
-    key: KeyPair,
+    pub(crate) jwt: String,
+    pub(crate) key: KeyPair,
     path: PathBuf,
+}
+
+impl Device {
+    fn encryption(&self) -> Result<(ants_proto::DeviceId, XKey)> {
+        let (device, public) = verified_device(&self.account, &self.human, &self.jwt)?.context(
+            "the credentials bind no encryption key: `ants renew` binds one; `--plaintext` sends it in the clear",
+        )?;
+        let text = std::fs::read_to_string(&self.path)?;
+        let seed = if let Some(public) = block(&text, "ANTS STORED XKEY") {
+            store_read(&public)?.with_context(|| format!("no encryption key {public} in the OS credential store"))?
+        } else {
+            block(&text, "ANTS XKEY SEED").with_context(|| {
+                format!(
+                    "no encryption key in {}; `ants renew` binds one; `--plaintext` sends it in the clear",
+                    self.path.display()
+                )
+            })?
+        };
+        let key = XKey::from_seed(&seed)?;
+        anyhow::ensure!(key.public_key() == public.as_str(), "encryption key does not match the credentials");
+        Ok((device, key))
+    }
+}
+
+fn verified_device(
+    account: &str,
+    human: &UserId,
+    jwt: &str,
+) -> Result<Option<(ants_proto::DeviceId, ants_proto::DeviceKey)>> {
+    let (_, body) = ants_proto::verified_jwt(jwt)?;
+    let user = ants_proto::verify_user_jwt(jwt, [account], u64::try_from(chrono::Utc::now().timestamp())?)?;
+    anyhow::ensure!(user.id == *human, "JWT names {}, not {human}", user.id);
+    let publish = body["nats"]["pub"]["allow"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str);
+    anyhow::ensure!(ants_proto::writes_human_entries(publish), "not a human's credentials");
+    let device = ants_proto::DeviceId::from_tags(user.tags.iter().map(String::as_str))
+        .context("a human's credentials without a device id")?;
+    Ok(ants_proto::DeviceKey::from_tags(user.tags.iter().map(String::as_str)).map(|key| (device, key)))
 }
 
 fn block(text: &str, name: &str) -> Option<String> {
@@ -879,7 +922,7 @@ fn resolve_at(path: &Path, base: &Path, home: Option<&Path>) -> Result<PathBuf> 
     if path.is_absolute() { Ok(path.to_owned()) } else { Ok(base.join(path)) }
 }
 
-fn value(args: &[String], name: &str) -> Option<String> {
+pub(crate) fn value(args: &[String], name: &str) -> Option<String> {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if arg == name {
@@ -892,7 +935,7 @@ fn value(args: &[String], name: &str) -> Option<String> {
     None
 }
 
-fn flag(args: &[String], name: &str) -> bool {
+pub(crate) fn flag(args: &[String], name: &str) -> bool {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if arg == name {
@@ -905,7 +948,7 @@ fn flag(args: &[String], name: &str) -> bool {
     false
 }
 
-fn words(args: &[String]) -> Vec<String> {
+pub(crate) fn words(args: &[String]) -> Vec<String> {
     let mut words = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -977,6 +1020,7 @@ fn option_value(arg: &str) -> bool {
         "--member",
         "--messenger",
         "--description",
+        "--review",
         "--lead",
         "--days",
         "--for",
@@ -999,15 +1043,60 @@ fn option_value(arg: &str) -> bool {
         "--wall",
         "--explore",
         "--autopilot",
+        "--verdict",
+        "--until",
+        "--pr",
+        "--wait-revision",
+        "--on",
+        "--action",
+        "--task",
+        "--args",
+        "--goal",
+        "--why",
+        "--outcome",
+        "--place",
+        "--edge",
+        "--retire",
+        "--writer",
+        "--tip",
+        "--key",
     ]
     .contains(&arg)
+        || milestone_option_value(arg)
 }
 
-fn path(colony: &str, tail: &str) -> String {
+fn milestone_option_value(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--release-version"
+            | "--phase"
+            | "--tip-as-of"
+            | "--as-of"
+            | "--preview-digest"
+            | "--landing-commit"
+            | "--candidate"
+            | "--observed-at"
+            | "--observed-head"
+            | "--removal-seq"
+            | "--approve"
+            | "--void-candidate"
+            | "--void-reason"
+            | "--follow-up"
+            | "--spillover"
+            | "--backlog"
+    )
+}
+
+pub(crate) fn path(colony: &str, tail: &str) -> String {
     format!("/v1/colonies/{}/{}", ants_proto::api::encode_query(colony), tail)
 }
 
-fn request(method: &str, path: String, body: Option<impl Serialize>, id: Option<&str>) -> Result<HttpRequest> {
+pub(crate) fn request(
+    method: &str,
+    path: String,
+    body: Option<impl Serialize>,
+    id: Option<&str>,
+) -> Result<HttpRequest> {
     let body = body.map(|value| serde_json::to_vec(&value)).transpose()?.unwrap_or_default();
     let mut request = HttpRequest::new(method, path, body);
     if let Some(id) = id {
@@ -1016,12 +1105,12 @@ fn request(method: &str, path: String, body: Option<impl Serialize>, id: Option<
     Ok(request)
 }
 
-async fn call(api: &HttpApi, request: HttpRequest) -> Result<serde_json::Value> {
+pub(crate) async fn call(api: &HttpApi, request: HttpRequest) -> Result<serde_json::Value> {
     let path = request.path.clone();
     ants_client::api::http_json(api, request).await?.with_context(|| format!("service route not found: {path}"))
 }
 
-fn output(value: impl Serialize) -> Result<()> {
+pub(crate) fn output(value: impl Serialize) -> Result<()> {
     println!("{}", safe_json(value)?);
     Ok(())
 }
@@ -1165,7 +1254,7 @@ fn question_picks(words: &[String]) -> Vec<ants_proto::Pick> {
     words.iter().map(|word| ants_proto::Pick::parse(word)).collect()
 }
 
-fn client(api: &HttpApi, base: &str, human: &UserId) -> ants_client::client::Client {
+pub(crate) fn client(api: &HttpApi, base: &str, human: &UserId) -> ants_client::client::Client {
     ants_client::client::Client::new(
         std::rc::Rc::new(api.clone()),
         ants_client::client::Session {
@@ -1317,6 +1406,12 @@ pub(crate) async fn run(
             validate_operation_flags(command, op, &args)?;
         }
     }
+    if command == "thread" {
+        let words = words(&args);
+        let op = words.first().map_or("list", String::as_str);
+        anyhow::ensure!(op == "tldr" || !flag(&args, "--new"), "--new only applies to thread tldr");
+        anyhow::ensure!(op != "tldr" || words.len() <= 2, "thread tldr takes only a thread");
+    }
     if command == "colony" {
         if let Some(server) = server {
             args.extend(["--server".into(), server.to_owned()]);
@@ -1372,6 +1467,9 @@ pub(crate) async fn run(
     let api = api.with_device(device.jwt.clone(), device.key.clone());
     let base = &device.account;
     let human = &device.human;
+    if command == "assistant" {
+        return crate::remaining::assistant(&api, base, human, &device, &args).await;
+    }
     if command == "renew" {
         return renew(&api, &device, &args).await;
     }
@@ -1391,7 +1489,7 @@ pub(crate) async fn run(
             return ant_order(&api, base, &device, &args, &words).await;
         }
     }
-    dispatch(&api, base, human, &args, command).await
+    dispatch(&api, base, &device, &args, command).await
 }
 
 async fn ant_order(api: &HttpApi, base: &str, device: &Device, args: &[String], words: &[String]) -> Result<()> {
@@ -1444,29 +1542,31 @@ async fn ant_order(api: &HttpApi, base: &str, device: &Device, args: &[String], 
             }
         }
         "set" => AdminOp::Set { changes: ant_setting_changes(api, base, device, args, words, &machine, &ant).await? },
-        "stop-trail" | "resume-trail" => {
-            let run = words.get(2).context("give a run")?.parse()?;
-            if op == "stop-trail" {
-                AdminOp::StopTrail { run }
-            } else {
-                let limits = if admin_limits_given(args) {
-                    let found: ants_proto::TrailRun = serde_json::from_value(
-                        call(
-                            api,
-                            request("GET", path(base, &format!("trail-runs/{}", id(run.as_str()))), None::<()>, None)?,
-                        )
-                        .await?,
-                    )?;
-                    anyhow::ensure!(found.conductor == ant, "run {run} is not conducted by {ant}");
-                    Some(admin_limits(args, found.limits)?)
-                } else {
-                    None
-                };
-                AdminOp::ResumeTrail { run, limits }
-            }
-        }
+        "stop-trail" | "resume-trail" => ant_trail_order(api, base, args, words, &ant, op).await?,
         _ => bail!("unsupported ant operation {op}"),
     };
+    if let AdminOp::Move { to, .. } = &operation
+        && let Some(existing) = active_move(api, base, &ant, &device.human, &machine, &operation).await?
+    {
+        let key = existing.id.to_string();
+        let answer = serde_json::from_value(
+            call(
+                api,
+                request(
+                    "POST",
+                    path(base, &format!("ants/{}/orders/{}/repeat", id(ant.as_str()), existing.id)),
+                    None::<()>,
+                    Some(&key),
+                )?,
+            )
+            .await?,
+        )?;
+        if flag(args, "--no-wait") {
+            return admin_output(answer);
+        }
+        let wait = admin_wait_duration(args, op)?;
+        return admin_output(move_wait(api, base, &ant, &existing.id, (&machine, to), answer, wait).await?);
+    }
     let mut order = AdminOrder::new(device.human.clone(), machine, ant, operation, device.jwt.clone());
     order.signature = data_encoding::BASE64URL_NOPAD.encode(&device.key.sign(&order.signed())?);
     let answer = admin_send(api, base, &order).await?;
@@ -1474,7 +1574,154 @@ async fn ant_order(api: &HttpApi, base: &str, device: &Device, args: &[String], 
         return admin_output(answer);
     }
     let wait = admin_wait_duration(args, op)?;
+    if let AdminOp::Move { to, .. } = &order.op {
+        return admin_output(move_wait(api, base, &order.ant, &order.id, (&order.machine, to), answer, wait).await?);
+    }
     admin_output(admin_wait(api, base, &order.id, answer, wait).await?)
+}
+
+async fn ant_trail_order(
+    api: &HttpApi,
+    base: &str,
+    args: &[String],
+    words: &[String],
+    ant: &UserId,
+    op: &str,
+) -> Result<ants_proto::AdminOp> {
+    let run = words.get(2).context("give a run")?.parse()?;
+    if op == "stop-trail" {
+        return Ok(ants_proto::AdminOp::StopTrail { run });
+    }
+    let limits = if admin_limits_given(args) {
+        let found: ants_proto::TrailRun = serde_json::from_value(
+            call(api, request("GET", path(base, &format!("trail-runs/{}", id(run.as_str()))), None::<()>, None)?)
+                .await?,
+        )?;
+        anyhow::ensure!(found.conductor == *ant, "run {run} is not conducted by {ant}");
+        Some(admin_limits(args, found.limits)?)
+    } else {
+        None
+    };
+    Ok(ants_proto::AdminOp::ResumeTrail { run, limits })
+}
+
+async fn move_history(api: &HttpApi, base: &str, ant: &UserId) -> Result<Vec<ants_proto::AdminOrderItem>> {
+    let mut items = Vec::new();
+    let mut cursor = None;
+    let mut seen = BTreeSet::new();
+    loop {
+        let suffix = cursor.as_deref().map_or_else(String::new, |cursor| format!("&cursor={}", id(cursor)));
+        let page: ants_proto::api::Page<ants_proto::AdminOrderItem> = serde_json::from_value(
+            call(
+                api,
+                request(
+                    "GET",
+                    format!(
+                        "{}?limit={ADMIN_ORDER_PAGE_LIMIT}{suffix}",
+                        path(base, &format!("ants/{}/orders", id(ant.as_str())))
+                    ),
+                    None::<()>,
+                    None,
+                )?,
+            )
+            .await?,
+        )?;
+        items.extend(page.items);
+        if let Some(next) = page.next_cursor {
+            anyhow::ensure!(seen.insert(next.clone()), "admin order history repeated a cursor");
+            cursor = Some(next);
+        } else {
+            break;
+        }
+    }
+    Ok(items)
+}
+
+async fn active_move(
+    api: &HttpApi,
+    base: &str,
+    ant: &UserId,
+    admin: &UserId,
+    machine: &ants_proto::Machine,
+    op: &ants_proto::AdminOp,
+) -> Result<Option<ants_proto::AdminOrderItem>> {
+    let items = move_history(api, base, ant).await?;
+    let mut ids = BTreeSet::new();
+    for item in items.iter().rev() {
+        if ids.contains(&item.id) || item.admin.as_ref() != Some(admin) || item.op.as_ref() != Some(op) {
+            continue;
+        }
+        ids.insert(item.id);
+        let sides: Vec<_> = items.iter().filter(|other| other.id == item.id).collect();
+        if sides.iter().any(|side| {
+            side.machine != *machine && !matches!(op, ants_proto::AdminOp::Move { to, .. } if side.machine == *to)
+        }) {
+            continue;
+        }
+        let ants_proto::AdminOp::Move { to, .. } = op else { continue };
+        if sides.iter().any(|side| side.source.as_ref() == Some(machine) || side.machine == *machine)
+            && sides.iter().all(|side| side.machine == *machine || side.machine == *to)
+        {
+            let ended = sides.iter().any(|side| side.state == ants_proto::OrderState::Refused)
+                || [machine, to].iter().all(|machine| {
+                    sides.iter().any(|side| side.machine == **machine && side.state == ants_proto::OrderState::Applied)
+                });
+            if !ended {
+                return Ok(Some(item.clone()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn move_wait(
+    api: &HttpApi,
+    base: &str,
+    ant: &UserId,
+    id: &uuid::Uuid,
+    machines: (&ants_proto::Machine, &ants_proto::Machine),
+    mut answer: ants_proto::AdminOutcome,
+    wait: Duration,
+) -> Result<ants_proto::AdminOutcome> {
+    let (source, target) = machines;
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut ticker = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        let items = move_history(api, base, ant).await?;
+        let items: Vec<_> = items.into_iter().filter(|item| item.id == *id).collect();
+        if let Some(item) =
+            items.iter().find(|item| item.machine == *source && item.state != ants_proto::OrderState::Pending)
+        {
+            answer = ants_proto::AdminOutcome {
+                id: *id,
+                machine: source.clone(),
+                ant: ant.clone(),
+                admin: item.admin.clone(),
+                on_behalf_of: item.on_behalf_of.clone(),
+                op: item.op.clone(),
+                sent_at: item.sent_at,
+                state: item.state,
+                reason: item.reason.clone(),
+                result: item.result.clone(),
+                decided_at: item.decided_at.unwrap_or(answer.decided_at),
+            };
+        }
+        if let Some(refusal) = items.iter().find(|item| item.state == ants_proto::OrderState::Refused) {
+            answer.state = ants_proto::OrderState::Refused;
+            answer.reason = refusal.reason.clone();
+            break;
+        }
+        if [source, target].iter().all(|machine| {
+            items.iter().any(|item| item.machine == **machine && item.state == ants_proto::OrderState::Applied)
+        }) {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        ticker.tick().await;
+    }
+    Ok(answer)
 }
 
 async fn ant_setting_changes(
@@ -1950,7 +2197,11 @@ async fn doctor(api: &HttpApi, creds: Option<&Path>, colony: Option<&str>, json:
                 version.protocol,
                 ants_proto::api::PROTOCOL
             ),
-            Some("update the CLI or service"),
+            Some(if ants_proto::api::PROTOCOL > version.protocol {
+                "run ants-server update"
+            } else {
+                "run ants update"
+            }),
         );
         bail!("incompatible API protocol");
     }
@@ -2007,7 +2258,8 @@ fn doctor_failure(json: bool, check: &str, error: anyhow::Error, fix: &str) -> a
     error
 }
 
-async fn dispatch(api: &HttpApi, base: &str, human: &UserId, args: &[String], command: &str) -> Result<()> {
+async fn dispatch(api: &HttpApi, base: &str, device: &Device, args: &[String], command: &str) -> Result<()> {
+    let human = &device.human;
     match command {
         "ask" | "reply" => {
             let mut words = words(args);
@@ -2032,9 +2284,9 @@ async fn dispatch(api: &HttpApi, base: &str, human: &UserId, args: &[String], co
                     args.extend(["--thread".into(), target.into()]);
                 }
                 words.insert(0, format!("@{}", attempt.ant));
-                return send(api, base, human, &args, &words).await;
+                return send(api, base, device, &args, &words).await;
             }
-            send(api, base, human, args, &words).await
+            send(api, base, device, args, &words).await
         }
         "post" => {
             let mut words = words(args);
@@ -2057,11 +2309,12 @@ async fn dispatch(api: &HttpApi, base: &str, human: &UserId, args: &[String], co
             }
             output(client.http_write_message(WritableMessage::Channel(Box::new(post)), &id).await?)
         }
-        _ => dispatch_threads(api, base, human, args, command).await,
+        _ => dispatch_threads(api, base, device, args, command).await,
     }
 }
 
-async fn dispatch_threads(api: &HttpApi, base: &str, human: &UserId, args: &[String], command: &str) -> Result<()> {
+async fn dispatch_threads(api: &HttpApi, base: &str, device: &Device, args: &[String], command: &str) -> Result<()> {
+    let human = &device.human;
     match command {
         "notes" => {
             let mut words = words(args);
@@ -2089,33 +2342,23 @@ async fn dispatch_threads(api: &HttpApi, base: &str, human: &UserId, args: &[Str
             let words = words(args);
             let (op, target) = (words.first().map_or("list", String::as_str), words.get(1).map(String::as_str));
             match op {
-                "list" => output(
-                    call(
-                        api,
-                        request(
-                            "GET",
-                            format!(
-                                "{}{}",
-                                path(base, "threads"),
-                                filtered_query(
-                                    args,
-                                    &["ant", "owner", "grep", "since", "limit", "cursor"],
-                                    &["escalated", "pinned", "archived"]
-                                )
-                            ),
-                            None::<()>,
-                            None,
-                        )?,
-                    )
-                    .await?,
-                ),
+                "list" => output(list_opened(api, base, device, args).await?),
                 "search" => {
                     let mut args = args.to_vec();
                     if value(&args, "--grep").is_none() && words.len() > 1 {
                         args.extend(["--grep".into(), words[1..].join(" ")]);
                     }
-                    output(
-                        call(
+                    let grep = value(&args, "--grep");
+                    if let Some(grep) = grep {
+                        if let Some(index) = args.iter().position(|arg| arg == "--grep") {
+                            args.remove(index);
+                            if index < args.len() {
+                                args.remove(index);
+                            }
+                        }
+                        output(search_opened(api, base, device, &args, &grep).await?)
+                    } else {
+                        let mut page = call(
                             api,
                             request(
                                 "GET",
@@ -2124,7 +2367,7 @@ async fn dispatch_threads(api: &HttpApi, base: &str, human: &UserId, args: &[Str
                                     path(base, "messages/search"),
                                     filtered_query(
                                         &args,
-                                        &["from", "to", "channel", "type", "grep", "since", "until", "limit", "cursor"],
+                                        &["from", "to", "channel", "type", "since", "until", "limit", "cursor"],
                                         &[]
                                     )
                                 ),
@@ -2132,11 +2375,13 @@ async fn dispatch_threads(api: &HttpApi, base: &str, human: &UserId, args: &[Str
                                 None,
                             )?,
                         )
-                        .await?,
-                    )
+                        .await?;
+                        sealed::read(api, base, device, &mut page).await?;
+                        output(page)
+                    }
                 }
-                "show" => output(
-                    call(
+                "show" => {
+                    let mut page = call(
                         api,
                         request(
                             "GET",
@@ -2149,27 +2394,33 @@ async fn dispatch_threads(api: &HttpApi, base: &str, human: &UserId, args: &[Str
                             None,
                         )?,
                     )
-                    .await?,
-                ),
+                    .await?;
+                    sealed::read(api, base, device, &mut page).await?;
+                    output(page)
+                }
                 "title" | "done" | "undone" | "pin" | "unpin" | "archive" | "unarchive" | "mute" | "unmute"
                 | "tldr" => {
-                    thread_change(api, base, human, args, op, target.context("give a thread")?, &words[2..]).await
+                    thread_change(api, base, device, args, op, target.context("give a thread")?, &words[2..]).await
                 }
                 _ => bail!("unsupported thread operation {op}"),
             }
         }
-        _ => dispatch_reads(api, base, human, args, command).await,
+        _ => dispatch_reads(api, base, device, args, command).await,
     }
 }
 
-async fn dispatch_reads(api: &HttpApi, base: &str, human: &UserId, args: &[String], command: &str) -> Result<()> {
+async fn dispatch_reads(api: &HttpApi, base: &str, device: &Device, args: &[String], command: &str) -> Result<()> {
+    let human = &device.human;
     match command {
         "questions" => questions(api, base, args).await,
-        "inbox" => inbox(api, base, human, args).await,
+        "inbox" => inbox(api, base, device, args).await,
         "task" => task(api, base, human, args).await,
         "board" => {
             let words = words(args);
             let (op, target) = (words.first().map_or("list", String::as_str), words.get(1).map(String::as_str));
+            if matches!(op, "create" | "set" | "pause" | "resume") {
+                return crate::remaining::board(api, base, args).await;
+            }
             if op == "list" {
                 if value(args, "--limit").is_some() || value(args, "--cursor").is_some() {
                     return output(
@@ -2203,21 +2454,32 @@ async fn dispatch_reads(api: &HttpApi, base: &str, human: &UserId, args: &[Strin
         }
         "milestone" => {
             let words = words(args);
+            if words.first().is_some_and(|v| !matches!(v.as_str(), "list" | "show")) {
+                return crate::remaining::milestone(api, base, human, args).await;
+            }
             if words.first().is_some_and(|v| v == "show") {
                 let milestone = words.get(1).context("give a milestone")?.parse()?;
                 let query = ants_proto::ShowMilestoneQuery {
                     milestone,
-                    board: None,
-                    task_scope: Default::default(),
-                    cursor: value(args, "--cursor"),
+                    board: value(args, "--board").map(|v| v.parse()).transpose()?,
+                    task_scope: if flag(args, "--all") {
+                        ants_proto::MilestoneTaskScope::All
+                    } else {
+                        Default::default()
+                    },
+                    cursor: value(args, "--cursor").or_else(|| value(args, "--after")),
                     limit: value(args, "--limit").map(|v| v.parse()).transpose()?,
                 };
                 return output(client(api, base, human).milestone(query).await?);
             }
             let query = ants_proto::ListMilestonesQuery {
-                cursor: value(args, "--cursor").map(|v| v.parse()).transpose()?,
+                cursor: value(args, "--cursor").or_else(|| value(args, "--after")).map(|v| v.parse()).transpose()?,
+                board: value(args, "--board").map(|v| v.parse()).transpose()?,
+                phase: value(args, "--phase")
+                    .map(|v| serde_json::from_value(serde_json::Value::String(v)))
+                    .transpose()?,
+                include_completed: flag(args, "--all"),
                 limit: value(args, "--limit").map(|v| v.parse()).transpose()?,
-                ..Default::default()
             };
             output(client(api, base, human).milestones(query).await?)
         }
@@ -2244,7 +2506,7 @@ async fn dispatch_reads(api: &HttpApi, base: &str, human: &UserId, args: &[Strin
             bail!("unsupported team operation")
         }
         "trail" => trail(api, base, human, args).await,
-        _ => dispatch_actions(api, base, human, args, command).await,
+        _ => dispatch_actions(api, base, device, args, command).await,
     }
 }
 
@@ -2329,7 +2591,8 @@ async fn questions(api: &HttpApi, base: &str, args: &[String]) -> Result<()> {
     output(page)
 }
 
-async fn inbox(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> Result<()> {
+async fn inbox(api: &HttpApi, base: &str, device: &Device, args: &[String]) -> Result<()> {
+    let human = &device.human;
     let thread = value(args, "--thread");
     let current = api.call(request("GET", path(base, &format!("read-marks/{human}")), None::<()>, None)?).await?;
     if current.status >= 400 {
@@ -2337,7 +2600,7 @@ async fn inbox(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> Re
     }
     let mut marker: ants_proto::ReadMarker = serde_json::from_slice(&current.body)?;
     let previous = marker.clone();
-    let page = filtered_page(api, base, "inbox", args, async |item| {
+    let mut page = filtered_page(api, base, "inbox", args, async |item| {
         let Some(seq) = item.get("seq").and_then(serde_json::Value::as_u64) else { return Ok(false) };
         Ok(!marker.is_read(ants_proto::LogSeq::of_stream(seq))
             && thread.as_ref().is_none_or(|thread| {
@@ -2345,6 +2608,9 @@ async fn inbox(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> Re
             }))
     })
     .await?;
+    for item in &mut page.items {
+        sealed::read(api, base, device, item).await?;
+    }
     output(&page)?;
     if !flag(args, "--peek") {
         for item in &page.items {
@@ -2432,42 +2698,208 @@ async fn ant_avatar(api: &HttpApi, base: &str, human: &UserId, args: &[String], 
     output(client.avatar(&name).await?.context("ant has no identity record")?)
 }
 
-async fn dispatch_actions(api: &HttpApi, base: &str, human: &UserId, args: &[String], command: &str) -> Result<()> {
-    match command {
-        "ant" | "machines" => {
-            let words = words(args);
-            if command == "ant" && words.first().is_some_and(|word| word == "moves") {
-                let items = client(api, base, human).moves().await?;
-                return output(ants_proto::api::Page { items, next_cursor: None });
-            }
-            if command == "ant" && words.first().is_some_and(|word| word == "avatar") {
-                let name = words.get(1).context("give an ant for avatar")?;
-                return ant_avatar(api, base, human, args, name).await;
-            }
-            if command == "ant" && (words.is_empty() || words.first().is_some_and(|word| word == "list")) {
-                let items = client(api, base, human).colony().await?;
-                return output(ants_proto::api::Page { items, next_cursor: None });
-            }
-            if command == "ant" && words.first().is_some_and(|word| word == "orders") {
-                let name = words.get(1).context("give an ant")?;
-                return ant_orders(api, base, name, flag(args, "--json")).await;
-            }
-            let tail = if command == "machines" {
-                "machines".into()
-            } else if command == "ant" && words.get(1).is_some() {
-                let name = id(&words[1]);
-                if words.first().is_some_and(|v| v == "memories") {
-                    format!("ants/{name}/memories")
-                } else if name == "moves" {
-                    "ants/moves?name=moves".into()
-                } else {
-                    format!("ants/{name}")
-                }
-            } else {
-                "ants".into()
-            };
-            output(call(api, request("GET", format!("{}{}", path(base, &tail), query(args)), None::<()>, None)?).await?)
+async fn search_opened(
+    api: &HttpApi,
+    base: &str,
+    device: &Device,
+    args: &[String],
+    grep: &str,
+) -> Result<ants_proto::api::Page<serde_json::Value>> {
+    let limit = value(args, "--limit").map(|v| v.parse::<usize>()).transpose()?.unwrap_or(50);
+    anyhow::ensure!((1..=1000).contains(&limit), "limit must be 1..1000");
+    let mut args = args.to_vec();
+    if let Some(index) = args.iter().position(|arg| arg == "--limit") {
+        if let Some(raw) = args.get_mut(index + 1) {
+            *raw = "1".into();
         }
+    } else {
+        args.extend(["--limit".into(), "1".into()]);
+    }
+    let mut page = ants_proto::api::Page { items: Vec::new(), next_cursor: None };
+    let mut seen = BTreeSet::new();
+    loop {
+        let query = filtered_query(&args, &["from", "to", "channel", "type", "since", "until", "limit", "cursor"], &[]);
+        let current: ants_proto::api::Page<serde_json::Value> = serde_json::from_value(
+            call(api, request("GET", format!("{}{query}", path(base, "messages/search")), None::<()>, None)?).await?,
+        )?;
+        for mut item in current.items {
+            sealed::read(api, base, device, &mut item).await?;
+            if sealed::searchable(&item, grep) {
+                page.items.push(item);
+            }
+        }
+        page.next_cursor = current.next_cursor.filter(|next| seen.insert(next.clone()));
+        if page.items.len() >= limit || page.next_cursor.is_none() {
+            page.items.reverse();
+            return Ok(page);
+        }
+        let cursor = page.next_cursor.as_ref().context("search cursor missing")?;
+        if let Some(index) = args.iter().position(|arg| arg == "--cursor") {
+            if let Some(raw) = args.get_mut(index + 1) {
+                *raw = cursor.clone();
+            }
+        } else {
+            args.extend(["--cursor".into(), cursor.clone()]);
+        }
+    }
+}
+
+async fn list_opened(
+    api: &HttpApi,
+    base: &str,
+    device: &Device,
+    args: &[String],
+) -> Result<ants_proto::api::Page<serde_json::Value>> {
+    let grep = value(args, "--grep");
+    let limit = value(args, "--limit").map(|v| v.parse::<usize>()).transpose()?.unwrap_or(50);
+    anyhow::ensure!((1..=1000).contains(&limit), "limit must be 1..1000");
+    let mut args = args.to_vec();
+    if grep.is_some() {
+        if let Some(index) = args.iter().position(|arg| arg == "--grep") {
+            args.remove(index);
+            if index < args.len() {
+                args.remove(index);
+            }
+        }
+        if let Some(index) = args.iter().position(|arg| arg == "--limit") {
+            if let Some(raw) = args.get_mut(index + 1) {
+                *raw = "1".into();
+            }
+        } else {
+            args.extend(["--limit".into(), "1".into()]);
+        }
+    }
+    let mut page = ants_proto::api::Page { items: Vec::new(), next_cursor: None };
+    let mut seen = BTreeSet::new();
+    loop {
+        let query =
+            filtered_query(&args, &["ant", "owner", "since", "limit", "cursor"], &["escalated", "pinned", "archived"]);
+        let current: ants_proto::api::Page<serde_json::Value> = serde_json::from_value(
+            call(api, request("GET", format!("{}{query}", path(base, "threads")), None::<()>, None)?).await?,
+        )?;
+        for mut item in current.items {
+            sealed::read(api, base, device, &mut item).await?;
+            let matching = if grep.is_some() || item.get("sealed") == Some(&serde_json::Value::Bool(true)) {
+                listing_messages(api, base, device, &mut item, grep.as_deref()).await?
+            } else {
+                true
+            };
+            if matching {
+                page.items.push(item);
+            }
+        }
+        page.next_cursor = current.next_cursor.filter(|next| seen.insert(next.clone()));
+        if grep.is_none() || page.items.len() >= limit || page.next_cursor.is_none() {
+            return Ok(page);
+        }
+        let cursor = page.next_cursor.as_ref().context("thread cursor missing")?;
+        if let Some(index) = args.iter().position(|arg| arg == "--cursor") {
+            if let Some(raw) = args.get_mut(index + 1) {
+                *raw = cursor.clone();
+            }
+        } else {
+            args.extend(["--cursor".into(), cursor.clone()]);
+        }
+    }
+}
+
+async fn listing_messages(
+    api: &HttpApi,
+    base: &str,
+    device: &Device,
+    item: &mut serde_json::Value,
+    grep: Option<&str>,
+) -> Result<bool> {
+    let thread = item.get("thread_id").and_then(serde_json::Value::as_str).context("thread item has no id")?;
+    let first = listing_start(api, base, item, thread).await?;
+    let mut cursor: Option<String> = None;
+    let mut seen = BTreeSet::new();
+    let mut matched = None;
+    let mut opening = None;
+    loop {
+        let query = cursor.as_ref().map_or_else(String::new, |cursor| format!("?cursor={}", id(cursor)));
+        let page: ants_proto::api::Page<serde_json::Value> = serde_json::from_value(
+            call(
+                api,
+                request("GET", path(base, &format!("threads/{}/messages{query}", id(thread))), None::<()>, None)?,
+            )
+            .await?,
+        )?;
+        for mut message in page.items {
+            if message.get("seq").and_then(serde_json::Value::as_u64).is_some_and(|seq| seq < first) {
+                continue;
+            }
+            sealed::read(api, base, device, &mut message).await?;
+            if let Some(text) = message.get("text").and_then(serde_json::Value::as_str) {
+                if message.get("sealed").and_then(serde_json::Value::as_str).is_none_or(|state| state == "opened")
+                    && let Some(line) = text.lines().next()
+                {
+                    opening = Some(line.to_owned());
+                }
+                if let Some(grep) = grep
+                    && sealed::searchable(&message, grep)
+                    && let Some(line) = text.lines().find(|line| line.to_lowercase().contains(&grep.to_lowercase()))
+                {
+                    let from = message.get("from").and_then(serde_json::Value::as_str).unwrap_or("(a human)");
+                    matched = Some(format!("{from}: {}", line.trim()));
+                }
+            }
+        }
+        let Some(next) = page.next_cursor.filter(|next| seen.insert(next.clone())) else { break };
+        if next.parse::<u64>().is_ok_and(|seq| seq <= first) {
+            break;
+        }
+        cursor = Some(next);
+    }
+    if let Some(opening) = opening
+        && item.get("sealed") == Some(&serde_json::Value::Bool(true))
+    {
+        item["opening"] = opening.into();
+    }
+    if let Some(matched) = matched {
+        item["matched"] = matched.into();
+    }
+    Ok(grep.is_none() || item.get("matched").is_some())
+}
+
+async fn listing_start(api: &HttpApi, base: &str, item: &serde_json::Value, thread: &str) -> Result<u64> {
+    let first = item
+        .get("first_at")
+        .and_then(serde_json::Value::as_str)
+        .context("thread item has no first timestamp")?
+        .parse::<chrono::DateTime<chrono::Utc>>()?;
+    let until = first.checked_add_signed(chrono::Duration::milliseconds(1)).context("thread time is out of range")?;
+    let tail =
+        format!("messages/search?since={}&until={}&limit=1000", id(&first.to_rfc3339()), id(&until.to_rfc3339()));
+    let mut cursor: Option<String> = None;
+    let mut seen = BTreeSet::new();
+    let mut minimum = None;
+    // Thread history has sequence cursors; the list's first timestamp pins its window, including an opaque cursor's.
+    loop {
+        let tail = if let Some(cursor) = &cursor { format!("{tail}&cursor={}", id(cursor)) } else { tail.clone() };
+        let page: ants_proto::api::Page<serde_json::Value> =
+            serde_json::from_value(call(api, request("GET", path(base, &tail), None::<()>, None)?).await?)?;
+        for message in page.items {
+            let on = message
+                .get("thread_id")
+                .or_else(|| message.get("envelope").and_then(|envelope| envelope.get("thread_id")))
+                .and_then(serde_json::Value::as_str);
+            if on == Some(thread)
+                && let Some(seq) = message.get("seq").and_then(serde_json::Value::as_u64)
+            {
+                minimum = Some(minimum.map_or(seq, |old: u64| old.min(seq)));
+            }
+        }
+        let Some(next) = page.next_cursor.filter(|next| seen.insert(next.clone())) else { break };
+        cursor = Some(next);
+    }
+    minimum.context("thread listing has no message at its first timestamp")
+}
+
+async fn dispatch_actions(api: &HttpApi, base: &str, device: &Device, args: &[String], command: &str) -> Result<()> {
+    let human = &device.human;
+    match command {
+        "ant" | "machines" => ant_or_machines(api, base, human, args, command).await,
         "status" => output(call(api, request("GET", path(base, &format!("home/{human}")), None::<()>, None)?).await?),
         "watch" => stream(api, base, human, args, command).await,
         "answer" => {
@@ -2529,11 +2961,47 @@ async fn dispatch_actions(api: &HttpApi, base: &str, human: &UserId, args: &[Str
             }
             bail!("unsupported channel operation")
         }
-        _ => dispatch_misc(api, base, human, args, command).await,
+        _ => dispatch_misc(api, base, device, args, command).await,
     }
 }
 
-async fn dispatch_misc(api: &HttpApi, base: &str, human: &UserId, args: &[String], command: &str) -> Result<()> {
+async fn ant_or_machines(api: &HttpApi, base: &str, human: &UserId, args: &[String], command: &str) -> Result<()> {
+    let words = words(args);
+    if command == "ant" && words.first().is_some_and(|word| word == "moves") {
+        let items = client(api, base, human).moves().await?;
+        return output(ants_proto::api::Page { items, next_cursor: None });
+    }
+    if command == "ant" && words.first().is_some_and(|word| word == "avatar") {
+        let name = words.get(1).context("give an ant for avatar")?;
+        return ant_avatar(api, base, human, args, name).await;
+    }
+    if command == "ant" && (words.is_empty() || words.first().is_some_and(|word| word == "list")) {
+        let items = client(api, base, human).colony().await?;
+        return output(ants_proto::api::Page { items, next_cursor: None });
+    }
+    if command == "ant" && words.first().is_some_and(|word| word == "orders") {
+        let name = words.get(1).context("give an ant")?;
+        return ant_orders(api, base, name, flag(args, "--json")).await;
+    }
+    let tail = if command == "machines" {
+        "machines".into()
+    } else if command == "ant" && words.get(1).is_some() {
+        let name = id(&words[1]);
+        if words.first().is_some_and(|v| v == "memories") {
+            format!("ants/{name}/memories")
+        } else if name == "moves" {
+            "ants/moves?name=moves".into()
+        } else {
+            format!("ants/{name}")
+        }
+    } else {
+        "ants".into()
+    };
+    output(call(api, request("GET", format!("{}{}", path(base, &tail), query(args)), None::<()>, None)?).await?)
+}
+
+async fn dispatch_misc(api: &HttpApi, base: &str, device: &Device, args: &[String], command: &str) -> Result<()> {
+    let human = &device.human;
     match command {
         "dead" => {
             let words = words(args);
@@ -2616,7 +3084,7 @@ async fn dispatch_misc(api: &HttpApi, base: &str, human: &UserId, args: &[String
             )
             .await?;
             if let Some(note) = value(args, "--note")
-                && let Err(error) = tool_note(api, base, human, &target, note).await
+                && let Err(error) = tool_note(api, base, device, &target, note).await
             {
                 return Err(error.context("tool rejection succeeded, but sending its note failed"));
             }
@@ -2626,14 +3094,15 @@ async fn dispatch_misc(api: &HttpApi, base: &str, human: &UserId, args: &[String
         "remind" => reminders(api, base, human, args).await,
         "notify" => notify(api, base, human, args).await,
         "spend" => spend(api, base, args).await,
-        "digest" => digest(api, base, human, args).await,
+        "digest" => digest(api, base, device, args).await,
         "keys" => keys(api, base, human, args).await,
-        "attachment" => attachment(api, base, args).await,
+        "attachment" => attachment(api, base, device, args).await,
         _ => bail!("unknown command {command}"),
     }
 }
 
-async fn tool_note(api: &HttpApi, base: &str, human: &UserId, target: &str, note: String) -> Result<()> {
+async fn tool_note(api: &HttpApi, base: &str, device: &Device, target: &str, note: String) -> Result<()> {
+    let human = &device.human;
     let request = tool_request(api, base, target).await?;
     let ant = request.get("ant").and_then(serde_json::Value::as_str).context("tool request has no ant")?;
     let thread = request.get("thread_id").and_then(serde_json::Value::as_str).context("tool request has no thread")?;
@@ -2665,7 +3134,8 @@ async fn spend(api: &HttpApi, base: &str, args: &[String]) -> Result<()> {
     output(call(api, request("GET", path(base, &format!("{tail}{suffix}")), None::<()>, None)?).await?)
 }
 
-async fn digest(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> Result<()> {
+async fn digest(api: &HttpApi, base: &str, device: &Device, args: &[String]) -> Result<()> {
+    let human = &device.human;
     let since = value(args, "--since").unwrap_or_else(|| "24h".to_owned());
     let hold = ants_proto::duration::parse(&since)?;
     let from = if hold.is_zero() {
@@ -2748,7 +3218,7 @@ async fn digest(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> R
     client(api, base, human)
         .http_write_message(WritableMessage::Envelope(Box::new(envelope.clone())), &envelope.id)
         .await?;
-    let reply = wait_digest(api, base, human, &envelope).await?;
+    let reply = wait_digest(api, base, device, &envelope).await?;
     if flag(args, "--json") {
         return output(reply);
     }
@@ -2765,10 +3235,10 @@ async fn digest(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> R
 async fn wait_digest(
     api: &HttpApi,
     base: &str,
-    human: &UserId,
+    device: &Device,
     envelope: &ants_proto::Envelope,
 ) -> Result<ants_proto::Envelope> {
-    wait_for_reply_inner(api, base, human, &[], envelope, Some(envelope)).await?.context("digest has no reply")
+    wait_for_reply_inner(api, base, device, &[], envelope, Some(envelope)).await?.context("digest has no reply")
 }
 
 async fn queue(api: &HttpApi, base: &str, human: &UserId, args: &[String], command: &str) -> Result<()> {
@@ -2816,7 +3286,7 @@ async fn queue(api: &HttpApi, base: &str, human: &UserId, args: &[String], comma
     output(answer)
 }
 
-async fn attachment(api: &HttpApi, base: &str, args: &[String]) -> Result<()> {
+async fn attachment(api: &HttpApi, base: &str, device: &Device, args: &[String]) -> Result<()> {
     use sha2::Digest as _;
     let words = words(args);
     anyhow::ensure!(words.first().is_some_and(|word| word == "get"), "attachment get HANDLE is required");
@@ -2835,13 +3305,24 @@ async fn attachment(api: &HttpApi, base: &str, args: &[String]) -> Result<()> {
         data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(&answer.body)) == reference.sha256,
         "attachment SHA-256 does not match"
     );
-    let output = value(args, "--output").map_or_else(|| PathBuf::from(&reference.name), PathBuf::from);
+    let (name, bytes) = if reference.name == ants_proto::SealedAttachment::STORED_NAME
+        && reference.mime == ants_proto::Attachment::UNKNOWN_MIME
+    {
+        let (key, reference) = sealed::carrier(api, base, device, &handle)
+            .await?
+            .context("no opened message carries this sealed attachment")?;
+        let bytes = ants_client::sealed::open_attachment(&key, &reference, &answer.body).map_err(anyhow::Error::msg)?;
+        (reference.name, bytes)
+    } else {
+        (reference.name, answer.body)
+    };
+    let output = value(args, "--output").map_or_else(|| PathBuf::from(&name), PathBuf::from);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&output)
         .with_context(|| format!("opening {}", output.display()))?;
-    file.write_all(&answer.body)?;
+    file.write_all(&bytes)?;
     println!("{}", output.display());
     Ok(())
 }
@@ -2860,7 +3341,10 @@ fn attachments(args: &[String]) -> Result<Vec<(ants_proto::Attachment, Vec<u8>)>
     Ok(attachments)
 }
 
-async fn revision_read<T: serde::de::DeserializeOwned>(api: &HttpApi, tail: &str) -> Result<(T, Option<String>)> {
+pub(crate) async fn revision_read<T: serde::de::DeserializeOwned>(
+    api: &HttpApi,
+    tail: &str,
+) -> Result<(T, Option<String>)> {
     let answer = api.call(request("GET", tail.to_owned(), None::<()>, None)?).await?;
     if answer.status >= 400 {
         return Err(answer.into_error().into());
@@ -2886,19 +3370,20 @@ async fn revision_write<T: Serialize>(
 async fn thread_change(
     api: &HttpApi,
     base: &str,
-    human: &UserId,
+    device: &Device,
     args: &[String],
     op: &str,
     target: &str,
     text: &[String],
 ) -> Result<()> {
+    let human = &device.human;
     let thread: ants_proto::ThreadId = target.parse()?;
     if op == "tldr" {
-        let tail = path(base, &format!("threads/{}/summary", id(target)));
-        return output(call(api, request("GET", tail, None::<()>, None)?).await?);
+        anyhow::ensure!(text.is_empty(), "thread tldr takes only a thread");
+        return tldr(api, base, device, &thread, flag(args, "--new")).await;
     }
     if op == "title" {
-        return thread_title(api, base, human, args, &thread, text).await;
+        return thread_title(api, base, device, args, &thread, text).await;
     }
     if matches!(op, "mute" | "unmute") {
         return notify_thread(api, base, human, args, &thread, op).await;
@@ -2974,6 +3459,169 @@ async fn thread_change(
     bail!("thread marks changed repeatedly; try again")
 }
 
+const SUMMARY_ENTRIES_MAX: usize = 16 * 1024;
+const SUMMARY_ENTRY_MAX: usize = 1024;
+const SUMMARY_HISTORY_LIMIT: usize = 1000;
+
+async fn tldr(api: &HttpApi, base: &str, device: &Device, thread: &ants_proto::ThreadId, new: bool) -> Result<()> {
+    let human = &device.human;
+    let tail = path(base, &format!("threads/{}/summary", id(thread.as_str())));
+    let entries = summary_history(api, base, thread).await?;
+    let latest = entries.last().context(format!("no messages on thread {thread} to summarise"))?.seq;
+    let (kept, mut rev) = read_summary(api, &tail).await?;
+    if !new && let Some(kept) = kept.filter(|kept| kept.is_current(ants_proto::LogSeq::of_stream(latest))) {
+        return output(kept);
+    }
+    let ant = configured(None, "summary_ant", false)?.unwrap_or_else(|| "system-messenger".to_owned()).parse()?;
+    let summary = ants_proto::SummaryRequest::thread(thread.clone(), ants_proto::LogSeq::of_stream(latest));
+    let envelope = ants_proto::Envelope {
+        summary: Some(summary.clone()),
+        ..ants_proto::Envelope::new(human.clone(), ant, summary_text(&entries)).with_owner(Some(human.clone()))
+    };
+    client(api, base, human)
+        .http_write_message(WritableMessage::Envelope(Box::new(envelope.clone())), &envelope.id)
+        .await?;
+    let reply = wait_for_reply_inner(api, base, device, &[], &envelope, Some(&envelope))
+        .await?
+        .context("summary has no reply")?;
+    let kept = ants_proto::ThreadSummary {
+        thread_id: thread.clone(),
+        text: reply.text.trim().to_owned(),
+        by: reply.from,
+        asker: human.clone(),
+        at: reply.sent_at,
+        upto: summary.upto,
+        tokens: reply.summary.and_then(|summary| summary.tokens).unwrap_or_default(),
+    };
+    for _ in 0..3 {
+        match revision_write(api, &tail, &kept, Some(rev.clone())).await {
+            Ok(_) => return output(kept),
+            Err(error)
+                if error
+                    .downcast_ref::<ApiError>()
+                    .is_some_and(|error| error.http_answer().is_some_and(|answer| answer.status == 409)) =>
+            {
+                let (current, next) = read_summary(api, &tail).await?;
+                if !new && let Some(current) = current.filter(|current| current.is_current(summary.upto)) {
+                    return output(current);
+                }
+                if next == rev {
+                    bail!("thread summary changed; try again: {error:#}");
+                }
+                rev = next;
+            }
+            Err(error) => return Err(error).context("storing the thread summary"),
+        }
+    }
+    bail!("thread summary changed repeatedly; try again")
+}
+
+async fn read_summary(api: &HttpApi, tail: &str) -> Result<(Option<ants_proto::ThreadSummary>, String)> {
+    let answer = api.call(request("GET", tail.to_owned(), None::<()>, None)?).await?;
+    if answer.status >= 400 && answer.status != 404 {
+        return Err(answer.into_error()).context("reading the thread summary");
+    }
+    let rev = summary_revision(&answer)?;
+    if answer.status == 404 {
+        return Ok((None, rev));
+    }
+    let summary: ants_proto::ThreadSummary = serde_json::from_slice(&answer.body)?;
+    Ok((Some(summary), rev))
+}
+
+fn summary_revision(answer: &ants_client::api::HttpAnswer) -> Result<String> {
+    answer.header_value("etag").context("thread summary response has no ETag").map(str::to_owned)
+}
+
+async fn summary_history(
+    api: &HttpApi,
+    base: &str,
+    thread: &ants_proto::ThreadId,
+) -> Result<Vec<ants_client::entry::Entry>> {
+    let mut cursor: Option<String> = None;
+    let mut seen = BTreeSet::new();
+    let mut entries = Vec::new();
+    loop {
+        let mut tail = format!("threads/{}/messages?limit={SUMMARY_HISTORY_LIMIT}", id(thread.as_str()));
+        if let Some(cursor) = &cursor {
+            tail.push_str("&after=");
+            tail.push_str(&id(cursor));
+        }
+        let page: ants_proto::api::Page<serde_json::Value> =
+            serde_json::from_value(call(api, request("GET", path(base, &tail), None::<()>, None)?).await?)?;
+        if page.items.is_empty() {
+            break;
+        }
+        let count = page.items.len();
+        for item in page.items {
+            if let Some(entry) = summary_entry(item)? {
+                entries.push(entry);
+            }
+        }
+        if count < SUMMARY_HISTORY_LIMIT {
+            break;
+        }
+        let Some(next) = page.next_cursor else { break };
+        anyhow::ensure!(seen.insert(next.clone()), "thread summary history repeated a cursor");
+        cursor = Some(next);
+    }
+    entries.sort_by_key(|entry| entry.seq);
+    Ok(entries)
+}
+
+fn summary_entry(value: serde_json::Value) -> Result<Option<ants_client::entry::Entry>> {
+    let seq =
+        value.get("seq").and_then(serde_json::Value::as_u64).context("thread summary entry has no stream sequence")?;
+    let stored_at = serde_json::from_value::<chrono::DateTime<chrono::Utc>>(
+        value.get("stored_at").cloned().context("thread summary entry has no storage time")?,
+    )?;
+    let message: ants_proto::api::Message = serde_json::from_value(value)?;
+    let subject = match &message {
+        ants_proto::api::Message::Envelope(envelope) => envelope.subject(),
+        ants_proto::api::Message::Channel(post) => post.subject(),
+        ants_proto::api::Message::Notes(post) => post.subject(),
+        ants_proto::api::Message::ApprovalRequest(request) => request.subject(),
+        ants_proto::api::Message::Dead(dead) => ants_proto::subject::dead(&dead.ant),
+        ants_proto::api::Message::Timeline(_)
+        | ants_proto::api::Message::ApprovalDecision(_)
+        | ants_proto::api::Message::Admin(_) => return Ok(None),
+    };
+    let entry = ants_client::parser::Parser::default().entry(seq, stored_at, &subject, &serde_json::to_vec(&message)?);
+    Ok(entry.filter(|entry| entry.summary.is_none()))
+}
+
+fn summary_text(entries: &[ants_client::entry::Entry]) -> String {
+    let mut lines = Vec::new();
+    let mut size = 0;
+    for entry in entries.iter().rev() {
+        let line = format!(
+            "{} {} {}: {}\n",
+            entry.stored_at.format("%Y-%m-%d %H:%M:%S"),
+            entry.kind.as_str(),
+            entry.route(),
+            summary_cut(&entry.text, SUMMARY_ENTRY_MAX)
+        );
+        if size + line.len() > SUMMARY_ENTRIES_MAX {
+            break;
+        }
+        size += line.len();
+        lines.push(line);
+    }
+    lines.reverse();
+    lines.concat()
+}
+
+fn summary_cut(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut end = max.saturating_sub('…'.len_utf8());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
 async fn latest_thread_seq(api: &HttpApi, base: &str, target: &str) -> Result<ants_proto::LogSeq> {
     let tail = path(base, &format!("threads/{}/messages?limit=1", id(target)));
     let page: ants_proto::api::Page<serde_json::Value> =
@@ -2986,11 +3634,12 @@ async fn latest_thread_seq(api: &HttpApi, base: &str, target: &str) -> Result<an
 async fn thread_title(
     api: &HttpApi,
     base: &str,
-    human: &UserId,
+    device: &Device,
     args: &[String],
     thread: &ants_proto::ThreadId,
     text: &[String],
 ) -> Result<()> {
+    let human = &device.human;
     let tail = path(base, &format!("threads/{}/title", id(thread.as_str())));
     if text.is_empty() {
         if flag(args, "--remove") {
@@ -3005,9 +3654,44 @@ async fn thread_title(
             }
             return Ok(());
         }
-        return output(call(api, request("GET", tail, None::<()>, None)?).await?);
+        let mut title = call(api, request("GET", tail, None::<()>, None)?).await?;
+        sealed::read(api, base, device, &mut title).await?;
+        return output(title);
     }
-    let title = ants_proto::ThreadTitle::new(thread.clone(), &text.join(" "), human.clone())?;
+    let mut title = ants_proto::ThreadTitle::new(thread.clone(), &text.join(" "), human.clone())?;
+    let mut cursor: Option<String> = None;
+    let mut seen = BTreeSet::new();
+    'messages: loop {
+        let query = cursor.as_ref().map_or_else(String::new, |cursor| format!("?cursor={}", id(cursor)));
+        let page: ants_proto::api::Page<serde_json::Value> = serde_json::from_value(
+            call(
+                api,
+                request(
+                    "GET",
+                    path(base, &format!("threads/{}/messages{query}", id(thread.as_str()))),
+                    None::<()>,
+                    None,
+                )?,
+            )
+            .await?,
+        )?;
+        for value in page.items {
+            let Ok(envelope) = serde_json::from_value::<ants_proto::Envelope>(value) else { continue };
+            if let Some((from, to)) = sealed::parties(api, base, &envelope).await? {
+                let to = if from == *human {
+                    &to
+                } else if to == *human {
+                    &from
+                } else {
+                    bail!("sealed thread title: not a party to this thread")
+                };
+                sealed::title(api, base, device, &mut title, to).await?;
+                break 'messages;
+            }
+        }
+        let Some(next) = page.next_cursor.filter(|next| seen.insert(next.clone())) else { break };
+        cursor = Some(next);
+    }
     let rev = match revision_read::<serde_json::Value>(api, &tail).await {
         Ok((_, rev)) => rev,
         Err(error)
@@ -3420,7 +4104,8 @@ async fn clear_reminder(api: &HttpApi, base: &str, human: &UserId, thread: &ants
     bail!("reminders changed repeatedly; try again")
 }
 
-async fn send(api: &HttpApi, base: &str, human: &UserId, args: &[String], words: &[String]) -> Result<()> {
+async fn send(api: &HttpApi, base: &str, device: &Device, args: &[String], words: &[String]) -> Result<()> {
+    let human = &device.human;
     let mut words = words.to_vec();
     let mut to =
         if words.first().is_some_and(|w| w.starts_with('@')) { Some(words.remove(0)[1..].parse()?) } else { None };
@@ -3444,14 +4129,9 @@ async fn send(api: &HttpApi, base: &str, human: &UserId, args: &[String], words:
     }
     let mut thread = value(args, "--thread").map(|v| v.parse()).transpose()?;
     let mut reply_to = None;
+    let mut sealed_reply = false;
     if let Some(message) = value(args, "--reply-to") {
-        let message = client(api, base, human).http_message(&message.parse()?).await?.context("message not found")?;
-        let (message_id, on, from, text) = match message {
-            ants_proto::api::Message::Envelope(message) => (message.id, message.thread_id, message.from, message.text),
-            ants_proto::api::Message::Channel(message) => (message.id, message.thread_id, message.from, message.text),
-            ants_proto::api::Message::Notes(message) => (message.id, message.thread_id, message.from, message.text),
-            _ => bail!("cannot reply to that kind of message"),
-        };
+        let (message_id, on, from, text, sealed) = reply_source(api, base, device, &message).await?;
         if thread.as_ref().is_some_and(|thread| thread != &on) {
             bail!("--thread must match --reply-to");
         }
@@ -3460,12 +4140,35 @@ async fn send(api: &HttpApi, base: &str, human: &UserId, args: &[String], words:
             to = Some(from.clone());
         }
         reply_to = Some(ants_client::sending::ReplyTo { id: message_id, quote: ants_proto::Quote::new(from, &text) });
+        sealed_reply = sealed;
     }
     if flag(args, "--queue") && thread.is_none() {
         bail!("--queue requires --thread");
     }
-    let team = if let Some(who) = &mut to { check_recipient(api, base, human, who).await? } else { None };
-    let attachments = attachments(args)?;
+    if to.as_ref() == Some(human) {
+        bail!("sending to the same human is not supported");
+    }
+    let direct_human = if let Some(who) = &to { sealed::human(api, base, who).await? } else { false };
+    if let Some(who) = &to
+        && !direct_human
+        && !flag(args, "--plaintext")
+        && sealed::keyed(api, base, who).await?
+    {
+        bail!("{who} has device encryption keys but no human entry; `--plaintext` explicitly sends it in the clear");
+    }
+    let team = if let Some(who) = &mut to {
+        if direct_human { None } else { check_recipient(api, base, who).await? }
+    } else {
+        None
+    };
+    if sealed_reply
+        && (!direct_human || flag(args, "--plaintext"))
+        && let Some(reply) = &mut reply_to
+    {
+        reply.quote = reply.quote.clone().withheld();
+    }
+    let mut attachments = attachments(args)?;
+    let attachment_ids = attachments.iter().map(|(attachment, _)| attachment.id).collect::<Vec<_>>();
     let id = uuid::Uuid::now_v7();
     let thread = thread.unwrap_or_else(ants_proto::ThreadId::generate);
     let send = ants_client::sending::Send {
@@ -3478,35 +4181,81 @@ async fn send(api: &HttpApi, base: &str, human: &UserId, args: &[String], words:
         queue: flag(args, "--queue"),
     };
     let client = client(api, base, human);
-    let sent = send_envelope(&client, send, attachments, flag(args, "--json")).await?;
-    let envelope = sent.envelope;
-    if flag(args, "--json") {
-        output(&envelope)?;
+    let sent = if direct_human && !flag(args, "--plaintext") {
+        let to = send.to.clone().context("human recipient missing")?;
+        let mut envelope = ants_client::sending::compose(human, to, send.clone())?;
+        sealed::prepare(api, base, device, &mut envelope, &mut attachments).await?;
+        send_prepared(&client, envelope, attachments, flag(args, "--json")).await?
     } else {
-        println!("thread {}", envelope.thread_id);
-        println!("message {}", envelope.id);
-        println!("to {}", envelope.to);
+        send_envelope(&client, send, attachments, flag(args, "--json")).await?
+    };
+    if direct_human && flag(args, "--plaintext") && verified_device(base, human, &device.jwt)?.is_some() {
+        sealed::publish(api, base, device).await?;
     }
+    let envelope = sent.envelope;
+    sent_output(&envelope, &attachment_ids, flag(args, "--json"))?;
     if flag(args, "--wait") || flag(args, "--follow") {
-        return wait_for_reply(api, base, human, args, &envelope).await;
+        return wait_for_reply(api, base, device, args, &envelope).await;
     }
     Ok(())
 }
 
-async fn check_recipient(api: &HttpApi, base: &str, human: &UserId, who: &mut UserId) -> Result<Option<UserId>> {
-    if *who == *human {
-        bail!("ask @HUMAN: sealed human-to-human routing is not ported (ants-jbg.19); use an ant recipient");
+fn sent_output(envelope: &ants_proto::Envelope, attachments: &[uuid::Uuid], json: bool) -> Result<()> {
+    if json {
+        if envelope.sealed.is_some() && !attachments.is_empty() {
+            let mut shown = serde_json::to_value(envelope)?;
+            shown["attachment_handles"] = serde_json::to_value(
+                attachments.iter().map(|id| envelope.attachment_handle(*id).to_string()).collect::<Vec<_>>(),
+            )?;
+            output(shown)
+        } else {
+            output(envelope)
+        }
+    } else {
+        println!("thread {}", envelope.thread_id);
+        println!("message {}", envelope.id);
+        println!("to {}", envelope.to);
+        for id in attachments {
+            println!("attachment {}", envelope.attachment_handle(*id));
+        }
+        Ok(())
     }
-    let person: Option<ants_proto::HumanEntry> = ants_client::api::http_json(
-        api,
-        request("GET", path(base, &format!("humans/{}", id(who.as_str()))), None::<&()>, None)?,
-    )
-    .await?
-    .map(serde_json::from_value)
-    .transpose()?;
-    if person.is_some() {
-        bail!("ask @HUMAN: sealed human-to-human routing is not ported (ants-jbg.19); use an ant recipient");
-    }
+}
+
+async fn reply_source(
+    api: &HttpApi,
+    base: &str,
+    device: &Device,
+    message: &str,
+) -> Result<(uuid::Uuid, ants_proto::ThreadId, UserId, String, bool)> {
+    let message =
+        client(api, base, &device.human).http_message(&message.parse()?).await?.context("message not found")?;
+    Ok(match message {
+        ants_proto::api::Message::Envelope(mut message) => {
+            let sealed = message.sealed.is_some();
+            if let Some(sealed) = &message.sealed {
+                let opening = sealed::open(api, base, device, &message).await?;
+                if let ants_client::sealed::Opening::Opened((_, body)) = &opening {
+                    message.text = body.text.clone();
+                } else {
+                    bail!(
+                        "cannot quote an unopened sealed message: {} ({})",
+                        sealed::state_text(opening.state()),
+                        sealed.device
+                    );
+                }
+            }
+            (message.id, message.thread_id, message.from, message.text, sealed)
+        }
+        ants_proto::api::Message::Channel(message) => {
+            (message.id, message.thread_id, message.from, message.text, false)
+        }
+        ants_proto::api::Message::Notes(message) => (message.id, message.thread_id, message.from, message.text, false),
+        _ => bail!("cannot reply to that kind of message"),
+    })
+}
+
+async fn check_recipient(api: &HttpApi, base: &str, who: &mut UserId) -> Result<Option<UserId>> {
     let teams = api.call(request("GET", path(base, "teams"), None::<&()>, None)?).await?;
     if teams.status >= 400 {
         let problem = teams.problem()?;
@@ -3525,6 +4274,47 @@ async fn check_recipient(api: &HttpApi, base: &str, human: &UserId, who: &mut Us
         }
     }
     Ok(None)
+}
+
+async fn send_prepared(
+    client: &ants_client::client::Client,
+    envelope: ants_proto::Envelope,
+    attachments: Vec<(ants_proto::Attachment, Vec<u8>)>,
+    json: bool,
+) -> Result<ants_client::client::Sent> {
+    match client.http_send_envelope(envelope.clone(), attachments.clone()).await {
+        Ok(envelope) => Ok(ants_client::client::Sent {
+            envelope,
+            unaddressed: None,
+            ack: ants_client::requests::Ack { seq: 0, stream: String::new(), domain: None, duplicate: false },
+            owner_unrecorded: None,
+        }),
+        Err(error) if matches!(&error.kind, ants_client::error::ErrorKind::Api(api) if retryable(api)) => {
+            match client.http_send_envelope(envelope.clone(), attachments).await {
+                Ok(envelope) => Ok(ants_client::client::Sent {
+                    envelope,
+                    unaddressed: None,
+                    ack: ants_client::requests::Ack { seq: 0, stream: String::new(), domain: None, duplicate: false },
+                    owner_unrecorded: None,
+                }),
+                Err(error) => {
+                    if json {
+                        output(
+                            serde_json::json!({"thread":envelope.thread_id,"message":envelope.id,"outcome":"unknown"}),
+                        )?;
+                    } else {
+                        println!("thread {}\nmessage {}", envelope.thread_id, envelope.id);
+                    }
+                    eprintln!(
+                        "send outcome unknown; check thread {} for message {} before sending again",
+                        envelope.thread_id, envelope.id
+                    );
+                    Err(error.into())
+                }
+            }
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 async fn send_envelope(
@@ -3564,21 +4354,21 @@ async fn send_envelope(
 async fn wait_for_reply(
     api: &HttpApi,
     base: &str,
-    human: &UserId,
+    device: &Device,
     args: &[String],
     envelope: &ants_proto::Envelope,
 ) -> Result<()> {
-    wait_for_reply_inner(api, base, human, args, envelope, None).await?;
+    wait_for_reply_inner(api, base, device, args, envelope, None).await?;
     Ok(())
 }
 
 async fn wait_for_reply_inner(
     api: &HttpApi,
     base: &str,
-    human: &UserId,
+    device: &Device,
     args: &[String],
     envelope: &ants_proto::Envelope,
-    digest: Option<&ants_proto::Envelope>,
+    summary: Option<&ants_proto::Envelope>,
 ) -> Result<Option<ants_proto::Envelope>> {
     let duration = value(args, "--timeout").as_deref().map(duration).transpose()?;
     let end = duration.map(|duration| tokio::time::Instant::now() + duration);
@@ -3588,7 +4378,7 @@ async fn wait_for_reply_inner(
     let mut cursor: Option<String> = None;
     let mut backoff = Duration::from_secs(1);
     let mut seen = BTreeSet::from([envelope.id.to_string()]);
-    let mut digest_reply = None;
+    let mut summary_reply = None;
     loop {
         if end.is_some_and(|end| tokio::time::Instant::now() >= end) {
             wait_expired(args, &envelope.thread_id, &seen)?;
@@ -3645,9 +4435,9 @@ async fn wait_for_reply_inner(
                     }
                     let entities = wait_entities(event, &mut cursor)?;
                     let mut wait =
-                        ReplyWait { args, revision, seen: &mut seen, digest, digest_reply: &mut digest_reply };
-                    if wait_replies(api, base, human, &mut wait, entities).await? {
-                        return Ok(digest_reply);
+                        ReplyWait { args, revision, seen: &mut seen, summary, summary_reply: &mut summary_reply };
+                    if wait_replies(api, base, device, &mut wait, entities).await? {
+                        return Ok(summary_reply);
                     }
                 }
                 Err(ApiError::TimedOut) => {
@@ -3708,37 +4498,57 @@ struct ReplyWait<'a> {
     args: &'a [String],
     revision: u64,
     seen: &'a mut BTreeSet<String>,
-    digest: Option<&'a ants_proto::Envelope>,
-    digest_reply: &'a mut Option<ants_proto::Envelope>,
+    summary: Option<&'a ants_proto::Envelope>,
+    summary_reply: &'a mut Option<ants_proto::Envelope>,
 }
 
 async fn wait_replies(
     api: &HttpApi,
     base: &str,
-    human: &UserId,
+    device: &Device,
     wait: &mut ReplyWait<'_>,
     entities: Vec<ants_proto::api::Entity>,
 ) -> Result<bool> {
+    let human = &device.human;
     for entity in entities {
-        if entity.kind != EntityKind::Message || entity.rev <= wait.revision || !wait.seen.insert(entity.key) {
+        if entity.kind != EntityKind::Message || entity.rev <= wait.revision || !wait.seen.insert(entity.key.clone()) {
             continue;
         }
-        let Some(body) = entity.body else { continue };
-        if let Some(digest) = wait.digest {
-            let Ok(reply) = serde_json::from_value::<ants_proto::Envelope>(body) else { continue };
-            if reply.thread_id != digest.thread_id || reply.from != digest.to || reply.to != *human {
+        let Some(body) = &entity.body else { continue };
+        if let Some(summary) = wait.summary {
+            let Ok(reply) = ants_proto::Envelope::deserialize(body) else { continue };
+            if reply.thread_id != summary.thread_id
+                || reply.from != summary.to
+                || reply.to != *human
+                || reply.in_reply_to.is_some_and(|id| id != summary.id)
+            {
                 continue;
             }
-            anyhow::ensure!(reply.summary.is_some(), "{} answered with no summary: {}", reply.from, reply.text);
+            if verified_summary_reply(api, base, &entity, &reply).await?.is_none() {
+                continue;
+            }
+            if reply.summary.is_none() {
+                if let Err(error) = mark_reply(api, base, human, entity.rev).await {
+                    eprintln!("reply received; marking it read failed: {error:#}");
+                }
+                bail!("{} answered with no summary: {}", reply.from, reply.text);
+            }
+            if matches!(summary.summary.as_ref().map(|summary| &summary.of), Some(ants_proto::SummaryOf::Thread(_)))
+                && !matches!((&reply.summary, &summary.summary), (Some(reply), Some(request)) if reply.of == request.of && reply.upto == request.upto)
+            {
+                continue;
+            }
             if let Err(error) = mark_reply(api, base, human, entity.rev).await {
                 eprintln!("reply printed; marking it read failed: {error:#}");
             }
-            *wait.digest_reply = Some(reply);
+            *wait.summary_reply = Some(reply);
             return Ok(true);
         }
-        if !reply_to_human(&body, human) {
+        if !reply_to_human(body, human) {
             continue;
         }
+        let mut body = body.clone();
+        sealed::read(api, base, device, &mut body).await?;
         output(&body)?;
         if let Err(error) = mark_reply(api, base, human, entity.rev).await {
             eprintln!("reply printed; marking it read failed: {error:#}");
@@ -3748,6 +4558,33 @@ async fn wait_replies(
         }
     }
     Ok(false)
+}
+
+async fn verified_summary_reply(
+    api: &HttpApi,
+    base: &str,
+    entity: &ants_proto::api::Entity,
+    reply: &ants_proto::Envelope,
+) -> Result<Option<ants_proto::Envelope>> {
+    if entity.key != reply.id.to_string() {
+        return Ok(None);
+    }
+    let answer = api
+        .call(request("GET", path(base, &format!("messages/{}", id(&reply.id.to_string()))), None::<()>, None)?)
+        .await?;
+    if answer.status == 404 {
+        return Ok(None);
+    }
+    if answer.status >= 400 {
+        return Err(answer.into_error()).context("verifying the summary reply");
+    }
+    let revision = answer.header_value("etag").context("summary reply has no stream revision")?.parse::<u64>()?;
+    if revision != entity.rev {
+        return Ok(None);
+    }
+    let stored: ants_proto::Envelope = serde_json::from_slice(&answer.body)?;
+    // The public message route checks the stored inbox subject; the SSE body alone can claim any sender.
+    Ok((stored == *reply).then_some(stored))
 }
 
 fn reply_to_human(body: &serde_json::Value, human: &UserId) -> bool {
@@ -3840,6 +4677,7 @@ async fn task(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> Res
             let evidence = review_evidence(api, base, human, None, Some(&task)).await?;
             output(with_evidence(history, &evidence)?)
         }
+        "history" => task_history(api, base, human, args).await,
         "why" => {
             let task = words.get(1).context("give a task")?.parse()?;
             let why = client(api, base, human).task_why(&task).await?;
@@ -3847,6 +4685,10 @@ async fn task(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> Res
             output(with_evidence(why, &evidence)?)
         }
         "list" | "ready" => task_list(api, base, human, args, op == "ready").await,
+        "add-reference" | "remove-reference" | "add-dependency" | "remove-dependency" | "defer" | "undefer"
+        | "accept" | "reopen" | "note" | "supply-input" | "handoff" | "hold" | "resume" | "abandon" => {
+            crate::remaining::task(api, base, human, args).await
+        }
         "create" => {
             let board = value(args, "--board").context("--board is required")?;
             let title = value(args, "--title")
@@ -3882,29 +4724,40 @@ async fn task(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> Res
                         ants_proto::Resolution::Done
                     },
                     reason: value(args, "--reason").context("--reason is required")?,
-                    verdict: None,
+                    verdict: value(args, "--verdict")
+                        .map(|v| serde_json::from_value(serde_json::Value::String(v)))
+                        .transpose()?,
                     duplicate: Default::default(),
                 },
                 "assign" => ants_proto::TaskChange::Assigned {
-                    to: value(args, "--assignee")
-                        .or_else(|| words.get(2).cloned())
-                        .map(|v| assignee(&v))
-                        .transpose()?,
+                    to: if flag(args, "--no-assignee") {
+                        None
+                    } else {
+                        value(args, "--assignee").or_else(|| words.get(2).cloned()).map(|v| assignee(&v)).transpose()?
+                    },
                     recoverable: flag(args, "--recoverable"),
                 },
                 _ => {
                     if ["--priority", "--area", "--assignee"].iter().any(|name| value(args, name).is_some()) {
-                        bail!("task update --priority/--area/--assignee is tracked by ants-jbg.19");
+                        return crate::remaining::task(api, base, human, args).await;
                     }
                     let (title, body, acceptance) =
                         (value(args, "--title"), value(args, "--body"), value(args, "--acceptance"));
                     let kind = value(args, "--kind")
                         .map(|v| serde_json::from_value(serde_json::Value::String(v)))
                         .transpose()?;
-                    if title.is_none() && body.is_none() && acceptance.is_none() && kind.is_none() {
-                        bail!("give --title, --body, --acceptance or --kind");
+                    let no_trail = if flag(args, "--no-trail") {
+                        Some(true)
+                    } else if flag(args, "--trail") {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    if title.is_none() && body.is_none() && acceptance.is_none() && kind.is_none() && no_trail.is_none()
+                    {
+                        bail!("give --title, --body, --acceptance, --kind or --no-trail");
                     }
-                    ants_proto::TaskChange::Edited { title, body, acceptance, kind, no_trail: None }
+                    ants_proto::TaskChange::Edited { title, body, acceptance, kind, no_trail }
                 }
             };
             let req = TaskRequest::new(&ants_proto::Requester::Human(human.clone()), TaskOp::Change { task, change });
@@ -3912,6 +4765,17 @@ async fn task(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> Res
         }
         _ => bail!("unsupported task operation {op}"),
     }
+}
+
+async fn task_history(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> Result<()> {
+    let task = words(args).get(1).context("give a task")?.parse()?;
+    let Some(history) = client(api, base, human).task(&task).await? else {
+        bail!("no task {task}: `ants task list` lists the tasks");
+    };
+    for line in ants_client::tasks::history_lines(&history, flag(args, "--json"))? {
+        println!("{line}");
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -4037,7 +4901,7 @@ async fn review_evidence(
     Ok(ReviewEvidence { reviews, blockers, review_error: error })
 }
 
-fn task_outcome(outcome: Option<ants_proto::TaskOutcome>) -> Result<()> {
+pub(crate) fn task_outcome(outcome: Option<ants_proto::TaskOutcome>) -> Result<()> {
     use ants_proto::TaskOutcome;
     match outcome {
         Some(TaskOutcome::Refused { refusal }) => bail!("{refusal}"),
@@ -4092,7 +4956,7 @@ async fn task_list(api: &HttpApi, base: &str, human: &UserId, args: &[String], r
     output(page)
 }
 
-fn assignee(value: &str) -> Result<ants_proto::Assignee> {
+pub(crate) fn assignee(value: &str) -> Result<ants_proto::Assignee> {
     if let Some(value) = value.strip_prefix("team:") {
         return Ok(ants_proto::Assignee::Team { team: value.parse()? });
     }
@@ -4104,13 +4968,25 @@ fn assignee(value: &str) -> Result<ants_proto::Assignee> {
 
 async fn trail(api: &HttpApi, base: &str, human: &UserId, args: &[String]) -> Result<()> {
     let words = words(args);
-    if value(args, "--file").is_some() {
-        bail!("trail --file is not supported; file-based trail operations are tracked by ants-jbg.19");
-    }
     let (op, target) = (words.first().map_or("list", String::as_str), words.get(1).map(String::as_str));
+    if matches!(op, "save" | "start" | "rm" | "map" | "credit" | "place" | "rate" | "ratings")
+        || op == "tips" && (value(args, "--retire").is_some() || value(args, "--tip").is_some())
+        || op == "run"
+            && (target.is_none()
+                || value(args, "--file").is_some()
+                || value(args, "--goal").is_some()
+                || target.is_some_and(|v| uuid::Uuid::try_parse(v).is_err() && !crate::remaining::trail_run_prefix(v)))
+    {
+        return crate::remaining::trail(api, base, human, args).await;
+    }
+    if op == "show" || op == "run" && target.is_some_and(crate::remaining::trail_run_prefix) {
+        if !crate::remaining::trail_read(api, base, target.context("give a trail or run")?, op == "run").await? {
+            return Ok(());
+        }
+        return crate::remaining::trail(api, base, human, args).await;
+    }
     let (method, tail) = match op {
         "list" => ("GET", "trails".into()),
-        "show" => ("GET", format!("trails/{}", id(target.context("give a trail")?))),
         "tips" => ("GET", format!("trails/{}/tips", id(target.context("give a trail")?))),
         "runs" => ("GET", "trail-runs".into()),
         "run" => ("GET", format!("trail-runs/{}", id(target.context("give a run")?))),
@@ -4302,6 +5178,17 @@ fn scopes(args: &[String], human: &UserId, command: &str) -> Vec<String> {
 }
 
 async fn stream(api: &HttpApi, base: &str, human: &UserId, args: &[String], command: &str) -> Result<()> {
+    stream_with(api, base, human, args, command, &mut |value| output(value)).await
+}
+
+pub(crate) async fn stream_with(
+    api: &dyn Api,
+    base: &str,
+    human: &UserId,
+    args: &[String],
+    command: &str,
+    emit: &mut impl FnMut(&serde_json::Value) -> Result<()>,
+) -> Result<()> {
     let scopes = scopes(args, human, command);
     let stream = value(args, "--stream").unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let mut state = StreamState::default();
@@ -4347,12 +5234,12 @@ async fn stream(api: &HttpApi, base: &str, human: &UserId, args: &[String], comm
                     }
                     if command == "status" {
                         if finished && scopes.iter().all(|scope| completed.contains(scope)) {
-                            output(&state.state)?;
+                            emit(&serde_json::to_value(&state.state)?)?;
                             return Ok(());
                         }
                     } else {
                         for value in &state.changed {
-                            output(value)?;
+                            emit(value)?;
                         }
                     }
                 }
@@ -4603,6 +5490,73 @@ async fn login_registration(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_entries_bound_the_newest_text_and_keep_their_routes() {
+        let human: UserId = "alice".parse().unwrap();
+        let ant: UserId = "dev-a".parse().unwrap();
+        let stored_at = chrono::DateTime::parse_from_rfc3339("2021-01-01T00:00:00Z").unwrap().to_utc();
+        let mut entries = Vec::new();
+        for i in 0..40 {
+            let message = ants_proto::Envelope::new(human.clone(), ant.clone(), format!("{i:02}{}", "é".repeat(1000)));
+            let mut value = serde_json::to_value(&message).unwrap();
+            value["seq"] = (i + 1).into();
+            value["stored_at"] = serde_json::json!(stored_at);
+            let entry = summary_entry(value).unwrap().unwrap();
+            assert_eq!(entry.stored_at, stored_at);
+            entries.push(entry);
+        }
+        let text = summary_text(&entries);
+        assert!(text.len() <= SUMMARY_ENTRIES_MAX);
+        let lines = text.lines().collect::<Vec<_>>();
+        assert!(lines.len() < 40 && lines.len() >= 15);
+        assert!(lines.first().unwrap().contains("alice -> dev-a:"));
+        assert!(lines.last().unwrap().contains("alice -> dev-a: 39é"));
+        assert!(lines.first().unwrap().starts_with("2021-01-01 00:00:00 "));
+        let cut = lines[0].split_once(": ").unwrap().1;
+        assert!(cut.len() <= SUMMARY_ENTRY_MAX && cut.ends_with('…'));
+        assert_eq!(summary_cut("éé", 3), "…");
+        assert_eq!(summary_cut("éé", 4), "éé");
+        let mut missing =
+            serde_json::to_value(ants_proto::Envelope::new(human.clone(), ant.clone(), "no storage time")).unwrap();
+        missing["seq"] = 43.into();
+        assert!(summary_entry(missing).unwrap_err().to_string().contains("no storage time"));
+        let mut request = ants_proto::Envelope::new(human, ant, "summary request");
+        request.summary =
+            Some(ants_proto::SummaryRequest::thread(ants_proto::ThreadId::generate(), ants_proto::LogSeq::ZERO));
+        let mut value = serde_json::to_value(request).unwrap();
+        value["seq"] = 41.into();
+        value["stored_at"] = serde_json::json!(stored_at);
+        assert!(summary_entry(value).unwrap().is_none());
+        let mut value = serde_json::to_value(ants_proto::Timeline {
+            thread_id: ants_proto::ThreadId::generate(),
+            ant: "dev-a".parse().unwrap(),
+            at: chrono::Utc::now(),
+            message: uuid::Uuid::now_v7(),
+            omitted: 0,
+            entries: vec![ants_proto::TimelineEntry::NoReply {
+                why: ants_proto::NoReplyWhy::Completed,
+                reason: None,
+                text: String::new(),
+            }],
+        })
+        .unwrap();
+        value["seq"] = 42.into();
+        value["stored_at"] = serde_json::json!(stored_at);
+        assert!(summary_entry(value).unwrap().is_none());
+    }
+
+    #[test]
+    fn summary_revisions_are_required_for_existing_and_missing_values() {
+        for status in [200, 404] {
+            let answer = ants_client::api::HttpAnswer::new(status, Vec::new());
+            assert!(summary_revision(&answer).unwrap_err().to_string().contains("no ETag"));
+            for revision in ["\"0\"", "\"17\""] {
+                let answer = answer.clone().header("etag", revision);
+                assert_eq!(summary_revision(&answer).unwrap(), revision);
+            }
+        }
+    }
 
     #[test]
     fn admin_wait_defaults_match_the_operations_and_explicit_wait_wins() {

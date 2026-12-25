@@ -19,6 +19,20 @@ The inbox returns each message with its `seq` stream sequence. The signed `GET /
 returns the current read marker, and `PUT` writes it; the CLI uses both for `inbox` and `--peek`. A message fetched
 by id carries its stream revision as `ETag`; `ask --wait` uses it to ignore earlier messages on a scoped thread
 stream and marks subsequent replies to the human read.
+`GET`/`PUT …/channel-marks/{human}` separately reads and changes that human's channel read markers;
+`read-marks:<human>` carries both this record and the inbox marker. The keys are the human and
+`<human>.chan`; their kinds are `read_marker` and `channel_read_markers`. The marker writes accept `If-Match`
+and return the acknowledged revision. `GET …/reactions?message=ID&message=ID` returns a JSON object keyed by
+readable message ID, with an empty list for a readable message with no reactions; inaccessible IDs are omitted.
+At most 100 IDs may be requested at once; batch larger lists.
+Humans and admins may change their own reactions to any message they can read, including between two ants.
+The `reactions` scope is ephemeral: each open sends an empty snapshot and clients read the shown IDs again;
+live changes carry a `ReactionEntry` under its reactor/message/reaction key, and deletes have no body.
+Neither the snapshot nor live changes carry an `id` or cursor position.
+`GET …/threads/{t}/links` returns who passed the thread's link on (`from`, `to` and optional `on`, the thread
+of the message passing it on); read it again when a message in the delegation tree arrives. The
+`thread-states:<human>` scope also carries shared `title.<thread>` and `summary.<thread>` keys; summaries
+are omitted for ants. Changes to titles and summaries do not recompute Home.
 
 All colony paths start at `/v1/colonies/{c}`, where `{c}` is the public account key. The separate host directory
 stream is `/v1/host/directory/events`. `GET /v1/version` is unsigned and never refuses a client. Other requests are
@@ -98,6 +112,16 @@ revision returns `409 conflict`. `Idempotency-Key` is a UUID: a repeat with the 
 response. Web devices can read the avatar but do not mutate it or list moves; MCP tools and doctor need no new
 operation, and the existing admin order remains the move submission surface.
 
+The service-split CI drives the native CLI watch path on Windows with a mock `Api` replaying the checked-in reconnect,
+resync and revocation transcripts. It checks sent resume cursors, duplicate revisions, scope reset and exit on revocation;
+the Linux and macOS checks also run. The native CLI sends `Ants-Protocol` from its own build; unsigned version discovery remains
+available to unsupported clients. `cargo build -p ants --features test-protocol-next` builds a CLI at N+1 only for
+verification, never for a release. `ANTS_PROTOCOL` may set that next version explicitly and must equal N+1; the
+feature leaves the checked-in OpenAPI document at the released protocol. The `e2e.yml` version job checks this
+client and the pinned N-1 CLI, when one exists, against service N, and reports support and the `426` fix from the
+service for unsupported pairs.
+The N+1 CLI's `doctor` names `ants-server update`; N reports a reachable service before checking credentials.
+
 `POST …/tasks/requests` takes a `TaskRequest` whose `id` equals `Idempotency-Key`; its `by` is the authenticated
 sender and `human` names a human or web device, not an ant. The answer is `TaskReply`, including the keeper's stored
 outcome for a repeat. `GET …/tasks/{id}`, `GET …/boards/{b}` and milestone detail carry the stored revision as
@@ -147,9 +171,22 @@ Another device of the same human is an independent credential when no response i
 board commands use these operations; task mutations still go through `POST …/tasks/requests`.
 
 Messaging reads use `GET …/messages/{id}`, `GET …/threads/{t}/messages?after=&limit=` and `GET …/inbox?cursor=&limit=`.
-An inbox is confined to its authenticated recipient; human, admin, web and assistant reads may traverse the colony. A message
+Public message lookup and thread history decode stored payloads as the clients' `Message` type and validate that type
+against its actual subject: inbox `Envelope` must match its sender and webhook flag; channel `ChannelPost` its channel,
+sender and webhook flag; `NotesPost` its thread and sender; `ApprovalRequest` and `ApprovalDecision` their ant and, for a
+decision, request ID; `DeadLetter` its ant; `Timeline` its thread and ant; and `AdminOrder` its ant and machine (either
+machine for a move). A body is read as the first `Message` variant it matches; if that variant does not belong on the
+subject, the message is omitted from direct lookup, thread history and thread replay. An inbox is confined to its
+authenticated recipient; human, admin, web and assistant reads may traverse the colony. A message
 write pins its sender to the authenticated principal and its id to `Idempotency-Key`. The service keeps the first
 successful response for repeated writes with the same key and bytes; a changed body returns `409 idempotency_conflict`.
+Thread replay includes an approval decision only when its request belongs to that thread, even if the request was
+stored before the cursor; a decision for another thread is omitted. Public messaging SSE snapshots and replay keep
+the request and decision as separate entities: a request uses its `id`, while a decision uses a sequence-based UUID
+in the `dec1` namespace (the stored stream sequence in its low 64 bits), derived from its subject rather than any
+extra `id` field. The decision retains `request_id` and any extra fields in its body; its key and revision are the
+same in fresh snapshots, replay and live changes. Timeline and dead-letter records likewise use sequence-based UUIDs
+(`feed` and `dead`), not the ID of their referenced message.
 `GET …/messages` remains history, with its own cursor and limit. `GET …/messages/search` searches stored messages by `from`, `to`, `channel`, `type` (repeat
 or comma-separate `message`, `escalation`, `mention`, `post`, `note`, `approval`, `decision`, `dead`), `grep`,
 `since` and `until`. Times are RFC 3339 or UTC dates, or durations back from now such as `2h`; `0` removes the bound.
@@ -171,11 +208,15 @@ never allow cross-human access. Forged inbox messages and channel posts are omit
 continues below the last item's place; a thread that moves ahead during a walk belongs to the next fresh read.
 Thread items carry the stored `ThreadTitle` (including ciphertext), the first ant's `suggestion` (`ant`, `text`),
 and a `sealed` flag for a sealed human-to-human message; any reader with a key may open a title itself.
+`GET …/threads/{t}/messages`, `GET …/inbox` and `GET …/messages` include `stored_at`, the stream's storage time, beside
+`seq`; it is not the sender's timestamp.
 `GET …/threads/{t}` returns shared `ThreadMetadata`; `GET`/`PUT`/`DELETE …/threads/{t}/title` and
 `…/threads/{t}/summary` address the title and TL;DR separately. A missing individual value is `404`; a missing
-aggregate field is omitted. `PUT` takes the owning wire type, checks its thread and attribution, and accepts
+aggregate field is omitted. The individual `GET` returns a quoted `ETag` even on `404`: `"0"` for a key never written,
+or the delete tombstone's revision. `PUT` takes the owning wire type, checks its thread and attribution, and accepts
 `If-Match`; deletes use `If-Match` and return `204`. The aggregate has no `ETag`; individual values give their own
-revisions. Ants may read titles, but not summaries; assistants may set
+revisions. Use the revision from `GET`, including a `404`, to guard the first creation. Ants may read titles, but not
+summaries; assistants may set
 metadata for their human, and web devices read only. Titles on sealed threads must be sealed and can only be set by
 one of the humans on that thread; any human or assistant may delete a title under the existing bus rights. The service never decrypts titles.
 `GET …/channels` lists channel entries in channel order and `GET …/channels/{name}` returns the named entry and its
@@ -259,6 +300,9 @@ omitting that field still reads, with no last firing known.
 admin and server credentials may read it; web, assistant and ant credentials are denied. The `AdminOrderPage` has
 `items` and an optional `next_cursor`; `limit` defaults to 100 (maximum 1000), and an invalid cursor is `400`.
 Items sort oldest first by UUIDv7, then by machine for a move, which has a separate row for its source and target.
+An item's optional `source` names the original signed source for a move copy received only by its target.
+`POST …/ants/{name}/orders/{id}/repeat` is admin-only: it resends the exact stored signed move order for that ant
+and admin, with the same id and per-machine message ids. It does not reconstruct the order or resend other operations.
 Each item has `id`, `machine`, `ant` and `state`, and may have `admin`, `on_behalf_of`, `op`, `sent_at`, `reason`,
 `result` and `decided_at`. A stored outcome takes precedence over a pending copy in the stream; pending rows are
 visible to every human and omit `decided_at`. An empty history returns an empty list; an unavailable store is `503`,
@@ -299,8 +343,19 @@ data. Local-only operations are key generation and seed access, config/registry 
 account-key provisioning; remote `enable --on` uses the existing admin-order route, and retirement still needs its
 admin/account-key path.
 
+`GET …/threads/{t}/trail-runs` returns `ThreadTrailRuns`: `items` contains the requested thread first (even when
+empty), then nested step threads in discovery order, up to three runs deep. Each item has `thread`, `runs`, `steps`
+and, on the requested thread when known, `step_of` (`run`, `conductor`, `trail`, optional `label`, and the run's
+`thread`). Runs and steps retain their shared client order and timestamps; steps carry their journal-derived stage.
+The service discovers conductors from the thread's stored step markers and the unfinished-run indices. Unknown query
+parameters return `400 invalid_request`; the policy is the same as other trail reads, including `TrailsRead`
+capability. Missing records are empty; missing storage or failed reads return `503 unavailable`, never an empty
+snapshot. No new SSE scope is needed: read again when `trail-runs` or a step status tells of a run on the thread.
+
 Trail detail is `GET …/trails/{name}` (`SavedTrail`, revision `ETag`, missing `404`). The map is
 `GET …/trail-map` (`TrailMapPage`, filters `from`/`place` and `outcome`, `cursor` and `limit`).
+`POST …/trails` takes `TrailScriptRequest` (`script` and optional `name`) and checks the script without running it;
+it returns `SavedTrail` for the authenticated human to put under its name using the existing save request.
 `PUT …/trail-map/edges/{id}` takes `TrailMapMarkRequest` (`mark`: `pinned`, `banned`, null); an unseen edge
 uses `new` and explicit `edge` or `to` plus optional `from` and `outcome`, or `POST …/trail-map/edges`.
 `PUT …/trail-map/places/{place}` takes `TrailMapPlaceRequest` and requires an explicit `retired` boolean.
@@ -314,8 +369,9 @@ an ambiguous shared id is `409 conflict`, a missing tip `404`, and an already re
 All mutations are idempotent; map and tip selectors distinguish path and writer when checking retries.
 
 The one colony SSE connection is `GET …/events?stream=ID&scope=…`. It carries `snapshot`, `change`, `resync_required`,
-`revoked`, and the ephemeral `status` and `presence` events. Only a change and the last part of a snapshot carry an
-`id`: a cursor authenticated by the service. Dedupe each `(kind,key,rev)` per scope; a resync discards the scope and
+`revoked`, and the ephemeral `status` and `presence` events. Only a change and the last part of a snapshot for a
+non-ephemeral scope carry an `id`: a cursor authenticated by the service. The `reactions` scope is also ephemeral.
+Dedupe each `(kind,key,rev)` per scope; a resync discards the scope and
 its revision memory. The replacement snapshot is sent intact, even if empty or at lower revisions; it replaces the
 scope cache. `scope_revoked` has no replacement snapshot. Message filters share a stream cut, and thread-state keys
 share a KV cut, so a concurrent write cannot be skipped by a later revision in another filter or key. Home is a

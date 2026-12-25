@@ -97,7 +97,11 @@ async fn a_run_whose_records_could_not_be_read_at_start_takes_a_reply_or_a_stop_
     assert!(again.trails.take(&reply).await.unwrap(), "the reply delivered again answers the step");
     assert_eq!(again.ended(&answered).await, RunState::Done { result: json!("A") });
     let waiting = again.trails.stop(&stopped, &human).await.unwrap();
-    assert_eq!(waiting, [WaitingStep { to: c.to.clone(), message: c.id }], "the stop lists the step to withdraw");
+    assert_eq!(
+        waiting,
+        [WaitingStep { to: c.to.clone(), message: c.id, thread: c.thread_id.clone(), running: Some(false) }],
+        "the stop lists the step to withdraw"
+    );
     assert_eq!(again.header(&stopped).await.state, RunState::Stopped { by: human });
     assert!(again.reply(&b, "B").await);
     assert_eq!(again.ended(&fine).await, RunState::Done { result: json!("B") });

@@ -83,6 +83,15 @@ impl Routing {
         let mut state = self.state.locked();
         let main = event.agent_id.is_none();
         let kind = event.event_type.as_str();
+        if kind == "session.error" && event.data["errorType"] == "persistence" {
+            if state.running.take().is_some() {
+                self.changed.notify_waiters();
+            }
+            if let Some(current) = &state.current {
+                forward(current, event);
+            }
+            return;
+        }
         if main && kind == "user.message" {
             state.idle = false;
             state.session_idle = false;

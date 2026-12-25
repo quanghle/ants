@@ -10,7 +10,7 @@
 //! Events are read by their type name and JSON data rather than as the SDK's typed enum, which lacks the types of
 //! newer CLIs.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -423,6 +423,13 @@ fn ants_servers(open: &Open) -> Map<String, Value> {
 /// ([`CopilotSession::reach_ants`]).
 const ANTS_CONNECTING: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 2 } else { 15 });
 
+/// The CLI must take a prompt, not just return a message id while its session cannot start (for example, when its
+/// event store cannot be written). Once it reports work, the daemon's prompt and stall limits take over.
+const PROMPT_START: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 2 } else { 30 });
+
+/// The CLI can report failed persistence just after idle, as it flushes the events asynchronously.
+const PERSISTENCE_GRACE: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 250 } else { 1_000 });
+
 /// An MCP server as the CLI's `session.mcp.list` reports it.
 fn mcp_server(server: &Value) -> McpServerState {
     let status = match server["status"].as_str() {
@@ -431,6 +438,9 @@ fn mcp_server(server: &Value) -> McpServerState {
     };
     super::mcp_server_state(server, status, server["error"].as_str(), server["source"].as_str(), None)
 }
+
+/// A session event store failure is terminal, even without an idle, and can arrive between prompts or during resume.
+type Persistence = Arc<Mutex<Option<String>>>;
 
 /// The session's required MCP servers and the failures observed while setting it up or running it.
 struct SessionMcp {
@@ -442,6 +452,7 @@ pub(crate) struct CopilotSession {
     shared: Arc<Shared>,
     session: Session,
     routing: Arc<Routing>,
+    persistence: Persistence,
     mcp_startup: Arc<Mutex<mcp_startup::Failures>>,
     asking: Asking,
     router: tokio::task::JoinHandle<()>,
@@ -548,8 +559,15 @@ impl CopilotSession {
         let (watched, watching) = mpsc::unbounded_channel();
         let watched = sign_ins.as_ref().filter(|_| !servers.is_empty()).map(|_| watched);
         let mcp_startup = Arc::new(Mutex::new(startup));
-        let router =
-            tokio::spawn(route(events, routing.clone(), Arc::downgrade(&opened), watched, mcp_startup.clone()));
+        let persistence = Persistence::default();
+        let router = tokio::spawn(route(
+            events,
+            routing.clone(),
+            persistence.clone(),
+            Arc::downgrade(&opened),
+            watched,
+            mcp_startup.clone(),
+        ));
         let (watcher, ready) = match sign_ins.filter(|_| !servers.is_empty()) {
             Some(report) => {
                 let (ready, opening) = tokio::sync::oneshot::channel();
@@ -563,6 +581,7 @@ impl CopilotSession {
             shared,
             session,
             routing,
+            persistence,
             mcp_startup,
             asking,
             router,
@@ -687,13 +706,25 @@ impl CopilotSession {
         spent.report(updates);
     }
 
-    /// Translate an event of the prompt running; what the prompt comes to once the session is idle.
-    fn translate(
-        &self,
-        turn: &mut Turn,
-        event: &SessionEvent,
-        updates: &Updates,
-    ) -> Option<Result<PromptResponse, Error>> {
+    /// The CLI did not start the prompt; a returned message id alone is not acknowledgement that it took it.
+    fn unstarted(&self, sent: bool) -> Error {
+        if let Some(error) = self.persistence.locked().clone() {
+            return failed(error);
+        }
+        let detail = if sent {
+            "session.send returned a message id but no user.message, model or tool progress followed"
+        } else {
+            "session.send did not answer"
+        };
+        failed(format!(
+            "Copilot CLI did not start the prompt in session {} within {}s: {detail}; check the session event store",
+            self.session.id(),
+            PROMPT_START.as_secs()
+        ))
+    }
+
+    /// Translate an event of the prompt running; whether the session is idle with no steers left.
+    fn translate(&self, turn: &mut Turn, event: &SessionEvent, updates: &Updates) -> Option<()> {
         let data = &event.data;
         // Sub-agents run tools for the main agent, which answers with what they found.
         let main = event.agent_id.is_none();
@@ -735,7 +766,7 @@ impl CopilotSession {
             "session.error" => turn.failed(data),
             "assistant.idle" | "session.idle" if event.agent_id.is_none() => {
                 turn.idle = Some(data["aborted"] == true);
-                return self.steers.close().then(|| turn.end());
+                return self.steers.close().then_some(());
             }
             _ => {}
         }
@@ -743,11 +774,45 @@ impl CopilotSession {
     }
 }
 
+/// The CLI's asynchronous event-store failure: unlike a model error, it never needs an idle to fail the prompt.
+fn persistence(event: &SessionEvent) -> Option<&str> {
+    if event.event_type == "session.error" && event.data["errorType"] == "persistence" {
+        Some(
+            event.data["message"]
+                .as_str()
+                .filter(|message| !message.is_empty())
+                .unwrap_or("Copilot CLI could not persist session events"),
+        )
+    } else {
+        None
+    }
+}
+
+/// An event saying the CLI took the prompt, rather than just queued it. Other session errors still go through turn
+/// handling, but a model retry or an ended assistant are progress for this startup deadline.
+fn started(event: &SessionEvent) -> bool {
+    matches!(
+        event.event_type.as_str(),
+        "user.message"
+            | "assistant.message"
+            | "assistant.message_delta"
+            | "assistant.reasoning"
+            | "assistant.reasoning_delta"
+            | "tool.execution_start"
+            | "tool.execution_complete"
+            | "assistant.turn_start"
+            | "assistant.usage"
+            | "assistant.idle"
+            | "session.error"
+    )
+}
+
 /// Route the session's events to the prompt running or the CLI's own turn, if any. Those of its MCP servers also go to
 /// `watched`, the watcher signing it in, if any, and may end a sign-in waiting for a browser ([`mcp_sign_in::observe`]).
 async fn route(
     mut events: EventSubscription,
     routing: Arc<Routing>,
+    persistence: Persistence,
     opened: std::sync::Weak<mcp_sign_in::Opened>,
     watched: Option<mpsc::UnboundedSender<SessionEvent>>,
     startup: Arc<Mutex<mcp_startup::Failures>>,
@@ -755,6 +820,9 @@ async fn route(
     loop {
         match events.recv().await {
             Ok(event) => {
+                if let Some(error) = self::persistence(&event) {
+                    *persistence.locked() = Some(error.to_owned());
+                }
                 if event.event_type.starts_with("session.mcp_") {
                     if let Some(opened) = opened.upgrade() {
                         let prompting = routing.prompting();
@@ -815,6 +883,9 @@ impl NativeSession for CopilotSession {
 
     async fn prompt(&self, prompt: Vec<ContentBlock>, updates: Updates) -> Result<PromptResponse, Error> {
         self.reach_ants().await?;
+        if let Some(error) = self.persistence.locked().clone() {
+            return Err(failed(error));
+        }
         self.mcp_startup.locked().reset_required();
         self.run(None, prompt, updates).await
     }
@@ -825,6 +896,9 @@ impl NativeSession for CopilotSession {
         prompt: Vec<ContentBlock>,
         updates: Updates,
     ) -> Result<PromptResponse, Error> {
+        if let Some(error) = self.persistence.locked().clone() {
+            return Err(failed(error));
+        }
         self.run(Some(id), prompt, updates).await
     }
 
@@ -888,6 +962,41 @@ impl NativeSession for CopilotSession {
 }
 
 impl CopilotSession {
+    /// Wait for the send RPC while retaining events that arrived before its answer.
+    async fn send_prompt(
+        &self,
+        prompt: Vec<ContentBlock>,
+        events: &mut mpsc::UnboundedReceiver<SessionEvent>,
+        queued: &mut VecDeque<SessionEvent>,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), Error> {
+        let sending = self.session.send(message(prompt));
+        tokio::pin!(sending);
+        loop {
+            tokio::select! {
+                biased;
+                Some(event) = events.recv() => {
+                    if let Some(error) = persistence(&event) {
+                        self.steers.state.locked().open = false;
+                        return Err(failed(error));
+                    }
+                    queued.push_back(event);
+                }
+                sent = &mut sending => {
+                    if let Err(e) = sent {
+                        self.steers.state.locked().open = false;
+                        return Err(self.shared.error(&e).await);
+                    }
+                    return Ok(());
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    self.steers.state.locked().open = false;
+                    return Err(self.unstarted(false));
+                }
+            }
+        }
+    }
+
     /// Send `prompt`, or take the events of `own`, if the session knows that turn the CLI ran itself.
     async fn run(
         &self,
@@ -898,6 +1007,9 @@ impl CopilotSession {
         let (sender, mut events) = mpsc::unbounded_channel();
         let mut taken = self.routing.attach(sender, own).await;
         let _running = own::Attached(&self.routing);
+        if let Some(error) = self.persistence.locked().clone() {
+            return Err(failed(error));
+        }
         *self.asking.updates.locked() = Some(updates.clone());
         let _asking = Running(&self.asking.updates);
         let (undelivered, mut refused) = mpsc::unbounded_channel();
@@ -912,22 +1024,24 @@ impl CopilotSession {
             prompt.insert(0, ContentBlock::Text(TextContent::new(notice)));
         }
         self.steers.open();
-        if taken.is_none()
-            && let Err(e) = self.session.send(message(prompt)).await
-        {
-            self.steers.state.locked().open = false;
-            return Err(self.shared.error(&e).await);
+        let start_deadline = tokio::time::Instant::now() + PROMPT_START;
+        let mut queued = VecDeque::new();
+        let mut started = taken.is_some();
+        if !started {
+            self.send_prompt(prompt, &mut events, &mut queued, start_deadline).await?;
         }
         let mut turn = Turn::default();
         let (mut refusal, mut deadline): (Option<Error>, Option<tokio::time::Instant>) = (None, None);
+        let mut idle_deadline = None;
         loop {
             let event = tokio::select! {
                 biased;
+                Some(event) = async { queued.pop_front() }, if !queued.is_empty() => Some(event),
                 Some(event) = async { taken.as_mut()?.pop_front() }, if taken.as_ref().is_some_and(|taken| !taken.is_empty()) => Some(event),
                 event = events.recv() => event,
                 () = self.steers.settled.notified() => {
                     if turn.idle.is_some() && self.steers.close() {
-                        return turn.end();
+                        idle_deadline.get_or_insert_with(|| tokio::time::Instant::now() + PERSISTENCE_GRACE);
                     }
                     continue;
                 }
@@ -948,17 +1062,32 @@ impl CopilotSession {
                 () = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => {
                     return Err(refusal.take().unwrap_or_else(|| failed("a permission decision was refused")));
                 }
+                () = tokio::time::sleep_until(start_deadline), if !started => {
+                    self.steers.state.locked().open = false;
+                    return Err(self.unstarted(true));
+                }
+                () = tokio::time::sleep_until(idle_deadline.unwrap_or_else(tokio::time::Instant::now)), if idle_deadline.is_some() => {
+                    return turn.end();
+                }
                 () = self.shared.ended() => None,
             };
             let Some(event) = event else { return Err(self.shared.exited().await) };
+            if let Some(error) = persistence(&event) {
+                self.steers.state.locked().open = false;
+                return Err(failed(error));
+            }
+            started |= self::started(&event);
+            if event.event_type == "user.message" && event.agent_id.is_none() {
+                idle_deadline = None;
+            }
             let required = self.mcp_startup.locked().check_required();
             if let Err(error) = required {
                 self.steers.state.locked().open = false;
                 let _ = self.session.abort().await;
                 return Err(error);
             }
-            if let Some(done) = self.translate(&mut turn, &event, &updates) {
-                return done;
+            if self.translate(&mut turn, &event, &updates).is_some() {
+                idle_deadline.get_or_insert_with(|| tokio::time::Instant::now() + PERSISTENCE_GRACE);
             }
         }
     }

@@ -262,14 +262,22 @@ async fn conductor(
     let mut requests = client.subscribe(subject::trail(ant)).await.unwrap();
     js.query_account().await.unwrap();
     let (told, actions) = tokio::sync::mpsc::unbounded_channel();
+    let thread = ThreadId::generate();
     tokio::spawn(async move {
+        let mut stopped = false;
         while let Some(message) = requests.next().await {
             let request: TrailRequest = serde_json::from_slice(&message.payload).unwrap();
             let _ = told.send(request.action.clone());
             let outcome = match &request.action {
                 TrailAction::Start { .. } => TrailOutcome::Started { run: RunId::generate() },
                 TrailAction::Stop { run } => {
-                    let waiting = vec![WaitingStep { to: "dev-a".parse().unwrap(), message: Uuid::nil() }];
+                    let running = std::mem::replace(&mut stopped, true);
+                    let waiting = vec![WaitingStep {
+                        to: "dev-a".parse().unwrap(),
+                        message: Uuid::nil(),
+                        thread: thread.clone(),
+                        running: Some(running),
+                    }];
                     TrailOutcome::Stopped { run: run.clone(), waiting }
                 }
                 TrailAction::Resume { run, .. } => TrailOutcome::Resumed { run: run.clone() },
@@ -441,12 +449,17 @@ async fn the_trail_jobs_list_plan_start_stop_and_resume_runs_as_ants_trail_does(
     let stop = stopped(&ctx, &pick).await.unwrap();
     assert_eq!(
         stop.line,
-        format!("stopped run {} on lead, 1 step still waiting in other ants' queues: the pager lists them", record.run)
+        format!("stopped run {} on lead, 1 step still waiting at other ants: the pager lists them", record.run)
     );
     assert!(stop.warnings.is_empty(), "{:?}", stop.warnings);
     let page = stop.page.unwrap();
     assert!(page.starts_with(&format!("stopped run {} on lead: ", record.run)), "{page}");
-    assert!(page.ends_with(&format!("  dev-a message {0}: ants withdraw dev-a {0}\n", Uuid::nil())), "{page}");
+    assert!(page.ends_with(&format!("  dev-a message {0} (queued): ants withdraw dev-a {0}\n", Uuid::nil())), "{page}");
+    let stop = stopped(&ctx, &pick).await.unwrap();
+    assert!(stop.line.contains("1 step still waiting at other ants"), "{}", stop.line);
+    let page = stop.page.unwrap();
+    assert!(page.contains(&format!("dev-a message {} (running): ants cancel dev-a ", Uuid::nil())), "{page}");
+    assert!(!page.contains("ants withdraw"), "{page}");
     let own = LimitArgs::default();
     assert_eq!(resumed(&ctx, &pick, own).await.unwrap().line, format!("resumed run {} on lead", record.run));
     let raised = LimitArgs { turns: Some(400), wall: Some(std::time::Duration::from_hours(48)), ..own };

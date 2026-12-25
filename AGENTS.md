@@ -53,7 +53,8 @@ cites its source.
   runner, no NATS), `ants-process` (the start of a child process in the blocking pool and the wait for it that the
   daemon and the trail runner share, on macOS by a kqueue of its own rather than tokio's SIGCHLD, no other I/O), `ants-client` (what a human's client derives from what it reads, its requests and its reads and
   writes over the HTTP API seam: no I/O, no runtime, built for wasm32 too, used by the daemon, the CLI, `ants chat`
-  and the web client), `ants-native` (shared native credential and CLI profile parsing), `ants-device` (standalone
+  and the web client), `ants-tui` (the chat model, views, keys, commands and terminal behind a host seam),
+  `ants-native` (shared native credential and CLI profile parsing), `ants-device` (standalone
   device selection and Anthub sign-in proofs), `ants-daemon` (NATS + ACP), `ants` (the independent CLI and its native HTTP API),
   `ants-node` (worker and machine operator commands), `ants-server` (service and hub operator commands),
   `ants-operator` (shared legacy operator implementation), `ants-release` (verified archive selection and replacement),

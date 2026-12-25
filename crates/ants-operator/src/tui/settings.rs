@@ -444,6 +444,7 @@ mod tests {
         let pending = Listed {
             id: Uuid::now_v7(),
             machine,
+            source: None,
             ant: user("dev-a"),
             admin: Some(user("alice")),
             on_behalf_of: None,

@@ -47,14 +47,10 @@ impl Worktrees {
     }
 
     /// Branch cleanup checks HEADs, not unrelated `gitdir` backlinks that Git itself can wait on.
-    pub(in crate::worktrees) async fn branch_unclaimed(
-        &self,
-        thread: &ants_proto::ThreadId,
-        branch: &str,
-    ) -> Result<()> {
+    pub(in crate::worktrees) async fn branch_unclaimed(&self, path: &Path, branch: &str) -> Result<()> {
         let common = self.common.clone();
         let reference = format!("refs/heads/{branch}");
-        let path = self.path(thread);
+        let path = path.to_owned();
         let heads = self.registration_heads().await?;
         tokio::task::spawn_blocking(move || branch_unclaimed(&common, &path, &reference, &heads)).await?
     }

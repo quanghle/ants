@@ -526,6 +526,9 @@ impl AdminOutcome {
 pub struct AdminOrderItem {
     pub id: Uuid,
     pub machine: Machine,
+    /// The signed order's source machine, also for a move copy received only by its target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Machine>,
     pub ant: UserId,
     /// The admin the order names; none when it could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -553,6 +556,7 @@ impl AdminOrderItem {
         Self {
             id: order.id,
             machine,
+            source: matches!(&order.op, AdminOp::Move { .. }).then_some(order.machine),
             ant,
             admin: Some(order.admin),
             on_behalf_of: order.on_behalf_of,
@@ -571,6 +575,7 @@ impl From<AdminOutcome> for AdminOrderItem {
         Self {
             id: outcome.id,
             machine: outcome.machine,
+            source: None,
             ant: outcome.ant,
             admin: outcome.admin,
             on_behalf_of: outcome.on_behalf_of,
@@ -608,9 +613,14 @@ impl AdminOrderHistory {
         {
             return;
         }
-        self.0
+        let source = matches!(&order.op, AdminOp::Move { .. }).then_some(order.machine.clone());
+        let entry = self
+            .0
             .entry((order.id, machine.clone()))
             .or_insert_with(|| AdminOrderItem::pending(order, machine, ant.clone()));
+        if entry.source.is_none() {
+            entry.source = source;
+        }
     }
 
     pub fn items(self) -> Vec<AdminOrderItem> {

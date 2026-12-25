@@ -621,14 +621,31 @@ impl Inbox<'_> {
     /// the thread a fresh allowance, and the escalation leader's answer gives the thread a fresh budget and allowance
     /// once per level ([`Escalator::arrived`](crate::escalation::Escalator::arrived)). The leader's reply that does so
     /// on a thread the ant got stuck on in a channel is answered in that channel, with the fresh budget: the thread's
-    /// turns come from its posts. The message takes the tool rules its thread is narrowed to ([`Inbox::narrow`]). A
-    /// review an ant asks of the ant, its sage, goes to the ant's sense ([`crate::sense::Sense::review_received`]),
+    /// turns come from its posts. On a trail step's thread, it settles the level before the trail takes and reports it
+    /// without prompting the conductor. The message takes the tool rules its thread is narrowed to ([`Inbox::narrow`]).
+    /// A review an ant asks of the ant, its sage, goes to the ant's sense ([`crate::sense::Sense::review_received`]),
     /// unless a live ant names the asking ant as its own sage: a sage is reviewed by no one, so the daemon answers with
     /// a decline. Returns how to handle the message: a member's notice that it sent the ant's escalation higher is the
     /// daemon's alone ([`Escalator::took_climb`](crate::escalation::Escalator::took_climb)), and so is the sage's
     /// answer to the review of a dream, unless its findings prompt the ant ([`crate::sense::Sense::review_answer`]),
     /// and so is a schedule's firing that starts a trail run ([`Self::start_scheduled`]).
     async fn arrived(&self, incoming: &mut Incoming) -> Result<Arrival> {
+        let sender = self.humans.sender_role(&incoming.envelope);
+        // A human() question belongs to the trail: an assistant whose grant no longer stands must not stop its
+        // deadline; the question still needs to reach the human.
+        let question = incoming
+            .envelope
+            .escalation
+            .as_deref()
+            .is_some_and(|e| e.reason == ants_proto::EscalationReason::Question && e.assistant_of.is_some());
+        let leader = self.trails.is_some()
+            && incoming.post.is_none()
+            && !question
+            && crate::escalation::leader_answer(self.ant, &incoming.envelope).is_some();
+        let mut renewed = false;
+        if leader {
+            renewed = self.escalator.arrived(&mut incoming.envelope, sender).await?;
+        }
         if let Some(trails) = &self.trails
             && incoming.post.is_none()
             && trails.take(&incoming.envelope).await?
@@ -642,7 +659,6 @@ impl Inbox<'_> {
             self.start_scheduled(&incoming.envelope, start).await?;
             return Ok(Arrival::Quiet);
         }
-        let sender = self.humans.sender_role(&incoming.envelope);
         if let Some(sense) = self.provider.sense.filter(|_| incoming.post.is_none() && sender == Role::Ant)
             && let Some(prompt) = sense.review_answer(self.ant, &mut incoming.envelope).await?
         {
@@ -655,7 +671,9 @@ impl Inbox<'_> {
         if incoming.post.is_none() && !sender.is_human() && self.escalator.took_climb(&incoming.envelope).await? {
             return Ok(Arrival::Quiet);
         }
-        let renewed = self.escalator.arrived(&mut incoming.envelope, sender).await?;
+        if !leader {
+            renewed = self.escalator.arrived(&mut incoming.envelope, sender).await?;
+        }
         self.narrow(incoming, sender).await?;
         if self.asks_review(incoming) {
             if let Some(reviewed) = self.sage_named(&incoming.envelope.from).await {

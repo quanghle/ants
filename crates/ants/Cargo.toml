@@ -12,6 +12,7 @@ description = "ants: agent teams messaging from the terminal"
 ants-client.workspace = true
 ants-native.workspace = true
 ants-proto.workspace = true
+ants-tui.workspace = true
 ants-release.workspace = true
 anyhow.workspace = true
 clap = { version = "4.6.10", features = ["derive", "env"] }
@@ -42,8 +43,12 @@ security-framework = { version = "3.7.0", default-features = false }
 ants-daemon.workspace = true
 ants-server = { path = "../ants-server" }
 ants-test-support.workspace = true
+ants-tui = { workspace = true, features = ["test-support"] }
 async-nats.workspace = true
 futures.workspace = true
+
+[features]
+test-protocol-next = ["ants-proto/test-protocol-next"]
 
 [lints]
 workspace = true

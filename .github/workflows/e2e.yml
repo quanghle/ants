@@ -1,0 +1,128 @@
+name: Service e2e
+
+on:
+  schedule:
+    - cron: "31 3 * * *"
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_WARNINGS: deny
+
+jobs:
+  fixture:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-11
+        with:
+          toolchain: "1.100"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --locked -p ants -p ants-server -p ants-node
+      - name: Install pinned nats-server for the service
+        run: |
+          case "$RUNNER_OS" in
+            Linux) platform=linux-amd64 ;;
+            macOS) platform=darwin-arm64 ;;
+            *) exit 1 ;;
+          esac
+          scripts/nats-server.sh "$platform" "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - shell: bash
+        env:
+          ANTS_E2E_NODE: target/debug/ants-node
+        run: scripts/e2e-service.sh fixture --service target/debug/ants-server --cli target/debug/ants 2>&1 | tee service-fixture.log
+      - run: cargo test --locked -p ants --test cli_api
+        env:
+          ANTS_REQUIRE_TOOLS: "1"
+      - run: 'cargo test --locked -p ants-operator --lib signing::registrar::http::tests::'
+        env:
+          ANTS_REQUIRE_TOOLS: "1"
+      - name: Service fixture transcript
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: service-${{ matrix.os }}
+          path: |
+            api/vectors/
+            service-fixture.log
+
+  versions:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-11
+        with:
+          toolchain: "1.100"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --locked -p ants -p ants-server
+      - id: protocol
+        run: echo "next=$(python3 scripts/e2e-service.py protocol)" >> "$GITHUB_OUTPUT"
+      - run: cargo build --locked -p ants --features test-protocol-next --target-dir target/next
+        env:
+          ANTS_PROTOCOL: ${{ steps.protocol.outputs.next }}
+      - run: scripts/e2e-service.sh versions --service target/debug/ants-server --cli target/debug/ants --next-cli target/next/debug/ants
+      - run: cargo test --locked -p ants-proto --test api --features test-protocol-next
+        env:
+          ANTS_PROTOCOL: ${{ steps.protocol.outputs.next }}
+
+  recovery:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-11
+        with:
+          toolchain: "1.100"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: scripts/e2e-service.sh previous --out target/previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - shell: bash
+        run: |
+          binary=$(find target/previous -type f -name ants-server -print -quit)
+          if [ -n "$binary" ]; then export ANTS_E2E_PREVIOUS="$(realpath "$binary")"; fi
+          cargo test --locked -p ants-server --test e2e_recovery -- --ignored 2>&1 | tee recovery.log
+      - run: cargo test --locked -p ants-server --lib acknowledged_revocations_survive_restart_and_do_not_cross_colonies
+      - name: Record process recovery transcript
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: process-recovery
+          path: recovery.log
+
+  windows:
+    if: ${{ vars.ANTS_E2E_SERVICE_URL != '' }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-11
+        with:
+          toolchain: "1.100"
+      - run: cargo build --locked -p ants
+      - shell: bash
+        env:
+          ANTS_E2E_SERVICE_URL: ${{ vars.ANTS_E2E_SERVICE_URL }}
+        run: |
+          python3 scripts/e2e-service.py fixture --url "$ANTS_E2E_SERVICE_URL" --cli target/debug/ants.exe

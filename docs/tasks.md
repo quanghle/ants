@@ -51,7 +51,9 @@ an ant works its tasks, and how a lead triages, is the skill
   one is not ready. Readiness is separate from dispatch: a ready task assigned to an ant with `dispatch = false`
   is named by `task why` and the lead's digest as held by that switch, even when the ant accepts messages.
 - **The log:** every change of a task is an event in its log on the hub (KV `ants_tasks`), kept without expiry; a task
-  is the fold of its events, so `ants task history ID` shows how it got where it is. No one writes the log directly:
+  is the fold of its events, so `ants task history ID` shows how it got where it is, oldest first. `--json` prints
+  one `{seq, event}` object per line, with the stored stream sequence; a missing task fails. The independent CLI uses
+  the same [public history route](api.md) as a human's HTTP client. No one writes the log directly:
   each change is asked of the task keeper in `ants-server serve`, which checks who asks, the dependencies, the state and the
   attempt before storing it. On an open server, without credentials, each daemon and CLI keeps the log itself through
   the same checks.
@@ -982,13 +984,21 @@ each aspect. Use `ant:NAME`, `human:NAME`, or `team:NAME`. A named rule may spec
 the pull request. For work outside the colony forge, the alternate applies when the primary is the task worker.
 Team rules choose from eligible team members with the fewest open reviews, ties by name. Each aspect needs
 a distinct reviewer. The task's worker and, on the colony forge, the pull request author and last pusher are
-ineligible, including after an account rename.
+ineligible, including after an account rename. An ant whose colony entry says `dispatch = false` is skipped for
+team and named reviews nobody has started. When no free eligible team member remains, including after reservations
+for other aspects, and a member has dispatch off, the review is left unassigned in the board's pool; a named ant
+with dispatch off also leaves its review unassigned unless a named alternate applies for an author conflict. An ant
+without a colony entry keeps the default, dispatch on. The pool review has no area, so it is not pulled
+automatically; the lead's digest names it for assignment. An open pooled review keeps an eligible assignee assigned
+by the lead when the policy still goes to the pool.
 
 A `task_wait` of kind `review` creates one child per rule at the parent task's priority. A new review wait checks
-the current head and selects a replacement for any reviewer who became ineligible. A closed review on the same
-head keeps its verdict if the assignee is still the same. A review wait with no eligible assignment is refused
-before parking. Ask the board lead to correct the review policy, then request review again. A named alternate can
-resolve an author conflict. A last-pusher conflict alone requires an eligible primary.
+the current head and selects a replacement for any reviewer who became ineligible through independence. A live
+attempt, or a verdict on the same head, keeps its reviewer when dispatch changes or a named reviewer's colony entry
+expires; an idle assignment to a disabled reviewer is otherwise cleared. The task worker and, on the colony forge,
+the pull author and last pusher remain ineligible. A review wait with no eligible assignment is refused before
+parking. Ask the board lead to correct the review policy, then request review again. A named alternate can resolve
+an author conflict. A last-pusher conflict alone requires an eligible primary.
 On the colony forge, a verified missing first approval also requests missing aspects automatically, even while CI
 runs and without an author wait. An explicit review wait shares those children; it does not duplicate them. A failed
 review is not retried by a new wait or a keeper restart: its reviewer or a lead must reopen that review task.

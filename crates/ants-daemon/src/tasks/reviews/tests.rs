@@ -431,12 +431,144 @@ fn a_covered_team_reviewer_is_reserved_before_a_new_named_aspect_in_either_rule_
             },
         );
         set.insert(existing);
-        let (plan, obstacles) =
-            Round::for_aspects(&set, &policy, &directory(), &task, None, None, Some(&["design".into()]));
+        let (plan, obstacles) = Round::for_aspects(
+            &set,
+            &policy,
+            &task,
+            None,
+            None,
+            Some(&["design".into()]),
+            &Reviewers::new(&directory(), &BTreeSet::new()),
+        );
         assert_eq!(plan.assignees[policy.reviews.iter().position(|r| r.aspect == "design").unwrap()], None);
         assert!(obstacles["design"].contains("distinct eligible reviewer"), "{obstacles:?}");
         assert!(set.get(&a).is_some());
     }
+}
+
+#[test]
+fn disabled_team_peers_are_skipped_and_only_remaining_disabled_peers_send_reviews_to_the_pool() {
+    let task = waiting(None, 2);
+    let mut set = TaskSet::new([task.clone()]);
+    let policy = board(vec![rule("code", Assignee::Team { team: p("backend") })]);
+    let disabled = BTreeSet::from([p("dev-a")]);
+    let plan = Round::plan_with(&set, &policy, &directory(), &task, None, None, &disabled).unwrap();
+    assert_eq!(plan.assignees, [Some(Assignee::Ant { ant: p("dev-c") })]);
+
+    let disabled = BTreeSet::from([p("dev-a"), p("dev-c")]);
+    let plan = Round::plan_with(&set, &policy, &directory(), &task, None, None, &disabled).unwrap();
+    let next = follow_up(&set, &policy, &task, 0, Some(&plan), None).unwrap();
+    assert!(matches!(&next.change, TaskChange::Created { draft } if draft.assignee.is_none() && draft.area.is_none()));
+    let review = apply(None, next.task.as_str(), next.by.as_str(), 3, None, next.change);
+    assert!(review.assignee.is_none());
+    set.insert(review);
+    assert!(follow_up(&set, &policy, &task, 1, Some(&plan), None).is_none());
+    let plan = Round::plan_with(&set, &policy, &directory(), &task, None, None, &BTreeSet::new()).unwrap();
+    let next = follow_up(&set, &policy, &task, 1, Some(&plan), None).unwrap();
+    assert!(
+        matches!(next.change, TaskChange::ReviewAsked { reviewer: Some(Assignee::Ant { ant }), .. } if ant == p("dev-a"))
+    );
+}
+
+#[test]
+fn a_named_disabled_reviewer_goes_to_the_pool_but_an_independence_conflict_still_refuses() {
+    let task = waiting(None, 2);
+    let set = TaskSet::new([task.clone()]);
+    let policy = board(vec![rule("code", Assignee::Ant { ant: p("dev-a") })]);
+    let disabled = BTreeSet::from([p("dev-a")]);
+    let plan = Round::plan_with(&set, &policy, &directory(), &task, None, None, &disabled).unwrap();
+    let next = follow_up(&set, &policy, &task, 0, Some(&plan), None).unwrap();
+    assert!(matches!(next.change, TaskChange::Created { draft } if draft.assignee.is_none()));
+
+    let policy = board(vec![rule("code", Assignee::Ant { ant: p("dev-b") })]);
+    assert!(Round::plan_with(&set, &policy, &directory(), &task, None, None, &disabled).is_err());
+}
+
+fn pooled_review(ant: &str, head: &str, rule: ReviewRule, disabled: &BTreeSet<UserId>) -> (TaskSet, Board, Task) {
+    let task = waiting(Some(head), 2);
+    let mut set = TaskSet::new([task.clone()]);
+    let policy = board(vec![rule]);
+    let plan = Round::plan_with(&set, &policy, &directory(), &task, Some(head.into()), None, disabled).unwrap();
+    let next = follow_up(&set, &policy, &task, 0, Some(&plan), None).unwrap();
+    assert!(matches!(&next.change, TaskChange::Created { draft } if draft.assignee.is_none()));
+    let review = apply(None, next.task.as_str(), next.by.as_str(), 3, None, next.change);
+    let to = TaskChange::Assigned { to: Some(Assignee::Ant { ant: p(ant) }), recoverable: false };
+    set.insert(apply(Some(&review), review.id.as_str(), "dev-a", 4, None, to));
+    (set, policy, task)
+}
+
+#[test]
+fn the_leads_assignment_of_a_pooled_review_stays() {
+    let id = "sq-a.1".parse::<TaskId>().unwrap();
+    let disabled = BTreeSet::from([p("dev-a")]);
+    for (rule, ant) in [
+        (rule("code", Assignee::Ant { ant: p("dev-a") }), "dev-c"),
+        (rule("code", Assignee::Team { team: p("backend") }), "dev-d"),
+    ] {
+        let disabled = if matches!(rule.by, Assignee::Team { .. }) {
+            BTreeSet::from([p("dev-a"), p("dev-c")])
+        } else {
+            disabled.clone()
+        };
+        let (set, policy, task) = pooled_review(ant, "aaa1111", rule, &disabled);
+        let plan =
+            Round::plan_with(&set, &policy, &directory(), &task, Some("aaa1111".into()), None, &disabled).unwrap();
+        assert_eq!(plan.assignees, [Some(Assignee::Ant { ant: p(ant) })]);
+        assert!(follow_up(&set, &policy, &task, 1, Some(&plan), None).is_none());
+        assert_eq!(set.get(&id).unwrap().assignee, Some(Assignee::Ant { ant: p(ant) }));
+    }
+}
+
+#[test]
+fn a_verdict_on_a_pooled_review_needs_no_change() {
+    let disabled = BTreeSet::from([p("dev-a")]);
+    let (mut set, policy, task) =
+        pooled_review("dev-c", "aaa1111", rule("code", Assignee::Ant { ant: p("dev-a") }), &disabled);
+    let review = set.get(&"sq-a.1".parse().unwrap()).unwrap().clone();
+    let done = TaskChange::closed(Resolution::Done, "fine", Some(ReviewVerdict::Approve));
+    set.insert(apply(Some(&review), review.id.as_str(), "dev-c", 5, None, done));
+    let plan = Round::plan_with(&set, &policy, &directory(), &task, Some("aaa1111".into()), None, &disabled).unwrap();
+    assert!(follow_up(&set, &policy, &task, 1, Some(&plan), None).is_none());
+    assert_eq!(set.get(&review.id).unwrap().verdict, Some(ReviewVerdict::Approve));
+}
+
+#[test]
+fn a_new_head_reopens_a_closed_review_with_the_reviewer_disabled_then_clears_the_idle_assignment() {
+    let disabled = BTreeSet::from([p("dev-a")]);
+    let (mut set, policy, _) =
+        pooled_review("dev-a", "aaa1111", rule("code", Assignee::Ant { ant: p("dev-a") }), &disabled);
+    let id = "sq-a.1".parse::<TaskId>().unwrap();
+    let review = set.get(&id).unwrap().clone();
+    let done = TaskChange::closed(Resolution::Done, "rename", Some(ReviewVerdict::Changes));
+    set.insert(apply(Some(&review), id.as_str(), "dev-a", 5, None, done));
+    let task = waiting(Some("bbb2222"), 10);
+    set.insert(task.clone());
+    let plan = Round::plan_with(&set, &policy, &directory(), &task, Some("bbb2222".into()), None, &disabled).unwrap();
+    check_round(&set, &policy, &task, &plan, None).unwrap();
+    let next = follow_up(&set, &policy, &task, 1, Some(&plan), None).unwrap();
+    assert!(matches!(next.change, TaskChange::ReviewAsked { reviewer: None, .. }));
+    set.insert(apply(set.get(&id), id.as_str(), next.by.as_str(), 11, None, next.change));
+    let next = follow_up(&set, &policy, &task, 1, Some(&plan), None).unwrap();
+    assert!(matches!(next.change, TaskChange::Assigned { to: None, recoverable: false }));
+    set.insert(apply(set.get(&id), id.as_str(), next.by.as_str(), 12, None, next.change));
+    assert_eq!(set.get(&id).unwrap().state, TaskState::Open);
+    assert!(set.get(&id).unwrap().assignee.is_none());
+    assert!(follow_up(&set, &policy, &task, 1, Some(&plan), None).is_none());
+}
+
+#[test]
+fn a_disabled_author_still_yields_to_the_named_alternate() {
+    let task = waiting(None, 2);
+    let set = TaskSet::new([task.clone()]);
+    let mut code = rule("code", Assignee::Ant { ant: p("dev-b") });
+    code.alternate = Some(Assignee::Ant { ant: p("dev-c") });
+    let policy = board(vec![code]);
+    let on = Round::plan_with(&set, &policy, &directory(), &task, None, None, &BTreeSet::new()).unwrap();
+    let off = Round::plan_with(&set, &policy, &directory(), &task, None, None, &BTreeSet::from([p("dev-b")])).unwrap();
+    assert_eq!(on.assignees, [Some(Assignee::Ant { ant: p("dev-c") })]);
+    assert_eq!(off.assignees, on.assignees);
+    let disabled = BTreeSet::from([p("dev-b"), p("dev-c")]);
+    assert!(Round::plan_with(&set, &policy, &directory(), &task, None, None, &disabled).is_err());
 }
 
 #[test]
@@ -588,4 +720,154 @@ fn the_task_worker_triggers_an_alternate_only_without_forge_provenance() {
     let pull = ReviewHead { head: "aaa1111".into(), author: Some(p("dev-c")), last_pusher: None };
     let reason = select(Some(&pull)).err().unwrap().to_string();
     assert!(reason.contains("task worker") && reason.contains("correct the primary reviewer"), "{reason}");
+}
+
+const DISPATCH_HEAD: &str = "abcdef1234567890abcdef1234567890abcdef12";
+
+fn team_policy(aspects: &[&str]) -> Board {
+    board(aspects.iter().map(|aspect| rule(aspect, Assignee::Team { team: p("backend") })).collect())
+}
+
+fn settle_dispatch(set: &mut TaskSet, policy: &Board, task: &Task, disabled: &BTreeSet<UserId>) -> Vec<TaskChange> {
+    let mut made = Vec::new();
+    for minute in 20..30 {
+        let plan =
+            Round::plan_with(set, policy, &directory(), task, Some(DISPATCH_HEAD.into()), None, disabled).unwrap();
+        let last = reviews_of(set, &task.id).count();
+        let Some(next) = follow_up(set, policy, task, u32::try_from(last).unwrap(), Some(&plan), None) else {
+            return made;
+        };
+        made.push(next.change.clone());
+        set.insert(apply(set.get(&next.task), next.task.as_str(), next.by.as_str(), minute, None, next.change));
+    }
+    panic!("never settles: {made:?}")
+}
+
+fn assign_review(set: &mut TaskSet, id: &str, ant: &str) {
+    let change = TaskChange::Assigned { to: Some(Assignee::Ant { ant: p(ant) }), recoverable: false };
+    set.insert(apply(set.get(&id.parse().unwrap()), id, "dev-a", 40, None, change));
+}
+
+fn start_review(set: &mut TaskSet, id: &str, ant: &str) {
+    let change = TaskChange::AttemptStarted {
+        ant: p(ant),
+        thread: "019a7d2c-0000-7000-8000-000000000002".parse().unwrap(),
+        machine: "m1".parse().unwrap(),
+        trails: Default::default(),
+        channel: None,
+        focus_seq: None,
+    };
+    set.insert(apply(set.get(&id.parse().unwrap()), id, ant, 41, None, change));
+}
+
+fn close_review(set: &mut TaskSet, id: &str, ant: &str) {
+    let done = TaskChange::closed(Resolution::Done, "fine", Some(ReviewVerdict::Approve));
+    set.insert(apply(set.get(&id.parse().unwrap()), id, ant, 42, None, done));
+}
+
+#[test]
+fn two_team_aspects_pool_the_second_when_only_one_free_peer_remains() {
+    let task = waiting(Some(DISPATCH_HEAD), 2);
+    let mut set = TaskSet::new([task.clone()]);
+    let policy = team_policy(&["code", "design"]);
+    let off = BTreeSet::from([p("dev-c")]);
+    let plan = Round::plan(&set, &policy, &directory(), &task, Some(DISPATCH_HEAD.into()), None).unwrap();
+    assert_eq!(plan.assignees, [Some(Assignee::Ant { ant: p("dev-a") }), Some(Assignee::Ant { ant: p("dev-c") })]);
+    assert_eq!(settle_dispatch(&mut set, &policy, &task, &off).len(), 2);
+    assert_eq!(set.get(&"sq-a.1".parse().unwrap()).unwrap().assignee, Some(Assignee::Ant { ant: p("dev-a") }));
+    let pooled = set.get(&"sq-a.2".parse().unwrap()).unwrap();
+    assert!(pooled.assignee.is_none() && pooled.area.is_none());
+    assert!(settle_dispatch(&mut set, &policy, &task, &off).is_empty());
+}
+
+#[test]
+fn a_pooled_team_assignment_stays_when_a_named_rule_reserves_the_only_enabled_peer() {
+    let task = waiting(Some(DISPATCH_HEAD), 2);
+    let mut set = TaskSet::new([task.clone()]);
+    let policy = board(vec![
+        rule("design", Assignee::Ant { ant: p("dev-a") }),
+        rule("code", Assignee::Team { team: p("backend") }),
+    ]);
+    let off = BTreeSet::from([p("dev-c")]);
+    settle_dispatch(&mut set, &policy, &task, &off);
+    assert!(set.get(&"sq-a.2".parse().unwrap()).unwrap().assignee.is_none());
+    assign_review(&mut set, "sq-a.2", "dev-d");
+    assert!(settle_dispatch(&mut set, &policy, &task, &off).is_empty());
+    assert_eq!(set.get(&"sq-a.2".parse().unwrap()).unwrap().assignee, Some(Assignee::Ant { ant: p("dev-d") }));
+}
+
+#[test]
+fn a_live_team_review_keeps_its_reviewer_when_dispatch_changes() {
+    let task = waiting(Some(DISPATCH_HEAD), 2);
+    let mut set = TaskSet::new([task.clone()]);
+    let policy = team_policy(&["code"]);
+    settle_dispatch(&mut set, &policy, &task, &BTreeSet::from([p("dev-a")]));
+    start_review(&mut set, "sq-a.1", "dev-c");
+    let off = BTreeSet::from([p("dev-c")]);
+    assert!(settle_dispatch(&mut set, &policy, &task, &off).is_empty());
+    let review = set.get(&"sq-a.1".parse().unwrap()).unwrap();
+    assert_eq!(review.assignee, Some(Assignee::Ant { ant: p("dev-c") }));
+    assert_eq!(review.live_attempt().unwrap().ant, p("dev-c"));
+}
+
+#[test]
+fn a_team_verdict_keeps_its_reviewer_when_dispatch_changes() {
+    let task = waiting(Some(DISPATCH_HEAD), 2);
+    let mut set = TaskSet::new([task.clone()]);
+    let policy = team_policy(&["code"]);
+    settle_dispatch(&mut set, &policy, &task, &BTreeSet::from([p("dev-a")]));
+    close_review(&mut set, "sq-a.1", "dev-c");
+    assert!(settle_dispatch(&mut set, &policy, &task, &BTreeSet::from([p("dev-c")])).is_empty());
+    let review = set.get(&"sq-a.1".parse().unwrap()).unwrap();
+    assert_eq!(review.verdict, Some(ReviewVerdict::Approve));
+    assert_eq!(review.assignee, Some(Assignee::Ant { ant: p("dev-c") }));
+}
+
+#[test]
+fn a_live_pooled_named_review_keeps_its_lead_assignment_when_the_colony_entry_expires() {
+    let task = waiting(Some(DISPATCH_HEAD), 2);
+    let mut set = TaskSet::new([task.clone()]);
+    let policy = board(vec![rule("code", Assignee::Ant { ant: p("dev-a") })]);
+    let off = BTreeSet::from([p("dev-a")]);
+    settle_dispatch(&mut set, &policy, &task, &off);
+    assign_review(&mut set, "sq-a.1", "dev-c");
+    start_review(&mut set, "sq-a.1", "dev-c");
+    assert!(settle_dispatch(&mut set, &policy, &task, &off).is_empty());
+    assert!(settle_dispatch(&mut set, &policy, &task, &BTreeSet::new()).is_empty());
+    let review = set.get(&"sq-a.1".parse().unwrap()).unwrap();
+    assert_eq!(review.live_attempt().unwrap().ant, p("dev-c"));
+    assert_eq!(review.assignee, Some(Assignee::Ant { ant: p("dev-c") }));
+}
+
+#[test]
+fn a_pooled_named_verdict_keeps_its_lead_assignment_when_the_colony_entry_expires() {
+    let task = waiting(Some(DISPATCH_HEAD), 2);
+    let mut set = TaskSet::new([task.clone()]);
+    let policy = board(vec![rule("code", Assignee::Ant { ant: p("dev-a") })]);
+    let off = BTreeSet::from([p("dev-a")]);
+    settle_dispatch(&mut set, &policy, &task, &off);
+    assign_review(&mut set, "sq-a.1", "dev-c");
+    close_review(&mut set, "sq-a.1", "dev-c");
+    assert!(settle_dispatch(&mut set, &policy, &task, &off).is_empty());
+    assert!(settle_dispatch(&mut set, &policy, &task, &BTreeSet::new()).is_empty());
+    let review = set.get(&"sq-a.1".parse().unwrap()).unwrap();
+    assert_eq!(review.verdict, Some(ReviewVerdict::Approve));
+    assert_eq!(review.assignee, Some(Assignee::Ant { ant: p("dev-c") }));
+}
+
+#[test]
+fn a_live_disabled_reviewer_is_still_replaced_when_the_forge_rules_them_out() {
+    let task = waiting(Some(DISPATCH_HEAD), 2);
+    let mut set = TaskSet::new([task.clone()]);
+    let policy = team_policy(&["code"]);
+    settle_dispatch(&mut set, &policy, &task, &BTreeSet::from([p("dev-a")]));
+    start_review(&mut set, "sq-a.1", "dev-c");
+    let forge = ReviewHead { head: DISPATCH_HEAD.into(), author: Some(p("dev-c")), last_pusher: None };
+    let plan = Round::plan_with(&set, &policy, &directory(), &task, None, Some(&forge), &BTreeSet::from([p("dev-c")]))
+        .unwrap();
+    assert_eq!(plan.assignees, [Some(Assignee::Ant { ant: p("dev-a") })]);
+    let next = follow_up(&set, &policy, &task, 1, Some(&plan), None).unwrap();
+    assert!(
+        matches!(next.change, TaskChange::ReviewAsked { reviewer: Some(Assignee::Ant { ant }), .. } if ant == p("dev-a"))
+    );
 }

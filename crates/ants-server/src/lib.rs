@@ -336,7 +336,9 @@ impl Service {
             let service = service.clone();
             async move { Ok::<_, Infallible>(Box::pin(service.request(request)).await) }
         });
-        let builder = Builder::new(TokioExecutor::new());
+        let mut builder = Builder::new(TokioExecutor::new());
+        // Signed device JWTs can be large; leave room for the largest batched reaction URI as well.
+        builder.http2().max_header_list_size(32 * 1024);
         if let Some(tls) = &self.tls {
             let stream = tokio::select! {
                 biased;
@@ -639,7 +641,9 @@ impl Service {
                 | "/v1/colonies/{c}/channels/{name}/messages"
                 | "/v1/colonies/{c}/inbox",
             ) => self.history(route, path, principal).await,
-            _ if trail_route(path) => self.trails(route, path, headers, body, principal, colony).await,
+            _ if trail_route(path) || route.path == "/v1/colonies/{c}/threads/{t}/trail-runs" => {
+                self.trails(route, path, headers, body, principal, colony).await
+            }
             (
                 "GET" | "POST" | "PUT",
                 "/v1/colonies/{c}/ants"
@@ -651,6 +655,7 @@ impl Service {
                 | "/v1/colonies/{c}/ants/{name}/orders"
                 | "/v1/colonies/{c}/ants/{name}/queue"
                 | "/v1/colonies/{c}/humans"
+                | "/v1/colonies/{c}/ants/{name}/orders/{id}/repeat"
                 | "/v1/colonies/{c}/humans/{name}"
                 | "/v1/colonies/{c}/identities"
                 | "/v1/colonies/{c}/teams"

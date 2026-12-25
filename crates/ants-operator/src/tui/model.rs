@@ -31,43 +31,8 @@ mod page;
 mod prompt;
 mod typing;
 
+pub use ants_tui::key::Key;
 pub use prompt::{Overlay, Prompt};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Key {
-    Up,
-    Down,
-    PageUp,
-    PageDown,
-    Home,
-    End,
-    Tab,
-    Enter,
-    Esc,
-    Backspace,
-    Delete,
-    Left,
-    Right,
-    /// Ctrl-J, Shift-Enter or Alt-Enter: a new line in the command bar.
-    Newline,
-    /// Ctrl-C.
-    Interrupt,
-    /// Ctrl and another key: Ctrl-F, Ctrl-L, Ctrl-X and the like.
-    Ctrl(char),
-    /// Alt and a character: Alt-B, Alt-F and Alt-D in the command bar.
-    Alt(char),
-    /// Alt-Backspace: delete the word before the cursor in the command bar.
-    AltBackspace,
-    /// Ctrl-Left or Alt-Left: a word back in the command bar.
-    WordLeft,
-    /// Ctrl-Right or Alt-Right: a word on in the command bar.
-    WordRight,
-    /// Ctrl-Home: the thread's first message, the bar focused too.
-    CtrlHome,
-    /// Ctrl-End: the thread's latest message, the bar focused too.
-    CtrlEnd,
-    Char(char),
-}
 
 /// What the UI does for a key or a change.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,6 +120,8 @@ const QUIT_WITHIN: TimeDelta = TimeDelta::seconds(1);
 /// UI shows it, and what is typed, is [`Ui`]'s.
 pub struct Data {
     pub live: State,
+    /// The frame's home snapshot, empty outside the draw; the cache never outlives that frame.
+    pub home: home::Drawing,
     /// The server, as the header names it.
     pub server: String,
     /// The colonies of the config file, and the one connected to.
@@ -433,9 +400,35 @@ pub struct Model {
 }
 
 impl Model {
+    pub fn wanted(&self) -> Vec<ants_tui::host::Wanted> {
+        let mut wanted = Vec::new();
+        if let Some(action) = self.shown_reactions()
+            && let Action::Reactions(messages) = action
+        {
+            wanted.extend(messages.into_iter().map(|message| ants_tui::host::Wanted {
+                part: ants_tui::host::Part::Reactions(message),
+                opening: ants_tui::host::Opening(0),
+            }));
+        }
+        if let Some(thread) = self.open() {
+            wanted.push(ants_tui::host::Wanted {
+                part: ants_tui::host::Part::Thread(thread.clone()),
+                opening: ants_tui::host::Opening(0),
+            });
+        }
+        if let Page::Channel(page) = self.page() {
+            wanted.push(ants_tui::host::Wanted {
+                part: ants_tui::host::Part::Channel(page.channel.clone()),
+                opening: ants_tui::host::Opening(0),
+            });
+        }
+        wanted
+    }
+
     pub fn new(live: State, server: String) -> Self {
         let data = Data {
             live,
+            home: home::Drawing::default(),
             server,
             colonies: super::colonies::Colonies::default(),
             forge: None,

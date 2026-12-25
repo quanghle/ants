@@ -9,6 +9,7 @@ use ants_client::entry::Entry;
 use ants_proto::{
     ApprovalRequest, ColonyEntry, LogSeq, StatusEvent, StatusUpdate, ThreadId, ThreadMarks, UserId, Uuid,
 };
+use ants_tui::Link;
 use chrono::{DateTime, Utc};
 
 use crate::messages::progress;
@@ -22,17 +23,6 @@ pub struct Progress {
     pub at: DateTime<Utc>,
     /// When each ant shown was last heard from, by its daemon's clock, as its colony entry's times are.
     heard: HashMap<UserId, DateTime<Utc>>,
-}
-
-/// The connection to NATS and, through it, to the hub's JetStream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Link {
-    Connected,
-    /// Lost since then; the client reconnects on its own.
-    Down(DateTime<Utc>),
-    /// The server is connected, but the hub's JetStream has not answered since then, as through a leaf node whose
-    /// uplink is down; the reads are tried again on their own.
-    Unreached(DateTime<Utc>),
 }
 
 pub struct State {

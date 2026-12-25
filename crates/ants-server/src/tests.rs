@@ -1288,6 +1288,63 @@ async fn colony_routes_admin_orders_are_signed_acknowledged_and_replayed() {
 }
 
 #[tokio::test]
+async fn colony_routes_repeat_only_the_original_admins_exact_signed_move() {
+    let Some(nats) = ants_test_support::NatsServer::start() else { return };
+    let mut f = Fixture::new().await;
+    f.with_bus(&nats).await;
+    let js = async_nats::jetstream::new(async_nats::connect(&nats.url).await.unwrap());
+    js.create_stream(ants_daemon::hub::stream_config()).await.unwrap();
+    js.create_key_value(ants_daemon::hub::machines_config()).await.unwrap();
+    let key = KeyPair::new_user();
+    let jwt = f.jwt(&key, "alice", "admin");
+    let mut order = ants_proto::AdminOrder::new(
+        "alice".parse().unwrap(),
+        "mini".parse().unwrap(),
+        "worker".parse().unwrap(),
+        ants_proto::AdminOp::Move {
+            to: "other".parse().unwrap(),
+            settings: Default::default(),
+            check: true,
+            ignore_missing: false,
+        },
+        &jwt,
+    );
+    order.signature = BASE64URL_NOPAD.encode(&key.sign(&order.signed()).unwrap());
+    let target = "other".parse().unwrap();
+    let subject = ants_proto::subject::admin_order(&target, &order.ant);
+    let message = async_nats::jetstream::message::PublishMessage::build()
+        .payload(serde_json::to_vec(&order).unwrap().into())
+        .message_id(order.message_id(&subject));
+    js.send_publish(subject, message).await.unwrap().await.unwrap();
+    let path = f.path(&format!("/ants/worker/orders/{}/repeat", order.id));
+    for (name, role, code) in
+        [("bob", "admin", "not_yours"), ("alice", "admin", "not_yours"), ("alice", "human", "forbidden")]
+    {
+        let other = KeyPair::new_user();
+        let jwt = f.jwt(&other, name, role);
+        let (status, _, value) = request(&f, "POST", &path, &jwt, &other, &(), (Uuid::now_v7(), None)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+        assert_eq!(value["code"], code);
+    }
+    let (status, _, value) = request(&f, "POST", &path, &jwt, &key, &(), (order.id, None)).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["id"], order.id.to_string());
+    for subject in order.subjects() {
+        let stored = js.get_stream("ANTS").await.unwrap().get_last_raw_message_by_subject(&subject).await.unwrap();
+        assert_eq!(serde_json::from_slice::<ants_proto::AdminOrder>(&stored.payload).unwrap(), order);
+    }
+    let mut pause = order.clone();
+    pause.id = Uuid::now_v7();
+    pause.op = ants_proto::AdminOp::Pause;
+    pause.signature = BASE64URL_NOPAD.encode(&key.sign(&pause.signed()).unwrap());
+    let path = f.path("/admin-orders");
+    assert_eq!(request(&f, "POST", &path, &jwt, &key, &pause, (pause.id, None)).await.0, StatusCode::OK);
+    let path = f.path(&format!("/ants/worker/orders/{}/repeat", pause.id));
+    let (status, _, value) = request(&f, "POST", &path, &jwt, &key, &(), (Uuid::now_v7(), None)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+}
+
+#[tokio::test]
 async fn colony_routes_admin_order_history_is_oldest_first_with_separate_moves_and_permissions() {
     let Some(nats) = ants_test_support::NatsServer::start() else { return };
     let mut f = Fixture::new().await;

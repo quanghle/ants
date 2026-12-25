@@ -189,7 +189,9 @@ impl Client {
                     .map(|v| TaskReadOutcome::Milestone(Box::new(v)))
                     .ok_or_else(|| Error::invalid(READING, "no milestone"));
             }
-            let reply: Option<TaskReadReply> = self.public(READING, method, &tail, body.as_ref(), None).await?;
+            let key = body.as_ref().map(|request| request.id.to_string());
+            let reply: Option<TaskReadReply> =
+                self.public(READING, method, &tail, body.as_ref(), key.as_deref()).await?;
             return reply.map(|r| r.outcome).ok_or_else(|| Error::invalid(READING, "no task read result"));
         }
         self.ask_read(&self.read_request(op)).await

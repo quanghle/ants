@@ -420,8 +420,26 @@ fn frame(frame: &str) -> Result<Option<(Event, Option<String>)>, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{TcpListener, TcpStream};
+
+    fn transcript_frames(value: &serde_json::Value) -> Vec<(Event, Option<String>)> {
+        let mut frames = Vec::new();
+        for frame in value.as_array().unwrap() {
+            let mut text = String::new();
+            if let Some(id) = frame["id"].as_str() {
+                let _ = write!(text, "id: {id}\r\n");
+            }
+            let _ = write!(text, "event: {}\r\ndata: {}", frame["name"].as_str().unwrap(), frame["data"]["data"]);
+            let (event, id) = super::frame(&text).unwrap().unwrap();
+            assert_eq!(id.as_deref(), frame["id"].as_str());
+            let expected: ants_proto::api::Event = serde_json::from_value(frame["data"].clone()).unwrap();
+            assert_eq!(event, Event::Api(expected));
+            frames.push((event, id));
+        }
+        frames
+    }
 
     fn parse(frame: &str) -> Result<Option<Event>, ApiError> {
         super::frame(frame).map(|value| value.map(|(event, _)| event))
@@ -461,6 +479,117 @@ mod tests {
         assert_eq!(cursor.as_deref(), Some("opaque-next"));
         assert_eq!(frame("id: opaque-next\r\n: keepalive").unwrap(), None);
         assert_eq!(end_frame("ignored\r\n\r\nnext").unwrap(), (7, 11));
+    }
+
+    #[tokio::test]
+    async fn windows_replays_recorded_reconnect_resync_and_revocation_transcripts() {
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+
+        type Recorded = VecDeque<Vec<(Event, Option<String>)>>;
+        struct Replay(RefCell<Recorded>, RefCell<Vec<HttpRequest>>);
+        struct Feed(VecDeque<(Event, Option<String>)>, Option<String>);
+
+        impl Api for Replay {
+            fn call(&self, _: HttpRequest) -> Pending<'_, Result<HttpAnswer, ApiError>> {
+                unreachable!("watch opens streams only")
+            }
+
+            fn stream(&self, request: HttpRequest) -> Pending<'_, Result<Box<dyn Events>, ApiError>> {
+                self.1.borrow_mut().push(request);
+                let frames = self.0.borrow_mut().pop_front().expect("recorded connection");
+                Box::pin(async move { Ok(Box::new(Feed(frames.into(), None)) as Box<dyn Events>) })
+            }
+        }
+
+        impl Events for Feed {
+            fn next(&mut self, _: Option<Duration>) -> Pending<'_, Result<Event, ApiError>> {
+                let frame = self.0.pop_front();
+                if let Some((_, id)) = &frame
+                    && let Some(id) = id
+                {
+                    self.1 = Some(id.clone());
+                }
+                Box::pin(async move { frame.map(|(event, _)| event).ok_or(ApiError::Closed) })
+            }
+
+            fn cursor(&self) -> Option<&str> {
+                self.1.as_deref()
+            }
+        }
+
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../../api/vectors/events.json")).unwrap();
+        let mut connections = VecDeque::from([vec![(
+            Event::Api(ants_proto::api::Event::Snapshot(ants_proto::api::Snapshot {
+                scope: ants_proto::api::Scope::new("messages").unwrap(),
+                part: 0,
+                last: true,
+                watermark: 41,
+                entities: Vec::new(),
+                history: None,
+            })),
+            Some("opaque-1".into()),
+        )]]);
+        let mut opens = vec![serde_json::json!({})];
+        for transcript in vectors["transcripts"].as_array().unwrap() {
+            opens.push(transcript["open"].clone());
+            connections.push_back(transcript_frames(&transcript["frames"]));
+        }
+        let api = Replay(RefCell::new(connections), RefCell::new(Vec::new()));
+        let mut output = Vec::new();
+        let args = ["--stream", "stream-1", "--scope", "messages", "--scope", "revocations"].map(str::to_owned);
+        let error =
+            crate::remote::stream_with(&api, "account", &"alice".parse().unwrap(), &args, "watch", &mut |value| {
+                output.push(value.clone());
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("access revoked"), "{error}");
+        assert_eq!(output.len(), 1, "duplicate reconnect revision was output");
+        assert_eq!(output[0]["text"], "hello again");
+        assert_eq!(api.1.borrow().len(), opens.len());
+        for (request, open) in api.1.borrow().iter().zip(opens) {
+            assert_eq!(request.method, "GET");
+            assert_eq!(request.path, "/v1/colonies/account/events?stream=stream-1&scope=messages&scope=revocations");
+            assert_eq!(
+                request
+                    .headers
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("last-event-id"))
+                    .map(|(_, v)| v.as_str()),
+                open["last_event_id"].as_str()
+            );
+        }
+
+        let reconnect = &vectors["transcripts"][0]["frames"][0]["data"];
+        let resync = &vectors["transcripts"][1]["frames"][0]["data"];
+        let mut replacement = vectors["transcripts"][1]["frames"][2]["data"].clone();
+        replacement["data"]["entities"] = serde_json::json!([{
+            "kind":"message", "key":"m", "rev":1, "body":reconnect["data"]["body"]
+        }]);
+        let revoked = &vectors["transcripts"][2]["frames"][0]["data"];
+        let typed = |value: &serde_json::Value| Event::Api(serde_json::from_value(value.clone()).unwrap());
+        let api = Replay(
+            RefCell::new(VecDeque::from([
+                vec![(typed(reconnect), Some("opaque-1".into()))],
+                vec![(typed(resync), None), (typed(&replacement), Some("opaque-2".into()))],
+                vec![(typed(revoked), None)],
+            ])),
+            RefCell::new(Vec::new()),
+        );
+        let mut output = Vec::new();
+        let error =
+            crate::remote::stream_with(&api, "account", &"alice".parse().unwrap(), &args, "watch", &mut |value| {
+                output.push(value.clone());
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("access revoked"), "{error}");
+        assert_eq!(output.len(), 2, "resync did not reset the revision memory");
+        assert_eq!(output[0], output[1]);
     }
 
     #[test]
@@ -592,6 +721,11 @@ mod tests {
                 let request = String::from_utf8(request).unwrap();
                 assert!(request.starts_with(&format!("GET {path} HTTP/1.1\r\n")));
                 assert!(request.to_ascii_lowercase().contains("\r\nhost: "));
+                assert!(
+                    request
+                        .to_ascii_lowercase()
+                        .contains(&format!("\r\nants-protocol: {}\r\n", ants_proto::api::PROTOCOL))
+                );
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()

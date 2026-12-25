@@ -132,6 +132,9 @@ impl Route {
         if role == Some(Forge) {
             return false;
         }
+        if scope.starts_with("read-marks:") && !role.is_some_and(|role| MARK_MUTATE.contains(&role)) {
+            return false;
+        }
         (scope != "presence" || role != Some(Web))
             && self.scopes.iter().any(|pattern| {
                 pattern == &scope
@@ -148,7 +151,7 @@ impl Route {
             return false;
         }
         let Some((kind, human)) = scope.split_once(':') else { return true };
-        if !matches!(kind, "home" | "thread-states" | "inbox") {
+        if !matches!(kind, "home" | "thread-states" | "inbox" | "read-marks") {
             return true;
         }
         (human == principal && role != AssistantOf) || (role == AssistantOf && assistant_of == Some(human))
@@ -197,7 +200,7 @@ const SAVED_MUTATE: &[Role] = &[Human, Admin, AssistantOf, Ant, Keeper, Server];
 const MAP_MUTATE: &[Role] = &[Human, Admin, Server];
 const RATE: &[Role] = &[Ant, AssistantOf, Server];
 const TASK_READ: &[Role] = &[Human, Admin, Web, AssistantOf, Ant, Forge, Keeper, Server];
-const MARK_MUTATE: &[Role] = &[Human, Admin, Web, AssistantOf, Keeper, Server];
+pub(super) const MARK_MUTATE: &[Role] = &[Human, Admin, Web, AssistantOf, Keeper, Server];
 const ADMIN: &[Role] = &[Admin, Server];
 const INTERNAL: &[Role] = &[Signer, Server];
 const ERRORS: &[super::ErrorCode] = &[
@@ -227,6 +230,22 @@ const TEAM_READ_ERRORS: &[super::ErrorCode] = &[
     NotFound,
     Fenced,
     Refused,
+    VersionMismatch,
+    RateLimited,
+    Unavailable,
+];
+const THREAD_TRAIL_ERRORS: &[super::ErrorCode] = &[
+    InvalidRequest,
+    Unauthenticated,
+    BadSignature,
+    ClockSkew,
+    Replayed,
+    Expired,
+    Revoked,
+    Forbidden,
+    CapabilityMissing,
+    NotFound,
+    Fenced,
     VersionMismatch,
     RateLimited,
     Unavailable,
@@ -434,6 +453,8 @@ const fn route(
         SEARCH_ERRORS
     } else if method.as_bytes()[0] == b'G' && same_path(path, "/v1/colonies/{c}/notifications/{human}") {
         NOTIFY_ERRORS
+    } else if method.as_bytes()[0] == b'G' && same_path(path, "/v1/colonies/{c}/threads/{t}/trail-runs") {
+        THREAD_TRAIL_ERRORS
     } else if method.as_bytes()[0] == b'G'
         && (same_path(path, "/v1/colonies/{c}/trails")
             || same_path(path, "/v1/colonies/{c}/trails/{name}/tips")
@@ -518,6 +539,7 @@ pub const ROUTES: &[Route] = &[
             "thread:<id>",
             "channel:<name>",
             "inbox:<name>",
+            "read-marks:<human>",
             "thread-states:<human>",
             "board:<b>",
             "task:<id>",
@@ -537,6 +559,7 @@ pub const ROUTES: &[Route] = &[
             "home:<human>",
             "status",
             "presence",
+            "reactions",
         ],
     ),
     route(
@@ -595,6 +618,8 @@ pub const ROUTES: &[Route] = &[
         &["thread:<id>"],
     ),
     route("GET", "/v1/colonies/{c}/threads/{t}/messages", None, "MessagePage", d(), &["thread:<id>"]),
+    route("GET", "/v1/colonies/{c}/threads/{t}/links", None, "ThreadLinks", d(), &[]),
+    route("GET", "/v1/colonies/{c}/threads/{t}/trail-runs", None, "ThreadTrailRuns", trails(), &["trail-runs"]),
     route("GET", "/v1/colonies/{c}/channels/{name}/messages", None, "MessagePage", d(), &["channel:<name>"]),
     route("GET", "/v1/colonies/{c}/channels", None, "ChannelPage", d(), &["channels"]),
     route(
@@ -629,7 +654,23 @@ pub const ROUTES: &[Route] = &[
         None,
         "ReadMarker",
         policy(Auth::Device, MARK_MUTATE, Some(SelfOnly), None),
-        &["messages"],
+        &["read-marks:<human>"],
+    ),
+    route(
+        "GET",
+        "/v1/colonies/{c}/channel-marks/{human}",
+        None,
+        "ChannelReadMarkers",
+        policy(Auth::Device, MARK_MUTATE, Some(SelfOnly), None),
+        &["read-marks:<human>"],
+    ),
+    route(
+        "PUT",
+        "/v1/colonies/{c}/channel-marks/{human}",
+        Some("ChannelReadMarkers"),
+        "ChannelReadMarkers",
+        policy(Auth::Device, MARK_MUTATE, Some(SelfOnly), None),
+        &["read-marks:<human>"],
     ),
     route(
         "GET",
@@ -653,9 +694,10 @@ pub const ROUTES: &[Route] = &[
         Some("ReadMarker"),
         "ReadMarker",
         policy(Auth::Device, MARK_MUTATE, Some(SelfOnly), None),
-        &["messages"],
+        &["read-marks:<human>"],
     ),
-    route("POST", "/v1/colonies/{c}/reactions", Some("ReactionsRequest"), "ReactionsReply", m(), &["messages"]),
+    route("GET", "/v1/colonies/{c}/reactions", None, "MessageReactions", d(), &["reactions"]),
+    route("POST", "/v1/colonies/{c}/reactions", Some("ReactionsRequest"), "ReactionsReply", m(), &["reactions"]),
     route("POST", "/v1/colonies/{c}/attachments", Some("AttachmentBytes"), "Attachment", wm(), &["messages"]),
     route("GET", "/v1/colonies/{c}/attachments/{id}", None, "Attachment", d(), &["messages"]),
     route(
@@ -804,6 +846,14 @@ pub const ROUTES: &[Route] = &[
         &["milestones"],
     ),
     route("GET", "/v1/colonies/{c}/trails", None, "TrailPage", trails(), &["trail-runs"]),
+    route(
+        "POST",
+        "/v1/colonies/{c}/trails",
+        Some("TrailScriptRequest"),
+        "SavedTrail",
+        policy(Auth::Device, HUMAN_WRITE, Some(HumanRow), Some(TrailsRead)),
+        &[],
+    ),
     route("GET", "/v1/colonies/{c}/trails/{name}", None, "SavedTrail", trails(), &["trail-runs"]),
     route(
         "PUT",
@@ -964,6 +1014,14 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/v1/colonies/{c}/humans", None, "HumanPage", d(), &["humans"]),
     route("GET", "/v1/colonies/{c}/humans/{name}", None, "HumanEntry", d(), &["humans"]),
     route("GET", "/v1/colonies/{c}/identities", None, "IdentityPage", d(), &["identities"]),
+    route(
+        "POST",
+        "/v1/colonies/{c}/ants/{name}/orders/{id}/repeat",
+        None,
+        "AdminOutcome",
+        policy(Auth::Device, ADMIN, Some(SelfOnly), Some(Capability::Admin)),
+        &["admin:<machine>"],
+    ),
     route(
         "GET",
         "/v1/colonies/{c}/assistants/{human}",

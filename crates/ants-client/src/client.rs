@@ -374,25 +374,10 @@ impl Client {
         };
         let mut envelope = sending::compose(me, to, send)?;
         if self.http() {
-            for (attachment, bytes) in &attachments {
-                self.http_attachment(&envelope.attachment_handle(attachment.id), attachment, bytes.clone()).await?;
-            }
-            envelope.attachments = attachments.into_iter().map(|(attachment, _)| attachment).collect();
-            let id = envelope.id.to_string();
-            let answer: Option<ants_proto::api::Message> = self
-                .public(
-                    WHAT,
-                    "POST",
-                    "messages",
-                    Some(&ants_proto::api::WritableMessage::Envelope(Box::new(envelope.clone()))),
-                    Some(&id),
-                )
-                .await?;
-            let Some(ants_proto::api::Message::Envelope(stored)) = answer else {
-                return Err(Error::malformed(WHAT, "missing stored envelope"));
-            };
+            envelope.attachments = attachments.iter().map(|(attachment, _)| attachment.clone()).collect();
+            let stored = self.http_send_envelope(envelope, attachments).await?;
             return Ok(Sent {
-                envelope: *stored,
+                envelope: stored,
                 unaddressed,
                 ack: Ack { seq: 0, stream: String::new(), domain: None, duplicate: false },
                 owner_unrecorded: None,
@@ -402,6 +387,32 @@ impl Client {
         let owner_unrecorded = self.record_owner(&envelope).await.err().map(|e| e.to_string());
         let ack = requests::stored(WHAT, &self.request(WHAT, message).await?)?;
         Ok(Sent { envelope, unaddressed, ack, owner_unrecorded })
+    }
+
+    /// Store attachment bytes before publishing a prepared envelope, preserving its ID across retries.
+    pub async fn http_send_envelope(
+        &self,
+        envelope: Envelope,
+        attachments: Vec<(ants_proto::Attachment, Vec<u8>)>,
+    ) -> Result<Envelope, Error> {
+        const WHAT: &str = "sending the message";
+        for (attachment, bytes) in attachments {
+            self.http_attachment(&envelope.attachment_handle(attachment.id), &attachment, bytes).await?;
+        }
+        let id = envelope.id.to_string();
+        let answer: Option<ants_proto::api::Message> = self
+            .public(
+                WHAT,
+                "POST",
+                "messages",
+                Some(&ants_proto::api::WritableMessage::Envelope(Box::new(envelope))),
+                Some(&id),
+            )
+            .await?;
+        let Some(ants_proto::api::Message::Envelope(stored)) = answer else {
+            return Err(Error::malformed(WHAT, "missing stored envelope"));
+        };
+        Ok(*stored)
     }
 
     async fn record_owner(&self, envelope: &Envelope) -> Result<(), Error> {

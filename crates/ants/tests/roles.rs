@@ -42,6 +42,7 @@ fn cli_exposes_user_commands_without_operator_roles() {
         "board",
         "milestone",
         "trail",
+        "assistant",
         "remind",
         "status",
         "watch",
@@ -68,7 +69,6 @@ fn cli_exposes_user_commands_without_operator_roles() {
             "operator command {command}: {help}"
         );
     }
-    assert!(!help.lines().any(|line| line.trim_start().starts_with("assistant")), "shared assistant grammar: {help}");
     assert!(help.lines().any(|line| line.trim_start().starts_with("notify")));
     assert!(help.lines().any(|line| line.trim_start().starts_with("spend")));
     assert!(help.lines().any(|line| line.trim_start().starts_with("digest")));
@@ -82,15 +82,16 @@ fn chat_names_the_follow_up_instead_of_shipping_a_partial_screen() {
 }
 
 #[test]
-fn unshipped_commands_are_absent_and_chat_names_its_split_task() {
+fn shipped_commands_are_present_and_chat_names_its_split_task() {
     let help = Command::new(env!("CARGO_BIN_EXE_ants")).arg("--help").output().unwrap();
     let help = String::from_utf8(help.stdout).unwrap();
-    let command = "assistant";
-    assert!(
-        !help.lines().any(|line| line.trim_start().starts_with(command)
-            && line.trim_start()[command.len()..].starts_with(char::is_whitespace)),
-        "{command}: {help}"
-    );
+    for command in ["assistant", "completions"] {
+        assert!(
+            help.lines().any(|line| line.trim_start().starts_with(command)
+                && line.trim_start()[command.len()..].starts_with(char::is_whitespace)),
+            "{command}: {help}"
+        );
+    }
     for args in [vec![], vec!["chat"]] {
         let result = Command::new(env!("CARGO_BIN_EXE_ants")).args(args).output().unwrap();
         assert!(!result.status.success());
@@ -142,6 +143,27 @@ fn independent_command_families_refuse_unknown_flags() {
         let output = Command::new(env!("CARGO_BIN_EXE_ants")).args([command, "--unknown-option"]).output().unwrap();
         assert!(!output.status.success(), "{command}");
         assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected argument"), "{command}");
+    }
+}
+
+#[test]
+fn thread_tldr_help_names_refresh_and_refuses_unknown_flags() {
+    let output = Command::new(env!("CARGO_BIN_EXE_ants")).args(["thread", "--help"]).output().unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.contains("--new"), "{help}");
+    for (args, reason) in [
+        (vec!["thread", "tldr", "--unknown-option"], "unexpected argument"),
+        (vec!["thread", "tldr", "--new", "thread", "value"], "takes only a thread"),
+        (vec!["thread", "show", "--new", "thread"], "only applies to thread tldr"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ants")).args(args).output().unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(reason),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
 

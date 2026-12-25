@@ -204,6 +204,8 @@ struct Inner {
     /// The conductor's escalator, asking a human() step's question of the owner's assistant first; unset asks the
     /// owner ([`Trails::with_escalator`]).
     escalator: OnceLock<Arc<crate::escalation::Escalator>>,
+    /// The inbox's running prompts; a conductor sent itself a step it can cancel, without human credentials.
+    cancels: OnceLock<crate::daemon::Cancels>,
     /// The runs not finished: running, waiting or stopped.
     runs: Mutex<HashMap<RunId, Arc<Slot>>>,
     /// The threads of steps, to the run waiting on them; or, once answered or given up, to the step's recipient, so
@@ -230,6 +232,14 @@ struct Inner {
 enum Step {
     Live(RunId),
     Retired { run: RunId, to: UserId },
+}
+
+#[cfg(test)]
+pub(crate) enum TestStep {
+    Live,
+    Retired,
+    Record,
+    Human,
 }
 
 /// A run in memory.
@@ -391,6 +401,7 @@ impl Trails {
             pause,
             teams,
             escalator: OnceLock::new(),
+            cancels: OnceLock::new(),
             runs: Mutex::default(),
             threads: Mutex::default(),
             unrestored: Mutex::default(),
@@ -402,6 +413,10 @@ impl Trails {
             changing: Mutex::default(),
         };
         Ok(Self { inner: Arc::new(inner) })
+    }
+
+    pub(crate) fn with_cancels(&self, cancels: crate::daemon::Cancels) {
+        assert!(self.inner.cancels.set(cancels).is_ok(), "the inbox's cancellations are set once");
     }
 
     pub fn ant(&self) -> &UserId {
@@ -478,6 +493,54 @@ impl Trails {
         let mut runs: Vec<TrailRun> = slots.iter().map(|slot| slot.header()).collect();
         runs.sort_by(|a, b| (a.started_at, a.run.as_str()).cmp(&(b.started_at, b.run.as_str())));
         runs
+    }
+
+    /// Hold or record `step` of `run` without driving its worker, for inbox tests.
+    #[cfg(test)]
+    pub(crate) async fn test_step(&self, run: &RunId, step: &ants_proto::Envelope, state: TestStep) {
+        let slot = locked(&self.inner.runs).get(run).cloned().unwrap();
+        let header = slot.header();
+        let call = PendingCall {
+            call: 1,
+            function: if matches!(state, TestStep::Human) { TrailFunction::Human } else { TrailFunction::Agent },
+            args: if matches!(state, TestStep::Human) {
+                serde_json::json!({"questions": ["Ship it?"]})
+            } else {
+                serde_json::json!({"prompt": "test"})
+            },
+            to: step.to.clone(),
+            thread: step.thread_id.clone(),
+            message: step.id,
+            sent_at: step.sent_at,
+            sent: true,
+            turn_budget: step.turn_budget,
+            retries: 0,
+            asked: false,
+            phase: None,
+        };
+        let record = ants_proto::TrailStepThread {
+            run: run.clone(),
+            call: call.call,
+            to: call.to.clone(),
+            run_thread: header.thread.clone(),
+            label: None,
+            phase: None,
+        };
+        self.inner.store.put_step(&step.thread_id, &record).await.unwrap();
+        match state {
+            TestStep::Live | TestStep::Human => {
+                locked(&self.inner.threads).insert(step.thread_id.clone(), Step::Live(run.clone()));
+                slot.book().pending.push(call);
+            }
+            TestStep::Retired => self.retire(run, &call),
+            TestStep::Record => {
+                let mut header = header;
+                header.state = RunState::Done { result: serde_json::Value::Null };
+                header.ended_at = Some(Utc::now());
+                self.inner.store.put_header(&header).await.unwrap();
+                self.inner.store.list(run, false).await.unwrap();
+            }
+        }
     }
 
     /// The runs held, by state, and the questions their `human()` steps sent wait on, for the metrics.

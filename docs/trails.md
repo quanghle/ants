@@ -33,6 +33,14 @@ take the corresponding `TrailRequest`. `POST /trail-runs/{id}/rate` takes `Trail
 conductor may rate its ended or stopped run. Ratings replace earlier ones, and a conductor's own map
 credit never replaces a stronger human or task credit.
 
+`GET /v1/colonies/{c}/threads/{t}/trail-runs` reads the runs and steps of a thread opened after the steps
+ran, not just progress heard while it was open. The ordered `items` always begin with that thread, even when empty;
+nested step threads follow up to three runs deep. An item has `thread`, `runs` and `steps`; the root also has
+`step_of` when it is a step's own thread. The service discovers conductors from the thread's stored markers and
+unfinished-run indices. Read it again when `trail-runs` or a step's status tells of a run on that thread; it adds no
+SSE scope. The same roles and `TrailsRead` capability as other trail reads apply. Unavailable storage is `503`, not
+an empty result.
+
 `GET /v1/colonies/{c}/trail-map` lists ranked edges and retirements; `from` (or `place`) selects a place
 or `start`, and `outcome` filters by the outcome the place ended with. The page uses `cursor` and `limit`.
 `PUT /trail-map/edges/{id}` takes `TrailMapMarkRequest`: `mark` is `pinned`, `banned` or null (unpin).
@@ -812,7 +820,9 @@ A run reports on the thread it started with, as its conductor:
   characters). Notices and escalations arriving on a step's thread, and replies the run no longer waits on, are
   quoted in notes too, a reply's note saying why the run no longer waits on it when the run is stopped or ended:
   `stopped by <who> at <time>` (`and then past its wall time` once it failed so), or `ended done` or `ended failed`.
-  Notes wake nobody and spend no turn.
+  The leader's answer to an escalation of the conductor on that thread also settles that level, without prompting the
+  conductor: it is still noted on the run's thread, whether the step is live, retired or known only from its record after
+  a restart. Notes wake nobody and spend no turn.
 - **Step threads:** each step's thread is a spin-off of the run thread, keeps the run's owner and carries a
   `trail_step`; its recipient answers it as any message, and the first reply answers the call. A human may write on a
   step's thread too: a message steering the prompt answering the step takes the answer, which goes to the human, and the
@@ -1282,17 +1292,22 @@ Rollout and rollback:
   an older binary dump or a legacy JSON snapshot, is preserved and the run fails without replay.
 - **Stop:** `ants trail stop RUN` stops a run and its running child runs: no further step goes out and the replies of
   the steps waited on answer
-  nothing. The conductor withdraws the steps sent to itself; the command lists those still in other ants' queues, each
-  with the `ants withdraw ANT MESSAGE` withdrawing it. The conductor stops a run it conducts the same way with
-  `stop_trail`, the run then stopped by the conductor, and the tool lists the steps in other ants' queues for a human to
-  withdraw. An admin's `ants ant stop-trail ANT RUN` has the conductor's daemon stop it by [admin
+  nothing. The conductor withdraws queued steps sent to itself and cancels running turns of those steps, freeing their
+  harnesses and keeping their worktrees and uncommitted changes. A `stop_trail` call does not cut the turn or thread
+  calling it, even when that turn answers a step of the run. The command lists steps at other ants, apart by state:
+  `ants withdraw ANT MESSAGE` withdraws a queued step and `ants cancel ANT THREAD` ends a running one; only a human
+  runs those commands. When the recipient's mark cannot be read, it lists both commands and says the state is unknown.
+  The conductor stops a run it conducts the same way with `stop_trail`, the run then stopped by the conductor.
+  An admin's `ants ant stop-trail ANT RUN` has the conductor's daemon stop it by [admin
   order](auth.md#admin-orders): unlike the request, which only a daemon up answers, the order waits for the machine's
   daemon while it is away and is recorded with the admin and time (`ants ant orders ANT`), its result listing the steps
-  in other ants' queues. A stop arriving while the run's script computes waits for the computation to end, and gives up
+  at other ants. A stop arriving while the run's script computes waits for the computation to end, and gives up
   the steps the run then waits on; the conductor's daemon tells it pending at once, and `ants trail stop` says so when
   the pass outlasts its 15 s wait. A stop takes effect once the run's record stores it: one that cannot be stored is
-  refused with the storing's error, the run going on. Stopping a stopped run again lists the steps still to withdraw,
-  those whose messages went out. Ending a parent run stops its still-running children. Wall time keeps running while
+  refused with the storing's error, the run going on. Stopping a stopped run again also ends any of its own steps
+  protected on an earlier call from that step's thread, and visits its stopped children too. It lists the steps still
+  waiting at other ants, those whose messages went out and are neither finished nor withdrawn. Ending a parent run
+  stops its still-running children, ending their steps the conductor sent itself too. Wall time keeps running while
   stopped: past it, the run fails on its wall time, its error ending `while stopped by <who>`, quietly: no end message
   to its owner, no rating invitation and no prompt of its conductor. `trail_status` and `ants trail show` still show
   it, and `ants trail resume RUN --wall DUR` continues it.

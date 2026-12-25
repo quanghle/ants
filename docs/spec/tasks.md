@@ -534,11 +534,12 @@ schedules and uncertain evidence. An unrelated pair indistinguishable from revie
 ## Reviews and rulings
 
 **Reviews.** A board's review policy names who reviews each aspect: an ant, a human, or a team, whose member with the
-fewest open reviews is chosen. When the author waits on review, one review task is created per rule of the policy;
-authors do not name reviewers each time (quang, 2026-12-01, ants-h38qy, C5). The reviewer posts the verdict on the pull
-request and closes the review as done with `approve` or `changes`; failed means the review could not be made: "if
-changes are needed, why would task_done failed" (quang, 2026-12-03, ants-mwkci). The author's wait fires once every
-review of the round closes, or at the first asking for changes or failing (docs/tasks.md#reviews-and-rulings).
+fewest open reviews is chosen, or one [still blocking the merge](#reviews-and-rulings) (planned, quang, 2026-12-25,
+ants-93y.1). When the author waits on review, one review task is created per rule of the policy; authors do not name
+reviewers each time (quang, 2026-12-01, ants-h38qy, C5). The reviewer posts the verdict on the pull request and closes
+the review as done with `approve` or `changes`; failed means the review could not be made: "if changes are needed, why
+would task_done failed" (quang, 2026-12-03, ants-mwkci). The author's wait fires once every review of the round closes,
+or at the first asking for changes or failing (docs/tasks.md#reviews-and-rulings).
 
 The board itself decides no merge policy (ants-r0ilb.31). A review recorded on anthub will close the reviewer's review
 task with the same verdict, at the commit approved (planned; quang, 2026-12-09, hub-p95.5).
@@ -550,7 +551,8 @@ approval blocks the current head. Dispatch immediately even while CI runs (quang
 
 - A named forge reviewer alone leaves the review missing. An open Ants review task in the round covers its
   aspect. A proven older head covers none. An earlier approval lost on a push calls for re-review. An effective
-  request for changes sends the work back to the author (quang, 2026-12-20, ants-d4i, ants-lls).
+  request for changes sends the work back to the author (quang, 2026-12-20, ants-d4i, ants-lls), who asks for the
+  [re-review](#reviews-and-rulings) once it is answered (quang, 2026-12-25, ants-93y.1).
 - Require fresh evidence from a forge covering that result, establishing the exact head, draft status, blockers
   and effective verdicts. A missing or ambiguous commit on a potentially matching review proves neither coverage
   nor absence. Missing, stale or ambiguous evidence means unknown for the affected decision (ants-d4i.1).
@@ -579,6 +581,50 @@ for the author and lead. If eligibility depends on who pushed, an unknown pusher
 review gives no verdict. Keep the gap visible even while another aspect is under review. Reconsider an unassigned
 aspect only when its obstacle changes. A failed review needs an authorized reopening of that review task.
 Replanning or repeating a wait cannot retry it (ants-d4i.1).
+
+**Re-review by a blocking reviewer** (planned, quang, 2026-12-21, ants-93y). A request for changes can outlive the push
+that answers it, and no other reviewer's approval lifts it. When an author waits on review at a new head, the round
+therefore asks each reviewer whose request for changes would still block the merge, beside the policy's aspects.
+
+- The forge says whose requests still block at that head. One dismissed, or superseded by a later verdict of the same
+  reviewer, asks nobody (quang, 2026-12-21, ants-93y). A review task closed with `changes` does not prove that the
+  request still blocks. When a request is dismissed while its re-review is open, that review closes as no longer needed,
+  unless it also covers a policy aspect (quang, 2026-12-25, ants-93y.1). One left open from an older head closes the
+  same way once its reviewer has answered at the new head, the pull request is closed or replaced as the task's result,
+  or the author's next round does not ask that reviewer. Unknown evidence closes nothing (ants-93y.1).
+- Ask each blocking reviewer once per task, pull request and head. One the policy already picks gets a single review,
+  serving both. Repeated requests and restart add none (quang, 2026-12-21, ants-93y). The review of one the policy did
+  not pick covers no aspect (quang, 2026-12-25, ants-93y.1).
+- A team rule picks a blocking member of the team over the one with the fewest open reviews, if that member may review
+  the head, so that one review serves both. Of several, one takes the aspect and the others get reviews of their own,
+  covering no aspect (quang, 2026-12-25, ants-93y.1).
+- Each later head asks again those who still block it, and no longer those who do not (quang, 2026-12-21, ants-93y).
+- A request made at the current head is the author's to answer, and this rule adds no review for it. A push alone asks
+  no blocking reviewer either, as only the author knows the request is answered: automatic dispatch of a missing first
+  review stays suppressed while a request for changes is effective. When a wait on the pull request is refused or fires
+  on a request made at an earlier head, it therefore tells the author to wait on review at the current head (quang,
+  2026-12-25, ants-93y.1).
+- Report a blocking reviewer who cannot be asked to the lead, without retrying in a loop (quang, 2026-12-21, ants-93y):
+  one retired, disabled for tasks, outside the colony or ineligible to review, as the task's worker, the pull request's
+  author or the head's last pusher is. Tell the author too. Report once per head, naming the reviewer, pull request,
+  reason and next safe action, and reconsider only when the reason changes. The other reviews go ahead, and nobody is
+  asked instead, as another approval would not lift the request. A reviewer only held for now is asked, under the usual
+  clocks (quang, 2026-12-25, ants-93y.1).
+- A policy aspect with no eligible reviewer does not keep blocking reviewers from being asked. The author and lead hear
+  of the aspect as they do for a missing first review (quang, 2026-12-25, ants-93y.1).
+- Where the forge supplies evidence of who blocks, missing, stale or ambiguous evidence means unknown, never nobody. Ask
+  for the policy's aspects, tell the author the blocking reviewers are unknown, and add them to the same round if fresh
+  evidence for that head names them while the author's wait is open. After it fired, the author's next wait on review
+  asks them. A pull request of a forge that supplies no such evidence gets the policy's reviews alone, with no notice
+  (quang, 2026-12-25, ants-93y.1). Until a forge that supplies it has published the pull request at that head with its
+  author and last pusher, the wait on review is refused and the author told at once, as for any review (ants-93y.1;
+  docs/tasks.md#reviews-and-rulings).
+- The author's wait counts these reviews like the round's others. Its wake names each reviewer whose request still
+  blocks at that head, asked or not, and any unknown. A round of approvals never reads as ready to merge while a request
+  stands on the forge, as after an approval given on the board alone (quang, 2026-12-25, ants-93y.1).
+
+Such a review follows its task's priority and milestone and the reviewer's capacity, as any review does. Asking never
+approves, dismisses a request, arms, merges or waives a check (quang, 2026-12-25, ants-93y.1).
 
 **Rulings.** A task of kind `decision` asks for a ruling that only its assignee or a human makes, recorded as its close
 reason. A question needing no record is a message (docs/tasks.md#reviews-and-rulings).
@@ -688,6 +734,12 @@ ants-8ip).
 Missing reviews use the blocked-work views above and the existing review policy. The author receives the prompt
 on the attempt's thread. No new admin order or tool is needed. docs/tasks.md and `contrib/skills/ants-tasks`
 explain when to wait on review and how to resolve a failed request (planned, ants-d4i.1).
+
+A re-review by a blocking reviewer is a review task like any other wherever tasks show, so the CLI, `ants chat`, the
+web client, MCP tools, admin orders and `ants doctor` need nothing new. One who cannot be asked shows in the
+blocked-work views and the lead's digest. docs/tasks.md and `contrib/skills/ants-tasks` tell authors to wait on review
+at the new head, never to create the review task (planned, quang,
+2026-12-25, ants-93y.1).
 
 A recoverable assignment reaches the surfaces that assign and show tasks ([above](#assignment-and-pools); quang,
 2026-12-15, ants-r5l):

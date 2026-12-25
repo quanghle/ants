@@ -56,7 +56,7 @@ pub(super) async fn ask(
     bail!("no daemon serving {ant} answered within {}s", wait.as_secs())
 }
 
-/// How a stop went: the run stopped, leaving `waiting` steps in other ants' queues, or its stop pending as its script
+/// How a stop went: the run stopped, leaving `waiting` steps at other ants, or its stop pending as its script
 /// computes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Stop {
@@ -101,7 +101,7 @@ pub(super) async fn stop_within(
 pub(super) fn stopping(run: &RunId, conductor: &UserId) -> String {
     format!(
         "stop of run {run} pending on {conductor}: its script computes, and the run stops once that pass ends; `ants \
-         trail stop {run}` then lists the steps still to withdraw\n"
+         trail stop {run}` then lists the steps still waiting at other ants\n"
     )
 }
 
@@ -112,9 +112,9 @@ pub(super) fn stopped(run: &RunId, conductor: &UserId, waiting: &[WaitingStep]) 
          steps waited on anew\n"
     );
     if !waiting.is_empty() {
-        out.push_str("steps still waiting in the queues of other ants (withdrawing one not started yet):\n");
+        out.push_str("steps still waiting at other ants (queued: withdraw; running: cancel):\n");
         for step in waiting {
-            let _ = writeln!(out, "  {} message {}: ants withdraw {} {}", step.to, step.message, step.to, step.message);
+            let _ = writeln!(out, "  {}", step.line());
         }
     }
     out

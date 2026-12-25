@@ -3,9 +3,10 @@
 
 use crate::bus::relayed;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use ants_proto::{Acting, CancelReply, CancelRequest, DueReason, MessageMark, ThreadId, UserId, subject};
+use ants_proto::{Acting, CancelReply, CancelRequest, DueReason, MessageMark, ThreadId, UserId, Uuid, subject};
 use anyhow::Result;
 use futures::stream::StreamExt as _;
 
@@ -16,10 +17,20 @@ use crate::sync::MutexExt as _;
 use super::{IDLE_CHECK, Inbox};
 
 /// The prompt running on each thread, and where to send the human who cancels it.
+#[derive(Clone, Default)]
+pub(crate) struct Cancels(Arc<Mutex<Prompts>>);
+
+/// Bound remembered stops whose messages started but whose prompts never registered, as after a daemon restart.
+const MAX_PENDING_STEPS: usize = 1024;
+
 #[derive(Default)]
-pub(super) struct Cancels(std::sync::Mutex<HashMap<ThreadId, ActivePrompt>>);
+struct Prompts {
+    active: HashMap<ThreadId, ActivePrompt>,
+    steps: HashMap<ThreadId, (Uuid, Cancel)>,
+}
 
 struct ActivePrompt {
+    message: Option<Uuid>,
     state: tokio::sync::watch::Sender<Cancellation>,
     interrupt_tools: Option<tokio::sync::watch::Sender<bool>>,
     stop: Option<tokio::sync::oneshot::Sender<String>>,
@@ -28,7 +39,7 @@ struct ActivePrompt {
 
 /// The first interruption determines the attempt outcome. An explicit cancel or restart independently bounds teardown.
 #[derive(Clone, Default)]
-pub(super) struct Cancellation {
+pub(crate) struct Cancellation {
     pub(super) first: Option<Cancel>,
     pub(super) cut_by_cancel: bool,
     pub(super) stop_deadline: Option<tokio::time::Instant>,
@@ -52,6 +63,8 @@ pub(super) enum Why {
     Steer,
     /// An admin's order to restart the ant's harnesses now ([`crate::admin::restart`]).
     Restart,
+    /// The conductor stopped the trail run this prompt's step answers.
+    Trail,
 }
 
 impl Cancel {
@@ -67,6 +80,7 @@ impl Cancel {
                     "[ants] The prompt was cancelled by {by} to restart {ant}'s harnesses (ants ant restart --now)."
                 )
             }
+            Why::Trail => format!("[ants] The prompt was cancelled by {by} because its trail run stopped."),
         }
     }
 }
@@ -79,22 +93,35 @@ pub(super) fn prompt_stop_deadline() -> tokio::time::Instant {
 
 impl Cancels {
     /// Make the prompt about to run on `thread` cancellable until the guard drops; the cancels arrive on the receiver.
-    pub(super) fn register<'a>(
+    pub(crate) fn register<'a>(
         &'a self,
         thread: &ThreadId,
+        message: Option<Uuid>,
         stop: Option<tokio::sync::oneshot::Sender<String>>,
         steer_stop: Option<tokio::sync::oneshot::Sender<String>>,
         interrupt_tools: Option<tokio::sync::watch::Sender<bool>>,
     ) -> (Cancellable<'a>, tokio::sync::watch::Receiver<Cancellation>) {
         let (tx, rx) = tokio::sync::watch::channel(Cancellation::default());
-        self.0.locked().insert(thread.clone(), ActivePrompt { state: tx, stop, steer_stop, interrupt_tools });
+        let mut prompts = self.0.locked();
+        let pending = prompts.steps.get(thread).filter(|(id, _)| Some(*id) == message).map(|(_, by)| by.clone());
+        if pending.is_some() {
+            prompts.steps.remove(thread);
+        }
+        prompts.active.insert(thread.clone(), ActivePrompt { message, state: tx, stop, steer_stop, interrupt_tools });
+        drop(prompts);
+        if let Some(cancel) = pending
+            && let Some(message) = message
+        {
+            self.cancel_step(thread, message, &cancel.by);
+        }
         (Cancellable { cancels: self, thread: thread.clone() }, rx)
     }
 
     /// Cancel the prompt running on `thread`, if one is; one cancelled already stays so.
     pub(super) fn cancel(&self, thread: &ThreadId, cancel: Cancel) -> bool {
         let mut cancels = self.0.locked();
-        let Some(ActivePrompt { state: tx, stop, steer_stop, interrupt_tools }) = cancels.get_mut(thread) else {
+        let Some(ActivePrompt { state: tx, stop, steer_stop, interrupt_tools, .. }) = cancels.active.get_mut(thread)
+        else {
             return false;
         };
         tx.send_if_modified(|state| {
@@ -124,9 +151,36 @@ impl Cancels {
         });
         !tx.is_closed()
     }
+
+    /// Cancel the prompt of this step if running; remember a stop racing its registration only when its mark says it
+    /// started, so a queued step is withdrawn instead and a later, unrelated turn is not cut.
+    pub(crate) fn cancel_step(&self, thread: &ThreadId, message: Uuid, by: &UserId) -> bool {
+        let cancels = self.0.locked();
+        if !cancels.active.get(thread).is_some_and(|active| active.message.is_none_or(|id| id == message)) {
+            return false;
+        }
+        drop(cancels);
+        self.cancel(thread, Cancel { by: by.clone(), why: Why::Trail })
+    }
+
+    pub(crate) fn remember_step(&self, thread: &ThreadId, message: Uuid, by: &UserId) {
+        let mut cancels = self.0.locked();
+        if cancels.active.get(thread).is_some_and(|active| active.message.is_none_or(|id| id == message)) {
+            drop(cancels);
+            self.cancel_step(thread, message, by);
+        } else if !cancels.active.contains_key(thread) {
+            if cancels.steps.len() >= MAX_PENDING_STEPS {
+                let evicted = cancels.steps.keys().next().cloned();
+                if let Some(evicted) = evicted {
+                    cancels.steps.remove(&evicted);
+                }
+            }
+            cancels.steps.insert(thread.clone(), (message, Cancel { by: by.clone(), why: Why::Trail }));
+        }
+    }
 }
 
-pub(super) struct Cancellable<'a> {
+pub(crate) struct Cancellable<'a> {
     cancels: &'a Cancels,
     thread: ThreadId,
 }
@@ -135,7 +189,7 @@ impl Cancellable<'_> {
     /// Return whether this limit won the stop. A steer leaves the stop to a limit so it can still end a prompt
     /// during harness startup.
     pub(super) fn stop(&self, why: String) -> bool {
-        if let Some(active) = self.cancels.0.locked().get_mut(&self.thread)
+        if let Some(active) = self.cancels.0.locked().active.get_mut(&self.thread)
             && active.state.borrow().first.as_ref().is_none_or(|first| first.why == Why::Steer)
             && let Some(stop) = active.stop.take()
         {
@@ -149,7 +203,7 @@ impl Cancellable<'_> {
 
 impl Drop for Cancellable<'_> {
     fn drop(&mut self) {
-        self.cancels.0.locked().remove(&self.thread);
+        self.cancels.0.locked().active.remove(&self.thread);
     }
 }
 

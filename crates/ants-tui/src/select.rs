@@ -5,7 +5,7 @@
 
 use std::cell::{Cell, RefCell};
 
-use super::model::Key;
+use crate::key::Key;
 
 /// How many rows PageUp and PageDown move in a list that pages.
 pub const PAGE: usize = 10;

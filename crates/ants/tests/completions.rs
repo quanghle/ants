@@ -96,6 +96,75 @@ fn prints_shell_registration_and_answers_the_independent_parser() {
 }
 
 #[test]
+fn offers_operations_added_by_the_remaining_public_commands() {
+    let home = scratch();
+    for (command, operations) in [
+        ("channel", &["create", "delete"][..]),
+        ("team", &["repair"][..]),
+        ("board", &["create", "set", "pause", "resume"][..]),
+        (
+            "task",
+            &[
+                "history",
+                "add-reference",
+                "remove-reference",
+                "add-dependency",
+                "remove-dependency",
+                "defer",
+                "undefer",
+                "accept",
+                "reopen",
+                "note",
+                "supply-input",
+                "handoff",
+                "hold",
+                "resume",
+                "abandon",
+            ][..],
+        ),
+        (
+            "milestone",
+            &[
+                "list",
+                "show",
+                "create",
+                "invite",
+                "accept",
+                "decline",
+                "leave",
+                "remove",
+                "scope-add",
+                "blocker",
+                "target",
+                "attest-containment",
+                "resolve-disarm",
+                "activate",
+                "freeze",
+                "complete",
+                "focus",
+                "policy",
+                "exception",
+                "candidate",
+                "carryover",
+                "resolve-late-merge",
+            ][..],
+        ),
+        ("assistant", &["show", "set", "clear", "allow", "confirm", "seal", "enable", "disable", "key"][..]),
+        ("trail", &["save", "start", "rm", "map", "credit", "place", "rate", "ratings"][..]),
+    ] {
+        let candidates = complete(&home, &["ants", command, ""]);
+        for operation in operations {
+            assert!(candidates.iter().any(|candidate| candidate == operation), "{command} {operation}: {candidates:?}");
+        }
+    }
+    assert_eq!(complete(&home, &["ants", "task", "add-r"]), ["add-reference"]);
+    assert_eq!(complete(&home, &["ants", "milestone", "resolve-l"]), ["resolve-late-merge"]);
+    assert_eq!(complete(&home, &["ants", "assistant", "con"]), ["confirm"]);
+    assert_eq!(complete(&home, &["ants", "trail", "sav"]), ["save"]);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn installs_per_user_and_replaces_an_old_script() {
     let home = scratch();
     let xdg = home.join("data");

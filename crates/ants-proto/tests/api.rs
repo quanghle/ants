@@ -16,6 +16,11 @@ fn key() -> &'static [u8] {
     b"0123456789abcdef0123456789abcdef"
 }
 
+fn released_protocol() -> u32 {
+    let document: Value = serde_json::from_str(include_str!("../../../api/openapi.json")).unwrap();
+    document["info"]["x-ants-protocol"].as_u64().unwrap().try_into().unwrap()
+}
+
 #[test]
 fn sse_declares_repeated_following_selectors_on_the_colony_route_only() {
     let document = openapi();
@@ -31,6 +36,14 @@ fn sse_declares_repeated_following_selectors_on_the_colony_route_only() {
     assert_eq!(following["schema"]["items"]["enum"], json!(["inbox", "approvals"]));
     let host = &document["paths"]["/v1/host/directory/events"]["get"];
     assert!(!host["parameters"].as_array().unwrap().iter().any(|param| param["name"] == "following"));
+}
+
+#[test]
+fn the_test_protocol_feature_only_advances_the_current_protocol() {
+    let release = released_protocol();
+    assert_eq!(PROTOCOL, if cfg!(feature = "test-protocol-next") { release + 1 } else { release });
+    assert_eq!(openapi()["info"]["x-ants-min-protocol"], MIN_PROTOCOL);
+    assert_eq!(openapi()["info"]["x-ants-protocol"], release);
 }
 
 #[test]
@@ -166,6 +179,52 @@ fn validate(name: &str, instance: &Value) -> Vec<String> {
     let schema = json!({"$schema":"https://json-schema.org/draft/2020-12/schema","$ref":format!("#/components/schemas/{name}"),"components":{"schemas":document["components"]["schemas"]}});
     let validator = jsonschema::validator_for(&schema).unwrap();
     validator.iter_errors(instance).map(|e| e.to_string()).collect()
+}
+
+#[test]
+fn thread_state_events_validate_the_raw_wire_bodies() {
+    use ants_proto::{
+        LogSeq, Reminders, ThreadDone, ThreadId, ThreadMarks, ThreadSnoozes, ThreadSummary, ThreadTitle, UserId,
+    };
+
+    let thread = ThreadId::generate();
+    let human: UserId = "alice".parse().unwrap();
+    let ant: UserId = "dev-a".parse().unwrap();
+    let title = ThreadTitle::new(thread.clone(), "Live title", human.clone()).unwrap();
+    let summary = ThreadSummary {
+        thread_id: thread.clone(),
+        text: "Live summary".into(),
+        by: ant,
+        asker: human.clone(),
+        at: chrono::Utc::now(),
+        upto: LogSeq::of_stream(1),
+        tokens: 2,
+    };
+    let done = ThreadDone::new(thread.clone(), human, LogSeq::of_stream(1));
+    let bodies = [
+        (format!("title.{thread}"), serde_json::to_value(title).unwrap()),
+        (format!("summary.{thread}"), serde_json::to_value(summary).unwrap()),
+        (format!("done.{thread}"), serde_json::to_value(done).unwrap()),
+        ("reminders".into(), serde_json::to_value(Reminders::default()).unwrap()),
+        ("snoozes".into(), serde_json::to_value(ThreadSnoozes::default()).unwrap()),
+        ("marks".into(), serde_json::to_value(ThreadMarks::default()).unwrap()),
+    ];
+    for (key, body) in bodies {
+        let entity = Entity { kind: EntityKind::ThreadState, key: key.clone(), rev: 1, body: Some(body.clone()) };
+        let change = Change {
+            scope: "thread-states:alice".parse().unwrap(),
+            kind: EntityKind::ThreadState,
+            key,
+            rev: 1,
+            op: ChangeOp::Put,
+            body: Some(body),
+        };
+        assert!(validate("Entity", &serde_json::to_value(entity).unwrap()).is_empty());
+        assert!(validate("Change", &serde_json::to_value(change).unwrap()).is_empty());
+    }
+    let wrong = json!({"kind":"thread_state","key":format!("title.{thread}"),"rev":1,"body":{"title":"not wrapped","thread_id":thread}});
+    assert!(!validate("Entity", &wrong).is_empty());
+    assert!(!validate("Change", &json!({"scope":"thread-states:alice","kind":"thread_state","key":format!("title.{thread}"),"rev":1,"op":"put","body":{"title":"not wrapped","thread_id":thread}})).is_empty());
 }
 
 #[test]
@@ -443,6 +502,41 @@ fn trail_detail_map_rating_and_tip_routes_declare_authorization_and_wire_shapes(
 }
 
 #[test]
+fn thread_trail_runs_route_policy_and_wire_keep_an_ordered_root() {
+    let path = "/v1/colonies/account/threads/thread/trail-runs";
+    let route = route("GET", path).unwrap();
+    assert_eq!(route.answer, "ThreadTrailRuns");
+    assert_eq!(route.policy.capability, Some(Capability::TrailsRead));
+    assert_eq!(route.scopes, &["trail-runs"]);
+    for role in [Role::Human, Role::Admin, Role::Web, Role::AssistantOf, Role::Ant, Role::Keeper, Role::Server] {
+        assert!(route.allows(Some(role)), "{role:?}");
+    }
+    for role in [Role::Forge, Role::Observer, Role::Webhook] {
+        assert!(!route.allows(Some(role)), "{role:?}");
+    }
+    let document = openapi();
+    let operation = &document["paths"]["/v1/colonies/{c}/threads/{t}/trail-runs"]["get"];
+    assert_eq!(
+        operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/ThreadTrailRuns"
+    );
+    assert_eq!(operation["parameters"].as_array().unwrap().len(), 2);
+    assert_eq!(operation["parameters"][0]["name"], "c");
+    assert_eq!(operation["parameters"][1]["name"], "t");
+    assert!(operation["responses"]["200"]["headers"].get("ETag").is_none());
+    assert!(operation["responses"]["403"]["x-ants-codes"].as_array().unwrap().contains(&json!("capability_missing")));
+    assert!(validate("ThreadTrailRuns", &json!({"items":[{"thread":"thread","runs":[],"steps":[]}]})).is_empty());
+    assert!(!validate("ThreadTrailRuns", &json!({"items":[{"thread":"thread","steps":[]}]})).is_empty());
+    let step = json!({"run":"run","conductor":"lead","call":1,"to":"child","thread":"step","stage":"started","at":"2026-12-23T12:00:00Z"});
+    let step_of = json!({"run":"run","conductor":"lead","trail":"fix","thread":"thread"});
+    assert!(
+        validate("ThreadTrailRuns", &json!({"items":[{"thread":"thread","runs":[],"steps":[step],"step_of":step_of}]}))
+            .is_empty()
+    );
+    assert!(!validate("ThreadTrailStep", &json!({"run":"run","conductor":"lead","call":1,"to":"child","thread":"step","stage":"wrong","at":"2026-12-23T12:00:00Z"})).is_empty());
+}
+
+#[test]
 fn trail_map_action_bodies_are_optional_but_put_retirement_is_explicit() {
     for request in [json!({}), json!({"why":"because"}), json!({"retired":true}), json!({"retired":false})] {
         assert!(validate("TrailMapPlaceActionRequest", &request).is_empty(), "{request}");
@@ -564,9 +658,16 @@ fn message_pages_declare_and_decode_each_stored_record_shape() {
     let page: Page<SequencedMessage> = serde_json::from_value(json!({"items":[sequenced]})).unwrap();
     assert_eq!(page.items[0].seq, 4);
     assert!(matches!(&page.items[0].message, Message::Channel(value) if value.as_ref() == &post));
+    assert!(page.items[0].stored_at.is_none());
     let value = json!({"items":[post]});
     assert!(!validate("MessagePage", &value).is_empty());
     assert!(serde_json::from_value::<Page<SequencedMessage>>(value).is_err());
+    let mut sequenced = serde_json::to_value(&post).unwrap();
+    sequenced["seq"] = json!(4);
+    sequenced["stored_at"] = json!("2026-12-24T18:00:00Z");
+    assert!(validate("MessagePage", &json!({"items":[sequenced]})).is_empty());
+    let page: Page<SequencedMessage> = serde_json::from_value(json!({"items":[sequenced]})).unwrap();
+    assert_eq!(page.items[0].stored_at.unwrap().to_rfc3339(), "2026-12-24T18:00:00+00:00");
 }
 
 fn signed_home() -> (String, Home) {
@@ -787,17 +888,23 @@ fn generated_openapi_matches_checked_in_document_and_all_references_resolve() {
     let checked = std::fs::read_to_string(file)
         .expect("run ANTS_WRITE_API=1 cargo test -p ants-proto --test api to generate the document");
     assert_eq!(checked, rendered, "OpenAPI drift: run ANTS_WRITE_API=1 cargo test -p ants-proto --test api");
-    assert_eq!(document["info"]["x-ants-protocol"], PROTOCOL);
+    assert_eq!(document["info"]["x-ants-protocol"], released_protocol());
     assert!(document["paths"]["/v1/version"]["get"]["responses"].get("426").is_none());
     assert_eq!(document["paths"]["/v1/colonies/{c}/events"]["get"]["x-ants-scopes"]["home:<human>"], json!(["home"]));
+    messaging_openapi(&document);
     assert_eq!(document["paths"]["/v1/host/directory/events"]["get"]["security"], json!([{"directory":[]}]));
     let colony = &document["paths"]["/v1/colonies/{c}/events"]["get"];
     assert!(colony["parameters"].as_array().unwrap().iter().any(|v| v["name"] == "c" && v["required"] == true));
     assert!(colony["responses"]["400"]["x-ants-codes"].as_array().unwrap().contains(&json!("invalid_cursor")));
-    assert!(colony["responses"]["429"]["headers"].get("Retry-After").is_some());
-    assert!(colony["responses"]["503"]["headers"].get("Retry-After").is_some());
+    for status in ["429", "503"] {
+        assert!(colony["responses"][status]["headers"].get("Retry-After").is_some());
+    }
     let host = &document["paths"]["/v1/host/directory/events"]["get"];
     assert!(!host["parameters"].as_array().unwrap().iter().any(|v| v["name"] == "scope"));
+    for route in ["/v1/colonies/{c}/threads/{t}/title", "/v1/colonies/{c}/threads/{t}/summary"] {
+        assert!(document["paths"][route]["get"]["responses"]["404"]["headers"]["ETag"].is_object());
+        assert!(document["paths"][route]["put"]["responses"]["200"]["headers"]["ETag"].is_object());
+    }
     let forge = &document["paths"]["/v1/colonies/{c}/forge/events"]["post"];
     assert!(forge["responses"]["200"]["content"].get("application/json").is_some());
     assert!(forge["responses"]["200"]["content"].get("text/event-stream").is_none());
@@ -858,6 +965,28 @@ fn generated_openapi_matches_checked_in_document_and_all_references_resolve() {
             }
         }
     }
+}
+
+fn messaging_openapi(document: &Value) {
+    let events = &document["paths"]["/v1/colonies/{c}/events"]["get"];
+    assert_eq!(events["x-ants-scopes"]["read-marks:<human>"], json!(["read_marker", "channel_read_markers"]));
+    assert_eq!(events["x-ants-scopes"]["reactions"], json!(["reaction"]));
+    assert!(!events["x-ants-scope-roles"]["read-marks"].as_array().unwrap().contains(&json!("ant")));
+    let channel = &document["paths"]["/v1/colonies/{c}/channel-marks/{human}"];
+    assert!(channel["put"]["parameters"].as_array().unwrap().iter().any(|v| v["name"] == "If-Match"));
+    assert_eq!(
+        channel["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/ChannelReadMarkers"
+    );
+    let reactions = &document["paths"]["/v1/colonies/{c}/reactions"]["get"];
+    assert!(
+        reactions["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| { v["name"] == "message" && v["required"] == true && v["schema"]["maxItems"] == 100 })
+    );
+    assert!(document["paths"]["/v1/colonies/{c}/threads/{t}/links"]["get"]["responses"].get("200").is_some());
 }
 
 #[test]
@@ -1102,6 +1231,9 @@ fn event_errors_and_home_vectors_keep_their_wire_shape() {
     }
     assert!(Scope::new("home:alice").unwrap().home_human() == Some("alice"));
     assert!(Scope::new("status").unwrap().ephemeral());
+    assert!(Scope::new("reactions").unwrap().ephemeral());
+    assert!(!Scope::new("read-marks:alice").unwrap().ephemeral());
+    assert!(Scope::new("read-marks:").is_err());
     assert!(Scope::new("home:").is_err());
     assert!(scopes(&["messages"; MAX_SCOPES + 1]).is_err());
     assert!(serde_json::from_value::<Scope>(json!("invalid")).is_err());

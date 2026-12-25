@@ -153,7 +153,46 @@ channels, webhook and bridges as applicable. Start the hub first, then workers. 
 `ants update`: the new CLI cannot restore operator commands. Roll back state and credentials only if compatible
 with v0.17.0; pre-1.0 releases may require a manual restore from the backup. Keep state and credentials with their
 matching release.
+### Service-split CI and e2e
 
+GitHub's `ci.yml` has a ten-minute contract job for API drift, recorded CLI/SSE transcripts and the service-split
+fixture checks; the existing Linux/macOS and Windows checks still run. Windows records the `windows-transcripts`
+artifact and builds only the CLI; it never starts a service. Anthub runs the fixture and shard tests in its lint job.
+`scripts/check.sh` runs the same fixture tests locally. `scripts/test-shard.sh --plan 1/3` prints deterministic
+assignments without running tests; the three Anthub shards preserve all targets, with doc tests on shard one.
+
+`e2e.yml` runs nightly, by hand, and as a required dependency of tagged release publication. Its jobs are capped
+at 45 minutes and a failed e2e job blocks publication, even when the ordinary CI already passed. Linux and macOS
+build the CLI, service and node and use a clean `HOME` holding only `ants`; no `nats-server`, bus credentials or bus
+URL are exposed to that client. The Windows job uses `ANTS_E2E_SERVICE_URL` when a reachable Linux service URL is
+configured; it checks CLI help, service version and doctor, not authenticated operations, and otherwise Windows
+remains covered by the per-PR transcripts. The manual Apple-container drill remains separate
+([scenarios](e2e-scenarios.md)).
+
+Run `scripts/e2e-service.sh fixture --service target/debug/ants-server --cli target/debug/ants --probe` to check
+the available unsigned CLI and service from a clean home, or omit `--probe` to require real authenticated CLI
+operations from that home. Set `ANTS_E2E_NODE` to the node binary to start a real daemon alongside the fixture;
+the full fixture refuses to run without that built binary.
+`cargo test -p ants --test cli_api` also exercises authenticated CLI operations against a real service and
+isolated bus, including provider-free native login.
+The e2e job also runs the registrar's explicit admin, ordinary web approval, denial and redemption tests, plus
+cross-colony revocation isolation.
+The recovery integration test starts and kills real service processes, preserving the state directory and replaying
+from open SSE cursors. Its 1,290 revocations across ten concurrent connections are ten times the writes in the
+129-write per-PR message reconnect test; the recovery job tests only `revocations`, not the message scope, and
+uses no bus. Writers retry unanswered requests under the same key across each outage and all ten streams must
+contain exactly the same writes without loss or duplicates, including after slow-consumer resyncs. Run
+`cargo test -p ants-server --test e2e_recovery -- --ignored` (nightly/release only). Set `ANTS_E2E_PREVIOUS` to the verified
+older service binary when a predecessor exists to exercise rollback to that binary.
+
+The version job builds the CLI at N and at N+1, probes its advertised protocol, checks service support and requires
+`426 version_mismatch` and the appropriate fix outside the service's window. When N-1 exists, it also runs the pinned
+CLI against service N, in addition to checking its advertised protocol. The pin in
+[`crates/ants-server/previous.sha256`](../crates/ants-server/previous.sha256) is empty for protocol 1, the first
+API release. A protocol bump moves it to the latest published predecessor with that previous protocol; later releases
+at the same protocol keep it. Pin each target with the SHA-256 of its GitHub release asset; a missing or mismatched
+digest refuses the download and no predecessor is inferred from N/N-1. The matrix is not a promise that the
+old daemon or the CLI user surfaces are implemented before their owning tasks land.
 ### Bundled nats-server
 
 ants runs with the nats-server release pinned, with the SHA-256 digest of each platform's archive, in [`crates/ants/nats-server.sha256`](../crates/ants/nats-server.sha256), the release CI tests with.

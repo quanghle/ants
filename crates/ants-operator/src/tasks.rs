@@ -10,12 +10,12 @@ use std::str::FromStr;
 use ants_client::blockers::{Blocker, UnknownDetector};
 use ants_client::questions::Open;
 use ants_client::tasks::{Resume, StoredTask};
+pub use ants_client::tasks::{link_text, waits_on};
 use ants_daemon::tasks::Stores;
 use ants_daemon::tasks::keeper::Asker;
 use ants_proto::{
-    Assignee, Board, ColonyEntry, DepKind, Humans, Requester, TASKADM_WAIT, TEAM_DIRECTORY_KEY, Task, TaskChange,
-    TaskDue, TaskEvent, TaskId, TaskKind, TaskOp, TaskOutcome, TaskRefusal, TaskRequest, TaskSet, TaskState,
-    TeamDirectory, UserId, WaitKind,
+    Assignee, Board, ColonyEntry, DepKind, Humans, Requester, TASKADM_WAIT, TEAM_DIRECTORY_KEY, Task, TaskDue, TaskId,
+    TaskKind, TaskOp, TaskOutcome, TaskRefusal, TaskRequest, TaskSet, TaskState, TeamDirectory, UserId,
 };
 use anyhow::{Context as _, Result, bail};
 use chrono::{DateTime, Utc};
@@ -559,15 +559,6 @@ fn attempt_text(task: &Task, attempt: &ants_proto::Attempt, now: DateTime<Utc>) 
     )
 }
 
-/// What a wait waits on: `pull_request https://…`, or `time`.
-pub fn waits_on(kind: WaitKind, on: Option<&str>) -> String {
-    match on {
-        Some(on) if kind == WaitKind::Input => format!("input from {on}, a board lead or the board's owner"),
-        Some(on) => format!("{} {on}", kind.as_str()),
-        None => kind.as_str().to_owned(),
-    }
-}
-
 fn wait_text(wait: &ants_proto::Wait, now: DateTime<Utc>) -> String {
     let what = waits_on(wait.kind, wait.on.as_deref());
     match &wait.fired {
@@ -590,93 +581,6 @@ fn wait_text(wait: &ants_proto::Wait, now: DateTime<Utc>) -> String {
                 crate::text::left(wait.deadline, now)
             )
         }
-    }
-}
-
-fn link_text(link: &ants_proto::Link) -> String {
-    match link {
-        ants_proto::Link::Branch { name } => format!("branch {name}"),
-        ants_proto::Link::PullRequest { url, .. } => format!("pull request {url}"),
-        ants_proto::Link::External { system, id, url } => {
-            format!("{system} {id}{}", url.as_ref().map_or_default(|u| format!(" {u}")))
-        }
-        ants_proto::Link::Reference { label, url } => format!("reference {label}: {url}"),
-    }
-}
-
-/// An event of a task's log, at stream sequence `seq`, as `ants task history` prints it.
-pub fn event_line(seq: u64, event: &TaskEvent) -> String {
-    let what = match &event.change {
-        TaskChange::Created { draft } => format!("created: {}", draft.title),
-        TaskChange::Assigned { to, recoverable } => format!(
-            "assigned to {}{}",
-            to.as_ref().map_or_else(|| "none".to_owned(), ToString::to_string),
-            if *recoverable { ", recoverable" } else { "" }
-        ),
-        TaskChange::Recovered { reason } => {
-            format!("back to the pool: {}", crate::text::one_line(reason, REASON_WIDTH))
-        }
-        TaskChange::Released { reason, to } => format!(
-            "released to {}: {}",
-            to.as_ref().map_or_else(|| "none".to_owned(), ToString::to_string),
-            crate::text::one_line(reason, REASON_WIDTH)
-        ),
-        TaskChange::Deferred { until } => format!("deferred until {}", until.to_rfc3339()),
-        TaskChange::Prioritized { priority } => format!("prioritized P{priority}"),
-        TaskChange::AreaSet { area } => format!("area set to {}", area.as_deref().unwrap_or("none")),
-        TaskChange::DependencyAdded { dep } => format!("dependency added: {} {}", dep.kind.as_str(), dep.on),
-        TaskChange::DependencyRemoved { dep } => format!("dependency removed: {} {}", dep.kind.as_str(), dep.on),
-        TaskChange::AttemptStarted { ant, thread, machine, trails, channel, .. } => {
-            let rule = match trails {
-                ants_proto::AttemptTrails::Required => "trail required".to_owned(),
-                ants_proto::AttemptTrails::Exempt { by } => format!("trail optional, exempt by the {}", by.as_str()),
-            };
-            let place = channel.as_ref().map_or_default(|channel| format!(" in #{channel}"));
-            format!("attempt started by {ant} on {thread}{place} from {machine} ({rule})")
-        }
-        TaskChange::AttemptBranch { branch } => format!("attempt on branch {}", branch.name),
-        TaskChange::WaitSet { wait } => {
-            format!("waits on {} until {}", waits_on(wait.kind, wait.on.as_deref()), wait.deadline.to_rfc3339())
-        }
-        TaskChange::WaitFired { outcome, .. } => format!("wait fired ({outcome:?})"),
-        TaskChange::InputSupplied { input, .. } => format!("input supplied: {input:?}"),
-        TaskChange::Stalled { reason, .. } => format!("stalled: {}", crate::text::one_line(reason, REASON_WIDTH)),
-        TaskChange::Closed { resolution, reason, verdict, .. } => format!(
-            "closed {}{}: {}",
-            resolution.as_str(),
-            verdict.map_or_default(|v| format!(" ({})", v.as_str())),
-            crate::text::one_line(reason, REASON_WIDTH),
-        ),
-        TaskChange::AttemptTrailRun { run } => format!("attempt ran trail run {run}"),
-        TaskChange::AttemptNoTrail { reason } => {
-            format!("attempt skipped the trail: {}", crate::text::one_line(reason, REASON_WIDTH))
-        }
-        TaskChange::Reopened { reason } => match reason {
-            Some(reason) => format!("reopened: {}", crate::text::one_line(reason, REASON_WIDTH)),
-            None => "reopened".to_owned(),
-        },
-        TaskChange::Linked { link } => format!("linked {}", link_text(link)),
-        TaskChange::Unlinked { link } => format!("unlinked {}", link_text(link)),
-        TaskChange::LinkReplaced { from, to } => format!("replaced {} by {}", link_text(from), link_text(to)),
-        TaskChange::ReferenceRemoved { url } => format!("removed link {url}"),
-        TaskChange::Noted { note, .. } => format!("note: {}", crate::text::one_line(note, REASON_WIDTH)),
-        TaskChange::ResultResponsibility { url, action } => format!("result {url}: {action}"),
-        TaskChange::Edited { no_trail: Some(true), .. } => "edited: no_trail set".to_owned(),
-        TaskChange::Edited { no_trail: Some(false), .. } => "edited: no_trail cleared".to_owned(),
-        TaskChange::DuplicateSettled { skipped } if !skipped.is_empty() => {
-            let keys: Vec<String> = skipped.iter().map(|s| moved_key(&s.of)).collect();
-            format!("duplicate settled, skipped {}", keys.join(", "))
-        }
-        change => change.name().replace('_', " "),
-    };
-    let fence = event.fence.map_or_default(|f| format!(" (attempt {f})"));
-    format!("{seq:>6}  {}  {}{fence}: {what}", event.at.to_rfc3339(), event.by)
-}
-
-fn moved_key(key: &ants_proto::MovedKey) -> String {
-    match key {
-        ants_proto::MovedKey::Task(task) => task.to_string(),
-        ants_proto::MovedKey::Milestone(milestone) => milestone.to_string(),
     }
 }
 

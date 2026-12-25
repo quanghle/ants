@@ -33,6 +33,7 @@ impl Scope {
                         "thread"
                             | "channel"
                             | "inbox"
+                            | "read-marks"
                             | "thread-states"
                             | "board"
                             | "task"
@@ -57,6 +58,7 @@ impl Scope {
                     | "revocations"
                     | "status"
                     | "presence"
+                    | "reactions"
                     | "accounts-directory"
             ),
         };
@@ -70,7 +72,7 @@ impl Scope {
         self.0.strip_prefix("home:")
     }
     pub fn ephemeral(&self) -> bool {
-        matches!(self.0.as_str(), "status" | "presence")
+        matches!(self.0.as_str(), "status" | "presence" | "reactions")
     }
 }
 
@@ -92,6 +94,8 @@ impl std::str::FromStr for Scope {
 pub enum EntityKind {
     Message,
     ReadMarker,
+    ChannelReadMarkers,
+    Reaction,
     ThreadState,
     Home,
     Task,
@@ -209,9 +213,13 @@ impl Event {
         }
     }
 
-    /// Whether the event carries `id`, independently of whether a snapshot is complete.
+    /// Whether a non-ephemeral event carries `id`; only the final snapshot part and changes do.
     pub fn carries_id(&self) -> bool {
-        matches!(self, Self::Change(_) | Self::Snapshot(Snapshot { last: true, .. }))
+        match self {
+            Self::Change(change) => !change.scope.ephemeral(),
+            Self::Snapshot(snapshot) => snapshot.last && !snapshot.scope.ephemeral(),
+            _ => false,
+        }
     }
 
     /// One SSE frame. The service supplies a cursor only to events that carry an id.

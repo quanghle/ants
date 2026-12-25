@@ -602,7 +602,7 @@ impl Worktrees {
                     continue;
                 }
             }
-            if let Err(e) = self.branch_unclaimed(&thread, &branch).await {
+            if let Err(e) = self.branch_unclaimed(&self.path(&thread), &branch).await {
                 tracing::warn!(%thread, %branch, error = format!("{e:#}"), "keeping the thread's branch with an uncertain checkout claim");
                 continue;
             }
@@ -672,9 +672,10 @@ impl Worktrees {
     /// [`Worktrees::add`] on `branch`: made at `new` when given, else checked out as it is.
     async fn add_on(&self, thread: &ThreadId, path: &Path, branch: &str, new: Option<&str>) -> Result<()> {
         let start = new.unwrap_or("HEAD");
+        let mut observed = None;
         let first = {
             let _adding = self.repository.changes.adding().await;
-            self.try_add(path, branch, new).await
+            self.try_add(path, branch, new, &mut observed).await
         };
         let Err(first) = first else { return Ok(()) };
         if first.is::<CheckoutInspection>() {
@@ -684,7 +685,7 @@ impl Worktrees {
         // Alone, as the prune would take the half-made worktrees of other adds for gone.
         let _alone = self.repository.changes.alone().await;
         let partial = first.downcast_ref::<PartialCheckout>().map(|partial| &partial.0);
-        let Err(mut e) = self.retry_add(path, branch, start, partial).await else { return Ok(()) };
+        let Err(mut e) = self.retry_add(path, branch, start, partial, &mut observed).await else { return Ok(()) };
         if e.is::<CheckoutInspection>() {
             return Err(e);
         }
@@ -714,13 +715,20 @@ impl Worktrees {
                 }
             }
         }
-        if e.is::<PartialCheckout>() && new.is_some() && !locked && self.has_branch(branch).await {
+        if e.is::<PartialCheckout>()
+            && new.is_some()
+            && branch == self.branch(thread)
+            && !locked
+            && self.has_branch(branch).await
+        {
             match self.owns_branch(branch).await {
                 Ok(true) => {
-                    if let Err(e) = self.branch_unclaimed(thread, branch).await {
-                        tracing::warn!(%thread, %branch, error = format!("{e:#}"), "keeping the branch of a failed worktree");
-                    } else if let Err(e) = self.delete_branch(branch).await {
-                        tracing::warn!(%thread, %branch, error = format!("{e:#}"), "deleting the branch of a failed worktree");
+                    if let Some(tip) = observed.as_deref() {
+                        if let Err(e) = self.delete_failed_branch(path, branch, tip).await {
+                            tracing::warn!(%thread, %branch, error = format!("{e:#}"), "keeping the branch of a failed worktree");
+                        }
+                    } else {
+                        tracing::warn!(%thread, %branch, "keeping the branch of a failed worktree: its tip was not observed");
                     }
                 }
                 Ok(false) => {}
@@ -736,6 +744,12 @@ impl Worktrees {
         Err(e)
     }
 
+    /// An owned branch left by a failed add is removable only if still unclaimed and at its observed tip.
+    async fn delete_failed_branch(&self, path: &Path, branch: &str, tip: &str) -> Result<()> {
+        self.branch_unclaimed(path, branch).await?;
+        self.delete_branch_at(branch, Some(tip)).await
+    }
+
     /// Retry after an add failed: inspect before clearing anything, since another checkout can have appeared meanwhile.
     async fn retry_add(
         &self,
@@ -743,6 +757,7 @@ impl Worktrees {
         branch: &str,
         start: &str,
         partial: Option<&CheckoutIdentity>,
+        observed: &mut Option<String>,
     ) -> Result<()> {
         let current = CheckoutIdentity::of(path).map_err(|e| e.context(CheckoutInspection))?;
         if let Some(current) = &current
@@ -761,8 +776,11 @@ impl Worktrees {
             self.forget_failed(path);
         }
         // A failed by-hand checkout may already have created the branch: retry as an existing branch with Git.
-        let exists = self.has_branch(branch).await;
-        self.try_add(path, branch, (!exists).then_some(start)).await
+        let tip = self.branch_ref_tip(branch).await?;
+        if observed.is_none() {
+            *observed = tip.clone();
+        }
+        self.try_add(path, branch, tip.is_none().then_some(start), observed).await
     }
 
     fn forget_failed(&self, path: &Path) {
@@ -775,7 +793,7 @@ impl Worktrees {
     /// One attempt at [`Worktrees::add`]: on `branch` with `git worktree add`, or a new branch started from `new` when
     /// given, registered by hand where it can be ([`register`]). Fails when git does not finish within
     /// [`Worktrees::add_timeout`]. Registrations of `path` left by an attempt cut short are forgotten first.
-    async fn try_add(&self, path: &Path, branch: &str, new: Option<&str>) -> Result<()> {
+    async fn try_add(&self, path: &Path, branch: &str, new: Option<&str>, observed: &mut Option<String>) -> Result<()> {
         // Left over from an add that failed half-way: it is no worktree, and in the way of a new one.
         if checkout_marker(path).map_err(|e| e.context(CheckoutInspection))? {
             return Ok(());
@@ -803,7 +821,7 @@ impl Worktrees {
                     .and_then(|name| name.parse::<ThreadId>().ok())
                     .is_some_and(|thread| self.branch(&thread) == branch)
             {
-                self.create_owned_branch(branch, start).await?;
+                self.create_owned_branch(branch, start, observed).await?;
                 true
             } else {
                 false

@@ -215,8 +215,8 @@ pub(crate) enum AntCommand {
         order: Order,
     },
     /// Stop RUN, a trail run ANT conducts, by admin order: the daemon of its machine stops it as `ants trail stop` has
-    /// the conductor do, and while that daemon is away the order waits for it. Prints the steps still waiting in other
-    /// ants' queues, each with the command withdrawing it. Needs a human device's admin credentials.
+    /// the conductor do, and while that daemon is away the order waits for it. Prints the steps still waiting at other
+    /// ants, each with the command withdrawing it if queued or cancelling it if running. Needs a human device's admin credentials.
     StopTrail {
         #[command(flatten)]
         order: Order,

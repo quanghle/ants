@@ -30,6 +30,10 @@ fn task(id: &str, title: &str) -> Task {
     TaskDraft::new(title, 2).task(id.parse().unwrap(), &user("alice"), at(-600)).unwrap()
 }
 
+fn snapshot(boards: Vec<Board>, set: TaskSet, queue: Vec<ants_proto::TaskDue>) -> Boards {
+    Boards { boards, set, queue, ..Boards::default() }
+}
+
 /// Board sq of team squid, which alice owns: sq-a ready in the pool, sq-b stalled on dev-b, sq-c assigned to alice,
 /// sq-t of untrusted origin in the triage, sq-z done.
 fn boards(paused: bool) -> Boards {
@@ -58,7 +62,7 @@ fn boards(paused: bool) -> Boards {
     let triage = draft.task("sq-t".parse().unwrap(), &user("ci"), at(-300)).unwrap();
     let mut done = task("sq-z", "Done long ago");
     done.state = TaskState::Done;
-    Boards { boards: vec![board], set: TaskSet::new([pool, stalled, mine, triage, done]), queue: Vec::new() }
+    snapshot(vec![board], TaskSet::new([pool, stalled, mine, triage, done]), Vec::new())
 }
 
 /// Alice's model with the teams and the boards read, showing board sq.
@@ -81,6 +85,10 @@ fn nav_rows(m: &Model) -> Vec<String> {
     shown.lines().map(|l| l.trim_matches(|c: char| c == '│' || c == ' ').to_owned()).collect()
 }
 
+fn nav_row(m: &Model, prefix: &str) -> String {
+    nav_rows(m).into_iter().find(|row| row.starts_with(&format!("board {prefix}"))).unwrap()
+}
+
 #[test]
 fn the_nav_lists_each_board_under_work_with_its_open_paused_stalled_and_triage() {
     let m = showing(true);
@@ -93,6 +101,89 @@ fn the_nav_lists_each_board_under_work_with_its_open_paused_stalled_and_triage()
     assert!(!nav::items(&m.data, &nav::Item::Home, at(1)).iter().any(|i| matches!(i, nav::Item::Board(_))));
     m.read(Read::Teams(Ok(Some(directory()))), at(0));
     assert_eq!(home_line(&m.data, at(1)), None);
+}
+
+#[test]
+fn the_nav_reuses_its_board_summaries_and_the_open_board_follows_deferrals_on_redraw() {
+    let mut m = showing(false);
+    let mut other = boards(false);
+    other.boards[0].prefix = "hub".parse().unwrap();
+    other.set = TaskSet::new([task("hub-a", "Another board")]);
+    let mut first = boards(false);
+    let mut deferred = task("sq-d", "Ready after the deferral");
+    deferred.state = TaskState::Deferred;
+    deferred.defer_until = Some(at(10));
+    let mut closed_triage = task("sq-x", "Closed untrusted task");
+    closed_triage.untrusted = true;
+    closed_triage.state = TaskState::Failed;
+    first.set.insert(deferred.clone());
+    first.set.insert(closed_triage);
+    first.boards.extend(other.boards);
+    for task in other.set.tasks() {
+        first.set.insert(task.clone());
+    }
+    m.read(Read::Boards(first), at(1));
+
+    for now in [at(1), at(2), at(9)] {
+        assert_eq!(nav_row(&m, "sq"), "board sq 5 1 stalled 1 triage");
+        assert_eq!(nav_row(&m, "hub"), "board hub 1");
+        let shown = rendered(110, 24, |f| nav::draw(f, f.area(), &m.data, &m.ui, &m.nav, now, false));
+        assert!(shown.contains("board sq 5 1 stalled 1 triage"), "{shown}");
+        assert!(shown.contains("board hub 1"), "{shown}");
+        assert!(!screen(&m).contains("Ready after the deferral"), "{}", screen(&m));
+    }
+    assert!(nav_rows(&m).iter().any(|row| row == "board sq 5 1 stalled 1 triage"));
+    let View::Board(page) = m.page() else { panic!("not a board") };
+    let after = rendered(110, 24, |f| page.draw(f, f.area(), &m, at(10), true));
+    assert!(after.contains("Ready after the deferral"), "{after}");
+    assert_eq!(nav_row(&m, "sq"), "board sq 5 1 stalled 1 triage");
+
+    // The nav uses only the snapshot of the last model read, even if an underlying task is changed without that read.
+    let mut triage = m.data.boards.as_ref().unwrap().set.get(&"sq-t".parse().unwrap()).unwrap().clone();
+    triage.accepted = Some(ants_proto::Acceptance { by: user("alice"), at: at(11) });
+    m.data.boards.as_mut().unwrap().set.insert(triage);
+    assert_eq!(nav_row(&m, "sq"), "board sq 5 1 stalled 1 triage");
+    let updated = m.data.boards.as_ref().unwrap().clone();
+    m.read(Read::Boards(updated), at(11));
+    assert_eq!(nav_row(&m, "sq"), "board sq 5 1 stalled");
+
+    let mut changed = m.data.boards.as_ref().unwrap().clone();
+    let mut task = changed.set.get(&deferred.id).unwrap().clone();
+    task.state = TaskState::Stalled;
+    changed.set.insert(task);
+    m.read(Read::Boards(changed), at(12));
+    assert_eq!(nav_row(&m, "sq"), "board sq 5 2 stalled");
+    assert_eq!(nav_row(&m, "hub"), "board hub 1");
+}
+
+/// An opt-in CPU probe: full-frame redraws of an open Work view, five boards and 400 open tasks plus 400 closed ones.
+#[test]
+#[ignore = "manual CPU probe: run --ignored --nocapture, with /usr/bin/time on the test binary"]
+fn sidebar_redraw_cpu() {
+    let mut m = model();
+    let mut data = Boards::default();
+    for prefix in ["sq", "hub", "web", "ants", "forge"] {
+        let mut board = boards(false).boards.remove(0);
+        board.prefix = prefix.parse().unwrap();
+        data.boards.push(board);
+        for n in 0..160 {
+            let mut task = task(&format!("{prefix}-{n}"), "A fixture task");
+            if n >= 80 {
+                task.state = TaskState::Done;
+            } else if n == 0 {
+                task.untrusted = true;
+            }
+            data.set.insert(task);
+        }
+    }
+    m.read(Read::Boards(data), at(0));
+    m.select(nav::Item::Work(None));
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(130, 40)).unwrap();
+    let started = std::time::Instant::now();
+    for _ in 0..2000 {
+        terminal.draw(|frame| crate::tui::frame::draw(frame, &m, at(1))).unwrap();
+    }
+    eprintln!("2000 full-frame redraws: {:?}", started.elapsed());
 }
 
 #[test]
@@ -169,17 +260,14 @@ fn task_board_reply_opens_the_attempt_thread_and_supply_input_pins_its_wait() {
         fired: None,
     });
     let mut page = Page::new(board.prefix.clone());
-    m.read(
-        Read::Boards(Boards { boards: vec![board.clone()], set: TaskSet::new([task.clone()]), queue: Vec::new() }),
-        at(1),
-    );
+    m.read(Read::Boards(snapshot(vec![board.clone()], TaskSet::new([task.clone()]), Vec::new())), at(1));
     assert_eq!(page.key(Key::Char('r'), &m.data, at(1)), Some(To::Reply(thread.clone())));
     assert!(matches!(page.key(Key::Char('i'), &m.data, at(1)), Some(To::Refused(_))));
 
     let wait = task.wait.as_mut().unwrap();
     wait.kind = WaitKind::Input;
     wait.revision = Some(12);
-    m.read(Read::Boards(Boards { boards: vec![board], set: TaskSet::new([task]), queue: Vec::new() }), at(1));
+    m.read(Read::Boards(snapshot(vec![board], TaskSet::new([task]), Vec::new())), at(1));
     assert_eq!(page.key(Key::Char('r'), &m.data, at(1)), Some(To::Thread(thread)));
     assert_eq!(
         page.key(Key::Char('i'), &m.data, at(1)),
@@ -219,7 +307,7 @@ fn the_boards_owner_replies_and_supplies_input_on_a_wait_naming_another() {
     });
     let mut page = Page::new(board.prefix.clone());
     let read = |m: &mut Model, board: &Board, task: &Task| {
-        let boards = Boards { boards: vec![board.clone()], set: TaskSet::new([task.clone()]), queue: Vec::new() };
+        let boards = snapshot(vec![board.clone()], TaskSet::new([task.clone()]), Vec::new());
         m.read(Read::Boards(boards), at(1));
     };
     // alice owns sq: a person wait on bob is hers to reply to.

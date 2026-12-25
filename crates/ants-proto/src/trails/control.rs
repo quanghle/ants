@@ -179,8 +179,8 @@ pub enum TrailOutcome {
     Started {
         run: RunId,
     },
-    /// The run stopped. Its steps to other ants that waited for an answer are for the asking human to withdraw
-    /// ([`crate::message_mark_key`]), as an ant marks no other ant's messages; the conductor withdrew its own.
+    /// The run stopped. Its steps to other ants that waited for an answer are for the asking human to withdraw if
+    /// queued or cancel if running ([`crate::message_mark_key`]); the conductor ends its own.
     Stopped {
         run: RunId,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -202,11 +202,39 @@ pub enum TrailOutcome {
     },
 }
 
-/// A step a stopped run waited on: its message, to `to`.
+/// A step a stopped run waited on: its message and thread, to `to`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WaitingStep {
     pub to: UserId,
     pub message: Uuid,
+    pub thread: ThreadId,
+    /// Whether the recipient started it; none when its mark could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running: Option<bool>,
+}
+
+impl WaitingStep {
+    /// The line listing this step and the command ending it.
+    pub fn line(&self) -> String {
+        let state = match self.running {
+            Some(true) => " (running)",
+            Some(false) => " (queued)",
+            None => " (state unknown)",
+        };
+        format!("{} message {}{state}: {}", self.to, self.message, self.command())
+    }
+
+    /// The command a human can run to end this step, or both when its state could not be read.
+    pub fn command(&self) -> String {
+        match self.running {
+            Some(true) => format!("ants cancel {} {}", self.to, self.thread),
+            Some(false) => format!("ants withdraw {} {}", self.to, self.message),
+            None => format!(
+                "ants withdraw {} {} (if queued); ants cancel {} {} (if running)",
+                self.to, self.message, self.to, self.thread
+            ),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -251,11 +279,37 @@ mod tests {
         assert_eq!(back, request);
         let stopped = request.answer(TrailOutcome::Stopped {
             run: RunId::generate(),
-            waiting: vec![WaitingStep { to: p("dev-a"), message: Uuid::now_v7() }],
+            waiting: vec![WaitingStep {
+                to: p("dev-a"),
+                message: Uuid::now_v7(),
+                thread: ThreadId::generate(),
+                running: Some(false),
+            }],
         });
         assert_eq!(stopped.check_subject("ants.trailed.planner"), Ok(()));
         let json = serde_json::to_value(&stopped).unwrap();
         assert_eq!(json["outcome"], "stopped");
         assert_eq!(serde_json::from_value::<TrailReply>(json).unwrap(), stopped);
+    }
+
+    #[test]
+    fn waiting_steps_distinguish_running_queued_and_unreadable_marks() {
+        let (message, thread) = (Uuid::now_v7(), ThreadId::generate());
+        for (running, state, command) in [
+            (Some(true), "running", format!("ants cancel dev-a {thread}")),
+            (Some(false), "queued", format!("ants withdraw dev-a {message}")),
+            (
+                None,
+                "state unknown",
+                format!("ants withdraw dev-a {message} (if queued); ants cancel dev-a {thread} (if running)"),
+            ),
+        ] {
+            let step = WaitingStep { to: p("dev-a"), message, thread: thread.clone(), running };
+            let json = serde_json::to_value(&step).unwrap();
+            assert_eq!(json["thread"], thread.to_string());
+            assert_eq!(json.get("running").cloned(), running.map(serde_json::Value::Bool));
+            assert_eq!(serde_json::from_value::<WaitingStep>(json).unwrap(), step);
+            assert_eq!(step.line(), format!("dev-a message {message} ({state}): {command}"));
+        }
     }
 }

@@ -17,7 +17,9 @@ expression: value
     "waiting": [
       {
         "to": "dev-a",
-        "message": "019a7d2e-0000-7000-8000-000000000005"
+        "message": "019a7d2e-0000-7000-8000-000000000005",
+        "thread": "019a7d2c-0000-7000-8000-000000000002",
+        "running": false
       }
     ]
   },

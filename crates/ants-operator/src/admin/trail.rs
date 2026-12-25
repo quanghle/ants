@@ -90,10 +90,9 @@ fn told(sent: &Sent) -> Result<String> {
             if let Some(TrailOutcome::Stopped { waiting, .. }) = answer
                 && !waiting.is_empty()
             {
-                out.push_str("steps still waiting in the queues of other ants (withdrawing one not started yet):\n");
+                out.push_str("steps still waiting at other ants (queued: withdraw; running: cancel):\n");
                 for step in &waiting {
-                    let (to, message) = (&step.to, step.message);
-                    let _ = writeln!(out, "  {to} message {message}: ants withdraw {to} {message}");
+                    let _ = writeln!(out, "  {}", step.line());
                 }
             }
         }
@@ -120,16 +119,33 @@ mod tests {
         let told =
             |order: &AdminOrder, outcome: Option<&AdminOutcome>| told(&Sent::of(order.clone(), outcome.cloned()));
         let message = Uuid::now_v7();
-        let waiting = vec![WaitingStep { to: p("dev-a"), message }];
+        let waiting = vec![WaitingStep {
+            to: p("dev-a"),
+            message,
+            thread: ants_proto::ThreadId::generate(),
+            running: Some(false),
+        }];
         let stopped =
             decided(&stop, OrderState::Applied, None, Some(TrailOutcome::Stopped { run: run.clone(), waiting }));
         assert_eq!(
             told(&stop, Some(&stopped)).unwrap(),
             format!(
                 "stopped run {run} of lead on m1: no further step goes out until `ants ant resume-trail lead {run}`, \
-                 which sends the steps waited on anew\nsteps still waiting in the queues of other ants (withdrawing \
-                 one not started yet):\n  dev-a message {message}: ants withdraw dev-a {message}\n"
+                 which sends the steps waited on anew\nsteps still waiting at other ants (queued: withdraw; running: \
+                 cancel):\n  dev-a message {message} (queued): ants withdraw dev-a {message}\n"
             )
+        );
+        let thread = ants_proto::ThreadId::generate();
+        let running = WaitingStep { to: p("dev-a"), message, thread: thread.clone(), running: Some(true) };
+        let stopped = decided(
+            &stop,
+            OrderState::Applied,
+            None,
+            Some(TrailOutcome::Stopped { run: run.clone(), waiting: vec![running] }),
+        );
+        assert!(
+            told(&stop, Some(&stopped)).unwrap().contains(&format!("(running): ants cancel dev-a {thread}")),
+            "running steps are cancelled, not withdrawn"
         );
         let limits = TrailLimits { steps: 100, wall_secs: 2 * 86_400, ..TrailLimits::DEFAULT };
         let resume = order(AdminOp::ResumeTrail { run: run.clone(), limits: Some(limits) });

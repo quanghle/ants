@@ -11,6 +11,7 @@ description = "ants: authenticated HTTP service"
 [dependencies]
 ants-client.workspace = true
 ants-proto.workspace = true
+ants-trail.workspace = true
 ants-daemon.workspace = true
 ants-operator.workspace = true
 anyhow.workspace = true
@@ -44,6 +45,7 @@ tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "test-ut
 
 [features]
 host = ["dep:rusqlite", "dep:rustls-webpki", "dep:url", "dep:zeroize"]
+test-protocol-next = ["ants-proto/test-protocol-next"]
 
 [[test]]
 name = "host_cli"

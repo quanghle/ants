@@ -21,6 +21,35 @@ env:
 
 # Every job's `toolchain:` matches rust-toolchain.toml and `rust-version` in Cargo.toml; the three move together.
 jobs:
+  contract:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-11
+        with:
+          toolchain: "1.100"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: scripts/test-e2e-service.sh
+      - run: scripts/test-ci-test.sh
+      - name: Install pinned nats-server
+        run: |
+          scripts/nats-server.sh linux-amd64 "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - run: cargo test -p ants-proto --test api
+      - run: cargo test -p ants --bin ants
+      - run: cargo test -p ants-server --lib
+        env:
+          ANTS_REQUIRE_TOOLS: "1"
+      - name: Record API transcripts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-transcripts
+          path: api/vectors/
+
   check:
     strategy:
       fail-fast: false
@@ -81,10 +110,10 @@ jobs:
       - name: Footprint (idle daemon with its ant's sense data open under 10 MB of private memory)
         run: scripts/footprint.sh --ants target/release/ants-node --port 14722 --max-mb 10
 
-  # Windows: lints and a release build, and the MCP named pipe, which replaces the Unix socket there. The rest of the
-  # suite assumes Unix paths and tools.
+  # Windows: the CLI, its recorded transcripts, and the MCP named pipe; no service runs here.
   windows:
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -97,9 +126,21 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - run: cargo clippy --all-targets
+      - run: cargo clippy -p ants --all-targets
+      - run: cargo test -p ants --bin ants
+      - run: cargo test -p ants-proto --test api
       - run: cargo test -p ants-daemon --lib -- the_socket_serves_the_tools_after_the_token
-      - run: cargo build --release
+      - run: cargo build --release -p ants
+      - shell: bash
+        run: cargo test -p ants --bin ants windows_replays_recorded_reconnect_resync_and_revocation_transcripts -- --nocapture 2>&1 | tee windows-transcripts.txt
+      - name: Record Windows transcripts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-transcripts
+          path: |
+            api/vectors/
+            windows-transcripts.txt
 
   # Licenses, security advisories, banned crates and sources, as configured in deny.toml.
   deny:

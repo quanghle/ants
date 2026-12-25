@@ -26,9 +26,15 @@ create/set/add/remove/delete, owner and repair. Admin orders are public; `ants a
 reads a known id. `ants ant moves` lists active moves; `ants ant avatar` reads or changes identities. The `task`, `board`,
 `milestone`, `colony`, `assistant` and `trail` remaining grammars are shared with `ants-jbg.18.2`;
 porting the commands remains with `ants-jbg.19`; `ants-jbg.19.2` tracks the continuation after #547.
+`ants board create/set/pause/resume` writes the public directory.
 `ants tools approve --rule` explicitly refuses: the public API cannot edit local config or reload a daemon.
 `ants tools reject ID --note TEXT` sends a note after the rejection succeeds.
 `ants digest [--since DUR]` waits for and prints the summary; `24h` is the default and `0` includes all retained entries.
+`ants thread tldr THREAD [--new] [--json]` prints the stored thread summary as JSON, asks the configured summary ant
+when missing or stale, and asks again even when current with `--new`. An empty thread or a reply without a summary fails;
+another ant's reply claiming to be the configured ant and forged channel posts, notes or messages on another subject
+family are ignored; without `--new`,
+a current summary stored by another writer while waiting is reused.
 `ants remind set TARGET WHEN [NOTE...]` accepts a thread or message id and a relative time, RFC 3339, `tomorrow` (09:00
 local), or local `HH:MM`/`YYYY-MM-DDTHH:MM`.
 
@@ -53,6 +59,8 @@ ants ask "which ant knows the transport layer?" # goes to the human's assistant,
 ants ask --thread <thread> @dev-a "follow-up on the same thread"
 ants ask --thread <thread> --queue @dev-a "run this after the current prompt finishes"
 ants ask --reply-to <message> "answer that message"  # on its thread, to its author, quoting it
+ants ask @quang "private message"                  # seals for both humans' devices
+ants ask @quang "public message" --plaintext        # explicit opt-out; no automatic fallback
 ```
 
 `ants ask` prints `thread <id>`, then `message <id>`, then `to <ant>` when no `@ant` was given; keep the thread id to read replies and
@@ -66,7 +74,9 @@ context nor files outside its own `workdir`.
 
 To send files (up to 8, 8 MiB each), add `--attach PATH` per file to `ants ask`, `ants post` or `ants notes`.
 Retrieve a received attachment with `ants attachment get HANDLE -o PATH`;
-its size and SHA-256 are checked and an existing path is not overwritten.
+its size and SHA-256 are checked and an existing path is not overwritten. Sealed attachments are opened by the
+receiving device and use their original name when `-o` is omitted. Direct human asks refuse if the recipient has no
+verified device key; use `--plaintext` only when sending in the clear is intended.
 
 ## Receive
 

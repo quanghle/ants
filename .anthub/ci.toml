@@ -9,6 +9,7 @@ scripts/test-release-notes.sh
 scripts/test-check-slot.sh
 scripts/test-ci-workspace.sh
 scripts/test-ci-test.sh
+scripts/test-e2e-service.sh
 scripts/test-nats-server.sh
 scripts/test-footprint.sh
 python3 scripts/test-release-packaging.py

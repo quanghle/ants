@@ -501,7 +501,12 @@ fn trail_control() {
             reply(TrailOutcome::Started { run: run() }),
             reply(TrailOutcome::Stopped {
                 run: run(),
-                waiting: vec![WaitingStep { to: user("dev-a"), message: id(5) }],
+                waiting: vec![WaitingStep {
+                    to: user("dev-a"),
+                    message: id(5),
+                    thread: other_thread(),
+                    running: Some(false),
+                }],
             }),
             reply(TrailOutcome::Resumed { run: run() }),
             reply(TrailOutcome::Stopping { run: run() }),

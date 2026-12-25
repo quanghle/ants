@@ -352,7 +352,7 @@ async fn started(ctx: &Ctx, start: &start::Start) -> Result<Done> {
 }
 
 /// Stop the run `pick` names, as `ants trail stop` does: its first line, or, when steps are left waiting in other
-/// ants' queues, a count of them, the pager showing what `ants trail stop` prints, with how to withdraw each.
+/// ants, a count of them, the pager showing what `ants trail stop` prints, with how to end each.
 async fn stopped(ctx: &Ctx, pick: &Pick) -> Result<Done> {
     let run = runs::pick(&ctx.js, pick).await?;
     let stop = control::stop(&ctx.client, &ctx.me.id, &run).await?;
@@ -365,7 +365,7 @@ async fn stopped(ctx: &Ctx, pick: &Pick) -> Result<Done> {
             n => format!("{n} steps"),
         };
         let line = format!(
-            "stopped run {} on {}, {steps} still waiting in other ants' queues: the pager lists them",
+            "stopped run {} on {}, {steps} still waiting at other ants: the pager lists them",
             run.run, run.conductor
         );
         return Ok(Done { line, page: Some(said), ..Done::default() });

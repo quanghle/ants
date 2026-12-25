@@ -7,6 +7,7 @@
 //! Home's line ([`home_line`]) tells the tasks assigned to the
 //! human, and what is wrong on the boards it owns: stalled tasks, a board running empty, a paused board.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use ants_client::questions::Open;
@@ -71,9 +72,26 @@ pub struct Boards {
     pub boards: Vec<Board>,
     pub set: TaskSet,
     pub queue: Vec<TaskDue>,
+    nav: BTreeMap<BoardPrefix, NavSummary>,
 }
 
 impl Boards {
+    pub fn new(boards: Vec<Board>, set: TaskSet, queue: Vec<TaskDue>) -> Self {
+        Self { boards, set, queue, nav: BTreeMap::new() }
+    }
+
+    /// Refresh the nav when the model takes board data, without asking for readiness across the colony.
+    pub fn refresh_nav(&mut self) {
+        self.nav = self.boards.iter().map(|board| (board.prefix.clone(), NavSummary::default())).collect();
+        for task in self.set.tasks().filter(|task| !task.state.is_closed()) {
+            if let Some(summary) = self.nav.get_mut(&task.id.board()) {
+                summary.open += 1;
+                summary.stalled += usize::from(task.state == TaskState::Stalled);
+                summary.triage += usize::from(task.in_triage());
+            }
+        }
+    }
+
     pub fn board(&self, prefix: &BoardPrefix) -> Option<&Board> {
         self.boards.iter().find(|b| b.prefix == *prefix)
     }
@@ -97,12 +115,15 @@ impl Boards {
                 .with_resumes(&self.set, colony, now),
         )
     }
+}
 
-    /// How many tasks of the board `prefix` are open, and how many stalled.
-    fn counts(&self, prefix: &BoardPrefix) -> (usize, usize) {
-        let tasks = self.set.tasks().filter(|t| t.id.board() == *prefix && !t.state.is_closed());
-        tasks.fold((0, 0), |(open, stalled), t| (open + 1, stalled + usize::from(t.state == TaskState::Stalled)))
-    }
+/// The nav's counts, independent of time and of the directory: open tasks include active, waiting, stalled and
+/// deferred ones; only open tasks of untrusted origin still in triage count there. Read once for all boards.
+#[derive(Debug, Clone, Copy, Default)]
+struct NavSummary {
+    open: usize,
+    stalled: usize,
+    triage: usize,
 }
 
 #[derive(Debug)]
@@ -277,23 +298,21 @@ fn styled(text: String, section: &str) -> Line<'static> {
 
 /// A board as the nav shows it, under Work: its prefix, how many tasks are open, and whether it is paused, its stalled
 /// tasks and its triage.
-pub fn nav_line(data: &Data, prefix: &BoardPrefix, now: DateTime<Utc>) -> Line<'static> {
+pub fn nav_line(data: &Data, prefix: &BoardPrefix, _now: DateTime<Utc>) -> Line<'static> {
     let mut spans = vec![Span::raw(format!("  board {prefix}"))];
     let Some(boards) = &data.boards else { return Line::from(spans) };
-    let (open, stalled) = boards.counts(prefix);
-    if open > 0 {
-        spans.push(Span::styled(format!(" {open}"), style::dim()));
+    let summary = boards.nav.get(prefix).copied().unwrap_or_default();
+    if summary.open > 0 {
+        spans.push(Span::styled(format!(" {}", summary.open), style::dim()));
     }
     if boards.board(prefix).is_some_and(|b| b.paused.is_some()) {
         spans.push(Span::styled(" ‖ paused", Style::new().fg(style::WARNING)));
     }
-    if stalled > 0 {
-        spans.push(Span::styled(format!(" {stalled} stalled"), Style::new().fg(style::ERROR)));
+    if summary.stalled > 0 {
+        spans.push(Span::styled(format!(" {} stalled", summary.stalled), Style::new().fg(style::ERROR)));
     }
-    let none = TeamDirectory::default();
-    let triage = boards.view(prefix, data.teams.as_ref().unwrap_or(&none), &[], &[], now).map_or(0, |v| v.triage.len());
-    if triage > 0 {
-        spans.push(Span::styled(format!(" {triage} triage"), Style::new().fg(style::WARNING)));
+    if summary.triage > 0 {
+        spans.push(Span::styled(format!(" {} triage", summary.triage), Style::new().fg(style::WARNING)));
     }
     Line::from(spans)
 }

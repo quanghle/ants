@@ -9,8 +9,8 @@
 use std::fmt::Write as _;
 
 use ants_proto::{
-    Attempt, AttemptTrails, Board, ColonyEntry, Task, TaskDue, TaskEvent, TaskId, TaskRecord, TaskRefusal, TaskState,
-    TrailExemption, Wait, WaitFiring, WaitKind, WaitOutcome, WakeCapacityHold, due_order,
+    Attempt, AttemptTrails, Board, ColonyEntry, Task, TaskChange, TaskDue, TaskEvent, TaskId, TaskRecord, TaskRefusal,
+    TaskState, TrailExemption, Wait, WaitFiring, WaitKind, WaitOutcome, WakeCapacityHold, due_order,
 };
 #[cfg(doc)]
 use ants_proto::{BOARDS_BUCKET, TASK_QUEUE_BUCKET, TASKS_BUCKET};
@@ -43,6 +43,120 @@ pub struct TaskHistory {
     /// An unavailable history is not an empty log.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub history_unavailable: bool,
+}
+
+/// Render a task's stored events in order, as `ants task history` prints them, or as one `{seq, event}` JSON line each.
+pub fn history_lines(history: &TaskHistory, json: bool) -> Result<Vec<String>, serde_json::Error> {
+    let mut answers = ants_proto::AnsweredFor::default();
+    history
+        .events
+        .iter()
+        .map(|(seq, event)| {
+            let answered = answers.next(event);
+            if json {
+                serde_json::to_string(&ants_proto::api::TaskHistoryItem::from((*seq, event.clone())))
+            } else {
+                let answered = answered.map_or_default(|(on, by)| format!(" (answered for {on} by {by})"));
+                Ok(format!("{}{answered}", event_line(*seq, event)))
+            }
+        })
+        .collect()
+}
+
+/// What a wait waits on, as a task and a board show it.
+pub fn waits_on(kind: WaitKind, on: Option<&str>) -> String {
+    match on {
+        Some(on) if kind == WaitKind::Input => format!("input from {on}, a board lead or the board's owner"),
+        Some(on) => format!("{} {on}", kind.as_str()),
+        None => kind.as_str().to_owned(),
+    }
+}
+
+/// A task's link as its history and task detail show it.
+pub fn link_text(link: &ants_proto::Link) -> String {
+    match link {
+        ants_proto::Link::Branch { name } => format!("branch {name}"),
+        ants_proto::Link::PullRequest { url, .. } => format!("pull request {url}"),
+        ants_proto::Link::External { system, id, url } => {
+            format!("{system} {id}{}", url.as_ref().map_or_default(|u| format!(" {u}")))
+        }
+        ants_proto::Link::Reference { label, url } => format!("reference {label}: {url}"),
+    }
+}
+
+/// An event of a task's log, at stream sequence `seq`, as `ants task history` prints it.
+pub fn event_line(seq: u64, event: &TaskEvent) -> String {
+    const REASON_WIDTH: usize = 200;
+    let what = match &event.change {
+        TaskChange::Created { draft } => format!("created: {}", draft.title),
+        TaskChange::Assigned { to, recoverable } => format!(
+            "assigned to {}{}",
+            to.as_ref().map_or_else(|| "none".to_owned(), ToString::to_string),
+            if *recoverable { ", recoverable" } else { "" }
+        ),
+        TaskChange::Recovered { reason } => format!("back to the pool: {}", ants_proto::one_line(reason, REASON_WIDTH)),
+        TaskChange::Released { reason, to } => format!(
+            "released to {}: {}",
+            to.as_ref().map_or_else(|| "none".to_owned(), ToString::to_string),
+            ants_proto::one_line(reason, REASON_WIDTH)
+        ),
+        TaskChange::Deferred { until } => format!("deferred until {}", until.to_rfc3339()),
+        TaskChange::Prioritized { priority } => format!("prioritized P{priority}"),
+        TaskChange::AreaSet { area } => format!("area set to {}", area.as_deref().unwrap_or("none")),
+        TaskChange::DependencyAdded { dep } => format!("dependency added: {} {}", dep.kind.as_str(), dep.on),
+        TaskChange::DependencyRemoved { dep } => format!("dependency removed: {} {}", dep.kind.as_str(), dep.on),
+        TaskChange::AttemptStarted { ant, thread, machine, trails, channel, .. } => {
+            let rule = match trails {
+                AttemptTrails::Required => "trail required".to_owned(),
+                AttemptTrails::Exempt { by } => format!("trail optional, exempt by the {}", by.as_str()),
+            };
+            let place = channel.as_ref().map_or_default(|channel| format!(" in #{channel}"));
+            format!("attempt started by {ant} on {thread}{place} from {machine} ({rule})")
+        }
+        TaskChange::AttemptBranch { branch } => format!("attempt on branch {}", branch.name),
+        TaskChange::WaitSet { wait } => {
+            format!("waits on {} until {}", waits_on(wait.kind, wait.on.as_deref()), wait.deadline.to_rfc3339())
+        }
+        TaskChange::WaitFired { outcome, .. } => format!("wait fired ({outcome:?})"),
+        TaskChange::InputSupplied { input, .. } => format!("input supplied: {input:?}"),
+        TaskChange::Stalled { reason, .. } => format!("stalled: {}", ants_proto::one_line(reason, REASON_WIDTH)),
+        TaskChange::Closed { resolution, reason, verdict, .. } => format!(
+            "closed {}{}: {}",
+            resolution.as_str(),
+            verdict.map_or_default(|v| format!(" ({})", v.as_str())),
+            ants_proto::one_line(reason, REASON_WIDTH),
+        ),
+        TaskChange::AttemptTrailRun { run } => format!("attempt ran trail run {run}"),
+        TaskChange::AttemptNoTrail { reason } => {
+            format!("attempt skipped the trail: {}", ants_proto::one_line(reason, REASON_WIDTH))
+        }
+        TaskChange::Reopened { reason } => match reason {
+            Some(reason) => format!("reopened: {}", ants_proto::one_line(reason, REASON_WIDTH)),
+            None => "reopened".to_owned(),
+        },
+        TaskChange::Linked { link } => format!("linked {}", link_text(link)),
+        TaskChange::Unlinked { link } => format!("unlinked {}", link_text(link)),
+        TaskChange::LinkReplaced { from, to } => format!("replaced {} by {}", link_text(from), link_text(to)),
+        TaskChange::ReferenceRemoved { url } => format!("removed link {url}"),
+        TaskChange::Noted { note, .. } => format!("note: {}", ants_proto::one_line(note, REASON_WIDTH)),
+        TaskChange::ResultResponsibility { url, action } => format!("result {url}: {action}"),
+        TaskChange::Edited { no_trail: Some(true), .. } => "edited: no_trail set".to_owned(),
+        TaskChange::Edited { no_trail: Some(false), .. } => "edited: no_trail cleared".to_owned(),
+        TaskChange::DuplicateSettled { skipped } if !skipped.is_empty() => {
+            let keys: Vec<String> = skipped.iter().map(|s| moved_key(&s.of)).collect();
+            format!("duplicate settled, skipped {}", keys.join(", "))
+        }
+        change => change.name().replace('_', " "),
+    };
+    let fence = event.fence.map_or_default(|f| format!(" (attempt {f})"));
+    format!("{seq:>6}  {}  {}{fence}: {what}", event.at.to_rfc3339(), event.by)
+}
+
+fn moved_key(key: &ants_proto::MovedKey) -> String {
+    match key {
+        ants_proto::MovedKey::Task(task) => task.to_string(),
+        ants_proto::MovedKey::Milestone(milestone) => milestone.to_string(),
+    }
 }
 
 /// The tasks of a board, by id, and why the last record of any other key under it cannot be read.

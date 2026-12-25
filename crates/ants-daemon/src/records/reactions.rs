@@ -7,7 +7,7 @@
 //! on a server without credentials answers its ants itself ([`answer`]).
 
 use crate::bus::relayed;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::time::{Duration, SystemTime};
 
@@ -246,6 +246,95 @@ pub async fn readable(js: &jetstream::Context, ant: &UserId, message: Uuid) -> R
     Ok(first_target(js, message, |subject, _| Some(subject::readable_by(ant, subject))).await?.unwrap_or(false))
 }
 
+/// The requested IDs whose first stored copy matches `can_read`. The first copy decides even when inaccessible;
+/// later copies cannot make a message readable. Reads overlapping windows together and skips gaps between them.
+pub async fn readable_many(
+    js: &jetstream::Context,
+    messages: &[Uuid],
+    can_read: impl FnMut(&str, &[u8]) -> bool,
+) -> Result<HashSet<Uuid>> {
+    readable_many_in(js, messages, CLOCK_SKEW, DUPLICATE_WINDOW, can_read).await
+}
+
+async fn readable_many_in(
+    js: &jetstream::Context,
+    messages: &[Uuid],
+    skew: Duration,
+    window: Duration,
+    mut can_read: impl FnMut(&str, &[u8]) -> bool,
+) -> Result<HashSet<Uuid>> {
+    let mut targets = Targets::default();
+    for message in messages {
+        if let Some((secs, nanos)) =
+            message.get_timestamp().filter(|_| message.get_version_num() == 7).map(|t| t.to_unix())
+        {
+            let made = SystemTime::UNIX_EPOCH + Duration::new(secs, nanos);
+            targets.pending.insert(*message, (made.checked_sub(skew).unwrap_or(SystemTime::UNIX_EPOCH), made + window));
+        }
+    }
+    let mut readable = HashSet::new();
+    while let Some(from) = targets.start() {
+        let now = SystemTime::now();
+        if from > now {
+            break;
+        }
+        let start = consumer::DeliverPolicy::ByStartTime { start_time: from.into() };
+        let mut jumped = false;
+        reading::read_back(js, "", Reading::Gets, subject::ALL, start, |_, stored, subject, payload| {
+            let result = targets.take(stored, subject, payload, &mut can_read, &mut readable);
+            jumped |= result.is_break();
+            result
+        })
+        .await
+        .context("finding the reaction messages")?;
+        if !jumped {
+            break;
+        }
+    }
+    Ok(readable)
+}
+
+#[derive(Default)]
+struct Targets {
+    pending: HashMap<Uuid, (SystemTime, SystemTime)>,
+}
+
+impl Targets {
+    fn start(&self) -> Option<SystemTime> {
+        self.pending.values().map(|(start, _)| *start).min()
+    }
+
+    fn expire(&mut self, stored: SystemTime) {
+        self.pending.retain(|_, (_, deadline)| *deadline >= stored);
+    }
+
+    fn take(
+        &mut self,
+        stored: SystemTime,
+        subject: &str,
+        payload: &[u8],
+        can_read: &mut impl FnMut(&str, &[u8]) -> bool,
+        readable: &mut HashSet<Uuid>,
+    ) -> ControlFlow<()> {
+        #[derive(Deserialize)]
+        struct Id {
+            id: Uuid,
+        }
+        self.expire(stored);
+        if let Ok(Id { id }) = serde_json::from_slice(payload)
+            && self.pending.get(&id).is_some_and(|(start, _)| stored >= *start)
+            && self.pending.remove(&id).is_some()
+            && can_read(subject, payload)
+        {
+            readable.insert(id);
+        }
+        if self.pending.values().all(|(start, _)| *start > stored) {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 /// Sender of the original stored inbox or channel reply targeted by a reaction. Notices, webhooks and replies
 /// marked as sent for a human do not count. The caller determines whether the sender is an ant.
 pub async fn reply_author(js: &jetstream::Context, message: Uuid) -> Result<Option<UserId>> {
@@ -452,7 +541,7 @@ pub async fn request_within(
 
 #[cfg(test)]
 mod tests {
-    use ants_test_support::NatsServer;
+    use ants_test_support::{NatsServer, eventually_every};
 
     use super::*;
     use crate::{bus, hub};
@@ -464,6 +553,137 @@ mod tests {
 
     fn reacted(reaction: &str, by: &[&str]) -> Reacted {
         Reacted::new(r(reaction), by.iter().map(|b| p(b)).collect())
+    }
+
+    #[test]
+    fn reaction_targets_jump_past_resolved_windows() {
+        let now = SystemTime::now();
+        let old = Uuid::now_v7();
+        let next = Uuid::now_v7();
+        let gap = Duration::from_hours(48);
+        let mut targets = Targets {
+            pending: HashMap::from([
+                (old, (now, now + DUPLICATE_WINDOW)),
+                (next, (now + gap, now + gap + DUPLICATE_WINDOW)),
+            ]),
+        };
+        let mut readable = HashSet::new();
+        let mut can_read = |_: &str, _: &[u8]| true;
+        assert_eq!(targets.start(), Some(now));
+        let payload = serde_json::to_vec(&serde_json::json!({"id":old})).unwrap();
+        assert!(targets.take(now, "old", &payload, &mut can_read, &mut readable).is_break());
+        assert_eq!(targets.start(), Some(now + gap), "the next reader starts beyond the gap");
+        assert!(
+            targets
+                .take(
+                    now + gap,
+                    "next",
+                    &serde_json::to_vec(&serde_json::json!({"id":next})).unwrap(),
+                    &mut can_read,
+                    &mut readable
+                )
+                .is_break()
+        );
+        assert_eq!(readable, HashSet::from([old, next]));
+        assert!(targets.start().is_none());
+        let mut targets = Targets {
+            pending: HashMap::from([
+                (old, (now, now + DUPLICATE_WINDOW)),
+                (next, (now + gap, now + gap + DUPLICATE_WINDOW)),
+            ]),
+        };
+        assert!(
+            targets
+                .take(now + DUPLICATE_WINDOW + Duration::from_secs(1), "gap", b"{}", &mut can_read, &mut readable)
+                .is_break()
+        );
+        assert_eq!(targets.start(), Some(now + gap));
+    }
+
+    #[tokio::test]
+    async fn reaction_visibility_scans_gaps_and_keeps_the_first_stored_copy() {
+        let Some(server) = NatsServer::start() else { return };
+        let (_, js) = bus::connect(&server.url, None, None, &ants_test_support::human(), "test").await.unwrap();
+        hub::init(&js, |_| true).await.unwrap();
+        let now = SystemTime::now();
+        let old = Uuid::new_v7(uuid::Timestamp::from_unix(
+            uuid::NoContext,
+            now.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() - 3 * 24 * 3600,
+            0,
+        ));
+        let new = |id| Envelope { id, ..Envelope::new(p("dev-b"), p("dev-c"), "between") };
+        bus::publish(&js, &new(old)).await.unwrap();
+        for _ in 0..100 {
+            bus::publish(&js, &Envelope::new(p("dev-b"), p("dev-c"), "unrelated gap")).await.unwrap();
+        }
+        let recent = Uuid::now_v7();
+        let unseen = Uuid::now_v7();
+        let future = Uuid::new_v7(uuid::Timestamp::from_unix(
+            uuid::NoContext,
+            now.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() + 10 * 60,
+            0,
+        ));
+        bus::publish(&js, &new(recent)).await.unwrap();
+        bus::publish(&js, &new(future)).await.unwrap();
+        let copy = Envelope { id: recent, ..Envelope::new(p("dev-b"), p("dev-a"), "copy") };
+        bus::store(&js, copy.subject(), &copy, "copy").await.unwrap();
+        let mut read = HashSet::new();
+        let mut checked = 0;
+        let found = readable_many(&js, &[recent, old, unseen], |subject, _| {
+            checked += 1;
+            let yes = subject::readable_by(&p("dev-a"), subject);
+            if yes {
+                read.insert(subject.to_owned());
+            }
+            yes
+        })
+        .await
+        .unwrap();
+        assert!(found.is_empty(), "the later copy does not make recent readable");
+        assert_eq!(checked, 1);
+        assert!(read.is_empty());
+        assert!(readable_many(&js, &[recent, old, unseen], |_, _| true).await.unwrap() == HashSet::from([recent]));
+        assert!(readable_many(&js, &[recent, future], |_, _| true).await.unwrap() == HashSet::from([recent]));
+        assert!(readable_many(&js, &[unseen], |_, _| true).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reaction_visibility_keeps_old_windows_across_a_gap() {
+        let Some(server) = NatsServer::start() else { return };
+        let (_, js) = bus::connect(&server.url, None, None, &ants_test_support::human(), "test").await.unwrap();
+        hub::init(&js, |_| true).await.unwrap();
+        let (skew, window) = (Duration::from_millis(200), Duration::from_secs(1));
+        let made = |id: Uuid| {
+            let (secs, nanos) = id.get_timestamp().unwrap().to_unix();
+            SystemTime::UNIX_EPOCH + Duration::new(secs, nanos)
+        };
+        let after = async |at| {
+            eventually_every(Duration::from_millis(10), WAIT, "the fixture's time arrived", async || {
+                SystemTime::now() >= at
+            })
+            .await;
+        };
+        let first = Envelope::new(p("dev-b"), p("dev-c"), "first");
+        bus::publish(&js, &first).await.unwrap();
+        let gap = Envelope::new(p("dev-b"), p("dev-c"), "unrelated gap");
+        bus::publish(&js, &gap).await.unwrap();
+        after(SystemTime::now() + Duration::from_secs(2)).await;
+        let second = Envelope::new(p("dev-b"), p("dev-c"), "second");
+        bus::publish(&js, &second).await.unwrap();
+        assert!(made(second.id) >= made(first.id) + Duration::from_secs(2));
+        after(made(second.id) + window).await;
+        assert!(made(first.id) + window < SystemTime::now());
+        assert!(made(second.id) + window <= SystemTime::now());
+        let mut checked = Vec::new();
+        let found = readable_many_in(&js, &[second.id, first.id], skew, window, |_, payload| {
+            let envelope: Envelope = serde_json::from_slice(payload).unwrap();
+            checked.push(envelope.id);
+            true
+        })
+        .await
+        .unwrap();
+        assert_eq!(checked, [first.id, second.id]);
+        assert_eq!(found, HashSet::from([first.id, second.id]));
     }
 
     #[tokio::test]

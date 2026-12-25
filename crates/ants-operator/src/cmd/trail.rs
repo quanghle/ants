@@ -73,7 +73,7 @@ pub(crate) enum TrailCommand {
     /// else the messenger. Needs a human's credentials.
     Run(RunArgs),
     /// Stop a run: it sends no further step and ignores the replies of the steps it waited on. Prints the steps still
-    /// waiting on other ants, with the command withdrawing each from that ant's queue. Takes a run's id or a unique
+    /// waiting on other ants, with the command withdrawing a queued step or cancelling a running one. Takes a run's id or a unique
     /// start of one. Needs a human's credentials.
     Stop {
         /// The run's id, or a unique start of one.

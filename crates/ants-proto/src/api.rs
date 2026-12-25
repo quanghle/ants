@@ -27,7 +27,9 @@ pub use routes::{Auth, Capability, Policy, ROUTES, Role, Route, RowRule, find as
 pub use schema::openapi;
 
 /// First protocol of the HTTP API. The wire contract changes raise it by at most one.
-pub const PROTOCOL: u32 = 1;
+const RELEASE_PROTOCOL: u32 = 1;
+/// The wire contract for the released build, or the next protocol in a test-only build.
+pub const PROTOCOL: u32 = if cfg!(feature = "test-protocol-next") { test_protocol() } else { RELEASE_PROTOCOL };
 /// The earliest protocol supported by this release.
 pub const MIN_PROTOCOL: u32 = 1;
 /// The signed request domain, independent of Anthub and other services.
@@ -38,6 +40,31 @@ pub const MAX_SCOPES: usize = 32;
 pub const MAX_STREAMS: usize = 16;
 /// Initial replay window, independent of stored-message retention.
 pub const REPLAY_WINDOW: std::time::Duration = std::time::Duration::from_hours(24);
+
+const fn test_protocol() -> u32 {
+    let Some(value) = option_env!("ANTS_PROTOCOL") else { return RELEASE_PROTOCOL + 1 };
+    let mut number = 0;
+    let mut index = 0;
+    while index < value.len() {
+        let digit = match value.as_bytes()[index] {
+            b'0' => 0,
+            b'1' => 1,
+            b'2' => 2,
+            b'3' => 3,
+            b'4' => 4,
+            b'5' => 5,
+            b'6' => 6,
+            b'7' => 7,
+            b'8' => 8,
+            b'9' => 9,
+            _ => panic!("ANTS_PROTOCOL must be a decimal protocol"),
+        };
+        number = number * 10 + digit;
+        index += 1;
+    }
+    assert!(index != 0 && number == RELEASE_PROTOCOL + 1, "ANTS_PROTOCOL must be exactly the next protocol");
+    number
+}
 
 /// Unsigned discovery; never refuses an older or newer client.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -219,6 +246,14 @@ pub struct TrailRateRequest {
     pub why: String,
 }
 
+/// A script the service checks without running, saved under its meta name unless `name` is supplied.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct TrailScriptRequest {
+    pub script: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<crate::TrailName>,
+}
+
 /// The trails rated by a run, and those it took that are no longer saved.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct TrailRateReply {
@@ -232,6 +267,76 @@ pub struct TrailRateReply {
 pub struct TipRetireRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writer: Option<crate::UserId>,
+}
+
+/// The trail runs and steps reporting on a thread, in the order their shared read discovers the threads.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct ThreadTrailRuns {
+    pub items: Vec<ThreadTrailRunsItem>,
+}
+
+/// A thread's runs and steps, including an empty root and the step the root is the own thread of when known.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct ThreadTrailRunsItem {
+    pub thread: crate::ThreadId,
+    pub runs: Vec<ThreadTrailRun>,
+    pub steps: Vec<ThreadTrailStep>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_of: Option<ThreadTrailStepOf>,
+}
+
+/// A run reporting on a thread, as the shared client presents it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct ThreadTrailRun {
+    pub run: crate::RunId,
+    pub conductor: crate::UserId,
+    pub trail: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    pub first_call: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<crate::TrailParent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<crate::RunEnd>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued: Vec<Option<String>>,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub told_at: chrono::DateTime<chrono::Utc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moves: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits: Option<crate::NavigationWait>,
+}
+
+/// A call's step on its own thread, with the latest stage its conductor's records give.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct ThreadTrailStep {
+    pub run: crate::RunId,
+    pub conductor: crate::UserId,
+    pub call: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    pub to: crate::UserId,
+    pub thread: crate::ThreadId,
+    pub stage: crate::StepStage,
+    pub at: chrono::DateTime<chrono::Utc>,
+}
+
+/// The step a thread is the own thread of, and the thread its run reports on.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct ThreadTrailStepOf {
+    pub run: crate::RunId,
+    pub conductor: crate::UserId,
+    pub trail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub thread: crate::ThreadId,
 }
 
 /// A stored message, preserving the wire type of channels and thread notes.
@@ -254,6 +359,9 @@ pub struct SequencedMessage {
     #[serde(flatten)]
     pub message: Message,
     pub seq: u64,
+    /// When the stream stored the message, when the history route supplies it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// A dead letter with its stream sequence, used by replay and drop.
@@ -433,6 +541,33 @@ pub struct ThreadState {
     pub marks: Option<crate::ThreadMarks>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done: Option<crate::ThreadDone>,
+}
+
+/// The raw wire body of a thread-state entity, selected by its key; an event does not wrap it in [`ThreadState`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum ThreadStateBody {
+    Reminders(crate::Reminders),
+    Snoozes(crate::ThreadSnoozes),
+    Marks(crate::ThreadMarks),
+    Done(crate::ThreadDone),
+    Title(crate::ThreadTitle),
+    Summary(crate::ThreadSummary),
+}
+
+/// The reactions to each requested, readable message; a readable message with no reactions has an empty list.
+pub type MessageReactions = std::collections::BTreeMap<uuid::Uuid, Vec<crate::Reacted>>;
+
+/// Most message IDs in one reactions GET; larger lists are batched.
+pub const MAX_REACTION_MESSAGES: usize = 100;
+
+/// A link to a thread passed from one user to another, and the thread of the message that passed it on.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct ThreadLink {
+    pub from: crate::UserId,
+    pub to: crate::UserId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<crate::ThreadId>,
 }
 
 /// Shared metadata of a thread. Missing values are not an error on the aggregate read.

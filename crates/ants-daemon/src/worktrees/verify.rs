@@ -294,7 +294,7 @@ impl Worktrees {
         let expected = (local.kind == Kind::Orphan).then(|| local.tips[0].sha.as_str());
         if self.has_branch(&own).await {
             let deletion = async {
-                self.branch_unclaimed(thread, &own).await?;
+                self.branch_unclaimed(&path, &own).await?;
                 self.delete_branch_at(&own, expected).await
             };
             if let Err(e) = deletion.await {

@@ -93,23 +93,96 @@ async fn trail_status_and_stop_trail_reach_only_the_runs_the_ant_conducts() {
 
     let (ok, text) = call(&client, "stop_trail", json!({"run": run.as_str()})).await;
     assert!(ok && text.starts_with(&format!("Stopped run {run}")), "{text}");
-    assert!(text.contains(&format!("dev message {}", step.id)), "the step for a human to withdraw: {text}");
+    assert!(
+        text.contains(&format!("dev message {} (queued): ants withdraw dev {}", step.id, step.id)),
+        "the step for a human to withdraw: {text}"
+    );
     assert_eq!(lead.header(&run).await.state, RunState::Stopped { by: ant("lead") });
     assert!(lead.told().await.text.contains("was stopped by lead"));
     let (ok, status) = call(&client, "trail_status", json!({"run": run.as_str()})).await;
     assert!(ok && status.contains("stopped by lead") && status.contains("ants trail resume"), "{status}");
+    let attempts = ants_daemon::bus::ensure_attempts(&lead.js, None, &ant("lead")).await.unwrap();
+    let marks = ants_daemon::delivery::attempts::Attempts::new(attempts.clone(), ant("dev"));
+    marks.take_up(&step, std::time::SystemTime::now()).await.unwrap();
     let (ok, text) = call(&client, "stop_trail", json!({"run": run.as_str()})).await;
-    assert!(!ok && text.contains("already stopped"), "{text}");
+    assert!(
+        ok && text.contains(&format!("dev message {} (running): ants cancel dev {}", step.id, step.thread_id)),
+        "a repeated stop lists the running step and its cancel command: {text}"
+    );
+    marks.finish(&step).await;
+    let (ok, text) = call(&client, "stop_trail", json!({"run": run.as_str()})).await;
+    assert!(ok && !text.contains(&step.id.to_string()), "a finished step is no longer waiting: {text}");
     assert!(lead.reply(&step, "late").await, "a stopped step's reply is not prompted");
     assert!(lead.sends_no_step().await);
 
     lead.trails.resume(&run, &ants_test_support::human(), None).await.unwrap();
     let step = lead.step().await;
+    assert!(attempts.get(ants_proto::message_mark_key(&ant("dev"), &step.id)).await.unwrap().is_none());
     assert!(lead.reply(&step, "went").await);
     assert_eq!(lead.ended(&run).await, RunState::Done { result: json!("went") });
     let (ok, status) = call(&client, "trail_status", json!({"run": run.as_str()})).await;
     assert!(ok && status.contains(": done.") && status.contains("Result:\nwent\nrate_trail(run: "), "{status}");
     let (ok, listed) = call(&client, "trail_status", json!({})).await;
     assert!(ok && listed == "This ant conducts no run that has not ended.", "{listed}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn stopping_from_the_thread_of_a_step_to_the_conductor_does_not_withdraw_that_step() {
+    let Some(server) = NatsServer::start() else { return };
+    init(&server).await;
+    let dir = scratch_dir("trail-mcp-stop-own");
+    let mut lead = conductor(&server, &ants_binary(), Vec::new()).await;
+    let mcp = lead_mcp(&dir, &lead.js, &lead.trails).await;
+    let caller =
+        Envelope::new(ants_test_support::human(), ant("lead"), "conduct").with_owner(Some(ants_test_support::human()));
+    let _turn = mcp.begin(&caller);
+    let client = mcp_client(&mcp, &caller.thread_id).await;
+    let script = format!("{META}await agent(\"own\")\n");
+    let (ok, text) = run_trail(&client, json!({"script": script})).await;
+    assert!(ok, "{text}");
+    let run = started(&text);
+    let step = lead.step().await;
+    let _turn = mcp.begin(&step);
+    let client = mcp_client(&mcp, &step.thread_id).await;
+    let (ok, text) = call(&client, "stop_trail", json!({"run": run.as_str()})).await;
+    assert!(ok && !text.contains("ants withdraw") && !text.contains("ants cancel"), "{text}");
+    let attempts = ants_daemon::bus::ensure_attempts(&lead.js, None, &ant("lead")).await.unwrap();
+    assert!(attempts.get(ants_proto::message_mark_key(&ant("lead"), &step.id)).await.unwrap().is_none());
+    assert_eq!(lead.header(&run).await.state, RunState::Stopped { by: ant("lead") });
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_repeated_stop_from_another_thread_ends_the_own_step_that_called_the_first_stop() {
+    let Some(server) = NatsServer::start() else { return };
+    init(&server).await;
+    let dir = scratch_dir("trail-mcp-repeat-own");
+    let mut lead = conductor(&server, &ants_binary(), Vec::new()).await;
+    let mcp = lead_mcp(&dir, &lead.js, &lead.trails).await;
+    let caller = Envelope::new(ants_test_support::human(), ant("lead"), "conduct");
+    let _turn = mcp.begin(&caller);
+    let client = mcp_client(&mcp, &caller.thread_id).await;
+    let script = format!("{META}await agent(\"own\")\n");
+    let (ok, text) = run_trail(&client, json!({"script": script})).await;
+    assert!(ok, "{text}");
+    let run = started(&text);
+    let step = lead.step().await;
+    let _turn = mcp.begin(&step);
+    let own = mcp_client(&mcp, &step.thread_id).await;
+    assert!(call(&own, "stop_trail", json!({"run": run.as_str()})).await.0);
+    let attempts = ants_daemon::bus::ensure_attempts(&lead.js, None, &ant("lead")).await.unwrap();
+    let key = ants_proto::message_mark_key(&ant("lead"), &step.id);
+    assert!(attempts.get(&key).await.unwrap().is_none());
+    let header = lead.header(&run).await;
+    assert!(lead.told().await.text.contains("was stopped by lead"));
+
+    assert!(call(&own, "stop_trail", json!({"run": run.as_str()})).await.0);
+    assert!(attempts.get(&key).await.unwrap().is_none(), "the same caller stays protected");
+    assert!(call(&client, "stop_trail", json!({"run": run.as_str()})).await.0);
+    let mark = attempts.get(&key).await.unwrap().expect("a different caller withdraws the protected step");
+    assert!(matches!(serde_json::from_slice(&mark).unwrap(), ants_proto::MessageMark::Withdrawn { .. }));
+    assert_eq!(lead.header(&run).await, header, "a repeated stop keeps the original stop");
+    assert!(lead.sends_no_step().await && lead.told.is_empty(), "no repeated end is sent");
     std::fs::remove_dir_all(&dir).unwrap();
 }

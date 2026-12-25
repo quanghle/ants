@@ -161,6 +161,7 @@ dependencies = [
  "ants-release",
  "ants-server",
  "ants-test-support",
+ "ants-tui",
  "anyhow",
  "async-nats",
  "chrono",
@@ -191,6 +192,7 @@ version = "0.17.0"
 dependencies = [
  "ants-proto",
  "chrono",
+ "crypto_secretbox",
  "data-encoding",
  "futures",
  "getrandom 0.2.17",
@@ -313,6 +315,7 @@ dependencies = [
  "ants-server",
  "ants-test-support",
  "ants-trail",
+ "ants-tui",
  "anyhow",
  "async-nats",
  "chrono",
@@ -429,6 +432,7 @@ dependencies = [
  "ants-operator",
  "ants-proto",
  "ants-test-support",
+ "ants-trail",
  "anyhow",
  "async-nats",
  "chrono",
@@ -489,6 +493,18 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "ants-tui"
+version = "0.17.0"
+dependencies = [
+ "ants-client",
+ "ants-proto",
+ "chrono",
+ "clap",
+ "ratatui",
+ "unicode-width",
 ]
 
 [[package]]

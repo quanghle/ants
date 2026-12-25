@@ -9,7 +9,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, HighlightSpacing, List};
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
-use crate::live::Link;
+use crate::Link;
 
 /// Something failed or was refused, or the connection is down.
 pub const ERROR: Color = Color::Red;
@@ -91,7 +91,7 @@ pub fn notice(text: &str, error: bool, width: u16) -> Line<'static> {
     Line::styled(format!(" {text}"), Style::new().fg(if error { ERROR } else { INFO }))
 }
 
-/// An error as a footer shows it: after [`ERROR_MARK`], wrapped to `width` over [`ERROR_LINES`] at most, an
+/// An error as a footer shows it: after `ERROR_MARK`, wrapped to `width` over `ERROR_LINES` at most, an
 /// ellipsis ending the last when cut.
 pub fn error(text: &str, width: u16) -> Vec<Line<'static>> {
     let width = usize::from(width).saturating_sub(1).max(1);
@@ -163,14 +163,14 @@ pub fn clip(line: Line<'static>, width: usize) -> Line<'static> {
 pub fn wrapped(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
     let rows = |line: Line<'static>| {
         let style = line.style;
-        super::markdown::wrap(&line.spans, width.max(1)).into_iter().map(move |spans| Line::from(spans).style(style))
+        crate::markdown::wrap(&line.spans, width.max(1)).into_iter().map(move |spans| Line::from(spans).style(style))
     };
     lines.into_iter().flat_map(rows).collect()
 }
 
 /// `text`, one line, wrapped at words into rows at most `width` columns wide.
 pub fn rows(text: &str, width: usize) -> Vec<String> {
-    let rows = super::markdown::wrap(&[Span::raw(text.to_owned())], width.max(1));
+    let rows = crate::markdown::wrap(&[Span::raw(text.to_owned())], width.max(1));
     rows.into_iter().map(|row| row.iter().map(|s| s.content.as_ref()).collect()).collect()
 }
 

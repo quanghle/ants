@@ -128,6 +128,30 @@ async fn automatic_review_reserves_retained_team_peers_before_named_rules_in_eit
 }
 
 #[tokio::test]
+async fn automatic_review_uses_the_pool_when_all_eligible_team_peers_have_dispatch_off() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    let mut board = colony.stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
+    board.reviews =
+        vec![ReviewRule { aspect: "code".into(), by: Assignee::Team { team: p("backend") }, alternate: None }];
+    colony.stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
+    let entries = bus::ensure_colony(&colony.js, ants_proto::COLONY_TTL).await.unwrap();
+    let mut disabled = ants_test_support::colony_entry("dev-a", "m1");
+    disabled.dispatch = Some(false);
+    entries.put("dev-a", serde_json::to_vec(&disabled).unwrap().into()).await.unwrap();
+    let (task, fence) = colony.task("Automatically pool a disabled reviewer").await;
+    colony.link(&task, fence, &pull_url(443)).await;
+    missing(&colony, &task, 443).await;
+    colony.review_until(&task, 1, "covered").await;
+    let child = colony.stores.descendants(&task).await.unwrap().pop().unwrap();
+    assert!(child.assignee.is_none());
+    assert!(child.area.is_none());
+    assert_eq!(due_of(&colony.stores, "backend", &child.id).await, Some(DueReason::Pool));
+    assert!(entry_of(&colony.stores, "dev-a", &child.id).await.is_none());
+    assert!(colony.first_review(&task).await["dispatch_obstacles"].as_object().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn automatic_review_does_not_rewrite_same_head_for_timer_or_alias_and_wait_satisfies_it() {
     let Some(server) = NatsServer::start() else { return };
     let colony = Colony::start(&server).await;

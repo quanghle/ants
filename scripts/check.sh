@@ -136,6 +136,7 @@ run scripts/test-release-notes.sh
 run scripts/test-check-slot.sh
 run scripts/test-ci-workspace.sh
 run scripts/test-ci-test.sh
+run scripts/test-e2e-service.sh
 run scripts/test-nats-server.sh
 run scripts/test-footprint.sh
 run python3 scripts/test-release-packaging.py

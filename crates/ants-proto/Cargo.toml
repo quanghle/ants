@@ -29,6 +29,9 @@ chrono = { workspace = true, features = ["wasmbind"] }
 getrandom = { version = "0.2.17", features = ["js"] }
 uuid = { workspace = true, features = ["js"] }
 
+[features]
+test-protocol-next = []
+
 [dev-dependencies]
 crypto_secretbox.workspace = true
 insta = { version = "1.49.0", default-features = false, features = ["json"] }

@@ -185,7 +185,17 @@ impl Model {
             Read::Directory(Err(e)) => self.failed("reading the channels", &e, now),
             Read::Teams(Ok(teams)) => data.teams = teams,
             Read::Teams(Err(e)) => self.failed("reading the teams", &e, now),
-            Read::Boards(boards) => data.boards = Some(boards),
+            Read::Boards(mut boards) => {
+                boards.refresh_nav();
+                data.boards = Some(boards);
+            }
+            Read::BoardChanges(changes) => {
+                if let Some(boards) = &mut data.boards {
+                    changes.apply(boards);
+                    boards.refresh_nav();
+                }
+            }
+            Read::BoardsFailed(e) => self.failed("reading the task boards", &e, now),
             Read::Levels(levels) => data.channel_levels = levels,
             Read::Marked(_, Ok(())) => {}
             Read::Unmarked(thread, Ok(())) => {

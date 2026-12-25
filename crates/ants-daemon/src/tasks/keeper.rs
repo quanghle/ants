@@ -678,7 +678,55 @@ impl Keeper {
                 ),
             }));
         }
-        Ok(reviews::Round::plan(&view.set, board, directory, task, wait.on.clone(), forge.as_ref()).map(Some))
+        let disabled = self.disabled_reviewers(view, board, directory, task).await?;
+        Ok(reviews::Round::plan_with(&view.set, board, directory, task, wait.on.clone(), forge.as_ref(), &disabled)
+            .map(Some))
+    }
+
+    /// The ants of this board's review rules, and its existing reviewers, whose colony entry explicitly disables
+    /// task dispatch. A missing entry, or no colony bucket, leaves dispatch at its default.
+    async fn disabled_reviewers(
+        &self,
+        view: &View,
+        board: &Board,
+        directory: &TeamDirectory,
+        task: &Task,
+    ) -> Result<BTreeSet<UserId>> {
+        let mut ants = BTreeSet::new();
+        for rule in &board.reviews {
+            match &rule.by {
+                Assignee::Ant { ant } => {
+                    ants.insert(ant.clone());
+                }
+                Assignee::Team { team } => {
+                    ants.extend(directory.ants_under(team));
+                }
+                Assignee::Human { .. } => {}
+            }
+            if let Some(Assignee::Ant { ant }) = &rule.alternate {
+                ants.insert(ant.clone());
+            }
+        }
+        for child in
+            view.set.tasks().filter(|child| child.id.parent().as_ref() == Some(&task.id) && child.review.is_some())
+        {
+            if let Some(Assignee::Ant { ant }) = &child.assignee {
+                ants.insert(ant.clone());
+            }
+        }
+        if ants.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let colony = self.stores.tasks.exact_bucket(ants_proto::COLONY_BUCKET).await?;
+        let mut disabled = BTreeSet::new();
+        for ant in ants {
+            if let Lookup::Value(value) = colony.lookup(ant.as_str()).await?
+                && crate::colony::entry_in(ant.as_str(), &value).is_some_and(|entry| !entry.dispatches())
+            {
+                disabled.insert(ant);
+            }
+        }
+        Ok(disabled)
     }
 
     /// Append, one at a time, what the reviews of the tasks `ids` need ([`reviews::follow_up`]), with the boards
@@ -747,7 +795,7 @@ impl Keeper {
         };
         let prev = view.set.get(&next.task);
         let checked = Task::apply(prev, &event).and_then(|task| {
-            if prev.is_none() || matches!(event.change, TaskChange::ReviewAsked { .. }) {
+            if prev.is_none() || matches!(event.change, TaskChange::ReviewAsked { .. } | TaskChange::Assigned { .. }) {
                 view.set.check_write(&task)?;
             }
             Ok(task)

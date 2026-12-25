@@ -292,6 +292,74 @@ async fn stopping_a_run_stops_its_child_and_resuming_it_resumes_the_child() {
 }
 
 #[tokio::test]
+async fn stopping_a_parent_withdraws_its_child_s_queued_step_to_the_conductor_and_resumes_it_anew() {
+    let Some(server) = NatsServer::start() else { return };
+    init(&server).await;
+    let dir = scratch_dir("trail-child-stop-own");
+    let mut lead = conductor_with_saved(&server, &dir, &[("own", "await agent(\"own\")\n")]).await;
+    let run = lead.start("await trail(\"own\")", TrailLimits::default()).await;
+    let step = lead.step().await;
+    let child = step.trail_step.as_ref().unwrap().run.clone();
+    let human = ants_test_support::human();
+    assert!(lead.trails.stop(&run, &human).await.unwrap().is_empty());
+    assert_eq!(lead.header(&child).await.state, RunState::Stopped { by: human.clone() });
+    let attempts = ants_daemon::bus::ensure_attempts(&lead.js, None, &ant("lead")).await.unwrap();
+    let mark = attempts.get(ants_proto::message_mark_key(&ant("lead"), &step.id)).await.unwrap().unwrap();
+    assert!(
+        matches!(serde_json::from_slice(&mark).unwrap(), ants_proto::MessageMark::Withdrawn { by, .. } if by == human)
+    );
+    lead.trails.resume(&run, &human, None).await.unwrap();
+    let again = lead.step().await;
+    assert_ne!(again.id, step.id);
+    assert_eq!(again.trail_step.as_ref().unwrap().run, child);
+    assert!(lead.reply(&again, "done").await);
+    assert_eq!(lead.result(&run).await, json!("done"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn stopping_a_parent_cleans_its_stopped_child_s_own_step_and_reports_external_steps() {
+    let Some(server) = NatsServer::start() else { return };
+    init(&server).await;
+    let dir = scratch_dir("trail-stopped-children");
+    let saved = [("own", "await agent(\"own\")\n"), ("external", "await agent(\"external\", ant=\"dev\")\n")];
+    let mut lead = conductor_with_saved(&server, &dir, &saved).await;
+    let script = "await trail(\"own\")\nawait trail(\"external\")\n";
+    let run = lead.start_on(script, TrailLimits::default(), ThreadId::generate()).await;
+    let own = lead.step().await;
+    let own_child = own.trail_step.as_ref().unwrap().run.clone();
+    let attempts = ants_daemon::bus::ensure_attempts(&lead.js, None, &ant("lead")).await.unwrap();
+    let key = ants_proto::message_mark_key(&ant("lead"), &own.id);
+
+    let mcp = lead_mcp(&dir, &lead.js, &lead.trails).await;
+    let _turn = mcp.begin(&own);
+    let client = mcp_client(&mcp, &own.thread_id).await;
+    assert!(call(&client, "stop_trail", json!({"run": own_child.as_str()})).await.0);
+    assert!(attempts.get(&key).await.unwrap().is_none());
+    assert!(call(&client, "stop_trail", json!({"run": run.as_str()})).await.0);
+    assert!(attempts.get(&key).await.unwrap().is_none(), "stopping the parent from the child's step still protects it");
+
+    let external_run = lead.start_on("await trail(\"external\")\n", TrailLimits::default(), ThreadId::generate()).await;
+    let external = lead.step().await;
+    let external_child = external.trail_step.as_ref().unwrap().run.clone();
+    assert_eq!(lead.trails.stop(&external_child, &ants_test_support::human()).await.unwrap().len(), 1);
+    let stopped = lead.trails.stop(&run, &ants_test_support::human()).await;
+    assert!(matches!(
+        serde_json::from_slice(&attempts.get(&key).await.unwrap().expect("parent ends its stopped child's own step"))
+            .unwrap(),
+        ants_proto::MessageMark::Withdrawn { .. }
+    ));
+    assert!(stopped.is_err(), "the parent is not stopped twice");
+    let waiting = lead.trails.stop(&external_run, &ants_test_support::human()).await.unwrap();
+    assert_eq!(
+        waiting,
+        [WaitingStep { to: ant("dev"), message: external.id, thread: external.thread_id, running: Some(false) }]
+    );
+    assert_eq!(lead.header(&external_child).await.state, RunState::Stopped { by: ants_test_support::human() });
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
 async fn resuming_a_run_failed_on_its_child_s_limit_resumes_the_child() {
     let Some(server) = NatsServer::start() else { return };
     init(&server).await;

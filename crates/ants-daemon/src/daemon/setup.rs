@@ -117,7 +117,7 @@ pub(super) async fn growth(config: &Config, identity: Option<&Identity>, provide
 
 /// The trails the ant conducts, their runs continued from their records and `mcp` serving `run_trail` for them; None,
 /// with a warning, when the bus keeps no runs.
-pub(super) async fn trails(bus: Bus<'_>, services: &Services) -> Option<Trails> {
+pub(super) async fn trails(bus: Bus<'_>, services: &Services, cancels: super::Cancels) -> Option<Trails> {
     let Bus { config, client, js, humans, .. } = bus;
     let conducting = crate::trail::Conducting {
         js: js.clone(),
@@ -142,6 +142,7 @@ pub(super) async fn trails(bus: Bus<'_>, services: &Services) -> Option<Trails> 
     match Trails::new(conducting).await {
         Ok(trails) => {
             trails.with_escalator(services.escalator.clone());
+            trails.with_cancels(cancels);
             trails.restore().await;
             services.mcp.with_trails(trails.clone());
             Some(trails)

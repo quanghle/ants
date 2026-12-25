@@ -31,6 +31,282 @@ fn assert_step_notice(bus: &Bus, notice: &Envelope, step: &Envelope, kind: ants_
 }
 
 #[tokio::test]
+async fn a_leader_s_answer_on_a_trail_step_renews_its_escalation_without_prompting_the_conductor() {
+    use crate::trail::TestStep;
+
+    for state in [TestStep::Live, TestStep::Retired, TestStep::Record] {
+        let Some((mut bus, mut to_human)) = Bus::start().await else { return };
+        let [lead, boss, carol, dev] = ants(["lead", "boss", "carol", "dev"]);
+        bus.chain = Chain { escalate_to: vec![lead.clone()], after: Some(Duration::from_secs(10)), ..Chain::default() };
+        bus.put_colony(&lead, std::slice::from_ref(&boss)).await;
+        let [mut to_lead, mut to_boss] = inboxes(&bus, &[lead.clone(), boss.clone()]).await;
+        let trails = bus.conduct().await;
+        let run_thread = ThreadId::generate();
+        let human = ants_test_support::human();
+        let start = crate::trail::StartRun {
+            trail: ants_proto::TrailSource::Script(
+                "meta = {\"name\": \"t\", \"description\": \"a test\", \"phases\": []}\nawait agent(\"test\", ant=\"dev\")"
+                    .to_owned(),
+            ),
+            args: serde_json::Value::Null,
+            owner: Some(human.clone()),
+            origin: ants_proto::provider::Origin {
+                by: ants_proto::provider::Starter::Human { user: human },
+                channel: None,
+            },
+            thread: run_thread.clone(),
+            limits: ants_proto::TrailLimits::default(),
+            spends_from: None,
+            work_branch: None,
+        };
+        let run = trails.start(start).await.unwrap();
+        let step = Envelope::new(bus.dev.clone(), dev.clone(), "test").as_step(ants_proto::TrailStep {
+            run: run.clone(),
+            call: 1,
+            label: None,
+            schema: None,
+            trail: None,
+            script: None,
+            tip_key: None,
+            bounds: ants_proto::StepBounds { steps: 10, turns: 50, until: chrono::Utc::now(), route: Vec::new() },
+        });
+        let record_only = matches!(state, TestStep::Record);
+        trails.test_step(&run, &step, state).await;
+        if record_only {
+            drop(trails);
+            assert!(bus.conduct().await.unfinished().is_empty(), "only the step's stored record survives");
+        }
+        let (launch, log, _) = fake::launch();
+        let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+        let ctrl_c = Arc::new(Semaphore::new(0));
+        let check = async {
+            bus.send_spent(&carol, &step.thread_id, "stuck", None).await;
+            let notice = next_envelope(&mut to_lead).await;
+            let carried = notice.escalation.as_deref().expect("the escalation");
+            assert_eq!((&carried.stuck, &carried.leader), (&bus.dev, &lead));
+            assert!(bus.ledger.pending(&step.thread_id).await.unwrap().unwrap().deadline.is_some());
+            let member = notice
+                .reply(carol.clone(), "a member cannot settle it", Role::Ant)
+                .unwrap()
+                .with_escalation(Some(carried.clone()));
+            let seq = bus::publish_json(&bus.js, member.subject(), &member, None).await.unwrap();
+            bus.until_acked(seq).await;
+            assert_eq!(bus.ledger.pending(&step.thread_id).await.unwrap().unwrap().renewed_by, None);
+            let answer = notice.reply(lead.clone(), "go on", Role::Ant).unwrap().with_escalation(Some(carried.clone()));
+            let seq = bus::publish_json(&bus.js, answer.subject(), &answer, None).await.unwrap();
+            bus.until_acked(seq).await;
+
+            let pending = bus.ledger.pending(&step.thread_id).await.unwrap().unwrap();
+            assert_eq!(pending.renewed_by, Some(answer.id), "the leader settled this level");
+            assert_eq!(pending.deadline, None, "the answered level cannot climb");
+            assert!(!bus.ledger.deadlines().await.unwrap().contains_key(&step.thread_id));
+            assert_eq!(log.locked().prompted, 0, "the conductor's harness is not prompted");
+            let notes = read_notes(&bus, &run_thread).await;
+            assert!(
+                notes.iter().any(|note| {
+                    note.text.contains("A turn_budget escalation from lead")
+                        && note.text.contains(&step.thread_id.to_string())
+                        && note.text.contains("go on")
+                }),
+                "{notes:?}"
+            );
+            assert!(timeout(QUIET, to_boss.next()).await.is_err());
+            assert!(timeout(QUIET, to_human.next()).await.is_err());
+            ctrl_c.add_permits(1);
+        };
+        tokio::join!(bus.serve(&pool, &ctrl_c), check);
+        assert_eq!(bus.unacked().await, 0);
+    }
+}
+
+#[tokio::test]
+async fn a_human_step_question_is_not_renewed_by_a_revoked_assistant() {
+    use crate::people::humans::TestDevice;
+    use crate::trail::TestStep;
+    use ants_proto::{AssistantGrant, Escalation, EscalationReason, Question, Questions};
+
+    for standing in [false, true] {
+        let Some((mut bus, _)) = Bus::start().await else { return };
+        let (human, assistant) = (ants_test_support::human(), ants(["pa"])[0].clone());
+        let device = TestDevice::default();
+        bus.humans = Registry::new(human.clone()).verifying_grants(Some(device.account()));
+        let at = chrono::Utc::now();
+        let grant = |humans: &Registry, assistant: Option<UserId>, at| {
+            let mut grant = AssistantGrant::new(human.clone(), assistant, at, device.jwt(&human));
+            grant.signature = device.sign(&grant.signed());
+            humans.put_record(&grant.key(), Some(&serde_json::to_vec(&grant).unwrap()));
+        };
+        grant(&bus.humans, Some(assistant.clone()), at);
+        assert!(bus.humans.honours_assistant(&human, &assistant, Some(&human)));
+        let trails = bus.conduct().await;
+        let escalator = Arc::new(bus.escalator());
+        trails.with_escalator(escalator.clone());
+        let run_thread = ThreadId::generate();
+        let start = crate::trail::StartRun {
+            trail: ants_proto::TrailSource::Script(
+                "meta = {\"name\": \"t\", \"description\": \"a test\", \"phases\": []}\nawait human([\"Ship it?\"])"
+                    .to_owned(),
+            ),
+            args: serde_json::Value::Null,
+            owner: Some(human.clone()),
+            origin: ants_proto::provider::Origin {
+                by: ants_proto::provider::Starter::Human { user: human.clone() },
+                channel: None,
+            },
+            thread: run_thread.clone(),
+            limits: ants_proto::TrailLimits::default(),
+            spends_from: None,
+            work_branch: None,
+        };
+        let run = trails.start(start).await.unwrap();
+        let step = Envelope::new(bus.dev.clone(), human.clone(), "Ship it?");
+        trails.test_step(&run, &step, TestStep::Human).await;
+        let question = Question::new("Ship it?", &["yes".to_owned(), "no".to_owned()], true).unwrap();
+        let asked = Envelope::asking(
+            step.thread_id.clone(),
+            bus.dev.clone(),
+            human.clone(),
+            Questions::new(vec![question]).unwrap(),
+        );
+        let escalation = Escalation::new(bus.dev.clone(), step.thread_id.clone(), EscalationReason::Question)
+            .to_assistant(assistant.clone(), human.clone());
+        let deadline = chrono::Utc::now().timestamp_millis() + 60_000;
+        let pending = crate::limits::caps::Pending::of(
+            escalation.clone(),
+            vec![assistant.clone()],
+            Some(deadline),
+            &asked,
+            "Ship it?".to_owned(),
+        );
+        bus.ledger.set_pending(&step.thread_id, Some(pending)).await.unwrap();
+        if !standing {
+            grant(&bus.humans, None, at + chrono::Duration::seconds(1));
+            assert!(!bus.humans.honours_assistant(&human, &assistant, Some(&human)));
+        }
+        let answer = step.reply(assistant.clone(), "yes", Role::Ant).unwrap().with_escalation(Some(escalation));
+        let seq = bus::publish_json(&bus.js, answer.subject(), &answer, None).await.unwrap();
+        let (launch, log, _) = fake::launch();
+        let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+        let ctrl_c = Arc::new(Semaphore::new(0));
+        let check = async {
+            bus.until_acked(seq).await;
+            let pending = bus.ledger.pending(&step.thread_id).await.unwrap();
+            if standing {
+                assert!(pending.is_none(), "the valid assistant answered and ended the human() step's question");
+            } else {
+                let pending = pending.unwrap();
+                assert_eq!((pending.renewed_by, pending.deadline), (None, Some(deadline)));
+                assert!(bus.ledger.deadlines().await.unwrap().contains_key(&step.thread_id));
+                let notes = read_notes(&bus, &run_thread).await;
+                assert!(
+                    notes
+                        .iter()
+                        .any(|note| note.text.contains("A question escalation from pa") && note.text.contains("yes")),
+                    "{notes:?}"
+                );
+            }
+            assert_eq!(log.locked().prompted, 0);
+            ctrl_c.add_permits(1);
+        };
+        tokio::join!(bus.serve(&pool, &ctrl_c), check);
+        assert_eq!(bus.unacked().await, 0);
+    }
+}
+
+#[tokio::test]
+async fn a_conductor_cancels_its_running_step_and_frees_the_harness_without_reprompting() {
+    let Some((bus, mut to_human)) = Bus::start().await else { return };
+    let mut replies = bus.replies().await;
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 1, IDLE);
+    let lead = "lead".parse().unwrap();
+    let step = step_of(&bus, &lead, "stall");
+    let seq = bus::publish_json(&bus.js, step.subject(), &step, None).await.unwrap();
+    let stop = Arc::new(Semaphore::new(0));
+    let check = async {
+        until("the conductor's step to run", || log.locked().prompted == 1).await;
+        assert!(bus.cancels.cancel_step(&step.thread_id, step.id, &lead));
+        let reply = next_envelope(&mut replies).await;
+        assert_eq!((reply.to, reply.in_reply_to), (lead.clone(), Some(step.id)));
+        assert!(reply.text.contains("because its trail run stopped"), "{}", reply.text);
+        bus.until_acked(seq).await;
+        assert!(!bus.cancels.cancel_step(&step.thread_id, step.id, &lead));
+        let thread = ThreadId::generate();
+        bus.send(&thread, "next").await;
+        assert_eq!(next_reply(&mut to_human).await, (thread, "next".to_owned()));
+        stop.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &stop), check);
+    let log = log.locked();
+    assert_eq!((log.prompted, log.cancelled), (2, 1));
+}
+
+#[tokio::test]
+async fn a_conductor_withdraws_its_queued_step_without_prompting_it() {
+    let Some((bus, _)) = Bus::start().await else { return };
+    let mut replies = bus.replies().await;
+    let (launch, log, gate) = fake::launch();
+    let pool = Pool::new(launch, SessionStore::memory(), 1, IDLE);
+    let lead = "lead".parse().unwrap();
+    let first = step_of(&bus, &lead, "hold first");
+    let mut queued = step_of(&bus, &lead, "never");
+    queued.thread_id = first.thread_id.clone();
+    bus::publish_json(&bus.js, first.subject(), &first, None).await.unwrap();
+    let seq = bus::publish_json(&bus.js, queued.subject(), &queued, None).await.unwrap();
+    let stop = Arc::new(Semaphore::new(0));
+    let check = async {
+        until("the first step to run", || log.locked().prompted == 1).await;
+        assert!(!bus.cancels.cancel_step(&queued.thread_id, queued.id, &lead));
+        let marks = crate::delivery::attempts::Attempts::new(bus.markers.clone(), bus.dev.clone());
+        assert_eq!(marks.withdraw(&queued.id, &lead, None).await.unwrap(), None);
+        gate.add_permits(1);
+        let reply = next_envelope(&mut replies).await;
+        assert_eq!(reply.in_reply_to, Some(first.id));
+        let withdrawn = next_envelope(&mut replies).await;
+        assert_eq!(withdrawn.in_reply_to, Some(queued.id));
+        assert!(withdrawn.text.contains("Withdrawn by lead"), "{}", withdrawn.text);
+        bus.until_acked(seq).await;
+        stop.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &stop), check);
+    assert_eq!(log.locked().prompts, ["hold first"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelling_a_running_step_keeps_its_worktree_and_uncommitted_changes() {
+    use crate::test_support::{repo, run};
+
+    let Some(repo) = repo("trail-stop-worktree") else { return };
+    let Some((bus, _)) = Bus::start().await else { return };
+    let mut replies = bus.replies().await;
+    let home = repo.parent().unwrap().join("home");
+    let worktrees = Worktrees::find(&bus.dev, &repo, &home).await.unwrap();
+    let (launch, log, _) = fake::launch();
+    let pool = Pool::new(launch.in_dir(repo.clone()), SessionStore::memory(), 1, IDLE).with_worktrees(worktrees);
+    let lead = "lead".parse().unwrap();
+    let step = step_of(&bus, &lead, "stall");
+    let path = home.join("worktrees").join(step.thread_id.as_str());
+    bus::publish_json(&bus.js, step.subject(), &step, None).await.unwrap();
+    let stop = Arc::new(Semaphore::new(0));
+    let check = async {
+        until("the step to run in its worktree", || log.locked().prompted == 1).await;
+        assert_eq!(log.locked().cwds.as_slice(), [path.as_path()]);
+        std::fs::write(path.join("sub/file"), "uncommitted").unwrap();
+        std::fs::write(path.join("untracked"), "also kept").unwrap();
+        assert!(bus.cancels.cancel_step(&step.thread_id, step.id, &lead));
+        let reply = next_envelope(&mut replies).await;
+        assert!(reply.text.contains("because its trail run stopped"), "{}", reply.text);
+        assert_eq!(std::fs::read_to_string(path.join("sub/file")).unwrap(), "uncommitted");
+        assert_eq!(std::fs::read_to_string(path.join("untracked")).unwrap(), "also kept");
+        assert!(run(&repo, &["worktree", "list", "--porcelain"]).contains(path.to_str().unwrap()));
+        stop.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &stop), check);
+    assert_eq!(log.locked().cancelled, 1);
+}
+
+#[tokio::test]
 async fn a_step_to_a_capped_ant_or_out_of_turns_is_turned_away_with_a_notice_to_its_conductor() {
     let Some((mut bus, mut to_human)) = Bus::start().await else { return };
     bus.ledger = Arc::new(Ledger::memory(bus.dev.clone(), Caps { daily_tokens: Some(1), ..Caps::default() }));
