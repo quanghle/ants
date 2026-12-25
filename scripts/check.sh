@@ -4,7 +4,8 @@
 # rustdoc, the test suite with JetStream v2 ack and flow control, cargo-deny and,
 # with --footprint, the release build and the idle footprint check, all with lint and rustdoc warnings fatal. The builds
 # first wait for one of the machine's check slots (scripts/check-slot.sh): at most ANTS_CHECK_SLOTS (default 3) checks
-# build at once, ANTS_CHECK_SLOTS=0 skipping the wait.
+# build at once, ANTS_CHECK_SLOTS=0 skipping the wait. Unix raises the soft open-file limit to at least 10240 when
+# allowed, so default test-thread counts do not inherit launchd's 256.
 #
 #   scripts/check.sh               # every check but the release build and footprint; stops at the first failure
 #   scripts/check.sh --footprint   # also `cargo build --release` and scripts/footprint.sh
@@ -52,6 +53,9 @@ done
 cd "$(dirname "$0")/.."
 
 export CARGO_BUILD_WARNINGS=deny
+# shellcheck source=check-open-files.sh
+. scripts/check-open-files.sh
+raise_check_open_files
 
 # The target/ dirs of the ants' worktrees and of this checkout with nothing written in the last hour, with their sizes.
 idle_targets() {
@@ -132,6 +136,7 @@ footprint_unmeasurable() {
 }
 
 run scripts/test-check-disk.sh
+run scripts/test-check-open-files.sh
 run scripts/test-release-notes.sh
 run scripts/test-check-slot.sh
 run scripts/test-ci-workspace.sh

@@ -696,3 +696,12 @@ launchctl bootstrap "gui/$(id -u)" "$dir/job.plist"
 killed before its end leaves no exit file and stays loaded: `launchctl bootout "gui/$(id -u)/$label"` unloads it. The
 checkout builds from scratch in its own `target/`. On Linux, `systemd-run --user --unit "$label" …` serves the same
 purpose.
+
+The tracked `scripts/ants-build COMMAND [ARG ...]` runs a command in the current checkout as a one-shot macOS job
+without a separate checkout; it prints `~/Library/Logs/ants/builds/job-*/`, where `output.log` is live and `exit` is
+written atomically once the command ends. Install it as `~/.local/bin/ants-build` with
+`install -m 755 scripts/ants-build ~/.local/bin/ants-build` to use it outside the checkout. Its plist sets the soft
+open-file limit to 10240 (launchd otherwise supplies 256); `scripts/check.sh` also raises a low soft limit to 10240
+when the hard limit allows, or to the hard limit if lower, without lowering an existing limit. This leaves the default
+number of test threads unchanged: each concurrent Tokio runtime and Git subprocess takes descriptors, and 256 can fail
+with `EMFILE`.

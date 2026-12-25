@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Start a detached macOS build; its log and atomic exit file live under ~/Library/Logs/ants/builds."""
+
+import os
+from pathlib import Path
+import plistlib
+import subprocess
+import sys
+import tempfile
+
+
+OPEN_FILES = 10240
+ENVIRONMENT = (
+    "PATH", "CARGO_HOME", "CARGO_BUILD_JOBS", "CARGO_TARGET_DIR", "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN", "RUSTC_WRAPPER", "ANTS_RUSTC_SLOTS",
+)
+WRAPPER = """\
+run=$1
+service=$2
+shift 2
+"$@"
+rc=$?
+printf '%s\\n' "$rc" > "$run/exit.tmp" && mv "$run/exit.tmp" "$run/exit"
+/bin/launchctl bootout "$service"
+exit "$rc"
+"""
+
+
+def job(label, run, service, command, directory, environment):
+    return {
+        "Label": label,
+        "ProcessType": "Interactive",
+        "RunAtLoad": True,
+        "KeepAlive": False,
+        "WorkingDirectory": directory,
+        "ProgramArguments": ["/bin/sh", "-c", WRAPPER, label, str(run), service, *command],
+        "EnvironmentVariables": {k: environment[k] for k in ENVIRONMENT if k in environment},
+        "SoftResourceLimits": {"NumberOfFiles": OPEN_FILES},
+        "StandardOutPath": str(run / "output.log"),
+        "StandardErrorPath": str(run / "output.log"),
+    }
+
+
+def main(args):
+    if not args:
+        sys.exit("Usage: ants-build COMMAND [ARG ...]")
+    root = Path.home() / "Library/Logs/ants/builds"
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    run = Path(tempfile.mkdtemp(prefix="job-", dir=root))
+    label = "local.ants.build." + run.name
+    domain = f"gui/{os.getuid()}"
+    service = f"{domain}/{label}"
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "job.plist"
+        path.write_bytes(plistlib.dumps(job(label, run, service, args, os.getcwd(), os.environ)))
+        subprocess.run(["/bin/launchctl", "bootstrap", domain, str(path)], check=True)
+    print(run)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
