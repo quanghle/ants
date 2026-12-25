@@ -91,9 +91,10 @@ Evaluates in v1:                                            Emits (already grant
   today in `ants signer` and transfers cleanly to standalone `ants keeper` under `ants-qg9.9`
   ([accounts.md](accounts.md)).
 - **Zero colony ACL expansion to keeper in v1.** `Permissions::for_task_keeper()`
-  (`crates/ants-proto/src/permissions/services.rs:255-292`) does not read `COLONY_BUCKET`. Running Plane A in lead
+  (`crates/ants-proto/src/permissions/services.rs`) reads single `COLONY_BUCKET` entries by exact key, for the
+  `dispatch` of reviewers (ants-6h6). It can neither watch the bucket nor write to it. Running Plane A in lead
   daemons keeps v1 ACL-neutral. Post-`ants-qg9.9`, Plane A may optionally centralize in `ants keeper` by granting it
-  read-only `COLONY_BUCKET` access without changing the shared evidence schema or detector logic.
+  read-only access to all of `COLONY_BUCKET` without changing the shared evidence schema or detector logic.
 - **Shared server-clock helper.** Extract `server_now(js, stream_name)` from
   `crates/ants-daemon/src/tasks/keeper/forge/state.rs:197-209`:
   - Plane A queries `$JS.API.STREAM.INFO.KV_ants_tasks` (already granted at `permissions/user.rs:304`).
