@@ -595,7 +595,9 @@ External ACP harness child processes run outside the daemon's own memory budget.
 `scripts/check.sh` builds only while holding one of the machine's check slots, so that several checkouts on one host
 (the worktrees of several ants, a reserved run) do not all build at once. Before its first build, it waits for one of
 `ANTS_CHECK_SLOTS` slots (default `3`; `0` skips the wait). Runs are served first-come, first-served, and a waiting run
-prints the slots' holders: their PID, how long they have held the slot and what they run.
+prints the slots' holders: their PID, `held M min` since each took its slot and what they run. It also prints its own
+`waiting M min` since it queued. `--status` shows those same ages for every holder and waiter; taking a slot starts a
+fresh holder age, not the age of time already spent in the queue.
 
 Before the checks, `scripts/check.sh` refuses to build below `ANTS_CHECK_DISK_FLOOR_PERCENT` (default `15`) or
 `ANTS_CHECK_DISK_FLOOR_GB` (default `50`), whichever asks more. It only lists idle `target/` directories; it deletes

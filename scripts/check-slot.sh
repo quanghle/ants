@@ -262,17 +262,34 @@ slot_count() {
     echo $n
 }
 
+# The whole minutes since a recorded Unix time, at least zero if the clock moved back.
+slot_age() {
+    local since=${1:-} now=${2:-$(date +%s)}
+    since=${since:-$now}
+    [ "$since" -le "$now" ] || since=$now
+    echo $(((now - since) / 60))
+}
+
+# The time recorded on an entry's third line.
+slot_since() {
+    local pid lstart since
+    { read -r pid && read -r lstart && read -r since; } 2>/dev/null <"$1" || return 1
+    [ -n "$since" ] || return 1
+    echo "$since"
+}
+
 # One line per entry of slots/ or queue/ ($1): PID, since when, and what it runs; with $2 set, an entry whose process
 # is dead is marked so.
 slot_list() {
-    local f pid lstart since what now mark
+    local f pid lstart since what now mark age
     now=$(date +%s)
+    case "$1" in slots) age=held ;; queue) age=waiting ;; esac
     for f in "$slot_dir/$1"/*; do
         [ -f "$f" ] || continue
-        pid= since=$now what= mark=
+        pid= lstart= since=$now what= mark=
         { read -r pid && read -r lstart && read -r since && read -r what; } 2>/dev/null <"$f" || true
         if [ -n "${2:-}" ] && [ -n "$pid" ] && slot_dead "$pid" "$lstart"; then mark=' (dead)'; fi
-        printf '  pid %s, %s min: %s%s\n' "$pid" "$(((now - since) / 60))" "$what" "$mark"
+        printf '  pid %s, %s %s min: %s%s\n' "$pid" "$age" "$(slot_age "$since" "$now")" "$what" "$mark"
     done
 }
 
@@ -304,6 +321,7 @@ slot_release() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
     [ -z "$slot_ticket" ] || rm -f "$slot_dir/slots/$slot_ticket" "$slot_dir/queue/$slot_ticket"
+    rm -f "$slot_dir/slot-new.$$"
     slot_unlock
     rm -f "$slot_dir/lock-owner.$$" "$slot_dir/lock-owner.new.$$"
     slot_ticket=
@@ -311,7 +329,7 @@ slot_release() {
 
 # Waits for a slot, first-come, first-served, and holds it until the shell exits. $1 says what runs, for the list.
 slot_acquire() {
-    local what=${1:-$PWD} next head taken shown= view f polls=0
+    local what=${1:-$PWD} next head taken shown= view f queued polls=0
     case "$slot_n" in
     '' | *[!0-9]*) slot_say "ANTS_CHECK_SLOTS must be a number, not '$slot_n'"; return 1 ;;
     esac
@@ -361,13 +379,24 @@ slot_acquire() {
             done
             taken=$(slot_count slots)
             if [ "$head" = "$slot_ticket" ] && [ "$taken" -lt "$slot_n" ]; then
-                mv "$slot_dir/queue/$slot_ticket" "$slot_dir/slots/$slot_ticket"
+                # A queued timestamp is not a held timestamp. Replace the entry whole, then move it between the
+                # queue and slots atomically; readers see either the complete queue entry or the complete slot.
+                if ! printf '%s\n%s\n%s\n%s\n' "$$" "$slot_me_lstart" "$(date +%s)" "$what" >"$slot_dir/slot-new.$$" ||
+                    ! mv -f "$slot_dir/slot-new.$$" "$slot_dir/queue/$slot_ticket" ||
+                    ! mv -f "$slot_dir/queue/$slot_ticket" "$slot_dir/slots/$slot_ticket"; then
+                    rm -f "$slot_dir/slot-new.$$"
+                    slot_unlock
+                    slot_say "cannot record the take time for $slot_ticket"
+                    return 1
+                fi
                 slot_unlock
                 break
             fi
             slot_unlock
         fi
-        view=$(slot_list slots; printf 'ahead in the queue: %s\n' "$(($(ls "$slot_dir/queue" | sed -n "/^$slot_ticket\$/q;p" | wc -l)))")
+        queued=$(slot_since "$slot_dir/queue/$slot_ticket") || { slot_say "cannot read the queue time for $slot_ticket"; return 1; }
+        view=$(slot_list slots; printf 'ahead in the queue: %s (waiting %s min)\n' \
+            "$(($(ls "$slot_dir/queue" | sed -n "/^$slot_ticket\$/q;p" | wc -l)))" "$(slot_age "$queued")")
         if [ "$view" != "$shown" ]; then
             slot_say "waiting for a check slot ($taken of $slot_n taken), held by:"
             printf '%s\n' "$view" >&2

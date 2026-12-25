@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests of scripts/check-slot.sh, the machine-wide check slots: at most N runs hold a slot, the next waits and starts
 # when one frees, waiters are served in arrival order, waiters behind a held slot take the lock only to queue, a killed
-# holder's slot is reclaimed, a signal releases a slot and a queue entry, also a signal to the process group while it
+# holder's slot is reclaimed, holder and waiter ages start at acquisition and queueing respectively, a signal releases
+# a slot and a queue entry, also a signal to the process group while it
 # takes the lock, and ends a waiter at once while a live process holds the lock, a waiter with another TZ and locale sees
 # a live holder alive, the gate stops where ps cannot run, a nested run takes no second slot, and ANTS_CHECK_SLOTS=0
 # skips the gate; a command keeps SIGINT and ends with its process group. The slot directory's lock: an older gate's
@@ -68,6 +69,20 @@ finish() { touch "$work/$1.done"; }
 queued() { [ "$(ls "$ANTS_CHECK_SLOT_DIR/queue" 2>/dev/null | wc -l)" -eq "$1" ]; }
 held() { [ "$(ls "$ANTS_CHECK_SLOT_DIR/slots" 2>/dev/null | wc -l)" -eq "$1" ]; }
 gone() { ! kill -0 "$1" 2>/dev/null; }
+entry() {
+    local f
+    for f in "$ANTS_CHECK_SLOT_DIR/$1"/*; do
+        [ -f "$f" ] && [ "$(head -n 1 "$f")" = "$2" ] && { echo "$f"; return 0; }
+    done
+    return 1
+}
+entry_since() { sed -n '3p' "$1"; }
+set_entry_since() {
+    bash -c '. "$1"; slot_lock
+        awk -v since="$3" "NR == 3 { \$0 = since } { print }" "$2" >"$slot_dir/entry.new.$$" &&
+            mv -f "$slot_dir/entry.new.$$" "$2"
+        status=$?; slot_unlock; exit "$status"' timestamp "$gate" "$1" "$2"
+}
 
 # Disabled: no slot directory is made.
 ANTS_CHECK_SLOTS=0 "$gate" true || fail "ANTS_CHECK_SLOTS=0 does not run the command"
@@ -83,18 +98,72 @@ ANTS_CHECK_SLOTS=1 "$gate" sh -c 'exit 7' || status=$?
 export ANTS_CHECK_SLOTS=3
 start a; start b; start c
 until_true started a && until_true started b && until_true started c || fail "three runs did not all start"
+a_pid=${pids[${#pids[@]} - 3]} b_pid=${pids[${#pids[@]} - 2]} c_pid=${pids[${#pids[@]} - 1]}
+now=$(date +%s)
+set_entry_since "$(entry slots "$a_pid")" "$((now - 120))"
+set_entry_since "$(entry slots "$b_pid")" "$((now - 300))"
 start d
+d_pid=${pids[${#pids[@]} - 1]}
 until_true queued 1 || fail "the fourth run is not queued"
 sleep 0.5
 started d && fail "a fourth run started while three slots were held"
 until_true grep -q 'waiting for a check slot (3 of 3 taken)' "$work/d.log" || fail "the waiting run does not say so"
 until_true eval '[ "$(grep -c "  pid " "$work/d.log")" -ge 3 ]' || fail "the waiting run does not list the three holders"
+for holder in "$a_pid, held 2 min" "$b_pid, held 5 min" "$c_pid, held 0 min"; do
+    grep -q "pid $holder:" "$work/d.log" || fail "the waiting run does not show the holder's age: $holder"
+done
+grep -q 'ahead in the queue: 0 (waiting 0 min)' "$work/d.log" || fail "the waiting run does not show its own fresh age"
 status_out=$("$gate" --status)
 grep -q 'slots: 3 of 3 taken' <<<"$status_out" || fail "--status does not show three slots taken"
+for holder in "$a_pid, held 2 min" "$b_pid, held 5 min" "$c_pid, held 0 min"; do
+    grep -q "pid $holder:" <<<"$status_out" || fail "--status does not show the holder's age: $holder"
+done
+grep -q "pid $d_pid, waiting 0 min:" <<<"$status_out" || fail "--status does not show the fresh waiter's age"
 finish b
 until_true started d || fail "the fourth run did not start when a slot freed"
+status_out=$("$gate" --status)
+grep -q "pid $d_pid, held 0 min:" <<<"$status_out" || fail "--status does not show a fresh holder's age"
 finish a; finish c; finish d
 until_true held 0 || fail "finished runs left slots behind"
+
+# A run queued for several minutes starts a fresh holder age when it takes a slot; later polls keep that acquisition time.
+export ANTS_CHECK_SLOTS=1
+start older
+until_true started older || fail "the older holder did not start"
+start aged
+aged_pid=${pids[${#pids[@]} - 1]}
+until_true queued 1 || fail "the aging waiter did not queue"
+aged_queue=$(entry queue "$aged_pid")
+queued_at=$(entry_since "$aged_queue")
+now=$(date +%s)
+[ "$queued_at" -le "$now" ] && [ "$queued_at" -ge $((now - 10)) ] || fail "the queue timestamp is not fresh: $queued_at"
+set_entry_since "$aged_queue" "$((now - 420))"
+until_true grep -q 'ahead in the queue: 0 (waiting 7 min)' "$work/aged.log" ||
+    fail "the waiting run did not report the age since queueing"
+status_out=$("$gate" --status)
+grep -q "pid $aged_pid, waiting 7 min:" <<<"$status_out" || fail "--status did not report the age since queueing"
+finish older
+until_true started aged || fail "the aging waiter did not take the freed slot"
+aged_slot=$(entry slots "$aged_pid")
+acquired_at=$(entry_since "$aged_slot")
+[ "$acquired_at" -ge "$now" ] && [ "$acquired_at" -le "$(date +%s)" ] ||
+    fail "the holder timestamp $acquired_at was not reset to its acquisition time"
+status_out=$("$gate" --status)
+grep -q "pid $aged_pid, held 0 min:" <<<"$status_out" || fail "the holder retained its queue age"
+start following
+following_pid=${pids[${#pids[@]} - 1]}
+until_true queued 1 || fail "the following waiter did not queue"
+until_true grep -q "pid $aged_pid, held 0 min:" "$work/following.log" ||
+    fail "the next waiter did not see the holder's fresh acquisition age"
+sleep 0.5
+status_out=$("$gate" --status)
+grep -q "pid $aged_pid, held 0 min:" <<<"$status_out" || fail "the holder age changed on another poll"
+grep -q "pid $following_pid, waiting 0 min:" <<<"$status_out" || fail "the following waiter did not start at 0 minutes"
+[ "$(entry_since "$aged_slot")" = "$acquired_at" ] || fail "another poll changed the acquisition timestamp"
+finish aged
+until_true started following || fail "the following waiter did not start"
+finish following
+until_true held 0 || fail "the aging waiter left its slot behind"
 
 # The gate leaves SIGINT at its default for the command, although it starts it asynchronously. A shell cannot trap a
 # signal ignored on entry; the command must be able to interrupt itself.
@@ -746,7 +815,7 @@ shell_errors "$work/gone.log" && fail "a taker whose owner file was removed prin
 dead=$(sh -c 'echo $$')
 printf '%s\nThu Jan  1 00:00:00 2020\n%s\ngone\n' "$dead" "$(date +%s)" >"$ANTS_CHECK_SLOT_DIR/queue/999999999999"
 status_out=$("$gate" --status)
-grep -q "pid $dead, 0 min: gone (dead)" <<<"$status_out" || fail "--status does not mark a dead waiter: $status_out"
+grep -q "pid $dead, waiting 0 min: gone (dead)" <<<"$status_out" || fail "--status does not mark a dead waiter: $status_out"
 grep -q 'queue: 0 waiting' <<<"$status_out" || fail "--status counts a dead waiter: $status_out"
 "$gate" true >"$work/dead-waiter.log" 2>&1 || fail "a run beside a dead waiter failed"
 queued 0 || fail "a dead waiter's queue entry was not reclaimed"
