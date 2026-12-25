@@ -647,7 +647,8 @@ holder that keeps the lock for 10 seconds (stopped, or its `ps` hanging) says on
 `scripts/test-check-slot.sh` tests the gate in a throwaway directory, and with `ANTS_STRESS` set, many processes
 contending for its lock. Its signal tests coordinate each lock stall by PID, rather than relying on a delay; if the
 gate exits before the requested stall, they report its status, launch diagnostics and disk capacity separately from
-the gate's log.
+the gate's log. The mutual-exclusion case waits for at least 10 completed lock cycles and a broken lock after its
+kills, rather than assuming a fixed delay gives the lockers enough time.
 
 ### Running a gated check in the background
 

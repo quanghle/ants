@@ -582,10 +582,15 @@ fi
 # others race to break their locks. Each locker runs under a supervisor that reaps it and starts another. By default 4
 # lockers, 5 waiters and 6 kills; with ANTS_STRESS, 8 lockers, 15 waiters and 25 kills. A locker writes the counter
 # through a file of its own renamed over it, so a kill mid-write leaves the old value or the new, never an empty one.
+# At least 10 completed iterations and a broken lock are observed before stopping the lockers, not assumed from a sleep.
 if [ "${ANTS_STRESS:-0}" != 0 ]; then mx_lockers=8 mx_polls=15 mx_kills=25; else mx_lockers=4 mx_polls=5 mx_kills=6; fi
+mx_min=10
 echo 0 >"$work/counter"
 : >"$work/violations"
 : >"$work/killed"
+: >"$work/iterations"
+locker_iterations() { wc -l <"$work/iterations"; }
+locker_minimum() { [ "$(locker_iterations)" -ge "$mx_min" ]; }
 locker='
     . "$1"
     while :; do
@@ -598,7 +603,7 @@ locker='
         echo 0 >"$2/counter.$$" && mv -f "$2/counter.$$" "$2/counter"
         echo "$$ leave" >>"$2/events"
         slot_unlock
-        echo >>"$2/locker.$$.n"
+        echo >>"$2/iterations"
         [ ! -f "$2/stop" ] || exit 0
     done'
 lockers=()
@@ -624,14 +629,15 @@ for i in $(seq $mx_kills); do
     echo "test kills $c" >>"$work/events"
     kill -9 "$c" 2>/dev/null && kills=$((kills + 1))
 done
-sleep 2
+wait_tenths=100 until_true locker_minimum ||
+    fail "the lockers took the lock only $(locker_iterations) times in 10 s (minimum $mx_min)"
+wait_tenths=100 until_true grep -q 'broke the lock of dead pid' "$work"/locker*.log "$work"/poll*.log 2>/dev/null ||
+    fail "no killed locker's lock was broken in 10 s"
 touch "$work/stop"
 for p in "${lockers[@]}"; do wait "$p" || fail "a locker's supervisor failed"; done
 [ ! -s "$work/violations" ] ||
     fail "two processes held the lock at once: $(head -n 5 "$work/violations"); each take, release and break is in $work/events"
 [ $kills -ge $((mx_kills * 4 / 5)) ] || fail "only $kills of $mx_kills lockers were killed holding the lock"
-[ "$(cat "$work"/locker.*.n | wc -l)" -ge 10 ] || fail "the lockers took the lock only $(cat "$work"/locker.*.n | wc -l) times"
-grep -q 'broke the lock of dead pid' "$work"/locker*.log "$work"/poll*.log || fail "no killed locker's lock was broken"
 shell_errors "$work"/locker*.log "$work"/poll*.log && fail "a shell error under the lock's handoffs"
 grep -l 'cannot take' "$work"/poll*.log && fail "a waiter gave up on the lock beside the lockers"
 finish mx; finish my; finish mz
