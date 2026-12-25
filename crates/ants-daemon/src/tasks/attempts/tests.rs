@@ -218,6 +218,7 @@ async fn a_turn_ending_with_nothing_declared_prompts_once_more_then_stalls_even_
     for tool in ["task_done", "task_wait", "task_release"] {
         assert!(sent[0].text.contains(tool), "names {tool}: {}", sent[0].text);
     }
+    assert!(sent[0].text.contains("complete declares nothing; it is not a declaration."), "{}", sent[0].text);
     let history = fx.task(&task).await;
     assert_eq!(history.task.state, TaskState::Active, "still worked on");
     let noted = history

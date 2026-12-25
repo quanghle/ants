@@ -143,8 +143,8 @@ pub(super) async fn trails(bus: Bus<'_>, services: &Services, cancels: super::Ca
         Ok(trails) => {
             trails.with_escalator(services.escalator.clone());
             trails.with_cancels(cancels);
-            trails.restore().await;
             services.mcp.with_trails(trails.clone());
+            trails.restore().await;
             Some(trails)
         }
         Err(e) => {

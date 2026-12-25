@@ -16,6 +16,14 @@ fn script(description: &str) -> String {
 
 /// The trails `dev-a` conducts, its saved trails in the hub `server` runs.
 pub(super) async fn conducting(server: &NatsServer) -> (Trails, async_nats::jetstream::Context) {
+    conducting_with_worker(server, PathBuf::from("ants")).await
+}
+
+pub(super) async fn conducting_waited(server: &NatsServer) -> (Trails, async_nats::jetstream::Context) {
+    conducting_with_worker(server, worker()).await
+}
+
+async fn conducting_with_worker(server: &NatsServer, worker: PathBuf) -> (Trails, async_nats::jetstream::Context) {
     let (client, js) = crate::bus::connect(&server.url, None, None, &user("dev-a"), "test").await.unwrap();
     let configs = [
         crate::hub::trails_config(),
@@ -34,7 +42,7 @@ pub(super) async fn conducting(server: &NatsServer) -> (Trails, async_nats::jets
         js_domain: None,
         client,
         ant: user("dev-a"),
-        worker: PathBuf::from("ants"),
+        worker,
         trails_dir: None,
         humans: Registry::new(ants_test_support::human()),
         colony,
@@ -46,6 +54,22 @@ pub(super) async fn conducting(server: &NatsServer) -> (Trails, async_nats::jets
         pause: crate::pause::Pause::new(false),
     };
     (Trails::new(conducting).await.unwrap(), js)
+}
+
+fn worker() -> PathBuf {
+    let name = format!("ants-node{}", std::env::consts::EXE_SUFFIX);
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(path) = exe.ancestors().map(|dir| dir.join(&name)).find(|path| path.is_file())
+    {
+        return path;
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        let name = format!("ants{}", std::env::consts::EXE_SUFFIX);
+        if let Some(path) = std::env::split_paths(&paths).map(|dir| dir.join(&name)).find(|path| path.is_file()) {
+            return path;
+        }
+    }
+    panic!("no ants worker: build ants-node or put ants on PATH");
 }
 
 /// A sage's trail finding citing `thread`, suggesting trail `name` described as `description`.

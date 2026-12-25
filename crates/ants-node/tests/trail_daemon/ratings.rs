@@ -3,8 +3,9 @@
 //! the saved trails for a task by their ratings.
 
 use ants_proto::{
-    RatingOutcome, TRAIL_RATINGS_BUCKET, TRAIL_TIPS_BUCKET, TRAILS_BUCKET, TrailRating, TrailRunIndex, WEBHOOK_ALLOW,
-    script_sha256, trail_rating_key, trail_runs_index_key,
+    AntIdentity, Assignee, Board, HumanEntry, RatingOutcome, Requester, TRAIL_RATINGS_BUCKET, TRAIL_TIPS_BUCKET,
+    TRAILS_BUCKET, TaskChange, TaskDraft, TaskId, TaskOp, TaskOutcome, TaskRequest, Team, TeamDirectory, TrailRating,
+    TrailRunIndex, WEBHOOK_ALLOW, script_sha256, trail_rating_key, trail_runs_index_key,
 };
 
 use super::*;
@@ -31,6 +32,11 @@ async fn rate(client: &Client, run: &RunId, outcome: &str, task: &str, why: &str
     call(client, "rate_trail", json!({"run": run.as_str(), "outcome": outcome, "task": task, "why": why})).await
 }
 
+fn assert_turn_guidance(text: &str) {
+    assert!(text.contains("After rating, end the turn with complete: nothing needs a reply."), "{text}");
+    assert!(!text.contains("task_done"), "{text}");
+}
+
 /// The ids of the runs whose end lists `index`, `lead`'s.
 async fn listed(js: &async_nats::jetstream::Context) -> Vec<RunId> {
     let kv = DirectKv::new(js, None, TRAIL_RUNS_BUCKET).await.unwrap();
@@ -53,6 +59,201 @@ impl Conductor {
     async fn invites_not(&mut self, run: &RunId) -> bool {
         assert!(self.sends_no_step().await);
         !self.invited.iter().any(|invited| invited.text.starts_with(&format!("[ants] Run {run} ")))
+    }
+}
+
+async fn rating_tasks(lead: &Conductor) -> (ants_daemon::tasks::Stores, ants_daemon::tasks::keeper::Asker) {
+    for config in [hub::tasks_config(), hub::boards_config(), hub::task_queue_config(), hub::teams_config()] {
+        lead.js.create_stream(config).await.unwrap();
+    }
+    hub::ensure_bucket(&lead.js, hub::Object::Humans).await.unwrap();
+    hub::ensure_bucket(&lead.js, hub::Object::Identities).await.unwrap();
+    let stores = ants_daemon::tasks::Stores::open(&lead.js, None).await.unwrap();
+    let human = ants_test_support::human();
+    let entry = HumanEntry::new(human.clone());
+    stores.humans.put(entry.key(), serde_json::to_vec(&entry).unwrap()).await.unwrap();
+    let lead_ant = ant("lead");
+    let identity = AntIdentity::new(lead_ant.clone(), "lead-id".to_owned(), chrono::Utc::now());
+    stores.identities.put(lead_ant.as_str(), serde_json::to_vec(&identity).unwrap()).await.unwrap();
+    let mut teams = TeamDirectory::default();
+    teams.create(Team::new(ant("team"), lead_ant, human.clone()), None).unwrap();
+    ants_daemon::teams::write(&stores.teams, &teams, 0).await.unwrap();
+    let board = Board {
+        prefix: "sq".parse().unwrap(),
+        title: "Squid".to_owned(),
+        description: None,
+        team: ant("team"),
+        owner: human.clone(),
+        created_by: human,
+        created_at: chrono::Utc::now(),
+        paused: None,
+        reviews: Vec::new(),
+        channel: None,
+    };
+    stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
+    let asker = ants_daemon::tasks::keeper::Asker::local(lead.client.clone(), &lead.js, None).await.unwrap();
+    (stores, asker)
+}
+
+async fn rating_task(asker: &ants_daemon::tasks::keeper::Asker, thread: &ThreadId) -> TaskId {
+    let draft = TaskDraft { assignee: Some(Assignee::Ant { ant: ant("lead") }), ..TaskDraft::new("Rate a trail", 2) };
+    let create = TaskRequest::new(
+        &Requester::Human(ants_test_support::human()),
+        TaskOp::Create { board: "sq".parse().unwrap(), parent: None, draft },
+    );
+    let Some(TaskOutcome::Applied { task, .. }) = asker.ask(&create).await.unwrap() else { panic!("not created") };
+    let change = TaskChange::AttemptStarted {
+        ant: ant("lead"),
+        thread: thread.clone(),
+        machine: "m1".parse().unwrap(),
+        trails: Default::default(),
+        channel: None,
+        focus_seq: None,
+    };
+    let start = TaskRequest::new(&Requester::Ant(ant("lead")), TaskOp::Change { task: task.clone(), change });
+    assert!(matches!(asker.ask(&start).await.unwrap(), Some(TaskOutcome::Applied { .. })));
+    task
+}
+
+#[tokio::test]
+async fn rating_invitations_and_waited_answers_declare_live_tasks_and_ordinary_threads_need_no_reply() {
+    let Some(server) = NatsServer::start() else { return };
+    init(&server).await;
+    let dir = scratch_dir("trail-rating-task");
+    let mut lead = conductor(&server, &ants_binary(), Vec::new()).await;
+    let (stores, asker) = rating_tasks(&lead).await;
+    let mcp = lead_mcp(&dir, &lead.js, &lead.trails).await;
+    mcp.with_tasks(ants_daemon::mcp::TaskAccess::local(stores, lead.client.clone(), lead.js.clone(), None));
+    let human = ants_test_support::human();
+    let current = Envelope::new(human.clone(), ant("lead"), "rate").with_owner(Some(human.clone()));
+    let ordinary = Envelope::new(human.clone(), ant("lead"), "ordinary").with_owner(Some(human));
+    let task = rating_task(&asker, &current.thread_id).await;
+
+    let run = lead.start_on("1\n", TrailLimits::default(), current.thread_id.clone()).await;
+    assert_eq!(lead.ended(&run).await, RunState::Done { result: json!(1) });
+    let invited = lead.invitation_of(&run).await;
+    assert!(
+        invited.text.contains("After rating, declare where the task stands: task_done, task_wait or task_release."),
+        "{}",
+        invited.text
+    );
+    assert!(invited.text.contains("complete is not a task declaration"), "{}", invited.text);
+    assert!(!invited.text.contains("nothing needs a reply"), "{}", invited.text);
+
+    let kv = lead.js.get_key_value(TRAIL_RUNS_BUCKET).await.unwrap();
+    let index = TrailRunIndex { runs: vec![run.clone()] };
+    kv.put(trail_runs_index_key(&ant("lead")), serde_json::to_vec(&index).unwrap().into()).await.unwrap();
+    drop(lead);
+    let mut lead = conductor(&server, &ants_binary(), Vec::new()).await;
+    let resent = lead.invitation_of(&run).await;
+    assert_eq!(resent.id, invited.id);
+    assert!(
+        resent.text.contains("After rating, declare where the task stands: task_done, task_wait or task_release."),
+        "{}",
+        resent.text
+    );
+    assert!(!resent.text.contains("nothing needs a reply"), "{}", resent.text);
+    let mcp = lead_mcp(&dir, &lead.js, &lead.trails).await;
+    mcp.with_tasks(ants_daemon::mcp::TaskAccess::local(
+        ants_daemon::tasks::Stores::open(&lead.js, None).await.unwrap(),
+        lead.client.clone(),
+        lead.js.clone(),
+        None,
+    ));
+    let (client, _turn) = handling(&mcp, &current).await;
+    let (other, _other_turn) = handling(&mcp, &ordinary).await;
+    let (ok, status) = call(&client, "trail_status", json!({"run": run.as_str()})).await;
+    assert!(ok && status.contains("rate_trail(run: ") && !status.contains("After rating"), "{status}");
+
+    let (ok, text) = run_trail(&client, json!({"script": format!("{META}1\n"), "wait": true})).await;
+    assert!(ok && text.contains("is done."), "{text}");
+    assert!(
+        text.contains("After rating, declare where the task stands: task_done, task_wait or task_release."),
+        "{text}"
+    );
+    assert!(text.contains("complete is not a task declaration"), "{text}");
+    let waited = ended_run(&text);
+    assert!(lead.invites_not(&waited).await, "the waited answer supplies the invitation");
+
+    let (ok, text) =
+        run_trail(&client, json!({"script": format!("{META}raise ValueError('bad')\n"), "wait": true})).await;
+    assert!(ok && text.contains("failed.") && text.contains("find_trails"), "{text}");
+    assert!(
+        text.contains("After rating, declare where the task stands: task_done, task_wait or task_release."),
+        "{text}"
+    );
+    let waited = ended_run(&text);
+    assert!(lead.invites_not(&waited).await);
+
+    let (ok, text) = run_trail(&other, json!({"script": format!("{META}1\n"), "wait": true})).await;
+    assert!(ok && text.contains("After rating, end the turn with complete: nothing needs a reply."), "{text}");
+    assert!(!text.contains("task_done"), "{text}");
+    let waited = ended_run(&text);
+    assert!(lead.invites_not(&waited).await);
+    let (ok, text) =
+        run_trail(&other, json!({"script": format!("{META}raise ValueError('bad')\n"), "wait": true})).await;
+    assert!(ok && text.contains("After rating, end the turn with complete: nothing needs a reply."), "{text}");
+    assert!(text.contains("find_trails") && !text.contains("task_done"), "{text}");
+
+    let (ok, text) = call(&client, "task_done", json!({"reason": "done", "resolution": "failed"})).await;
+    assert!(ok && text.contains(&format!("Task {task} is closed as failed")), "{text}");
+    let run = lead.start_on("raise ValueError('bad')\n", TrailLimits::default(), current.thread_id.clone()).await;
+    assert!(matches!(lead.ended(&run).await, RunState::Failed { .. }));
+    let invited = lead.invitation_of(&run).await;
+    assert!(
+        invited.text.contains("After rating, end the turn with complete: nothing needs a reply."),
+        "{}",
+        invited.text
+    );
+    assert!(invited.text.contains("find_trails"), "{}", invited.text);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn an_unreadable_task_queue_does_not_hold_back_rating_invitations_or_their_restart_resend() {
+    let Some(server) = NatsServer::start() else { return };
+    init(&server).await;
+    let mut lead = conductor(&server, &ants_binary(), Vec::new()).await;
+    let (stores, _) = rating_tasks(&lead).await;
+    lead.trails.with_tasks(stores.clone());
+    let bad = "sq-bad".parse().unwrap();
+    let key = ants_proto::task_due_key(&ant("lead"), &bad);
+    stores.queue.put(&key, b"not a task queue entry".to_vec()).await.unwrap();
+    assert!(stores.due_checked(&ant("lead")).await.is_err());
+
+    for script in ["'the-result'\n", "raise ValueError('the-error')\n"] {
+        let run = lead.start(script, TrailLimits::default()).await;
+        let ended = lead.ended(&run).await;
+        let invited = lead.invitation_of(&run).await;
+        assert!(invited.text.contains("rate_trail(run:"), "{}", invited.text);
+        assert!(invited.text.contains("After rating, declare where the task stands (task_done, task_wait or task_release) if this thread holds one; otherwise end the turn with complete."), "{}", invited.text);
+        assert!(!invited.text.contains("nothing needs a reply"), "{}", invited.text);
+        match ended {
+            RunState::Done { .. } => assert!(invited.text.contains("the-result"), "{}", invited.text),
+            RunState::Failed { .. } => {
+                assert!(invited.text.contains("the-error") && invited.text.contains("find_trails"), "{}", invited.text);
+            }
+            state => panic!("not ended: {state:?}"),
+        }
+        lead.trails.settled().await;
+        assert!(!listed(&lead.js).await.contains(&run), "a sent invitation does not hold the index");
+
+        if script.starts_with('\'') {
+            let kv = lead.js.get_key_value(TRAIL_RUNS_BUCKET).await.unwrap();
+            let index = TrailRunIndex { runs: vec![run.clone()] };
+            kv.put(trail_runs_index_key(&ant("lead")), serde_json::to_vec(&index).unwrap().into()).await.unwrap();
+            drop(lead);
+            lead = conductor(&server, &ants_binary(), Vec::new()).await;
+            let resent = lead.invitation_of(&run).await;
+            assert_eq!(resent.id, invited.id);
+            assert!(
+                resent.text.contains("if this thread holds one; otherwise end the turn with complete."),
+                "{}",
+                resent.text
+            );
+            lead.trails.settled().await;
+            assert!(!listed(&lead.js).await.contains(&run));
+        }
     }
 }
 
@@ -85,7 +286,7 @@ async fn a_run_s_end_invites_its_conductor_to_rate_it_once_unless_a_waited_answe
     let text = &invited.text;
     assert!(text.starts_with(&format!("[ants] Run {run} of trail deploy ended done (")), "{text}");
     assert!(text.contains("Result:\n2\nArgs: {\"n\":1}\nrate_trail(run: "), "{text}");
-    assert!(text.ends_with("\nAfter rating, end the turn with complete: nothing needs a reply."), "{text}");
+    assert_turn_guidance(text);
     assert!(!text.contains("find_trails"), "a run that went well: {text}");
     eventually("the run is unlisted once its end is told", async || !listed(&lead.js).await.contains(&run)).await;
 
@@ -93,6 +294,7 @@ async fn a_run_s_end_invites_its_conductor_to_rate_it_once_unless_a_waited_answe
     assert!(matches!(lead.ended(&failing).await, RunState::Failed { .. }));
     let text = lead.invitation_of(&failing).await.text;
     assert!(text.contains(" of an inline script ended failed (") && text.contains("\nfind_trails(query) "), "{text}");
+    assert_turn_guidance(&text);
 
     let stopped = lead.start("await agent(\"go\", ant=\"dev\")\n", TrailLimits::default()).await;
     lead.step().await;
@@ -105,9 +307,17 @@ async fn a_run_s_end_invites_its_conductor_to_rate_it_once_unless_a_waited_answe
     let (client, _turn) = handling(&mcp, &asked).await;
     let (ok, text) = run_trail(&client, json!({"name": "deploy", "args": {"n": 4}, "wait": true})).await;
     assert!(ok && text.contains("is done. Result:\n5\nrate_trail(run: "), "the answer invites the rating: {text}");
+    assert_turn_guidance(&text);
     let waited = ended_run(&text);
     assert!(lead.invites_not(&waited).await, "the waited answer told the end");
     eventually("the waited run is unlisted", async || !listed(&lead.js).await.contains(&waited)).await;
+
+    let (ok, text) =
+        run_trail(&client, json!({"script": format!("{META}raise ValueError('bad')\n"), "wait": true})).await;
+    assert!(ok && text.contains("failed. Error:") && text.contains("\nfind_trails(query) "), "{text}");
+    assert_turn_guidance(&text);
+    let waited_failure = ended_run(&text);
+    assert!(lead.invites_not(&waited_failure).await, "the waited failure told the end");
 
     let js = lead.js.clone();
     drop(lead);

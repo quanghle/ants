@@ -267,10 +267,12 @@ impl Hub {
         let Some(header) = ended else { return Ok(unended("Its end cannot be waited on.".to_owned())) };
         Ok(match &header.state {
             RunState::Done { result } => {
-                format!("Run {run} is done.{linked} Result:\n{result}\n{}{suggested}", rating_hint(&header))
+                let hint = trails.end_rating_hint(&header).await;
+                format!("Run {run} is done.{linked} Result:\n{result}\n{hint}{suggested}")
             }
             RunState::Failed { error, .. } => {
-                format!("Run {run} failed.{linked} Error: {error}\n{}{suggested}", rating_hint(&header))
+                let hint = trails.end_rating_hint(&header).await;
+                format!("Run {run} failed.{linked} Error: {error}\n{hint}{suggested}")
             }
             RunState::Stopped { by } => format!("Run {run} was stopped by {by}.{linked}{suggested}"),
             RunState::Running | RunState::Waiting => unended("It is still running.".to_owned()),

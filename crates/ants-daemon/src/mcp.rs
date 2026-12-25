@@ -256,6 +256,9 @@ impl Mcp {
     /// `task_release`; without it they are not offered.
     pub fn with_tasks(&self, mut tasks: TaskAccess) {
         tasks.ant = Some(self.hub.ant.clone());
+        if let Some(trails) = self.hub.trails.get() {
+            trails.with_tasks(tasks.stores().clone());
+        }
         let _ = self.hub.tasks.set(tasks);
     }
 
@@ -349,6 +352,9 @@ impl Mcp {
     /// the trails' tips for `leave_tip`, `vote_tip` and `trail_tips`, the colony's saved trails for `save_trail` and
     /// `remove_trail`, and their ratings for `rate_trail` and `find_trails`, offered only then.
     pub fn with_trails(&self, trails: crate::trail::Trails) {
+        if let Some(tasks) = self.hub.tasks.get() {
+            trails.with_tasks(tasks.stores().clone());
+        }
         let _ = self.hub.trails.set(trails);
     }
 

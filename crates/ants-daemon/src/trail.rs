@@ -199,6 +199,8 @@ struct Inner {
     attempts: DirectKv,
     notes: Arc<dyn NotesStore>,
     pause: crate::pause::Pause,
+    /// The task stores, set before restoring runs when the daemon serves the board.
+    tasks: OnceLock<crate::tasks::Stores>,
     /// The team directory, naming the leads agent(team=) steps go to; None when it cannot be named.
     teams: Option<DirectKv>,
     /// The conductor's escalator, asking a human() step's question of the owner's assistant first; unset asks the
@@ -399,6 +401,7 @@ impl Trails {
             attempts,
             notes,
             pause,
+            tasks: OnceLock::new(),
             teams,
             escalator: OnceLock::new(),
             cancels: OnceLock::new(),
@@ -421,6 +424,11 @@ impl Trails {
 
     pub fn ant(&self) -> &UserId {
         &self.inner.ant
+    }
+
+    /// Use the conductor's task stores for live-attempt guidance, including invitations resent after a restart.
+    pub fn with_tasks(&self, stores: crate::tasks::Stores) {
+        let _ = self.inner.tasks.set(stores);
     }
 
     /// Run the saved trail `name` with `args` as a watcher's check, answering its reads with `read`: the script's

@@ -266,6 +266,9 @@ async fn conductor_refusing(
         pause: pause.clone(),
     };
     let trails = Trails::new(conducting).await.unwrap();
+    if let Some(stores) = ants_daemon::tasks::Stores::served(&js, None, &ant("lead")).await {
+        trails.with_tasks(stores);
+    }
     trails.restore().await;
     let serving = tokio::spawn({
         let trails = trails.clone();

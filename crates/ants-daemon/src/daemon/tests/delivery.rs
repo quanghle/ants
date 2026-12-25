@@ -307,7 +307,7 @@ async fn a_run_s_rating_invitation_rates_it_under_a_webhook_s_own_rules() {
     };
     let runs = bus.js.get_key_value(ants_proto::TRAIL_RUNS_BUCKET).await.unwrap();
     runs.put(run.key(), serde_json::to_vec(&run).unwrap().into()).await.unwrap();
-    let invited = crate::trail::invitation(&bus.dev, &run).unwrap();
+    let invited = crate::trail::invitation(&bus.dev, &run, Some(false)).unwrap();
     let invited = Envelope { text: format!("{}\nask rate_trail", invited.text), ..invited };
     assert!(trails.invites(&invited).await);
     let forged = Envelope { id: Uuid::now_v7(), ..invited.clone() };

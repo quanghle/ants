@@ -339,8 +339,13 @@ A run is started three ways; each names a conductor, an owner and a thread to re
   of the three, with `args`, on the current thread, owned by the thread's owner, under `limits` (`{"steps", "at_once",
   "turns", "wall", "explore", "autopilot"}`, as [Limits](#limits) names them; each left out takes its default). It returns the run's id at once, or with `wait: true` the run's result or error, waiting up to `timeout`
   (default `5m`, at most `30m`), else the run's id while the run goes on. A run's end invites the ant to rate it: the
-  waited answer carries the `rate_trail` line, else the end wakes the ant with a message of its own ([The run
-  thread](#the-run-thread), [Rating and finding trails](#rating-and-finding-trails)). For a `script` whose meta
+  waited answer carries the `rate_trail` line and the same turn-end guidance as the invitation, else the end wakes the
+  ant with a message of its own. A live task attempt of the conductor on that thread asks for `task_done`, `task_wait`
+  or `task_release` after rating; `complete` alone is not a task declaration. On other threads, the ant ends with
+  `complete`: nothing needs a reply. When the task cannot be read, the result or error and rating invitation still
+  arrive, with guidance to declare a task if the thread holds one and otherwise end with `complete`
+  ([The run thread](#the-run-thread), [Rating and finding
+  trails](#rating-and-finding-trails)). For a `script` whose meta
   description matches saved trails rated worked more often than failed, the answer adds `Saved trails with good records
   for such tasks: NAME (N worked, N partly, N failed), …; run_trail(name: …) runs one.`, naming up to three.
   `trail_status` tells the ant how a run it conducts stands (an ended one's with the `rate_trail` line), or lists those
@@ -881,15 +886,20 @@ A run reports on the thread it started with, as its conductor:
   conductor itself on the run thread, answering to the run's owner: `[ants] Run <run> of trail <name> ended done (N
   steps, M turns). Result: …` (or `ended failed (…): <error>`), with the run's args, its route, the call a child run
   answers, the `rate_trail(run: …)` line ([Rating and finding trails](#rating-and-finding-trails)), for a failed run a
-  `find_trails` line, and `After rating, end the turn with complete: nothing needs a reply.` It wakes the conductor
-  like any message, spending a turn of its budget, and asks no reply, so rating starts no exchange. A `run_trail` call
-  that waited and took the run's end carries the same line in its answer instead, and no message is sent; a stopped
-  run, which may be resumed, gets none, nor does a stopped run past its wall time. The run stays listed in `<ant>.runs`
-  until the message is sent, and its id is derived from the run and the time it ended, so a daemon restarted in between
-  sends it again as the same message, which the bus keeps once. For a run on an untrusted thread the message is narrowed
-  as the run's steps are, the default webhook rules letting `rate_trail` through; it names the run it invites a rating
-  of, so its turn lets `rate_trail` through whatever rules narrow the thread, a webhook's own `allow` included
-  ([Trust](#trust)).
+  `find_trails` line, and turn-end guidance. On a thread with a live task attempt of the conductor, it says
+  `After rating, declare where the task stands: task_done, task_wait or task_release. complete is not a task
+  declaration.` On any other thread it says `After rating, end the turn with complete: nothing needs a reply.` When the
+  task cannot be read, it instead says `After rating, declare where the task stands (task_done, task_wait or task_release)
+  if this thread holds one; otherwise end the turn with complete.` The lookup failure is logged; it neither holds back
+  the invitation nor loses a waited call's result or error. It wakes
+  the conductor like any message, spending a turn of its budget; neither asks for a reply, so rating starts no exchange.
+  A `run_trail` call that waited and took the run's end carries the same guidance in its answer instead, and no message
+  is sent; a stopped run, which may be resumed, gets none, nor does a stopped run past its wall time. The run stays
+  listed in `<ant>.runs` until the message is sent, and its id is derived from the run and the time it ended, so a
+  daemon restarted in between sends it again as the same message, which the bus keeps once. For a run on an untrusted
+  thread the message is narrowed as the run's steps are, the default webhook rules letting `rate_trail` through; it
+  names the run it invites a rating of, so its turn lets `rate_trail` through whatever rules narrow the thread, a
+  webhook's own `allow` included ([Trust](#trust)).
 
 `ants trail runs` lists the runs of every conductor, or `--ant CONDUCTOR`'s, each with the trail it started (its route
 once it went on by `goto()`); `ants trail show RUN` prints a run (its id or a unique start of one): state, phase,

@@ -550,15 +550,17 @@ A turn on a thread holding a live attempt ends by declaring where the task stand
   requester's lead, anything else to the board's pool, unless `to` names someone the ant may choose.
 
 Each acts on the task whose attempt works on the calling thread, or on another the ant holds when `task` names it.
-A `command` wait must be set on the attempt's thread. A turn ending otherwise is decided by the daemon:
+`complete` declares nothing: it ends a turn without a reply, not a task. A `command` wait must be set on the
+attempt's thread. A turn ending otherwise is decided by the daemon:
 
 - **Background commands still running** (a build, a test run started in the background): the daemon parks the task on
   them itself, a wait of kind `command`, and wakes the ant once they end. Declaring that wait with `task_wait` is
   better: it is watched the same way, and says what the turn waits on.
 - **Nothing running:** the daemon prompts the ant once more on the thread, noting it in the task's log, so the one
   reminder outlasts a restart; a second such turn marks the task `stalled`, which the board's lead hears in its next
-  digest. A reminder is a notice for the same attempt, not a fresh dead letter; a transient slow lookup is retried
-  without sending a second reminder or stalling for a failed read.
+  digest. The reminder says `complete` is not a task declaration: use `task_done`, `task_wait` or `task_release`.
+  A reminder is a notice for the same attempt, not a fresh dead letter; a transient slow lookup is retried without
+  sending a second reminder or stalling for a failed read.
 - **Cut by a turn, token or spend cap:** stalled at once (`the turn was cut: …`).
 - **Steered or cancelled:** nothing; the next turn's end decides.
 

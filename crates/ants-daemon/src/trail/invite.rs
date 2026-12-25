@@ -13,12 +13,12 @@ use uuid::Uuid;
 
 use super::report::clip;
 use super::{StartRun, Trails, locked};
+use crate::tasks::gate::AttemptGate;
 
 /// Most characters of a run's result or error an invitation quotes.
 const MAX_RESULT: usize = 1000;
 /// Most characters of a run's arguments, as JSON, an invitation quotes.
 const MAX_ARGS: usize = 500;
-
 /// A run_trail call's wait for the end of the run it started, which takes the run's invitation to rate it with the
 /// end. Dropped before the end, it leaves the invitation to a message.
 pub struct EndWait {
@@ -80,10 +80,14 @@ impl Trails {
     /// stored, which a run ended again (resumed) sends anew under another id. A run that ran out of its wall time while
     /// stopped is not to rate: the conductor stopped it, or was told of its stop.
     pub(super) async fn invite(&self, run: &TrailRun) -> bool {
-        if run.state.expired_stopped() {
+        if run.state.expired_stopped()
+            || run.ended_at.is_none()
+            || !matches!(run.state, RunState::Done { .. } | RunState::Failed { .. })
+        {
             return true;
         }
-        let Some(message) = invitation(&self.inner.ant, run) else { return true };
+        let live = self.rating_task(run).await;
+        let Some(message) = invitation(&self.inner.ant, run, live) else { return true };
         match (self.inner.outbox)(message).await {
             Ok(()) => {
                 tracing::info!(run = %run.run, thread = %run.thread, "inviting the conductor to rate a trail run");
@@ -114,6 +118,28 @@ impl Trails {
         };
         header.thread == message.thread_id && header.ended_at.is_some_and(|at| invitation_id(run, at) == message.id)
     }
+
+    async fn live_task(&self, thread: &ants_proto::ThreadId) -> anyhow::Result<bool> {
+        let Some(stores) = self.inner.tasks.get() else { return Ok(false) };
+        Ok(AttemptGate::on_thread(stores, &self.inner.ant, thread).await?.is_some())
+    }
+
+    /// Whether the conductor holds a live task on the run's thread: None when the task cannot be read. A lookup
+    /// failure must not hold back the end or invitation, nor hide the result of a waited call.
+    async fn rating_task(&self, run: &TrailRun) -> Option<bool> {
+        match self.live_task(&run.thread).await {
+            Ok(live) => Some(live),
+            Err(e) => {
+                tracing::warn!(run = %run.run, thread = %run.thread, error = format!("{e:#}"), "reading the task for trail rating guidance");
+                None
+            }
+        }
+    }
+
+    /// The rating hint and turn-end guidance for a `run_trail` call that took the end, using the live attempt now.
+    pub(crate) async fn end_rating_hint(&self, run: &TrailRun) -> String {
+        rating_guidance(run, self.rating_task(run).await)
+    }
 }
 
 /// The line inviting the conductor to rate `run`, with, for a failed run, the one pointing to other trails.
@@ -128,11 +154,21 @@ pub fn rating_hint(run: &TrailRun) -> String {
     hint
 }
 
+fn rating_guidance(run: &TrailRun, live: Option<bool>) -> String {
+    let mut hint = rating_hint(run);
+    hint.push_str(match live {
+        Some(true) => "\nAfter rating, declare where the task stands: task_done, task_wait or task_release. complete is not a task declaration.",
+        Some(false) => "\nAfter rating, end the turn with complete: nothing needs a reply.",
+        None => "\nAfter rating, declare where the task stands (task_done, task_wait or task_release) if this thread holds one; otherwise end the turn with complete.",
+    });
+    hint
+}
+
 /// The message from `ant` to itself inviting it to rate `run`, its run ended done or failed; None for a run not
 /// ended so. On the run's thread, answering to its owner; narrowed as a webhook's thread is for a run an untrusted
 /// thread started, so that it is rated only there; naming the run ([`Envelope::rating_of`]), so that its turn may
 /// rate it whatever tool rules narrow the thread.
-pub(crate) fn invitation(ant: &UserId, run: &TrailRun) -> Option<Envelope> {
+pub(crate) fn invitation(ant: &UserId, run: &TrailRun, live: Option<bool>) -> Option<Envelope> {
     let ended_at = run.ended_at?;
     let name = run.named();
     let spent = format!("{} steps, {} turns", run.steps, run.turns);
@@ -160,7 +196,7 @@ pub(crate) fn invitation(ant: &UserId, run: &TrailRun) -> Option<Envelope> {
     if let Some(parent) = &run.parent {
         let _ = write!(text, "\nA child run of run {}, answering its call {}.", parent.run, parent.call);
     }
-    let _ = write!(text, "\n{}\nAfter rating, end the turn with complete: nothing needs a reply.", rating_hint(run));
+    let _ = write!(text, "\n{}", rating_guidance(run, live));
     let allow = (!run.origin.trusted()).then(|| WEBHOOK_ALLOW.map(str::to_owned).to_vec());
     let message = Envelope::on_thread(run.thread.clone(), ant.clone(), ant.clone(), text)
         .with_owner(run.owner.clone())
@@ -214,7 +250,7 @@ mod tests {
     #[test]
     fn a_run_ended_done_invites_its_conductor_on_its_thread_to_rate_it() {
         let run = ended(RunState::Done { result: json!("all fine") });
-        let message = invitation(&lead(), &run).unwrap();
+        let message = invitation(&lead(), &run, Some(false)).unwrap();
         assert_eq!((&message.from, &message.to, &message.thread_id), (&lead(), &lead(), &run.thread));
         assert_eq!(message.owner, run.owner);
         assert_eq!(message.allow, None, "a trusted run's invitation is not narrowed");
@@ -232,10 +268,41 @@ After rating, end the turn with complete: nothing needs a reply.",
                 r = run.run
             )
         );
-        assert_eq!(message.id, invitation(&lead(), &run).unwrap().id, "sent again under the same id");
+        assert_eq!(message.id, invitation(&lead(), &run, Some(false)).unwrap().id, "sent again under the same id");
         assert_eq!(message.id.get_version_num(), 7);
         let again = TrailRun { ended_at: run.ended_at.map(|at| at + chrono::Duration::seconds(1)), ..run };
-        assert_ne!(message.id, invitation(&lead(), &again).unwrap().id, "a later end is another invitation");
+        assert_ne!(
+            message.id,
+            invitation(&lead(), &again, Some(false)).unwrap().id,
+            "a later end is another invitation"
+        );
+    }
+
+    #[test]
+    fn a_live_task_invitation_asks_for_a_declaration_without_changing_its_id() {
+        let run = ended(RunState::Done { result: json!("all fine") });
+        let ordinary = invitation(&lead(), &run, Some(false)).unwrap();
+        let live = invitation(&lead(), &run, Some(true)).unwrap();
+        assert_eq!(live.id, ordinary.id);
+        assert!(
+            live.text.contains("After rating, declare where the task stands: task_done, task_wait or task_release.")
+        );
+        assert!(live.text.contains("complete is not a task declaration"));
+        assert!(!live.text.contains("nothing needs a reply"));
+    }
+
+    #[test]
+    fn an_unread_task_gets_conditional_guidance_without_changing_the_invitation() {
+        let run = ended(RunState::Done { result: json!("all fine") });
+        let ordinary = invitation(&lead(), &run, Some(false)).unwrap();
+        let unknown = invitation(&lead(), &run, None).unwrap();
+        assert_eq!(unknown.id, ordinary.id);
+        assert!(unknown.text.contains("Result:\nall fine"), "{}", unknown.text);
+        assert!(unknown.text.contains("rate_trail(run:"), "{}", unknown.text);
+        assert!(unknown.text.contains(
+            "After rating, declare where the task stands (task_done, task_wait or task_release) if this thread holds one; otherwise end the turn with complete."
+        ), "{}", unknown.text);
+        assert!(!unknown.text.contains("nothing needs a reply"), "{}", unknown.text);
     }
 
     #[test]
@@ -244,7 +311,7 @@ After rating, end the turn with complete: nothing needs a reply.",
         let root = ThreadId::generate();
         run.parent = Some(TrailParent { run: RunId::generate(), call: 2, origin_thread: root.clone() });
         run.origin = Origin { by: Starter::Webhook { user: "ci".parse().unwrap() }, channel: None };
-        let message = invitation(&lead(), &run).unwrap();
+        let message = invitation(&lead(), &run, Some(false)).unwrap();
         assert_eq!(message.allow, Some(WEBHOOK_ALLOW.map(str::to_owned).to_vec()));
         assert_eq!(message.origin_thread, Some(root));
         let parent = run.parent.as_ref().unwrap();
@@ -254,12 +321,42 @@ After rating, end the turn with complete: nothing needs a reply.",
         )));
         assert!(message.text.contains(&format!("\nA child run of run {}, answering its call 2.\n", parent.run)));
         assert!(message.text.contains("\nfind_trails(query) finds other saved trails for the task.\n"));
+        assert!(message.text.ends_with("After rating, end the turn with complete: nothing needs a reply."));
+        let live = invitation(&lead(), &run, Some(true)).unwrap();
+        assert_eq!((live.id, live.allow), (message.id, message.allow));
+        assert!(live.text.contains("find_trails(query)") && live.text.contains("task_release"));
+        assert!(!live.text.contains("nothing needs a reply"));
+    }
+
+    #[tokio::test]
+    async fn an_ended_run_on_a_live_attempts_thread_asks_for_a_declaration_not_complete_alone() {
+        let Some(fixture) = crate::tasks::attempts::tests::Fixture::start().await else { return };
+        let (task, _, thread) = fixture.started("Review the trail", "m1").await;
+        let history = fixture.task(&task).await;
+        assert!(history.task.live_attempt().is_some());
+        let mut run = ended(RunState::Done { result: json!("reviewed") });
+        run.thread = thread.clone();
+        let message = invitation(&lead(), &run, Some(true)).unwrap();
+        assert_eq!(message.thread_id, thread);
+        assert!(
+            message.text.contains("After rating, declare where the task stands: task_done, task_wait or task_release.")
+        );
+        assert!(message.text.contains("complete is not a task declaration"));
+        assert!(!message.text.contains("nothing needs a reply"));
+        assert!(
+            invitation(&lead(), &run, Some(false))
+                .unwrap()
+                .text
+                .contains("After rating, end the turn with complete: nothing needs a reply.")
+        );
     }
 
     #[test]
     fn a_stopped_or_unended_run_invites_no_rating() {
-        assert!(invitation(&lead(), &ended(RunState::Stopped { by: ants_test_support::human() })).is_none());
-        assert!(invitation(&lead(), &TrailRun { ended_at: None, ..ended(RunState::Running) }).is_none());
+        assert!(
+            invitation(&lead(), &ended(RunState::Stopped { by: ants_test_support::human() }), Some(true)).is_none()
+        );
+        assert!(invitation(&lead(), &TrailRun { ended_at: None, ..ended(RunState::Running) }, Some(true)).is_none());
         assert!(!rating_hint(&ended(RunState::Done { result: json!(null) })).contains("find_trails"));
     }
 }

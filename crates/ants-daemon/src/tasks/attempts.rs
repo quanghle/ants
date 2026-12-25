@@ -799,8 +799,8 @@ pub(super) fn fit(text: &str) -> String {
 pub fn remind_text(task: &Task) -> String {
     format!(
         "[ants] The turn on task {} ended with nothing declared and nothing running in the background. Declare where \
-         the task stands now: task_done, task_wait or task_release. A second turn ending with none of them marks the \
-         task stalled.\n\nTask {} (P{}): {}\n\n{TURN_END_RULE}",
+         the task stands now: task_done, task_wait or task_release. complete declares nothing; it is not a \
+         declaration. A second turn ending with none of them marks the task stalled.\n\nTask {} (P{}): {}\n\n{TURN_END_RULE}",
         task.id, task.id, task.priority, task.title
     )
 }

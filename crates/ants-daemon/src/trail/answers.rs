@@ -18,6 +18,10 @@ impl Trails {
     /// reported on the run's thread, a notice that the recipient does not answer the step failing the call
     /// (`steps::unanswered`). True when taken, to be acked without prompting the harness, once this returns.
     pub async fn take(&self, message: &Envelope) -> Result<bool> {
+        Box::pin(self.take_inner(message)).await
+    }
+
+    async fn take_inner(&self, message: &Envelope) -> Result<bool> {
         if self.escalator_takes(message) {
             return Ok(false);
         }

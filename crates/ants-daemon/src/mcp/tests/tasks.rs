@@ -969,6 +969,89 @@ async fn a_run_started_from_the_attempt_s_thread_is_linked_to_it_and_one_from_an
 }
 
 #[tokio::test]
+async fn waited_trail_answers_ask_for_a_live_task_declaration_but_other_threads_need_no_reply() {
+    let Some(server) = NatsServer::start() else { return };
+    let (mcp, asker, _) = serving(&home("tasks-waited-trail-rating"), "dev-a", &server).await;
+    let (trails, _) = super::saving::conducting_waited(&server).await;
+    mcp.with_trails(trails.clone());
+    let serving = tokio::spawn(async move { trails.serve().await });
+    let current = from_human();
+    let ordinary = from_human();
+    let _ordinary = mcp.begin(&ordinary);
+    let (url, token) = http_server(&mcp, &ordinary.thread_id);
+    let other = http_client(&url, &token).await;
+    let _turn = mcp.begin(&current);
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+    let create = create_on("sq", &crate::tasks::keeper::tests::human(), "Rate a trail", |draft| {
+        draft.assignee = Some(Assignee::Ant { ant: user("dev-a") });
+    });
+    let (task, _) = applied(asker.ask(&create).await.unwrap());
+    start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
+    drop(_turn);
+    let turn = mcp.begin_checked(&current).await.unwrap();
+    let script = "meta = {\"name\": \"t\", \"description\": \"a test\", \"phases\": []}\n1\n";
+    let waited = serde_json::json!({"script": script, "wait": true});
+    let (ok, text) = call(&client, "run_trail", waited.clone()).await;
+    assert!(ok && text.contains("is done."), "{text}");
+    assert!(
+        text.contains("After rating, declare where the task stands: task_done, task_wait or task_release."),
+        "{text}"
+    );
+    assert!(text.contains("complete is not a task declaration"), "{text}");
+    assert!(!text.contains("nothing needs a reply"), "{text}");
+    let (ok, text) = call(&other, "run_trail", waited.clone()).await;
+    assert!(ok && text.contains("is done."), "{text}");
+    assert!(text.contains("After rating, end the turn with complete: nothing needs a reply."), "{text}");
+    assert!(!text.contains("task_done"), "{text}");
+    let (ok, text) = call(&client, "task_done", serde_json::json!({"reason": "finished"})).await;
+    assert!(ok, "{text}");
+    drop(turn);
+    let _turn = mcp.begin_checked(&current).await.unwrap();
+    let (ok, text) = call(&client, "run_trail", waited).await;
+    assert!(ok && text.contains("is done."), "{text}");
+    assert!(text.contains("After rating, end the turn with complete: nothing needs a reply."), "{text}");
+    assert!(!text.contains("task_done"), "{text}");
+    serving.abort();
+}
+
+#[tokio::test]
+async fn waited_trail_results_and_errors_survive_an_unreadable_task_lookup() {
+    use crate::tasks::tests::ReadKind;
+
+    let Some(server) = NatsServer::start() else { return };
+    let (mcp, _, _) = serving(&home("tasks-waited-trail-unreadable"), "dev-a", &server).await;
+    let (trails, js) = super::saving::conducting_waited(&server).await;
+    let lookup = Stores::open(&js, None).await.unwrap();
+    trails.with_tasks(lookup.clone());
+    mcp.with_trails(trails.clone());
+    let serving = tokio::spawn(async move { trails.serve().await });
+    let current = from_human();
+    let _turn = mcp.begin(&current);
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+    for (script, end, value) in
+        [("'the-result'", "is done.", "the-result"), ("raise ValueError('the-error')", "failed.", "the-error")]
+    {
+        let reads = lookup.read_calls(ReadKind::Queue);
+        lookup.fail_reads(ReadKind::Queue, "probe: queue unavailable", 1);
+        let args = serde_json::json!({
+            "script": format!("meta = {{\"name\": \"t\", \"description\": \"a test\", \"phases\": []}}\n{script}\n"),
+            "wait": true,
+        });
+        let (ok, text) = call(&client, "run_trail", args).await;
+        assert!(ok && text.contains(end) && text.contains(value), "{text}");
+        assert!(!text.contains("probe:"), "{text}");
+        let run = text.strip_prefix("Run ").unwrap().split_once(' ').unwrap().0;
+        assert!(text.contains(&format!("rate_trail(run: \"{run}\"")), "{text}");
+        assert!(text.contains("After rating, declare where the task stands (task_done, task_wait or task_release) if this thread holds one; otherwise end the turn with complete."), "{text}");
+        assert!(!text.contains("nothing needs a reply"), "{text}");
+        assert_eq!(lookup.read_calls(ReadKind::Queue), reads + 1);
+    }
+    serving.abort();
+}
+
+#[tokio::test]
 async fn a_reopened_review_links_a_fresh_turn_s_run_on_its_reused_thread_not_an_old_turn_s() {
     use ants_proto::{ReviewVerdict, TaskState};
 
