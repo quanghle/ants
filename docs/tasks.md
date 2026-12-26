@@ -1007,9 +1007,11 @@ A `task_wait` of kind `review` creates one child per rule at the parent task's p
 the current head and selects a replacement for any reviewer who became ineligible through independence. A live
 attempt, or a verdict on the same head, keeps its reviewer when dispatch changes or a named reviewer's colony entry
 expires; an idle assignment to a disabled reviewer is otherwise cleared. The task worker and, on the colony forge,
-the pull author and last pusher remain ineligible. A review wait with no eligible assignment is refused before
-parking. Ask the board lead to correct the review policy, then request review again. A named alternate can resolve
-an author conflict. A last-pusher conflict alone requires an eligible primary.
+the pull author and last pusher remain ineligible. If no peer is free and the policy sends the review to the pool,
+the keeper releases a live reviewer who became ineligible and leaves the review unassigned. A review wait with no
+eligible assignment is refused before parking when the policy cannot send it to the pool. Ask the board lead to
+correct the review policy, then request review again. A named alternate can resolve an author conflict. A last-pusher
+conflict alone requires an eligible primary.
 At a new head, the colony forge also asks each reviewer whose earlier change request still blocks the merge, beside
 the policy's reviews; a reviewer the policy already picks gets one review. The author's wait counts these re-reviews
 and names any reviewer who cannot be asked, such as a retired or disabled reviewer or the head's last pusher. The

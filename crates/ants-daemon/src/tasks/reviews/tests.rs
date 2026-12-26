@@ -1136,3 +1136,73 @@ fn a_live_disabled_reviewer_is_still_replaced_when_the_forge_rules_them_out() {
         matches!(next.change, TaskChange::ReviewAsked { reviewer: Some(Assignee::Ant { ant }), .. } if ant == p("dev-a"))
     );
 }
+
+#[test]
+fn a_live_reviewer_who_becomes_ineligible_is_released_to_the_pool_for_named_and_team_rules() {
+    for named in [true, false] {
+        for conflict in ["author", "pusher", "worker"] {
+            let mut task = waiting(Some(DISPATCH_HEAD), 2);
+            let mut set = TaskSet::new([task.clone()]);
+            let policy = if named {
+                board(vec![rule("code", Assignee::Ant { ant: p("dev-a") })])
+            } else {
+                team_policy(&["code"])
+            };
+            let mut disabled = BTreeSet::from([p("dev-a")]);
+            if conflict == "worker" {
+                disabled.insert(p("dev-b"));
+            }
+            settle_dispatch(&mut set, &policy, &task, &disabled);
+            let id = "sq-a.1".parse::<TaskId>().unwrap();
+            if named {
+                assign_review(&mut set, id.as_str(), "dev-c");
+            }
+            start_review(&mut set, id.as_str(), "dev-c");
+            let old = set.get(&id).unwrap();
+            assert!(old.live_attempt().is_some());
+            if conflict == "worker" {
+                task.attempt.as_mut().unwrap().ant = p("dev-c");
+                set.insert(task.clone());
+            }
+            let forge = ReviewHead {
+                head: DISPATCH_HEAD.into(),
+                author: (conflict == "author").then(|| p("dev-c")),
+                last_pusher: (conflict == "pusher").then(|| p("dev-c")),
+            };
+            let plan = Round::plan_with(&set, &policy, &directory(), &task, None, Some(&forge), &disabled).unwrap();
+            assert_eq!(plan.assignees, [Some(Assignee::Team { team: p("backend") })], "{named}/{conflict}");
+            let next = follow_up(&set, &policy, &task, 1, Some(&plan), None).unwrap();
+            assert!(
+                matches!(&next.change, TaskChange::Released { to: None, reason } if reason.contains("author")
+                && reason.contains("last pusher") && reason.contains("task worker")),
+                "{named}/{conflict}: {next:?}"
+            );
+            let released = apply(set.get(&id), id.as_str(), next.by.as_str(), 50, None, next.change);
+            assert_eq!(released.assignee, None);
+            assert_eq!(released.state, TaskState::Open);
+            assert_eq!(released.live_attempt(), None);
+            assert_eq!(
+                released.attempt.as_ref().unwrap().ended.as_ref().unwrap().end,
+                ants_proto::AttemptEnd::Released
+            );
+            assert!(!released.recoverable);
+            set.insert(released);
+            assert!(follow_up(&set, &policy, &task, 1, Some(&plan), None).is_none());
+            let head = "fedcba9876543210fedcba9876543210fedcba98";
+            let mut next_task = waiting(Some(head), 55);
+            if conflict == "worker" {
+                next_task.attempt.as_mut().unwrap().ant = p("dev-c");
+            }
+            let forge = ReviewHead { head: head.into(), ..forge };
+            let plan =
+                Round::plan_with(&set, &policy, &directory(), &next_task, None, Some(&forge), &disabled).unwrap();
+            let next = follow_up(&set, &policy, &next_task, 1, Some(&plan), None).unwrap();
+            assert!(
+                matches!(&next.change, TaskChange::ReviewAsked { head: Some(new), reviewer: None, .. } if new == head)
+            );
+            let asked = apply(set.get(&id), id.as_str(), next.by.as_str(), 56, None, next.change);
+            assert!(asked.assignee.is_none());
+            assert_eq!(asked.review.as_ref().unwrap().head.as_deref(), Some(head));
+        }
+    }
+}

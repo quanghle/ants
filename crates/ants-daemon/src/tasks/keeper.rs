@@ -1364,7 +1364,12 @@ impl Keeper {
         };
         let prev = view.set.get(&next.task);
         let checked = Task::apply(prev, &event).and_then(|task| {
-            if prev.is_none() || matches!(event.change, TaskChange::ReviewAsked { .. } | TaskChange::Assigned { .. }) {
+            if prev.is_none()
+                || matches!(
+                    event.change,
+                    TaskChange::ReviewAsked { .. } | TaskChange::Assigned { .. } | TaskChange::Released { .. }
+                )
+            {
                 view.set.check_write(&task)?;
             }
             Ok(task)

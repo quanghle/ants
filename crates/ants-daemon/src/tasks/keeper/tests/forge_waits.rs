@@ -437,6 +437,58 @@ async fn automatic_review_uses_the_pool_when_all_eligible_team_peers_have_dispat
 }
 
 #[tokio::test]
+async fn a_live_reviewer_who_pushes_is_released_to_the_pool_when_no_peer_is_free() {
+    let Some(server) = NatsServer::start() else { return };
+    let colony = Colony::start(&server).await;
+    let mut directory = forest();
+    assert!(directory.add(&p("backend"), &p("dev-c")).unwrap());
+    let last = colony.stores.teams.lookup_last(ants_proto::TEAM_DIRECTORY_KEY).await.unwrap().1;
+    assert!(crate::teams::write(&colony.stores.teams, &directory, last).await.unwrap());
+    dispatch(&colony, "dev-a", false).await;
+    let mut board = colony.stores.board(&"sq".parse().unwrap()).await.unwrap().unwrap();
+    board.reviews =
+        vec![ReviewRule { aspect: "code".into(), by: Assignee::Team { team: p("backend") }, alternate: None }];
+    colony.stores.boards.put("sq", serde_json::to_vec(&board).unwrap()).await.unwrap();
+    let (task, fence) = colony.task("Release a reviewer who pushes").await;
+    colony.link(&task, fence, &pull_url(443)).await;
+    let old_head = "1111111111111111111111111111111111111111";
+    let new_head = "2222222222222222222222222222222222222222";
+    let mut pull = pull_value("s1", 443, "open", &[], json!([]));
+    pull["head"] = json!(old_head);
+    announce(&colony.js, "s1", colony.covered_just_after(&task).await).await;
+    put(&colony.js, "pull.quang.ants.443", &pull).await;
+    colony.park(&task, fence, WaitKind::Review, Some(old_head)).await;
+    let review = colony.stores.descendants(&task).await.unwrap().pop().unwrap();
+    assert_eq!(review.assignee, Some(Assignee::Ant { ant: p("dev-c") }));
+    let start = change(&ant("dev-c"), &review.id, started("dev-c"));
+    let (_, review_fence) = applied(Some(colony.keeper.answer(&start).await.unwrap()));
+    assert_eq!(due_of(&colony.stores, "dev-c", &review.id).await, Some(DueReason::Running));
+
+    pull["head"] = json!(new_head);
+    pull["last_pusher"] = json!("quang/dev-c");
+    put(&colony.js, "pull.quang.ants.443", &pull).await;
+    colony.keeper.repair().await.unwrap();
+    colony.park(&task, fence, WaitKind::Review, Some(new_head)).await;
+    let pooled = colony.task_now(&review.id).await;
+    assert_eq!(pooled.id, review.id);
+    assert_eq!(pooled.state, TaskState::Open);
+    assert_eq!(pooled.assignee, None);
+    assert_eq!(pooled.live_attempt(), None);
+    assert_eq!(pooled.attempt.as_ref().unwrap().fence, review_fence);
+    assert_eq!(pooled.attempt.as_ref().unwrap().ended.as_ref().unwrap().end, ants_proto::AttemptEnd::Released);
+    assert_eq!(pooled.review.as_ref().unwrap().head.as_deref(), Some(new_head));
+    assert!(pooled.reason.as_deref().is_some_and(|reason| reason.contains("last pusher")));
+    let log = colony.stores.task(&review.id).await.unwrap().unwrap();
+    assert!(log.events.iter().any(|(_, event)| matches!(&event.change, TaskChange::Released { to: None, reason }
+        if reason.contains("last pusher"))));
+    assert_eq!(due_of(&colony.stores, "backend", &review.id).await, Some(DueReason::Pool));
+    assert!(entry_of(&colony.stores, "dev-c", &review.id).await.is_none());
+    assert!(colony.task_now(&task).await.wait.unwrap().is_armed());
+    colony.keeper.repair().await.unwrap();
+    assert_eq!(colony.stores.task(&review.id).await.unwrap().unwrap().events.len(), log.events.len());
+}
+
+#[tokio::test]
 async fn automatic_review_does_not_rewrite_same_head_for_timer_or_alias_and_wait_satisfies_it() {
     let Some(server) = NatsServer::start() else { return };
     let colony = Colony::start(&server).await;

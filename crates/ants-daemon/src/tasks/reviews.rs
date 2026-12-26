@@ -822,12 +822,15 @@ fn renew(
         return None;
     }
     let pool = matches!(by, Assignee::Team { .. });
-    if pool
-        && !review.state.is_closed()
-        && matches!(review.assignee, Some(Assignee::Ant { .. }))
-        && review.live_attempt().is_none()
-    {
-        return Some(TaskChange::Assigned { to: None, recoverable: false });
+    if pool && !review.state.is_closed() && matches!(review.assignee, Some(Assignee::Ant { .. })) {
+        return Some(if review.live_attempt().is_some() {
+            TaskChange::Released {
+                reason: "its reviewer is now the author, last pusher or task worker".to_owned(),
+                to: None,
+            }
+        } else {
+            TaskChange::Assigned { to: None, recoverable: false }
+        });
     }
     let reviewer = (!pool && review.assignee.as_ref() != Some(by)).then(|| by.clone());
     let relinked = match (of.pull_request.as_ref(), pull_request) {
