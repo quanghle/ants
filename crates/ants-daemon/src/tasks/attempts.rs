@@ -362,6 +362,7 @@ impl Attempts<'_> {
             Ok(Some(held)) => held,
             Ok(None) => {
                 self.pool.keep_background_watch(thread, harness, None);
+                self.pool.forget_declared_background(thread, harness);
                 return true;
             }
             Err(e) => {
@@ -372,6 +373,7 @@ impl Attempts<'_> {
         let token = super::waits::armed_on_commands(&held);
         let watch_kept = self.pool.keep_background_watch(thread, harness, token);
         self.turn_of_held(&held, Turn { started, wake, end, background, harness }, watch_kept).await;
+        self.pool.forget_declared_background(thread, harness);
         true
     }
 
@@ -413,7 +415,7 @@ impl Attempts<'_> {
                 && !watch_kept
                 && let Some(token) = token
             {
-                super::waits::declared(self, held, background, harness, token).await;
+                super::waits::declared(self, held, background, harness, token, matches!(end, TurnEnd::Capped(_))).await;
             }
             return;
         }

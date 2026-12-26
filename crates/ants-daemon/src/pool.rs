@@ -178,6 +178,12 @@ struct Live {
     kept: bool,
 }
 
+struct DeclaredBackground {
+    harness: u64,
+    on: Option<String>,
+    processes: Vec<Background>,
+}
+
 impl Live {
     fn background(&self) -> Vec<Background> {
         let mut left = self.session.background();
@@ -237,6 +243,8 @@ pub struct Pool {
     /// None for as long as that runs.
     background_for: Option<Duration>,
     slots: Mutex<HashMap<ThreadId, Slot>>,
+    /// Commands seen when a live turn declared a wait: kept through a harness stop until that turn's end is handled.
+    declared_background: Mutex<HashMap<ThreadId, DeclaredBackground>>,
     /// The threads with messages in hand ([`Pool::set_in_hand`]). Locked after [`Pool::slots`], never before.
     in_hand: Mutex<HashSet<ThreadId>>,
     /// When what the idle harnesses run in the background was last read for one to stop.
@@ -304,6 +312,7 @@ impl Pool {
             idle_after,
             background_for: Some(crate::harness::DEFAULT_PROMPT_TIMEOUT),
             slots: Mutex::default(),
+            declared_background: Mutex::default(),
             in_hand: Mutex::default(),
             reread: Mutex::default(),
             changed: Notify::new(),
@@ -792,22 +801,55 @@ impl Pool {
     }
 
     /// What the live harness of `thread` runs in the background now, including work started by its current turn.
-    pub(crate) async fn background_for(&self, thread: &ThreadId) -> Vec<Background> {
+    pub(crate) async fn background_for(&self, thread: &ThreadId) -> (Option<u64>, Vec<Background>) {
         let (harness, work) = match self.slots().get(thread) {
             Some(Slot::Ready(live)) => (live.number, live.session.work()),
-            _ => return Vec::new(),
+            _ => return (None, Vec::new()),
         };
         let found = work.current().await;
         let mut left = match self.slots().get(thread) {
             Some(Slot::Ready(live)) if live.number == harness => live.background(),
-            _ => return Vec::new(),
+            _ => return (Some(harness), found),
         };
         for process in found {
             if !left.iter().any(|known| (known.pid, known.start) == (process.pid, process.start)) {
                 left.push(process);
             }
         }
-        left
+        (Some(harness), left)
+    }
+
+    /// Remember the selected commands a live turn's `task_wait` saw. This does not arm the wait: its watch starts at
+    /// the turn's end. If cancellation removed them before then, their prior observation still distinguishes that
+    /// from an unseen command.
+    pub(crate) fn remember_background(
+        &self,
+        thread: &ThreadId,
+        harness: Option<u64>,
+        on: Option<&str>,
+        background: Vec<Background>,
+    ) {
+        if let Some(harness) = harness {
+            self.declared_background.locked().insert(
+                thread.clone(),
+                DeclaredBackground { harness, on: on.map(str::to_owned), processes: background },
+            );
+        }
+    }
+
+    pub(crate) fn declared_background(&self, thread: &ThreadId, harness: u64, on: Option<&str>) -> Vec<Background> {
+        self.declared_background
+            .locked()
+            .get(thread)
+            .filter(|known| known.harness == harness && known.on.as_deref() == on)
+            .map_or_default(|known| known.processes.clone())
+    }
+
+    pub(crate) fn forget_declared_background(&self, thread: &ThreadId, harness: u64) {
+        let mut known = self.declared_background.locked();
+        if known.get(thread).is_some_and(|known| known.harness == harness) {
+            known.remove(thread);
+        }
     }
 
     /// What the harnesses run in the background, read again first for those with no prompt in flight.

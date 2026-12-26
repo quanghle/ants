@@ -240,13 +240,30 @@ pub(crate) fn named(on: Option<&str>, background: Vec<Background>) -> Vec<Backgr
 /// ant's wait is on background commands, have the pool watch those it names from now, firing it as they end or their
 /// harness stops. The same wait keeps its original watch across turns. When no matching command was seen, the wait
 /// fails and its wake says so.
-pub(super) async fn declared(attempts: &Attempts<'_>, held: &Held, turn: &[Background], harness: u64, token: u64) {
+pub(super) async fn declared(
+    attempts: &Attempts<'_>,
+    held: &Held,
+    turn: &[Background],
+    harness: u64,
+    token: u64,
+    capped: bool,
+) {
     let on = held.task().wait.as_ref().and_then(|w| w.on.as_deref());
     let task = &held.task().id;
-    match watch(attempts, &held.thread, turn, harness, on, Some(token)) {
+    let known = if capped { attempts.pool.declared_background(&held.thread, harness, on) } else { Vec::new() };
+    let mut snapshot = turn.to_vec();
+    for process in &known {
+        if process.runs() && !snapshot.iter().any(|seen| (seen.pid, seen.start) == (process.pid, process.start)) {
+            snapshot.push(process.clone());
+        }
+    }
+    match watch(attempts, &held.thread, &snapshot, harness, on, Some(token)) {
         Left::Running(background, _) => {
             let watched = on_text(&background);
             tracing::info!(%task, thread = %held.thread, watched, "watching the background commands of a declared wait");
+        }
+        Left::Nothing if !known.is_empty() => {
+            end_wait(attempts, &held.thread, token, WaitOutcome::CannotFire, cancelled_text).await;
         }
         Left::Nothing => end_wait(attempts, &held.thread, token, WaitOutcome::CannotFire, unseen_text).await,
         Left::Killed(_) => background_ended(attempts, &held.thread, token, BackgroundEnd::Stopped).await,
@@ -487,6 +504,18 @@ fn unseen_text(held: &Held) -> String {
         "[ants] Task {} waited on a background command the daemon does not see running: {}. It may have ended already, \
          run under another name, or run unseen; its output tells. If it still runs, wait on it by a part of its command \
          line, or on a time. The attempt goes on.\n\n{TURN_END_RULE}",
+        task.id,
+        waited_on(held)
+    )
+}
+
+/// The prompt was capped after `task_wait` saw work that no longer runs at the turn's end.
+fn cancelled_text(held: &Held) -> String {
+    let task = held.task();
+    format!(
+        "[ants] Task {} waited on a background command seen running when the wait was declared: {}. The prompt was \
+         cancelled and the daemon no longer sees that command; its exit status was not observed. The wait failed. \
+         Check the command output before retrying. The attempt goes on.\n\n{TURN_END_RULE}",
         task.id,
         waited_on(held)
     )

@@ -742,6 +742,9 @@ replaces the armed one, which fires no more. A refused `task_wait` leaves the ar
 Set a `command` wait on the task's attempt thread, where the daemon can watch that session's background commands.
 When `on` names a command, the call refuses it if the daemon does not track it there; it leaves the previous wait
 unchanged and suggests a `time` wait instead. The deadline still wakes the attempt if no command end was reported.
+If a prompt limit or cap cancels the turn after that call saw the command running and the command is no longer seen at
+the turn's end, the wait fails (`cannot_fire`), saying that the prompt was cancelled and no exit status was observed;
+it does not report the command as unseen. If it still runs at the turn's end, the wait watches it as usual.
 Use a `time` wait to check work running on another thread or outside the session, such as a detached check whose
 output or exit file the ant polls.
 

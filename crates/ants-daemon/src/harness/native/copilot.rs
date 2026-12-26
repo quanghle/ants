@@ -1094,7 +1094,7 @@ impl CopilotSession {
 }
 
 #[cfg(all(test, unix))]
-pub(crate) use tests::ParkedCopilot;
+pub(crate) use tests::{ParkedCopilot, StallCopilot};
 
 #[cfg(all(test, unix))]
 mod tests;

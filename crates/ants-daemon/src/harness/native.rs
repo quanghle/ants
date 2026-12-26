@@ -44,7 +44,7 @@ use serde_json::{Value, json};
 
 pub(crate) use cli::{Cli, is_flag};
 #[cfg(all(test, unix))]
-pub(crate) use copilot::ParkedCopilot;
+pub(crate) use copilot::{ParkedCopilot, StallCopilot};
 pub(crate) use failure::{
     AntsUnreachable, ants_unreachable, context_overflow, failed, quota_exhausted, rate_limited, reaches_no_ants,
     signed_out, unsupported,

@@ -1233,6 +1233,68 @@ const FOLLOWUP_TOOL: &str = "ff4e5fd4-d3f5-40d0-b13d-82131b0e2a7a";
 /// Plays Copilot's async Bash notifications and leaves a gated detached job from each holder's harness.
 pub(crate) struct ParkedCopilot(Played);
 
+/// A quiet Copilot turn that starts an attached shell and, on abort, signals it just as the CLI does.
+pub(crate) struct StallCopilot(Played);
+
+impl StallCopilot {
+    pub(crate) fn new(gates: &std::path::Path, kill: bool) -> Self {
+        let at = gates.display();
+        let prelude = format!(
+            r#"(
+  while [ ! -f "{at}/start" ]; do sleep .05; done
+  perl -MPOSIX -e '
+    defined(my $job = fork) or die $!;
+    exit 0 if $job;
+    POSIX::setsid() or die $!;
+    exec "/bin/bash", "-c", $ARGV[1], "ants-fixture", $ARGV[0];
+  ' "{at}" '
+    cd "$1" || exit 1
+    trap '\''echo TERM > "$1/signal"; exit 143'\'' TERM
+    echo "$$" > "$1/pid"
+    for (( ticks=0; ticks<1200; ticks++ )); do
+      if [ -f "$1/finish" ]; then echo finished > "$1/finished"; exit 0; fi
+      sleep .05
+    done
+  ' </dev/null >/dev/null 2>&1
+) &"#
+        );
+        let gates = gates.to_owned();
+        Self(Played::with_prelude("copilot-stall", "", &prelude, move |method, params| {
+            let id = &params["sessionId"];
+            match method {
+                "session.send" => {
+                    let events =
+                        vec![event(id, "assistant.message", json!({ "messageId": "start", "content": "Started" }))];
+                    Some(default_answer(method, params).then(events))
+                }
+                "session.abort" => {
+                    if kill {
+                        let pid = std::fs::read_to_string(gates.join("pid")).unwrap();
+                        let pid = pid.trim().parse::<i32>().unwrap();
+                        let status =
+                            std::process::Command::new("kill").args(["-TERM", &pid.to_string()]).status().unwrap();
+                        assert!(status.success());
+                    }
+                    Some(default_answer(method, params).then(idle(id, true)))
+                }
+                _ => None,
+            }
+        }))
+    }
+
+    pub(crate) fn launch(&self, home: &std::path::Path) -> Launch {
+        launch(&self.0.harness, home, &[], ModelSettings::default())
+    }
+
+    pub(crate) fn prompts(&self) -> Vec<String> {
+        self.0
+            .requests("session.send")
+            .iter()
+            .filter_map(|params| params["prompt"].as_str().map(str::to_owned))
+            .collect()
+    }
+}
+
 impl ParkedCopilot {
     pub(crate) fn new(gates: &std::path::Path) -> Self {
         // Both holders leave a same-shaped detached Bash job with report.out open. The timer has no useful output.

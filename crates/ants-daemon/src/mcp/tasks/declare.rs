@@ -47,19 +47,23 @@ impl Hub {
                  there, or wait on time to check work running elsewhere"
             ));
         }
-        if kind == WaitKind::Command
-            && let Some(on) = wait.on.as_deref()
-        {
+        if kind == WaitKind::Command {
             let pool = self.pool.get().and_then(std::sync::Weak::upgrade);
-            let running = match pool {
+            let (harness, running) = match pool {
                 Some(pool) => pool.background_for(thread).await,
-                None => Vec::new(),
+                None => (None, Vec::new()),
             };
-            if crate::tasks::waits::named(Some(on), running).is_empty() {
+            let selected = crate::tasks::waits::named(wait.on.as_deref(), running);
+            if let Some(on) = wait.on.as_deref()
+                && selected.is_empty()
+            {
                 return Err(format!(
                     "the daemon does not track a background command matching {on} on this thread; use a `time` wait \
                      instead to check work running elsewhere or outside this session"
                 ));
+            }
+            if let Some(pool) = self.pool.get().and_then(std::sync::Weak::upgrade) {
+                pool.remember_background(thread, harness, wait.on.as_deref(), selected);
             }
         }
         self.record_branch(&held).await;

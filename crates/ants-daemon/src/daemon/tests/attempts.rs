@@ -2066,6 +2066,89 @@ fn assert_reparented(dir: &std::path::Path, n: usize, pid: i32) {
 }
 
 #[tokio::test]
+async fn a_copilot_stall_cancels_a_known_attached_command_without_reporting_it_unseen() {
+    Box::pin(copilot_stall_command(true)).await;
+}
+
+#[tokio::test]
+async fn a_copilot_stall_keeps_watching_a_known_attached_command_that_survives() {
+    Box::pin(copilot_stall_command(false)).await;
+}
+
+async fn copilot_stall_command(kill: bool) {
+    use crate::harness::native::StallCopilot;
+
+    if !ants_test_support::have("perl") {
+        return;
+    }
+    let Some((mut bus, mut replies)) = Bus::start().await else { return };
+    let (attempted, events) = Attempted::on(&mut bus).await;
+    let gates = bus._server.dir().join("copilot-stall");
+    std::fs::create_dir(&gates).unwrap();
+    serve_attempt_tools(&mut bus, &attempted, &gates).await;
+    let copilot = StallCopilot::new(&gates, kill);
+    let pool = Arc::new(Pool::new(copilot.launch(&gates), SessionStore::memory(), 1, IDLE));
+    bus.mcp.as_ref().unwrap().with_pool(&pool);
+    bus.limits.stall_report = None;
+    bus.limits.stall_cancel = Some(Duration::from_secs(3));
+    let stopping = Arc::new(Semaphore::new(0));
+
+    let check = async {
+        attempted.start_settled(&bus.dev).await;
+        bus.send(&attempted.thread, "start an attached shell").await;
+        until("Copilot receives the prompt", || !copilot.prompts().is_empty()).await;
+        std::fs::write(gates.join("start"), "").unwrap();
+        until_written(&gates.join("pid")).await;
+        let pid = std::fs::read_to_string(gates.join("pid")).unwrap().trim().parse::<i32>().unwrap();
+        let selector = format!("(pid {pid})");
+        crate::mcp::tests::wait_on_command(bus.mcp.as_ref().unwrap(), &attempted.thread, &selector).await;
+        assert_eq!(attempted.task().await.state, TaskState::Waiting);
+        let reply = next_envelope(&mut replies).await;
+        assert!(reply.text.contains("No progress for 3s; the prompt was cancelled"), "{}", reply.text);
+        attempted.until_handled(&bus).await;
+        if kill {
+            until_written(&gates.join("signal")).await;
+            assert_eq!(std::fs::read_to_string(gates.join("signal")).unwrap().trim(), "TERM");
+        } else {
+            assert!(!gates.join("signal").exists());
+            assert_eq!(attempted.task().await.state, TaskState::Waiting);
+            std::fs::write(gates.join("finish"), "").unwrap();
+            until_written(&gates.join("finished")).await;
+            eventually_every(Duration::from_millis(20), WAIT, "the surviving command ends", async || {
+                pool.evict_idle(std::time::Instant::now());
+                !attempted.sent.locked().is_empty()
+            })
+            .await;
+        }
+        let task = attempted.until(TaskState::Active).await;
+        let outcome = if kill { WaitOutcome::CannotFire } else { WaitOutcome::Fired };
+        assert_eq!(task.wait.unwrap().fired.unwrap().outcome, outcome);
+        let sent = attempted.until_sent(1).await;
+        assert_eq!(sent.len(), 1);
+        if kill {
+            assert!(sent[0].text.contains("seen running when the wait was declared"), "{}", sent[0].text);
+            assert!(
+                sent[0].text.contains("prompt was cancelled") && !sent[0].text.contains("does not see running"),
+                "{}",
+                sent[0].text
+            );
+        } else {
+            assert!(
+                sent[0].text.contains("ended") && !sent[0].text.contains("does not see running"),
+                "{}",
+                sent[0].text
+            );
+        }
+        stopping.add_permits(1);
+    };
+    let kept = attempted.attempts(&bus, &pool);
+    tokio::select! {
+        ((), ()) = async { tokio::join!(bus.serve(&pool, &stopping), check) } => {}
+        () = kept.run(events) => unreachable!("the attempts are kept until dropped"),
+    }
+}
+
+#[tokio::test]
 async fn a_fired_wake_waits_behind_a_copilot_watchdog_and_a_legitimate_detached_job() {
     use crate::harness::native::ParkedCopilot;
     use ants_proto::WakeCapacityHold;
