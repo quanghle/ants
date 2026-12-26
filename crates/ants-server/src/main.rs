@@ -69,13 +69,15 @@ async fn serve(args: Vec<String>) -> Result<()> {
     );
     match cli.command {
         Command::Serve { config, upgrade_check } => {
+            // Capture the running executable before the service can bind its listener.
+            let replaced = ants_operator::executable_replaced(upgrade_check);
             let path = config_path(config)?;
             let config = Config::load(&path)?;
             let service = Service::new(config).context("configuring ants-server")?;
             let serving = Box::pin(service.clone().run());
             tokio::select! {
                 result = serving => result,
-                () = ants_operator::executable_replaced(upgrade_check) => {
+                () = replaced => {
                     service.drain().await;
                     ants_operator::upgrade_exit()
                 }

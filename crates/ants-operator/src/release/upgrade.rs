@@ -49,25 +49,35 @@ impl Exe {
 }
 
 /// Wait until the executable was replaced, checking every `every`; never, when `every` is zero or the executable
-/// cannot be found.
-pub async fn replaced(every: Duration) {
-    if every.is_zero() {
-        return std::future::pending().await;
-    }
-    let mut exe = match std::env::current_exe().and_then(Exe::new) {
-        Ok(exe) => exe,
-        Err(e) => {
-            tracing::warn!(error = %e, "finding the executable; not checking for upgrades");
-            return std::future::pending().await;
+/// cannot be found. Capture the running executable when called, before the returned future is polled.
+pub fn replaced(every: Duration) -> impl Future<Output = ()> {
+    watch(std::env::current_exe, every)
+}
+
+fn watch(path: impl FnOnce() -> std::io::Result<PathBuf>, every: Duration) -> impl Future<Output = ()> {
+    let exe = if every.is_zero() {
+        None
+    } else {
+        match path().and_then(Exe::new) {
+            Ok(exe) => Some(exe),
+            Err(e) => {
+                tracing::warn!(error = %e, "finding the executable; not checking for upgrades");
+                None
+            }
         }
     };
-    let mut checks = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
-    checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        checks.tick().await;
-        if exe.replaced() {
-            tracing::info!(executable = %exe.path.display(), "the executable was replaced by a new one");
-            return;
+    async move {
+        let Some(mut exe) = exe else {
+            return std::future::pending().await;
+        };
+        let mut checks = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+        checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            checks.tick().await;
+            if exe.replaced() {
+                tracing::info!(executable = %exe.path.display(), "the executable was replaced by a new one");
+                return;
+            }
         }
     }
 }
@@ -151,5 +161,29 @@ mod tests {
         assert!(!exe.replaced());
         assert!(exe.replaced());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn captures_the_running_file_before_the_watch_is_polled() {
+        let dir = ants_test_support::scratch_dir("upgrade-before-poll");
+        let path = dir.join("ants");
+        write(&path, "old", 0o755);
+        let watching = path.clone();
+        let every = Duration::from_secs(1);
+        let watch = watch(move || Ok(watching), every);
+        tokio::pin!(watch);
+
+        let staged = dir.join("new");
+        write(&staged, "new binary", 0o755);
+        std::fs::rename(staged, &path).unwrap();
+        assert!(tokio::time::timeout(every, &mut watch).await.is_err());
+        assert!(tokio::time::timeout(every * 2, &mut watch).await.is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disabled_watch_never_looks_up_the_executable() {
+        let watch = watch(|| panic!("disabled upgrade check looked up the executable"), Duration::ZERO);
+        assert!(tokio::time::timeout(Duration::from_secs(1), watch).await.is_err());
     }
 }
