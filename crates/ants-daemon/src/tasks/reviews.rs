@@ -1006,7 +1006,7 @@ pub(super) fn check_result(
         && reviewer.is_some_and(eligible)
         && !reviews_of(set, &parent.id).any(|other| {
             other.id != review.id
-                && other.review.as_ref().is_some_and(|other| same_round(other, of))
+                && other.review.as_ref().is_some_and(|other| other.standing.is_none() && same_round(other, of))
                 && other.assignee.as_ref().and_then(named_member) == reviewer
         })
     {

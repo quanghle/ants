@@ -90,7 +90,9 @@ The reply to `task_wait` lists the gaps, so the author knows of them as the roun
 
 `follow_up` then creates or renews one child per listed member, after the policy's children, by the same guarded
 append. Its title reads `Re-review by NAME of TASK: TITLE`. Its body names the commit the request was made at, asks
-whether it is answered at H, and says that only this reviewer's verdict on the pull request clears it.
+whether it is answered at H, and says that only this reviewer's verdict on the pull request clears it. Reassigning
+the child changes who is due for it, not whose verdict clears it: the standing member's verdict still closes it.
+Its assignment does not make it another policy aspect when it is reassigned to a policy reviewer.
 
 A round on a later head runs the same steps on that head's record. A second wait at the same head shares the round:
 open children cover, closed ones keep their verdict. A push during the wait wakes the author to ask again, as today.

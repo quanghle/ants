@@ -36,8 +36,8 @@ use ants_proto::forge::{
     ForgeReview, ForgeReviewVerdict, ForgeRun, ForgeRunState, ForgeRunUrl,
 };
 use ants_proto::{
-    Assignee, FORGE_STATE_BUCKET, JsDomain, Link, MergedPull, Resolution, ReviewVerdict, Task, TaskChange, TaskId,
-    TaskKind, TaskState, WaitKind, WaitOutcome, is_commit_sha,
+    FORGE_STATE_BUCKET, JsDomain, Link, MergedPull, Resolution, ReviewVerdict, Task, TaskChange, TaskId, TaskKind,
+    TaskState, UserId, WaitKind, WaitOutcome, is_commit_sha,
 };
 use anyhow::{Result, bail};
 use async_nats::jetstream;
@@ -574,9 +574,7 @@ impl Engine {
             let Some((verdict, reason)) = self.verdict(&task, of.head.as_deref(), url, pull, &source) else {
                 continue;
             };
-            let Some(reviewer) = task.assignee.as_ref().and_then(crate::tasks::reviews::named_member) else {
-                continue;
-            };
+            let Some(reviewer) = reviewer_of(&task) else { continue };
             if crate::tasks::reviews::check_result(&view.set, &task, reviewer, None).is_err() {
                 continue;
             }
@@ -586,8 +584,8 @@ impl Engine {
         Ok(again)
     }
 
-    /// The verdict `pull` holds of the reviewer `task` is assigned to for the head `head` under review, with the reason
-    /// to close the task with: the reviewer's last review of it.
+    /// The verdict `pull` holds of the reviewer of `task` for the head `head` under review, with the reason to close
+    /// the task with: the reviewer's last review of it.
     fn verdict(
         &self,
         task: &Task,
@@ -596,11 +594,7 @@ impl Engine {
         pull: &ForgePull,
         source: &str,
     ) -> Option<(ReviewVerdict, String)> {
-        let reviewer = match task.assignee.as_ref()? {
-            Assignee::Ant { ant } => ant,
-            Assignee::Human { human } => human,
-            Assignee::Team { .. } => return None,
-        };
+        let reviewer = reviewer_of(task)?;
         let (author, pusher) = self.state.review_parties(pull, head, super::state::ReviewRead::Verdict).ok()?;
         if author.as_ref() == Some(reviewer) || pusher.as_ref() == Some(reviewer) {
             return None;
@@ -614,6 +608,14 @@ impl Engine {
             (ReviewVerdict::Changes, format!("changes requested on {url} at {sha}{body}"))
         };
         Some((verdict, fit(&reason, &self.redactor)))
+    }
+}
+
+/// Whose verdict closes a review: a re-review's standing member, whoever it is assigned to, else its assignee.
+fn reviewer_of(task: &Task) -> Option<&UserId> {
+    match task.review.as_ref().and_then(|of| of.standing.as_ref()) {
+        Some(member) => Some(member.member()),
+        None => task.assignee.as_ref().and_then(crate::tasks::reviews::named_member),
     }
 }
 

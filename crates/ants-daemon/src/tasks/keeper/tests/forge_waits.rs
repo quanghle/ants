@@ -4278,3 +4278,64 @@ async fn standing_changes_at_the_head_beat_landing_when_the_follow_up_is_first()
     let Some(got) = landed_answer("changes", false).await else { return };
     assert!(got.0 == TaskState::Done && got.1 == Some(ReviewVerdict::Changes), "{got:?}");
 }
+
+async fn reassigned_standing_verdict(state: &str, verdict: &str) -> Option<(Task, Task)> {
+    let server = NatsServer::start()?;
+    let colony = Colony::start(&server).await;
+    policy(&colony.stores, &[("code", "dev-a")]).await;
+    let (task, fence) = colony.task("Reassigned re-review").await;
+    colony.link(&task, fence, &pull_url(443)).await;
+    announce(&colony.js, "s1", Utc::now()).await;
+    probe_pull(&colony, &[("quang/dev-c", "changes", H1)], "open").await;
+    colony.park(&task, fence, WaitKind::Review, Some(H2)).await;
+    let child = colony
+        .stores
+        .descendants(&task)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.review.as_ref().unwrap().standing.is_some())
+        .unwrap();
+    assert_eq!(child.assignee, Some(Assignee::Ant { ant: p("dev-c") }));
+    let assign = TaskChange::Assigned { to: Some(Assignee::Ant { ant: p("dev-a") }), recoverable: false };
+    applied(Some(colony.keeper.answer(&change(&human(), &child.id, assign)).await.unwrap()));
+    assert_eq!(colony.task_now(&child.id).await.assignee, Some(Assignee::Ant { ant: p("dev-a") }));
+
+    probe_pull(&colony, &[("quang/dev-a", "approve", H2), ("quang/dev-c", "changes", H1)], "open").await;
+    colony.judged().await;
+    colony.keeper.repair().await.unwrap();
+    colony.judged().await;
+    assert_eq!(colony.task_now(&child.id).await.state, TaskState::Open);
+
+    probe_pull(&colony, &[("quang/dev-a", "approve", H2), ("quang/dev-c", verdict, H2)], state).await;
+    colony.judged().await;
+    colony.keeper.repair().await.unwrap();
+    colony.judged().await;
+    let policy = colony
+        .stores
+        .descendants(&task)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.review.as_ref().unwrap().standing.is_none())
+        .unwrap();
+    Some((colony.task_now(&child.id).await, policy))
+}
+
+#[tokio::test]
+async fn standing_reassigned_re_review_closes_with_its_members_verdict_on_an_open_pull() {
+    let Some((child, policy)) = Box::pin(reassigned_standing_verdict("open", "approve")).await else { return };
+    assert_eq!((child.state, child.verdict), (TaskState::Done, Some(ReviewVerdict::Approve)), "{child:?}");
+    assert_eq!(child.assignee, Some(Assignee::Ant { ant: p("dev-a") }));
+    assert!(child.reason.unwrap().contains(&format!("approved on {} at {H2}", pull_url(443))));
+    assert_eq!((policy.state, policy.verdict), (TaskState::Done, Some(ReviewVerdict::Approve)));
+}
+
+#[tokio::test]
+async fn standing_reassigned_re_review_closes_with_its_members_verdict_on_a_landed_pull() {
+    let Some((child, policy)) = Box::pin(reassigned_standing_verdict("landed", "changes")).await else { return };
+    assert_eq!((child.state, child.verdict), (TaskState::Done, Some(ReviewVerdict::Changes)), "{child:?}");
+    assert_eq!(child.assignee, Some(Assignee::Ant { ant: p("dev-a") }));
+    assert!(child.reason.unwrap().contains(&format!("changes requested on {} at {H2}", pull_url(443))));
+    assert_eq!((policy.state, policy.verdict), (TaskState::Done, Some(ReviewVerdict::Approve)));
+}

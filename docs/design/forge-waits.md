@@ -597,9 +597,9 @@ For each review entry `{ reviewer, verdict, sha, at, body?, truncated? }`:
 - Map `verdict`: `ForgeReviewVerdict::Approve` → `ReviewVerdict::Approve`, `ForgeReviewVerdict::Changes` →
   `ReviewVerdict::Changes` (ignore `ForgeReviewVerdict::Other`).
 - Find every open (`!task.state.is_closed()`) `TaskKind::Review` task in `view.set` where:
-  1. `task.assignee` matches `reviewer` **within the bus's own account**:
-     resolve the reviewer account through the active source’s live aliases and require a match with
-     `active_meta.account`. The member name must match the assigned ant or human. A matching name in an
+  1. `reviewer` matches **within the bus's own account**: resolve the reviewer account through the active source’s
+     live aliases and require a match with `active_meta.account`. The member name must match the assigned ant or human,
+     or `task.review.standing`'s member when present, even if the child was reassigned. A matching name in an
      unrelated account closes nothing,
   2. `task.review.pull_request` matches `pull.url` (canonicalized via `same`), and
   3. `task.review.head` matches `sha`: if `head` is `None`, any `sha` matches; if `head` is `Some(h)`, match exact
