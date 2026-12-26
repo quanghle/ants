@@ -550,8 +550,10 @@ A turn on a thread holding a live attempt ends by declaring where the task stand
   requester's lead, anything else to the board's pool, unless `to` names someone the ant may choose.
 
 Each acts on the task whose attempt works on the calling thread, or on another the ant holds when `task` names it.
-`complete` declares nothing: it ends a turn without a reply, not a task. A `command` wait must be set on the
-attempt's thread. A turn ending otherwise is decided by the daemon:
+A transient failure reading the held tasks is retried once; if it still cannot be read, the tool returns the error
+rather than reporting no task or changing an existing wait. `complete` declares nothing: it ends a turn without a
+reply, not a task. A `command` wait must be set on the attempt's thread. A turn ending otherwise is decided by the
+daemon:
 
 - **Background commands still running** (a build, a test run started in the background): the daemon parks the task on
   them itself, a wait of kind `command`, and wakes the ant once they end. Declaring that wait with `task_wait` is

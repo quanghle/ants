@@ -48,7 +48,9 @@ impl Hub {
     /// The first entry of a live attempt this ant holds that `wanted` picks.
     async fn held(&self, wanted: impl Fn(&TaskDue) -> bool) -> Result<Option<TaskDue>, String> {
         let access = self.task_access()?;
-        let due = access.stores.due(&self.ant).await.map_err(|e| format!("cannot read this ant's tasks: {e:#}"))?;
+        let due = crate::tasks::read_again("this ant's held tasks", || access.stores.due_checked(&self.ant))
+            .await
+            .map_err(|e| format!("cannot read this ant's tasks: {e:#}"))?;
         Ok(due.into_iter().find(|d| d.fence.is_some() && wanted(d)))
     }
 

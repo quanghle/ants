@@ -422,6 +422,59 @@ async fn the_task_in_hand_is_parked_on_a_wait_then_closed_from_its_thread() {
 }
 
 #[tokio::test]
+async fn task_wait_retries_the_held_queue_and_never_treats_an_unreadable_queue_as_no_task() {
+    use std::time::Duration;
+
+    use crate::tasks::tests::ReadKind;
+
+    let Some(server) = NatsServer::start() else { return };
+    let (mcp, asker, stores) = serving(&home("tasks-slow-held"), "dev-a", &server).await;
+    let current = from_human();
+    let _turn = mcp.begin(&current);
+    let (url, token) = http_server(&mcp, &current.thread_id);
+    let client = http_client(&url, &token).await;
+    let assigned = create_on("sq", &crate::tasks::keeper::tests::human(), "Park work", |draft| {
+        draft.assignee = Some(Assignee::Ant { ant: user("dev-a") });
+    });
+    let (task, _) = applied(asker.ask(&assigned).await.unwrap());
+    start_attempt(&asker, "dev-a", &task, &current.thread_id).await;
+    let fence = entry(&stores, "dev-a", &task).await.unwrap().fence.unwrap();
+
+    let args = serde_json::json!({"kind": "time", "deadline": "1h"});
+    stores.slow_reads(ReadKind::Queue, Duration::from_secs(4), 1);
+    let before = stores.read_calls(ReadKind::Queue);
+    let (ok, text) = call(&client, "task_wait", args.clone()).await;
+    assert!(ok && text.contains(&format!("Task {task} is parked")), "{text}");
+    assert_eq!(stores.read_calls(ReadKind::Queue) - before, 2);
+    let parked = stores.last(&task).await.unwrap().unwrap();
+    assert_eq!(parked.attempt.as_ref().unwrap().fence, fence);
+    assert_eq!(parked.wait.as_ref().unwrap().kind, WaitKind::Time);
+
+    stores.slow_reads(ReadKind::Queue, Duration::from_secs(4), 2);
+    let before = stores.read_calls(ReadKind::Queue);
+    let (ok, text) =
+        call(&client, "task_wait", serde_json::json!({"kind": "time", "deadline": "2h", "task": task})).await;
+    assert!(!ok && text.contains("cannot read this ant's tasks") && text.contains("took too long"), "{text}");
+    assert!(!text.contains("no task is in hand") && !text.contains("holds no live attempt"), "{text}");
+    assert_eq!(stores.read_calls(ReadKind::Queue) - before, 2);
+    assert_eq!(stores.last(&task).await.unwrap().unwrap().wait, parked.wait);
+
+    stores.fail_reads(ReadKind::Queue, "invalid queue entry", 1);
+    let before = stores.read_calls(ReadKind::Queue);
+    let (ok, text) = call(&client, "task_wait", args).await;
+    assert!(!ok && text.contains("invalid queue entry"), "{text}");
+    assert_eq!(stores.read_calls(ReadKind::Queue) - before, 1);
+
+    let held = entry(&stores, "dev-a", &task).await.unwrap();
+    stores.queue.put(&held.key(), b"not a queue entry".to_vec()).await.unwrap();
+    let before = stores.read_calls(ReadKind::Queue);
+    let (ok, text) = call(&client, "task_wait", serde_json::json!({"kind": "time", "deadline": "2h"})).await;
+    assert!(!ok && text.contains("unreadable queue records"), "{text}");
+    assert_eq!(stores.read_calls(ReadKind::Queue) - before, 1);
+    assert_eq!(stores.last(&task).await.unwrap().unwrap().wait, parked.wait);
+}
+
+#[tokio::test]
 async fn a_command_wait_requires_the_attempt_thread_and_leaves_an_existing_wait_unchanged() {
     let Some(server) = NatsServer::start() else { return };
     let (mcp, asker, stores) = serving(&home("tasks-command-thread"), "dev-a", &server).await;
