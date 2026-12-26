@@ -2,7 +2,7 @@
 //! (`max_ack_pending`). Messages on one thread run one at a time, so a thread's backlog filling a fixed window would
 //! leave every other thread's messages in the stream, harnesses idle. Each consumer's window is therefore its base
 //! ([`super::IN_HAND_PER_HARNESS`] per harness) widened by the messages it handed over that wait on their thread
-//! behind its first [`THREAD_HEAD`], up to [`OVER_AT_MOST`] more.
+//! behind its first [`THREAD_HEAD`], whether joining its prompt or queued, up to [`OVER_AT_MOST`] more.
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -18,7 +18,7 @@ use crate::sync::MutexExt as _;
 
 use super::MAX_DELIVER;
 
-/// The messages of a thread that count toward the window: the one running and the next.
+/// The messages of a thread that count toward the window: the one running and the next, joining or waiting.
 pub(super) const THREAD_HEAD: usize = 2;
 /// How far past its base each consumer's window widens at most, bounding the messages in hand and their progress acks.
 pub(super) const OVER_AT_MOST: usize = 256;

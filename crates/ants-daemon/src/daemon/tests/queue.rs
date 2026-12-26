@@ -69,6 +69,177 @@ async fn one_threads_backlog_does_not_keep_another_threads_message_in_the_stream
 }
 
 #[tokio::test]
+async fn inbox_steers_joining_one_prompt_leave_room_for_another_thread() {
+    let Some((bus, _)) = Bus::start().await else { return };
+    let mut replies = bus.replies().await;
+    let (launch, log, gate) = fake::launch();
+    log.locked().knobs.steers = true;
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let (t1, t2) = (ThreadId::generate(), ThreadId::generate());
+    let (first, _) = bus.send(&t1, "hold a").await;
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        until("the prompt to run", || log.locked().prompted == 1).await;
+        let mut last = first.id;
+        for (n, text) in ["b", "c", "d"].into_iter().enumerate() {
+            let (sent, _) = bus.send(&t1, text).await;
+            last = sent.id;
+            until("the steer to join", || log.locked().steered.len() == n + 1).await;
+        }
+        let (waiting, _) = bus.send_ant(&t1, "waiting").await;
+        eventually_every(
+            Duration::from_millis(20),
+            WAIT,
+            "the inbox window to count joining and waiting",
+            async || bus.consumer().await.config.max_ack_pending == IN_HAND + 3,
+        )
+        .await;
+        assert_eq!(bus.consumer().await.num_ack_pending, 5, "one running, three joining and one waiting");
+        assert_eq!(posts_consumer(&bus).await.config.max_ack_pending, IN_HAND, "inbox steers did not widen it");
+        let (_, other_seq) = bus.send(&t2, "other").await;
+        assert_eq!(next_reply(&mut replies).await, (t2.clone(), "other".to_owned()), "another harness is free");
+        assert_eq!(log.locked().answered, ["other"], "the first prompt still runs");
+        gate.add_permits(1);
+        let mut got = Vec::new();
+        for _ in 0..5 {
+            got.push(next_envelope(&mut replies).await);
+        }
+        assert!(got.iter().any(|reply| reply.in_reply_to == Some(first.id) && reply.notice.is_some()));
+        assert!(got.iter().any(|reply| reply.in_reply_to == Some(last) && reply.text.ends_with("\n\nd")));
+        assert!(got.iter().any(|reply| reply.in_reply_to == Some(waiting.id) && reply.text.ends_with(": waiting")));
+        bus.until_acked(other_seq).await;
+        eventually_every(Duration::from_millis(20), WAIT, "the inbox window to narrow back", async || {
+            bus.consumer().await.config.max_ack_pending == IN_HAND
+        })
+        .await;
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert_eq!(bus.unacked().await, 0);
+}
+
+#[tokio::test]
+async fn channel_steers_joining_one_prompt_leave_room_for_another_thread() {
+    let Some((bus, _)) = Bus::start().await else { return };
+    let (launch, log, gate) = fake::launch();
+    log.locked().knobs.steers = true;
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let (ops, mut replies) = bus.channel("ops", &["human", "dev-a"]).await;
+    let root = ChannelPost::new(ops.clone(), ants_test_support::human(), "@dev-a a\nhold: a");
+    bus.post(&root).await;
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        until("the channel prompt to run", || log.locked().prompted == 1).await;
+        let mut last = root.id;
+        for (n, text) in ["@dev-a b", "@dev-a c", "@dev-a d"].into_iter().enumerate() {
+            let sent = ChannelPost::on_thread(ops.clone(), root.thread_id.clone(), ants_test_support::human(), text);
+            last = sent.id;
+            bus.post(&sent).await;
+            until("the channel steer to join", || log.locked().steered.len() == n + 1).await;
+        }
+        let posts = async || posts_consumer(&bus).await;
+        eventually_every(Duration::from_millis(20), WAIT, "only the channel window to widen", async || {
+            posts().await.config.max_ack_pending == IN_HAND + 2
+        })
+        .await;
+        assert_eq!(posts().await.num_ack_pending, 4, "one running and three joining");
+        assert_eq!(bus.consumer().await.config.max_ack_pending, IN_HAND, "inbox steers did not widen it");
+        let other = ChannelPost::new(ops.clone(), ants_test_support::human(), "@dev-a other");
+        let other_seq = bus.post(&other).await;
+        let reply = next_post(&mut replies).await;
+        assert_eq!((reply.thread_id, reply.in_reply_to), (other.thread_id.clone(), Some(other.id)));
+        assert!(reply.text.contains("@dev-a other"), "{}", reply.text);
+        assert_eq!(log.locked().answered.len(), 1, "the first prompt still runs");
+        gate.add_permits(1);
+        let reply = next_post(&mut replies).await;
+        assert_eq!(reply.in_reply_to, Some(last), "only the last post gets the answer");
+        assert!(reply.text.contains("@dev-a d"), "{}", reply.text);
+        bus.until_posts_acked(other_seq).await;
+        eventually_every(Duration::from_millis(20), WAIT, "the channel window to narrow back", async || {
+            posts().await.config.max_ack_pending == IN_HAND
+        })
+        .await;
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+    assert_eq!(posts_consumer(&bus).await.num_ack_pending, 0);
+}
+
+async fn posts_consumer(bus: &Bus) -> jetstream::consumer::Info {
+    bus.stream.consumer_info(ants_proto::chan_consumer(&bus.dev)).await.unwrap()
+}
+
+#[tokio::test]
+async fn joining_and_waiting_messages_share_the_window_head_but_widen_their_own_consumers() {
+    let Some((bus, _)) = Bus::start().await else { return };
+    let (launch, log, gate) = fake::launch();
+    log.locked().knobs.steers = true;
+    let pool = Pool::new(launch, SessionStore::memory(), 2, IDLE);
+    let (ops, _) = bus.channel("ops", &["human", "dev-a"]).await;
+    let held = ThreadId::generate();
+    bus.send(&held, "hold a").await;
+
+    let ctrl_c = Arc::new(Semaphore::new(0));
+    let check = async {
+        until("the inbox prompt to start", || log.locked().prompted == 1).await;
+        let post = |text: &str, queue| ChannelPost {
+            queue,
+            ..ChannelPost::on_thread(ops.clone(), held.clone(), ants_test_support::human(), format!("@dev-a {text}"))
+        };
+        bus.post(&post("first joining", false)).await;
+        until("the first post to join", || log.locked().steered.len() == 1).await;
+        assert_eq!(window_widths(&bus).await, (IN_HAND, IN_HAND), "the running and first joined message fill the head");
+
+        bus.send(&held, "second joining").await;
+        until("the second message to join", || log.locked().steered.len() == 2).await;
+        eventually_window(&bus, IN_HAND + 1, IN_HAND).await;
+        bus.post(&post("waiting post", true)).await;
+        eventually_window(&bus, IN_HAND + 1, IN_HAND + 1).await;
+        let queued = Envelope {
+            queue: true,
+            ..Envelope::on_thread(held.clone(), ants_test_support::human(), bus.dev.clone(), "waiting inbox")
+        };
+        let waiting_inbox = bus::publish_json(&bus.js, queued.subject(), &queued, None).await.unwrap();
+        eventually_window(&bus, IN_HAND + 2, IN_HAND + 1).await;
+        let waiting_post = bus.post(&post("another waiting post", true)).await;
+        eventually_window(&bus, IN_HAND + 2, IN_HAND + 2).await;
+        gate.add_permits(1);
+        bus.until_acked(waiting_inbox).await;
+        bus.until_posts_acked(waiting_post).await;
+        eventually_window(&bus, IN_HAND, IN_HAND).await;
+        ctrl_c.add_permits(1);
+    };
+    tokio::join!(bus.serve(&pool, &ctrl_c), check);
+}
+
+#[tokio::test]
+async fn window_caps_each_consumer_at_over_at_most() {
+    let Some((bus, _)) = Bus::start().await else { return };
+    let stream = bus.js.get_stream_no_info(ants_proto::STREAM).await.unwrap();
+    let window = Window::new(stream, bus.dev.clone(), ACK_WAIT, IN_HAND);
+    let _messages = window.open(true).await.unwrap();
+    let over = super::super::window::OVER_AT_MOST;
+    let cap = i64::try_from(over).unwrap() + IN_HAND;
+    window.fit(super::super::window::Over { inbox: over + 1, posts: over + 2 }).unwrap().await;
+    assert_eq!(window_widths(&bus).await, (cap, cap));
+    window.fit(super::super::window::Over::default()).unwrap().await;
+    assert_eq!(window_widths(&bus).await, (IN_HAND, IN_HAND));
+}
+
+async fn window_widths(bus: &Bus) -> (i64, i64) {
+    (bus.consumer().await.config.max_ack_pending, posts_consumer(bus).await.config.max_ack_pending)
+}
+
+async fn eventually_window(bus: &Bus, inbox: i64, posts: i64) {
+    eventually_every(Duration::from_millis(20), WAIT, "the consumer windows to fit the messages in hand", async || {
+        window_widths(bus).await == (inbox, posts)
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_paused_ant_keeps_its_messages_queued_and_takes_no_prompt_until_resumed() {
     let Some((mut bus, _)) = Bus::start().await else { return };
     let mut replies = bus.replies().await;

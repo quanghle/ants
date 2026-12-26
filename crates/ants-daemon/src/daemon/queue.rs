@@ -67,6 +67,8 @@ pub(super) struct Thread {
 struct Joiner {
     id: Uuid,
     seq: Option<u64>,
+    /// Whether the channel consumer handed it over, rather than the inbox.
+    post: bool,
     /// The message, as `ants queue` lists it.
     queued: Option<QueuedMessage>,
 }
@@ -813,7 +815,7 @@ fn next_turn(threads: &mut HashMap<ThreadId, Thread>, thread: ThreadId, ant: &Us
     if t.busy && joins {
         let (incoming, msg) = t.waiting.pop_front()?;
         let queued = queued_message(&incoming, &msg, Place::Joining);
-        t.joining.push(Joiner { id: incoming.envelope.id, seq: stream_seq(&msg), queued });
+        t.joining.push(Joiner { id: incoming.envelope.id, seq: stream_seq(&msg), post: is_post(&msg), queued });
         return Some((incoming, msg));
     }
     if t.busy || !t.joining.is_empty() {
@@ -845,14 +847,19 @@ fn next_turn(threads: &mut HashMap<ThreadId, Thread>, thread: ThreadId, ant: &Us
     }
 }
 
-/// The messages in hand that wait on their thread behind its first [`THREAD_HEAD`], for the window to widen by
-/// ([`super::window`]): while held ([`Inbox::holds_messages`]) the messages wait in the window as it is.
+/// The messages in hand that wait on their thread, joining its prompt or queued, behind its first [`THREAD_HEAD`],
+/// for the window to widen by ([`super::window`]): while held ([`Inbox::holds_messages`]) the messages wait in the
+/// window as it is.
 fn over(threads: &HashMap<ThreadId, Thread>) -> Over {
     let mut over = Over::default();
     for t in threads.values() {
-        let head = usize::from(t.busy) + t.joining.len();
-        for (_, msg) in t.waiting.iter().skip(THREAD_HEAD.saturating_sub(head)) {
-            if is_post(msg) {
+        let mut head = usize::from(t.busy);
+        let joining = t.joining.iter().map(|joiner| joiner.post);
+        let waiting = t.waiting.iter().map(|(_, msg)| is_post(msg));
+        for post in joining.chain(waiting) {
+            if head < THREAD_HEAD {
+                head += 1;
+            } else if post {
                 over.posts += 1;
             } else {
                 over.inbox += 1;
