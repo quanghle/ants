@@ -353,6 +353,12 @@ A run is started three ways; each names a conductor, an owner and a thread to re
   a step asks the step's run to change its route with `change_route` ([Moves](#moves-change_route)). The tools are
   offered only while the bus keeps trail runs.
 
+  Starting a saved trail without `wait` hands work to its steps. The answer tells the conductor to park a task on
+  this thread with `task_wait` (a `time` wait if no other wait applies), end the turn and let the trail drive the work;
+  it must not edit or test the task in parallel. Steps sent to the conductor itself wait for its current turn to end.
+  To take over by hand instead, call `stop_trail` before working on the task. Opening the trail gate does not hand work
+  back from an active saved trail.
+
   A run an ant starts with `run_trail` while answering a step spends from the step's run, within the step's grant
   ([Limits](#limits)): the step carries the grant (steps, turns, the end of its run's wall time) and the saved trails
   on its run's route and its ancestors'. The answering ant's daemon cuts each run started answering the step to what

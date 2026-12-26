@@ -48,10 +48,73 @@ async fn run_trail_starts_a_saved_or_inline_trail_and_a_webhook_s_thread_runs_on
     assert!(!ok && text.contains("only saved trails"), "{text}");
     let (ok, text) = run_trail(&client, json!({"name": "count", "args": {"n": 1}, "wait": true})).await;
     assert!(ok && text.contains("is done. Result:\n2\n"), "{text}");
+    assert!(!text.contains("park the task"), "a completed waited saved trail needs no handoff: {text}");
 
     let idle = ThreadId::generate();
     let (ok, text) = run_trail(&mcp_client(&mcp, &idle).await, json!({"name": "count"})).await;
     assert!(!ok && text.contains("no message is being handled"), "{text}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn run_trail_tells_the_conductor_to_park_for_a_saved_trails_steps_and_stop_before_taking_over() {
+    let Some(server) = NatsServer::start() else { return };
+    init(&server).await;
+    let dir = scratch_dir("trail-mcp-dispatch");
+    std::fs::create_dir_all(dir.join("saved")).unwrap();
+    std::fs::write(dir.join("saved/dispatch.py"), format!("{META}await agent(\"work\")\n")).unwrap();
+    let mut lead = conductor_saving(&server, &ants_binary(), Vec::new(), Some(dir.join("saved"))).await;
+    let mcp = lead_mcp(&dir, &lead.js, &lead.trails).await;
+    let asked =
+        Envelope::new(ants_test_support::human(), ant("lead"), "conduct").with_owner(Some(ants_test_support::human()));
+    let _turn = mcp.begin(&asked);
+    let client = mcp_client(&mcp, &asked.thread_id).await;
+
+    let tools = client.list_all_tools().await.unwrap();
+    let description = tools.iter().find(|tool| tool.name == "run_trail").unwrap().description.as_deref().unwrap();
+    for wording in [
+        "a saved trail without `wait`",
+        "park the task with `task_wait`",
+        "end the turn",
+        "do not edit or test the task in parallel",
+        "call `stop_trail` before taking over by hand",
+        "steps to the conductor itself wait for its current turn to end",
+    ] {
+        assert!(description.contains(wording), "{wording:?} in {description}");
+    }
+
+    let (ok, text) = run_trail(&client, json!({"name": "dispatch"})).await;
+    assert!(ok && text.starts_with("Started run "), "{text}");
+    for wording in [
+        "is dispatching its steps",
+        "park the task with `task_wait`",
+        "end the turn",
+        "do not edit or test the task in parallel",
+        "call `stop_trail` before taking over by hand",
+        "Steps to the conductor wait for its current turn to end",
+    ] {
+        assert!(text.contains(wording), "{wording:?} in {text}");
+    }
+    let run = started(&text);
+    let step = lead.step().await;
+    assert_eq!(step.to, ant("lead"), "the step goes to the conductor on a fresh thread");
+    assert_ne!(step.thread_id, asked.thread_id);
+    let (ok, text) = call(&client, "stop_trail", json!({"run": run.as_str()})).await;
+    assert!(ok && text.starts_with(&format!("Stopped run {run}")), "{text}");
+    assert!(lead.reply(&step, "too late").await, "the stopped run takes no more step replies");
+
+    let script = format!("{META}1\n");
+    let (ok, text) = run_trail(&client, json!({"script": script, "wait": true})).await;
+    assert!(ok && text.contains("is done. Result:\n1\n"), "{text}");
+    assert!(!text.contains("park the task"), "a completed waited run needs no handoff: {text}");
+    let (ok, text) = run_trail(&client, json!({"name": "dispatch", "wait": true, "timeout": "1s"})).await;
+    assert!(ok && text.contains("It had not ended after"), "{text}");
+    assert!(!text.contains("park the task"), "the explicit wait is distinct from an asynchronous start: {text}");
+    let run = started(&text);
+    let step = lead.step().await;
+    let (ok, text) = call(&client, "stop_trail", json!({"run": run.as_str()})).await;
+    assert!(ok, "{text}");
+    assert!(lead.reply(&step, "too late").await);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

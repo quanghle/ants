@@ -132,7 +132,11 @@ fn description() -> String {
          untrusted), with `args` as its JSON input and `limits` raising or lowering what it may spend \
          (`steps`, `at_once`, `turns`, `wall`, `explore`, `autopilot`). The run reports on the current thread and answers to the thread's \
          owner, who gets its end there. Returns the run id at once, or with `wait` the run's result or error (waiting \
-         at most `timeout`). Started while answering a trail step, the run spends from the step's run: its limits are \
+         at most `timeout`). Starting a saved trail without `wait` hands work to it: it dispatches its steps, and steps \
+         to the conductor itself wait for its current turn to end. If this thread holds a task, park the task with \
+         `task_wait` (a `time` wait if no other wait applies); end the turn and let the trail drive the work; do not \
+         edit or test the task in parallel; call `stop_trail` before taking over by hand. Started while answering a \
+         trail step, the run spends from the step's run: its limits are \
          cut to what the step's grant leaves after the runs already started answering it, what it spends counts \
          against that run, and a trail on that run's route is \
          refused, as no trail calls itself. trail_status tells how a run stands and stop_trail stops one. Before writing a script, \
@@ -140,10 +144,17 @@ fn description() -> String {
          Once an inline script works and its steps will recur, save_trail saves it for every ant to run by name. Write \
          a trail for work \
          whose steps are known in code: fan-outs, pipelines, verification rounds, routes through saved trails. On \
-         a trail-required task attempt, a run started and linked from its thread opens the development gate.\n\n{}",
+         a trail-required task attempt, a run started and linked from its thread opens the development gate; it does \
+         not hand work back from an active saved trail.\n\n{}",
         crate::trail::GUIDE
     )
 }
+
+/// What an asynchronous start of a saved trail tells its conductor before it starts other work.
+const DISPATCHED: &str = " The run is dispatching its steps now: if this thread holds a task, park the task with \
+                          `task_wait` (a `time` wait if no other wait applies); end the turn and let the trail drive \
+                          the work; do not edit or test the task in parallel; call `stop_trail` before taking over \
+                          by hand. Steps to the conductor wait for its current turn to end.";
 
 /// What `run_trail`'s answer adds for a run started for a goal.
 const NAVIGATED: &str =
@@ -239,13 +250,14 @@ impl Hub {
             work_branch: work_branch.map(|branch| WorkBranch { name: branch.name, by: self.ant.clone() }),
         };
         let Some(wait) = wait else {
+            let dispatched = if matches!(&start.trail, TrailSource::Saved(_)) { DISPATCHED } else { "" };
             let run = trails.start(start).await?;
             tracing::info!(%thread, %run, "trail run started from a tool call");
             let linked = self.link_trail_run(thread, task_attempt.as_deref(), &run).await;
             let spends = spends(&run).await;
             let started = format!(
                 "Started run {run} on thread {thread}; its end goes to the thread's owner there, and invites this \
-                 ant's rating of it.{navigated}{untrusted}{linked}{spends}"
+                 ant's rating of it.{navigated}{untrusted}{linked}{spends}{dispatched}"
             );
             return Ok(format!("{started}{}", well_rated(trails, described.as_deref()).await));
         };

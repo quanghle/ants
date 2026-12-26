@@ -72,10 +72,16 @@ The wake's trail rule says whether the attempt needs a trail. When it does (task
 default):
 
 1. `find_trails` with the task in a few words; run a saved trail that serves it with `run_trail` `{"name": …}`.
+   Starting a saved trail without `wait` hands work to it: it dispatches its steps, including steps to the conductor
+   itself, which can run only after this turn ends. Park the task with `task_wait` (a `time` wait if no other wait
+   applies), end the turn and let the run drive the work; do not edit or test the task in parallel. Call `stop_trail`
+   before taking over by hand. A completed run wakes the conductor to rate it and decide the task's next step.
 2. Else write a script and run it with `run_trail` `{"script": …}` ([ants-trails](../ants-trails/SKILL.md)), then work
-   under it.
+   under it. An inline script may put the work in a freehand place for the conductor itself; if it instead dispatches
+   steps to the conductor, end the turn and let those steps run before continuing.
 3. Before editing or running development commands, confirm that `run_trail` linked the run to the live attempt.
-   The gate also checks completion (either verdict for a review). Another thread's run does not count.
+   The gate also checks completion (either verdict for a review); opening it does not hand the work back from an
+   active saved trail. Another thread's run does not count.
 4. A script is not saved by itself: when it worked and such tasks will recur, save it with `save_trail`
    ([Saving](../ants-trails/SKILL.md#saving)). `task_done`'s answer suggests it, naming the run.
 

@@ -42,9 +42,12 @@ run_trail(name: "fix-flaky-test", args: {...}, limits: {"wall": "6h"})
   a clone or worktree of the step's own and fetch the branch from the remote, so the branch must be pushed before a
   step that needs it.
 - A step with no `ant` goes to the conductor itself, which answers it only once its own turn has ended (a run waited on
-  inside that turn, `run_trail(wait: true)`, stalls until its wall time). Start the run without `wait`, end the turn
-  with a `task_wait`, and let the run's end wake the conductor; name a peer as `ant` for steps that must be answered
-  during the turn.
+  inside that turn, `run_trail(wait: true)`, cannot receive its own step before the tool's timeout). Start a saved trail
+  without `wait`, park the task with `task_wait` (a `time` wait if no other wait applies), and end the turn. The run
+  is dispatching its steps: let it drive the work; do not edit or test the task in parallel. A link to the task opens
+  the development gate; it does not mean the conductor should take over. Call `stop_trail` before taking over by hand.
+  The run's end wakes the conductor; name a peer as `ant` for steps that must be answered during the turn rather than
+  by the conductor.
 - Each trail names its required args first in its description, quoted in its section below (`find_trails` cuts a
   description short), and reads the
   usual aliases (`pr`, `pull_request`, `url`; `task`, `goal`); a missing required one fails the run at once, naming
