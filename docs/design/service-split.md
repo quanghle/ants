@@ -851,7 +851,7 @@ event: presence      data: {human, device, following, since} (ephemeral, no id)
 
   | forage | ants |
   |---|---|
-  | `Forage-Protocol`, serving N and N-1, `426 version_mismatch` | `Ants-Protocol`, the same rule |
+  | `Forage-Protocol`; before 1.0 it serves only N (quang, 2026-12-22, forage-3yi); `426 version_mismatch` | `Ants-Protocol`; serves N and N-1 (T1); the same `426` |
   | problem+json errors with a stable `code` | the same |
   | event ids that carry the store generation | cursors that carry it |
   | a `reset` event | `resync_required` |
