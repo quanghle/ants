@@ -45,6 +45,25 @@ async fn link(server: &NatsServer) -> Link {
     Link::new(js, None, vec![], Machine::from_hostname("studio"))
 }
 
+async fn stop_retry(retry: Option<tokio::task::JoinHandle<()>>) {
+    if let Some(retry) = retry {
+        retry.abort();
+        if let Err(error) = retry.await {
+            assert!(error.is_cancelled(), "sense retry worker failed: {error}");
+        }
+    }
+}
+
+async fn stop(mut hosting: Hosting) {
+    stop_retry(hosting.retry.take()).await;
+}
+
+/// The log's detached status writer can still create a file beside the cache after the stores are dropped.
+async fn remove_home(home: &Path) {
+    ants_sense::log::status_written(home).await;
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 #[tokio::test]
 async fn nothing_is_kept_without_a_host_connection_and_nothing_reached_while_it_connects() {
     let stores = SenseStores::new();
@@ -55,14 +74,15 @@ async fn nothing_is_kept_without_a_host_connection_and_nothing_reached_while_it_
     let first = stores.hosting();
     assert!(matches!(kept(&stores).await, StoreError::Unavailable(_)));
     let second = stores.hosting();
-    drop(first);
+    stop(first).await;
     assert!(matches!(kept(&stores).await, StoreError::Unavailable(_)), "the next connection's state is left alone");
-    drop(second);
+    stop(second).await;
     assert!(matches!(kept(&stores).await, StoreError::NotKept(_)));
     let unserved = stores.items(&"dev-b".parse().unwrap()).await.err().unwrap();
     assert!(matches!(unserved, StoreError::NotKept(_)));
     assert!(!home.join(".sense").exists(), "no sense id minted");
-    std::fs::remove_dir_all(&home).unwrap();
+    drop(stores);
+    remove_home(&home).await;
 }
 
 /// Between retries of a failed link, an ant with no cache is kept none of, as with no link, but its events wait in its
@@ -75,7 +95,7 @@ async fn events_wait_between_retries_of_the_link_and_are_kept_once_it_is_up() {
     serve(&stores, &dev_a(), &home);
     let sense = Sense::with_stores(stores.clone());
     let failed = stores.hosting();
-    drop(failed);
+    stop(failed).await;
     let why = "sense's link with the host credentials stopped: refused";
     stores.unkept(Some(why.to_owned()));
     let retrying = stores.retrying();
@@ -99,12 +119,13 @@ async fn events_wait_between_retries_of_the_link_and_are_kept_once_it_is_up() {
     let card = identity::card(&*stores.items(&dev_a()).await.unwrap()).await.unwrap().unwrap();
     assert_eq!(card.identities, ["id1".to_owned()]);
 
-    drop(hosting);
+    stop(hosting).await;
     let retrying = stores.retrying();
     assert!(stores.items(&dev_a()).await.is_ok(), "the cache serves between retries");
     drop(retrying);
     assert!(!stores.link_retrying(&dev_a()));
-    std::fs::remove_dir_all(&home).unwrap();
+    drop((sense, stores));
+    remove_home(&home).await;
 }
 
 /// Sense's link of its own, as a daemon serving one ant opens it, reaches the ant's data with none of a host
@@ -132,17 +153,21 @@ async fn sense_s_own_link_reaches_the_data_and_records_no_machine() {
         let recorded = futures::StreamExt::next(&mut machines.keys().await.unwrap()).await;
         assert!(recorded.is_none(), "no machine record");
     };
+    let mut hosting = stores.hosting();
+    let retry = hosting.retry.take();
     tokio::select! {
-        ended = crate::host::run_sense(host, stores.hosting()) => panic!("the link runs until dropped: {ended:?}"),
+        ended = crate::host::run_sense(host, hosting) => panic!("the link runs until dropped: {ended:?}"),
         () = checked => {}
     }
-    std::fs::remove_dir_all(&home).unwrap();
+    stop_retry(retry).await;
+    drop(stores);
+    remove_home(&home).await;
 }
 
 /// An ant served again with credentials changed in place, as after a revoke and re-add, opens its items anew to sign
 /// with them; served again with the same, it keeps them.
-#[test]
-fn new_credentials_open_the_items_again() {
+#[tokio::test]
+async fn new_credentials_open_the_items_again() {
     let stores = SenseStores::new();
     let home = scratch_dir("sense-stores-creds");
     let creds = home.join("dev-a.creds");
@@ -155,7 +180,8 @@ fn new_credentials_open_the_items_again() {
     std::fs::write(&creds, "second").unwrap();
     stores.serve(&dev_a(), &home, Some(creds));
     assert!(!Arc::ptr_eq(&first, &items(&stores)), "new credentials open them again");
-    std::fs::remove_dir_all(&home).unwrap();
+    drop((first, stores));
+    remove_home(&home).await;
 }
 
 /// Whether dev-a's items are open, awaiting the slot the worker retrying pending writes takes a moment each tick.
@@ -194,10 +220,12 @@ async fn an_ant_s_items_open_on_first_use_with_its_sense_id_and_log() {
         Arc::ptr_eq(&first, &stores.items(&dev_a()).await.unwrap()),
         "the existing store follows the new connection"
     );
-    drop((hosting, first));
+    drop(first);
+    stop(hosting).await;
     assert!(opened(&stores).await, "the next connection's items are kept");
-    drop(again);
+    stop(again).await;
     assert!(opened(&stores).await, "cached items remain available without a host link");
+    drop((sense, stores));
 
     std::fs::remove_file(home.join(".sense/cache.db")).unwrap();
     let elsewhere = SenseStores::new();
@@ -214,7 +242,9 @@ async fn an_ant_s_items_open_on_first_use_with_its_sense_id_and_log() {
     let js = bus::connect(&server.url, None, None, &ants_test_support::human(), "test").await.unwrap().1;
     let messages = js.get_stream(SENSE_STREAM).await.unwrap().info().await.unwrap().state.messages;
     assert_eq!(messages, 2);
-    std::fs::remove_dir_all(&home).unwrap();
+    stop(hosting).await;
+    drop((sense, elsewhere));
+    remove_home(&home).await;
 }
 
 /// The identity record names the ant's sense id, so its homes on every machine open one sense identity: the first
@@ -240,7 +270,7 @@ async fn the_identity_record_names_one_sense_identity_for_every_home() {
         stores.identify(ant, Some(Identity::new(&js, None, ant).await.unwrap()));
     };
 
-    let (stores, _hosting) = serving(&dev_a(), &homes[0]).await;
+    let (stores, hosting) = serving(&dev_a(), &homes[0]).await;
     let awaited = stores.items(&dev_a()).await.err().unwrap();
     assert!(matches!(&awaited, StoreError::Unavailable(e) if e.contains("identity record")), "{awaited}");
     assert_eq!(identity::read_id(&homes[0]).unwrap(), None, "nothing minted before the record is read");
@@ -248,21 +278,25 @@ async fn the_identity_record_names_one_sense_identity_for_every_home() {
     Sense::with_stores(stores.clone()).event(added("id1")).await.unwrap();
     let id = identity::read_id(&homes[0]).unwrap().expect("minted");
     assert_eq!(record.read().await.unwrap().unwrap().sense, Some(id.clone()), "the record names it");
+    stop(hosting).await;
+    drop(stores);
 
     for removed in [false, true] {
         if removed {
             std::fs::remove_file(Home::new(&homes[1]).id()).unwrap();
         }
-        let (stores, _hosting) = serving(&dev_a(), &homes[1]).await;
+        let (stores, hosting) = serving(&dev_a(), &homes[1]).await;
         identified(&stores, &dev_a()).await;
         let card = identity::card(&*stores.items(&dev_a()).await.unwrap()).await.unwrap().expect("built from the log");
         assert_eq!((&card.sense, card.identities.as_slice()), (&id, &["id1".to_owned()][..]));
         assert_eq!(identity::read_id(&homes[1]).unwrap(), Some(id.clone()), "the home takes the record's");
+        stop(hosting).await;
+        drop(stores);
     }
 
     let other = SenseId::new();
     identity::keep_id(&homes[2], &other).unwrap();
-    let (stores, _hosting) = serving(&dev_a(), &homes[2]).await;
+    let (stores, hosting) = serving(&dev_a(), &homes[2]).await;
     let opened = stores.items(&dev_a()).await.unwrap();
     assert_eq!(opened.sense().await, other, "the home's id while the record is unread");
     identified(&stores, &dev_a()).await;
@@ -274,6 +308,7 @@ async fn the_identity_record_names_one_sense_identity_for_every_home() {
     );
     let slot = stores.state().ants[&dev_a()].items.clone();
     assert!(slot.lock().await.is_none(), "the items opened are closed");
+    drop((opened, slot));
     assert_eq!(identity::read_id(&homes[2]).unwrap(), Some(other), "the home is left alone");
     assert_eq!(record.read().await.unwrap().unwrap().sense, Some(id.clone()), "and so is the record");
     std::fs::write(Home::new(&homes[2]).pending(), b"").unwrap();
@@ -282,17 +317,21 @@ async fn the_identity_record_names_one_sense_identity_for_every_home() {
     std::fs::remove_file(Home::new(&homes[2]).pending()).unwrap();
     crate::sense::follow_record(&homes[2], &id).unwrap();
     assert_eq!(stores.items(&dev_a()).await.unwrap().sense().await, id, "settled by taking the record's, unrestarted");
+    stop(hosting).await;
+    drop(stores);
 
     let dev_b: UserId = "dev-b".parse().unwrap();
     let home_b = scratch_dir("sense-named-clone");
-    let (stores, _hosting) = serving(&dev_b, &home_b).await;
+    let (stores, hosting) = serving(&dev_b, &home_b).await;
     identified(&stores, &dev_b).await;
     let own = stores.items(&dev_b).await.unwrap().sense().await;
     assert_ne!(own, id, "a sense identity of its own");
     let named = Identity::new(&js, None, &dev_b).await.unwrap().read().await.unwrap().unwrap().sense;
     assert_eq!((named, identity::read_id(&home_b).unwrap()), (Some(own.clone()), Some(own)));
+    stop(hosting).await;
+    drop(stores);
     for home in homes.into_iter().chain([home_b]) {
-        std::fs::remove_dir_all(home).unwrap();
+        remove_home(&home).await;
     }
 }
 
@@ -320,7 +359,7 @@ async fn an_ant_added_again_keeps_its_birth_and_its_growth() {
         (items, card.growth, hosting)
     };
 
-    let (items, growth, _hosting) = opened(&dev_a(), &home, added("id1")).await;
+    let (items, growth, hosting) = opened(&dev_a(), &home, added("id1")).await;
     assert_eq!(growth, Some(Growth { born, prompts: 42 }), "the card keeps the record's growth once it names it");
     let named = record.read().await.unwrap().unwrap();
     assert_eq!((named.born, named.prompts), (born, 42), "a record naming no sense id with no growth kept is kept");
@@ -330,27 +369,34 @@ async fn an_ant_added_again_keeps_its_birth_and_its_growth() {
     let card = identity::card(&*items).await.unwrap().unwrap();
     assert_eq!(card.growth, Some(Growth { born, prompts: 100 }), "told of the record naming its sense id alone");
     drop(items);
+    stop(hosting).await;
 
     crate::profile::identity::forget(&js, None, &dev_a()).await.unwrap();
     let again = record.ensure().await.unwrap().unwrap();
     assert_eq!((again.prompts, again.stage()), (0, Stage::Callow), "added again, a new record");
     record.count_prompt().await.unwrap();
-    let (_items, growth, _hosting) = opened(&dev_a(), &home, added(&again.id)).await;
+    let (items, growth, hosting) = opened(&dev_a(), &home, added(&again.id)).await;
     let restored = record.read().await.unwrap().unwrap();
     assert_eq!((&restored.id, restored.born, restored.prompts), (&again.id, born, 101), "its birth and growth kept");
     assert_eq!((restored.stage(), &restored.sense), (Stage::Veteran, &named.sense));
     assert_eq!(growth, Some(Growth { born, prompts: 101 }));
-    let (_items, _, _hosting) = opened(&dev_a(), &home, added(&again.id)).await;
+    drop(items);
+    stop(hosting).await;
+    let (items, _, hosting) = opened(&dev_a(), &home, added(&again.id)).await;
     assert_eq!(record.read().await.unwrap().unwrap(), restored, "a daemon starting again adds nothing");
+    drop(items);
+    stop(hosting).await;
 
     let dev_b: UserId = "dev-b".parse().unwrap();
     let new = Identity::new(&js, None, &dev_b).await.unwrap();
     let made = new.ensure().await.unwrap().unwrap();
-    let (_items, growth, _hosting) = opened(&dev_b, &home_b, Event { ant: dev_b.clone(), ..added(&made.id) }).await;
+    let (items, growth, hosting) = opened(&dev_b, &home_b, Event { ant: dev_b.clone(), ..added(&made.id) }).await;
     let started = new.read().await.unwrap().unwrap();
     assert_eq!((started.born, started.prompts, growth), (made.born, 0, Some(Growth { born: made.born, prompts: 0 })));
+    drop(items);
+    stop(hosting).await;
     for home in [home, home_b] {
-        std::fs::remove_dir_all(home).unwrap();
+        remove_home(&home).await;
     }
 }
 
@@ -378,7 +424,7 @@ async fn an_ant_added_again_after_its_daemon_stopped_keeps_every_prompt() {
         identity::card(&*items).await.unwrap().unwrap().growth.map(|growth| growth.prompts)
     };
 
-    let (sense, _hosting) = serving().await;
+    let (sense, hosting) = serving().await;
     assert_eq!(growth(&sense).await, Some(0), "noted on opening");
     for _ in 0..7 {
         record.count_prompt().await.unwrap();
@@ -386,13 +432,16 @@ async fn an_ant_added_again_after_its_daemon_stopped_keeps_every_prompt() {
     assert_eq!(growth(&sense).await, Some(0), "a prompt below the next stage notes nothing");
     sense.stopping(&dev_a(), &record).await.unwrap();
     assert_eq!(growth(&sense).await, Some(7), "noted as the daemon stops");
+    stop(hosting).await;
     drop(sense);
 
     record.delete().await.unwrap();
     record.ensure().await.unwrap().unwrap();
-    let (_sense, _hosting) = serving().await;
+    let (sense, hosting) = serving().await;
     assert_eq!(record.read().await.unwrap().unwrap().prompts, 7, "every prompt kept");
-    std::fs::remove_dir_all(home).unwrap();
+    stop(hosting).await;
+    drop(sense);
+    remove_home(&home).await;
 }
 
 /// The brief, and sense_brief, of a thread list the prompts the daemon holds in flight on the ant's other threads,
@@ -431,8 +480,9 @@ async fn a_brief_lists_the_prompts_in_flight_on_the_ant_s_other_threads() {
     let brief = sense.provider.brief(request).await.unwrap().text;
     assert!(!brief.contains("## Other threads in flight"), "{brief}");
     assert!(!shown().await.contains(&format!("thread {other}")));
-    drop(hosting);
-    std::fs::remove_dir_all(home).unwrap();
+    stop(hosting).await;
+    drop(sense);
+    remove_home(&home).await;
 }
 
 #[tokio::test]
@@ -466,7 +516,9 @@ async fn revoking_a_live_or_crashed_ant_restores_growth_not_yet_on_its_card() {
         let card = identity::card(&*items).await.unwrap().unwrap();
         assert_eq!(card.growth, Some(Growth { born, prompts: 42 }), "no stage change");
         let running = if crashed {
-            drop((stores, hosting, items));
+            drop(items);
+            stop(hosting).await;
+            drop(stores);
             std::fs::remove_file(Home::new(&home).cache()).unwrap();
             None
         } else {
@@ -474,27 +526,35 @@ async fn revoking_a_live_or_crashed_ant_restores_growth_not_yet_on_its_card() {
         };
         crate::profile::identity::forget(&js, None, &ant).await.unwrap();
         assert!(record.read().await.unwrap().is_none());
-        drop(running);
+        if let Some((stores, hosting, items)) = running {
+            drop(items);
+            stop(hosting).await;
+            drop(stores);
+        }
 
         let new_home = scratch_dir("sense-growth-fresh");
         let fresh = record.ensure().await.unwrap().unwrap();
-        let fresh_running = serving(&new_home, &fresh.id).await;
+        let (stores, hosting, items) = serving(&new_home, &fresh.id).await;
         assert_eq!(record.read().await.unwrap().unwrap().prompts, 0, "a different sense identity starts fresh");
-        drop(fresh_running);
+        drop(items);
+        stop(hosting).await;
+        drop(stores);
         crate::profile::identity::forget(&js, None, &ant).await.unwrap();
-        std::fs::remove_dir_all(new_home).unwrap();
+        remove_home(&new_home).await;
 
         let again = record.ensure().await.unwrap().unwrap();
         assert_ne!(again.id, earlier.id);
         record.count_prompt().await.unwrap();
-        let (_stores, _hosting, items) = serving(&home, &again.id).await;
+        let (stores, hosting, items) = serving(&home, &again.id).await;
         let restored = record.read().await.unwrap().unwrap();
         assert_eq!((restored.id.as_str(), restored.born, restored.prompts), (again.id.as_str(), born, 50));
         assert_eq!(restored.sense, Some(sense));
         assert_eq!(identity::card(&*items).await.unwrap().unwrap().growth, Some(Growth { born, prompts: 50 }));
-        drop((_stores, _hosting, items));
+        drop(items);
+        stop(hosting).await;
+        drop(stores);
         crate::profile::identity::forget(&js, None, &ant).await.unwrap();
-        std::fs::remove_dir_all(home).unwrap();
+        remove_home(&home).await;
     }
 }
 
@@ -565,7 +625,8 @@ async fn an_unreadable_card_holds_up_only_a_record_naming_no_sense_id() {
         card_born(&stores, ant, "not a time").await;
         assert!(identity::card(&*stores.items(ant).await.unwrap()).await.is_err(), "the card cannot be read");
     }
-    drop(hosting);
+    stop(hosting).await;
+    drop(stores);
 
     let warnings = Arc::new(AtomicUsize::new(0));
     let _logged = ants_test_support::capture_logs(NamingWarnings(warnings.clone()));
@@ -574,7 +635,8 @@ async fn an_unreadable_card_holds_up_only_a_record_naming_no_sense_id() {
     stores.items(&ants[0]).await.unwrap();
     assert!(settled(&stores, &ants[0]), "a record naming the home's sense id needs no growth of the card");
     assert_eq!(warned(), 0);
-    drop(hosting);
+    stop(hosting).await;
+    drop(stores);
 
     let sense = records[0].read().await.unwrap().unwrap().sense;
     for record in &records {
@@ -596,13 +658,16 @@ async fn an_unreadable_card_holds_up_only_a_record_naming_no_sense_id() {
     assert_eq!(warned(), 2);
     let restored = records[0].read().await.unwrap().unwrap();
     assert_eq!((restored.born, restored.prompts, restored.sense), (born, 42, sense));
-    drop(hosting);
+    stop(hosting).await;
+    drop(stores);
 
-    let (stores, _hosting) = serving().await;
+    let (stores, hosting) = serving().await;
     stores.items(&ants[1]).await.unwrap();
     assert_eq!(warned(), 3, "a new daemon run warns again");
+    stop(hosting).await;
+    drop(stores);
     for home in homes {
-        std::fs::remove_dir_all(home).unwrap();
+        remove_home(&home).await;
     }
 }
 
@@ -619,7 +684,8 @@ async fn a_renamed_ant_keeps_its_card() {
     hosting.up(link(&server).await);
     Sense::with_stores(stores.clone()).event(added("id1")).await.unwrap();
     let id = identity::read_id(&home_a).unwrap().expect("minted");
-    drop(hosting);
+    stop(hosting).await;
+    drop(stores);
 
     std::fs::create_dir_all(Home::new(&home_b).dir()).unwrap();
     std::fs::copy(Home::new(&home_a).id(), Home::new(&home_b).id()).unwrap();
@@ -641,9 +707,11 @@ async fn a_renamed_ant_keeps_its_card() {
         assert_eq!((&card.sense, &card.name, &card.earlier_names[..]), (&id, &dev_b, &[dev_a()][..]));
         assert!(card.moved_at.is_some() && card.identities == ["id1"]);
         assert_eq!(stores.items(&dev_b).await.unwrap().broken().await, None);
+        stop(hosting).await;
+        drop((sense, stores));
     }
-    std::fs::remove_dir_all(&home_a).unwrap();
-    std::fs::remove_dir_all(&home_b).unwrap();
+    remove_home(&home_a).await;
+    remove_home(&home_b).await;
 }
 
 /// An ant's sense data, exported on one bus, land on another under the same sense id once the home stops awaiting them;
@@ -669,7 +737,8 @@ async fn an_export_moves_the_sense_data_to_another_bus() {
     let exported = sense.export(AntRef { ant: dev_a(), identity: "id1".into() }).await.unwrap();
     assert!(!Home::new(&home_a).skills().join("stray").exists(), "the skill files are those of the log");
     let id = identity::read_id(&home_a).unwrap().unwrap();
-    drop(hosting);
+    stop(hosting).await;
+    drop((sense, stores));
 
     let stores = SenseStores::new();
     serve(&stores, &dev_a(), &home_b);
@@ -691,7 +760,8 @@ async fn an_export_moves_the_sense_data_to_another_bus() {
     assert_eq!(messages, 3, "the events and the anchor");
     sense.import(request(&exported)).await.unwrap();
     assert_eq!(js.get_stream(SENSE_STREAM).await.unwrap().info().await.unwrap().state.messages, 3, "taken in already");
-    drop(hosting);
+    stop(hosting).await;
+    drop((sense, stores));
 
     let home_c = scratch_dir("sense-export-c");
     identity::keep_id(&home_c, &SenseId::new()).unwrap();
@@ -701,7 +771,8 @@ async fn an_export_moves_the_sense_data_to_another_bus() {
     hosting.up(link(&bus_b).await);
     let refused = Sense::with_stores(stores.clone()).import(request(&exported)).await.unwrap_err();
     assert!(refused.message.contains("keeps sense identity"), "{}", refused.message);
-    drop(hosting);
+    stop(hosting).await;
+    drop(stores);
 
     let Some(bus_c) = NatsServer::start() else { return };
     let home_d = scratch_dir("sense-export-d");
@@ -714,9 +785,10 @@ async fn an_export_moves_the_sense_data_to_another_bus() {
     sense.event(added("id2")).await.unwrap();
     let refused = sense.import(request(&exported)).await.unwrap_err();
     assert!(refused.message.contains("holds other events"), "{}", refused.message);
-    drop(hosting);
+    stop(hosting).await;
+    drop((sense, stores));
     for home in [home_a, home_b, home_c, home_d] {
-        std::fs::remove_dir_all(home).unwrap();
+        remove_home(&home).await;
     }
 }
 
@@ -773,8 +845,9 @@ async fn actual_disconnect_serves_cached_briefs_and_reconnect_drains_without_ano
     // pending() is cache-only: the retry worker, not a tool/read, performs the append.
     eventually("pending sense write appended on reconnect", async || items.pending().await.unwrap() == 0).await;
     assert_eq!(js.get_stream(SENSE_STREAM).await.unwrap().info().await.unwrap().state.messages, pending as u64 + 1);
-    drop((items, hosting));
-    std::fs::remove_dir_all(home).unwrap();
+    stop(hosting).await;
+    drop((items, sense, stores));
+    remove_home(&home).await;
 }
 
 #[tokio::test]
@@ -787,7 +860,7 @@ async fn cached_writes_survive_process_restart_and_the_new_host_link_drains_them
     hosting.up(link(&server).await);
     let items = stores.items(&dev_a()).await.unwrap();
     items.create("note", json!({"title":"online"}).as_object().unwrap().clone(), "t").await.unwrap();
-    drop(hosting);
+    stop(hosting).await;
     items.create("note", json!({"title":"offline"}).as_object().unwrap().clone(), "t").await.unwrap();
     assert_eq!(items.pending().await.unwrap(), 1);
     drop((items, stores));
@@ -803,8 +876,10 @@ async fn cached_writes_survive_process_restart_and_the_new_host_link_drains_them
     assert!(Arc::ptr_eq(&items, &stores.items(&dev_a()).await.unwrap()));
     let js = bus::connect(&server.url, None, None, &ants_test_support::human(), "test").await.unwrap().1;
     assert_eq!(js.get_stream(SENSE_STREAM).await.unwrap().info().await.unwrap().state.messages, 2);
-    drop((items, hosting));
-    std::fs::remove_dir_all(home).unwrap();
+    drop(items);
+    stop(hosting).await;
+    drop(stores);
+    remove_home(&home).await;
 }
 
 #[tokio::test]
@@ -818,7 +893,7 @@ async fn reconnect_reopens_an_unused_pending_cache_without_waiting_for_a_tool() 
     let js = first_link.js.clone();
     hosting.up(first_link);
     let items = stores.items(&dev_a()).await.unwrap();
-    drop(hosting);
+    stop(hosting).await;
     items.create("note", json!({"title":"queued"}).as_object().unwrap().clone(), "t").await.unwrap();
     drop((items, stores));
 
@@ -833,8 +908,10 @@ async fn reconnect_reopens_an_unused_pending_cache_without_waiting_for_a_tool() 
     let opened = stores.state().ants[&dev_a()].items.clone();
     let items = opened.lock().await.as_ref().unwrap().clone();
     assert_eq!(items.pending().await.unwrap(), 0);
-    drop((items, hosting));
-    std::fs::remove_dir_all(home).unwrap();
+    drop((items, opened));
+    stop(hosting).await;
+    drop(stores);
+    remove_home(&home).await;
 }
 
 #[tokio::test]
@@ -847,7 +924,9 @@ async fn a_disconnected_initial_host_opens_the_cache_before_its_log_can_be_opene
     hosting.up(link(&server).await);
     let items = stores.items(&dev_a()).await.unwrap();
     items.create("note", json!({"title":"online"}).as_object().unwrap().clone(), "t").await.unwrap();
-    drop((items, hosting, stores));
+    drop(items);
+    stop(hosting).await;
+    drop(stores);
     let next = link(&server).await;
     let client = next.js.client().clone();
     server.stop();
@@ -866,8 +945,10 @@ async fn a_disconnected_initial_host_opens_the_cache_before_its_log_can_be_opene
     assert_eq!(items.pending().await.unwrap(), 1);
     server.start_again();
     eventually("initial offline cache appended on reconnect", async || items.pending().await.unwrap() == 0).await;
-    drop((items, hosting));
-    std::fs::remove_dir_all(home).unwrap();
+    drop(items);
+    stop(hosting).await;
+    drop(stores);
+    remove_home(&home).await;
 }
 
 /// Over a sense stream created anew, items with no writes pending open again from it as a call starts; items with
@@ -891,7 +972,9 @@ async fn a_new_stream_incarnation_opens_the_items_again_unless_writes_are_pendin
     assert!(!Arc::ptr_eq(&first, &anew), "opened again over the new stream");
     assert_eq!(anew.list("note", 10).await.unwrap(), [], "built from the new stream");
 
-    drop((first, hosting, again));
+    drop(first);
+    stop(hosting).await;
+    stop(again).await;
     anew.create("note", json!({"title":"queued"}).as_object().unwrap().clone(), "t").await.unwrap();
     assert_eq!(anew.pending().await.unwrap(), 1);
     js.delete_stream(SENSE_STREAM).await.unwrap();
@@ -899,6 +982,8 @@ async fn a_new_stream_incarnation_opens_the_items_again_unless_writes_are_pendin
     third.up(link(&server).await);
     assert!(Arc::ptr_eq(&anew, &stores.synced(&dev_a()).await.unwrap()), "the pending write keeps the items");
     assert_eq!(anew.pending().await.unwrap(), 1);
-    drop((anew, third));
-    std::fs::remove_dir_all(home).unwrap();
+    drop(anew);
+    stop(third).await;
+    drop(stores);
+    remove_home(&home).await;
 }
