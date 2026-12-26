@@ -442,6 +442,43 @@ drain() {
 }
 inode() { local i; i=$(ls -di "$1" 2>/dev/null) || return 1; read -r i _ <<<"$i"; echo "$i"; }
 
+# A slot removed without the lock can vanish between a sweep's glob and its read; it is not an incomplete entry.
+# A real incomplete entry is still collected, and a candidate that disappears while a waiter waits is discarded.
+(
+    . "$gate"
+    slot_dir=$work/vanished
+    mkdir -p "$slot_dir/slots" "$slot_dir/queue"
+    vanished="$slot_dir/slots/000000000001"
+    incomplete="$slot_dir/queue/000000000002"
+    : >"$vanished"
+    : >"$incomplete"
+    slot_read() {
+        [ "$1" != "$vanished" ] || rm -f "$1"
+        return 1
+    }
+    slot_sweep
+    [ ${#slot_dead_files[@]} -eq 1 ] && [ "${slot_dead_files[0]}" = "$incomplete" ] ||
+        fail "a sweep collected a vanished slot or missed an incomplete queue entry"
+    slot_reclaim_needed || fail "a sweep dropped an incomplete queue entry"
+    rm -f "$incomplete"
+    if slot_reclaim_needed; then fail "a vanished candidate still needs the lock"; fi
+    [ ${#slot_dead_files[@]} -eq 0 ] || fail "a vanished candidate remained in the sweep"
+)
+(
+    . "$gate"
+    slot_dir=$work/cancel
+    mkdir -p "$slot_dir/slots" "$slot_dir/queue" "$slot_dir/lock"
+    checks=0
+    condition() { checks=$((checks + 1)); [ "$checks" -eq 1 ]; }
+    if slot_lock condition; then exit 1; fi
+    [ "$checks" -eq 2 ] || exit 1
+    touch "$work/cancelled"
+) &
+cancel_pid=$!
+pids+=($cancel_pid)
+until_true test -f "$work/cancelled" || fail "a waiter kept retrying a lock after its condition stopped needing it"
+wait "$cancel_pid" || fail "a waiter did not stop cleanly when its condition stopped needing the lock"
+
 # Many waiters at once, with a slow ps, an older gate's fresh owner-less lock directory and the owner files of runs that
 # died while taking the lock: the lock is broken within seconds, no waiter gives up on it, each takes its own ticket, all run their
 # command, and nothing is left behind.
@@ -533,6 +570,9 @@ for i in $(seq 30); do
 done
 pids+=("${fifo[@]}")
 wait_tenths=300 until_true queued 30 || fail "the 30 waiters are not all queued"
+for f in "$ANTS_CHECK_SLOT_DIR"/queue/*; do
+    [ -f "$f" ] && { read -r fifo_head <"$f"; break; }
+done
 bash -c '. "$1"; slot_lock; echo $$ >"$2/fifo.locked"; exec sleep 600' holder "$gate" "$work" >"$work/fifo-holder.log" 2>&1 &
 fifo_holder=$!
 pids+=($fifo_holder)
@@ -542,18 +582,23 @@ until_true held 0 || fail "the three holders of the deep queue's slots did not r
 rm -f "$work"/tries.*
 # The waiters that tried the held lock $1 times or more, and those that tried it at all.
 tried() {
-    local f n
+    local f n=0
     tried_enough=0 tried_any=0
     for f in "$work"/tries.*; do
         [ -f "$f" ] || continue
         n=$(wc -l <"$f")
         tried_any=$((tried_any + 1))
-        [ $((n)) -lt "$1" ] || tried_enough=$((tried_enough + 1))
+        [ "${f##*.}" != "$fifo_head" ] || [ $((n)) -lt "$1" ] || tried_enough=$((tried_enough + 1))
     done
     [ $tried_enough -ge 1 ]
 }
 wait_tenths=3000 until_true tried 600 || fail "the head of the deep queue did not retry the held lock 600 times within 300 s"
-[ $tried_any -eq 1 ] || fail "$tried_any waiters, not the head alone, tried the held lock"
+if [ $tried_any -ne 1 ]; then
+    for f in "$work"/tries.*; do
+        [ -f "$f" ] && printf '%s: %s retries\n' "${f##*.}" "$(wc -l <"$f")" >&2
+    done
+    fail "$tried_any waiters, not the head ($fifo_head) alone, tried the held lock"
+fi
 queued 30 || fail "a waiter left the deep queue"
 [ ! -s "$work/fifo-started" ] || fail "a waiter started while a live process held the lock"
 kill -9 "$fifo_holder"

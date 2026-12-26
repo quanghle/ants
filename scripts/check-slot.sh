@@ -133,10 +133,12 @@ slot_unlink_dead() {
 # killed at any point, its ln included (as by a Ctrl-C to its process group), leaves one that names it, which its own
 # release recognises and another run breaks. A waiter keeps trying until it has the lock. A dead holder's lock is
 # removed by one waiter at a time (see slot_unlink_dead), so a lock taken since is never touched.
+# An optional condition can end the wait when a non-head waiter's candidates to reclaim disappear.
 slot_lock() {
     local owner="$slot_dir/lock-owner.$$" lock="$slot_dir/lock" checked= checked_at=0 held_by= held_since=0 told=
     local idle_ino= idle_since=0 ino
     while :; do
+        [ -z "${1:-}" ] || "$1" || return 1
         slot_owner || true
         # The lock directory of a gate older than this one is held by that gate: ln would link the file inside it. The
         # owner file is touched first, so that the lock's mtime is that of its take, not of a wait begun minutes
@@ -149,6 +151,7 @@ slot_lock() {
             [ ! "$lock" -ef "$owner" ] || { slot_log took; rm -f "$owner"; return 0; }
             rm -f "$lock/${owner##*/}" 2>/dev/null || true
         fi
+        [ -z "${1:-}" ] || "$1" || return 1
         if [ -d "$lock" ]; then
             # An older gate's lock directory: its dead owner's file is removed as a lock is, and a directory left
             # without an owner file past slot_grace (the same one, by its inode) is removed with rmdir, which fails
@@ -210,13 +213,19 @@ slot_unlock() {
 # Without the lock: collects the slots and queue entries of dead processes, for slot_reclaim, and removes the owner
 # files and claims to break a lock that dead processes left.
 slot_sweep() {
-    local f pid
+    local f pid status
     slot_dead_files=() slot_dead_texts=()
     for f in "$slot_dir"/slots/* "$slot_dir"/queue/*; do
         [ -f "$f" ] || continue
         # An incomplete entry is collected too: as entries are written under the lock, one still the same there was
-        # left by a writer that died.
-        slot_alive "$f" && continue
+        # left by a writer that died. A slot released without the lock can disappear between the glob and the read:
+        # recheck unreadable entries before collecting them so they do not send a non-head waiter to the lock.
+        status=0
+        slot_alive "$f" || status=$?
+        case $status in
+        0) continue ;;
+        2) [ -f "$f" ] && ! slot_alive "$f" || continue ;;
+        esac
         slot_dead_files+=("$f")
         slot_dead_texts+=("$(cat "$f" 2>/dev/null || true)")
     done
@@ -237,6 +246,18 @@ slot_sweep() {
         slot_unlink_dead "$f" "$slot_rpid"$'\n'"$slot_rlstart" "$slot_dir/lock.break" || true
     done
     return 0
+}
+
+# A non-head waiter can stop waiting for the lock if every candidate it swept has since vanished or become live.
+slot_reclaim_needed() {
+    local f
+    for f in "${slot_dead_files[@]}"; do
+        [ -f "$f" ] || continue
+        slot_alive "$f" && continue
+        return 0
+    done
+    slot_dead_files=() slot_dead_texts=()
+    return 1
 }
 
 # Under the lock: removes the entries slot_sweep found dead or incomplete that are still there unchanged.
@@ -371,7 +392,11 @@ slot_acquire() {
         done
         taken=$(slot_count slots)
         if [ ${#slot_dead_files[@]} -gt 0 ] || { [ "$head" = "$slot_ticket" ] && [ "$taken" -lt "$slot_n" ]; }; then
-            slot_lock
+            if [ "$head" = "$slot_ticket" ] && [ "$taken" -lt "$slot_n" ]; then
+                slot_lock
+            else
+                slot_lock slot_reclaim_needed || continue
+            fi
             slot_reclaim
             head=
             for f in "$slot_dir"/queue/*; do
