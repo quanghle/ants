@@ -130,12 +130,15 @@ apart: schedules post with webhook credentials, on a webhook's subjects, and the
 `Starter::Webhook`. So schedules get credentials of their own:
 
 - **Credentials.** `ants auth user NAME --schedule --to ANT` or `--channel CHANNEL`, and `--schedule` wherever
-  `--webhook` issues one today (`ants auth leaf`, `ants enroll`). They publish on `ants.inbox.<ant>.<self>.schedule` and
-  `ants.chan.<channel>.<self>.schedule` only, and otherwise have a webhook's rights. The keys that keep a firing from
-  going out twice stay as they are, so changing a schedule's credentials repeats none.
+  `--webhook` issues one today (`ants enroll`, and `ants auth leaf` with `--add-schedule` and `--remove-schedule`). A
+  renewal keeps the kind, also in a leaf's uplink: it never makes a schedule's credentials of a webhook's. They publish
+  on `ants.inbox.<ant>.<self>.schedule` and `ants.chan.<channel>.<self>.schedule` only, and otherwise have a webhook's
+  rights. The keys that keep a firing from going out twice stay as they are, so changing a schedule's credentials
+  repeats none.
 - **The message** keeps `webhook: true`, so whatever narrows or distrusts a webhook's does the same here, and adds
-  `schedule: true`. As for `webhook` today, a flag that disagrees with the subject is a forgery. What reads the
-  `.webhook` subjects reads these too.
+  `schedule: true`. As for `webhook` today, flags that disagree with the subject are a forgery: `.schedule` needs both,
+  `.webhook` only the first, any other subject neither. So a schedule cannot pass for an ant by leaving out `webhook` on
+  its own subject. What reads the `.webhook` subjects reads these too.
 - **The starter** is a new `Starter::Schedule { user }`, which `Origin::trusted` leaves out, so the thread stays
   untrusted for all else: its tools, its memories and the tasks created on it.
 - **Only the schedule's own thread.** The daemon gives that starter only for the schedule's own message, by its subject.
@@ -144,7 +147,10 @@ apart: schedules post with webhook credentials, on a webhook's subjects, and the
   webhook's too, so neither the run's thread nor its steps may ask ([open](#open-with-quang)).
 - **What comes later on the thread.** `settled` keeps the first untrusted starter today. Now a webhook's own message
   turns a schedule's thread into a webhook's for good, and nothing turns one back. An ant's message on it changes
-  nothing.
+  nothing. `origin` cannot tell the two apart: the daemon narrows a message before it settles the thread's origin, and
+  an ant's narrowed message reads as `Starter::Webhook` too. So `settled` is also told whether the message is a
+  webhook's own (`webhook` without `schedule`). An ant's narrowed message still makes a thread a webhook's where there
+  is no earlier origin.
 - **The command** is settled as any command on a narrowed thread is: unasked only if both the ant's own `allow` rules
   and the schedule's `allow` have it, else by an ordinary approval. Where the ant's harness runs its tools unasked, the
   ant's side always passes, and for jobs the schedule's `allow` still counts. A human's message on the thread lifts the
@@ -152,9 +158,14 @@ apart: schedules post with webhook credentials, on a webhook's subjects, and the
   The starter stays the schedule's.
 - **Still on webhook credentials,** a schedule fires as before. Its thread's job is refused like a webhook's, with a
   text that names the `ants auth` command in case it is a schedule. `ants doctor` lists such schedules.
-- **Order.** `ants daemon` runs the schedules (`ants-operator`'s `scheduler.rs`). An older daemon does not know the new
-  subjects, so credentials are changed only once every daemon of the colony runs this version. The new permissions
-  version says so.
+- **Sending.** `ants daemon` runs the schedules (`ants-operator`'s `scheduler.rs`). It takes either kind of credentials
+  and posts on the subjects they allow, with `schedule` set only on a schedule's own. With no credentials, as on a local
+  bus, it uses a schedule's own.
+- **Order of the upgrade.** Whatever reads such a thread must know the new subjects first. An older daemon or client
+  takes the message for a forgery, and an older ants-server leaves it out of its HTTP reads, its search and its events.
+  So every daemon, ants-server and every client are upgraded first, and only then is a schedule given its own
+  credentials. Nothing enforces that: the permissions version is checked by each process for its own credentials only,
+  and `ants renew` converts none. docs/auth.md gives the order and says how to check the versions that run.
 
 There is no task in hand on such a thread, so an ant hears of the job's end [as on any thread without
 one](#the-job-wait).
@@ -446,10 +457,10 @@ Each machine is a submitter of its own, with its own key, and the colony is the 
   that left them can survive: a known limit, stated in docs/jobs.md.
 - **Not reachable.** Submitting is retried by key until the deadline, the job staying `queued` with the reason. A
   timeout or a 5xx is never an answer about a job. The request is written to the job's directory before it is first
-  sent, with the generation it was built for, and repeats send those bytes: forage answers `409` to another body under
-  the same key, and `public` or `after` may have changed since. It is built anew in two cases only: for a job a
-  restored forage no longer knows, once for each generation, and for a submit still unanswered when the protocol was
-  raised.
+  sent, with the generation and the protocol it was built for, and repeats send those bytes: forage answers `409` to
+  another body under the same key, and `public` or `after` may have changed since. It is built anew in two cases only:
+  for a job a restored forage no longer knows, once for each generation, and for a submit still unanswered whose stored
+  protocol is no longer the adapter's.
 - **forage restored from a backup.** It places nothing for this machine until the machine posts `/v1/reconciled`. So the
   adapter posts it once in each run of the daemon, before its first submit, and again when an answer shows another
   generation, also with nothing to settle: a machine that had no job then has no record to notice the restore by. A
@@ -475,7 +486,7 @@ Each machine is a submitter of its own, with its own key, and the colony is the 
   as a restored forage could then run a finished job again. So the two are released together, and until then no machine
   with real jobs sets its backend to `forage`.
 - **Contract.** A pinned copy of forage's `openapi.yaml` is in the tests, and every request and answer is checked
-  against it.
+  against it. It is taken once forage-fw5 is on forage's main, or again then.
 - **One protocol.** Before 1.0 forage serves only its own protocol (quang, 2026-12-22, forage-3yi), and the adapter
   speaks only the one it was built for. It compares `protocol` from `GET /v1/version` with its own for equality.
   - **A release of ants that raises it** is installed on every machine whose backend is `forage` within forage's
@@ -510,7 +521,8 @@ Each machine is a submitter of its own, with its own key, and the colony is the 
   - **Where.** An agent holds one only if it runs jobs in a sandbox apart from its host, forage's `incus` and `apple`
     drivers. On `process` and `cgroup` a job could read it, so an agent refuses to start with one (forage-vo2).
   - **With none** on any machine the job fits, it stays `queued` with forage's reason until its deadline. It never moves
-    to the built-in runner, as a machine has one backend.
+    to the built-in runner, as a machine has one backend. A credential is for one account on one forge host, so one for
+    another host does not count.
   - **What it opens.** Any job submitted for the account can check out whatever that credential can read, whoever asked
     for it. docs/jobs.md says so, and that the operator limits the credential to what the whole colony may read.
 
@@ -565,7 +577,7 @@ riju asks, and records the answers in the spec. The design changes only where th
 | How does an ant hear of its job's end on a thread where it has no task to park, such as a chat with a human or a schedule's? riju and rauru recommend that the keeper tells it | It follows the job in its turn; after that nothing wakes it | The keeper sends the end to the ant on that thread, once |
 | May the steps of a trail that a schedule starts ask for jobs? riju and rauru recommend yes | No | A firing that starts a trail also gives `Starter::Schedule`, which the run's record keeps as its origin. A step's daemon reads that record, as the step's message alone proves nothing. Steps run under the read-only rules, so each job needs an approval unless a schedule's `allow` may then reach its trail's steps |
 | Is a private repository refused when the submitting machine's own git cannot read it? rauru recommends yes | No: a job of the account can check out whatever [forage's credential](#the-forage-adapter) reads | The daemon asks `git ls-remote` with the machine's own git before it submits, and refuses when that fails |
-| May ants release jobs before the CLI's part (row 5)? | No: a human could neither read nor cancel a job | Rows 1 to 4 are released first |
+| May ants release jobs before the CLI's part (row 5)? | No: a human could neither read nor cancel a job | Rows 1 to 4 and 9 are released first |
 
 ### Additions to the spec
 
@@ -613,8 +625,9 @@ none and GitHub's mirror runs them only after it:
   With only one of the two it needs approval. On a harness that runs tools unasked, so does one the schedule's `allow`
   lacks. After a human's message there the ant's rules alone settle it. Refused: after a webhook's message on the
   thread, for an ant another ant brought in, on a thread an ant starts from it, from a trail it started, and for a
-  schedule on webhook credentials. A `schedule` flag on another subject is a forgery. A firing sent with the old
-  credentials is not repeated with the new.
+  schedule on webhook credentials. An ant's message on the thread leaves it able to ask. A forgery: `schedule` on
+  another subject, and on its own without `webhook`. A firing sent with the old credentials is not repeated with the
+  new.
 - With 100 jobs queued, a new one is refused and one that supersedes a queued or running one is taken.
 - An ant that leads the task's board cancels another ant's job; one that does not is refused.
 - On Linux, a supervisor killed before `started`: the next one starts under the same unit name.
@@ -633,9 +646,10 @@ what ended, also when it had submitted a job again and `public` has changed sinc
 `/v1/reconciled`. A job that ended and was cleared after the backup, and is restored as `queued`, never runs again. A
 machine with no job at the restore posts `/v1/reconciled` before its next submit. Against a server one protocol below
 and one above: no job ends or is cleared by a `426`, a cancel asked meanwhile is delivered once they agree, before any
-other work, and an unanswered submit is built anew. A `409` that names a job is followed to its end. A job restored as
-running and then cancelled is not cleared while it is stopping, though `reconciling` is `false`; then one real job on a
-real forage, before ants-fk5.11 closes.
+other work, and a submit unanswered at a restart onto the new protocol is built anew, while one of the same protocol
+repeats its bytes. A `409` that names a job is followed to its end. A job restored as running and then cancelled is not
+cleared while it is stopping, though `reconciling` is `false`; then one real job on a real forage, before ants-fk5.11
+closes.
 
 Before release: an ant runs this repository's full check as a job on macmini64, parks on it past a daemon restart, and
 is woken with the result. The same check is also timed as a job and as it is run there today: launchd may throttle what
@@ -644,20 +658,21 @@ sets one.
 
 ## Build order
 
-The first release of jobs carries rows 1 to 5, as without row 5 no human could read or cancel a job. Of row 5 it needs
-`ants job ls`, `show`, `logs` and `cancel`. If ants-jbg.13 holds that up for long, riju asks quang whether ants get jobs
-first. Rows 6 to 8 follow.
+The first release of jobs carries rows 1 to 5 and 9, as without row 5 no human could read or cancel a job. Of row 5 it
+needs `ants job ls`, `show`, `logs` and `cancel`. If ants-jbg.13 holds that up for long, riju asks quang whether ants
+get jobs first. Row 9 runs beside rows 1 and 2, as only row 4 needs it. Rows 6 to 8 follow.
 
 | # | Work | Task | After |
 |---|---|---|---|
-| 1 | Record, keeper, permissions, schedules' own credentials, the `job` wait, tested with a fake host reporting | ants-fk5.5 | This design |
+| 1 | Record, keeper, permissions, the `job` wait, tested with a fake host reporting | ants-fk5.5 | This design |
 | 2 | The streaming masker: pure code | ants-fk5.12 | This design |
 | 3 | Built-in runner: supervisor, queue, cap, environment, logs, worktree guard | ants-fk5.13 | 1, 2 |
-| 4 | MCP tools, approval, the ants-tasks and ants-jobs skills, docs/jobs.md; an ant runs a script end to end | ants-fk5.10 | 3 |
+| 4 | MCP tools, approval, the ants-tasks and ants-jobs skills, docs/jobs.md; an ant runs a script end to end | ants-fk5.10 | 3, 9 |
 | 5 | HTTP routes and scopes, the CLI with a human's `run`, `ants doctor` | ants-fk5.14 | 3, ants-jbg.13 |
 | 6 | `ants chat` views | ants-fk5.15 | 5 |
 | 7 | forage adapter | ants-fk5.11, then ants-3xw | 3, 4, 5; what they need of forage is on its main, but for forage-6x3, due before forage first raises its protocol. The two are [released together](#the-forage-adapter) |
 | 8 | Web views | web-whz | 5 |
+| 9 | [Schedules' own credentials](#on-a-schedules-thread), subjects and starter, with their `ants doctor` check | ants-1tx | This design |
 
 The end-to-end acceptance of ants-fk5.5 moves to row 4. ants-7fe supersedes ants-fk5.6 (heartbeats, drain, leases),
 ants-fk5.7 (cost history) and ants-fk5.8 (placement), which close without a build. So do ants-fk5.4 and ants-fk5.9: what
