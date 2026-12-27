@@ -570,7 +570,7 @@ and get typed). `Retry-After` comes with 429 and 503.
 | 403 | `forbidden`, `capability_missing`, `not_yours` |
 | 404 | `not_found` (also another colony's path) |
 | 409 | `conflict` (an `If-Match` or `last` mismatch), `idempotency_conflict`, `fenced` (re-read the generation and retry), `refused` (with `refusal`) |
-| 410 | `gone` (pruned past retention, with `pruned_before`) |
+| 410 | `gone` (pruned past retention, with `pruned_before`, or an expired or redeemed registration while still retained) |
 | 413, 422 | `payload_too_large`, `invalid` |
 | 426 | `version_mismatch` (with `protocol`, `min_protocol` and the command that fixes it) |
 | 429, 503 | `rate_limited`, `unavailable` |
@@ -791,7 +791,12 @@ event: presence      data: {human, device, following, since} (ephemeral, no id)
   enrollment. The web variant of `POST …/registrations` carries the public key, human and web privilege only.
   It needs neither a recipient X25519 key nor the native sealed reply key. The signer fixes these fields and the
   colony under an opaque registration id. Unsigned creation and polling prove no possession. Web polling returns
-  only status and, after approval, a short-lived random challenge and expiry. It never returns credentials.
+  only status and, after approval, a short-lived random challenge and expiry. It never returns credentials. A refusal
+  returns `200` with `state: refused` and the approver's reason until the registration expires. An expired entry still
+  retained by the signer returns `410 gone`; once a later creation prunes it, polling returns `404 not_found`.
+  A redeemed web registration returns `410 gone` while retained, then `404 not_found` after pruning. A polling client
+  treats `404 not_found` for its own registration as expired too; a missing or foreign id also returns `404`.
+  A native terminal may still poll a terminal sealed answer after expiry while it is retained.
 - **Redeem once.** For `POST …/registrations/{id}/redeem` sign the UTF-8 fields `ants-web-registration-v1`,
   colony, registration id, human, literal `web`, pending public NKey, challenge (base64url without padding) and
   expiry (decimal Unix seconds), in order joined by LF without a trailing LF. Reject embedded newlines.

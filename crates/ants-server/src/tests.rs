@@ -262,7 +262,7 @@ impl Fixture {
         credentials(&creds, &jwt, &key);
         self.service = Service::new(
             Config::parse(&format!(
-                "[server]\nlisten = \"127.0.0.1:0\"\ncolony = \"{}\"\nstate_dir = \"{}\"\nnats = \"{}\"\ncreds = \"{}\"",
+                "[server]\nlisten = \"127.0.0.1:0\"\ncolony = \"{}\"\nallowed_origins = [\"https://page.example\"]\nstate_dir = \"{}\"\nnats = \"{}\"\ncreds = \"{}\"",
                 self.account.public_key(), self.state.display(), nats.url, creds.display()
             ))
             .unwrap(),
@@ -313,7 +313,7 @@ async fn registration_http_relays_unsigned_creation_and_signed_decisions() {
     let mut calls = ants_daemon::bus::relayed::subscribe(&client, ants_proto::subject::REGISTRATION_API).await.unwrap();
     client.flush().await.unwrap();
     let relay = tokio::spawn(async move {
-        for _ in 0..4 {
+        for index in 0..7 {
             let message = calls.next().await.unwrap();
             let call: api::RegistrationCall = serde_json::from_slice(&message.payload).unwrap();
             assert!(call.path.starts_with("/v1/colonies/"));
@@ -325,13 +325,40 @@ async fn registration_http_relays_unsigned_creation_and_signed_decisions() {
             } else {
                 assert!(call.headers.is_empty());
             }
-            let response = api::RegistrationResponse::json(200, json!({"method":call.method,"path":call.path}));
+            let response = if call.method == "POST" && call.path.ends_with("/registrations") {
+                api::RegistrationResponse::json(
+                    if index == 0 { 201 } else { 200 },
+                    api::RegistrationCreated { id: "opaque".into(), state: api::RegistrationPendingState::Pending },
+                )
+            } else if call.method == "GET" && call.path.ends_with("/gone") {
+                api::RegistrationResponse::json(410, api::Problem::new(api::ErrorCode::Gone))
+            } else if call.method == "GET" && call.path.ends_with("/unavailable") {
+                api::RegistrationResponse::json(503, api::Problem::new(api::ErrorCode::Unavailable))
+            } else {
+                api::RegistrationResponse::json(200, json!({"method":call.method,"path":call.path}))
+            };
             client.publish(message.reply.unwrap(), serde_json::to_vec(&response).unwrap().into()).await.unwrap();
             client.flush().await.unwrap();
         }
     });
     let path = f.path("/registrations");
-    let (status, _, value) = f
+    let (status, headers, value) = f
+        .call(
+            Request::post(&path)
+                .header("idempotency-key", Uuid::now_v7().to_string())
+                .header(header::ORIGIN, "https://page.example")
+                .body(Body::new(Full::new(Bytes::from("{}"))))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(value["id"], "opaque");
+    assert_eq!(headers[header::LOCATION], format!("{path}/opaque"));
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert!(
+        headers[header::ACCESS_CONTROL_EXPOSE_HEADERS].to_str().unwrap().split(", ").any(|name| name == "Location")
+    );
+    let (status, headers, value) = f
         .call(
             Request::post(&path)
                 .header("idempotency-key", Uuid::now_v7().to_string())
@@ -340,7 +367,17 @@ async fn registration_http_relays_unsigned_creation_and_signed_decisions() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(value["method"], "POST");
+    assert_eq!(value["id"], "opaque");
+    assert_eq!(headers[header::LOCATION], format!("{path}/opaque"));
+    let (status, headers, value) = f.call(unsigned(&format!("{path}/gone"))).await;
+    assert_eq!(status, StatusCode::GONE);
+    assert_eq!(headers[header::CONTENT_TYPE], "application/problem+json");
+    assert_eq!(value["code"], "gone");
+    let (status, headers, value) = f.call(unsigned(&format!("{path}/unavailable"))).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers[header::CONTENT_TYPE], "application/problem+json");
+    assert_eq!(headers[header::RETRY_AFTER], "1");
+    assert_eq!(value["code"], "unavailable");
     let poll = format!("{path}/id");
     assert_eq!(f.call(unsigned(&poll)).await.2["path"], poll);
     let key = KeyPair::new_user();
@@ -356,6 +393,37 @@ async fn registration_http_relays_unsigned_creation_and_signed_decisions() {
     fresh.headers_mut().insert("idempotency-key", headers["idempotency-key"].clone());
     assert_eq!(f.call(fresh).await.2["path"], decision);
     relay.await.unwrap();
+}
+
+#[tokio::test]
+async fn registration_routes_reject_oversized_bodies_and_unsupported_protocols() {
+    let f = Fixture::new().await;
+    let path = f.path("/registrations");
+    let poll = format!("{path}/id");
+    for (method, path) in [
+        ("POST", path.clone()),
+        ("GET", path),
+        ("GET", poll.clone()),
+        ("POST", format!("{poll}/decision")),
+        ("POST", format!("{poll}/redeem")),
+    ] {
+        let request = |body: Vec<u8>, protocol: Option<u32>| {
+            let mut request =
+                Request::builder().method(method).uri(&path).header("idempotency-key", Uuid::now_v7().to_string());
+            if let Some(protocol) = protocol {
+                request = request.header("ants-protocol", protocol);
+            }
+            request.body(Body::new(Full::new(Bytes::from(body)))).unwrap()
+        };
+        let (status, headers, value) = f.call(request(vec![b'x'; 64 * 1024 + 1], None)).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{method} {path}");
+        assert_eq!(headers[header::CONTENT_TYPE], "application/problem+json");
+        assert_eq!(value["code"], "payload_too_large");
+        let (status, headers, value) = f.call(request(Vec::new(), Some(api::PROTOCOL + 1))).await;
+        assert_eq!(status, StatusCode::UPGRADE_REQUIRED, "{method} {path}");
+        assert_eq!(headers[header::CONTENT_TYPE], "application/problem+json");
+        assert_eq!(value["code"], "version_mismatch");
+    }
 }
 
 #[tokio::test]

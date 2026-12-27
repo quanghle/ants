@@ -43,16 +43,25 @@ uppercase escapes. The gateway prefix is not signed. `GET …/session` returns c
 When the service has one colony, `/v1/version` includes its account public key as `colony`; multi-colony clients
 select it explicitly.
 Registration creation returns an opaque `id` and a pending state for native and web requests; the same id binds
-polling and decisions. Native polling returns a sealed `LoginReply` only when it is available; web polling returns
-only a status or a short-lived challenge, never a JWT. Web creation names only the human, public key and web
+polling and decisions. A new creation answers `201`, an identical existing registration `200`; both name the polling
+path in `Location`. An already-issued or revoked key, or a different registration for the same key, answers `409 conflict`.
+Native polling returns a sealed `LoginReply` only when it is available; web polling returns only a status or a
+short-lived challenge, never a JWT. A refusal returns `200` with `state: refused` and the approver's `reason` until
+expiry. A retained expired entry and a redeemed web registration return `410 gone`; after pruning, polling returns
+`404 not_found`, so a client treats `404` for its own registration as expired too. A decision on an expired or already
+decided registration returns `410 gone`. Native terminal answers remain available while retained even after expiry.
+Web creation names only the human, public key and web
 privilege. Redemption sends that challenge and the pending key's signature in a separate proof. The pending list
 identifies the colony, human, target key and requested privilege. Decisions name the id and explicit grant:
 ordinary approval grants device or web privilege; admin requests return a signer challenge and admin confirmation
 requires that challenge and fresh proof. A web approver can approve only a non-admin device. The forge's event
 publication is JSON, not SSE.
 Creation and decisions require a stable UUID `Idempotency-Key`: an identical retry returns the first response;
-different request bytes under that key return `409 idempotency_conflict`. Web redemption is the explicit one-shot
-exception: it accepts no replay, including when the first result was lost.
+different request bytes under that key return `409 idempotency_conflict`. Redemption returns `403 forbidden` for a
+non-web, unapproved, expired, consumed or mismatched challenge; a wrong signature returns `400 invalid_request`.
+Registration routes return `413 payload_too_large` above 64 KiB and `426 version_mismatch` for an unsupported
+`Ants-Protocol`. Web redemption is the explicit one-shot exception: it accepts no replay, including when the first
+result was lost.
 The signed pending list returns the colony, human, public key, optional device encryption key, label and requested
 `privilege` (`device`, `web` or `admin`), not sealed replies. The target fingerprint is SHA-256 of the public NKey's
 UTF-8 spelling, lowercase hex. Native creation retains `LoginRequest` and may request

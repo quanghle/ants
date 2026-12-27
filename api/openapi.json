@@ -15986,7 +15986,7 @@
       },
       "RegistrationCreated": {
         "additionalProperties": false,
-        "description": "Creation returns the opaque id and pending state for both native and web requests.",
+        "description": "Creation returns the opaque id and pending state for both native and web requests, including identical retries.",
         "properties": {
           "id": {
             "type": "string"
@@ -16320,7 +16320,7 @@
         "type": "string"
       },
       "RegistrationPoll": {
-        "description": "The opaque registration id binds creation, polling and decisions; polling always reports a state.",
+        "description": "The opaque registration id binds creation, polling and decisions; polling reports a state while available.",
         "oneOf": [
           {
             "properties": {
@@ -16436,7 +16436,7 @@
         "title": "RegistrationRequest"
       },
       "RegistrationState": {
-        "description": "Unsigned polling never returns credentials; only a native terminal answer is sealed.",
+        "description": "Unsigned polling never returns credentials; only a native terminal answer is sealed. A web refusal exposes its\nreason until expiry; an expired retained registration or a redeemed web registration instead returns 410.",
         "oneOf": [
           {
             "additionalProperties": false,
@@ -40891,6 +40891,17 @@
             "description": "Problem",
             "x-ants-code": "fenced"
           },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "payload_too_large"
+          },
           "426": {
             "content": {
               "application/problem+json": {
@@ -41000,7 +41011,25 @@
                 }
               }
             },
-            "description": "Success",
+            "description": "Identical creation while retained",
+            "headers": {
+              "Location": {
+                "description": "The polling path for the opaque registration id in the body",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegistrationCreated"
+                }
+              }
+            },
+            "description": "Created",
             "headers": {
               "Location": {
                 "description": "The polling path for the opaque registration id in the body",
@@ -41032,7 +41061,7 @@
             "description": "Problem",
             "x-ants-code": "not_found"
           },
-          "422": {
+          "409": {
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -41041,7 +41070,33 @@
               }
             },
             "description": "Problem",
-            "x-ants-code": "invalid"
+            "x-ants-code": "conflict",
+            "x-ants-codes": [
+              "conflict",
+              "idempotency_conflict"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "payload_too_large"
+          },
+          "426": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "version_mismatch"
           },
           "429": {
             "content": {
@@ -41153,7 +41208,7 @@
             "description": "Problem",
             "x-ants-code": "not_found"
           },
-          "422": {
+          "410": {
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -41162,7 +41217,29 @@
               }
             },
             "description": "Problem",
-            "x-ants-code": "invalid"
+            "x-ants-code": "gone"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "payload_too_large"
+          },
+          "426": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "version_mismatch"
           },
           "429": {
             "content": {
@@ -41303,11 +41380,7 @@
               }
             },
             "description": "Problem",
-            "x-ants-code": "forbidden",
-            "x-ants-codes": [
-              "forbidden",
-              "not_yours"
-            ]
+            "x-ants-code": "forbidden"
           },
           "404": {
             "content": {
@@ -41329,15 +41402,13 @@
               }
             },
             "description": "Problem",
-            "x-ants-code": "conflict",
+            "x-ants-code": "idempotency_conflict",
             "x-ants-codes": [
-              "conflict",
               "idempotency_conflict",
-              "fenced",
-              "refused"
+              "fenced"
             ]
           },
-          "422": {
+          "410": {
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -41346,7 +41417,18 @@
               }
             },
             "description": "Problem",
-            "x-ants-code": "invalid"
+            "x-ants-code": "gone"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem",
+            "x-ants-code": "payload_too_large"
           },
           "426": {
             "content": {
@@ -41471,25 +41553,6 @@
             "description": "Problem",
             "x-ants-code": "invalid_request"
           },
-          "401": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "Problem",
-            "x-ants-code": "unauthenticated",
-            "x-ants-codes": [
-              "unauthenticated",
-              "bad_signature",
-              "clock_skew",
-              "replayed",
-              "expired",
-              "revoked"
-            ]
-          },
           "403": {
             "content": {
               "application/problem+json": {
@@ -41499,11 +41562,7 @@
               }
             },
             "description": "Problem",
-            "x-ants-code": "forbidden",
-            "x-ants-codes": [
-              "forbidden",
-              "not_yours"
-            ]
+            "x-ants-code": "forbidden"
           },
           "404": {
             "content": {
@@ -41516,7 +41575,7 @@
             "description": "Problem",
             "x-ants-code": "not_found"
           },
-          "409": {
+          "413": {
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -41525,24 +41584,7 @@
               }
             },
             "description": "Problem",
-            "x-ants-code": "conflict",
-            "x-ants-codes": [
-              "conflict",
-              "idempotency_conflict",
-              "fenced",
-              "refused"
-            ]
-          },
-          "422": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "Problem",
-            "x-ants-code": "invalid"
+            "x-ants-code": "payload_too_large"
           },
           "426": {
             "content": {

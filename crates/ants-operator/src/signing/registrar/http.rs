@@ -11,10 +11,10 @@ use std::time::Duration;
 use ants_daemon::config::registration::{GithubAccount, Grant, Registration, signer_registration};
 use ants_daemon::secrets::creds::{Finding, Kind};
 use ants_proto::api::{
-    AdminGrant, NonAdminGrant, RegistrationCall, RegistrationChallenge, RegistrationCreated, RegistrationDecision,
-    RegistrationDecisionKind, RegistrationDecisionReply, RegistrationPending, RegistrationPendingState,
-    RegistrationPoll, RegistrationRequest, RegistrationResponse, RegistrationState, WebCredentials, WebRedemption,
-    registration_signing_bytes,
+    AdminGrant, ErrorCode, NonAdminGrant, RegistrationCall, RegistrationChallenge, RegistrationCreated,
+    RegistrationDecision, RegistrationDecisionKind, RegistrationDecisionReply, RegistrationPending,
+    RegistrationPendingState, RegistrationPoll, RegistrationRequest, RegistrationResponse, RegistrationState,
+    WebCredentials, WebRedemption, registration_signing_bytes,
 };
 use ants_proto::{JsDomain, LoginAnswer, LoginReply, LoginRequest, Permissions, UserId, Uuid};
 use anyhow::{Context as _, Result, bail};
@@ -130,16 +130,16 @@ impl Registrations {
                 .and_then(|v| Uuid::parse_str(v).ok())
                 .filter(|id| call.headers.get("idempotency-key").is_some_and(|v| v == &id.to_string()))
             else {
-                return problem(400, "invalid_request");
+                return problem(ErrorCode::InvalidRequest);
             };
             let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let prior = state.idempotency.get(&id);
             let owner = if parts.len() == 5 {
                 let Ok(request) = serde_json::from_slice::<RegistrationRequest>(&call.body) else {
                     return if prior.is_some() {
-                        problem(409, "idempotency_conflict")
+                        problem(ErrorCode::IdempotencyConflict)
                     } else {
-                        problem(400, "invalid_request")
+                        problem(ErrorCode::InvalidRequest)
                     };
                 };
                 match request {
@@ -148,10 +148,10 @@ impl Registrations {
                 }
             } else {
                 let Some(jwt) = call.headers.get("authorization").and_then(|v| v.strip_prefix("Ants-Device ")) else {
-                    return problem(403, "forbidden");
+                    return problem(ErrorCode::Forbidden);
                 };
                 let Ok((claims, _)) = ants_proto::verified_jwt(jwt) else {
-                    return problem(403, "forbidden");
+                    return problem(ErrorCode::Forbidden);
                 };
                 claims.sub
             };
@@ -164,12 +164,12 @@ impl Registrations {
                         drop(state);
                         if let Err(error) = self.ensure(id) {
                             tracing::error!(%error, "recovering registration issuance");
-                            return problem(503, "unavailable");
+                            return problem(ErrorCode::Unavailable);
                         }
                     }
                     return response;
                 }
-                return problem(409, "idempotency_conflict");
+                return problem(ErrorCode::IdempotencyConflict);
             }
             drop(state);
             let before = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
@@ -183,7 +183,7 @@ impl Registrations {
                 *state = before;
                 self.transaction.store(false, Ordering::SeqCst);
                 tracing::error!(%error, "persisting registration transaction");
-                return problem(503, "unavailable");
+                return problem(ErrorCode::Unavailable);
             }
             self.transaction.store(false, Ordering::SeqCst);
             drop(state);
@@ -192,7 +192,7 @@ impl Registrations {
                 && let Err(error) = self.ensure(parts[5])
             {
                 tracing::error!(%error, "recording registration issuance");
-                return problem(503, "unavailable");
+                return problem(ErrorCode::Unavailable);
             }
             if parts.len() == 5
                 && response.status == 201
@@ -214,7 +214,7 @@ impl Registrations {
     fn route(&self, call: &RegistrationCall) -> RegistrationResponse {
         let result = (|| {
             if call.colony != auth::account_key(&self.dir)? {
-                return Ok(problem(404, "not_found"));
+                return Ok(problem(ErrorCode::NotFound));
             }
             let path = call.path.split('?').next().unwrap_or_default();
             let parts: Vec<_> = path.split('/').collect();
@@ -248,7 +248,7 @@ impl Registrations {
                 }
             }
             if parts.len() < 6 || parts[4] != "registrations" {
-                return Ok(problem(404, "not_found"));
+                return Ok(problem(ErrorCode::NotFound));
             }
             let id = parts[5];
             let found = self
@@ -259,21 +259,22 @@ impl Registrations {
                 .get(id)
                 .is_some_and(|entry| entry.colony == call.colony);
             if !found {
-                return Ok(problem(404, "not_found"));
+                return Ok(problem(ErrorCode::NotFound));
             }
             if let Err(error) = self.ensure(id) {
                 tracing::error!(%error, %id, "recovering registration issuance");
-                return Ok(problem(503, "unavailable"));
+                return Ok(problem(ErrorCode::Unavailable));
             }
             if parts.len() == 6 && call.method == "GET" {
                 let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let Some(entry) = state.entries.get(id).filter(|e| e.colony == call.colony) else {
-                    return Ok(problem(404, "not_found"));
+                    return Ok(problem(ErrorCode::NotFound));
                 };
-                if entry.expires <= Utc::now() && !entry.consumed
-                    || entry.consumed && matches!(entry.request, RegistrationRequest::Web(_))
+                let web = matches!(entry.request, RegistrationRequest::Web(_));
+                if entry.expires <= Utc::now() && (web || !entry.consumed)
+                    || web && entry.consumed && !matches!(entry.state, RegistrationState::Refused { .. })
                 {
-                    return Ok(problem(410, "gone"));
+                    return Ok(problem(ErrorCode::Gone));
                 }
                 return Ok(RegistrationResponse::json(
                     200,
@@ -286,11 +287,11 @@ impl Registrations {
             if parts.len() == 7 && parts[6] == "redeem" && call.method == "POST" {
                 return self.redeem(call, id);
             }
-            Ok(problem(404, "not_found"))
+            Ok(problem(ErrorCode::NotFound))
         })();
         result.unwrap_or_else(|error| {
             tracing::warn!(%error, "HTTP registration failed");
-            if error.is::<Denied>() { problem(403, "forbidden") } else { problem(400, "invalid_request") }
+            if error.is::<Denied>() { problem(ErrorCode::Forbidden) } else { problem(ErrorCode::InvalidRequest) }
         })
     }
 
@@ -322,13 +323,13 @@ impl Registrations {
         }
         let issued = issued::issued(&self.dir)?;
         if issued.iter().any(|i| i.key == *key) || revoke::revoked(&self.dir)?.iter().any(|i| i.key == *key) {
-            return Ok(problem(409, "conflict"));
+            return Ok(problem(ErrorCode::Conflict));
         }
         if let RegistrationRequest::Native(r) = &request
             && r.admin
             && r.request.web
         {
-            return Ok(problem(400, "invalid_request"));
+            return Ok(problem(ErrorCode::InvalidRequest));
         }
         let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Utc::now();
@@ -341,7 +342,7 @@ impl Registrations {
         });
         if let Some(entry) = state.entries.values().find(|e| e.colony == call.colony && e.request_key() == key) {
             if entry.request != request {
-                return Ok(problem(409, "conflict"));
+                return Ok(problem(ErrorCode::Conflict));
             }
             return Ok(RegistrationResponse::json(
                 200,
@@ -349,7 +350,7 @@ impl Registrations {
             ));
         }
         if state.entries.len() >= 1024 {
-            return Ok(problem(429, "rate_limited"));
+            return Ok(problem(ErrorCode::RateLimited));
         }
         let id = Uuid::new_v4().to_string();
         let entry = Entry {
@@ -377,14 +378,14 @@ impl Registrations {
         let (human, key, jwt) = self.approver(call)?;
         let decision: RegistrationDecision = serde_json::from_slice(&call.body)?;
         if decision.id != id {
-            return Ok(problem(400, "invalid_request"));
+            return Ok(problem(ErrorCode::InvalidRequest));
         }
         let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(entry) = state.entries.get_mut(id).filter(|e| e.colony == call.colony) else {
-            return Ok(problem(404, "not_found"));
+            return Ok(problem(ErrorCode::NotFound));
         };
         if entry.expires <= Utc::now() || entry.consumed || entry.decided {
-            return Ok(problem(410, "gone"));
+            return Ok(problem(ErrorCode::Gone));
         }
         let finding = Finding::from_jwt(&jwt)?;
         let requested_admin = matches!(&entry.request, RegistrationRequest::Native(r) if r.admin);
@@ -398,20 +399,20 @@ impl Registrations {
             }
             RegistrationDecisionKind::Approve { grant } => {
                 if requested_admin {
-                    return Ok(problem(403, "forbidden"));
+                    return Ok(problem(ErrorCode::Forbidden));
                 }
                 if requested_web && !matches!(grant, NonAdminGrant::Web) {
-                    return Ok(problem(403, "forbidden"));
+                    return Ok(problem(ErrorCode::Forbidden));
                 }
                 if (matches!(grant, NonAdminGrant::Web) != requested_web) {
-                    return Ok(problem(400, "invalid_request"));
+                    return Ok(problem(ErrorCode::InvalidRequest));
                 }
                 self.approve(entry, &human, false)?;
                 RegistrationDecisionReply::Accepted { id: id.into() }
             }
             RegistrationDecisionKind::RequestAdmin { grant: AdminGrant::Admin } => {
                 if !requested_admin || !finding.admin || finding.web {
-                    return Ok(problem(403, "forbidden"));
+                    return Ok(problem(ErrorCode::Forbidden));
                 }
                 let challenge = BASE64URL_NOPAD.encode(Uuid::new_v4().as_bytes());
                 let expires_at = Utc::now() + Duration::from_mins(5);
@@ -419,7 +420,7 @@ impl Registrations {
                     RegistrationRequest::Native(r) => {
                         (r.request.name.clone(), r.request.public_key.clone(), r.request.xkey.clone())
                     }
-                    RegistrationRequest::Web(_) => return Ok(problem(403, "forbidden")),
+                    RegistrationRequest::Web(_) => return Ok(problem(ErrorCode::Forbidden)),
                 };
                 let value = RegistrationChallenge {
                     colony: call.colony.clone(),
@@ -438,7 +439,7 @@ impl Registrations {
             }
             RegistrationDecisionKind::ConfirmAdmin { challenge, proof, grant: AdminGrant::Admin } => {
                 let Some(expected) = entry.challenge.as_ref() else {
-                    return Ok(problem(403, "forbidden"));
+                    return Ok(problem(ErrorCode::Forbidden));
                 };
                 if !requested_admin
                     || !finding.admin
@@ -448,7 +449,7 @@ impl Registrations {
                     || expected.challenge != challenge
                     || expected.expires_at <= Utc::now()
                 {
-                    return Ok(problem(403, "forbidden"));
+                    return Ok(problem(ErrorCode::Forbidden));
                 }
                 self.fresh(&proof, &human, &key, &challenge).map_err(|error| Denied(format!("{error:#}")))?;
                 entry.challenge = None;
@@ -581,16 +582,16 @@ impl Registrations {
         let proof: WebRedemption = serde_json::from_slice(&call.body)?;
         let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(entry) = state.entries.get(id).filter(|e| e.colony == call.colony) else {
-            return Ok(problem(404, "not_found"));
+            return Ok(problem(ErrorCode::NotFound));
         };
         let RegistrationRequest::Web(request) = &entry.request else {
-            return Ok(problem(403, "forbidden"));
+            return Ok(problem(ErrorCode::Forbidden));
         };
         let RegistrationState::Approved { challenge, expires_at } = &entry.state else {
-            return Ok(problem(403, "forbidden"));
+            return Ok(problem(ErrorCode::Forbidden));
         };
         if entry.consumed || *expires_at <= Utc::now().timestamp() || *challenge != proof.challenge {
-            return Ok(problem(403, "forbidden"));
+            return Ok(problem(ErrorCode::Forbidden));
         }
         let expires = DateTime::from_timestamp(*expires_at, 0).context("invalid expiry")?;
         let signed = registration_signing_bytes(
@@ -609,7 +610,7 @@ impl Registrations {
         entry.state = RegistrationState::Pending;
         if let Err(error) = self.persist_entry(&mut state, id, entry) {
             tracing::error!(%error, %id, "persisting web redemption");
-            return Ok(problem(503, "unavailable"));
+            return Ok(problem(ErrorCode::Unavailable));
         }
         Ok(RegistrationResponse::json(200, WebCredentials { jwt }))
     }
@@ -818,8 +819,8 @@ impl Entry {
     }
 }
 
-fn problem(status: u16, code: &str) -> RegistrationResponse {
-    RegistrationResponse::json(status, serde_json::json!({"status":status,"code":code,"title":code}))
+fn problem(code: ErrorCode) -> RegistrationResponse {
+    RegistrationResponse::json(code.status(), ants_proto::api::Problem::new(code))
 }
 
 #[cfg(test)]
@@ -1073,6 +1074,161 @@ mod tests {
         signed(&mut list, &jwt, &key);
         let pending = registrations.call(&list).await;
         assert!(!String::from_utf8(pending.body).unwrap().contains(&id));
+        {
+            let mut state = registrations.state.lock().unwrap();
+            state.entries.get_mut(&id).unwrap().expires = Utc::now() - Duration::from_secs(1);
+        }
+        assert_eq!(registrations.call(&call(&colony, "GET", &path, ())).await.status, 410);
+        let (other, _, _) = native("erin", false);
+        registered(&registrations, &colony, other).await;
+        assert_eq!(registrations.call(&call(&colony, "GET", &path, ())).await.status, 404);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn refused_web_registration_polls_its_reason_until_expiry_and_gone_until_pruned() {
+        let (registrations, colony, dir) = setup();
+        let (jwt, approver) = member(&dir, "alice", false, false);
+        let key = KeyPair::new_user();
+        let request = RegistrationRequest::Web(ants_proto::api::WebRegistration {
+            name: "bob".parse().unwrap(),
+            public_key: key.public_key(),
+            web: true,
+        });
+        let id = registered(&registrations, &colony, request.clone()).await;
+        let root = format!("/v1/colonies/{colony}/registrations");
+        let duplicate = registrations.call(&call(&colony, "POST", &root, &request)).await;
+        assert_eq!(duplicate.status, 200);
+        assert_eq!(serde_json::from_slice::<RegistrationCreated>(&duplicate.body).unwrap().id, id);
+        let changed = RegistrationRequest::Web(ants_proto::api::WebRegistration {
+            name: "carol".parse().unwrap(),
+            public_key: key.public_key(),
+            web: true,
+        });
+        let conflict = registrations.call(&call(&colony, "POST", &root, changed)).await;
+        assert_eq!(conflict.status, 409);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&conflict.body).unwrap()["code"], "conflict");
+        let path = format!("/v1/colonies/{colony}/registrations/{id}");
+        let before = registrations.call(&call(&colony, "GET", &path, ())).await;
+        assert_eq!(before.status, 200);
+        assert_eq!(serde_json::from_slice::<RegistrationPoll>(&before.body).unwrap().state, RegistrationState::Pending);
+        let reason = "not a member";
+        let refused = decide(
+            &registrations,
+            &colony,
+            &id,
+            &jwt,
+            &approver,
+            RegistrationDecisionKind::Refuse { reason: reason.into() },
+        )
+        .await;
+        assert_eq!(refused.status, 200);
+        assert_eq!(
+            serde_json::from_slice::<RegistrationDecisionReply>(&refused.body).unwrap(),
+            RegistrationDecisionReply::Accepted { id: id.clone() }
+        );
+        let reopened = Registrations::new(&dir, &dir.join("config.toml"), None).unwrap();
+        for _ in 0..2 {
+            let poll = reopened.call(&call(&colony, "GET", &path, ())).await;
+            assert_eq!(poll.status, 200);
+            assert_eq!(
+                serde_json::from_slice::<RegistrationPoll>(&poll.body).unwrap(),
+                RegistrationPoll { id: id.clone(), state: RegistrationState::Refused { reason: reason.into() } }
+            );
+        }
+        let again = decide(
+            &reopened,
+            &colony,
+            &id,
+            &jwt,
+            &approver,
+            RegistrationDecisionKind::Refuse { reason: "again".into() },
+        )
+        .await;
+        assert_eq!(again.status, 410);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&again.body).unwrap()["code"], "gone");
+        {
+            let mut state = reopened.state.lock().unwrap();
+            state.entries.get_mut(&id).unwrap().expires = Utc::now() - Duration::from_secs(1);
+            reopened.persist_disk(&state).unwrap();
+        }
+        let expired = reopened.call(&call(&colony, "GET", &path, ())).await;
+        assert_eq!(expired.status, 410);
+        assert_eq!(
+            serde_json::from_slice::<ants_proto::api::Problem>(&expired.body).unwrap(),
+            ants_proto::api::Problem::new(ErrorCode::Gone)
+        );
+        let (other, _, _) = native("carol", false);
+        registered(&reopened, &colony, other).await;
+        let pruned = reopened.call(&call(&colony, "GET", &path, ())).await;
+        assert_eq!(pruned.status, 404);
+        assert_eq!(
+            serde_json::from_slice::<ants_proto::api::Problem>(&pruned.body).unwrap(),
+            ants_proto::api::Problem::new(ErrorCode::NotFound)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_refusal_and_terminal_answer_keep_their_polling_behavior() {
+        let (registrations, colony, dir) = setup();
+        let (jwt, key) = member(&dir, "alice", false, false);
+        let (request, _, _) = native("bob", false);
+        let id = registered(&registrations, &colony, request).await;
+        let path = format!("/v1/colonies/{colony}/registrations/{id}");
+        assert_eq!(
+            decide(&registrations, &colony, &id, &jwt, &key, RegistrationDecisionKind::Refuse { reason: "no".into() })
+                .await
+                .status,
+            200
+        );
+        {
+            let mut state = registrations.state.lock().unwrap();
+            state.entries.get_mut(&id).unwrap().expires = Utc::now() - Duration::from_secs(1);
+            registrations.persist_disk(&state).unwrap();
+        }
+        let poll = call(&colony, "GET", &path, ());
+        let response = registrations.call(&poll).await;
+        assert_eq!(response.status, 200);
+        assert!(matches!(
+            serde_json::from_slice::<RegistrationPoll>(&response.body).unwrap().state,
+            RegistrationState::Refused { reason } if reason == "no"
+        ));
+        let (request, _, _) = native("carol", false);
+        let id = registered(&registrations, &colony, request).await;
+        let path = format!("/v1/colonies/{colony}/registrations/{id}");
+        assert_eq!(
+            decide(
+                &registrations,
+                &colony,
+                &id,
+                &jwt,
+                &key,
+                RegistrationDecisionKind::Approve { grant: NonAdminGrant::Device }
+            )
+            .await
+            .status,
+            200
+        );
+        {
+            let mut state = registrations.state.lock().unwrap();
+            state.entries.get_mut(&id).unwrap().expires = Utc::now() - Duration::from_secs(1);
+            registrations.persist_disk(&state).unwrap();
+        }
+        let response = registrations.call(&call(&colony, "GET", &path, ())).await;
+        assert_eq!(response.status, 200);
+        assert!(matches!(
+            serde_json::from_slice::<RegistrationPoll>(&response.body).unwrap().state,
+            RegistrationState::Native { .. }
+        ));
+        {
+            let mut state = registrations.state.lock().unwrap();
+            state.entries.get_mut(&id).unwrap().expires = Utc::now() - Duration::from_mins(6);
+            registrations.persist_disk(&state).unwrap();
+        }
+        let (request, _, _) = native("dan", false);
+        registered(&registrations, &colony, request).await;
+        assert_eq!(registrations.call(&call(&colony, "GET", &path, ())).await.status, 404);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

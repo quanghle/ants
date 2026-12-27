@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use ants_daemon::bus::relayed;
-use ants_proto::api::{ErrorCode, RegistrationCall, RegistrationResponse};
+use ants_proto::api::{ErrorCode, RegistrationCall, RegistrationCreated, RegistrationResponse};
 use ants_proto::{RenewReply, RenewRequest, subject};
 use anyhow::Context as _;
 use futures::StreamExt as _;
@@ -198,10 +198,31 @@ impl Service {
             .map_err(unavailable)?;
         let answer: RegistrationResponse = serde_json::from_slice(&answer.payload).map_err(unavailable)?;
         let status = StatusCode::from_u16(answer.status).map_err(unavailable)?;
+        let location = if head.method == hyper::Method::POST
+            && matches!(status, StatusCode::OK | StatusCode::CREATED)
+            && path.split('?').next().is_some_and(|path| path.ends_with("/registrations"))
+        {
+            let receipt: RegistrationCreated = serde_json::from_slice(&answer.body).map_err(unavailable)?;
+            let base = path.split('?').next().unwrap_or_default();
+            Some(HeaderValue::from_str(&format!("{base}/{}", receipt.id)).map_err(unavailable)?)
+        } else {
+            None
+        };
         let mut response = Response::new(Body::new(Full::new(Bytes::from(answer.body))));
         *response.status_mut() = status;
-        response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let content_type = if status.is_client_error() || status.is_server_error() {
+            "application/problem+json"
+        } else {
+            "application/json"
+        };
+        response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
         response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        if matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE) {
+            response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        }
+        if let Some(location) = location {
+            response.headers_mut().insert(header::LOCATION, location);
+        }
         Ok(response)
     }
 

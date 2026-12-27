@@ -1702,6 +1702,88 @@ fn registration_receipts_polling_and_decisions_are_usable_from_openapi() {
     registration_polling_and_redemption_share_the_receipt(&document, &proof, id);
 }
 
+#[test]
+fn registration_routes_document_the_statuses_returned_by_the_signer() {
+    let document = openapi();
+    let root = "/v1/colonies/{c}/registrations";
+    let paths =
+        [root.to_owned(), format!("{root}/{{id}}"), format!("{root}/{{id}}/decision"), format!("{root}/{{id}}/redeem")];
+    let responses = |path: &str, method: &str| &document["paths"][path][method]["responses"];
+    let codes = |response: &Value| {
+        response["x-ants-codes"]
+            .as_array()
+            .cloned()
+            .unwrap_or_else(|| response.get("x-ants-code").into_iter().cloned().collect())
+    };
+    let create = responses(&paths[0], "post");
+    assert_eq!(
+        create["201"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/RegistrationCreated"
+    );
+    assert_eq!(create["201"]["headers"]["Location"], create["200"]["headers"]["Location"]);
+    assert_eq!(
+        create["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/RegistrationCreated"
+    );
+    for code in ["conflict", "idempotency_conflict"] {
+        assert!(codes(&create["409"]).contains(&json!(code)), "{create}");
+    }
+    for (path, method) in
+        [(&paths[0], "post"), (&paths[0], "get"), (&paths[1], "get"), (&paths[2], "post"), (&paths[3], "post")]
+    {
+        let operation = responses(path, method);
+        for status in ["400", "404", "413", "429", "503"] {
+            assert!(operation.get(status).is_some(), "{method} {path}: {status}");
+        }
+        assert!(operation.get("426").is_some(), "{method} {path}: 426");
+    }
+    for (path, method, statuses) in [
+        (
+            &paths[0],
+            "post",
+            json!({"400":["invalid_request"],"404":["not_found"],"409":["conflict","idempotency_conflict"],"413":["payload_too_large"],"426":["version_mismatch"],"429":["rate_limited"],"503":["unavailable"]}),
+        ),
+        (
+            &paths[0],
+            "get",
+            json!({"400":["invalid_request"],"401":["unauthenticated","bad_signature","clock_skew","replayed","expired","revoked"],"403":["forbidden"],"404":["not_found"],"409":["fenced"],"413":["payload_too_large"],"426":["version_mismatch"],"429":["rate_limited"],"503":["unavailable"]}),
+        ),
+        (
+            &paths[1],
+            "get",
+            json!({"400":["invalid_request"],"404":["not_found"],"410":["gone"],"413":["payload_too_large"],"426":["version_mismatch"],"429":["rate_limited"],"503":["unavailable"]}),
+        ),
+        (
+            &paths[2],
+            "post",
+            json!({"400":["invalid_request"],"401":["unauthenticated","bad_signature","clock_skew","replayed","expired","revoked"],"403":["forbidden"],"404":["not_found"],"409":["idempotency_conflict","fenced"],"410":["gone"],"413":["payload_too_large"],"426":["version_mismatch"],"429":["rate_limited"],"503":["unavailable"]}),
+        ),
+        (
+            &paths[3],
+            "post",
+            json!({"400":["invalid_request"],"403":["forbidden"],"404":["not_found"],"413":["payload_too_large"],"426":["version_mismatch"],"429":["rate_limited"],"503":["unavailable"]}),
+        ),
+    ] {
+        let responses = responses(path, method);
+        for (status, expected) in statuses.as_object().unwrap() {
+            assert_eq!(&codes(&responses[status]), expected.as_array().unwrap(), "{method} {path}: {status}");
+        }
+        assert_eq!(
+            responses.as_object().unwrap().len(),
+            statuses.as_object().unwrap().len() + if path == &paths[0] && method == "post" { 2 } else { 1 }
+        );
+    }
+    for path in [&paths[1], &paths[2]] {
+        let method = if path == &paths[1] { "get" } else { "post" };
+        assert!(codes(&responses(path, method)["410"]).contains(&json!("gone")), "{method} {path}");
+    }
+    assert!(codes(&responses(&paths[2], "post")["409"]).contains(&json!("idempotency_conflict")));
+    assert!(codes(&responses(&paths[3], "post")["403"]).contains(&json!("forbidden")));
+    assert!(responses(&paths[3], "post").get("409").is_none());
+    assert!(responses(&paths[3], "post").get("410").is_none());
+    assert!(responses(&paths[0], "get").get("410").is_none());
+}
+
 fn registration_polling_and_redemption_share_the_receipt(document: &Value, proof: &Value, id: &str) {
     let operation = |method: &str, path: &str| &document["paths"][path][method];
     let schema = |operation: &Value, response: bool| {
@@ -1726,6 +1808,12 @@ fn registration_polling_and_redemption_share_the_receipt(document: &Value, proof
     reject(&schema(list, true), &page);
     let refusal = json!({"id":id,"decision":"refuse","reason":"not a member"});
     check(&schema(decide, false), &refusal);
+    let refused = json!({"id":id,"state":"refused","reason":"not a member"});
+    check(&schema(poll, true), &refused);
+    assert!(matches!(
+        serde_json::from_value::<RegistrationPoll>(refused).unwrap().state,
+        RegistrationState::Refused { reason } if reason == "not a member"
+    ));
     let native = json!({"id":id,"state":"native","reply":{"name":"alice","public_key":proof["key"],"sender":"XSIGNER","sealed":"sealed"}});
     check(&schema(poll, true), &native);
     assert!(matches!(

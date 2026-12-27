@@ -406,9 +406,71 @@ const DIRECTORY_ERRORS: &[super::ErrorCode] = &[
     RateLimited,
     Unavailable,
 ];
+const REGISTRATION_CREATE_ERRORS: &[super::ErrorCode] = &[
+    InvalidRequest,
+    NotFound,
+    Conflict,
+    IdempotencyConflict,
+    PayloadTooLarge,
+    VersionMismatch,
+    RateLimited,
+    Unavailable,
+];
+const REGISTRATION_POLL_ERRORS: &[super::ErrorCode] =
+    &[InvalidRequest, NotFound, Gone, PayloadTooLarge, VersionMismatch, RateLimited, Unavailable];
+const REGISTRATION_DECISION_ERRORS: &[super::ErrorCode] = &[
+    InvalidRequest,
+    Unauthenticated,
+    BadSignature,
+    ClockSkew,
+    Replayed,
+    Expired,
+    Revoked,
+    Forbidden,
+    NotFound,
+    IdempotencyConflict,
+    Fenced,
+    Gone,
+    PayloadTooLarge,
+    VersionMismatch,
+    RateLimited,
+    Unavailable,
+];
+const REGISTRATION_REDEEM_ERRORS: &[super::ErrorCode] =
+    &[InvalidRequest, Forbidden, NotFound, PayloadTooLarge, VersionMismatch, RateLimited, Unavailable];
+const REGISTRATION_LIST_ERRORS: &[super::ErrorCode] = &[
+    InvalidRequest,
+    Unauthenticated,
+    BadSignature,
+    ClockSkew,
+    Replayed,
+    Expired,
+    Revoked,
+    Forbidden,
+    NotFound,
+    Fenced,
+    PayloadTooLarge,
+    VersionMismatch,
+    RateLimited,
+    Unavailable,
+];
 
 const fn policy(auth: Auth, roles: &'static [Role], row: Option<RowRule>, capability: Option<Capability>) -> Policy {
     Policy { auth, roles, row, capability }
+}
+
+const fn registration_errors(method: &str, path: &str) -> Option<&'static [super::ErrorCode]> {
+    if same_path(path, "/v1/colonies/{c}/registrations") {
+        if method.as_bytes()[0] == b'P' { Some(REGISTRATION_CREATE_ERRORS) } else { Some(REGISTRATION_LIST_ERRORS) }
+    } else if same_path(path, "/v1/colonies/{c}/registrations/{id}") {
+        Some(REGISTRATION_POLL_ERRORS)
+    } else if same_path(path, "/v1/colonies/{c}/registrations/{id}/decision") {
+        Some(REGISTRATION_DECISION_ERRORS)
+    } else if same_path(path, "/v1/colonies/{c}/registrations/{id}/redeem") {
+        Some(REGISTRATION_REDEEM_ERRORS)
+    } else {
+        None
+    }
 }
 
 const fn route(
@@ -419,6 +481,9 @@ const fn route(
     policy: Policy,
     scopes: &'static [&'static str],
 ) -> Route {
+    if let Some(errors) = registration_errors(method, path) {
+        return Route { method, path, request, answer, policy, scopes, errors };
+    }
     let errors: &[super::ErrorCode] = if matches!(policy.auth, Auth::None) {
         if method.as_bytes()[0] == b'G' && path.len() == 11 {
             &[]

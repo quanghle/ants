@@ -95,7 +95,7 @@ impl NativeRegistration {
     }
 }
 
-/// The opaque registration id binds creation, polling and decisions; polling always reports a state.
+/// The opaque registration id binds creation, polling and decisions; polling reports a state while available.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RegistrationPoll {
     pub id: String,
@@ -103,7 +103,7 @@ pub struct RegistrationPoll {
     pub state: RegistrationState,
 }
 
-/// Creation returns the opaque id and pending state for both native and web requests.
+/// Creation returns the opaque id and pending state for both native and web requests, including identical retries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RegistrationCreated {
@@ -193,7 +193,8 @@ impl RegistrationPending {
     }
 }
 
-/// Unsigned polling never returns credentials; only a native terminal answer is sealed.
+/// Unsigned polling never returns credentials; only a native terminal answer is sealed. A web refusal exposes its
+/// reason until expiry; an expired retained registration or a redeemed web registration instead returns 410.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
 #[serde(deny_unknown_fields)]

@@ -307,8 +307,15 @@ fn operation_metadata(route: &super::Route, operation: &mut Value) {
         operation["responses"]["204"] = json!({"description":"Deleted"});
     }
     if route.method == "POST" && route.path == "/v1/colonies/{c}/registrations" {
-        operation["responses"]["200"]["headers"] = json!({
+        let location = json!({
             "Location":{"schema":{"type":"string"},"description":"The polling path for the opaque registration id in the body"}
+        });
+        operation["responses"]["200"]["description"] = json!("Identical creation while retained");
+        operation["responses"]["200"]["headers"] = location.clone();
+        operation["responses"]["201"] = json!({
+            "description":"Created",
+            "headers":location,
+            "content":{"application/json":{"schema":{"$ref":"#/components/schemas/RegistrationCreated"}}}
         });
     }
     if route.method == "POST" && route.path == "/v1/colonies/{c}/dead/{id}/drop" {

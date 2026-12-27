@@ -1209,7 +1209,7 @@ fn cors(headers: &mut HeaderMap, origin: &str) {
     headers.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, PUT, DELETE"));
     headers.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("ETag, Ants-Version, Ants-Protocol, Retry-After"),
+        HeaderValue::from_static("ETag, Ants-Version, Ants-Protocol, Retry-After, Location"),
     );
     headers.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
 }
