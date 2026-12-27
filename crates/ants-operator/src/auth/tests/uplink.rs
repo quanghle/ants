@@ -51,6 +51,81 @@ async fn check_storage_watchers(watchers: &[&ants_daemon::monitoring::storage::W
     }
 }
 
+async fn storage_warning_retry(
+    warnings: &mut async_nats::Subscriber,
+    warning: &Envelope,
+    hub: &jetstream::Context,
+    watchers: &[(&UserId, &jetstream::Context)],
+    raised_limit: u64,
+) {
+    // A concurrent checker can retry the pending notice under its own sender before the publisher has completed
+    // the lock. NATS core delivers that retry as well; JetStream stores only its shared ID. Check the raw subscription
+    // for distinct crossings while in flight, then start a fresh one to assert no raw repeats once all checks finish.
+    let retry = |got: &async_nats::Message| {
+        let repeat: Envelope = serde_json::from_slice(&got.payload).unwrap();
+        assert_eq!(
+            (repeat.id, repeat.thread_id.clone()),
+            (warning.id, warning.thread_id.clone()),
+            "a distinct warning at the raised limit"
+        );
+        repeat
+    };
+    while let Some(Some(got)) = futures::FutureExt::now_or_never(warnings.next()) {
+        retry(&got);
+    }
+    // Reproduce that queued core copy deterministically, including a different sender: only JetStream deduplicates it.
+    let mut repeat = warning.clone();
+    let (ant, js) = watchers.iter().find(|(ant, _)| *ant != &warning.from).unwrap();
+    repeat.from = (*ant).clone();
+    repeat.escalation = Some(Box::new(ants_proto::Escalation::new(
+        (*ant).clone(),
+        repeat.thread_id.clone(),
+        ants_proto::EscalationReason::Storage,
+    )));
+    let message = jetstream::message::PublishMessage::build()
+        .payload(serde_json::to_vec(&repeat).unwrap().into())
+        .message_id(repeat.id.to_string())
+        .header("X-Ants-Test-Retry", "1");
+    let replay = js.send_publish(repeat.subject(), message).await.unwrap().await.unwrap();
+    timeout(WAIT, async {
+        loop {
+            let got = warnings.next().await.unwrap();
+            let received = retry(&got);
+            if got.headers.as_ref().and_then(|h| h.get("X-Ants-Test-Retry")).is_some_and(|v| v.as_str() == "1") {
+                assert_eq!(&received.from, *ant, "the retry came from the other daemon");
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the raw retry reaches the core subscription");
+    let stream = hub.get_stream(STREAM).await.unwrap();
+    let mut stored = Vec::new();
+    for (ant, _) in watchers {
+        match stream.get_last_raw_message_by_subject(&subject::inbox(&warning.to, ant)).await {
+            Ok(msg) => {
+                let notice: Envelope = serde_json::from_slice(&msg.payload).unwrap();
+                if notice.text.contains(&ants_daemon::monitoring::storage::show_size(raised_limit)) {
+                    assert_eq!(
+                        (notice.id, notice.thread_id),
+                        (warning.id, warning.thread_id.clone()),
+                        "a distinct stored warning at the raised limit"
+                    );
+                    stored.push(msg.sequence);
+                }
+            }
+            Err(e) if e.kind() == jetstream::stream::LastRawMessageErrorKind::NoMessageFound => {}
+            Err(e) => panic!("reading the warning stored from {ant}: {e}"),
+        }
+    }
+    assert_eq!(stored.len(), 1, "one stored warning across daemons at the raised limit: {stored:?}");
+    assert_eq!(replay.sequence, stored[0], "the retry did not store another copy");
+    assert!(replay.duplicate, "JetStream recognized the retry across senders");
+    warnings.unsubscribe().await.unwrap();
+    *warnings = hub.client().subscribe(subject::inbox_of(&warning.to)).await.unwrap();
+    subscribed(hub, &warning.to).await;
+}
+
 fn storage_hub() -> Option<(NatsServer, u16)> {
     let leaf_port = free_port();
     let hub = NatsServer::spawn_with(|dir| {
@@ -668,9 +743,10 @@ async fn storage_warning_locks_cross_a_leaf_uplink_after_an_account_update() {
     tokio::join!(a_raised.check(), b_raised.check());
     let got = timeout(WAIT, warnings.next()).await.expect("one warning at the raised limit").unwrap();
     let warning: Envelope = serde_json::from_slice(&got.payload).unwrap();
-    assert_eq!(warning.escalation.map(|e| e.reason), Some(ants_proto::EscalationReason::Storage));
+    assert_eq!(warning.escalation.as_ref().map(|e| e.reason), Some(ants_proto::EscalationReason::Storage));
     assert!(warning.text.contains(&storage::show_size(raised_limit)), "{}", warning.text);
     check_storage_watchers(&[&a, &b, &a_raised, &b_raised]).await;
+    storage_warning_retry(&mut warnings, &warning, &h_js, &[(&dev_a, &a_js), (&dev_b, &b_js)], raised_limit).await;
     assert!(timeout(Duration::from_millis(300), warnings.next()).await.is_err(), "no repeats at the raised limit");
     let stored = b.notes.get(&note).await.unwrap().unwrap();
     let stored: serde_json::Value = serde_json::from_slice(&stored).unwrap();
