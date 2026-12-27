@@ -148,6 +148,22 @@ impl OwnWakes {
         Ok(matches!(message, MessageMark::Withdrawn { .. }))
     }
 
+    /// The message reserved for an own wake, including one whose send is still being retried.
+    pub(crate) async fn message(&self, id: &str) -> Result<Option<Uuid>, RpcError> {
+        let waker = &self.0;
+        let (mark, _) = waker.mark(&mark_key(&waker.ant, ANTS, id)).await?;
+        Ok(mark.map(|mark| mark.message))
+    }
+
+    /// Whether the ant took up a message of any of its own wakes, even if it later finished or is retrying.
+    pub(crate) async fn message_taken_up(&self, message: Uuid) -> Result<bool, RpcError> {
+        let waker = &self.0;
+        let key = ants_proto::message_mark_key(&waker.ant, &message);
+        let Some(value) = waker.marks.get(&key).await.map_err(storing)? else { return Ok(false) };
+        let mark: MessageMark = serde_json::from_slice(&value).map_err(|e| storing(e.into()))?;
+        Ok(matches!(mark, MessageMark::Started { .. } | MessageMark::Retrying { .. } | MessageMark::Finished { .. }))
+    }
+
     /// Wake the ant with `text` on `thread`, which may be one it holds no session of yet, a new one: the thread the
     /// wake went to. `id` makes it idempotent as a provider's request id does, across restarts and the machines
     /// serving the ant: a repeat within [`WAKE_DEDUP`] sends nothing and names the thread of the first.
