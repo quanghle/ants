@@ -4,7 +4,9 @@
 use std::time::Duration;
 
 use ants_daemon::bus;
-use ants_proto::{ApprovalRequest, Envelope, Role, STREAM, ThreadId, ToolCall, Verdict, subject};
+use ants_proto::{
+    ApprovalDecision, ApprovalRequest, Envelope, Role, STREAM, ThreadId, ToolCall, UserId, Verdict, subject,
+};
 use async_nats::jetstream;
 use async_nats::jetstream::stream::LastRawMessageErrorKind;
 use chrono::Utc;

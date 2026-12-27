@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use ants_daemon::bus::relayed;
 use ants_daemon::records::direct_kv::DirectKv;
-use ants_daemon::records::links::{self, Passed};
+use ants_daemon::records::links::{self};
 use ants_proto::{CancelRequest, JsDomain, SESSIONS_BUCKET, ThreadId, UserId};
 use anyhow::Result;
 use async_nats::jetstream;
@@ -13,22 +13,14 @@ use futures::future::LocalBoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt as _, StreamExt as _};
 
-use crate::ants::spend::{self, ThreadReport};
+use crate::ants::spend::{self};
 use crate::live::maybe;
 use crate::messages::cancel::{CANCEL_GRACE, CANCEL_WAIT, cancel_outcome};
 
 /// How often the shown tree's links and spend are read.
 const READ_EVERY: Duration = Duration::from_secs(10);
 
-/// What the tree's reads and cancels brought.
-pub enum Event {
-    /// The links to the root and the spend on the tree's threads; None for what could not be read.
-    Read(ThreadId, Option<Vec<Passed>>, Option<Vec<ThreadReport>>),
-    /// How each cancel asked went: whether the ant's daemon cancelled a prompt, None when none answered.
-    Cancelled(Vec<(UserId, ThreadId, Result<Option<bool>>)>),
-}
-
-/// The reads of the shown tree, and the cancels asked.
+pub use ants_tui::tree::Event;
 pub struct Io {
     js: jetstream::Context,
     domain: Option<JsDomain>,
@@ -91,8 +83,16 @@ impl Io {
         let (js, domain) = (self.js.clone(), self.domain.clone());
         self.read = Some(
             async move {
-                let links =
-                    links::passed(&js, &root).await.inspect_err(|e| tracing::debug!("reading the links: {e:#}")).ok();
+                let links = links::passed(&js, &root)
+                    .await
+                    .inspect_err(|e| tracing::debug!("reading the links: {e:#}"))
+                    .ok()
+                    .map(|links| {
+                        links
+                            .into_iter()
+                            .map(|l| ants_tui::host::Passed { from: l.from, to: l.to, on: l.on })
+                            .collect::<Vec<_>>()
+                    });
                 let mut threads = threads;
                 for on in links.iter().flatten().filter_map(|l| l.on.as_ref()) {
                     if !threads.contains(on) {

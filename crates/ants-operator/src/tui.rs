@@ -7,49 +7,31 @@
 //! which draws it and takes its keys.
 
 mod acts;
-mod ant;
+pub(crate) use ants_tui::ant;
 mod ant_io;
-mod approvals;
-pub(crate) use ants_tui::armed;
 mod assistant;
-pub(crate) mod attach;
+mod attach;
 mod board;
 mod cards;
 mod catchup;
-mod channel;
 mod chat_loop;
-mod clipboard;
-mod colonies;
-mod command;
-mod compact;
-mod complete;
+pub(crate) use ants_tui::colonies;
+pub(crate) use ants_tui::command;
 mod credentials;
-mod dead;
-mod dm;
 mod exec;
 mod faces;
-pub(crate) use ants_tui::fold;
-mod fold_keys;
-mod frame;
 mod held;
-mod help;
-mod home;
+pub(crate) use ants_tui::home;
 mod host;
-mod hyperlinks;
+pub(crate) use ants_tui::hyperlinks;
 mod images;
-pub(crate) use ants_tui::{input, markdown, select, style};
-mod interrupt;
-mod keymap;
-pub(crate) use ants_tui::listed;
+pub(crate) use ants_tui::style;
 mod mcp;
 mod memories;
 mod milestones;
-mod model;
-mod mouse;
-mod nav;
-pub(crate) use ants_tui::{notices, react};
+pub(crate) use ants_tui::model;
+pub(crate) use ants_tui::mouse;
 mod notify;
-mod palette;
 #[cfg(test)]
 mod parity {
     use super::{keymap, parity_inputs};
@@ -89,27 +71,24 @@ mod parity_inputs {
     }
 }
 mod people;
-mod question;
 mod reads;
 mod remind;
 mod search;
 mod settings;
-mod snooze;
 mod status;
 mod steps;
-mod team;
 pub(crate) use ants_tui::terminal;
 #[cfg(test)]
 mod shared_tests;
 #[cfg(test)]
 mod test_support;
-mod thread;
-pub(crate) use ants_tui::timeline;
 mod trail;
-mod tree;
+pub(crate) use ants_tui::tree;
 mod tree_io;
 mod watched;
-mod work;
+pub(crate) use ants_tui::work;
+#[cfg(test)]
+pub(crate) use ants_tui::{frame, input, keymap, nav, notices, question, react, thread};
 
 use std::io::IsTerminal as _;
 use std::path::Path;
@@ -143,11 +122,6 @@ pub use self::status::run as status;
 pub const SINCE: Duration = Duration::from_hours(7 * 24);
 /// How long reaching the server may take before the first-run hint shows.
 const CONNECT_WITHIN: Duration = Duration::from_secs(5);
-/// How often keys are read and the screen redrawn when something changed.
-const TICK: Duration = Duration::from_millis(50);
-/// How often the screen is redrawn anyway, for the ages it shows.
-const REDRAW: Duration = Duration::from_secs(1);
-
 /// For bare `ants` without a terminal on stdin and stdout: print the usage and exit 2, as a missing command does.
 pub fn usage_without_terminal() {
     if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
@@ -299,7 +273,7 @@ async fn session(
     if !nats.me.role.is_human() {
         bail!("the credentials of {me} are an ant's; `ants chat` shows what a human reads and answers");
     }
-    let chat_state = catchup::state_path(colonies.active.as_deref());
+    let chat_state = crate::defaults::path().map(|config| catchup::state_path(&config, colonies.active.as_deref()));
     let kept = chat_state.as_deref().map_or_else(|_| Ok(catchup::ChatState::default()), catchup::load)?;
     // The connection's log lines would go on the main screen before the full screen takes it.
     let _held = live::HeldLogs::hold();
@@ -309,13 +283,12 @@ async fn session(
     let sealing = sealed::Sealing::of(nats);
     let summaries = catchup::Io::open(nats, client.clone(), js.clone()).await;
     let (feed, state) = live::start(nats, client.clone(), js.clone(), since).await?;
-    let meta = meta.map(|m| m.checking(feed.behalf()));
     let ctx = exec::Ctx {
         client,
         js: js.clone(),
         me: nats.me.clone(),
         domain: nats.domain.cloned(),
-        meta,
+        meta: meta.map(|m| m.checking(feed.behalf())),
         sealing,
         account: nats.account.clone(),
         keyring: feed.keyring(),
@@ -332,8 +305,8 @@ async fn session(
         thread_meta::open(nats, &js).await.map(|m| m.checking(feed.behalf())),
     );
     let searches = Searches::new(js.clone(), feed.keyring(), feed.behalf());
-    let trees = tree::Io::new(js.clone(), nats.domain.cloned(), me.clone());
-    let ants = ant::Io::new(js.clone(), nats.domain.cloned(), me.clone());
+    let trees = tree_io::Io::new(js.clone(), nats.domain.cloned(), me.clone());
+    let ants = ant_io::Io::new(js.clone(), nats.domain.cloned(), me.clone());
     let memories = memories::Io::new(nats, js.clone());
     let mcp = mcp::Io::new(nats, js.clone());
     let settings = settings::Io::new(nats, js.clone());
@@ -373,6 +346,9 @@ async fn session(
         let chat = Chat {
             host: BusHost::new(feed, reads, Exec::new(ctx), watched, me.clone()),
             model,
+            editor: crate::messages::compose::edit_text,
+            pager: crate::messages::compose::page_text,
+            state: chat_state.as_ref().map(std::clone::Clone::clone).map_err(|e| anyhow::anyhow!("{e:#}")),
             handover: None,
             attention: terminal::Attention::new(attention_for(cli.notify)),
             home: home::Queue::default(),
@@ -447,7 +423,8 @@ fn appearance(model: &mut Model) -> Result<ants_daemon::config::CliDefaults> {
     let cli = crate::defaults::cli()?;
     model.ui.inline_images = cli.inline_images;
     // Before the alternate screen takes the terminal, which then answers no query of its background.
-    model.data.looks = faces::Looks::of_terminal();
+    model.data.looks =
+        faces::Looks::configured(crate::ants::avatars::theme, crate::defaults::cli().map_or(true, |d| d.animate));
     Ok(cli)
 }
 

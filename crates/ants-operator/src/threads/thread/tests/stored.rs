@@ -2,6 +2,7 @@
 //! run of a prompt ended, and sealed messages.
 
 use super::*;
+use crate::threads::search::SearchIo;
 
 #[tokio::test]
 async fn a_human_reads_threads_back_without_consuming_them() {

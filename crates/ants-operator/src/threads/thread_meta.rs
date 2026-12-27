@@ -7,6 +7,8 @@
 //! while the human's grant names it ([`crate::people::behalf::Checker`]), and only on threads the human has no mark or snooze
 //! of its own on.
 
+use crate::threads::thread::PickIo;
+pub use ants_tui::model::Marking;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -188,15 +190,6 @@ async fn sealed_with(js: &jetstream::Context, me: &UserId, thread: &ThreadId) ->
         (_, true) => Ok(Some(from)),
         _ => bail!("thread {thread} holds sealed messages between {from} and {to}: only they title it"),
     }
-}
-
-/// What `ants thread pin`, `unpin`, `archive` and `unarchive` do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Marking {
-    Pin,
-    Unpin,
-    Archive,
-    Unarchive,
 }
 
 /// `ants thread pin|unpin|archive|unarchive THREAD`: mark the thread `pick` picks so, for every device of the CLI's

@@ -7,6 +7,38 @@ use ants_proto::{Attachment, AttachmentHandle, MAX_ATTACHMENTS, SealedAttachment
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+/// The SHA-256 of `bytes` in lowercase hex.
+pub fn sha256(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(bytes))
+}
+
+/// The UUIDv7 attachment id for this file and its one-hour period.
+pub fn attachment_id(attachment: &Attachment, period: u64, nth: u32) -> Uuid {
+    use sha2::Digest as _;
+    let Attachment { name, mime, sha256, .. } = attachment;
+    let seed = format!("ants attachment\0{name}\0{mime}\0{sha256}\0{period}\0{nth}");
+    let digest = sha2::Sha256::digest(seed.as_bytes());
+    let bits: [u8; 10] = digest[..10].try_into().expect("a SHA-256 has 32 bytes");
+    uuid::Builder::from_unix_timestamp_millis(period, &bits).into_uuid()
+}
+
+/// Give each attachment a distinct id, keeping the first and advancing repeats in their own period.
+pub fn distinct<'a>(attachments: impl IntoIterator<Item = &'a mut Attachment>) {
+    let mut taken = HashSet::new();
+    for attachment in attachments {
+        let period = attachment.id.get_timestamp().map_or(0, |t| {
+            let (secs, nanos) = t.to_unix();
+            secs * 1000 + u64::from(nanos / 1_000_000)
+        });
+        let mut nth = 0;
+        while !taken.insert(attachment.id) {
+            nth += 1;
+            attachment.id = attachment_id(attachment, period, nth);
+        }
+    }
+}
+
 /// A size for people: bytes, KiB or MiB, with one decimal under 10.
 pub fn size(bytes: u64) -> String {
     const KIB: u64 = 1024;

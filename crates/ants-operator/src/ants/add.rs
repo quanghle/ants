@@ -22,7 +22,7 @@ use crate::credentials::keys;
 use crate::node::leaf;
 use crate::node::leaf::uplink::{leaf_node, renew_uplink};
 use crate::node::natsd;
-use crate::serve::AntOptions;
+use crate::serve::{AntOptions, AntOptionsIo};
 use crate::service::{Action, Outcome, Service, Services, failure};
 
 #[derive(clap::Args, Debug)]

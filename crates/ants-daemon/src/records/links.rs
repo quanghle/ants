@@ -71,13 +71,7 @@ pub async fn passing_on(js: &jetstream::Context, envelope: &Envelope) {
 }
 
 /// A link to a thread passed on, as the links bucket keeps it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Passed {
-    pub from: UserId,
-    pub to: UserId,
-    /// The thread of the message that passed it on, when read: the linked thread, or one spun off it.
-    pub on: Option<ThreadId>,
-}
+pub use ants_proto::links::Passed;
 
 /// Who passed the link to `thread` on to whom, as the links bucket keeps it: none while there is no bucket.
 pub async fn passed_on(js: &jetstream::Context, thread: &ThreadId) -> Result<Vec<(UserId, UserId)>> {

@@ -42,26 +42,15 @@ mod warning;
 pub use escalations::{Ended, Pending, Reminder, Sent, StallReport};
 pub use warning::Warning;
 
-/// Spend caps; None is no cap.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
-pub struct Caps {
-    /// Tokens a thread may spend between messages from a human.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub thread_tokens: Option<u64>,
-    /// Cost a thread may spend between messages from a human, in the harness's unit (USD for Claude).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub thread_cost: Option<f64>,
-    /// Tokens the ant may spend in a UTC day.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub daily_tokens: Option<u64>,
-    /// Cost the ant may spend in a UTC day.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub daily_cost: Option<f64>,
-}
+pub use ants_proto::api::Caps;
 
-impl Caps {
+trait CapsExt {
+    fn counted(&self) -> Vec<(&'static str, Reported)>;
+    fn any(&self) -> bool;
+}
+impl CapsExt for Caps {
     /// The caps set, by config key, with what each counts.
-    pub fn counted(&self) -> Vec<(&'static str, Reported)> {
+    fn counted(&self) -> Vec<(&'static str, Reported)> {
         let tokens = [("max_thread_tokens", self.thread_tokens), ("max_daily_tokens", self.daily_tokens)];
         let cost = [("max_thread_cost", self.thread_cost), ("max_daily_cost", self.daily_cost)];
         let tokens = tokens.into_iter().filter_map(|(key, cap)| cap.map(|_| (key, Reported::Tokens)));
@@ -261,19 +250,7 @@ pub struct Recorded {
     pub cost: f64,
 }
 
-/// Tokens and cost spent: by the ant in a UTC day, or by a thread, since a human's last message on it or in all.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct Spent {
-    pub tokens: u64,
-    pub cost: f64,
-}
-
-impl std::ops::AddAssign for Spent {
-    fn add_assign(&mut self, other: Self) {
-        self.tokens += other.tokens;
-        self.cost += other.cost;
-    }
-}
+pub use ants_proto::api::Spent;
 
 /// What `ant` spent on `day` (`YYYY-MM-DD`, UTC), read from [`ants_proto::SESSIONS_BUCKET`]; None when nothing is
 /// stored.

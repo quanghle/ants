@@ -1,5 +1,30 @@
 //! A thread's stored messages while its history loads and later live messages arrive.
 
+/// Replace a private file atomically, readable only by its owner.
+pub fn replace_secret(path: &std::path::Path, contents: &str) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let name = path.file_name().ok_or_else(|| anyhow::anyhow!("{} names no file", path.display()))?;
+    let mut temporary = name.to_owned();
+    temporary.push(format!(".{}.tmp", std::process::id()));
+    let temporary = path.with_file_name(temporary);
+    let write = || -> anyhow::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&temporary)?;
+        #[cfg(unix)]
+        file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        file.write_all(contents.as_bytes())?;
+        Ok(())
+    };
+    let written = write().and_then(|()| std::fs::rename(&temporary, path).map_err(Into::into));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
+}
+
 use ants_client::entry::Entry;
 use ants_proto::ThreadId;
 

@@ -27,7 +27,7 @@ pub fn read<K: AsRef<str>, V: AsRef<[u8]>>(now: DateTime<Utc>, entries: impl Int
 }
 
 /// Where the edges listed leave from: a place, or the run's start, named [`START`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Leaving {
     Start,
     Place(Place),

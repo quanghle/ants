@@ -27,7 +27,10 @@ use async_nats::jetstream::kv;
 use async_nats::jetstream::{self, consumer};
 use futures::StreamExt as _;
 
-pub use change::{Change, Changed, Manage, teams};
+#[cfg(test)]
+pub use change::Manage;
+pub use change::{Change, Changed, teams};
+pub(crate) use change::{ChangeIo, ManageIo};
 
 use crate::cas;
 use crate::people::humans::Me;
@@ -35,37 +38,10 @@ use crate::people::humans::Me;
 /// Attempts at a compare-and-set update before giving up on a channel that keeps changing.
 const ATTEMPTS: usize = 10;
 
+#[cfg(test)]
+use ants_tui::channel::{check_messenger_not_human, parse_ant};
 /// A channel id as given on the command line: `#ops` or `ops`.
-pub fn parse_channel(s: &str) -> Result<ChannelId, ants_proto::Error> {
-    s.trim_prefix('#').parse()
-}
-
-/// A user id as given on the command line, an ant's or a human's: `@dev-a` or `dev-a`; never the channel manager.
-pub fn parse_ant(s: &str) -> Result<UserId, String> {
-    let ant: UserId = s.trim_prefix('@').parse().map_err(|e: ants_proto::Error| e.to_string())?;
-    if ant == UserId::channel_manager() {
-        return Err(format!("{ant} is the channel manager, not an ant"));
-    }
-    Ok(ant)
-}
-
-/// The messenger is an ant a daemon serves, as it triages with an agent; `humans` may be members instead.
-fn check_messenger_not_human(messenger: Option<&UserId>, humans: &Humans) -> Result<()> {
-    if let Some(human) = messenger.filter(|m| humans.contains(m)) {
-        bail!(
-            "{human} is a human, so not the messenger of a channel, which is an ant; `--member {human}` adds a member"
-        );
-    }
-    Ok(())
-}
-
-/// A channel's owner is an ant: `humans` override any owner anyway.
-fn check_owner_not_human(owner: Option<&UserId>, humans: &Humans) -> Result<()> {
-    if let Some(human) = owner.filter(|o| humans.contains(o)) {
-        bail!("{human} is a human, who needs no ownership: humans change every channel");
-    }
-    Ok(())
-}
+pub use ants_tui::cmd::parse_channel;
 
 /// The ant that triages humans' posts that @mention nobody, and whether it is the default one.
 pub fn messenger(entry: &ChannelEntry) -> (UserId, bool) {

@@ -1,83 +1,34 @@
-//! What `ants chat` reads besides the live feed ([`crate::live::Feed`]), every while and on demand: which of the
-//! human's inbox messages and channel posts are read, the channels, their notify levels, the humans, the teams, the task
-//! boards, and the reactions to the messages
-//! shown, again at once as any of them changes; and marking a thread's messages and a channel's posts read, and
-//! reacting to a message as `ants react` does.
-
-use std::collections::{BTreeMap, VecDeque};
-use std::rc::Rc;
-use std::time::Duration;
-
-use ants_daemon::bus::relayed::GuardedKv as _;
-use ants_daemon::records::reactions::{self, Change, Reactions};
-use ants_proto::{
-    CHANNELS_BUCKET, ChannelEntry, ChannelId, ChannelNotify, ChannelReadMarkers, HUMANS_BUCKET, Humans, JsDomain,
-    LogSeq, Reaction, ReadMarker, TeamDirectory, ThreadId, UserId, Uuid,
-};
-use anyhow::Result;
-use async_nats::jetstream;
-use futures::future::LocalBoxFuture;
-use futures::stream::LocalBoxStream;
-use futures::{FutureExt as _, StreamExt as _};
-use tokio::sync::OnceCell;
-
-use super::board::Boards;
-use super::model::Action;
+//! Native chat reads.
+mod boards;
 use crate::channel::reads::ChannelReads;
 use crate::live::maybe;
 use crate::messages::inbox::{Inbox, Select};
-
-mod boards;
+use ants_daemon::bus::relayed::GuardedKv as _;
+use ants_daemon::records::reactions::{self, Change, Reactions};
+use ants_proto::{
+    CHANNELS_BUCKET, ChannelEntry, ChannelId, ChannelReadMarkers, HUMANS_BUCKET, Humans, JsDomain, LogSeq, Reaction,
+    ReadMarker, TeamDirectory, ThreadId, UserId, Uuid,
+};
+pub use ants_tui::host::Mark;
+pub use ants_tui::reads::BoardChanges;
+pub use ants_tui::reads::{Levels, Read};
+use anyhow::Result;
+use async_nats::jetstream;
+pub use boards::BoardRead;
 use boards::Cursor;
-pub use boards::{BoardChanges, BoardRead};
-
-/// How often the read markers are read, for what other devices of the human marked read.
+use futures::future::LocalBoxFuture;
+use futures::stream::LocalBoxStream;
+use futures::{FutureExt as _, StreamExt as _};
+use std::collections::VecDeque;
+use std::rc::Rc;
+use std::time::Duration;
+use tokio::sync::OnceCell;
 const MARKER_EVERY: Duration = Duration::from_secs(5);
-/// How often the channels' notify levels, the teams, the task boards and the reactions are read, and the channels and
-/// the humans while their changes cannot be watched.
 const DIRECTORY_EVERY: Duration = Duration::from_secs(10);
-/// How often the channels and the humans are read though no change of theirs was heard.
 const UNCHANGED_EVERY: Duration = Duration::from_secs(60);
 
 type Directory = (Vec<ChannelEntry>, Humans);
-/// The notify level of each channel not at the default.
-pub type Levels = BTreeMap<ChannelId, ChannelNotify>;
-
-/// Which posts of a channel to mark read.
-pub use ants_tui::host::Mark;
-
-/// Something read.
-pub enum Read {
-    Marker(Result<ReadMarker>),
-    /// Which channel posts are read.
-    ChannelMarkers(Result<ChannelReadMarkers>),
-    /// The channel's posts were marked read, or not: the markers as changed.
-    ChannelMarked(ChannelId, Result<ChannelReadMarkers>),
-    /// Every channel, and the team's humans.
-    Directory(Result<Directory>),
-    /// The team directory; none on a bus without `ants_teams`.
-    Teams(Result<Option<TeamDirectory>>),
-    /// The task boards and their tasks, once read: never on a bus without them.
-    Boards(Boards),
-    /// The changed records of the task boards, or a failed read of an existing board.
-    BoardChanges(BoardChanges),
-    BoardsFailed(anyhow::Error),
-    /// The human's notify levels of the channels.
-    Levels(Levels),
-    /// The thread's messages were marked read, or not.
-    Marked(ThreadId, Result<()>),
-    OpenMarked(ThreadId, Result<()>),
-    /// The thread's messages were marked unread again, or not.
-    Unmarked(ThreadId, Result<()>),
-    /// The reactions to the messages watched, as read.
-    Reactions(Vec<Uuid>, Reactions),
-    /// The human reacted to the message so, or took the reaction back: whether that changed anything.
-    Reacted(Uuid, Reaction, bool, Result<bool>),
-}
-
-/// A reaction to make, or with true to take back.
 type Reacting = (Uuid, Reaction, bool);
-
 pub struct Reads {
     js: jetstream::Context,
     domain: Option<JsDomain>,
@@ -503,56 +454,5 @@ async fn mark_channel(
     (channel, marked)
 }
 
-impl super::model::Model {
-    /// `u` on `thread`: mark the human's messages on it unread again on all its devices, those from the message at
-    /// sequence `from` on, else (or with none from it on) the latest; here at once, not once the marker is read back.
-    /// A thread view of it shown closes, so as not to mark them read again.
-    pub fn mark_unread(
-        &mut self,
-        thread: ThreadId,
-        from: Option<u64>,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Option<Action> {
-        let inbox: Vec<u64> =
-            self.data.facts.get(&thread).map_or_else(Vec::new, |f| f.inbox.iter().map(|i| i.seq).collect());
-        let mut seqs: Vec<u64> = inbox.iter().copied().filter(|seq| from.is_some_and(|from| *seq >= from)).collect();
-        if seqs.is_empty() {
-            seqs.extend(inbox.iter().max());
-        }
-        if seqs.is_empty() {
-            let line = format!("no message to {} on this thread to mark unread", self.data.me());
-            self.notify(line, super::model::Level::Error, now);
-            return None;
-        }
-        if let Some(marker) = &mut self.data.marker {
-            seqs.iter().for_each(|seq| marker.unmark(LogSeq::of_stream(*seq)));
-        }
-        if self.open() == Some(&thread) && self.pages.len() > 1 {
-            self.pop();
-        }
-        Some(Action::MarkUnread(thread, seqs))
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_support::live::user;
-
-    #[tokio::test]
-    async fn an_open_mark_in_flight_does_not_drop_a_later_reopen() {
-        let Some(server) = crate::test_support::Server::start() else { return };
-        let me = user("alice");
-        let creds = server.creds_as(&me, ants_proto::Role::Human);
-        let nats = crate::connection::Nats::new(&server.url, Some(&creds), None, None).unwrap();
-        let (_, js) = nats.connect("test").await.unwrap();
-        let mut reads = Reads::new(js, None, me, true);
-        let thread = ThreadId::generate();
-        reads.mark_open(thread.clone());
-        reads.start_queued();
-        assert_eq!(reads.marking_open.as_ref(), Some(&thread));
-        reads.mark_open(thread.clone());
-        reads.mark_open(thread.clone());
-        assert_eq!(reads.to_mark.iter().filter(|(queued, open)| queued == &thread && *open).count(), 1);
-    }
-}
+mod tests;

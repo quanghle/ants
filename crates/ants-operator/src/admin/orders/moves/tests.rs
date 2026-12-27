@@ -1,10 +1,11 @@
 //! Tests of move orders as the CLI sends and shows them: one order stored for both machines, sent again rather than
 //! anew while under way, its outcomes told together, and the moves in progress listed from both machines' records.
 
+use crate::admin::orders::moves::send;
 use ants_daemon::profile::identity::Identity;
 use ants_daemon::records::direct_kv::DirectKv;
 use ants_proto::{Permissions, Role, admin_outcome_key};
-use serde_json::json;
+use serde_json::{Map, Value, json};
 
 use super::*;
 use crate::admin::orders;
@@ -66,7 +67,7 @@ async fn a_move_is_one_order_to_two_machines_until_both_decided_it() {
     let half = admin.order(m1.clone(), &dev_a, op).unwrap();
     orders::publish_on(&js, &half, &half.subject()).await.unwrap();
     record(&on_m1, &half, &m1, OrderState::Underway, Value::Null).await;
-    let told = order(Duration::ZERO).send(&admin, &js).await.unwrap();
+    let told = send(order(Duration::ZERO), &admin, &js).await.unwrap();
     assert!(told.contains("the daemon of m1 carries it out; the daemon of m2 has not taken it yet"), "{told}");
     let stored = orders::stored(&js, &dev_a).await.unwrap();
     let copies: Vec<_> = stored.iter().map(|(machine, order)| (machine.as_str(), order.id)).collect();
@@ -135,7 +136,7 @@ async fn a_move_is_one_order_to_two_machines_until_both_decided_it() {
         record(&on_m2, &next, &m2, OrderState::Refused, json!("no harness codex")).await;
         record(&on_m1, &next, &m1, OrderState::Refused, json!("m2 ended the move: no harness codex")).await;
     };
-    let (told, ()) = tokio::join!(order(WAIT).send(&admin, &js), refused);
+    let (told, ()) = tokio::join!(send(order(WAIT), &admin, &js), refused);
     let told = told.unwrap_err().to_string();
     assert_eq!(told, "dev-a did not move from m1 to m2: the daemon of m2 refused: no harness codex");
 }

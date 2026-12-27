@@ -1,27 +1,15 @@
-//! `/notify snooze DURATION`, `/notify resume` and `/notify status`: the holds on the human's push notifications on
-//! every device, changed and shown as `ants notify snooze|resume|status` does with the same code
-//! ([`crate::people::quiet`]), beside `/notify all|humans|mentions`, the notify level of the channel on view, which
-//! the status lists too.
-
-use std::time::Duration;
-
-use ants_proto::NotifyPrefs;
-use anyhow::Result;
-
+//! Native chat notify adapter.
 use super::exec::{Ctx, Done};
 use crate::people::quiet;
+use ants_proto::NotifyPrefs;
+pub use ants_tui::notify::Job;
+use anyhow::Result;
 
-/// What `/notify` asks of the human's push notifications, as `ants notify` does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Job {
-    /// Hold them back on every device this long.
-    Snooze(Duration),
-    Resume,
-    Status,
+pub(super) trait Run {
+    fn run(self, ctx: &Ctx) -> impl Future<Output = Result<Done>>;
 }
-
-impl Job {
-    pub(super) async fn run(self, ctx: &Ctx) -> Result<Done> {
+impl Run for Job {
+    async fn run(self, ctx: &Ctx) -> Result<Done> {
         let me = &ctx.me.id;
         match self {
             Self::Snooze(hold) => Ok(Done::line(quiet::snoozed(&ctx.js, me, hold).await?)),

@@ -1,5 +1,6 @@
 //! The shown ant's queue and move, read by the chat host.
 
+pub use ants_tui::ant::Event;
 use std::time::Duration;
 
 use ants_proto::{JsDomain, UserId};
@@ -8,27 +9,12 @@ use futures::FutureExt as _;
 use futures::future::LocalBoxFuture;
 
 use super::ant::Queue;
-use crate::admin::orders::moves::{self, Move};
+use crate::admin::orders::moves::{self};
 use crate::ants::queue;
 use crate::live::maybe;
 
 /// How often the shown ant's queue is asked for and its move read.
 const READ_EVERY: Duration = Duration::from_secs(10);
-
-/// What the reads of the shown ant's queue and move brought.
-pub enum Event {
-    Queue(UserId, Queue),
-    /// Its move to another machine in progress, if any.
-    Move(UserId, anyhow::Result<Option<Box<Move>>>),
-}
-
-impl Event {
-    pub fn ant(&self) -> &UserId {
-        match self {
-            Self::Queue(ant, _) | Self::Move(ant, _) => ant,
-        }
-    }
-}
 
 /// The reads of the shown ant's queue and move.
 pub struct Io {

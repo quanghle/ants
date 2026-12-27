@@ -181,7 +181,7 @@ pub use summary::Summary;
 pub use templated::signer_templates;
 
 use crate::escalation;
-use crate::harness::{self, Harness, Harnesses};
+use crate::harness::{Harness, Harnesses};
 use crate::limits::pressure;
 use crate::monitoring::storage;
 use crate::profile::template::AntTemplate;
@@ -195,16 +195,16 @@ use templated::{ant_tables, check_added, from_template, templates};
 
 /// Environment variable naming the config file.
 pub const ENV: &str = "ANTS_CONFIG";
-pub const DEFAULT_MAX_HARNESSES: usize = 4;
-pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+pub const DEFAULT_MAX_HARNESSES: usize = ants_proto::ant_defaults::MAX_HARNESSES;
+pub const DEFAULT_IDLE_TIMEOUT: Duration = ants_proto::ant_defaults::IDLE_TIMEOUT;
 pub const DEFAULT_APPROVAL_TIMEOUT: Duration = crate::approvals::DEFAULT_TIMEOUT;
-pub const DEFAULT_PROMPT_TIMEOUT: Duration = harness::DEFAULT_PROMPT_TIMEOUT;
-pub const DEFAULT_MAX_TOOL_CALLS: usize = harness::DEFAULT_MAX_TOOL_CALLS;
-pub const DEFAULT_STALL_REPORT: Duration = harness::DEFAULT_STALL_REPORT;
-pub const DEFAULT_STALL_CANCEL: Duration = harness::DEFAULT_STALL_CANCEL;
+pub const DEFAULT_PROMPT_TIMEOUT: Duration = ants_proto::ant_defaults::PROMPT_TIMEOUT;
+pub const DEFAULT_MAX_TOOL_CALLS: usize = ants_proto::ant_defaults::MAX_TOOL_CALLS;
+pub const DEFAULT_STALL_REPORT: Duration = ants_proto::ant_defaults::STALL_REPORT;
+pub const DEFAULT_STALL_CANCEL: Duration = ants_proto::ant_defaults::STALL_CANCEL;
 pub const DEFAULT_ESCALATE_AFTER: Duration = escalation::DEFAULT_ESCALATE_AFTER;
 pub const DEFAULT_ESCALATION_REMINDER: Duration = escalation::DEFAULT_ESCALATION_REMINDER;
-pub const DEFAULT_SPEND_WARN_PERCENT: u8 = 80;
+pub const DEFAULT_SPEND_WARN_PERCENT: u8 = ants_proto::ant_defaults::SPEND_WARN_PERCENT;
 
 /// `~/.ants/config.toml`.
 pub fn default_path() -> Result<PathBuf> {

@@ -1,5 +1,6 @@
 //! `ants cancel`: stop the prompt an ant runs on a thread.
 
+use crate::threads::thread::PickIo;
 use ants_proto::UserId;
 use anyhow::{Result, bail};
 

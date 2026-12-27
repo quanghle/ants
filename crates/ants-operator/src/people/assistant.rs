@@ -33,7 +33,6 @@ pub(crate) mod consent;
 pub(crate) mod dedicated;
 
 pub(crate) use consent::{answer_decision, answer_order, orders_held_for};
-pub use dedicated::{DisableArgs, EnableArgs};
 
 /// How many times storing a record is tried again when another device of the human stored one meanwhile.
 const CONFLICTS: usize = 5;

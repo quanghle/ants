@@ -25,11 +25,12 @@ use crate::people::sealed;
 use crate::threads::thread_meta;
 
 pub use self::parser::Parser;
+pub(crate) use self::pick::PickIo;
 pub use self::pick::{Pick, recent_threads, resolve};
 pub use self::summaries::Summary;
 pub(crate) use self::summaries::{Select, Threads};
-pub use self::text::{Shown, answers_to, render, table};
-pub(crate) use self::text::{answer_line, call_label, time};
+pub(crate) use self::text::time;
+pub use self::text::{Shown, render, table};
 use ants_client::entry::{Entry, Kind};
 pub use message::{MessagePick, find as find_message, recent_messages};
 
@@ -41,11 +42,10 @@ pub async fn last_thread(js: &async_nats::jetstream::Context, user: &UserId) -> 
 mod message;
 mod parser;
 mod pick;
-mod summaries;
+use ants_client::summaries;
 mod text;
 
 /// How long the opening message's line in `ants thread list` may be.
-const OPENING: usize = 72;
 /// How far back a start of a thread id looks for the threads of the CLI's user.
 pub const RECENT: Duration = Duration::from_hours(7 * 24);
 /// How long after its time-ordered id is made a thread's first message may be stored, clocks' skew included, for a start

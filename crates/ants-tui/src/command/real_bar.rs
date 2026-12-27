@@ -33,7 +33,7 @@ const PASTE_LINES: usize = 3;
 
 /// The bar's text, the cursor in it, and its status line.
 #[derive(Debug, Default)]
-pub struct Bar<S = ()> {
+pub struct Bar<S = crate::attach::Staged> {
     /// Whether keys go to the bar.
     pub focused: bool,
     input: Input,

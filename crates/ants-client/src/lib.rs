@@ -42,11 +42,14 @@ pub mod readiness;
 pub mod relayed;
 pub mod requests;
 pub mod sealed;
+pub mod search_filter;
 pub mod sending;
 pub mod site;
+pub mod summaries;
 pub mod tasks;
 pub mod teams;
 pub mod text;
+pub mod thread;
 pub mod trails;
 
 /// The user named `s`, for the crate's tests.

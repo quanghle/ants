@@ -5,14 +5,11 @@
 //! assistant enable|show|disable|set|clear|allow` ([`super::assistant`]) run, each returning the line those print and the warnings
 //! they log. The sends are in [`send`].
 
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
 
-use ants_client::attachments::Listed;
 use ants_daemon::records::reactions;
-use ants_proto::{ChannelId, ChannelNotify, JsDomain, Machine, Pick, Reaction, TeamChange, ThreadId, UserId, Uuid};
+use ants_proto::{ChannelId, JsDomain, Machine, Pick, Reaction, TeamChange, ThreadId, UserId, Uuid};
 use anyhow::{Result, anyhow, bail};
 use async_nats::jetstream;
 use futures::future::LocalBoxFuture;
@@ -20,23 +17,31 @@ use futures::stream::FuturesUnordered;
 use futures::{FutureExt as _, StreamExt as _};
 
 use super::work::entries::{latest, waiting};
-use super::{attach, notify, remind, trail};
+use super::{attach, remind};
+use super::{notify::Run as _, trail::Run as _};
 use crate::admin::orders;
 use crate::admin::pause;
-use crate::cmd::assistant::AssistantCommand;
+use crate::channel::{ChangeIo, ManageIo};
 use crate::connection::Reach;
-use crate::messages::attachments::File;
-use crate::messages::forward;
 use crate::messages::send as cli;
 use crate::messages::{cancel, dead};
 use crate::people::sealed::{Keyring, Sealing};
 use crate::people::{humans, quiet};
 use crate::threads::thread::{self};
-use crate::threads::thread_meta::{self, Marking, Meta};
+use crate::threads::thread_meta::{self, Meta};
 
 mod send;
+trait Run {
+    fn run(self, ctx: &Ctx) -> impl std::future::Future<Output = Result<Done>>;
+}
+trait RunAdd {
+    fn run(self, ctx: &Ctx) -> impl std::future::Future<Output = Result<Done>>;
+}
+trait RunClone {
+    fn run(self, ctx: &Ctx) -> impl std::future::Future<Output = Result<Done>>;
+}
 
-pub(crate) use cli::Quoted;
+pub use ants_tui::exec::{AddAnt, CloneAnt, Done, Edit, Finished, Job, Outcome, Quoted};
 
 /// What a job needs: the UI's connection and its human.
 pub struct Ctx {
@@ -66,211 +71,7 @@ impl Ctx {
     }
 }
 
-/// What the bar asks to be done.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Job {
-    /// Send `text` to `to` as `ants ask` does, on `thread` or a new one, quoting the message it replies to if any;
-    /// with `team`, the team `to` leads, which the message was addressed to ([`ants_client::sending::addressed`]).
-    Ask {
-        to: UserId,
-        thread: Option<ThreadId>,
-        text: String,
-        quote: Option<Quoted>,
-        team: Option<UserId>,
-    },
-    /// Send `text`, which names no one, on a new thread as `ants ask` does: to the human's assistant, else the
-    /// messenger ([`cli::unaddressed`]).
-    Unaddressed {
-        text: String,
-    },
-    /// Post `text` to `channel` as `ants post` does, on `thread` or a new one, quoting the post or message it replies
-    /// to if any.
-    Post {
-        channel: ChannelId,
-        thread: Option<ThreadId>,
-        text: String,
-        quote: Option<Quoted>,
-    },
-    /// Reply `text` on `thread` to `to`, else to the ant that last messaged the human there ([`reply_to`]), else to the
-    /// other human ([`dm_with`]), else as [`Job::Unaddressed`] does; quoting the message it replies to if any.
-    ///
-    /// [`reply_to`]: ants_client::sending::bar::reply_to
-    /// [`dm_with`]: ants_client::sending::bar::dm_with
-    Reply {
-        thread: ThreadId,
-        to: Option<UserId>,
-        text: String,
-        quote: Option<Quoted>,
-    },
-    /// Send `text` to the ant stuck on `thread` ([`stuck`]), which the human's message gives fresh turns.
-    ///
-    /// [`stuck`]: super::work::entries::stuck
-    Grant {
-        thread: ThreadId,
-        text: String,
-    },
-    /// Cancel the prompts `ants` run on `thread`, as `ants cancel` does.
-    Cancel {
-        thread: ThreadId,
-        ants: Vec<UserId>,
-    },
-    /// Answer the questions asked of the human on `thread` in the message `question` with `picks`, one per question,
-    /// as `ants answer` does: refused when the message is gone from the thread or answered already ([`waiting`]).
-    Answer {
-        thread: ThreadId,
-        question: Uuid,
-        picks: Vec<Pick>,
-    },
-    Done {
-        thread: ThreadId,
-        done: bool,
-    },
-    Mark {
-        thread: ThreadId,
-        marking: Marking,
-    },
-    Mute {
-        thread: ThreadId,
-        hold: Duration,
-    },
-    Unmute {
-        thread: ThreadId,
-    },
-    /// Change the entry of `channel` as `ants channel set|add|remove` does, refused as it refuses it.
-    Channel {
-        channel: ChannelId,
-        change: crate::channel::Change,
-    },
-    /// Create, change or delete `channel` as `ants channel create|set|add|remove|delete` does.
-    ManageChannel {
-        channel: ChannelId,
-        manage: crate::channel::Manage,
-    },
-    /// What `ants assistant enable|show|disable|set|clear|allow` does, never asking.
-    Assistant(AssistantCommand),
-    /// What `ants task` does, its lines printed.
-    Task(crate::cmd::task::TaskCommand),
-    /// What `ants milestone` does, its lines printed.
-    Milestone(crate::cmd::milestone::MilestoneCommand),
-    /// What `ants board` does, its lines printed.
-    Board(crate::cmd::board::BoardCommand),
-    /// The colony's settings shown, or changed as `ants colony set` does.
-    Colony(Option<crate::cmd::colony::ColonyCommand>),
-    /// The colonies of the config file listed as `ants colony list` does, `active` marked, the one this chat is
-    /// connected to.
-    ColonyList {
-        active: Option<String>,
-        json: bool,
-    },
-    /// Change `team` as `ants team add|remove|set` does, refused as it refuses it.
-    Team {
-        team: UserId,
-        change: crate::teams::change::Change,
-    },
-    /// Create a team as `ants team create` does, refused as it refuses it.
-    TeamCreate(crate::teams::change::Create),
-    /// Delete `team` as `ants team delete` does.
-    TeamDelete {
-        team: UserId,
-    },
-    /// Set the human's notify level of `channel`, as `ants channel notify` does.
-    ChannelNotify {
-        channel: ChannelId,
-        level: ChannelNotify,
-    },
-    /// Change or show what holds the human's push notifications back, as `ants notify` does.
-    Notify(notify::Job),
-    /// List the human's reminders, as `ants remind list` does.
-    Reminders,
-    /// List the schedules of the machine's config file, else of the config file of the machine given by admin order,
-    /// as `ants schedule list` does.
-    Schedules(Option<Machine>),
-    /// Show the pull request `/pr` names, as a URL or `ACCOUNT/REPO#N` or `REPO#N`, of the colony's forge.
-    Pull(String),
-    /// Show the merge queue of the repository `/queue` names, of the colony's forge.
-    Queue(String),
-    Title {
-        thread: ThreadId,
-        text: String,
-    },
-    /// Post `text` to the notes of `thread` as `ants notes THREAD TEXT` does.
-    Notes {
-        thread: ThreadId,
-        text: String,
-    },
-    /// React to `message`, else to the latest message on `thread` not from the human ([`latest`]).
-    React {
-        thread: ThreadId,
-        message: Option<Uuid>,
-        reaction: Reaction,
-    },
-    /// Open the attachment with the system's viewer ([`attach::open`]).
-    Open(Box<Listed>),
-    /// Save the attachment as `ants attachment get` does, to the path given, else under its name here.
-    Save(Box<Listed>, Option<std::path::PathBuf>),
-    /// Order the daemon of `ant` to restart its harnesses, cancelling their prompts if `now`, as `ants ant restart`
-    /// does.
-    Restart {
-        ant: UserId,
-        now: bool,
-    },
-    /// Pause `ant`, or resume it, as `ants ant pause|resume` does.
-    Pause {
-        ant: UserId,
-        paused: bool,
-    },
-    /// Send as `job`, an [`Job::Ask`], [`Job::Post`], [`Job::Reply`], [`Job::Grant`] or [`Job::Notes`], does, with
-    /// `files` attached.
-    Attached {
-        job: Box<Job>,
-        files: Rc<[File]>,
-    },
-    Add(AddAnt),
-    Clone(CloneAnt),
-    /// Move an ant to another machine by admin order, as `ants ant move` does.
-    Move(orders::moves::Order),
-    /// Retire `ant` by admin order, as `ants ant retire` does.
-    Retire {
-        ant: UserId,
-    },
-    /// Send the message of the dead letter at this stream sequence to its ant again and remove the letter, as `ants
-    /// dead replay` does.
-    DeadReplay(u64),
-    /// Remove the dead letter at this stream sequence unreplayed, as `ants dead drop` does.
-    DeadDrop(u64),
-    /// Send as `job`, a [`Job::Reply`] or a [`Job::Post`] on a thread, does, waiting behind the prompt running there
-    /// rather than interrupting it, as `ants ask --queue` does.
-    Later(Box<Job>),
-    /// Withdraw `message` from the queue of each of `ants`, as `ants withdraw` does; with `edit`, its text and files
-    /// come back into the bar.
-    Withdraw {
-        ants: Vec<UserId>,
-        message: Uuid,
-        edit: Option<Box<Edit>>,
-    },
-    /// Hand `source` to `to` on a new thread with `note`, as `ants ask --forward` does; with `team`, the team `to`
-    /// leads, which the message was addressed to, as for [`Job::Ask`].
-    Forward {
-        to: UserId,
-        source: forward::Source,
-        note: String,
-        team: Option<UserId>,
-    },
-    /// Ask of the saved trails and the runs of trails what `ants trail` does.
-    Trail(trail::Job),
-}
-
-/// The ant `name` to add on `machine` with `settings` by admin order, waiting up to `wait` for its outcome, as `ants
-/// ant add` does.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AddAnt {
-    pub name: UserId,
-    pub machine: Machine,
-    pub settings: serde_json::Map<String, serde_json::Value>,
-    pub wait: Duration,
-}
-
-impl AddAnt {
+impl RunAdd for AddAnt {
     async fn run(self, ctx: &Ctx) -> Result<Done> {
         let Self { name, machine, settings, wait } = self;
         let said = orders::add::add(admin(ctx)?, &ctx.js, &name, machine, settings, wait).await?;
@@ -278,87 +79,11 @@ impl AddAnt {
     }
 }
 
-/// The ant `src` to clone as `new` with `settings` over its own by admin order to `machine`, else to the machine
-/// serving it, waiting up to `wait` for its outcome, as `ants ant clone` does.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CloneAnt {
-    pub src: UserId,
-    pub new: UserId,
-    pub machine: Option<Machine>,
-    pub settings: serde_json::Map<String, serde_json::Value>,
-    pub wait: Duration,
-}
-
-impl CloneAnt {
+impl RunClone for CloneAnt {
     async fn run(self, ctx: &Ctx) -> Result<Done> {
         let Self { src, new, machine, settings, wait } = self;
         let said = orders::clone::clone(admin(ctx)?, &ctx.js, &src, &new, machine, settings, wait).await?;
         Ok(Done::line(said.replace('\n', " ")))
-    }
-}
-
-/// A message withdrawn to send again: its text and attachments.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Edit {
-    pub text: String,
-    pub files: Vec<Listed>,
-}
-
-/// What a job did.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Done {
-    /// What the CLI prints for it.
-    pub line: String,
-    /// What the CLI warns of.
-    pub warnings: Vec<String>,
-    /// Whose colony status to check after the message is stored.
-    pub(super) check_unserved: Option<UserId>,
-    /// The thread it started, to show.
-    pub open: Option<ThreadId>,
-    /// The message it withdrew.
-    pub withdrew: Option<Uuid>,
-    /// The text, and the files fetched, of a message withdrawn to edit, for the bar.
-    pub edit: Option<(String, Vec<PathBuf>)>,
-    /// The channel whose entry it changed, to read back.
-    pub channel: Option<ChannelId>,
-    /// Whether it changed the team directory, to read back.
-    pub teams: bool,
-    /// Whether it may have changed a task board or its tasks, to read back.
-    pub boards: bool,
-    /// What to show in the pager: a table the CLI prints.
-    pub page: Option<String>,
-    /// The run of a trail planned, to start once confirmed.
-    pub planned: Option<Box<trail::Planned>>,
-    /// The dead letter it replayed or dropped, by stream sequence.
-    pub dead: Option<u64>,
-}
-
-impl Done {
-    pub(super) fn line(line: String) -> Self {
-        Self { line, ..Self::default() }
-    }
-}
-
-/// How a job went, with the bar's text it came from, the message it replied to, quoting it, on its thread, and the
-/// message whose questions it answered.
-#[derive(Debug)]
-pub struct Outcome {
-    pub result: Result<Done>,
-    pub text: String,
-    pub quoting: Option<(ThreadId, Quoted)>,
-    pub answered: Option<Uuid>,
-}
-
-pub enum Finished {
-    Requested(Uuid, Box<Outcome>),
-    Warnings { line: String, warnings: Vec<String> },
-}
-
-#[cfg(test)]
-impl Finished {
-    pub(super) fn command(self) -> Outcome {
-        let Self::Requested(_, outcome) = self else { panic!("expected command outcome") };
-        *outcome
     }
 }
 
@@ -415,41 +140,7 @@ impl Exec {
     }
 }
 
-impl Job {
-    /// Whether the job sends a message, which files staged in the bar go with.
-    pub fn sends(&self) -> bool {
-        matches!(
-            self,
-            Self::Ask { .. }
-                | Self::Unaddressed { .. }
-                | Self::Post { .. }
-                | Self::Reply { .. }
-                | Self::Grant { .. }
-                | Self::Notes { .. }
-                | Self::Later(_)
-                | Self::Forward { .. }
-        )
-    }
-
-    /// The message whose questions the job answers.
-    pub fn answers(&self) -> Option<Uuid> {
-        match self {
-            Self::Answer { question, .. } => Some(*question),
-            _ => None,
-        }
-    }
-
-    /// The message the job replies to, quoting it, with its thread.
-    pub fn quoting(&self) -> Option<(ThreadId, Quoted)> {
-        let (thread, quote) = match self {
-            Self::Attached { job, .. } | Self::Later(job) => return job.quoting(),
-            Self::Ask { thread, quote, .. } | Self::Post { thread, quote, .. } => (thread.as_ref()?, quote),
-            Self::Reply { thread, quote, .. } => (thread, quote),
-            _ => return None,
-        };
-        Some((thread.clone(), quote.clone()?))
-    }
-
+impl Run for Job {
     async fn run(self, ctx: &Ctx) -> Result<Done> {
         let me = &ctx.me.id;
         let (job, files) = match self {
@@ -526,7 +217,7 @@ impl Job {
             Self::Add(add) => add.run(ctx).await,
             Self::Clone(clone) => clone.run(ctx).await,
             Self::Move(order) => {
-                let said = order.send(admin(ctx)?, &ctx.js).await?;
+                let said = crate::admin::orders::moves::send(order, admin(ctx)?, &ctx.js).await?;
                 Ok(super::assistant::said(said.lines().map(str::to_owned).collect(), "ants ant move"))
             }
             Self::Retire { ant } => retire(ctx, &ant).await,
@@ -588,7 +279,6 @@ async fn pause(ctx: &Ctx, ant: &UserId, paused: bool) -> Result<Done> {
     Ok(Done::line(pause::order(admin(ctx)?, &ctx.js, ant, None, paused, pause::WAIT).await?))
 }
 
-/// Write `change` to the entry of `channel` with the human's credentials ([`crate::channel::Change::write`]).
 async fn change_channel(ctx: &Ctx, channel: ChannelId, change: &crate::channel::Change) -> Result<Done> {
     let kv = crate::channel::open(&ctx.js).await?;
     let humans = humans::load(&ctx.js, &ctx.me).await;
@@ -796,10 +486,11 @@ mod tests {
     use ants_client::entry::Kind;
     use ants_daemon::bus;
     use ants_proto::{Question, Quote};
+    use std::time::Duration;
 
     use super::*;
     use crate::connection::Nats;
-    use crate::messages::attachments;
+    use crate::messages::attachments::{self, File};
     use crate::test_support::live::user;
 
     #[test]
@@ -816,6 +507,50 @@ mod tests {
         assert_eq!(queue_line(&queue), "the merge queue of ac[31mme/ants is empty");
         queue.value.push(Default::default());
         assert_eq!(queue_line(&queue), "1 in the merge queue of ac[31mme/ants: the pager lists them");
+    }
+
+    #[tokio::test]
+    async fn colony_navigator_none_reaches_the_job_and_clears_even_with_trails() {
+        use ants_proto::{ColonySettings, TrailRule};
+        use ants_tui::command::{Command, Slash};
+
+        let Some(server) = crate::test_support::Server::start() else { return };
+        let alice = user("alice");
+        let creds = server.creds_as(&alice, ants_proto::Role::Human);
+        let nats = Nats::new(&server.url, Some(&creds), None, None).unwrap();
+        let (client, js) = nats.connect("test").await.unwrap();
+        js.create_stream(ants_daemon::hub::colony_settings_config()).await.unwrap();
+        let ctx = Ctx {
+            client,
+            js: js.clone(),
+            me: nats.me.clone(),
+            domain: None,
+            meta: Err("unused".into()),
+            sealing: Sealing::of(&nats),
+            account: None,
+            keyring: None,
+            admin: Err("unused".into()),
+            reach: nats.reach(),
+            forge: None,
+        };
+        let job = |text| match ants_tui::command::parse(text).unwrap() {
+            Command::Slash(Slash::Colony(command)) => Job::Colony(command),
+            other => panic!("{other:?}"),
+        };
+        let lead = user("lead");
+        crate::ants::colony::settings::set(&js, None, &alice, None, Some(Some(lead.clone()))).await.unwrap();
+        let cleared = job("/colony set --navigator none").run(&ctx).await.unwrap();
+        assert!(cleared.line.contains("runs navigated by their conductors"), "{}", cleared.line);
+        assert_eq!(crate::ants::colony::settings::read(&js, None).await.unwrap().navigator, None);
+
+        crate::ants::colony::settings::set(&js, None, &alice, None, Some(Some(lead))).await.unwrap();
+        let combined = job("/colony set --trails optional --navigator none").run(&ctx).await.unwrap();
+        assert!(combined.line.contains("trails optional"), "{}", combined.line);
+        let stored = crate::ants::colony::settings::read(&js, None).await.unwrap();
+        assert_eq!((stored.trails, stored.navigator.as_ref()), (TrailRule::Optional, None));
+        assert!(job("/colony").run(&ctx).await.unwrap().line.contains("trails optional"));
+        assert_eq!(stored.by, Some(alice));
+        assert!(matches!(stored, ColonySettings { navigator: None, .. }));
     }
 
     #[tokio::test]
@@ -1273,7 +1008,7 @@ mod tests {
         let order = ants_proto::AdminOrder::new(alice.clone(), m1.clone(), dev_a.clone(), op, "");
         let on_m1 = machines_of(&server, &m1).await;
         let mut record = MoveRecord::new(order, m1.clone());
-        let mut reads = ant::Io::new(js, None, alice);
+        let mut reads = crate::tui::ant_io::Io::new(js, None, alice);
         m.select(nav::Item::Ant(dev_a));
         for (step, shown) in [(MoveStep::Releasing, true), (MoveStep::Failed, false)] {
             record.step = step;
@@ -1301,7 +1036,8 @@ mod tests {
     async fn a_channel_job_writes_the_entry_as_ants_channel_does() {
         use ants_proto::ChannelEntry;
 
-        use crate::channel::{self, Change};
+        use crate::channel;
+        use ants_tui::channel::Change;
 
         let Some(server) = crate::test_support::Server::start() else { return };
         let (alice, bob) = (user("alice"), user("bob"));
@@ -1460,3 +1196,6 @@ mod tests {
         assert!(read.team(&user("eng")).is_none() && read.holder(&backend).is_none(), "backend on no team");
     }
 }
+
+#[cfg(test)]
+mod command_tests;

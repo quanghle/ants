@@ -5,7 +5,8 @@
 //! sentence telling what to do ([`refusal`]); and the tasks printed as lines and tables. The board as `ants board show`
 //! prints it is [`board::BoardView`].
 
-use std::str::FromStr;
+#[cfg(test)]
+use ants_tui::tasks::{Who, parse_kind, parse_review, parse_state, parse_time};
 
 use ants_client::blockers::{Blocker, UnknownDetector};
 use ants_client::questions::Open;
@@ -14,8 +15,8 @@ pub use ants_client::tasks::{link_text, waits_on};
 use ants_daemon::tasks::Stores;
 use ants_daemon::tasks::keeper::Asker;
 use ants_proto::{
-    Assignee, Board, ColonyEntry, DepKind, Humans, Requester, TASKADM_WAIT, TEAM_DIRECTORY_KEY, Task, TaskDue, TaskId,
-    TaskKind, TaskOp, TaskOutcome, TaskRefusal, TaskRequest, TaskSet, TaskState, TeamDirectory, UserId,
+    Board, ColonyEntry, DepKind, Requester, TASKADM_WAIT, TEAM_DIRECTORY_KEY, Task, TaskDue, TaskId, TaskOp,
+    TaskOutcome, TaskRefusal, TaskRequest, TaskSet, TaskState, UserId,
 };
 use anyhow::{Context as _, Result, bail};
 use chrono::{DateTime, Utc};
@@ -23,7 +24,9 @@ use chrono::{DateTime, Utc};
 use crate::connection::Nats;
 use crate::text::{columns, excerpt, short, since};
 
-pub mod board;
+pub mod board {
+    pub use ants_tui::tasks::BoardView;
+}
 
 /// How many characters of a title a table shows.
 const TITLE_WIDTH: usize = 60;
@@ -272,81 +275,6 @@ pub fn refusal(refusal: &TaskRefusal) -> String {
     }
 }
 
-/// Who a task is assigned to as the command line names it: `NAME` or `@NAME`, a team when a team holds the name, a
-/// human when a human does, else an ant; or `ant:NAME`, `team:NAME`, `human:NAME`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Who {
-    Named(UserId),
-    Is(Assignee),
-}
-
-impl FromStr for Who {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, String> {
-        let name = |s: &str| crate::teams::parse_name(s).map_err(|e| e.to_string());
-        Ok(match s.split_once(':') {
-            Some(("ant", ant)) => Self::Is(Assignee::Ant { ant: name(ant)? }),
-            Some(("team", team)) => Self::Is(Assignee::Team { team: name(team)? }),
-            Some(("human", human)) => Self::Is(Assignee::Human { human: name(human)? }),
-            Some((kind, _)) => return Err(format!("{kind}: name an ant:, team: or human:, or none")),
-            None => Self::Named(name(s)?),
-        })
-    }
-}
-
-impl Who {
-    /// The assignee named, a bare name taken as a team of `directory`, a human of `humans`, else an ant.
-    pub fn resolve(self, directory: &TeamDirectory, humans: &Humans) -> Assignee {
-        match self {
-            Self::Is(assignee) => assignee,
-            Self::Named(team) if directory.is_team(&team) => Assignee::Team { team },
-            Self::Named(human) if humans.contains(&human) => Assignee::Human { human },
-            Self::Named(ant) => Assignee::Ant { ant },
-        }
-    }
-}
-
-/// A task's kind as the command line names it: task, bug, review, decision or epic.
-pub fn parse_kind(s: &str) -> Result<TaskKind, String> {
-    serde_json::from_value(serde_json::Value::String(s.to_owned()))
-        .map_err(|_| format!("{s}: a kind is task, bug, review, decision or epic"))
-}
-
-/// The kind of a dependency changed after creation as the command line names it: blocks or related.
-pub fn parse_dep_kind(s: &str) -> Result<DepKind, String> {
-    DepKind::named_for_change(s).ok_or_else(|| format!("{s}: a dependency kind is blocks or related"))
-}
-
-/// A review's verdict as the command line names it: approve or changes.
-pub fn parse_verdict(s: &str) -> Result<ants_proto::ReviewVerdict, String> {
-    serde_json::from_value(serde_json::Value::String(s.to_owned()))
-        .map_err(|_| format!("{s}: a verdict is approve or changes"))
-}
-
-/// A board review rule as the command line names it, with an optional named alternate after a comma.
-pub fn parse_review(s: &str) -> Result<ants_proto::ReviewRule, String> {
-    let usage = || format!("{s}: use ASPECT=ant:NAME[,ant:PEER], ASPECT=human:NAME[,human:PEER] or ASPECT=team:NAME");
-    let (aspect, who) = s.split_once('=').ok_or_else(usage)?;
-    let parse = |who: &str| {
-        let (kind, name) = who.split_once(':').ok_or_else(usage)?;
-        let name: UserId = name.trim().parse().map_err(|e| format!("{s}: {e}"))?;
-        match kind.trim() {
-            "ant" => Ok(Assignee::Ant { ant: name }),
-            "team" => Ok(Assignee::Team { team: name }),
-            "human" => Ok(Assignee::Human { human: name }),
-            _ => Err(usage()),
-        }
-    };
-    let (primary, alternate) = who.split_once(',').map_or((who, None), |(by, alternate)| (by, Some(alternate)));
-    let rule = ants_proto::ReviewRule {
-        aspect: aspect.trim().to_owned(),
-        by: parse(primary)?,
-        alternate: alternate.map(parse).transpose()?,
-    };
-    ants_proto::check_reviews(std::slice::from_ref(&rule)).map_err(|e| format!("{s}: {e}"))?;
-    Ok(rule)
-}
-
 /// A board's review policy in a line, as `ants board` prints it.
 pub fn reviews_text(rules: &[ants_proto::ReviewRule]) -> String {
     let rules: Vec<String> = rules
@@ -357,23 +285,6 @@ pub fn reviews_text(rules: &[ants_proto::ReviewRule]) -> String {
         })
         .collect();
     rules.join(", ")
-}
-
-/// A task's state as the command line names it.
-pub fn parse_state(s: &str) -> Result<TaskState, String> {
-    serde_json::from_value(serde_json::Value::String(s.to_owned()))
-        .map_err(|_| format!("{s}: a state is open, active, waiting, stalled, deferred, done or failed"))
-}
-
-/// A time as the command line names it: a duration from now (`90m`, `2h`, `3d`), or an RFC 3339 time.
-pub fn parse_time(s: &str) -> Result<DateTime<Utc>, String> {
-    if let Ok(duration) = ants_proto::duration::parse(s) {
-        let delta = chrono::TimeDelta::from_std(duration).map_err(|e| format!("{s}: {e}"))?;
-        return Ok(Utc::now() + delta);
-    }
-    DateTime::parse_from_rfc3339(s)
-        .map(|t| t.with_timezone(&Utc))
-        .map_err(|_| format!("{s}: give a duration from now, such as 2h or 3d, or an RFC 3339 time"))
 }
 
 /// A task's state as a reader sees it at `now`: `ready` for an open task ready, `blocked` for an open one that is not,

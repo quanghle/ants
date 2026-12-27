@@ -10,7 +10,7 @@ use serde::Deserialize;
 use crate::resolve;
 
 /// The longest colony name, in bytes.
-pub const MAX_NAME: usize = 63;
+pub const MAX_NAME: usize = ants_proto::COLONY_NAME_MAX;
 
 /// One resolved CLI colony.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,15 +148,7 @@ impl Profiles {
 
 /// Check a local colony name.
 pub fn check_name(name: &str) -> Result<()> {
-    let mut bytes = name.bytes();
-    let first_ok = bytes.next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
-    let rest_ok = bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
-    if !first_ok || !rest_ok || name.len() > MAX_NAME {
-        bail!(
-            "{name:?} is not a colony name: lowercase letters, digits, - and _, starting with a letter or digit, at most {MAX_NAME} bytes"
-        );
-    }
-    Ok(())
+    ants_proto::check_colony_name(name).map_err(anyhow::Error::msg)
 }
 
 /// Check the configured forge, when present.

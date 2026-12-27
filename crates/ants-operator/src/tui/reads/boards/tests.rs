@@ -12,6 +12,8 @@ use chrono::Utc;
 use super::*;
 use crate::test_support::Server;
 use crate::tui::reads::Reads;
+use ants_proto::{Board, Task, TaskDue};
+use ants_tui::reads::Read;
 
 async fn setup() -> Option<(Server, async_nats::Client, jetstream::Context, jetstream::Context)> {
     let server = Server::start()?;

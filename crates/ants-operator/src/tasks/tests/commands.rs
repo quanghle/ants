@@ -8,6 +8,7 @@
 //! the real supplier and changes to its labeled references; a dependency on a task of another board is added and removed
 //! after creation, each task showing it.
 
+use crate::channel::ManageIo;
 use ants_daemon::records::direct_kv::DirectKv;
 use ants_daemon::tasks::keeper;
 use ants_proto::{

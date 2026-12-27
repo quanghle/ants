@@ -2,6 +2,7 @@
 //! messages, wakes, questions and answers, prompt ends and tool calls.
 
 use super::*;
+use ants_tui::thread::{answers_to, call_label};
 
 #[test]
 fn a_thread_shows_its_messages_with_who_sent_them_to_whom_and_their_reactions() {

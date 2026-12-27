@@ -202,6 +202,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]
@@ -504,12 +505,18 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "futures",
+ "image",
  "libc",
  "ratatui",
+ "ratatui-image",
  "serde",
  "serde_json",
+ "tokio",
+ "toml_edit",
  "tracing",
  "unicode-width",
+ "uuid",
 ]
 
 [[package]]

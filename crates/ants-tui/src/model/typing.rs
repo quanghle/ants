@@ -1,135 +1,99 @@
-//! How conversation keys move between writing in the bar and selecting messages in the view.
+//! Typing in a conversation: in a thread, a channel's feed and a DM, a printable key is written in the bar, Enter on an
+//! empty bar acting as the view's Enter and `?` showing the help; Up selects the latest message or post, the view's
+//! single keys then acting on it until `i`, End or Esc come back to typing.
 
-use crate::command::Conversation;
-use crate::key::Key;
+use chrono::{DateTime, Utc};
 
-use super::Focus;
+use super::{Action, Key, Model, Page};
+use crate::model::typing_shared::{Action as TypingAction, Typing};
 
-/// What the model should do for a key while a conversation is shown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Action {
-    /// The view takes this key.
-    View,
-    /// Write this key in the bar and focus it.
-    Write,
-    /// Select the latest message and keep it selected.
-    SelectLatest,
-    /// Select the latest message, then go back to typing.
-    LatestThenTyping,
-    /// Go back to typing; when true, follow the latest message of a thread.
-    Unselect(bool),
-    /// Let the view take the key and select the conversation if it is not a thread or the thread is selecting.
-    Scroll,
-}
-
-/// The shared state needed to decide whether conversation keys are written or select messages.
-#[derive(Debug, Clone)]
-pub struct Typing<'a> {
-    pub focus: Focus,
-    pub bar_focused: bool,
-    pub bar_empty: bool,
-    pub prompt_covers: bool,
-    pub page_covers: bool,
-    pub conversation: Conversation,
-    pub selecting: Option<&'a Conversation>,
-    pub thread: bool,
-}
-
-impl Typing<'_> {
-    /// Whether printable keys are written in the bar.
-    pub fn active(&self) -> bool {
-        self.focus == Focus::View
-            && !self.prompt_covers
-            && self.conversation != Conversation::None
-            && !self.page_covers
-            && self.selecting != Some(&self.conversation)
+impl Model {
+    /// Whether a printable key is written in the bar: a thread, a channel's feed or a DM is shown with nothing of it
+    /// selected by Up, and no run of a trail waits to start.
+    pub fn typing(&self) -> bool {
+        self.typing_state().active()
     }
 
-    /// The conversation action for `key`, or none when the bar or another focus takes it.
-    pub fn key(&self, key: Key) -> Option<Action> {
-        if self.bar_focused || self.focus != Focus::View || self.conversation == Conversation::None {
-            return None;
+    fn typing_state(&self) -> Typing<'_> {
+        Typing {
+            focus: self.focus,
+            bar_focused: self.ui.bar.focused,
+            bar_empty: self.ui.bar.is_empty(),
+            prompt_covers: self.prompt.as_ref().is_some_and(super::Prompt::covers),
+            page_covers: self.page().covers(),
+            conversation: self.conversation(),
+            selecting: self.ui.selecting.as_ref(),
+            thread: matches!(self.page(), Page::Thread(_)),
         }
-        if !self.active() {
-            return match key {
-                Key::Char('i') | Key::Esc | Key::End => Some(Action::Unselect(key == Key::End)),
-                _ => Some(Action::View),
-            };
-        }
-        Some(match key {
-            Key::Char('?') if self.bar_empty => Action::View,
-            Key::Char(_) => Action::Write,
-            Key::Enter | Key::Backspace | Key::Delete if !self.bar_empty => Action::Write,
-            Key::Up => Action::SelectLatest,
-            Key::End if !self.thread => Action::LatestThenTyping,
-            Key::Down | Key::Home | Key::End | Key::PageUp | Key::PageDown => Action::Scroll,
-            _ => Action::View,
-        })
     }
 
-    /// Whether a selection left behind in a different conversation should be forgotten.
-    pub fn forget(&self) -> bool {
-        self.bar_focused || self.selecting.is_some_and(|here| here != &self.conversation)
+    /// Take `key` while the bar is not focused in a conversation: written in the bar or selecting while typing, back to
+    /// typing while selecting. None when the key is the view's.
+    pub(super) fn conversation_key(&mut self, key: Key, now: DateTime<Utc>) -> Option<Option<Action>> {
+        let action = self.typing_state().key(key)?;
+        match action {
+            TypingAction::View => None,
+            TypingAction::Write => self.write(key, now),
+            TypingAction::SelectLatest => {
+                self.select_latest(now);
+                Some(None)
+            }
+            TypingAction::LatestThenTyping => {
+                self.select_latest(now);
+                self.ui.selecting = None;
+                Some(None)
+            }
+            TypingAction::Unselect(latest) => {
+                self.unselect(latest);
+                self.ui.bar.focused = key == Key::Char('i');
+                Some(None)
+            }
+            TypingAction::Scroll => {
+                let action = self.view_key(key, now);
+                if !matches!(self.page(), Page::Thread(_))
+                    || matches!(self.page(), Page::Thread(page) if page.selecting())
+                {
+                    self.ui.selecting = Some(self.conversation());
+                }
+                Some(action)
+            }
+        }
+    }
+
+    /// Write `key` in the bar, focusing it.
+    fn write(&mut self, key: Key, now: DateTime<Utc>) -> Option<Option<Action>> {
+        self.ui.bar.focused = true;
+        self.bar_key(key, now)
+    }
+
+    /// Up while typing: select the latest message or post.
+    fn select_latest(&mut self, now: DateTime<Utc>) {
+        self.ui.selecting = Some(self.conversation());
+        let (data, ui) = (&self.data, &self.ui);
+        match self.pages.last_mut() {
+            Some(Page::Thread(page)) => page.select(),
+            Some(Page::Channel(page)) => _ = page.key(Key::Home, data, ui, now),
+            Some(Page::Dm(page)) => _ = page.key(Key::Home, data, now),
+            _ => {}
+        }
+    }
+
+    /// Forget a selection left behind in another view, and write once the bar is focused from one, as >, f or E focus
+    /// it: the message stays marked for the command written, and Up comes back to it.
+    pub(super) fn settle(&mut self) {
+        if self.typing_state().forget() {
+            self.ui.selecting = None;
+        }
+    }
+
+    /// Back to typing, a thread's view where it is, or following its latest message when `latest`.
+    pub fn unselect(&mut self, latest: bool) {
+        self.ui.selecting = None;
+        if let Some(Page::Thread(page)) = self.pages.last_mut() {
+            page.unselect(latest);
+        }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use ants_proto::ThreadId;
-
-    use super::*;
-
-    fn state<'a>() -> Typing<'a> {
-        Typing {
-            focus: Focus::View,
-            bar_focused: false,
-            bar_empty: true,
-            prompt_covers: false,
-            page_covers: false,
-            conversation: Conversation::Thread(ThreadId::generate()),
-            selecting: None,
-            thread: true,
-        }
-    }
-
-    #[test]
-    fn printable_keys_write_but_question_mark_on_an_empty_bar_belongs_to_the_view() {
-        let state = state();
-        assert!(state.active());
-        assert_eq!(state.key(Key::Char('q')), Some(Action::Write));
-        assert_eq!(state.key(Key::Char('?')), Some(Action::View));
-        assert_eq!(state.key(Key::Enter), Some(Action::View));
-        assert_eq!(Typing { bar_empty: false, ..state.clone() }.key(Key::Enter), Some(Action::Write));
-        assert_eq!(Typing { bar_empty: false, ..state.clone() }.key(Key::Char('?')), Some(Action::Write));
-        assert_eq!(Typing { bar_focused: true, ..state.clone() }.key(Key::Char('q')), None);
-        assert_eq!(Typing { focus: Focus::Nav, ..state }.key(Key::Char('q')), None);
-    }
-
-    #[test]
-    fn selected_conversations_return_to_typing_only_for_i_escape_and_end() {
-        let mut state = state();
-        let thread = state.conversation.clone();
-        state.selecting = Some(&thread);
-        assert!(!state.active());
-        assert_eq!(state.key(Key::Char('i')), Some(Action::Unselect(false)));
-        assert_eq!(state.key(Key::Esc), Some(Action::Unselect(false)));
-        assert_eq!(state.key(Key::End), Some(Action::Unselect(true)));
-        assert_eq!(state.key(Key::Char('q')), Some(Action::View));
-        assert!(!state.forget());
-        assert!(Typing { bar_focused: true, ..state.clone() }.forget());
-        let other = Conversation::Thread(ThreadId::generate());
-        assert!(Typing { selecting: Some(&other), ..state }.forget());
-    }
-
-    #[test]
-    fn latest_and_scroll_differ_between_a_thread_and_the_other_conversations() {
-        let state = state();
-        assert_eq!(state.key(Key::Up), Some(Action::SelectLatest));
-        assert_eq!(state.key(Key::End), Some(Action::Scroll));
-        assert_eq!(state.key(Key::PageDown), Some(Action::Scroll));
-        assert_eq!(Typing { thread: false, ..state.clone() }.key(Key::End), Some(Action::LatestThenTyping));
-        assert!(!Typing { page_covers: true, ..state.clone() }.active());
-        assert!(!Typing { prompt_covers: true, ..state.clone() }.active());
-        assert_eq!(Typing { conversation: Conversation::None, ..state }.key(Key::Up), None);
-    }
-}
+mod tests;

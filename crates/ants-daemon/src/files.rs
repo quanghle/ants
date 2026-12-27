@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+pub use ants_client::attachments::{attachment_id, distinct, sha256};
 use ants_proto::{
     ATTACHMENT_CHUNK, ATTACHMENT_HEADER, Attachment, AttachmentHandle, FILES_STREAM, MAX_ATTACHMENTS, Uuid,
 };
@@ -14,7 +15,6 @@ use async_nats::jetstream::context::PublishErrorKind;
 use async_nats::jetstream::message::PublishMessage;
 use async_nats::jetstream::stream::DirectGetErrorKind;
 use chrono::{DateTime, Utc};
-use data_encoding::HEXLOWER;
 
 use crate::bus::{self, Stored};
 
@@ -25,11 +25,6 @@ pub const SETTLE: Duration = Duration::from_secs(60);
 pub const RECENT: Duration = Duration::from_hours(1);
 /// How often a reader looks for the missing chunks of a recent attachment again.
 const RETRY: Duration = Duration::from_millis(500);
-
-/// The SHA-256 of `bytes` in lowercase hex, as [`Attachment::sha256`] holds it.
-pub fn sha256(bytes: &[u8]) -> String {
-    HEXLOWER.encode(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
-}
 
 /// The time an attachment id holds ([`attachment_id`]) is rounded down to a multiple of this.
 pub const ID_PERIOD: Duration = Duration::from_hours(1);
@@ -42,36 +37,6 @@ pub fn reference(name: &str, mime: &str, bytes: &[u8]) -> Result<Attachment> {
     let period = ID_PERIOD.as_millis() as u64;
     attachment.id = attachment_id(&attachment, now - now % period, 0);
     Ok(attachment)
-}
-
-/// The id of `attachment` made in the [`ID_PERIOD`] starting at `period` (Unix milliseconds), the `nth` of the same
-/// file on one message: a UUIDv7 of that time whose other bits come from the SHA-256 of its name, media type and bytes'
-/// SHA-256, `period` and `nth`. A message sent again in the same period, after a store refused part of the first try,
-/// so stores its attachments under the same handles, where the chunks already stored are kept ([`put`]); a file's
-/// bytes never differ under one handle, as the handle's id names their digest.
-pub fn attachment_id(attachment: &Attachment, period: u64, nth: u32) -> Uuid {
-    let Attachment { name, mime, sha256, .. } = attachment;
-    let seed = format!("ants attachment\0{name}\0{mime}\0{sha256}\0{period}\0{nth}");
-    let digest = ring::digest::digest(&ring::digest::SHA256, seed.as_bytes());
-    let bits: [u8; 10] = digest.as_ref()[..10].try_into().expect("a SHA-256 has 32 bytes");
-    uuid::Builder::from_unix_timestamp_millis(period, &bits).into_uuid()
-}
-
-/// Give each of `attachments`, those of one message, an id of its own: one repeating an earlier one's, the same file
-/// attached again, takes the next [`attachment_id`] of its period not taken.
-pub fn distinct<'a>(attachments: impl IntoIterator<Item = &'a mut Attachment>) {
-    let mut taken = std::collections::HashSet::new();
-    for attachment in attachments {
-        let period = attachment.id.get_timestamp().map_or(0, |t| {
-            let (secs, nanos) = t.to_unix();
-            secs * 1000 + u64::from(nanos / 1_000_000)
-        });
-        let mut nth = 0;
-        while !taken.insert(attachment.id) {
-            nth += 1;
-            attachment.id = attachment_id(attachment, period, nth);
-        }
-    }
 }
 
 /// The `Nats-Msg-Id` of chunk `n` under `handle`, the same for every copy of it, so the store keeps one.

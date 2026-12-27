@@ -26,7 +26,7 @@ use crate::reload::Triggers;
 use crate::scheduler;
 
 pub(crate) use self::running::creds_snapshot;
-pub use self::selection::{AntOptions, DaemonArgs, Listed, ants, ants_on_reload, config_file, configs};
+pub use self::selection::{AntOptions, AntOptionsIo, DaemonArgs, Listed, ants, ants_on_reload, config_file, configs};
 
 mod guard;
 pub(crate) mod outage;

@@ -3,6 +3,7 @@
 
 use ants_client::text::spelling;
 use ants_daemon::bus::relayed::{self, Heard, Read};
+pub use ants_tui::tools::Update;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
@@ -18,18 +19,6 @@ use super::requests::{pending_at, qualified, standing};
 use super::text::{commands, excerpt};
 use super::{HeldAct, State, deciders};
 use crate::text::left;
-
-/// What following the tool requests reports.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Update {
-    /// A request waiting for a decision: pending when following started, or new since.
-    Pending(ApprovalRequest),
-    /// The decisions assistants made on a request reported pending for their humans, which wait for the humans'
-    /// consent: all of them, in place of those reported before.
-    Held(ApprovalRequest, Vec<HeldAct>),
-    /// How a request reported pending ended: decided, expired, or gone with its cancelled prompt.
-    Resolved(ApprovalRequest, State),
-}
 
 /// A request reported pending and not resolved yet.
 struct Open {

@@ -43,8 +43,7 @@
 //! `ants tools list --follow` and `ants inbox --follow` follow the requests alike ([`follow`]); the inbox also shows
 //! how each ends.
 
-use ants_proto::{ApprovalDecision, UserId};
-use chrono::{DateTime, Utc};
+pub use ants_tui::tools::State;
 
 mod answer;
 mod assisted;
@@ -60,22 +59,6 @@ pub use requests::{Query, find, held, pending, qualified, select, state};
 #[cfg(test)]
 pub use requests::{decision, requests};
 pub(crate) use text::{details, row, suggestion_text};
-
-/// Where a request stands.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum State {
-    Pending,
-    /// A human's decision.
-    Decided(ApprovalDecision),
-    /// The decision of an ant of the requester's escalate_to, the one named; or of a human's assistant, named, for
-    /// the human its `on_behalf_of` names, who consented to it.
-    DecidedByAnt(UserId, ApprovalDecision),
-    /// No decision in time; the ant rejected it.
-    Expired,
-    /// The prompt that asked was cancelled while it waited, at the time named: the harness was told so, and the
-    /// request is gone.
-    Cancelled(DateTime<Utc>),
-}
 
 #[cfg(test)]
 mod tests;

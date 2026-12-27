@@ -1,353 +1,294 @@
-//! The slash command grammar shared by chat and the CLI: rows, common words and clap argument reading.
+//! The command bar under the view: Ctrl-K focuses it, and @ or # typed in a view focuses it with that character. Its
+//! text starts a thread with `@user` as `ants ask` does (on an open channel thread or a channel's feed, posts there
+//! mentioning the user), posts a new thread with `#channel` as `ants post` does, and else replies on the open thread,
+//! posts a new thread on the channel on view, or asks the human's assistant, else the messenger; `/` starts a slash
+//! command over the CLI's verbs, acting on the selected item or open thread ([`COMMANDS`]). Sends run in the background
+//! ([`super::exec`]); the bar's status line tells how they went, and a failed send's text, with the message it quoted, comes back into the bar.
+//! n on a tool request opens the bar on a note ([`Note`]): Enter rejects the request, then sends the note to its ant.
+//! The bar's title names where Enter sends the text as it stands ([`Route`], as every client routes it), and each
+//! conversation keeps its own draft ([`Drafts`]).
 
-use ants_proto::{ChannelId, ThreadId, UserId};
-
-pub mod bar;
-pub mod drafts;
+mod shared;
+pub use shared::bar;
+pub use shared::{COMMANDS, Dead, Goto, Needs, Row, Status, first_word, flags, goto, quoted_words, subcommand};
 mod real_bar;
-pub use bar::{Draft, Edited, Note, Status, Tone};
-pub use drafts::Drafts;
 pub use real_bar::{Bar, Staging};
+pub mod drafts_shared;
 
-/// What the bar's text belongs to.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Conversation {
-    /// No conversation: home, work and the other lists.
-    #[default]
-    None,
-    Thread(ThreadId),
-    /// A channel's feed.
-    Channel(ChannelId),
-    /// The DMs with another human.
-    Person(UserId),
+use ants_client::sending::bar::Route;
+use ants_proto::{ApprovalRequest, ChannelId, ThreadId, UserId, Verdict};
+use chrono::{DateTime, Utc};
+
+use super::approvals::Asking;
+use super::exec::Job;
+use super::model::{Action, Focus, Key, Model, Page};
+use super::{attach, complete};
+use crate::tools;
+
+mod drafts;
+mod history;
+mod outcome;
+mod parse;
+mod route;
+mod slash;
+
+pub use drafts_shared::Drafts;
+pub use history::{FILE as HISTORY_FILE, History};
+pub use parse::{Command, Notify, OnThread, Slash, Trail, parse};
+pub use shared::Conversation;
+pub use shared::{Draft, Edited, Note, Quoted, Tone};
+pub use slash::GRANT;
+
+/// A paste of more bytes than this is staged as a text file rather than put in the bar.
+const PASTE_ATTACH: usize = 64 * 1024;
+
+/// Send the note `text` on `request` to its ant on its thread, as any message of the human's there.
+pub fn note_job(request: &ApprovalRequest, text: &str) -> Job {
+    let (to, thread) = (request.ant.clone(), Some(request.thread_id.clone()));
+    Job::Ask { to, thread, text: text.trim().to_owned(), quote: None, team: None }
 }
 
-/// The message or post a send replies to, quoting it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Quoted {
-    pub id: ants_proto::Uuid,
-    pub quote: ants_proto::Quote,
-    /// Whether the message was sealed: only a sealed reply carries its excerpt.
-    pub sealed: bool,
-}
-
-impl Quoted {
-    /// The quote as a reply carries it: a sealed message's excerpt only goes sealed.
-    pub fn quote(self, sealed: bool) -> ants_proto::Quote {
-        if self.sealed && !sealed { self.quote.withheld() } else { self.quote }
+impl Model {
+    /// Take `key` for the bar when it is focused or `key` focuses it: Ctrl-K, or @ or # in a view. Returns None when
+    /// the key is not the bar's.
+    pub fn bar_key(&mut self, key: Key, now: DateTime<Utc>) -> Option<Option<Action>> {
+        if !self.ui.bar.focused {
+            match key {
+                Key::Ctrl('k') if self.ui.bar.is_empty() => self.ui.bar.insert('/'),
+                Key::Ctrl('k') => {}
+                Key::Char(c @ ('@' | '#')) if self.focus == Focus::View => self.ui.bar.insert(c),
+                _ => return None,
+            }
+            self.ui.bar.focused = true;
+            return Some(None);
+        }
+        if self.history_key(key) {
+            return Some(None);
+        }
+        if let Some(taken) = self.palette_key(key, now) {
+            return Some(taken);
+        }
+        if self.complete_key(key) {
+            return Some(None);
+        }
+        let before = self.ui.bar.text();
+        let edited = self.ui.bar.key(key);
+        self.escaped(key, now);
+        if self.ui.bar.text() != before {
+            self.ui.bar.pick = complete::Pick::default();
+        }
+        // Leaving the bar empty drops the reply `>` or the note set up.
+        if key == Key::Esc && self.ui.bar.is_empty() {
+            self.ui.bar.quoting = None;
+            self.ui.bar.noting = None;
+        }
+        Some(match edited {
+            Edited::Done => None,
+            Edited::Submit(text) => self.submit(text, now),
+            Edited::Editor(text) => Some(Action::Edit(text)),
+        })
     }
-}
 
-/// A slash command as the list shows it, with what it needs to act.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Row {
-    pub name: &'static str,
-    /// Its arguments: those of a command of several forms, between ` | `.
-    pub args: &'static str,
-    /// What it does.
-    pub about: &'static str,
-    /// What it needs of the view shown, given no argument naming another target.
-    pub needs: Needs,
-}
-
-/// What a slash command needs of the view shown to act there.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Needs {
-    Nothing,
-    /// A thread open or selected.
-    Thread,
-    /// A tool request waiting on the thread open or selected.
-    Request,
-    /// An ant at work on the thread open or selected.
-    BusyAnt,
-    /// A thread open, not only selected.
-    OpenThread,
-    /// A question to the human waiting for an answer on the thread open or selected.
-    Question,
-    /// An attachment marked on the message selected.
-    Attachment,
-    /// A dead letter selected, or on the thread open or selected.
-    Letter,
-    /// A message selected on the thread open, else a TL;DR of the thread open or selected.
-    Forwardable,
-    /// A forge: `forge` of the colony or of `[cli]` names one.
-    Forge,
-}
-
-const fn row(name: &'static str, args: &'static str, about: &'static str, needs: Needs) -> Row {
-    Row { name, args, about, needs }
-}
-
-/// The slash commands.
-pub const COMMANDS: &[Row] = &[
-    row("approve", "[ID] [--always]", "allow a tool request, once or for the session", Needs::Request),
-    row("reject", "[ID]", "refuse a tool request", Needs::Request),
-    row("grant", "[TEXT]", "fresh turns for the stuck ant", Needs::Thread),
-    row("cancel", "", "stop the prompt an ant runs", Needs::BusyAnt),
-    row("later", "TEXT", "reply without interrupting the ant at work", Needs::OpenThread),
-    row("answer", "PICK...", "answer the questions asked: N, N,M or TEXT, one each", Needs::Question),
-    row("done", "", "mark the thread done", Needs::Thread),
-    row("undone", "", "mark the thread not done", Needs::Thread),
-    row("pin", "", "pin the thread", Needs::Thread),
-    row("unpin", "", "unpin the thread", Needs::Thread),
-    row("mute", "[DURATION]", "hold back the thread's notifications", Needs::Thread),
-    row("unmute", "", "notify of the thread again", Needs::Thread),
-    row(
-        "notify",
-        "all|humans|mentions | snooze DURATION | resume | status",
-        "which unread posts of the channel count; snooze or resume push notifications, or show what holds them",
-        Needs::Nothing,
-    ),
-    row("snooze", "[DURATION]", "keep the thread off home, 1h unless given", Needs::Thread),
-    row("unsnooze", "", "bring the thread back on home", Needs::Thread),
-    row(
-        "remind",
-        "DURATION|TIME [NOTE]",
-        "remind of the thread (or selected message) on home and by push then",
-        Needs::Thread,
-    ),
-    row("unremind", "", "clear the thread's reminder", Needs::Thread),
-    row("reminders", "", "every reminder, the soonest due first, in the pager", Needs::Nothing),
-    row(
-        "pr",
-        "[PULL]",
-        "a pull request of the colony's forge (its URL, ACCOUNT/REPO#N or REPO#N), else the thread's task's: its \
-         conversation, checks by shard, queue entry and what blocks the merge, in the pager",
-        Needs::Forge,
-    ),
-    row(
-        "queue",
-        "REPO",
-        "the colony's forge's merge queue of the repository (ACCOUNT/REPO or REPO), in the pager",
-        Needs::Forge,
-    ),
-    row(
-        "schedules",
-        "[--machine MACHINE]",
-        "the machine's schedules, or another's by admin order, their next and last firings, in the pager",
-        Needs::Nothing,
-    ),
-    row("archive", "", "archive the thread", Needs::Thread),
-    row("unarchive", "", "unarchive the thread", Needs::Thread),
-    row("title", "TEXT", "title the thread", Needs::Thread),
-    row("notes", "TEXT", "post to the thread's notes: wakes nobody, renews their turn budget", Needs::Thread),
-    row("react", "NAME", "react to the latest message", Needs::Thread),
-    row("goto", "THREAD|#channel|@user", "show a thread, channel or user", Needs::Nothing),
-    row("search", "QUERY", "search the threads", Needs::Nothing),
-    row("digest", "[SINCE]", "catch-up summary", Needs::Nothing),
-    row("tldr", "", "summary of the thread", Needs::Thread),
-    row("tree", "", "the thread's delegation tree", Needs::Thread),
-    row(
-        "forward",
-        "@ANT [TEXT]",
-        "hand the selected message, else the thread's TL;DR, to an ant on a new thread",
-        Needs::Forwardable,
-    ),
-    row("attach", "PATH", "attach a file to the next message", Needs::Nothing),
-    row("detach", "", "drop the files attached", Needs::Nothing),
-    row("save", "[PATH]", "save the marked attachment", Needs::Attachment),
-    row(
-        "add",
-        "NAME --on MACHINE [FLAGS]",
-        "add an ant by admin order, with the flags of ants ant add",
-        Needs::Nothing,
-    ),
-    row(
-        "clone",
-        "ANT NEW [FLAGS]",
-        "clone the ant as NEW by admin order, with the flags of ants ant clone",
-        Needs::Nothing,
-    ),
-    row(
-        "move",
-        "ANT MACHINE [FLAGS]",
-        "move the ant to another machine by admin order, with the flags of ants ant move",
-        Needs::Nothing,
-    ),
-    row("retire", "ANT", "retire the ant by admin order, its home kept", Needs::Nothing),
-    row(
-        "channel",
-        "create NAME [--member USER,...] [--messenger ANT] [--owner ANT] | set NAME CHANGES | add NAME USER... | \
-         remove NAME USER... | delete NAME",
-        "create, change or delete a channel as ants channel does, with its flags",
-        Needs::Nothing,
-    ),
-    row(
-        "assistant",
-        "enable [--name NAME] [--harness HARNESS] [--model MODEL] [--on MACHINE] | show [HUMAN] | disable [--retire] \
-         [--name NAME] | set ANT | clear | allow [RULE...] | allow --remove RULE... | allow --clear",
-        "enable, show or disable the human's assistant, designate or withdraw it, or sign its pre-allow rules, as ants \
-         assistant does, with its flags; disable asks y before retiring the dedicated one",
-        Needs::Nothing,
-    ),
-    row(
-        "milestone",
-        "list [--all] | show MILESTONE | create NAME --board PREFIX | focus PREFIX MILESTONE --reason REASON | freeze \
-         MILESTONE --reason REASON | remove MILESTONE TASK --preview | complete MILESTONE",
-        "read or change the milestones as ants milestone does, with all its words and flags: a change asks y first, a read and \
-         remove --preview run at once; more than two lines show in the pager",
-        Needs::Nothing,
-    ),
-    row(
-        "task",
-        "create TITLE --board PREFIX [--priority N] [--assign WHO] [--no-trail] | update TASK --no-trail|--trail \
-         [--title TITLE] | show TASK | list [--board PREFIX] | ready [--board PREFIX] | why TASK | assign TASK WHO | \
-         defer TASK WHEN | undefer TASK | close TASK --reason REASON | accept TASK | reopen TASK | history TASK",
-        "create, update, show, list, assign, defer, close, hand off, hold, resume, abandon, accept or reopen the tasks of the boards as ants task \
-         does, with its flags; more than two lines show in the pager",
-        Needs::Nothing,
-    ),
-    row(
-        "board",
-        "create PREFIX --title TITLE --team TEAM | set PREFIX [--title TITLE] [--team TEAM] | pause PREFIX | resume \
-         PREFIX | list | show PREFIX | blockers [PREFIX]",
-        "create, change, pause, resume, list or show the task boards, or list their blockers, as ants board does, with its flags (not \
-         --follow: the board's view under Work follows it)",
-        Needs::Nothing,
-    ),
-    row(
-        "colony",
-        "[list] | [list --json] | [use NAME] | [set --trails RULE] | [set --navigator ANT]",
-        "show the colony's settings, list the colonies of the config file, switch this chat to one of them for the \
-         session, or change the settings as ants colony set does, RULE required or optional, ANT an ant or none",
-        Needs::Nothing,
-    ),
-    row(
-        "dead",
-        "replay [SEQ] | drop [SEQ]",
-        "send a dead letter (the one selected, else the thread's latest) to its ant again, or drop it once y confirms",
-        Needs::Letter,
-    ),
-    row(
-        "trail",
-        "list | show NAME|RUN | tips NAME [--key KEY] [--all] | tips NAME --retire ID [--writer ANT] | runs | run \
-         NAME [@ANT] [--steps N] [--at-once N] [--turns N] [--wall DUR] [--explore N] [--autopilot on|off] [--thread \
-         THREAD] [ARGS] | run --goal GOAL [@ANT] [--steps N] [--at-once N] [--turns N] [--wall DUR] [--explore N] \
-         [--autopilot on|off] [--thread THREAD] [ARGS] | stop RUN | resume RUN [--steps N] [--at-once N] [--turns N] \
-         [--wall DUR] [--explore N] [--autopilot on|off] | credit RUN worked|partly|failed [--why REASON] | map \
-         [PLACE] [--outcome OUTCOME] | map pin|ban EDGE [--why REASON] | map pin|ban FROM TO [--outcome OUTCOME] \
-         [--why REASON] | map unpin EDGE | map unpin FROM TO [--outcome OUTCOME] | place retire PLACE [--why REASON] \
-         | place restore PLACE",
-        "list or show saved trails and runs, list or retire a trail's tips, start a run of a saved trail or for a goal \
-         once y confirms it, stop, resume or credit a run, list the trail map, pin, ban or unpin its edges, retire or \
-         restore its places",
-        Needs::Nothing,
-    ),
-    row("quit", "", "leave ants chat", Needs::Nothing),
-];
-
-/// What `/dead` does with a dead letter, as `ants dead replay|drop` does: the one at the stream sequence given, else
-/// the one selected or the thread's latest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Dead {
-    Replay(Option<u64>),
-    /// Drop it unreplayed, once `y` confirms.
-    Drop(Option<u64>),
-}
-
-/// Where `/goto` leads.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Goto {
-    /// A thread, by its id or a start of one.
-    Thread(String),
-    Channel(ChannelId),
-    User(UserId),
-}
-
-/// `text`'s first word and the rest, trimmed.
-pub fn first_word(text: &str) -> (&str, &str) {
-    text.split_once(char::is_whitespace).map_or((text, ""), |(word, rest)| (word, rest.trim()))
-}
-
-/// `text` split at whitespace into words, a run quoted with `'` or `"` at the start of a word, up to its closing quote,
-/// being one word without its quotes; a quote with none closing it is kept as typed.
-pub fn quoted_words(text: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut rest = text.trim_start();
-    while !rest.is_empty() {
-        let quoted = rest.strip_prefix(['\'', '"']).and_then(|inner| {
-            let quote = rest.chars().next()?;
-            let end = inner.find(quote)?;
-            Some((inner[..end].to_owned(), &inner[end + 1..]))
+    /// Do what the bar's `text` says, emptying the bar; else keep it and tell why on its status line.
+    pub fn submit(&mut self, text: String, now: DateTime<Utc>) -> Option<Action> {
+        if let Some(note) = self.ui.bar.noting.clone() {
+            return self.note(note, text);
+        }
+        let command = match self.channel_on_view() {
+            Some(_) if text.trim_start().starts_with('@') => Ok(Command::Say(text.trim().to_owned())),
+            _ => parse(&text),
+        };
+        if let Ok(Command::Slash(slash @ (Slash::Attach(_) | Slash::Detach))) = &command {
+            self.stage(slash);
+            return None;
+        }
+        let slash = matches!(command, Ok(Command::Slash(_)));
+        // Before the command moves the view, and so what it acts on.
+        let sealed = self.sealed(self.ui.drafts.here(), &text, now);
+        let done = command.and_then(|command| match command {
+            Command::Slash(command) => self.command(command, now),
+            _ => self.job(&text).map(|job| Some(Action::Run(job, String::new()))),
         });
-        let (word, after) = quoted.unwrap_or_else(|| {
-            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            (rest[..end].to_owned(), &rest[end..])
-        });
-        words.push(word);
-        rest = after.trim_start();
-    }
-    words
-}
-
-/// `args` read as the command line reads the arguments `T` of its command: words as [`quoted_words`] splits them,
-/// those before the first flag without a leading `@`. Or why not: clap's error in a line, None when none was given.
-pub fn flags<T: clap::Args>(command: &'static str, args: &str) -> Result<T, Option<String>> {
-    let command = clap::Command::new(command).no_binary_name(true).disable_help_flag(true);
-    read_words(T::augment_args(command), args, T::from_arg_matches)
-}
-
-/// `args` read as the command line reads the subcommands `T` of its command, the first word naming one, as [`flags`]
-/// reads them.
-pub fn subcommand<T: clap::Subcommand>(command: &'static str, args: &str) -> Result<T, Option<String>> {
-    let command = clap::Command::new(command).no_binary_name(true).disable_help_flag(true);
-    let command = command.disable_help_subcommand(true).subcommand_required(true);
-    let command = T::augment_subcommands(command).mut_subcommands(|sub| sub.disable_help_flag(true));
-    read_words(command, args, T::from_arg_matches)
-}
-
-/// `args` read by `command` into what `from` makes of its matches, as [`flags`] reads them.
-pub fn read_words<T>(
-    command: clap::Command,
-    args: &str,
-    from: fn(&clap::ArgMatches) -> Result<T, clap::Error>,
-) -> Result<T, Option<String>> {
-    let mut words = quoted_words(args);
-    if words.is_empty() {
-        return Err(None);
-    }
-    for word in words.iter_mut().take_while(|word| !word.starts_with('-')) {
-        if let Some(ant) = word.strip_prefix('@') {
-            *word = ant.to_owned();
+        let action = match done {
+            Ok(action) => action,
+            Err(why) => {
+                if why.starts_with("usage:") || why.starts_with("no command") {
+                    self.ui.bar.refused = Some(self.ui.bar.raw());
+                    self.ui.bar.pick = complete::Pick::default();
+                }
+                self.ui.bar.set_status(why, Tone::Error);
+                return None;
+            }
+        };
+        self.ui.history.push(&text, sealed);
+        self.ui.bar.set_text("");
+        self.ui.bar.status = None;
+        if slash {
+            self.ui.bar.focused = false;
+        } else {
+            self.ui.bar.quoting = None;
+        }
+        match action {
+            Some(Action::Run(job, _)) => Some(self.run_job(job, text, slash)),
+            Some(Action::Decide(request, verdict)) => {
+                self.ui.bar.set_status(format!("answering request {}…", tools::qualified(&request)), Tone::Busy);
+                Some(Action::Decide(request, verdict))
+            }
+            other => other,
         }
     }
-    let told = |e: clap::Error| {
-        let text = e.to_string();
-        let first = text.split("\n\n").next().unwrap_or_default();
-        Some(first.trim_start_matches("error: ").split_whitespace().collect::<Vec<_>>().join(" "))
-    };
-    let matches = command.try_get_matches_from(words).map_err(told)?;
-    from(&matches).map_err(told)
+
+    /// Run `job`, which the bar's `text` asked for, with the files staged if it sends a message.
+    fn run_job(&mut self, job: Job, text: String, slash: bool) -> Action {
+        let here = self.ui.drafts.here().clone();
+        self.ui.drafts.sending(&text, here);
+        let job = match job.sends().then(|| self.ui.bar.staged.take(&text)).flatten() {
+            Some(files) => {
+                let count = if files.len() == 1 { "1 file".to_owned() } else { format!("{} files", files.len()) };
+                self.ui.bar.set_status(format!("sending with {count}…"), Tone::Busy);
+                Job::Attached { job: Box::new(job), files }
+            }
+            None => {
+                self.ui.bar.set_status(if slash { "running…" } else { "sending…" }, Tone::Busy);
+                job
+            }
+        };
+        Action::Run(job, text)
+    }
+
+    /// Take Enter on the note `text` about a tool request: reject the request, the note to be sent once the rejection
+    /// is stored ([`Model::answered`]); or, the rejection refused, send the note as a reply on the request's thread.
+    fn note(&mut self, note: Note, text: String) -> Option<Action> {
+        let request = match note {
+            Note::Reply(request) => {
+                self.ui.bar.sending_note(&text, request.clone());
+                self.ui.bar.set_text("");
+                self.ui.bar.noting = None;
+                return Some(self.run_job(note_job(&request, &text), text, false));
+            }
+            Note::Reject(request) => request,
+        };
+        if let Some(storing) = self.asking().filter(|a| a.storing) {
+            let id = tools::qualified(&storing.request);
+            self.ui.bar.set_status(
+                format!("storing the decision on request {id}: send the note once it is stored"),
+                Tone::Error,
+            );
+            return None;
+        }
+        let mut asking = match Asking::decide((*request).clone(), Verdict::Reject) {
+            Ok(asking) => asking,
+            Err(refusal) => {
+                let ant = &request.ant;
+                self.ui.bar.set_status(format!("{refusal}: Enter sends the note to {ant} as a reply"), Tone::Error);
+                self.ui.bar.noting = Some(Note::Reply(request));
+                return None;
+            }
+        };
+        asking.note = Some(text);
+        self.ask(asking);
+        self.ui.bar.set_text("");
+        self.ui.bar.noting = None;
+        self.ui.bar.focused = false;
+        self.ui.bar.set_status(format!("rejecting request {}…", tools::qualified(&request)), Tone::Busy);
+        Some(Action::Decide(request, Verdict::Reject))
+    }
+
+    /// Stage a file for the next message, or drop those staged, the bar kept open to write it.
+    fn stage(&mut self, slash: &Slash) {
+        let staged = &mut self.ui.bar.staged;
+        let line = match slash {
+            Slash::Attach(path) => match staged.add(path) {
+                Ok(line) => line,
+                Err(e) => return self.ui.bar.set_status(format!("{e:#}"), Tone::Error),
+            },
+            _ => match staged.clear() {
+                0 => "no files attached".to_owned(),
+                1 => "dropped the file attached".to_owned(),
+                n => format!("dropped the {n} files attached"),
+            },
+        };
+        self.ui.bar.set_text("");
+        self.ui.bar.set_status(line, Tone::Done);
+    }
+
+    /// Take `text` pasted into the bar, focusing it: image files dropped on the terminal, or a paste of over
+    /// [`PASTE_ATTACH`] bytes as a text file, staged as `/attach` does; else the text at the cursor.
+    pub(super) fn paste_in_bar(&mut self, text: &str) {
+        self.ui.bar.focused = true;
+        let staged = if let Some(paths) = attach::dropped_images(text) {
+            paths
+                .iter()
+                .map(|path| self.ui.bar.staged.add_path(path))
+                .collect::<anyhow::Result<Vec<_>>>()
+                .map(|l| l.join(" · "))
+        } else if text.len() > PASTE_ATTACH {
+            self.ui.bar.staged.add_paste(text)
+        } else {
+            self.ui.bar.paste(text);
+            self.ui.bar.pick = complete::Pick::default();
+            return;
+        };
+        match staged {
+            Ok(line) => self.ui.bar.set_status(line, Tone::Done),
+            Err(e) => self.ui.bar.set_status(format!("{e:#}"), Tone::Error),
+        }
+    }
+
+    /// The empty bar's hint: what Enter does with text alone in the view on screen, as `Model::said` routes it,
+    /// then what else may be typed.
+    pub fn enter_hint(&self) -> String {
+        let enter = match self.said() {
+            Route::Post { channel, thread: Some(_) } => format!("Enter posts on the thread in #{channel}"),
+            Route::Post { channel, thread: None } => format!("Enter starts a thread in #{channel}"),
+            Route::Reply { .. } => "Enter replies on the thread".to_owned(),
+            Route::Ask { to, thread: None } => format!("Enter writes to {to} on a new thread"),
+            Route::Ask { to, thread: Some(_) } => format!("Enter writes to {to} on the thread"),
+            Route::Unaddressed | Route::Command { .. } | Route::Unnamed => {
+                "Enter asks the assistant or the messenger".to_owned()
+            }
+        };
+        format!("{enter} · / commands · @ ant · # channel · Ctrl-J new line")
+    }
+
+    /// Open the bar to reply on `thread` to the message `quoted`, its text begun with an @mention of `mention` in
+    /// place of any it began with.
+    pub(super) fn quote(&mut self, thread: ThreadId, quoted: Quoted, mention: Option<&UserId>) {
+        let text = self.ui.bar.raw();
+        let rest = match text.strip_prefix('@') {
+            Some(after) => after.split_once(char::is_whitespace).map_or("", |(_, rest)| rest.trim_start()),
+            None => &text,
+        };
+        let mention = mention.map_or_default(|m| format!("@{m} "));
+        self.ui.bar.set_raw(&format!("{mention}{rest}"));
+        self.ui.bar.quoting = Some((thread, quoted));
+        self.ui.bar.focused = true;
+    }
+
+    /// The message the next send replies to, quoting it, with its thread: the one `>` picked, while that thread is
+    /// open.
+    fn quoting(&self) -> Option<(ThreadId, Quoted)> {
+        let (thread, quoted) = self.ui.bar.quoting.as_ref()?;
+        match self.page() {
+            Page::Thread(page) if page.history.thread == *thread => Some((thread.clone(), quoted.clone())),
+            _ => None,
+        }
+    }
+
+    /// The channel the bar posts to: that of the open channel thread, with the thread, else the channel whose feed is
+    /// on view.
+    fn channel_on_view(&self) -> Option<(ChannelId, Option<ThreadId>)> {
+        match self.page() {
+            Page::Thread(page) => {
+                let thread = &page.history.thread;
+                let channel = self.data.live.summary(thread)?.channels.first()?.clone();
+                Some((channel, Some(thread.clone())))
+            }
+            Page::Channel(page) => Some((page.channel.clone(), None)),
+            _ => None,
+        }
+    }
 }
 
-/// Resolve `/goto`'s destination without naming a host.
-pub fn goto(to: &str) -> Result<Goto, String> {
-    let error = |e: ants_proto::Error| format!("{e}");
-    if let Some(channel) = to.strip_prefix('#') {
-        return channel.parse().map(Goto::Channel).map_err(error);
-    }
-    if let Some(user) = to.strip_prefix('@') {
-        return user.parse().map(Goto::User).map_err(error);
-    }
-    let thread = to.to_ascii_lowercase();
-    thread.parse::<ThreadId>().map_err(error)?;
-    Ok(Goto::Thread(thread))
-}
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_grammar_lists_unique_commands_and_keeps_quoted_words() {
-        assert!(COMMANDS.iter().any(|row| row.name == "task" && row.needs == Needs::Nothing));
-        assert!(COMMANDS.iter().any(|row| row.name == "approve" && row.needs == Needs::Request));
-        assert_eq!(COMMANDS.iter().map(|row| row.name).collect::<std::collections::HashSet<_>>().len(), COMMANDS.len());
-        assert_eq!(
-            quoted_words(" 2  1,3 'after lunch' \"it's\" don't 'open"),
-            ["2", "1,3", "after lunch", "it's", "don't", "'open"]
-        );
-        assert_eq!(goto("#ops"), Ok(Goto::Channel("ops".parse().unwrap())));
-        assert!(goto("invalid!").is_err());
-    }
-}
+mod tests;

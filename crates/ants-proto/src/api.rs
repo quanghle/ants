@@ -466,6 +466,30 @@ pub struct AssistantDecision {
     pub sent_at: chrono::DateTime<chrono::Utc>,
 }
 
+/// An assistant's decision for its human, held until the human consents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldAct {
+    pub human: crate::UserId,
+    pub assistant: crate::UserId,
+    pub verdict: crate::Verdict,
+    pub sent_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl HeldAct {
+    pub fn act(&self, request: &crate::ApprovalRequest) -> crate::Act {
+        crate::Act::Decision { ant: request.ant.clone(), request_id: request.id, verdict: self.verdict }
+    }
+}
+
+/// Spend caps; None is no cap.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize)]
+pub struct Caps {
+    pub thread_tokens: Option<u64>,
+    pub thread_cost: Option<f64>,
+    pub daily_tokens: Option<u64>,
+    pub daily_cost: Option<f64>,
+}
+
 /// Tokens and cost in a UTC day or since a human's last message on a thread.
 #[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct Spent {
@@ -715,4 +739,11 @@ fn decode_query(value: &str) -> Option<String> {
         }
     }
     String::from_utf8(out).ok()
+}
+
+impl std::ops::AddAssign for Spent {
+    fn add_assign(&mut self, other: Self) {
+        self.tokens += other.tokens;
+        self.cost += other.cost;
+    }
 }

@@ -89,7 +89,7 @@ use text::{
 };
 
 /// How long a tool request waits for a human by default.
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_mins(5);
+pub const DEFAULT_TIMEOUT: Duration = ants_proto::ant_defaults::APPROVAL_TIMEOUT;
 
 /// How often the ant looks for the stored decision after hearing one that is not stored (yet).
 pub const RECHECK: Duration = Duration::from_millis(250);

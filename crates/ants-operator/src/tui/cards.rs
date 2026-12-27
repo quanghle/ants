@@ -1,141 +1,24 @@
-//! What `ants chat` shows of the threads besides their messages: each thread's shared title, done state and TL;DR and
-//! the human's snoozes in ants_threads, and what the ants spent on it since a human's last message, and in the UTC day,
-//! in ants_sessions. All but the human's own entries are followed ([`followed`]) rather than read thread by thread.
-
-pub mod followed;
-
-use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
-use std::sync::Arc;
-use std::time::Duration;
-
-pub use ants_daemon::limits::caps::Spent;
-use ants_proto::{Acting, Reminders, ThreadDone, ThreadId, ThreadSnoozes, ThreadSummary, UserId};
+//! Native bus adapter for chat cards.
+pub(super) mod followed;
+use self::followed::{Change, Followed, Shown};
+use crate::live::maybe;
+use crate::threads::thread_meta::{self, Meta};
+use ants_proto::{Acting, Reminders, ThreadDone, ThreadId};
+pub use ants_tui::cards::Read;
 use anyhow::{Result, anyhow};
 use async_nats::connection::State;
 use async_nats::jetstream;
 use chrono::Utc;
 use futures::FutureExt as _;
 use futures::future::LocalBoxFuture;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+const EVERY: Duration = Duration::from_secs(10);
+const AGAIN: Duration = Duration::from_secs(5);
 use tokio::time::Instant;
 
-use self::followed::{Change, Followed, Shown};
-use crate::live::maybe;
-use crate::threads::thread_meta::{self, Meta};
-
-/// How often the human's snoozes and reminders are read, and the spend followed is shown.
-const EVERY: Duration = Duration::from_secs(10);
-/// How soon after a failure following is tried again.
-const AGAIN: Duration = Duration::from_secs(5);
-
-/// What was read of the threads besides their messages.
-#[derive(Debug, Default)]
-pub struct Cards {
-    /// Each thread's title a human set, opened where sealed, else `[sealed]`, as `ants thread list` shows it.
-    pub titles: HashMap<ThreadId, String>,
-    /// Each thread's done state, whether or not a message since reopened it.
-    pub done: HashMap<ThreadId, ThreadDone>,
-    /// What the `on_behalf_of` of each done state claiming one came to ([`crate::people::behalf::Checker`]).
-    pub done_acting: HashMap<ThreadId, Acting>,
-    pub tldr: HashMap<ThreadId, ThreadSummary>,
-    /// Whether the TL;DRs were read once.
-    pub tldr_read: bool,
-    /// What each ant spent on each thread since a human's last message there.
-    pub spend: HashMap<ThreadId, Vec<(UserId, Spent)>>,
-    /// What each ant spent that UTC day, once read.
-    pub today: Option<Vec<(UserId, Spent)>>,
-    /// The threads the human snoozed on home.
-    pub snoozed: ThreadSnoozes,
-    /// The human's reminders.
-    pub reminders: Reminders,
-    /// Why the last read failed, to tell only once.
-    pub failed: Vec<String>,
-}
-
-impl Cards {
-    /// What the ants spent on `thread` since a human's last message there, if anything is stored.
-    pub fn spent(&self, thread: &ThreadId) -> Option<Spent> {
-        let by = self.spend.get(thread)?;
-        let mut total = Spent::default();
-        by.iter().for_each(|(_, s)| total += *s);
-        Some(total)
-    }
-
-    /// What `ant` spent on `thread` since a human's last message there, if anything is stored.
-    pub fn spent_by(&self, thread: &ThreadId, ant: &UserId) -> Option<Spent> {
-        self.spend.get(thread)?.iter().find(|(a, _)| a == ant).map(|(_, s)| *s)
-    }
-
-    /// What the ants spent that UTC day, once read.
-    pub fn today(&self) -> Option<Spent> {
-        let mut total = Spent::default();
-        self.today.as_ref()?.iter().for_each(|(_, s)| total += *s);
-        Some(total)
-    }
-
-    /// Who marked a thread `done`: an assistant for its human as [`Acting::label`] names it, a claim not checked
-    /// forged.
-    pub fn done_by(&self, done: &ThreadDone) -> String {
-        let acting = match &done.on_behalf_of {
-            None => Acting::Own,
-            Some(human) => {
-                self.done_acting.get(&done.thread_id).cloned().unwrap_or_else(|| Acting::Forged(human.clone()))
-            }
-        };
-        acting.label(done.by.as_str())
-    }
-
-    /// Take `read`, keeping what an unread part had; the reasons of the parts that failed, if they changed.
-    pub fn take(&mut self, read: Read) -> Option<String> {
-        let mut failed = Vec::new();
-        match read.meta {
-            Ok((done, tldr)) => {
-                (self.done, self.tldr, self.tldr_read) = (done, tldr, true);
-                self.done_acting = read.done_acting;
-            }
-            Err(e) => failed.push(format!("reading the done states and TL;DRs: {e:#}")),
-        }
-        match read.titles {
-            Ok(titles) => self.titles = titles,
-            Err(e) => failed.push(format!("reading the titles: {e:#}")),
-        }
-        match read.spend {
-            Ok(spend) => self.spend = spend,
-            Err(e) => failed.push(format!("reading the spend: {e:#}")),
-        }
-        match read.today {
-            Ok(today) => self.today = Some(today),
-            Err(e) => failed.push(format!("reading the spend: {e:#}")),
-        }
-        match read.reminders {
-            Ok(mut reminders) => {
-                self.snoozed = std::mem::take(&mut reminders.snoozed);
-                self.reminders = reminders;
-            }
-            Err(e) => failed.push(format!("reading the reminders and snoozes: {e:#}")),
-        }
-        failed.dedup();
-        if failed == self.failed {
-            return None;
-        }
-        self.failed = failed;
-        (!self.failed.is_empty()).then(|| self.failed.join("; "))
-    }
-}
-
-/// One read: each part, or why it failed.
-pub struct Read {
-    pub titles: Result<HashMap<ThreadId, String>>,
-    pub meta: Result<(HashMap<ThreadId, ThreadDone>, HashMap<ThreadId, ThreadSummary>)>,
-    /// What the claims of the done states read came to.
-    pub done_acting: HashMap<ThreadId, Acting>,
-    pub spend: Result<HashMap<ThreadId, Vec<(UserId, Spent)>>>,
-    pub today: Result<Vec<(UserId, Spent)>>,
-    /// The human's due times, its snoozes taken into [`Cards::snoozed`].
-    pub reminders: Result<Reminders>,
-}
-
-/// Where the reads go: the titles bucket's [`Meta`], and the JetStream context whose entries are followed.
 #[derive(Clone)]
 pub struct Source {
     js: jetstream::Context,
@@ -330,117 +213,4 @@ async fn next_change(followed: Option<&mut Followed>) -> Change {
 }
 
 #[cfg(test)]
-mod tests {
-    use ants_proto::{Role, SESSIONS_BUCKET, THREADS_BUCKET, ThreadTitle, thread_spend_key};
-    use futures::StreamExt as _;
-
-    use super::*;
-    use crate::connection::Nats;
-    use crate::test_support::live::user;
-
-    /// Read until `shown` holds of what is read, within `secs`.
-    async fn read_until(io: &mut Io, secs: u64, shown: impl Fn(&Read) -> bool) -> Read {
-        let read = async {
-            loop {
-                let read = io.next().await;
-                if shown(&read) {
-                    return read;
-                }
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(secs), read).await.expect("shown in time")
-    }
-
-    fn titled(read: &Read, thread: &ThreadId, title: &str) -> bool {
-        read.titles.as_ref().is_ok_and(|titles| titles.get(thread).is_some_and(|t| t == title))
-    }
-
-    #[tokio::test]
-    async fn threads_are_shown_and_their_changes_at_once_by_no_request_of_their_own() {
-        let Some(server) = ants_test_support::NatsServer::start() else { return };
-        let alice = user("alice");
-        let nats = Nats::new(&server.url, None, None, Some(&alice)).unwrap();
-        let (client, js) = nats.connect("test").await.unwrap();
-        let sessions = js.get_key_value(SESSIONS_BUCKET).await.unwrap();
-        let meta = thread_meta::open(&nats, &js).await.unwrap();
-        let threads: Vec<ThreadId> = (0..40).map(|_| ThreadId::generate()).collect();
-        for thread in &threads {
-            meta.put_title(&ThreadTitle::new(thread.clone(), "Deploy", alice.clone()).unwrap()).await.unwrap();
-            let spent = r#"{"tokens":10,"cost":0.5,"total":{"tokens":30,"cost":1.0}}"#;
-            sessions.put(thread_spend_key(&user("dev-a"), thread), spent.into()).await.unwrap();
-        }
-        meta.set_done(&threads[0], 7).await.unwrap();
-
-        let source = Source::open(&nats, &js).await;
-        let mut gets = client.subscribe("$JS.API.DIRECT.GET.>").await.unwrap();
-        client.flush().await.unwrap();
-        let mut io = Io::new(source);
-        io.threads(&threads);
-        let read = read_until(&mut io, 5, |read| read.titles.as_ref().is_ok_and(|t| t.len() == threads.len())).await;
-        let (done, _) = read.meta.unwrap();
-        assert_eq!(done.keys().collect::<Vec<_>>(), [&threads[0]]);
-        assert_eq!(read.spend.unwrap().len(), threads.len());
-
-        meta.put_title(&ThreadTitle::new(threads[3].clone(), "Roll back", alice).unwrap()).await.unwrap();
-        // Well before the next read due.
-        read_until(&mut io, 5, |read| titled(read, &threads[3], "Roll back")).await;
-        client.flush().await.unwrap();
-        let mut asked = Vec::new();
-        while let Some(Some(get)) = gets.next().now_or_never() {
-            asked.push(get.subject.to_string());
-        }
-        let of_threads = |s: &&String| [THREADS_BUCKET, SESSIONS_BUCKET].iter().any(|b| s.contains(b));
-        assert!(asked.iter().filter(of_threads).count() < 10, "of {} threads: {asked:#?}", threads.len());
-    }
-
-    #[tokio::test]
-    async fn a_human_s_credentials_follow_the_threads_past_a_restart_of_the_server() {
-        let Some(mut server) = crate::test_support::Server::start_restartable() else { return };
-        let alice = user("alice");
-        let creds = server.creds_as(&alice, Role::Human);
-        let nats = Nats::new(&server.url, Some(&creds), None, None).unwrap();
-        let (_, js) = nats.connect("test").await.unwrap();
-        let meta = thread_meta::open(&nats, &js).await.unwrap();
-        let thread = ThreadId::generate();
-        let title = |text: &str| ThreadTitle::new(thread.clone(), text, alice.clone()).unwrap();
-        meta.put_title(&title("Deploy")).await.unwrap();
-
-        let source = Source::open(&nats, &js).await;
-        let mut io = Io::new(source);
-        io.threads([&thread]);
-        read_until(&mut io, 5, |read| titled(read, &thread, "Deploy")).await;
-        assert!(io.followed.is_some());
-
-        let log = server.restart_logging();
-        let put = async || while meta.put_title(&title("Roll back")).await.is_err() {};
-        let (_, read) = tokio::join!(put(), read_until(&mut io, 40, |read| titled(read, &thread, "Roll back")));
-        assert!(io.followed.is_some() && read.spend.is_ok());
-        let log = std::fs::read_to_string(&log).unwrap();
-        assert!(log.contains("Server is ready") && !log.contains("Violation"), "{log}");
-    }
-
-    #[test]
-    fn a_failed_read_keeps_what_was_read_and_tells_once() {
-        let thread = ThreadId::generate();
-        let mut cards = Cards::default();
-        let spent = Spent { tokens: 10, cost: 0.25 };
-        let ok = || Read {
-            titles: Ok(HashMap::new()),
-            meta: Ok((HashMap::new(), HashMap::new())),
-            done_acting: HashMap::new(),
-            spend: Ok([(thread.clone(), vec![(user("dev-a"), spent), (user("dev-b"), spent)])].into()),
-            today: Ok(vec![(user("dev-a"), spent)]),
-            reminders: Ok(Reminders::default()),
-        };
-        assert_eq!(cards.take(ok()), None);
-        assert_eq!(cards.spent(&thread), Some(Spent { tokens: 20, cost: 0.5 }));
-        assert_eq!(cards.spent_by(&thread, &user("dev-b")), Some(spent));
-        assert_eq!(cards.today().map(|s| s.tokens), Some(10));
-        let failing = || Read { spend: Err(anyhow!("no bucket")), ..ok() };
-        assert_eq!(cards.take(failing()).as_deref(), Some("reading the spend: no bucket"));
-        assert_eq!(cards.take(failing()), None, "told once");
-        assert_eq!(cards.spent(&thread).map(|s| s.tokens), Some(20), "kept");
-        assert_eq!(cards.take(ok()), None);
-        assert!(cards.failed.is_empty());
-    }
-}
+mod tests;

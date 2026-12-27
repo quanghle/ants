@@ -1,0 +1,226 @@
+//! Search from `ants chat`: `/search` in the command bar (`/` opens it on that) takes words `from:`, `to:`, `channel:`,
+//! `type:`, `since:` and `until:` as the filters of `ants thread search` and the other words as its text; it runs as
+//! `ants thread search` does
+//! ([`crate::search_filter::Search`]) and lists the latest matches newest first, each with where, who, how long ago and its
+//! matching line. Enter on a match opens its thread at it; Esc closes the list.
+
+use ants_client::entry::{Entry, Kind};
+use ants_proto::ChannelId;
+use anyhow::Result;
+use chrono::{DateTime, Utc};
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::Paragraph;
+
+use super::model::{Data, Key, Model, To};
+use super::select::{PAGE, Selection};
+use super::style;
+use crate::search_filter::{self, Search};
+use crate::text::ago;
+
+/// How many matches a search lists, the latest.
+const LIMIT: usize = 50;
+/// How wide the place and the sender of a match show.
+const PLACE: usize = 24;
+const SENDER: usize = 12;
+
+/// The search `query` asks for at `now`: its filter words, each `key:value`, and its other words, the text to find.
+pub fn parse(query: &str, now: DateTime<Utc>) -> Result<Search, String> {
+    let mut search = Search { limit: LIMIT, ..Search::default() };
+    let (mut since, mut until, mut text) = (None, None, Vec::new());
+    for word in query.split_whitespace() {
+        let Some((key, value)) = word.split_once(':').filter(|(_, value)| !value.is_empty()) else {
+            text.push(word);
+            continue;
+        };
+        let user = |value: &str| value.trim_start_matches('@').parse().map_err(|e| format!("{key}:{value}: {e}"));
+        match key {
+            "from" => search.from = Some(user(value)?),
+            "to" => search.to = Some(user(value)?),
+            "channel" => {
+                let channel: ChannelId =
+                    value.trim_start_matches('#').parse().map_err(|e| format!("channel:{value}: {e}"))?;
+                search.channel = Some(channel);
+            }
+            "type" => {
+                for kind in value.split(',') {
+                    search.kinds.insert(kind.parse::<Kind>().map_err(|_| unknown_type(kind))?);
+                }
+            }
+            "since" => since = Some(search_filter::parse_when(value)?),
+            "until" => until = Some(search_filter::parse_when(value)?),
+            _ => text.push(word),
+        }
+    }
+    if !text.is_empty() {
+        search.grep = Some(text.join(" "));
+    }
+    (search.since, search.until) = search_filter::bounds(since, until, now)
+        .map_err(|e| e.replace("--since", "since:").replace("--until", "until:"))?;
+    Ok(search)
+}
+
+fn unknown_type(kind: &str) -> String {
+    let kinds = Kind::MESSAGES.map(Kind::as_str);
+    format!("type:{kind} is none of {}", kinds.join(", "))
+}
+
+/// A search's matches, as listed.
+#[derive(Debug)]
+pub struct Page {
+    pub query: String,
+    /// The matches newest first and how many earlier ones were left out, or why the search failed; none while it runs.
+    pub found: Option<Result<(Vec<Entry>, usize), String>>,
+    grep: Option<String>,
+    /// The match selected, by its stream sequence.
+    selected: Selection<u64>,
+}
+
+impl Page {
+    pub fn new(query: String, search: &Search) -> Self {
+        Self { query, found: None, grep: search.grep.clone(), selected: Selection::default() }
+    }
+
+    /// Take the matches found, given oldest first.
+    pub fn found(&mut self, found: Found) {
+        self.found = Some(match found {
+            Ok((mut entries, omitted)) => {
+                entries.reverse();
+                Ok((entries, omitted))
+            }
+            Err(e) => Err(format!("{e:#}")),
+        });
+    }
+
+    fn matches(&self) -> &[Entry] {
+        match &self.found {
+            Some(Ok((entries, _))) => entries,
+            _ => &[],
+        }
+    }
+
+    fn seqs(&self) -> Vec<u64> {
+        self.matches().iter().map(|e| e.seq).collect()
+    }
+
+    pub fn key(&mut self, key: Key, _: &Data, _: DateTime<Utc>) -> Option<To> {
+        let seqs = self.seqs();
+        if key == Key::Enter {
+            let e = self.matches().get(self.selected.at(&seqs))?;
+            return Some(match e.id {
+                Some(id) => To::Message(e.thread_id.clone(), id),
+                None => To::Thread(e.thread_id.clone()),
+            });
+        }
+        self.selected.step(key, &seqs, Some(PAGE));
+        None
+    }
+
+    pub fn draw(&self, frame: &mut Frame, area: Rect, model: &Model, now: DateTime<Utc>, focused: bool) {
+        let data = &model.data;
+        let title = match &self.found {
+            Some(Ok((entries, omitted))) if *omitted > 0 => {
+                format!(" search {} · latest {} matches, {omitted} earlier left out ", self.query, entries.len())
+            }
+            Some(Ok((entries, _))) => format!(" search {} · {} matches ", self.query, entries.len()),
+            _ => format!(" search {} ", self.query),
+        };
+        let block = style::block(title, focused);
+        let text = match &self.found {
+            None => Some(Line::styled("searching…", style::dim())),
+            Some(Err(e)) => Some(Line::styled(format!("searching failed: {e}"), Style::new().fg(style::ERROR))),
+            Some(Ok((entries, _))) if entries.is_empty() => Some(Line::raw("no matching messages")),
+            Some(Ok(_)) => None,
+        };
+        if let Some(text) = text {
+            frame.render_widget(Paragraph::new(text).block(block), area);
+            return;
+        }
+        let items: Vec<Text> = self.matches().iter().map(|e| Text::from(self.row(e, data, now))).collect();
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        super::mouse::list(
+            frame,
+            inner,
+            &model.ui.mouse,
+            super::mouse::Viewport::Search,
+            items,
+            self.selected.at(&self.seqs()),
+            focused,
+        );
+    }
+
+    /// A match: where it was, who sent it, how long ago, and its line matching the text, else its first.
+    fn row(&self, e: &Entry, data: &Data, now: DateTime<Utc>) -> Line<'static> {
+        let place = match &e.channel {
+            Some(channel) => format!("#{channel}"),
+            None => data.title(&e.thread_id),
+        };
+        let from = e.from.as_ref().map_or_else(|| "(a human)".to_owned(), ToString::to_string);
+        let line = self.grep.as_deref().and_then(|grep| search_filter::matched(&e.text, grep)).unwrap_or(&e.text);
+        Line::from(vec![
+            Span::styled(format!("{:<PLACE$} ", crate::text::excerpt(&place, PLACE - 1)), Style::new().bold()),
+            Span::styled(format!("{:<SENDER$} ", crate::text::excerpt(&from, SENDER)), Style::new().fg(Color::Blue)),
+            Span::styled(format!("{:>8}  ", ago(e.stored_at, now)), style::dim()),
+            Span::raw(crate::text::excerpt(line.trim(), 200)),
+        ])
+    }
+}
+
+/// The matches of a search, oldest first, and how many earlier ones were left out.
+pub type Found = Result<(Vec<Entry>, usize)>;
+
+/// The search running, at most one: a new one replaces it.
+#[cfg(test)]
+mod tests {
+    use ants_proto::ThreadId;
+
+    use super::*;
+    use crate::test_support::live::{at, message, user};
+
+    #[test]
+    fn a_query_takes_filter_words_and_the_rest_as_text() {
+        let now = DateTime::parse_from_rfc3339("2026-11-15T12:00:00Z").unwrap().to_utc();
+        let utc = |text: &str| Some(DateTime::parse_from_rfc3339(text).unwrap().to_utc());
+        let s = parse("deploy from:@dev-a to:alice channel:#ops type:post,mention failed since:2h", now).unwrap();
+        assert_eq!((s.from, s.to), (Some(user("dev-a")), Some(user("alice"))));
+        assert_eq!(s.channel, Some("ops".parse().unwrap()));
+        assert_eq!(s.kinds, [Kind::Post, Kind::Mention].into());
+        assert_eq!(s.grep.as_deref(), Some("deploy failed"));
+        assert_eq!((s.since, s.until, s.limit), (utc("2026-11-15T10:00:00Z"), None, LIMIT));
+
+        let s = parse("until:2026-11-14 http://x.example/a:b TYPE:post", now).unwrap();
+        assert_eq!((s.since, s.until), (utc("2026-11-13T00:00:00Z"), utc("2026-11-14T00:00:00Z")));
+        assert_eq!(s.grep.as_deref(), Some("http://x.example/a:b TYPE:post"), "only the filter words are filters");
+        let s = parse("", now).unwrap();
+        assert_eq!((s.grep, s.since), (None, utc("2026-11-14T12:00:00Z")), "the last 24h, as `ants thread search`");
+
+        assert!(parse("type:tool", now).unwrap_err().starts_with("type:tool is none of message, escalation"));
+        assert!(parse("from:Bad_Name", now).unwrap_err().starts_with("from:Bad_Name: "));
+        assert!(parse("since:yesterday", now).unwrap_err().starts_with("invalid time \"yesterday\""));
+        assert_eq!(
+            parse("since:1h until:2h", now).unwrap_err(),
+            "since: 2026-11-15 11:00:00 is not before until: 2026-11-15 10:00:00"
+        );
+    }
+
+    #[test]
+    fn matches_list_newest_first_and_open_their_thread_at_them() {
+        let (thread, other) = (ThreadId::generate(), ThreadId::generate());
+        let search = parse("deploy", at(10)).unwrap();
+        let mut page = Page::new("deploy".to_owned(), &search);
+        let m = crate::test_support::model();
+        assert_eq!(page.key(Key::Enter, &m.data, at(70)), None, "nothing to open while searching");
+        let first = message(1, &thread, "alice", "dev-a", "Please\ndeploy the API");
+        let second = message(2, &other, "dev-a", "alice", "deployed");
+        page.found(Ok((vec![first.clone(), second.clone()], 0)));
+        let row = page.row(&page.matches()[1], &m.data, at(70)).to_string();
+        assert!(row.starts_with(&format!("{:<24} alice", thread.to_string()[..23].to_owned() + "…")), "{row}");
+        assert!(row.ends_with("1m ago  deploy the API"), "{row}");
+        assert_eq!(page.key(Key::Enter, &m.data, at(70)), Some(To::Message(other, second.id.unwrap())));
+        page.key(Key::End, &m.data, at(70));
+        assert_eq!(page.key(Key::Enter, &m.data, at(70)), Some(To::Message(thread, first.id.unwrap())));
+    }
+}

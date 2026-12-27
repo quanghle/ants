@@ -9,7 +9,7 @@ use anyhow::{Result, anyhow};
 
 use super::{Ctx, Done, Quoted};
 use crate::messages::attachments::{self, File};
-use crate::messages::forward;
+use crate::messages::forward::{self, SourceIo};
 use crate::messages::send;
 use crate::people::{humans, sealed};
 use crate::threads::thread;

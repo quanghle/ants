@@ -43,144 +43,14 @@ pub struct DaemonArgs {
     pub upgrade_drain: Duration,
 }
 
-/// The settings of an ant on the command line, of `ants daemon` and `ants add`.
-#[derive(clap::Args, Debug, Default)]
-pub struct AntOptions {
-    /// Directory the harness works in (default: the current directory).
-    #[arg(long)]
-    workdir: Option<PathBuf>,
-    /// The ant's own files (default: ~/.ants/agents/<ant>).
-    #[arg(long)]
-    home: Option<PathBuf>,
-    /// Role instructions shared in the colony and prepended to every prompt.
-    #[arg(long)]
-    whoami: Option<String>,
-    /// Instructions for the memory tool available through the harness; prepended to every prompt.
-    #[arg(long)]
-    memory: Option<String>,
-    /// Instructions for the task tool available through the harness; prepended to every prompt.
-    #[arg(long)]
-    tasks: Option<String>,
-    /// Add NAME=VALUE to the harness environment (repeatable); overrides the file's entry for NAME.
-    #[arg(long = "env", value_name = "NAME=VALUE", value_parser = env_pair)]
-    env: Vec<(String, String)>,
-    /// Agent harness: built in (`copilot`, `claude`, `codex`, `antigravity`) or a name the config file defines under
-    /// `[harnesses.NAME]` (default: the config file's top-level `harness`; with none, required).
-    #[arg(long)]
-    harness: Option<String>,
-    /// Default human of the ant, who gets the escalations and tool requests of threads with no owner (default: the
-    /// config file's top-level `human`; with none, required).
-    #[arg(long, value_name = "NAME")]
-    human: Option<UserId>,
-    /// Model ID advertised by the harness. Omitted: keep the harness default.
-    #[arg(long)]
-    model: Option<String>,
-    /// Reasoning effort value advertised by the selected model.
-    #[arg(long)]
-    reasoning_effort: Option<String>,
-    /// Provider-native context: Copilot default/long_context, Claude default/1m.
-    #[arg(long)]
-    context: Option<String>,
-    /// Let the harness run tool requests matching RULE without asking: `*`, a tool kind such as `read`, or
-    /// `<kind>:<pattern>` such as `execute:cargo test*` or `edit:src/*`. Repeatable, added to the file's `allow`.
-    /// Other requests go to the human.
-    #[arg(long = "allow", value_name = "RULE")]
-    allow: Vec<String>,
-    /// Allow every tool request (same as `--allow '*'`). Only for trusted, sandboxed workdirs.
-    #[arg(long)]
-    allow_tools: bool,
-    /// How long a tool request outside the allowlist waits for the human's decision before it is rejected (a
-    /// duration such as 90s, 10m or 1h; default: 5m).
-    #[arg(long, value_name = "DURATION", value_parser = ants_proto::duration::parse)]
-    approval_timeout: Option<Duration>,
-    /// Most harness processes alive at once, one per active thread (default: 4).
-    #[arg(long)]
-    max_harnesses: Option<usize>,
-    /// Give each thread its own git worktree of the workdir's repository, under the ant's home, so threads running
-    /// at once do not share a checkout. A workdir outside a git repository stays shared. Default: on for a git
-    /// workdir with max_harnesses above 1.
-    #[arg(long)]
-    worktrees: bool,
-    /// Have all threads share the workdir, also a git workdir with max_harnesses above 1.
-    #[arg(long, conflicts_with = "worktrees")]
-    no_worktrees: bool,
-    /// How long a thread's harness stays without a message before it stops; its session resumes on the next message
-    /// (a duration such as 90s, 10m or 1h; default: 10m).
-    #[arg(long, value_name = "DURATION", value_parser = ants_proto::duration::parse)]
-    idle_timeout: Option<Duration>,
-    /// How long a prompt may run, tool requests waiting for the human included, before it is cancelled and the thread
-    /// goes to the human (a duration such as 90s, 10m or 1h; 0 for no limit; default: 30m).
-    #[arg(long, value_name = "DURATION", value_parser = ants_proto::duration::parse)]
-    prompt_timeout: Option<Duration>,
-    /// How long a prompt may show no progress (no tool call starting or changing status, no text) before the thread's
-    /// chain is told, the prompt going on (a duration such as 90s, 10m or 1h; 0 for never; default: 10m).
-    #[arg(long, value_name = "DURATION", value_parser = ants_proto::duration::parse)]
-    stall_report: Option<Duration>,
-    /// How long a prompt may show no progress before it is cancelled (a duration such as 90s, 10m or 1h; 0 for never;
-    /// default: 20m).
-    #[arg(long, value_name = "DURATION", value_parser = ants_proto::duration::parse)]
-    stall_cancel: Option<Duration>,
-    /// Tool calls a prompt may start before it is cancelled and the thread goes to the human; 0 for no limit
-    /// (default: 300).
-    #[arg(long)]
-    max_tool_calls: Option<usize>,
-    /// Tokens a thread may spend between messages from the human, as the harness reports them (default: no cap).
-    #[arg(long)]
-    max_thread_tokens: Option<u64>,
-    /// Cost a thread may spend between messages from the human, in the harness's unit such as USD (default: no cap).
-    #[arg(long)]
-    max_thread_cost: Option<f64>,
-    /// Tokens the ant may spend in a UTC day (default: no cap).
-    #[arg(long)]
-    max_daily_tokens: Option<u64>,
-    /// Cost the ant may spend in a UTC day (default: no cap).
-    #[arg(long)]
-    max_daily_cost: Option<f64>,
-    /// Percent of a spend cap past which the thread's owner, else the default human, is warned once (default: 80;
-    /// 0 for never).
-    #[arg(long, value_name = "PERCENT")]
-    spend_warn_percent: Option<u8>,
-    /// Tag the ant is good for, listed in its colony entry for routing (repeatable, or comma-separated). Replaces
-    /// the file's `capabilities`.
-    #[arg(long = "capability", value_name = "TAG", value_delimiter = ',')]
-    capabilities: Vec<String>,
+pub use ants_tui::cmd::AntOptions;
+/// Apply shared CLI options to an ant of the native config.
+pub trait AntOptionsIo {
+    fn apply(&self, p: Ant) -> Ant;
 }
-
-impl AntOptions {
-    /// Whether any setting is given.
-    pub fn sets_any(&self) -> bool {
-        self.workdir.is_some()
-            || self.home.is_some()
-            || self.whoami.is_some()
-            || self.memory.is_some()
-            || self.tasks.is_some()
-            || !self.env.is_empty()
-            || self.harness.is_some()
-            || self.human.is_some()
-            || self.model.is_some()
-            || self.reasoning_effort.is_some()
-            || self.context.is_some()
-            || !self.allow.is_empty()
-            || self.allow_tools
-            || self.approval_timeout.is_some()
-            || self.max_harnesses.is_some()
-            || self.worktrees
-            || self.no_worktrees
-            || self.idle_timeout.is_some()
-            || self.prompt_timeout.is_some()
-            || self.stall_report.is_some()
-            || self.stall_cancel.is_some()
-            || self.max_tool_calls.is_some()
-            || self.max_thread_tokens.is_some()
-            || self.max_thread_cost.is_some()
-            || self.max_daily_tokens.is_some()
-            || self.max_daily_cost.is_some()
-            || self.spend_warn_percent.is_some()
-            || !self.capabilities.is_empty()
-    }
-
+impl AntOptionsIo for AntOptions {
     /// The ant with the flags given on the command line in place of its own settings.
-    pub fn apply(&self, mut p: Ant) -> Ant {
+    fn apply(&self, mut p: Ant) -> Ant {
         if let Some(dir) = &self.workdir {
             p.workdir.clone_from(dir);
         }
@@ -250,14 +120,6 @@ impl AntOptions {
         }
         p
     }
-}
-
-fn env_pair(text: &str) -> Result<(String, String), String> {
-    let (name, value) = text.split_once('=').ok_or("expected NAME=VALUE")?;
-    if name.is_empty() || name.contains('\0') || value.contains('\0') {
-        return Err("invalid environment variable".to_owned());
-    }
-    Ok((name.to_owned(), value.to_owned()))
 }
 
 #[derive(Debug, PartialEq)]

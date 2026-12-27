@@ -1,6 +1,7 @@
 //! `ants trail run`: what a run of a trail, or for a goal, may spend, shown and confirmed, then the run asked of its
 //! conductor.
 
+pub(crate) use ants_tui::trails::start::{Plan, Start, goal_plan, json_args, summary};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -17,7 +18,7 @@ use serde_json::{Value, json};
 
 use super::{RunArgs, control, follow, runs, saved};
 use crate::connection::Nats;
-use crate::text::one_line;
+
 use crate::text::{short, since};
 use crate::threads::thread;
 
@@ -41,11 +42,6 @@ impl FromStr for Trail {
     }
 }
 
-/// The value of `--args`: JSON.
-pub(crate) fn json_args(s: &str) -> Result<Value, String> {
-    serde_json::from_str(s).map_err(|e| format!("not JSON: {e}"))
-}
-
 /// `args`, else null, refused over [`MAX_TRAIL_ARGS`] bytes of JSON, as `what` names them.
 pub(crate) fn sized(args: Option<Value>, what: &str) -> Result<Value> {
     let args = args.unwrap_or(Value::Null);
@@ -56,36 +52,24 @@ pub(crate) fn sized(args: Option<Value>, what: &str) -> Result<Value> {
     Ok(args)
 }
 
-/// What a run is to run, as [`summary`] shows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Plan {
-    pub(crate) name: String,
-    /// Where the trail comes from, in words.
-    pub(crate) from: String,
-    pub(crate) description: String,
-    pub(crate) phases: Vec<String>,
-    pub(crate) source: TrailSource,
-}
-
 /// The plan of the saved trail `name`: the colony's, else a local one ([`found_plan`]).
 pub(crate) async fn saved_plan(js: &jetstream::Context, name: &TrailName) -> Result<Plan> {
     Ok(found_plan(saved::find(js, &saved::local_dir()?, name).await?, Utc::now()))
 }
 
-/// A run to ask its conductor for: what it runs and with what, the thread it reports on and what it may spend.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Start {
-    pub(crate) source: TrailSource,
-    pub(crate) args: Value,
-    pub(crate) conductor: UserId,
-    pub(crate) thread: ThreadId,
-    pub(crate) limits: TrailLimits,
+pub(crate) trait StartIo {
+    async fn ask(
+        &self,
+        client: &async_nats::Client,
+        js: &jetstream::Context,
+        domain: Option<&JsDomain>,
+        me: &UserId,
+    ) -> Result<RunId>;
 }
-
-impl Start {
+impl StartIo for Start {
     /// Ask the conductor, as human `me`, to start the run, which `me` owns: the owner record of the run's thread
     /// names `me` before the request goes, so that the recipients of its steps trust the owner they carry.
-    pub(crate) async fn ask(
+    async fn ask(
         &self,
         client: &async_nats::Client,
         js: &jetstream::Context,
@@ -101,23 +85,6 @@ impl Start {
             other => bail!("{conductor} answered {other:?}"),
         }
     }
-
-    /// What `ants trail run` prints once the conductor started the run `run`.
-    pub(crate) fn started(&self, run: &RunId) -> String {
-        format!("started run {run} on {}, reporting on thread {}", self.conductor, self.thread)
-    }
-}
-
-/// The plan of a run for `goal`, checked here: its navigator chooses its first place.
-pub(crate) fn goal_plan(goal: &str) -> Result<Plan> {
-    let goal = ants_proto::check_goal(goal).map_err(|e| anyhow::anyhow!("--goal: {e}"))?;
-    Ok(Plan {
-        name: String::new(),
-        from: "its first place chosen by its navigator, as the trail map ranks places for it".to_owned(),
-        description: goal.clone(),
-        phases: Vec::new(),
-        source: TrailSource::Goal(goal),
-    })
 }
 
 /// The plan of the script of the file `path`, checked here and sent inline.
@@ -168,47 +135,6 @@ pub(crate) fn limits_line(limits: &TrailLimits) -> String {
         line.push_str(", autopilot off");
     }
     line
-}
-
-fn on_off(on: bool) -> &'static str {
-    if on { "on" } else { "off" }
-}
-
-/// What `ants trail run` shows before the run starts: the trail, its conductor and thread, and what the run may spend.
-pub(crate) fn summary(plan: &Plan, conductor: &UserId, thread: Option<&ThreadId>, limits: &TrailLimits) -> String {
-    let mut out = match &plan.source {
-        TrailSource::Goal(goal) => format!("goal: {}\n  {}\n", one_line(goal, usize::MAX), plan.from),
-        _ => format!("trail {}, {}\n", plan.name, plan.from),
-    };
-    if !plan.description.is_empty() && !matches!(plan.source, TrailSource::Goal(_)) {
-        let _ = writeln!(out, "  {}", one_line(&plan.description, usize::MAX));
-    }
-    if !plan.phases.is_empty() {
-        let _ = writeln!(out, "  phases: {}", one_line(&plan.phases.join(", "), usize::MAX));
-    }
-    let _ = match thread {
-        Some(thread) => writeln!(out, "conductor {conductor}, reporting on thread {thread}"),
-        None => writeln!(out, "conductor {conductor}, reporting on a new thread"),
-    };
-    let _ = write!(
-        out,
-        "the run may spend at most:\n  \
-         steps:      {}, each also counted against the spending caps of the ant answering it\n  \
-         at once:    {} steps\n  \
-         turns:      {}\n  \
-         wall time:  {}, stopped time included\n  \
-         compute:    {} per resume of the script\n  \
-         explore:    {} moves of its navigator to places no credited edge of the trail map leads to\n  \
-         autopilot:  {}, strong edges of the trail map taken at forks without a navigator's turn\n",
-        limits.steps,
-        limits.concurrency,
-        limits.turns,
-        ants_proto::duration::format(limits.wall_time()),
-        ants_proto::duration::format(limits.compute()),
-        limits.explore,
-        on_off(limits.autopilot),
-    );
-    out
 }
 
 /// `ants trail run`, confirming with `confirm` unless --yes: it answers None without a terminal to ask on.

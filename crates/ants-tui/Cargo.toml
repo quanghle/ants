@@ -15,16 +15,25 @@ test-support = []
 ants-client.workspace = true
 ants-proto.workspace = true
 anyhow.workspace = true
-chrono.workspace = true
-clap = { version = "4.6.10", features = ["derive"] }
+chrono = { workspace = true, features = ["clock", "std"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
+futures.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+ratatui-image = { version = "12.0.0", default-features = false, features = ["crossterm"] }
 serde.workspace = true
 serde_json.workspace = true
+uuid.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "time", "sync", "process", "io-util"] }
 tracing.workspace = true
+toml_edit = { version = "0.25.21", default-features = false, features = ["parse", "display"] }
 unicode-width = "0.2.3"
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

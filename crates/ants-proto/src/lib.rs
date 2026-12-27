@@ -12,6 +12,7 @@ pub mod accounts;
 mod acp;
 mod admin;
 mod admin_proof;
+pub mod ant_defaults;
 mod ant_request;
 pub mod api;
 mod approvals;
@@ -34,6 +35,7 @@ mod identity;
 mod ids;
 mod inbox;
 mod keys;
+pub mod links;
 mod log_seq;
 mod login;
 mod machines;
@@ -61,6 +63,22 @@ pub mod text;
 mod threads;
 mod timeline;
 mod trails;
+
+/// The maximum local colony name length in bytes.
+pub const COLONY_NAME_MAX: usize = 63;
+
+/// Check a local colony name.
+pub fn check_colony_name(name: &str) -> Result<(), String> {
+    let mut bytes = name.bytes();
+    let first = bytes.next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let rest = bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+    if !first || !rest || name.len() > COLONY_NAME_MAX {
+        return Err(format!(
+            "{name:?} is not a colony name: lowercase letters, digits, - and _, starting with a letter or digit, at most {COLONY_NAME_MAX} bytes"
+        ));
+    }
+    Ok(())
+}
 
 pub use acp::{call_ended, call_status, tool_kind};
 pub use admin::{

@@ -4,6 +4,7 @@
 //! a thread of its own, its text the entries; the ant's reply is the summary. Such threads are left out of the lists
 //! of threads and of the inbox.
 
+use crate::threads::thread::PickIo;
 use ants_daemon::bus::relayed;
 use std::collections::HashSet;
 use std::ops::ControlFlow;

@@ -4,8 +4,7 @@
 use std::collections::HashMap;
 
 use ants_proto::{
-    Act, ApprovalDecision, ApprovalRequest, CHAINS_BUCKET, COLONY_BUCKET, ColonyEntry, Envelope, UserId, Uuid, Verdict,
-    subject,
+    ApprovalDecision, ApprovalRequest, CHAINS_BUCKET, COLONY_BUCKET, ColonyEntry, Envelope, UserId, Uuid, subject,
 };
 use anyhow::{Context as _, Result};
 use async_nats::jetstream;
@@ -35,21 +34,7 @@ impl AntDecision {
     }
 }
 
-/// An assistant's decision for its human, held until the human consents.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HeldAct {
-    pub human: UserId,
-    pub assistant: UserId,
-    pub verdict: Verdict,
-    pub sent_at: DateTime<Utc>,
-}
-
-impl HeldAct {
-    /// The act as the human answers it.
-    pub fn act(&self, request: &ApprovalRequest) -> Act {
-        Act::Decision { ant: request.ant.clone(), request_id: request.id, verdict: self.verdict }
-    }
-}
+pub use ants_proto::api::HeldAct;
 
 /// Decisions in an ant's inbox on its requests, by request id.
 #[derive(Debug, Default)]

@@ -9,102 +9,18 @@ use std::path::{Path, PathBuf};
 
 use ants_daemon::bus;
 use ants_daemon::config::colonies::{self, Activate, Profiles};
-use ants_proto::{JsDomain, TrailRule, UserId};
+use ants_proto::{JsDomain, UserId};
 use anyhow::{Context as _, Result, bail};
 use chrono::Utc;
-use clap::Subcommand;
-use clap::builder::{PossibleValuesParser, TypedValueParser};
-use clap_complete::engine::ArgValueCandidates;
 
 use crate::ants::colony::settings;
 use crate::connection::Nats;
 use crate::people::humans::Me;
-
-#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ColonyCommand {
-    /// List the colonies of the config file's `[colonies]` this person belongs to: the active one marked `*`, its
-    /// name, server, the human and role of its credentials and the bus account that signed them.
-    List {
-        /// One JSON object per colony.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Make a colony the default one: set `[cli]` `colony` in the config file, leaving its comments. `--colony` and
-    /// `ANTS_COLONY` still override it for one command.
-    Use {
-        /// A colony `ants colony list` shows.
-        #[arg(value_parser = crate::defaults::colony_name, add = ArgValueCandidates::new(crate::completions::colonies))]
-        name: String,
-    },
-    /// Define a colony in the config file's `[colonies]`, leaving its comments: the server and the credentials of this
-    /// person in it, which must be a human's own, not web credentials.
-    Add {
-        /// The local name of the colony: lowercase letters, digits, - and _.
-        #[arg(value_parser = crate::defaults::colony_name)]
-        name: String,
-        /// The colony's NATS server: nats://, tls://, ws:// or wss://.
-        #[arg(long, value_name = "URL")]
-        nats: String,
-        /// The credentials of this person in the colony (`ants login --colony` writes them).
-        #[arg(long, value_name = "FILE")]
-        creds: PathBuf,
-        /// The JetStream domain of the colony's hub, if it runs one.
-        #[arg(long)]
-        js_domain: Option<JsDomain>,
-        /// Where `ants auth`, `ants signer` and `ants doctor` look for the colony's keys without `--dir`.
-        #[arg(long, value_name = "DIR")]
-        auth_dir: Option<PathBuf>,
-        /// The daemon config of the colony on this machine, which `ants doctor` reads without `--config`.
-        #[arg(long, value_name = "FILE")]
-        config: Option<PathBuf>,
-        /// Also make it the default colony.
-        #[arg(long = "use")]
-        use_it: bool,
-    },
-    /// Remove a colony from the config file's `[colonies]`, and `[cli]` `colony` when it names it. The credentials
-    /// files stay.
-    Remove {
-        #[arg(value_parser = crate::defaults::colony_name, add = ArgValueCandidates::new(crate::completions::colonies))]
-        name: String,
-    },
-    /// Change the colony's settings, which hold for every ant, and print them as stored. Needs a human's credentials.
-    Set {
-        /// Whether the task attempts of every ant need a trail: `optional` exempts them all, whatever each ant's own
-        /// `trails` key says; `required`, the default, leaves the rule to each ant's key and each task's flag.
-        #[arg(long, value_name = "RULE", value_parser = trail_rule())]
-        trails: Option<TrailRule>,
-        /// The ant that navigates every trail run, choosing where a run goes at its forks, working its freehand places
-        /// and deciding the route changes its trail puts to a navigator, in place of each run's conductor; `none`, the
-        /// default, leaves each run to its conductor.
-        #[arg(long, value_name = "ANT", value_parser = navigator_setting)]
-        navigator: Option<NavigatorSetting>,
-        /// Print the settings as one JSON object, `{"settings": {…}}`, as `ants colony --json` does first.
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-impl ColonyCommand {
-    /// Whether the command works on the config file alone, with no connection ([`profiles`]).
-    pub(crate) fn is_local(&self) -> bool {
-        !matches!(self, Self::Set { .. })
-    }
-}
-
-/// What `--navigator` sets: an ant, or none.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct NavigatorSetting(pub(crate) Option<UserId>);
-
-fn navigator_setting(value: &str) -> Result<NavigatorSetting, String> {
-    match value.trim() {
-        "none" => Ok(NavigatorSetting(None)),
-        ant => ant.parse().map(|ant| NavigatorSetting(Some(ant))).map_err(|e| format!("{e}: name an ant, or none")),
-    }
-}
-
-fn trail_rule() -> impl TypedValueParser<Value = TrailRule> {
-    PossibleValuesParser::new(["required", "optional"]).map(|rule| rule.parse().expect("a possible value"))
-}
+#[cfg(test)]
+use ants_proto::TrailRule;
+pub(crate) use ants_tui::cmd::colony::ColonyCommand;
+#[cfg(test)]
+use ants_tui::cmd::{colony::NavigatorSetting, navigator_setting};
 
 /// `ants colony`, with `json` and `team` as [`crate::ants::colony::show`] takes them, or one of its subcommands.
 pub(crate) async fn run(

@@ -4,6 +4,7 @@
 //! [`NotifyPrefs`] under the human's key in [`NOTIFY_BUCKET`] and updated with compare-and-set, so devices changing
 //! them at once keep each other's changes. Each hold carries its deadline and ends there on its own.
 
+use crate::threads::thread::PickIo;
 use ants_daemon::bus::relayed::GuardedKv as _;
 use ants_daemon::records::direct_kv::{DirectKv, Lookup};
 use std::time::Duration;

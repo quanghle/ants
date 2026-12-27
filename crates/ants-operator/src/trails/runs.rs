@@ -1,9 +1,9 @@
 //! The runs of trails, as their conductors keep them in [`TRAIL_RUNS_BUCKET`]: a human reads every conductor's, by
 //! batched direct gets.
 
+pub(crate) use ants_tui::trails::runs::Pick;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::str::FromStr;
 
 use ants_daemon::limits::caps::Spent;
 use ants_daemon::records::direct_kv::DirectKv;
@@ -174,39 +174,10 @@ pub(crate) async fn find(js: &jetstream::Context, run: &RunId) -> Result<TrailRu
     }
 }
 
-/// A run as a human names it: by its id, or a unique start of one.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Pick(String);
-
-impl FromStr for Pick {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let s = s.to_ascii_lowercase();
-        if s.is_empty() || s.len() > 36 || !s.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
-            return Err("a run's id, or a unique start of one, is hex digits and '-'".to_owned());
-        }
-        Ok(Self(s))
-    }
-}
-
-impl Pick {
-    /// Whether the id `run` starts with this one.
-    pub(crate) fn starts(&self, run: &RunId) -> bool {
-        run.as_str().starts_with(&self.0)
-    }
-}
-
-impl std::fmt::Display for Pick {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
 /// The run `pick` names, of whichever conductor keeps it: the one of that id, else the one run whose id starts so.
 pub(crate) async fn pick(js: &jetstream::Context, pick: &Pick) -> Result<TrailRun> {
-    if Uuid::try_parse(&pick.0).is_ok() {
-        return find(js, &pick.0.parse()?).await;
+    if Uuid::try_parse(pick.as_str()).is_ok() {
+        return find(js, &pick.as_str().parse()?).await;
     }
     picked(list(js, None).await?, pick, "`ants trail runs` lists the runs kept")
 }

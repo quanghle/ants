@@ -1,6 +1,8 @@
 //! Which thread a command means ([`Pick`]): the last one of the CLI's user, or a whole id or a unique start of one
 //! among the threads of the CLI's user or, for a time-ordered id, of any user.
 
+pub use ants_tui::thread::ThreadPick as Pick;
+
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::time::{Duration, SystemTime};
@@ -8,7 +10,7 @@ use std::time::{Duration, SystemTime};
 use ants_client::entry::Entry;
 use ants_daemon::channel::CLOCK_SLACK;
 use ants_daemon::stream::reading::{self, Reading};
-use ants_proto::{ThreadId, UserId, Uuid, subject};
+use ants_proto::{ThreadId, UserId, subject};
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_nats::jetstream::stream::LastRawMessageErrorKind;
 use async_nats::jetstream::{self, consumer};
@@ -20,39 +22,14 @@ use crate::connection::Nats;
 use crate::text::excerpt;
 use crate::threads::thread_meta;
 
-/// What a THREAD argument or `--thread` picks: a whole thread id (a UUID), taken as given; a start of one (or a whole
-/// id of another form), among the threads the CLI's user took part in lately ([`RECENT`]), else among any user's; or
-/// `last`, the thread of the latest message to or from that user.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Pick {
-    Id(ThreadId),
-    Prefix(String),
-    Last,
+pub(crate) trait PickIo {
+    async fn resolve(self, nats: &Nats<'_>, js: &jetstream::Context) -> Result<ThreadId>;
 }
-
-impl std::str::FromStr for Pick {
-    type Err = anyhow::Error;
-
-    fn from_str(text: &str) -> Result<Self> {
-        let text = text.trim().to_ascii_lowercase();
-        if text == "last" {
-            return Ok(Self::Last);
-        }
-        if Uuid::try_parse(&text).is_ok_and(|id| id.hyphenated().to_string() == text) {
-            return Ok(Self::Id(text.parse()?));
-        }
-        match text.parse::<ThreadId>() {
-            Ok(_) => Ok(Self::Prefix(text)),
-            Err(_) => bail!("{text} is no thread id, start of one or `last`"),
-        }
-    }
-}
-
-impl Pick {
+impl PickIo for Pick {
     /// The thread this picks for the CLI's user, reading the stream with `js` unless given a whole thread id. Only a
     /// human's credentials get stream messages by sequence, so only a human picks by a start of an id or `last`. The
     /// threads an error lists show their titles where the credentials may read them.
-    pub async fn resolve(self, nats: &Nats<'_>, js: &jetstream::Context) -> Result<ThreadId> {
+    async fn resolve(self, nats: &Nats<'_>, js: &jetstream::Context) -> Result<ThreadId> {
         let me = &nats.me;
         let prefix = match self {
             Self::Id(thread) => return Ok(thread),

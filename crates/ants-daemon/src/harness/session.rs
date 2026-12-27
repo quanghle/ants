@@ -23,13 +23,13 @@ use crate::stream::history::{History, Rebuild};
 use crate::sync::MutexExt as _;
 
 /// Wall-clock time a prompt may run by default.
-pub const DEFAULT_PROMPT_TIMEOUT: Duration = Duration::from_mins(30);
+pub const DEFAULT_PROMPT_TIMEOUT: Duration = ants_proto::ant_defaults::PROMPT_TIMEOUT;
 /// Tool calls a prompt may start by default.
-pub const DEFAULT_MAX_TOOL_CALLS: usize = 300;
+pub const DEFAULT_MAX_TOOL_CALLS: usize = ants_proto::ant_defaults::MAX_TOOL_CALLS;
 /// How long a prompt may report no progress before the ant's escalation chain is told, by default.
-pub const DEFAULT_STALL_REPORT: Duration = Duration::from_mins(10);
+pub const DEFAULT_STALL_REPORT: Duration = ants_proto::ant_defaults::STALL_REPORT;
 /// How long a prompt may report no progress before it is cancelled, by default.
-pub const DEFAULT_STALL_CANCEL: Duration = Duration::from_mins(20);
+pub const DEFAULT_STALL_CANCEL: Duration = ants_proto::ant_defaults::STALL_CANCEL;
 
 /// How long [`Session::close`] waits for the harness to finish a prompt still running and exit before killing it.
 const CLOSE_GRACE: Duration = Duration::from_secs(10);

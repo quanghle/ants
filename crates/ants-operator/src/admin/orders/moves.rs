@@ -2,6 +2,7 @@
 //! it out together, each recording its own outcome; and `ants ant moves`, the moves in progress as both record them
 //! ([`MoveRecord`]).
 
+pub(crate) use ants_tui::orders::moves::Order;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -16,7 +17,6 @@ use anyhow::{Context as _, Result, bail, ensure};
 use async_nats::jetstream;
 use chrono::{DateTime, Utc};
 use clap_complete::engine::ArgValueCandidates;
-use serde_json::{Map, Value};
 
 use super::{Admin, POLL};
 use crate::ants::machines;
@@ -61,47 +61,32 @@ impl Args {
     }
 }
 
-/// A move to order: of `ant` from `machine`, else from the machine that last recorded serving it, with `settings` over
-/// its own, the outcome waited for up to `wait`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Order {
-    pub ant: UserId,
-    pub to: Machine,
-    pub machine: Option<Machine>,
-    pub settings: Map<String, Value>,
-    pub check: bool,
-    pub ignore_missing: bool,
-    pub wait: Duration,
-}
-
 /// `ants ant move`: send the order and wait for its outcome.
 pub async fn run(nats: &Nats<'_>, args: Args) -> Result<()> {
     let order = args.order()?;
     let (_, js) = nats.connect("ants-ant-move").await?;
-    println!("{}", order.send(&Admin::of(nats)?, &js).await?);
+    println!("{}", send(order, &Admin::of(nats)?, &js).await?);
     Ok(())
 }
 
-impl Order {
-    /// Send the order, signed by `admin`, to both machines, or again if it is under way already, and wait for both
-    /// outcomes: what the move did, a line each, or how far it is. Fails when either machine refused it.
-    pub async fn send(self, admin: &Admin, js: &jetstream::Context) -> Result<String> {
-        let Self { ant, to, machine, settings, check, ignore_missing, wait } = self;
-        let op = AdminOp::Move { to: to.clone(), settings, check, ignore_missing };
-        let order = match sent_before(js, &admin.id, &ant, machine.as_ref(), &op).await? {
-            Some(order) => order,
-            None => {
-                let machine = match machine {
-                    Some(machine) => machine,
-                    None => super::serving(js, &ant).await?,
-                };
-                ensure!(machine != to, "{ant} is on {to} already");
-                admin.order(machine, &ant, op)?
-            }
-        };
-        super::publish(js, &order).await?;
-        Decided::wait(js, order, wait).await?.told(check)
-    }
+/// Send the order, signed by `admin`, to both machines, or again if it is under way already, and wait for both
+/// outcomes: what the move did, a line each, or how far it is. Fails when either machine refused it.
+pub async fn send(order: Order, admin: &Admin, js: &jetstream::Context) -> Result<String> {
+    let Order { ant, to, machine, settings, check, ignore_missing, wait } = order;
+    let op = AdminOp::Move { to: to.clone(), settings, check, ignore_missing };
+    let order = match sent_before(js, &admin.id, &ant, machine.as_ref(), &op).await? {
+        Some(order) => order,
+        None => {
+            let machine = match machine {
+                Some(machine) => machine,
+                None => super::serving(js, &ant).await?,
+            };
+            ensure!(machine != to, "{ant} is on {to} already");
+            admin.order(machine, &ant, op)?
+        }
+    };
+    super::publish(js, &order).await?;
+    Decided::wait(js, order, wait).await?.told(check)
 }
 
 /// The last order of `op` by `admin` about `ant`, on `machine` if given, unless it ended: sent again it goes on, while

@@ -7,107 +7,31 @@
 //! letter its ant), one read of the stream per kind of subject, each starting at `--since` and stopping at
 //! `--until`; what the subjects do not tell apart is filtered on the messages read.
 
-use std::collections::{BTreeMap, BTreeSet};
+pub use ants_client::search_filter::{Search, When, bounds, matched, parse_when};
+
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::ops::ControlFlow;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use ants_client::entry::{Entry, Kind};
 use ants_daemon::stream::reading::{self, Reading};
-use ants_proto::{ChannelId, UserId, subject};
-use anyhow::{Result, bail};
+use ants_proto::subject;
+use anyhow::Result;
 use async_nats::jetstream::{self, consumer};
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, Utc};
 
 use crate::threads::thread::{self, Parser};
 
-type Time = DateTime<Utc>;
-
-/// How far before `--until` (or now) a search reads without `--since`.
-const DEFAULT_SINCE: Duration = Duration::from_hours(24);
 /// How long the line of text shown for a match may be.
 const LINE: usize = 100;
 
-/// A time bound as `--since` and `--until` take it: a duration back from now, or a time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum When {
-    Ago(Duration),
-    At(DateTime<Utc>),
+pub(crate) trait SearchIo {
+    fn filters(&self) -> Vec<String>;
+    async fn run(&self, js: &jetstream::Context, parser: Parser) -> Result<(Vec<Entry>, usize)>;
 }
-
-impl When {
-    /// The time this names, `now` being now; None for no bound (a duration of zero).
-    pub fn at(self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        match self {
-            Self::Ago(ago) if ago.is_zero() => None,
-            Self::Ago(ago) => chrono::Duration::from_std(ago).ok().and_then(|ago| now.checked_sub_signed(ago)),
-            Self::At(at) => Some(at),
-        }
-    }
-}
-
-/// Parse a time bound: a duration back from now (`90m`, `2h`, `3d`, `0` for no bound), an RFC 3339 time
-/// (`2026-11-14T09:30:00+09:00`), or a date or a date and time without an offset (`2026-11-14`,
-/// `2026-11-14 09:30`, `2026-11-14T09:30:15`), taken in UTC as `ants thread` prints times.
-pub fn parse_when(text: &str) -> Result<When, String> {
-    let text = text.trim();
-    if let Ok(ago) = ants_proto::duration::parse(text) {
-        return Ok(When::Ago(ago));
-    }
-    if let Ok(at) = DateTime::parse_from_rfc3339(text) {
-        return Ok(When::At(at.with_timezone(&Utc)));
-    }
-    for format in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M"] {
-        if let Ok(at) = NaiveDateTime::parse_from_str(text, format) {
-            return Ok(When::At(at.and_utc()));
-        }
-    }
-    if let Ok(day) = NaiveDate::parse_from_str(text, "%Y-%m-%d") {
-        return Ok(When::At(day.and_hms_opt(0, 0, 0).expect("midnight").and_utc()));
-    }
-    Err(format!(
-        "invalid time {text:?}: a duration back from now (such as 90m, 2h or 3d, 0 for no bound), an RFC 3339 time \
-         (2026-11-14T09:30:00+09:00), or a date or date and time in UTC (2026-11-14, 2026-11-14 09:30)"
-    ))
-}
-
-/// What `ants thread search` keeps: messages matching every filter set.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Search {
-    /// Only messages this ant or human sent (a human's decision on a tool request names no sender).
-    pub from: Option<UserId>,
-    /// Only messages to this ant or human: inbox messages, and the decisions and dead letters of this ant.
-    pub to: Option<UserId>,
-    /// Only posts to this channel and the mentions telling of them.
-    pub channel: Option<ChannelId>,
-    /// Only messages of these kinds; every kind when empty.
-    pub kinds: BTreeSet<Kind>,
-    /// Only messages whose text contains this, whatever the case.
-    pub grep: Option<String>,
-    /// Only messages stored at or after this.
-    pub since: Option<DateTime<Utc>>,
-    /// Only messages stored before this.
-    pub until: Option<DateTime<Utc>>,
-    /// Only the latest matches, this many.
-    pub limit: usize,
-}
-
-impl Search {
-    /// The kinds a match may be of: those asked for, less those the other filters rule out (only posts and mentions
-    /// are on a channel; posts, notes and tool requests have no recipient).
-    fn kinds(&self) -> BTreeSet<Kind> {
-        let mut kinds: BTreeSet<Kind> =
-            if self.kinds.is_empty() { Kind::MESSAGES.into_iter().collect() } else { self.kinds.clone() };
-        if self.channel.is_some() {
-            kinds.retain(|k| matches!(k, Kind::Post | Kind::Mention));
-        }
-        if self.to.is_some() {
-            kinds.retain(|k| !matches!(k, Kind::Post | Kind::Note | Kind::Approval));
-        }
-        kinds
-    }
-
+impl SearchIo for Search {
     /// The subjects read, each once: those of the kinds searched, narrowed to the sender, recipient and channel the
     /// subjects name. Tool requests come before decisions, which a request read places on its thread.
     fn filters(&self) -> Vec<String> {
@@ -144,21 +68,10 @@ impl Search {
         filters
     }
 
-    /// Whether `entry` matches every filter.
-    fn keeps(&self, kinds: &BTreeSet<Kind>, entry: &Entry) -> bool {
-        kinds.contains(&entry.kind)
-            && self.from.as_ref().is_none_or(|from| entry.from.as_ref() == Some(from))
-            && self.to.as_ref().is_none_or(|to| entry.to.as_ref() == Some(to))
-            && self.channel.as_ref().is_none_or(|channel| entry.channel.as_ref() == Some(channel))
-            && self.since.is_none_or(|since| entry.stored_at >= since)
-            && self.until.is_none_or(|until| entry.stored_at < until)
-            && self.grep.as_deref().is_none_or(|grep| entry.matchable() && matched(&entry.text, grep).is_some())
-    }
-
     /// The latest [`Self::limit`] matches among the messages `js` reads back, oldest first, and how many earlier
     /// matches the limit left out. `parser` opens sealed messages and checks the claims of messages sent for a human
     /// ([`Parser::opening`], [`Parser::checking`]).
-    pub async fn run(&self, js: &jetstream::Context, mut parser: Parser) -> Result<(Vec<Entry>, usize)> {
+    async fn run(&self, js: &jetstream::Context, mut parser: Parser) -> Result<(Vec<Entry>, usize)> {
         let start = match self.since {
             Some(since) => consumer::DeliverPolicy::ByStartTime { start_time: SystemTime::from(since).into() },
             None => consumer::DeliverPolicy::All,
@@ -188,12 +101,6 @@ impl Search {
     }
 }
 
-/// The first line of `text` containing `grep`, whatever the case.
-pub fn matched<'a>(text: &'a str, grep: &str) -> Option<&'a str> {
-    let grep = grep.to_lowercase();
-    text.lines().find(|line| line.to_lowercase().contains(&grep))
-}
-
 /// The matches as `ants thread search` prints them, one per line: time, thread, kind, route, note, message id, and
 /// the first line of text matching `grep`, else the first line.
 pub fn render(entries: &[Entry], grep: Option<&str>) -> String {
@@ -216,21 +123,6 @@ pub fn render(entries: &[Entry], grep: Option<&str>) -> String {
     out
 }
 
-/// The times `--since` and `--until` name, `now` being now: by default [`DEFAULT_SINCE`] before the end.
-pub fn bounds(since: Option<When>, until: Option<When>, now: DateTime<Utc>) -> Result<(Option<Time>, Option<Time>)> {
-    let until = until.and_then(|until| until.at(now));
-    let since = match since {
-        Some(since) => since.at(now),
-        None => until.unwrap_or(now).checked_sub_signed(chrono::Duration::from_std(DEFAULT_SINCE)?),
-    };
-    if let (Some(since), Some(until)) = (since, until)
-        && since >= until
-    {
-        bail!("--since {} is not before --until {}", thread::time(since), thread::time(until));
-    }
-    Ok((since, until))
-}
-
 /// `ants thread search`: the latest messages matching `search`, its bounds being `since` and `until` from now.
 pub async fn search(
     nats: &crate::connection::Nats<'_>,
@@ -239,7 +131,7 @@ pub async fn search(
     until: Option<When>,
     json: bool,
 ) -> Result<()> {
-    (search.since, search.until) = bounds(since, until, Utc::now())?;
+    (search.since, search.until) = bounds(since, until, Utc::now()).map_err(anyhow::Error::msg)?;
     let js = thread::connect(nats).await?;
     let keyring = crate::people::sealed::Keyring::load(nats, &js).await.map(Arc::new);
     let behalf = Arc::new(crate::people::behalf::Checker::new(nats, &js));
@@ -266,6 +158,7 @@ mod tests {
         Verdict,
     };
     use ants_test_support::user as p;
+    use std::time::Duration;
 
     use super::*;
 
@@ -294,7 +187,7 @@ mod tests {
         let day_before = (utc("2026-11-13T00:00:00Z"), utc("2026-11-14T00:00:00Z"));
         assert_eq!(bounds(None, when("2026-11-14"), now).unwrap(), day_before);
         assert_eq!(bounds(when("0"), when("1h"), now).unwrap(), (None, utc("2026-11-15T11:00:00Z")));
-        let reversed = bounds(when("1h"), when("2h"), now).unwrap_err().to_string();
+        let reversed = bounds(when("1h"), when("2h"), now).unwrap_err();
         assert_eq!(reversed, "--since 2026-11-15 11:00:00 is not before --until 2026-11-15 10:00:00");
     }
 

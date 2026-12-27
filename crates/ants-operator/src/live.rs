@@ -2,7 +2,7 @@
 //! the CLI's own connection ([`Feed`]), as `ants thread`, `ants watch` and `ants tools list --follow` read it, what
 //! was read of it ([`State`], [`History`]), the answers to tool requests, and the terminal drawn on ([`Screen`]).
 
-mod state;
+use ants_tui::live as state;
 #[cfg(test)]
 mod tests;
 
@@ -26,13 +26,13 @@ use futures::stream::{FuturesUnordered, SelectAll};
 use futures::{FutureExt as _, StreamExt as _};
 use tokio::sync::mpsc;
 
-pub use self::state::{History, State};
+pub use self::state::{Event, History, Snapshot, State, refusal};
 use crate::ants::colony;
 use crate::threads::thread::{self, Parser};
 use crate::threads::thread_meta;
 use crate::tools::{self, Update};
 pub use ants_tui::Link;
-pub use ants_tui::screen::{Screen, bracket_pastes, keyboard, warning};
+pub use ants_tui::screen::{Screen, warning};
 
 /// Log lines held while a screen opens, and written once it is restored.
 pub struct HeldLogs(());
@@ -73,13 +73,6 @@ pub fn chat_screen() -> Result<Screen> {
 const REREAD: Duration = Duration::from_secs(5);
 /// How often the colony is read.
 const COLONY_EVERY: Duration = Duration::from_secs(5);
-
-#[derive(Debug)]
-pub struct Snapshot {
-    pub entries: Vec<ColonyEntry>,
-    /// A heartbeat expiring after the read began may already have been renewed.
-    pub started: chrono::DateTime<Utc>,
-}
 
 /// Bound the whole snapshot, including fallback, even when individual requests keep making progress.
 async fn colony_snapshot(read: impl Future<Output = Result<Vec<ColonyEntry>>>) -> Result<Snapshot> {
@@ -127,31 +120,6 @@ pub fn state_with(me: &UserId, marks: Result<ThreadMarks>, since: Duration) -> R
     let mut state = State::new(me.clone(), since);
     (state.marks, state.auto_archive) = (marks, auto_archive);
     Ok(state)
-}
-
-/// What the [`Feed`] read or heard.
-#[derive(Debug)]
-pub enum Event {
-    /// The hub's JetStream answered stream info, possibly reporting an error.
-    HubReached(Result<()>),
-    /// The hub's JetStream did not answer stream info.
-    HubUnanswered,
-    /// Messages read from the stream since the last read, or why reading failed.
-    Stored(Result<Vec<Entry>>),
-    /// An ant's progress on a thread.
-    Status(StatusEvent),
-    /// Following the tool requests started (again): it reports the pending ones anew.
-    Following,
-    /// Word from following the tool requests.
-    Approval(Update),
-    /// Following the tool requests ended, and why if it failed; it starts again after a while.
-    FollowEnded(Result<()>),
-    /// The colony read, or why reading it failed.
-    Colony(Result<Snapshot>),
-    /// The history of a thread, as [`Feed::load_history`] asked.
-    History(ThreadId, Result<Vec<Entry>>),
-    /// The outcome of [`Feed::decide`] or [`Feed::allow_all`]: the line saying so, or why the decision was not stored.
-    Decided(Result<String>),
 }
 
 /// What a timeline record holding an end with no reply has in its JSON.
@@ -237,18 +205,6 @@ pub(crate) fn read_error(what: &str, e: &anyhow::Error) -> Option<String> {
         None
     } else {
         Some(format!("{what}: {e:#}"))
-    }
-}
-
-/// Why `verdict` cannot answer `request`, in the state it was last known in; None when it can.
-pub fn refusal(request: &ApprovalRequest, state: &tools::State, verdict: Verdict) -> Option<String> {
-    let id = tools::qualified(request);
-    if *state != tools::State::Pending {
-        Some(format!("request {id} is answered already"))
-    } else if !request.options.contains(&verdict) {
-        Some(format!("{} is not offered for request {id}", spelling(verdict)))
-    } else {
-        None
     }
 }
 

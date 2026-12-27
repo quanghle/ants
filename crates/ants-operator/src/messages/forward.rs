@@ -4,8 +4,8 @@
 //! ([`Envelope::origin_thread`]) as a spin-off does, so the source thread's delegation tree shows it. The recipient
 //! gets only what is forwarded: no grant to the source thread comes with it.
 
-use ants_client::entry::{Entry, Kind};
-use ants_proto::{Envelope, MAX_ATTACHMENTS, ThreadId, ThreadSummary, UserId};
+use ants_proto::{Envelope, MAX_ATTACHMENTS, UserId};
+pub(crate) use ants_tui::forward::Source;
 use anyhow::{Result, bail, ensure};
 use async_nats::jetstream;
 
@@ -13,84 +13,26 @@ use crate::messages::attachments::{self, File};
 use crate::messages::send;
 use crate::people::{humans, sealed};
 
-/// What a forward carries.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Source {
-    /// A message, post or note, quoted with its author and attachments.
-    Message(Box<Entry>),
-    /// A thread, by its TL;DR.
-    Thread(Box<ThreadSummary>),
+pub(crate) trait SourceIo {
+    fn envelope(&self, me: &humans::Me, to: UserId, note: &str) -> Envelope;
+    async fn files(
+        &self,
+        js: &jetstream::Context,
+        keyring: Option<&sealed::Keyring>,
+        extra: Vec<File>,
+    ) -> Result<Vec<File>>;
 }
-
-impl Source {
-    /// The thread forwarded from.
-    pub fn thread(&self) -> &ThreadId {
-        match self {
-            Self::Message(entry) => &entry.thread_id,
-            Self::Thread(tldr) => &tldr.thread_id,
-        }
-    }
-
-    /// Why the source cannot be forwarded, if it cannot: a message needs an author and text that opened on this
-    /// device.
-    pub fn check(&self) -> Result<()> {
-        let Self::Message(entry) = self else { return Ok(()) };
-        let what = entry.id.map_or_else(|| format!("entry {}", entry.seq), |id| format!("message {id}"));
-        ensure!(entry.kind.reopens() && !entry.forged, "{what} is no message, post or note to forward");
-        ensure!(entry.from.is_some(), "{what} names no author");
-        if entry.sealed.is_some_and(|s| s != ants_client::sealed::State::Opened) {
-            bail!("{what} is sealed and does not open on this device: there is nothing to forward");
-        }
-        Ok(())
-    }
-
-    /// The text of the new thread's first message: `note`, if any, then the source quoted with where it comes from.
-    pub fn text(&self, note: &str) -> String {
-        let (head, body, listed) = match self {
-            Self::Message(entry) => {
-                let from = entry.from.as_ref().map_or("unknown", UserId::as_str);
-                let place = match (&entry.channel, entry.kind) {
-                    (Some(channel), Kind::Post) => format!(" in #{channel}"),
-                    _ => String::new(),
-                };
-                let at = crate::threads::thread::time(entry.stored_at);
-                let head = format!("Forwarded from {from}{place} on thread {}, {at} UTC:", entry.thread_id);
-                let listed = entry.attachments.iter().map(|l| format!("📎 {} (attached)", l.attachment.name)).collect();
-                (head, entry.text.as_str(), listed)
-            }
-            Self::Thread(tldr) => {
-                let at = crate::threads::thread::time(tldr.at);
-                (
-                    format!("Forwarded thread {}, its TL;DR by {}, {at} UTC:", tldr.thread_id, tldr.by),
-                    tldr.text.as_str(),
-                    Vec::new(),
-                )
-            }
-        };
-        let quoted: Vec<String> = body
-            .trim_end()
-            .lines()
-            .map(str::to_owned)
-            .chain(listed)
-            .map(|l| format!("> {l}").trim_end().to_owned())
-            .collect();
-        let forwarded = format!("{head}\n{}", quoted.join("\n"));
-        match note.trim() {
-            "" => forwarded,
-            note => format!("{note}\n\n{forwarded}"),
-        }
-    }
-
+impl SourceIo for Source {
     /// The new thread's first message from `me` to `to`, with `note`: owned by `me`, a human, and linked to the source
     /// thread.
-    pub fn envelope(&self, me: &humans::Me, to: UserId, note: &str) -> Envelope {
+    fn envelope(&self, me: &humans::Me, to: UserId, note: &str) -> Envelope {
         send::ask_envelope(me, None, to, self.text(note)).with_origin_thread(Some(self.thread().clone()))
     }
 
     /// The attachments of a forwarded message, read and opened with `keyring` as `ants attachment get` does, to store
     /// again for the new message under its own handles ([`ants_daemon::files::reference`]); then `extra`, those attached
     /// besides, each with an id of its own ([`ants_daemon::files::distinct`]). At most [`MAX_ATTACHMENTS`] in all.
-    pub async fn files(
+    async fn files(
         &self,
         js: &jetstream::Context,
         keyring: Option<&sealed::Keyring>,
@@ -119,8 +61,9 @@ impl Source {
 
 #[cfg(test)]
 mod tests {
-    use ants_client::entry::Entry;
+    use ants_client::entry::{Entry, Kind};
     use ants_proto::{Attachment, AttachmentHandle, AttachmentScope, Uuid};
+    use ants_proto::{ThreadId, ThreadSummary};
     use ants_test_support::user as p;
     use chrono::TimeZone as _;
 

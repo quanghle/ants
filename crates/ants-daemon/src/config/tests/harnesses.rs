@@ -2,6 +2,7 @@
 //! fallbacks, and the messenger each of them runs.
 
 use super::*;
+use crate::harness;
 
 #[test]
 fn the_top_level_harness_is_the_default_one_and_runs_the_builtin_messenger() {

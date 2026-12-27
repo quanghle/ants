@@ -40,13 +40,7 @@ impl Attach {
     }
 }
 
-/// A file to attach: its reference, its id derived from it ([`files::attachment_id`]), and its bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct File {
-    pub attachment: Attachment,
-    pub bytes: Vec<u8>,
-}
-
+pub use ants_tui::attachments::File;
 /// Read the files at `paths` to attach to one message: at most [`MAX_ATTACHMENTS`], each read with [`read`], each with
 /// an id of its own ([`files::distinct`]).
 pub fn read_all(paths: &[PathBuf]) -> Result<Vec<File>> {
@@ -82,16 +76,6 @@ pub fn read(path: &Path) -> Result<File> {
     file.take(MAX_ATTACHMENT_SIZE + 1).read_to_end(&mut bytes).with_context(|| format!("reading {shown}"))?;
     ensure!(bytes.len() as u64 <= MAX_ATTACHMENT_SIZE, too_big(bytes.len() as u64));
     let attachment = files::reference(name, guess_mime(name), &bytes).with_context(|| format!("attaching {shown}"))?;
-    Ok(File { attachment, bytes })
-}
-
-/// `text` to attach as the file `name`, of at most [`MAX_ATTACHMENT_SIZE`] bytes, of the media type its name gives.
-pub fn text(name: &str, text: &str) -> Result<File> {
-    let len = text.len() as u64;
-    let (shown, max) = sizes(len, MAX_ATTACHMENT_SIZE);
-    ensure!(len <= MAX_ATTACHMENT_SIZE, "{name} would be {shown}: an attachment is at most {max}");
-    let bytes = text.as_bytes().to_vec();
-    let attachment = files::reference(name, guess_mime(name), &bytes).with_context(|| format!("attaching {name}"))?;
     Ok(File { attachment, bytes })
 }
 

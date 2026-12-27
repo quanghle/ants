@@ -5,15 +5,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use ants_proto::{ChannelId, Reaction, ThreadId, UserId, Uuid};
 use ants_tui::host::{Command, Host, Opening, Part, Read, Request, Update, Wanted};
 
-pub use ants_daemon::records::links::Passed;
-
-#[cfg(test)]
-pub(super) fn unanswered() -> anyhow::Error {
-    use async_nats::jetstream::context::{GetStreamError, GetStreamErrorKind, RequestError, RequestErrorKind};
-    let e = GetStreamError::with_source(GetStreamErrorKind::Request, RequestError::new(RequestErrorKind::NoResponders));
-    anyhow::Error::from(e).context("opening bucket ants_channels")
-}
-
 use super::exec::{self, Exec, Finished};
 use super::model::Action;
 use super::reads::{self, Reads};
@@ -44,12 +35,34 @@ pub struct BusHost {
     me: UserId,
 }
 
-pub enum BusRead {
-    Feed(live::Event),
-    History(ThreadId, anyhow::Result<Vec<ants_client::entry::Entry>>, Opening),
-    Read(reads::Read),
-    Finished(Finished),
-    Viewed(ViewEvent),
+pub use ants_tui::host::BusRead;
+
+fn classified<T>(result: anyhow::Result<T>) -> anyhow::Result<T> {
+    result.map_err(|e| if ants_daemon::bus::unanswered(&e) { e.context(ants_tui::live::Unanswered) } else { e })
+}
+
+fn classify(value: BusRead) -> BusRead {
+    use ants_tui::live::Event;
+    use ants_tui::reads::Read;
+    match value {
+        BusRead::Feed(event) => BusRead::Feed(match event {
+            Event::HubReached(result) => Event::HubReached(classified(result)),
+            Event::Stored(result) => Event::Stored(classified(result)),
+            Event::FollowEnded(result) => Event::FollowEnded(classified(result)),
+            Event::Colony(result) => Event::Colony(classified(result)),
+            other => other,
+        }),
+        BusRead::History(thread, result, opening) => BusRead::History(thread, classified(result), opening),
+        BusRead::Read(read) => BusRead::Read(match read {
+            Read::Marker(result) => Read::Marker(classified(result)),
+            Read::ChannelMarkers(result) => Read::ChannelMarkers(classified(result)),
+            Read::Directory(result) => Read::Directory(classified(result)),
+            Read::Teams(result) => Read::Teams(classified(result)),
+            Read::BoardsFailed(error) => Read::BoardsFailed(classified::<()>(Err(error)).unwrap_err()),
+            other => other,
+        }),
+        other => other,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -102,6 +115,7 @@ impl BusHost {
     }
 
     fn completed(&mut self, ids: Vec<Uuid>, result: Result<(), String>, detail: BusRead) -> Update<Read<BusRead>> {
+        let detail = classify(detail);
         let refresh = match &detail {
             BusRead::Read(reads::Read::Marked(..) | reads::Read::OpenMarked(..) | reads::Read::Unmarked(..)) => {
                 vec![Part::Inbox]
@@ -301,6 +315,53 @@ pub enum BusCommand {
     View(Action),
 }
 
+impl ants_tui::host::BusHost for BusHost {
+    fn connected(&self) -> ants_tui::Link {
+        if self.feed.connected() { ants_tui::Link::Connected } else { ants_tui::Link::Down(chrono::Utc::now()) }
+    }
+    fn cards(&mut self, model: &ants_tui::model::Model) {
+        self.watched.cards.threads(&model.data.live.order);
+    }
+    fn watch_views(&mut self, model: &mut ants_tui::model::Model) {
+        self.watched.watch(model);
+    }
+    fn redraw_images(&mut self, model: &mut ants_tui::model::Model) {
+        self.watched.redraw_images(model);
+    }
+    fn refresh(&mut self) {
+        self.feed.refresh();
+        self.reads.refresh();
+        self.watched.refresh();
+    }
+    fn refresh_history(&mut self, thread: ThreadId) {
+        self.refresh_history(thread);
+    }
+    fn read_directory(&mut self) {
+        self.reads.read_directory();
+    }
+    fn read_boards(&mut self) {
+        self.reads.read_boards();
+    }
+    fn action(&mut self, action: Action) {
+        self.action(action);
+    }
+    fn watch(&mut self, wanted: &[Wanted]) {
+        Host::watch(self, wanted);
+    }
+    fn start(&mut self, command: Command<exec::Job>) {
+        self.start(command);
+    }
+    fn next(&mut self) -> impl Future<Output = Update<Read<BusRead>>> {
+        Host::next(self)
+    }
+    fn typed_keys(&self) -> Vec<ratatui::crossterm::event::KeyEvent> {
+        crate::tty::typed_keys()
+    }
+    fn held_log(&self) -> Option<String> {
+        crate::messages::progress::last_held_log()
+    }
+}
+
 fn pop<K: Eq + std::hash::Hash>(pending: &mut Pending<K>, key: &K) -> Option<Vec<Uuid>> {
     let ids = pending.get_mut(key)?;
     let id = ids.pop_front()?;
@@ -465,7 +526,7 @@ impl Host for BusHost {
         } else {
             self.wanted.get(&part).copied().unwrap_or(Opening(0))
         };
-        Update::Read { part, opening, value: Read::Value(value) }
+        Update::Read { part, opening, value: Read::Value(classify(value)) }
     }
 }
 
@@ -512,11 +573,26 @@ mod tests {
     use crate::tui::test_support::{model, post};
     use crate::tui::{nav, thread};
 
+    #[test]
+    fn real_unanswered_errors_are_classified_without_hiding_textual_failures() {
+        use async_nats::jetstream::context::{GetStreamError, GetStreamErrorKind, RequestError, RequestErrorKind};
+        let real =
+            GetStreamError::with_source(GetStreamErrorKind::Request, RequestError::new(RequestErrorKind::NoResponders));
+        let real = anyhow::Error::from(real).context("opening bucket ants_channels");
+        assert!(ants_tui::live::read_error("channels", &classified::<()>(Err(real)).unwrap_err()).is_none());
+        let text = anyhow::anyhow!("real timeout in application");
+        assert!(
+            ants_tui::live::read_error("channels", &classified::<()>(Err(text)).unwrap_err())
+                .unwrap()
+                .contains("real timeout")
+        );
+    }
+
     async fn host(server: &crate::test_support::Server) -> BusHost {
         use crate::connection::Nats;
         use crate::tui::{
-            ant, cards, catchup, credentials, faces, held, images, mcp, memories, milestones, people, search, settings,
-            steps, tree,
+            cards, catchup, credentials, faces, held, images, mcp, memories, milestones, people, search, settings,
+            steps,
         };
         let me = user("alice");
         let creds = server.creds_as(&me, ants_proto::Role::Human);
@@ -548,9 +624,9 @@ mod tests {
             acts: super::super::acts::Acts::new(js.clone(), None, me.clone(), Err(anyhow::anyhow!("unused"))),
             people: people::Io::new(js.clone()),
             searches: search::Searches::new(js.clone(), None, None),
-            trees: tree::Io::new(js.clone(), None, me.clone()),
+            trees: crate::tui::tree_io::Io::new(js.clone(), None, me.clone()),
             steps: steps::Io::new(js.clone()),
-            ants: ant::Io::new(js.clone(), None, me.clone()),
+            ants: crate::tui::ant_io::Io::new(js.clone(), None, me.clone()),
             memories: memories::Io::new(&nats, js.clone()),
             mcp: mcp::Io::new(&nats, js.clone()),
             settings: settings::Io::new(&nats, js.clone()),

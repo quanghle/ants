@@ -1,18 +1,17 @@
 //! `ants ant add NAME --on MACHINE`: the add order ([`AdminOp::Add`]) to the daemon of a machine, which has the ant's
 //! key signed by `ants signer` on the order and appends its `[[ant]]` table with the settings given.
 
-use std::path::PathBuf;
 use std::time::Duration;
 
-use ants_daemon::config::{self, Ant};
 use ants_proto::{AdminOp, Machine, UserId};
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Result, bail};
 use async_nats::jetstream;
 use serde_json::{Map, Value};
 
 use super::{Admin, Sent};
 use crate::connection::Nats;
 use crate::serve::AntOptions;
+pub use ants_tui::orders::add::settings;
 
 /// The arguments of `ants ant add`, which `/add` of `ants chat` takes too.
 #[derive(clap::Args, Debug)]
@@ -26,21 +25,6 @@ pub struct Args {
     /// How long to wait for the daemon's outcome (a duration such as 90s, 10m or 1h).
     #[arg(long, value_name = "DURATION", default_value = "3m", value_parser = ants_proto::duration::parse)]
     pub wait: Duration,
-}
-
-/// The settings of an `[[ant]]` table named `name` that `options` give, as an add or clone order carries them: no
-/// name, and a workdir only when given.
-pub fn settings(name: &UserId, options: &AntOptions) -> Result<Map<String, Value>> {
-    let ant = options.apply(Ant::new(name.clone(), PathBuf::new()));
-    let entry = config::entry(&ant)?;
-    let parsed: toml::Table = toml::from_str(&entry).context("the settings given")?;
-    let table = parsed.get("ant").and_then(|ants| ants.as_array()?.first()?.as_table().cloned()).unwrap_or_default();
-    let Value::Object(mut settings) = serde_json::to_value(table)? else { bail!("the settings are no table") };
-    settings.remove("name");
-    if settings.get("workdir").and_then(Value::as_str) == Some("") {
-        settings.remove("workdir");
-    }
-    Ok(settings)
 }
 
 /// `ants ant add`: send the order and wait up to `wait` for its outcome.

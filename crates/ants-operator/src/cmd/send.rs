@@ -1,5 +1,6 @@
 //! `ants ask`, `ants post`, `ants notes`, `ants react`, `ants answer` and `ants reply`: what the CLI's human sends.
 
+use crate::threads::thread::PickIo;
 use ants_client::attachments::listed_on;
 use ants_client::inbox::ParseError;
 use ants_client::sending::Addressed;
@@ -20,6 +21,7 @@ use clap_complete::engine::{ArgValueCandidates, ArgValueCompleter};
 
 use crate::cli::{Replies, Sending};
 use crate::connection::Nats;
+use crate::messages::forward::SourceIo;
 use crate::messages::send::{
     OUTBOX, Picks, Posting, Quoted, Recipient, answering, ask_envelope, check_fits, deliver, notes_posted, post_notes,
     reacted_line, unaddressed,

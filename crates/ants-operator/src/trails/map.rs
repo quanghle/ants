@@ -6,6 +6,7 @@
 //! the run took; `ants trail map pin|ban|unpin` marks an edge; `ants trail place retire|restore` takes a place off the
 //! map's searches and puts it back.
 
+pub(crate) use ants_tui::trails::map::{EdgeName, MapArgs, MapCommand, PlaceCommand};
 use std::fmt::Write as _;
 
 use ants_client::trails::map::proposals::{self, Proposed};
@@ -13,8 +14,8 @@ use ants_client::trails::map::{self as listing, Leaving, Listed};
 use ants_daemon::records::direct_kv::{DirectKv, Lookup};
 use ants_proto::{
     CreditSource, EdgeMark, JsDomain, MAX_CREDIT_WHY, MapCredit, MapEdge, MapMark, MapRecord, Place, PlaceRetired,
-    RatingOutcome, SavedTrail, TRAIL_MAP_BUCKET, TrailMap, TrailName, TrailRun, UserId, fork_tip_key, is_outcome_name,
-    leg_place, subject, trail_map_mark_key, trail_map_retired_key, trail_places,
+    RatingOutcome, SavedTrail, TRAIL_MAP_BUCKET, TrailMap, TrailName, TrailRun, UserId, fork_tip_key, leg_place,
+    subject, trail_map_mark_key, trail_map_retired_key, trail_places,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_nats::jetstream;
@@ -31,92 +32,6 @@ const EXCERPT: usize = 100;
 const PROPOSAL_EXCERPT: usize = 300;
 /// How often `ants trail credit` reads the human's credit of a run again while other credits of it are stored.
 const CREDIT_TRIES: usize = 8;
-
-/// `ants trail map`: which edges it lists.
-#[derive(clap::Args, Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct MapArgs {
-    /// Only the edges leaving this place, `trail@waypoint` or `trail`, or `start` for the start of runs, with their
-    /// latest reasons, the places they enter and the tips left at that fork.
-    #[arg(value_name = "PLACE")]
-    pub(crate) place: Option<Leaving>,
-    /// Only the edges taken after the place left ended with this outcome.
-    #[arg(long, value_name = "OUTCOME", value_parser = outcome)]
-    pub(crate) outcome: Option<String>,
-}
-
-/// An edge as `ants trail map pin|ban|unpin` names it: by its id, or by the places it leaves and enters and the
-/// outcome between.
-#[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
-pub(crate) struct EdgeName {
-    /// The edge's id, as `ants trail map` lists it; or, with TO, the place it leaves: `trail@waypoint`, `trail`, or
-    /// `start` for the start of runs.
-    #[arg(value_name = "EDGE")]
-    pub(crate) edge: String,
-    /// The place the edge enters, after the place it leaves.
-    #[arg(value_name = "TO")]
-    pub(crate) to: Option<Place>,
-    /// With TO, the outcome the place left ended with; none for an edge of moves naming none.
-    #[arg(long, value_name = "OUTCOME", requires = "to", value_parser = outcome)]
-    pub(crate) outcome: Option<String>,
-}
-
-/// `ants trail map pin|ban|unpin`.
-#[derive(clap::Subcommand, Debug, Clone, PartialEq, Eq)]
-pub(crate) enum MapCommand {
-    /// Pin an edge of the trail map: searches (find_trails with from) and navigators rank it first, whatever its
-    /// credits; pinning it again replaces the mark, a ban too. An edge no run took yet may be pinned by FROM TO,
-    /// places of the colony's saved trails. Needs a human's credentials.
-    Pin {
-        #[command(flatten)]
-        edge: EdgeName,
-        /// Why, in a line: at most 500 characters.
-        #[arg(long, value_name = "TEXT")]
-        why: Option<String>,
-    },
-    /// Ban an edge of the trail map: searches and navigators rank it last, whatever its credits; banning it again
-    /// replaces the mark, a pin too. Needs a human's credentials.
-    Ban {
-        #[command(flatten)]
-        edge: EdgeName,
-        /// Why, in a line: at most 500 characters.
-        #[arg(long, value_name = "TEXT")]
-        why: Option<String>,
-    },
-    /// Lift the pin or the ban of an edge of the trail map: it ranks by its credits again. Needs a human's credentials.
-    Unpin {
-        #[command(flatten)]
-        edge: EdgeName,
-    },
-}
-
-/// `ants trail place retire|restore`.
-#[derive(clap::Subcommand, Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PlaceCommand {
-    /// Retire a place of the trail map: searches and navigators offer it no more, neither the edges into it nor as a
-    /// start, while `ants trail map` still lists them, marked; runs whose scripts go there still do. Retiring it again
-    /// replaces the reason. Needs a human's credentials.
-    Retire {
-        /// The place, `trail@waypoint` or `trail`, of a trail the colony saved.
-        place: Place,
-        /// Why, in a line: at most 500 characters.
-        #[arg(long, value_name = "TEXT")]
-        why: Option<String>,
-    },
-    /// Restore a place retired: searches and navigators offer it again. Needs a human's credentials.
-    Restore {
-        /// The place, `trail@waypoint` or `trail`.
-        place: Place,
-    },
-}
-
-/// An outcome's name, as `--outcome` takes it.
-fn outcome(name: &str) -> Result<String, String> {
-    if is_outcome_name(name) {
-        Ok(name.to_owned())
-    } else {
-        Err(format!("{name:?} is no outcome's name: letters, digits, '-' and '_'"))
-    }
-}
 
 /// The map as the bucket holds it at `now`.
 pub(crate) async fn read(js: &jetstream::Context, now: DateTime<Utc>) -> Result<TrailMap> {

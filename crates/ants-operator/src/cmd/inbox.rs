@@ -1,5 +1,6 @@
 //! `ants inbox`: the messages to the CLI's human.
 
+use crate::threads::thread::PickIo;
 use ants_daemon::delivery::dead;
 use ants_daemon::records::reactions;
 use std::collections::BTreeMap;

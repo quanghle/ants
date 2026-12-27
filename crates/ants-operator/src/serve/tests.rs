@@ -8,6 +8,7 @@ use ants_daemon::config::builtins::Elsewhere;
 use ants_daemon::{Harnesses, config};
 use clap::Parser;
 
+use super::selection::AntOptionsIo;
 use super::selection::{Listed, Source, pick, source};
 use super::*;
 

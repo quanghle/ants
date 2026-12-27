@@ -1,46 +1,22 @@
-//! What the thread view changes and reads of the open thread besides its messages: pinning, muting, archiving,
-//! snoozing on home and marking it done for the human, as `ants thread pin|mute|archive|done` do, and reading every while what the side
-//! panel shows of it: those marks, and what its ants spent.
-
-use std::collections::{BTreeMap, VecDeque};
-use std::rc::Rc;
-use std::time::Duration;
-
-use ants_daemon::records::direct_kv::DirectKv;
-use ants_proto::{JsDomain, LogSeq, SESSIONS_BUCKET, ThreadDone, ThreadId, ThreadMarks, UserId};
-use anyhow::Result;
-use async_nats::jetstream;
-use chrono::{DateTime, Utc};
-use futures::FutureExt as _;
-use futures::future::LocalBoxFuture;
-
+//! The native bus adapter for the chat acts view.
 use crate::ants::spend;
-use crate::ants::spend::ThreadReport;
 use crate::live::maybe;
 use crate::people::quiet;
 use crate::threads::thread_meta::{self, Meta};
-
-/// How often the open thread's marks and spend are read.
-const ABOUT_EVERY: Duration = Duration::from_secs(10);
-
+use ants_daemon::records::direct_kv::DirectKv;
+use ants_proto::{JsDomain, LogSeq, SESSIONS_BUCKET, ThreadId, UserId};
+pub use ants_tui::acts::About;
+pub use ants_tui::acts::Acted;
 pub use ants_tui::model::Change;
-
-/// What the side panel shows of a thread besides its messages.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct About {
-    pub marks: ThreadMarks,
-    /// Until when its notices are held back.
-    pub muted: Option<DateTime<Utc>>,
-    pub done: Option<ThreadDone>,
-    /// What each ant on it spent since a human's last message there; None when that could not be read.
-    pub spend: Option<Vec<ThreadReport>>,
-}
-
-/// Something done or read.
-pub enum Acted {
-    About(ThreadId, Result<About>),
-    Changed(ThreadId, Change, Result<bool>),
-}
+use anyhow::Result;
+use async_nats::jetstream;
+use chrono::Utc;
+use futures::FutureExt as _;
+use futures::future::LocalBoxFuture;
+use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
+use std::time::Duration;
+const ABOUT_EVERY: Duration = Duration::from_secs(10);
 
 /// A change to make: the thread, the change, and the sequence of its last message, post or note.
 type Pending = (ThreadId, Change, u64);

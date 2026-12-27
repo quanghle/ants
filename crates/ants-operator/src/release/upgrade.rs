@@ -13,14 +13,7 @@ use crate::reload::FileId;
 /// (`RestartForceExitStatus`); launchd's `KeepAlive` restarts on any unsuccessful exit.
 const EXIT_CODE: i32 = 75;
 
-#[derive(clap::Args, Debug, Clone)]
-pub struct UpgradeArgs {
-    /// Check this often whether the ants executable was replaced (as by `cargo install`) and, once the new one is in
-    /// place, exit with status 75 for the service manager to start it (a duration such as 30s or 5m; 0 never checks).
-    #[arg(long, value_name = "DURATION", env = "ANTS_UPGRADE_CHECK", default_value = "30s",
-          value_parser = ants_proto::duration::parse)]
-    pub upgrade_check: Duration,
-}
+pub use ants_tui::cmd::channel::UpgradeArgs;
 
 /// The executable this process runs, as found at its path at start. On Linux the running executable's own path ends
 /// in ` (deleted)` once it was replaced, so the path is looked up once and the file found there later compared.

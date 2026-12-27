@@ -15,7 +15,7 @@ use ants_proto::{CHANNELS_BUCKET, COLONY_BUCKET, JsDomain, STREAM, UserId};
 use anyhow::{Result, anyhow};
 use async_nats::jetstream;
 use clap::CommandFactory as _;
-use clap_complete::engine::CompletionCandidate;
+use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
 use clap_complete::env::CompleteEnv;
 use futures::TryStreamExt as _;
 
@@ -38,7 +38,55 @@ pub fn run(shell: Option<Shell>, install: bool) -> Result<()> {
 
 /// When a script asks for completions, print them and exit; otherwise return. Runs before anything else may print.
 pub fn answer() {
-    CompleteEnv::with_factory(crate::cli::Cli::command).var(VAR).complete();
+    CompleteEnv::with_factory(command).var(VAR).complete();
+}
+
+type Dynamic = (&'static [&'static str], &'static str, fn() -> Vec<CompletionCandidate>);
+const DYNAMIC: &[Dynamic] = &[
+    (&["assistant", "set"], "ant", ants),
+    (&["assistant", "key"], "ant", ants),
+    (&["board", "create"], "team", teams),
+    (&["board", "create"], "channel", channels),
+    (&["board", "set"], "team", teams),
+    (&["board", "set"], "channel", channels),
+    (&["colony", "use"], "name", colonies),
+    (&["colony", "remove"], "name", colonies),
+    (&["channel", "create"], "members", ants),
+    (&["channel", "create"], "messenger", ants),
+    (&["channel", "create"], "owner", ants),
+    (&["channel", "set"], "channel", channels),
+    (&["channel", "set"], "members", ants),
+    (&["channel", "set"], "messenger", ants),
+    (&["channel", "set"], "owner", ants),
+    (&["channel", "add"], "channel", channels),
+    (&["channel", "add"], "users", ants),
+    (&["channel", "remove"], "channel", channels),
+    (&["channel", "remove"], "users", ants),
+    (&["channel", "read"], "channel", channels),
+    (&["channel", "read"], "thread", threads),
+    (&["channel", "delete"], "channel", channels),
+    (&["channel", "notify"], "channel", channels),
+];
+
+fn command() -> clap::Command {
+    let mut command = crate::cli::Cli::command();
+    for &(path, arg, candidates) in DYNAMIC {
+        command = candidates_at(command, path, arg, candidates);
+    }
+    command
+}
+
+fn candidates_at(
+    command: clap::Command,
+    path: &[&str],
+    arg: &'static str,
+    candidates: fn() -> Vec<CompletionCandidate>,
+) -> clap::Command {
+    if let Some((name, rest)) = path.split_first() {
+        command.mut_subcommand(*name, |sub| candidates_at(sub, rest, arg, candidates))
+    } else {
+        command.mut_args(|a| if a.get_id() == arg { a.add(ArgValueCandidates::new(candidates)) } else { a })
+    }
 }
 
 /// The ants of the config file and the colony, and the messenger.
@@ -288,6 +336,32 @@ fn lookup<T>(find: impl AsyncFnOnce(&jetstream::Context, &UserId) -> Result<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notify_completes_its_channel() {
+        let mut root = command();
+        root.clone().debug_assert();
+        root.build();
+        let channel = root.find_subcommand("channel").unwrap().find_subcommand("notify").unwrap();
+        let positional =
+            channel.get_positionals().map(|arg| (arg.get_id().as_str(), arg.get_index())).collect::<Vec<_>>();
+        assert_eq!(positional, [("channel", Some(1)), ("level", Some(2))]);
+    }
+
+    #[test]
+    fn every_dynamic_row_names_an_argument_with_value_candidates() {
+        let root = command();
+        for &(path, name, _) in DYNAMIC {
+            let sub = path.iter().fold(&root, |command, name| {
+                command.find_subcommand(*name).unwrap_or_else(|| panic!("missing command {path:?}"))
+            });
+            let arg = sub
+                .get_arguments()
+                .find(|arg| arg.get_id() == name)
+                .unwrap_or_else(|| panic!("missing argument {name} on {path:?}"));
+            assert!(arg.get::<ArgValueCandidates>().is_some(), "missing value candidates for {name} on {path:?}");
+        }
+    }
 
     fn words(line: &str) -> Vec<String> {
         line.split(' ').map(str::to_owned).collect()

@@ -6,6 +6,7 @@ use ants_client::entry::{Entry, Kind};
 use ants_proto::{BoardPrefix, ChannelId, MilestoneId, ThreadId, UserId, Uuid};
 
 use crate::Link;
+pub use ants_proto::links::Passed;
 
 /// A part's opening, changed when it is closed and reopened or is gone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -430,6 +431,34 @@ pub mod scripted {
                 std::future::pending().await
             }
         }
+    }
+}
+
+pub enum BusRead {
+    Feed(crate::live::Event),
+    History(ThreadId, anyhow::Result<Vec<Entry>>, Opening),
+    Read(crate::reads::Read),
+    Finished(crate::exec::Finished),
+    Viewed(crate::watched::ViewEvent),
+}
+pub trait BusHost {
+    fn connected(&self) -> crate::Link;
+    fn cards(&mut self, model: &crate::model::Model);
+    fn watch_views(&mut self, model: &mut crate::model::Model);
+    fn redraw_images(&mut self, model: &mut crate::model::Model);
+    fn refresh(&mut self);
+    fn refresh_history(&mut self, thread: ThreadId);
+    fn read_directory(&mut self);
+    fn read_boards(&mut self);
+    fn action(&mut self, action: crate::model::Action);
+    fn watch(&mut self, wanted: &[Wanted]);
+    fn start(&mut self, command: Command<crate::exec::Job>);
+    fn next(&mut self) -> impl Future<Output = Update<Read<BusRead>>>;
+    fn typed_keys(&self) -> Vec<ratatui::crossterm::event::KeyEvent> {
+        Vec::new()
+    }
+    fn held_log(&self) -> Option<String> {
+        None
     }
 }
 
