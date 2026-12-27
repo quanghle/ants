@@ -451,7 +451,9 @@ If the server refuses the signed deletion, the accounts stay on it, dead (no con
 Build with `--features host`. Run the signer under a dedicated Unix user with a separate state directory. The signer
 keeps both account keys for each hosted colony in `signer.db`, a SQLite database in WAL mode with full syncs.
 The database stores each seed encrypted with a colony-specific data key. The seed and data key are loaded only
-for the operation that needs them. The separate `signer.kek` file holds the initial wrapping key.
+for the operation that needs them. The separate `signer.kek` file holds the initial wrapping key. The adjacent
+`signer.db.lock` holds an exclusive lock: a second signer cannot open the same database while the first is running
+or has in-flight work. Use a distinct state directory for each signer shard.
 
 ```toml
 socket = "/run/ants-hosted-signer/rpc.sock"

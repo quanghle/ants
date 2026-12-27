@@ -39,6 +39,49 @@ impl Drop for Scratch {
 }
 
 #[tokio::test]
+async fn database_lock_excludes_reopens_until_the_last_store_and_in_flight_work_are_gone() {
+    let dir = Scratch::new();
+    let db_path = dir.0.join("signer.db");
+    let key_path = dir.0.join("signer.kek");
+    let store = dir.db().await;
+    let clone = store.clone();
+    drop(store);
+    let error = db::Store::open(&db_path, key_path.clone()).await.err().unwrap();
+    assert!(error.to_string().contains("locking"), "{error:#}");
+
+    let (started, start) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let work = tokio::spawn(async move {
+        clone
+            .run(move |conn, _| {
+                started.send(()).unwrap();
+                wait.recv().unwrap();
+                conn.query_row("SELECT count(*) FROM colonies", [], |row| row.get::<_, u32>(0))?;
+                Ok(())
+            })
+            .await
+    });
+    start.await.unwrap();
+    let error = db::Store::open(&db_path, key_path.clone()).await.err().unwrap();
+    assert!(error.to_string().contains("locking"), "{error:#}");
+    release.send(()).unwrap();
+    work.await.unwrap().unwrap();
+
+    for _ in 0..50 {
+        let store = db::Store::open(&db_path, key_path.clone()).await.unwrap();
+        let clone = store.clone();
+        let error = db::Store::open(&db_path, key_path.clone()).await.err().unwrap();
+        assert!(error.to_string().contains("locking"), "{error:#}");
+        drop(store);
+        let error = db::Store::open(&db_path, key_path.clone()).await.err().unwrap();
+        assert!(error.to_string().contains("locking"), "{error:#}");
+        clone.run(|_, _| Ok(())).await.unwrap();
+        drop(clone);
+    }
+    db::Store::open(&db_path, key_path).await.unwrap();
+}
+
+#[tokio::test]
 async fn envelope_rewrap_survives_restart_but_colony_and_kind_substitution_fail() {
     let dir = Scratch::new();
     let db = dir.db().await;

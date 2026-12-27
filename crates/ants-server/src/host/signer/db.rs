@@ -105,24 +105,43 @@ pub(super) struct Store {
     key: Arc<Mutex<Kek>>,
     kek_file: PathBuf,
     ready: Arc<tokio::sync::Semaphore>,
-    lock: Arc<File>,
+    lock: Arc<Lock>,
+}
+
+struct Lock(File);
+
+impl Lock {
+    fn open(path: &Path) -> Result<Self> {
+        let mut lock_path = path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .mode(0o600)
+            .open(&lock_path)?;
+        ensure!(file.metadata()?.is_file(), "signer database lock is not a regular file");
+        file.try_lock().map_err(|error| anyhow!("locking {}: {error}", path.display()))?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // A forked child can briefly inherit the descriptor. Explicitly unlock so it cannot retain the lock
+        // after the last owner in this process drops it.
+        if let Err(error) = self.0.unlock() {
+            tracing::warn!(%error, "unlocking hosted signer database");
+        }
+    }
 }
 
 impl Store {
     pub(super) async fn open(db: &Path, key: PathBuf) -> Result<Self> {
         let path = db.to_path_buf();
         let (conn, lock) = tokio::task::spawn_blocking(move || {
-            let mut lock_path = path.as_os_str().to_owned();
-            lock_path.push(".lock");
-            let lock = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .mode(0o600)
-                .open(&lock_path)?;
-            ensure!(lock.metadata()?.is_file(), "signer database lock is not a regular file");
-            lock.try_lock().map_err(|error| anyhow!("locking {}: {error}", path.display()))?;
+            let lock = Lock::open(&path)?;
             Ok::<_, anyhow::Error>((Db::open_with_schema(&path, SCHEMA)?, lock))
         })
         .await??;
@@ -348,4 +367,27 @@ pub(super) fn delete(conn: &mut Connection, id: &str) -> Result<()> {
         tx.execute("DELETE FROM colonies WHERE colony_id=?1", [id])?;
     }
     Ok(tx.commit()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use ants_test_support::{remove_scratch, scratch_dir};
+
+    use super::*;
+
+    #[test]
+    fn dropping_the_last_lock_owner_releases_it_even_if_a_descriptor_was_inherited() {
+        let dir = scratch_dir("hosted-signer-lock");
+        let path = dir.join("signer.db");
+        let lock = Lock::open(&path).unwrap();
+        let inherited = lock.0.try_clone().unwrap();
+        assert!(Lock::open(&path).is_err());
+        drop(lock);
+
+        let reopened = Lock::open(&path).unwrap();
+        assert!(Lock::open(&path).is_err());
+        drop(reopened);
+        drop(inherited);
+        remove_scratch(&dir);
+    }
 }
