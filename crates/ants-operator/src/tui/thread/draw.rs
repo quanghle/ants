@@ -58,6 +58,9 @@ impl Page {
         if self.history.loading {
             lines.push(Line::styled("reading the thread…", style::dim()));
         }
+        if self.history.gone {
+            lines.push(Line::styled("no longer allowed to read this thread", style::dim()));
+        }
         let marked = self.attached().map(|e| (e.seq, self.mark.at(e.seq, e.attachments.len())));
         let busy = data.live.progress.contains_key(thread);
         let shown = Shown {

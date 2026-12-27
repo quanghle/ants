@@ -109,6 +109,14 @@ impl Calls {
         &self.ends
     }
 
+    pub fn has_call(&self, ant: &UserId, message: Uuid, id: &str) -> bool {
+        self.calls.iter().any(|call| call.ant == *ant && call.message == Some(message) && call.id == id)
+    }
+
+    pub fn has_end(&self, ant: &UserId, message: Uuid) -> bool {
+        self.ends.iter().any(|end| end.ant == *ant && end.message == message)
+    }
+
     /// Take a status update: a tool update starts a call or changes the one of its ant and id not ended yet.
     pub fn status(&mut self, event: &StatusEvent) {
         let StatusUpdate::Tool { id, title, tool_kind, status, paths } = &event.update else { return };
@@ -254,6 +262,27 @@ impl Threads {
     pub fn stored(&mut self, entry: &Entry) {
         self.of(&entry.thread_id).stored(entry);
     }
+
+    /// Forget the timeline of a thread whose right was revoked.
+    pub fn gone(&mut self, thread: &ThreadId) {
+        self.0.remove(thread);
+    }
+
+    /// Drop a timeline row when no part still holds it.
+    pub fn remove(&mut self, entry: &Entry) {
+        let Some(calls) = self.0.get_mut(&entry.thread_id) else { return };
+        match entry.kind {
+            Kind::Tool if let (Some(tool), Some(ant)) = (&entry.tool, &entry.from) => {
+                calls
+                    .calls
+                    .retain(|call| call.ant != *ant || call.message != Some(tool.message) || call.id != tool.call_id);
+            }
+            Kind::NoReply if let (Some(end), Some(ant)) = (&entry.no_reply, &entry.from) => {
+                calls.ends.retain(|call| call.ant != *ant || call.message != end.message);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn one_line(text: &str) -> String {
@@ -263,8 +292,35 @@ fn one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::live::at;
-    use crate::tui::test_support::{stored, tool};
+
+    fn at(secs: i64) -> DateTime<Utc> {
+        chrono::DateTime::from_timestamp(secs, 0).unwrap()
+    }
+
+    fn tool(thread: &ThreadId, ant: &str, id: &str, title: Option<&str>, status: &str, secs: i64) -> StatusEvent {
+        let update = StatusUpdate::Tool {
+            id: id.to_owned(),
+            title: title.map(str::to_owned),
+            tool_kind: Some("execute".to_owned()),
+            status: Some(status.to_owned()),
+            paths: (status == "in_progress").then(|| vec![format!("src/{id}.rs")]),
+        };
+        StatusEvent { at: at(secs), ..StatusEvent::new(ant.parse().unwrap(), thread.clone(), update) }
+    }
+
+    fn stored(seq: u64, thread: &ThreadId, ant: &str, message: Uuid, id: &str, status: &str, secs: i64) -> Entry {
+        let mut entry = Entry::new(seq, at(secs), Kind::Tool, thread.clone());
+        entry.from = Some(ant.parse().unwrap());
+        entry.tool = Some(ants_client::entry::ToolCall {
+            call_id: id.to_owned(),
+            message,
+            tool_kind: Some("execute".to_owned()),
+            status: Some(status.to_owned()),
+            duration_ms: Some(3100),
+            paths: vec!["Cargo.toml".to_owned()],
+        });
+        entry
+    }
 
     #[test]
     fn a_call_heard_live_runs_until_it_ends_and_keeps_its_title_and_paths() {

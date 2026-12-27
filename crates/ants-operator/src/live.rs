@@ -2,11 +2,11 @@
 //! the CLI's own connection ([`Feed`]), as `ants thread`, `ants watch` and `ants tools list --follow` read it, what
 //! was read of it ([`State`], [`History`]), the answers to tool requests, and the terminal drawn on ([`Screen`]).
 
-mod screen;
 mod state;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -21,18 +21,52 @@ use anyhow::{Context as _, Result};
 use async_nats::connection::State as Connection;
 use async_nats::jetstream::{self, consumer};
 use chrono::Utc;
-use futures::future::LocalBoxFuture;
-use futures::stream::SelectAll;
+use futures::future::{AbortHandle, Abortable, LocalBoxFuture};
+use futures::stream::{FuturesUnordered, SelectAll};
 use futures::{FutureExt as _, StreamExt as _};
 use tokio::sync::mpsc;
 
-pub use self::screen::{HeldLogs, Screen, bracket_pastes, keyboard, warning};
 pub use self::state::{History, State};
 use crate::ants::colony;
 use crate::threads::thread::{self, Parser};
 use crate::threads::thread_meta;
 use crate::tools::{self, Update};
 pub use ants_tui::Link;
+pub use ants_tui::screen::{Screen, bracket_pastes, keyboard, warning};
+
+/// Log lines held while a screen opens, and written once it is restored.
+pub struct HeldLogs(());
+
+impl HeldLogs {
+    pub fn hold() -> Self {
+        crate::messages::progress::hold_logs();
+        Self(())
+    }
+}
+
+impl Drop for HeldLogs {
+    fn drop(&mut self) {
+        release_logs();
+    }
+}
+
+fn release_logs() {
+    for line in crate::messages::progress::release_logs() {
+        eprintln!("{line}");
+    }
+}
+
+pub fn screen() -> Result<Screen> {
+    Screen::open_with(crate::messages::progress::hold_logs, release_logs)
+}
+
+pub fn chat_screen() -> Result<Screen> {
+    Screen::open_telling_keys_apart_with(
+        crate::tty::kitty_keyboard(),
+        crate::messages::progress::hold_logs,
+        release_logs,
+    )
+}
 
 /// How often the stream is read for what was stored without being heard, such as a leaf node's sourced messages, and
 /// following the tool requests starts again after it ended.
@@ -125,6 +159,7 @@ const NO_REPLY: &[u8] = br#""no_reply""#;
 
 type StreamInfo = LocalBoxFuture<'static, Result<u64, jetstream::context::GetStreamError>>;
 type Tail = LocalBoxFuture<'static, (Parser, Result<(Vec<Entry>, u64)>)>;
+type HistoryRead = LocalBoxFuture<'static, Option<(ThreadId, Result<Vec<Entry>>)>>;
 
 async fn last_sequence(js: &jetstream::Context) -> Result<u64, jetstream::context::GetStreamError> {
     Ok(js.get_stream(STREAM).await?.cached_info().state.last_sequence)
@@ -310,9 +345,8 @@ const TRAFFIC: [&str; 10] = [
     subject::ALL_TRAIL_PROGRESS,
 ];
 
-/// The live view's connection and its reads in flight, at most one of each kind: the ants traffic heard, the stream
-/// read for what was stored, the tool requests followed, the colony read every while, and the thread history and
-/// decision asked for.
+/// The live view's connection and its reads in flight: the ants traffic heard, the stream read for what was stored,
+/// the tool requests followed, the colony read every while, each wanted thread's history and the decision asked for.
 pub struct Feed {
     client: async_nats::Client,
     js: jetstream::Context,
@@ -340,7 +374,8 @@ pub struct Feed {
     stored_seq: Option<u64>,
     /// Whether reads of the stream after the first bring the tool calls of timeline records.
     timelines: bool,
-    history: Option<LocalBoxFuture<'static, (ThreadId, Result<Vec<Entry>>)>>,
+    history: FuturesUnordered<HistoryRead>,
+    history_handles: HashMap<ThreadId, AbortHandle>,
     decision: Option<LocalBoxFuture<'static, Result<String>>>,
     follow: Option<LocalBoxFuture<'static, Result<()>>>,
     /// When following the tool requests may start again.
@@ -372,7 +407,8 @@ impl Feed {
             tail_wanted: true,
             stored_seq: None,
             timelines: false,
-            history: None,
+            history: FuturesUnordered::new(),
+            history_handles: HashMap::new(),
             decision: None,
             follow: None,
             follow_at: Instant::now(),
@@ -476,9 +512,11 @@ impl Feed {
                     });
                     return Event::Stored(read);
                 }
-                (thread, read) = maybe(&mut self.history) => {
-                    self.history = None;
-                    return Event::History(thread, read);
+                Some(read) = self.history.next() => {
+                    if let Some((thread, read)) = read {
+                        self.history_handles.remove(&thread);
+                        return Event::History(thread, read);
+                    }
                 }
                 outcome = maybe(&mut self.decision) => {
                     self.decision = None;
@@ -527,18 +565,22 @@ impl Feed {
         }
     }
 
-    /// Read the history of `thread`, dropping any read of another one; with `tools`, with the tool calls its ants
-    /// stored on their timelines ([`thread::history`]).
+    /// Read the history of `thread`, replacing only an older read of that same thread; with `tools`, with the tool
+    /// calls its ants stored on their timelines ([`thread::history`]).
     pub fn load_history(&mut self, thread: ThreadId, tools: bool) {
+        if let Some(old) = self.history_handles.remove(&thread) {
+            old.abort();
+        }
+        let (handle, registration) = AbortHandle::new_pair();
+        self.history_handles.insert(thread.clone(), handle);
         let (js, parser) = (self.js.clone(), Parser::opening(self.keyring.clone()).checking(self.behalf.clone()));
-        self.history = Some(
-            async move {
-                let activity = if tools { thread::Activity::Calls } else { thread::Activity::None };
-                let read = thread::history_with(&js, &thread, None, activity, parser).await;
-                (thread, read)
-            }
-            .boxed_local(),
-        );
+        let read = async move {
+            let activity = if tools { thread::Activity::Calls } else { thread::Activity::None };
+            let read = thread::history_with(&js, &thread, None, activity, parser).await;
+            (thread, read)
+        }
+        .boxed_local();
+        self.history.push(async move { Abortable::new(read, registration).await.ok() }.boxed_local());
     }
 
     /// Store `verdict` on `request` by `by`, the first decision winning, as `ants tools approve` and `reject` do.

@@ -1908,6 +1908,7 @@ async fn home_inputs(
         }
     }
     let mut parser = Parser::default();
+    let mut entries = Vec::new();
     for filter in [subject::inbox_of(human), subject::ALL_CHANNELS.to_owned(), subject::ALL_NOTES.to_owned()] {
         reading::read_back(js, "", Reading::Gets, &filter, DeliverPolicy::All, |seq, at, subject, payload| {
             *revision = (*revision).max(seq);
@@ -1919,13 +1920,14 @@ async fn home_inputs(
                 if !source.threads.contains(&entry.thread_id) {
                     source.threads.push(entry.thread_id.clone());
                 }
-                source.facts.add(&entry, human);
+                entries.push(entry);
             }
             ControlFlow::Continue(())
         })
         .await
         .map_err(unavailable)?;
     }
+    source.facts.add_many(&entries, human);
     add(fingerprint, "messages", *revision);
     for thread in &source.threads {
         let (value, rev) = threads.lookup_last(&done_key(thread)).await.map_err(unavailable)?;

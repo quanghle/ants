@@ -60,7 +60,7 @@ fn steps(body: &str) -> Vec<bool> {
 
 /// The keys [`select::step`](crate::tui::select::step) takes, `PageUp` and `PageDown` only in a list that pages.
 fn stepped(paged: bool) -> Vec<Key> {
-    let source = include_str!("../../../../ants-tui/src/select.rs");
+    let source = source("select.rs");
     let keys = taken(&source[source.find("pub fn step(key").expect("select::step")..], "step");
     assert!(!keys.is_empty(), "select.rs: no keys read");
     keys.into_iter().filter(|k| paged || !matches!(k, Key::PageUp | Key::PageDown)).collect()
@@ -184,35 +184,18 @@ const TAKERS: [(&str, &str, &[View]); 29] = [
 ];
 
 /// The source of `file` under `tui/`, one of [`TAKERS`].
-fn source(file: &str) -> &'static str {
-    match file {
-        "model/keys.rs" => include_str!("../model/keys.rs"),
-        "command/bar.rs" => include_str!("../command/bar.rs"),
-        "input.rs" => include_str!("../../../../ants-tui/src/input.rs"),
-        "command/history.rs" => include_str!("../command/history.rs"),
-        "complete.rs" => include_str!("../complete.rs"),
-        "approvals.rs" => include_str!("../approvals.rs"),
-        "approvals/full.rs" => include_str!("../approvals/full.rs"),
-        "home.rs" => include_str!("../home.rs"),
-        "work.rs" => include_str!("../work.rs"),
-        "channel.rs" => include_str!("../channel.rs"),
-        "team.rs" => include_str!("../team.rs"),
-        "board.rs" => include_str!("../board.rs"),
-        "milestones.rs" => include_str!("../milestones.rs"),
-        "thread.rs" => include_str!("../thread.rs"),
-        "thread/find.rs" => include_str!("../thread/find.rs"),
-        "thread/pending.rs" => include_str!("../thread/pending.rs"),
-        "dm.rs" => include_str!("../dm.rs"),
-        "search.rs" => include_str!("../search.rs"),
-        "tree.rs" => include_str!("../tree.rs"),
-        "ant.rs" => include_str!("../ant.rs"),
-        "memories.rs" => include_str!("../memories.rs"),
-        "mcp.rs" => include_str!("../mcp.rs"),
-        "settings.rs" => include_str!("../settings.rs"),
-        "listed.rs" => include_str!("../listed.rs"),
-        "trail.rs" => include_str!("../trail.rs"),
-        _ => unreachable!(),
-    }
+fn source(file: &str) -> String {
+    let (file, shared) = match file {
+        "command/bar.rs" => ("command/real_bar.rs", true),
+        "input.rs" | "listed.rs" | "select.rs" => (file, true),
+        _ => (file, false),
+    };
+    let path = if shared {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ants-tui/src").join(file)
+    } else {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tui").join(file)
+    };
+    std::fs::read_to_string(path).unwrap()
 }
 
 /// The functions stepping through [`select::step`](crate::tui::select::step) for what has no rows in the key table, its
@@ -232,7 +215,7 @@ const UNLISTED: [(&str, &str); 8] = [
 #[test]
 fn every_key_a_view_takes_has_a_row_in_the_table() {
     for (file, name, views) in TAKERS {
-        let keys = taken_or_stepped(source(file), name);
+        let keys = taken_or_stepped(&source(file), name);
         assert!(!keys.is_empty(), "{file}: no keys read");
         for key in keys {
             let row = views.iter().flat_map(|v| keymap::entries(*v)).any(|e| e.keys.contains(&key));
@@ -243,16 +226,17 @@ fn every_key_a_view_takes_has_a_row_in_the_table() {
 
 #[test]
 fn every_function_stepping_through_the_shared_stepping_has_its_keys_checked() {
-    let tui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tui");
-    let mut dirs = vec![tui.clone()];
+    let shared = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ants-tui/src");
+    let host = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tui");
+    let mut dirs = vec![(shared.clone(), shared), (host.clone(), host)];
     let mut stepping = Vec::new();
-    while let Some(dir) = dirs.pop() {
+    while let Some((dir, tui)) = dirs.pop() {
         for entry in std::fs::read_dir(&dir).expect("a directory of tui/") {
             let path = entry.expect("an entry").path();
             let base = path.file_name().expect("a name").to_string_lossy().into_owned();
             if path.is_dir() {
                 if base != "tests" {
-                    dirs.push(path);
+                    dirs.push((path, tui.clone()));
                 }
                 continue;
             }

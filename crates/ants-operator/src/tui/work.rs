@@ -6,7 +6,7 @@ use ants_proto::{LogSeq, ThreadId, UserId};
 use chrono::{DateTime, Utc};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState, Wrap};
 
@@ -21,19 +21,6 @@ mod facts;
 
 pub use ants_client::facts::{Asked, Facts};
 pub use facts::ThreadState;
-
-impl ThreadState {
-    pub fn color(self) -> Color {
-        match self {
-            Self::WaitingOnMe => Color::Yellow,
-            Self::Stuck => Color::Red,
-            Self::Working => Color::Green,
-            Self::WaitingOnAnt => Color::Cyan,
-            Self::Idle => Color::DarkGray,
-            Self::Done => Color::Blue,
-        }
-    }
-}
 
 /// Which threads the work view lists.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -607,7 +594,7 @@ mod tests {
 
     #[test]
     fn the_work_view_shows_turns_spend_and_the_selected_card() {
-        use ants_daemon::limits::caps::Spent;
+        use super::super::cards::Spent;
         use ants_proto::ThreadSummary;
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;

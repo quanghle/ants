@@ -42,7 +42,7 @@ pub async fn copy(text: String) -> Result<String> {
     let remote = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"].iter().any(|name| std::env::var_os(name).is_some());
     let Some((path, name)) = command(std::env::var_os("PATH").as_deref(), remote) else {
         let mut out = io::stdout();
-        out.write_all(super::osc52(&text).as_bytes()).context("sending OSC 52 clipboard request")?;
+        out.write_all(ants_tui::terminal::osc52(&text).as_bytes()).context("sending OSC 52 clipboard request")?;
         out.flush().context("sending OSC 52 clipboard request")?;
         return Ok("OSC 52 clipboard request sent; terminal acknowledgement unavailable".to_owned());
     };

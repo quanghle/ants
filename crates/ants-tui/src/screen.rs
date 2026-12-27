@@ -10,27 +10,31 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::execute;
 
-use crate::messages::progress;
-
 /// Whether the screen asked the terminal for the kitty keyboard protocol ([`Screen::open_telling_keys_apart`]).
 static KEYBOARD: AtomicBool = AtomicBool::new(false);
 
 /// The terminal, drawn on full screen while this lives; log lines are kept meanwhile and written once it is restored.
 pub struct Screen {
     pub terminal: DefaultTerminal,
+    release: Box<dyn Fn()>,
 }
 
 impl Screen {
     pub fn open() -> Result<Self> {
-        progress::hold_logs();
+        Self::open_with(|| {}, || {})
+    }
+
+    /// Open with the host's log hold and release functions.
+    pub fn open_with(hold: impl FnOnce(), release: impl Fn() + 'static) -> Result<Self> {
+        hold();
         match ratatui::try_init() {
             Ok(terminal) => {
                 bracket_pastes(true);
-                Ok(Self { terminal })
+                Ok(Self { terminal, release: Box::new(release) })
             }
             Err(e) => {
                 ratatui::restore();
-                release_logs();
+                release();
                 Err(e).context("setting up the terminal")
             }
         }
@@ -39,9 +43,17 @@ impl Screen {
     /// [`Screen::open`], the terminal asked to tell keys with modifiers from those without, such as Shift-Enter and
     /// Alt-Enter from Enter, by the kitty keyboard protocol where it answers the query for it, until the screen is
     /// dropped or the process panics.
-    pub fn open_telling_keys_apart() -> Result<Self> {
-        let supported = crate::tty::kitty_keyboard();
-        let screen = Self::open()?;
+    pub fn open_telling_keys_apart(supported: bool) -> Result<Self> {
+        Self::open_telling_keys_apart_with(supported, || {}, || {})
+    }
+
+    /// Open with the host's terminal query and log hold and release functions.
+    pub fn open_telling_keys_apart_with(
+        supported: bool,
+        hold: impl FnOnce(),
+        release: impl Fn() + 'static,
+    ) -> Result<Self> {
+        let screen = Self::open_with(hold, release)?;
         if supported && !KEYBOARD.swap(true, Ordering::Relaxed) {
             let hook = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
@@ -59,24 +71,7 @@ impl Drop for Screen {
         stop_telling_keys_apart();
         bracket_pastes(false);
         ratatui::restore();
-        release_logs();
-    }
-}
-
-/// Log lines held while this lives, from before a [`Screen`] opens, and written once it is dropped (or the screen
-/// restored).
-pub struct HeldLogs(());
-
-impl HeldLogs {
-    pub fn hold() -> Self {
-        progress::hold_logs();
-        Self(())
-    }
-}
-
-impl Drop for HeldLogs {
-    fn drop(&mut self) {
-        release_logs();
+        (self.release)();
     }
 }
 
@@ -117,12 +112,6 @@ pub fn keyboard(on: bool) {
 fn stop_telling_keys_apart() {
     keyboard(false);
     KEYBOARD.store(false, Ordering::Relaxed);
-}
-
-fn release_logs() {
-    for line in progress::release_logs() {
-        eprintln!("{line}");
-    }
 }
 
 /// `text` without its terminal escape sequences, such as a log line's colours.

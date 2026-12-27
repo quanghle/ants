@@ -3,7 +3,7 @@
 //! replies' count and latest time and the reactions to it, as `ants channel read` shows them, those of the threads
 //! the human archived or left idle under their own tab; and which of the channels' posts the human has not read.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ants_client::attachments::Listed;
 use ants_client::entry::{Entry, Kind};
@@ -39,6 +39,7 @@ const WATCHED: usize = 200;
 #[derive(Debug, Clone)]
 pub struct Post {
     pub id: Uuid,
+    seq: u64,
     pub thread: ThreadId,
     pub from: String,
     /// Who posted it, an assistant's post for its human naming both ([`Entry::sender`]).
@@ -67,8 +68,10 @@ struct Seen {
 /// The channels' posts read from the stream.
 #[derive(Debug, Default)]
 pub struct Feeds {
+    rows: HashSet<u64>,
     posts: HashMap<ChannelId, Vec<Post>>,
     replies: HashMap<ThreadId, Replies>,
+    reply_rows: HashMap<ThreadId, std::collections::BTreeMap<u64, DateTime<Utc>>>,
     /// Every post of each channel, in the order stored.
     seen: HashMap<ChannelId, Vec<Seen>>,
     /// The channel of each thread posted on.
@@ -76,19 +79,52 @@ pub struct Feeds {
 }
 
 impl Feeds {
+    /// Drop a row no longer held by any part feeding a channel.
+    pub fn remove(&mut self, entry: &Entry) {
+        if !self.rows.remove(&entry.seq) {
+            return;
+        }
+        if let Some(channel) = &entry.channel {
+            if let Some(posts) = self.posts.get_mut(channel) {
+                posts.retain(|post| Some(post.id) != entry.id);
+            }
+            if let Some(seen) = self.seen.get_mut(channel) {
+                seen.retain(|seen| seen.seq != entry.seq);
+            }
+            if !self.seen.get(channel).is_some_and(|seen| seen.iter().any(|seen| seen.thread == entry.thread_id)) {
+                self.channels.remove(&entry.thread_id);
+            }
+        }
+        if let Some(rows) = self.reply_rows.get_mut(&entry.thread_id)
+            && rows.remove(&entry.seq).is_some()
+        {
+            if let Some((&_, &last_at)) = rows.last_key_value() {
+                self.replies.insert(entry.thread_id.clone(), Replies { count: rows.len(), last_at });
+            } else {
+                self.replies.remove(&entry.thread_id);
+                self.reply_rows.remove(&entry.thread_id);
+            }
+        }
+    }
+
     /// Take a message read: whether it is a top-level post.
     pub fn add(&mut self, entry: &Entry) -> bool {
+        if !self.rows.insert(entry.seq) {
+            return false;
+        }
         if let (Kind::Post, Some(channel), Some(from)) = (entry.kind, &entry.channel, &entry.from) {
             let thread = entry.thread_id.clone();
             let seen =
                 Seen { seq: entry.seq, thread: thread.clone(), from: from.clone(), mentions: entry.mentions.clone() };
-            self.seen.entry(channel.clone()).or_default().push(seen);
+            let rows = self.seen.entry(channel.clone()).or_default();
+            rows.insert(rows.partition_point(|row| row.seq < seen.seq), seen);
             self.channels.insert(thread, channel.clone());
         }
         if let (true, Some(id), Some(channel)) = (Self::opens(entry), entry.id, &entry.channel) {
             let from = entry.from.as_ref().map_or_else(String::new, ToString::to_string);
             let post = Post {
                 id,
+                seq: entry.seq,
                 thread: entry.thread_id.clone(),
                 from,
                 by: entry.sender(),
@@ -96,14 +132,17 @@ impl Feeds {
                 text: entry.text.clone(),
                 attachments: entry.attachments.clone(),
             };
-            self.posts.entry(channel.clone()).or_default().push(post);
+            let rows = self.posts.entry(channel.clone()).or_default();
+            rows.insert(rows.partition_point(|row| row.seq < post.seq), post);
             return true;
         }
         if matches!(entry.kind, Kind::Message | Kind::Post) {
-            let replies =
-                self.replies.entry(entry.thread_id.clone()).or_insert(Replies { count: 0, last_at: entry.stored_at });
-            replies.count += 1;
-            replies.last_at = entry.stored_at;
+            let rows = self.reply_rows.entry(entry.thread_id.clone()).or_default();
+            rows.insert(entry.seq, entry.stored_at);
+            self.replies.insert(
+                entry.thread_id.clone(),
+                Replies { count: rows.len(), last_at: *rows.last_key_value().unwrap().1 },
+            );
         }
         false
     }
@@ -116,6 +155,10 @@ impl Feeds {
     /// The channel of the posts on `thread`.
     pub fn channel(&self, thread: &ThreadId) -> Option<&ChannelId> {
         self.channels.get(thread)
+    }
+
+    pub fn threads(&self, channel: &ChannelId) -> Vec<ThreadId> {
+        self.channels.iter().filter(|(_, held)| *held == channel).map(|(thread, _)| thread.clone()).collect()
     }
 
     /// The channel's top-level posts, newest first.
@@ -163,6 +206,7 @@ impl Feeds {
 #[derive(Debug)]
 pub struct Page {
     pub channel: ChannelId,
+    pub gone: bool,
     /// The selected post, kept on it as posts arrive.
     selected: Selection<Uuid>,
     /// The attachment `o` opens of the post with them, by its id.
@@ -173,7 +217,7 @@ pub struct Page {
 
 impl Page {
     pub fn new(channel: ChannelId) -> Self {
-        Self { channel, selected: Selection::default(), mark: attach::Mark::default(), editor: None }
+        Self { channel, gone: false, selected: Selection::default(), mark: attach::Mark::default(), editor: None }
     }
 
     /// The keys of the members editor, which takes every key, when it is open.
@@ -294,6 +338,7 @@ impl Page {
         let block = style::block(format!(" #{} · {} ", self.channel, tab.label()), focused);
         if posts.is_empty() {
             let text = match (data.live.stored_at, tab) {
+                _ if self.gone => "the channel can no longer be read".to_owned(),
                 (None, _) => style::READING.to_owned(),
                 (Some(_), Tab::All) if counts.contains_key(&Tab::Archived) => {
                     "only posts on archived threads".to_owned()
@@ -396,6 +441,25 @@ mod tests {
     use crate::tui::nav;
     use crate::tui::test_support::{model, post};
     use crate::tui::work::ThreadState;
+
+    #[test]
+    fn older_channel_posts_and_seen_rows_follow_sequence_in_both_arrival_orders() {
+        let ops: ChannelId = "ops".parse().unwrap();
+        let first = ChannelPost::new(ops.clone(), user("bob"), "first");
+        let second = ChannelPost::new(ops.clone(), user("bob"), "second");
+        let reply = ChannelPost::on_thread(ops.clone(), first.thread_id.clone(), user("bob"), "reply");
+        for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2]] {
+            let rows = [post(1, &first), post(2, &second), post(3, &reply)];
+            let mut feeds = Feeds::default();
+            for i in order {
+                feeds.add(&rows[i]);
+            }
+            assert_eq!(feeds.posts(&ops).map(|p| p.id).collect::<Vec<_>>(), [second.id, first.id]);
+            assert_eq!(feeds.newest(&ops), Some(3));
+            assert_eq!(feeds.thread_posts(&first.thread_id).unwrap().1, [1, 3]);
+            assert_eq!(feeds.watched(&ops), [second.id, first.id]);
+        }
+    }
 
     #[test]
     fn the_feed_lists_top_level_posts_newest_first_with_their_replies_and_reactions() {

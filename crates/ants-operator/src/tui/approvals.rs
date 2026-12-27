@@ -20,7 +20,7 @@ use crate::live;
 use crate::tools::{self, State};
 
 mod full;
-mod text;
+use ants_tui::approvals_text as text;
 
 /// How long the card of a request settled while the UI runs stays.
 const SETTLED_FOR: TimeDelta = TimeDelta::minutes(2);

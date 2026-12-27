@@ -7,7 +7,7 @@ use ants_daemon::records::owners;
 use ants_daemon::stream::reading::Reading;
 use ants_daemon::stream::{notes, questions};
 use ants_proto::{
-    ChannelEntry, ChannelId, ChannelPost, Envelope, Humans, JsDomain, NotesPost, Pick, Quote, Reaction, Role, ThreadId,
+    ChannelEntry, ChannelId, ChannelPost, Envelope, Humans, JsDomain, NotesPost, Pick, Reaction, Role, ThreadId,
     UserId, Uuid, subject,
 };
 use anyhow::{Result, anyhow, bail};
@@ -17,23 +17,8 @@ use crate::messages::attachments;
 use crate::people::{assistant, humans};
 use crate::{ants::colony, channel};
 
-/// The message or post a send replies to, quoting it ([`Envelope::quoting`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Quoted {
-    pub id: Uuid,
-    pub quote: Quote,
-    /// Whether the message was sealed: only a sealed reply carries its excerpt ([`Quote::withheld`]).
-    pub sealed: bool,
-}
-
-impl Quoted {
-    /// The quote as a reply carries it, `sealed` or not: a sealed message's excerpt only goes sealed.
-    pub fn quote(self, sealed: bool) -> Quote {
-        if self.sealed && !sealed { self.quote.withheld() } else { self.quote }
-    }
-}
-
 pub(crate) use ants_client::sending::Recipient;
+pub(crate) use ants_tui::command::Quoted;
 
 /// Who gets what `me` sends without naming anyone: the human's assistant while the grant naming it stands, as the
 /// CLI verifies it for the team of `account` ([`assistant::designated`]), else the messenger.

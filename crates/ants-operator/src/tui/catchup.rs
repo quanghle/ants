@@ -106,7 +106,7 @@ pub fn keep(path: &Path, change: impl FnOnce(&mut ChatState)) -> Result<()> {
 }
 
 /// What a summary is asked of.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Ask {
     /// The TL;DR of a thread, asked ahead of time or on demand.
     Tldr { thread: ThreadId, ahead: bool },

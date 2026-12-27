@@ -4,11 +4,91 @@ use std::collections::HashSet;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ants_daemon::config::Notify;
-use ratatui::crossterm::event::{DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture};
+use ratatui::crossterm::event::{
+    DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, KeyCode, KeyEvent, KeyModifiers,
+};
 use ratatui::crossterm::{execute, terminal};
 
-use super::home::Item;
+use crate::key::Key;
+use ants_client::home::Item;
+
+pub fn key_of(key: KeyEvent) -> Option<Key> {
+    if key.code == KeyCode::Enter && key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) {
+        return Some(Key::Newline);
+    }
+    let (ctrl, alt) = (key.modifiers.contains(KeyModifiers::CONTROL), key.modifiers.contains(KeyModifiers::ALT));
+    // AltGr is reported as Ctrl-Alt on Windows and must still type non-ASCII or punctuation.
+    if let KeyCode::Char(c) = key.code
+        && ctrl
+        && alt
+        && !c.is_ascii_alphabetic()
+    {
+        return Some(Key::Char(c));
+    }
+    if ctrl {
+        return match key.code {
+            KeyCode::Char('c') => Some(Key::Interrupt),
+            KeyCode::Char('j') => Some(Key::Newline), // Ctrl-J is a line feed.
+            KeyCode::Enter => Some(Key::Enter),
+            KeyCode::Left => Some(Key::WordLeft),
+            KeyCode::Right => Some(Key::WordRight),
+            KeyCode::Home => Some(Key::CtrlHome),
+            KeyCode::End => Some(Key::CtrlEnd),
+            KeyCode::Char('4') => Some(Key::Ctrl('\\')), // The terminal sends Ctrl-4 for Ctrl-\.
+            KeyCode::Char(c) => Some(Key::Ctrl(c)),
+            _ => None,
+        };
+    }
+    if alt {
+        match key.code {
+            KeyCode::Char(c) => return Some(Key::Alt(c)),
+            KeyCode::Backspace => return Some(Key::AltBackspace),
+            KeyCode::Left => return Some(Key::WordLeft),
+            KeyCode::Right => return Some(Key::WordRight),
+            _ => {}
+        }
+    }
+    Some(match key.code {
+        KeyCode::Up => Key::Up,
+        KeyCode::Down => Key::Down,
+        KeyCode::PageUp => Key::PageUp,
+        KeyCode::PageDown => Key::PageDown,
+        KeyCode::Home => Key::Home,
+        KeyCode::End => Key::End,
+        KeyCode::Tab | KeyCode::BackTab => Key::Tab,
+        KeyCode::Enter => Key::Enter,
+        KeyCode::Esc => Key::Esc,
+        KeyCode::Backspace => Key::Backspace,
+        KeyCode::Delete => Key::Delete,
+        KeyCode::Left => Key::Left,
+        KeyCode::Right => Key::Right,
+        KeyCode::Char(c) => Key::Char(c),
+        _ => return None,
+    })
+}
+
+/// The OSC 52 clipboard request, which can travel through SSH and tmux.
+pub fn osc52(text: &str) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(text.len().div_ceil(3) * 4);
+    for chunk in text.as_bytes().chunks(3) {
+        let bytes = [chunk[0], chunk.get(1).copied().unwrap_or(0), chunk.get(2).copied().unwrap_or(0)];
+        let n = u32::from(bytes[0]) << 16 | u32::from(bytes[1]) << 8 | u32::from(bytes[2]);
+        for at in 0..4 {
+            let sextet = (n >> (18 - 6 * at)) & 63;
+            encoded.push(if at <= chunk.len() { char::from(ALPHABET[sextet as usize]) } else { '=' });
+        }
+    }
+    format!("\x1b]52;c;{encoded}\x07")
+}
+
+/// How unfocused chat announces a new item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Notify {
+    Bell,
+    Terminal,
+    Off,
+}
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static MOUSE: AtomicBool = AtomicBool::new(false);
@@ -129,7 +209,7 @@ impl Attention {
         self.focused = true;
     }
 
-    pub fn update(&mut self, items: &[Item], out: &mut impl Write) -> io::Result<()> {
+    pub fn update<S>(&mut self, items: &[Item<S>], out: &mut impl Write) -> io::Result<()> {
         let mut added = 0;
         for item in items {
             let ids = if item.requests.is_empty() {
@@ -185,8 +265,41 @@ pub fn restore_raw() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::live::{at, request};
-    use crate::tui::{home, test_support};
+    use ants_client::home::Why;
+    use ants_proto::{ApprovalRequest, ThreadId, ToolCall, UserId};
+    use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+
+    fn item(ids: &[&str]) -> Item<()> {
+        let thread = ThreadId::generate();
+        let ant: UserId = "dev-a".parse().unwrap();
+        let requests = ids
+            .iter()
+            .map(|id| {
+                ApprovalRequest::new(
+                    ant.clone(),
+                    thread.clone(),
+                    ToolCall { title: id.to_string(), ..ToolCall::default() },
+                    Vec::new(),
+                    std::time::Duration::from_secs(60),
+                )
+            })
+            .collect::<Vec<_>>();
+        Item {
+            why: Why::Approval,
+            thread,
+            at: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+            latest: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+            text: String::new(),
+            who: None,
+            seq: None,
+            request: None,
+            requests,
+            expanded: false,
+            question: None,
+            count: 1,
+            also: Vec::new(),
+        }
+    }
 
     #[test]
     fn disabled_mouse_never_emits_mouse_modes_and_modes_are_paired() {
@@ -205,48 +318,79 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_is_the_text_in_base64_in_an_osc_52_sequence() {
+        assert_eq!(osc52(""), "\x1b]52;c;\x07");
+        assert_eq!(osc52("f"), "\x1b]52;c;Zg==\x07");
+        assert_eq!(osc52("fo"), "\x1b]52;c;Zm8=\x07");
+        assert_eq!(osc52("foo"), "\x1b]52;c;Zm9v\x07");
+        assert_eq!(osc52("héllo wörld"), "\x1b]52;c;aMOpbGxvIHfDtnJsZA==\x07");
+    }
+
+    #[test]
+    fn ctrl_keys_but_ctrl_c_are_left_to_the_views() {
+        let key = |code, modifiers| key_of(KeyEvent::new(code, modifiers));
+        assert_eq!(key(KeyCode::Char('c'), KeyModifiers::CONTROL), Some(Key::Interrupt));
+        assert_eq!(key(KeyCode::Char('k'), KeyModifiers::CONTROL), Some(Key::Ctrl('k')));
+        assert_eq!(key(KeyCode::Char('4'), KeyModifiers::CONTROL), Some(Key::Ctrl('\\')), "Ctrl-\\ as sent");
+        assert_eq!(key(KeyCode::Char('?'), KeyModifiers::SHIFT), Some(Key::Char('?')));
+        assert_eq!(key(KeyCode::BackTab, KeyModifiers::SHIFT), Some(Key::Tab));
+        assert_eq!(key(KeyCode::F(1), KeyModifiers::NONE), None);
+        assert_eq!(key(KeyCode::Enter, KeyModifiers::ALT), Some(Key::Newline));
+        assert_eq!(key(KeyCode::Enter, KeyModifiers::SHIFT), Some(Key::Newline));
+        assert_eq!(key(KeyCode::Char('j'), KeyModifiers::CONTROL), Some(Key::Newline), "a line feed");
+        assert_eq!(key(KeyCode::Enter, KeyModifiers::CONTROL), Some(Key::Enter));
+        assert_eq!(key(KeyCode::Char('b'), KeyModifiers::ALT), Some(Key::Alt('b')), "not typed");
+        assert_eq!(key(KeyCode::Backspace, KeyModifiers::ALT), Some(Key::AltBackspace));
+        assert_eq!(key(KeyCode::Left, KeyModifiers::CONTROL), Some(Key::WordLeft));
+        assert_eq!(key(KeyCode::Right, KeyModifiers::ALT), Some(Key::WordRight));
+        let alt_gr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        assert_eq!(key(KeyCode::Char('@'), alt_gr), Some(Key::Char('@')), "AltGr on Windows types");
+        assert_eq!(key(KeyCode::Char('€'), alt_gr), Some(Key::Char('€')));
+        assert_eq!(key(KeyCode::Enter, KeyModifiers::NONE), Some(Key::Enter));
+        assert_eq!(key(KeyCode::Backspace, KeyModifiers::NONE), Some(Key::Backspace));
+    }
+
+    #[test]
     fn unfocused_requests_ring_once_even_when_grouped_and_titles_have_no_bel() {
-        let mut m = test_support::model();
         let mut attention = Attention::new(Notify::Bell);
         let mut out = Vec::new();
-        attention.update(&[], &mut out).unwrap();
+        attention.update::<()>(&[], &mut out).unwrap();
         attention.focus(false);
-        m.data.live.approvals.push(request("dev-a", "one", vec![]));
-        attention.update(&home::waiting(&m.data, at(0)), &mut out).unwrap();
-        attention.update(&home::waiting(&m.data, at(0)), &mut out).unwrap();
+        let items = [item(&["one"])];
+        attention.update(&items, &mut out).unwrap();
+        attention.update(&items, &mut out).unwrap();
         assert_eq!(out.iter().filter(|&&b| b == 7).count(), 1);
         assert!(String::from_utf8_lossy(&out).contains("ants (1)"));
-        m.data.live.approvals.push(request("dev-a", "two", vec![]));
-        attention.update(&home::waiting(&m.data, at(0)), &mut out).unwrap();
+        let mut items = items.to_vec();
+        let mut second = item(&["two"]).requests.remove(0);
+        second.thread_id = items[0].thread.clone();
+        items[0].requests.push(second);
+        attention.update(&items, &mut out).unwrap();
         assert_eq!(out.iter().filter(|&&b| b == 7).count(), 2);
     }
 
     #[test]
     fn focused_and_disabled_notifications_are_silent() {
         for (notify, focused) in [(Notify::Off, false), (Notify::Bell, true)] {
-            let mut m = test_support::model();
             let mut attention = Attention::new(notify);
             attention.focus(focused);
-            m.data.live.approvals.push(request("dev-a", "one", vec![]));
+            let items = [item(&["one"])];
             let mut out = Vec::new();
-            attention.update(&home::waiting(&m.data, at(0)), &mut out).unwrap();
+            attention.update(&items, &mut out).unwrap();
             attention.focus(false);
-            attention.update(&home::waiting(&m.data, at(0)), &mut out).unwrap();
+            attention.update(&items, &mut out).unwrap();
             assert!(!out.contains(&7));
         }
     }
 
     #[test]
     fn terminal_notifications_are_once_per_item_and_cannot_include_tool_escape_sequences() {
-        let mut m = test_support::model();
-        let mut request = request("dev-a", "one", vec![]);
-        request.tool.title = "\x1b]0;injected\x07".to_owned();
-        m.data.live.approvals.push(request);
+        let mut items = [item(&["one"])];
+        items[0].requests[0].tool.title = "\x1b]0;injected\x07".to_owned();
         for protocol in [Protocol::Osc9, Protocol::Osc99, Protocol::Osc777] {
             let mut attention = Attention::new(Notify::Terminal);
             attention.protocol = protocol;
             attention.focus(false);
-            let items = home::waiting(&m.data, at(0));
             let mut out = Vec::new();
             attention.update(&items, &mut out).unwrap();
             let first = out.len();
@@ -256,16 +400,5 @@ mod tests {
             assert!(!String::from_utf8_lossy(&out).contains("injected"));
             assert!(String::from_utf8_lossy(&out).contains("1 item waits on home"));
         }
-    }
-
-    #[test]
-    fn suspend_is_global_and_keeps_composition_and_overlays() {
-        let mut model = test_support::model();
-        model.ui.bar.focused = true;
-        model.ui.bar.set_text("unsent");
-        model.overlay(crate::tui::model::Overlay::Help(super::super::help::Help::default()));
-        assert_eq!(model.key(super::super::model::Key::Ctrl('z'), at(1)), Some(super::super::model::Action::Suspend));
-        assert_eq!(model.ui.bar.text(), "unsent");
-        assert!(model.help().is_some());
     }
 }

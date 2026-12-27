@@ -323,20 +323,42 @@ pub struct Io {
     watched: Option<UserId>,
     /// The ant whose settings [`Io::read`] reads, if it reads any rather than its orders.
     reading: Option<UserId>,
+    replaced: Vec<UserId>,
     every: tokio::time::Interval,
     read: Option<LocalBoxFuture<'static, Event>>,
     set: Option<LocalBoxFuture<'static, Event>>,
+    queued: std::collections::VecDeque<Ask>,
 }
 
 impl Io {
+    #[cfg(test)]
+    pub(super) fn queued_len(&self) -> usize {
+        self.queued.len()
+    }
+
     pub fn new(nats: &crate::connection::Nats<'_>, js: jetstream::Context) -> Self {
         let every = tokio::time::interval(LIST_EVERY);
-        Self { js, reach: nats.reach(), watched: None, reading: None, every, read: None, set: None }
+        Self {
+            js,
+            reach: nats.reach(),
+            watched: None,
+            reading: None,
+            replaced: Vec::new(),
+            every,
+            read: None,
+            set: None,
+            queued: std::collections::VecDeque::new(),
+        }
     }
 
     /// The next read or order's outcome. Cancel-safe, so it can race the terminal's keys and the live feed.
     pub async fn next(&mut self) -> Event {
         loop {
+            if self.set.is_none()
+                && let Some(ask) = self.queued.pop_front()
+            {
+                self.ask(ask);
+            }
             tokio::select! {
                 _ = self.every.tick() => {
                     if self.read.is_none() && let Some(ant) = self.watched.clone() {
@@ -349,7 +371,10 @@ impl Io {
                     }
                 }
                 event = maybe(&mut self.read) => {
-                    (self.read, self.reading) = (None, None);
+                    if matches!(&event, Event::Read(..)) {
+                        self.reading = None;
+                    }
+                    self.read = None;
                     return event;
                 }
                 event = maybe(&mut self.set) => {
@@ -379,7 +404,11 @@ impl Io {
         let (js, reach) = (self.js.clone(), self.reach.clone());
         match ask {
             Ask::Read(ant) => {
-                self.reading = Some(ant.clone());
+                if let Some(old) = self.reading.replace(ant.clone())
+                    && old != ant
+                {
+                    self.replaced.push(old);
+                }
                 let to = ant.clone();
                 let read = async move {
                     let nats = reach.nats()?;
@@ -389,6 +418,10 @@ impl Io {
                 self.read = Some(read.boxed_local());
             }
             Ask::Set(ant, machine, op) => {
+                if self.set.is_some() {
+                    self.queued.push_back(Ask::Set(ant, machine, op));
+                    return;
+                }
                 let to = ant.clone();
                 let sent = async move {
                     let nats = reach.nats()?;
@@ -408,6 +441,10 @@ impl Io {
                 self.set = Some(sent.boxed_local());
             }
         }
+    }
+
+    pub fn replaced(&mut self) -> Vec<UserId> {
+        std::mem::take(&mut self.replaced)
     }
 }
 
@@ -461,6 +498,46 @@ mod tests {
             orders: vec![pending],
             shared: None,
         }
+    }
+
+    #[tokio::test]
+    async fn an_applied_set_restarts_a_running_read_of_the_same_ant() {
+        use std::{
+            sync::Arc,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let Some(server) = crate::test_support::Server::start() else { return };
+        let creds = server.creds_as(&user("alice"), ants_proto::Role::Human);
+        let nats = crate::connection::Nats::new(&server.url, Some(&creds), None, None).unwrap();
+        let (_, js) = nats.connect("test").await.unwrap();
+        let mut io = Io::new(&nats, js);
+        let ant = user("dev-a");
+        io.ask(Ask::Read(ant.clone()));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = Dropped(dropped.clone());
+        io.read = Some(
+            async move {
+                let _guard = guard;
+                std::future::pending().await
+            }
+            .boxed_local(),
+        );
+        let old = io.read.as_mut().unwrap();
+        assert!(std::future::poll_fn(|cx| std::task::Poll::Ready(old.as_mut().poll(cx))).await.is_pending());
+        io.set = Some({
+            let ant = ant.clone();
+            async move { Event::Sent(ant, Sent::Applied(Uuid::new_v4())) }.boxed_local()
+        });
+        assert!(matches!(io.next().await, Event::Sent(_, Sent::Applied(_))));
+        assert_eq!(io.reading, Some(ant));
+        assert!(dropped.load(Ordering::SeqCst), "an applied set must replace even a read already running");
+        assert!(io.replaced().is_empty());
     }
 
     #[test]

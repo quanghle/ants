@@ -2,6 +2,43 @@
 
 use ants_proto::{ChannelId, ThreadId, UserId};
 
+pub mod bar;
+pub mod drafts;
+mod real_bar;
+pub use bar::{Draft, Edited, Note, Status, Tone};
+pub use drafts::Drafts;
+pub use real_bar::{Bar, Staging};
+
+/// What the bar's text belongs to.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Conversation {
+    /// No conversation: home, work and the other lists.
+    #[default]
+    None,
+    Thread(ThreadId),
+    /// A channel's feed.
+    Channel(ChannelId),
+    /// The DMs with another human.
+    Person(UserId),
+}
+
+/// The message or post a send replies to, quoting it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Quoted {
+    pub id: ants_proto::Uuid,
+    pub quote: ants_proto::Quote,
+    /// Whether the message was sealed: only a sealed reply carries its excerpt.
+    pub sealed: bool,
+}
+
+impl Quoted {
+    /// The quote as a reply carries it: a sealed message's excerpt only goes sealed.
+    pub fn quote(self, sealed: bool) -> ants_proto::Quote {
+        if self.sealed && !sealed { self.quote.withheld() } else { self.quote }
+    }
+}
+
 /// A slash command as the list shows it, with what it needs to act.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Row {

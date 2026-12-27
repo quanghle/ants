@@ -14,10 +14,17 @@ test-support = []
 [dependencies]
 ants-client.workspace = true
 ants-proto.workspace = true
+anyhow.workspace = true
 chrono.workspace = true
 clap = { version = "4.6.10", features = ["derive"] }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
 unicode-width = "0.2.3"
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [lints]
 workspace = true

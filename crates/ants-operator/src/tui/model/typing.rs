@@ -4,60 +4,59 @@
 
 use chrono::{DateTime, Utc};
 
-use super::{Action, Focus, Key, Model, Page};
-use crate::tui::command::Conversation;
+use super::{Action, Key, Model, Page};
+use ants_tui::model::typing::{Action as TypingAction, Typing};
 
 impl Model {
     /// Whether a printable key is written in the bar: a thread, a channel's feed or a DM is shown with nothing of it
     /// selected by Up, and no run of a trail waits to start.
     pub fn typing(&self) -> bool {
-        let here = self.conversation();
-        self.focus == Focus::View
-            && !self.prompt.as_ref().is_some_and(super::Prompt::covers)
-            && here != Conversation::None
-            && !self.page().covers()
-            && self.ui.selecting.as_ref() != Some(&here)
+        self.typing_state().active()
+    }
+
+    fn typing_state(&self) -> Typing<'_> {
+        Typing {
+            focus: self.focus,
+            bar_focused: self.ui.bar.focused,
+            bar_empty: self.ui.bar.is_empty(),
+            prompt_covers: self.prompt.as_ref().is_some_and(super::Prompt::covers),
+            page_covers: self.page().covers(),
+            conversation: self.conversation(),
+            selecting: self.ui.selecting.as_ref(),
+            thread: matches!(self.page(), Page::Thread(_)),
+        }
     }
 
     /// Take `key` while the bar is not focused in a conversation: written in the bar or selecting while typing, back to
     /// typing while selecting. None when the key is the view's.
     pub(super) fn conversation_key(&mut self, key: Key, now: DateTime<Utc>) -> Option<Option<Action>> {
-        if self.ui.bar.focused || self.focus != Focus::View || self.conversation() == Conversation::None {
-            return None;
-        }
-        if !self.typing() {
-            return match key {
-                Key::Char('i') | Key::Esc | Key::End => {
-                    self.unselect(key == Key::End);
-                    self.ui.bar.focused = key == Key::Char('i');
-                    Some(None)
-                }
-                _ => None,
-            };
-        }
-        let thread = matches!(self.page(), Page::Thread(_));
-        match key {
-            Key::Char('?') if self.ui.bar.is_empty() => None,
-            Key::Char(_) => self.write(key, now),
-            Key::Enter | Key::Backspace | Key::Delete if !self.ui.bar.is_empty() => self.write(key, now),
-            Key::Up => {
+        let action = self.typing_state().key(key)?;
+        match action {
+            TypingAction::View => None,
+            TypingAction::Write => self.write(key, now),
+            TypingAction::SelectLatest => {
                 self.select_latest(now);
                 Some(None)
             }
-            // The latest post or message of a channel or a DM is the first listed.
-            Key::End if !thread => {
+            TypingAction::LatestThenTyping => {
                 self.select_latest(now);
                 self.ui.selecting = None;
                 Some(None)
             }
-            Key::Down | Key::Home | Key::End | Key::PageUp | Key::PageDown => {
+            TypingAction::Unselect(latest) => {
+                self.unselect(latest);
+                self.ui.bar.focused = key == Key::Char('i');
+                Some(None)
+            }
+            TypingAction::Scroll => {
                 let action = self.view_key(key, now);
-                if !thread || matches!(self.page(), Page::Thread(page) if page.selecting()) {
+                if !matches!(self.page(), Page::Thread(_))
+                    || matches!(self.page(), Page::Thread(page) if page.selecting())
+                {
                     self.ui.selecting = Some(self.conversation());
                 }
                 Some(action)
             }
-            _ => None,
         }
     }
 
@@ -82,7 +81,7 @@ impl Model {
     /// Forget a selection left behind in another view, and write once the bar is focused from one, as >, f or E focus
     /// it: the message stays marked for the command written, and Up comes back to it.
     pub(super) fn settle(&mut self) {
-        if self.ui.bar.focused || self.ui.selecting.as_ref().is_some_and(|here| *here != self.conversation()) {
+        if self.typing_state().forget() {
             self.ui.selecting = None;
         }
     }

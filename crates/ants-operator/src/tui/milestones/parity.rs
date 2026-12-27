@@ -136,7 +136,7 @@ mod tests {
     /// A JSON object of the proto type `name`, as the fixtures hold one.
     fn object(name: &str) -> Value {
         let json = |text: &str| serde_json::from_str::<Value>(text).unwrap();
-        let (snapshot, list, history) = (json(SNAPSHOT), json(LIST), json(HISTORY));
+        let (snapshot, list, history) = (json(&SNAPSHOT), json(&LIST), json(&HISTORY));
         let board_with = |key: &str| {
             let boards = snapshot["boards"].as_array().unwrap();
             boards.iter().find(|b| b[key].as_array().is_some_and(|a| !a.is_empty())).unwrap().clone()
@@ -161,8 +161,8 @@ mod tests {
                 serde_json::to_value(warning).unwrap()
             }
             "LateMergeResolution" => serde_json::to_value(decided()).unwrap(),
-            "TaskWhySnapshot" => json(WHY),
-            "TaskReadReply" => json(ENVELOPE)["reply"].clone(),
+            "TaskWhySnapshot" => json(&WHY),
+            "TaskReadReply" => json(&ENVELOPE)["reply"].clone(),
             other => panic!("no fixture object of {other}: add one to object()"),
         }
     }

@@ -5,15 +5,14 @@
 
 use std::cell::Cell;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::model::{Action, Key, Level, Model, Page};
+use crate::key::Key;
 
 /// From how many columns the nav shows beside the view.
-const NAV_FROM: u16 = 100;
+pub const NAV_FROM: u16 = 100;
 /// From how many columns the thread view's side panel shows.
-const PANEL_FROM: u16 = 140;
+pub const PANEL_FROM: u16 = 140;
 /// The key that folds or shows the nav.
 pub const NAV_KEY: Key = Key::Ctrl('o');
 /// The key that folds or shows the thread view's side panel.
@@ -36,6 +35,10 @@ pub struct Fold {
 }
 
 impl Fold {
+    pub fn width(&self) -> u16 {
+        self.width.get()
+    }
+
     /// Note the width of the screen drawn.
     pub fn drawn(&self, width: u16) {
         self.width.set(width);
@@ -53,32 +56,9 @@ impl Fold {
 }
 
 /// Show what is folded, or fold what shows, at the width drawn last: the choice, None where it is what the width does.
-fn flip(chosen: Option<bool>, width: u16, from: u16) -> Option<bool> {
+pub fn flip(chosen: Option<bool>, width: u16, from: u16) -> Option<bool> {
     let shown = !chosen.unwrap_or(width >= from);
     (shown != (width >= from)).then_some(shown)
-}
-
-impl Model {
-    /// Take `key` if it folds or shows the nav, or the side panel on a thread: the choice to keep.
-    pub(in crate::tui) fn fold_key(&mut self, key: Key, now: DateTime<Utc>) -> Option<Action> {
-        let width = self.ui.fold.width.get();
-        let what = match key {
-            NAV_KEY => {
-                self.ui.fold.folds.nav = flip(self.ui.fold.folds.nav, width, NAV_FROM);
-                if self.ui.fold.nav(width) { "the nav shows" } else { "the nav folds: Tab shows it" }
-            }
-            PANEL_KEY if matches!(self.page(), Page::Thread(_)) => {
-                self.ui.fold.folds.panel = flip(self.ui.fold.folds.panel, width, PANEL_FROM);
-                if self.ui.fold.panel(width) { "the side panel shows" } else { "the side panel folds" }
-            }
-            _ => return None,
-        };
-        let follows =
-            if key == NAV_KEY { self.ui.fold.folds.nav.is_none() } else { self.ui.fold.folds.panel.is_none() };
-        let what = if follows { format!("{what}, as the width has it") } else { what.to_owned() };
-        self.notify(what, Level::Info, now);
-        Some(Action::KeepFolds(self.ui.fold.folds.clone()))
-    }
 }
 
 #[cfg(test)]

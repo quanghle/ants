@@ -1,19 +1,16 @@
-//! Parity of ants chat with the command line and the MCP tools. [`CLI`] maps each command of `ants` ([`Cli`]), and
-//! [`MCP`] each MCP tool of ants' own ([`ants_daemon::mcp::own_names`]), to where ants chat does or shows the same,
+//! Parity of ants chat with the command line and the MCP tools. `CLI` maps each command of `ants`, and
+//! `MCP` each MCP tool supplied by the host, to where ants chat does or shows the same,
 //! or to why it has none; the tests fail on a command or tool without a row, on a row naming none, and on a slash
-//! command or key ants chat lacks. As every key a view takes has a row in the key table ([`super::keymap`]), a command
+//! command or key ants chat lacks. As every key a view takes has a row in the key table, a command
 //! or tool added comes with its place in ants chat, the reason it has none, or the bd issue of the gap.
 //!
 //! A tool is mapped to where a human does or sees in ants chat what it does for an ant: `ask_human` to answering
 //! questions. The tools of an ant's provider are left out: sense asks nothing of humans (requirement ants-x39hk.1); the
 //! proposals of its dreams on the trail map show in `/trail map`, as `ants trail map` lists them.
 
-use clap::CommandFactory as _;
-
 use super::command::COMMANDS;
-use super::keymap::{self, View};
-use super::model::Key;
-use crate::cli::Cli;
+use super::key::Key;
+use super::keymap::View;
 
 use Chat::{Exempt, Missing, Press, Shown, Slash};
 
@@ -22,7 +19,7 @@ use Chat::{Exempt, Missing, Press, Shown, Slash};
 enum Chat {
     /// Slash commands of [`COMMANDS`], without their `/`, separated by spaces.
     Slash(&'static str),
-    /// A key of a view: the row of [`keymap::entries`] taking it, by the row's short text.
+    /// A key of a view: the row supplied by the host, by its short text.
     Press(View, Key, &'static str),
     /// The view, pane or place doing or showing it, in words.
     Shown(&'static str),
@@ -309,7 +306,7 @@ const MCP: &[(&str, Chat)] = &[
 
 /// The visible commands of `ants` that run without a subcommand, by their words after `ants`: those that take none,
 /// and those whose subcommands are optional (`ants colony`, beside `ants colony set`).
-fn commands() -> Vec<String> {
+fn commands(command: &clap::Command) -> Vec<String> {
     fn walk(command: &clap::Command, words: &mut Vec<String>, found: &mut Vec<String>) {
         for sub in command.get_subcommands().filter(|c| !c.is_hide_set() && c.get_name() != "help") {
             words.push(sub.get_name().to_owned());
@@ -323,7 +320,7 @@ fn commands() -> Vec<String> {
         }
     }
     let mut found = Vec::new();
-    walk(&Cli::command(), &mut Vec::new(), &mut found);
+    walk(command, &mut Vec::new(), &mut found);
     found
 }
 
@@ -345,9 +342,9 @@ fn fail_on(problems: &[String]) {
     );
 }
 
-#[test]
-fn every_command_has_a_row() {
-    let commands = commands();
+/// Check the CLI commands against the shared rows.
+pub fn commands_have_rows(command: &clap::Command) {
+    let commands = commands(command);
     assert!(commands.iter().any(|c| c == "trail run"), "the commands are read: {commands:?}");
     let problems: Vec<_> = commands
         .iter()
@@ -357,9 +354,9 @@ fn every_command_has_a_row() {
     fail_on(&problems);
 }
 
-#[test]
-fn every_row_is_taken_by_a_command() {
-    let commands = commands();
+/// Check that every CLI row still names a command.
+pub fn rows_have_commands(command: &clap::Command) {
+    let commands = commands(command);
     let rows: Vec<_> = cli().collect();
     let mut problems = Vec::new();
     for (at, (words, _)) in rows.iter().enumerate() {
@@ -375,9 +372,8 @@ fn every_row_is_taken_by_a_command() {
     fail_on(&problems);
 }
 
-#[test]
-fn every_tool_has_a_row_and_every_row_a_tool() {
-    let tools = ants_daemon::mcp::own_names();
+/// Check the host's own MCP tools against the shared rows.
+pub fn tools_have_rows(tools: &std::collections::HashSet<String>) {
     let mut missing: Vec<_> = tools.iter().filter(|t| !MCP.iter().any(|(name, _)| name == t)).collect();
     missing.sort();
     let mut problems: Vec<_> = missing
@@ -394,7 +390,7 @@ fn every_tool_has_a_row_and_every_row_a_tool() {
             problems.push(format!("two rows for \"{name}\" in MCP: remove one"));
         } else if !tools.contains(*name) {
             problems.push(format!(
-                "the row \"{name}\" of MCP names no tool of ants_daemon::mcp::own_names: remove it, or rename it \
+                "the row \"{name}\" of MCP names no tool supplied by the host: remove it, or rename it \
                  after the tool"
             ));
         }
@@ -402,8 +398,8 @@ fn every_tool_has_a_row_and_every_row_a_tool() {
     fail_on(&problems);
 }
 
-#[test]
-fn every_place_named_is_in_ants_chat() {
+/// Check each mapped place against the host's key table and shared slash grammar.
+pub fn places_exist(keys: impl Fn(View) -> Vec<(Key, &'static str)>) {
     let rows = cli().map(|(words, chat)| ("CLI", words, chat)).chain(MCP.iter().map(|(n, c)| ("MCP", n, c)));
     let mut problems = Vec::new();
     for (table, name, chat) in rows {
@@ -417,7 +413,7 @@ fn every_place_named_is_in_ants_chat() {
                     .map(|slash| format!("{at}: no /{slash} in COMMANDS: name a command listed there")),
             ),
             Press(view, key, short) => {
-                if !keymap::entries(view).iter().any(|e| e.keys.contains(&key) && e.short == short) {
+                if !keys(view).iter().any(|(taken, label)| *taken == key && *label == short) {
                     problems.push(format!(
                         "{at}: no row of View::{view:?} in the key table takes {key:?} with the short text \
                          \"{short}\": name the key and short text of a row there"

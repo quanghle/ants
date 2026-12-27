@@ -179,8 +179,8 @@ pub use queue::{
     CancelReply, CancelRequest, ConsumerPlace, Hold, MessageMark, QueueReply, QueueRequest, QueuedMessage, Waiting,
 };
 pub use reactions::{
-    Reacted, ReactionChange, ReactionEntry, ReactionsOutcome, ReactionsReply, ReactionsRequest, ReactionsResponder,
-    SUGGESTED_REACTIONS,
+    Reacted, ReactionChange, ReactionEntry, Reactions, ReactionsOutcome, ReactionsReply, ReactionsRequest,
+    ReactionsResponder, SUGGESTED_REACTIONS,
 };
 pub use roles::{
     ADMIN_TAG, AdminRole, AssistantOf, JwtClaims, JwtError, SERVER_TAG, SIGNER_TAG, VerifiedUser, is_admin,

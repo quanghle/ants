@@ -4,6 +4,31 @@
 use super::*;
 
 #[test]
+fn older_rows_do_not_change_a_threads_opening_owner_or_suggested_title() {
+    let alice = p("alice");
+    let bob = p("bob");
+    let thread = t("t1");
+    let mut first = Envelope::on_thread(thread.clone(), bob.clone(), alice.clone(), "first");
+    first.title = Some("first title".into());
+    first = first.with_owner(Some(alice.clone()));
+    let mut second = Envelope::on_thread(thread.clone(), bob.clone(), alice, "second");
+    second.title = Some("second title".into());
+    second = second.with_owner(Some(bob.clone()));
+    let rows = entries(&[(first.subject(), json(&first)), (second.subject(), json(&second))]);
+    let summary = |order: [usize; 2]| {
+        let mut threads = Threads::new(None);
+        for i in order {
+            threads.add(&rows[i]);
+        }
+        threads.get(&thread).unwrap().clone()
+    };
+    assert_eq!(summary([0, 1]), summary([1, 0]));
+    assert_eq!(summary([1, 0]).opening, "first");
+    assert_eq!(summary([1, 0]).owner, Some(p("alice")));
+    assert_eq!(summary([1, 0]).suggested, Some((bob, "first title".into())));
+}
+
+#[test]
 fn a_thread_keeps_the_first_title_an_ant_suggested_but_none_from_a_forged_message() {
     let (alice, dev_a, dev_b) = (p("alice"), p("dev-a"), p("dev-b"));
     let ask = Envelope::on_thread(t("t1"), alice, dev_a.clone(), "fix it");

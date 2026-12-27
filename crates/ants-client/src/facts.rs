@@ -2,7 +2,7 @@
 //! questions to the human no answer was read to yet and the messages in the human's inbox, which its home
 //! ([`crate::home`]) and a client's view of its threads derive what waits on the human from.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ants_proto::{Acting, ChannelId, EscalationReason, NoticeKind, Questions, ThreadId, UserId, Uuid};
 use chrono::{DateTime, Utc};
@@ -112,17 +112,101 @@ impl Fact {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct FactKey(u64, Option<(Option<UserId>, Uuid)>);
+
 /// What the entries read tell of each thread.
 #[derive(Debug, Default)]
-pub struct Facts(HashMap<ThreadId, Fact>);
+pub struct Facts {
+    facts: HashMap<ThreadId, Fact>,
+    rows: HashMap<ThreadId, BTreeMap<FactKey, Entry>>,
+    #[cfg(test)]
+    folds: HashMap<ThreadId, usize>,
+    #[cfg(test)]
+    folded_rows: HashMap<ThreadId, usize>,
+}
 
 impl Facts {
-    /// Take in `entry`, read by `me`, after those read before it in stream order. A forged one tells nothing.
-    pub fn add(&mut self, entry: &Entry, me: &UserId) {
-        if entry.forged {
+    /// Replace the facts of a thread from the rows that currently feed it.
+    pub fn replace(&mut self, thread: &ThreadId, entries: &[Entry], me: &UserId) {
+        let rows =
+            entries.iter().filter(|entry| !entry.forged).map(|entry| (Self::key(entry), entry.clone())).collect();
+        if self.rows.get(thread) == Some(&rows) {
             return;
         }
-        let fact = self.0.entry(entry.thread_id.clone()).or_default();
+        if rows.is_empty() {
+            self.rows.remove(thread);
+            self.facts.remove(thread);
+        } else {
+            self.rows.insert(thread.clone(), rows);
+            self.fold_thread(thread, me);
+        }
+    }
+
+    /// Take in `entry`, read by `me`. A forged one tells nothing.
+    pub fn add(&mut self, entry: &Entry, me: &UserId) {
+        self.add_many(std::slice::from_ref(entry), me);
+    }
+
+    /// Take rows from any part in stream order, folding new rows in place and refolding once per thread for older rows.
+    pub fn add_many(&mut self, entries: &[Entry], me: &UserId) {
+        let mut touched = HashMap::<ThreadId, BTreeMap<FactKey, &Entry>>::new();
+        for entry in entries.iter().filter(|entry| !entry.forged) {
+            touched.entry(entry.thread_id.clone()).or_default().entry(Self::key(entry)).or_insert(entry);
+        }
+        for (thread, entries) in touched {
+            let rows = self.rows.entry(thread.clone()).or_default();
+            let last = rows.last_key_value().map(|(key, _)| key.clone());
+            let mut older = false;
+            let mut added = Vec::new();
+            for (key, entry) in entries {
+                if let std::collections::btree_map::Entry::Vacant(slot) = rows.entry(key.clone()) {
+                    slot.insert(entry.clone());
+                    older |= last.as_ref().is_some_and(|last| key < *last);
+                    added.push(entry);
+                }
+            }
+            if added.is_empty() {
+                continue;
+            }
+            if older || last.is_none() {
+                self.fold_thread(&thread, me);
+            } else {
+                let fact = self.facts.entry(thread.clone()).or_default();
+                #[cfg(test)]
+                {
+                    *self.folded_rows.entry(thread).or_default() += added.len();
+                }
+                for entry in added {
+                    Self::fold(fact, entry, me);
+                }
+            }
+        }
+    }
+
+    fn key(entry: &Entry) -> FactKey {
+        FactKey(entry.seq, entry.no_reply.as_ref().map(|end| (entry.from.clone(), end.message)))
+    }
+
+    fn fold_thread(&mut self, thread: &ThreadId, me: &UserId) {
+        let mut fact = Fact::default();
+        if let Some(rows) = self.rows.get(thread) {
+            for row in rows.values() {
+                Self::fold(&mut fact, row, me);
+            }
+            #[cfg(test)]
+            {
+                *self.folded_rows.entry(thread.clone()).or_default() += rows.len();
+            }
+        }
+        self.facts.insert(thread.clone(), fact);
+        #[cfg(test)]
+        {
+            *self.folds.entry(thread.clone()).or_default() += 1;
+        }
+    }
+
+    fn fold(fact: &mut Fact, entry: &Entry, me: &UserId) {
         if fact.owner.is_none() {
             fact.owner.clone_from(&entry.owner);
         }
@@ -167,12 +251,14 @@ impl Facts {
         if let Some(from) = &entry.from
             && matches!(entry.kind, Kind::Message | Kind::Post | Kind::Note)
         {
-            fact.sent.insert(from.clone(), entry.seq);
+            fact.sent.entry(from.clone()).and_modify(|seq| *seq = (*seq).max(entry.seq)).or_insert(entry.seq);
             if let Some(human) = acting_for(&entry.acting) {
-                fact.sent.insert(human.clone(), entry.seq);
+                fact.sent.entry(human.clone()).and_modify(|seq| *seq = (*seq).max(entry.seq)).or_insert(entry.seq);
             }
-            fact.answered.insert(from.clone(), entry.seq);
-            fact.turns = entry.turns.or(fact.turns);
+            fact.answered.entry(from.clone()).and_modify(|seq| *seq = (*seq).max(entry.seq)).or_insert(entry.seq);
+            if entry.turns.is_some() && fact.last_reopening <= entry.seq {
+                fact.turns = entry.turns;
+            }
         }
         match (entry.kind, &entry.from, &entry.to) {
             (Kind::Message | Kind::Escalation, Some(from), Some(to)) => {
@@ -188,18 +274,25 @@ impl Facts {
                 if !fact.asked.iter().any(|(_, asked)| asked == to) {
                     fact.asked.push((from.clone(), to.clone()));
                 }
-                fact.received.insert(to.clone(), (entry.seq, entry.id));
-                fact.latest = Some(Said { seq: entry.seq, at: entry.stored_at, from: from.clone(), to: to.clone() });
+                if fact.received.get(to).is_none_or(|(seq, _)| *seq < entry.seq) {
+                    fact.received.insert(to.clone(), (entry.seq, entry.id));
+                }
+                if fact.latest.as_ref().is_none_or(|said| said.seq < entry.seq) {
+                    fact.latest =
+                        Some(Said { seq: entry.seq, at: entry.stored_at, from: from.clone(), to: to.clone() });
+                }
             }
             (Kind::Escalation, _, Some(to)) if entry.reason != Some(EscalationReason::Approval) => {
                 fact.escalated.insert(to.clone(), alert(None));
             }
             (Kind::Dead, _, _) => fact.dead = Some(alert(Some(entry.seq))),
             (Kind::NoReply, Some(ant), _) => {
-                if let Some(end) = &entry.no_reply {
+                if let Some(end) = &entry.no_reply
+                    && fact.answered.get(ant).is_none_or(|seq| *seq <= entry.seq)
+                {
                     fact.ended.insert(ant.clone(), end.message);
                 }
-                fact.answered.insert(ant.clone(), entry.seq);
+                fact.answered.entry(ant.clone()).and_modify(|seq| *seq = (*seq).max(entry.seq)).or_insert(entry.seq);
             }
             _ => {}
         }
@@ -216,12 +309,12 @@ impl Facts {
     }
 
     pub fn get(&self, thread: &ThreadId) -> Option<&Fact> {
-        self.0.get(thread)
+        self.facts.get(thread)
     }
 
     /// The threads any entry was read on.
     pub fn threads(&self) -> impl Iterator<Item = &ThreadId> {
-        self.0.keys()
+        self.facts.keys()
     }
 }
 
@@ -240,4 +333,84 @@ pub fn waits(kind: NoticeKind) -> bool {
         kind,
         NoticeKind::SignedOut | NoticeKind::Quota | NoticeKind::Failing | NoticeKind::NoFallback | NoticeKind::Worktree
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(seq: u64, from: &str, to: &str) -> Entry {
+        let mut entry =
+            Entry::new(seq, DateTime::from_timestamp(seq as i64, 0).unwrap(), Kind::Message, "019a".parse().unwrap());
+        entry.from = Some(from.parse().unwrap());
+        entry.to = Some(to.parse().unwrap());
+        entry
+    }
+
+    #[test]
+    fn facts_recompute_in_sequence_order_for_every_arrival_order() {
+        let me = "alice".parse().unwrap();
+        let mut one = row(1, "alice", "dev-a");
+        one.owner = Some("alice".parse().unwrap());
+        let mut two = row(2, "dev-a", "alice");
+        two.owner = Some("bob".parse().unwrap());
+        let three = row(3, "dev-b", "alice");
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let mut facts = Facts::default();
+            for index in order {
+                facts.add([&one, &two, &three][index], &me);
+            }
+            let fact = facts.get(&one.thread_id).unwrap();
+            assert_eq!(fact.inbox.iter().map(|row| row.seq).collect::<Vec<_>>(), [2, 3], "{order:?}");
+            assert_eq!(fact.asked.iter().map(|(_, to)| to.as_str()).collect::<Vec<_>>(), ["dev-a", "alice"]);
+            assert_eq!(fact.owner.as_ref().map(UserId::as_str), Some("alice"));
+        }
+    }
+
+    #[test]
+    fn batched_facts_fold_once_per_touched_thread_and_ignore_repeats_and_equal_replacements() {
+        let me = "alice".parse().unwrap();
+        let one = row(1, "alice", "dev-a");
+        let two = row(2, "dev-a", "alice");
+        let three = row(3, "dev-b", "alice");
+        let mut other = row(4, "dev-a", "alice");
+        other.thread_id = "019b".parse().unwrap();
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2]] {
+            let mut facts = Facts::default();
+            facts.add_many(&[one.clone(), other.clone()], &me);
+            assert_eq!(facts.folds.get(&one.thread_id), Some(&1));
+            assert_eq!(facts.folds.get(&other.thread_id), Some(&1));
+            facts.add_many(&[one.clone(), other.clone()], &me);
+            facts.replace(&one.thread_id, std::slice::from_ref(&one), &me);
+            assert_eq!(facts.folds.get(&one.thread_id), Some(&1));
+            let rows = [one.clone(), two.clone(), three.clone(), other.clone()];
+            facts.add_many(&order.map(|i| rows[i].clone()), &me);
+            assert_eq!(facts.folds.get(&one.thread_id), Some(&1));
+            assert_eq!(facts.folds.get(&other.thread_id), Some(&1));
+            assert_eq!(facts.get(&one.thread_id).unwrap().inbox.iter().map(|e| e.seq).collect::<Vec<_>>(), [2, 3]);
+            facts.replace(&one.thread_id, &[three.clone(), one.clone(), two.clone()], &me);
+            assert_eq!(facts.folds.get(&one.thread_id), Some(&1));
+        }
+    }
+
+    #[test]
+    fn in_order_adds_do_not_refold_and_an_older_row_refolds_once() {
+        let me = "alice".parse().unwrap();
+        let rows = (1..=100).map(|seq| row(seq, "dev-a", "alice")).collect::<Vec<_>>();
+        let mut facts = Facts::default();
+        facts.add(&rows[0], &me);
+        for row in &rows[1..] {
+            facts.add(row, &me);
+        }
+        assert_eq!(facts.folds.get(&rows[0].thread_id).copied().unwrap_or_default(), 1);
+        facts.add_many(&rows[1..], &me);
+        assert_eq!(facts.folds.get(&rows[0].thread_id).copied().unwrap_or_default(), 1);
+        assert_eq!(facts.folded_rows.get(&rows[0].thread_id), Some(&100));
+        let older = row(0, "alice", "dev-a");
+        let another = row(101, "dev-a", "alice");
+        facts.add_many(&[another, older.clone(), older], &me);
+        assert_eq!(facts.folds.get(&rows[0].thread_id).copied().unwrap_or_default(), 2);
+        assert_eq!(facts.folded_rows.get(&rows[0].thread_id), Some(&202));
+        assert_eq!(facts.get(&rows[0].thread_id).unwrap().inbox.len(), 101);
+    }
 }

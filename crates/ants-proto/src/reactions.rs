@@ -2,7 +2,7 @@
 //! ant's [`ReactionsRequest`] on [`crate::subject::reactions`] or [`crate::subject::react`] (core NATS, not stored) to
 //! read them or change its own, which `ants signer` or a human's `ants webhook serve` answers ([`ReactionsReply`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,9 @@ use crate::{Envelope, REACTIONS_BUCKET, REACTIONS_REPEAT};
 
 /// The reactions offered by clients; any other token of the same syntax is also accepted.
 pub const SUGGESTED_REACTIONS: [&str; 6] = ["check", "eyes", "heart", "rocket", "thumbsup", "x"];
+
+/// The reactions to each message that has any, in order of name.
+pub type Reactions = HashMap<Uuid, Vec<Reacted>>;
 
 /// A reaction in [`REACTIONS_BUCKET`], under its [`reaction_key`]: `by` reacted `reaction` to message `message`
 /// ([`Envelope::id`]). Readers take the reactor, message and reaction from the key, which credentials pin to the

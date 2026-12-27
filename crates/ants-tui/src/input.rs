@@ -40,6 +40,14 @@ impl From<&str> for Input {
     }
 }
 
+/// `text` as pasted: normalize line breaks and keep only tabs and newlines among control characters, never the
+/// private-use characters the bar's placeholders take.
+pub fn pasted(text: &str) -> String {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let kept = |c: &char| matches!(c, '\n' | '\t') || !(c.is_control() || ('\u{F0000}'..='\u{FFFFD}').contains(c));
+    text.chars().filter(kept).collect()
+}
+
 impl Input {
     /// The text, its pastes in full.
     pub fn text(&self) -> String {
@@ -349,6 +357,12 @@ mod tests {
         input.paste("1\r\n2\t3");
         assert_eq!(input.text(), "X1 2 3a b hi", "a paste on one line");
         assert!(!input.key(Key::Enter) && !input.key(Key::Esc), "left to the input's owner");
+    }
+
+    #[test]
+    fn pasted_text_normalizes_lines_and_keeps_controls_out_of_the_bar() {
+        assert_eq!(pasted("one\r\ntwo\rthree\n\tfour"), "one\ntwo\nthree\n\tfour");
+        assert_eq!(pasted("a\u{1b}\u{7f}b\u{f0000}c\u{ffffd}d"), "abcd");
     }
 
     #[test]

@@ -9,51 +9,7 @@ use ants_proto::{LogSeq, ThreadDone, ThreadId, UserId, Uuid};
 
 use super::super::model::Data;
 
-/// What a thread waits on, as its messages and the ants' progress tell.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ThreadState {
-    /// A tool request, an unread message to the human, or an ant's answer to the human's request.
-    WaitingOnMe,
-    /// Escalated to a human, or a message on it given up on, and no human said anything since; or an ant's harness
-    /// could not serve it, and the ant answered nothing since.
-    Stuck,
-    /// An ant is busy on it.
-    Working,
-    /// An ant has a message on it it did not answer yet.
-    WaitingOnAnt,
-    Idle,
-    /// A human marked it done, and nothing was said on it since.
-    Done,
-}
-
-impl ThreadState {
-    /// The states, as the nav lists them.
-    pub const ALL: [Self; 6] =
-        [Self::WaitingOnMe, Self::Working, Self::WaitingOnAnt, Self::Stuck, Self::Idle, Self::Done];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::WaitingOnMe => "waiting on me",
-            Self::Stuck => "stuck",
-            Self::Working => "working",
-            Self::WaitingOnAnt => "waiting on ant",
-            Self::Idle => "idle",
-            Self::Done => "done",
-        }
-    }
-
-    /// Where threads in this state sort, the most urgent first.
-    pub(super) fn rank(self) -> u8 {
-        match self {
-            Self::WaitingOnMe => 0,
-            Self::Stuck => 1,
-            Self::Working => 2,
-            Self::WaitingOnAnt => 3,
-            Self::Idle => 4,
-            Self::Done => 5,
-        }
-    }
-}
+pub use ants_tui::model::ThreadState;
 
 impl Data {
     /// Why the thread is stuck ([`home::stuck`]).

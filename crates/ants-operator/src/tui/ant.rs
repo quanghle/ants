@@ -6,14 +6,8 @@
 //! memories ([`super::memories`]), its MCP servers ([`super::mcp`]), or its settings and the admin orders to it
 //! ([`settings`]).
 
-use std::time::Duration;
-
-use ants_daemon::limits::caps::Spent;
-use ants_proto::{ColonyEntry, JsDomain, ThreadId, UserId, Uuid};
-use async_nats::jetstream;
+use ants_proto::{ColonyEntry, ThreadId, UserId, Uuid};
 use chrono::{DateTime, Utc};
-use futures::FutureExt as _;
-use futures::future::LocalBoxFuture;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
@@ -21,6 +15,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState, Wrap};
 
 use super::armed;
+use super::cards::Spent;
 use super::exec::Job;
 use super::markdown;
 use super::mcp;
@@ -32,11 +27,9 @@ use super::style;
 use super::work::{self, Filter};
 use crate::admin::orders::moves::{self, Move};
 use crate::ants::queue::{self, Waiting};
-use crate::live::maybe;
 use crate::text::ago;
 
-/// How often the shown ant's queue is asked for and its move read.
-const READ_EVERY: Duration = Duration::from_secs(10);
+pub use super::ant_io::{Event, Io};
 
 /// What the lower part of the view shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -561,93 +554,6 @@ fn move_lines(m: &Move, now: DateTime<Utc>) -> Vec<Line<'static>> {
     let mut lines = vec![Line::styled(line, Style::new().fg(style::PENDING))];
     lines.extend(waits.chain(m.errors()).map(|why| Line::styled(why, Style::new().fg(style::WARNING))));
     lines
-}
-
-/// What the reads of the shown ant's queue and move brought.
-pub enum Event {
-    Queue(UserId, Queue),
-    /// Its move to another machine in progress, if any.
-    Move(UserId, anyhow::Result<Option<Box<Move>>>),
-}
-
-impl Event {
-    pub fn ant(&self) -> &UserId {
-        match self {
-            Self::Queue(ant, _) | Self::Move(ant, _) => ant,
-        }
-    }
-}
-
-/// The reads of the shown ant's queue and move.
-pub struct Io {
-    js: jetstream::Context,
-    domain: Option<JsDomain>,
-    me: UserId,
-    watched: Option<UserId>,
-    every: tokio::time::Interval,
-    queue: Option<LocalBoxFuture<'static, Event>>,
-    /// Apart from the queue's, which waits for the ant's daemon to answer: none does while the ant is stopped to move.
-    moving: Option<LocalBoxFuture<'static, Event>>,
-}
-
-impl Io {
-    pub fn new(js: jetstream::Context, domain: Option<JsDomain>, me: UserId) -> Self {
-        let every = tokio::time::interval(READ_EVERY);
-        Self { js, domain, me, watched: None, every, queue: None, moving: None }
-    }
-
-    /// The next read. Cancel-safe, so it can race the terminal's keys and the live feed.
-    pub async fn next(&mut self) -> Event {
-        loop {
-            tokio::select! {
-                _ = self.every.tick() => {
-                    if self.queue.is_none() && self.moving.is_none() {
-                        self.refresh();
-                    }
-                }
-                event = maybe(&mut self.queue) => {
-                    self.queue = None;
-                    return event;
-                }
-                event = maybe(&mut self.moving) => {
-                    self.moving = None;
-                    return event;
-                }
-            }
-        }
-    }
-
-    /// Read the queue and the move of the ant `shown` now and every while; with None, of none.
-    pub fn watch(&mut self, shown: Option<UserId>) {
-        if self.watched != shown {
-            self.watched = shown;
-            self.refresh();
-        }
-    }
-
-    /// Read again now.
-    pub fn refresh(&mut self) {
-        let Some(ant) = &self.watched else {
-            (self.queue, self.moving) = (None, None);
-            return;
-        };
-        let (js, domain, me, of) = (self.js.clone(), self.domain.clone(), self.me.clone(), ant.clone());
-        let queue = async move {
-            let queue = match queue::read(&js, domain.as_ref(), &of, &me).await {
-                Ok(Some((waiting, more))) => Queue::Read(waiting, more),
-                Ok(None) => Queue::Unanswered,
-                Err(e) => Queue::Failed(format!("{e:#}")),
-            };
-            Event::Queue(of, queue)
-        };
-        let (js, of) = (self.js.clone(), ant.clone());
-        let moving = async move {
-            let latest = |records| moves::merged(records).into_iter().rfind(|m| m.ant == of && m.in_progress());
-            let moving = moves::records(&js).await.map(|records| latest(records).map(Box::new));
-            Event::Move(of, moving)
-        };
-        (self.queue, self.moving) = (Some(queue.boxed_local()), Some(moving.boxed_local()));
-    }
 }
 
 #[cfg(test)]

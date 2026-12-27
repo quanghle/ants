@@ -122,7 +122,10 @@ host crate implements it. Nothing in it names a subject, bucket, route or scope.
     so on. It replaces that part and nothing else.
   - It also names the part's **opening**, a number the model puts in `Wanted` and changes each time it opens the part
     anew, after closing it or after `Gone`. The model drops an update of any other opening. So a read that ends late
-    neither brings back a part that is gone nor fills one opened since.
+    neither brings back a part that is gone nor fills one opened since. A stacked thread opening belongs to all pages
+    showing that thread: pushing another page for it or popping one leaves its opening in force while any other page
+    still shows it. Only closing the last such page, including through a nav reset, closes its opening. An accepted
+    history success or failure reaches every matching page, even covered ones; only the shown page requests reactions.
   - Messages come as `Stored`, which adds to a part, or `Snapshot`, which replaces one between two sequences: from the
     first of a bounded window, else from the start, as after `resync_required`; and up to the last it covers, which is
     the scope's `watermark`, or the last message read where there is none. Later messages, heard while it was being
@@ -153,7 +156,8 @@ host crate implements it. Nothing in it names a subject, bucket, route or scope.
   - **A part comes to hold a message.** Each row that part feeds counts the message if it did not already, exactly once.
     So a message first read with a thread enters the thread list, inbox facts and DMs when the feed first holds it, and
     its channel's posts, replies and activity when the feed or the channel first does. A row the part does not feed, or
-    that counts the message already, does not change.
+    that counts the message already, does not change. A repeat with the same sequence is not counted again, but its
+    content replaces what the part held, as a sealed message may open on a later read.
   - **A part drops a message.** It leaves a row when none of the parts feeding that row holds it any more. A snapshot is
     applied as the difference from what its part held.
   - Marking an open thread read follows from the first arrival in the feed of a message to the human, also when another
@@ -161,7 +165,14 @@ host crate implements it. Nothing in it names a subject, bucket, route or scope.
   - Closing a page is not `Gone`: the tree and the tool calls keep what it told them, as today, until a `Gone` names
     that thread or its channel.
   - A message newer than the rest is added in place, as today. An older one or a removal recomputes its thread's or
-    channel's state. `HttpHost` needs that, as it fills the feed's window backwards with `GET …/messages?before=`.
+    channel's state. Facts from any part are batched by touched thread in sequence order: new rows fold in place, an
+    older one refolds its thread once, and repeats or unchanged snapshots do not fold again. Feed message removals
+    replace the live list and DMs once per touched thread from messages only; a snapshot that also adds a row for that
+    thread does not fold it again into either, but still updates the page and marks an open inbox thread once. A
+    timeline-only removal rebuilds neither.
+    Tool, rejected and ended timeline rows reach their timelines but not facts, while an end with no reply reaches
+    both. Bulk readers batch their rows too. `HttpHost` needs that, as it fills the feed's window backwards with
+    `GET …/messages?before=`.
   - `BusHost` sends the feed as `Stored` and a thread's history as that thread's `Snapshot`, so loading a history
     changes no list or count, as today. One thing does change: today an old end with no reply, read with a history, can
     move back an ant's last answer and so bring back an item already answered. In sequence order it cannot.

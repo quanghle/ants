@@ -7,6 +7,7 @@ use super::*;
 use crate::test_support::live::{at, message};
 use crate::tui::acts::Change;
 use crate::tui::exec::Job;
+use crate::tui::model::Focus;
 use crate::tui::test_support::model;
 use crate::tui::thread;
 

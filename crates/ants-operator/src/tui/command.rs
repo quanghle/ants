@@ -18,7 +18,6 @@ use super::model::{Action, Focus, Key, Model, Page};
 use super::{attach, complete};
 use crate::tools;
 
-mod bar;
 mod drafts;
 mod history;
 mod outcome;
@@ -26,8 +25,10 @@ mod parse;
 mod route;
 mod slash;
 
-pub use bar::{Bar, Draft, Edited, Note, Tone};
-pub use drafts::{Conversation, Drafts};
+pub use ants_tui::command::Drafts;
+pub use ants_tui::command::{Draft, Edited, Note, Tone};
+pub type Bar = ants_tui::command::Bar<super::attach::Staged>;
+pub use drafts::Conversation;
 pub use history::{FILE as HISTORY_FILE, History};
 pub use parse::{COMMANDS, Command, Dead, Goto, Needs, Notify, OnThread, Row, Slash, Trail, parse};
 pub use slash::GRANT;

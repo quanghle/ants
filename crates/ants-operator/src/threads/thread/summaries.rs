@@ -72,6 +72,14 @@ pub struct Summary {
     /// The stream sequence of its last message, post or note read ([`Kind::reopens`]); 0 for none.
     #[serde(skip)]
     pub last_reopening: u64,
+    #[serde(skip)]
+    first_seq: u64,
+    #[serde(skip)]
+    owner_seq: Option<u64>,
+    #[serde(skip)]
+    suggested_seq: Option<u64>,
+    #[serde(skip)]
+    matched_seq: Option<u64>,
 }
 
 /// Who marked a thread done, and when ([`ants_proto::ThreadDone`]).
@@ -152,7 +160,15 @@ impl Threads {
             last_seq: entry.seq,
             catch_up: false,
             last_reopening: 0,
+            first_seq: entry.seq,
+            owner_seq: None,
+            suggested_seq: None,
+            matched_seq: None,
         });
+        if entry.seq < summary.first_seq {
+            summary.first_seq = entry.seq;
+            summary.opening = crate::text::excerpt(&entry.text, OPENING);
+        }
         summary.catch_up |= entry.summary.is_some();
         summary.sealed |= entry.sealed.is_some();
         summary.messages += 1;
@@ -165,19 +181,27 @@ impl Threads {
         summary.users.extend(entry.users().cloned());
         summary.channels.extend(entry.channel.iter().cloned());
         summary.teams.extend(entry.team.iter().filter(|_| !entry.forged).cloned());
-        if summary.owner.is_none() {
+        if entry.owner.is_some() && summary.owner_seq.is_none_or(|seq| entry.seq < seq) {
+            summary.owner_seq = Some(entry.seq);
             summary.owner.clone_from(&entry.owner);
         }
-        if summary.suggested.is_none()
+        if summary.suggested_seq.is_none_or(|seq| entry.seq < seq)
             && let (Some(from), Some(title)) = (&entry.from, &entry.suggested_title)
         {
+            summary.suggested_seq = Some(entry.seq);
             summary.suggested = Some((from.clone(), title.clone()));
         }
-        if let (Some(grep), None, true) = (&self.grep, &summary.matched, entry.matchable()) {
-            summary.matched = entry.text.lines().find(|line| line.to_lowercase().contains(grep.as_str())).map(|line| {
+        if let (Some(grep), true) = (&self.grep, entry.matchable())
+            && summary.matched_seq.is_none_or(|seq| entry.seq < seq)
+        {
+            let matched = entry.text.lines().find(|line| line.to_lowercase().contains(grep.as_str())).map(|line| {
                 let from = entry.from.as_ref().map_or("(a human)", UserId::as_str);
                 format!("{from}: {}", crate::text::excerpt(line.trim(), OPENING))
             });
+            if matched.is_some() {
+                summary.matched_seq = Some(entry.seq);
+                summary.matched = matched;
+            }
         }
         if let Some(humans) = self.humans.as_ref().filter(|_| !entry.forged) {
             let human = |user: &Option<UserId>| user.as_ref().is_some_and(|u| humans.contains(u));
@@ -191,6 +215,15 @@ impl Threads {
                 Kind::Message | Kind::Post if human(&entry.from) => summary.escalated = None,
                 _ => {}
             }
+        }
+    }
+
+    pub fn replace(&mut self, thread: &ThreadId, entries: &[Entry]) {
+        self.by_id.remove(thread);
+        let mut entries = entries.iter().collect::<Vec<_>>();
+        entries.sort_by_key(|entry| entry.seq);
+        for entry in entries {
+            self.add(entry);
         }
     }
 

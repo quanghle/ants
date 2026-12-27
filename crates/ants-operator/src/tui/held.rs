@@ -339,7 +339,9 @@ impl Page {
             keys: &Self::ids(&items),
             viewport: super::mouse::Viewport::Held,
         };
-        self.list.draw(frame, area, &model.ui.mouse, shown, focused);
+        self.list.draw(frame, area, &model.ui.mouse, shown, focused, |frame, area, mouse, id, rows, at, focused| {
+            super::mouse::list(frame, area, mouse, id, rows, at, focused);
+        });
     }
 }
 

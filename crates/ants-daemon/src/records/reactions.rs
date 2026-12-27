@@ -11,12 +11,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::time::{Duration, SystemTime};
 
-pub use ants_proto::Reacted;
 use ants_proto::{
     Acting, ChannelPost, Envelope, JsDomain, REACTIONS_BUCKET, REACTIONS_REPEAT, REACTIONS_WAIT, Reaction,
     ReactionChange, ReactionEntry, ReactionsOutcome, ReactionsReply, ReactionsRequest, ReactionsResponder, UserId,
     Uuid, parse_reaction_key, reaction_key, reactions_to, subject,
 };
+pub use ants_proto::{Reacted, Reactions};
 use anyhow::{Context as _, Result, bail};
 use async_nats::jetstream::stream::{ConsumerError, ConsumerErrorKind};
 use async_nats::jetstream::{self, ErrorCode, consumer};
@@ -100,9 +100,6 @@ pub async fn remove(
         }
     }
 }
-
-/// The reactions to each message that has any, each in order of name.
-pub type Reactions = HashMap<Uuid, Vec<Reacted>>;
 
 /// The reactions to `messages`, as the bucket keeps them: none while there is no bucket. Only a human's credentials
 /// read others' reactions.

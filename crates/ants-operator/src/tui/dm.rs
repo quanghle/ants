@@ -58,6 +58,15 @@ pub struct Dm {
 pub struct Dms(HashMap<UserId, HashMap<ThreadId, Dm>>);
 
 impl Dms {
+    pub fn replace(&mut self, thread: &ThreadId, entries: &[Entry], me: &UserId) {
+        for dms in self.0.values_mut() {
+            dms.remove(thread);
+        }
+        for entry in entries {
+            self.add(entry, me);
+        }
+    }
+
     /// Take a message read: an inbox message between `me` and another user, not forged, is a DM with that user.
     pub fn add(&mut self, entry: &Entry, me: &UserId) {
         let (Some(from), Some(to)) = (&entry.from, &entry.to) else { return };

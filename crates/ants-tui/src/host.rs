@@ -19,6 +19,8 @@ pub enum Part {
     Channel(ChannelId),
     Inbox,
     Board(BoardPrefix),
+    /// The board list, rather than one named board.
+    Boards,
     Milestone(MilestoneId),
     Ant(UserId),
     Tree(ThreadId),
@@ -44,6 +46,32 @@ pub struct Wanted {
 pub struct Request<T> {
     pub id: Uuid,
     pub command: T,
+}
+
+/// The commands every host can perform; `T` is the host's command execution payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command<T> {
+    Run(T, String),
+    Other(T),
+    Open(ThreadId),
+    MarkRead(ThreadId),
+    MarkUnread(ThreadId, Vec<u64>),
+    MarkChannel(ChannelId, Mark),
+    React(Uuid, ants_proto::Reaction, bool),
+}
+
+/// Which posts of a channel to mark read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mark {
+    Through(u64),
+    Posts(Vec<u64>),
+}
+
+/// A read supplied by a host, or an advisory warning not associated with another outcome.
+#[derive(Debug)]
+pub enum Read<T> {
+    Value(T),
+    Warnings { line: String, warnings: Vec<String> },
 }
 
 /// The rows in one read, as stored messages or a snapshot bounded by the sequences it covers.
@@ -79,10 +107,12 @@ pub enum Update<T> {
 pub struct Openings {
     current: std::collections::HashMap<Part, Opening>,
     active: std::collections::HashSet<Part>,
+    gone: std::collections::HashSet<Part>,
 }
 
 impl Openings {
     pub fn open(&mut self, part: Part) -> Opening {
+        self.gone.remove(&part);
         let at = self.current.entry(part.clone()).or_default();
         at.0 += 1;
         self.active.insert(part);
@@ -93,31 +123,69 @@ impl Openings {
         self.active.remove(part);
     }
 
+    /// Fence a revoked part until it is explicitly opened again.
+    pub fn gone(&mut self, part: &Part) {
+        self.close(part);
+        self.gone.insert(part.clone());
+    }
+
+    /// Allow an explicit reopening after revocation.
+    pub fn reopen(&mut self, part: &Part) {
+        self.gone.remove(part);
+    }
+
     pub fn accepts(&self, part: &Part, opening: Opening) -> bool {
         self.active.contains(part) && self.current.get(part) == Some(&opening)
+    }
+
+    pub fn revoked(&self, part: &Part) -> bool {
+        self.gone.contains(part)
+    }
+
+    /// Replace the watched parts; close and reopen never reuse an opening.
+    pub fn watch(&mut self, parts: Vec<Part>) -> Vec<Wanted> {
+        let active: std::collections::HashSet<_> = parts.iter().cloned().collect();
+        self.active.retain(|part| active.contains(part));
+        parts
+            .into_iter()
+            .filter_map(|part| {
+                if self.gone.contains(&part) {
+                    return None;
+                }
+                let opening = if self.active.contains(&part) { self.current[&part] } else { self.open(part.clone()) };
+                Some(Wanted { part, opening })
+            })
+            .collect()
     }
 }
 
 /// A colony's reads, writes and live feed. A host is used by static dispatch on a single thread.
 pub trait Host {
-    /// Host-specific read values for this first seam slice; the shared wire and derived data remain in `ants-client`.
-    /// The remaining shared read requests and values go here in ants-jbg.18.7 with the rest of slice 2.
+    /// Host-specific payloads of a shared read.
     type Read;
-    /// Host-specific commands for this slice. The shared command grammar goes here in ants-jbg.18.7.
+    /// Host-specific execution payload of a shared command.
     type Command;
 
     /// Replace the parts currently watched. The host decides how to keep them current.
     fn watch(&mut self, wanted: &[Wanted]);
     /// Start a request at once. The host keeps its key across retries and reports exactly one outcome.
-    fn start(&mut self, request: Request<Self::Command>);
+    fn start(&mut self, request: Request<Command<Self::Command>>);
     /// The next live or completed event. Cancelling and calling this again must lose nothing.
-    fn next(&mut self) -> impl Future<Output = Update<Self::Read>>;
+    fn next(&mut self) -> impl Future<Output = Update<Read<Self::Read>>>;
 }
 
 /// A stored message held by each part that supplied it.
 #[derive(Debug, Default)]
 pub struct Held {
     parts: std::collections::HashMap<Part, std::collections::HashMap<Identity, Entry>>,
+    threads: std::collections::HashMap<ThreadId, std::collections::HashMap<Part, std::collections::HashSet<Identity>>>,
+}
+
+/// The rows a part first held or last dropped, in sequence order.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Changed {
+    pub added: Vec<Entry>,
+    pub removed: Vec<Entry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -150,43 +218,142 @@ impl Identity {
 impl Held {
     /// Apply a read and return the messages currently held in sequence order.
     pub fn take(&mut self, part: Part, messages: Messages) -> Vec<Entry> {
-        let held = self.parts.entry(part).or_default();
+        self.change(part, messages);
+        self.entries()
+    }
+
+    /// Apply a read and report exactly which rows were added or removed from this part.
+    pub fn change(&mut self, part: Part, messages: Messages) -> Changed {
+        let held = self.parts.entry(part.clone()).or_default();
+        let mut changed = Changed::default();
         match messages {
             Messages::Stored(entries) => {
                 for entry in entries {
-                    let id = Identity::of(&entry);
-                    if held.get(&id).is_none_or(|old| old.seq <= entry.seq) {
-                        held.insert(id, entry);
-                    }
+                    Self::hold(held, entry, &mut changed.added);
                 }
             }
             Messages::Snapshot { from, through, entries } => {
                 let incoming = entries
                     .iter()
                     .filter(|entry| from.is_none_or(|from| entry.seq >= from) && entry.seq <= through)
-                    .map(Identity::of)
-                    .collect::<std::collections::HashSet<_>>();
+                    .map(|entry| (Identity::of(entry), entry.seq))
+                    .collect::<std::collections::HashMap<_, _>>();
                 held.retain(|id, entry| {
-                    from.is_some_and(|from| entry.seq < from) || entry.seq > through || incoming.contains(id)
+                    if from.is_some_and(|from| entry.seq < from) || entry.seq > through || incoming.contains_key(id) {
+                        true
+                    } else {
+                        changed.removed.push(entry.clone());
+                        false
+                    }
                 });
                 for entry in entries {
-                    let id = Identity::of(&entry);
-                    if from.is_none_or(|from| entry.seq >= from)
-                        && entry.seq <= through
-                        && held.get(&id).is_none_or(|old| old.seq <= entry.seq)
-                    {
-                        held.insert(id, entry);
+                    if from.is_some_and(|from| entry.seq < from) || entry.seq > through {
+                        continue;
                     }
+                    Self::hold(held, entry, &mut changed.added);
                 }
             }
         }
-        self.entries()
+        for entry in &changed.removed {
+            if let Some(parts) = self.threads.get_mut(&entry.thread_id) {
+                if let Some(ids) = parts.get_mut(&part) {
+                    ids.remove(&Identity::of(entry));
+                    if ids.is_empty() {
+                        parts.remove(&part);
+                    }
+                }
+                if parts.is_empty() {
+                    self.threads.remove(&entry.thread_id);
+                }
+            }
+        }
+        for entry in &changed.added {
+            self.threads
+                .entry(entry.thread_id.clone())
+                .or_default()
+                .entry(part.clone())
+                .or_default()
+                .insert(Identity::of(entry));
+        }
+        changed.added.sort_by_key(|entry| entry.seq);
+        changed.removed.sort_by_key(|entry| entry.seq);
+        changed
+    }
+
+    fn hold(held: &mut std::collections::HashMap<Identity, Entry>, entry: Entry, added: &mut Vec<Entry>) {
+        let id = Identity::of(&entry);
+        match held.get(&id) {
+            Some(old) if old.seq == entry.seq => {
+                if old != &entry {
+                    held.insert(id, entry);
+                }
+            }
+            old if old.is_none_or(|old| old.seq < entry.seq) => {
+                held.insert(id, entry.clone());
+                added.push(entry);
+            }
+            _ => {}
+        }
     }
 
     /// Drop all messages held only by `part`.
     pub fn gone(&mut self, part: &Part) -> Vec<Entry> {
-        self.parts.remove(part);
+        self.drop(part);
         self.entries()
+    }
+
+    /// Drop a part and report its rows, including those other parts still hold.
+    pub fn drop(&mut self, part: &Part) -> Changed {
+        let removed = self.parts.remove(part).into_iter().flat_map(std::collections::HashMap::into_values).collect();
+        let mut changed = Changed { removed, ..Changed::default() };
+        changed.removed.sort_by_key(|entry| entry.seq);
+        for entry in &changed.removed {
+            if let Some(parts) = self.threads.get_mut(&entry.thread_id) {
+                parts.remove(part);
+                if parts.is_empty() {
+                    self.threads.remove(&entry.thread_id);
+                }
+            }
+        }
+        changed
+    }
+
+    /// Whether another part still holds this row.
+    pub fn held_by(&self, entry: &Entry, except: &Part) -> bool {
+        let id = Identity::of(entry);
+        self.parts.iter().any(|(part, entries)| part != except && entries.contains_key(&id))
+    }
+
+    /// Whether another of `parts` holds a row.
+    pub fn held_in(&self, entry: &Entry, parts: &[Part]) -> bool {
+        let id = Identity::of(entry);
+        parts.iter().any(|part| self.parts.get(part).is_some_and(|entries| entries.contains_key(&id)))
+    }
+
+    /// The rows held by any part, for `thread`, in sequence order.
+    pub fn thread(&self, thread: &ThreadId) -> Vec<Entry> {
+        let mut all = std::collections::HashMap::new();
+        for (part, ids) in self.threads.get(thread).into_iter().flat_map(|parts| parts.iter()) {
+            let held = &self.parts[part];
+            for id in ids {
+                let entry = &held[id];
+                if all.get(id).is_none_or(|old: &Entry| {
+                    old.seq < entry.seq || (old.seq == entry.seq && *part == Part::Thread(thread.clone()))
+                }) {
+                    all.insert(id, entry.clone());
+                }
+            }
+        }
+        let mut all: Vec<_> = all.into_values().collect();
+        all.sort_by_key(|entry| entry.seq);
+        all
+    }
+
+    /// The rows held by this part, in sequence order.
+    pub fn of(&self, part: &Part) -> Vec<Entry> {
+        let mut entries: Vec<_> = self.parts.get(part).into_iter().flat_map(|part| part.values().cloned()).collect();
+        entries.sort_by_key(|entry| entry.seq);
+        entries
     }
 
     fn entries(&self) -> Vec<Entry> {
@@ -207,19 +374,20 @@ impl Held {
 /// A scripted host for the contract tests run by a host crate. It needs no runtime or server dependency.
 #[cfg(any(test, feature = "test-support"))]
 pub mod scripted {
-    use std::collections::VecDeque;
+    use std::collections::{HashSet, VecDeque};
 
     use super::*;
 
     pub struct Host<T> {
         pub wanted: Vec<Wanted>,
-        pub requests: Vec<Request<T>>,
+        pub requests: Vec<Request<Command<T>>>,
         pub updates: VecDeque<Update<()>>,
+        seen: HashSet<Uuid>,
     }
 
     impl<T> Default for Host<T> {
         fn default() -> Self {
-            Self { wanted: Vec::new(), requests: Vec::new(), updates: VecDeque::new() }
+            Self { wanted: Vec::new(), requests: Vec::new(), updates: VecDeque::new(), seen: HashSet::new() }
         }
     }
 
@@ -231,8 +399,11 @@ pub mod scripted {
             self.wanted = wanted.to_vec();
         }
 
-        fn start(&mut self, request: Request<T>) {
+        fn start(&mut self, request: Request<Command<T>>) {
             let id = request.id;
+            if !self.seen.insert(id) {
+                return;
+            }
             self.requests.push(request);
             self.updates.push_back(Update::Outcome {
                 id,
@@ -241,22 +412,35 @@ pub mod scripted {
             });
         }
 
-        async fn next(&mut self) -> Update<()> {
-            if let Some(update) = self.updates.pop_front() { update } else { std::future::pending().await }
+        async fn next(&mut self) -> Update<Read<()>> {
+            if let Some(update) = self.updates.pop_front() {
+                match update {
+                    Update::Read { part, opening, value } => Update::Read { part, opening, value: Read::Value(value) },
+                    Update::Outcome { id, result, detail } => {
+                        Update::Outcome { id, result, detail: detail.map(Read::Value) }
+                    }
+                    Update::Messages { part, opening, messages } => Update::Messages { part, opening, messages },
+                    Update::Gone(part) => Update::Gone(part),
+                    Update::Link(link) => Update::Link(link),
+                    Update::Ended(text) => Update::Ended(text),
+                    Update::Unanswered { part, opening } => Update::Unanswered { part, opening },
+                    Update::Failed { part, opening, text } => Update::Failed { part, opening, text },
+                }
+            } else {
+                std::future::pending().await
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use ants_client::entry::{PromptEnded, ToolCall};
     use ants_proto::{PromptEnd, TimelineEnd};
-    use chrono::Utc;
-
-    use super::*;
 
     fn entry(seq: u64) -> Entry {
-        Entry::new(seq, Utc::now(), Kind::Message, "019a".parse().unwrap())
+        Entry::new(seq, chrono::DateTime::from_timestamp(0, 0).unwrap(), Kind::Message, "019a".parse().unwrap())
     }
 
     #[test]
@@ -277,6 +461,85 @@ mod tests {
                 .collect::<Vec<_>>(),
             [2]
         );
+    }
+
+    #[test]
+    fn a_part_drops_its_rows_without_erasing_another_parts_rows() {
+        let mut held = Held::default();
+        let thread = Part::Thread("019a".parse().unwrap());
+        let channel = Part::Channel("ops".parse().unwrap());
+        held.change(thread.clone(), Messages::Stored(vec![entry(1)]));
+        held.change(channel.clone(), Messages::Stored(vec![entry(2)]));
+        assert_eq!(held.drop(&thread).removed, vec![entry(1)]);
+        assert_eq!(held.of(&channel), vec![entry(2)]);
+        assert!(held.drop(&thread).removed.is_empty());
+    }
+
+    #[test]
+    fn each_part_counts_a_message_once_and_a_bounded_snapshot_keeps_late_live_rows() {
+        let mut held = Held::default();
+        let thread = Part::Thread("019a".parse().unwrap());
+        let channel = Part::Channel("ops".parse().unwrap());
+        assert_eq!(held.change(thread.clone(), Messages::Stored(vec![entry(2)])).added, vec![entry(2)]);
+        assert!(held.change(thread, Messages::Stored(vec![entry(2)])).added.is_empty());
+        assert_eq!(held.change(channel, Messages::Stored(vec![entry(2)])).added, vec![entry(2)]);
+        assert_eq!(
+            held.change(Part::Feed, Messages::Snapshot { from: Some(1), through: 2, entries: vec![entry(1)] }).added,
+            vec![entry(1)]
+        );
+        assert_eq!(held.change(Part::Feed, Messages::Stored(vec![entry(3)])).added, vec![entry(3)]);
+        let changed =
+            held.change(Part::Feed, Messages::Snapshot { from: Some(1), through: 2, entries: vec![entry(1)] });
+        assert!(changed.added.is_empty());
+        assert!(changed.removed.is_empty());
+        assert_eq!(held.entries().iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_part_replaces_equal_sequences_without_counting_again_and_older_rows_still_lose() {
+        for snapshot in [false, true] {
+            let mut held = Held::default();
+            let part = Part::Thread("019a".parse().unwrap());
+            let mut row = entry(2);
+            row.text = "unreadable".into();
+            let mut updated = row.clone();
+            updated.text = "opened".into();
+            let messages = |rows| {
+                if snapshot {
+                    Messages::Snapshot { from: None, through: 2, entries: rows }
+                } else {
+                    Messages::Stored(rows)
+                }
+            };
+            assert_eq!(held.change(part.clone(), messages(vec![row.clone()])).added, vec![row.clone()]);
+            let changed = held.change(part.clone(), messages(vec![updated.clone()]));
+            assert!(changed.added.is_empty());
+            assert!(changed.removed.is_empty());
+            assert_eq!(held.of(&part), vec![updated.clone()]);
+            held.change(Part::Feed, Messages::Stored(vec![row]));
+            assert_eq!(held.thread(&"019a".parse().unwrap()), vec![updated.clone()]);
+            let mut older = entry(1);
+            older.text = "older".into();
+            let older = if snapshot {
+                Messages::Snapshot { from: Some(1), through: 1, entries: vec![older] }
+            } else {
+                Messages::Stored(vec![older])
+            };
+            assert_eq!(held.change(part.clone(), older).added.len(), 1);
+            assert_eq!(held.of(&part).last(), Some(&updated));
+        }
+    }
+
+    #[test]
+    fn a_removed_message_stays_until_no_part_holds_it() {
+        let mut held = Held::default();
+        let thread = Part::Thread("019a".parse().unwrap());
+        held.change(thread.clone(), Messages::Stored(vec![entry(1)]));
+        held.change(Part::Feed, Messages::Stored(vec![entry(1)]));
+        let changed = held.change(thread, Messages::Snapshot { from: None, through: 1, entries: Vec::new() });
+        assert_eq!(changed.removed, vec![entry(1)]);
+        assert!(held.change(Part::Feed, Messages::Stored(vec![entry(1)])).added.is_empty());
+        assert_eq!(held.entries(), vec![entry(1)]);
     }
 
     #[test]
@@ -331,6 +594,48 @@ mod tests {
     }
 
     #[test]
+    fn timeline_records_keep_distinct_calls_and_rejections_by_ant_and_request() {
+        let mut held = Held::default();
+        let part = Part::Thread("019a".parse().unwrap());
+        let mut call = entry(1);
+        call.kind = Kind::Tool;
+        call.from = Some("dev-a".parse().unwrap());
+        call.tool = Some(ToolCall {
+            call_id: "first".to_owned(),
+            message: Uuid::nil(),
+            tool_kind: None,
+            status: None,
+            duration_ms: None,
+            paths: Vec::new(),
+        });
+        let mut second = call.clone();
+        second.tool.as_mut().unwrap().call_id = "second".to_owned();
+        let mut rejection = entry(2);
+        rejection.kind = Kind::Rejected;
+        rejection.from = Some("dev-a".parse().unwrap());
+        rejection.rejected = Some(Box::new(ants_client::entry::ToolRejection {
+            message: Uuid::nil(),
+            request: Uuid::nil(),
+            tool_kind: String::new(),
+            by: ants_proto::DecidedBy::Expiry,
+            decider: None,
+            via: None,
+        }));
+        let mut other = rejection.clone();
+        other.from = Some("dev-b".parse().unwrap());
+        assert_eq!(
+            held.change(
+                part.clone(),
+                Messages::Stored(vec![call.clone(), second.clone(), rejection.clone(), other.clone()])
+            )
+            .added
+            .len(),
+            4
+        );
+        assert_eq!(held.change(part, Messages::Stored(vec![call, second, rejection, other])).added.len(), 0);
+    }
+
+    #[test]
     fn an_opening_never_reuses_the_number_of_a_closed_part() {
         let mut openings = Openings::default();
         let part = Part::Feed;
@@ -356,12 +661,44 @@ mod tests {
             let mut next = std::pin::pin!(Host::next(&mut host));
             assert!(next.as_mut().poll(&mut context).is_pending());
         }
-        Host::start(&mut host, Request { id, command: "send" });
+        Host::start(&mut host, Request { id, command: Command::Run("send", String::new()) });
         assert_eq!(host.requests.len(), 1);
         {
             let mut next = std::pin::pin!(Host::next(&mut host));
             assert!(
                 matches!(next.as_mut().poll(&mut context), Poll::Ready(Update::Outcome { id: got, result: Ok(_), .. }) if got == id)
+            );
+        }
+        assert!(std::pin::pin!(Host::next(&mut host)).as_mut().poll(&mut context).is_pending());
+    }
+
+    #[test]
+    fn every_shared_request_variant_has_one_outcome_even_on_retries() {
+        use std::task::{Context, Poll, Waker};
+
+        let mut host = scripted::Host::<&str>::default();
+        let thread: ThreadId = "019a".parse().unwrap();
+        let channel: ChannelId = "ops".parse().unwrap();
+        let commands = [
+            Command::Run("job", String::new()),
+            Command::Open(thread.clone()),
+            Command::MarkRead(thread.clone()),
+            Command::MarkUnread(thread, vec![1]),
+            Command::MarkChannel(channel, Mark::Through(1)),
+            Command::React(Uuid::nil(), "eyes".parse().unwrap(), false),
+        ];
+        for (n, command) in commands.into_iter().enumerate() {
+            let request = Request { id: Uuid::from_u128(n as u128 + 1), command };
+            Host::start(&mut host, request.clone());
+            Host::start(&mut host, request);
+        }
+        assert_eq!(host.requests.len(), 6);
+        let waker = Waker::noop();
+        let mut context = Context::from_waker(waker);
+        for n in 1..=6 {
+            let mut next = std::pin::pin!(Host::next(&mut host));
+            assert!(
+                matches!(next.as_mut().poll(&mut context), Poll::Ready(Update::Outcome { id, result: Ok(_), .. }) if id == Uuid::from_u128(n))
             );
         }
         assert!(std::pin::pin!(Host::next(&mut host)).as_mut().poll(&mut context).is_pending());

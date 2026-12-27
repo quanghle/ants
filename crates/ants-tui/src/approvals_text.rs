@@ -7,7 +7,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use serde_json::{Map, Value};
 
-use super::super::style;
+use crate::style;
 
 /// The keys of an edit's input naming its file.
 const PATHS: [&str; 3] = ["file_path", "path", "notebook_path"];
@@ -145,13 +145,22 @@ fn closing(head: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use ants_proto::Verdict;
+    use ants_proto::{ThreadId, ToolCall, Verdict};
 
     use super::*;
-    use crate::test_support::live::request;
+    fn request() -> ants_proto::ApprovalRequest {
+        let tool = ToolCall { kind: "execute".to_owned(), title: "a title".to_owned(), ..Default::default() };
+        ants_proto::ApprovalRequest::new(
+            "dev-a".parse().unwrap(),
+            ThreadId::generate(),
+            tool,
+            vec![Verdict::AllowOnce],
+            std::time::Duration::from_mins(5),
+        )
+    }
 
     fn shown(kind: &str, input: &str) -> Vec<String> {
-        let mut request = request("dev-a", "a title", vec![Verdict::AllowOnce]);
+        let mut request = request();
         request.tool.kind = kind.to_owned();
         request.tool.input = Some(input.to_owned());
         asked(&request).iter().map(ToString::to_string).collect()

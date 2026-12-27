@@ -1,6 +1,5 @@
 //! A list under lines about it, `a` or `r` on its selected item asking to confirm what to do with it, which `y` then
-//! does: the credentials asked for ([`super::credentials`]) and what is held for the human's consent
-//! ([`super::held`]).
+//! does. The caller draws its list with its mouse viewport.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -8,11 +7,10 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Text};
 use ratatui::widgets::{Paragraph, Wrap};
 
-use super::armed::Armed;
-use super::model::Key;
-use super::mouse::Viewport;
-use super::select::Selection;
-use super::style;
+use crate::armed::Armed;
+use crate::key::Key;
+use crate::select::Selection;
+use crate::style;
 
 #[derive(Debug)]
 pub struct Listed<K, T> {
@@ -28,7 +26,7 @@ impl<K, T> Default for Listed<K, T> {
 }
 
 /// What a list shows of its items.
-pub struct Shown<'a, K, T> {
+pub struct Shown<'a, K, T, V> {
     pub title: String,
     /// The lines about the list.
     pub about: Vec<Line<'static>>,
@@ -42,7 +40,7 @@ pub struct Shown<'a, K, T> {
     pub rows: Vec<Text<'static>>,
     pub keys: &'a [K],
     /// The list's viewport, as the mouse scrolls it.
-    pub viewport: Viewport,
+    pub viewport: V,
 }
 
 impl<K: PartialEq + Clone, T> Listed<K, T> {
@@ -69,13 +67,14 @@ impl<K: PartialEq + Clone, T> Listed<K, T> {
         None
     }
 
-    pub fn draw(
+    pub fn draw<M, V>(
         &self,
         frame: &mut Frame,
         area: Rect,
-        mouse: &super::mouse::Regions,
-        shown: Shown<K, T>,
+        mouse: &M,
+        shown: Shown<K, T, V>,
         focused: bool,
+        draw_list: impl FnOnce(&mut Frame, Rect, &M, V, Vec<Text<'static>>, usize, bool),
     ) {
         let block = style::block(shown.title, focused);
         let inner = block.inner(area);
@@ -98,6 +97,26 @@ impl<K: PartialEq + Clone, T> Listed<K, T> {
         let [top, list] = Layout::vertical([Constraint::Max(tall), Constraint::Min(0)]).areas(inner);
         frame.render_widget(Paragraph::new(about).wrap(Wrap { trim: false }), top);
         let selected = self.selected.at(shown.keys);
-        super::mouse::list(frame, list, mouse, shown.viewport, shown.rows, selected, focused);
+        draw_list(frame, list, mouse, shown.viewport, shown.rows, selected, focused);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confirmation_uses_the_selected_row_and_can_disarm() {
+        let mut listed = Listed::<usize, usize>::default();
+        let rows = [1, 2, 3];
+        assert!(listed.key(Key::Down, &rows, false, |_, _| None).is_none());
+        assert!(listed.key(Key::Char('r'), &rows, false, |at, reject| reject.then_some(rows[at])).is_none());
+        assert_eq!(listed.armed(), Some(&2));
+        assert_eq!(listed.key(Key::Char('y'), &rows, false, |_, _| None), Some(2));
+        assert!(listed.armed().is_none());
+        assert!(listed.key(Key::Char('a'), &rows, true, |_, _| Some(3)).is_none());
+        assert!(listed.key(Key::Char('a'), &rows, false, |_, _| Some(3)).is_none());
+        assert!(listed.disarm());
+        assert!(!listed.disarm());
     }
 }

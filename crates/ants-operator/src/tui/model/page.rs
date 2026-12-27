@@ -11,6 +11,7 @@ use ratatui::text::Line;
 
 use super::{Data, Key, Model, Page, To, Ui};
 use crate::tui::{ant, keymap, search, style, thread, tree};
+use ants_tui::model::Stacked;
 
 impl Page {
     /// Take `key`: where it leads, if anywhere.
@@ -186,14 +187,9 @@ impl Page {
     }
 }
 
-/// A kind of view, to find those of it among the views opened.
-pub(in crate::tui) trait Stacked: Sized + 'static {
-    fn of(page: &mut Page) -> Option<&mut Self>;
-}
-
 macro_rules! stacked {
     ($($variant:ident: $page:ty),*) => {$(
-        impl Stacked for $page {
+        impl Stacked<Page> for $page {
             fn of(page: &mut Page) -> Option<&mut Self> {
                 if let Page::$variant(page) = page { Some(page) } else { None }
             }
@@ -205,7 +201,7 @@ stacked!(Thread: thread::Page, Search: search::Page, Tree: tree::Page, Ant: ant:
 
 impl Model {
     /// The views of the kind `P` among those opened, the shown one last.
-    pub(in crate::tui) fn pages_mut<P: Stacked>(&mut self) -> impl DoubleEndedIterator<Item = &mut P> {
+    pub(in crate::tui) fn pages_mut<P: Stacked<Page>>(&mut self) -> impl DoubleEndedIterator<Item = &mut P> {
         self.pages.iter_mut().filter_map(P::of)
     }
 }

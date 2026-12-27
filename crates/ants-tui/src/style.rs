@@ -26,6 +26,17 @@ pub fn dim() -> Style {
     Style::new().add_modifier(Modifier::DIM)
 }
 
+/// An area of at most `width` by `height` in the middle of `area`.
+pub fn centered(area: ratatui::layout::Rect, width: u16, height: u16) -> ratatui::layout::Rect {
+    let (width, height) = (width.min(area.width), height.min(area.height));
+    ratatui::layout::Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    }
+}
+
 /// A bordered block titled `title`, its border bright when `focused`.
 pub fn block(title: String, focused: bool) -> Block<'static> {
     let style = if focused { Style::new().fg(INFO) } else { dim() };

@@ -44,13 +44,7 @@ type Directory = (Vec<ChannelEntry>, Humans);
 pub type Levels = BTreeMap<ChannelId, ChannelNotify>;
 
 /// Which posts of a channel to mark read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Mark {
-    /// Every post at or below this sequence.
-    Through(u64),
-    /// The posts at these sequences.
-    Posts(Vec<u64>),
-}
+pub use ants_tui::host::Mark;
 
 /// Something read.
 pub enum Read {
@@ -72,6 +66,7 @@ pub enum Read {
     Levels(Levels),
     /// The thread's messages were marked read, or not.
     Marked(ThreadId, Result<()>),
+    OpenMarked(ThreadId, Result<()>),
     /// The thread's messages were marked unread again, or not.
     Unmarked(ThreadId, Result<()>),
     /// The reactions to the messages watched, as read.
@@ -103,8 +98,9 @@ pub struct Reads {
     board_cursor: Option<Cursor>,
     boards_again: bool,
     /// The threads to mark read, after the one in flight.
-    to_mark: VecDeque<ThreadId>,
-    marking: Option<LocalBoxFuture<'static, (ThreadId, Result<()>)>>,
+    to_mark: VecDeque<(ThreadId, bool)>,
+    marking: Option<LocalBoxFuture<'static, (ThreadId, bool, Result<()>)>>,
+    marking_open: Option<ThreadId>,
     /// The messages to mark unread again, by thread, after those in flight.
     to_unmark: VecDeque<(ThreadId, Vec<u64>)>,
     unmarking: Option<LocalBoxFuture<'static, (ThreadId, Result<()>)>>,
@@ -149,6 +145,7 @@ impl Reads {
             boards_again: false,
             to_mark: VecDeque::new(),
             marking: None,
+            marking_open: None,
             to_unmark: VecDeque::new(),
             unmarking: None,
             channels,
@@ -164,9 +161,17 @@ impl Reads {
     /// Start what is queued and not in flight.
     fn start_queued(&mut self) {
         if self.marking.is_none()
-            && let Some(thread) = self.to_mark.pop_front()
+            && let Some((thread, open)) = self.to_mark.pop_front()
         {
-            self.marking = Some(mark(self.js.clone(), self.me.clone(), thread).boxed_local());
+            self.marking_open = open.then_some(thread.clone());
+            let (js, me) = (self.js.clone(), self.me.clone());
+            self.marking = Some(
+                async move {
+                    let (thread, result) = mark(js, me, thread).await;
+                    (thread, open, result)
+                }
+                .boxed_local(),
+            );
         }
         if self.unmarking.is_none()
             && let Some((thread, seqs)) = self.to_unmark.pop_front()
@@ -252,11 +257,12 @@ impl Reads {
                         Err(e) => tracing::debug!("reading the channels' notify levels: {e:#}"),
                     }
                 }
-                (thread, marked) = maybe(&mut self.marking) => {
+                (thread, open, marked) = maybe(&mut self.marking) => {
                     self.marking = None;
+                    self.marking_open = None;
                     // What is read changed: show it at once.
                     self.read_marker();
-                    return Read::Marked(thread, marked);
+                    return if open { Read::OpenMarked(thread, marked) } else { Read::Marked(thread, marked) };
                 }
                 (thread, unmarked) = maybe(&mut self.unmarking) => {
                     self.unmarking = None;
@@ -350,8 +356,12 @@ impl Reads {
 
     /// Mark the human's inbox messages on `thread` read, after those asked for before.
     pub fn mark_read(&mut self, thread: ThreadId) {
-        if !self.to_mark.contains(&thread) {
-            self.to_mark.push_back(thread);
+        self.to_mark.push_back((thread, false));
+    }
+
+    pub fn mark_open(&mut self, thread: ThreadId) {
+        if !self.to_mark.iter().any(|(queued, open)| queued == &thread && *open) {
+            self.to_mark.push_back((thread, true));
         }
     }
 
@@ -363,10 +373,11 @@ impl Reads {
 
     /// Mark the human's posts of `channel` read on all its devices, after those asked for before; nothing without the
     /// credentials to.
-    pub fn mark_channel(&mut self, channel: ChannelId, marks: Mark) {
+    pub fn mark_channel(&mut self, channel: ChannelId, marks: Mark) -> bool {
         if self.channels {
             self.channels_to_mark.push_back((channel, marks));
         }
+        self.channels
     }
 
     /// Read the reactions to `messages` now and every while, instead of those watched so far.
@@ -520,5 +531,28 @@ impl super::model::Model {
             self.pop();
         }
         Some(Action::MarkUnread(thread, seqs))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::live::user;
+
+    #[tokio::test]
+    async fn an_open_mark_in_flight_does_not_drop_a_later_reopen() {
+        let Some(server) = crate::test_support::Server::start() else { return };
+        let me = user("alice");
+        let creds = server.creds_as(&me, ants_proto::Role::Human);
+        let nats = crate::connection::Nats::new(&server.url, Some(&creds), None, None).unwrap();
+        let (_, js) = nats.connect("test").await.unwrap();
+        let mut reads = Reads::new(js, None, me, true);
+        let thread = ThreadId::generate();
+        reads.mark_open(thread.clone());
+        reads.start_queued();
+        assert_eq!(reads.marking_open.as_ref(), Some(&thread));
+        reads.mark_open(thread.clone());
+        reads.mark_open(thread.clone());
+        assert_eq!(reads.to_mark.iter().filter(|(queued, open)| queued == &thread && *open).count(), 1);
     }
 }

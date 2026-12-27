@@ -9,10 +9,21 @@ use ratatui::widgets::Paragraph;
 use ants_proto::{ApprovalRequest, ThreadId};
 use unicode_width::UnicodeWidthChar as _;
 
-use crate::tui::exec::Quoted;
-use crate::tui::input::{Input, PASTED};
-use crate::tui::model::Key;
-use crate::tui::{attach, complete, style};
+use crate::command::{Draft, Edited, Note, Quoted, Status, Tone};
+use crate::input::{Input, PASTED};
+use crate::key::Key;
+use crate::{complete, style};
+
+/// The files a host stages for the next message.
+pub trait Staging: Default {
+    fn names(&self) -> Vec<&str>;
+}
+
+impl Staging for () {
+    fn names(&self) -> Vec<&str> {
+        Vec::new()
+    }
+}
 
 /// The most lines of text the bar shows at once.
 const MAX_LINES: usize = 6;
@@ -20,37 +31,9 @@ const MAX_LINES: usize = 6;
 const PASTE_CHARS: usize = 800;
 const PASTE_LINES: usize = 3;
 
-/// How the bar's status line reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tone {
-    /// Something runs.
-    Busy,
-    Done,
-    /// Done, with warnings.
-    Warn,
-    Error,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Status {
-    pub text: String,
-    pub tone: Tone,
-}
-
-/// What a key did to the bar.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Edited {
-    /// Nothing for the UI to do.
-    Done,
-    /// Enter on this text.
-    Submit(String),
-    /// Ctrl-G or Ctrl-X Ctrl-E on this text: edit it in the editor.
-    Editor(String),
-}
-
 /// The bar's text, the cursor in it, and its status line.
 #[derive(Debug, Default)]
-pub struct Bar {
+pub struct Bar<S = ()> {
     /// Whether keys go to the bar.
     pub focused: bool,
     input: Input,
@@ -58,7 +41,7 @@ pub struct Bar {
     /// The completion selected in the list of those of the word at the cursor.
     pub pick: complete::Pick,
     /// The files `/attach` staged for the next message.
-    pub staged: attach::Staged,
+    pub staged: S,
     /// The message `>` picked on a thread for the next message there to reply to, quoting it.
     pub quoting: Option<(ThreadId, Quoted)>,
     /// The tool request the text is a note about, n on its card having opened the bar.
@@ -72,58 +55,16 @@ pub struct Bar {
     ctrl_x: bool,
 }
 
-/// What the bar holds for a conversation not shown: its text, with the cursor, and what Enter does with it beyond
-/// where the conversation sends.
-#[derive(Debug, Default)]
-pub struct Draft {
-    input: Input,
-    quoting: Option<(ThreadId, Quoted)>,
-    noting: Option<Note>,
-}
-
-impl Draft {
-    /// The draft of `text`, replying to the message `quoting` or the note `noting` if any.
-    pub fn of(text: &str, quoting: Option<(ThreadId, Quoted)>, noting: Option<Note>) -> Self {
-        Self { input: Input::from(text), quoting, noting }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.input.is_empty() && self.quoting.is_none() && self.noting.is_none()
-    }
-
-    /// The text, its pastes in full.
-    pub fn text(&self) -> String {
-        self.input.text()
-    }
-}
-
-/// What Enter does with the note in the bar on a tool request.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Note {
-    /// Reject the request, then send the note to its ant on its thread once the rejection is stored.
-    Reject(Box<ApprovalRequest>),
-    /// Send the note to the request's ant on its thread, the rejection having been refused.
-    Reply(Box<ApprovalRequest>),
-}
-
-impl Note {
-    pub fn request(&self) -> &ApprovalRequest {
-        match self {
-            Self::Reject(request) | Self::Reply(request) => request,
-        }
-    }
-}
-
-impl Bar {
+impl<S: Staging> Bar<S> {
     /// Hold `draft` in place of the draft held, which is returned.
     pub fn swap(&mut self, draft: Draft) -> Draft {
-        let mut input = draft.input;
+        let (mut input, quoting, noting) = draft.parts();
         input.keep_killed(&mut self.input);
-        let held = Draft {
-            input: std::mem::replace(&mut self.input, input),
-            quoting: std::mem::replace(&mut self.quoting, draft.quoting),
-            noting: std::mem::replace(&mut self.noting, draft.noting),
-        };
+        let held = Draft::from_parts(
+            std::mem::replace(&mut self.input, input),
+            std::mem::replace(&mut self.quoting, quoting),
+            std::mem::replace(&mut self.noting, noting),
+        );
         self.pick = complete::Pick::default();
         held
     }
@@ -362,14 +303,46 @@ fn placeholder(nth: u32, paste: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    type Bar = super::Bar<()>;
+
+    #[derive(Default)]
+    struct Files;
+
+    impl Staging for Files {
+        fn names(&self) -> Vec<&str> {
+            vec!["one.txt", "two.txt"]
+        }
+    }
+
+    fn rendered(width: u16, height: u16, draw: impl FnOnce(&mut Frame)) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(draw).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(usize::from(width))
+            .map(|row| row.iter().map(ratatui::buffer::Cell::symbol).collect::<String>().trim_end().to_owned())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 
     #[test]
     fn a_status_cut_at_the_width_ends_in_an_ellipsis_and_an_error_begins_with_its_mark() {
         let mut bar = Bar::default();
         bar.set_status("refused: ".to_owned() + &"reasons far too long ".repeat(4), Tone::Error);
-        let shown = crate::test_support::render::rendered(40, 4, |f| bar.draw(f, f.area(), &[], "", ""));
+        let shown = rendered(40, 4, |f| bar.draw(f, f.area(), &[], "", ""));
         let bottom = shown.lines().nth(3).unwrap();
         assert!(bottom.starts_with("└ ✗ refused: reasons") && bottom.ends_with("… ┘"), "{shown}");
+    }
+
+    #[test]
+    fn the_bar_draws_the_names_of_the_hosts_staged_files() {
+        let bar = super::Bar::<Files>::default();
+        let shown = rendered(60, 4, |f| bar.draw(f, f.area(), &[], "reply", ""));
+        assert!(shown.contains(" > reply 📎  one.txt, two.txt "), "{shown}");
     }
 
     #[test]

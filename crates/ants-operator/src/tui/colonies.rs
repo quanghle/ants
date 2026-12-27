@@ -5,54 +5,12 @@
 //! ([`super::run`]), so nothing the old colony showed carries over. A draft the bar keeps for another conversation is
 //! put away only once `y` confirms it.
 
-use ants_daemon::config::colonies::Profiles;
+pub use ants_tui::colony::Colonies;
 use ratatui::style::{Color, Style};
 use ratatui::text::Line;
 
 use super::command::Tone;
 use super::model::{Action, Key, Model};
-
-/// The colonies ants chat knows of, and the one it is connected to.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Colonies {
-    /// The colony connected to, if the connection came from a profile of the config file.
-    pub active: Option<String>,
-    /// The colonies the config file defines.
-    pub names: Vec<String>,
-    /// Whether the header names the active colony: with several colonies defined, or one asked for with `--colony`.
-    pub shown: bool,
-}
-
-impl Colonies {
-    /// The colonies of `profiles`, `active` the one connected to; `asked` whether `--colony` or `ANTS_COLONY` named it.
-    pub fn of(profiles: &Profiles, active: Option<&str>, asked: bool) -> Self {
-        let names: Vec<String> = profiles.colonies.keys().cloned().collect();
-        let shown = active.is_some() && (names.len() > 1 || asked);
-        Self { active: active.map(str::to_owned), names, shown }
-    }
-
-    /// The header's mark of the colony: `[work] `, or nothing while the header does not name it.
-    pub fn mark(&self) -> String {
-        match &self.active {
-            Some(active) if self.shown => format!("[{active}] "),
-            _ => String::new(),
-        }
-    }
-
-    /// The colonies other than the active one, where there is a choice.
-    pub fn others(&self) -> impl Iterator<Item = &str> {
-        let several = self.names.len() > 1;
-        self.names.iter().map(String::as_str).filter(move |name| several && self.active.as_deref() != Some(name))
-    }
-
-    /// The names the config file defines, worded for a message.
-    fn defined(&self) -> String {
-        if self.names.is_empty() {
-            return "the config file defines none (`ants colony add` or `ants login --colony` adds one)".to_owned();
-        }
-        format!("the config file defines {}", self.names.join(", "))
-    }
-}
 
 /// `/colony use NAME` with drafts kept for other conversations, waiting for `y` to put them away and switch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,7 +108,7 @@ mod tests {
 
     #[test]
     fn the_mark_shows_for_several_colonies_or_one_asked_for() {
-        let mut profiles = Profiles::default();
+        let mut profiles = ants_daemon::config::colonies::Profiles::default();
         let colony = |name: &str| ants_daemon::config::colonies::Colony {
             name: name.to_owned(),
             nats: "nats://hub:4222".to_owned(),
@@ -162,11 +120,19 @@ mod tests {
             config: None,
         };
         profiles.colonies.insert("work".to_owned(), colony("work"));
-        assert_eq!(Colonies::of(&profiles, Some("work"), false).mark(), "", "one colony, not asked for");
-        assert_eq!(Colonies::of(&profiles, Some("work"), true).mark(), "[work] ", "one colony, asked for");
-        assert_eq!(Colonies::of(&profiles, None, true).mark(), "", "none selected");
+        assert_eq!(
+            Colonies::of(profiles.colonies.keys().cloned(), Some("work"), false).mark(),
+            "",
+            "one colony, not asked for"
+        );
+        assert_eq!(
+            Colonies::of(profiles.colonies.keys().cloned(), Some("work"), true).mark(),
+            "[work] ",
+            "one colony, asked for"
+        );
+        assert_eq!(Colonies::of(profiles.colonies.keys().cloned(), None, true).mark(), "", "none selected");
         profiles.colonies.insert("home".to_owned(), colony("home"));
-        assert_eq!(Colonies::of(&profiles, Some("home"), false).mark(), "[home] ", "several");
+        assert_eq!(Colonies::of(profiles.colonies.keys().cloned(), Some("home"), false).mark(), "[home] ", "several");
     }
 
     #[test]

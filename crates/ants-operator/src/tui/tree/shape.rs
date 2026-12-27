@@ -5,11 +5,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
 use ants_client::entry::{Entry, Kind};
-use ants_daemon::limits::caps::Spent;
-use ants_daemon::records::links::Passed;
 use ants_proto::{ThreadId, UserId};
 use chrono::{DateTime, Utc};
 
+use super::super::cards::Spent;
+use super::super::host::Passed;
 use super::super::model::Data;
 use super::super::work::ThreadState;
 use crate::ants::spend::ThreadReport;
@@ -25,6 +25,8 @@ struct Said {
     from: Option<UserId>,
     to: Option<UserId>,
     turns: Option<u32>,
+    owner: Option<UserId>,
+    origin: Option<ThreadId>,
     /// Its first line.
     line: String,
 }
@@ -45,6 +47,28 @@ pub struct Delegations {
 }
 
 impl Delegations {
+    pub fn remove(&mut self, entry: &Entry) {
+        let Some(thread) = self.threads.get_mut(&entry.thread_id) else { return };
+        let Some(said) = thread.said.remove(&entry.seq) else { return };
+        if said.owner == thread.owner {
+            thread.owner = thread.said.values().find_map(|said| said.owner.clone());
+        }
+        if let Some(origin) = entry.origin.as_ref().filter(|o| **o != entry.thread_id)
+            && !thread.said.values().any(|said| said.origin.as_ref() == Some(origin))
+            && let Some(children) = self.spun_off.get_mut(origin)
+        {
+            children.remove(&entry.thread_id);
+        }
+    }
+
+    pub fn gone(&mut self, thread: &ThreadId) {
+        self.threads.remove(thread);
+        self.spun_off.remove(thread);
+        for children in self.spun_off.values_mut() {
+            children.remove(thread);
+        }
+    }
+
     /// Take `entry` in, once however often it is read.
     pub fn add(&mut self, entry: &Entry) {
         if entry.forged
@@ -65,6 +89,8 @@ impl Delegations {
             from: entry.from.clone(),
             to: entry.to.clone(),
             turns: entry.turns,
+            owner: entry.owner.clone(),
+            origin: entry.origin.clone(),
             line: entry.text.lines().next().unwrap_or("").chars().take(LINE).collect(),
         });
         if let Some(origin) = entry.origin.as_ref().filter(|o| **o != entry.thread_id) {

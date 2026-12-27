@@ -209,7 +209,7 @@ impl Model {
     /// in the compact view, rather than taken as keys.
     pub fn paste(&mut self, text: &str, now: DateTime<Utc>) {
         self.follow_drafts();
-        let text = pasted(text);
+        let text = ants_tui::input::pasted(text);
         if text.is_empty() || self.compact || self.drops_paste() || (!self.ui.bar.focused && self.page().covers()) {
             return;
         }
@@ -486,12 +486,4 @@ impl Model {
             action => Some(action),
         }
     }
-}
-
-/// `text` as pasted: its line breaks `\n` whichever the terminal sent, and no control characters but those and tabs,
-/// nor the private-use ones the bar's placeholders take.
-fn pasted(text: &str) -> String {
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    let kept = |c: &char| matches!(c, '\n' | '\t') || !(c.is_control() || ('\u{F0000}'..='\u{FFFFD}').contains(c));
-    text.chars().filter(kept).collect()
 }

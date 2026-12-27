@@ -15,6 +15,7 @@ use chrono::{DateTime, Utc};
 use crate::messages::progress;
 use crate::threads::thread::{self, Summary, Threads};
 use crate::tools::{HeldAct, Update};
+pub use ants_tui::history::History;
 
 /// The ants' live progress on a thread.
 #[derive(Debug)]
@@ -85,6 +86,14 @@ impl State {
         }
         self.stored_at = Some(now);
         self.reorder(now);
+    }
+
+    /// Drop a feed row no part feeding the thread list still holds.
+    pub fn replace(&mut self, thread: &ThreadId, entries: &[Entry]) {
+        self.threads.replace(thread, entries);
+        if self.stored_at.is_some() {
+            self.reorder(self.stored_at.expect("a read time"));
+        }
     }
 
     /// Order the threads again at `now`, as after the marks changed.
@@ -248,42 +257,6 @@ impl State {
             self.link = Link::Connected;
         }
         back
-    }
-}
-
-/// A thread's stored messages, as its history loads and messages on it are read from the stream meanwhile.
-#[derive(Debug)]
-pub struct History {
-    pub thread: ThreadId,
-    /// While loading, the messages on the thread read from the stream meanwhile, merged in once loaded.
-    pub entries: Vec<Entry>,
-    pub loading: bool,
-}
-
-impl History {
-    /// The history of `thread`, to be loaded.
-    pub fn new(thread: ThreadId) -> Self {
-        Self { thread, entries: Vec::new(), loading: true }
-    }
-
-    /// Take the messages read from the stream: those on the thread after the last one held.
-    pub fn stored(&mut self, entries: Vec<Entry>) {
-        let after = self.entries.last().map_or(0, |e| e.seq);
-        self.entries.extend(entries.into_iter().filter(|e| e.thread_id == self.thread && e.seq > after));
-    }
-
-    /// Take the history of `thread` read from the stream, if it is the one loading, merging in the messages read
-    /// meanwhile; the read's error if it failed.
-    pub fn loaded(&mut self, thread: &ThreadId, read: anyhow::Result<Vec<Entry>>) -> anyhow::Result<()> {
-        if self.thread != *thread || !self.loading {
-            return Ok(());
-        }
-        self.loading = false;
-        let mut entries = read?;
-        let after = entries.last().map_or(0, |e| e.seq);
-        entries.extend(std::mem::take(&mut self.entries).into_iter().filter(|e| e.seq > after));
-        self.entries = entries;
-        Ok(())
     }
 }
 

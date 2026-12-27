@@ -8,6 +8,7 @@
 //! 2-removal-preview. events.json, focus-events.json and requests.json hold events and requests, no read view.
 
 use std::collections::BTreeSet;
+use std::sync::LazyLock;
 
 use ants_proto::{
     MilestoneId, ShowMilestoneQuery, TaskId, TaskReadOp, TaskReadOutcome, TaskReadReply, TaskReadRequest,
@@ -29,15 +30,18 @@ mod sanitize;
 mod states;
 
 const FIXTURES: &str = "../../../../ants-proto/tests/fixtures/milestones";
-pub(crate) const SNAPSHOT: &str =
-    include_str!("../../../../ants-proto/tests/fixtures/milestones/1-milestone-snapshot.json");
-pub(crate) const PREVIEW: &str =
-    include_str!("../../../../ants-proto/tests/fixtures/milestones/2-removal-preview.json");
-pub(crate) const WHY: &str = include_str!("../../../../ants-proto/tests/fixtures/milestones/3-task-why.json");
-pub(crate) const LIST: &str = include_str!("../../../../ants-proto/tests/fixtures/milestones/5-milestone-list.json");
-pub(crate) const ENVELOPE: &str = include_str!("../../../../ants-proto/tests/fixtures/milestones/6-read-envelope.json");
-pub(crate) const HISTORY: &str =
-    include_str!("../../../../ants-proto/tests/fixtures/milestones/7-milestone-history.json");
+fn fixture(name: &str) -> String {
+    std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ants-proto/tests/fixtures/milestones").join(name),
+    )
+    .unwrap()
+}
+pub(crate) static SNAPSHOT: LazyLock<String> = LazyLock::new(|| fixture("1-milestone-snapshot.json"));
+pub(crate) static PREVIEW: LazyLock<String> = LazyLock::new(|| fixture("2-removal-preview.json"));
+pub(crate) static WHY: LazyLock<String> = LazyLock::new(|| fixture("3-task-why.json"));
+pub(crate) static LIST: LazyLock<String> = LazyLock::new(|| fixture("5-milestone-list.json"));
+pub(crate) static ENVELOPE: LazyLock<String> = LazyLock::new(|| fixture("6-read-envelope.json"));
+pub(crate) static HISTORY: LazyLock<String> = LazyLock::new(|| fixture("7-milestone-history.json"));
 
 fn parse<T: DeserializeOwned>(text: &str) -> T {
     serde_json::from_str(text).unwrap_or_else(|e| panic!("a fixture of {FIXTURES}: {e}"))
@@ -70,11 +74,11 @@ fn why_op(id: &str) -> TaskReadOp {
 }
 
 fn list() -> MilestoneListSnapshot {
-    parse(LIST)
+    parse(&LIST)
 }
 
 fn snapshot() -> MilestoneSnapshot {
-    parse(SNAPSHOT)
+    parse(&SNAPSHOT)
 }
 
 /// Every fixture's answer as the keeper hands it over: the list, milestones ms-k4p (the snapshot) and ms-r7q (its
@@ -83,15 +87,15 @@ pub(crate) fn handed() -> Milestones {
     let mut m = Milestones::default();
     m.take(&list_op(), TaskReadOutcome::Milestones(Box::new(list())));
     m.take(&show_op("ms-k4p"), TaskReadOutcome::Milestone(Box::new(snapshot())));
-    m.take(&show_op("ms-r7q"), TaskReadOutcome::Milestone(Box::new(parse(HISTORY))));
-    m.take(&why_op("web-w4"), TaskReadOutcome::TaskWhy(Box::new(parse(WHY))));
-    let envelope: serde_json::Value = parse(ENVELOPE);
+    m.take(&show_op("ms-r7q"), TaskReadOutcome::Milestone(Box::new(parse(&HISTORY))));
+    m.take(&why_op("web-w4"), TaskReadOutcome::TaskWhy(Box::new(parse(&WHY))));
+    let envelope: serde_json::Value = parse(&ENVELOPE);
     let request: TaskReadRequest = serde_json::from_value(envelope["request"].clone()).unwrap();
     let reply: TaskReadReply = serde_json::from_value(envelope["reply"].clone()).unwrap();
     m.take(&request.op, reply.outcome);
     let removal =
         TaskReadOp::RemovalPreview { milestone: id("ms-k4p"), tasks: vec![task("web-w2")], request_exclusion: false };
-    m.take(&removal, TaskReadOutcome::RemovalPreview(Box::new(parse(PREVIEW))));
+    m.take(&removal, TaskReadOutcome::RemovalPreview(Box::new(parse(&PREVIEW))));
     m
 }
 
@@ -109,7 +113,7 @@ pub(crate) fn decided() -> ants_proto::LateMergeResolution {
 
 /// Milestone ms-r7q's history with its first late merge decided ([`decided`]).
 fn resolved_history() -> MilestoneSnapshot {
-    let mut history: MilestoneSnapshot = parse(HISTORY);
+    let mut history: MilestoneSnapshot = parse(&HISTORY);
     history.post_completion_warnings[0].resolution = Some(decided());
     history
 }
@@ -186,7 +190,7 @@ fn the_view_reads_nothing_and_drops_a_removal_preview() {
     let before = (m.list.clone(), m.details.len(), m.why.len());
     let removal =
         TaskReadOp::RemovalPreview { milestone: id("ms-k4p"), tasks: vec![task("web-w2")], request_exclusion: false };
-    m.take(&removal, TaskReadOutcome::RemovalPreview(Box::new(parse(PREVIEW))));
+    m.take(&removal, TaskReadOutcome::RemovalPreview(Box::new(parse(&PREVIEW))));
     assert_eq!((m.list.clone(), m.details.len(), m.why.len()), before);
     assert_eq!(m.details.len(), 2, "ms-k4p and ms-r7q");
     assert_eq!(m.why.len(), 2, "web-w4, and hub-42 denied");

@@ -1,95 +1,7 @@
-//! The drafts of the conversations: the bar's text belongs to the conversation it was typed in (a thread, a channel, a
-//! person, or none), the drafts of the others kept apart until they show again.
+//! The model's conversation and the command bar's drafts in the shared TUI.
 
-use std::collections::HashMap;
-
-use ants_proto::{ChannelId, ThreadId, UserId};
-use ratatui::style::Style;
-use ratatui::text::Span;
-use serde::{Deserialize, Serialize};
-
-use super::Draft;
 use crate::tui::model::{Model, Page};
-use crate::tui::style;
-
-/// What the nav and the lists show by a conversation holding a draft.
-const MARK: &str = " ✎";
-
-/// What the bar's text belongs to.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Conversation {
-    /// No conversation: home, work and the other lists.
-    #[default]
-    None,
-    Thread(ThreadId),
-    /// A channel's feed.
-    Channel(ChannelId),
-    /// The DMs with another human.
-    Person(UserId),
-}
-
-#[derive(Debug, Default)]
-pub struct Drafts {
-    /// The conversation the bar's text belongs to.
-    here: Conversation,
-    /// Whether the bar holds text.
-    held: bool,
-    /// The drafts of the other conversations.
-    kept: HashMap<Conversation, Draft>,
-    /// The texts being sent, each with the conversation it was typed in.
-    sending: Vec<(String, Conversation)>,
-}
-
-impl Drafts {
-    /// The conversation the bar's text belongs to.
-    pub fn here(&self) -> &Conversation {
-        &self.here
-    }
-
-    /// Whether `conversation` holds a draft.
-    pub fn holds(&self, conversation: &Conversation) -> bool {
-        if *conversation == self.here {
-            return self.held;
-        }
-        self.kept.get(conversation).is_some_and(|draft| !draft.is_empty())
-    }
-
-    /// The mark of a draft by `conversation`, if it holds one.
-    pub fn mark(&self, conversation: &Conversation) -> Option<Span<'static>> {
-        self.holds(conversation).then(|| Span::styled(MARK, Style::new().fg(style::INFO)))
-    }
-
-    /// Remember that `text` being sent was typed in `conversation`.
-    pub fn sending(&mut self, text: &str, conversation: Conversation) {
-        self.sending.push((text.to_owned(), conversation));
-    }
-
-    /// Take that `text` was sent or failed: the conversation it was typed in, if it was being sent.
-    pub fn sent(&mut self, text: &str) -> Option<Conversation> {
-        let at = self.sending.iter().position(|(sending, _)| sending == text)?;
-        Some(self.sending.remove(at).1)
-    }
-
-    /// The drafts of the conversations not shown.
-    pub fn kept(&self) -> impl Iterator<Item = (&Conversation, &Draft)> {
-        self.kept.iter()
-    }
-
-    /// Drop the drafts of the conversations not shown.
-    pub fn forget(&mut self) {
-        self.kept.clear();
-    }
-
-    /// Keep `draft` for `conversation` unless it holds one already: whether it was kept.
-    pub fn keep(&mut self, conversation: Conversation, draft: Draft) -> bool {
-        if self.holds(&conversation) {
-            return false;
-        }
-        self.kept.insert(conversation, draft);
-        true
-    }
-}
+pub use ants_tui::command::Conversation;
 
 impl Model {
     /// The conversation shown, which the bar's text belongs to.
@@ -105,16 +17,12 @@ impl Model {
     /// Have the bar hold the draft of the conversation shown, keeping that of the one it held.
     pub fn follow_drafts(&mut self) {
         let here = self.conversation();
-        let drafts = &mut self.ui.drafts;
-        if drafts.here != here {
-            let draft = drafts.kept.remove(&here).unwrap_or_default();
-            let left = self.ui.bar.swap(draft);
-            let there = std::mem::replace(&mut drafts.here, here);
-            if !left.is_empty() {
-                drafts.kept.insert(there, left);
-            }
-        }
-        drafts.held = !self.ui.bar.is_empty();
+        let bar = &mut self.ui.bar;
+        self.ui.drafts.follow(here, |draft| {
+            let left = bar.swap(draft);
+            (left, !bar.is_empty())
+        });
+        self.ui.drafts.held(!self.ui.bar.is_empty());
     }
 }
 

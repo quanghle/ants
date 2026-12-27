@@ -6,8 +6,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use ants_client::entry::{Entry, Kind};
-use ants_daemon::records::reactions::Reactions;
-use ants_proto::{ChannelEntry, ChannelId, Reaction, ThreadId, UserId, Uuid};
+use ants_proto::{ChannelEntry, ChannelId, Reaction, Reactions, ThreadId, UserId, Uuid};
 use chrono::{DateTime, TimeDelta, Utc};
 
 use super::Feeds;
@@ -41,6 +40,7 @@ pub enum What {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
     pub at: DateTime<Utc>,
+    seq: Option<u64>,
     /// Who did it, when known: never for what the channels' entries and the threads' states tell.
     pub by: Option<String>,
     pub what: What,
@@ -56,6 +56,7 @@ pub struct Activity {
     states: HashMap<ThreadId, ThreadState>,
     /// When the threads' states were first looked at.
     first_look: Option<DateTime<Utc>>,
+    rows: HashMap<u64, ChannelId>,
 }
 
 impl Activity {
@@ -79,9 +80,20 @@ impl Activity {
             return;
         }
         let Some(channel) = feeds.channel(&entry.thread_id) else { return };
+        if self.rows.contains_key(&entry.seq) {
+            return;
+        }
+        self.rows.insert(entry.seq, channel.clone());
         let thread = entry.thread_id.clone();
         let what = if Feeds::opens(entry) { What::Posted(thread) } else { What::Replied(thread) };
-        self.push(channel, Event { at: entry.stored_at, by: Some(entry.sender()), what });
+        self.push(channel, Event { at: entry.stored_at, seq: Some(entry.seq), by: Some(entry.sender()), what });
+    }
+
+    pub fn remove(&mut self, entry: &Entry) {
+        let Some(channel) = self.rows.remove(&entry.seq) else { return };
+        if let Some(events) = self.events.get_mut(&channel) {
+            events.retain(|event| event.seq != Some(entry.seq));
+        }
     }
 
     /// Take the channels read at `now` after `before`: what changed in those in both.
@@ -104,7 +116,7 @@ impl Activity {
                 whats.push(What::Description);
             }
             for what in whats {
-                self.push(&new.channel, Event { at: now, by: None, what });
+                self.push(&new.channel, Event { at: now, seq: None, by: None, what });
             }
         }
     }
@@ -128,7 +140,7 @@ impl Activity {
             };
             for (reaction, by) in new {
                 let what = What::Reacted(thread.clone(), reaction);
-                self.push(channel, Event { at: now, by: Some(by.to_string()), what });
+                self.push(channel, Event { at: now, seq: None, by: Some(by.to_string()), what });
             }
             self.reacted.insert(*id, by);
         }
@@ -149,7 +161,7 @@ impl Activity {
                 let told = matches!(state, ThreadState::Done | ThreadState::Stuck | ThreadState::WaitingOnMe);
                 if settled && before.is_some() && told {
                     let what = What::State(post.thread.clone(), state);
-                    self.push(&channel.channel, Event { at: now, by: None, what });
+                    self.push(&channel.channel, Event { at: now, seq: None, by: None, what });
                 }
             }
         }

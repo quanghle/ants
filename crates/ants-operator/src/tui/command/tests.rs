@@ -2,7 +2,6 @@
 
 use ants_proto::{ChannelEntry, Questions, StatusEvent, StatusUpdate};
 
-use super::bar::Status;
 use super::*;
 use crate::live;
 use crate::messages::forward;
@@ -12,6 +11,7 @@ use crate::tui::exec::{Done, Outcome};
 use crate::tui::reads::Read;
 use crate::tui::test_support::{model, typed};
 use crate::tui::{nav, thread};
+use ants_tui::command::Status;
 
 mod assistant;
 mod attach;

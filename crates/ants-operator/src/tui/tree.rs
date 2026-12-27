@@ -1,6 +1,6 @@
 //! A thread's delegation tree, which `t` opens on a thread: the thread's owner, then each ant messaged on it, on the
 //! threads spun off it ([`ants_proto::Envelope::origin_thread`]) or on the threads the links bucket says the link to it
-//! was passed on ([`ants_daemon::records::links::passed`]), each nested under the ant that messaged it first, with the title or opening line
+//! was passed on, each nested under the ant that messaged it first, with the title or opening line
 //! it was messaged with, its turns left, what it spent and its state; then the totals. Enter opens a node's thread, and
 //! `x` then `y` cancels every prompt running in a node's subtree, as `ants cancel` does for each of its ants.
 //!
@@ -10,7 +10,6 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use ants_daemon::records::links::Passed;
 use ants_proto::{ThreadId, UserId};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -21,15 +20,15 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use super::armed::Armed;
+use super::host::Passed;
 use super::model::{Action, Data, Key, Level, Model, To};
 use super::select::{PAGE, Selection};
 use super::style;
 use crate::ants::spend::ThreadReport;
 
-mod io;
 mod shape;
 
-pub use io::{Event, Io};
+pub use super::tree_io::{Event, Io};
 pub use shape::{Delegations, NodeState, Tree};
 
 impl NodeState {
@@ -198,7 +197,7 @@ pub fn notice(outcomes: &[(UserId, ThreadId, Result<Option<bool>>)]) -> (String,
 mod tests {
     use std::time::Duration;
 
-    use ants_daemon::limits::caps::Spent;
+    use super::super::cards::Spent;
 
     use super::shape::Node;
     use super::*;

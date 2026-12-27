@@ -20,7 +20,7 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, Ke
 
 use self::dones::Dones;
 use self::model::{Action, Key, Level, Model};
-use crate::live::{self, Feed, Screen};
+use crate::live::{self, Feed};
 use crate::messages::progress;
 use crate::people::presence;
 use crate::threads::thread_meta;
@@ -53,7 +53,7 @@ pub async fn run(nats: &crate::connection::Nats<'_>, since: Duration) -> Result<
     let dones = Dones::new(thread_meta::open(nats, &js).await.map_err(|e| format!("{e:#}")));
     // The dashboard shows the tool requests as they come, so notifications spare this device theirs meanwhile.
     let shown = async {
-        let mut screen = Screen::open()?;
+        let mut screen = live::screen()?;
         Box::pin(Dash { feed, dones, model: Model::new(live) }.run(&mut screen.terminal)).await
     };
     Box::pin(presence::while_following(&js, nats.domain, me, nats.device, Following::Approvals, shown)).await

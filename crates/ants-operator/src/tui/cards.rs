@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ants_daemon::limits::caps::Spent;
+pub use ants_daemon::limits::caps::Spent;
 use ants_proto::{Acting, Reminders, ThreadDone, ThreadId, ThreadSnoozes, ThreadSummary, UserId};
 use anyhow::{Result, anyhow};
 use async_nats::connection::State;

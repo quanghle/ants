@@ -297,7 +297,9 @@ impl Page {
             keys: &Self::ids(&heard.asked),
             viewport: super::mouse::Viewport::Credentials,
         };
-        self.list.draw(frame, area, &model.ui.mouse, shown, focused);
+        self.list.draw(frame, area, &model.ui.mouse, shown, focused, |frame, area, mouse, id, rows, at, focused| {
+            super::mouse::list(frame, area, mouse, id, rows, at, focused);
+        });
     }
 }
 
@@ -426,10 +428,16 @@ impl Io {
 
     /// Carry `order` out, unless another one runs; whether it starts.
     pub fn order(&mut self, order: Order) -> bool {
-        let Some(dir) = self.dir.clone() else { return false };
         if self.order.is_some() {
             return false;
         }
+        let Some(dir) = self.dir.clone() else {
+            self.order = Some(
+                std::future::ready(Event::Done(order, Err("the account key is not on this machine".to_owned())))
+                    .boxed_local(),
+            );
+            return true;
+        };
         let approver = self.approver(dir.clone());
         self.order = Some(
             async move {

@@ -31,6 +31,7 @@ use crate::text::excerpt;
 
 #[cfg(test)]
 mod idle;
+#[path = "home/items.rs"]
 mod items;
 
 pub use items::{Id, Item, Shown, Why, snoozed};

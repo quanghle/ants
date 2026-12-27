@@ -388,6 +388,12 @@ impl Staged {
     }
 }
 
+impl ants_tui::command::Staging for Staged {
+    fn names(&self) -> Vec<&str> {
+        Self::names(self)
+    }
+}
+
 /// The completions of `typed`, the path being typed after `/attach`: the entries of its directory whose names start
 /// with what follows its last `/`, directories ending in `/`; hidden ones only when that starts with a `.`.
 pub fn paths(typed: &str) -> Vec<Candidate> {

@@ -51,7 +51,7 @@ impl Keeper {
                 let detail = self.0.borrow().detail.clone().unwrap_or_else(snapshot);
                 TaskReadOutcome::Milestone(Box::new(detail))
             }
-            TaskReadOp::TaskWhy { .. } => TaskReadOutcome::TaskWhy(Box::new(parse(WHY))),
+            TaskReadOp::TaskWhy { .. } => TaskReadOutcome::TaskWhy(Box::new(parse(&WHY))),
             _ => TaskReadOutcome::Denied(ants_proto::TaskReadDenial::NotFound { what: "the fixture".into() }),
         }
     }
@@ -208,7 +208,7 @@ async fn the_view_follows_the_keeper_and_says_when_it_is_not_updated() {
 
     let mut decided_snapshot = snapshot();
     let mut warning: ants_proto::LateMergeWarning = serde_json::from_value(
-        serde_json::from_str::<serde_json::Value>(HISTORY).unwrap()["post_completion_warnings"][0].clone(),
+        serde_json::from_str::<serde_json::Value>(&HISTORY).unwrap()["post_completion_warnings"][0].clone(),
     )
     .unwrap();
     warning.resolution = Some(decided());

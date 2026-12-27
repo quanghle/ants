@@ -117,6 +117,85 @@ fn the_chat_reaches_only_shared_workspace_crates_and_no_bus_store_or_http_client
 }
 
 #[test]
+fn moved_chat_components_compile_in_ants_tui_without_cross_crate_includes() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let tui = root.join("ants-tui/src");
+    let operator = root.join("ants-operator/src/tui");
+    let lib = std::fs::read_to_string(tui.join("lib.rs")).unwrap();
+    for module in ["command", "approvals_text"] {
+        assert!(
+            lib.lines().any(|line| line == format!("pub mod {module};") || line == format!("mod {module};")),
+            "ants-tui must compile {module}"
+        );
+        assert!(tui.join(format!("{module}.rs")).is_file(), "missing shared {module}");
+    }
+    let command = std::fs::read_to_string(tui.join("command.rs")).unwrap();
+    assert!(command.contains("mod real_bar;") && command.contains("pub use real_bar::{Bar, Staging};"));
+    assert!(tui.join("command/real_bar.rs").is_file());
+    assert!(!operator.join("command/bar.rs").exists());
+    assert!(!operator.join("approvals/text.rs").exists());
+    let model = std::fs::read_to_string(tui.join("model.rs")).unwrap();
+    if model.contains("pub struct Model") {
+        assert!(!operator.join("model.rs").exists(), "the real model remains in ants-operator");
+    }
+    for path in [tui.join("model.rs"), tui.join("command/real_bar.rs"), tui.join("approvals_text.rs")] {
+        let text = std::fs::read_to_string(&path).unwrap();
+        for forbidden in ["async-nats", "async_nats", "ants-daemon", "ants_daemon", "connection::Nats"] {
+            assert!(!text.contains(forbidden), "{} names {forbidden}", path.display());
+        }
+    }
+    for dir in ["ants-tui/src", "ants-operator/src/tui"] {
+        for file in walkdir(root.join(dir)) {
+            let text = std::fs::read_to_string(&file).unwrap();
+            for line in text.lines() {
+                let path = if let Some((_, path)) = line.split_once("include_str!(\"") {
+                    path.split('"').next()
+                } else if let Some((_, path)) = line.split_once("include!(\"") {
+                    path.split('"').next()
+                } else if let Some((_, path)) = line.split_once("#[path = \"") {
+                    path.split('"').next()
+                } else {
+                    None
+                };
+                if let Some(path) = path {
+                    let origin = file.parent().unwrap().join(path);
+                    let origin = origin.components().fold(std::path::PathBuf::new(), |mut path, part| {
+                        if part == std::path::Component::ParentDir {
+                            path.pop();
+                        } else {
+                            path.push(part);
+                        }
+                        path
+                    });
+                    let crate_of = |path: &std::path::Path| {
+                        path.strip_prefix(root).unwrap().components().next().map(|part| part.as_os_str().to_owned())
+                    };
+                    assert_eq!(
+                        crate_of(&file),
+                        crate_of(&origin),
+                        "cross-crate module include in {}: {line}",
+                        file.display()
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn walkdir(path: std::path::PathBuf) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(path).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(walkdir(path));
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            files.push(path);
+        }
+    }
+    files
+}
+
+#[test]
 fn workspace_crates_are_taken_from_metadata_not_a_fixed_list() {
     let metadata = serde_json::json!({
         "workspace_members": ["root", "new"],

@@ -501,9 +501,14 @@ version = "0.17.0"
 dependencies = [
  "ants-client",
  "ants-proto",
+ "anyhow",
  "chrono",
  "clap",
+ "libc",
  "ratatui",
+ "serde",
+ "serde_json",
+ "tracing",
  "unicode-width",
 ]
 

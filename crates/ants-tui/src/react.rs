@@ -1,15 +1,14 @@
 //! Reactions in `ants chat`: under each message, grouped by name with a count, those of the human set apart, drawn as
-//! emoji for the names of [`GLYPHS`] and as `:name:` otherwise; and the picker `+` opens on a message, of the
-//! [`COMMON`] names and any valid one typed, which reacts as `ants react` does, or takes the reaction back when the
+//! emoji for the names in `GLYPHS` and as `:name:` otherwise; and the picker `+` opens on a message, of the
+//! `COMMON` names and any valid one typed, which reacts as `ants react` does, or takes the reaction back when the
 //! human already reacted so.
 
-use ants_daemon::records::reactions::Reacted;
-use ants_proto::{Reaction, UserId, Uuid};
+use ants_proto::{Reacted, Reaction, UserId, Uuid};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
 use super::input::Input;
-use super::model::Key;
+use super::key::Key;
 use super::style;
 
 /// The names the picker offers, in order.
@@ -99,6 +98,10 @@ impl Picker {
         Self { message, typed: Input::default(), selected: 0, error: None }
     }
 
+    pub fn typed_text(&self) -> String {
+        self.typed.text()
+    }
+
     /// The names to choose from: the common ones starting with what is typed, then what is typed when it is no
     /// common name.
     fn choices(&self) -> Vec<String> {
@@ -164,8 +167,9 @@ impl Picker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::live::user;
-    use crate::tui::input::{Typed, exercise};
+    fn user(name: &str) -> UserId {
+        name.parse().unwrap()
+    }
 
     fn reacted(reaction: &str, by: &[&str]) -> Reacted {
         Reacted::new(reaction.parse().unwrap(), by.iter().map(|b| user(b)).collect())
@@ -203,19 +207,5 @@ mod tests {
         assert_eq!(picker.key(Key::Enter), Pick::Typing);
         assert!(picker.line().to_string().contains("a reaction is 1 to 64 of a-z"), "{}", picker.line());
         assert_eq!(picker.key(Key::Esc), Pick::Close);
-    }
-
-    #[test]
-    fn the_picker_edits_what_is_typed_as_the_bar_does() {
-        let mut m = crate::tui::test_support::model();
-        m.prompt = Some(crate::tui::model::Prompt::React(Picker::new(Uuid::now_v7())));
-        let now = crate::test_support::live::at(0);
-        let want = exercise(|typed| match typed {
-            Typed::Key(key) => _ = m.key(key, now),
-            Typed::Paste(text) => m.paste(text, now),
-        });
-        let Some(crate::tui::model::Prompt::React(picker)) = &m.prompt else { panic!("the picker") };
-        assert_eq!(picker.typed.text(), want);
-        assert!(picker.line().to_string().starts_with(" react X▏a b hi "), "{}", picker.line());
     }
 }

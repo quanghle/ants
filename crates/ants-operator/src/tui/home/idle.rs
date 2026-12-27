@@ -22,7 +22,7 @@ use crate::tui::{frame, terminal, test_support};
 fn idle_ticks_share_the_snapshot_and_a_new_item_announces_at_once() {
     let mut model = test_support::model();
     let mut queue = Queue::default();
-    let mut attention = terminal::Attention::new(ants_daemon::config::Notify::Bell);
+    let mut attention = terminal::Attention::new(terminal::Notify::Bell);
     attention.focus(false);
     let mut output = Vec::new();
     let start = Instant::now();
@@ -55,7 +55,7 @@ fn a_time_dependent_item_announces_within_a_second_without_new_data() {
         .reminders
         .remind(&thread, Reminder { at: at(0), due: at(1), message: None, note: "due".into(), pushed: false });
     let mut queue = Queue::default();
-    let mut attention = terminal::Attention::new(ants_daemon::config::Notify::Bell);
+    let mut attention = terminal::Attention::new(terminal::Notify::Bell);
     attention.focus(false);
     let mut output = Vec::new();
     let start = Instant::now();
@@ -135,7 +135,7 @@ fn workload() -> crate::tui::model::Model {
 fn idle_cpu() {
     let model = workload();
     let mut queue = Queue::default();
-    let mut attention = terminal::Attention::new(ants_daemon::config::Notify::Off);
+    let mut attention = terminal::Attention::new(terminal::Notify::Off);
     let start = Instant::now();
     let mut ticks = 0;
     let mut frames = 0;

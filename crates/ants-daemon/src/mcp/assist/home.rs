@@ -256,6 +256,7 @@ impl Hub {
         read.extend(letters.into_iter().map(|l| (l.seq, Err(l))));
         read.sort_by_key(|(seq, _)| *seq);
         let mut facts = Facts::default();
+        let mut entries = Vec::new();
         for (_, stored) in read {
             let entry = match stored {
                 Ok(m) => {
@@ -265,9 +266,10 @@ impl Hub {
                 Err(l) => parser.entry_with(&lookups, l.seq, l.stored_at, &l.subject, &l.payload),
             };
             if let Some(entry) = entry.filter(|e| threads.contains(&e.thread_id)) {
-                facts.add(&entry, &messages.human);
+                entries.push(entry);
             }
         }
+        facts.add_many(&entries, &messages.human);
         (facts, threads)
     }
 

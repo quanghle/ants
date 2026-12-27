@@ -4,18 +4,17 @@
 
 use std::collections::{HashMap, HashSet};
 
-use ants_daemon::records::reactions::Reactions;
 use ants_proto::{
-    ApprovalRequest, ChannelEntry, ChannelId, ChannelNotify, ChannelReadMarkers, Humans, LogSeq, Reaction, ReadMarker,
-    TeamDirectory, ThreadId, UserId, Uuid, Verdict,
+    ChannelEntry, ChannelId, ChannelNotify, ChannelReadMarkers, Humans, LogSeq, Reactions, ReadMarker, TeamDirectory,
+    ThreadId, UserId, Uuid,
 };
+use ants_tui::host::{Held, Openings, Part};
 use chrono::{DateTime, TimeDelta, Utc};
 use ratatui::text::Span;
 
-use super::acts::Change;
 use super::approvals::{self, Asking};
 use super::command::{self, Bar};
-use super::exec::{Job, Quoted};
+use super::exec::Job;
 use super::notices;
 use super::reads::{Levels, Mark};
 use super::work::{Facts, Filter};
@@ -32,81 +31,19 @@ mod prompt;
 mod typing;
 
 pub use ants_tui::key::Key;
+pub use ants_tui::model::{Focus, Level, Notice};
 pub use prompt::{Overlay, Prompt};
 
-/// What the UI does for a key or a change.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Action {
-    /// Read the thread's history, dropping any read of another one, and mark the human's messages on it read.
-    Open(ThreadId),
-    /// Mark the human's inbox messages on the thread read on all its devices, as `ants inbox --thread` does.
-    MarkRead(ThreadId),
-    /// Mark the human's inbox messages on the thread at these sequences unread again on all its devices, as `ants inbox
-    /// --unread` does.
-    MarkUnread(ThreadId, Vec<u64>),
-    /// Mark the human's posts of the channel read on all its devices, as `ants channel read` does.
-    MarkChannel(ChannelId, Mark),
-    /// Read the reactions to these messages, and again every while.
-    Reactions(Vec<Uuid>),
-    /// Make a change to how the human holds the thread, the last message, post or note on which has this sequence;
-    /// marking it done marks the human's inbox messages on it read too.
-    Change(ThreadId, Change, u64),
-    /// Copy the text to the terminal's clipboard.
-    Copy(String),
-    /// Hand the terminal back to the shell until job control resumes the process.
-    Suspend,
-    /// Read again what may have missed changes.
-    Refresh,
-    /// Run the command bar's job, for the bar's text.
-    Run(Job, String),
-    /// End the chat in this colony and start it over in the colony of the config file by this name, as `/colony use`
-    /// asks.
-    Switch(String),
-    /// Store a decision on a tool request.
-    Decide(Box<ApprovalRequest>, Verdict),
-    /// Allow each of the tool requests once, in turn, as one batch.
-    AllowAll(Vec<ApprovalRequest>),
-    /// Edit the command bar's text in the editor.
-    Edit(String),
-    /// Show the text in the pager, else in the editor.
-    Page(String),
-    /// React to the message so, or with true take the reaction back, as `ants react` does.
-    React(Uuid, Reaction, bool),
-    /// Find the messages matching the search, replacing any search running.
-    Search(crate::threads::search::Search),
-    /// Cancel the prompt each ant runs on its thread, as `ants cancel` does.
-    CancelSubtree(Vec<(UserId, ThreadId)>),
-    /// Ask for a catch-up summary.
-    Summarise(catchup::Ask),
-    /// Answer a request for credentials, as `ants enroll approve`, `reject` or `renew` does.
-    Credentials(credentials::Order),
-    /// Answer an admin order or a decision of the human's assistant held for its consent, as `ants assistant confirm`
-    /// does.
-    Answer(held::Answer),
-    /// Read an ant's settings, or send an order changing them, as `ants ant set` does.
-    Settings(settings::Ask),
-    /// Keep on the device how the thread view shows tool calls.
-    KeepTools(timeline::Tools),
-    /// Keep on the device the tab chosen in the channel's view.
-    KeepChannelTab(ChannelId, channel::Tab),
-    /// Keep on the device whether the nav and the side panel show.
-    KeepFolds(fold::Folds),
-    Quit,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Notice {
-    pub text: String,
-    pub at: DateTime<Utc>,
-    pub level: Level,
-}
-
-/// Whether a notice reports an error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Level {
-    Info,
-    Error,
-}
+/// The model's shared actions, with the bus host's execution and read payloads.
+pub type Action = ants_tui::model::Action<
+    Job,
+    crate::threads::search::Search,
+    catchup::Ask,
+    credentials::Order,
+    held::Answer,
+    settings::Ask,
+    channel::Tab,
+>;
 
 /// How long a notice shows.
 const NOTICE_FOR: TimeDelta = TimeDelta::seconds(15);
@@ -255,13 +192,6 @@ impl Data {
     }
 }
 
-/// Whether keys move in the nav or in the view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Focus {
-    Nav,
-    View,
-}
-
 /// A view, as the nav selects it or as opened from another.
 #[derive(Debug)]
 pub enum Page {
@@ -316,66 +246,26 @@ impl Page {
     }
 }
 
-/// Where a view's key leads.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum To {
-    Thread(ThreadId),
-    /// A thread, shown at a message on it.
-    Message(ThreadId, Uuid),
-    Work(Filter),
-    /// Answer a pending tool request: with the verdict, at once; without, shown in full.
-    Ask(ApprovalRequest, Option<Verdict>),
-    /// The command bar open on a note rejecting a pending tool request.
-    Note(ApprovalRequest),
-    /// Allow each of the pending tool requests once, in turn, as one batch.
-    AllowAll(Vec<ApprovalRequest>),
-    /// Pick a reaction to the message.
-    React(Uuid),
-    /// A thread's delegation tree.
-    Tree(ThreadId),
-    /// An ant's view, over the view.
-    Ant(UserId),
-    /// A team's view, over the view.
-    Team(UserId),
-    /// Cancel the prompt running on a thread.
-    Interrupt(ThreadId),
-    /// The thread, with the command bar open to reply on it.
-    Reply(ThreadId),
-    /// The command bar open to reply on the thread to the message quoted, @mentioning its author when an ant.
-    Quote(ThreadId, Quoted, Option<UserId>),
-    /// Ask how long to keep the thread off home, or wake it if a snooze holds it off.
-    Snooze(ThreadId),
-    /// Ask when to be reminded of the thread, or of this message on it.
-    Remind(ThreadId, Option<Uuid>),
-    /// Clear the thread's reminder, done.
-    Unremind(ThreadId),
-    /// Mark the human's messages on the thread unread again: from the message at this sequence on, else the latest.
-    Unread(ThreadId, Option<u64>),
-    /// The command bar, open on this text.
-    Bar(String),
-    /// The command bar, open on `/forward @` to forward the thread to the ant typed.
-    Forward,
-    /// The command bar, focused on its draft for the view shown.
-    Write,
-    /// Ask for a new TL;DR of the thread.
-    Tldr(ThreadId),
-    /// The digest of what changed since the last `ants chat` on the device ended.
-    Digest,
-    /// Show the thread view's tool calls the next way.
-    Tools,
-    /// The credentials asked for.
-    Credentials,
-    /// The orders and decisions held for the human's consent.
-    Held,
-    /// Not another view: something to do.
-    Do(Action),
-    /// Nothing done, for the reason the status line tells.
-    Refused(String),
-}
+/// The model's shared key destinations, with the bus host's payloads.
+pub type To = ants_tui::model::To<
+    Filter,
+    Job,
+    crate::threads::search::Search,
+    catchup::Ask,
+    credentials::Order,
+    held::Answer,
+    settings::Ask,
+    channel::Tab,
+>;
 
 pub struct Model {
     pub data: Data,
     pub ui: Ui,
+    pub(crate) held: Held,
+    /// Timeline identities retain their latest sequence while a thread remains held; Gone clears them for that thread.
+    pub(crate) no_replies: HashMap<(ThreadId, UserId, Uuid), u64>,
+    pub(crate) tool_seqs: HashMap<(ThreadId, UserId, Uuid, String), u64>,
+    pub(crate) openings: Openings,
     /// The nav's selection.
     pub nav: nav::Item,
     pub focus: Focus,
@@ -397,32 +287,32 @@ pub struct Model {
     /// When q last closed the help, the notices, the digest or a tool request, or came again soon after: a q that soon
     /// never quits.
     closed_by_q: Option<DateTime<Utc>>,
+    #[cfg(test)]
+    feed_replacements: HashMap<ThreadId, usize>,
+    #[cfg(test)]
+    fact_batches: Vec<usize>,
 }
 
 impl Model {
-    pub fn wanted(&self) -> Vec<ants_tui::host::Wanted> {
-        let mut wanted = Vec::new();
+    pub fn wanted(&mut self) -> Vec<ants_tui::host::Wanted> {
+        let mut parts = vec![Part::Feed];
         if let Some(action) = self.shown_reactions()
             && let Action::Reactions(messages) = action
         {
-            wanted.extend(messages.into_iter().map(|message| ants_tui::host::Wanted {
-                part: ants_tui::host::Part::Reactions(message),
-                opening: ants_tui::host::Opening(0),
-            }));
+            parts.extend(messages.into_iter().map(Part::Reactions));
         }
-        if let Some(thread) = self.open() {
-            wanted.push(ants_tui::host::Wanted {
-                part: ants_tui::host::Part::Thread(thread.clone()),
-                opening: ants_tui::host::Opening(0),
-            });
+        for page in &self.pages {
+            if let Page::Thread(page) = page {
+                let part = Part::Thread(page.history.thread.clone());
+                if !parts.contains(&part) {
+                    parts.push(part);
+                }
+            }
         }
         if let Page::Channel(page) = self.page() {
-            wanted.push(ants_tui::host::Wanted {
-                part: ants_tui::host::Part::Channel(page.channel.clone()),
-                opening: ants_tui::host::Opening(0),
-            });
+            parts.push(Part::Channel(page.channel.clone()));
         }
-        wanted
+        self.openings.watch(parts)
     }
 
     pub fn new(live: State, server: String) -> Self {
@@ -459,9 +349,15 @@ impl Model {
             looks: faces::Looks::default(),
         };
         let nav = nav::Item::Home;
+        let mut openings = Openings::default();
+        openings.open(Part::Feed);
         Self {
             data,
             ui: Ui::default(),
+            held: Held::default(),
+            no_replies: HashMap::new(),
+            tool_seqs: HashMap::new(),
+            openings,
             pages: vec![Page::of(&nav)],
             nav,
             focus: Focus::View,
@@ -472,6 +368,10 @@ impl Model {
             compact: false,
             quitting: None,
             closed_by_q: None,
+            #[cfg(test)]
+            feed_replacements: HashMap::new(),
+            #[cfg(test)]
+            fact_batches: Vec::new(),
         }
     }
 
@@ -481,26 +381,31 @@ impl Model {
 
     /// Show `page` over the view, its lists scrolled afresh.
     pub fn push(&mut self, page: Page) {
+        if let Page::Thread(page) = &page {
+            let part = Part::Thread(page.history.thread.clone());
+            self.openings.reopen(&part);
+        }
         self.ui.mouse.forget(self.pages.len());
         self.pages.push(page);
     }
 
     /// Close the view shown, back to the one under it.
     pub fn pop(&mut self) {
+        let thread = self.open().cloned();
+        if let Some(thread) = thread
+            && !self.pages[..self.pages.len().saturating_sub(1)]
+                .iter()
+                .any(|page| matches!(page, Page::Thread(page) if page.history.thread == thread))
+        {
+            self.openings.close(&Part::Thread(thread));
+        }
         self.pages.pop();
         self.ui.mouse.forget(self.pages.len());
     }
 
     /// Show a notice, unless an error waits for a key and it is none, and keep it with the notices of the run.
     pub fn notify(&mut self, text: impl Into<String>, level: Level, now: DateTime<Utc>) {
-        let notice = Notice { text: text.into(), at: now, level };
-        if self.ui.notices.len() == notices::KEPT {
-            self.ui.notices.remove(0);
-        }
-        self.ui.notices.push(notice.clone());
-        if level == Level::Error || self.ui.notice.as_ref().is_none_or(|n| n.level != Level::Error) {
-            self.ui.notice = Some(notice);
-        }
+        Notice::keep(&mut self.ui.notice, &mut self.ui.notices, text, level, now, notices::KEPT);
     }
 
     /// Whether a Ctrl-C at `now` quits, the one before having asked for it.
@@ -510,7 +415,7 @@ impl Model {
 
     /// The notice to show at `now`, if one is recent.
     pub fn notice_at(&self, now: DateTime<Utc>) -> Option<&Notice> {
-        self.ui.notice.as_ref().filter(|n| n.level == Level::Error || now - n.at < NOTICE_FOR)
+        self.ui.notice.as_ref().filter(|n| n.visible(now, NOTICE_FOR))
     }
 
     /// Read the reactions to the messages of the view shown: a channel's posts or a thread's messages.
@@ -577,6 +482,20 @@ impl Model {
 
     /// Select `item` in the nav, showing its view.
     pub fn select(&mut self, item: nav::Item) -> Option<Action> {
+        if let nav::Item::Channel(channel) = &item {
+            self.openings.reopen(&Part::Channel(channel.clone()));
+        }
+        for part in self
+            .pages
+            .iter()
+            .filter_map(|page| match page {
+                Page::Thread(page) => Some(Part::Thread(page.history.thread.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+        {
+            self.openings.close(&part);
+        }
         self.ui.mouse.forget(0);
         self.pages = vec![Page::of(&item)];
         self.nav = item;
@@ -608,15 +527,760 @@ impl Model {
 
 #[cfg(test)]
 mod tests {
+    use ants_client::entry::{Kind, NoReply};
     use ants_proto::{ChannelPost, Verdict};
+    use ants_tui::host::{Messages, Part};
 
     use super::*;
     use crate::live::{self, Link};
     use crate::test_support::live::{at, message, request, user};
     use crate::tools::Update;
-    use crate::tui::acts::Acted;
+    use crate::tui::acts::{Acted, Change};
     use crate::tui::reads::Read;
     use crate::tui::test_support::{model, post};
+
+    #[test]
+    fn feed_channel_and_thread_arrival_orders_count_once_and_only_feed_marks_read() {
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let ops = "ops".parse().unwrap();
+            let first = ChannelPost::new(ops, user("bob"), "hello");
+            let row = post(1, &first);
+            let mut m = model();
+            m.push(Page::Thread(thread::Page::new(first.thread_id.clone())));
+            let mut marked = 0;
+            let mut channel_held = false;
+            for part in order {
+                let part = match part {
+                    0 => Part::Feed,
+                    1 => Part::Channel(first.channel.clone()),
+                    _ => Part::Thread(first.thread_id.clone()),
+                };
+                channel_held |= !matches!(&part, Part::Thread(_));
+                let actions = m.part(part, Messages::Stored(vec![row.clone(), row.clone()]), at(1));
+                marked += usize::from(actions.iter().any(|action| matches!(action, Action::MarkRead(_))));
+                let channel_counts = m.data.activity.of(&first.channel).count();
+                assert_eq!(channel_counts, usize::from(channel_held));
+            }
+            assert_eq!(marked, 0, "a channel post is not an inbox message to the human");
+            assert_eq!(m.data.feeds.posts(&first.channel).count(), 1);
+            assert_eq!(m.data.live.order.iter().filter(|id| **id == first.thread_id).count(), 1);
+        }
+    }
+
+    #[test]
+    fn covered_open_threads_mark_new_human_inbox_messages_read_on_feed_arrival() {
+        let thread = ThreadId::generate();
+        let other = ThreadId::generate();
+        let row = message(2, &thread, "dev-a", "alice", "hello");
+        let mut m = model();
+        m.push(Page::Thread(thread::Page::new(thread.clone())));
+        m.push(Page::Thread(thread::Page::new(other)));
+        assert_eq!(m.stored(vec![row.clone()], at(2)), vec![Action::MarkRead(thread.clone())]);
+        assert!(m.stored(vec![row], at(3)).is_empty());
+        m.pop();
+        assert_eq!(m.open(), Some(&thread));
+    }
+
+    #[test]
+    fn the_feed_first_holding_a_history_message_marks_an_open_thread_once() {
+        let thread = ThreadId::generate();
+        let row = message(2, &thread, "dev-a", "alice", "hello");
+        let mut m = model();
+        m.push(Page::Thread(thread::Page::new(thread.clone())));
+        m.take(live::Event::History(thread.clone(), Ok(vec![row.clone()])), at(1));
+        assert!(m.stored(vec![row.clone()], at(2)).contains(&Action::MarkRead(thread)));
+        assert!(m.stored(vec![row], at(3)).is_empty());
+    }
+
+    #[test]
+    fn snapshots_remove_only_their_thread_and_channel_gone_drops_its_posts() {
+        let (one, two) = (ThreadId::generate(), ThreadId::generate());
+        let channel = "ops".parse().unwrap();
+        let first = ChannelPost::new(channel, user("bob"), "hello");
+        let row = post(1, &first);
+        let mut m = model();
+        m.push(Page::Thread(thread::Page::new(first.thread_id.clone())));
+        m.part(Part::Channel(first.channel.clone()), Messages::Stored(vec![row]), at(1));
+        assert_eq!(m.data.feeds.posts(&first.channel).count(), 1);
+        m.gone(&Part::Channel(first.channel.clone()));
+        assert_eq!(m.data.feeds.posts(&first.channel).count(), 0);
+        assert_eq!(m.data.activity.of(&first.channel).count(), 0);
+        m.part(Part::Thread(one.clone()), Messages::Stored(vec![message(2, &one, "dev-a", "alice", "one")]), at(2));
+        m.part(Part::Thread(two.clone()), Messages::Stored(vec![message(3, &two, "dev-a", "alice", "two")]), at(3));
+        m.part(Part::Thread(one.clone()), Messages::Snapshot { from: None, through: 3, entries: vec![] }, at(4));
+        assert!(m.held.of(&Part::Thread(one)).is_empty());
+        assert_eq!(m.held.of(&Part::Thread(two)).len(), 1);
+    }
+
+    #[test]
+    fn second_thread_snapshot_removes_old_rows_and_keeps_newer_live_rows() {
+        let thread = ThreadId::generate();
+        let mut m = model();
+        m.push(Page::Thread(thread::Page::new(thread.clone())));
+        m.part(
+            Part::Thread(thread.clone()),
+            Messages::Snapshot { from: None, through: 1, entries: vec![message(1, &thread, "dev-a", "alice", "one")] },
+            at(1),
+        );
+        m.part(Part::Feed, Messages::Stored(vec![message(3, &thread, "dev-a", "alice", "three")]), at(3));
+        m.part(Part::Thread(thread.clone()), Messages::Snapshot { from: Some(1), through: 2, entries: vec![] }, at(4));
+        let Page::Thread(page) = m.page() else { panic!("not a thread") };
+        assert_eq!(page.history.entries.iter().map(|e| e.seq).collect::<Vec<_>>(), [3]);
+        m.part(Part::Thread(thread), Messages::Snapshot { from: None, through: 3, entries: vec![] }, at(5));
+        let Page::Thread(page) = m.page() else { panic!("not a thread") };
+        assert_eq!(page.history.entries.iter().map(|e| e.seq).collect::<Vec<_>>(), [3]);
+    }
+
+    #[test]
+    fn late_history_after_gone_and_reopen_does_not_restore_the_old_opening() {
+        let thread = ThreadId::generate();
+        let mut m = model();
+        m.push(Page::Thread(thread::Page::new(thread.clone())));
+        let first = m.wanted().into_iter().find(|w| w.part == Part::Thread(thread.clone())).unwrap();
+        m.gone(&Part::Thread(thread.clone()));
+        assert!(!m.openings.accepts(&first.part, first.opening));
+        assert!(
+            m.history(
+                thread.clone(),
+                Ok(vec![message(1, &thread, "dev-a", "alice", "late")]),
+                Some(first.opening),
+                at(1)
+            )
+            .is_empty()
+        );
+        let Page::Thread(page) = m.page() else { panic!("not a thread") };
+        assert!(page.history.gone);
+        m.push(Page::Thread(thread::Page::new(thread.clone())));
+        let second = m.wanted().into_iter().find(|w| w.part == Part::Thread(thread.clone())).unwrap();
+        assert_ne!(first.opening, second.opening);
+        assert!(m.openings.accepts(&second.part, second.opening));
+        assert!(!m.openings.accepts(&first.part, first.opening));
+        assert!(
+            m.history(
+                thread.clone(),
+                Ok(vec![message(1, &thread, "dev-a", "alice", "late")]),
+                Some(first.opening),
+                at(2)
+            )
+            .is_empty()
+        );
+        let Page::Thread(page) = m.page() else { panic!("not a thread") };
+        assert!(!page.history.gone, "a reopened page starts fresh, but the old opening cannot fill it");
+        assert!(page.history.entries.is_empty());
+    }
+
+    #[test]
+    fn closing_and_reopening_before_the_first_history_fences_the_old_opening() {
+        let thread = ThreadId::generate();
+        let mut m = model();
+        m.push(Page::Thread(thread::Page::new(thread.clone())));
+        let first = m.wanted().into_iter().find(|w| w.part == Part::Thread(thread.clone())).unwrap();
+        m.pop();
+        m.push(Page::Thread(thread::Page::new(thread.clone())));
+        let second = m.wanted().into_iter().find(|w| w.part == Part::Thread(thread.clone())).unwrap();
+        assert_ne!(first.opening, second.opening);
+        m.history(thread.clone(), Ok(vec![message(1, &thread, "dev-a", "alice", "old")]), Some(first.opening), at(1));
+        let Page::Thread(page) = m.page() else { panic!("not a thread") };
+        assert!(page.history.loading);
+        assert!(page.history.entries.is_empty());
+        m.history(thread.clone(), Ok(vec![message(2, &thread, "dev-a", "alice", "new")]), Some(second.opening), at(2));
+        let Page::Thread(page) = m.page() else { panic!("not a thread") };
+        assert!(!page.history.loading);
+        assert_eq!(page.history.entries.len(), 1);
+    }
+
+    #[test]
+    fn a_thread_covered_by_an_ant_keeps_its_opening_until_its_first_history() {
+        let thread = ThreadId::generate();
+        let mut m = model();
+        m.push(Page::Thread(thread::Page::new(thread.clone())));
+        let opening = m.wanted().into_iter().find(|w| w.part == Part::Thread(thread.clone())).unwrap();
+        m.push(Page::Ant(ant::Page::new(user("dev-a"))));
+        assert!(m.wanted().contains(&opening));
+        m.history(
+            thread.clone(),
+            Ok(vec![message(1, &thread, "dev-a", "alice", "covered")]),
+            Some(opening.opening),
+            at(1),
+        );
+        m.pop();
+        assert!(m.wanted().contains(&opening));
+        let Page::Thread(page) = m.page() else { panic!("not a thread") };
+        assert!(!page.history.loading);
+        assert_eq!(page.history.entries.len(), 1);
+    }
+
+    #[test]
+    fn stacked_duplicate_pages_keep_the_opening_until_the_last_page_closes_and_reopen_fresh() {
+        let thread = ThreadId::generate();
+        let mut m = model();
+        m.push(Page::Thread(thread::Page::new(thread.clone())));
+        let first = m.wanted().into_iter().find(|w| w.part == Part::Thread(thread.clone())).unwrap().opening;
+        m.push(Page::Thread(thread::Page::new(thread.clone())));
+        let duplicate = m.wanted().into_iter().find(|w| w.part == Part::Thread(thread.clone())).unwrap().opening;
+        assert_eq!(first, duplicate);
+        m.pop();
+        assert!(m.wanted().iter().any(|w| w.part == Part::Thread(thread.clone()) && w.opening == first));
+        m.push(Page::Ant(ant::Page::new(user("dev-a"))));
+        m.pop();
+        m.history(thread.clone(), Ok(vec![message(1, &thread, "dev-a", "alice", "covered")]), Some(first), at(1));
+        m.pop();
+        m.push(Page::Thread(thread::Page::new(thread.clone())));
+        let fresh = m.wanted().into_iter().find(|w| w.part == Part::Thread(thread.clone())).unwrap().opening;
+        assert_ne!(first, fresh);
+        m.history(thread.clone(), Ok(vec![message(2, &thread, "dev-a", "alice", "old")]), Some(first), at(2));
+        let Page::Thread(page) = m.page() else { panic!("not a thread") };
+        assert!(page.history.loading);
+        assert!(page.history.entries.is_empty());
+        m.select(nav::Item::Home);
+        m.push(Page::Thread(thread::Page::new(thread.clone())));
+        let reset = m.wanted().into_iter().find(|w| w.part == Part::Thread(thread.clone())).unwrap().opening;
+        assert_ne!(reset, fresh);
+    }
+
+    #[test]
+    fn live_history_without_a_remaining_page_cannot_restore_a_closed_opening() {
+        let thread = ThreadId::generate();
+        let mut m = model();
+        m.push(Page::Thread(thread::Page::new(thread.clone())));
+        m.wanted();
+        m.pop();
+        let late = message(1, &thread, "dev-a", "alice", "late");
+        assert!(m.take(live::Event::History(thread.clone(), Ok(vec![late])), at(1)).is_empty());
+        assert!(m.held.of(&Part::Thread(thread.clone())).is_empty());
+        m.push(Page::Thread(thread::Page::new(thread.clone())));
+        m.take(live::Event::History(thread, Ok(Vec::new())), at(2));
+        let Page::Thread(page) = m.page() else { panic!("not a thread") };
+        assert!(!page.history.loading);
+    }
+
+    #[test]
+    fn history_success_and_failure_reach_every_matching_page_but_reactions_only_the_shown_page() {
+        let thread = ThreadId::generate();
+        let other = ThreadId::generate();
+        let mut m = model();
+        m.push(Page::Thread(thread::Page::new(thread.clone())));
+        m.push(Page::Thread(thread::Page::new(other.clone())));
+        m.push(Page::Thread(thread::Page::new(thread.clone())));
+        m.push(Page::Ant(ant::Page::new(user("dev-a"))));
+        let opening = m.wanted().into_iter().find(|w| w.part == Part::Thread(thread.clone())).unwrap().opening;
+        assert!(m.history(thread.clone(), Err(anyhow::anyhow!("unavailable")), Some(opening), at(1)).is_empty());
+        for page in m.pages.iter().filter_map(|p| match p {
+            Page::Thread(p) if p.history.thread == thread => Some(p),
+            _ => None,
+        }) {
+            assert!(!page.history.loading);
+            assert!(page.history.entries.is_empty());
+        }
+        let row = message(1, &thread, "dev-a", "alice", "covered");
+        assert!(m.history(thread.clone(), Ok(vec![row.clone()]), Some(opening), at(2)).is_empty());
+        for (index, page) in m.pages.iter().enumerate() {
+            if let Page::Thread(page) = page {
+                if page.history.thread == thread {
+                    assert!(!page.history.loading);
+                    assert_eq!(page.history.entries.as_slice(), std::slice::from_ref(&row));
+                } else {
+                    assert_eq!(page.history.thread, other);
+                    assert!(page.history.loading);
+                    assert!(page.history.entries.is_empty());
+                    assert_eq!(index, 2);
+                }
+            }
+        }
+        m.pop();
+        assert_eq!(
+            m.history(thread.clone(), Err(anyhow::anyhow!("unavailable")), Some(opening), at(3)),
+            vec![Action::Reactions(vec![row.id.unwrap()])]
+        );
+        for page in m.pages.iter().filter_map(|p| match p {
+            Page::Thread(p) if p.history.thread == thread => Some(p),
+            _ => None,
+        }) {
+            assert!(!page.history.loading);
+            assert_eq!(page.history.entries.as_slice(), std::slice::from_ref(&row));
+        }
+        let Page::Thread(other_page) = &m.pages[2] else { panic!("not a thread") };
+        assert!(other_page.history.loading);
+    }
+
+    #[test]
+    fn batched_feed_and_old_no_reply_preserve_latest_ant_answer_in_both_part_orders() {
+        for end_first in [true, false] {
+            let thread = ThreadId::generate();
+            let other = ThreadId::generate();
+            let mut m = model();
+            let prompt = message(1, &thread, "alice", "dev-a", "do it");
+            let id = prompt.id.unwrap();
+            let mut end = message(2, &thread, "dev-a", "alice", "");
+            end.kind = Kind::NoReply;
+            end.no_reply = Some(NoReply { message: id, why: ants_proto::NoReplyWhy::Completed, reason: None });
+            let answer = message(3, &thread, "dev-a", "alice", "answer");
+            let unrelated = message(4, &other, "dev-a", "alice", "other");
+            if end_first {
+                m.part(Part::Thread(thread.clone()), Messages::Stored(vec![end.clone()]), at(2));
+            }
+            m.stored(vec![answer, unrelated, prompt], at(3));
+            if !end_first {
+                m.part(Part::Thread(thread.clone()), Messages::Stored(vec![end.clone()]), at(4));
+            }
+            assert_eq!(m.data.facts.get(&thread).unwrap().inbox.iter().map(|e| e.seq).collect::<Vec<_>>(), [3]);
+            assert_eq!(m.data.facts.get(&other).unwrap().inbox.iter().map(|e| e.seq).collect::<Vec<_>>(), [4]);
+            assert!(!ants_client::home::waiting_on_ant(&m.data, m.data.facts.get(&thread).unwrap()));
+            m.part(
+                Part::Thread(thread.clone()),
+                Messages::Snapshot { from: None, through: 4, entries: vec![end] },
+                at(5),
+            );
+            assert!(!ants_client::home::waiting_on_ant(&m.data, m.data.facts.get(&thread).unwrap()));
+            m.part(Part::Thread(thread.clone()), Messages::Snapshot { from: None, through: 4, entries: vec![] }, at(6));
+            assert_eq!(m.data.facts.get(&thread).unwrap().inbox.iter().map(|e| e.seq).collect::<Vec<_>>(), [3]);
+        }
+    }
+
+    #[test]
+    fn feed_removals_replace_live_and_dms_once_per_touched_thread() {
+        let one = ThreadId::generate();
+        let two = ThreadId::generate();
+        let rows = (1..=8)
+            .map(|seq| message(seq, if seq % 2 == 0 { &two } else { &one }, "dev-a", "alice", "row"))
+            .collect::<Vec<_>>();
+        let mut m = model();
+        m.stored(rows.clone(), at(8));
+        m.part(Part::Feed, Messages::Snapshot { from: None, through: 8, entries: vec![rows[0].clone()] }, at(9));
+        assert_eq!(m.feed_replacements.get(&one), Some(&1));
+        assert_eq!(m.feed_replacements.get(&two), Some(&1));
+        assert_eq!(m.held.of(&Part::Feed).len(), 1);
+        assert_eq!(m.data.live.order.as_slice(), std::slice::from_ref(&one));
+        assert_eq!(
+            m.data.people.dms.with(&user("dev-a")).iter().map(|dm| dm.thread.clone()).collect::<Vec<_>>(),
+            [one]
+        );
+    }
+
+    #[test]
+    fn feed_removals_leave_timeline_rows_out_of_thread_summaries() {
+        let one = ThreadId::generate();
+        let two = ThreadId::generate();
+        let old = message(1, &one, "dev-a", "alice", "old");
+        let kept = message(2, &one, "dev-a", "alice", "kept");
+        let removed = message(3, &two, "dev-a", "alice", "removed");
+        let first_tool = crate::tui::test_support::stored(4, &one, "dev-a", Uuid::new_v4(), "first", "completed", 1);
+        let second_tool = crate::tui::test_support::stored(5, &two, "dev-a", Uuid::new_v4(), "second", "completed", 2);
+        let mut m = model();
+        m.stored(vec![old, kept.clone(), removed, first_tool.clone(), second_tool.clone()], at(5));
+        assert_eq!(m.data.live.summary(&one).unwrap().messages, 2);
+        assert_eq!(m.data.live.summary(&two).unwrap().messages, 1);
+
+        m.part(
+            Part::Feed,
+            Messages::Snapshot { from: None, through: 5, entries: vec![kept.clone(), first_tool, second_tool.clone()] },
+            at(6),
+        );
+
+        assert_eq!(m.feed_replacements.get(&one), Some(&1));
+        assert_eq!(m.feed_replacements.get(&two), Some(&1));
+        assert_eq!(m.data.live.order.as_slice(), std::slice::from_ref(&one));
+        let summary = m.data.live.summary(&one).unwrap();
+        assert_eq!(summary.messages, 1);
+        assert_eq!(summary.last_seq, kept.seq);
+        assert_eq!(summary.last_at, kept.stored_at);
+        assert_eq!(summary.opening, "kept");
+        assert!(m.data.live.summary(&two).is_none());
+        assert_eq!(m.data.people.dms.with(&user("dev-a")).len(), 1);
+
+        m.part(Part::Feed, Messages::Snapshot { from: None, through: 5, entries: vec![kept, second_tool] }, at(7));
+        assert_eq!(m.feed_replacements.get(&one), Some(&1));
+        assert_eq!(m.feed_replacements.get(&two), Some(&1));
+        assert_eq!(m.data.live.summary(&one).unwrap().messages, 1);
+        assert_eq!(m.data.live.order, [one]);
+    }
+
+    #[test]
+    fn feed_snapshot_replacing_a_same_thread_row_counts_the_addition_once() {
+        let one = ThreadId::generate();
+        let two = ThreadId::generate();
+        let timeline = ThreadId::generate();
+        let old = message(1, &one, "dev-a", "alice", "old");
+        let kept = message(2, &one, "dev-a", "alice", "kept");
+        let other = message(3, &two, "dev-a", "alice", "other");
+        let added = message(4, &one, "dev-b", "alice", "added");
+        let later = message(5, &two, "dev-a", "alice", "later");
+        let tool = crate::tui::test_support::stored(6, &timeline, "dev-a", Uuid::new_v4(), "tool", "completed", 1);
+        let mut m = model();
+        m.push(Page::Thread(thread::Page::new(one.clone())));
+        m.push(Page::Thread(thread::Page::new(one.clone())));
+        m.stored(vec![old, kept.clone(), other.clone(), tool], at(6));
+        let snapshot = || Messages::Snapshot {
+            from: None,
+            through: 6,
+            entries: vec![kept.clone(), other.clone(), added.clone(), later.clone()],
+        };
+        assert_eq!(
+            m.part(Part::Feed, snapshot(), at(7))
+                .into_iter()
+                .filter(|action| matches!(action, Action::MarkRead(_)))
+                .collect::<Vec<_>>(),
+            vec![Action::MarkRead(one.clone())]
+        );
+        assert_eq!(m.feed_replacements.get(&one), Some(&1));
+        assert_eq!(m.feed_replacements.get(&two), None);
+        assert_eq!(m.feed_replacements.get(&timeline), None);
+        assert_eq!(m.data.live.summary(&one).unwrap().messages, 2);
+        assert_eq!(m.data.live.summary(&one).unwrap().opening, "kept");
+        assert_eq!(m.data.live.summary(&two).unwrap().messages, 2);
+        assert_eq!(m.data.live.order, [two.clone(), one.clone()]);
+        assert_eq!(
+            m.data.facts.get(&one).unwrap().inbox.iter().map(|row| row.seq).collect::<Vec<_>>(),
+            [kept.seq, added.seq]
+        );
+        assert_eq!(m.data.facts.get(&two).unwrap().inbox.iter().map(|row| row.seq).collect::<Vec<_>>(), [3, 5]);
+        assert_eq!(
+            m.data.people.dms.with(&user("dev-a")).iter().map(|dm| dm.thread.clone()).collect::<Vec<_>>(),
+            [two.clone(), one.clone()]
+        );
+        assert_eq!(
+            m.data.people.dms.with(&user("dev-b")).iter().map(|dm| dm.thread.clone()).collect::<Vec<_>>().as_slice(),
+            std::slice::from_ref(&one)
+        );
+        assert_eq!(m.data.people.dms.with(&user("dev-b"))[0].latest.seq, added.seq);
+        assert_eq!(m.data.people.dms.with(&user("dev-a"))[1].latest.seq, kept.seq);
+        assert!(m.data.live.summary(&timeline).is_none());
+        assert!(m.part(Part::Feed, snapshot(), at(8)).is_empty());
+        assert_eq!(m.feed_replacements.get(&one), Some(&1));
+        assert_eq!(m.data.live.summary(&one).unwrap().messages, 2);
+        assert_eq!(m.data.facts.get(&one).unwrap().inbox.len(), 2);
+        assert_eq!(m.data.live.order, [two, one]);
+    }
+
+    #[test]
+    fn timeline_rows_leave_facts_untouched_and_messages_batch_once() {
+        let thread = ThreadId::generate();
+        let mut m = model();
+        let call = crate::tui::test_support::stored(1, &thread, "dev-a", Uuid::new_v4(), "call", "completed", 1);
+        let mut rejected = call.clone();
+        rejected.seq = 2;
+        rejected.kind = Kind::Rejected;
+        let mut ended = call.clone();
+        ended.seq = 3;
+        ended.kind = Kind::Ended;
+        m.stored(vec![call.clone(), rejected.clone(), ended.clone()], at(3));
+        assert!(m.data.facts.get(&thread).is_none());
+        m.part(
+            Part::Thread(thread.clone()),
+            Messages::Stored(vec![call.clone(), rejected.clone(), ended.clone()]),
+            at(3),
+        );
+        assert!(m.data.facts.get(&thread).is_none());
+        m.part(Part::Feed, Messages::Snapshot { from: None, through: 3, entries: vec![call, rejected, ended] }, at(3));
+        assert!(m.data.facts.get(&thread).is_none());
+        let rows = (4..=7).map(|seq| message(seq, &thread, "dev-a", "alice", "row")).collect::<Vec<_>>();
+        m.fact_batches.clear();
+        m.stored(rows.clone(), at(7));
+        assert_eq!(m.fact_batches, [4]);
+        assert_eq!(m.data.facts.get(&thread).unwrap().inbox.len(), 4);
+        m.part(Part::Feed, Messages::Snapshot { from: None, through: 7, entries: rows }, at(8));
+        assert_eq!(m.data.facts.get(&thread).unwrap().inbox.len(), 4);
+    }
+
+    #[test]
+    fn unrelated_stored_messages_do_not_replay_calls_evicted_from_many_threads() {
+        let mut m = model();
+        let current = ThreadId::generate();
+        for index in 0..70_u64 {
+            let thread = ThreadId::generate();
+            let call =
+                crate::tui::test_support::stored(index + 1, &thread, "dev-a", Uuid::new_v4(), "old", "completed", 10);
+            m.stored(vec![call], at(i64::try_from(index + 1).unwrap()));
+        }
+        let event = crate::tui::test_support::tool(&current, "dev-a", "live", None, "in_progress", 2);
+        m.take(live::Event::Status(event), at(72));
+        assert!(m.data.calls.get(&current).is_some());
+        m.stored(vec![message(80, &ThreadId::generate(), "dev-a", "alice", "unrelated")], at(80));
+        assert!(m.data.calls.get(&current).unwrap().calls().iter().any(|call| call.id == "live"));
+    }
+
+    #[test]
+    fn gone_removes_an_end_without_a_reply_held_only_by_the_thread_part() {
+        let thread = ThreadId::generate();
+        let mut m = model();
+        let prompt = message(1, &thread, "alice", "dev-a", "do it");
+        let id = prompt.id.unwrap();
+        m.stored(vec![prompt], at(1));
+        let mut end = message(2, &thread, "dev-a", "alice", "");
+        end.kind = Kind::NoReply;
+        end.no_reply = Some(NoReply { message: id, why: ants_proto::NoReplyWhy::Completed, reason: None });
+        m.part(Part::Thread(thread.clone()), Messages::Stored(vec![end]), at(2));
+        assert!(!ants_client::home::waiting_on_ant(&m.data, m.data.facts.get(&thread).unwrap()));
+        m.gone(&Part::Thread(thread.clone()));
+        assert!(ants_client::home::waiting_on_ant(&m.data, m.data.facts.get(&thread).unwrap()));
+    }
+
+    #[test]
+    fn covered_history_keeps_overlapping_feed_thread_and_channel_counts() {
+        for order in [[0, 1, 2], [2, 1, 0]] {
+            let first = ChannelPost::new("ops".parse().unwrap(), user("bob"), "hello");
+            let thread = &first.thread_id;
+            let top = post(1, &first);
+            let reply = message(2, thread, "dev-a", "alice", "reply");
+            let mut m = model();
+            m.push(Page::Thread(thread::Page::new(thread.clone())));
+            m.wanted();
+            for index in order {
+                let part = match index {
+                    0 => Part::Feed,
+                    1 => Part::Thread(thread.clone()),
+                    _ => Part::Channel(first.channel.clone()),
+                };
+                m.part(part, Messages::Stored(vec![top.clone(), reply.clone(), reply.clone()]), at(2));
+            }
+            m.part(
+                Part::Thread(thread.clone()),
+                Messages::Snapshot { from: None, through: 2, entries: vec![top, reply] },
+                at(3),
+            );
+            assert_eq!(m.data.feeds.posts(&first.channel).count(), 1);
+            assert_eq!(m.data.feeds.replies(thread).unwrap().count, 1);
+            assert_eq!(m.data.activity.of(&first.channel).count(), 2);
+            assert_eq!(m.data.facts.get(thread).unwrap().inbox.len(), 1);
+            m.part(
+                Part::Thread(thread.clone()),
+                Messages::Snapshot { from: None, through: 2, entries: Vec::new() },
+                at(4),
+            );
+            assert_eq!(m.data.feeds.replies(thread).unwrap().count, 1);
+            assert_eq!(m.data.activity.of(&first.channel).count(), 2);
+            assert_eq!(m.data.facts.get(thread).unwrap().inbox.len(), 1);
+        }
+    }
+
+    #[test]
+    fn evicted_timeline_calls_do_not_restore_the_thread_or_reopen_it() {
+        let thread = ThreadId::generate();
+        let mut m = model();
+        m.push(Page::Thread(thread::Page::new(thread.clone())));
+        let opening = m.wanted().into_iter().find(|w| w.part == Part::Thread(thread.clone())).unwrap().opening;
+        let call = crate::tui::test_support::stored(2, &thread, "dev-a", Uuid::new_v4(), "call", "completed", 1);
+        m.part(Part::Thread(thread.clone()), Messages::Stored(vec![call.clone()]), at(1));
+        m.gone(&Part::Thread(thread.clone()));
+        m.pop();
+        m.history(thread.clone(), Ok(vec![call.clone()]), Some(opening), at(2));
+        assert!(m.data.calls.get(&thread).is_none());
+        assert!(m.held.of(&Part::Thread(thread.clone())).is_empty());
+        m.push(Page::Thread(thread::Page::new(thread.clone())));
+        let second = m.wanted().into_iter().find(|w| w.part == Part::Thread(thread.clone())).unwrap().opening;
+        m.history(thread.clone(), Ok(vec![call.clone()]), Some(opening), at(3));
+        assert!(m.data.calls.get(&thread).is_none());
+        m.history(thread.clone(), Ok(vec![call]), Some(second), at(4));
+        assert_eq!(m.data.calls.get(&thread).unwrap().calls().len(), 1);
+    }
+
+    #[test]
+    fn reopening_a_gone_thread_reloads_its_tool_calls_and_delegations() {
+        let thread = ThreadId::generate();
+        let prompt = Uuid::new_v4();
+        let row = crate::tui::test_support::stored(2, &thread, "dev-a", prompt, "call", "completed", 1);
+        let delegation = message(1, &thread, "alice", "dev-a", "work");
+        let mut m = model();
+        m.push(Page::Thread(thread::Page::new(thread.clone())));
+        m.wanted();
+        m.part(Part::Thread(thread.clone()), Messages::Stored(vec![delegation.clone(), row.clone()]), at(1));
+        assert_eq!(m.data.calls.get(&thread).unwrap().calls().len(), 1);
+        m.gone(&Part::Thread(thread.clone()));
+        assert!(m.data.calls.get(&thread).is_none());
+        m.push(Page::Thread(thread::Page::new(thread.clone())));
+        m.wanted();
+        m.part(Part::Thread(thread.clone()), Messages::Stored(vec![delegation, row]), at(2));
+        assert_eq!(m.data.calls.get(&thread).unwrap().calls().len(), 1);
+    }
+
+    #[test]
+    fn reopening_a_thread_shows_a_row_as_it_reads_now() {
+        let thread = ThreadId::generate();
+        let row = message(1, &thread, "bob", "alice", "the plan");
+        let mut unread = row.clone();
+        unread.text = "[forged]".to_owned();
+        unread.sealed = Some(ants_client::sealed::State::Forged);
+        let mut m = model();
+        m.push(Page::Thread(thread::Page::new(thread.clone())));
+        m.take(live::Event::History(thread.clone(), Ok(vec![unread])), at(2));
+        m.pop();
+        m.push(Page::Thread(thread::Page::new(thread.clone())));
+        m.take(live::Event::History(thread, Ok(vec![row])), at(3));
+        let Page::Thread(page) = m.page() else { panic!("not a thread") };
+        assert_eq!(page.history.entries.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["the plan"]);
+    }
+
+    #[test]
+    fn the_thread_page_prefers_its_own_read_at_an_equal_feed_sequence() {
+        let thread = ThreadId::generate();
+        let mut row = message(1, &thread, "bob", "alice", "the plan");
+        let mut unread = row.clone();
+        unread.text = "[forged]".to_owned();
+        unread.sealed = Some(ants_client::sealed::State::Forged);
+        let mut m = model();
+        m.push(Page::Thread(thread::Page::new(thread.clone())));
+        m.take(live::Event::History(thread.clone(), Ok(vec![row.clone()])), at(2));
+        m.stored(vec![unread], at(3));
+        let Page::Thread(page) = m.page() else { panic!("not a thread") };
+        assert_eq!(page.history.entries[0].text, "the plan");
+        row.text = "new reading".into();
+        m.part(Part::Thread(thread), Messages::Stored(vec![row]), at(4));
+        let Page::Thread(page) = m.page() else { panic!("not a thread") };
+        assert_eq!(page.history.entries[0].text, "new reading");
+    }
+
+    #[test]
+    fn older_feed_rows_rebuild_thread_summaries_in_both_arrival_orders() {
+        for order in [[0, 1, 2], [2, 0, 1], [2, 1, 0]] {
+            let thread = ThreadId::generate();
+            let mut first = message(1, &thread, "bob", "alice", "first");
+            first.owner = Some(user("alice"));
+            first.suggested_title = Some("first title".into());
+            let mut second = message(2, &thread, "bob", "alice", "second");
+            second.owner = Some(user("bob"));
+            second.suggested_title = Some("second title".into());
+            let third = message(3, &thread, "bob", "alice", "third");
+            let rows = [first, second, third];
+            let mut m = model();
+            for i in order {
+                m.stored(vec![rows[i].clone()], at(i as i64 + 1));
+            }
+            let summary = m.data.live.summary(&thread).unwrap();
+            assert_eq!(summary.opening, "first");
+            assert_eq!(summary.owner, Some(user("alice")));
+            assert_eq!(summary.suggested, Some((user("bob"), "first title".into())));
+            assert_eq!(summary.messages, 3);
+        }
+    }
+
+    #[test]
+    fn a_message_to_the_human_is_marked_once_in_every_arrival_order() {
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let thread = ThreadId::generate();
+            let row = message(2, &thread, "dev-a", "alice", "hello");
+            let mut m = model();
+            m.push(Page::Thread(thread::Page::new(thread.clone())));
+            let mut marked = 0;
+            for part in order {
+                let part = match part {
+                    0 => Part::Feed,
+                    1 => Part::Channel("ops".parse().unwrap()),
+                    _ => Part::Thread(thread.clone()),
+                };
+                let actions = m.part(part, Messages::Stored(vec![row.clone(), row.clone()]), at(2));
+                marked += usize::from(actions.iter().any(|action| matches!(action, Action::MarkRead(_))));
+            }
+            assert_eq!(marked, 1, "{order:?}");
+            assert_eq!(m.data.live.order.iter().filter(|id| **id == thread).count(), 1);
+            assert_eq!(m.data.facts.get(&thread).unwrap().inbox.len(), 1);
+        }
+    }
+
+    #[test]
+    fn older_no_reply_records_do_not_undo_a_later_answer() {
+        let thread = ThreadId::generate();
+        let mut m = model();
+        m.stored(vec![message(1, &thread, "alice", "dev-a", "do it")], at(1));
+        m.stored(vec![message(8, &thread, "dev-a", "alice", "done")], at(8));
+        let mut end = message(3, &thread, "dev-a", "alice", "");
+        end.kind = Kind::NoReply;
+        end.no_reply = Some(NoReply { message: Uuid::new_v4(), why: ants_proto::NoReplyWhy::Completed, reason: None });
+        m.take(live::Event::History(thread.clone(), Ok(vec![end])), at(9));
+        let facts = m.data.facts.get(&thread).unwrap();
+        assert!(!ants_client::home::waiting_on_ant(&m.data, facts));
+    }
+
+    #[test]
+    fn timeline_records_keep_multiple_calls_and_rejections_of_distinct_ants() {
+        for thread_first in [false, true] {
+            let thread = ThreadId::generate();
+            let prompt = Uuid::new_v4();
+            let mut m = model();
+            let one = crate::tui::test_support::stored(1, &thread, "dev-a", prompt, "one", "in_progress", 1);
+            let two = crate::tui::test_support::stored(1, &thread, "dev-a", prompt, "two", "in_progress", 2);
+            let later = crate::tui::test_support::stored(3, &thread, "dev-a", prompt, "one", "completed", 1);
+            let mut rejected = one.clone();
+            rejected.kind = Kind::Rejected;
+            rejected.tool = None;
+            let request = Uuid::new_v4();
+            rejected.rejected = Some(Box::new(ants_client::entry::ToolRejection {
+                message: prompt,
+                request,
+                tool_kind: String::new(),
+                by: ants_proto::DecidedBy::Human,
+                decider: None,
+                via: None,
+            }));
+            let mut other = rejected.clone();
+            other.from = Some(user("dev-b"));
+            let feed = Part::Feed;
+            let part = Part::Thread(thread.clone());
+            let (first, second) = if thread_first { (&part, &feed) } else { (&feed, &part) };
+            m.part(first.clone(), Messages::Stored(vec![one, two, rejected.clone(), other.clone()]), at(1));
+            m.part(second.clone(), Messages::Stored(vec![rejected, other]), at(1));
+            m.part(first.clone(), Messages::Stored(vec![later]), at(3));
+            let calls = m.data.calls.get(&thread).unwrap().calls();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].status.as_deref(), Some("completed"));
+            assert_eq!(calls[1].status.as_deref(), Some("in_progress"));
+            assert_eq!(m.held.of(&part).iter().filter(|e| e.kind == Kind::Rejected).count(), 2);
+        }
+    }
+
+    #[test]
+    fn evicted_timeline_calls_reload_from_a_late_history_even_at_the_same_sequence() {
+        let thread = ThreadId::generate();
+        let prompt = Uuid::new_v4();
+        let row = crate::tui::test_support::stored(2, &thread, "dev-a", prompt, "call", "completed", 1);
+        let mut m = model();
+        m.push(Page::Thread(thread::Page::new(thread.clone())));
+        m.wanted();
+        m.part(Part::Thread(thread.clone()), Messages::Stored(vec![row.clone()]), at(1));
+        for index in 0..64 {
+            let event = crate::tui::test_support::tool(
+                &ThreadId::generate(),
+                "dev-a",
+                &format!("other-{index}"),
+                None,
+                "in_progress",
+                2,
+            );
+            m.take(live::Event::Status(event), at(2));
+        }
+        assert!(m.data.calls.get(&thread).is_none());
+        let opening = m.wanted().into_iter().find(|w| w.part == Part::Thread(thread.clone())).unwrap().opening;
+        m.history(thread.clone(), Ok(vec![row]), Some(opening), at(3));
+        assert_eq!(m.data.calls.get(&thread).unwrap().calls().len(), 1);
+    }
+
+    #[test]
+    fn replies_arriving_before_the_opening_post_count_once_and_removal_recomputes_the_latest() {
+        let first = ChannelPost::new("ops".parse().unwrap(), user("bob"), "hello");
+        let thread = &first.thread_id;
+        let mut m = model();
+        let one = message(2, thread, "dev-a", "alice", "one");
+        let two = message(3, thread, "dev-b", "alice", "two");
+        m.part(Part::Feed, Messages::Stored(vec![one.clone(), two]), at(2));
+        m.part(Part::Channel(first.channel.clone()), Messages::Stored(vec![post(1, &first)]), at(3));
+        assert_eq!(m.data.activity.of(&first.channel).count(), 3);
+        assert_eq!(m.data.feeds.replies(thread).unwrap().count, 2);
+        assert_eq!(m.data.feeds.replies(thread).unwrap().last_at, at(3));
+        m.part(Part::Feed, Messages::Snapshot { from: None, through: 3, entries: vec![one] }, at(4));
+        assert_eq!(m.data.feeds.replies(thread).unwrap().count, 1);
+        assert_eq!(m.data.feeds.replies(thread).unwrap().last_at, at(2));
+        assert_eq!(m.data.activity.of(&first.channel).count(), 2);
+    }
+
+    #[test]
+    fn suspend_is_global_and_keeps_composition_and_overlays() {
+        let mut model = model();
+        model.ui.bar.focused = true;
+        model.ui.bar.set_text("unsent");
+        model.overlay(Overlay::Help(super::super::help::Help::default()));
+        assert_eq!(model.key(Key::Ctrl('z'), at(1)), Some(Action::Suspend));
+        assert_eq!(model.ui.bar.text(), "unsent");
+        assert!(model.help().is_some());
+    }
 
     #[test]
     fn tab_moves_between_nav_and_view_and_esc_goes_back() {
@@ -873,14 +1537,7 @@ mod tests {
 
     #[test]
     fn only_a_failed_stream_info_request_marks_the_hub_out_of_reach() {
-        use async_nats::jetstream::context::{GetStreamError, GetStreamErrorKind, RequestError, RequestErrorKind};
-        let unanswered = || {
-            let e = GetStreamError::with_source(
-                GetStreamErrorKind::Request,
-                RequestError::new(RequestErrorKind::NoResponders),
-            );
-            anyhow::Error::from(e).context("opening bucket ants_channels")
-        };
+        let unanswered = super::super::host::unanswered;
         let mut m = model();
         assert_eq!(m.link(true, at(1)), None);
         m.read(Read::Directory(Err(unanswered())), at(2));
